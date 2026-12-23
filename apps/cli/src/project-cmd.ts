@@ -21,6 +21,7 @@ import {
   EXIT_FOR_ERROR,
   type ErrorCode,
   ISO_WEEK_RE,
+  type ProjectNextStep,
   type ProjectOutcome,
   type ProjectUnreadView,
 } from "@crewhaus/control-contract";
@@ -43,12 +44,13 @@ import { terminalSafe } from "@crewhaus/run-inspect";
 import {
   OMISSION_WORDS,
   type ReportOptions,
+  bindingNextStep,
   discoverProject,
-  failureStep,
   isoWeekOf,
   projectStore,
   renderReport,
   usageLeftOut,
+  usageNextStep,
   usageNote,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
@@ -276,14 +278,9 @@ async function runVerb(
       const connections = bindings
         .sort(([a], [b]) => (a < b ? -1 : 1))
         .flatMap(([name, b]) => {
-          const step = b.sync === "failed" ? failureStep(b.why) : undefined;
           return [
             `${terminalSafe(name)}  ${b.provider}  ${terminalSafe(b.repo ?? "")}  ${checkedWords(b, now())}`,
-            ...(step === undefined
-              ? []
-              : [
-                  `    ${step.text}${step.verb === undefined ? "" : ` Add one with: ${step.verb}`}`,
-                ]),
+            ...stepLines(bindingNextStep(dir, name, b, onHarness), "    "),
           ];
         });
       if (read.total === 0) {
@@ -320,7 +317,9 @@ async function runVerb(
               `    ${timesOf(r)}${same !== undefined ? `  same text as ${same}` : ""}`,
             ];
           }),
-          ...(read.truncated ? [`(${read.total - read.rows.length} more)`] : []),
+          ...(read.truncated
+            ? [`(${read.total - read.rows.length} more. Those kept are listed first)`]
+            : []),
           ...unread.map(unreadLine),
         ],
         exitCode: 0,
@@ -530,6 +529,14 @@ function unreadLine(line: ProjectUnreadView): string {
   return `Not read: ${line.part}${of}${count}: it ${OMISSION_WORDS[line.reason]}`;
 }
 
+/** What a person does about a failed check, and each command that does it, in order. */
+function stepLines(step: ProjectNextStep | undefined, indent: string): string[] {
+  if (step === undefined) return [];
+  return [step.text, ...step.commands.map((command) => `  ${command}`)].map(
+    (line) => `${indent}${terminalSafe(line)}`,
+  );
+}
+
 /** When a source's thing happened, where that is known, and when it was read. */
 function timesOf(line: { readonly happenedAt?: string; readonly seenAt: string }): string {
   return `happened ${terminalSafe(line.happenedAt ?? "not known")}  seen ${terminalSafe(line.seenAt)}`;
@@ -540,6 +547,7 @@ function usageRead(dir: string, json: boolean, onHarness: string): ProjectOutput
   const note = usageNote(dir);
   const record = readProjectUsage(dir);
   const file = record.state === "present" ? record.file : undefined;
+  const step = usageNextStep(file?.read, onHarness);
   if (json) {
     return {
       lines: [
@@ -551,6 +559,7 @@ function usageRead(dir: string, json: boolean, onHarness: string): ProjectOutput
                 format: file.format,
                 boundAt: file.boundAt,
                 read: file.read ?? null,
+                nextStep: step ?? null,
               }
             : {}),
         }),
@@ -567,6 +576,7 @@ function usageRead(dir: string, json: boolean, onHarness: string): ProjectOutput
   return {
     lines: [
       `${note.note}.`,
+      ...stepLines(step, "  "),
       ...(file !== undefined ? [`  file ${terminalSafe(file.path)}`] : []),
       ...(file?.read !== undefined ? [`  read ${terminalSafe(file.read.at)}`] : []),
       ...usageLeftOut(file?.read?.omitted ?? []).map((line) => `  ${terminalSafe(line)}`),

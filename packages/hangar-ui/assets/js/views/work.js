@@ -661,7 +661,6 @@ function quoteBlock(quote, id) {
   ]);
 }
 
-/** The card that asks why a pull request was declined, or says what was answered. */
 /**
  * The question, its answer, or nothing, from {@link declineReasonModel}. An answer Home did
  * not keep stays typed, says why, and leaves the reader on the button they pressed.

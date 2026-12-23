@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   type BoundaryResult,
   type TrustOrigin,
@@ -657,11 +657,28 @@ describe("one cap and one signal bound a whole folder", () => {
     );
     expect(got).toMatchObject(LATE);
     expect(seen.listed.length).toBeLessThan(401);
-    // The signal production uses, over more directories than a millisecond reads.
-    expect(
-      await collectRepository({ kind: "folder", root }, { signal: AbortSignal.timeout(1) }),
-    ).toMatchObject(LATE);
   }, 20_000); // makes 400 directories
+
+  test("a plain timeout ends a long read, though each file listens to it anew", async () => {
+    const root = folder();
+    const docs = Array.from({ length: 300 }, (_, i) => [`docs/${i}.md`, `Page ${i}.\n`] as const);
+    write(root, Object.fromEntries(docs));
+    const { classify } = spy();
+    const got = await collectRepository(
+      { kind: "folder", root },
+      {
+        signal: AbortSignal.timeout(100),
+        // The whole read takes far longer than the timeout, a little in every file.
+        classify: async (text, opts) => {
+          const until = performance.now() + 2;
+          while (performance.now() < until) await new Promise((go) => setImmediate(go));
+          return classify(text, opts);
+        },
+      },
+    );
+    expect(got.timedOut).toBe(true);
+    expect(got.included.length).toBeLessThan(300);
+  }, 20_000); // makes and reads 300 files
 
   test("a listing that never answers is left behind at the deadline", async () => {
     const root = folder();
@@ -682,7 +699,8 @@ describe("one cap and one signal bound a whole folder", () => {
 
   test("a deadline's own timer fires between two files, and between two commits", async () => {
     const root = folder();
-    write(root, { "CONTRIBUTING.md": "One.\n", "README.md": "Two.\n", "SECURITY.md": "Three.\n" });
+    const docs = Array.from({ length: 20 }, (_, i) => [`docs/${i}.md`, `Page ${i}.\n`] as const);
+    write(root, Object.fromEntries(docs));
     const ended = new AbortController();
     const { classify } = spy();
     let asked = 0;
@@ -700,7 +718,9 @@ describe("one cap and one signal bound a whole folder", () => {
         },
       },
     );
-    expect(got.included.map((e) => e.ref)).toEqual(["CONTRIBUTING.md"]);
+    // A timer that is due runs within a turn or two, not always at the next one.
+    expect(got.included.length).toBeGreaterThan(0);
+    expect(got.included.length).toBeLessThan(20);
     expect(got.timedOut).toBe(true);
 
     const reader = {
@@ -774,6 +794,102 @@ describe("one cap and one signal bound a whole folder", () => {
     expect(got.omitted).toEqual([
       expect.objectContaining({ ref: "(the rest of the issues)", reason: "timed-out", count: 2 }),
     ]);
+  });
+});
+
+describe("a folder that does not open is said to be, never answered as an empty one", () => {
+  const refusal = (code: string) => Object.assign(new Error(code), { code });
+  /** Lists as the file system does, but for the paths `refused` names. */
+  const refusing =
+    (root: string, refused: Readonly<Record<string, string>>) =>
+    async (path: string): Promise<string[]> => {
+      const code = refused[relative(root, path)];
+      if (code !== undefined) throw refusal(code);
+      return readdir(path);
+    };
+  const shut = (paths: readonly string[], mode: number) => {
+    for (const path of paths) chmodSync(path, mode);
+  };
+  // A mode refuses nobody on Windows, nor the superuser.
+  const modesHold = process.platform !== "win32" && process.getuid?.() !== 0;
+
+  test("the folder itself: nothing of it is answered, whatever refused", async () => {
+    const root = folder();
+    write(root, { "README.md": "# App\n" });
+    for (const code of ["EACCES", "EPERM", "EIO"]) {
+      expect(
+        await collectRepository(
+          { kind: "folder", root },
+          { readDir: refusing(root, { "": code }) },
+        ),
+      ).toMatchObject({
+        unreadable: true,
+        elsewhere: false,
+        timedOut: false,
+        included: [],
+        omitted: [{ ref: "(the folder)", reason: "unreadable" }],
+      });
+    }
+  });
+
+  test("folders inside it: the rest is read, and one line says how many were not", async () => {
+    const root = folder();
+    write(root, {
+      "README.md": "# App\n",
+      "docs/a.md": "A.\n",
+      "docs/deep/b.md": "B.\n",
+      "src/c.ts": "c\n",
+      "gone/d.md": "D.\n",
+    });
+    const readDir = refusing(root, { "docs/deep": "EACCES", src: "EPERM", gone: "ENOENT" });
+    const got = await collectRepository({ kind: "folder", root }, { readDir });
+    expect(got.unreadable).toBe(false);
+    expect(got.included.map((e) => e.ref)).toEqual(["README.md", "docs/a.md"]);
+    // One that is gone by then is no part of the folder.
+    expect(got.omitted).toEqual([
+      expect.objectContaining({ ref: "(some folders)", reason: "unreadable", count: 2 }),
+    ]);
+  });
+
+  test.skipIf(!modesHold)("by its mode: shut, or listed and not entered", async () => {
+    const root = folder();
+    write(root, { "README.md": "# App\n", "docs/a.md": "A.\n", "notes/b.md": "B.\n" });
+    const inner = [join(root, "docs"), join(root, "notes")] as const;
+    try {
+      shut([inner[0]], 0o000);
+      shut([inner[1]], 0o444);
+      const got = await collectRepository({ kind: "folder", root });
+      expect(got.included.map((e) => e.ref)).toEqual(["README.md"]);
+      expect(got.omitted).toEqual([
+        expect.objectContaining({ ref: "(some folders)", reason: "unreadable", count: 2 }),
+      ]);
+      for (const mode of [0o000, 0o444]) {
+        shut([root], mode);
+        expect(await collectRepository({ kind: "folder", root })).toMatchObject({
+          unreadable: true,
+          omitted: [{ ref: "(the folder)", reason: "unreadable" }],
+        });
+        shut([root], 0o755);
+      }
+    } finally {
+      shut([root, ...inner], 0o755);
+    }
+  });
+
+  test("a part of its git directory: its commits are left out, and its files are read", async () => {
+    const root = folder();
+    write(root, { "README.md": "# App\n", ".git/HEAD": "ref: refs/heads/main\n" });
+    mkdirSync(join(root, ".git/refs/heads"), { recursive: true });
+    for (const path of [".git", ".git/refs/heads"]) {
+      const got = await collectRepository(
+        { kind: "folder", root },
+        { readDir: refusing(root, { [path]: "EACCES" }) },
+      );
+      expect(got.included.map((e) => e.ref)).toEqual(["README.md"]);
+      expect(got.omitted).toEqual([
+        expect.objectContaining({ kind: "commit", ref: "(the history)", reason: "unreadable" }),
+      ]);
+    }
   });
 });
 

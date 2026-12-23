@@ -1,10 +1,11 @@
 /**
  * What bounds a discovery: one deadline over every repository and issue, a folder read only
- * while it is the one that was added, and a person's exclusion that holds for the life of
- * the harness.
+ * while a folder, and no link, is at the path that was added, a check that fails when what it
+ * checks cannot be listed, and a person's exclusion that holds for the life of the harness.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -376,7 +377,7 @@ describe("one deadline bounds a whole discovery", () => {
   });
 });
 
-describe("a folder is read only while it is the one that was added", () => {
+describe("a folder is read only while a folder, and no link, is at the path that was added", () => {
   const MARKER = "planted-elsewhere-8841";
 
   async function added() {
@@ -436,7 +437,7 @@ describe("a folder is read only while it is the one that was added", () => {
     expect(again?.okAt).toBe(again?.syncedAt as string);
   });
 
-  test("another real folder reached through a linked parent is not it", async () => {
+  test("a real folder reached through a linked parent is not read", async () => {
     const at = await added();
     renameSync(at.parent, `${at.parent}-kept`);
     dirs.push(`${at.parent}-kept`);
@@ -444,7 +445,7 @@ describe("a folder is read only while it is the one that was added", () => {
     await refused(at);
   });
 
-  test("a folder that stops being the one added while it is read keeps nothing of that read", async () => {
+  test("a link put at its path while it is read: nothing of that read is kept", async () => {
     const at = await added();
     let swapped = false;
     expect(
@@ -465,6 +466,91 @@ describe("a folder is read only while it is the one that was added", () => {
     expect(leftOut(at.harness)).toEqual([["site", "(the folder)", "outside-root"]]);
     expect(projectText(at.harness)).not.toContain(MARKER);
   });
+});
+
+describe("what cannot be listed is a failed check, never an empty project", () => {
+  // A mode refuses nobody on Windows, nor the superuser.
+  const modesHold = process.platform !== "win32" && process.getuid?.() !== 0;
+
+  test.skipIf(!modesHold)(
+    "a folder that does not open keeps what an earlier read recorded",
+    async () => {
+      const harness = tempDir("tool-project-harness-");
+      const parent = tempDir("tool-project-parent-");
+      const folder = join(parent, "site");
+      mkdirSync(folder);
+      writeFileSync(join(folder, "README.md"), "# Site\n");
+      await bind(harness, "site", { path: folder });
+      const deps = { env: {}, actor: ACTOR };
+      await discoverProject(harness, deps);
+      const okAt = bindingOf(harness, "site")?.okAt;
+      const [before, map] = [rowsOf(harness), projectStore(harness).map()?.maps];
+      expect(before).toHaveLength(1);
+      // The folder shut, the folder listed and not entered, and the folder above it shut.
+      for (const [path, mode] of [
+        [folder, 0o000],
+        [folder, 0o444],
+        [parent, 0o000],
+      ] as const) {
+        chmodSync(path, mode);
+        try {
+          expect(await discoverProject(harness, deps)).toMatchObject({
+            ok: true,
+            included: 0,
+            bindings: [{ name: "site", sync: "failed", why: "Home could not open the folder" }],
+          });
+        } finally {
+          chmodSync(path, 0o755);
+        }
+        expect(projectStore(harness).unread()).toEqual([
+          { binding: "site", part: "the folder", reason: "unreadable" },
+        ]);
+        expect(bindingOf(harness, "site")).toMatchObject({ sync: "failed", okAt });
+        expect(rowsOf(harness)).toEqual(before);
+        expect(projectStore(harness).map()?.maps).toEqual(map);
+      }
+      mkdirSync(join(folder, "docs"));
+      chmodSync(join(folder, "docs"), 0o000);
+      try {
+        expect(await discoverProject(harness, deps)).toMatchObject({
+          included: 1,
+          bindings: [{ name: "site", sync: "not-needed" }],
+        });
+      } finally {
+        chmodSync(join(folder, "docs"), 0o755);
+      }
+      expect(projectStore(harness).unread()).toEqual([
+        { binding: "site", part: "some folders", reason: "unreadable", count: 1 },
+      ]);
+    },
+  );
+
+  test(
+    "a clone whose files git cannot list",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bind(b.dir, "app", onHost(b.fake.url));
+      await discoverProject(b.dir, depsFor(b));
+      const okAt = bindingOf(b.dir, "app")?.okAt;
+      const map = projectStore(b.dir).map()?.maps;
+      const git: GitPort = async (args, opts) => {
+        const done = await runGit(args, opts);
+        return args.includes("ls-tree") ? { ...done, code: 128, stdout: "" } : done;
+      };
+      const why = "The repository's files could not be listed";
+      expect(await discoverProject(b.dir, { ...depsFor(b), git })).toMatchObject({
+        ok: true,
+        bindings: [{ name: "app", sync: "failed", why }],
+      });
+      expect(leftOut(b.dir)).toContainEqual(["app", "(the repository)", "unreadable"]);
+      expect(bindingOf(b.dir, "app")).toMatchObject({ sync: "failed", why });
+      expect(bindingOf(b.dir, "app")?.okAt).toBeDefined();
+      expect(okAt).toBeDefined();
+      expect(projectStore(b.dir).map()?.maps).toEqual(map);
+    },
+    SLOW,
+  );
 });
 
 describe("a person's exclusion holds for the life of the harness", () => {

@@ -1,10 +1,11 @@
 /**
  * The usage feed: four fields are kept and everything else is gone before anything is
- * stored, the file is read only while it is the one a person connected, and every word about
- * it is about events, never about people.
+ * stored, the file is read only at the path a person connected and never through a link, and
+ * every word about it is about events, never about people.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -235,7 +236,7 @@ describe("what is dropped", () => {
     });
   }
 
-  test("a name or a version that reads like an identifier drops its row", () => {
+  test("a name that reads like an identifier drops its row; a version is dropped and its row counted", () => {
     const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
     const rows = [
       { event: "mail ana@example.com", date: "2026-11-24" },
@@ -249,16 +250,62 @@ describe("what is dropped", () => {
       { event: "ip 10.1.2.3", date: "2026-11-24" },
       { event: "cus_NffrFeUfNV2Hib", date: "2026-11-24" },
       { event: "opened con_01m76e6f05hp514w9j4v3qymka", date: "2026-11-24" },
+      { event: "from 1.2.3.4", date: "2026-11-24" },
       { event: "kept", date: "2026-11-24", version: "20261124" },
-      { event: "kept", date: "2026-11-24", version: "192.168.0.12" },
-      { event: "kept", date: "2026-11-24", version: "cus_NffrFeUfNV2Hib" },
+      { event: "kept", date: "2026-11-24", version: "192.168.1.20" },
+      { event: "kept", date: "2026-11-24", version: "10.1.2.3" },
+      { event: "kept", date: "2026-11-24", version: "v172.16.0.1" },
+      { event: "kept", date: "2026-11-24", version: "cus_NffrFeUfNV2Hib", count: 3 },
+      // Not counted at all, so its version is not a second thing left out.
+      { event: "kept", date: "no day", version: "192.168.1.20" },
     ];
     const got = parseUsage(jsonl(rows), "jsonl", { now: NOW });
-    expect([...got.events.keys()]).toEqual([]);
+    expect([...got.events.keys()]).toEqual(["kept"]);
+    expect(got.events.get("kept")?.count).toBe(7);
+    expect([...(got.events.get("kept")?.versions ?? [])]).toEqual([]);
     expect(got.omitted).toEqual([
-      { of: "row", reason: "private-field", name: "event", count: 11 },
-      { of: "row", reason: "private-field", name: "version", count: 3 },
+      { of: "row", reason: "private-field", name: "event", count: 12 },
+      { of: "row", reason: "unreadable", count: 1 },
+      { of: "version", reason: "private-field", count: 5 },
     ]);
+  });
+
+  test("a version left out is stored nowhere, and usage is known all the same", async () => {
+    const address = "203.0.113.77";
+    const { harness } = await connected(
+      "usage.jsonl",
+      jsonl([{ event: "ok", count: 5, date: "2026-11-24", version: address }]),
+    );
+    await discoverProject(harness, deps);
+    expect(usageNote(harness)).toEqual({
+      present: true,
+      note: "Observed: 5 events, newest 2026-11-24",
+    });
+    expect(usageLeftOut(lastRead(harness)?.omitted ?? [])).toEqual([
+      "Left out: the version of 1 row, which looks like an identifier. The events are counted",
+    ]);
+    expect(storedText(harness)).not.toContain(address);
+  });
+
+  test("random prefixed ids are told from words, for made-up ones", () => {
+    const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const seed = 2217;
+    let state = seed;
+    const next = (n: number): number => {
+      state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+      return (state >>> 8) % n;
+    };
+    let [made, kept] = [0, 0];
+    while (made < 2_000) {
+      const id = Array.from({ length: 14 }, () => LETTERS[next(LETTERS.length)]).join("");
+      // Only one with all three sorts of character is told from a plain word.
+      if (!/\d/.test(id) || !/[a-z]/.test(id) || !/[A-Z]/.test(id)) continue;
+      made += 1;
+      const row = { event: `cus_${id}`, date: "2026-11-24" };
+      kept += parseUsage(jsonl([row]), "jsonl", { now: NOW }).events.size;
+    }
+    // Chance spells words now and then; the seed is fixed, so this is one number.
+    expect({ seed, few: kept <= made / 50 }).toEqual({ seed, few: true });
   });
 
   test("a name and a version that are only that are kept", () => {
@@ -267,12 +314,30 @@ describe("what is dropped", () => {
       "step 3 of 12",
       "Report_Exported_V2",
       "app_OpenedFromHome",
+      "app_CheckoutStep2Done",
+      "app_checkoutStep2Done",
+      "evt_ButtonClickedV2",
+      "page_Pricing2026Viewed",
+      "evt_SignUpStep2Done",
+      "evt_PDFExport2Done",
       "http 404",
       "export 1.2.3",
       "oauth2.login:completed",
       "q3-2026 export",
     ];
-    const versions = ["12345", "1.10.0", "2026.11.24", "v2026-11-24", "1.4.0-beta.12", "3.2.1+b7"];
+    const versions = [
+      "12345",
+      "1.10.0",
+      "2026.11.24",
+      "v2026-11-24",
+      "1.4.0-beta.12",
+      "3.2.1+b7",
+      "1.0.0.0",
+      "1.2.3.4",
+      "4.8.0.1",
+      "v1.0.0.0",
+      "10.0.19045.1",
+    ];
     const rows = [
       ...names.map((event) => ({ event, date: "2026-11-24" })),
       ...versions.map((version) => ({ event: "kept", date: "2026-11-24", version })),
@@ -398,7 +463,7 @@ describe("what is dropped", () => {
   });
 });
 
-describe("the file is the one a person connected", () => {
+describe("the file is read only at the path that was connected, and never through a link", () => {
   test("a link, a pipe or nothing in its place is not read, and what was known stays", async () => {
     const row = jsonl([{ event: "ok", count: 2, date: "2026-11-24" }]);
     const { harness, outside, path } = await connected("usage.jsonl", row);
@@ -433,6 +498,17 @@ describe("the file is the one a person connected", () => {
       rmSync(path);
     }
     renameSync(`${path}.kept`, path);
+    // A mode refuses nobody on Windows, nor the superuser.
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      for (const shut of [path, outside]) {
+        chmodSync(shut, 0o000);
+        try {
+          await refused("Home could not open the file", "unreadable");
+        } finally {
+          chmodSync(shut, 0o755);
+        }
+      }
+    }
     await discoverProject(harness, deps);
     expect(lastRead(harness)).toMatchObject({ state: "ok", events: 2 });
     expect(lastRead(harness)?.why).toBeUndefined();

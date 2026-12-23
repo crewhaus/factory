@@ -1752,6 +1752,72 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
       ),
   );
 
+  /** The harness's own list cannot be written, while its event log can; answers the way back. */
+  const shutList = (w: World): (() => void) => {
+    const file = join(w.r.harness, connectionBindingsFileOf(w.r.harness));
+    const held = readFileSync(file, "utf8");
+    rmSync(file);
+    mkdirSync(file);
+    return () => {
+      rmSync(file, { recursive: true });
+      writeFileSync(file, held);
+    };
+  };
+
+  slow("a name that moves to another repository ends one and binds one, an event each", () =>
+    on(
+      async (w) => {
+        const first = w.home.repo.con;
+        const second = w.home.extraRepos[0]?.con as string;
+        const told = (from: number) =>
+          eventsOf(w.r)
+            .slice(from)
+            .map((e) => [e["type"], e["connection"]]);
+        const before = eventsOf(w.r).length;
+        expect((await moveApp(w, "read")).receipt?.state).toBe("succeeded");
+        expect(told(before)).toEqual([
+          ["connection.unbound", first],
+          ["connection.bound", second],
+        ]);
+        // The harness's own list could not follow: what ended is told, and nothing was bound.
+        const moved = eventsOf(w.r).length;
+        rewrite(w, (b) => {
+          Reflect.deleteProperty(b, "app");
+        });
+        const back = bindAt(w, "read", "app", first);
+        shutList(w);
+        expect((await w.change("connections.bind", back)).receipt?.state).toBe("failed");
+        expect(w.recorded()).toBeUndefined();
+        expect(told(moved)).toEqual([["connection.unbound", second]]);
+      },
+      { extraRepos: ["acme/gears"] },
+    ),
+  );
+
+  slow("a bind that narrows is an event only once the harness's own list says so", () =>
+    on(
+      async (w) => {
+        const before = eventsOf(w.r).length;
+        const plan = bindAt(w, "read");
+        const open = shutList(w);
+        const done = await w.change("connections.bind", plan);
+        // Home's record is narrowed all the same; the harness's own list still says otherwise.
+        expect(w.recorded()).toMatchObject({ app: { scope: "read" } });
+        expect(done.receipt?.effects?.filter((e) => e.kind === "events")).toEqual([]);
+        expect(eventsOf(w.r)).toHaveLength(before);
+        open();
+        expect(w.bound()).toMatchObject({ app: { scope: "propose" } });
+        await w.change("connections.bind", bindAt(w, "read"));
+        expect(
+          eventsOf(w.r)
+            .slice(before)
+            .map((e) => [e["type"], e["connection"]]),
+        ).toEqual([["connection.bound", w.home.repo.con]]);
+      },
+      { scope: "propose" },
+    ),
+  );
+
   slow(
     "in a copy, a moved folder and an unlisted one, only a GitHub App's binding is refused",
     () =>

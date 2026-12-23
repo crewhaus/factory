@@ -77,36 +77,17 @@ export const OMISSION_WORDS: Readonly<Record<ProjectOmissionReason, string>> = O
   "private-field": "is not an event name, count, date or version, so it was not kept",
 });
 
-/** What a person does about a failed check that another check alone would not fix. */
-export type FailureStep = {
-  readonly text: string;
-  /** The command that does it, when one does. */
-  readonly verb?: string;
-};
-
-const FAILURE_STEPS: readonly (FailureStep & { readonly when: RegExp })[] = Object.freeze([
-  {
-    when: /refused the credential|cannot see this repository|authentication failed|access denied/i,
-    text: "Reconnect GitHub, then check again.",
-  },
-  {
-    when: /the folder is not the one that was added/i,
-    text: "Put the folder back and read the project again, or connect the new one.",
-    verb: "crewhaus repo add <folder>",
-  },
-]);
-
 /**
- * The next step for a check that failed with `why`, or `undefined` when checking again is all
- * there is to do, or `why` says it already. Home's page gives the same.
- *
- * First consumer: `crewhaus project sources`.
+ * Why a check failed, where Home words it, or says what to do about it, from this exact text.
  */
-export function failureStep(why: string | undefined): FailureStep | undefined {
-  const known = FAILURE_STEPS.find((step) => why !== undefined && step.when.test(why));
-  if (known === undefined) return undefined;
-  return { text: known.text, ...(known.verb !== undefined ? { verb: known.verb } : {}) };
-}
+export const WHY = Object.freeze({
+  late: "The check took too long",
+  otherFolder: "The folder is not the one that was added",
+  closedFolder: "Home could not open the folder",
+  unlisted: "The repository's files could not be listed",
+  otherFile: "The file is not the one that was connected",
+  closedFile: "Home could not open the file",
+});
 
 /** The package manifests discovery reads, by file name. */
 const MANIFESTS: ReadonlySet<string> = new Set([

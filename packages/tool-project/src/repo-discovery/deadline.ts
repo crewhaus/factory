@@ -4,6 +4,22 @@
  */
 
 /**
+ * What each signal is listened to through, kept as long as the signal. Bun 1.3.14 never aborts
+ * an `AbortSignal.timeout` whose listeners were added and removed many times, as a listener a
+ * step does, so a signal is given one listener that stays.
+ */
+const listened = new WeakMap<AbortSignal, AbortSignal>();
+
+function listenedTo(signal: AbortSignal): AbortSignal {
+  let through = listened.get(signal);
+  if (through === undefined) {
+    through = AbortSignal.any([signal]);
+    listened.set(signal, through);
+  }
+  return through;
+}
+
+/**
  * `run`'s answer, or `late()` when `signal` aborts first. Once the signal has aborted the
  * answer is always `late()`, whatever the step said on its way out; a step left behind is
  * listened to, so its failure is never unhandled.
@@ -15,10 +31,11 @@ export async function withinSignal<T, L>(
 ): Promise<T | L> {
   if (signal === undefined) return run();
   if (signal.aborted) return late();
+  const through = listenedTo(signal);
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<"aborted">((resolve) => {
     onAbort = () => resolve("aborted");
-    signal.addEventListener("abort", onAbort, { once: true });
+    through.addEventListener("abort", onAbort, { once: true });
   });
   const step = run();
   step.catch(() => undefined);
@@ -29,7 +46,7 @@ export async function withinSignal<T, L>(
     if (signal.aborted) return late();
     throw err;
   } finally {
-    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+    if (onAbort !== undefined) through.removeEventListener("abort", onAbort);
   }
 }
 

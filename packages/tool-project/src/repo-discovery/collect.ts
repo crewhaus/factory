@@ -18,7 +18,8 @@
  * - **Bounded as a whole.** One cap counts every directory entry a folder's walk visits, a
  *   directory its own record says is far wider than that is not listed, and one signal ends a
  *   collection between any two directories, files, commits and issues: what was read by then
- *   is kept, and what was not reached is one line of the manifest, never a source.
+ *   is kept, and what was not reached is one line of the manifest, never a source. So is
+ *   what could not be opened: a folder nobody could list is never answered as an empty one.
  * - **Secrets stay out.** A file named like a credential or a key is never read; a chunk
  *   holding a credential's shape, or a value this harness holds, leaves its source out.
  */
@@ -39,7 +40,7 @@ import { isCredentialFileName, openForReadSync } from "@crewhaus/tool-safety/fs"
 import type { CloneReader, CommitSubject, GitPort } from "@crewhaus/tool-work/workspace";
 import { secretIn } from "@crewhaus/tool-work/workspace";
 import { turn, withinSignal } from "./deadline";
-import { sameFolder } from "./identity";
+import { folderAt, isGone } from "./identity";
 import { PROJECT_PARSERS } from "./parsers";
 import {
   DOCUMENT_CAPS,
@@ -348,6 +349,10 @@ type Walked = {
   readonly timedOut: boolean;
   /** Something above an entry led elsewhere: this is not the folder it was asked for. */
   readonly elsewhere: boolean;
+  /** The folder itself could not be listed, so nothing of it is known. */
+  readonly unreadable: boolean;
+  /** How many folders inside it could not be opened, or what is in them not looked at. */
+  readonly closed: number;
 };
 
 /**
@@ -358,7 +363,8 @@ type Walked = {
  * skips alike. A directory whose own record says it holds far more than is left of the cap
  * is not listed ({@link farPast}); a file system that does not say is listed to its end, off
  * the event loop, and the walk's signal still ends the wait for it. `enter` says which
- * directories are walked into.
+ * directories are walked into. A directory that is there and does not open is counted, never
+ * passed over; one that is gone by the time it is asked for is simply not part of the folder.
  */
 async function walkFolder(
   root: string,
@@ -376,18 +382,20 @@ async function walkFolder(
   let full = false;
   let timedOut = false;
   let elsewhere = false;
+  let unreadable = false;
+  let closed = 0;
   const ended = (): boolean => {
     if (opts.signal?.aborted === true) timedOut = true;
     return timedOut || elsewhere;
   };
-  const look = async (path: string): Promise<Entry | "directory" | undefined> => {
+  const look = async (path: string): Promise<Entry | "directory" | "refused" | undefined> => {
     try {
       const st = await lstat(join(root, path));
       if (st.isSymbolicLink()) return { path, kind: "link" };
       if (st.isDirectory()) return "directory";
       return st.isFile() ? { path, kind: "file", size: st.size } : { path, kind: "other" };
-    } catch {
-      return undefined;
+    } catch (err) {
+      return isGone(err) ? undefined : "refused";
     }
   };
   const moved = (at: string): boolean => {
@@ -415,7 +423,10 @@ async function walkFolder(
         return;
       }
       names = [...(await list(at))].sort();
-    } catch {
+    } catch (err) {
+      if (moved(at)) elsewhere = true;
+      else if (rel === "") unreadable = true;
+      else if (!isGone(err)) closed += 1;
       return;
     }
     if (ended()) return;
@@ -425,6 +436,7 @@ async function walkFolder(
       names.length = left;
     }
     visited += names.length;
+    let refused = 0;
     for (let i = 0; i < names.length; i += LOOKS) {
       if (ended()) return;
       const paths = names.slice(i, i + LOOKS).map((name) => (rel === "" ? name : `${rel}/${name}`));
@@ -435,14 +447,22 @@ async function walkFolder(
       }
       for (const [n, entry] of looked.entries()) {
         if (entry === undefined) continue;
+        if (entry === "refused") {
+          refused += 1;
+          continue;
+        }
         const path = paths[n] as string;
         if (entry !== "directory") entries.push(entry);
         else if (opts.enter(path)) await walk(path);
       }
     }
+    // A directory can give its names and refuse every look at what they name.
+    if (refused === 0) return;
+    if (rel === "" && refused === names.length) unreadable = true;
+    else closed += 1;
   };
   await walk("");
-  return { entries, truncated, timedOut, elsewhere };
+  return { entries, truncated, timedOut, elsewhere, unreadable, closed };
 }
 
 /** An extension the map counts as a language: a dot and up to 16 plain characters. */
@@ -540,8 +560,8 @@ async function folderGitDir(
   let st: Stats;
   try {
     st = await lstat(gitDir);
-  } catch {
-    return undefined;
+  } catch (err) {
+    return isGone(err) ? undefined : { why: "unreadable" };
   }
   if (!st.isDirectory()) return { why: "outside-root" };
   try {
@@ -552,8 +572,8 @@ async function folderGitDir(
   }
   try {
     if (realpathSync(gitDir) !== gitDir) return { why: "outside-root" };
-  } catch {
-    return { why: "outside-root" };
+  } catch (err) {
+    return { why: isGone(err) ? "outside-root" : "unreadable" };
   }
   const counted = await walkFolder(gitDir, cap, {
     ...(policy.readDir !== undefined ? { readDir: policy.readDir } : {}),
@@ -564,6 +584,8 @@ async function folderGitDir(
   if (counted.elsewhere) return { why: "outside-root" };
   if (counted.timedOut) return { why: "timed-out" };
   if (counted.truncated) return { why: "cap-reached" };
+  // A link in a part nobody could look through is not ruled out.
+  if (counted.unreadable || counted.closed > 0) return { why: "unreadable" };
   if (
     linkLeadingOut(gitDir, root) !== undefined ||
     alternateLeadingOut(gitDir, root) !== undefined
@@ -663,13 +685,19 @@ async function folderCommits(
  * Read one repository: the files the inclusion rules name (in their order, within the
  * caps), its commit subjects, and the map. Every other file is counted for the map only;
  * a link, a submodule and a file named like a secret are listed as left out. A folder is
- * named by its real path; `elsewhere` says that path leads somewhere else, and then nothing
- * of it is answered.
+ * named by its real path; `elsewhere` says that path leads somewhere else, and `unreadable`
+ * that its files, or the clone's, could not be listed: then nothing of it is answered.
  */
 export async function collectRepository(
   tree: CollectTree,
   policy: CollectPolicy = {},
-): Promise<RepositoryCollected & { readonly timedOut: boolean; readonly elsewhere: boolean }> {
+): Promise<
+  RepositoryCollected & {
+    readonly timedOut: boolean;
+    readonly elsewhere: boolean;
+    readonly unreadable: boolean;
+  }
+> {
   const { signal } = policy;
   const caps = lowered(REPOSITORY_CAPS, policy.caps);
   const binding = policy.binding;
@@ -683,6 +711,7 @@ export async function collectRepository(
   const excerpts: Excerpt[] = [];
   let entries: Entry[];
   let truncated: boolean;
+  let closed = 0;
   let root: string | undefined;
   /** An answer with one line and nothing else: no half of a tree is a map of it. */
   const only = (ref: string, reason: ProjectOmissionReason) => ({
@@ -692,6 +721,7 @@ export async function collectRepository(
     map: mapOf([], false),
     timedOut: reason === "timed-out",
     elsewhere: reason === "outside-root",
+    unreadable: reason === "unreadable",
   });
   if (tree.kind === "clone") {
     const { reader, sha } = tree;
@@ -738,10 +768,13 @@ export async function collectRepository(
       return only("(the folder)", "timed-out");
     }
     if (walked === "elsewhere" || walked.elsewhere) return only("(the folder)", "outside-root");
+    if (walked.unreadable) return only("(the folder)", "unreadable");
     entries = walked.entries;
     truncated = walked.truncated;
+    closed = walked.closed;
   }
   if (truncated) omitted.push(omission(where("(the rest of the tree)"), "cap-reached"));
+  if (closed > 0) omitted.push(omission(where("(some folders)"), "unreadable", closed));
 
   const candidates: { entry: Entry; rule: string; order: number }[] = [];
   for (const entry of entries) {
@@ -823,7 +856,9 @@ export async function collectRepository(
       });
       if (!read.ok || !inside(root as string, read.real)) {
         // The folder itself led elsewhere, or only this file did.
-        if (!sameFolder(root as string)) return only("(the folder)", "outside-root");
+        const place = folderAt(root as string);
+        if (place === "other") return only("(the folder)", "outside-root");
+        if (place === "closed") return only("(the folder)", "unreadable");
         const outside = read.ok || read.code === "escapes-root";
         omitted.push(omission(at, outside ? "outside-root" : "unreadable"));
         continue;
@@ -898,7 +933,7 @@ export async function collectRepository(
     }
   }
   const map = mapOf(entries, truncated);
-  return { included, omitted, excerpts, map, timedOut, elsewhere: false };
+  return { included, omitted, excerpts, map, timedOut, elsewhere: false, unreadable: false };
 }
 
 /** One issue as a reader answers it. */

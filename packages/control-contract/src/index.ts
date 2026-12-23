@@ -483,6 +483,7 @@ export {
   type ProjectUsageConnectRequest,
   type ProjectUsageFormat,
   type ProjectUsageNote,
+  type ProjectNextStep,
   type ProjectUnreadPart,
   type ProjectUnreadView,
   type ProjectUsageOmission,

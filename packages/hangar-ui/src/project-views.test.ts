@@ -13,10 +13,8 @@ import {
   PROJECT_OMISSION_REASONS,
   PROJECT_SOURCE_KINDS,
 } from "../../control-contract/src/areas/creation";
-import {
-  OMISSION_WORDS as RECORD_WORDS,
-  failureStep,
-} from "../../tool-project/src/repo-discovery/rules";
+import { bindingNextStep } from "../../tool-project/src/repo-discovery/next-step";
+import { OMISSION_WORDS as RECORD_WORDS, WHY } from "../../tool-project/src/repo-discovery/rules";
 import { usageLeftOut } from "../../tool-project/src/repo-discovery/usage";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as router from "../assets/js/router.js";
@@ -55,8 +53,8 @@ import {
   SOURCES_COPY,
   actionRow,
   copiesWords,
-  failureNext,
   failureWords,
+  renderSources,
   sourceModel,
   sourcesModel,
   sourcesWant,
@@ -64,8 +62,14 @@ import {
   usageModel,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/project-sources.js";
-// @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { WORK_COPY, declineReasonCard, declineReasonModel } from "../assets/js/views/work.js";
+import {
+  WORK_COPY,
+  declineReasonCard,
+  declineReasonModel,
+  renderWork,
+  renderWorkItem,
+  // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+} from "../assets/js/views/work.js";
 
 const HRN = "hrn_0123456789abcdef";
 const NOW = Date.parse("2026-11-26T12:00:00.000Z");
@@ -186,32 +190,31 @@ describe("a connection that could not be checked", () => {
     }
   });
 
-  test("a failure another check would not fix says what would, and the CLI says the same", () => {
-    const steps = [
-      "sync app: the code host refused the credential, or it cannot see this repository.",
-      "The folder is not the one that was added",
-      "sync app: the code host did not answer in time.",
-      "The check took too long",
-      undefined,
-    ].map((why) => {
-      const next = failureNext(why);
-      const cli = failureStep(why);
-      expect(next).toEqual(cli === undefined ? null : { text: cli.text, twin: cli.verb ?? null });
-      return next?.text ?? null;
-    });
-    expect(steps).toEqual([
-      "Reconnect GitHub, then check again.",
-      "Put the folder back and read the project again, or connect the new one.",
-      null,
-      null,
-      null,
-    ]);
-    const why = "The folder is not the one that was added";
+  test("a failure another check would not fix says what would, as Home answered it", () => {
+    const next = bindingNextStep(
+      "/nowhere",
+      "app",
+      { sync: "failed", why: WHY.otherFolder },
+      ` --harness ${HRN}`,
+    );
     const row = (over: Record<string, unknown>) =>
-      sourcesModel(answer({ bindings: [binding({ why, ...over })] }), NOW, { hrn: HRN })
+      sourcesModel(answer({ bindings: [binding({ sync: "failed", ...over })] }), NOW, { hrn: HRN })
         .connections[0].next;
-    expect(row({ provider: "local", sync: "failed" })).toEqual(failureNext(why));
-    expect(row({ provider: "local", sync: "ok" })).toBeNull();
+    expect(row({ nextStep: next })).toEqual({
+      text: "Put the folder back and read the project again. Or connect the new folder, then point app at it:",
+      commands: [
+        "crewhaus repo add <folder>",
+        `crewhaus repo unbind app --harness ${HRN}`,
+        `crewhaus repo bind app <connection> --harness ${HRN}`,
+      ],
+    });
+    expect(row({})).toBeNull();
+    const words = { text: "Set ACME_HOST, then check again.", commands: [] };
+    expect(row({ nextStep: words })).toEqual(words);
+    // The usage file's is read the same way.
+    const usage = (over: object) => usageModel({ note: "Usage unknown" }, over, ALL, HRN).next;
+    expect(usage({ boundAt: ago(HOUR), nextStep: words })).toEqual(words);
+    expect(usage({ boundAt: ago(HOUR) })).toBeNull();
   });
 
   test("one that was checked has no badge; a folder is read in place and has nothing to check", () => {
@@ -397,17 +400,28 @@ describe("the list", () => {
     expect(detail({ unread })).toBe("What it did not read is listed below, with why.");
   });
 
-  test("a list of which nothing was kept says so, and where the rest is", () => {
-    const of = (...items: unknown[]) => sourcesModel(answer({ items }), NOW, { hrn: HRN });
+  test("a list of which nothing was kept says so, and only of what it shows", () => {
+    const of = (items: unknown[], over = {}) =>
+      sourcesModel(answer({ items, ...over }), NOW, { hrn: HRN });
     const left = source(1, { state: "omitted", reason: "secret-shaped" });
-    expect(of(left, source(2, { state: "excluded", reason: "excluded" }))).toMatchObject({
-      nothingKept: true,
+    const out = source(2, { state: "excluded", reason: "excluded" });
+    const truncated = { reason: "200 of 260 sources, the kept ones first" };
+    expect(of([left, out])).toMatchObject({
+      noneKept: SOURCES_COPY.nothingKept,
       empty: null,
       rows: [],
     });
-    expect(of(left, source(2)).nothingKept).toBe(false);
-    expect(of()).toMatchObject({ nothingKept: false, empty: { cause: "no-data" } });
-    expect(SOURCES_COPY.nothingKept).toContain(SOURCES_COPY.left);
+    expect(of([left, out], { truncated }).noneKept).toBe(SOURCES_COPY.noneShown);
+    for (const over of [{}, { truncated }]) expect(of([left, source(2)], over).noneKept).toBeNull();
+    expect(of([])).toMatchObject({ noneKept: null, empty: { cause: "no-data" } });
+    for (const words of [SOURCES_COPY.nothingKept, SOURCES_COPY.noneShown]) {
+      expect(words).toContain(SOURCES_COPY.left);
+    }
+    expect(SOURCES_COPY.noneShown).toContain("shown");
+    // How many were left out is known only of a whole list.
+    const summary = (over: object) => of([source(3), left], over).left[0].summary;
+    expect(summary({})).not.toContain("At least");
+    expect(summary({ truncated })).toBe(`At least ${summary({})}`);
   });
 });
 
@@ -421,7 +435,7 @@ describe("usage", () => {
       { of: "field", reason: "private-field", name: "email", count: 12 },
       { of: "field", reason: "private-field", count: 2 },
       { of: "row", reason: "private-field", name: "event", count: 7 },
-      { of: "row", reason: "private-field", name: "version", count: 1 },
+      { of: "version", reason: "private-field", count: 1 },
       { of: "row", reason: "unreadable", count: 2 },
       { of: "row", reason: "cap-reached", count: 1 },
       { of: "event", reason: "excluded", count: 1 },
@@ -431,7 +445,7 @@ describe("usage", () => {
       "Left out: 3 fields that are not event names, counts, dates or versions (user_id, email, a field with an unusual name)",
       "The file is larger than Home reads, so its last part was not counted",
       "Left out: 7 rows whose event name looks like an identifier",
-      "Left out: 1 row whose version looks like an identifier",
+      "Left out: the version of 1 row, which looks like an identifier. The events are counted",
       "Left out: 2 rows: each could not be read",
       "Left out: 1 row: it was past the most Home reads at once",
       "Left out: 1 event name: it was excluded by a person",
@@ -707,6 +721,11 @@ class FakeNode {
   children: FakeNode[] = [];
   attrs: Record<string, string> = {};
   dataset: Record<string, string> = {};
+  /** How the last `focus` asked for it. */
+  focusedWith: { preventScroll?: boolean } | undefined;
+  /** Where it is drawn, for a test that says. */
+  box: { top: number; bottom: number; left: number; right: number } | undefined;
+  typed: string | undefined;
   listeners: Record<string, (() => void)[]> = {};
   className = "";
   own = "";
@@ -721,6 +740,16 @@ class FakeNode {
   set textContent(value: string) {
     this.children = [];
     this.own = value;
+  }
+  /** What a person typed or picked, else what the page set; a list starts at its first. */
+  get value(): string | undefined {
+    return this.typed ?? this.attrs["value"] ?? this.children[0]?.attrs["value"];
+  }
+  set value(value: string | undefined) {
+    this.typed = value;
+  }
+  getBoundingClientRect() {
+    return this.box;
   }
   setAttribute(name: string, value: string): void {
     this.attrs[name] = value;
@@ -738,6 +767,24 @@ class FakeNode {
     child.parent = this;
     this.children.push(child);
     return child;
+  }
+  append(...nodes: (FakeNode | string)[]): void {
+    for (const node of nodes) {
+      const child = typeof node === "string" ? new FakeNode("#text") : node;
+      if (typeof node === "string") child.own = node;
+      this.appendChild(child);
+    }
+  }
+  insertBefore(node: FakeNode, at: FakeNode | null): void {
+    node.parent = this;
+    this.children.splice(at === null ? this.children.length : this.children.indexOf(at), 0, node);
+  }
+  after(node: FakeNode): void {
+    node.parent = this.parent;
+    this.parent?.children.splice(this.parent.children.indexOf(this) + 1, 0, node);
+  }
+  get childElementCount(): number {
+    return this.children.filter((c) => c.tag !== "#text").length;
   }
   before(node: FakeNode): void {
     node.parent = this.parent;
@@ -762,19 +809,29 @@ class FakeNode {
   }
   querySelector(selector: string): FakeNode | null {
     const [, key = "", name] = /^\[data-(focus|status)="(.+)"\]$/.exec(selector) ?? [];
-    for (const child of this.children) {
-      if (name !== undefined && child.dataset[key] === name) return child;
-      const inner = child.querySelector(selector);
-      if (inner !== null) return inner;
-    }
-    return null;
+    const is = (node: FakeNode) =>
+      name !== undefined
+        ? node.dataset[key] === name
+        : selector.startsWith(".")
+          ? node.className.split(" ").includes(selector.slice(1))
+          : node.tag === selector;
+    return this.all().find((node) => node !== this && is(node)) ?? null;
   }
-  focus(): void {
+  /** This node and every one in it, as they are read. */
+  all(): FakeNode[] {
+    return [this, ...this.children.flatMap((child) => child.all())];
+  }
+  focus(how?: { preventScroll?: boolean }): void {
+    this.focusedWith = how;
     FakeNode.active = this;
   }
-  async click(): Promise<void> {
-    for (const fn of this.listeners["click"] ?? []) fn();
+  /** Hear `name` as the page's listeners do, and let what follows settle. */
+  async fire(name: string, event: unknown = { preventDefault: () => {} }): Promise<void> {
+    for (const fn of this.listeners[name] ?? []) (fn as (event: unknown) => void)(event);
     for (let i = 0; i < 40; i++) await Promise.resolve();
+  }
+  click(): Promise<void> {
+    return this.fire("click");
   }
   button(): FakeNode | null {
     if (this.tag === "button") return this;
@@ -952,17 +1009,26 @@ describe("a page that keeps itself current", () => {
     expect(w.notice().textContent).toBe("");
   });
 
-  test("an offer brings the control in use out from under it, and moves nothing else", async () => {
-    const w = world();
-    await w.page.show();
-    const moved: unknown[] = [];
-    const at = w.body.button() as FakeNode & { scrollIntoView?: (how: unknown) => void };
-    at.scrollIntoView = (how) => moved.push(how);
-    w.state.text = "two";
-    at.focus();
-    await w.send("connection.synced");
-    await w.send("connection.synced");
-    expect(moved).toEqual([{ block: "nearest" }]);
+  test("an offer brings the control it covers out from under it, and never scrolls a reader back", async () => {
+    const offered = async (top: number) => {
+      const w = world();
+      await w.page.show();
+      const moved: unknown[] = [];
+      const at = w.body.button() as FakeNode & { scrollIntoView?: (how: unknown) => void };
+      at.scrollIntoView = (how) => moved.push(how);
+      at.box = { top, bottom: top + 30, left: 0, right: 90 };
+      // At the top of the window, over the whole width.
+      w.notice().box = { top: 0, bottom: 40, left: 0, right: 800 };
+      w.state.text = "two";
+      at.focus();
+      await w.send("connection.synced");
+      await w.send("connection.synced");
+      expect(w.notice().textContent).toContain(SOURCES_COPY.changed);
+      return moved;
+    };
+    expect(await offered(10)).toEqual([{ block: "nearest" }]);
+    // Below the offer, then scrolled off the top and the bottom of the window.
+    for (const top of [40, 300, -900, 4_000]) expect(await offered(top)).toEqual([]);
   });
 
   test("the reader's own action draws at once and keeps their place", async () => {
@@ -1056,6 +1122,34 @@ describe("a page that keeps itself current", () => {
     }
     const DONE = { receipt: { state: "succeeded" } };
 
+    test("one that ends after the reader scrolled on leaves the page where they are", async () => {
+      const height = (globalThis as { innerHeight?: number }).innerHeight;
+      const win = g["window"] as { innerHeight?: number };
+      win.innerHeight = 700;
+      try {
+        for (const [top, preventScroll] of [
+          [100, false],
+          [-900, true],
+          [4_000, true],
+        ] as const) {
+          const w = acting();
+          await w.page.show();
+          const button = w.button();
+          button.focus();
+          await button.click();
+          button.box = { top, bottom: top + 30, left: 0, right: 90 };
+          w.state.text = "two";
+          await answers.shift()?.(200, DONE);
+          // Focus is on the button of the new page either way; only the page stays put.
+          expect(w.button()).not.toBe(button);
+          expect(FakeNode.active).toBe(w.button());
+          expect([top, w.button().focusedWith]).toEqual([top, { preventScroll }]);
+        }
+      } finally {
+        win.innerHeight = height as number;
+      }
+    });
+
     test("keeps its button focusable, says it is busy and cannot be started twice", async () => {
       const w = acting();
       await w.page.show();
@@ -1140,8 +1234,7 @@ describe("a page that keeps itself current", () => {
           saved.push(words);
         },
       }) as FakeNode;
-      const all = (node: FakeNode): FakeNode[] => [node, ...node.children.flatMap(all)];
-      const nodes = all(card);
+      const nodes = card.all();
       const [save, skip] = nodes.filter((n) => n.tag === "button") as [FakeNode, FakeNode];
       const inputs = nodes.filter((n) => n.tag === "input") as (FakeNode & {
         checked?: boolean;
@@ -1214,6 +1307,204 @@ describe("a page that keeps itself current", () => {
       expect(w.state.drawn).toEqual(["one"]);
       await w.page.ended("other", { redraw: false });
       expect(w.state.drawn).toEqual(["one", "two"]);
+    });
+  });
+
+  describe("a whole page, as Home answers it", () => {
+    const realFetch = globalThis.fetch;
+    const WI = "wi_01m76e6f05hp514w9j4v3qymka";
+    const REFUSED = { receipt: { state: "rejected" }, problem: "Another change came first." };
+    const SAID = "Not done: Another change came first.";
+    /** What each operation answers, by its id; a test changes them. */
+    let home: Record<string, unknown> = {};
+    let sent: [string, unknown][] = [];
+    const item = (over: object = {}) => ({
+      item: {
+        id: WI,
+        rev: 1,
+        title: "Fix the CSV import",
+        kind: "fix",
+        state: "proposed",
+        status: "proposed",
+        statusWord: "Proposed",
+        ...over,
+      },
+      history: [],
+    });
+    beforeAll(() => {
+      globalThis.fetch = (async (path: string, init?: { method?: string; body?: string }) => {
+        // The page's own stream stays open and says nothing.
+        if (String(path).endsWith("/events")) return new Promise<Response>(() => {});
+        const reply = (status: number, body: unknown) =>
+          ({ ok: status < 400, status, json: async () => body }) as Response;
+        if (path === "/api/v1") {
+          const writes = (id: string) =>
+            /\.(discover|sync|connect|decline|declineReason|update|accept|create|adopt|rank)$/.test(
+              id,
+            );
+          return reply(200, {
+            operations: Object.keys(home).map((id) => ({
+              id,
+              method: writes(id) ? "POST" : "GET",
+              path: `/api/v1/${id}`,
+            })),
+          });
+        }
+        const id = String(path).slice("/api/v1/".length).split("?")[0] as string;
+        if (init?.body !== undefined) sent.push([id, JSON.parse(init.body)]);
+        return reply(200, home[id]);
+      }) as unknown as typeof fetch;
+    });
+    afterAll(() => {
+      globalThis.fetch = realFetch;
+      resetDiscovery();
+    });
+
+    async function page(
+      render: (root: unknown, ctx: unknown, id?: string) => Promise<unknown>,
+      answers: Record<string, unknown>,
+      id?: string,
+    ) {
+      home = {
+        "me.get": { can: { ...ALL, "h.run.submit": true, "h.control": true } },
+        "work.list": { items: [] },
+        "workspaces.list": { items: [] },
+        ...answers,
+      };
+      sent = [];
+      resetDiscovery();
+      FakeNode.active = null;
+      const root = new FakeNode("div");
+      const ctx = { id: HRN, route: {}, signal: new AbortController().signal };
+      await render(root, ctx, id);
+      const button = (label: string) => {
+        const found = root.all().filter((n) => n.tag === "button" && n.textContent === label);
+        expect([label, found.length]).toEqual([label, 1]);
+        return found[0] as FakeNode;
+      };
+      return {
+        root,
+        button,
+        field: (at: string) => root.all().find((n) => n.attrs["id"] === at) as FakeNode,
+        code: () => root.all().flatMap((n) => (n.tag === "code" ? [n.textContent] : [])),
+        /** What the page's status lines say, the empty ones left out. */
+        said: () =>
+          root
+            .all()
+            .filter((n) => n.attrs["role"] === "status" && n.textContent !== "")
+            .map((n) => n.textContent),
+      };
+    }
+    /** Type `text` into a field, as its page hears it. */
+    const type = async (field: FakeNode, text: string) => {
+      field.value = text;
+      await field.fire("input");
+    };
+
+    test("Sources says that nothing was kept, and what a failed connection and file need", async () => {
+      const left = source(1, { state: "omitted", reason: "secret-shaped" });
+      const nextStep = {
+        text: "Put the folder back.",
+        commands: ["crewhaus repo add <folder>", "crewhaus repo unbind app"],
+      };
+      const file = { text: "Put the file back.", commands: ["crewhaus project usage connect x"] };
+      const list = answer({ items: [left], bindings: [binding({ sync: "failed", nextStep })] });
+      const read = (over = {}) => ({
+        "project.sources.list": { ...list, ...over },
+        "project.usage.get": { boundAt: ago(HOUR), nextStep: file },
+      });
+      const whole = await page(renderSources, read());
+      expect(whole.root.textContent).toContain(SOURCES_COPY.nothingKept);
+      expect(whole.root.textContent).not.toContain(SOURCES_COPY.noneShown);
+      for (const step of [nextStep, file]) {
+        expect(whole.root.textContent).toContain(step.text);
+        for (const command of step.commands) expect(whole.code()).toContain(command);
+      }
+      const cut = await page(renderSources, read({ truncated: { reason: "200 of 260 sources" } }));
+      expect(cut.root.textContent).toContain(SOURCES_COPY.noneShown);
+      expect(cut.root.textContent).not.toContain(SOURCES_COPY.nothingKept);
+      expect(cut.root.textContent).toContain("Showing 200 of 260 sources.");
+      const some = await page(renderSources, read({ items: [left, source(2)] }));
+      expect(some.root.textContent).toContain("File 2");
+      expect(some.root.textContent).not.toContain(SOURCES_COPY.nothingKept);
+    });
+
+    // 200 says only that Home answered: each receipt says whether the change was made.
+    test("an item: a change Home answered and did not make keeps what was typed, and says why", async () => {
+      const at = await page(
+        renderWorkItem,
+        {
+          "work.get": item(),
+          "work.decline": REFUSED,
+          "work.update": REFUSED,
+          "work.accept": REFUSED,
+        },
+        WI,
+      );
+      for (const [label, field, op, body] of [
+        ["Decline", `work-decline-note-${WI}`, "work.decline", { note: "Not for us." }],
+        ["Add note", `work-note-${WI}`, "work.update", { expect: 1, note: "Not for us." }],
+      ] as const) {
+        const note = at.field(field);
+        await type(note, "Not for us.");
+        await at.button(label).click();
+        expect(sent.at(-1)).toEqual([op, expect.objectContaining(body)]);
+        expect(at.said()).toEqual([SAID]);
+        expect(at.field(field)).toBe(note);
+        expect(note.value).toBe("Not for us.");
+      }
+      await at.button("Accept").click();
+      expect(sent.at(-1)).toEqual(["work.accept", { expect: 1 }]);
+      expect(at.said()).toEqual([SAID]);
+      // Kept for the next time the page is drawn, until the change is made.
+      const again = await page(
+        renderWorkItem,
+        { "work.get": item(), "work.update": { receipt: { state: "succeeded" } } },
+        WI,
+      );
+      const field = `work-note-${WI}`;
+      const note = again.field(field);
+      expect([note.value, again.field(`work-decline-note-${WI}`).value]).toEqual([
+        "Not for us.",
+        "Not for us.",
+      ]);
+      await again.button("Add note").click();
+      expect(again.field(field)).not.toBe(note);
+      expect(again.field(field).value).toBe("");
+      expect(again.said()).toEqual([]);
+    });
+
+    test("Work: adding an item and tracking a suggestion say when Home did not do them", async () => {
+      const feed = {
+        sections: { fromThredz: { items: [{ kind: "task", id: "task-1", label: "Triage" }] } },
+      };
+      const at = await page(renderWork, {
+        "work.feed": feed,
+        "work.create": REFUSED,
+        "work.adopt": REFUSED,
+      });
+      await at.button("Track as work").click();
+      expect(sent.at(-1)).toEqual(["work.adopt", { source: "thredz-task:task-1" }]);
+      expect(at.said()).toEqual([SAID]);
+      const title = at.field("work-add-title");
+      const form = at.root.all().find((n) => n.tag === "form") as FakeNode;
+      await type(title, "Fix the CSV import");
+      await form.fire("submit");
+      expect(sent.at(-1)).toEqual([
+        "work.create",
+        expect.objectContaining({ title: "Fix the CSV import" }),
+      ]);
+      expect(at.said()).toEqual([SAID, SAID]);
+      expect(title.value).toBe("Fix the CSV import");
+
+      const made = { receipt: { state: "succeeded" } };
+      home = { ...home, "work.create": made, "work.adopt": made };
+      await at.button("Track as work").click();
+      expect(at.said()).toEqual([WORK_COPY.tracked, SAID]);
+      // An item that was added is a new list, drawn again.
+      await form.fire("submit");
+      expect(at.said()).toEqual([WORK_COPY.added]);
+      expect(title.value).toBe("");
     });
   });
 

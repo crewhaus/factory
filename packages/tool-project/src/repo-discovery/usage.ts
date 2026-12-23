@@ -6,12 +6,14 @@
  *   `version`. Every other field is dropped as the row is parsed, before a record, a body,
  *   a log line or an error message exists, and is listed by its name and a count, never by
  *   a value. A name that is not plain words is not shown either.
- * - **An event name or a version that reads like an identifier** drops its row the same way:
- *   an email or IPv4 address, a UUID, six digits in a row, sixteen hex digits in a row, a
- *   26-character time-ordered id, or a prefixed random one (`cus_…`). An event name also drops
- *   it for seven digits with spaces or punctuation between them, as a phone or card number
- *   is written; a version may have those, as a dated one does. A name of any other kind is
- *   not recognized and is kept.
+ * - **An event name or a version that reads like an identifier is not kept**: an email or
+ *   IPv4 address, a UUID, six digits in a row, sixteen hex digits in a row, a 26-character
+ *   time-ordered id, or a prefixed random one (`cus_…`, and not `app_ButtonClickedV2`, which
+ *   splits into words). An event name is also not kept for seven digits with spaces or
+ *   punctuation between them, as a phone or card number is written; a version may have those,
+ *   as a dated one does, and four short numbers whose first is under 10 are a version. The
+ *   event name drops its row; without the version the row is still counted. A value of any
+ *   other kind is not recognized and is kept.
  * - **The file is read only at the path that was connected**, and never through a link:
  *   without waiting on it, and at most {@link USAGE_CAPS}. It is never inside the harness,
  *   whose own tools can write there.
@@ -38,8 +40,8 @@ import {
 } from "./collect";
 import { csvRows } from "./csv";
 import { turn, withinSignal } from "./deadline";
-import { askedWithin, sameFile } from "./identity";
-import { OMISSION_WORDS, REPOSITORY_CAPS, USAGE_CAPS, type UsageCaps, lowered } from "./rules";
+import { type Place, askedWithin, fileAt } from "./identity";
+import { OMISSION_WORDS, REPOSITORY_CAPS, USAGE_CAPS, type UsageCaps, WHY, lowered } from "./rules";
 
 const DAY_MS = 86_400_000;
 const EVENT_RE = /^[A-Za-z][A-Za-z0-9_.:/ -]{0,79}$/;
@@ -55,19 +57,23 @@ const IDENTIFIER_RES: readonly RegExp[] = [
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
   /\d{6}/,
   /[0-9a-f]{16}/i,
-  /(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)/,
   /(?<![0-9a-z])[0-7][0-9a-hjkmnp-tv-z]{25}(?![0-9a-z])/i,
-  /(?<![A-Za-z0-9])[a-z]{2,10}_(?=[A-Za-z]*\d)(?=[A-Z0-9]*[a-z])(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{12}/,
 ];
+/** An IPv4 address. */
+const ADDRESS_RE = /(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)/;
+/** The same in a version, where four numbers starting under 10 are the version itself. */
+const VERSION_ADDRESS_RE = /(?<!\d)[1-9]\d{1,2}(?:\.\d{1,3}){3}(?!\d)/;
+/** A short prefix and a run of capitals, small letters and digits: a random id, or words. */
+const PREFIXED_RE =
+  /(?<![A-Za-z0-9])[a-z]{2,10}_(?=[A-Za-z]*\d)(?=[A-Z0-9]*[a-z])(?=[a-z0-9]*[A-Z])([A-Za-z0-9]{12,})/g;
+/** A run that splits into capitalized words and short numbers, such as `CheckoutStep2Done`. */
+const WORDS_RE =
+  /^(?:[a-z]{2,}\d{0,4})?(?:(?:[A-Z]{1,4}(?=[A-Z][a-z]{2})|[A-Z][a-z]{2,}|(?:Up|On|In|To|Of|Go|No|By)(?![a-z])|[A-Z](?=\d))\d{0,4})*$/;
 /** Seven digits written apart: a phone or a card number. A dated version reads the same. */
 const SPACED_NUMBER_RE = /\d(?:[ ().:/_-]{0,3}\d){6}/;
 /** The most of a value the patterns read: a longer one is no event name or version anyway. */
 const LOOKED_AT_CHARS = 256;
 const FIELDS: ReadonlySet<string> = new Set(["event", "count", "date", "version"]);
-
-const NOT_THE_FILE = "The file is not the one that was connected";
-const NOT_READ = "The file could not be read";
-const TOOK_TOO_LONG = "The check took too long";
 
 /** One row's values, by the accepted field's lowercase name. Nothing else is in it. */
 type Row = ReadonlyMap<string, string>;
@@ -76,14 +82,14 @@ type Row = ReadonlyMap<string, string>;
 class Omissions {
   private readonly counts = new Map<
     string,
-    { of: "field" | "row"; reason: ProjectOmissionReason; name?: string; count: number }
+    { of: "field" | "row" | "version"; reason: ProjectOmissionReason; name?: string; count: number }
   >();
   private names = 0;
 
   constructor(private readonly maxNames: number) {}
 
   private add(
-    of: "field" | "row",
+    of: "field" | "row" | "version",
     reason: ProjectOmissionReason,
     name: string | undefined,
     count: number,
@@ -109,9 +115,14 @@ class Omissions {
     this.add("field", "private-field", shown, 1);
   }
 
-  /** Whole rows, and, where one of their own fields is why, which. */
-  row(reason: ProjectOmissionReason, name?: "event" | "version", count = 1): void {
+  /** Whole rows, and, where their event name is why, that. */
+  row(reason: ProjectOmissionReason, name?: "event", count = 1): void {
     this.add("row", reason, name, count);
+  }
+
+  /** The version of one row that was counted without it. */
+  version(): void {
+    this.add("version", "private-field", undefined, 1);
   }
 
   list(): ProjectUsageOmission[] {
@@ -121,9 +132,11 @@ class Omissions {
 
 function looksLikeIdentifier(text: string, field: "event" | "version"): boolean {
   const head = text.slice(0, LOOKED_AT_CHARS);
-  return (
-    IDENTIFIER_RES.some((re) => re.test(head)) || (field === "event" && SPACED_NUMBER_RE.test(head))
-  );
+  if (IDENTIFIER_RES.some((re) => re.test(head))) return true;
+  for (const [, run = ""] of head.matchAll(PREFIXED_RE)) if (!WORDS_RE.test(run)) return true;
+  return field === "version"
+    ? VERSION_ADDRESS_RE.test(head)
+    : ADDRESS_RE.test(head) || SPACED_NUMBER_RE.test(head);
 }
 
 /** A day or an instant as its UTC day, or `undefined`. */
@@ -220,12 +233,14 @@ export function parseUsage(
   /** Count one row, or say why it is left out. */
   const count = (
     row: Row | undefined,
-  ): readonly [reason: ProjectOmissionReason, name?: "event" | "version"] | undefined => {
+  ): readonly [reason: ProjectOmissionReason, name?: "event"] | undefined => {
     if (row === undefined) return ["unreadable"];
     const event = row.get("event")?.trim() ?? "";
-    const version = row.get("version")?.trim() ?? "";
+    const named = row.get("version")?.trim() ?? "";
     if (looksLikeIdentifier(event, "event")) return ["private-field", "event"];
-    if (looksLikeIdentifier(version, "version")) return ["private-field", "version"];
+    // The event happened all the same: only what may name somebody is left out.
+    const nameless = looksLikeIdentifier(named, "version");
+    const version = nameless ? "" : named;
     const given = row.get("count")?.trim() ?? "";
     const day = dayOf(row.get("date")?.trim() ?? "", options.now);
     if (
@@ -252,6 +267,7 @@ export function parseUsage(
     byVersion.set(version, (byVersion.get(version) ?? 0) + n);
     totals.days.set(day, byVersion);
     totals.count += n;
+    if (nameless) omitted.version();
     return undefined;
   };
   const take = (row: Row | undefined): void => {
@@ -325,9 +341,13 @@ export function usageLeftOut(omitted: readonly ProjectUsageOmission[]): string[]
     const n = line.count ?? 1;
     if (line.of === "file") {
       out.push("The file is larger than Home reads, so its last part was not counted");
+    } else if (line.of === "version") {
+      const rows = counted(n, "row", "rows");
+      out.push(
+        `Left out: the version of ${rows}, which looks like an identifier. The events are counted`,
+      );
     } else if (line.of === "row" && line.reason === "private-field") {
-      const name = line.name === "version" ? "version" : "event name";
-      out.push(`Left out: ${counted(n, "row", "rows")} whose ${name} looks like an identifier`);
+      out.push(`Left out: ${counted(n, "row", "rows")} whose event name looks like an identifier`);
     } else if (line.of !== "field") {
       const [one, many] = line.of === "event" ? ["event name", "event names"] : ["row", "rows"];
       const what = counted(n, `${one}: it`, `${many}: each`);
@@ -339,7 +359,7 @@ export function usageLeftOut(omitted: readonly ProjectUsageOmission[]): string[]
 
 /** Why a file that was read gave no event, or `undefined` when there was nothing in it. */
 function nothingKept(read: ProjectUsageRead): string | undefined {
-  const lost = read.omitted.filter((l) => l.of !== "field");
+  const lost = read.omitted.filter((l) => l.of !== "field" && l.of !== "version");
   if (lost.length === 0) return undefined;
   if (lost.every((l) => l.reason === "excluded")) {
     return "a person excluded every event name in the usage file";
@@ -413,7 +433,9 @@ function manifestLine(line: ProjectUsageOmission): ManifestEntry {
       ? `(${line.name ?? "a field with an unusual name"})`
       : line.of === "file"
         ? "(the end of the usage file)"
-        : "(rows of the usage file)";
+        : line.of === "version"
+          ? "(versions in the usage file)"
+          : "(rows of the usage file)";
   return omission({ kind: "usage", ref }, line.reason, line.count);
 }
 
@@ -449,17 +471,23 @@ export async function collectUsage(
     collected: { included: [], omitted: [omission(whole, reason)], excerpts: [] },
     keep: () => keep({ state: "failed", why, events: 0, newest: null, omitted: [] }),
   });
-  const same = await askedWithin(policy.signal, file.path, sameFile);
-  if (same === undefined) return failed(TOOK_TOO_LONG, "timed-out");
-  if (!same) return failed(NOT_THE_FILE, "outside-root");
+  const notHere = (place: Exclude<Place, "same">): UsageCollected =>
+    place === "other"
+      ? failed(WHY.otherFile, "outside-root")
+      : failed(WHY.closedFile, "unreadable");
+  const before = await askedWithin(policy.signal, file.path, fileAt);
+  if (before === undefined) return failed(WHY.late, "timed-out");
+  if (before !== "same") return notHere(before);
   const read = openForReadSync(dirname(file.path), basename(file.path), {
     maxBytes: USAGE_CAPS.fileBytes,
     followLeafSymlink: false,
   });
-  if (!read.ok) return failed(NOT_READ, "unreadable");
-  const text = read.text;
   // Asked again now that it was read: what was read of any other file is not kept.
-  if (read.real !== file.path || !sameFile(file.path)) return failed(NOT_THE_FILE, "outside-root");
+  const after = fileAt(file.path);
+  if (after !== "same") return notHere(after);
+  if (!read.ok) return notHere("closed");
+  if (read.real !== file.path) return notHere("other");
+  const text = read.text;
   const parsed = parseUsage(text, file.format, { now: policy.now(), cut: read.truncated });
   if (parsed.unusable !== undefined) return failed(parsed.unusable, "unsupported");
 
@@ -496,7 +524,7 @@ export async function collectUsage(
         ),
       () => undefined,
     );
-    if (made === undefined) return failed(TOOK_TOO_LONG, "timed-out");
+    if (made === undefined) return failed(WHY.late, "timed-out");
     (made.entry.reason === undefined ? included : left).push(made.entry);
     if (made.excerpt !== undefined) excerpts.push(made.excerpt);
     if (made.entry.reason !== undefined) {

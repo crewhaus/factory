@@ -61,8 +61,8 @@ import {
   omission,
 } from "./collect";
 import { withinSignal } from "./deadline";
-import { askedWithin, sameFolder } from "./identity";
-import { DISCOVER_DEADLINE_MS, type RepositoryCaps } from "./rules";
+import { type Place, askedWithin, folderAt } from "./identity";
+import { DISCOVER_DEADLINE_MS, type RepositoryCaps, WHY } from "./rules";
 import { type ProjectActor, projectStore } from "./store";
 import { collectUsage } from "./usage";
 
@@ -73,10 +73,16 @@ import { collectUsage } from "./usage";
  */
 export { GITHUB_SERVER };
 
-/** Why a check did not finish. Home words it from this exact text. */
-const TOOK_TOO_LONG = "The check took too long";
-/** Why a folder was not read. Home words it from this exact text. */
-const NOT_THE_FOLDER = "The folder is not the one that was added";
+/** Why nothing of a folder was read: the manifest's reason, and its binding's words. */
+const FOLDER_WHY = Object.freeze({
+  "timed-out": WHY.late,
+  "outside-root": WHY.otherFolder,
+  unreadable: WHY.closedFolder,
+});
+
+/** The reason a folder is not read, from what is at its path; none came before the deadline. */
+const notRead = (place: Exclude<Place, "same"> | undefined): keyof typeof FOLDER_WHY =>
+  place === undefined ? "timed-out" : place === "other" ? "outside-root" : "unreadable";
 
 /** How long a folder may take to say it is still where it was added, once it was read. */
 const IDENTITY_MS = 5_000;
@@ -318,7 +324,7 @@ export async function syncBinding(
                 actor: deps.actor,
                 ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
               }),
-            () => ({ ok: false, code: "unavailable", message: TOOK_TOO_LONG }),
+            () => ({ ok: false, code: "unavailable", message: WHY.late }),
           );
   } catch (err) {
     answer = { ok: false, code: "unsupported_host", message: (err as Error).message };
@@ -615,7 +621,7 @@ export async function discoverProject(
       outcomes.push({ name, provider: binding.provider, sync: "failed", why });
       const left = omission(
         { kind: "file", binding: name, ref: "(the repository)" },
-        why === TOOK_TOO_LONG ? "timed-out" : "unreadable",
+        why === WHY.late ? "timed-out" : "unreadable",
       );
       parts.push({ included: [], omitted: [left], excerpts: [] });
     };
@@ -640,26 +646,30 @@ export async function discoverProject(
         await recordSync(harnessDir, name, { syncedAt: at, sync: "failed", why, ...cmd });
         outcomes.push({ name, provider: "local", sync: "failed", why });
       };
-      const none = async (reason: "outside-root" | "timed-out"): Promise<void> => {
+      const none = async (reason: keyof typeof FOLDER_WHY): Promise<void> => {
         const left = omission({ kind: "file", binding: name, ref: "(the folder)" }, reason);
         parts.push({ included: [], omitted: [left], excerpts: [] });
-        await failed(reason === "timed-out" ? TOOK_TOO_LONG : NOT_THE_FOLDER);
+        await failed(FOLDER_WHY[reason]);
       };
-      const before = await askedWithin(signal, folder, sameFolder);
-      if (before !== true) {
-        await none(before === undefined ? "timed-out" : "outside-root");
+      const before = await askedWithin(signal, folder, folderAt);
+      if (before !== "same") {
+        await none(notRead(before));
         continue;
       }
       const collected = await collectRepository({ kind: "folder", root: folder }, policy);
       // Asked again now that it was read: what was read of any other folder is not kept.
-      const after = await askedWithin(AbortSignal.timeout(IDENTITY_MS), folder, sameFolder);
-      if (collected.elsewhere || after !== true) {
-        await none(!collected.elsewhere && after === undefined ? "timed-out" : "outside-root");
+      const after = await askedWithin(AbortSignal.timeout(IDENTITY_MS), folder, folderAt);
+      if (collected.elsewhere || after !== "same") {
+        await none(collected.elsewhere || after === "same" ? "outside-root" : notRead(after));
+        continue;
+      }
+      if (collected.unreadable) {
+        await none("unreadable");
         continue;
       }
       parts.push(collected);
       if (collected.timedOut) {
-        await failed(TOOK_TOO_LONG);
+        await failed(WHY.late);
         continue;
       }
       maps[name] = collected.map;
@@ -695,7 +705,8 @@ export async function discoverProject(
     );
     parts.push(collected);
     let timedOut = collected.timedOut;
-    if (!timedOut) maps[name] = collected.map;
+    // No list of its files is no map of them: the one it had stays.
+    if (!timedOut && !collected.unreadable) maps[name] = collected.map;
     const repo = binding.repo as string;
     // Adopted issues first, then this discovery's picks, then earlier picks newest first:
     // the cap leaves out the oldest picks, never an adoption or what a person just picked.
@@ -714,11 +725,12 @@ export async function discoverProject(
       parts.push(issues);
       timedOut ||= issues.timedOut;
     }
-    if (timedOut) {
+    const why = timedOut ? WHY.late : collected.unreadable ? WHY.unlisted : undefined;
+    if (why !== undefined) {
       // The clone is current, so its last good check stands; reading it was cut short.
       const at = new Date(now()).toISOString();
-      await recordSync(harnessDir, name, { syncedAt: at, sync: "failed", why: TOOK_TOO_LONG });
-      outcomes.push({ name, provider: "github", sync: "failed", why: TOOK_TOO_LONG });
+      await recordSync(harnessDir, name, { syncedAt: at, sync: "failed", why });
+      outcomes.push({ name, provider: "github", sync: "failed", why });
     } else outcomes.push({ name, provider: "github", sync: "ok" });
   }
   const usage = await collectUsage(harnessDir, {

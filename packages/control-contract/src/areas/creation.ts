@@ -189,8 +189,9 @@ export const PROJECT_OMISSION_REASONS = deepFreeze([
 export type ProjectOmissionReason = (typeof PROJECT_OMISSION_REASONS)[number];
 
 /**
- * What a discovery can leave unread as a whole, in words: a repository, or the rest of one
- * past a cap or the deadline. None of them names anything in the project.
+ * What a discovery can leave unread as a whole, in words: a repository, the rest of one past
+ * a cap or the deadline, or the folders in it that could not be opened. None of them names
+ * anything in the project.
  */
 export const PROJECT_UNREAD_PARTS = deepFreeze([
   "the repository",
@@ -200,6 +201,7 @@ export const PROJECT_UNREAD_PARTS = deepFreeze([
   "the rest of the files",
   "the rest of the issues",
   "the rest of the commits",
+  "some folders",
 ] as const);
 export type ProjectUnreadPart = (typeof PROJECT_UNREAD_PARTS)[number];
 
@@ -238,8 +240,17 @@ export type ProjectReportRefKind = (typeof PROJECT_REPORT_REF_KINDS)[number];
 export const PROJECT_USAGE_FORMATS = deepFreeze(["jsonl", "csv"] as const);
 export type ProjectUsageFormat = (typeof PROJECT_USAGE_FORMATS)[number];
 
-/** What a line of a usage read's left-out list is about: fields, rows, event names or the file. */
-export const PROJECT_USAGE_PARTS = deepFreeze(["field", "row", "event", "file"] as const);
+/**
+ * What a line of a usage read's left-out list is about: fields, rows, event names, the file,
+ * or the versions of rows that were counted without them.
+ */
+export const PROJECT_USAGE_PARTS = deepFreeze([
+  "field",
+  "row",
+  "event",
+  "file",
+  "version",
+] as const);
 export type ProjectUsagePart = (typeof PROJECT_USAGE_PARTS)[number];
 
 /**
@@ -296,6 +307,15 @@ export type ConnectionBindRequest = {
   readonly base?: string;
 };
 
+/**
+ * What a person does about a failed check that another check alone would not fix, and the
+ * commands that do it, in order.
+ */
+export type ProjectNextStep = {
+  readonly text: string;
+  readonly commands: readonly string[];
+};
+
 /** One of a harness's bindings, with its last sync. */
 export type RepositoryBindingView = {
   readonly name: string;
@@ -311,6 +331,8 @@ export type RepositoryBindingView = {
   readonly headSha?: string;
   readonly sync?: "ok" | "failed";
   readonly why?: string;
+  /** Absent when checking again is all there is to do, or `why` says what is. */
+  readonly nextStep?: ProjectNextStep;
 };
 
 /** `project.discover`: the issues a person picks, as `<binding>#<n>`. */
@@ -342,7 +364,8 @@ export type ProjectUsageNote = { readonly present: boolean; readonly note: strin
 
 /**
  * What the last read of a usage file left out. `name` is a dropped field's plain name, or,
- * for a row, the field it was dropped for. `count` is how many; the end of a file larger than
+ * for a row, the field it was dropped for. A `version` is left out of a row that is counted
+ * all the same. `count` is how many; the end of a file larger than
  * one read takes has none, since nobody counted its rows.
  */
 export type ProjectUsageOmission = {
@@ -374,6 +397,8 @@ export type ProjectUsageAnswer = {
   /** Where the file is. It reaches only a reader who may change it. */
   readonly path?: string;
   readonly read?: ProjectUsageRead;
+  /** As a binding's, for a file that could not be read. */
+  readonly nextStep?: ProjectNextStep;
   readonly hidden?: readonly "path"[];
 };
 

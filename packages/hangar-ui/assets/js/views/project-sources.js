@@ -63,6 +63,7 @@ export const SOURCES_COPY = Object.freeze({
   updated: "Sources updated.",
   missing: "There is no such source.",
   nothingKept: "Nothing was kept. Everything it found is under Left out, with why.",
+  noneShown: "None of the sources shown was kept. They are under Left out, with why.",
   notDone: (message) => `Not done: ${message ?? "Something went wrong."}`,
 });
 
@@ -99,9 +100,8 @@ export const KIND_WORDS = Object.freeze({
 });
 
 /**
- * The failures a check is known to have, each in a few words, with what a person does about it
- * where another check alone would not fix it. Any other keeps Home's own words. The CLI gives
- * the same next step.
+ * The failures a check is known to have, each in a few words. Any other keeps Home's own. What
+ * a person does about one is Home's answer, the same as the CLI's.
  */
 const FAILURES = Object.freeze([
   {
@@ -111,15 +111,8 @@ const FAILURES = Object.freeze([
   {
     words: "Access was refused",
     when: /refused the credential|cannot see this repository|authentication failed|access denied/i,
-    next: "Reconnect GitHub, then check again.",
   },
   { words: "The check took too long", when: /took too long/i },
-  {
-    words: "The folder is not the one that was added",
-    when: /the folder is not the one that was added/i,
-    next: "Put the folder back and read the project again, or connect the new one.",
-    twin: "crewhaus repo add <folder>",
-  },
 ]);
 
 /** Why a check failed, in words. */
@@ -129,15 +122,14 @@ export function failureWords(why) {
   return FAILURES.find((f) => f.when.test(given))?.words ?? given;
 }
 
-/** What a person does about a failed check, and its command; null when a check is all. */
-export function failureNext(why) {
-  const known = FAILURES.find((f) => typeof why === "string" && f.when.test(why));
-  return known?.next === undefined ? null : { text: known.next, twin: known.twin ?? null };
-}
-
 const SRC_RE = /^src_[0-9a-hjkmnp-tv-z]{26}$/;
 const listOf = (value) => (Array.isArray(value) ? value : []);
 const text = (value) => (typeof value === "string" && value !== "" ? value : null);
+/** What a person does about a failed check, and its commands in order; null when a check is all. */
+const nextStep = (given) =>
+  text(given?.text) === null
+    ? null
+    : { text: given.text, commands: listOf(given.commands).map(String) };
 const counted = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -163,7 +155,7 @@ function connectionRow(b, now, hrn, partly) {
               ? `Never checked: ${failureWords(b?.why)}`
               : `Not checked for ${howLong(b.lastOkAt, now)}: ${failureWords(b?.why)}`,
         },
-    next: failed ? failureNext(b?.why) : null,
+    next: failed ? nextStep(b?.nextStep) : null,
     // A folder is read where it is, each time the project is read: there is nothing to check.
     state: failed ? null : local ? "Read in place" : checked === null ? "Not checked yet" : null,
     checked: failed || local ? null : checked,
@@ -224,9 +216,15 @@ export function usageDropped(read) {
     const count = Number.isSafeInteger(line?.count) ? line.count : 1;
     if (line?.of === "file") {
       out.push("The file is larger than Home reads, so its last part was not counted");
+    } else if (line?.of === "version") {
+      const rows = counted(count, "row", "rows");
+      out.push(
+        `Left out: the version of ${rows}, which looks like an identifier. The events are counted`,
+      );
     } else if (line?.of === "row" && line.reason === "private-field") {
-      const name = line.name === "version" ? "version" : "event name";
-      out.push(`Left out: ${counted(count, "row", "rows")} whose ${name} looks like an identifier`);
+      out.push(
+        `Left out: ${counted(count, "row", "rows")} whose event name looks like an identifier`,
+      );
     } else if (line?.of !== "field") {
       const [one, many] = line?.of === "event" ? ["event name", "event names"] : ["row", "rows"];
       const what = counted(count, `${one}: it`, `${many}: each`);
@@ -247,12 +245,18 @@ function unreadRow(line) {
   };
 }
 
-/** "2 sources: each is a link", "Part of the project: it was not reached …", or both. */
-function leftSummary(reason, rows, parts) {
+/**
+ * "2 sources: each is a link", "Part of the project: it was not reached …", or both. Of a
+ * list that was cut short a count is only of what is shown, so it says "At least".
+ */
+function leftSummary(reason, rows, parts, cut) {
   const words = omissionWords(reason);
-  if (parts.length === 0) return `${counted(rows.length, "source: it", "sources: each")} ${words}`;
   if (rows.length === 0) return `Part of the project: it ${words}`;
-  return `${counted(rows.length, "source", "sources")} and part of the project: each ${words}`;
+  const least = cut ? "At least " : "";
+  if (parts.length === 0) {
+    return `${least}${counted(rows.length, "source: it", "sources: each")} ${words}`;
+  }
+  return `${least}${counted(rows.length, "source", "sources")} and part of the project: each ${words}`;
 }
 
 /** The usage section: the one sentence, what was dropped, and what a person may do. */
@@ -262,6 +266,7 @@ export function usageModel(note, usage, can, hrn) {
   return {
     present: note?.present === true,
     note: text(note?.note) ?? "Usage unknown",
+    next: nextStep(usage?.nextStep),
     dropped: usageDropped(usage?.read),
     path: text(usage?.path),
     connect:
@@ -305,6 +310,7 @@ export function sourcesModel(answer, now, { usage = null, can = {}, hrn = "" } =
     ),
   );
   const readBefore = whenModel(answer?.readAt, now);
+  const truncated = text(answer?.truncated?.reason);
   // Something to read: a repository, a folder or a usage file.
   const something = connections.length > 0 || text(usage?.boundAt) !== null;
   const readable = something && can?.["h.job.run"] === true;
@@ -318,13 +324,19 @@ export function sourcesModel(answer, now, { usage = null, can = {}, hrn = "" } =
     rows: folded(kept.map((s) => ({ row: sourceRow(s, now, hrn), sameAs: text(s?.sameAs) }))),
     left: [...left].map(([reason, { rows, parts }]) => ({
       reason,
-      summary: leftSummary(reason, rows, parts),
+      summary: leftSummary(reason, rows, parts, truncated !== null),
       rows,
       parts,
     })),
-    truncated: text(answer?.truncated?.reason),
-    // Something was found and none of it kept: the list above Left out says so.
-    nothingKept: items.length > 0 && kept.length === 0,
+    truncated,
+    // Something was found and none of it kept: the list above Left out says so, and of a list
+    // that was cut short it says so only of what is shown.
+    noneKept:
+      items.length === 0 || kept.length > 0
+        ? null
+        : truncated === null
+          ? SOURCES_COPY.nothingKept
+          : SOURCES_COPY.noneShown,
     empty:
       items.length > 0
         ? null
@@ -532,6 +544,14 @@ function rowItem(row) {
   return item;
 }
 
+function nextNode(next) {
+  if (next === null) return null;
+  return el("div", { class: "project-next" }, [
+    el("span", { text: next.text }),
+    ...next.commands.map((command) => cliTwin(command)),
+  ]);
+}
+
 function connectionsSection(model, ctx, page) {
   if (model.connections.length === 0) return null;
   return section("project-connections", SOURCES_COPY.connections, [
@@ -549,12 +569,7 @@ function connectionsSection(model, ctx, page) {
           c.state !== null ? ` · ${c.state}` : null,
           c.partly ? " · Not all of it was read" : null,
           c.checked !== null ? [" · ", timeNode("Checked", c.checked, "")] : null,
-          c.next === null
-            ? null
-            : el("div", { class: "project-next" }, [
-                el("span", { text: c.next.text }),
-                c.next.twin === null ? null : cliTwin(c.next.twin),
-              ]),
+          nextNode(c.next),
           c.check !== null && model.mayCheck
             ? actionRow({
                 op: "connections.sync",
@@ -576,7 +591,7 @@ function connectionsSection(model, ctx, page) {
 
 function usageSection(model, ctx, page) {
   const { usage } = model;
-  const children = [el("p", { text: `${usage.note}.` })];
+  const children = [el("p", { text: `${usage.note}.` }), nextNode(usage.next)];
   if (usage.dropped.length > 0) {
     children.push(
       el(
@@ -722,8 +737,8 @@ function drawSources(host, answer, ctx, page) {
       model.empty !== null
         ? [emptyFor(model.empty)]
         : [
-            model.nothingKept
-              ? el("p", { text: SOURCES_COPY.nothingKept })
+            model.noneKept !== null
+              ? el("p", { text: model.noneKept })
               : el("ul", { class: "project-rows" }, model.rows.map(rowItem)),
             model.truncated === null
               ? null

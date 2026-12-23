@@ -86,6 +86,26 @@ describe("what a discovery did not read", () => {
 });
 
 describe("the project store", () => {
+  test("a cap leaves out what was left out before anything that was kept", async () => {
+    const store = projectStore(harness());
+    const one = collected();
+    const links = Array.from({ length: 250 }, (_, i) => ({
+      kind: "file" as const,
+      binding: "app",
+      ref: `node_modules/.bin/${i}`,
+      reason: "link" as const,
+    }));
+    await store.record({ ...one, omitted: links }, ACTOR);
+    const read = store.sources({ cap: 200 });
+    expect(read).toMatchObject({ total: 251, truncated: true });
+    expect(read.rows).toHaveLength(200);
+    expect(read.rows.map((r) => r.state).indexOf("included")).toBe(0);
+    expect(read.rows.filter((r) => r.state === "included")).toHaveLength(1);
+    // Each part is newest first.
+    const left = read.rows.slice(1).map((r) => r.id);
+    expect(left).toEqual([...left].sort().reverse());
+  });
+
   test("a source keeps its id across collections, and its lines hold no text", async () => {
     const dir = harness();
     const store = projectStore(dir);

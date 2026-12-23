@@ -46,9 +46,11 @@ import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-regist
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import {
+  bindingNextStep,
   discoverProject,
   projectStore,
   syncBinding,
+  usageNextStep,
   usageNote,
   weekBounds,
 } from "@crewhaus/tool-project/repo-discovery";
@@ -392,25 +394,29 @@ const projectExclude: V1Handler = async (ctx) => {
   );
 };
 
-function bindingViews(dir: string) {
+function bindingViews(dir: string, harness: string) {
   const read = readConnectionBindings(dir);
   if (read.state !== "present") return [];
   return Object.entries(read.file.bindings)
     .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([name, b]) => ({
-      name,
-      connection: b.connection,
-      provider: b.provider,
-      scope: b.scope,
-      ...(b.repo !== undefined ? { repo: b.repo } : {}),
-      ...(b.base !== undefined ? { base: b.base } : {}),
-      boundAt: b.boundAt,
-      ...(b.syncedAt !== undefined ? { syncedAt: b.syncedAt } : {}),
-      ...(b.headSha !== undefined ? { headSha: b.headSha } : {}),
-      ...(b.sync !== undefined ? { sync: b.sync } : {}),
-      ...(b.why !== undefined ? { why: b.why } : {}),
-      lastOkAt: b.okAt ?? null,
-    }));
+    .map(([name, b]) => {
+      const step = bindingNextStep(dir, name, b, ` --harness ${harness}`);
+      return {
+        name,
+        connection: b.connection,
+        provider: b.provider,
+        scope: b.scope,
+        ...(b.repo !== undefined ? { repo: b.repo } : {}),
+        ...(b.base !== undefined ? { base: b.base } : {}),
+        boundAt: b.boundAt,
+        ...(b.syncedAt !== undefined ? { syncedAt: b.syncedAt } : {}),
+        ...(b.headSha !== undefined ? { headSha: b.headSha } : {}),
+        ...(b.sync !== undefined ? { sync: b.sync } : {}),
+        ...(b.why !== undefined ? { why: b.why } : {}),
+        lastOkAt: b.okAt ?? null,
+        ...(step !== undefined ? { nextStep: step } : {}),
+      };
+    });
 }
 
 function sourceView(
@@ -456,7 +462,7 @@ const sourcesList: V1Handler = async (ctx) => {
       },
     };
   }
-  const bindings = bindingViews(dir);
+  const bindings = bindingViews(dir, entry.id);
   const store = projectStore(dir);
   const read = store.sources({ cap: LIST_CAP });
   const duplicates = store.duplicates();
@@ -493,7 +499,7 @@ const sourcesList: V1Handler = async (ctx) => {
       ...(read.truncated
         ? {
             truncated: {
-              reason: `the newest ${LIST_CAP} sources`,
+              reason: `${LIST_CAP} of ${read.total} sources, the kept ones first`,
               verb: "crewhaus project sources",
             },
           }
@@ -548,6 +554,7 @@ const usageGet: V1Handler = async (ctx) => {
   const record = readProjectUsage(dir);
   const file = record.state === "present" ? record.file : undefined;
   const mayChange = ctx.access.authorize("h.settings.write", { harness: entry.id }).allow;
+  const step = usageNextStep(file?.read, ` --harness ${entry.id}`);
   return {
     status: 200,
     body: {
@@ -565,6 +572,7 @@ const usageGet: V1Handler = async (ctx) => {
             boundAt: file.boundAt,
             ...(mayChange ? { path: file.path } : { hidden: ["path" as const] }),
             ...(file.read !== undefined ? { read: file.read } : {}),
+            ...(step !== undefined ? { nextStep: step } : {}),
           }
         : {}),
     },

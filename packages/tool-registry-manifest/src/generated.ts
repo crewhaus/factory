@@ -7841,7 +7841,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "sourceList",
     name: "SourceList",
     description:
-      "List the project's sources, newest first: each one's id, kind, whether it was read or left out (and why), and its title. Titles are checked before you see them. Read one with SourceGet.",
+      "List the project's sources, those that were kept first and each part newest first: each one's id, kind, whether it was read or left out (and why), and its title. Titles are checked before you see them. Read one with SourceGet.",
     readOnly: true,
     destructive: false,
     scope: "internal",

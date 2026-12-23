@@ -5,7 +5,7 @@
  * | Tool | readOnly | destructive | scope · io | What |
  * |---|---|---|---|---|
  * | `SourcesRefresh` | no | no | external · network | syncs each bound repository, collects and records; ids and counts only |
- * | `SourceList` | yes | no | internal | the sources, newest first, with why each one was left out |
+ * | `SourceList` | yes | no | internal | the sources, those kept first, with why each other one was left out |
  * | `SourceGet` | yes | no | internal | one source's stored excerpts, at most 32 KiB |
  * | `ProjectMap` | yes | no | internal | each repository's map: directories, languages, manifests, tests, docs |
  * | `OutcomesRefresh` | no | no | external · network | asks the code host about delivered pull requests, then counts by outcome |
@@ -240,7 +240,7 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
   const sourceList = buildTool({
     name: "SourceList",
     description:
-      "List the project's sources, newest first: each one's id, kind, whether it was read or left out (and why), and its title. Titles are checked before you see them. Read one with SourceGet.",
+      "List the project's sources, those that were kept first and each part newest first: each one's id, kind, whether it was read or left out (and why), and its title. Titles are checked before you see them. Read one with SourceGet.",
     inputSchema: z
       .object({
         kind: z.enum(PROJECT_SOURCE_KINDS as unknown as [string, ...string[]]).optional(),

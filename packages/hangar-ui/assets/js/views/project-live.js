@@ -6,7 +6,8 @@
  * and draws only what changed. It never redraws under a reader's focus or over something
  * half typed, or while an action of the page is running: it says the page changed and offers
  * it instead. One refresh answers a burst of events, and is announced once, politely. Nothing
- * here scrolls, but for a control in use that the offer would cover.
+ * here scrolls a reader away from what they read: an offer moves only a control in use that it
+ * covers, and focus that goes back to a control nobody has in view goes there without scrolling.
  *
  * The words are pure functions, so the tests read them with a fixed clock and no DOM.
  */
@@ -131,6 +132,20 @@ export function reader(load) {
   };
 }
 
+/** Whether `node` is where the reader can see it now, as far as its place says. */
+function inView(node) {
+  const box = node?.getBoundingClientRect?.();
+  if (box === undefined) return true;
+  return box.bottom > 0 && box.top < (window.innerHeight ?? Number.POSITIVE_INFINITY);
+}
+
+/** Whether two nodes are drawn over one another. */
+function overlap(one, other) {
+  const [a, b] = [one?.getBoundingClientRect?.(), other?.getBoundingClientRect?.()];
+  if (a === undefined || b === undefined) return false;
+  return a.top < b.bottom && a.bottom > b.top && a.left < b.right && a.right > b.left;
+}
+
 /** What a page says when Home did something and then could not say what the page is now. */
 export const NOT_UPDATED = "This page could not be updated. Reload it to see what changed.";
 
@@ -193,7 +208,8 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
     announce(words.changed);
     // The offer stays at the top of the window: what it would cover comes out from under it.
     const at = active();
-    if (body.contains(at)) at.scrollIntoView?.({ block: "nearest" });
+    // One it does not cover, or that the reader scrolled away from, stays where it is.
+    if (body.contains(at) && overlap(at, notice)) at.scrollIntoView?.({ block: "nearest" });
   };
   const changed = async () => {
     if (actions.size > 0) {
@@ -242,11 +258,11 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
       paint(turn, answer);
       return true;
     },
-    async refresh({ focus = null } = {}) {
+    async refresh({ focus = null, preventScroll = false } = {}) {
       const drew = await page.show();
       const target = focus === null ? null : body.querySelector(focus);
       // Nothing was drawn, so the reader stays on what they pressed.
-      if (drew || target !== null) (target ?? heading).focus();
+      if (drew || target !== null) (target ?? heading).focus({ preventScroll });
       return drew;
     },
     began(name, words = "") {
@@ -259,7 +275,8 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
       missed = false;
       const at = active();
       if (redraw && (at === null || at === from || at === document.body)) {
-        return page.refresh({ focus });
+        // The button may be off screen by now: the reader went on reading while it ran.
+        return page.refresh({ focus, preventScroll: !inView(from ?? at) });
       }
       return changed();
     },

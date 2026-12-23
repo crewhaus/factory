@@ -182,6 +182,8 @@ export const connectionBindRequest = z
   })
   .strict();
 
+const projectNextStep = z.object({ text: z.string(), commands: z.array(z.string()) }).passthrough();
+
 export const repositoryBindingView = z
   .object({
     name: z.string(),
@@ -196,6 +198,7 @@ export const repositoryBindingView = z
     headSha: z.string().optional(),
     sync: z.enum(["ok", "failed"]).optional(),
     why: z.string().optional(),
+    nextStep: projectNextStep.optional(),
   })
   .passthrough();
 
@@ -264,6 +267,7 @@ export const projectUsageAnswer = z
     boundAt: timestamp.optional(),
     path: z.string().optional(),
     read: projectUsageRead.optional(),
+    nextStep: projectNextStep.optional(),
     hidden: z.array(z.literal("path")).optional(),
   })
   .passthrough();

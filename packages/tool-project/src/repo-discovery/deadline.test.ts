@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { withinSignal } from "./deadline";
+import { turn, withinSignal } from "./deadline";
 
 const late = () => "late" as const;
 
@@ -67,4 +67,22 @@ test("a step left behind answers late, however it ends, and its failure is never
     process.off("unhandledRejection", note);
   }
   expect(unhandled).toEqual([]);
+});
+
+test("a plain timeout ends the steps after it is due, however many it was listened to for", async () => {
+  // Bun 1.3.14 forgets a timeout whose listeners were added and removed many times.
+  const signal = AbortSignal.timeout(100);
+  const giveUp = performance.now() + 4_000;
+  let last: "step" | "late" = "step";
+  while (last === "step" && performance.now() < giveUp) {
+    last = await withinSignal(
+      signal,
+      async () => {
+        await turn();
+        return "step" as const;
+      },
+      () => "late" as const,
+    );
+  }
+  expect(last).toBe("late");
 });

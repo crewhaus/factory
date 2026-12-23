@@ -255,8 +255,10 @@ export const EXAMPLES = {
       omitted: [
         { of: "field", reason: "private-field", name: "visitor", count: 12 },
         { of: "file", reason: "cap-reached" },
+        { of: "version", reason: "private-field", count: 2 },
       ],
     },
+    nextStep: { text: "Put the file back.", commands: ["crewhaus project usage connect <file>"] },
   },
   projectUsageConnectRequest: { path: "/srv/exports/usage.csv" },
   projectCommandAnswer: { receipt: RECEIPT, connection: CONNECTION.id },

@@ -8,45 +8,60 @@ import { lstatSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { withinSignal } from "./deadline";
 
-function same(recorded: string, kind: "directory" | "file"): boolean {
+/**
+ * What is at a recorded path: `same`, what was recorded there; `other`, nothing, a link, a
+ * thing of another kind, or a path that leads elsewhere; `closed`, something this process may
+ * not look at, so nobody can say which.
+ */
+export type Place = "same" | "other" | "closed";
+
+/** Whether an error says that nothing is there, and not that it could not be looked at. */
+export function isGone(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+const unanswered = (err: unknown): Place =>
+  isGone(err) || (err as { code?: unknown } | null)?.code === "ELOOP" ? "other" : "closed";
+
+function at(recorded: string, kind: "directory" | "file"): Place {
   try {
     const st = lstatSync(recorded);
-    if (st.isSymbolicLink()) return false;
-    if (kind === "directory" ? !st.isDirectory() : !st.isFile()) return false;
-    return realpathSync(recorded) === recorded;
-  } catch {
-    return false;
+    if (kind === "directory" ? !st.isDirectory() : !st.isFile()) return "other";
+    return realpathSync(recorded) === recorded ? "same" : "other";
+  } catch (err) {
+    return unanswered(err);
   }
 }
 
 /** Whether a folder, and no link, is at the path `recorded`, which nothing leads away from. */
-export function sameFolder(recorded: string): boolean {
-  return same(recorded, "directory");
+export function folderAt(recorded: string): Place {
+  return at(recorded, "directory");
 }
 
 /** Whether a file, and no link, is at the path `recorded`, which nothing leads away from. */
-export function sameFile(recorded: string): boolean {
-  return same(recorded, "file");
+export function fileAt(recorded: string): Place {
+  return at(recorded, "file");
 }
 
 /**
- * `same(recorded)`, or `undefined` when nothing there answers before `signal` ends: the first
+ * `ask(recorded)`, or `undefined` when nothing there answers before `signal` ends: the first
  * question is asked without holding the event loop, so a disk that hangs leaves Home free.
  */
 export function askedWithin(
   signal: AbortSignal | undefined,
   recorded: string,
-  same: (recorded: string) => boolean,
-): Promise<boolean | undefined> {
+  ask: (recorded: string) => Place,
+): Promise<Place | undefined> {
   return withinSignal(
     signal,
     async () => {
       try {
         await lstat(recorded);
-      } catch {
-        return false;
+      } catch (err) {
+        return unanswered(err);
       }
-      return same(recorded);
+      return ask(recorded);
     },
     () => undefined,
   );

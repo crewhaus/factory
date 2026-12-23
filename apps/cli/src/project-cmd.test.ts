@@ -5,7 +5,15 @@
  * The command Home names when there is no report is run here as it is written.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
@@ -133,9 +141,15 @@ describe("crewhaus project sources", () => {
     const at = never.findIndex((line) =>
       line.includes("Never checked: The folder is not the one that was added"),
     );
-    // The next line says what fixes it: checking again would not.
-    expect(never[at + 1]).toBe(
-      "    Put the folder back and read the project again, or connect the new one. Add one with: crewhaus repo add <folder>",
+    // The next lines say what fixes it: checking again would not.
+    expect(never.slice(at + 1, at + 5)).toEqual([
+      "    Put the folder back and read the project again. Or connect the new folder, then point notes at it:",
+      "      crewhaus repo add <folder>",
+      "      crewhaus repo unbind notes",
+      "      crewhaus repo bind notes <connection>",
+    ]);
+    expect(text(await w.project(["sources", "--harness", w.harness]))).toContain(
+      `crewhaus repo unbind notes --harness ${w.harness}`,
     );
     renameSync(moved, folder);
     await w.project(["discover"]);
@@ -160,6 +174,82 @@ describe("crewhaus project sources", () => {
     }
   });
 });
+
+describe("what fixes a failed read, as the command prints it", () => {
+  /** The commands printed under a failure, with what a person puts in for each `<...>`. */
+  const printed = (lines: readonly string[], fill: Readonly<Record<string, string>>) =>
+    lines
+      .filter((line) => /^ +crewhaus /.test(line))
+      .map((line) =>
+        line
+          .trim()
+          .split(" ")
+          .map((word) => fill[word] ?? word),
+      );
+
+  test("a folder that moved: each command in turn, and the next read is of the new one", async () => {
+    const w = world();
+    const folder = tmp("project-cmd-was-");
+    writeFileSync(join(folder, "README.md"), "# Notes\n");
+    await bound(w, folder);
+    await w.project(["discover"]);
+    const moved = `${folder}-moved`;
+    dirs.push(moved);
+    renameSync(folder, moved);
+    await w.project(["discover"]);
+    const fill: Record<string, string> = { "<folder>": moved };
+    const steps = (await w.project(["sources"])).lines;
+    expect(printed(steps, fill)).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      const [, group, ...argv] = printed(steps, fill)[i] ?? [];
+      expect(group).toBe("repo");
+      const out = await w.repo(argv);
+      expect([argv, out.exitCode]).toEqual([argv, 0]);
+      const con = /\b(con_[0-9a-z]{26})\b/.exec(text(out))?.[1];
+      if (argv[0] === "add") fill["<connection>"] = con as string;
+    }
+    expect((await w.project(["discover"])).exitCode).toBe(0);
+    const after = await w.project(["sources"]);
+    expect(after.lines[0]).toContain("Read in place");
+    expect(printed(after.lines, {})).toEqual([]);
+  });
+
+  test("a usage file that is gone: the command connects another, and it is read", async () => {
+    const w = world();
+    const dir = tmp("project-cmd-usage-gone-");
+    const [first, second] = [join(dir, "a.csv"), join(dir, "b.csv")];
+    for (const path of [first, second]) writeFileSync(path, "event,date\nopened,2026-11-24\n");
+    await w.project(["usage", "connect", first]);
+    rmSync(first);
+    await w.project(["discover"]);
+    const failed = await w.project(["usage"]);
+    expect(failed.lines[1]).toBe(
+      "  Put the file back and read the project again, or connect another:",
+    );
+    const step = JSON.parse(text(await w.project(["usage", "--json"])))["nextStep"];
+    expect(step.commands).toEqual(["crewhaus project usage connect <file>"]);
+    const [command] = printed(failed.lines, { "<file>": second });
+    expect((await w.project(command?.slice(2) ?? [])).exitCode).toBe(0);
+    await w.project(["discover"]);
+    const read = await w.project(["usage"]);
+    expect(read.lines[0]).toBe("Observed: 1 event, newest 2026-11-24.");
+    expect(printed(read.lines, {})).toEqual([]);
+  });
+});
+
+test("a source that was kept is listed before any left out, however many those are", async () => {
+  const w = world();
+  const folder = tmp("project-cmd-links-");
+  writeFileSync(join(folder, "README.md"), "# Notes\n");
+  mkdirSync(join(folder, "docs"));
+  for (let i = 0; i < 230; i++) symlinkSync("../README.md", join(folder, "docs", `${i}.md`));
+  await bound(w, folder);
+  await w.project(["discover"]);
+  const out = await w.project(["sources"]);
+  expect(out.lines.filter((line) => /^src_/.test(line))).toHaveLength(200);
+  expect(out.lines.find((line) => /^src_/.test(line))).toContain("README.md");
+  expect(out.lines).toContain("(31 more. Those kept are listed first)");
+}, 20_000); // makes and records 230 sources
 
 describe("what a discovery did not read", () => {
   const ACTOR = { by: mintId("prn") };

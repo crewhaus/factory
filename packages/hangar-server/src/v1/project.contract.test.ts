@@ -8,12 +8,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -400,7 +402,45 @@ describe("when it was checked, and what is the same", () => {
         sync: "failed",
         why: "The folder is not the one that was added",
         lastOkAt: binding?.["lastOkAt"],
+        // As the CLI prints it: what fixes this, each command in order.
+        nextStep: {
+          text: expect.stringContaining("Put the folder back"),
+          commands: [
+            "crewhaus repo add <folder>",
+            `crewhaus repo unbind site --harness ${k.id}`,
+            `crewhaus repo bind site <connection> --harness ${k.id}`,
+          ],
+        },
       });
+    },
+    SLOW,
+  );
+
+  test(
+    "a source that was kept comes before any left out, and an answer cut short says so",
+    async () => {
+      const k = await home.harness("project-cut", { specExtra: "tools: [read]" });
+      const site = realpathSync(mkdtempSync(join(tmpdir(), "project-contract-links-")));
+      try {
+        writeFileSync(join(site, "README.md"), "# App\n");
+        mkdirSync(join(site, "docs"));
+        for (let i = 0; i < 230; i++) symlinkSync("../README.md", join(site, "docs", `${i}.md`));
+        const added = await addRepo({ provider: "local", path: site });
+        await home.call("POST", `/api/v1/harnesses/${k.id}/connections`, {
+          body: { name: "site", connection: added.body["connection"], scope: "read" },
+        });
+        await home.call("POST", project(k.id, "discover"), { body: {}, headers: key() });
+        const { body } = await get(project(k.id, "sources"));
+        expect(problemsOf("projectSourceList", body)).toEqual([]);
+        const rows = body["items"] as Array<Record<string, unknown>>;
+        expect(rows).toHaveLength(200);
+        expect(rows[0]).toMatchObject({ state: "included", ref: "README.md" });
+        expect(body["truncated"]).toMatchObject({
+          reason: "200 of 231 sources, the kept ones first",
+        });
+      } finally {
+        rmSync(site, { recursive: true, force: true });
+      }
     },
     SLOW,
   );
@@ -474,6 +514,14 @@ describe("the usage file", () => {
     for (const answer of [read.body, seen.body, (await get(project(k.id, "sources"))).body]) {
       expect(JSON.stringify(answer)).not.toContain("u-planted-9");
     }
+    rmSync(path);
+    await home.call("POST", project(k.id, "discover"), { body: {}, headers: key() });
+    const gone = await get(usage);
+    expect(problemsOf("projectUsageAnswer", gone.body)).toEqual([]);
+    expect(gone.body["nextStep"]).toEqual({
+      text: "Put the file back and read the project again, or connect another:",
+      commands: [`crewhaus project usage connect <file> --harness ${k.id}`],
+    });
     const off = await home.call("DELETE", usage, { body: {} });
     expect(off.body["receipt"]).toMatchObject({ state: "succeeded" });
     expect((await get(usage)).body["present"]).toBe(false);

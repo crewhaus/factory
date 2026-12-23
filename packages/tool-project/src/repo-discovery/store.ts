@@ -364,7 +364,11 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
       return recordAll([entry], actor);
     },
 
-    /** The sources, newest first, at most `cap`; filtered by kind and state. Reads only. */
+    /**
+     * The sources, at most `cap`, filtered by kind and state: those kept first, then those
+     * left out, each newest first. So a cap leaves out what was left out before it hides
+     * anything that was kept. Reads only.
+     */
     sources(
       opts: {
         readonly cap?: number;
@@ -379,7 +383,11 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
             (opts.kind === undefined || l.kind === opts.kind) &&
             (opts.state === undefined || l.state === opts.state),
         )
-        .sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+        .sort(
+          (a, b) =>
+            Number(b.state === "included") - Number(a.state === "included") ||
+            (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+        );
       const cap = opts.cap ?? 50;
       return {
         rows: all.slice(0, cap),
@@ -515,7 +523,7 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
 
     /**
      * What the last discovery did not read of each binding as a whole: the rest of a tree past
-     * a cap, a folder that was not there. These are lines of the manifest and no source, so
+     * a cap, a folder that was not there or did not open. These are lines of the manifest and no source, so
      * the list of sources does not hold them. The usage file's are on its own read.
      */
     unread(): readonly ProjectUnreadView[] {
