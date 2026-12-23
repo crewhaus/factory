@@ -7,7 +7,12 @@
  * Axe finds nothing on these pages, and each still reflows at 320 px.
  */
 import { mintId } from "@crewhaus/control-contract";
-import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  connectionSubjectDigest,
+  readConnectionBindings,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
 import { createProjectTools, isoWeekOf } from "@crewhaus/tool-project";
 import type { Page } from "playwright";
 import { runAxe } from "../a11y/axe";
@@ -22,8 +27,21 @@ import { STEWARD_REPO, steward } from "./steward";
 const COMMIT = "Say how exports round";
 const ROUNDING = "# Rounding\n\nEvery export rounds currency half to even.\n";
 
-/** Bind the steward's repository for reading, in place of what the seed bound. */
-async function bind(dir: string): Promise<void> {
+/** Connect the steward's repository to Home, and bind it for reading in place of the seed's. */
+async function bind(hangarRoot: string, dir: string): Promise<void> {
+  const connection = mintId("con");
+  const added = await appendConnection(hangarRoot, {
+    v: 1,
+    at: new Date().toISOString(),
+    id: connection,
+    event: "added",
+    state: "pending",
+    kind: "repository",
+    provider: "github",
+    owner: mintId("prn"),
+    subjectDigest: await connectionSubjectDigest(hangarRoot, "github", STEWARD_REPO),
+  });
+  if (!added.ok) throw new Error(`the connection: ${added.reason}`);
   const read = readConnectionBindings(dir);
   const cleared = await writeConnectionBindings(
     dir,
@@ -36,7 +54,7 @@ async function bind(dir: string): Promise<void> {
     {
       set: "app",
       binding: {
-        connection: mintId("con"),
+        connection,
         kind: "repository",
         provider: "github",
         scope: "read",
@@ -98,7 +116,7 @@ export const stewardSourcesAndReports: Journey = {
     if (!published.ok || published.pr !== 1) {
       throw new Error(`the publish answered ${JSON.stringify(published)}`);
     }
-    await bind(harness.dir);
+    await bind(home.hangarRoot, harness.dir);
     const out: string[] = [];
     const session = await scope.session(home);
     const { page } = session;

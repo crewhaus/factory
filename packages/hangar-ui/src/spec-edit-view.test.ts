@@ -8,6 +8,7 @@
  * — is pure, so it is proven here.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { specJsonSchema } from "../../spec/src/index";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { conflictModel } from "../assets/js/ui/conflict.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -15,6 +16,7 @@ import { flatten, formModel } from "../assets/js/ui/schema-form.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import {
   concealedPredicate,
+  conflictDraft,
   draftOf,
   draftTextFor,
   editPath,
@@ -949,9 +951,58 @@ describe("a hidden or credential's setting keeps nothing typed into it", () => {
     );
   });
 
-  test("both conflict drafts go through draftOf", async () => {
+  test("both conflict drafts go through conflictDraft", async () => {
     const source = await viewSource("spec-edit.js");
-    expect(source).toContain("draft: draftOf(edit, concealedAt),");
-    expect(source).toContain("draft: draftOf(edits, concealedAt),");
+    expect(source).toContain("draft: conflictDraft(edit, concealedAt),");
+    expect(source).toContain("draft: conflictDraft(edits, concealedAt, { typedPath }),");
+    expect(source).toContain("typedPath: true,");
+  });
+
+  test("a draft never holds a hidden value: a structured value keeps the server's masked draft", async () => {
+    const whole = specJsonSchema() as { definitions: Record<string, unknown> };
+    const schema = { $ref: "#/definitions/cli", definitions: whole.definitions };
+    const model = formModel(schema, [], [], {});
+    const concealedAt = concealedPredicate(model, []);
+    const edit = { path: ["tool_config"], value: { WebSearch: { token: TYPED } } };
+    const own = conflictDraft([edit], concealedAt);
+    expect(own).toBeNull();
+    const asked: unknown[] = [];
+    const text = await draftTextFor(
+      { draftId: "d1" },
+      { id: "h", draft: own },
+      async (p: unknown) => {
+        asked.push(p);
+        return {
+          ok: true,
+          body: {
+            edits: [{ path: ["tool_config"], value: { WebSearch: { token: "[redacted]" } } }],
+          },
+        };
+      },
+    );
+    expect(asked).toEqual([{ id: "h", draft: "d1" }]);
+    expect(text.includes(TYPED)).toBe(false);
+    expect(text).toContain("[redacted]");
+  });
+
+  test("a path a person typed keeps the server's draft too; a leaf on a known path keeps its own", () => {
+    const concealedAt = () => false;
+    expect(
+      conflictDraft({ path: ["name"], value: "x" }, concealedAt, { typedPath: true }),
+    ).toBeNull();
+    expect(conflictDraft([{ path: ["agent", "tools"], value: ["Read"] }], concealedAt)).toBeNull();
+    expect(JSON.parse(conflictDraft({ path: ["name"], value: "x" }, concealedAt))).toEqual({
+      path: ["name"],
+      value: "x",
+    });
+  });
+
+  test("a credential nested deeper than the walk goes is hidden", () => {
+    let value: Record<string, unknown> = { api_key: TYPED };
+    for (let i = 0; i < 70; i++) value = { level: value };
+    const concealedAt = (segments: string[]) => segments.includes("api_key");
+    const text = draftOf({ path: ["tool_config"], value }, concealedAt);
+    expect(text.includes(TYPED)).toBe(false);
+    expect(text).toContain("[redacted]");
   });
 });

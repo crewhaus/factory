@@ -953,7 +953,7 @@ function trashCard(trash, ctx, host, reload) {
       disabled: snap.restorable === false || null,
       title:
         snap.restorable === false
-          ? `restoring would overwrite ${(snap.blockedBy ?? []).join(", ")} — move those aside first`
+          ? [snap.blockedReason, (snap.blockedBy ?? []).join(", ")].filter(Boolean).join(" ")
           : "move every file in this snapshot back where it came from",
     });
     if (snap.restorable !== false) {

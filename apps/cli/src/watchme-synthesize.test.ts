@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { compile } from "@crewhaus/compiler";
 import { parseSpec } from "@crewhaus/spec";
 import type { WatchmeObservation } from "@crewhaus/watchme-store";
@@ -9,6 +10,7 @@ import {
   WatchmeSynthesizeError,
   buildSynthesisEdits,
   cliTemplateYaml,
+  digestInterview,
   runWatchmeSynthesize,
   synthesizeSpec,
 } from "./watchme-synthesize";
@@ -307,6 +309,31 @@ describe("runWatchmeSynthesize (orchestration)", () => {
     expect(proposeCalls[0]?.source).toBe("watchme");
     expect(proposeCalls[0]?.currentYaml).toBe(cliTemplateYaml("mimic"));
     expect(proposeCalls[0]?.proposedYaml).toBe(interviewYaml);
+  });
+
+  test("--interactive starts the engine's interview from the redacted digest, as a seed", async () => {
+    const fs = memFs();
+    const asked: unknown[] = [];
+    const r = await runWatchmeSynthesize(baseInput({ name: "mimic" }), {
+      rootDir: "/h",
+      fs,
+      interview: digestInterview(
+        async (opts) => {
+          asked.push(opts);
+          return { yaml: cliTemplateYaml("mimic") };
+        },
+        { stateDir: join("/h", "interviews"), model: "claude-opus-5" },
+      ),
+    });
+    expect(r.yaml).toBe(cliTemplateYaml("mimic"));
+    expect(asked).toEqual([
+      {
+        targetDir: join("/h", "interviews", "mimic"),
+        specName: "watchme-mimic",
+        model: "claude-opus-5",
+        seed: { kind: "watchme", digest: expect.stringContaining("observation digest") },
+      },
+    ]);
   });
 
   test("an interview that returns an invalid spec fails the gate and writes nothing", async () => {

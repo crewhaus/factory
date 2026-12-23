@@ -22,18 +22,33 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureAccessSetUp, openAccess } from "@crewhaus/access-control";
+import { conflictSnapshotRecord, conflictSnapshotRel } from "@crewhaus/attention";
 import { createCheckpointStore } from "@crewhaus/checkpoint-store";
 import {
   ATTENTION_MESSAGE_MAX_BYTES,
   EXIT_FOR_ERROR,
   OPERATIONS,
+  mintId,
   mintRunId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { append, attentionActionsLedger, readPage, runsLedger } from "@crewhaus/control-records";
+import {
+  append,
+  attentionActionsLedger,
+  readAgreementApprovals,
+  readPage,
+  runsLedger,
+  takeNudgeMarkers,
+  writeIndexRecord,
+} from "@crewhaus/control-records";
+import { fileAgreementApproval } from "@crewhaus/control-service";
+import { conflictsOf } from "@crewhaus/hangar-server/knowledge-conflicts";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { systemClock } from "@crewhaus/harness-supervisor";
+import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import { INDEX_PENDING, KNOWLEDGE_PROJECTION } from "@crewhaus/knowledge-index";
+import { createMemoryStore } from "@crewhaus/memory-store";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -345,6 +360,46 @@ describe("inbox decide", () => {
     expect(actions(b)).toEqual([]);
   });
 
+  test("the settings someone asked the owner for are opened, not granted, from the inbox", async () => {
+    const a = harness("alpha");
+    const digest = `sha256:${"a".repeat(64)}`;
+    const dec = await fileAgreementApproval(a.dir, {
+      subject: { crs: mintId("crs"), specRev: digest, rows: ["publish"], rowsDigest: digest },
+      bindingDigest: digest,
+      proposedBy: mintId("prn"),
+      now: NOW - 60_000,
+      applied: false,
+    });
+    const [item] = await items();
+    expect(item?.choices.map((c) => c.id)).toEqual(["review", "deny"]);
+    const shown = (await run(["show", idOf(item as Listed)])).lines.join("\n");
+    expect(shown).toContain(`crewhaus approvals show ${dec}`);
+    const before = treeOf(base);
+    for (const choice of ["grant", "review"]) {
+      const refused = await run(["decide", idOf(item as Listed), choice]);
+      expect([choice, refused.exitCode, refused.lines[0]]).toEqual([
+        choice,
+        EXIT_FOR_ERROR.conflict,
+        "inbox decide: This item does not offer that choice.",
+      ]);
+    }
+    expect(treeOf(base)).toEqual(before);
+    const spec = readFileSync(join(a.dir, "crewhaus.yaml"), "utf8");
+    // A job of Home's runs as this user, whoever asked Home for it.
+    const job = await run(["decide", idOf(item as Listed), "deny"], {
+      env: { [HOME_JOB_ENV]: "1" },
+    });
+    expect([job.exitCode, job.lines[0]]).toEqual([
+      EXIT_FOR_ERROR.forbidden,
+      "inbox decide: this command was run by Home for someone it did not decide is the owner; the owner makes this change",
+    ]);
+    expect(treeOf(base)).toEqual(before);
+    expect((await run(["decide", idOf(item as Listed), "deny"])).exitCode).toBe(0);
+    expect(readFileSync(join(a.dir, "crewhaus.yaml"), "utf8")).toBe(spec);
+    const rows = readAgreementApprovals(a.dir);
+    expect(rows.state === "present" && rows.rows.map((r) => r.state)).toEqual(["denied"]);
+  });
+
   test("an item it is not about names no harness to act in", async () => {
     const a = harness("alpha");
     harness("beta");
@@ -511,6 +566,80 @@ describe("inbox decide", () => {
     expect(wait.exitCode).toBe(EXIT_FOR_ERROR.conflict);
     expect(wait.lines[0]).toContain("does not renew on its own");
     expect(actions(a)).toEqual([]);
+  });
+});
+
+describe("two things a harness knows that disagree", () => {
+  const KEY = "key:officehours";
+
+  /** Two facts under one key, and the list Home's sweep keeps of them. */
+  async function disagreeing() {
+    const a = harness("alpha");
+    const facts = (at: number) =>
+      createMemoryStore({
+        specName: "alpha",
+        rootDir: join(a.dir, ".crewhaus", "memories"),
+        now: () => new Date(at),
+      });
+    const eight = await facts(NOW - 7_200_000).remember("Opens at eight", [KEY]);
+    const nine = await facts(NOW - 3_600_000).remember("Opens at nine", [KEY]);
+    const root = env["CREWHAUS_HANGAR_ROOT"] as string;
+    mkdirSync(root, { recursive: true });
+    const found = await conflictsOf(a, () => NOW);
+    const written = writeIndexRecord(
+      root,
+      conflictSnapshotRel(a.id),
+      conflictSnapshotRecord(new Date(NOW).toISOString(), {
+        conflicts: found.conflicts.map((each) => each.conflict),
+        truncated: found.truncated,
+      }),
+    );
+    if (!written.ok) throw new Error(written.reason);
+    return { a, eight, nine, root, live: () => facts(NOW).list() };
+  }
+
+  test("show says what each one says, and keeping one supersedes the other under a receipt", async () => {
+    const { a, eight, nine, root, live } = await disagreeing();
+    const id = await one();
+    expect(JSON.stringify(await items())).not.toMatch(/Opens|officehours/);
+    const shown = await run(["show", id, "--json"]);
+    expect(JSON.parse(shown.lines.join("\n"))).toMatchObject({
+      kind: "source-conflict",
+      body: { about: ["officehours"], a: "Opens at eight", b: "Opens at nine" },
+    });
+    const out = await run(["decide", id, "prefer-b"]);
+    expect([out.exitCode, out.lines[0]]).toEqual([0, `Recorded: prefer-b on ${id}.`]);
+    const [receipt] = receipts(a);
+    expect(receipt).toMatchObject({
+      kind: "attention.resolve",
+      state: "succeeded",
+      effects: [
+        { kind: "knowledge", status: "done" },
+        { kind: "index", status: "unknown", note: INDEX_PENDING },
+      ],
+    });
+    expect((await live()).map((each) => [each.entry.id, each.status])).toEqual([
+      [eight.id, "superseded"],
+      [nine.id, "live"],
+    ]);
+    // Home is told that this harness's search index is out of date.
+    expect(takeNudgeMarkers(root, [KNOWLEDGE_PROJECTION])).toEqual([a.id]);
+    expect(await items()).toEqual([]);
+  });
+
+  test("one that moved is stale: nothing is written and nothing is left for Home", async () => {
+    const { a, nine, root, live } = await disagreeing();
+    const id = await one();
+    await createMemoryStore({
+      specName: "alpha",
+      rootDir: join(a.dir, ".crewhaus", "memories"),
+    }).forget(nine.id, { reason: "wrong" });
+    const before = JSON.stringify(await live());
+    const out = await run(["decide", id, "prefer-a"]);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(JSON.stringify(await live())).toBe(before);
+    expect(actions(a)).toEqual([]);
+    expect(takeNudgeMarkers(root, [KNOWLEDGE_PROJECTION])).toEqual([]);
   });
 });
 

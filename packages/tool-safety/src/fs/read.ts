@@ -1,4 +1,4 @@
-import { type Stats, closeSync } from "node:fs";
+import { type Stats, closeSync, lstatSync } from "node:fs";
 import * as path from "node:path";
 import {
   type FileFailure,
@@ -8,7 +8,13 @@ import {
   readOpenedFile,
   readOpenedFileSync,
 } from "../streams/file";
-import { type DirChain, descriptorPathSupported, openedInside, recordChain } from "./descriptor";
+import {
+  type DirChain,
+  type DirIdentity,
+  descriptorPathSupported,
+  openedInside,
+  recordChain,
+} from "./descriptor";
 import { type SafeFsFailure, fail, isSymlink, notRegular, quote, requireLimit } from "./failure";
 import { type Contained, type Root, prepareRoot, resolveIn } from "./resolve";
 
@@ -29,12 +35,12 @@ import { type Contained, type Root, prepareRoot, resolveIn } from "./resolve";
  * A DIRECTORY on the path swapped for a link after the resolution is the
  * one thing the open cannot see, since Node has no `openat`. So the open
  * descriptor is checked afterwards: where the kernel says it is (see
- * `descriptor.ts`) must be inside the root, or nothing is read.
+ * `descriptor.ts`) must be inside the root, or nothing is read. The root is
+ * a path too: `root` in the answer says which directory it led to, for a
+ * caller that means one directory and not whatever has its name.
  */
 
-export type OpenForReadOptions = {
-  /** Most bytes returned: a finite number >= 0. The file is never read past this plus one byte. */
-  readonly maxBytes: number;
+export type OpenedNames = {
   /**
    * Follow a symlink at the final component when it stays inside the root
    * (default true: an in-workspace `README.md -> docs/README.md` reads
@@ -42,6 +48,17 @@ export type OpenForReadOptions = {
    * root is refused either way.
    */
   readonly followLeafSymlink?: boolean;
+  /**
+   * A file with more than one name (a hard link): read it (default), or
+   * refuse it as `escapes-root`. The other names need not be inside the
+   * root, and no path says where they are.
+   */
+  readonly hardLinks?: "allow" | "refuse";
+};
+
+export type OpenForReadOptions = OpenedNames & {
+  /** Most bytes returned: a finite number >= 0. The file is never read past this plus one byte. */
+  readonly maxBytes: number;
   /** Byte offset to start reading at. Default 0. */
   readonly position?: number;
 };
@@ -59,6 +76,8 @@ export type ContainedRead =
       readonly real: string;
       /** Slash-separated path relative to the root, as the caller named it. */
       readonly rel: string;
+      /** Which directory the root was when the path was resolved. */
+      readonly root: DirIdentity;
     }
   | SafeFsFailure;
 
@@ -71,8 +90,18 @@ export type ContainedFd =
       readonly stats: Stats;
       readonly real: string;
       readonly rel: string;
+      /** Which directory the root was when the path was resolved. */
+      readonly root: DirIdentity;
     }
   | SafeFsFailure;
+
+function replaced(given: string): SafeFsFailure {
+  return fail(
+    "changed",
+    given,
+    `${quote(given)} was replaced while it was being opened; it was not read`,
+  );
+}
 
 function mapFailure(given: string, r: FileFailure): SafeFsFailure {
   // The stream reader's reasons name the physical path it opened; only its
@@ -85,11 +114,7 @@ function mapFailure(given: string, r: FileFailure): SafeFsFailure {
     case "symlink-refused":
       return isSymlink(given, "links are not followed at the leaf here, so it was not read");
     case "changed-while-opening":
-      return fail(
-        "changed",
-        given,
-        `${quote(given)} was replaced while it was being opened; it was not read`,
-      );
+      return replaced(given);
     case "permission-denied":
       return fail("permission-denied", given, `${quote(given)} cannot be read: permission denied`);
     default:
@@ -97,7 +122,7 @@ function mapFailure(given: string, r: FileFailure): SafeFsFailure {
   }
 }
 
-function mapRead(target: Contained, r: FileReadResult): ContainedRead {
+function mapRead(target: Contained, root: DirIdentity, r: FileReadResult): ContainedRead {
   if (!r.ok) return mapFailure(target.given, r);
   return {
     ok: true,
@@ -110,6 +135,7 @@ function mapRead(target: Contained, r: FileReadResult): ContainedRead {
     size: r.size,
     real: target.real,
     rel: target.rel,
+    root,
   };
 }
 
@@ -124,30 +150,80 @@ function swapped(given: string): SafeFsFailure {
 type Located = {
   readonly root: Root;
   readonly at: Contained;
+  /** The root first. Below it only where the open file can't be asked. Undefined: one is no directory now. */
   readonly chain: DirChain | undefined;
 };
 
 function locate(root: string, given: string, followLeaf: boolean): Located | SafeFsFailure {
   const prepared = prepareRoot(root, given);
   if ("ok" in prepared) return prepared;
+  hooks.rootResolved?.(prepared.physical);
   const at = resolveIn(prepared, given, { followLeaf });
   if (!at.ok) return at;
   // The fallback check needs the directories as they were before the open.
-  const chain = descriptorPathSupported(prepared.physical)
-    ? undefined
-    : recordChain(prepared.physical, path.dirname(at.real));
+  const chain = recordChain(
+    prepared.physical,
+    descriptorPathSupported(prepared.physical) ? prepared.physical : path.dirname(at.real),
+  );
   return { root: prepared, at, chain };
 }
 
-type OpenHooks = { beforeOpen?: (real: string) => void; afterOpen?: (real: string) => void };
+type OpenHooks = {
+  rootResolved?: (physical: string) => void;
+  beforeOpen?: (real: string) => void;
+  afterOpen?: (real: string) => void;
+};
 let hooks: OpenHooks = {};
 
 /**
- * Test seam: run code between the resolution and the open, and between the
- * open and the check, to swap a directory exactly there. Pass `{}` to restore.
+ * Test seam: run code between finding the root and resolving the path in it,
+ * between the resolution and the open, and between the open and the check, to
+ * swap a directory exactly there. Pass `{}` to restore.
  */
 export function _setOpenHooksForTest(next: OpenHooks): void {
   hooks = next;
+}
+
+/**
+ * Why a file is not known to have the one name it was opened by, or
+ * undefined when it has: it has one name, and the name it was opened by
+ * leads to the open file when the names are counted.
+ */
+function notOneName(given: string, real: string, opened: Stats): SafeFsFailure | undefined {
+  let names = opened.nlink;
+  if (names <= 1) {
+    try {
+      const now = lstatSync(real);
+      if (now.dev !== opened.dev || now.ino !== opened.ino) return replaced(given);
+      names = now.nlink;
+    } catch {
+      return replaced(given);
+    }
+  }
+  if (names <= 1) return undefined;
+  return fail(
+    "escapes-root",
+    given,
+    `${quote(given)} is a hard link (the file has ${names} names), and the others need not be inside the workspace, so it was not read`,
+  );
+}
+
+/** Every check made once a file is open. The root it was found from, or why it is not read. */
+function checkOpened(
+  { root, at, chain }: Located,
+  given: string,
+  fd: number,
+  stats: Stats,
+  hardLinks: OpenedNames["hardLinks"],
+): { readonly root: DirIdentity } | SafeFsFailure {
+  // Before the descriptor's path: for a file with more than one name that can
+  // be any of them, and the refusal would be another one each time.
+  const linked = hardLinks === "refuse" ? notOneName(given, at.real, stats) : undefined;
+  if (linked !== undefined) return linked;
+  const from = chain?.[0];
+  return from !== undefined && openedInside(fd, stats, root.physical, at.real, chain)
+    ? { root: from }
+    : swapped(given);
 }
 
 /**
@@ -156,11 +232,7 @@ export function _setOpenHooksForTest(next: OpenHooks): void {
  * a reader that streams (`ReadLines` to line N, `TailFile`). The caller must
  * `closeSync(fd)`.
  */
-export function openForReadFd(
-  root: string,
-  given: string,
-  options: { readonly followLeafSymlink?: boolean } = {},
-): ContainedFd {
+export function openForReadFd(root: string, given: string, options: OpenedNames = {}): ContainedFd {
   const located = locate(root, given, options.followLeafSymlink ?? true);
   if ("ok" in located) return located;
   const { at } = located;
@@ -168,18 +240,21 @@ export function openForReadFd(
   const opened = openRegularFile(at.real, { followSymlinks: false });
   if (!opened.ok) return mapFailure(given, opened);
   hooks.afterOpen?.(at.real);
-  if (!openedInside(opened.fd, opened.stats, located.root.physical, at.real, located.chain)) {
+  const checked = checkOpened(located, given, opened.fd, opened.stats, options.hardLinks);
+  if ("ok" in checked) {
     closeSync(opened.fd);
-    return swapped(given);
+    return checked;
   }
-  return { ok: true, fd: opened.fd, stats: opened.stats, real: at.real, rel: at.rel };
+  const { fd, stats } = opened;
+  return { ok: true, fd, stats, real: at.real, rel: at.rel, root: checked.root };
 }
 
 /**
  * Read at most `maxBytes` of `given` (relative to `root`, or absolute inside
  * it). Refuses a path whose physical location is outside the root, a leaf
  * that is not a regular file, (with `followLeafSymlink: false`) a leaf that
- * is a link, and a file that turns out, once open, to be outside the root.
+ * is a link, (with `hardLinks: "refuse"`) a file with more than one name, and
+ * a file that turns out, once open, to be outside the root.
  */
 export async function openForRead(
   root: string,
@@ -195,13 +270,12 @@ export async function openForRead(
   if (!opened.ok) return mapFailure(given, opened);
   try {
     hooks.afterOpen?.(at.real);
-    if (
-      !openedInside(opened.handle.fd, opened.stats, located.root.physical, at.real, located.chain)
-    ) {
-      return swapped(given);
-    }
+    const { handle, stats } = opened;
+    const checked = checkOpened(located, given, handle.fd, stats, options.hardLinks);
+    if ("ok" in checked) return checked;
     return mapRead(
       at,
+      checked.root,
       await readOpenedFile(opened.handle, opened.stats, {
         maxBytes: options.maxBytes,
         ...(options.position === undefined ? {} : { position: options.position }),
@@ -241,6 +315,7 @@ export function openForReadSync(
       size: r.size,
       real: opened.real,
       rel: opened.rel,
+      root: opened.root,
     };
   } finally {
     closeSync(opened.fd);

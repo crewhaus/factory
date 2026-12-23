@@ -1,6 +1,7 @@
 import { CrewhausError } from "@crewhaus/errors";
 import { IPV4_IN_IPV6, hostSpellings } from "./host";
 import { isE164Number, normalizePhoneNumber } from "./phone";
+import { plainNames } from "./plain-names";
 import { type ShellChain, readShellChain, shellRestrictReading } from "./shell";
 import { withoutTrailingDots } from "./trim";
 
@@ -177,6 +178,22 @@ type GlobState =
   | { readonly t: "accept" };
 
 /**
+ * The work a match does, counted as it goes, and how much it may do.
+ *
+ * `steps` is what the matches given this object have visited so far, one per
+ * automaton state (a glob with no wildcard counts the value's length), plus
+ * an MCP tool name's length where its older spelling is worked out (see
+ * {@link matchesToolName}).
+ *
+ * With a `limit`, a match answers `false` as soon as `steps` reaches it. So a
+ * `false` with `steps >= limit` proves nothing either way, and a caller that
+ * sets a limit reads `steps` after the call. A match passes its limit by at
+ * most the one set of states it was reading. With no `limit`, every answer is
+ * the glob's.
+ */
+export type MatchWork = { steps: number; readonly limit?: number };
+
+/**
  * A compiled glob: `test(value)` says whether the glob matches the whole of
  * `value`.
  *
@@ -196,10 +213,11 @@ type GlobState =
  * `work`, when passed, has the number of automaton states visited added to
  * `work.steps`: a count of the work done that does not depend on how busy
  * the machine is, so a test can check the cost grows linearly without
- * racing a clock.
+ * racing a clock. With a `work.limit`, the match also stops inside itself
+ * (see {@link MatchWork}).
  */
 export type GlobMatcher = {
-  readonly test: (value: string, work?: { steps: number }) => boolean;
+  readonly test: (value: string, work?: MatchWork) => boolean;
   /**
    * Whether the glob matches `prefix` followed by SOME run of characters
    * without a `/` (possibly none): for a value that stands for every value
@@ -595,21 +613,27 @@ type PreparedPair = {
 };
 
 /**
- * The globs built under each budget, by their text. Every entry was paid for
- * by its budget, so a cache holds no more than its budget was charged, and
- * it goes when the budget does.
+ * The globs built for each holder, by their text: the budget that paid for
+ * them, or the `innerFor` a caller of {@link globIncludedIn} names. Every
+ * entry was paid for by its budget, so a cache holds no more than was
+ * charged, and it goes when its holder does.
  */
-const preparedGlobs = new WeakMap<InclusionBudget, Map<string, PreparedGlob>>();
+const preparedGlobs = new WeakMap<object, Map<string, PreparedGlob>>();
 
 /**
  * `glob`'s automaton under `budget`: built and charged one step per state the
- * first time, reused after. Undefined when the build spends the budget.
+ * first time `holder` asks for it, reused after. Undefined when the build
+ * spends the budget.
  */
-function preparedWithin(glob: string, budget: InclusionBudget): PreparedGlob | undefined {
-  let built = preparedGlobs.get(budget);
+function preparedWithin(
+  glob: string,
+  budget: InclusionBudget,
+  holder: object,
+): PreparedGlob | undefined {
+  let built = preparedGlobs.get(holder);
   if (built === undefined) {
     built = new Map();
-    preparedGlobs.set(budget, built);
+    preparedGlobs.set(holder, built);
   }
   const known = built.get(glob);
   if (known !== undefined) return known;
@@ -665,9 +689,16 @@ function acceptsWithin(glob: PreparedGlob, text: string, budget: InclusionBudget
  * nothing when it starts spent. A `false` that leaves `budget.steps <= 0`
  * proves nothing either way, so a caller reads the budget after the call.
  * Calls made with one budget build each distinct glob once between them
- * (see {@link InclusionBudget}).
+ * (see {@link InclusionBudget}). `innerFor` is for an `inner` only a few
+ * calls read: its automaton is built once for that object, and let go with
+ * it, where one built for the budget is kept as long as the budget is.
  */
-export function globIncludedIn(inner: string, outer: string, budget?: InclusionBudget): boolean {
+export function globIncludedIn(
+  inner: string,
+  outer: string,
+  budget?: InclusionBudget,
+  innerFor?: object,
+): boolean {
   if (budget === undefined) {
     return automatonIncludedIn(
       buildAutomaton(tokenizeGlob(inner)),
@@ -676,9 +707,9 @@ export function globIncludedIn(inner: string, outer: string, budget?: InclusionB
     );
   }
   if (budget.steps <= 0) return false;
-  const innerGlob = preparedWithin(inner, budget);
+  const innerGlob = preparedWithin(inner, budget, innerFor ?? budget);
   if (innerGlob === undefined) return false;
-  const outerGlob = preparedWithin(outer, budget);
+  const outerGlob = preparedWithin(outer, budget, budget);
   if (outerGlob === undefined) return false;
   // A glob with no wildcard matches one string: `outer` matches all of it
   // exactly when it matches that string.
@@ -727,6 +758,11 @@ function listingGlob(pattern: string): string {
   return literal.length === 0 ? "**" : `${literal.join("/")}/**`;
 }
 
+/** Whether `work` has reached its limit, when it has one: no answer after that proves anything. */
+function limitReached(work: MatchWork | undefined): boolean {
+  return work?.limit !== undefined && work.steps >= work.limit;
+}
+
 function compileGlob(glob: string): GlobMatcher {
   const tokens = tokenizeGlob(glob);
   // Fast path: a glob with no metacharacters is a string comparison. Most
@@ -742,8 +778,11 @@ function compileGlob(glob: string): GlobMatcher {
       return !startsHiddenSegment(prefix, rest);
     };
     return {
-      test: (value: string, work?: { steps: number }) => {
-        if (work !== undefined) work.steps += value.length;
+      test: (value: string, work?: MatchWork) => {
+        if (work !== undefined) {
+          work.steps += value.length;
+          if (limitReached(work)) return false;
+        }
         return value === literal;
       },
       matchesSegmentAfter: (prefix: string, segments = 1) =>
@@ -828,7 +867,7 @@ function compileGlob(glob: string): GlobMatcher {
   }
 
   return {
-    test(value: string, work?: { steps: number }): boolean {
+    test(value: string, work?: MatchWork): boolean {
       // `seen[s] === step` ⇔ state s is already in the set for this step.
       const seen = new Int32Array(count).fill(-1);
       let current: number[] = [];
@@ -850,6 +889,8 @@ function compileGlob(glob: string): GlobMatcher {
       };
       add(current, start, 0);
       let steps = 0;
+      const allowed =
+        work?.limit === undefined ? Number.POSITIVE_INFINITY : work.limit - work.steps;
       const done = (answer: boolean): boolean => {
         if (work !== undefined) work.steps += steps;
         return answer;
@@ -858,6 +899,7 @@ function compileGlob(glob: string): GlobMatcher {
         const c = value.charCodeAt(i);
         following.length = 0;
         steps += current.length;
+        if (steps >= allowed) return done(false);
         for (const s of current) {
           const st = states[s] as GlobState;
           if (
@@ -1053,15 +1095,20 @@ export function legacyMcpToolName(name: string): string | undefined {
  * matches a tool that is not an MCP tool.
  *
  * `work`, when passed, has the automaton states each match visits added to
- * `work.steps`, as {@link GlobMatcher}'s `test` counts them.
+ * `work.steps`, as {@link GlobMatcher}'s `test` counts them, and the length of
+ * an MCP tool's name when its older spelling is read too. Once `work` reaches
+ * its `limit`, no further spelling is tried and the answer is `false`, which
+ * then proves nothing (see {@link MatchWork}).
  */
 export function matchesToolName(
   compiled: CompiledPattern,
   toolName: string,
-  work?: { steps: number },
+  work?: MatchWork,
 ): boolean {
   if (compiled._toolRe.test(toolName, work)) return true;
-  const legacy = legacyMcpToolName(toolName);
+  if (limitReached(work) || !toolName.startsWith(MCP_TOOL_NAME_PREFIX)) return false;
+  if (work !== undefined) work.steps += toolName.length;
+  const legacy = limitReached(work) ? undefined : legacyMcpToolName(toolName);
   return legacy !== undefined && compiled._toolRe.test(legacy, work);
 }
 
@@ -1103,7 +1150,11 @@ export type OperativeValueKind = "path" | "url" | "command" | "recipient" | "tex
  *   checksum. A deny or ask rule then compares it ignoring case, so
  *   `alwaysDeny Write(.crewhaus/settings.json)` also fires on
  *   `.crewhaus/Settings.json`, and `alwaysDeny EvmCall(1/0xdAC17F…)` on the
- *   same address written in lower case.
+ *   same address written in lower case. The path of one file or folder is
+ *   then also compared by its plain names: what comes before a name's first
+ *   `:`, without dots and spaces at its end, which is the file Windows opens
+ *   for it. So `alwaysDeny Write(AGENTS.md)` fires on
+ *   `AGENTS.md::$DATA` and `AGENTS.md.` too.
  * - `standsForAny` — the value stands for EVERY value after each of these
  *   prefixes: a field left out whose declared default is `*` (an EvmGetLogs
  *   call with no `address` reads every contract's logs, and is matched as
@@ -1342,6 +1393,17 @@ function foldPath(value: string, ignoreCase: boolean): string {
   return ignoreCase
     ? nfc.toLowerCase().toUpperCase().toLowerCase().replaceAll("\u03C2", "\u03C3").normalize("NFC")
     : nfc;
+}
+
+/**
+ * A path as a deny or ask rule's folded glob reads it: {@link foldPath}, and
+ * where the filesystem ignores case, the same for its {@link plainNames}.
+ */
+function pathSpellings(path: string, ignoreCase: boolean): readonly string[] {
+  const folded = foldPath(path, ignoreCase);
+  if (!ignoreCase) return [folded];
+  const plain = plainNames(path);
+  return plain === path ? [folded] : [folded, foldPath(plain, true)];
 }
 
 /**
@@ -1781,15 +1843,16 @@ function valueMatches(
   if (value.beneath !== undefined && beneathFires(value, compiled, argRe, absoluteGlob)) {
     return true;
   }
-  // A deny or ask on a path is not dodged by spelling the name another way
-  // the filesystem treats as the same: another Unicode normal form always,
-  // and another letter case where the filesystem ignores case.
+  // A deny or ask on a path also fires on these spellings of a name: another
+  // Unicode normal form always, and, where the filesystem ignores case,
+  // another letter case and a name whose plain form is the same
+  // (`AGENTS.md.`, `AGENTS.md:x`). The glob is read as written.
   if (value.kind === "path") {
     const ignoreCase = value.caseInsensitive === true;
     const folded = foldedArgMatcher(compiled, ignoreCase ? "path" : "nfc");
     for (const candidate of candidates) {
       if (isAbsoluteSpelling(candidate) !== absoluteGlob) continue;
-      if (folded.test(foldPath(candidate, ignoreCase))) return true;
+      if (pathSpellings(candidate, ignoreCase).some((c) => folded.test(c))) return true;
     }
     return false;
   }
@@ -2087,7 +2150,8 @@ function globPatternMatches(
  * Does a deny or ask glob name something beneath a directory the tool walks
  * (`OperativeValue.beneath`)? What follows a prefix is any run, or a run
  * with no hidden name when the walk skips them; a path is folded like any
- * path (NFC, and letter case where its filesystem ignores it).
+ * path (NFC, and letter case and plain names where its filesystem ignores
+ * case).
  */
 function beneathFires(
   value: OperativeValue,
@@ -2102,7 +2166,9 @@ function beneathFires(
   if (prefixes.some((prefix) => argRe.matchesSomeAfter(prefix, tail))) return true;
   const ignoreCase = value.caseInsensitive === true;
   const folded = foldedArgMatcher(compiled, ignoreCase ? "path" : "nfc");
-  return prefixes.some((prefix) => folded.matchesSomeAfter(foldPath(prefix, ignoreCase), tail));
+  return prefixes.some((prefix) =>
+    pathSpellings(prefix, ignoreCase).some((p) => folded.matchesSomeAfter(p, tail)),
+  );
 }
 
 /**

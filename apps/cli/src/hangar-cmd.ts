@@ -112,6 +112,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { encodeQr, renderQrLines, renderedWidth } from "@crewhaus/qr-code";
 import { inviteAsLocalUser } from "./access-cmd";
+import { cliAgreementPort } from "./agreement-port";
 import { cliAuthorizeActor } from "./control-authority";
 import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
 import { rotateTokenVerb } from "./hangar-rotate";
@@ -129,6 +130,7 @@ import {
   NO_LAN_ADDRESS_REFUSAL,
   pickLanAddress,
 } from "./lan-address";
+import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
 import type { CliFamily } from "./verbs";
@@ -1277,6 +1279,9 @@ async function hangarServe(
     now,
     ...(version !== undefined ? { version } : {}),
     ...(homeCrewhaus !== undefined ? { homeCrewhaus } : {}),
+    // Home's own secrets (a GitHub App's key) go to this computer's keychain.
+    ...(opts.startServer === undefined && !flags.smoke ? { keychain: Bun.secrets } : {}),
+    signedTemplates: signedTemplates(env),
   });
 
   // Claim the lock with the real bound port. The pre-boot check above makes
@@ -1474,6 +1479,7 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
               env,
               ...(opts.now !== undefined ? { now: opts.now } : {}),
             }),
+            agreements: cliAgreementPort(hangarRoot),
           },
           { mode: "direct" },
         );

@@ -78,11 +78,14 @@ async function bind(harness: string, name: string, over: Partial<ConnectionBindi
   if (!wrote.ok) throw new Error(wrote.reason);
 }
 
-const onHost = {
-  provider: "github",
-  repo: REPO,
-  credentialRef: { kind: "env", name: TOKEN_VARIABLE },
-} as const;
+/** A binding whose connection was added for the server at `at`: its credential goes there only. */
+const onHost = (at: string) =>
+  ({
+    provider: "github",
+    repo: REPO,
+    credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+    apiOrigin: at,
+  }) as const;
 
 function bindingOf(harness: string, name: string): ConnectionBinding | undefined {
   const read = readConnectionBindings(harness);
@@ -170,7 +173,7 @@ describe("one deadline bounds a whole discovery", () => {
         const folder = tempDir("tool-project-alpha-");
         writeFileSync(join(folder, "README.md"), "# Alpha\n");
         await bind(b.dir, "alpha", { path: folder });
-        await bind(b.dir, "app", onHost);
+        await bind(b.dir, "app", onHost(b.fake.url));
         const first = await discoverProject(b.dir, depsFor(b));
         expect(first).toMatchObject({
           ok: true,
@@ -223,22 +226,31 @@ describe("one deadline bounds a whole discovery", () => {
     async () => {
       const b = await bench();
       open.push(b);
-      await bind(b.dir, "app", onHost);
       const ended = new AbortController();
       const asked: string[] = [];
+      // The fake host, but for its issues: a question about one is never answered.
       const silent = Bun.serve({
         port: 0,
         hostname: "127.0.0.1",
-        fetch(req) {
-          asked.push(new URL(req.url).pathname);
+        async fetch(req) {
+          const { pathname, search } = new URL(req.url);
+          if (!pathname.includes("/issues/")) {
+            return fetch(`${b.fake.url}${pathname}${search}`, {
+              method: req.method,
+              headers: req.headers,
+              decompress: false,
+              ...(req.method === "GET" ? {} : { body: await req.arrayBuffer() }),
+            });
+          }
+          asked.push(pathname);
           ended.abort();
           return new Promise<Response>(() => undefined);
         },
       });
       try {
+        await bind(b.dir, "app", onHost(silent.url.origin));
         const answer = await discoverProject(b.dir, {
           ...depsFor(b),
-          server: { api: silent.url.origin, git: b.fake.url },
           issues: ["app#7", "app#8"],
           deadlineSignal: ended.signal,
         });
@@ -278,7 +290,7 @@ describe("one deadline bounds a whole discovery", () => {
       async () => {
         const b = await bench();
         open.push(b);
-        await bind(b.dir, "app", onHost);
+        await bind(b.dir, "app", onHost(b.fake.url));
         const ended = new AbortController();
         let stalled = 0;
         const git: GitPort = async (args, opts) => {

@@ -1,9 +1,13 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
   closeSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readSync,
+  realpathSync,
   renameSync,
+  rmSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
@@ -225,6 +229,151 @@ describe.if(posix)("a directory swapped between the resolution and the open", ()
         text: "inside-ok",
       });
     }
+  });
+});
+
+describe.if(posix)("a file with more than one name", () => {
+  /** Every way to open one, with the open file's own path and without it. */
+  const each = async (
+    given: string,
+    options: { hardLinks?: "allow" | "refuse"; followLeafSymlink?: boolean },
+    check: (r: { ok: boolean }) => void,
+  ): Promise<void> => {
+    try {
+      for (const support of [undefined, false]) {
+        _setDescriptorPathSupportForTest(support);
+        for (const [, read] of readers)
+          check(await read(f.ws, given, { maxBytes: 100, ...options }));
+        const opened = openForReadFd(f.ws, given, options);
+        if (opened.ok) closeSync(opened.fd);
+        check(opened);
+      }
+    } finally {
+      _setDescriptorPathSupportForTest(undefined);
+    }
+  };
+
+  test("is refused when that is asked for, wherever its other name is, and read otherwise", async () => {
+    linkSync(join(f.outside, "secret.txt"), join(f.ws, "outside-name"));
+    writeFileSync(join(f.ws, "first"), "hello");
+    linkSync(join(f.ws, "first"), join(f.ws, "second"));
+    symlinkSync("second", join(f.ws, "to-second"));
+    for (const given of ["outside-name", "first", "second", "to-second"]) {
+      await each(given, { hardLinks: "refuse" }, (r) => {
+        expect(r).toMatchObject({ ok: false, code: "escapes-root", path: given });
+        const said = JSON.stringify(r);
+        expect(said).toContain("is a hard link (the file has 2 names)");
+        expect(said).not.toContain(f.outside);
+      });
+    }
+    await each("first", {}, (r) => expect(r).toMatchObject({ ok: true }));
+    await each("first", { hardLinks: "allow" }, (r) => expect(r).toMatchObject({ ok: true }));
+    await each("note.txt", { hardLinks: "refuse" }, (r) => expect(r).toMatchObject({ ok: true }));
+  });
+
+  test("the name it was opened by must still lead to it when the names are counted", async () => {
+    const at = join(f.ws, "one-name");
+    const aside = join(f.ws, "one-name-aside");
+    const outcomes: Array<[() => void, string]> = [
+      [() => rmSync(at), "changed"],
+      [() => renameSync(at, aside), "changed"],
+      [
+        () => {
+          renameSync(at, aside);
+          writeFileSync(at, "another");
+        },
+        "changed",
+      ],
+      [() => linkSync(at, aside), "escapes-root"],
+    ];
+    try {
+      for (const [meanwhile, code] of outcomes) {
+        for (const [, read] of readers) {
+          rmSync(aside, { force: true });
+          writeFileSync(at, "hello");
+          _setOpenHooksForTest({ afterOpen: meanwhile });
+          const r = await read(f.ws, "one-name", { maxBytes: 100, hardLinks: "refuse" });
+          expect(r).toMatchObject({ ok: false, code, path: "one-name" });
+        }
+      }
+    } finally {
+      _setOpenHooksForTest({});
+    }
+  });
+});
+
+describe("the root an answer names", () => {
+  const identityOf = (dir: string) => {
+    const real = realpathSync(dir);
+    const { dev, ino } = lstatSync(real, { bigint: true });
+    return { real, dev, ino };
+  };
+  const rootsOf = async (root: string): Promise<unknown[]> => {
+    const found: unknown[] = [];
+    for (const [, read] of readers) {
+      const r = await read(root, "sub/t.txt", { maxBytes: 10 });
+      found.push(r.ok ? r.root : r.code);
+    }
+    const opened = openForReadFd(root, "sub/t.txt");
+    if (opened.ok) closeSync(opened.fd);
+    found.push(opened.ok ? opened.root : opened.code);
+    return found;
+  };
+  afterEach(() => {
+    _setOpenHooksForTest({});
+    _setDescriptorPathSupportForTest(undefined);
+  });
+
+  test("is the directory the path led to: its physical path, device and inode", async () => {
+    const root = join(f.base, "root-id");
+    mkdirSync(join(root, "sub"), { recursive: true });
+    writeFileSync(join(root, "sub", "t.txt"), "text");
+    const own = identityOf(root);
+    for (const support of [undefined, false]) {
+      _setDescriptorPathSupportForTest(support);
+      expect(await rootsOf(root)).toEqual([own, own, own]);
+    }
+  });
+
+  test.if(posix)("is the other directory when the path led there", async () => {
+    const [root, other] = [join(f.base, "led", "root"), join(f.base, "led", "other")];
+    for (const dir of [root, other]) {
+      mkdirSync(join(dir, "sub"), { recursive: true });
+      writeFileSync(join(dir, "sub", "t.txt"), "text");
+    }
+    const there = identityOf(other);
+    renameSync(root, `${root}-aside`);
+    symlinkSync(other, root);
+    for (const support of [undefined, false]) {
+      _setDescriptorPathSupportForTest(support);
+      expect(await rootsOf(root)).toEqual([there, there, there]);
+    }
+    rmSync(root);
+    renameSync(`${root}-aside`, root);
+
+    // The root is said as it was recorded, also when a folder above it leads elsewhere by then.
+    const elsewhere = join(f.base, "elsewhere");
+    mkdirSync(join(elsewhere, "root", "sub"), { recursive: true });
+    writeFileSync(join(elsewhere, "root", "sub", "t.txt"), "text");
+    const own = identityOf(root);
+    const led = { ...identityOf(join(elsewhere, "root")), real: own.real };
+    const above = join(f.base, "led");
+    const back = (): void => {
+      rmSync(above);
+      renameSync(`${above}-aside`, above);
+    };
+    _setDescriptorPathSupportForTest(false);
+    _setOpenHooksForTest({
+      rootResolved: () => {
+        renameSync(above, `${above}-aside`);
+        symlinkSync(elsewhere, above);
+      },
+    });
+    const opened = openForReadFd(root, "sub/t.txt");
+    back();
+    if (opened.ok) closeSync(opened.fd);
+    expect(opened).toMatchObject({ ok: true, root: led });
+    expect(led.ino).not.toBe(own.ino);
   });
 });
 

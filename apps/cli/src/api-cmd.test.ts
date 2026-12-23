@@ -5,7 +5,14 @@
  * personal token kept for that Home. Each refusal ends with the control band's exit for its code.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FILENAME, openAccess, openDeviceRequests } from "@crewhaus/access-control";
@@ -92,6 +99,33 @@ describe("crewhaus api on this computer", () => {
       { env, readStdin: async () => JSON.stringify({ choice: "grant" }) },
     );
     expect(second.exitCode).toBe(53);
+  });
+
+  test("an operation that takes a file sends its bytes and its name as they are", async () => {
+    const started = await runApiCommand(["creation.start", "--body-file", "-"], {
+      env,
+      readStdin: async () => JSON.stringify({ outcome: "something-else", from: "cli" }),
+    });
+    const text = started.lines.join("\n");
+    expect(started.exitCode, text).toBe(0);
+    const crs = /\b(crs_[0-9a-z]{26})\b/.exec(text)?.[1] as string;
+    const dir = mkdtempSync(join(tmpdir(), "api-cmd-file-"));
+    try {
+      // Bytes no text decoding keeps.
+      const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0xff, 0xfe, 0x00, 0x80]);
+      writeFileSync(join(dir, "plan.pdf"), bytes);
+      const params = ["creation.uploads.add", "--param", `crs=${crs}`];
+      const sent = await runApiCommand([...params, "--body-file", join(dir, "plan.pdf")], { env });
+      expect(sent.exitCode, sent.lines.join("\n")).toBe(0);
+      const uploads = join(t.hangarRoot, "creation", crs, "context", "uploads");
+      const stored = readdirSync(uploads).map((name) => readFileSync(join(uploads, name)));
+      expect(stored.map((b) => [...b])).toEqual([[...bytes]]);
+      const none = await runApiCommand(params, { env });
+      expect(none.exitCode).toBe(55);
+      expect(none.lines[0]).toContain("--body-file");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("an unknown operation exits 55 naming the closest ones", async () => {

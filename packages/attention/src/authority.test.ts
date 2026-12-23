@@ -3,13 +3,22 @@
  * the snapshot Home's sweep keeps, and the two owner producers that read it.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type AttentionItem, mintId } from "@crewhaus/control-contract";
 import { writeIndexRecord } from "@crewhaus/control-records";
+import { createDecisions } from "@crewhaus/control-service";
 import type { PendingApproval } from "@crewhaus/session-store";
+import { harnessDir, tempRoot, testFacts, withMembers } from "./__test__/fleet";
+import { type ActDeps, resolveItem } from "./act";
 import { approvalFactOf } from "./adapters/approvals";
-import { conflictItems, growthItems } from "./authority-producers";
+import {
+  _resetAuthorityProducersForTest,
+  conflictItems,
+  growthItems,
+  registerAuthorityProducers,
+} from "./authority-producers";
 import {
   type AuthoritySnapshot,
   authoritySnapshotRecord,
@@ -17,7 +26,9 @@ import {
   parseAuthoritySnapshot,
   readAuthoritySnapshot,
 } from "./authority-snapshot";
+import { assembleInbox, foldHarness } from "./fold";
 import { metricsOf } from "./metrics";
+import { _resetProducersForTest } from "./producers";
 import type { ItemContext, MetricDecision } from "./types";
 
 const NOW = Date.parse("2026-11-10T12:00:00.000Z");
@@ -174,6 +185,62 @@ describe("the producers", () => {
     ]);
     expect(proposal?.item.body).toMatchObject({ patchDigest: `sha256:${"a".repeat(64)}` });
     expect(growthItems(undefined, ctx)).toEqual([]);
+  });
+});
+
+describe("keeping the setting", () => {
+  test("is settled by the inbox's own line, for that setting and no other", async () => {
+    const t = tempRoot();
+    _resetProducersForTest();
+    _resetAuthorityProducersForTest();
+    registerAuthorityProducers();
+    try {
+      const dir = harnessDir(t.root, "bot");
+      const hangarRoot = join(t.root, "hangar");
+      mkdirSync(hangarRoot, { recursive: true });
+      const hrn = ctx.harness;
+      const members = await withMembers(hangarRoot, { id: hrn, dir });
+      const now = () => NOW;
+      const open = (): AttentionItem[] =>
+        (
+          assembleInbox(
+            [
+              foldHarness(dir, { ...testFacts(), authoritySnapshot: () => SNAPSHOT }, NOW, {
+                harness: hrn,
+                content: false,
+              }),
+            ],
+            NOW,
+            { state: "open" },
+          ).items as AttentionItem[]
+        ).filter((each) => each.kind === "policy-conflict");
+      const [first, second] = open();
+      const answer = await resolveItem(
+        {
+          dir,
+          item: first as AttentionItem,
+          actor: { kind: "principal", principal: members.owner },
+          via: "home",
+          choice: "keep-setting",
+        },
+        {
+          decisions: createDecisions({
+            hangarRoot,
+            identity: { username: "sam", hostname: "laptop" },
+            now,
+          }),
+          now,
+          members: { hangarRoot, harness: { id: hrn, dir, groups: [] } },
+        } as ActDeps,
+        mintId("cmd"),
+      );
+      expect(answer).toMatchObject({ ok: true });
+      expect(open().map((each) => each.ref)).toEqual([(second as AttentionItem).ref]);
+    } finally {
+      _resetProducersForTest();
+      _resetAuthorityProducersForTest();
+      t.cleanup();
+    }
   });
 });
 

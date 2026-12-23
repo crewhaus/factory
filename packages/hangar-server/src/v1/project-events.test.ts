@@ -118,6 +118,8 @@ const EMITTERS = {
         provider: "github",
         repo: REPO,
         credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+        // The fake code host's server: the one this connection's credential goes to.
+        apiOrigin: b.fake.url,
       });
       con = String(added["connection"]);
     },
@@ -182,7 +184,15 @@ describe("each declared event", () => {
         expect(Object.keys(sent.payload).sort()).toEqual([...row.payload].sort());
         expect(sent.sensitivity).toBe("internal");
         const text = JSON.stringify(sent);
-        for (const named of [REPO, "app-", "planted-title-text", h.dir, TOKEN_VARIABLE, folder]) {
+        for (const named of [
+          REPO,
+          b.fake.url,
+          "app-",
+          "planted-title-text",
+          h.dir,
+          TOKEN_VARIABLE,
+          folder,
+        ]) {
           expect(text).not.toContain(named);
         }
         if (sent.payload["connection"] !== undefined) {

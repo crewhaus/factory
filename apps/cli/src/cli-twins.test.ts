@@ -214,8 +214,8 @@ describe("the checker", () => {
         pins++;
       }
     }
-    expect(Object.keys(REQUIRED).length).toBe(76);
-    expect(pins).toBe(120);
+    expect(Object.keys(REQUIRED).length).toBe(91);
+    expect(pins).toBe(141);
   });
 
   test("a requirement it is given is applied, and a key it is not given is not", () => {
@@ -241,8 +241,8 @@ const OFFERS: LaunchOffers = {
 describe("the server's twins, by import", () => {
   test("the omnibox's, with a path that needs quoting", () => {
     const twins = actionCliTwins("/srv/harnesses/poly");
-    // Start, stop, restart and drain the process; pause and resume new work.
-    expect(twins.length).toBe(6);
+    // Start, stop, restart and drain the process; pause and resume new work; rebuild search.
+    expect(twins.length).toBe(7);
     for (const twin of twins) {
       expectRunnable("omnibox", twin);
       expect(twin).not.toContain("--dir");
@@ -323,7 +323,7 @@ describe("the server's twins, by import", () => {
         const args = [
           " <arg>".repeat(need?.positionals?.min ?? 0),
           ...(need?.flags ?? []).map((flag) => ` --${flag} <arg>`),
-          ...(need?.oneOf ?? []).map(([first]) => ` --${first} <arg>`),
+          ...(need?.oneOf ?? []).map(([flag]) => ` --${flag} <arg>`),
         ].join("");
         expectRunnable(`CLI_VERBS ${noun}`, `crewhaus ${noun} ${verb}${args}`);
         pairs++;
@@ -373,11 +373,28 @@ describe("the server's twins, by import", () => {
     };
     const PROJECT = {
       con: mintId("con"),
+      appName: "CrewHaus for acme",
       src: mintId("src"),
       binding: "app",
       scope: "read",
       repoSlug: "acme/widgets",
       week: "2026-W48",
+    };
+    const CREATE = {
+      crs: mintId("crs"),
+      csrc: mintId("csrc"),
+      outcome: "maintain-project",
+      question: "result",
+      answer: "yes",
+      folderName: "steward",
+      preset: "prepare",
+      draft: "20261201T101112Z-0123abcd",
+    };
+    const KNOWN = {
+      item: "facts~support~-~mem_0123456789abcdef",
+      fact: "mem_0123456789abcdef",
+      lesson: "l0123456789abcdef",
+      stamp: "2026-11-07T10-20-30",
     };
     const SAMPLES = [
       {
@@ -404,6 +421,8 @@ describe("the server's twins, by import", () => {
         graphDecision: "approve",
         ...WORK,
         ...PROJECT,
+        ...CREATE,
+        ...KNOWN,
         declineReason: "not-now",
         correctionScope: "item",
         usd: "50",
@@ -438,6 +457,12 @@ describe("the server's twins, by import", () => {
         graphDecision: "reject",
         ...WORK,
         ...PROJECT,
+        ...CREATE,
+        outcome: "recurring-work",
+        answer: "every-weekday",
+        folderName: "my-harness",
+        preset: "observe",
+        ...KNOWN,
         scope: "propose",
         declineReason: "needs-evidence",
         correctionScope: "all",
@@ -675,7 +700,7 @@ describe("one quoting rule", () => {
       );
       expect(sup.twinSafe(tainted("a"))).toBe(false);
     }
-    expect(twins).toBe(CONTROL.length * (sup.TWIN_ACTIONS.length + 6 + 1 + 2));
+    expect(twins).toBe(CONTROL.length * (sup.TWIN_ACTIONS.length + 7 + 1 + 2));
     // A plain value is still quoted exactly as before.
     expect(sup.cliTwinFor("stop", { dir: "/srv/my poly" })).toBe(
       "cd '/srv/my poly' && crewhaus daemon stop",
@@ -945,6 +970,14 @@ const BUILT: ReadonlyArray<{
     values: [
       ["list", "fabric"],
       ["sweep", "fabric"],
+    ],
+  },
+  {
+    file: "v1/creation-sessions.ts",
+    command: `crewhaus create ${VALUE} ${VALUE}`,
+    values: [
+      ["discover", "crs_01m76e6f05hp514w9j4v3qymka"],
+      ["reflect", "crs_01m76e6f05hp514w9j4v3qymka"],
     ],
   },
   // A lease holder's kind is the CLI verb that took the lease.

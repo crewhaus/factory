@@ -1,0 +1,16 @@
+name: bot
+target: cli
+agent:
+  model: claude-opus-5
+  instructions: |
+    You are a helpful assistant. Replace these instructions with your
+    agent's actual behavior, persona, and constraints.
+
+# grounded needs a tool that reads a source: a file (read) or a web page (webFetch).
+tools:
+  - read
+  - webFetch
+
+# The proof gate: off | cited | grounded | checked | proven.
+# grounded — the cited source was read this session and holds the claim.
+provability: grounded

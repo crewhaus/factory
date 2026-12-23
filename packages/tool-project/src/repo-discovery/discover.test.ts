@@ -18,10 +18,19 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  connectionLineFrom,
+  connectionSubjectDigest,
+  foldConnections,
+  readConnectionBindings,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
+import { type CodehostLease, leasePathOf, refreshVerb } from "@crewhaus/tool-codehost/credentials";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
+import { writeBindings } from "../../../tool-work/src/workspace/bindings";
 import {
   type Bench,
   PERSON,
@@ -32,7 +41,13 @@ import {
   plainGit,
 } from "../../../tool-work/src/workspace/test-helpers";
 import { collectRepository } from "./collect";
-import { GITHUB_SERVER, discoverProject, issueSource } from "./discover";
+import {
+  GITHUB_SERVER,
+  bindingForRepo,
+  discoverProject,
+  issueSource,
+  syncBinding,
+} from "./discover";
 import { projectStore } from "./store";
 
 const open: Bench[] = [];
@@ -88,11 +103,12 @@ const PLANTED_FILES = (scripts: Record<string, string>) => ({
   ".gitattributes": "* filter=planted diff=planted\n",
 });
 
-async function bound(b: Bench, over: Record<string, unknown> = {}) {
+async function bound(b: Bench, over: Record<string, unknown> = {}, name = "app") {
+  const read = readConnectionBindings(b.dir);
   const wrote = await writeConnectionBindings(
     b.dir,
     {
-      set: "app",
+      set: name,
       binding: {
         connection: mintId("con"),
         kind: "repository",
@@ -100,12 +116,14 @@ async function bound(b: Bench, over: Record<string, unknown> = {}) {
         scope: "read",
         repo: REPO,
         credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+        // The connection was added for the fake's server: its credential goes there only.
+        apiOrigin: b.fake.url,
         boundAt: new Date().toISOString(),
         boundBy: mintId("prn"),
         ...over,
       },
     },
-    { expectedRev: 0 },
+    { expectedRev: read.state === "present" ? read.file.rev : 0 },
   );
   if (!wrote.ok) throw new Error(wrote.reason);
 }
@@ -374,6 +392,158 @@ describe("issues", () => {
   );
 });
 
+describe("a binding the build does not declare", () => {
+  const sync = (b: Bench) =>
+    syncBinding(b.dir, "app", {
+      env: b.env,
+      actor: { by: "sys:home", via: "home", role: "system" },
+      allowPrivateTarget: true,
+    });
+  const CON = mintId("con");
+  const installed = {
+    connection: CON,
+    apiOrigin: undefined,
+    credentialRef: { kind: "installation", connection: mintId("con"), repoId: 7 },
+  };
+  function lease(b: Bench, over: Partial<CodehostLease> = {}): void {
+    const path = join(b.dir, leasePathOf("app"));
+    mkdirSync(dirname(path), { recursive: true });
+    const written: CodehostLease = {
+      v: 1,
+      binding: "app",
+      connection: CON,
+      repo: REPO,
+      repoId: 7,
+      installation: installed.credentialRef.connection,
+      host: new URL(b.fake.url).host,
+      apiBase: b.fake.url,
+      permissions: { contents: "read", issues: "read", metadata: "read" },
+      issuedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      token: b.token,
+      ...over,
+    };
+    writeFileSync(path, JSON.stringify(written), { mode: 0o600 });
+  }
+
+  for (const [what, over] of [
+    ["its connection was added for", {}],
+    ["its lease names", installed],
+  ] as const) {
+    test(
+      `is read from the server ${what}`,
+      async () => {
+        const b = await bench();
+        open.push(b);
+        await bound(b, over);
+        if (over === installed) lease(b);
+        const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+        const before = b.fake.requests().length;
+        expect(await sync(b)).toMatchObject({ ok: true });
+        expect(b.fake.requests().length).toBeGreaterThan(before);
+        const deps = { env: b.env, allowPrivateTarget: true as const };
+        expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+          title: "Dates parse wrong",
+        });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "asks nobody while a GitHub App's repository has no lease, and names the command that gets one",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b, installed);
+      const says = `Run: ${refreshVerb(b.dir)}`;
+      const synced = await sync(b);
+      expect(synced).toMatchObject({ ok: false, code: "credential_unavailable" });
+      expect(synced.ok === false && synced.message).toContain(says);
+      const read = readConnectionBindings(b.dir);
+      expect(read.state === "present" && read.file.bindings["app"]?.sync).toBe("failed");
+      const deps = { env: b.env, allowPrivateTarget: true as const };
+      expect(await issueSource(b.dir, `${REPO}#3`, deps)()).toMatchObject({
+        ok: false,
+        reason: "issue_unreadable",
+        message: expect.stringContaining(says),
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "keeps its own server though the build declares the same owner/name on another under another name",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b);
+      const elsewhere = { api: "https://ghe.example.com", git: "https://ghe.example.com" };
+      writeBindings(b.dir, {
+        v: 1,
+        repositories: [b.binding({ name: "theirs", server: elsewhere })],
+        tokenEnv: TOKEN_VARIABLE,
+      });
+      expect(bindingForRepo(b.dir, REPO)).toMatchObject({ name: "app" });
+      expect(bindingForRepo(b.dir, REPO)).not.toHaveProperty("declared");
+      const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+      const deps = { env: b.env, allowPrivateTarget: true as const };
+      expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+        title: "Dates parse wrong",
+      });
+    },
+    SLOW,
+  );
+});
+
+describe("a binding on a server it has no credential for", () => {
+  test(
+    "never gets the build's token from another server, in a sync or an issue read, and does from its own",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b, { credentialRef: undefined });
+      const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+      const build = (server: { api: string; git: string }) =>
+        writeBindings(b.dir, {
+          v: 1,
+          repositories: [b.binding({ name: "theirs", repo: "acme/theirs", server })],
+          tokenEnv: TOKEN_VARIABLE,
+        });
+      const deps = { env: b.env, allowPrivateTarget: true as const };
+      const sync = () =>
+        syncBinding(b.dir, "app", {
+          ...deps,
+          actor: { by: "sys:home", via: "home", role: "system" },
+        });
+      build(GITHUB_SERVER);
+      const before = b.fake.requests().length;
+      const says = `no credential for ${b.fake.url}`;
+      const refused = await sync();
+      expect(refused).toMatchObject({ ok: false, code: "credential_unavailable" });
+      expect(refused.ok === false && refused.message).toContain(says);
+      expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+        ok: false,
+        reason: "issue_unreadable",
+        message: expect.stringContaining(says),
+      });
+      expect(b.fake.requests()).toHaveLength(before);
+      build({ api: b.fake.url, git: b.fake.url });
+      expect(await sync()).toMatchObject({ ok: true });
+      // Discovery reads a picked issue with it too.
+      const found = await discoverProject(b.dir, { ...deps, actor: ACTOR, issues: [`app#${n}`] });
+      expect(found.ok).toBe(true);
+      const store = projectStore(b.dir);
+      const issues = store.sources({ kind: "issue" }).rows;
+      expect(issues.map((r) => [store.body(r.id)?.ref, r.state])).toEqual([[`#${n}`, "included"]]);
+      expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+        title: "Dates parse wrong",
+      });
+    },
+    SLOW,
+  );
+});
+
 describe("GitHub's own origins", () => {
   test("are the spec's repositories defaults", () => {
     const spec = readFileSync(
@@ -383,4 +553,124 @@ describe("GitHub's own origins", () => {
     expect(spec).toContain(`api: "${GITHUB_SERVER.api}"`);
     expect(spec).toContain(`git: "${GITHUB_SERVER.git}"`);
   });
+});
+
+/** A Home at its own root whose log holds `con` added and then removed. */
+async function homeWithRemoved(con: string, live: string): Promise<string> {
+  const root = tempDir("tool-project-home-");
+  const added = await appendConnection(root, {
+    v: 1,
+    at: new Date().toISOString(),
+    id: con,
+    event: "added",
+    state: "pending",
+    kind: "repository",
+    provider: "github",
+    owner: mintId("prn"),
+    credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+    subjectDigest: await connectionSubjectDigest(root, "github", REPO),
+  });
+  if (!added.ok) throw new Error(added.reason);
+  const fold = foldConnections(root, { cap: 10 });
+  const record = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
+  if (record === undefined) throw new Error("not recorded");
+  const gone = await appendConnection(
+    root,
+    connectionLineFrom(record, {
+      event: "removed",
+      state: "removed",
+      at: new Date().toISOString(),
+    }),
+  );
+  if (!gone.ok) throw new Error(gone.reason);
+  const folder = await appendConnection(root, {
+    v: 1,
+    at: new Date().toISOString(),
+    id: live,
+    event: "added",
+    state: "pending",
+    kind: "repository",
+    provider: "local",
+    owner: mintId("prn"),
+    subjectDigest: await connectionSubjectDigest(root, "local", "/notes"),
+  });
+  if (!folder.ok) throw new Error(folder.reason);
+  return root;
+}
+
+describe("a removed connection lends no credential", () => {
+  test(
+    "sync and discovery refuse a binding whose connection Home's log holds as removed, reading no credential and asking the host nothing",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      const con = mintId("con");
+      await bound(b, { connection: con });
+      const live = mintId("con");
+      const hangarRoot = await homeWithRemoved(con, live);
+      let reads = 0;
+      // The harness's own files name another registry root: Home's root still decides.
+      const env = new Proxy(
+        { ...b.env, CREWHAUS_REGISTRY_ROOT: join(tempDir("tool-project-elsewhere-"), "none") },
+        {
+          get(target, name) {
+            if (name === TOKEN_VARIABLE) reads += 1;
+            return Reflect.get(target, name);
+          },
+        },
+      );
+      const before = b.fake.requests().length;
+      const host = {
+        server: { api: b.fake.url, git: b.fake.url },
+        allowPrivateTarget: true as const,
+      };
+      const synced = await syncBinding(b.dir, "app", {
+        env,
+        actor: { by: "sys:home", via: "home", role: "system" },
+        hangarRoot,
+        ...host,
+      });
+      expect(synced).toMatchObject({ ok: false, code: "precondition_failed" });
+      expect(synced.ok === false && synced.message).toContain("connection was removed");
+      const ask = { env, actor: ACTOR, hangarRoot, ...host };
+      for (const named of [{ only: "app" }, { issues: ["app#3"] }]) {
+        expect(await discoverProject(b.dir, { ...ask, ...named })).toMatchObject({
+          ok: false,
+          code: "precondition_failed",
+          reason: "connection_removed",
+        });
+      }
+      expect(reads).toBe(0);
+      // Named by nothing, it is its own row with the reason, and the folder beside it is read.
+      const folder = tempDir("tool-project-folder-");
+      writeFileSync(join(folder, "README.md"), "# Kept beside it\n");
+      await bound(
+        b,
+        {
+          connection: live,
+          provider: "local",
+          path: folder,
+          repo: undefined,
+          credentialRef: undefined,
+          apiOrigin: undefined,
+        },
+        "notes",
+      );
+      const discovered = await discoverProject(b.dir, ask);
+      expect(discovered.ok && discovered.bindings).toEqual([
+        {
+          name: "app",
+          provider: "github",
+          sync: "failed",
+          why: expect.stringContaining("connection was removed"),
+        },
+        { name: "notes", provider: "local", sync: "not-needed" },
+      ]);
+      expect(discovered.ok && discovered.included).toBeGreaterThan(0);
+      expect(b.fake.requests().length).toBe(before);
+      const read = readConnectionBindings(b.dir);
+      expect(read.state === "present" && read.file.bindings["app"]?.sync).toBeUndefined();
+    },
+    SLOW,
+  );
 });

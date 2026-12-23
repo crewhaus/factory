@@ -67,10 +67,10 @@ const ACTION_EXECUTORS = {
 };
 
 /**
- * The versioned-API controls an action may run in place of a `route`: the same receipted
- * request as the button on the harness's header. Anything else renders disabled.
+ * The versioned-API operations an action may run in place of a `route`: the same receipted
+ * request as a button of the harness's own. Anything else renders disabled.
  */
-const OPERATION_ACTIONS = new Set(["controls.pause", "controls.resume"]);
+const OPERATION_ACTIONS = new Set(["controls.pause", "controls.resume", "knowledge.reindex"]);
 
 /**
  * Run an action row: an `operation` row through one `createAction` (its receipt line is

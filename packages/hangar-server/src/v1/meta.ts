@@ -23,9 +23,7 @@ import {
 } from "@crewhaus/control-contract";
 import { ruleLabelOf } from "@crewhaus/control-contract/delegation";
 import {
-  actionDecisionState,
   foldStates,
-  readActionDecisions,
   readDelegations,
   readDeployments,
   readStandingRules,
@@ -35,7 +33,7 @@ import { specRevision } from "@crewhaus/ir/policy";
 import { foldApprovals } from "../approvals";
 import { readSpecFile } from "../spec-read";
 import type { RefResolver, V1Context, V1Handler } from "./context";
-import { peopleReleased } from "./decisions";
+import { decisionRefIn, peopleReleased } from "./decisions";
 import { V1Error } from "./errors";
 import {
   type FoundCommand,
@@ -63,6 +61,7 @@ function discoveryOperations() {
     ...(op.noReceiptReason !== undefined ? { noReceiptReason: op.noReceiptReason } : {}),
     ...(op.noTwinReason !== undefined ? { noTwinReason: op.noTwinReason } : {}),
     ...(op.stream !== undefined ? { stream: op.stream } : {}),
+    ...(op.rawBody !== undefined ? { rawBody: op.rawBody } : {}),
     ...(op.secretFields !== undefined ? { secretFields: op.secretFields } : {}),
     ...(op.modelBound !== undefined ? { modelBound: op.modelBound } : {}),
   }));
@@ -248,23 +247,20 @@ const resolveExec: RefResolver = async (ctx, ref) => {
 };
 
 /**
- * A decision's ref: a tool approval or a merge or rollout decision. A decision about a
+ * A decision's ref, whichever kind it is. A tool approval about a
  * person that the caller may not see answers the same 404 as one that does not exist.
  */
 const resolveDecision: RefResolver = async (ctx, ref) => {
   const { id, dir } = harnessDirOf(ctx, ref.scope);
   if (isId("dec", ref.id)) {
-    const actions = readActionDecisions(dir);
-    const row = actions.state === "present" ? actions.rows.find((r) => r.id === ref.id) : undefined;
-    if (row === undefined) throw notFound("decision");
-    const state = actionDecisionState(row, ctx.deps.now());
+    const found = decisionRefIn(dir, ref.id, ctx.deps.now());
+    if (found === undefined) throw notFound("decision");
     return {
       status: 200,
       body: {
         kind: "decision",
         ...hrefOf(ctx, `${ref.scope}/decision/${ref.id}`),
-        rev: `${state}:${row.subject.revision}`,
-        summary: `A ${state} ${row.kind} decision`,
+        ...found,
       },
       scrubDir: dir,
     };

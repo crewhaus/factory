@@ -11,7 +11,10 @@
     "./twin-sources": "./src/twin-sources.ts",
     "./scaffolded-workflows": "./src/scaffolded-workflows.ts",
     "./plugin-grants": "./src/plugin-grants.ts",
-    "./notifications": "./src/notify-local.ts"
+    "./notifications": "./src/notify-local.ts",
+    "./onboarding": "./src/onboarding.ts",
+    "./spec-commit": "./src/spec-commit.ts",
+    "./knowledge-conflicts": "./src/knowledge-conflicts.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -27,6 +30,7 @@
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/control-service": "workspace:*",
     "@crewhaus/cost-tracker": "workspace:*",
+    "@crewhaus/creation-engine": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",
@@ -34,11 +38,13 @@
     "@crewhaus/event-log": "workspace:*",
     "@crewhaus/feedback-distill": "workspace:*",
     "@crewhaus/gateway-protocol": "workspace:*",
+    "@crewhaus/github-app": "workspace:*",
     "@crewhaus/harness-advice": "workspace:*",
     "@crewhaus/harness-inventory": "workspace:*",
     "@crewhaus/harness-registry": "workspace:*",
     "@crewhaus/harness-supervisor": "workspace:*",
     "@crewhaus/ir": "workspace:*",
+    "@crewhaus/knowledge-index": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
     "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/plugin-loader": "workspace:*",
@@ -53,6 +59,7 @@
     "@crewhaus/spec-changelog": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/spec-registry": "workspace:*",
+    "@crewhaus/tool-codehost": "workspace:*",
     "@crewhaus/tool-notify": "workspace:*",
     "@crewhaus/tool-project": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",

@@ -327,6 +327,14 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
     pending:
       "the verifier (grader rationale) reply path is classified by the 0.6.0 cascade PR (9c); until it lands this is a drift watch, not a failure",
   },
+  // Inbound deliveries (chat, GitHub): the one listener classifies each body at its
+  // receiver's origin right before handing it to the receiver.
+  {
+    name: "hangar-ingress",
+    path: "packages/hangar-server/src/ingress.ts",
+    anchor: "receiver.handle({ ...unclassified, classified }",
+    window: 400,
+  },
   // Run input at TrustOrigin "api": managed `runs.create` / `runs.continue`
   // input is classified in the envelope path before the run's handler, and
   // kept text tags the run's first context through run-context's inbound
@@ -390,6 +398,14 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
   // document is classified at "source" before it is stored. No run exists at
   // collection, so there is no lineage to tag here; the read tools tag.
   { name: "tool-project-collector", path: "packages/tool-project/src/repo-discovery/collect.ts" },
+  // A creation session's model call: what a person wrote (answers, what the harness is for,
+  // agreement rows) is classified at "api" before the call, and what was read from their
+  // sources was classified at "source" when it was collected. The call has no tools and no
+  // run, so there is no lineage to tag.
+  { name: "creation-engine", path: "packages/creation-engine/src/reflect.ts" },
+  // What watch-me observed, shown to the model that interviews a person for a spec:
+  // classified at "source" before the first question.
+  { name: "creation-engine-interview", path: "packages/creation-engine/src/interview.ts" },
   // A person's profile notes, projected into a conversation the person let the
   // harness use them in: each note, then the admitted notes joined (an
   // injection split across two of them), is classified at TrustOrigin "people"

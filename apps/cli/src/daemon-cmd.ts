@@ -120,6 +120,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { runDetail, runLogFile } from "@crewhaus/harness-supervisor/run-detail";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
+import { cliAgreementPort } from "./agreement-port";
 import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
@@ -636,6 +637,7 @@ export function directControl(opts: DaemonCommandOptions): ControlService {
         env,
         now: (opts.clock ?? systemClock).now,
       }),
+      agreements: cliAgreementPort(resolveHangarRoot(env)),
       // A revocation settles what it left on every registered harness whose directory is
       // there. `get` and `list` of a read-only registry persist nothing.
       registeredHarnesses: () => {
@@ -702,6 +704,23 @@ export function harnessIdOf(dir: string, opts: DaemonCommandOptions): string | u
   const id = identity.identity.id;
   if (rows?.some((e) => e.id === id && !sameHarnessDir(e.dir, dir))) return undefined;
   return id;
+}
+
+/**
+ * The harness Home lists as `ref` (an `hrn_` id, or a folder; without one, the current
+ * directory), from its registry row alone: nothing in the folder is asked, so it answers the
+ * same when the spec, or the folder itself, is gone. `undefined` when no row matches.
+ *
+ * First consumer: `crewhaus repo bind|unbind`.
+ */
+export function listedHarness(
+  ref: string | undefined,
+  opts: DaemonCommandOptions,
+): { readonly id: string; readonly dir: string } | undefined {
+  const rows = openRegistrySafe(opts)?.list() ?? [];
+  if (ref?.startsWith("hrn_")) return rows.find((e) => e.id === ref);
+  const dir = resolve(opts.cwd ?? process.cwd(), ref ?? "");
+  return rows.find((e) => resolve(e.dir) === dir) ?? rows.find((e) => sameHarnessDir(e.dir, dir));
 }
 
 /** Every registered harness whose directory is there now, for a head that must find one. */

@@ -38,6 +38,7 @@ import {
   withControlLock,
 } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
+import { type AgreementApprovalPort, finishAgreementApprovals } from "./agreement-approvals";
 import { AREA_RUNTIMES, compositionProblems, delegatedActions } from "./areas";
 import {
   type Commands,
@@ -55,6 +56,7 @@ import {
   type Executor,
   type ExecutorStamp,
   type Reconciler,
+  type Reconciliation,
   type Settlement,
   executorDead,
 } from "./executor";
@@ -130,6 +132,19 @@ export type ControlDeps = {
    * `.crewhaus/audit`, only when that directory already exists: nothing is made.
    */
   readonly audit?: AuditSinkFor;
+  /**
+   * Writes the settings an owner approves for a harness someone else created. A head without
+   * one decides no such request.
+   */
+  readonly agreements?: AgreementApprovalPort;
+  /**
+   * What only this head can see of a command's effect: whether a change reached a service
+   * Home holds the key to, or Home's own search index. The CLI has none, and leaves such a
+   * command `unknown` for Home.
+   */
+  readonly observeExternal?: (receipt: CommandReceipt) => Promise<Reconciliation>;
+  /** What else a finished job's receipt says was done, beside the job itself. */
+  readonly jobEffects?: ControlCore["jobEffects"];
 };
 
 export type ControlService = {
@@ -271,6 +286,8 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     actorVerdict,
     approvers: effectApprovers,
     audit,
+    ...(deps.observeExternal !== undefined ? { observeExternal: deps.observeExternal } : {}),
+    ...(deps.jobEffects !== undefined ? { jobEffects: deps.jobEffects } : {}),
     selfExecutor: () => {
       if (self !== undefined) return self;
       // Asked once: a start time does not change, and on some systems the probe is slow.
@@ -291,12 +308,20 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
 
   const commands = createCommands(core);
   const jobs = createJobAdapter(core, commands);
-  const recover = createRecover(
-    core,
-    commands,
-    jobs,
-    areas.flatMap((area) => area.runSweeps ?? []),
-  );
+  const { agreements } = deps;
+  const recover = createRecover(core, commands, jobs, [
+    ...areas.flatMap((area) => area.runSweeps ?? []),
+    // An approval granted by a process that died before it wrote the settings is finished.
+    // It closes no run, so it adds nothing to the count.
+    ...(agreements !== undefined
+      ? [
+          async (harnessDir: string) => {
+            await finishAgreementApprovals(harnessDir, agreements, now);
+            return 0;
+          },
+        ]
+      : []),
+  ]);
   const reconcile = createReconcile(core, commands);
   const settle = async (
     choice: LedgerChoice,
@@ -328,6 +353,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     identity: deps.identity,
     now,
     approvers,
+    ...(agreements !== undefined ? { agreements } : {}),
   });
   const delegations = createDelegations({
     hangarRoot: deps.hangarRoot,

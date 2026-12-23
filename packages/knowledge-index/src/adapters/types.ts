@@ -143,6 +143,8 @@ export function sessionEvidence(
   session: string | undefined,
 ): KnowledgeItem["evidence"] {
   if (session === undefined) return { status: "not-recorded" };
+  // The harness's own sessions folder is asked only when it is its own.
+  if (base === ".crewhaus" && read.sessionsRel() === undefined) return { status: "evicted" };
   const log = join(base, "sessions", `${session}.jsonl`);
   const written = read.modifiedAt(log);
   if (written === undefined) return { status: "evicted" };

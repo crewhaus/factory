@@ -25,8 +25,17 @@
  * destination), and the copy is capped by file count and byte total so a
  * mis-aimed source cannot walk a whole home directory into a new harness.
  */
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { type MadeHarness, digestOf, recordMadeHarness } from "@crewhaus/creation-engine/session";
 import { permissionMessage } from "./access";
 import { SAFE_SEGMENT_RE } from "./constants";
 import { resolveContained, resolveInside } from "./safety";
@@ -182,6 +191,55 @@ export type StarterInstall = {
   readonly bytesCopied: number;
 };
 
+/**
+ * Record an installed starter as a creation session, so Home lists it and can undo it: every
+ * file now in its folder, which was empty or not there before the install. Never fails the
+ * install: the harness is already in place.
+ *
+ * First consumer: `POST /api/onboarding/demo`.
+ */
+export function recordStarter(
+  hangarRoot: string,
+  install: StarterInstall,
+  made: {
+    readonly id: string;
+    /** Whether its registry entry was made for this install. */
+    readonly newEntry: boolean;
+    readonly madeDir: boolean;
+    readonly createdBy: string | null;
+    readonly cmd?: string;
+    readonly now: () => Date;
+  },
+): string {
+  const files: MadeHarness["files"][number][] = [];
+  const walk = (dir: string): void => {
+    for (const row of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, row.name);
+      if (row.isDirectory()) walk(path);
+      if (!row.isFile()) continue;
+      const rel = relative(install.dir, path).split(sep).join("/");
+      files.push({
+        kind:
+          rel === "crewhaus.yaml"
+            ? "spec-file"
+            : rel.startsWith("eval/")
+              ? "eval-file"
+              : "knowledge-file",
+        path,
+        sha256: digestOf(readFileSync(path)),
+      });
+    }
+  };
+  walk(install.dir);
+  const { id, ...rest } = made;
+  return recordMadeHarness(join(hangarRoot, "creation"), {
+    ...rest,
+    from: "demo",
+    harness: { id, dir: install.dir },
+    files,
+  });
+}
+
 export class StarterInstallError extends Error {
   readonly remedy: string;
   constructor(message: string, remedy: string) {
@@ -322,7 +380,12 @@ export type OnboardingView = {
   readonly completedAt: string | null;
   /** The CLI twins for each step — the console shows the command it runs. */
   readonly cliTwins: Readonly<Record<string, string>>;
+  /** Where a harness is created. Present only for a caller who may create one. */
+  readonly create?: { readonly href: string };
 };
+
+/** Where Home creates a harness. */
+export const CREATE_HREF = "#/harnesses/new";
 
 /** Assemble the first-boot view. Pure given its inputs. */
 export function onboardingView(args: {
@@ -407,6 +470,7 @@ export function gateOnboarding(input: OnboardingInputs, mayManage: boolean): Gat
         demo: input.demo(),
         completedAt: input.completedAt,
       }),
+      create: { href: CREATE_HREF },
       note: null,
     };
   }

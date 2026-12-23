@@ -179,6 +179,19 @@ describe("the Work feed", () => {
       }),
     });
     expect(calls).toBe(2);
+    // What a remedy says to do is not what setup does.
+    for (const [remedy, empty] of [
+      ["Add it.", { remedy: "Add it.", verb: null }],
+      [undefined, { verb: "crewhaus services setup" }],
+    ] as const) {
+      const not = await workFeed(dir, {
+        now: NOW,
+        tools: true,
+        content: true,
+        thredz: answer({ state: "unsupported", ...(remedy !== undefined ? { remedy } : {}) }),
+      });
+      expect(not.sections.fromThredz?.empty).toMatchObject({ reason: "unsupported", ...empty });
+    }
     expect(up.sections.fromThredz?.items?.[0]).toMatchObject({
       kind: "task",
       id: "t1",

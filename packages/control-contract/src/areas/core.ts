@@ -615,6 +615,8 @@ export const CORE_MODULE = {
     supersede: [
       ...OPERATOR_SUPERSEDE_REASONS,
       "revision-changed",
+      // An owner granted settings the harness's spec then refused: nothing was written.
+      "not-applied",
       "run-cancelled",
       "retired",
       "re-asked",

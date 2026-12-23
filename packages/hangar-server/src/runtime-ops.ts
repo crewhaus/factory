@@ -644,7 +644,7 @@ function stopRuntime(ctx: M3Context, kind: string, label: string): unknown {
     ok: true,
     stopped: false,
     reason: "not-adopted",
-    message: `the ${label} is already running and this manager holds no signal handle for it — nothing was signalled`,
+    message: `the ${label} is already running and this manager holds no signal handle for it — nothing was signalled; it is stopped as soon as it has one`,
     cancelled,
     running: stillRunning,
     supervision: supervisionOf(live),

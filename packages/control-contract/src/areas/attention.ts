@@ -65,6 +65,9 @@ export const ATTENTION_KIND_ROWS = deepFreeze([
   // rule to merge, and what a merge rule's watch did.
   { kind: "merge-ready", band: "decide" },
   { kind: "delegation-alert", band: "fix" },
+  // What a harness knows (#520): two facts, two articles or two project sources that name
+  // one subject and say different things. Choosing between them changes a record.
+  { kind: "source-conflict", band: "decide" },
 ] as const);
 
 export const ATTENTION_KINDS = deepFreeze(ATTENTION_KIND_ROWS.map((row) => row.kind));
@@ -144,6 +147,10 @@ export const ATTENTION_EVIDENCE_KINDS = deepFreeze([
   "advisor",
   "incident",
   "file",
+  // Something a harness knows (`<harness>/knowledge/<item>`), and a project source it read
+  // (`<harness>/source/src_…`).
+  "knowledge",
+  "source",
 ] as const);
 
 /**
@@ -231,6 +238,12 @@ export const TITLE_TEMPLATES = deepFreeze([
   "delegation-alert.rollback-failed",
   "delegation-alert.suspended",
   "delegation-alert.ending",
+  // Two things a harness knows that disagree, or two project sources that do. What they are
+  // about and what they say are content, so a param holds neither.
+  "source-conflict.knowledge",
+  "source-conflict.dated-sources",
+  "why.sources-disagree",
+  "why.newer-source-disagrees",
 ] as const);
 
 export type TitleTemplate = (typeof TITLE_TEMPLATES)[number];
@@ -261,6 +274,7 @@ export const ATTENTION_CHOICE_ROWS = deepFreeze([
   { kind: "quality-adoption", choice: "adopt", does: "open" },
   { kind: "decision", choice: "grant", does: "decide" },
   { kind: "decision", choice: "deny", does: "decide" },
+  { kind: "decision", choice: "review", does: "open" },
   { kind: "checkpoint", choice: "approve", does: "decide" },
   { kind: "checkpoint", choice: "reject", does: "decide" },
   { kind: "deploy-approval", choice: "approve", does: "decide" },
@@ -298,6 +312,10 @@ export const ATTENTION_CHOICE_ROWS = deepFreeze([
   { kind: "delegation-alert", choice: "inspect", does: "open" },
   { kind: "delegation-alert", choice: "resume", does: "open" },
   { kind: "delegation-alert", choice: "turn-off", does: "open" },
+  { kind: "source-conflict", choice: "prefer-a", does: "act" },
+  { kind: "source-conflict", choice: "prefer-b", does: "act" },
+  { kind: "source-conflict", choice: "keep-both", does: "act" },
+  { kind: "source-conflict", choice: "later", does: "act" },
 ] as const);
 
 /** Every choice id, once, in the order the rows list them. */

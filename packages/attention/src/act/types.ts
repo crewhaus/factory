@@ -11,6 +11,7 @@ import type {
   AttentionState,
   DeployQuorumSubject,
   ErrorCode,
+  ReceiptEffect,
   ReceiptVia,
 } from "@crewhaus/control-contract";
 import type { ApproverRead } from "@crewhaus/control-records";
@@ -40,6 +41,8 @@ export type ActDone = {
   readonly detail?: string;
   /** The job it queued. */
   readonly job?: string;
+  /** What it changed elsewhere, for the command's receipt. */
+  readonly effects?: readonly ReceiptEffect[];
 };
 
 export type ActAnswer = ActDone | ActRefusal;
@@ -54,10 +57,27 @@ export type ReviewAnswer =
   | { readonly outcome: "not-found" }
   | { readonly outcome: "rejected"; readonly reason: string };
 
-/** A thing a head starts on an item's behalf (a job, a build), or why it did not. */
+/** A thing a head does on an item's behalf (a job, a build, a write), or why it did not. */
 export type StartAnswer =
-  | { readonly ok: true; readonly job?: string; readonly detail?: string }
+  | {
+      readonly ok: true;
+      readonly job?: string;
+      readonly detail?: string;
+      readonly effects?: readonly ReceiptEffect[];
+    }
   | ActRefusal;
+
+/** One side of two things a harness knows that disagree, kept over the other. */
+export type PreferRequest = {
+  readonly dir: string;
+  /** The conflict as the item names it: its revision, and the two sides in order. */
+  readonly conflict: { readonly rev: string; readonly a: string; readonly b: string };
+  readonly side: "a" | "b";
+  /** Who chose, as a stored actor. */
+  readonly by: string;
+  readonly via: ReceiptVia;
+  readonly cmd?: string;
+};
 
 export type ActDeps = {
   readonly decisions: Decisions;
@@ -97,6 +117,12 @@ export type ActDeps = {
     readonly subject: DeployQuorumSubject;
     readonly cmd?: string;
   }) => Promise<StartAnswer>;
+  /**
+   * Set one side of a conflict in what a harness knows aside, in the store that holds it.
+   * Refuses, with nothing written, when the conflict is not there as the item names it.
+   * Absent: this head changes no store.
+   */
+  readonly preferSource?: (request: PreferRequest) => Promise<StartAnswer>;
   /**
    * Where Home keeps who its members are, and the harness as those records name it. Absent:
    * nobody can be assigned anything here.

@@ -5948,7 +5948,13 @@ describe("the release notes name the spec edits Home refuses for a hidden value'
       expect(stop).toBeGreaterThan(at);
       return source.slice(at, stop);
     };
-    const commit = bodyOf("export async function commitHomeEdits(", "\n}\n");
+    // Edits and a whole text are one commit, and it is the only one in the file.
+    const commit = bodyOf("async function commitHomeChange(", "\n}\n");
+    expect(source.split("await commitSpec(")).toHaveLength(2);
+    expect(commit).toContain("await commitSpec(");
+    expect(bodyOf("export async function commitHomeEdits(", "\n}\n")).toContain(
+      "return await commitHomeChange(ctx, file, {",
+    );
     const preview = bodyOf("export async function previewHomeEdits(", "\n}\n");
     expect(commit).toContain("placeholderRefusal(before, yamlText)");
     expect(preview.split("placeholderPreview(before, edits, preview)")).toHaveLength(3);
@@ -7192,6 +7198,28 @@ describe("the permission rule-order check does a bounded amount of work", () => 
     );
     expect(bullets.length).toBe(1);
   }, 20_000); // 1,200 rules: CI runners are slower on allocation-heavy work
+
+  test("a deny on an MCP tool is compared with the allows above it in both spellings, and a bullet says so", () => {
+    for (const [above, below] of [
+      ["github__*", "mcp__github__delete_repo"],
+      ["mcp__github__*", "github__delete_repo"],
+    ] as const) {
+      const yaml = `${ABSENT_CORPUS.cli}mcp_servers:\n  github: { transport: stdio, command: github-mcp }\npermissions:\n  rules:\n    - { type: alwaysAllow, pattern: "${above}" }\n    - { type: alwaysDeny, pattern: ${below} }\n`;
+      const warnings = compile(yaml, { applyIrPasses: true, readme: false }).warnings.filter(
+        (w) => w.path === "permissions.rules",
+      );
+      expect(warnings.map((w) => w.code)).toEqual(["permission-rule"]);
+      expect(warnings[0]?.message).toContain(`"alwaysAllow ${above}"`);
+    }
+    const bullets = defaultOnBullets(changelog, LATER_HEADINGS).filter(
+      (b) =>
+        b.includes("`mcp__<server>__<tool>`") &&
+        b.includes("`<server>__<tool>`") &&
+        b.includes("`permission-rule` warning") &&
+        b.includes("`crewhaus compile --strict`"),
+    );
+    expect(bullets.length).toBe(1);
+  });
 });
 
 describe("0.9.0 — spend is never a guessed $0", () => {
@@ -7454,6 +7482,60 @@ describe("the permission rule checks do a bounded amount of work", () => {
     );
     expect(bullets.length).toBe(1);
   }, 20_000); // the whole bound's matching: slow on CI runners
+
+  test("a permission audit past its bound marks the tools it did not decide, and a bullet says so", async () => {
+    const { auditPermissions } = await import("../packages/tool-crewhaus/src/lib/permissions");
+    const audit = (coverageBudget?: { steps: number }) =>
+      auditPermissions({
+        tools: ["Read", "Write"],
+        mode: "default",
+        askMode: "pause",
+        rules: [{ type: "alwaysAllow", pattern: "Read" }],
+        ...(coverageBudget !== undefined ? { coverageBudget } : {}),
+      });
+    const marks = (result: ReturnType<typeof audit>) => ({
+      unverified: result.tools.filter((t) => t.unverified === true).map((t) => t.tool),
+      stops: result.findings.filter((f) => f.tool === "<every tool>").length,
+    });
+    expect(marks(audit())).toEqual({ unverified: [], stops: 0 });
+    // Enough steps for the first tool, and none for the second.
+    expect(marks(audit({ steps: 10 }))).toEqual({ unverified: ["Write"], stops: 1 });
+    const bullets = defaultOnBullets(changelog, LATER_HEADINGS).filter(
+      (b) =>
+        b.includes("`PermissionAudit`") && b.includes("`unverified`") && b.includes("<every tool>"),
+    );
+    expect(bullets.length).toBe(1);
+  });
+
+  test("a deny on a path reads each name's plain form where the file system ignores letter case, and a bullet says so", async () => {
+    const { compilePattern, matchesPattern } = await import(
+      "../packages/tool-permission-matcher/src/index"
+    );
+    const spellings = ["AGENTS.md.", "AGENTS.md::$DATA"];
+    for (const spelling of spellings) {
+      const fires = (caseInsensitive: boolean) =>
+        matchesPattern(
+          compilePattern("Write(AGENTS.md)"),
+          "Write",
+          {},
+          {
+            polarity: "restrict",
+            operativeValues: [
+              {
+                kind: "path",
+                canonical: [spelling],
+                ...(caseInsensitive ? { caseInsensitive } : {}),
+              },
+            ],
+          },
+        );
+      expect([spelling, fires(true), fires(false)]).toEqual([spelling, true, false]);
+    }
+    const bullets = defaultOnBullets(changelog, LATER_HEADINGS).filter(
+      (b) => b.includes("plain form") && spellings.every((s) => b.includes(`\`${s}\``)),
+    );
+    expect(bullets.length).toBe(1);
+  });
 });
 
 describe("the release notes name the agreement's default-on changes", () => {
@@ -7993,5 +8075,100 @@ describe("the release notes name what a delegated merge protects", () => {
     expect(bullet).not.toBe("");
     expect(bullet).toContain("`package.json`");
     expect(bullet).toContain("case-insensitive");
+  });
+});
+
+describe("the release notes name what Home reads from Thredz", () => {
+  test("names are read on a timer unless it is turned off, with the harness's own key, and a bullet says so", async () => {
+    const { HOME_KNOWLEDGE } = await import("../packages/hangar-server/src/v1/knowledge");
+    const { openSettingsStore } = await import("../packages/hangar-server/src/settings");
+    const { NAMES_EVERY_MS, NAMES_MAX } = await import(
+      "../packages/hangar-server/src/thredz-index"
+    );
+    const { thredzIdentities } = await import("../packages/hangar-server/src/thredz");
+    expect(HOME_KNOWLEDGE.sweeps?.map((sweep) => sweep.name)).toContain("knowledge-thredz-names");
+    const root = mkdtempSync(join(tmpdir(), "default-on-thredz-"));
+    try {
+      // Absent is on: the setting exists only to turn it off.
+      expect(openSettingsStore(root).get().knowledge).toBeUndefined();
+      writeFileSync(
+        join(root, "crewhaus.yaml"),
+        "name: h\ntarget: cli\nthredz:\n  api_key: $NAMED_VALUE\n",
+      );
+      const usable = () => {
+        const found = thredzIdentities({ contain: (segments) => join(root, ...segments) });
+        return found.declared && found.identities.map(({ session }) => session !== null);
+      };
+      expect(usable()).toEqual([false]);
+      writeFileSync(join(root, ".env"), "NAMED_VALUE=not-a-credential\n");
+      expect(usable()).toEqual([true]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("names from a harness's Thredz workspace"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("On a timer");
+    expect(bullet).toContain(`at most ${NAMES_MAX} names per key`);
+    expect(bullet).toContain(`every ${NAMES_EVERY_MS / 60_000} minutes`);
+    expect(bullet).toContain("the harness's own `.env`");
+    expect(bullet).toContain("`knowledge.thredz.index`");
+    expect(bullet).toContain("`enabled: false`");
+  });
+
+  test("a harness's Thredz pages use the key in its own env files, over https or on this computer, and a bullet says so", async () => {
+    const { ANSWER_MAX_BYTES, resolveHarnessSession } = await import(
+      "../packages/hangar-server/src/thredz"
+    );
+    const root = mkdtempSync(join(tmpdir(), "default-on-thredz-pages-"));
+    try {
+      const usable = (address: string): boolean => {
+        writeFileSync(
+          join(root, "crewhaus.yaml"),
+          `name: h\ntarget: cli\nthredz:\n  api_key: $NAMED_VALUE\n  base_url: ${address}\n`,
+        );
+        const ctx = { contain: (segments: readonly string[]) => join(root, ...segments) };
+        return resolveHarnessSession(ctx).session !== null;
+      };
+      const secure = "https://thredz.example.invalid/api";
+      writeFileSync(join(root, ".env.development"), "NAMED_VALUE=not-a-credential\n");
+      expect(usable(secure)).toBe(false);
+      for (const name of [".env", ".env.local"]) {
+        writeFileSync(join(root, name), "NAMED_VALUE=not-a-credential\n");
+        expect(usable(secure)).toBe(true);
+        expect(usable("http://thredz.example.invalid/api")).toBe(false);
+        rmSync(join(root, name));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A harness's Thredz pages in Home use the key"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "in that harness's own `.env` file",
+      "only over https or to this computer",
+      "tasks in the Work view",
+      "add it to the harness's `.env` or `.env.local`",
+      "the environment Home runs in",
+      "`manager.envFiles`",
+      "`.env.development`",
+      "a `.env` or `.env.local` that is a link",
+      "make `.env.local` a plain file, or remove it",
+      "needs an https `thredz.base_url`",
+      "`NO_PROXY`, and in `no_proxy` if that is set",
+      "No redirect is followed",
+      "`thredz.base_url` has to be the final address",
+      "so does `CREWHAUS_THREDZ_BASE`",
+      `up to ${ANSWER_MAX_BYTES / (1024 * 1024)} MiB`,
+    ]) {
+      expect(bullet).toContain(named);
+    }
   });
 });

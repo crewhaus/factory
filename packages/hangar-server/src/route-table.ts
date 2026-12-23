@@ -89,8 +89,9 @@ function read(
   path: string,
   permission: string,
   qualifiers: readonly Qualifier[] = [],
+  cliTwin: RouteRow["cliTwin"] = null,
 ): RouteRow {
-  return { key, method: "GET", path, permission, qualifiers, receipt: "none", cliTwin: null };
+  return { key, method: "GET", path, permission, qualifiers, receipt: "none", cliTwin };
 }
 
 /** A read a scoped token may make: the act it needs, and the run it reads, by `:runId`. */
@@ -191,6 +192,28 @@ export const OFF_MAP_OUTSIDE_API: readonly {
     permission: "public",
     note: "a single-use nonce redirects to the console",
   },
+  {
+    method: "GET",
+    path: "/pane/:nonce",
+    permission: "public",
+    note: "a plugin pane's document, once",
+  },
+  { method: "GET", path: "/invite", permission: "public", note: "the console, for an invite" },
+  ...(
+    [
+      ["form/:nonce", "posts a new app's manifest to GitHub"],
+      ["go/:nonce", "sends the browser to GitHub"],
+      ["manifest", "GitHub sends the browser back with a new app's code"],
+      ["setup", "GitHub sends the browser back from an installation"],
+      ["user", "GitHub sends the browser back from signing in"],
+    ] as const
+  ).map(([path, note]) => ({
+    method: "GET" as const,
+    path: `/oauth/github/${path}`,
+    permission: "public" as const,
+    // Outside one, each answers a page and changes nothing.
+    note: `${note}; acts only on a single-use flow, in the browser that started it`,
+  })),
 ];
 
 export const ROUTE_TABLE: readonly RouteRow[] = [
@@ -357,7 +380,9 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
   write("specPropose", "harness", "POST", "/api/h/:id/spec/propose", "h.spec.edit", {
     dispatch: "job",
   }),
-  read("specDraft", "/api/h/:id/spec/drafts/:draft", "h.read.content"),
+  read("specDraft", "/api/h/:id/spec/drafts/:draft", "h.read.content", [], {
+    argv: ["spec", "drafts", "{draft}", "--harness", "{hrn}"],
+  }),
   read("wizardTemplates", "/api/builders/templates", "h.read"),
   write("wizardCreate", "workspace", "POST", "/api/builders/spec", "home.registry.manage"),
   read("mcpCatalog", "/api/builders/mcp-catalog", "h.read"),

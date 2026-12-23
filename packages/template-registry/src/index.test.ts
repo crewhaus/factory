@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -39,6 +39,16 @@ describe("Canonical JSON + signing (T1)", () => {
     const manifest: TemplateManifest = { ...baseManifest, publicKey, signature: sig };
     const result = verifyManifest(manifest, { publicKeys: [publicKey] });
     expect(result.ok).toBe(true);
+  });
+
+  test("a trusted key is the same key however its file is spaced", () => {
+    const { privateKey, publicKey } = generateSigningKeypair();
+    const sig = signManifest({ ...baseManifest, publicKey }, privateKey);
+    const manifest: TemplateManifest = { ...baseManifest, publicKey, signature: sig };
+    const spaced = `${publicKey.trim().replaceAll("\n", "\r\n")}\r\n\r\n`;
+    expect(verifyManifest(manifest, { publicKeys: [spaced] }).ok).toBe(true);
+    const other = generateSigningKeypair().publicKey;
+    expect(verifyManifest(manifest, { publicKeys: [other, "not a key"] }).ok).toBe(false);
   });
 
   test("verifyManifest rejects tampered yaml", () => {
@@ -418,6 +428,18 @@ describe("verifyingRegistry — T8 supply-chain check", () => {
       trustRoot: { publicKeys: [b.publicKey] }, // trust a different key only
     });
     await expect(verifying.fetch("hello-cli-template")).rejects.toThrow(/not in trust root/);
+  });
+
+  test("fetch refuses a signed manifest that is another template", async () => {
+    const { privateKey, publicKey } = generateSigningKeypair();
+    const body = { ...baseManifest, publicKey };
+    const local = new LocalRegistrySource({ rootDir: tmp });
+    local.put({ ...body, signature: signManifest(body, privateKey) });
+    renameSync(join(tmp, "hello-cli-template.json"), join(tmp, "asked-for.json"));
+    const verifying = verifyingRegistry({ source: local, trustRoot: { publicKeys: [publicKey] } });
+    await expect(verifying.fetch("asked-for")).rejects.toThrow(
+      "The registry answered hello-cli-template for asked-for. Nothing was written.",
+    );
   });
 
   test("id annotates the wrapped source", async () => {

@@ -85,9 +85,10 @@ import {
   runLedgerOff,
 } from "./run-rows";
 import {
-  acquireStartLock,
   appendRunLedger,
+  claimStartLock,
   clearRunfile,
+  dropStartLock,
   ensureRunDir,
   newRunId,
   patchRunLedger,
@@ -95,15 +96,14 @@ import {
   readRetentionPolicy,
   readRunLedger,
   readRunfile,
-  readStartLock,
   readSupervisionRecord,
   recentRuns,
-  releaseStartLock,
   runCursorPath,
   runEventsPath,
   runLogPath,
   runPumpLockPath,
   runfileExists,
+  sameStartLock,
   startLockIsStale,
   writeRunfile,
   writeSupervisionRecord,
@@ -416,7 +416,7 @@ export type HarnessSupervisor = {
   pumpNow(): void;
   subscribe(listener: (event: SupervisorEvent) => void): () => void;
   /** Resolves when no restart is scheduled, no start is in flight and no
-   *  run record is still being written. */
+   *  run or operator record is still being written. */
   idle(): Promise<void>;
   /** Release timers and listeners without touching the child. */
   close(): void;
@@ -511,6 +511,10 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   let operatorStop = false;
   let forcedStopInFlight = false;
   let starting = false;
+  /** The removal of the last start's claim. On Windows it can outlast the start. */
+  let slotDrop: Promise<void> | undefined;
+  /** That claim, when it could not be removed: this manager's own, held by no start. */
+  let leftover: StartLock | undefined;
   let closed = false;
   let lastRunFailed: Record<string, unknown> | undefined;
   // Default to a scrubber over the harness's own `.env` chain so even an
@@ -529,6 +533,8 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   let rowsOff = false;
   /** Run-record writes in flight: `idle()` waits for them. */
   const rowWork = new Set<Promise<void>>();
+  /** Operator-record writes in flight: `idle()` waits for them too. */
+  let recording = 0;
 
   /** A port of 0 means "kernel, pick one" — not-known-yet, never reachable. */
   const knownPort = (port: number | undefined): number | undefined =>
@@ -598,7 +604,13 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   };
 
   const settleIfIdle = (): void => {
-    if (!starting && restartTimer === undefined && rowWork.size === 0) {
+    if (
+      !starting &&
+      slotDrop === undefined &&
+      restartTimer === undefined &&
+      rowWork.size === 0 &&
+      recording === 0
+    ) {
       for (const w of idleWaiters.splice(0)) w();
     }
   };
@@ -1073,21 +1085,37 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    * window that matters — the one that spans preflight. `O_EXCL` create is
    * atomic, so exactly one starter wins; an abandoned lock (its manager was
    * killed, or its pid was recycled, or it is simply older than any start
-   * can take) is broken and retaken once.
+   * can take) is broken and retaken once. The claim this start holds, or undefined.
+   * One this manager's own last start is still removing is waited for first.
    */
-  const claimStartSlot = (): boolean => {
+  const claimStartSlot = async (): Promise<StartLock | undefined> => {
+    await slotDrop;
     const observedStart = options.ops.startTimeMs(ownerPid);
     const lock: StartLock = {
       pid: ownerPid,
       ...(observedStart !== undefined ? { pidStartTimeMs: observedStart } : {}),
       at: clock.now(),
     };
-    if (acquireStartLock(options.harnessDir, lock)) return true;
-    if (!startLockIsStale(readStartLock(options.harnessDir), options.ops, clock.now())) {
-      return false;
-    }
-    releaseStartLock(options.harnessDir);
-    return acquireStartLock(options.harnessDir, lock);
+    const claimed = await claimStartLock(
+      options.harnessDir,
+      lock,
+      (found) =>
+        sameStartLock(found, leftover) || startLockIsStale(found, options.ops, clock.now()),
+    );
+    return claimed ? lock : undefined;
+  };
+
+  /**
+   * Remove the claim of a start that is over. The first try is made at once. On Windows a
+   * refused one goes on after the start has answered: a daemon that crashes meanwhile must
+   * find its restart allowed.
+   */
+  const dropStartSlot = (held: StartLock): void => {
+    slotDrop = dropStartLock(options.harnessDir, held).then((gone) => {
+      leftover = gone ? undefined : held;
+      slotDrop = undefined;
+      settleIfIdle();
+    });
   };
 
   /**
@@ -1163,9 +1191,33 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     return { ok: false, reason: "build-not-active", message };
   };
 
+  /**
+   * One start, and for a person's start of a daemon the record that it should be running.
+   * The record waits on a lock, so the start is over before it: a daemon that crashes
+   * meanwhile must find its restart allowed.
+   */
   const start = async (
     gateOptions: GateOptions = {},
     internal: { readonly automatic?: boolean } = {},
+  ): Promise<StartResult> => {
+    const record: { desired?: ReturnType<typeof recordDesired> } = {};
+    const result = await launch(gateOptions, internal, () => {
+      // A person started this daemon: after a reboot it should come back.
+      if (internal.automatic !== true) record.desired = recordDesired("running");
+    });
+    const desired = await record.desired;
+    return result.ok && desired !== undefined ? { ...result, desired } : result;
+  };
+
+  /**
+   * The start itself. `starting` refuses every other start, a crashed daemon's restart
+   * included, so nothing after the spawn may be awaited here. `daemonUp` is called, and
+   * not waited for, once a daemon runs.
+   */
+  const launch = async (
+    gateOptions: GateOptions,
+    internal: { readonly automatic?: boolean },
+    daemonUp: () => void,
   ): Promise<StartResult> => {
     if (closed) {
       return {
@@ -1208,7 +1260,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     // unreachable.
     if (internal.automatic !== true) window.reset();
     starting = true;
-    let heldLock = false;
+    let heldLock: StartLock | undefined;
     try {
       let plan: SpawnPlan;
       try {
@@ -1225,10 +1277,10 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // daemon that nothing could stop and that answered every inbound
       // message twice.
       if (plan.kind === "daemon") {
-        if (!claimStartSlot()) {
+        heldLock = await claimStartSlot();
+        if (heldLock === undefined) {
           return { ok: false, reason: "already-running" };
         }
-        heldLock = true;
 
         // Singleton guard: a verified-live runfile means the daemon is
         // already up, whoever started it. The argv is deliberately NOT part
@@ -1498,18 +1550,13 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         // for the exit of the run it was made against, not the next one.
         operatorStop = false;
         setState("running");
-        // A person started this daemon: after a reboot it should come back.
-        const desired =
-          internal.automatic !== true && plan.kind === "daemon"
-            ? await recordDesired("running")
-            : undefined;
+        if (plan.kind === "daemon") daemonUp();
         return {
           ok: true,
           runId: id,
           pid,
           ...(currentRoot !== undefined ? { root: currentRoot } : {}),
           ...(prepared.length > 0 ? { prepared } : {}),
-          ...(desired !== undefined ? { desired } : {}),
         };
       } catch (err) {
         return abandonStart(id, child, ledgerOpened, err);
@@ -1517,7 +1564,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     } finally {
       // The claim is released on EVERY path out — refusal, preflight block,
       // spawn failure, success (the runfile is the claim from here on).
-      if (heldLock) releaseStartLock(options.harnessDir);
+      if (heldLock !== undefined) dropStartSlot(heldLock);
       starting = false;
       settleIfIdle();
     }
@@ -1533,10 +1580,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     const seam = options.recordDesired;
     if (seam === undefined) return undefined;
     let ok = false;
+    recording += 1;
     try {
       ok = (await seam(desired)).ok === true;
     } catch {
       ok = false;
+    } finally {
+      recording -= 1;
+      settleIfIdle();
     }
     if (!ok) {
       warn(

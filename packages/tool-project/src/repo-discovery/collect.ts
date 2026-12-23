@@ -40,7 +40,7 @@ import type { CloneReader, CommitSubject, GitPort } from "@crewhaus/tool-work/wo
 import { secretIn } from "@crewhaus/tool-work/workspace";
 import { turn, withinSignal } from "./deadline";
 import { sameFolder } from "./identity";
-import { registerProjectReaders } from "./parsers";
+import { PROJECT_PARSERS } from "./parsers";
 import {
   DOCUMENT_CAPS,
   type DocumentCaps,
@@ -267,6 +267,30 @@ export async function sourceOf(
       : { ...where, ...(base.rule !== undefined ? { rule: base.rule } : {}) },
     excerpt,
   };
+}
+
+/**
+ * One source's text through the same screen every collected source meets: left out when it
+ * holds a credential's shape, else each chunk classified at `source` and then all of them
+ * side by side, and stored as the redaction notice when any check finds instructions. The
+ * entry point for text discovery did not read itself (a fetched page, say).
+ */
+export function collectText(
+  base: {
+    readonly kind: ProjectSourceKind;
+    readonly binding?: string;
+    readonly ref: string;
+    readonly title: string;
+  },
+  text: string,
+  policy: CollectPolicy = {},
+): Promise<{ readonly entry: ManifestEntry; readonly excerpt?: Excerpt }> {
+  return sourceOf(
+    base,
+    text,
+    { chunkChars: lowered(REPOSITORY_CAPS, policy.caps).chunkChars },
+    policy,
+  );
 }
 
 export function omission(
@@ -968,7 +992,7 @@ export async function collectIssues(
 
 /**
  * Read uploaded documents under `root`, in the order given, within the upload caps: PDF,
- * DOCX and calendar text through tool-docs' readers (registered the first time this runs),
+ * DOCX and calendar text through tool-docs' readers (discovery's own table, never registered),
  * and the plain text formats. An encrypted, oversized or unsupported file is left out with
  * its reason, and a file past a cap is never opened.
  */
@@ -978,7 +1002,6 @@ export async function collectDocuments(
     readonly read?: typeof readDocument;
   } = {},
 ): Promise<Collected> {
-  registerProjectReaders();
   const caps = lowered(DOCUMENT_CAPS, policy.documentCaps);
   const chunkChars = lowered(REPOSITORY_CAPS, policy.caps).chunkChars;
   const read = policy.read ?? readDocument;
@@ -1034,7 +1057,7 @@ export async function collectDocuments(
     }
     count += 1;
     total += size;
-    const doc = await read(root, ref, { maxBytes: caps.fileBytes });
+    const doc = await read(root, ref, { maxBytes: caps.fileBytes, parsers: PROJECT_PARSERS });
     if (!doc.ok) {
       const reason: ProjectOmissionReason =
         doc.code === "unsupported"

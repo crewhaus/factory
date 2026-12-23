@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
-import { purgeSummaries, summariesOf } from "./erasure";
+import { purgeSummaries, summariesHeld } from "./erasure";
 import { SESSIONS_INDEX_DIRNAME, summarizeSessionIntoIndex } from "./index";
 
 let dir: string;
@@ -51,13 +52,16 @@ describe("purgeSummaries", () => {
   test("removes the named summaries and leaves the rest, and the session logs", async () => {
     summarize(A);
     summarize(B);
-    expect(summariesOf(dir, [A, B, "sess_00000000000000cc", "../x"])).toEqual([A, B]);
+    expect(summariesHeld(dir, [A, B, "sess_00000000000000cc", "../x"])).toEqual({
+      ids: [A, B],
+      unread: 0,
+    });
     expect(await purgeSummaries(dir, [A], grantFor([A]))).toBe(1);
     expect(readdirSync(index())).toEqual([`${B}.json`]);
     expect(existsSync(join(dir, `${A}.jsonl`))).toBe(true);
     // Again: nothing there.
     expect(await purgeSummaries(dir, [A], grantFor([A]))).toBe(0);
-    expect(summariesOf(dir, [A])).toEqual([]);
+    expect(summariesHeld(dir, [A])).toEqual({ ids: [], unread: 0 });
   });
 
   test("refuses another root or store, a session the grant does not name, and what is not a session", async () => {
@@ -79,6 +83,23 @@ describe("purgeSummaries", () => {
     } finally {
       rmSync(other, { recursive: true, force: true });
     }
+  });
+
+  test("what is behind a link is counted as not looked in, never as none", () => {
+    expect(summariesHeld(dir, [A])).toEqual({ ids: [], unread: 0 });
+    summarize(A);
+    summarize(B);
+    const kept = join(dir, "kept.json");
+    renameSync(index(`${A}.json`), kept);
+    symlinkSync(kept, index(`${A}.json`));
+    expect(summariesHeld(dir, [A, B])).toEqual({ ids: [B], unread: 1 });
+    // A link that leads nowhere now may lead somewhere again.
+    rmSync(kept);
+    expect(summariesHeld(dir, [A, B])).toEqual({ ids: [B], unread: 1 });
+    renameSync(index(), join(dir, "elsewhere"));
+    symlinkSync(join(dir, "elsewhere"), index());
+    expect(summariesHeld(dir, [A, B])).toEqual({ ids: [], unread: 1 });
+    expect(summariesHeld(dir, [])).toEqual({ ids: [], unread: 0 });
   });
 
   test("an index directory that leads out is refused; a link at a summary is removed, never what it names", async () => {

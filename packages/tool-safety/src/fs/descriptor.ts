@@ -31,8 +31,8 @@ import { isWithin } from "./resolve";
  * A file with more than one name (a hard link) has no single path. Linux
  * names the one it was opened by; macOS answers with whichever it last
  * looked up, which can be another of its names, in another directory. A
- * check that does not need the path (appendContained's hard-link refusal)
- * is made before it.
+ * check that does not need the path (the hard-link refusal of
+ * appendContained and openForRead) is made before it.
  *
  * Where the descriptor cannot be asked (Windows, a Linux without `/proc`),
  * the fallback re-checks the identity of every directory on the path after
@@ -82,12 +82,11 @@ function sameFile(p: string, fd: number): boolean {
   }
 }
 
+/** Which directory a path led to: its physical path, device and inode, each exact. */
+export type DirIdentity = { readonly real: string; readonly dev: bigint; readonly ino: bigint };
+
 /** Identity of each directory from the root down to `dir`, as the path leads now. */
-export type DirChain = ReadonlyArray<{
-  readonly real: string;
-  readonly dev: number;
-  readonly ino: number;
-}>;
+export type DirChain = readonly DirIdentity[];
 
 /**
  * Record the directories from `rootPhysical` down to `dir`: every one must
@@ -95,7 +94,7 @@ export type DirChain = ReadonlyArray<{
  */
 export function recordChain(rootPhysical: string, dir: string): DirChain | undefined {
   if (!isWithin(rootPhysical, dir)) return undefined;
-  const out: Array<{ real: string; dev: number; ino: number }> = [];
+  const out: DirIdentity[] = [];
   let cur = rootPhysical;
   const rest = path
     .relative(rootPhysical, dir)
@@ -104,7 +103,7 @@ export function recordChain(rootPhysical: string, dir: string): DirChain | undef
   for (let i = 0; i <= rest.length; i++) {
     if (i > 0) cur = path.join(cur, rest[i - 1] as string);
     try {
-      const st = lstatSync(cur);
+      const st = lstatSync(cur, { bigint: true });
       if (!st.isDirectory()) return undefined;
       out.push({ real: cur, dev: st.dev, ino: st.ino });
     } catch {
@@ -118,7 +117,7 @@ export function recordChain(rootPhysical: string, dir: string): DirChain | undef
 export function chainUnchanged(chain: DirChain): boolean {
   for (const dir of chain) {
     try {
-      const st = lstatSync(dir.real);
+      const st = lstatSync(dir.real, { bigint: true });
       if (!st.isDirectory() || st.dev !== dir.dev || st.ino !== dir.ino) return false;
     } catch {
       return false;

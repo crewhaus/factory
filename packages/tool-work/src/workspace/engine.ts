@@ -113,6 +113,7 @@ import {
   type CredentialPurpose,
   connectionCredential,
   connectionCredentialEnvs,
+  harnessHangarRoot,
   managedCloneProblem,
 } from "./reader";
 import {
@@ -238,6 +239,11 @@ export type EngineDeps = {
   readonly provider?: CredentialProvider;
   /** The harness's own environment. Home passes the files the harness is started with. */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Home's root, whose connection log decides whether a binding still stands. Home and the
+   * CLI pass theirs; by default it is the Home that `env` names and that lists this harness.
+   */
+  readonly hangarRoot?: string;
   /** What runs a check; the configured sandbox by default, `null` for none. */
   readonly checkRunner?: CheckRunner | null;
   readonly classify?: Classify;
@@ -695,7 +701,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   /**
    * The credential a binding is reached with: the variable the harness's binding file names
    * for it when that binding is the same repository's and its scope allows the step, else
-   * the one the build's bindings name, read from the harness's environment.
+   * the one the build's bindings name, read from the harness's environment, each only for its
+   * own servers ({@link connectionCredential}).
    */
   function defaultProvider(
     name: string,
@@ -703,9 +710,16 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     purpose: CredentialPurpose,
   ): CredentialProvider {
     const b = deps.bindings();
-    const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
-    const chosen = connectionCredential(harnessDir, name, { tokenEnv, env, repo, purpose });
-    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
+    const build = b !== undefined && "repositories" in b ? b : undefined;
+    const hangarRoot = deps.hangarRoot ?? harnessHangarRoot(harnessDir, env);
+    const chosen = connectionCredential(harnessDir, name, {
+      build,
+      env,
+      repo,
+      purpose,
+      ...(hangarRoot !== undefined ? { hangarRoot } : {}),
+    });
+    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== build?.tokenEnv) {
       credentialEnvs.add(chosen.credentialEnv);
     }
     return chosen.provider;
@@ -735,7 +749,11 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       });
     }
     const provider = deps.provider ?? defaultProvider(binding.name, binding.repo, purpose);
-    const credential = await provider({ origin: apiOrigin.origin, repo: binding.repo });
+    // One token goes to both origins, so it is asked for with both.
+    const credential = await provider({
+      origins: [apiOrigin.origin, gitOrigin.origin],
+      repo: binding.repo,
+    });
     if (!credential.ok) return refuse(credential.code, credential.message);
     return {
       origin: gitOrigin.origin,

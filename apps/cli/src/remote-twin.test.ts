@@ -8,8 +8,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { authorize, loadAccessSnapshot, openDeviceRequests } from "@crewhaus/access-control";
 import {
   type CliTwin,
+  EXIT_FOR_ERROR,
   OPERATIONS,
   PROTOCOL_ID,
   attIdFromDigest,
@@ -21,24 +23,39 @@ import {
 import { buildPath } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { commandsLedgerOf } from "@crewhaus/control-service";
+import { OUTCOMES } from "@crewhaus/creation-engine";
+import { refreshLeases } from "@crewhaus/github-app";
 import {
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
   qualityChangeArgv,
   runsResumeArgv,
 } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
+import {
+  REVOKE,
+  type TestHome,
+  interrupting,
+  seedHome,
+  timeOf,
+} from "../../../packages/github-app/src/test-helpers";
 import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
+import { fakeGitHub } from "../../../packages/service-fakes/src/index";
+import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runGithubCommand } from "./github-cmd";
 import { type SecretsStore, remoteStore } from "./remote-homes";
 import {
+  ON_HOMES_COMPUTER,
   REMOTE_UNSUPPORTED,
   SHARED_TWINS,
   matchingRows,
   remoteGuard,
   requestFor,
   runRemoteTwin,
+  twinUsage,
 } from "./remote-twin";
 
 function memorySecrets(): SecretsStore {
@@ -144,6 +161,112 @@ describe("a twinned verb with --server", () => {
       );
       expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(answer);
     }
+  });
+
+  test("what to do next and what went wrong are printed wherever Home's answer carries them", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const run = (body: unknown) =>
+      runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE], {
+        ...home,
+        fetch: fakeHome(() => Response.json(body)).fetch,
+      });
+    const line = "Paused new work; the daemon confirmed";
+    const next = "Run crewhaus repo bind app to finish.";
+    const problem = "GitHub refused a token (404).";
+    const done = await run(receiptBody("succeeded", { next }));
+    expect(done?.lines).toEqual([line, `Done (${CMD})`, `  ${next}`]);
+    const accepted = await run(receiptBody("accepted", { next }));
+    expect(accepted?.lines.slice(2)).toEqual([`  ${next}`]);
+    const failed = receiptBody("failed", { problem });
+    const outcome = { code: "unavailable", message: "It did not finish." };
+    const not = await run({ ...failed, receipt: { ...failed.receipt, outcome } });
+    expect(not?.exitCode).toBe(52);
+    expect(not?.lines).toEqual([line, `Not done (${CMD})`, "  It did not finish.", `  ${problem}`]);
+    // What a step left undone follows, done or not, and is said once.
+    const note = "GitHub did not confirm that app's token is over.";
+    const effects = [
+      { kind: "lease", status: "failed", note },
+      { kind: "lease", status: "failed", note: problem },
+      { kind: "lease", status: "done", note: "nothing to say" },
+    ];
+    for (const [state, head] of [
+      ["succeeded", "Done"],
+      ["failed", "Not done"],
+    ] as const) {
+      const left = receiptBody(state, { problem, next });
+      const said = await run({ ...left, receipt: { ...left.receipt, effects } });
+      expect(said?.lines).toEqual([
+        line,
+        `${head} (${CMD})`,
+        `  ${problem}`,
+        `  ${note}`,
+        `  ${next}`,
+      ]);
+    }
+    // What it did, in Home's words; what stands is named by the answer, and counted without it.
+    const did = "Took app out of this folder only.";
+    const stands = ["Another Home still has access as app.", "And one more."];
+    const counted = "1 record of GitHub access that may be this harness's still stands.";
+    for (const names of [true, false]) {
+      const left = receiptBody("succeeded", { did, ...(names ? { stands } : {}) });
+      const kept = [{ kind: "access", status: "failed", note: counted }, effects[0]];
+      const said = await run({ ...left, receipt: { ...left.receipt, effects: kept } });
+      const lines = names ? stands : [counted];
+      expect(said?.lines.slice(0, 3)).toEqual([line, did, `Done (${CMD})`]);
+      expect(said?.lines.slice(3).sort()).toEqual([...lines, note].map((l) => `  ${l}`).sort());
+    }
+    // Said once when the outcome is the same sentence.
+    const same = await run({
+      ...failed,
+      receipt: { ...failed.receipt, outcome: { code: "unavailable", message: problem } },
+    });
+    expect(same?.lines).toEqual([line, `Not done (${CMD})`, `  ${problem}`]);
+  });
+
+  test("github connect and install say the same against a Home elsewhere as they do here", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    for (const verb of ["connect", "install"]) {
+      const here = await runGithubCommand([verb], { env: home.env });
+      const there = await runRemoteTwin(["github", verb, "--server", FAKE], {
+        ...home,
+        fetch: fake.fetch,
+      });
+      expect(there?.lines).toEqual([...here.lines]);
+      expect(there?.lines.join("\n")).toContain("this version of Home does not have");
+      expect(there?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+    }
+    expect(fake.seen).toEqual([]);
+  });
+
+  test("a command only Home's computer may run says so, and suggests no call that would be refused", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    const con = mintId("con");
+    const argv = ["github", "disconnect", con, "--confirm", "CrewHaus for acme"];
+    const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+    const local = `crewhaus github disconnect ${con} --confirm ${shellWord("CrewHaus for acme")}`;
+    expect(local).not.toContain("--confirm CrewHaus for");
+    expect(out?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+    expect(out?.lines).toEqual([
+      `${local} has no remote form: it changes Home's settings, which is done on Home's computer.`,
+      `  On Home's computer: ${local}`,
+    ]);
+    // Without the app's name the usage is the form that runs, and offers no --server.
+    const bare = await runRemoteTwin(["github", "disconnect", con, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(bare?.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(bare?.lines.slice(1)).toEqual([
+      "  On Home's computer: crewhaus github disconnect <con> --confirm <appName>",
+    ]);
+    const sync = await runRemoteTwin(["github", "sync", "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(sync?.lines.slice(1)).toEqual(["  crewhaus github sync <con> --server <url>"]);
+    expect(fake.seen).toEqual([]);
   });
 
   test("the guard prints and exits, and the local verb never runs", async () => {
@@ -269,10 +392,121 @@ describe("what is refused before anything is sent", () => {
     const usage = await run(["daemon", "wake", HRN, "--server", FAKE]);
     expect(usage?.exitCode).toBe(55);
     expect(usage?.lines.join("\n")).toContain("crewhaus daemon wake <harness> --lane <lane>");
+    // A command that is missing a word is no command anywhere: its usage is the answer.
+    expect(usage?.lines.at(-1)).toContain("crewhaus daemon wake <harness> --lane <lane>");
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    for (const [argv, op, note] of [
+      [["create", "cleanup", crs], "creation.cleanup", "--yes removes what the setup made"],
+      [["create", "start", "--template", "cli"], "creation.start", ""],
+    ] as const) {
+      const got = await run([...argv, "--server", FAKE]);
+      const said = got?.lines.join("\n") ?? "";
+      expect([argv, got?.exitCode]).toEqual([argv, 55]);
+      expect(said).toContain(`  try: crewhaus api ${op} --server ${FAKE}`);
+      expect(said).toContain(`  On Home's computer: crewhaus ${argv.join(" ")}`);
+      expect(said).toContain(note);
+    }
     const unsupported = await run(["work", "add", "--harness", HRN, "--server", FAKE]);
     expect(unsupported?.exitCode).toBe(54);
     expect(unsupported?.lines.join("\n")).toContain(`crewhaus api work.create --server ${FAKE}`);
     expect(fake.seen).toEqual([]);
+  });
+
+  describe("a setup's command that has no remote form names only what works", () => {
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    const said = async (argv: readonly string[]) => {
+      const home = await signedIn(FAKE, TOKEN);
+      const fake = fakeHome(() => Response.json({}));
+      const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+      expect(fake.seen).toEqual([]);
+      const lines = out?.lines ?? [];
+      return {
+        exit: out?.exitCode,
+        first: lines[0],
+        api: lines.flatMap((l) => /^ {2}try: crewhaus api (\S+) --server/.exec(l)?.[1] ?? []),
+        here: lines.flatMap((l) => /^ {2}On Home's computer: (.*)$/.exec(l)?.[1] ?? []),
+        usage: lines.filter((l) => l.endsWith("--server <url>")),
+      };
+    };
+
+    for (const [argv, api, here] of [
+      [["create", "start", "--template", "cli"], ["creation.start"], true],
+      [["create", "cleanup", crs], ["creation.cleanup"], true],
+      [
+        ["create", "cleanup", crs, "--yes", "--only", "spec-file.0123456789abcdef"],
+        ["creation.cleanup"],
+        true,
+      ],
+      [["create", "agree", crs, "--check", "bun test"], ["creation.agreement.edit"], true],
+      [["create", "agree", crs, "--checks-on-this-computer"], ["creation.agreement.edit"], true],
+      [["create", "add", crs, "notes.md"], ["creation.sources.add", "creation.uploads.add"], true],
+      [["create", "add", crs], ["creation.sources.add", "creation.uploads.add"], false],
+      [["create", "model"], [], true],
+      [["create", "model", "set", "openai/gpt-5"], [], true],
+      [["create", "agree"], ["creation.agreement.edit"], false],
+      [["create", "agree", crs, "--chek", "bun test"], ["creation.agreement.edit"], false],
+      [["create", "start"], [], false],
+      [["create", "start", "--template"], [], false],
+      [["create", "start", "--template", "cli", "--outcome", "code.review"], [], false],
+      [["create", "cleanup"], [], false],
+      [["create", "cleanup", "nonsense"], [], false],
+      [["create", "generate"], [], false],
+      [["create", "answer", crs, "repo"], [], false],
+    ] as const) {
+      test(`${argv.join(" ").replace(crs, "<session>")}`, async () => {
+        const got = await said(argv);
+        expect([...got.api].sort()).toEqual([...api].sort());
+        const typed = ["crewhaus", ...argv].map((word) => shellWord(word)).join(" ");
+        expect(got.here).toEqual(here ? [typed] : []);
+        // A usage it names is one that runs there, and one with nowhere else to go has one.
+        for (const line of got.usage) expect(line).not.toContain("create agree");
+        if (api.length === 0 && !here) expect(got.usage.length).toBeGreaterThan(0);
+        expect(got.exit).toBe(got.usage.length > 0 ? 55 : 54);
+      });
+    }
+
+    test("a mistyped verb is not said to run on Home's computer", async () => {
+      expect((await said(["create", "generat", crs])).here).toEqual([]);
+    });
+
+    test("--dir is said to name a folder here, with the call that names one there", async () => {
+      for (const argv of [
+        ["create", "generate", crs, "--dir", "/srv/x"],
+        ["create", "start", "--outcome", "code.review", "--dir=/srv/x"],
+      ]) {
+        const got = await said(argv);
+        expect([got.exit, got.first]).toEqual([55, "--dir names a folder on this computer."]);
+        expect(got.api).toEqual(["creation.generate"]);
+        expect(got.here).toEqual([]);
+      }
+      const home = await signedIn(FAKE, TOKEN);
+      const out = await runRemoteTwin(
+        ["create", "generate", crs, "--dir", "/srv/x", "--server", FAKE],
+        home,
+      );
+      expect(out?.lines[1]).toContain("Leave it out and Home picks the folder");
+    });
+  });
+
+  test("no usage names a command that is itself refused", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const pairs = new Set(
+      OPERATIONS.flatMap((row) =>
+        Object.hasOwn(REMOTE_UNSUPPORTED, row.id) && row.cliTwin !== null
+          ? [`${row.cliTwin.argv[0]} ${row.cliTwin.argv[1]}`]
+          : [],
+      ),
+    );
+    expect(pairs.size).toBeGreaterThan(20);
+    for (const pair of pairs) {
+      const out = await runRemoteTwin([...pair.split(" "), "--nothing", "--server", FAKE], home);
+      const lines = out?.lines.join("\n") ?? "";
+      for (const row of OPERATIONS) {
+        if (row.cliTwin === null || !Object.hasOwn(REMOTE_UNSUPPORTED, row.id)) continue;
+        const usage = twinUsage(row.cliTwin as Parameters<typeof twinUsage>[0]);
+        expect(lines).not.toContain(`  ${usage} --server <url>`);
+      }
+    }
   });
 
   test("plain http with --allow-http, and loopback without it, are sent", async () => {
@@ -481,11 +715,19 @@ describe("every twin maps to exactly one request", () => {
     belowWi: mintId("wi"),
     workSource: "continuity-goal:goal-0001",
     con: mintId("con"),
+    appName: "CrewHaus for acme",
     src: mintId("src"),
     binding: "app",
     repoSlug: "acme/widgets",
     week: "2026-W48",
     sess: "sess_00000000000000a1",
+    crs: mintId("crs"),
+    csrc: mintId("csrc"),
+    draft: "20261201T090000Z-0a1b2c3d",
+    item: "wiki~support~-~billing-faq",
+    fact: "mem_0123456789abcdef",
+    lesson: "l0123456789abcdef",
+    stamp: "2026-11-07T10-20-30",
   };
   const SAMPLES = [
     {
@@ -511,6 +753,11 @@ describe("every twin maps to exactly one request", () => {
       lane: "heartbeat",
       wiRev: "4",
       sink: "in-app",
+      outcome: "maintain-project",
+      question: "cadence",
+      answer: "weekly",
+      folderName: "steward",
+      preset: "prepare",
     },
     {
       ...BASE,
@@ -535,6 +782,11 @@ describe("every twin maps to exactly one request", () => {
       lane: "schedule:discovery",
       wiRev: "12",
       sink: "email",
+      outcome: "something-else",
+      question: "reads-strangers",
+      answer: "yes",
+      folderName: "My harness",
+      preset: "observe",
     },
   ];
 
@@ -571,9 +823,43 @@ describe("every twin maps to exactly one request", () => {
         mapped++;
       }
     }
-    expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(43);
+    // The others are the rows a personal token never carries the permission for.
+    const atHome = OPERATIONS.filter(
+      (row) =>
+        row.cliTwin !== null &&
+        !Object.hasOwn(SHARED_TWINS, row.id) &&
+        Object.hasOwn(ON_HOMES_COMPUTER, row.permission),
+    ).map((row) => row.id);
+    for (const id of atHome) {
+      expect(Object.values(ON_HOMES_COMPUTER)).toContain(REMOTE_UNSUPPORTED[id] ?? `${id}: none`);
+    }
+    expect(Object.keys(REMOTE_UNSUPPORTED).sort()).toEqual(
+      [...new Set([...failing, ...atHome])].sort(),
+    );
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(65);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
+  });
+
+  test("cleaning a session up deletes, as --yes says", () => {
+    const cleanup = OPERATIONS.find((row) => row.id === "creation.cleanup");
+    if (cleanup === undefined) throw new Error("no creation.cleanup");
+    for (const [given, sent] of [
+      [{}, {}],
+      [{ folderName: "steward" }, { confirmName: "steward" }],
+    ]) {
+      const request = requestFor(cleanup, { crs: BASE.crs, ...given });
+      expect("problem" in request ? request.problem : request.body).toEqual({
+        dryRun: false,
+        ...sent,
+      });
+    }
+    const words = ["create", "cleanup", BASE.crs, "--yes"];
+    for (const line of [words, [...words, "--confirm-name", "steward"]]) {
+      expect(matchingRows(line).map((row) => row.id)).toEqual(["creation.cleanup"]);
+    }
+    // Without --yes it only lists, and a path is no name.
+    expect(matchingRows(words.slice(0, 3))).toEqual([]);
+    expect(matchingRows([...words, "--confirm-name", "a/b"])).toEqual([]);
   });
 
   test("an acceptance's revision is the one given, as a number", () => {
@@ -582,6 +868,53 @@ describe("every twin maps to exactly one request", () => {
     const request = requestFor(accept, { hrn: HRN, wi: BASE.wi, wiRev: "12" });
     expect("problem" in request ? request.problem : request.body).toEqual({ expect: 12 });
   });
+
+  test("disconnecting GitHub sends the app's name as the typed confirmation", () => {
+    const disconnect = OPERATIONS.find((row) => row.id === "github.disconnect");
+    if (disconnect === undefined) throw new Error("no github.disconnect");
+    const request = requestFor(disconnect, { con: BASE.con, appName: BASE.appName });
+    expect(request).toEqual({
+      params: { con: BASE.con },
+      query: {},
+      body: { confirmName: "CrewHaus for acme" },
+    });
+  });
+});
+
+describe("ending a harness's GitHub access from another computer", () => {
+  test("an unbind whose token GitHub did not confirm over says so, and until when", async () => {
+    const fake = fakeGitHub();
+    const server = { web: fake.url, api: fake.url };
+    const { ports } = interrupting({ ports: {} } as TestHome, {
+      match: REVOKE,
+      answer: () => new Response(null, { status: 503 }),
+    }).home;
+    const there = await v1Home({
+      github: { ports: { ...ports, allowLoopback: true, serverFor: () => server } },
+    });
+    try {
+      const h = await there.harness("through-an-app");
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: there.t.hangarRoot, harnessDir: h.dir, harness: h.id },
+      });
+      await refreshLeases({ ...seeded, harnesses: [h] });
+      const origin = new URL(there.t.server.url).origin;
+      const operator = await there.member("Opal", "maintainer");
+      const out = await runRemoteTwin(
+        ["repo", "unbind", "app", "--harness", h.id, "--server", origin],
+        await signedIn(origin, operator.secret),
+      );
+      expect(out?.exitCode).toBe(0);
+      expect(out?.lines.find((l) => l.startsWith("Done ("))).toBeDefined();
+      expect(out?.lines).toContain(
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      );
+      expect(fake.revokedTokens()).toEqual([]);
+    } finally {
+      await there.t.stop();
+      await fake.stop();
+    }
+  }, 60_000); // A whole Home boots, and a loopback GitHub is asked.
 });
 
 describe("against a test Home", () => {
@@ -597,6 +930,32 @@ describe("against a test Home", () => {
     await home?.t.stop();
   });
 
+  test("a personal token is refused each permission listed as only for Home's computer, whatever its member holds", async () => {
+    // The owner, who holds everything, with a personal token of their own.
+    const devices = openDeviceRequests(home.t.hangarRoot);
+    const start = await devices.start({ requestedFrom: { via: "home" } });
+    if (!start.ok) throw new Error(start.reason);
+    await devices.decide({ caller: home.owner, code: start.userCode, choice: "allow" });
+    const polled = await devices.poll(start.pollRef);
+    if (!polled.ok || polled.state !== "allowed") throw new Error("no personal token");
+    const credential = polled.token.id;
+    const read = loadAccessSnapshot(home.t.hangarRoot);
+    if (read.state !== "present") throw new Error(read.state);
+    const may = (permission: string, how: { readonly credential?: string } = {}) =>
+      authorize(
+        read.snapshot,
+        { principal: home.owner, ...how },
+        permission,
+        { scope: "home" },
+        { now: Date.now() },
+      ).allow;
+    for (const permission of Object.keys(ON_HOMES_COMPUTER)) {
+      const answers = `${permission} ${may(permission)} ${may(permission, { credential })}`;
+      expect(answers).toBe(`${permission} true false`);
+    }
+    expect(may("home.registry.manage", { credential })).toBe(true);
+  });
+
   test("a viewer's daemon pause is refused 51 with Home's words", async () => {
     const h = await home.harness("viewer-pause", { target: "channel" });
     const viewer = await home.member("Viv", "viewer");
@@ -605,6 +964,40 @@ describe("against a test Home", () => {
     expect(out?.exitCode).toBe(51);
     expect(out?.lines.join("\n").length).toBeGreaterThan(0);
   });
+
+  test("an answer to every question of every outcome is kept as the same words are locally", async () => {
+    const maintainer = await home.member("Mia", "maintainer");
+    const local = await signedIn(origin, maintainer.secret);
+    const create = async (argv: readonly string[]) => {
+      const out = await runRemoteTwin(["create", ...argv, "--server", origin, "--json"], local);
+      const said = out?.lines.join("\n") ?? "";
+      expect([argv, out?.exitCode, said]).toEqual([argv, 0, said]);
+      return JSON.parse(said);
+    };
+    for (const { id, questionnaire } of OUTCOMES) {
+      const crs = String((await create(["start", "--outcome", id])).session);
+      for (const q of questionnaire) {
+        await create(["answer", crs, q.id, ...(CREATION_WORDS[q.id]?.words ?? [])]);
+      }
+      const { session } = await create(["show", crs]);
+      for (const q of session.questions as { id: string; answer?: string }[]) {
+        expect([id, q.id, q.answer]).toEqual([id, q.id, CREATION_WORDS[q.id]?.kept]);
+      }
+      // No checks is an answer to that question, sent as it is said here.
+      if (questionnaire.some((q) => q.id === "checks")) {
+        await create(["answer", crs, "checks", ""]);
+        const checks = (await create(["show", crs])).session.questions.find(
+          (q: { id: string }) => q.id === "checks",
+        );
+        expect([id, checks.answer]).toEqual([id, ""]);
+      }
+      const [first] = questionnaire;
+      if (first === undefined) continue;
+      await create(["answer", crs, first.id, "--unknown"]);
+      const again = (await create(["show", crs])).session.questions[0];
+      expect([again.id, again.answer]).toEqual([first.id, "unknown"]);
+    }
+  }, 60_000);
 
   test("a remote cancel of a run Home holds a job for: Home stops it and the receipt succeeds", async () => {
     const h = await home.harness("remote-cancel");

@@ -56,7 +56,13 @@ export {
   SafeFsError,
 } from "./failure";
 export { type FileKind, fileKind } from "../streams/file";
-export { type DirChain, chainUnchanged, recordChain } from "./descriptor";
+export {
+  type DirChain,
+  type DirIdentity,
+  _setDescriptorPathSupportForTest,
+  chainUnchanged,
+  recordChain,
+} from "./descriptor";
 export { homeHeldBy } from "./home";
 export { type KindProbe, assertRegularFile, probeKind } from "./kind";
 export {

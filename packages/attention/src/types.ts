@@ -15,6 +15,7 @@ import type {
 } from "@crewhaus/control-contract";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
 import type { AuthoritySnapshot } from "./authority-snapshot";
+import type { ConflictSnapshot } from "./conflict-snapshot";
 
 /**
  * What a caller knows about a harness that its records do not say. Home and the CLI build
@@ -33,6 +34,8 @@ export type HarnessFacts = {
   advisorSnapshot?(dir: string): AdvisorSnapshot | undefined;
   /** The agreement's conflicts and proposals as Home last gathered them; absent before. */
   authoritySnapshot?(dir: string): AuthoritySnapshot | undefined;
+  /** What the harness knows that disagrees, as Home last found it; absent before. */
+  knowledgeConflicts?(dir: string): ConflictSnapshot | undefined;
   /**
    * The pull request a merge decision's work item opened, and its repository binding, from
    * the harness's own records; `undefined` when they do not say.

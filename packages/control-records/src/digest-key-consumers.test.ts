@@ -19,6 +19,26 @@ type Row = {
 
 const CONSUMERS: readonly Row[] = [
   {
+    file: "packages/hangar-server/src/v1/knowledge-thredz.ts",
+    calls: 1,
+    why: "The digest of each field a command may have set, on its receipt.",
+  },
+  {
+    file: "packages/hangar-server/src/v1/knowledge-writes.ts",
+    calls: 2,
+    why: "Makes sure a key exists before a target or a personal mark needs one; no digest is made here.",
+  },
+  {
+    file: "packages/hangar-server/src/knowledge-observe.ts",
+    calls: 1,
+    why: "Compares a record's fields with the digests an interrupted command left.",
+  },
+  {
+    file: "packages/control-service/src/areas/knowledge.ts",
+    calls: 1,
+    why: "Finds the personal fact a receipt names by its handle.",
+  },
+  {
     file: "packages/channel-adapter-base/src/inbound.ts",
     calls: 1,
     why: "The references a run's trigger is given, written once on it.",

@@ -122,6 +122,9 @@ export type HangarRegistryDoc = {
   /** When the first write from a registry that knows adoption landed. A row registered
    *  before it counts as adopted for a group start. */
   readonly adoptionSince?: string;
+  /** The Home roots that serve this list, but its default one: a row keeps its id and its
+   *  place while any of them records GitHub access for it. */
+  readonly homeRoots?: readonly unknown[];
   readonly harnesses: readonly HangarHarnessEntry[];
   readonly scanRoots: readonly ScanRoot[];
   readonly groups: readonly GroupDef[];

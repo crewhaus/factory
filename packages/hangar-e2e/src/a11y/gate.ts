@@ -61,6 +61,7 @@ export const GATE_EXPECTS: Readonly<Record<string, string>> = {
   "#/harnesses/health": ".health-row-head a",
   "#/harnesses/feedback": "#view .page-body table.fleet tbody tr",
   "#/harnesses/spend": "#view .page-body .table-scroll table tbody tr",
+  "#/harnesses/new": "#view .create-choices li .btn",
   "#/people": '[data-cause="unsupported"] code',
   "#/connections": ".section-index a",
   "#/connections/credentials": "#view .page-body table.fleet tbody tr",

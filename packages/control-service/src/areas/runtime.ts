@@ -77,9 +77,10 @@ export const WORK_UNSUPERVISED: readonly string[] = Object.keys(WORK_KINDS).filt
 
 /** Publishing acts once, in the command's own effect: an executor only observes it. */
 export const WORKSPACE_EXECUTORS: Readonly<Record<string, Executor>> = {
-  "work.publish": async ({ receipt, harnessDir, now, probe }) => {
+  "work.publish": async ({ receipt, harnessDir, hangarRoot, now, probe }) => {
     const answer = await reconcilePublish(receipt, harnessDir, {
       now,
+      ...(hangarRoot !== undefined ? { hangarRoot } : {}),
       ...(probe !== undefined ? { probe } : {}),
     });
     if (answer === "done") return { state: "succeeded" };
@@ -90,8 +91,14 @@ export const WORKSPACE_EXECUTORS: Readonly<Record<string, Executor>> = {
 };
 
 export const WORKSPACE_RECONCILERS: Readonly<Record<string, Reconciler>> = {
-  "work.publish": async (receipt, { harnessDir, now, probe }) =>
-    harnessDir === undefined ? "unknown" : reconcilePublish(receipt, harnessDir, { now, probe }),
+  "work.publish": async (receipt, { harnessDir, hangarRoot, now, probe }) =>
+    harnessDir === undefined
+      ? "unknown"
+      : reconcilePublish(receipt, harnessDir, {
+          now,
+          probe,
+          ...(hangarRoot !== undefined ? { hangarRoot } : {}),
+        }),
 };
 
 /** No daemon takes part: the engine and the records are enough. */

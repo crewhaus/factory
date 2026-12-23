@@ -1,0 +1,11 @@
+name: res
+target: research
+agent:
+  model: claude-opus-5
+  instructions: |
+    investigate
+goal: find the best framework
+
+# The proof gate: off | cited | grounded | checked | proven.
+# cited — every claim names a source: a URL, a doi: or a workspace file.
+provability: cited

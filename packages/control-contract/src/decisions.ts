@@ -9,6 +9,7 @@
  */
 import type { DeployQuorumSubject } from "./areas/attention.js";
 import { OPERATOR_SUPERSEDE_REASONS, VERIFY_REASONS } from "./areas/core.js";
+import type { AgreementApprovalSubjectView } from "./areas/creation.js";
 import type { DelegableDecisionKind, DelegationSubject } from "./areas/delegation.js";
 import { MODULES, type ModuleField } from "./areas/index.js";
 import type { Role } from "./areas/types.js";
@@ -254,6 +255,7 @@ export type DecisionRecordView = {
     | "standing-rule-proposal"
     | "change-adoption"
     | "deploy-quorum"
+    | "agreement-approval"
     | DelegableDecisionKind;
   /** The decider as a stored actor: `prn_`, `local:#<digest>` or `sys:`. */
   readonly decidedByPrincipal?: string;
@@ -295,10 +297,15 @@ export type DecisionRecordView = {
   readonly derivedFrom?: string;
   /**
    * What the decision is bound to: a change and the digests its check saw, (a merge or a
-   * rollout) the subject's ref and revision, or (a protected environment's quorum) one
+   * rollout) the subject's ref and revision, (settings a creator chose) the creation session and
+   * which settings, or (a protected environment's quorum) one
    * version of one spec for that environment.
    */
-  readonly subject?: ChangeAdoptionSubject | DelegationSubject | DeployQuorumSubject;
+  readonly subject?:
+    | ChangeAdoptionSubject
+    | DelegationSubject
+    | DeployQuorumSubject
+    | AgreementApprovalSubjectView;
 };
 
 /** A change-adoption decision's subject: content-free ids, keyed digests and a revision. */

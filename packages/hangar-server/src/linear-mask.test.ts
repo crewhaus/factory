@@ -169,7 +169,8 @@ describe("documents with a long run", () => {
     const doc = begin.repeat(3_000);
     const masked = refusingOver(run, [PRIVATE_KEY_BLOCK], () => maskRawText(doc));
     expect(masked.ran).toEqual([]);
-    expect(masked.outcome).toBe(doc);
+    // No END line makes no block; each BEGIN line is masked as a truncated key's start.
+    expect(masked.outcome).toBe("***\n".repeat(3_000));
   }, 20_000);
 
   test("a line whose value follows a long run of spaces and holds a break other than \\n", () => {

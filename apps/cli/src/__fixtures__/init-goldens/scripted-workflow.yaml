@@ -1,0 +1,7 @@
+name: flow
+target: workflow
+model: claude-opus-5
+steps:
+  - name: flow-step
+    instructions: |
+      do the thing

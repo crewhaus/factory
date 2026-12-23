@@ -6,15 +6,17 @@
  * ---------------------------------------------------------------------------
  * KEY CUSTODY — the rule the whole module exists to protect
  * ---------------------------------------------------------------------------
- * A Thredz API key lives in the HARNESS's `.env`/spec and nowhere else. Every
- * request here is proxied SERVER-SIDE: the key is read at request time from
- * the harness's own environment, attached to the upstream call, and dropped.
+ * A harness's Thredz API key lives in that HARNESS's own `.env` or `.env.local`
+ * and nowhere else. Every request here is proxied SERVER-SIDE: the key is read
+ * at request time from those files, attached to the upstream call, and dropped.
  * It is never:
  *   - returned to the browser (the client calls `/api/h/:id/thredz/*`, never
  *     the Thredz API directly),
  *   - persisted into manager state, the registry, or the rollup cache,
  *   - written into a log line or an error message,
- *   - placed in a URL or query string.
+ *   - placed in a URL or query string,
+ *   - sent anywhere but over https, or to this computer with no proxy between,
+ *   - sent along a redirect: no call here follows one.
  * The harness-LESS global explorer (`GET /api/thredz`) may use
  * `CREWHAUS_THREDZ_KEY` from the MANAGER's own process environment — still
  * never persisted to manager config. A harness with no key configured is an
@@ -23,10 +25,10 @@
  * Three implementation consequences, each load-bearing:
  *
  *   1. THE SPEC IS THE GATE. A per-harness route activates only when the
- *      harness's `crewhaus.yaml` declares `thredz:`. An ambient
- *      `THREDZ_API_KEY` in the MANAGER's environment can therefore never
- *      silently make a local-wiki harness talk to a hosted workspace — and
- *      the payload says WHERE the value came from (`keySource`), because
+ *      harness's `crewhaus.yaml` declares `thredz:`. The spec names the
+ *      variable and the address; the value comes from the harness's own env
+ *      files and never from the MANAGER's environment, whatever name the spec
+ *      gives. The payload says where the value is (`keySource`), because
  *      "where does this key live" is the first question an operator asks.
  *   2. QUERY + BODY FORWARDING IS A CLOSED VOCABULARY. The upstream API also
  *      accepts a key as `?apiKey=`, so forwarding client query params
@@ -95,12 +97,17 @@
  * (messages, article bodies) additionally passes `maskText`, because
  * key-based redaction cannot see into prose.
  */
+import { lstatSync, realpathSync } from "node:fs";
+import { isLoopbackAddress } from "@crewhaus/access-control";
+import { readSpecHeader } from "@crewhaus/harness-inventory";
+import { type DirIdentity, openForReadSync } from "@crewhaus/tool-safety/fs";
+import { currentCommand } from "./command-context";
 import { parseEnvText } from "./env-file";
 import type { M3Context, M3Handler } from "./m3";
-import { maskText } from "./mask";
+import { MASK_MARK, countMaskMarks, maskText } from "./mask";
 import { resolveInside } from "./safety";
-import { hasIndentedKey, keyedScalar } from "./spec-lines";
-import { readSpecFile } from "./spec-read";
+import { hasIndentedKey, keyValueParts, keyedScalar } from "./spec-lines";
+import { SPEC_FILE_MAX_BYTES, readSpecFile } from "./spec-read";
 
 // ---------------------------------------------------------------------------
 // transport constants
@@ -121,14 +128,14 @@ const PAGE_LIMIT = 50;
 
 /** The status a soft-deleted record is parked in (upstream `DELETE` is a hard
  *  delete, so the manager never calls it). */
-const DELETED_STATUS = "deleted";
+export const DELETED_STATUS = "deleted";
 
 /** Where a soft delete stashes the status it replaced, so restore is exact. */
-const RESTORE_FIELD = "hangarRestoreStatus";
+export const RESTORE_FIELD = "hangarRestoreStatus";
 
 /** When the soft delete happened — bookkeeping in the record's own custom
  *  fields, since the API has no record tombstone of its own. */
-const DELETED_AT_FIELD = "hangarDeletedAt";
+export const DELETED_AT_FIELD = "hangarDeletedAt";
 
 // ---------------------------------------------------------------------------
 // the `thredz:` spec block — a lenient scan, never a schema parse
@@ -155,6 +162,19 @@ export type ThredzSpecConfig = {
   readonly goalsMirror: boolean | null;
   readonly agentHandle: string | null;
   readonly messaging: boolean;
+  /** The wiki space the block's own key is scoped to, when it names one. */
+  readonly space: string | null;
+  /** What a crew's roles say for themselves, by role. Empty without a `roles:` map. */
+  readonly roles: Readonly<Record<string, ThredzRoleConfig>>;
+};
+
+/** One role's own fields. `null` is the block's own value for it. */
+export type ThredzRoleConfig = {
+  readonly envName: string | null;
+  readonly inlineKey: boolean;
+  readonly baseUrl: string | null;
+  readonly space: string | null;
+  readonly visibility: "private" | "shared" | null;
 };
 
 const ABSENT_CONFIG: ThredzSpecConfig = {
@@ -167,6 +187,8 @@ const ABSENT_CONFIG: ThredzSpecConfig = {
   goalsMirror: null,
   agentHandle: null,
   messaging: false,
+  space: null,
+  roles: {},
 };
 
 const THREDZ_HEADER_RE = /^thredz\s*:/;
@@ -210,10 +232,82 @@ function envRefName(value: string): string | null {
   return value.match(ENV_REF_RE)?.[1] ?? null;
 }
 
+/** A line that says nothing: blank, or only a comment. */
+function saysNothing(line: string): boolean {
+  const text = line.trim();
+  return text === "" || text.startsWith("#");
+}
+
+/** The lines of a block at its own indentation: its first line's. What a nested map says is not here. */
+function ownLines(block: readonly string[]): readonly string[] {
+  const first = block[0];
+  if (first === undefined) return [];
+  const own = indentOf(first);
+  return block.filter((line) => indentOf(line) === own);
+}
+
+/** The lines under `key:` in a block, when its value is a nested map. */
+function nestedBlock(block: readonly string[], key: string): readonly string[] {
+  const own = block[0] === undefined ? 0 : indentOf(block[0]);
+  const at = block.findIndex((line) => {
+    if (indentOf(line) !== own) return false;
+    const value = keyedScalar(line, key);
+    return value !== undefined && saysNothing(value);
+  });
+  if (at === -1) return [];
+  const rest = block.slice(at + 1);
+  const end = rest.findIndex((line) => indentOf(line) <= own);
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+/** An `api_key` as a spec gives it: the variable it names, or that it is a literal. */
+function keyRefIn(lines: readonly string[]): Pick<ThredzRoleConfig, "envName" | "inlineKey"> {
+  const value = scalarIn(lines, "api_key");
+  const envName = value === undefined ? null : envRefName(value);
+  return { envName, inlineKey: value !== undefined && envName === null };
+}
+
+/**
+ * A crew's `roles:` map: each role's own fields, at the role's own indentation. A role
+ * written on one line (`writer: {…}`) is not read here, and so has no identity.
+ */
+function rolesIn(block: readonly string[]): Readonly<Record<string, ThredzRoleConfig>> {
+  const lines = nestedBlock(block, "roles");
+  const depth = lines[0] === undefined ? 0 : indentOf(lines[0]);
+  const found: { readonly role: string | undefined; readonly lines: string[] }[] = [];
+  for (const line of lines) {
+    if (indentOf(line) !== depth) {
+      found.at(-1)?.lines.push(line);
+      continue;
+    }
+    const [, role, value] = keyValueParts(line) ?? [];
+    found.push({ role: saysNothing(value ?? "?") ? role : undefined, lines: [] });
+  }
+  return Object.fromEntries(
+    found.flatMap(({ role, lines: under }): [string, ThredzRoleConfig][] => {
+      if (role === undefined) return [];
+      const own = ownLines(under);
+      const visibility = scalarIn(own, "visibility");
+      return [
+        [
+          role,
+          {
+            ...keyRefIn(own),
+            baseUrl: scalarIn(own, "base_url") ?? null,
+            space: scalarIn(own, "space") ?? null,
+            visibility: visibility === "shared" || visibility === "private" ? visibility : null,
+          },
+        ],
+      ];
+    }),
+  );
+}
+
 /**
  * Scan a spec's top-level `thredz:` block. Handles all three spellings the
  * schema allows — `thredz: true`, `thredz: $VAR`, and the object form — plus
- * the explicit opt-out `thredz: false`.
+ * the explicit opt-out `thredz: false`. A field is read at the block's own
+ * indentation only: a role's `api_key` is that role's, never the block's.
  */
 export function scanThredzBlock(yamlText: string): ThredzSpecConfig {
   const lines = yamlText.split("\n");
@@ -240,27 +334,27 @@ export function scanThredzBlock(yamlText: string): ThredzSpecConfig {
   const block: string[] = [];
   for (let i = headerIndex + 1; i < lines.length; i += 1) {
     const next = lines[i] as string;
-    if (next.trim() === "") continue;
+    if (saysNothing(next)) continue;
     if (indentOf(next) === 0) break;
     block.push(next);
   }
-  const apiKey = scalarIn(block, "api_key");
-  const name = apiKey === undefined ? null : envRefName(apiKey);
-  const visibility = scalarIn(block, "visibility");
-  const goals = scalarIn(block, "goals");
-  const agents = scalarIn(block, "agents");
-  const messaging = scalarIn(block, "messaging");
-  const baseUrl = scalarIn(block, "base_url");
+  const own = ownLines(block);
+  const visibility = scalarIn(own, "visibility");
+  const goals = scalarIn(own, "goals");
+  const agents = scalarIn(own, "agents");
+  const messaging = scalarIn(own, "messaging");
+  const baseUrl = scalarIn(own, "base_url");
   return {
     declared: true,
     form: "object",
-    envName: name,
-    inlineKey: apiKey !== undefined && name === null,
+    ...keyRefIn(own),
     baseUrl: baseUrl !== undefined && baseUrl !== "" ? baseUrl : THREDZ_DEFAULT_BASE,
     defaultVisibility: visibility === "shared" ? "shared" : "private",
     goalsMirror: goals === undefined ? null : goals === "true",
     agentHandle: agents === undefined || agents === "false" || agents === "true" ? null : agents,
     messaging: messaging === "true",
+    space: scalarIn(own, "space") ?? null,
+    roles: rolesIn(block),
   };
 }
 
@@ -269,14 +363,34 @@ export function scanThredzBlock(yamlText: string): ThredzSpecConfig {
 // ---------------------------------------------------------------------------
 
 /** An authenticated upstream session. The `key` never leaves this process. */
-type Session = {
+export type ThredzSession = {
   readonly key: string;
   readonly baseUrl: string;
+  /** The setting the address is from, as a sentence names it. */
+  readonly addressIn: string;
   readonly defaultVisibility: "private" | "shared";
 };
 
-/** Where the resolved value came from — a provenance label, never a value. */
-type KeySource = "harness-env" | "manager-env" | "spec-literal";
+type Session = ThredzSession;
+
+/** Where a session's key and address are set, as a sentence names it. */
+type SetIn = { readonly keyName: string; readonly address: string };
+
+/** The settings of the whole harness, or of one role, in its spec. */
+const inSpec = (block: string): SetIn & { readonly keyIn: string } => ({
+  keyIn: `the spec's \`${block}.api_key\``,
+  keyName: `the variable the spec's \`${block}.api_key\` names`,
+  address: `the spec's \`${block}.base_url\``,
+});
+
+const IN_SPEC = inSpec("thredz");
+const IN_HOME: SetIn = { keyName: "CREWHAUS_THREDZ_KEY", address: "CREWHAUS_THREDZ_BASE" };
+
+/**
+ * Where the resolved value is — a provenance label, never a value. A harness's is `harness-env`
+ * or `spec-literal`; `manager-env` is the global explorer's.
+ */
+export type KeySource = "harness-env" | "manager-env" | "spec-literal";
 
 type Resolution = {
   readonly config: ThredzSpecConfig;
@@ -288,8 +402,8 @@ type Resolution = {
   readonly backend: "local" | "thredz";
 };
 
-/** What resolving a harness's Thredz session reads: its files, contained, and its environment. */
-export type SessionContext = Pick<M3Context, "contain" | "env">;
+/** What resolving a harness's Thredz keys reads: the harness's own files, contained, and nothing else. */
+export type SessionContext = Pick<M3Context, "contain">;
 
 /** Read one harness-relative text file through the containment helper. Every
  *  read goes through it per FILE: a listed name can be a symlink out. */
@@ -304,31 +418,123 @@ function readContained(ctx: SessionContext, segments: readonly string[]): string
   return readSpecFile(path);
 }
 
-/** The harness's own `.env` chain, values included — read to answer "does
- *  this harness carry the key ITSELF", never to serialize anything. */
-function harnessEnvVars(ctx: SessionContext): Record<string, string> {
-  const vars: Record<string, string> = {};
-  for (const name of [".env", ".env.local"]) {
-    const text = readContained(ctx, [name]);
-    if (text === undefined) continue;
-    Object.assign(vars, parseEnvText(text));
+/** What a harness's own env files hold. */
+type OwnEnv = {
+  /** What counts: never a value that an unread file may override. */
+  readonly vars: Readonly<Record<string, string>>;
+  /** The last of them that is there and was not read. */
+  readonly unread?: UnreadFile;
+};
+
+type UnreadFile = { readonly name: ".env" | ".env.local"; readonly link: boolean };
+
+/** What a harness's keys are resolved from: its spec and its own env files, each found from its directory. */
+type OwnFiles = {
+  /** The spec's text, or `undefined` when it can't be read. */
+  readonly spec: string | undefined;
+  /** The env files, read the first time they are asked for and then kept. */
+  readonly env: () => OwnEnv;
+};
+
+function ownFiles(ctx: SessionContext): OwnFiles {
+  // Before the spec: it and the env files are read in this directory, and in no other.
+  const dir = directoryOf(ctx);
+  const spec = dir === undefined ? undefined : readOwnSpec(ctx, dir);
+  let env: OwnEnv | undefined;
+  return {
+    spec,
+    env: () => {
+      env ??= readOwnEnv(ctx, dir);
+      return env;
+    },
+  };
+}
+
+/** Which directory the harness's is right now. */
+function directoryOf(ctx: SessionContext): DirIdentity | undefined {
+  try {
+    const real = realpathSync(ctx.contain([]));
+    const stats = lstatSync(real, { bigint: true });
+    return stats.isDirectory() ? { real, dev: stats.dev, ino: stats.ino } : undefined;
+  } catch {
+    return undefined;
   }
-  return vars;
+}
+
+type FileRead =
+  | { readonly text: string }
+  | { readonly text: undefined; readonly absent: boolean; readonly link: boolean };
+
+/**
+ * One file of the harness's directory, whole. It counts only when it was found from that
+ * directory: `root` is the one the opener looked in, and it has to be `dir`. With `links`
+ * refused, a file that is a link, or has a second name, is not read.
+ */
+function readInside(dir: DirIdentity, name: string, links: "allow" | "refuse"): FileRead {
+  const read = openForReadSync(dir.real, name, {
+    maxBytes: SPEC_FILE_MAX_BYTES,
+    followLeafSymlink: links === "allow",
+    hardLinks: links,
+  });
+  if (!read.ok) {
+    const link = read.code === "is-symlink" || read.code === "escapes-root";
+    return { text: undefined, absent: read.code === "not-found", link };
+  }
+  const { root } = read;
+  if (read.truncated || root.real !== dir.real || root.dev !== dir.dev || root.ino !== dir.ino) {
+    return { text: undefined, absent: false, link: false };
+  }
+  return { text: read.text };
+}
+
+/** The harness's spec. It may be a link to another file of the harness. */
+function readOwnSpec(ctx: SessionContext, dir: DirIdentity): string | undefined {
+  try {
+    ctx.contain(["crewhaus.yaml"]);
+  } catch {
+    return undefined;
+  }
+  return readInside(dir, "crewhaus.yaml", "allow").text || undefined;
+}
+
+/**
+ * The harness's own `.env` and `.env.local`, values included: read to answer "does this
+ * harness carry the key ITSELF", never to serialize anything. Each is read only as a regular
+ * file found from the harness's own directory. A link of either kind is not read, wherever it
+ * leads, and the file that was opened is the one that is checked. The later file wins, so while
+ * it is there and can't be read, what the earlier one says does not count. Nothing counts when
+ * the harness's directory is no longer `dir`, the one it was when its spec was read.
+ */
+function readOwnEnv(ctx: SessionContext, dir: DirIdentity | undefined): OwnEnv {
+  if (dir === undefined) return { vars: {} };
+  let vars: Record<string, string> = {};
+  let unread: UnreadFile | undefined;
+  for (const name of [".env", ".env.local"] as const) {
+    const read = readInside(dir, name, "refuse");
+    if (read.text !== undefined) Object.assign(vars, parseEnvText(read.text));
+    else if (!read.absent) {
+      unread = { name, link: read.link };
+      vars = {};
+    }
+  }
+  const now = directoryOf(ctx);
+  if (now?.dev !== dir.dev || now.ino !== dir.ino) {
+    return { vars: {}, unread: { name: ".env", link: false } };
+  }
+  return { vars, ...(unread !== undefined ? { unread } : {}) };
 }
 
 /**
  * Resolve the per-harness session.
  *
  * The SPEC gates: no `thredz:` block means this harness's wiki is the local
- * store and there is nothing to explore, whatever the environment holds. When
- * the block IS there, the named variable is resolved from the environment a
- * spawn from this harness would actually receive (harness `.env` under the
- * manager's own env — the same layering preflight sees), and the provenance
- * is reported so an operator can see a manager-level variable shadowing the
- * harness's own.
+ * store and there is nothing to explore, whatever the env files hold. When
+ * the block IS there, its key follows the rule of {@link resolveThredzIdentity}:
+ * the named variable's value in the harness's own `.env` or `.env.local`, sent
+ * only over https or to this computer.
  */
 export function resolveHarnessSession(ctx: SessionContext): Resolution {
-  const yamlText = readContained(ctx, ["crewhaus.yaml"]);
+  const { spec: yamlText, env } = ownFiles(ctx);
   if (yamlText === undefined) {
     return {
       config: { ...ABSENT_CONFIG, form: "unreadable" },
@@ -351,40 +557,279 @@ export function resolveHarnessSession(ctx: SessionContext): Resolution {
       backend: "local",
     };
   }
-  if (config.inlineKey) {
-    // A literal key in a spec is a hygiene problem, not a usable credential
-    // path: the spec is committed, diffed and rendered. Refuse to read it and
-    // say so, rather than quietly proxying with it.
-    return {
-      config,
-      session: null,
-      note: "this harness's `thredz.api_key` is a literal value rather than a `$VAR` reference — move it into the harness's .env and reference it by name; the manager will not read a key out of a committed spec",
-      keySource: "spec-literal",
-      backend: "thredz",
-    };
+  if (ignoresThredz(yamlText)) {
+    return { config, session: null, note: RESEARCH_NOTE, keySource: null, backend: "local" };
   }
-  const envName = config.envName ?? "THREDZ_API_KEY";
-  const value = ctx.env[envName];
+  return { config, ...crewSession(env, config, FOR_ANSWERS), backend: "thredz" };
+}
+
+type Resolved = Pick<Resolution, "session" | "note" | "keySource">;
+
+const RESEARCH_NOTE =
+  "a research harness does not use its `thredz:` block — its wiki backend is the local store";
+
+/** A research bundle carries a `thredz:` block and never acts on it. */
+function ignoresThredz(yamlText: string): boolean {
+  return readSpecHeader(yamlText).target === "research";
+}
+
+/** What a person is told when there is no session, by what the session is for. */
+type KeyUse = {
+  /** The key itself is written in the spec, in this setting. */
+  readonly inline: (setting: string) => string;
+  /** The harness's own env files give the name no value. `unread`: one of them could not say. */
+  readonly missing: (envName: string, unread: UnreadFile | undefined) => string;
+  /** The address this setting gives may not be sent a key. */
+  readonly address: (setting: string) => string;
+  /** The address is this computer, and Home's http proxy would carry the call. */
+  readonly proxied: (host: string) => string;
+};
+
+const whyUnread = ({ link }: UnreadFile): string =>
+  link ? "is a link, and Home reads a key only from the file itself" : "can't be read";
+
+/** The key may be in `.env` already, and then a `.env.local` without it is only in the way. */
+const makePlain = (envName: string, { name }: UnreadFile): string =>
+  name === ".env"
+    ? `Make it a plain file Home can read, with ${envName} in it.`
+    : `Make it a plain file Home can read, or remove it if ${envName} is in .env.`;
+
+/** Both spellings: each list that is set has to name the host. */
+const nameInNoProxy = (host: string): string =>
+  `Where Home runs, add ${host} to NO_PROXY, and to no_proxy if that is set, then start Home again.`;
+
+/** What someone asked for and gets no answer to: a page, the Work view's tasks, one item. */
+const FOR_ANSWERS: KeyUse = {
+  // A literal key in a spec is a hygiene problem, not a usable credential
+  // path: the spec is committed, diffed and rendered. Refuse to read it and
+  // say so, rather than quietly proxying with it.
+  inline: (setting) =>
+    `${setting} is a literal value rather than a \`$VAR\` reference — move it into the harness's .env and reference it by name; the manager will not read a key out of a committed spec`,
+  missing: (envName, unread) =>
+    unread === undefined
+      ? `${envName} is not set in this harness's own .env file, and Home uses a key from nowhere else. Add it there.`
+      : `This harness's ${unread.name} ${whyUnread(unread)}. ${makePlain(envName, unread)}`,
+  address: (setting) =>
+    `Home sends a harness's key only over https or to this computer, so that nobody on the way can read it. Nothing was sent, because ${setting} is not an https address. Give it one.`,
+  proxied: (host) =>
+    `Home runs with an http proxy, and a harness's key goes to this computer only directly, so nothing was sent. ${nameInNoProxy(host)}`,
+};
+
+/** Each key of a harness, whose names Home also keeps for search. */
+const FOR_NAMES: KeyUse = {
+  inline: () => "Its key is written in the spec. Move it to the harness's .env and name it there.",
+  missing: (_envName, unread) =>
+    unread === undefined
+      ? "Its key is not in the harness's own .env, so Home doesn't use it, and its names are not in search."
+      : `Its ${unread.name} ${whyUnread(unread)}, so Home has no key for it, and its names are not in search.`,
+  address: () =>
+    "Its address is not https, so Home sends no key there, and its names are not in search.",
+  proxied: (host) =>
+    `Home runs with an http proxy, so it sends no key there, and its names are not in search. ${nameInNoProxy(host)}`,
+};
+
+/**
+ * Whether an http call to `url` may go through a proxy. `fetch` takes the proxy from this
+ * process's own environment, so that is what is asked. A call counts as direct only when every
+ * exception list that is set names the host in full, the way `fetch` compares it: an IPv6
+ * address in its brackets, and with no space around it but an ASCII one.
+ */
+function mayGoThroughProxy(url: URL): boolean {
+  const set = (...names: readonly string[]): string[] =>
+    names.flatMap((name) => process.env[name] || []);
+  if (set("http_proxy", "HTTP_PROXY").length === 0) return false;
+  const exceptions = set("no_proxy", "NO_PROXY");
+  const direct = ["*", url.hostname, url.host];
+  return (
+    exceptions.length === 0 ||
+    !exceptions.every((list) =>
+      list
+        .split(",")
+        .some((entry) =>
+          direct.includes(entry.replace(/^[ \t-\r]+|[ \t-\r]+$/g, "").toLowerCase()),
+        ),
+    )
+  );
+}
+
+type SessionAddress = Pick<ThredzSession, "baseUrl" | "addressIn">;
+
+/**
+ * Why a key may not be sent to an address, or `undefined` when it may: over https, or to this
+ * computer with nothing between.
+ */
+function whyHeldBack({ baseUrl, addressIn }: SessionAddress, use: KeyUse): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return use.address(addressIn);
+  }
+  if (url.protocol === "https:") return undefined;
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
+  const here = host === "localhost" || isLoopbackAddress(host);
+  if (url.protocol !== "http:" || !here) return use.address(addressIn);
+  return mayGoThroughProxy(url) ? use.proxied(url.hostname) : undefined;
+}
+
+/**
+ * The session of one key of a harness: the value the harness's own `.env` or `.env.local`
+ * gives the name in the spec, and no value from anywhere else.
+ */
+function ownSession(
+  ownEnv: () => OwnEnv,
+  ref: Pick<ThredzRoleConfig, "envName" | "inlineKey"> & { readonly keyIn: string },
+  at: Omit<ThredzSession, "key">,
+  use: KeyUse,
+): Resolved {
+  if (ref.inlineKey)
+    return { session: null, note: use.inline(ref.keyIn), keySource: "spec-literal" };
+  const { vars, unread } = ownEnv();
+  const envName = ref.envName ?? "THREDZ_API_KEY";
+  const value = Object.hasOwn(vars, envName) ? vars[envName] : undefined;
   if (value === undefined || value === "") {
-    return {
-      config,
-      session: null,
-      note: `this harness declares \`thredz:\` but ${envName} is not set in its environment`,
-      keySource: null,
-      backend: "thredz",
-    };
+    return { session: null, note: use.missing(envName, unread), keySource: null };
   }
-  const fromHarness = harnessEnvVars(ctx)[envName];
+  const held = whyHeldBack(at, use);
+  if (held !== undefined) return { session: null, note: held, keySource: "harness-env" };
   return {
-    config,
     session: {
       key: value,
-      baseUrl: config.baseUrl,
-      defaultVisibility: config.defaultVisibility,
+      baseUrl: at.baseUrl,
+      addressIn: at.addressIn,
+      defaultVisibility: at.defaultVisibility,
     },
     note: null,
-    keySource: fromHarness !== undefined && fromHarness === value ? "harness-env" : "manager-env",
-    backend: "thredz",
+    keySource: "harness-env",
+  };
+}
+
+/** Whether the block has a key of its own. A crew may give one to each role and none to itself. */
+function hasCrewKey(config: ThredzSpecConfig): boolean {
+  return config.envName !== null || config.inlineKey || Object.keys(config.roles).length === 0;
+}
+
+function crewSession(ownEnv: () => OwnEnv, config: ThredzSpecConfig, use: KeyUse): Resolved {
+  if (!hasCrewKey(config)) {
+    return {
+      session: null,
+      note: "This crew gives each role its own Thredz key and has none for the whole crew.",
+      keySource: null,
+    };
+  }
+  const { keyIn, address: addressIn } = IN_SPEC;
+  return ownSession(ownEnv, { ...config, keyIn }, { ...config, addressIn }, use);
+}
+
+/** One key a harness uses with Thredz: the crew's own, or a role's. */
+export type ThredzIdentity = Resolved & {
+  /** The role whose key this is. Absent for the crew's own. */
+  readonly role?: string;
+  /** The wiki space its calls are for. Absent: the account's articles outside any space. */
+  readonly space?: string;
+};
+
+/** Which key, and for which space. No `space` is the identity's own; `null` is outside every space. */
+export type ThredzWhich = { readonly role?: string; readonly space?: string | null };
+
+function identityOf(
+  ownEnv: () => OwnEnv,
+  config: ThredzSpecConfig,
+  which: ThredzWhich,
+  use: KeyUse,
+): ThredzIdentity | undefined {
+  if (which.role === undefined) {
+    const space = (which.space === undefined ? config.space : which.space) ?? undefined;
+    return {
+      ...crewSession(ownEnv, config, use),
+      ...(space !== undefined ? { space } : {}),
+    };
+  }
+  if (!Object.hasOwn(config.roles, which.role)) return undefined;
+  const own = config.roles[which.role] as ThredzRoleConfig;
+  // What a role does not say is the block's.
+  const itsOwn = inSpec(`thredz.roles.${which.role}`);
+  const ref =
+    own.envName !== null || own.inlineKey
+      ? { ...own, keyIn: itsOwn.keyIn }
+      : { ...config, keyIn: IN_SPEC.keyIn };
+  const space =
+    (which.space === undefined ? (own.space ?? config.space) : which.space) ?? undefined;
+  return {
+    ...ownSession(
+      ownEnv,
+      ref,
+      {
+        baseUrl: own.baseUrl ?? config.baseUrl,
+        addressIn: (own.baseUrl === null ? IN_SPEC : itsOwn).address,
+        defaultVisibility: own.visibility ?? config.defaultVisibility,
+      },
+      use,
+    ),
+    role: which.role,
+    ...(space !== undefined ? { space } : {}),
+  };
+}
+
+/** The harness's block, when it keeps its knowledge in Thredz; else why it does not. */
+function thredzBlockOf(
+  yamlText: string | undefined,
+): { readonly config: ThredzSpecConfig } | { readonly note: string } {
+  if (yamlText === undefined) return { note: "This harness's spec can't be read." };
+  const config = scanThredzBlock(yamlText);
+  if (!config.declared) return { note: "This harness doesn't use Thredz." };
+  return ignoresThredz(yamlText)
+    ? { note: "A research harness doesn't use its `thredz:` block." }
+    : { config };
+}
+
+/**
+ * The key one item of a harness is read and written with: the crew's, or the named role's,
+ * for the space the item is in. `undefined` when the harness has no such identity.
+ *
+ * The spec names the key and the address. The key's value comes only from the harness's own
+ * `.env` or `.env.local`: never from Home's environment, whatever name the spec gives. It is
+ * sent only over https or to this computer, and is never part of an answer. Every call Home
+ * makes to Thredz for a harness uses this rule.
+ */
+export function resolveThredzIdentity(
+  ctx: SessionContext,
+  which: ThredzWhich = {},
+): ThredzIdentity | undefined {
+  const { spec, env } = ownFiles(ctx);
+  const block = thredzBlockOf(spec);
+  return "config" in block ? identityOf(env, block.config, which, FOR_ANSWERS) : undefined;
+}
+
+/** The most keys of one harness that are looked at: the crew's, then its roles' in order. */
+export const IDENTITIES_MAX = 32;
+
+/**
+ * The keys a harness uses with Thredz, the crew's first; or why it uses none. Only the first
+ * {@link IDENTITIES_MAX} are resolved, and `leftOut` says how many are not. The harness's env
+ * files are read once for all of them.
+ */
+export function thredzIdentities(ctx: SessionContext):
+  | {
+      readonly declared: true;
+      readonly identities: readonly ThredzIdentity[];
+      readonly leftOut: number;
+    }
+  | { readonly declared: false; readonly note: string } {
+  const { spec, env } = ownFiles(ctx);
+  const block = thredzBlockOf(spec);
+  if ("note" in block) return { declared: false, note: block.note };
+  const { config } = block;
+  const which = [
+    ...(hasCrewKey(config) ? [{}] : []),
+    ...Object.keys(config.roles).map((role) => ({ role })),
+  ];
+  return {
+    declared: true,
+    identities: which
+      .slice(0, IDENTITIES_MAX)
+      .flatMap((each) => identityOf(env, config, each, FOR_NAMES) ?? []),
+    leftOut: Math.max(0, which.length - IDENTITIES_MAX),
   };
 }
 
@@ -412,7 +857,12 @@ export function resolveGlobalSession(ctx: M3Context): Resolution {
   }
   return {
     config,
-    session: { key, baseUrl: config.baseUrl, defaultVisibility: "private" },
+    session: {
+      key,
+      baseUrl: config.baseUrl,
+      addressIn: IN_HOME.address,
+      defaultVisibility: "private",
+    },
     note: null,
     keySource: "manager-env",
     backend: "thredz",
@@ -423,7 +873,7 @@ export function resolveGlobalSession(ctx: M3Context): Resolution {
 // the upstream call
 // ---------------------------------------------------------------------------
 
-type UpstreamResult = {
+export type UpstreamResult = {
   readonly ok: boolean;
   /** HTTP status, or 0 when the workspace never answered. */
   readonly status: number;
@@ -437,7 +887,45 @@ type CallOptions = {
   /** Extra request headers (`Idempotency-Key`), never credentials. */
   readonly headers?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
+  /** The most bytes of the answer that are read. Default {@link ANSWER_MAX_BYTES}. */
+  readonly maxBytes?: number;
 };
+
+/** The most bytes of one answer Home reads. */
+export const ANSWER_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A body's text, or `undefined` when it is longer than `max` bytes, did not arrive whole, or
+ * came compressed: it was asked for as it is, and a few bytes of it could stand for any number.
+ * What is counted is what the network carried, so what is held is never more than `max`.
+ */
+async function textUpTo(res: Response, max: number): Promise<string | undefined> {
+  const coding = res.headers.get("content-encoding")?.trim().toLowerCase() ?? "";
+  if (coding !== "" && coding !== "identity") return undefined;
+  const reader = res.body?.getReader();
+  if (reader === undefined) return "";
+  let held = Buffer.allocUnsafe(Math.min(max, 64 * 1024));
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return held.toString("utf8", 0, size);
+      const next = size + value.byteLength;
+      if (next > max) return undefined;
+      if (next > held.byteLength) {
+        const larger = Buffer.allocUnsafe(Math.min(max, Math.max(next, held.byteLength * 2)));
+        held.copy(larger, 0, 0, size);
+        held = larger;
+      }
+      held.set(value, size);
+      size = next;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
 
 /** The host of a base URL, for error text. A host is not a secret; a key is,
  *  and no code path here puts one in a URL. */
@@ -476,9 +964,12 @@ function displayBase(baseUrl: string): string {
  * The key rides the `Authorization` header (plus the compat `x-api-key` the
  * published client sends) and NEVER the URL. Every call carries a timeout;
  * a transport failure becomes `status: 0` rather than a thrown 500, so the
- * screen degrades to "unreachable" instead of breaking.
+ * screen degrades to "unreachable" instead of breaking. No redirect is
+ * followed, whoever's key it is. An answer is asked for as it is, not compressed.
+ * One past the bound, or compressed anyway, is one that never came: the call is
+ * stopped, and the answer is `status: 0`, or the refusal's own status.
  */
-async function callThredz(
+export async function callThredz(
   session: Session,
   method: string,
   path: string,
@@ -505,6 +996,7 @@ async function callThredz(
     }
   }
   const headers: Record<string, string> = {
+    "accept-encoding": "identity",
     authorization: `Bearer ${session.key}`,
     "x-api-key": session.key,
     accept: "application/json",
@@ -512,13 +1004,16 @@ async function callThredz(
   };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   const timeoutMs = opts.timeoutMs ?? THREDZ_TIMEOUT_MS;
+  const stop = new AbortController();
   let res: Response;
   try {
     res = await fetch(url, {
       method,
       headers,
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "manual",
+      decompress: false,
+      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), stop.signal]),
     });
   } catch (err) {
     // The message is built from the HOST and the error NAME only: a thrown
@@ -537,7 +1032,14 @@ async function callThredz(
       retryAfter: null,
     };
   }
-  const text = await res.text().catch(() => "");
+  const retryAfter = res.headers.get("retry-after");
+  const text = await textUpTo(res, opts.maxBytes ?? ANSWER_MAX_BYTES);
+  if (text === undefined) {
+    // Nothing more of it is wanted, so nothing more of it is sent.
+    stop.abort();
+    const message = `${hostOf(session.baseUrl)} gave no answer that Home could read whole`;
+    return { ok: false, status: res.ok ? 0 : res.status, data: { message }, retryAfter };
+  }
   let data: unknown = text === "" ? null : text;
   if (text !== "") {
     try {
@@ -546,7 +1048,7 @@ async function callThredz(
       // A non-JSON body (an HTML error page from a proxy) stays as text.
     }
   }
-  return { ok: res.ok, status: res.status, data, retryAfter: res.headers.get("retry-after") };
+  return { ok: res.ok, status: res.status, data, retryAfter };
 }
 
 // ---------------------------------------------------------------------------
@@ -580,14 +1082,27 @@ export type ThredzFailure = {
   readonly retryAfter: string | null;
 };
 
-function asRecord(value: unknown): Record<string, unknown> {
+export function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
 }
 
-function stringField(value: unknown): string | null {
+export function stringField(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
+}
+
+/**
+ * What to do when the address answered with a redirect, or `undefined` when it did not. Every
+ * page, and every operation on an item, says this. `addressIn` is the setting to change.
+ */
+export function redirectRemedy(
+  { status }: Pick<UpstreamResult, "status">,
+  addressIn: string,
+): string | undefined {
+  return status >= 300 && status < 400
+    ? `the address answered with a redirect, and Home follows none — put the final address in ${addressIn}`
+    : undefined;
 }
 
 /**
@@ -599,7 +1114,10 @@ function stringField(value: unknown): string | null {
  * routes and `error` on the wiki ones) so a card-grammar refusal reaches the
  * operator exactly as written.
  */
-export function classifyThredzFailure(result: UpstreamResult): ThredzFailure {
+export function classifyThredzFailure(
+  result: UpstreamResult,
+  setIn: SetIn = IN_SPEC,
+): ThredzFailure {
   const body = asRecord(result.data);
   const code = stringField(body["code"]);
   const raw =
@@ -613,9 +1131,13 @@ export function classifyThredzFailure(result: UpstreamResult): ThredzFailure {
   const status = result.status;
   let failureClass: ThredzFailureClass;
   let remediation: string | null = null;
+  const redirected = redirectRemedy(result, setIn.address);
   if (status === 0) {
     failureClass = "unreachable";
     remediation = "the workspace is unreachable — this panel is showing nothing, not zero";
+  } else if (redirected !== undefined) {
+    failureClass = "upstream-error";
+    remediation = redirected;
   } else if (status === 402 || code === "quota_exceeded" || code === "upgrade_required") {
     failureClass = "quota";
     remediation = "a plan limit, not a fault — the write was not saved";
@@ -625,7 +1147,7 @@ export function classifyThredzFailure(result: UpstreamResult): ThredzFailure {
       "the key is disabled, usually a lapsed subscription — re-enable it in the Thredz account portal";
   } else if (status === 401) {
     failureClass = "auth";
-    remediation = "no key reached Thredz — check the variable the spec's `thredz.api_key` names";
+    remediation = `no key reached Thredz — check ${setIn.keyName}`;
   } else if (status === 403 && code !== null && /wiki_(access|permission)/.test(code)) {
     failureClass = "forbidden";
     remediation = "this key has no (or too low a) wiki grant";
@@ -712,7 +1234,7 @@ function refused(
   verb: string | null,
   extra: Extra,
 ): Extra {
-  const failure = classifyThredzFailure(result);
+  const failure = classifyThredzFailure(result, r.keySource === "manager-env" ? IN_HOME : IN_SPEC);
   return envelope(
     ctx,
     { present: false, note: failure.message, verb, ok: false, upstream: failure, resolution: r },
@@ -751,7 +1273,7 @@ function declined(ctx: M3Context, r: Resolution, note: string, extra: Extra = {}
 // ---------------------------------------------------------------------------
 
 /** Pull an array out of an upstream body that may be bare or wrapped. */
-function arrayFrom(data: unknown, ...keys: readonly string[]): unknown[] {
+export function arrayFrom(data: unknown, ...keys: readonly string[]): unknown[] {
   if (Array.isArray(data)) return data;
   const body = asRecord(data);
   for (const key of keys) {
@@ -807,23 +1329,6 @@ function keyMetadata(row: unknown): Extra {
 /** A body field that must be a plain object, or `{}`. */
 function objectField(body: Readonly<Record<string, unknown>>, key: string): Extra {
   return asRecord(body[key]);
-}
-
-/**
- * What value-shape masking leaves behind (`MASKED_TOKEN` in
- * `@crewhaus/spec-patch`, which does not re-export it).
- *
- * It matters on the WRITE side: every article this module serves has been
- * through `maskText`, so text that came from a console editor may carry a
- * mark where a real span used to be. Persisting it replaces what it hid.
- */
-const MASK_MARK = "***";
-
-/** How many mask marks a document carries. Comparing the incoming count with
- *  the stored one is what separates "the operator wrote three asterisks" from
- *  "the masked view is being written back". */
-function countMaskMarks(text: string): number {
-  return text.split(MASK_MARK).length - 1;
 }
 
 /** Article free text is masked by hand as well as by `maskDeep`: prose is
@@ -946,7 +1451,8 @@ export const thredzWiki: M3Handler = async (ctx) => {
         query: {
           ...pick(ctx.query, ["q", "tags", "category", "status", "sort", "order"]),
           limit: intParam(ctx.query, "limit", 25, PAGE_LIMIT),
-          fields: "slug,title,tags,status,visibility,updatedAt,verified,confidenceScore,version",
+          fields:
+            "slug,title,tags,status,visibility,spaceSlug,updatedAt,verified,confidenceScore,version",
         },
       });
   if (!result.ok) return refused(ctx, r, result, null, { ...empty, mode });
@@ -998,6 +1504,12 @@ export const thredzWikiArticle: M3Handler = async (ctx) => {
     },
   );
 };
+
+/** An edit message that names the command behind it, as the article's history shows it. */
+function namingCommand(message: string): string {
+  const id = currentCommand()?.commandId;
+  return id === undefined || message.includes(id) ? message : `${message} (${id})`;
+}
 
 /**
  * `PUT /api/h/:id/thredz/wiki/:slug` — write an article.
@@ -1056,7 +1568,7 @@ export const thredzWikiWrite: M3Handler = async (ctx) => {
     ...(Array.isArray(ctx.body["tags"]) ? { tags: ctx.body["tags"] } : {}),
     ...(stringField(ctx.body["category"]) !== null ? { category: ctx.body["category"] } : {}),
     ...(explicitStatus !== null ? { status: explicitStatus } : {}),
-    editMessage: stringField(ctx.body["editMessage"]) ?? "hangar edit",
+    editMessage: namingCommand(stringField(ctx.body["editMessage"]) ?? "hangar edit"),
   };
   const encoded = encodeURIComponent(slug);
   // The projection carries `body` because the write path needs the STORED
@@ -1464,6 +1976,53 @@ export const thredzRecordRestore: M3Handler = async (ctx) => {
   );
 };
 
+/** One field of a record schema in words: its type, and what its value must be. */
+type ReadableField = {
+  readonly field: string;
+  readonly type: string;
+  readonly required: boolean;
+  /** What else its value must be. `null`: nothing. */
+  readonly constraint: string | null;
+};
+
+/** A schema's fields as a person reads them, whatever else Thredz keeps beside them. */
+function readableFields(schema: unknown): readonly ReadableField[] {
+  return Object.entries(asRecord(asRecord(schema)["fields"])).map(([field, raw]) => {
+    const { type, required, enum: allowed, min, max } = asRecord(raw);
+    const bounds = [
+      ...(Array.isArray(allowed) ? [`one of ${allowed.map(String).join(", ")}`] : []),
+      ...(typeof min === "number" ? [`at least ${min}`] : []),
+      ...(typeof max === "number" ? [`at most ${max}`] : []),
+    ];
+    return {
+      field,
+      type: stringField(type) ?? "any",
+      required: required === true,
+      constraint: bounds.length > 0 ? bounds.join(", ") : null,
+    };
+  });
+}
+
+/** A traversal's edges as a person reads them: what leads to what, by title. */
+function readableEdges(
+  nodes: readonly unknown[],
+  edges: readonly unknown[],
+): readonly { readonly from: string; readonly relation: string; readonly to: string }[] {
+  const titles = new Map(
+    nodes.map(asRecord).flatMap((node) => {
+      const id = stringField(node["id"]) ?? stringField(node["_id"]);
+      return id === null ? [] : [[id, stringField(node["title"]) ?? id] as const];
+    }),
+  );
+  return edges.map(asRecord).flatMap((edge) => {
+    const from = stringField(edge["sourceId"]);
+    const to = stringField(edge["destinationId"]);
+    if (from === null || to === null) return [];
+    const relation = stringField(edge["title"]) ?? stringField(edge["type"]) ?? "informs";
+    return [{ from: titles.get(from) ?? from, relation, to: titles.get(to) ?? to }];
+  });
+}
+
 /** `GET /api/h/:id/thredz/schemas` — record schemas, so the record forms and
  *  the view builder can be generated rather than hand-written. */
 export const thredzSchemas: M3Handler = async (ctx) => {
@@ -1474,7 +2033,10 @@ export const thredzSchemas: M3Handler = async (ctx) => {
     query: pick(ctx.query, ["type", "graphId"]),
   });
   if (!result.ok) return refused(ctx, r, result, null, empty);
-  const schemas = arrayFrom(result.data, "schemas");
+  const schemas = arrayFrom(result.data, "schemas").map((schema) => ({
+    ...asRecord(schema),
+    readable: readableFields(schema),
+  }));
   return answered(
     ctx,
     r,
@@ -2030,7 +2592,7 @@ export const thredzActivity: M3Handler = async (ctx) => {
  *  structured, not because it writes. */
 export const thredzTraverse: M3Handler = async (ctx) => {
   const r = resolveHarnessSession(ctx);
-  const empty: Extra = { startId: null, nodes: [], edges: [] };
+  const empty: Extra = { startId: null, nodes: [], edges: [], rows: [] };
   if (r.session === null) return keyless(ctx, r, null, empty);
   const startId = stringField(ctx.body["startId"]) ?? stringField(ctx.body["start"]);
   if (startId === null) {
@@ -2053,6 +2615,7 @@ export const thredzTraverse: M3Handler = async (ctx) => {
   if (!result.ok) return refused(ctx, r, result, null, { ...empty, startId });
   const data = asRecord(result.data);
   const nodes = arrayFrom(data["nodes"], "nodes");
+  const edges = arrayFrom(data["edges"], "edges");
   return answered(
     ctx,
     r,
@@ -2066,7 +2629,8 @@ export const thredzTraverse: M3Handler = async (ctx) => {
       direction: body["direction"],
       depth: data["depth"] ?? body["maxDepth"],
       nodes,
-      edges: arrayFrom(data["edges"], "edges"),
+      edges,
+      rows: readableEdges(nodes, edges),
     },
   );
 };
@@ -2307,7 +2871,7 @@ export const thredzGlobal: M3Handler = async (ctx) => {
     const total = asRecord(paginationFrom(result.data))["total"];
     return typeof total === "number" ? total : null;
   };
-  const failure = stats.ok ? null : classifyThredzFailure(stats);
+  const failure = stats.ok ? null : classifyThredzFailure(stats, IN_HOME);
   return envelope(
     ctx,
     {
@@ -2342,6 +2906,7 @@ export type ThredzTaskRow = {
 /** What one read of a harness's Thredz tasks answers. */
 export type ThredzTasksRead =
   | { readonly state: "ok"; readonly tasks: readonly ThredzTaskRow[] }
+  /** With no `remedy`, the spec has no `thredz:` block. */
   | { readonly state: "unsupported"; readonly remedy?: string }
   | { readonly state: "unreachable"; readonly remedy: string };
 
@@ -2350,13 +2915,13 @@ export const WORK_TASKS_LIMIT = PAGE_LIMIT;
 
 /**
  * One `GET /tasks` for the harness's Thredz workspace, under its own session: the Work
- * view's tasks, and the list an adoption finds its task in. A harness that declares no
- * `thredz:` block answers `unsupported`; a session that cannot be made, or a call that
- * fails, answers why, and never old data.
+ * view's tasks, and the list an adoption finds its task in. A harness with no `thredz:` block
+ * answers `unsupported` and nothing more. A block that is not used, a spec that can't be read,
+ * a session that can't be made, or a call that fails, answers why, and never old data.
  */
 export async function readThredzTasks(ctx: SessionContext): Promise<ThredzTasksRead> {
   const r = resolveHarnessSession(ctx);
-  if (r.backend === "local") return { state: "unsupported" };
+  if (r.config.form === "absent") return { state: "unsupported" };
   if (r.session === null) {
     return { state: "unsupported", remedy: r.note ?? "This harness's Thredz key is not set." };
   }

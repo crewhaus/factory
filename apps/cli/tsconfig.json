@@ -28,6 +28,7 @@
     { "path": "../../packages/control-contract" },
     { "path": "../../packages/control-records" },
     { "path": "../../packages/control-service" },
+    { "path": "../../packages/creation-engine" },
     { "path": "../../packages/knowledge-index" },
     { "path": "../../packages/people" },
     { "path": "../../packages/people-service" },
@@ -195,6 +196,7 @@
     { "path": "../../packages/harness-advice" },
     { "path": "../../packages/harness-lifecycle" },
     { "path": "../../packages/spec-changelog" },
-    { "path": "../../packages/grader-safety-classifiers" }
+    { "path": "../../packages/grader-safety-classifiers" },
+    { "path": "../../packages/github-app" }
   ]
 }

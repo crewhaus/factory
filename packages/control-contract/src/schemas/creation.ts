@@ -4,10 +4,22 @@
  */
 import { z } from "zod";
 import {
+  AGREEMENT_PRESETS,
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
+  CONNECTION_KINDS,
   CONNECTION_PROVIDERS,
   CONNECTION_SCOPES,
   CONNECTION_STATES,
+  CREATION_CHOICE_RE,
+  CREATION_FROM,
+  CREATION_OUTCOMES,
+  CREATION_REMEDIES,
+  CREATION_RESOURCE_ID_RE,
+  CREATION_RESOURCE_KINDS,
+  CREATION_SESSION_STATES,
+  CREATION_STEPS,
+  CREATION_STEP_STATES,
   ISO_WEEK_RE,
   PROJECT_OMISSION_REASONS,
   PROJECT_OUTCOMES,
@@ -19,6 +31,7 @@ import {
   PROJECT_USAGE_FORMATS,
   PROJECT_USAGE_PARTS,
   REPO_SLUG_RE,
+  SPEC_DRAFT_ID_RE,
   isProjectReportTarget,
 } from "../areas/creation.js";
 import { commandReceipt, harnessId, listEnvelope, storedActor } from "./core.js";
@@ -103,15 +116,24 @@ const nullableText = z.string().nullable();
 export const connectionView = z
   .object({
     id: ulidOf("con"),
-    kind: z.literal("repository"),
+    kind: oneOf(CONNECTION_KINDS),
     provider: oneOf(CONNECTION_PROVIDERS),
     state: oneOf(CONNECTION_STATES),
     label: z.string(),
     repo: repoSlug.optional(),
+    server: z.string().optional(),
     path: z.string().optional(),
     credentialRef: z
-      .object({ kind: z.literal("env"), name: z.string() })
-      .passthrough()
+      .union([
+        z.object({ kind: z.literal("env"), name: z.string() }).passthrough(),
+        z
+          .object({
+            kind: z.literal("installation"),
+            connection: z.string(),
+            repoId: z.number().int().positive(),
+          })
+          .passthrough(),
+      ])
       .optional(),
     owner: storedActor,
     at: timestamp,
@@ -129,6 +151,7 @@ export const connectionAddRequest = z
     repo: repoSlug.optional(),
     path: folderPath.optional(),
     credentialRef: credentialRef.optional(),
+    apiOrigin: z.string().regex(CONNECTION_API_ORIGIN_RE).optional(),
   })
   .strict()
   .superRefine((body, ctx) => {
@@ -139,7 +162,10 @@ export const connectionAddRequest = z
         message: "A hosted repository names repo (owner/name); a local folder names path.",
       });
     }
-    if (!hosted && (body.repo !== undefined || body.credentialRef !== undefined)) {
+    if (
+      !hosted &&
+      (body.repo !== undefined || body.credentialRef !== undefined || body.apiOrigin !== undefined)
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "A local folder takes no repo and no credential.",
@@ -360,6 +386,367 @@ export const projectCommandAnswer = z
   })
   .passthrough();
 
+// ---------------------------------------------------------------------------
+// Creation sessions
+// ---------------------------------------------------------------------------
+
+const revision = z.number().int().positive();
+const outcomeId = oneOf(CREATION_OUTCOMES);
+const line = z.string().min(1).max(200);
+const questionView = z
+  .object({
+    id: z.string(),
+    text: z.string(),
+    kind: z.enum(["text", "choice", "confirm"]),
+    class: z.enum(["authority", "budget", "scope", "style"]),
+    choices: z.array(z.object({ id: z.string(), label: z.string() }).passthrough()).optional(),
+    hint: z.string().optional(),
+    default: z.string().optional(),
+    answer: z.string().optional(),
+    agreed: z.string().optional(),
+  })
+  .passthrough();
+const reflectionView = z
+  .object({
+    available: z.boolean(),
+    model: z.string().nullable(),
+    reason: z.string().nullable(),
+  })
+  .passthrough();
+
+export const creationCatalogAnswer = z
+  .object({
+    outcomes: z.array(
+      z
+        .object({
+          id: outcomeId,
+          title: z.string(),
+          describe: z.string(),
+          runsContinuously: z.boolean(),
+          questions: z.array(questionView),
+        })
+        .passthrough(),
+    ),
+    shapes: z.array(
+      z
+        .object({
+          id: z.string(),
+          title: z.string(),
+          target: z.string(),
+          summary: z.string(),
+          scaffolds: z.array(z.string()),
+          answers: z.array(z.string()),
+        })
+        .passthrough(),
+    ),
+    model: z.string(),
+    reflection: reflectionView,
+    demo: z
+      .object({
+        available: z.boolean(),
+        source: z.string().nullable(),
+        starters: z.array(z.string()),
+        reason: z.string().nullable(),
+        remedy: z.string().nullable(),
+      })
+      .passthrough(),
+    registry: z.array(
+      z.object({ name: z.string(), version: z.string(), description: z.string() }).passthrough(),
+    ),
+    registryReason: z.string().nullable().optional(),
+    scanRootCount: count.nullable(),
+    note: z.string().nullable(),
+    needs: z.string().optional(),
+  })
+  .passthrough();
+
+const summaryFields = {
+  id: ulidOf("crs"),
+  name: z.string().nullable(),
+  state: oneOf(CREATION_SESSION_STATES),
+  outcome: outcomeId.nullable(),
+  template: z.string().nullable(),
+  from: oneOf(CREATION_FROM),
+  createdAt: timestamp,
+  mine: z.boolean(),
+  next: oneOf(CREATION_STEPS).nullable(),
+  harness: harnessId.nullable(),
+};
+export const creationSummary = z.object(summaryFields).passthrough();
+export const creationList = listEnvelope.extend({ items: z.array(creationSummary) });
+
+const intentFields = z
+  .object({
+    purpose: z.string().min(1).max(500).optional(),
+    serves: z.array(line).max(8).optional(),
+    outcomes: z.array(line).max(8).optional(),
+    excludes: z.array(line).max(8).optional(),
+  })
+  .strict();
+
+const agreementView = z
+  .object({
+    rev: count,
+    rows: z.array(
+      z
+        .object({
+          id: z.string(),
+          label: z.string(),
+          control: z.record(z.unknown()),
+          value: z.unknown(),
+          consequence: z.string(),
+          details: z.array(z.string()),
+          paths: z.array(z.string()),
+          owner: z.boolean(),
+        })
+        .passthrough(),
+    ),
+    pending: z.array(z.string()),
+    notApproved: z.array(z.string()).optional(),
+    footer: z.string(),
+    checks: z.array(z.array(z.string())),
+    checksOnThisComputer: z.boolean(),
+    suggestedChecks: z.array(
+      z
+        .object({
+          argv: z.array(z.string()),
+          from: z.enum(["you", "project"]),
+          source: z.string().optional(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+const deploymentView = z
+  .object({
+    host: z.string(),
+    start: z.array(z.string()),
+    autostart: z.boolean(),
+    requiredConnections: z.array(z.string()),
+    install: z.array(z.string()),
+    tenantsRoot: z.string(),
+    credentialNames: z.array(z.string()),
+  })
+  .passthrough();
+
+const resourceView = z
+  .object({
+    id: z.string().regex(CREATION_RESOURCE_ID_RE),
+    kind: oneOf(CREATION_RESOURCE_KINDS),
+    label: z.string().nullable(),
+    confirmName: z.string().optional(),
+    kept: z.string().optional(),
+  })
+  .passthrough();
+
+export const creationSessionView = z
+  .object({
+    ...summaryFields,
+    rev: revision,
+    steps: z.array(
+      z
+        .object({
+          step: z.string(),
+          state: oneOf(CREATION_STEP_STATES),
+          remedy: oneOf(CREATION_REMEDIES).optional(),
+        })
+        .passthrough(),
+    ),
+    busy: z.string().nullable(),
+    sources: z.array(
+      z
+        .object({
+          id: ulidOf("csrc"),
+          kind: z.enum(["repo", "path", "url", "upload"]),
+          target: z.string().nullable(),
+          included: z.boolean(),
+          read: z.enum(["read", "omitted"]).optional(),
+          reason: z.string().optional(),
+          excerpts: count,
+        })
+        .passthrough(),
+    ),
+    intent: z.object({ rev: count, value: intentFields }).passthrough(),
+    answersRev: count,
+    questions: z.array(questionView),
+    missing: z.array(z.string()),
+    problem: z
+      .object({ question: z.string().nullable(), message: z.string() })
+      .passthrough()
+      .nullable(),
+    claims: z.array(
+      z
+        .object({
+          id: z.string(),
+          kind: z.enum(["user", "project", "inferred"]),
+          label: z.string(),
+          text: z.string(),
+          quote: z.string().optional(),
+          source: ulidOf("csrc").optional(),
+        })
+        .passthrough(),
+    ),
+    agreement: agreementView.nullable(),
+    deployment: deploymentView.nullable(),
+    reflection: reflectionView,
+    cost: z
+      .object({ usdMicros: count.nullable(), capUsdMicros: count, label: z.string() })
+      .passthrough(),
+    folder: z.string().nullable(),
+    made: count,
+    removed: z.boolean(),
+    kept: z.array(resourceView),
+    approval: ulidOf("dec").nullable(),
+    note: z.string().nullable(),
+    needs: z.string().optional(),
+  })
+  .passthrough();
+
+export const creationSessionAnswer = z.object({ session: creationSessionView }).passthrough();
+
+export const creationStartRequest = z
+  .object({
+    outcome: outcomeId.optional(),
+    template: z
+      .string()
+      .regex(/^[a-z][a-z0-9-]{0,39}$/)
+      .optional(),
+    from: z.enum(["home", "cli"]).optional(),
+  })
+  .strict();
+
+export const creationSourceRequest = z
+  .object({
+    connection: ulidOf("con").optional(),
+    name: bindingName.optional(),
+    path: z.string().min(1).max(4096).optional(),
+    url: z.string().min(1).max(2048).optional(),
+  })
+  .strict();
+
+export const creationUploadRequest = z
+  .object({
+    name: z.string().min(1).max(255),
+    bytes: count,
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+export const creationIntentRequest = z.object({ expectedRev: count, edits: intentFields }).strict();
+
+export const creationAnswerRequest = z
+  .object({
+    answer: z.string().max(2_000).optional(),
+    choice: z.string().regex(CREATION_CHOICE_RE).optional(),
+    text: z.string().max(2_000).optional(),
+    unknown: z.literal(true).optional(),
+  })
+  .strict();
+
+export const creationAgreementRequest = z
+  .object({
+    expectedRev: count,
+    preset: oneOf(AGREEMENT_PRESETS).optional(),
+    checks: z
+      .array(z.array(z.string().min(1).max(500)).min(1).max(32))
+      .max(20)
+      .optional(),
+    checksOnThisComputer: z.boolean().optional(),
+    rows: z.record(z.unknown()).optional(),
+  })
+  .strict();
+
+export const creationGenerateRequest = z
+  .object({ dir: z.string().min(1).max(4096).optional() })
+  .strict();
+
+export const creationCleanupRequest = z
+  .object({
+    dryRun: z.boolean().optional(),
+    resources: z.array(z.string().regex(CREATION_RESOURCE_ID_RE)).max(1_000).optional(),
+    confirmName: z.string().max(255).optional(),
+  })
+  .strict();
+
+export const creationCommandAnswer = z
+  .object({
+    receipt: commandReceipt,
+    session: ulidOf("crs").optional(),
+    source: ulidOf("csrc").optional(),
+    rev: count.optional(),
+    harness: harnessId.optional(),
+    decision: ulidOf("dec").optional(),
+    retry: z.string().nullable().optional(),
+    dryRun: z.boolean().optional(),
+    blocked: z.boolean().optional(),
+    removed: z.array(resourceView).optional(),
+    kept: z.array(resourceView).optional(),
+  })
+  .passthrough();
+
+export const specFileView = z
+  .object({
+    harness: harnessId,
+    present: z.boolean(),
+    specName: z.string(),
+    target: z.string().nullable(),
+    yaml: z.string(),
+    rev: z.string(),
+    readOnly: specReadOnly.nullable(),
+    truncated: z.boolean(),
+  })
+  .passthrough();
+
+const specEdit = z
+  .object({
+    path: z.array(z.string().min(1).max(200)).min(1).max(32),
+    value: z.unknown(),
+    rationale: z.string().max(2_000).optional(),
+  })
+  .strict();
+
+export const specCommitRequest = z
+  .object({
+    expectedRev: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    edits: z.array(specEdit).min(1).max(500).optional(),
+    replace: z
+      .string()
+      .max(200 * 1024)
+      .optional(),
+    confirmName: z.string().max(200).optional(),
+    rationale: z.string().max(2_000).optional(),
+  })
+  .strict();
+
+export const specCommitAnswer = z
+  .object({
+    receipt: commandReceipt,
+    rev: z.string().optional(),
+    version: z.string().optional(),
+    changed: z.boolean().optional(),
+  })
+  .passthrough();
+
+const draftFields = {
+  id: z.string().regex(SPEC_DRAFT_ID_RE),
+  at: z.string().nullable(),
+  writer: z.string().nullable(),
+  baseRev: z.string().nullable(),
+};
+export const specDraftRow = z.object(draftFields).passthrough();
+export const specDraftList = listEnvelope.extend({ items: z.array(specDraftRow) });
+export const specDraftAnswer = z
+  .object({
+    ...draftFields,
+    harness: harnessId,
+    currentRev: z.string(),
+    yaml: z.string().nullable(),
+    edits: z.unknown(),
+    diff: z.string(),
+  })
+  .passthrough();
+
 export const CREATION_SCHEMAS = {
   specSchemaView,
   connectionView,
@@ -382,4 +769,24 @@ export const CREATION_SCHEMAS = {
   projectUsageAnswer,
   projectUsageConnectRequest,
   projectCommandAnswer,
+  creationCatalogAnswer,
+  creationSummary,
+  creationList,
+  creationSessionView,
+  creationSessionAnswer,
+  creationStartRequest,
+  creationSourceRequest,
+  creationUploadRequest,
+  creationIntentRequest,
+  creationAnswerRequest,
+  creationAgreementRequest,
+  creationGenerateRequest,
+  creationCleanupRequest,
+  creationCommandAnswer,
+  specFileView,
+  specCommitRequest,
+  specCommitAnswer,
+  specDraftRow,
+  specDraftList,
+  specDraftAnswer,
 } as const;

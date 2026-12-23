@@ -202,6 +202,20 @@ describe("model-plan-tool-config-widens: credential and destination lists (net a
         'this candidate\'s PrList sends its token to "https://other.example.com"',
       ],
       [
+        "prList",
+        '  codehost: { allowed_origins: ["https://api.github.com"], installation: { binding: app } }',
+        '{ codehost: { allowed_origins: ["https://api.github.com"], installation: { binding: other } } }',
+        "codehost.installation",
+        'this candidate\'s PrList uses the repository token of "other"',
+      ],
+      [
+        "prList",
+        '  codehost: { allowed_origins: ["https://api.github.com"], installation: { binding: app } }',
+        '{ codehost: { allowed_origins: ["https://api.github.com"], installation: { binding: app } } }',
+        "codehost.installation",
+        null,
+      ],
+      [
         "alertAck",
         "  obs: { token_env: OBS_TOKEN }",
         "{ obs: { token_env: AWS_SECRET_ACCESS_KEY } }",

@@ -608,8 +608,15 @@ describe("the table holds together", () => {
   );
 
   test("every twin verb and placeholder is used, by a row or by a kind the CLI submits first", () => {
-    // Only the inbox's two: every quality kind has its row.
-    expect(cliFirst.map((op) => op.id).sort()).toEqual(["deployments.approve", "graphs.resume"]);
+    // The inbox's two, Home's own model, which its owner sets in a terminal, and GitHub's
+    // delivery and callback, which no API caller submits: every quality kind has its row.
+    expect(cliFirst.map((op) => op.id).sort()).toEqual([
+      "creation.model.set",
+      "deployments.approve",
+      "github.callback",
+      "github.delivery",
+      "graphs.resume",
+    ]);
     expect(unusedTwinVocabulary([...OPERATIONS, ...cliFirst], ENV, ["grant", "deny"])).toEqual([]);
   });
 
@@ -1114,6 +1121,11 @@ describe("path params", () => {
         "criterion",
         "dataset",
         "grader",
+        "crs",
+        "csrc",
+        "q",
+        "draft",
+        "item",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);
@@ -1272,6 +1284,8 @@ describe("the creation area's rows", () => {
       "connections.remove",
       "connections.bind",
       "connections.unbind",
+      "connections.grant",
+      "connections.ungrant",
       "connections.sync",
       "project.discover",
       "project.sources.list",
@@ -1283,6 +1297,26 @@ describe("the creation area's rows", () => {
       "project.usage.get",
       "project.usage.connect",
       "project.usage.disconnect",
+      "creation.catalog",
+      "creation.list",
+      "creation.start",
+      "creation.get",
+      "creation.sources.add",
+      "creation.sources.exclude",
+      "creation.uploads.add",
+      "creation.discover",
+      "creation.reflect",
+      "creation.intent.edit",
+      "creation.answer",
+      "creation.agreement.edit",
+      "creation.generate",
+      "creation.resume",
+      "creation.cancel",
+      "creation.cleanup",
+      "specs.get",
+      "specs.commit",
+      "specs.drafts.list",
+      "specs.drafts.get",
     ]);
     // Not one of the core's own rows: the core's pins do not move.
     expect(CORE.some((o) => o.id === "specs.schema")).toBe(false);

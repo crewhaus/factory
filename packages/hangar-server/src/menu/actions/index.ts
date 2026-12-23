@@ -5,6 +5,7 @@
  */
 import { CONTROL_ACTIONS } from "./controls";
 import { DAEMON_ACTIONS } from "./daemon";
+import { KNOWLEDGE_ACTIONS } from "./knowledge";
 import type { MenuActionProvider } from "./types";
 
 export type { MenuActionProvider } from "./types";
@@ -12,4 +13,5 @@ export type { MenuActionProvider } from "./types";
 export const MENU_ACTION_PROVIDERS: readonly MenuActionProvider[] = [
   ...DAEMON_ACTIONS,
   ...CONTROL_ACTIONS,
+  ...KNOWLEDGE_ACTIONS,
 ];

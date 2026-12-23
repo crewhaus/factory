@@ -2,7 +2,16 @@
  * Test-only: an admin over a temp Hangar root, with the real control service writing
  * its receipts to Home's workspace ledger, as the CLI wires it.
  */
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
@@ -25,6 +34,12 @@ const made: string[] = [];
 
 export function removeTempDirs(): void {
   for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+}
+
+/** Remove a link to a folder and nothing it leads to. Windows removes one with rmdir. */
+export function removeFolderLink(link: string): void {
+  if (process.platform === "win32") rmdirSync(link);
+  else unlinkSync(link);
 }
 
 export function fakeSecrets(): SecretsPort & { readonly items: Map<string, string> } {

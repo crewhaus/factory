@@ -956,6 +956,14 @@ these on: they reach every harness that uses what each one names.
   order. A Cloudflare Worker build does not check the order of
   `permissions.rules`, which a worker reads deny-first.
 
+- **The permission rule-order check reads an MCP tool in both of its
+  spellings.** `crewhaus lint`, `crewhaus compile` and the compiler worker's
+  `POST /compile` compare a deny or ask on an MCP tool with the allows above it
+  as the engine matches them, as `mcp__<server>__<tool>` and as
+  `<server>__<tool>`. A rule that such an allow always decides first gets a
+  `permission-rule` warning naming the allow, and `crewhaus compile --strict`
+  fails on it. Move the rule above that allow.
+
 - **A model with no price has an unknown cost, never $0.** Run summaries, the
   session log's cost lines, `crewhaus cost-summary`, Home's cost views and the
   optimizer's report count a call to a model nothing can price as unknown: a
@@ -1016,6 +1024,19 @@ these on: they reach every harness that uses what each one names.
   by every rule list of a spec. A spec that needs more gets one
   `permission-rule-note` naming the rule where the checks stopped; that rule
   and the rules after it are not checked.
+
+- **`PermissionAudit` matches rules against tools within one bound.** On a very
+  large spec, where the bound is reached, it marks each tool it did not decide
+  `unverified`, leaves the rules it did not classify out of `unusedRules`,
+  `mcpServerRules` and `runtimeToolRules`, and says once, under `<every tool>`,
+  where matching stopped.
+
+- **A deny or ask on a file or folder in a path a tool declares also reads each
+  name's plain form where the file system ignores letter case.** The plain form
+  is the part of a name before its first `:`, without dots and spaces at its
+  end: the file Windows opens for it. There, and on macOS,
+  `alwaysDeny Write(AGENTS.md)` fires on `AGENTS.md.` and `AGENTS.md::$DATA`
+  too. An allow grants only the name it writes.
 
 - **A graph run paused for a decision says so, and is resumed once.** A pause
   records in the run's `_meta.json` (`pendingHitl`) which checkpoint waits, and
@@ -1117,6 +1138,29 @@ these on: they reach every harness that uses what each one names.
   case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
   merge result of their own. A held-out check run by a program Home does not
   know needs the files that define it listed in `protected_paths`.
+
+- **Home reads article and record names from a harness's Thredz workspace.** On
+  a timer, a Home asks the workspace each registered harness's `thredz:` block
+  names for the names of its articles and records, so search can find them. It
+  asks with a key only when the harness's own `.env` or `.env.local` holds it,
+  over https or on this computer, for at most 250 names per key every 15
+  minutes. Names stay on this machine and no article's text is read. An owner
+  turns it off with `knowledge.thredz.index`
+  (`POST /api/v1/knowledge/thredz-index` with `enabled: false`).
+
+- **A harness's Thredz pages in Home use the key in that harness's own `.env`
+  file, and send it only over https or to this computer.** The same holds for
+  its tasks in the Work view. Home reads the key from nowhere else: not from the
+  environment Home runs in, a shared file that `manager.envFiles` names, a file
+  such as `.env.development`, or a `.env` or `.env.local` that is a link. If you
+  kept it in one of those, add it to the harness's `.env` or `.env.local`. While
+  `.env.local` is a link, no key is used, also when `.env` has it: make
+  `.env.local` a plain file, or remove it. A Thredz on another
+  computer needs an https `thredz.base_url`. If Home runs with `HTTP_PROXY`,
+  name this computer in `NO_PROXY`, and in `no_proxy` if that is set, to use a
+  Thredz here over http. No redirect is followed, so `thredz.base_url` has to be
+  the final address, and so does `CREWHAUS_THREDZ_BASE`. An answer is read up to
+  8 MiB.
 
 ## [0.8.3] - 2026-11-15
 

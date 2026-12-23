@@ -172,6 +172,23 @@ export async function subjectRefOf(root: string, subject: string): Promise<strin
 export const LOCAL_ACTOR_LABEL = "local-actor";
 
 /**
+ * The label of the handle a row of personal data has in place of its own id. Stored handles
+ * join forever: a pin.
+ *
+ * First consumers: the knowledge index, and the knowledge commands' reconcilers.
+ */
+export const PERSONAL_ITEM_LABEL = "personal-item";
+
+/**
+ * 16 hex that stand for one item of a store, under the harness's digest key.
+ *
+ * First consumers: the knowledge index, and the knowledge commands' reconcilers.
+ */
+export async function personalItemDigest(key: CryptoKey, localId: string): Promise<string> {
+  return (await keyedDigest(key, PERSONAL_ITEM_LABEL, [localId])).slice(0, 16);
+}
+
+/**
  * The label of a channel conversation's keyed ref on a run row (over the platform, the
  * workspace, the channel and the thread). Stored digests join forever: a pin.
  *

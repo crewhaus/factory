@@ -53,6 +53,7 @@ import {
   readModel,
   readStoredActor,
 } from "@crewhaus/control-service";
+import { conflictTextOf } from "@crewhaus/hangar-server/knowledge-conflicts";
 import {
   HARNESS_ID_RE,
   openHangarRegistry,
@@ -60,7 +61,7 @@ import {
   slugOf,
 } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, systemClock } from "@crewhaus/harness-supervisor";
-import { masked } from "./approvals-cmd";
+import { isAgreement, masked } from "./approvals-cmd";
 import { type DaemonCommandOptions, directControl, resolveHarness } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
 import { fromAgentTool } from "./graph-resume";
@@ -79,6 +80,7 @@ import {
   readSmallFile,
   targetsOf,
 } from "./inbox-acts";
+import { notAPerson } from "./owner-check";
 import { jsonSafe, printable } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
@@ -253,6 +255,26 @@ async function readHarness(
 function shown(item: AttentionItem): AttentionItem {
   return item.body === undefined ? item : { ...item, body: masked(item.body) };
 }
+
+/** An item that names two things a harness knows, with what each says now, as Home shows it. */
+async function withSides(
+  item: AttentionItem,
+  harnesses: readonly Harness[],
+  now: number,
+): Promise<AttentionItem> {
+  const at = harnesses.find((h) => h.id === item.harness);
+  if (item.kind !== "source-conflict" || at === undefined) return item;
+  const found = await conflictTextOf({ id: at.id, dir: at.dir }, item.evidenceRev, () => now);
+  return found === undefined
+    ? item
+    : { ...item, body: { about: found.about, a: found.a, b: found.b } };
+}
+
+/** What the body of an item is, above it. */
+const bodyLabel = (item: AttentionItem): string =>
+  item.kind === "source-conflict"
+    ? "What they are about, and what each says (masked):"
+    : "What the harness sent (masked):";
 
 const ago = (iso: string, now: number): string => {
   const ms = now - Date.parse(iso);
@@ -531,6 +553,14 @@ async function actCommand(
   if (item === undefined) return unknownItem(label, id);
   const targets = targetsOf(item, all, picked?.id);
   if (targets.length === 0) return unknownItem(label, id);
+  // What an owner approves is answered by a person, here as by `crewhaus approvals`.
+  const { source } = item;
+  const asked = source.kind === "decision" ? source.id : undefined;
+  const notPerson =
+    act === "decide" && asked !== undefined && targets.some(({ dir }) => isAgreement(dir, asked))
+      ? notAPerson(env)
+      : undefined;
+  if (notPerson !== undefined) return fail("forbidden", `${label}: ${notPerson}`);
   if (act === "discuss" && targets.length > 1) {
     return fail(
       "invalid",
@@ -642,7 +672,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
     const item = inbox.all.find((candidate) => candidate.ref === attentionRef(id));
     if (item === undefined) return unknownItem("inbox show", id);
     if (args.booleans.has("messages")) return showMessages(item, all, now, json, inbox.who);
-    const view = shown(item);
+    const view = shown(await withSides(item, all, now));
     if (json) return { lines: [JSON.stringify(view, null, 2)], exitCode: 0 };
     return {
       lines: [
@@ -650,7 +680,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
         ...itemLines(view, names, now, inbox.owns, inbox.who),
         ...(view.body !== undefined
           ? [
-              "  What the harness sent (masked):",
+              `  ${bodyLabel(view)}`,
               ...JSON.stringify(view.body, null, 2)
                 .split("\n")
                 .map((l) => `    ${l}`),

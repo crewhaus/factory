@@ -17,17 +17,21 @@
  */
 import { hostname } from "node:os";
 import { join } from "node:path";
-import type { ReceiptEffect } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, type ReceiptEffect } from "@crewhaus/control-contract";
 import {
   AREA_RUNTIMES,
+  type GithubAccessPorts,
   type RetireItem,
   outcomeOf,
+  retireItems,
+  retireRefusal,
   retireRevokers,
   retireSteps,
 } from "@crewhaus/control-service";
 import {
   RetireError,
   type RetirementSteps,
+  type StepOutcome,
   buildRetirementPlan,
   formatPlan,
   formatRetirementResult,
@@ -41,6 +45,7 @@ import {
   systemClock,
   verifyRunfile,
 } from "@crewhaus/harness-supervisor";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { containedSessionRoot } from "@crewhaus/session-store";
 import {
   type DaemonCommandOptions,
@@ -51,6 +56,7 @@ import {
   supervisorFor,
 } from "./daemon-cmd";
 import { recordRetainedCopy } from "./people-retained";
+import { githubAccess } from "./repo-cmd";
 import {
   peopleArtifactsIn,
   peopleArtifactsOf,
@@ -83,6 +89,10 @@ export type RetireCommandOptions = {
   readonly heavy: HeavyRetireSteps;
   /** The seams the daemon verbs take: env, process ops, clock, fetch, identity. */
   readonly opts?: DaemonCommandOptions;
+  /** This computer's keychain, where Home keeps the tokens it issued; absent, its files. */
+  readonly keychain?: KeychainPort;
+  /** How GitHub is reached; injected in tests, which point it at a fake. */
+  readonly github?: GithubAccessPorts["ports"];
 };
 
 /**
@@ -142,24 +152,55 @@ function effectRecorder() {
 export async function retireCommand(o: RetireCommandOptions): Promise<DaemonCommandResult> {
   const opts = o.opts ?? {};
   const env = opts.env ?? process.env;
+  const hangarRoot = resolveHangarRoot(env);
+  const registry = (() => {
+    try {
+      return openHangarRegistry({ env });
+    } catch {
+      return undefined;
+    }
+  })();
+  const now = (opts.clock ?? systemClock).now;
+  // Before anything is written, a dry run's plan included: in a folder Home does not list,
+  // nothing says that the GitHub access Home has on record is not this harness's.
+  const refusal = retireRefusal(
+    {
+      hangarRoot,
+      registeredDirs: () => registry?.list() ?? [],
+      homes: () => registry?.homes() ?? [],
+      // Whoever runs this is at Home's own computer.
+      paths: true,
+      now,
+    },
+    o.harnessDir,
+  );
+  if (refusal !== undefined) {
+    return {
+      lines: [
+        `${o.specName}: not retired: ${refusal.message}`,
+        ...(typeof refusal.verb === "string" ? [`  try: ${refusal.verb}`] : []),
+      ],
+      exitCode: EXIT_FOR_ERROR[refusal.code],
+    };
+  }
   const harnessId = harnessIdOf(o.harnessDir, opts);
   const revokers = retireRevokers(AREA_RUNTIMES);
-  const now = (opts.clock ?? systemClock).now;
-  const items: RetireItem[] = [];
-  let connections = false;
-  for (const revoker of revokers) {
-    const planned = await revoker.plan({
-      harnessDir: o.harnessDir,
-      ...(harnessId !== undefined ? { harnessId } : {}),
-      actor: "",
-      now: now(),
-    });
-    if (planned.length > 0 && revoker.connections === true) connections = true;
-    items.push(...planned);
-  }
+  // The run and its plan ask the same list, so a dry run says what the retire says. With no
+  // list to read, Home lists nothing here.
+  const asked = {
+    harnessDir: o.harnessDir,
+    ...(harnessId !== undefined ? { harnessId } : {}),
+    hangarRoot,
+    registry: registry ?? { list: () => [], archive: () => undefined },
+    paths: true,
+    now,
+    revokers,
+  };
+  const planned = await retireItems(asked);
+  const items: RetireItem[] = [...planned.items];
   // What a revoker ends is listed; channel and service credentials none of them ends are
   // still the person's to revoke where they were issued.
-  if (items.length > 0 && !connections) {
+  if (items.length > 0 && !planned.connections) {
     items.push({
       kind: "channel and service credentials",
       status: "manual",
@@ -190,13 +231,6 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
     // Recovery is the writer's courtesy to the last crash, never a gate on this verb.
   }
   const ops = opts.ops ?? createProcessOps();
-  const registry = (() => {
-    try {
-      return openHangarRegistry({ env });
-    } catch {
-      return undefined;
-    }
-  })();
   const answer = await control.commands.submit(
     {
       kind: "controls.retire",
@@ -209,9 +243,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
     async (receipt) => {
       const effects = effectRecorder();
       const core = retireSteps({
-        harnessDir: o.harnessDir,
-        ...(harnessId !== undefined ? { harnessId } : {}),
-        hangarRoot: resolveHangarRoot(env),
+        ...asked,
         receipt,
         stop: o.stop,
         stopDaemon: async () => {
@@ -233,22 +265,19 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
             supervisor.close();
           }
         },
-        now,
         probe: ops,
-        revokers,
+        github: githubAccess(hangarRoot, o.keychain, o.github),
         sessionRoot: containedSessionRoot(o.harnessDir, loadEnvChain(o.harnessDir).vars) ?? null,
-        ...(registry !== undefined ? { registry } : {}),
         holder: { pid: process.pid, host: hostname() },
       });
       let seen = 0;
-      const coreStep =
-        (run: () => Promise<{ step: string; ok: boolean; detail: string }>) => async () => {
-          const outcome = await run();
-          const all = core.effects();
-          effects.push(...all.slice(seen));
-          seen = all.length;
-          return outcome;
-        };
+      const coreStep = (run: () => Promise<StepOutcome>) => async () => {
+        const outcome = await run();
+        const all = core.effects();
+        effects.push(...all.slice(seen));
+        seen = all.length;
+        return outcome;
+      };
       const heavyStep =
         <A extends unknown[]>(
           run: (...args: A) => Promise<{ step: string; ok: boolean; detail: string }>,

@@ -53,6 +53,11 @@ import {
 
 /** Ports a test replaces; a head lends only its clock and probe. */
 export type WorkspaceHomeDeps = {
+  /**
+   * Home's root: its connection log decides whether a binding's connection still stands.
+   * Home and the CLI pass their own, so the harness's environment files never decide it.
+   */
+  readonly hangarRoot?: string;
   readonly now?: () => number;
   readonly probe?: LeaseProbe;
   readonly engine?: Partial<EngineDeps>;
@@ -98,6 +103,7 @@ export function homeWorkspaceEngine(
     env: loadEnvChain(harnessDir).vars,
     checkRunner: null,
     homeLink: homeLink(harnessDir),
+    ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
     ...(name !== undefined ? { name } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     ...(deps.probe !== undefined ? { probe: deps.probe } : {}),
@@ -321,6 +327,7 @@ export async function trackHarnessOutcomes(
   const { settled, problem } = await settleAttempts(harnessDir, deps);
   const synced = await syncOutcomes(harnessDir, {
     env: loadEnvChain(harnessDir).vars,
+    ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     ...(deps.engine?.provider !== undefined ? { provider: deps.engine.provider } : {}),
   });
@@ -329,6 +336,7 @@ export async function trackHarnessOutcomes(
   let mergeProblem: string | undefined;
   try {
     merges = await raiseMergeDecisions(harnessDir, {
+      ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
       ...(deps.harnessId !== undefined ? { harnessId: deps.harnessId } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
       ...(deps.engine !== undefined ? { engine: deps.engine } : {}),

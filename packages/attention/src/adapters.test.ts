@@ -193,6 +193,40 @@ describe("decisions, review entries and Advisor findings", () => {
     ]);
   });
 
+  test("settings someone asked the owner for are opened to be granted, and refused here", () => {
+    const dir = harnessDir(root(), "agreement");
+    const digest = `sha256:${"a".repeat(64)}`;
+    const row = {
+      id: mintId("dec", { now: NOW - HOUR }),
+      kind: "agreement-approval",
+      createdAt: iso(NOW - HOUR),
+      expiresAt: iso(NOW + DAY),
+      requiredClass: "owner",
+      subject: { crs: mintId("crs"), specRev: digest, rows: ["publish"], rowsDigest: digest },
+      bindingDigest: digest,
+      proposedBy: mintId("prn"),
+      state: "pending",
+    };
+    append(decisionsLedger(dir), row);
+    const [item] = inboxOf(dir).items as [AttentionItem];
+    expect(item.choices).toEqual([
+      {
+        id: "review",
+        needs: "owner",
+        cliTwin: null,
+        nullReason: `Run \`crewhaus approvals show ${row.id}\` in the harness's folder.`,
+      },
+      { id: "deny", needs: "owner", cliTwin: `crewhaus inbox decide ${idOfItem(item)} deny` },
+    ]);
+    // A grant whose settings are not written yet stays here until they are.
+    const granted = { ...row, state: "granted", decision: "grant", decidedAt: iso(NOW) };
+    append(decisionsLedger(dir), granted);
+    const [waiting] = inboxOf(dir).items as [AttentionItem];
+    expect([waiting.state, waiting.choices.map((c) => c.id)]).toEqual(["open", ["review"]]);
+    append(decisionsLedger(dir), { ...granted, state: "consumed", consumedAt: iso(NOW) });
+    expect(inboxOf(dir).items).toEqual([]);
+  });
+
   test("a protected environment's quorum is a maintainer's, and waits for its move once approved", () => {
     const dir = harnessDir(root(), "quorum");
     const subject = {

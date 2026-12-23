@@ -294,6 +294,25 @@ const delegationsNeeds = (
   ],
 });
 
+/** `crewhaus create <verb>` on one session, and what else it names. */
+const createNeedsSession = (min = 1, text?: string): Requirement => ({
+  positionals: { min },
+  pins: ["name a session, crs_…", ...(text !== undefined ? [text] : [])].map((pin) => ({
+    file: "create-cmd.ts",
+    text: pin,
+  })),
+});
+
+/** A change to a spec names what it changes and the revision it was made from. */
+const specChange = (count: number, text: string): Requirement => ({
+  positionals: { min: count, max: count },
+  flags: ["expect"],
+  pins: [
+    { file: "spec-cmd.ts", text },
+    { file: "spec-cmd.ts", text: "say which revision this change is made from" },
+  ],
+});
+
 /** A work verb that names one item and the revision it was read at. */
 const workNeedsExpect = (): Requirement => ({
   positionals: { min: 1, max: 1 },
@@ -639,6 +658,30 @@ export const REQUIRED: Readonly<Record<string, Requirement>> = {
       { file: "work-cmd.ts", text: 'requireValue(verb, args, "from")' },
     ],
   },
+  "create show": createNeedsSession(),
+  "create discover": createNeedsSession(),
+  "create reflect": createNeedsSession(),
+  "create resume": createNeedsSession(),
+  "create cancel": createNeedsSession(),
+  "create cleanup": createNeedsSession(),
+  "create agree": createNeedsSession(),
+  "create generate": createNeedsSession(),
+  "create add": createNeedsSession(2, "name one source: owner/name, a folder, a link or a file"),
+  "create exclude": createNeedsSession(2, "name the source to leave out, csrc_…"),
+  "create answer": createNeedsSession(2, "name the question and your answer, or --unknown"),
+  "create start": {
+    positionals: { max: 0 },
+    oneOf: [["outcome", "template"]],
+    pins: [
+      {
+        file: "create-cmd.ts",
+        text: "say what you want help with, --outcome <id>, or a shape, --template <shape>",
+      },
+    ],
+  },
+  "spec set": specChange(2, "name the setting and its value as JSON"),
+  "spec unset": specChange(1, "name the setting to remove"),
+  "spec replace": specChange(1, "name the file to write in its place"),
   "changes show": changesNeedsOne("show"),
   "changes check": changesNeedsOne("check"),
   "changes withdraw": changesNeedsOne("withdraw"),

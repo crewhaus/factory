@@ -4,10 +4,14 @@ import { changedSurfaces, surfaceDigests } from "./commit";
 import { WILDCARD_SEGMENT } from "./index";
 import {
   BUDGET_RAISE_WARNING,
+  MAX_SETTINGS,
+  MAX_SETTINGS_DEPTH,
   RENAME_WARNING,
   SECURITY_SURFACES,
   SURFACE_WILDCARD,
   escalationFor,
+  isBoundedTree,
+  securityChangesBetween,
   surfaceFor,
 } from "./surfaces";
 
@@ -35,6 +39,62 @@ mcp_servers:
   files:
     command: bunx
 `;
+
+describe("securityChangesBetween", () => {
+  const changed = (before: string, after: string) =>
+    securityChangesBetween(parse(before), parse(after)).sort();
+
+  test("names every place on a surface that differs, and nothing for an answer's quality", () => {
+    expect(changed(SPEC, SPEC)).toEqual([]);
+    expect(changed(SPEC, SPEC.replace("You help.", "You help kindly."))).toEqual([]);
+    expect(changed(SPEC, SPEC.replace("allow: [Read]", "allow: [Read, Bash]"))).toEqual([
+      "permissions.allow.1",
+    ]);
+  });
+
+  test("a block added or removed counts with every setting inside it", () => {
+    const more = `${SPEC}hooks:\n  pre_tool: [./check.sh]\n`;
+    const paths = ["hooks", "hooks.pre_tool", "hooks.pre_tool.0"];
+    expect(changed(SPEC, more)).toEqual(paths);
+    expect(changed(more, SPEC)).toEqual(paths);
+  });
+});
+
+describe("a spec that unfolds without end", () => {
+  const nested = (levels: number): unknown => {
+    let tree: unknown = "end";
+    for (let i = 0; i < levels; i += 1) tree = { in: tree };
+    return tree;
+  };
+  const itself: Record<string, unknown> = { name: "demo" };
+  itself["again"] = { more: [itself] };
+  const shared = Array.from({ length: 500 }, (_, i) => i);
+
+  test("is told from one that can be compared, however it is written", () => {
+    for (const [what, tree, fits] of [
+      ["an ordinary spec", parse(SPEC), true],
+      ["nothing", null, true],
+      ["as deep as is read", nested(MAX_SETTINGS_DEPTH), true],
+      ["one deeper", nested(MAX_SETTINGS_DEPTH + 1), false],
+      ["one that holds itself", itself, false],
+      ["one block named many times", Array.from({ length: 300 }, () => shared), true],
+      ["one block named far too many times", Array.from({ length: 500 }, () => shared), false],
+      ["one list that is too long", Array.from({ length: MAX_SETTINGS }, () => 0), false],
+    ] as const) {
+      expect([what, isBoundedTree(tree)]).toEqual([what, fits]);
+    }
+  });
+
+  test("is refused, and never taken for one with nothing changed", () => {
+    for (const [before, after] of [
+      [itself, parse(SPEC)],
+      [parse(SPEC), itself],
+      [itself, itself],
+    ]) {
+      expect(() => securityChangesBetween(before, after)).toThrow("nested too deep");
+    }
+  });
+});
 
 describe("surfaceDigests", () => {
   test("one digest per row present; rows the spec does not use are left out", () => {

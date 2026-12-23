@@ -6,18 +6,22 @@
  *
  * - The command line is matched against the operation table's twins with `parseTwin`, and
  *   the request is built from the twin's params through one closed table: nothing from the
- *   command line reaches a request any other way. A twin whose params cannot fill its
- *   request is listed in {@link REMOTE_UNSUPPORTED} and answered with the `crewhaus api`
- *   call that does it.
+ *   command line reaches a request any other way. A twin that does not run against a Home
+ *   elsewhere is listed in {@link REMOTE_UNSUPPORTED} and answered with why, and with what
+ *   does it.
  * - Each command is exactly one request. A command that writes a receipt carries an
  *   `Idempotency-Key`, the one given with `--idempotency-key` or a fresh one, and goes
  *   through the control service's client head (`wireClientControl`), which carries nothing
  *   out on this computer. A read sends no key.
  * - What Home answers is printed at this module's one exit, with every display control
  *   escaped (`./printable`): its words and the twin it names on a refusal, `Done`,
- *   `Accepted` or `Not done` with the receipt's id, or the body of a read.
+ *   `Accepted` or `Not done` with the receipt's id, what went wrong, what was left undone
+ *   (a token that stays valid, and until when) and what to do next, or the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
  *   is named, with the same command to run on Home's computer.
+ * - A command line no twin takes is answered with the usage of the ones that run there. One
+ *   that runs on Home's computer only ({@link LOCAL_FORMS}) is answered with that command
+ *   and the `crewhaus api` call that does the same.
  *
  * With only `CREWHAUS_SERVER` set, a verb runs remotely when its noun and verb are a
  * twin's; any other sub-verb (starting Home, opening it, a verb with no twin) runs here,
@@ -43,6 +47,7 @@ import {
   OPERATIONS,
   type OperationRow,
   formatRef,
+  isId,
   mintUlid,
   parseTwin,
 } from "@crewhaus/control-contract";
@@ -50,11 +55,15 @@ import { type CallAnswer, type HangarClient, createClient } from "@crewhaus/cont
 import {
   type RemoteSubmit,
   type SubmitRequest,
+  openLines,
   wireClientControl,
 } from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import { closestOperations } from "./api-cmd";
+import { type FamilyArgs, parseFamilyArgs } from "./family-args";
+import { needsGithubPage } from "./github-page";
 import { exitLines } from "./printable";
 import {
   SERVER_ENV,
@@ -81,10 +90,36 @@ export type RemoteTwinResult = {
 };
 
 /**
- * Rows a twin matches whose request the twin's params cannot fill, each with why. Each is
- * answered `unsupported` with the `crewhaus api` call that does it.
+ * Why a personal token never carries a permission, whatever its member holds. This command
+ * and `crewhaus api` send that token, so a row asking for one runs on Home's computer.
+ */
+export const ON_HOMES_COMPUTER: Readonly<Record<string, string>> = {
+  "home.settings.manage": "it changes Home's settings, which is done on Home's computer",
+  "home.access.manage": "it manages who can use Home, which is done on Home's computer",
+};
+
+const SETTINGS = ON_HOMES_COMPUTER["home.settings.manage"] as string;
+const ACCESS = ON_HOMES_COMPUTER["home.access.manage"] as string;
+
+/**
+ * Rows a twin matches that do not run against a Home elsewhere, each with why: the twin's
+ * params cannot fill the request, or the row is done on Home's computer
+ * ({@link ON_HOMES_COMPUTER}). Each is answered `unsupported`; the first kind with the
+ * `crewhaus api` call that does it.
  */
 export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
+  "github.disconnect": SETTINGS,
+  "plugins.revoke": SETTINGS,
+  "people.vault.setup": SETTINGS,
+  "people.vault.get": SETTINGS,
+  "access.members.list": ACCESS,
+  "access.members.remove": ACCESS,
+  "access.tokens.list": ACCESS,
+  "access.tokens.revoke": ACCESS,
+  "access.invites.revoke": ACCESS,
+  "access.grants.revoke": ACCESS,
+  "access.links.revoke": ACCESS,
+  "access.revocations.preview": ACCESS,
   "decisions.get": "its twin names a folder on Home's computer with --dir",
   "decisions.resolve": "its twin names a folder on Home's computer with --dir",
   "decisions.supersede": "its twin names a folder on Home's computer with --dir",
@@ -117,7 +152,16 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "quality.changes.decline": "its twin does not name the harness",
   "quality.changes.withdraw": "its twin does not name the harness",
   "quality.changes.rollback": "its twin does not name the harness",
-  "people.vault.setup": "it needs a custody choice its twin does not carry",
+  "knowledge.summary": "its twin does not name the harness",
+  "knowledge.items.list": "its twin does not name the harness",
+  "knowledge.items.get": "its twin does not name the harness",
+  "knowledge.items.history": "its twin does not name the harness",
+  "knowledge.items.why": "its twin does not name the harness",
+  "knowledge.items.usage": "its twin does not name the harness",
+  "knowledge.facts.forget": "its twin does not name the harness",
+  "knowledge.working.restore": "its twin does not name the harness",
+  "knowledge.lessons.retire": "its twin does not name the harness",
+  "knowledge.reindex": "its twin does not name the harness",
   "people.persons.create": "it needs a label its twin does not carry",
   "people.claims.create": "it needs the note's text, which its twin does not carry",
   "people.claims.revise": "it needs the profile, the revision read and the new text",
@@ -128,6 +172,7 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "work.create": "it needs a title and a kind its twin does not carry",
   "budget.extend": "it needs the period's revision, which its twin does not carry",
   "project.usage.connect": "its twin names a file on Home's computer",
+  "creation.agreement.edit": "it needs the agreement's revision, which its twin does not carry",
 };
 
 /**
@@ -142,7 +187,7 @@ export const SHARED_TWINS: Readonly<Record<string, string>> = {
 };
 
 /** Path placeholders filled from a twin param of another name. */
-const PATH_ALIASES: Readonly<Record<string, string>> = { name: "binding" };
+const PATH_ALIASES: Readonly<Record<string, string>> = { name: "binding", q: "question" };
 
 /** For a `{ref}` path, the twin param that holds the id of each ref kind. */
 const REF_ID_PARAMS: Readonly<Record<string, string>> = { work: "wi" };
@@ -166,6 +211,7 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
   correctionScope: { field: "scope" },
   binding: { field: "name" },
   con: { field: "connection" },
+  appName: { field: "confirmName" },
   scope: { field: "scope" },
   sink: { field: "sink" },
   repoSlug: { field: "repo" },
@@ -179,7 +225,153 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
   dataset: { field: "dataset" },
   fraction: { field: "fraction", number: true },
   usd: { field: "usd", number: true },
+  outcome: { field: "outcome" },
+  answer: { field: "answer" },
+  folderName: { field: "confirmName" },
 };
+
+/**
+ * A shorter line a twin also answers to, whose missing words Home asks for when it needs
+ * them: a cleanup names the harness's folder only when something in it is the harness's.
+ */
+const SHORT_TWINS: Readonly<Record<string, CliTwin>> = {
+  "creation.cleanup": { argv: ["create", "cleanup", "{crs}", "--yes"] },
+};
+
+/** What a usage line does that its words do not say. */
+const TWIN_NOTES: Readonly<Record<string, string>> = {
+  "creation.cleanup":
+    "--yes removes what the setup made; the list of it, and removing one part, have no remote form.",
+};
+
+type LocalForm = {
+  /** The operations that do the same, called with `crewhaus api`. */
+  readonly ops: readonly string[];
+  /** Whether a command line is this form, and so one Home's computer runs. */
+  readonly is: (args: FamilyArgs) => boolean;
+};
+
+const ofSession = (args: FamilyArgs, words = 1): boolean =>
+  args.positional.length === words && isId("crs", args.positional[0] ?? "");
+
+/** The forms of `crewhaus create` that no twin carries, by verb. */
+const LOCAL_FORMS: Readonly<Record<string, LocalForm>> = {
+  start: {
+    ops: ["creation.start"],
+    is: ({ positional, values }) =>
+      positional.length === 0 && values.has("template") && !values.has("outcome"),
+  },
+  add: {
+    ops: ["creation.sources.add", "creation.uploads.add"],
+    is: (args) => ofSession(args, 2),
+  },
+  agree: {
+    ops: ["creation.agreement.edit"],
+    is: (args) =>
+      ofSession(args) && (args.values.has("check") || args.booleans.has("checks-on-this-computer")),
+  },
+  cleanup: {
+    ops: ["creation.cleanup"],
+    is: (args) => ofSession(args) && (!args.booleans.has("yes") || args.values.has("only")),
+  },
+  // Which model Home asks is set on its own computer only.
+  model: { ops: [], is: () => true },
+};
+
+/** Whether the local verb takes this command line, by the flags the verb itself declares. */
+async function isLocalForm(form: LocalForm, words: readonly string[]): Promise<boolean> {
+  const { CLI_FAMILY } = await import("./create-cmd");
+  const verb = words[1] as keyof typeof CLI_FAMILY.sub;
+  try {
+    return form.is(parseFamilyArgs(`create ${verb}`, words.slice(2), CLI_FAMILY.sub[verb].flags));
+  } catch {
+    return false;
+  }
+}
+
+/** What to say of a command line that no twin takes. */
+async function noTwin(
+  words: readonly string[],
+  local: string,
+  origin: string,
+): Promise<{ readonly lines: readonly string[]; readonly code: ErrorCode }> {
+  const [noun, verb] = words;
+  const form =
+    noun === "create" && Object.hasOwn(LOCAL_FORMS, verb ?? "")
+      ? LOCAL_FORMS[verb as string]
+      : undefined;
+  const api = (ops: readonly string[]) =>
+    ops.map((op) => `  try: crewhaus api ${op} --server ${origin}`);
+  const here = [`  On Home's computer: ${local}`];
+  const near = OPERATIONS.filter(
+    (row) =>
+      row.cliTwin !== null &&
+      !Object.hasOwn(SHARED_TWINS, row.id) &&
+      row.cliTwin.argv[0] === noun &&
+      row.cliTwin.argv[1] === verb,
+  );
+  const elsewhere =
+    form !== undefined && (await isLocalForm(form, words)) ? [...api(form.ops), ...here] : [];
+  if (near.length === 0) {
+    // `create` has the forms above and its twins, and no other verb.
+    const lines =
+      form !== undefined
+        ? elsewhere.length > 0
+          ? elsewhere
+          : api(form.ops)
+        : [
+            ...api(closestOperations(`${noun ?? ""}.${verb ?? ""}`)),
+            ...(noun === "create" ? [] : here),
+          ];
+    return { lines: [`${local} has no remote form.`, ...lines], code: "unsupported" };
+  }
+  // Only a row that runs there has a usage with --server to give.
+  const runs = near.filter((row) => !Object.hasOwn(REMOTE_UNSUPPORTED, row.id));
+  // A row no personal token may ask for has no `crewhaus api` call that works either.
+  if (runs.length === 0 && !near.some((row) => Object.hasOwn(ON_HOMES_COMPUTER, row.permission))) {
+    const why = [...new Set(near.map((row) => REMOTE_UNSUPPORTED[row.id]))].join("; ");
+    const ways = elsewhere.length > 0 ? elsewhere : api(near.map((row) => row.id));
+    return { lines: [`${local} has no remote form: ${why}.`, ...ways], code: "unsupported" };
+  }
+  return {
+    lines: [
+      `${local}: not a command this Home runs. Usage:`,
+      ...[...new Set(runs.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
+        (usage) => `  ${usage} --server <url>`,
+      ),
+      ...runs.flatMap((row) => TWIN_NOTES[row.id] ?? []).map((note) => `  ${note}`),
+      ...new Set(
+        near
+          .filter((row) => Object.hasOwn(REMOTE_UNSUPPORTED, row.id))
+          .map((row) => `  On Home's computer: ${twinUsage(row.cliTwin as CliTwin)}`),
+      ),
+      ...elsewhere,
+    ],
+    code: "invalid",
+  };
+}
+
+/** What `--dir` is answered with: a folder here is no folder there. */
+function dirRefusal([noun, verb]: readonly string[], origin: string): readonly string[] {
+  if (noun !== "create") {
+    return ["--dir names a folder on this computer; with --server name the harness by id"];
+  }
+  return [
+    "--dir names a folder on this computer.",
+    ...(verb === "generate"
+      ? ["  Leave it out and Home picks the folder, or name one there:"]
+      : []),
+    `  try: crewhaus api creation.generate --server ${origin}`,
+  ];
+}
+
+/** What this command line fills in a row's twin, or in its shorter form; `null` for neither. */
+function paramsOf(row: OperationRow, argv: readonly string[]): ReturnType<typeof parseTwin> {
+  const short = SHORT_TWINS[row.id];
+  return (
+    parseTwin(row.cliTwin as CliTwin, argv) ?? (short !== undefined ? parseTwin(short, argv) : null)
+  );
+}
 
 /** What a twin's command means beyond its params: the local verb's own fixed choices. */
 const FIXED_BODY: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
@@ -187,6 +379,8 @@ const FIXED_BODY: Readonly<Record<string, Readonly<Record<string, unknown>>>> = 
   "project.sources.exclude": { excluded: true },
   // `repo add owner/name` adds a hosted repository.
   "connections.repositories.add": { provider: "github" },
+  // `create cleanup <crs> --yes` deletes; without --yes it only lists, which is no twin.
+  "creation.cleanup": { dryRun: false },
 };
 
 /** The flags this module takes before a command line is matched. */
@@ -219,7 +413,7 @@ export function matchingRows(argv: readonly string[]): OperationRow[] {
     (row) =>
       row.cliTwin !== null &&
       !Object.hasOwn(SHARED_TWINS, row.id) &&
-      parseTwin(row.cliTwin, argv) !== null,
+      paramsOf(row as OperationRow, argv) !== null,
   ) as OperationRow[];
 }
 
@@ -373,6 +567,20 @@ function takeFlags(argv: readonly string[]): Flags | { readonly problem: string 
   };
 }
 
+/**
+ * An answer as one word, the way the local verb reads it: the words after the question joined
+ * by spaces, and `--unknown` as the answer that says so. Any other command line is as given.
+ */
+function answerAsOne(argv: readonly string[]): readonly string[] {
+  const [noun, verb, crs, question, ...words] = argv;
+  if (noun !== "create" || verb !== "answer" || crs === undefined || question === undefined) {
+    return argv;
+  }
+  if (words.length === 1 && words[0] === "--unknown") return [noun, verb, crs, question, "unknown"];
+  if (words.length < 2 || words.some((word) => word.startsWith("--"))) return argv;
+  return [noun, verb, crs, question, words.join(" ")];
+}
+
 /** Whether this command line is one the remote twin answers (see the module's docblock). */
 export function remoteApplies(
   argv: readonly string[],
@@ -398,24 +606,39 @@ function receiptLines(
   receipt: CommandReceipt,
   origin: string,
 ): { readonly lines: string[]; readonly exitCode: number } {
+  const text = (field: string): string[] =>
+    typeof body[field] === "string" && body[field] !== "" ? [`  ${body[field]}`] : [];
   const lines = typeof body["line"] === "string" ? [body["line"]] : [];
+  // What it did, in Home's words, when that is not all it was asked.
+  if (typeof body["did"] === "string" && body["did"] !== "") lines.push(body["did"]);
   const { id, state } = receipt;
   const outcome = receipt.outcome;
-  if (state === "succeeded") return { lines: [...lines, `Done (${id})`], exitCode: 0 };
+  /** What the command left undone or standing, where the lines before do not say it already. */
+  const unfinished = (before: readonly string[]): string[] =>
+    openLines(Array.isArray(receipt.effects) ? receipt.effects : [], body["stands"])
+      .filter((note, i, all) => all.indexOf(note) === i && !before.some((l) => l.includes(note)))
+      .map((note) => `  ${note}`);
+  if (state === "succeeded") {
+    const said = [...lines, `Done (${id})`, ...text("problem")];
+    return { lines: [...said, ...unfinished(said), ...text("next")], exitCode: 0 };
+  }
   if (state === "accepted" || state === "running") {
     return {
       lines: [
         ...lines,
         `Accepted (${id}): follow it with crewhaus commands show ${id} --server ${origin}`,
+        ...text("next"),
       ],
       exitCode: 0,
     };
   }
-  const notDone = [
+  const why = [
     ...lines,
     `Not done (${id})`,
     ...(typeof outcome?.message === "string" ? [`  ${outcome.message}`] : []),
+    ...(body["problem"] !== outcome?.message ? text("problem") : []),
   ];
+  const notDone = [...why, ...unfinished(why), ...text("next")];
   if (state === "rejected") {
     return {
       lines: notDone,
@@ -451,17 +674,14 @@ export async function runRemoteTwin(
   const flags = takeFlags(argv);
   if ("problem" in flags) return done([flags.problem], EXIT_FOR_ERROR.invalid);
   json = flags.json;
-  const local = `crewhaus ${flags.rest.join(" ")}`;
-  if (flags.dir) {
-    return done(
-      ["--dir names a folder on this computer; with --server name the harness by id"],
-      EXIT_FOR_ERROR.invalid,
-    );
-  }
+  // The same command for Home's computer, as it is pasted there: a word with a space in it is
+  // one word still.
+  const local = ["crewhaus", ...flags.rest].map((word) => shellWord(word)).join(" ");
   const home = remoteOriginOf({ server: flags.server, allowHttp: flags.allowHttp, env });
   if ("line" in home) return done([home.line], home.exitCode);
   if (home.note !== undefined) said.note = home.note;
   const { origin } = home;
+  if (flags.dir) return done(dirRefusal(flags.rest, origin), EXIT_FOR_ERROR.invalid);
   if (flags.idempotencyKey !== undefined && !IDEMPOTENCY_VALUE_RE.test(flags.idempotencyKey)) {
     return done(
       ["--idempotency-key takes 1 to 128 letters, digits, dots, colons, dashes or underscores"],
@@ -469,36 +689,16 @@ export async function runRemoteTwin(
     );
   }
 
-  const rows = matchingRows(flags.rest);
+  const needsPage = needsGithubPage(flags.rest);
+  if (needsPage !== undefined) return done([needsPage], EXIT_FOR_ERROR.unsupported);
+  const words = answerAsOne(flags.rest);
+  const rows = matchingRows(words);
   if (rows.length !== 1) {
-    const [noun, verb] = flags.rest;
-    const near = OPERATIONS.filter(
-      (row) => row.cliTwin !== null && row.cliTwin.argv[0] === noun && row.cliTwin.argv[1] === verb,
-    );
-    if (rows.length === 0 && near.length > 0) {
-      return done(
-        [
-          `${local}: not a command this Home runs. Usage:`,
-          ...[...new Set(near.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
-            (usage) => `  ${usage} --server <url>`,
-          ),
-        ],
-        EXIT_FOR_ERROR.invalid,
-      );
-    }
-    return done(
-      [
-        `${local} has no remote form.`,
-        ...closestOperations(`${noun ?? ""}.${verb ?? ""}`).map(
-          (op) => `  try: crewhaus api ${op} --server ${origin}`,
-        ),
-        `  On Home's computer: ${local}`,
-      ],
-      EXIT_FOR_ERROR.unsupported,
-    );
+    const { lines, code } = await noTwin(flags.rest, local, origin);
+    return done(lines, EXIT_FOR_ERROR[code]);
   }
   const row = rows[0] as OperationRow;
-  const parsed = parseTwin(row.cliTwin as CliTwin, flags.rest);
+  const parsed = paramsOf(row, words);
   const request =
     parsed === null ? { problem: "it does not parse" } : requestFor(row, parsed.params);
   const unsupported =
@@ -507,7 +707,9 @@ export async function runRemoteTwin(
     return done(
       [
         `${local} has no remote form: ${unsupported ?? "its request cannot be built"}.`,
-        `  try: crewhaus api ${row.id} --server ${origin}`,
+        ...(Object.hasOwn(ON_HOMES_COMPUTER, row.permission)
+          ? []
+          : [`  try: crewhaus api ${row.id} --server ${origin}`]),
         `  On Home's computer: ${local}`,
       ],
       EXIT_FOR_ERROR.unsupported,

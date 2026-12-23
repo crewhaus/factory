@@ -187,6 +187,7 @@ export function permissionRuleProblemsOf(
   for (const list of lists) {
     for (const p of permissionRuleProblems({
       rules: list.rules,
+      path: list.path,
       granted,
       known,
       mcpServers,

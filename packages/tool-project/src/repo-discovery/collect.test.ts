@@ -4,6 +4,7 @@
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   chmodSync,
   mkdirSync,
   mkdtempSync,
@@ -24,15 +25,17 @@ import {
 import {
   clearDocumentParsers,
   hasDocumentParser,
+  ingestDocument,
   registerDocumentParser,
 } from "@crewhaus/tool-document-ingest";
 import { runGit } from "@crewhaus/tool-git/run";
+import { _setOpenHooksForTest } from "@crewhaus/tool-safety/fs";
 import type { CloneReader } from "@crewhaus/tool-work/workspace";
 import { samplePdf, textPageContent } from "../../../tool-docs/src/fixtures";
 import { writeDocx } from "../../../tool-docs/src/lib/docx";
 import { writeCalendar } from "../../../tool-docs/src/lib/ical";
 import { OTHER_EXT, collectDocuments, collectIssues, collectRepository } from "./collect";
-import { registerProjectReaders } from "./parsers";
+import { PROJECT_PARSERS, _observeProjectReaderBytesForTest } from "./parsers";
 import { DOCUMENT_CAPS, REPOSITORY_CAPS } from "./rules";
 
 const dirs: string[] = [];
@@ -206,21 +209,69 @@ describe("documents", () => {
   });
 });
 
-describe("the readers' registration", () => {
-  test("registers the three readers, and an operator's parser registered first wins", async () => {
+describe("discovery's own document readers", () => {
+  test("discovery never changes which formats a harness can read", async () => {
+    expect(hasDocumentParser(".pdf")).toBe(false);
+    const root = folder();
+    write(root, { "a.pdf": samplePdf({ pages: [{ content: textPageContent(["ours"]) }] }) });
+    const got = await collectDocuments({ root, paths: ["a.pdf"] });
+    expect(got.excerpts[0]?.chunks[0]?.text).toContain("ours");
+    for (const ext of [".pdf", ".docx", ".ics"]) expect(hasDocumentParser(ext)).toBe(false);
+    const cwd = process.cwd();
+    process.chdir(root);
+    try {
+      await expect(ingestDocument.execute({ path: "a.pdf" })).rejects.toThrow("needs a parser");
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  test("an operator's registered parser does not read discovery's formats", async () => {
     let operator = 0;
     registerDocumentParser(".pdf", () => {
       operator += 1;
       return { content: "the operator's reading" };
     });
-    registerProjectReaders();
-    registerProjectReaders();
-    for (const ext of [".pdf", ".docx", ".ics"]) expect(hasDocumentParser(ext)).toBe(true);
     const root = folder();
     write(root, { "a.pdf": samplePdf({ pages: [{ content: textPageContent(["ours"]) }] }) });
     const got = await collectDocuments({ root, paths: ["a.pdf"] });
-    expect(operator).toBe(1);
-    expect(got.excerpts[0]?.chunks[0]?.text).toBe("the operator's reading");
+    expect(operator).toBe(0);
+    expect(got.excerpts[0]?.chunks[0]?.text).toContain("ours");
+  });
+
+  test("a file is read at most one byte past its cap, and a file grown past it is too large", async () => {
+    const root = folder();
+    const pdf = samplePdf({ pages: [{ content: textPageContent(["grown"]) }] });
+    write(root, { "a.pdf": pdf });
+    const cap = pdf.length;
+    const seen: number[] = [];
+    _observeProjectReaderBytesForTest((n) => seen.push(n));
+    _setOpenHooksForTest({
+      beforeOpen: (real) => {
+        if (real.endsWith("a.pdf")) appendFileSync(real, "x".repeat(4096));
+      },
+    });
+    try {
+      const got = await collectDocuments(
+        { root, paths: ["a.pdf"] },
+        { documentCaps: { fileBytes: cap } },
+      );
+      expect(got.omitted.map((e) => [e.ref, e.reason])).toEqual([["a.pdf", "too-large"]]);
+      expect(seen).toEqual([cap + 1]);
+    } finally {
+      _setOpenHooksForTest({});
+      _observeProjectReaderBytesForTest(undefined);
+    }
+  });
+
+  test("a link at the leaf is never followed", async () => {
+    const root = folder();
+    write(root, { "real.pdf": samplePdf({ pages: [{ content: textPageContent(["inside"]) }] }) });
+    const opts = { maxBytes: 1_000_000, root };
+    symlinkSync(join(root, "real.pdf"), join(root, "a.pdf"));
+    const parser = PROJECT_PARSERS.get(".pdf");
+    expect(() => parser?.(join(root, "a.pdf"), opts)).toThrow();
+    expect(() => parser?.(join(root, "real.pdf"), opts)).not.toThrow();
   });
 });
 

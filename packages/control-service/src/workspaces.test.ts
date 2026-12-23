@@ -21,13 +21,16 @@ import {
   REPO,
   TOKEN_VARIABLE,
   bench,
+  connectApp,
   plainGit,
 } from "../../tool-work/src/workspace/test-helpers";
 import { RUNTIME_RUNTIME } from "./areas/runtime";
+import { homeMergeEngine } from "./merges";
 import type { WorkHead } from "./work";
 import {
   WORKSPACE_REVOKER,
   closeFinishedWorkspaces,
+  homeWorkspaceEngine,
   reconcilePublish,
   settleAttempts,
   trackHarnessOutcomes,
@@ -249,6 +252,79 @@ describe("between runs", () => {
       expect(plainGit(repo, ["--git-dir", repo, "log", "-1", "--format=%s", t.opened.branch])).toBe(
         "crewhaus: work in progress",
       );
+    },
+    SLOW,
+  );
+});
+
+describe("Home's own root decides whether a connection stands", () => {
+  /** Published work whose connection Home then removed; the harness's files name another Home. */
+  async function removedUnder(t: Awaited<ReturnType<typeof stewarded>>): Promise<string> {
+    const { hangarRoot, remove } = await connectApp(t.b, "lease");
+    await remove();
+    writeFileSync(
+      join(t.b.dir, ".env"),
+      `${TOKEN_VARIABLE}=${t.b.token}\nCREWHAUS_REGISTRY_ROOT=${join(hangarRoot, "elsewhere")}\n`,
+      { mode: 0o600 },
+    );
+    return hangarRoot;
+  }
+
+  test(
+    "work.publish's reconciler and executor ask the host nothing for a removed connection",
+    async () => {
+      const t = await stewarded();
+      t.b.fake.interruptNextCreate("error");
+      expect(await t.b.publish(t.engine, t.wi)).toMatchObject({ state: "unknown" });
+      await t.engine.settle(t.wi, { actor: HARNESS });
+      t.b.fake.closePull(REPO, 1);
+      t.b.fake.interruptNextCreate("error");
+      const answer = await t.publishHome();
+      expect(answer).toMatchObject({ settle: { state: "unknown" } });
+      if (!("receipt" in answer) || answer.receipt === undefined) throw new Error("no receipt");
+      const hangarRoot = await removedUnder(t);
+      const asked = t.b.fake.requests().length;
+      const ctx = {
+        harnessDir: t.b.dir,
+        hangarRoot,
+        probe: { isAlive: () => true, startTimeMs: () => undefined },
+        now: Date.now,
+      };
+      const kind = "work.publish";
+      expect(await RUNTIME_RUNTIME.reconcilers?.[kind]?.(answer.receipt, ctx)).toBe("unknown");
+      const observed = await RUNTIME_RUNTIME.executors?.[kind]?.({
+        ...ctx,
+        receipt: answer.receipt,
+      } as never);
+      expect(observed?.state).not.toBe("succeeded");
+      expect(t.b.fake.requests().length).toBe(asked);
+    },
+    SLOW,
+  );
+
+  test(
+    "a workspace, a merge read and an outcome read go by Home's root, whatever the harness's .env names",
+    async () => {
+      const t = await stewarded();
+      const published = await t.b.publish(t.engine, t.wi);
+      expect(published).toMatchObject({ ok: true, state: "done" });
+      const other = await t.b.item({ title: "Another" });
+      const hangarRoot = await removedUnder(t);
+      const asked = t.b.fake.requests().length;
+      const gone = { ok: false, code: "credential_unavailable" };
+      const opened = await homeWorkspaceEngine(t.b.dir, { hangarRoot }).open(other, {
+        actor: HARNESS,
+      });
+      expect(opened).toMatchObject(gone);
+      const merge = await homeMergeEngine(t.b.dir, { hangarRoot }).withHost(
+        t.wi,
+        "read",
+        async () => "asked",
+      );
+      expect(merge).toMatchObject(gone);
+      const outcomes = await trackHarnessOutcomes(t.b.dir, { hangarRoot });
+      expect(outcomes.problem).toContain("connection was removed");
+      expect(t.b.fake.requests().length).toBe(asked);
     },
     SLOW,
   );

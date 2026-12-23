@@ -4,6 +4,17 @@
  * whose receipt is written before anything answers. It never enters a compiled harness and
  * never imports `@crewhaus/hangar-server`.
  */
+export {
+  GRANT_KEPT,
+  GRANT_NOT_READ,
+  AGREEMENT_NOT_DECIDED_HERE,
+  type AgreementApply,
+  type AgreementApprovalPort,
+  fileAgreementApproval,
+  withdrawAgreementApprovals,
+  finishAgreementApprovals,
+  mayApproveAgreement,
+} from "./agreement-approvals";
 export { currentLocalIdentity, readStoredActor, storedActorFor } from "./actor";
 export {
   type ActiveAgreement,
@@ -24,6 +35,7 @@ export {
   type WorkMergeFacts,
   raiseMergeDecisions,
 } from "./merges";
+export { type PossibleRequest, askedRequest, harnessNames } from "./asked";
 export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
   type ChangeDecideClass,
@@ -124,6 +136,9 @@ export {
   CREATION_RUNTIME,
   type ConnectionCaller,
   type ConnectionHome,
+  HOME_HISTORY_NOTE,
+  MODEL_SETTINGS_REF,
+  MODEL_SET_KIND,
   PROJECT_NOT_SERVED,
   type PortAnswer,
   type ProjectCommandRefusal,
@@ -133,7 +148,10 @@ export {
   type ProjectPlan,
   type ProjectPorts,
   REPOSITORY_BINDINGS_REVOKER,
+  modelSetBody,
   projectCommands,
+  recordGeneratedOnHarness,
+  type RegisteredHarness,
 } from "./areas/creation";
 export { DELEGATION_RUNTIME } from "./areas/delegation";
 export {
@@ -309,6 +327,7 @@ export {
   type RetireStepsOptions,
   lifecycleLedger,
   reconcileRetire,
+  retireItems,
   retireSteps,
 } from "./retire";
 export {
@@ -468,3 +487,20 @@ export {
   servedOverview,
   servedRunRow,
 } from "./projector";
+export {
+  GITHUB_LEASES_REVOKER,
+  type GithubCommandHome,
+  type GithubCommands,
+  type GithubPage,
+  INTEGRATIONS_RUNTIME,
+  githubCommands,
+  retireRefusal,
+} from "./areas/integrations";
+export { type AccessRecords, hasAccessOnRecord } from "./areas/access-on-record";
+export {
+  type GithubAccessPorts,
+  leftEffects,
+  openLines,
+  syncEffects,
+  unfinishedLines,
+} from "./areas/lease-effects";

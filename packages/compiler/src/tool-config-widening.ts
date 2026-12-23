@@ -25,7 +25,8 @@
  *   as ANTHROPIC_API_KEY or drop an origin binding (net attacker review):
  *   http's `allowed_auth_envs` (a list, or a map binding a name to origins)
  *   and `allowed_signing_envs`, notify's `allowed_secret_envs` and the
- *   `auth.envVar` of its `providers`, codehost's `token_envs`, and the
+ *   `auth.envVar` of its `providers`, codehost's `token_envs` and
+ *   `installation` (the binding whose GitHub App lease its calls use), and the
  *   `token_env` and `base_url` of codehost and obs;
  * - the destination lists, where a candidate could reach more people:
  *   notify's `allowed_sms_recipients` and `allowed_push_targets` (an entry
@@ -205,6 +206,19 @@ function baseUrlExtras(agent: Block, candidate: Block): Extras {
   return settingExtras("base_url", "baseUrl", canonicalOrigin)(agent, candidate);
 }
 
+/** An installation binding the candidate names that the agent's block does not. */
+function installationExtras(agent: Block, candidate: Block): Extras {
+  const binding = (block: Block): string | undefined => {
+    const raw = block["installation"];
+    if (typeof raw !== "object" || raw === null) return undefined;
+    const name = (raw as Record<string, unknown>)["binding"];
+    return typeof name === "string" && name.trim() !== "" ? name : undefined;
+  };
+  const theirs = binding(candidate);
+  if (theirs === undefined) return [];
+  return binding(agent) === theirs ? [] : [`"${theirs}"`];
+}
+
 /** Destination entries the candidate lists that no agent-level entry covers. */
 function destinationExtras(
   snake: string,
@@ -306,6 +320,7 @@ const CREDENTIAL_AND_DESTINATION_FIELDS: ReadonlyArray<{
     says: "sends the token in",
   },
   { field: "base_url", extras: baseUrlExtras, says: "sends its token to" },
+  { field: "installation", extras: installationExtras, says: "uses the repository token of" },
   { field: "providers", extras: providerExtras, says: "defines the provider" },
   {
     field: "allowed_sms_recipients",

@@ -148,7 +148,10 @@ build does not declare reads the remote's default branch once), `cloneReader` (a
 tree, blobs and commit subjects read from the bare clone, with nothing checked out), and
 `connectionCredential`: a binding whose repository connection names a credential variable, for
 the same repository, is reached with that variable, read from the harness's own environment
-and kept out of every git child's environment, and any other with the build's `token_env`.
+and kept out of every git child's environment, and any other with the build's `token_env`. The
+engine asks for it with both origins it goes to, the API's and git's, and it is lent only when
+both are the connection's own server. The build's `token_env` goes only to the servers the
+build's repositories name, or to GitHub's own when it names none.
 A connection bound with `--scope read` lends its credential to a sync, discovery, an issue and
 an outcome only: a proposal (the fetch before a change, the push and the pull request) goes
 out with the build's `token_env`, or is refused naming `crewhaus repo bind --scope propose`.

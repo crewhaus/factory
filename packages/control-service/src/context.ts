@@ -1,9 +1,9 @@
 /** What every part of the service shares once `wireControl` has resolved its inputs. */
 import type { LocalIdentity } from "@crewhaus/access-control";
-import type { CommandReceipt } from "@crewhaus/control-contract";
+import type { CommandReceipt, ReceiptEffect } from "@crewhaus/control-contract";
 import type { ApproverRead, LeaseProbe } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
-import type { AuditSinkFor, Executor, ExecutorStamp, Reconciler } from "./executor";
+import type { AuditSinkFor, Executor, ExecutorStamp, Reconciler, Reconciliation } from "./executor";
 import type { ActorVerdict } from "./verdict";
 
 /**
@@ -52,4 +52,11 @@ export type ControlCore = {
   readonly approvers: (harnessDir: string) => ApproverRead;
   /** The harness's audit log, where one is configured; nothing is made when none is. */
   readonly audit?: AuditSinkFor;
+  /** What only this head can see of a command's effect, for the reconcilers that need it. */
+  readonly observeExternal?: (receipt: CommandReceipt) => Promise<Reconciliation>;
+  /** What else a finished job's receipt says was done, beside the job itself. */
+  readonly jobEffects?: (
+    receipt: CommandReceipt,
+    harnessDir: string,
+  ) => Promise<readonly ReceiptEffect[]>;
 };

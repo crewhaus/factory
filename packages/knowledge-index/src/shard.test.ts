@@ -6,6 +6,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -35,6 +36,7 @@ import {
 import { HarnessRead } from "./context";
 import { INDEX_PENDING, knowledgeIndexEffect } from "./effect";
 import { lookup, readItem, readItems } from "./items";
+import { _resetSearchProvidersForTest, registerSearchProvider } from "./providers";
 import { search } from "./search";
 import {
   KNOWLEDGE_PROJECTION,
@@ -243,9 +245,14 @@ describe("what an index never holds", () => {
       expect(item.author).toEqual({ kind: "unknown" });
       expect(item.operations.find((op) => op.op === "erase")?.supported).toBe(true);
     }
-    // Opened on its own it is read live, for a reader who may read content.
-    const open = await readItem(opts(dir), `facts~bot~-~${id}`);
-    expect(open?.body).toContain(text);
+    // Opened on its own, its own id names nothing, and its handle says nothing.
+    const reader = { ...opts(dir), canReadContent: true };
+    expect(await readItem(reader, `facts~bot~-~${id}`)).toBeUndefined();
+    for (const item of rows) {
+      const open = await readItem(reader, item.id);
+      expect(open?.item.title).toBe("Personal data");
+      expect(JSON.stringify(open)).not.toContain(text);
+    }
   });
 
   test("a fact marked after the index was built is in no answer, before the index is built again", async () => {
@@ -271,9 +278,14 @@ describe("what an index never holds", () => {
     const handle = await handleOf(dir, id);
     const listed = page.items.filter((item) => item.ref.localId === handle);
     expect(listed.map((item) => [item.title, item.category, item.freshness.stale])).toEqual([
-      ["Personal data", "person", true],
+      ["Personal data", "person", false],
     ]);
     expect(JSON.stringify(page)).not.toContain(planted);
+    // Asked for by the own id a run's record names, it answers as unknown.
+    const [used] = await lookup({ ...opts(dir), hangarRoot: home }, [
+      { store: "fact", backend: "local", spec: "bot", localId: id },
+    ]);
+    expect(used?.state).toBe("unknown");
   });
 
   test("a promotion finding about a fact marked personal is left out", async () => {
@@ -281,7 +293,18 @@ describe("what an index never holds", () => {
     const home = tempDir();
     const ids = await seedHarness(dir);
     expect((await find(dir, home, "type:suggestion", { foldMissing: true })).total).toBe(2);
+    await built(dir, home);
+    expect((await find(dir, home, "corroborated")).total).toBe(1);
     await memories(dir).annotate(ids.refunds, { category: "person" });
+    // Before the index is built again, too: a finding is judged with the fact it quotes.
+    expect((await find(dir, home, "corroborated")).total).toBe(0);
+    const list = await readItems({
+      ...opts(dir),
+      hangarRoot: home,
+      canReadContent: true,
+      limit: 500,
+    });
+    expect(JSON.stringify(list)).not.toContain("Refunds over 500");
     await built(dir, home);
     expect(holding(home, "Refunds over 500")).toEqual([]);
     expect((await find(dir, home, "type:suggestion")).items.map((h) => h.title)).toEqual([
@@ -446,7 +469,7 @@ describe("reads never write", () => {
         }
       }
       await find(dir, home, "refund", { foldMissing: true, scope: "harness" });
-      await readItem(opts(dir), `facts~bot~-~${ids.refunds}`);
+      await readItem({ ...opts(dir), canReadContent: true }, `facts~bot~-~${ids.refunds}`);
       await lookup({ ...opts(dir), hangarRoot: home }, [
         { store: "fact", backend: "local", spec: "bot", localId: ids.refunds },
       ]);
@@ -520,8 +543,126 @@ describe("a read does bounded work", () => {
   });
 });
 
-describe("a changed store marks its hits stale and reads only them again", () => {
-  test("a corrected fact: stale, its lifecycle the store's own, the rest of the page untouched", async () => {
+describe("a list is never behind the stores", () => {
+  test("a fact written since the index was built is listed, counted and dated", async () => {
+    const dir = tempDir();
+    const home = tempDir();
+    await seedHarness(dir);
+    await built(dir, home);
+    const list = (over: object = {}) =>
+      readItems({ ...opts(dir), hangarRoot: home, canReadContent: true, limit: 500, ...over });
+    const before = await list();
+    expect(before.freshness).toEqual({ asOf: NOW.toISOString(), from: "index" });
+    const { id } = await memories(dir).remember("Deliveries leave at noon");
+    const later = new Date(NOW.getTime() + 60_000);
+    const after = await list({ now: () => later });
+    expect(after.freshness).toEqual({ asOf: later.toISOString(), from: "direct-fold" });
+    expect(after.total).toBe(before.total + 1);
+    expect(after.stores.facts).toBe((before.stores.facts ?? 0) + 1);
+    const one = after.items.find((item) => item.ref.localId === id);
+    expect([one?.title, one?.freshness]).toEqual([
+      "Deliveries leave at noon",
+      { asOf: later.toISOString(), stale: false },
+    ]);
+    // The same rows, in the same order, as a harness folded with no index at all.
+    const direct = await readItems({
+      ...opts(dir),
+      now: () => later,
+      canReadContent: true,
+      limit: 500,
+    });
+    expect(after.items).toEqual(direct.items);
+    // Pages of it meet without a hole.
+    const paged: string[] = [];
+    for (let at: number | undefined = 0; at !== undefined; ) {
+      const page: Awaited<ReturnType<typeof list>> = await list({ offset: at, limit: 5 });
+      paged.push(...page.items.map((item) => item.id));
+      at = page.next;
+    }
+    expect(paged).toEqual(after.items.map((item) => item.id));
+  });
+
+  test("only the store that changed is read again", async () => {
+    const dir = tempDir();
+    const home = tempDir();
+    await seedHarness(dir);
+    await built(dir, home);
+    await memories(dir).remember("one more");
+    // An article the index holds, and whose file this read would meet if it opened the wiki.
+    const article = join(dir, ".crewhaus", "wiki", "bot", "articles", "billing-faq.md");
+    const { atime, mtime } = statSync(article);
+    writeFileSync(article, readFileSync(article, "utf8").replace("Billing FAQ", "Changed!!!!"));
+    utimesSync(article, atime, mtime);
+    const page = await readItems({
+      ...opts(dir),
+      hangarRoot: home,
+      canReadContent: true,
+      limit: 500,
+    });
+    expect(page.items.map((item) => item.title)).toContain("one more");
+    expect(page.items.map((item) => item.title)).toContain("Billing FAQ");
+  });
+
+  test("the cap holds for what is read again too", async () => {
+    const dir = tempDir();
+    const home = tempDir();
+    const store = memories(dir);
+    for (const text of ["one thing", "another thing"]) await store.remember(text);
+    await built(dir, home, 2);
+    const list = () =>
+      readItems({ ...opts(dir), hangarRoot: home, canReadContent: true, cap: 2, limit: 500 });
+    expect((await list()).truncated).toBeUndefined();
+    await store.remember("a third thing");
+    const after = await list();
+    expect([after.total, after.truncated?.verb]).toEqual([2, REINDEX_VERB]);
+  });
+});
+
+describe("a search provider's own sources", () => {
+  afterEach(_resetSearchProvidersForTest);
+
+  test("changing makes its rows old and nothing the harness knows", async () => {
+    const dir = tempDir();
+    const home = tempDir();
+    await seedHarness(dir);
+    const { meta } = await built(dir, home);
+    expect(Object.keys(meta.providers ?? {}).sort()).toEqual([
+      "criterion",
+      "grader",
+      "session",
+      "work",
+    ]);
+    const open = () => Shard.open(home, HRN, dir) as Shard;
+    const read = () => new HarnessRead(opts(dir));
+    expect([...open().changedProviders(read())]).toEqual([]);
+    write(dir, join(".crewhaus", "sessions", "sess_00000000000000ee.json"), "{}");
+    expect([...open().changedProviders(read())]).toEqual(["session"]);
+    write(dir, join("eval", "graders.yaml"), "combine: all\ngraders: []\n");
+    expect([...open().changedProviders(read())].sort()).toEqual(["criterion", "grader", "session"]);
+    expect([...open().changed(read())]).toEqual([]);
+    expect(knowledgeIndexEffect({ hangarRoot: home, hrn: HRN, harnessDir: dir }).status).toBe(
+      "done",
+    );
+    await built(dir, home);
+    expect([...open().changedProviders(read())]).toEqual([]);
+    // One an area registered since counts too, and so does an index from before this.
+    registerSearchProvider({ kind: "run", list: async () => [], marks: () => ({ runs: "1:1" }) });
+    expect([...open().changedProviders(read())]).toEqual(["run"]);
+    const path = join(shardDir(home), "meta.json");
+    const { providers: _providers, ...older } = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify(older));
+    expect([...open().changedProviders(read())].sort()).toEqual([
+      "criterion",
+      "grader",
+      "run",
+      "session",
+      "work",
+    ]);
+  });
+});
+
+describe("a changed store is read again, and its hits are marked stale", () => {
+  test("a corrected fact: its lifecycle the store's own, the rest of the page untouched", async () => {
     const dir = tempDir();
     const home = tempDir();
     const ids = await seedHarness(dir);
@@ -533,12 +674,10 @@ describe("a changed store marks its hits stale and reads only them again", () =>
     await memories(dir).forget(ids.refunds, { reason: "over" });
     const after = await list();
     const one = after.items.find((item) => item.ref.localId === ids.refunds);
-    expect([one?.lifecycle, one?.freshness.stale]).toEqual(["superseded", true]);
-    for (const item of after.items) {
-      expect(`${item.ref.store} ${item.freshness.stale}`).toBe(
-        `${item.ref.store} ${["facts", "shared"].includes(item.ref.store)}`,
-      );
-    }
+    expect([one?.lifecycle, one?.freshness.stale]).toEqual(["superseded", false]);
+    const others = (items: typeof after.items) =>
+      items.filter((item) => item.ref.store !== "facts").map(({ freshness: _f, ...item }) => item);
+    expect(others(after.items)).toEqual(others(fresh.items));
     // A search says the same, and a filter is judged by the store as it is now.
     const hit = (await find(dir, home, "manager type:fact")).items[0];
     expect(hit?.freshness.stale).toBe(true);
@@ -563,10 +702,11 @@ describe("a changed store marks its hits stale and reads only them again", () =>
       filter: { stores: ["wiki"] },
     });
     const item = page.items.find((i) => i.ref.localId === "billing-faq");
-    expect([item?.version, item?.freshness.stale]).toEqual([3, true]);
+    expect([item?.version, item?.freshness.stale]).toEqual([3, false]);
+    expect(item?.preview).toBe("Refund windows are fifty days long.");
   });
 
-  test("an item that is not there any more is not live", async () => {
+  test("an item that is not there any more is not listed", async () => {
     const dir = tempDir();
     const home = tempDir();
     await seedHarness(dir);
@@ -579,7 +719,7 @@ describe("a changed store marks its hits stale and reads only them again", () =>
       canReadContent: true,
       filter: { stores: ["goals"] },
     });
-    expect(page.items.map((i) => [i.lifecycle, i.freshness.stale])).toEqual([["cleared", true]]);
+    expect([page.items, page.total]).toEqual([[], 0]);
   });
 
   test("a fact past its own time reads expired from an index that says live", async () => {

@@ -594,6 +594,18 @@ describe("compaction boundary site", () => {
   });
 });
 
+describe("the inbound delivery boundary site", () => {
+  test("holds against this tree, and fails when a body reaches a receiver unclassified", () => {
+    const row = BOUNDARY_SITES.find((s) => s.name === "hangar-ingress");
+    if (row === undefined) throw new Error("site hangar-ingress missing");
+    const source = readFileSync(join(import.meta.dir, "..", "..", "..", row.path), "utf8");
+    expect(auditBoundarySite(row, source).map((f) => f.pass)).toEqual([true]);
+    const without = source.replace("await classifyBoundary(", "await passedAlong(");
+    expect(without).not.toBe(source);
+    expect(auditBoundarySite(row, without).map((f) => f.pass)).toEqual([false]);
+  });
+});
+
 describe("project source boundary sites", () => {
   const repoRoot = join(import.meta.dir, "..", "..", "..");
   const site = (name: string) => {
@@ -627,6 +639,18 @@ describe("project source boundary sites", () => {
       .replaceAll("classifyBoundary", "screenNothing")
       .replaceAll("@crewhaus/boundary-classifier", "./nothing");
     expect(auditBoundarySite(collector, source).map((f) => f.pass)).toEqual([false]);
+  });
+
+  test("the creation engine's rows hold against this tree, and fail without the classification", () => {
+    for (const name of ["creation-engine", "creation-engine-interview"]) {
+      const row = site(name);
+      const source = readFileSync(join(repoRoot, row.path), "utf8");
+      expect(auditBoundarySite(row, source).map((f) => f.pass)).toEqual([true]);
+      const unclassified = source
+        .replaceAll("classifyBoundary", "screenNothing")
+        .replaceAll("@crewhaus/boundary-classifier", "./nothing");
+      expect(auditBoundarySite(row, unclassified).map((f) => f.pass)).toEqual([false]);
+    }
   });
 
   test("the read tools' row fails without the classification, and its lineage row without the tag", () => {

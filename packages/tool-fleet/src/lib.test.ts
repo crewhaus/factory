@@ -212,6 +212,21 @@ test("filterJobs keeps a record whose timestamp cannot be parsed and names it", 
   expect(unparsedTimestamps).toEqual(["bad"]);
 });
 
+test("filterJobs leaves out a job that works in a person's creation session", () => {
+  const session = record({
+    jobId: "session",
+    harnessDir: undefined,
+    scope: "workspace",
+    crs: "crs_01m76e6f05hp514w9j4v3qymka",
+    kind: "creation-discover",
+  });
+  const both = [session, record({ jobId: "harness" })];
+  for (const filter of [{}, { jobId: "session" }, { kind: "creation-discover" }]) {
+    expect(filterJobs(both, filter).kept.map((r) => r.jobId)).not.toContain("session");
+  }
+  expect(filterJobs(both, {}).kept.map((r) => r.jobId)).toEqual(["harness"]);
+});
+
 test("sortJobs is newest first and stable on a tie", () => {
   const records = [
     record({ jobId: "b", enqueuedAt: "2026-09-01T00:00:00.000Z" }),

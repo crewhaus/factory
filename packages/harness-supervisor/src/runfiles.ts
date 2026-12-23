@@ -44,6 +44,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { openRecordFd, readAt, readPage, readRecordFile } from "@crewhaus/control-records";
+import { isDeletePending, waitOutDelete } from "@crewhaus/infra-utils";
 import { readHarnessRecordText } from "./contained-read";
 import { MANAGER_SETTINGS_MAX_BYTES } from "./manager-settings";
 import { type LeaseProbe, PUMP_LEASE_PROBE, pumpLeaseBreakable } from "./trace-pump";
@@ -333,13 +334,60 @@ export function clearRunfile(harnessDir: string): void {
  */
 export function acquireStartLock(harnessDir: string, lock: StartLock): boolean {
   ensureRunDir(harnessDir);
-  let fd: number;
   try {
-    // wx: create-or-fail. This is the whole mutual exclusion.
-    fd = openSync(startLockPath(harnessDir), "wx", 0o600);
+    createStartLock(harnessDir, lock);
   } catch {
     return false;
   }
+  return true;
+}
+
+/**
+ * Take `daemon.lock` for a start, breaking one that `isAbandoned` says nobody holds (an
+ * absent or unreadable lock is judged as `undefined`). `false` when somebody holds it.
+ *
+ * On Windows a lock that is just being deleted is waited for, because nobody holds the slot
+ * then. The whole claim is one wait of at most two seconds, and each further try judges
+ * what is there by then, so a lock taken meanwhile is never broken on an older verdict.
+ */
+export async function claimStartLock(
+  harnessDir: string,
+  lock: StartLock,
+  isAbandoned: (found: StartLock | undefined) => boolean,
+): Promise<boolean> {
+  ensureRunDir(harnessDir);
+  try {
+    return await waitOutDelete(() => {
+      if (createdStartLock(harnessDir, lock)) return true;
+      if (!isAbandoned(lookAtStartLock(harnessDir))) return false;
+      rmSync(startLockPath(harnessDir), { force: true });
+      return createdStartLock(harnessDir, lock);
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** {@link createStartLock}, answering `false` when there is a lock already. */
+function createdStartLock(harnessDir: string, lock: StartLock): boolean {
+  try {
+    createStartLock(harnessDir, lock);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  }
+}
+
+/** Whether two claims are the same one. */
+export function sameStartLock(a: StartLock | undefined, b: StartLock | undefined): boolean {
+  return a !== undefined && a.pid === b?.pid && a.at === b.at;
+}
+
+/** Create `daemon.lock` with `lock` in it; throws the system's error when it cannot. */
+function createStartLock(harnessDir: string, lock: StartLock): void {
+  // wx: create-or-fail. This is the whole mutual exclusion.
+  const fd = openSync(startLockPath(harnessDir), "wx", 0o600);
   try {
     writeSync(fd, `${JSON.stringify(lock)}\n`);
   } catch {
@@ -347,15 +395,27 @@ export function acquireStartLock(harnessDir: string, lock: StartLock): boolean {
   } finally {
     closeSync(fd);
   }
-  return true;
 }
 
 /** Read `daemon.lock`. Absent/corrupt reads as "no lock". */
 export function readStartLock(harnessDir: string): StartLock | undefined {
+  try {
+    return lookAtStartLock(harnessDir);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * {@link readStartLock}, but Windows refusing the read throws: the lock is still there
+ * then, and what it says is not known yet.
+ */
+function lookAtStartLock(harnessDir: string): StartLock | undefined {
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(startLockPath(harnessDir), "utf8"));
-  } catch {
+  } catch (err) {
+    if (isDeletePending(err)) throw err;
     return undefined;
   }
   if (typeof raw !== "object" || raw === null) return undefined;
@@ -378,6 +438,27 @@ export function releaseStartLock(harnessDir: string): void {
     rmSync(startLockPath(harnessDir));
   } catch {
     // Never existed, or a sibling already broke it.
+  }
+}
+
+/**
+ * {@link releaseStartLock} for the claim `lock`, but on Windows a refused delete is tried
+ * again for a moment: a lock left behind by a manager that lives on refuses every start
+ * until it is too old to be one. A further try is made only while the file still names
+ * `lock`. `false` when the system kept refusing, so the lock is still there.
+ */
+export async function dropStartLock(harnessDir: string, lock: StartLock): Promise<boolean> {
+  let refused = false;
+  try {
+    await waitOutDelete(() => {
+      if (refused && !sameStartLock(lookAtStartLock(harnessDir), lock)) return;
+      refused = true;
+      rmSync(startLockPath(harnessDir));
+    });
+    return true;
+  } catch (err) {
+    // Anything but a refusal: it never existed, or a sibling already broke it.
+    return !isDeletePending(err);
   }
 }
 

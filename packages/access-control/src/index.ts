@@ -110,10 +110,17 @@ export {
 export { type LocalIdentity, localActorOf } from "./local-actor";
 export { noAuthRefusal } from "./no-auth";
 export {
+  MODEL_CONNECTION_PROVIDERS,
+  type ModelConnection,
+  type ModelConnectionProvider,
+  type ModelConnectionRead,
   OWNER_BLOCKS,
   type OwnerSettings,
   type OwnerSettingsRead,
   SETTINGS_FILENAME,
+  homeAddressOf,
+  modelConnectionOf,
+  readModelConnection,
   readOwnerSettings,
   writeOwnerBlock,
 } from "./owner-settings";

@@ -7,7 +7,11 @@
 import { describe, expect, test } from "bun:test";
 import { collectSpecModels } from "@crewhaus/preflight";
 import { parseSpec } from "@crewhaus/spec";
-import { compilePattern, matchesToolName } from "@crewhaus/tool-permission-matcher";
+import {
+  RULE_PROBLEM_LIMITS,
+  compilePattern,
+  matchesToolName,
+} from "@crewhaus/tool-permission-matcher";
 import {
   NON_CLI_TOOL_FLAGS,
   RUNTIME_TOOL_NAMES,
@@ -22,6 +26,7 @@ import {
 } from "./lib/eval-gate";
 import { readSpecIdentity } from "./lib/identity";
 import {
+  AUDIT_COVERAGE_LIMITS,
   auditPermissions,
   compileRulePattern,
   isExternalTool,
@@ -797,6 +802,353 @@ describe("permission audit", () => {
       ["webFetch", "deny", false],
     ]);
     expect(result.findings.some((f) => f.reason.includes("unverified"))).toBe(false);
+  });
+
+  describe("matching rules against tools does a bounded amount of work", () => {
+    /** 40 distinct names of 1,000 characters, in order and holding no `b`: `a`s, then two digits. */
+    const LONG_TOOLS = Array.from({ length: 40 }, (_, i) =>
+      String(i).padStart(2, "0").padStart(1000, "a"),
+    );
+    const ENDS_IN_B = `${"*a".repeat(500)}*b`;
+    /** Ten rules on one tool pattern, each read against a long name at hundreds of states a character. */
+    const LONG_RULES = Array.from({ length: 10 }, (_, i) => ({
+      type: "alwaysDeny",
+      pattern: `${ENDS_IN_B}(x${i})`,
+    }));
+    const FIRST = { type: "alwaysAllow", pattern: "First" };
+    /**
+     * What one match may pass its limit by: the states one character is read
+     * against and the array the match fills, at most 2 a character of the
+     * glob and one, each.
+     */
+    const ONE_SET_AND_ARRAY = 2 * (2 * ENDS_IN_B.length + 1);
+    const base = { mode: "default", askMode: "pause" } as const;
+    const everyTool = (result: ReturnType<typeof auditPermissions>) =>
+      result.findings.filter((f) => f.tool === "<every tool>").map((f) => f.reason);
+
+    /** The long tools and rules, after one tool and rule that settle at once. */
+    const longAudit = (coverageBudget?: { steps: number }) => {
+      const result = auditPermissions({
+        ...base,
+        tools: ["First", ...LONG_TOOLS],
+        rules: [FIRST, ...LONG_RULES],
+        // With no rule naming it, each would get a finding of its own.
+        destructiveTools: new Set(LONG_TOOLS),
+        ...(coverageBudget !== undefined ? { coverageBudget } : {}),
+      });
+      // The checks of each rule on its own finish: only this bound is met.
+      expect(result.ruleProblems.filter((p) => p.code === "rule-not-checked")).toEqual([]);
+      // `First` sorts ahead of the long names and is decided.
+      expect(result.tools[0]).toMatchObject({ tool: "First", decision: "allow", rule: FIRST });
+      expect("unverified" in (result.tools[0] ?? {})).toBe(false);
+      return result;
+    };
+
+    test("past the bound each undecided tool is unverified, and one finding says where matching stopped", () => {
+      const steps = 200_000;
+      const budget = { steps };
+      const result = longAudit(budget);
+      const spent = steps - budget.steps;
+      expect(spent).toBeGreaterThanOrEqual(steps);
+      expect(spent).toBeLessThanOrEqual(steps + ONE_SET_AND_ARRAY);
+      // It stops in the first long name's first match, and every tool from
+      // there on is undecided: the mode's fallback, no rule, unverified.
+      const undecided = result.tools.slice(1);
+      expect(undecided.map((t) => t.tool)).toEqual(LONG_TOOLS);
+      for (const t of undecided) {
+        expect({ rule: t.rule, unverified: t.unverified, decision: t.decision }).toEqual({
+          rule: undefined,
+          unverified: true,
+          decision: "ask",
+        });
+      }
+      // One finding, and none that says no rule names a tool.
+      expect(result.findings).toEqual([
+        {
+          tool: "<every tool>",
+          reason: `matching rules against tools does a bounded amount of work and stopped at the tool "${LONG_TOOLS[0]}": each tool with no decision by then is marked unverified, and 10 rules are listed in neither unusedRules, mcpServerRules nor runtimeToolRules`,
+        },
+      ]);
+      expect(result.unusedRules).toEqual([]);
+      expect(result.mcpServerRules).toEqual([]);
+      expect(result.runtimeToolRules).toEqual([]);
+    });
+
+    test("with no budget given, the audit has a bound of its own", () => {
+      expect(AUDIT_COVERAGE_LIMITS.steps).toBe(2 * RULE_PROBLEM_LIMITS.steps);
+      const result = longAudit();
+      const stops = everyTool(result);
+      expect(stops.length).toBe(1);
+      expect(stops[0]).toContain("matching rules against tools does a bounded amount of work");
+      const marks = result.tools.map((t) => t.unverified === true);
+      const from = marks.indexOf(true);
+      expect(from).toBeGreaterThan(0);
+      expect(marks.slice(from).every(Boolean)).toBe(true);
+      expect(result.tools.at(-1)?.rule).toBeUndefined();
+      expect(stops[0]).toContain(`stopped at the tool "${result.tools[from]?.tool}"`);
+      expect(result.unusedRules).toEqual([]);
+    }, 20_000); // spends the whole default bound: slow on CI runners
+
+    test("a tool whose rule was found before the stop keeps its decision, with no mark", () => {
+      // `Aaa*(git *)` decides the first tool, by its registered name, for
+      // some calls; matching stops in the rule after it, still on that tool.
+      const scoped = { type: "alwaysAllow", pattern: "Aaa*(git *)" };
+      const budget = { steps: 100_000 };
+      const result = auditPermissions({
+        ...base,
+        tools: LONG_TOOLS,
+        rules: [scoped, ...LONG_RULES],
+        coverageBudget: budget,
+      });
+      expect(budget.steps).toBeLessThanOrEqual(0);
+      expect(result.tools[0]).toMatchObject({ decision: "allow", rule: scoped, conditional: true });
+      expect("unverified" in (result.tools[0] ?? {})).toBe(false);
+      expect(result.tools.slice(1).every((t) => t.unverified === true)).toBe(true);
+      expect(everyTool(result).length).toBe(1);
+      expect(everyTool(result)[0]).toContain(`stopped at the tool "${LONG_TOOLS[0]}"`);
+      // The scoped rule matched a tool, so it is not among the 10.
+      expect(everyTool(result)[0]).toContain("and 10 rules are listed in neither");
+    });
+
+    test("a rule that reaches a declared server is in no list once matching stopped at a tool", () => {
+      const reaches = { type: "alwaysAsk", pattern: "gh__*" };
+      const audit = (rules: Array<{ type: string; pattern: string }>) =>
+        auditPermissions({
+          ...base,
+          tools: LONG_TOOLS,
+          rules,
+          mcpServers: ["gh"],
+          coverageBudget: { steps: 200_000 },
+        });
+      // On its own it is matched in full, and listed.
+      expect(audit([reaches]).mcpServerRules).toEqual([{ ...reaches, servers: ["gh"] }]);
+      const stopped = audit([...LONG_RULES, reaches]);
+      expect(stopped.mcpServerRules).toEqual([]);
+      expect(stopped.unusedRules).toEqual([]);
+      expect(stopped.runtimeToolRules).toEqual([]);
+      expect(everyTool(stopped).length).toBe(1);
+      expect(everyTool(stopped)[0]).toContain("and 11 rules are listed in neither");
+    });
+
+    test("a deny or ask the matcher refuses still decides the tool matching stopped at", () => {
+      // `Aaa*(git *)` decides some calls of the tool, and the refused rule
+      // the rest; matching stops between them.
+      const scoped = { type: "alwaysAllow", pattern: "Aaa*(git *)" };
+      const bare = { type: "alwaysAllow", pattern: ENDS_IN_B };
+      const audit = (rules: Array<{ type: string; pattern: string }>, steps: number) => {
+        const result = auditPermissions({
+          ...base,
+          tools: LONG_TOOLS.slice(0, 1),
+          rules,
+          coverageBudget: { steps },
+        });
+        const { decision, rule, conditional, unverified } = result.tools[0] ?? {};
+        const stops = everyTool(result).filter((r) => r.startsWith("matching rules against tools"));
+        return { decision, rule, conditional, unverified, stopped: stops.length };
+      };
+      for (const type of ["alwaysDeny", "alwaysAsk"]) {
+        const broken = { type, pattern: "Bash(" };
+        const decision = type === "alwaysDeny" ? "deny" : "ask";
+        const decided = { decision, rule: broken, conditional: false };
+        // Every rule between them speaks to some calls only: it is certain.
+        const some = [scoped, LONG_RULES[0] ?? scoped, broken];
+        expect(audit(some, 1e9)).toEqual({ ...decided, unverified: undefined, stopped: 0 });
+        expect(audit(some, 100_000)).toEqual({ ...decided, unverified: undefined, stopped: 1 });
+        // One between them may cover every call, so it is marked.
+        const every = [scoped, bare, broken];
+        expect(audit(every, 1e9)).toEqual({ ...decided, unverified: undefined, stopped: 0 });
+        expect(audit(every, 100_000)).toEqual({ ...decided, unverified: true, stopped: 1 });
+      }
+      // A refused allow grants nothing, so the scoped rule stays the decision.
+      expect(
+        audit(
+          [scoped, LONG_RULES[0] ?? scoped, { type: "alwaysAllow", pattern: "Bash(" }],
+          100_000,
+        ),
+      ).toMatchObject({ decision: "allow", rule: scoped, unverified: undefined, stopped: 1 });
+    });
+
+    test("a stop among the tools the runtime may add names the rule, and marks no tool", () => {
+      const dead = { type: "alwaysDeny", pattern: "removePath" };
+      const late = { type: "alwaysDeny", pattern: "Later" };
+      const early = { type: "alwaysDeny", pattern: "Sooner" };
+      const stopping = LONG_RULES[0] as { type: string; pattern: string };
+      const audit = (rules: Array<{ type: string; pattern: string }>) =>
+        auditPermissions({
+          ...base,
+          tools: ["Read"],
+          rules,
+          knownTools: [{ name: "RemovePath", key: "removePath" }],
+          mayRegisterTools: ["Skill", ...LONG_TOOLS],
+          coverageBudget: { steps: 200_000 },
+        });
+      const result = audit([early, stopping, late, dead]);
+      expect(result.tools.map((t) => [t.tool, "unverified" in t])).toEqual([["Read", false]]);
+      expect(everyTool(result)).toEqual([
+        `matching rules against tools does a bounded amount of work and stopped at the rule "alwaysDeny ${stopping.pattern}": 2 rules are listed in neither unusedRules, mcpServerRules nor runtimeToolRules`,
+      ]);
+      // Classified before the stop, and known to cover nothing without a match.
+      expect(result.unusedRules).toEqual([early, dead]);
+      expect(result.runtimeToolRules).toEqual([]);
+      expect(everyTool(audit([early, stopping, dead]))[0]).toContain(
+        "1 rule is listed in neither unusedRules",
+      );
+    });
+
+    test("each tool and rule paired costs a step, a rule the mode steps over included", () => {
+      const budget = { steps: 1e9 };
+      const tools = Array.from({ length: 20 }, (_, i) => `Tool${lettersOf(i)}`);
+      const result = auditPermissions({
+        ...base,
+        mode: "plan",
+        tools,
+        rules: Array.from({ length: 50 }, (_, i) => ({
+          type: "alwaysAllow",
+          pattern: `Other${lettersOf(i)}`,
+        })),
+        coverageBudget: budget,
+      });
+      expect(result.unusedRules.length).toBe(50);
+      expect(1e9 - budget.steps).toBe(20 * 50);
+    });
+
+    test("the arrays the matches fill, the servers read and the rules quoted are charged", () => {
+      // A glob that fails at the second character of each of 100 short
+      // names, each matched as written and capitalised.
+      const glob = `?Q${"**".repeat(4000)}`;
+      const tools = Array.from({ length: 100 }, (_, i) => `tool${lettersOf(i)}`);
+      const Real = globalThis.Int32Array;
+      let allocated = 0;
+      class Counted extends Real {
+        constructor(...args: ConstructorParameters<typeof Real>) {
+          super(...args);
+          allocated += this.length;
+        }
+      }
+      const budget = { steps: 1e9 };
+      globalThis.Int32Array = Counted as typeof Real;
+      try {
+        auditPermissions({
+          ...base,
+          tools,
+          rules: [{ type: "alwaysDeny", pattern: glob }],
+          coverageBudget: budget,
+        });
+      } finally {
+        globalThis.Int32Array = Real;
+      }
+      expect(allocated).toBeGreaterThanOrEqual(2 * tools.length * 8000);
+      expect(allocated).toBeLessThanOrEqual(1e9 - budget.steps);
+      // No tool granted, one rule and the servers "abc" and "de": the rule,
+      // its 3 characters and the servers' names (4 + 3), then `Skill`: the
+      // pair, the one state its first character is read against, and an
+      // array of 2 × 3 + 1.
+      const small = { steps: 1000 };
+      auditPermissions({
+        ...base,
+        tools: [],
+        rules: [{ type: "alwaysDeny", pattern: "zz*" }],
+        mcpServers: ["abc", "de"],
+        mayRegisterTools: ["Skill"],
+        coverageBudget: small,
+      });
+      expect(1000 - small.steps).toBe(1 + 3 + 7 + 1 + 1 + 7);
+      // A rule that decides a tool is quoted beside it, and once more in
+      // the finding a destructive tool gets when the rule is scoped to an
+      // argument. One the matcher refuses decides every tool, and is quoted
+      // beside each.
+      for (const [pattern, destructiveTools, quotes] of [
+        [`*(${"x".repeat(5000)})`, [], 1],
+        [`*(${"x".repeat(5000)})`, tools, 2],
+        [`Bash(${"x".repeat(5000)}`, [], 1],
+      ] as const) {
+        const quoted = { steps: 1e9 };
+        const result = auditPermissions({
+          ...base,
+          tools,
+          rules: [{ type: "alwaysDeny", pattern }],
+          destructiveTools: new Set(destructiveTools),
+          coverageBudget: quoted,
+        });
+        expect(result.tools.every((t) => t.rule?.pattern === pattern)).toBe(true);
+        expect(1e9 - quoted.steps).toBeGreaterThanOrEqual(quotes * tools.length * 5000);
+      }
+    });
+
+    test("a rule the matcher refuses is quoted beside tools until the bound, and no further", () => {
+      const tools = Array.from({ length: 100 }, (_, i) => `Tool${lettersOf(i)}`).sort();
+      const broken = { type: "alwaysDeny", pattern: `Bash(${"x".repeat(5000)}` };
+      const result = auditPermissions({
+        ...base,
+        tools,
+        rules: [broken],
+        coverageBudget: { steps: 20_000 },
+      });
+      // Each tool costs the rule's 5,005 characters and one more step, so
+      // the fourth spends the bound; it is decided, and those after it not.
+      expect(result.tools.map((t) => [t.rule, t.unverified])).toEqual(
+        tools.map((_, i) => (i < 4 ? [broken, undefined] : [undefined, true])),
+      );
+      expect(
+        everyTool(result).filter((reason) => reason.includes("matching rules against tools")),
+      ).toEqual([
+        `matching rules against tools does a bounded amount of work and stopped at the tool "${tools[4]}": each tool with no decision by then is marked unverified, and 0 rules are listed in neither unusedRules, mcpServerRules nor runtimeToolRules`,
+      ]);
+      // The rule gates every call, and the report still says so.
+      expect(result.malformedRules).toEqual([broken]);
+    });
+
+    test("a list's path is charged beside each of its rule problems", () => {
+      const path = `agent.sub_agents.${"n".repeat(100_000)}.permissions.deny`;
+      const rules = Array.from({ length: 1000 }, (_, i) => ({
+        type: "alwaysDeny",
+        pattern: `mcp__nope__x${i}`,
+      }));
+      const { ruleProblems } = auditPermissions({
+        ...base,
+        tools: [],
+        rules: [],
+        otherRuleLists: [{ path, rules }],
+      });
+      expect(ruleProblems.at(-1)?.code).toBe("rule-not-checked");
+      expect(ruleProblems.length).toBeGreaterThan(100);
+      expect(ruleProblems.length * path.length).toBeLessThan(
+        RULE_PROBLEM_LIMITS.steps + path.length,
+      );
+    });
+
+    test("an ordinary spec is matched in full, within a small part of the bound", () => {
+      const budget = { steps: 100_000 };
+      const rules = [
+        { type: "alwaysAllow", pattern: "Read" },
+        { type: "alwaysDeny", pattern: "WebFetch(https://evil.example/**)" },
+        { type: "alwaysAsk", pattern: "github__*" },
+        { type: "alwaysAllow", pattern: "Skill" },
+        { type: "alwaysDeny", pattern: "HttpRequest" },
+      ];
+      const audit = (coverageBudget: { steps: number }) =>
+        auditPermissions({
+          ...base,
+          tools: ["read", "webFetch", "mcp__github__create_issue"],
+          flagsOf: manifestFlagsOf,
+          knownTools: MANIFEST_KNOWN,
+          mcpServers: ["github", "fs"],
+          mayRegisterTools: RUNTIME_TOOL_NAMES,
+          rules,
+          coverageBudget,
+        });
+      const result = audit(budget);
+      expect(budget.steps).toBeGreaterThan(0);
+      expect(result).toEqual(audit({ steps: Number.POSITIVE_INFINITY }));
+      expect(result.tools.map((t) => [t.tool, t.decision, "unverified" in t])).toEqual([
+        ["mcp__github__create_issue", "ask", false],
+        ["read", "allow", false],
+        ["webFetch", "deny", false],
+      ]);
+      expect(result.unusedRules).toEqual([rules[4]]);
+      expect(result.runtimeToolRules).toEqual([{ ...rules[3], tools: ["Skill"] }]);
+      expect(everyTool(result)).toEqual([]);
+    });
   });
 
   test("a rule that matches nothing granted is reported as unused", () => {

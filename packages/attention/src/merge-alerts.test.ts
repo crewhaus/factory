@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { type AttentionItem, mintId } from "@crewhaus/control-contract";
+import { type AttentionItem, attentionRef, mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   append,
   appendDelegationLog,
@@ -201,6 +201,142 @@ describe("a producer's item, from the inbox", () => {
     expect(item.choices.map((c) => c.id)).toEqual(["act"]);
     expect(item.requiredClass).toBe("owner");
     expect(item.title.params).toEqual({ n: 3 });
+  });
+
+  test("every field a producer sets is served closed or not at all, one this build does not know included", () => {
+    _resetProducersForTest();
+    const f = fixture("produced-closed-fields");
+    const ESC = "\u001b[31m";
+    const SUB = "$(id)";
+    const bad = `${SUB}${ESC}`;
+    const planted = {
+      source: { kind: "producer", id: bad },
+      title: { template: "advisor.other", params: { [bad]: 1, screen: bad } },
+      whyNow: { template: "why.advisor-suggestion", params: { [SUB]: ESC } },
+      affected: { runs: [bad], count: bad },
+      evidence: [
+        { kind: bad, ref: `${HRN}/run/${mintRunId({ now: NOW })}`, label: "run" },
+        { kind: "run", ref: bad, label: bad },
+      ],
+      choices: [
+        { id: bad, needs: bad, cliTwin: bad, nullReason: bad },
+        { id: "act", needs: bad, cliTwin: bad, nullReason: bad, permission: bad },
+      ],
+      recommendation: { choiceId: "act", reason: { template: bad, params: { x: bad } } },
+      deadline: { at: bad, source: "agreement" },
+      ifUnanswered: { template: `if-unanswered.${bad}` },
+      requiredClass: bad,
+      state: bad,
+      resolution: { how: "decided", at: iso(NOW), via: bad },
+      cause: { id: bad, kind: "message", label: bad },
+      binding: { digestPrefix: bad },
+      asks: { count: bad, refusedAt: bad },
+      previous: bad,
+      body: { text: bad },
+      sensitivity: bad,
+      assignee: bad,
+      deferral: { until: bad, reasonCode: bad, deadlineMoved: false },
+      snoozedUntil: bad,
+      previously: { how: bad, at: bad, evidenceRev: bad },
+      anomalies: bad,
+      freshness: { asOf: bad, mode: bad, stale: bad, note: bad },
+      // A field a later contract might add.
+      laterField: bad,
+    } as unknown as Partial<ProducedItem["item"]>;
+    registerProducer("security", {
+      templates: ["advisor.other"],
+      fold: () => [
+        produced(planted, "producer:planted"),
+        // Each half of a pair alone is not enough either.
+        produced(
+          {
+            deadline: { at: iso(NOW), source: bad as never },
+            cause: { id: "ok", kind: bad as never, label: "ok" },
+            asks: { count: 2, refusedAt: bad },
+            previous: `${HRN}/run/${mintRunId({ now: NOW })}`,
+            ifUnanswered: { template: "why.waiting" },
+          },
+          "producer:half",
+        ),
+      ],
+    });
+    const text = JSON.stringify(f.items(false));
+    expect(text).not.toContain(SUB);
+    expect(text).not.toContain(ESC);
+    expect(text).not.toContain("\\u001b");
+    expect(text).not.toContain("laterField");
+    const items = f.items(false).filter((i) => i.kind === "security");
+    expect(items).toHaveLength(2);
+    const first = items.find((i) => i.bodyWithheld === true);
+    expect(first).toMatchObject({
+      state: "open",
+      requiredClass: "owner",
+      affected: { runs: [], count: 0 },
+      evidence: [],
+      source: { kind: "producer", id: "producer:planted" },
+      freshness: { asOf: iso(NOW), mode: "direct-fold" },
+    });
+    for (const field of [
+      "recommendation",
+      "deadline",
+      "ifUnanswered",
+      "resolution",
+      "cause",
+      "binding",
+      "asks",
+      "previous",
+      "body",
+      "sensitivity",
+      "assignee",
+      "deferral",
+      "snoozedUntil",
+      "previously",
+      "anomalies",
+    ]) {
+      expect(first).not.toHaveProperty(field);
+    }
+    const half = items.find((i) => i.bodyWithheld !== true);
+    expect(half).not.toHaveProperty("deadline");
+    expect(half).not.toHaveProperty("cause");
+    expect(half).not.toHaveProperty("previous");
+    expect(half).not.toHaveProperty("ifUnanswered");
+    expect(half?.asks).toEqual({ count: 2 });
+  });
+
+  test("a reader without the content keeps every well-formed closed field", () => {
+    _resetProducersForTest();
+    const f = fixture("produced-well-formed");
+    const run = mintRunId({ now: NOW });
+    const fields = {
+      state: "assigned" as const,
+      deadline: { at: iso(NOW + HOUR), source: "agreement" as const },
+      ifUnanswered: { template: "if-unanswered.waits" },
+      cause: { id: "provider:anthropic", kind: "credential" as const, label: "anthropic" },
+      binding: { digestPrefix: "0123abcd" },
+      asks: { count: 2, refusedAt: iso(NOW - HOUR) },
+      previous: attentionRef(`att_${"0".repeat(26)}`),
+      assignee: mintId("prn"),
+      sensitivity: "people" as const,
+      evidence: [{ kind: "run", ref: `${HRN}/run/${run}`, label: "run" }],
+      affected: { runs: [run], count: 1 },
+      recommendation: {
+        choiceId: "act",
+        reason: { template: "recommend.refused-before", params: {} },
+      },
+      freshness: { asOf: iso(NOW - HOUR), mode: "projection" as const, stale: true },
+    };
+    registerProducer("security", {
+      templates: ["advisor.other"],
+      fold: () => [produced({ ...fields, body: { text: "kept from this reader" } })],
+    });
+    const item = one(f.items(false), "security");
+    expect(item).toMatchObject({ ...fields, bodyWithheld: true });
+    expect(item).not.toHaveProperty("body");
+    // A reader of the content gets the same fields, and the body.
+    expect(one(f.items(true), "security")).toMatchObject({
+      ...fields,
+      body: { text: "kept from this reader" },
+    });
   });
 });
 

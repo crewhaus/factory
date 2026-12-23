@@ -893,7 +893,7 @@ describe("every job route carries what it checked into the job's start-time chec
         (src, masked, open) =>
           argSpans(src, masked, open)[2] !== undefined && !namesOrHidesATarget(src, masked, open),
       ),
-    ).toEqual(["inspect.ts settingsWrite", "spec-edit.ts requireSpecEditAuthority"]);
+    ).toEqual(["inspect.ts settingsWrite", "spec-edit.ts requireNeed"]);
     // `requirePermission` used any way but a direct call (an alias, a value passed on):
     // none outside its own import lines.
     expect(
@@ -913,11 +913,11 @@ describe("every job route carries what it checked into the job's start-time chec
     // bare, through `.call`/`.bind`, or defined): the reviewed places only. Each is the access
     // library's own import and call, a type's member, or a context that defines `authorize`
     // for the code it calls (the server's request context, the advisor sweep's deny-all
-    // context, Home's access views, the Quality section's baseline pin, a v1 operation,
-    // handing the pin its owner check, and Home's notifications, which ask whether each
-    // person may read a harness before telling them about it, and whether a person manages
-    // Home's settings before they may test Home's shared webhook). The walk fails any job
-    // route that reaches one.
+    // context, Home's access views, the Quality section's baseline pin, the v1 operations
+    // that hand the pin and the spec editor the request's own check, and Home's
+    // notifications, which ask whether each person may read a harness before telling them
+    // about it, and whether a person manages Home's settings before they may test Home's
+    // shared webhook). The walk fails any job route that reaches one.
     expect(places(authorizeOutsideMemberCalls)).toEqual([
       "access.ts (top level)",
       "access.ts (top level)",
@@ -933,11 +933,12 @@ describe("every job route carries what it checked into the job's start-time chec
       "server.ts startHangarServer",
       "server.ts startHangarServer",
       "v1/quality.ts pin",
+      "v1/spec-ops.ts writeContext",
     ]);
     // The server's own access plumbing (the choke point, the request context and the
     // per-harness visibility probe), the one rule for the owner's moves on a harness's bars
     // and its refusal (`bars.ts`, asked with the request's own authority for the harness it
-    // names), and the v1 operations, which are not job rows, authorize by other names,
+    // names), the menu's one read (`omnibox.ts`), and the v1 operations, which are not job rows, authorize by other names,
     // outside any M3 handler.
     expect(
       [...new Set(hits(/\b(?:access\??|context)\.authorize\s*(?:\?\.\s*)?\(/g, () => true))].sort(),
@@ -946,19 +947,26 @@ describe("every job route carries what it checked into the job's start-time chec
         "access.ts requestAllows",
         "bars.ts barsRefusal",
         "bars.ts mayMoveBars",
+        "omnibox.ts searchHome",
         "server.ts startHangarServer",
         "v1/access-ops.ts manages",
         "v1/attention-acts.ts requireOn",
         "v1/attention.ts youOf",
         "v1/authority.ts get",
         "v1/budget.ts get",
+        "v1/creation-sessions.ts harnessChecks",
+        "v1/creation-sessions.ts sessionViewerOf",
         "v1/decisions.ts decisionCommand",
         "v1/decisions.ts idsShownTo",
+        "v1/decisions.ts settingsAsked",
         "v1/delegations.ts list",
         "v1/events.ts fleetEvents",
         "v1/events.ts viewOf",
+        "v1/github.ts status",
         "v1/harnesses.ts get",
         "v1/home.ts seesHostPaths",
+        "v1/knowledge-shared.ts offersFor",
+        "v1/knowledge-writes.ts managesErasure",
         "v1/meta.ts me",
         "v1/meta.ts resolvePrincipal",
         "v1/notifications.ts manages",
@@ -970,6 +978,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/runs.ts create",
         "v1/runs.ts requireContentForFrom",
         "v1/runs.ts retryHandler",
+        "v1/spec-ops.ts writeContext",
       ].sort(),
     );
     // A bare `ctx.authorize(P)` that does not note the need: two, both in the spec editor's
@@ -978,9 +987,10 @@ describe("every job route carries what it checked into the job's start-time chec
       /\bctx\.authorize\s*(?:\?\.\s*)?\(/g,
       (src, masked, open) => argSpans(src, masked, open).length === 1,
     );
-    expect(bare).toEqual(["spec-edit.ts commitHomeEdits", "spec-edit.ts homeCommitFailure"]);
+    expect(bare).toEqual(["spec-edit.ts commitHomeChange", "spec-edit.ts homeCommitFailure"]);
     const { reached } = checkJobHandlers(MODULES, jobHandlers());
     expect(reached.has("spec-edit.commitHomeEdits")).toBe(false);
+    expect(reached.has("spec-edit.commitHomeChange")).toBe(false);
     expect(reached.has("spec-edit.homeCommitFailure")).toBe(false);
   });
 });

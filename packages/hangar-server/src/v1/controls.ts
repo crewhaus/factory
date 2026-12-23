@@ -15,13 +15,14 @@ import {
   type Settlement,
   applyOperatorControl,
   outcomeOf,
+  retireItems,
   retireRevokers,
   retireSteps,
 } from "@crewhaus/control-service";
 import { isControlLane } from "@crewhaus/gateway-protocol/control-client";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot } from "@crewhaus/session-store";
-import { systemAccess, withRequestAccess } from "../access";
+import { requestAllows, systemAccess, visibleToRequest, withRequestAccess } from "../access";
 import type { V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -212,12 +213,29 @@ const retire: V1Handler = async (ctx) => {
     status: "manual",
     note: "Its files stay where they are. Run `crewhaus retire <spec>` on Home's computer to archive them.",
   };
+  // The run and its plan ask the same records, for the same caller.
+  const asked = {
+    harnessDir: dir,
+    harnessId: entry.id,
+    hangarRoot: ctx.deps.hangarRoot,
+    registry: ctx.deps.registry,
+    sees: visibleToRequest,
+    paths: requestAllows("home.registry.manage"),
+    now: ctx.deps.now,
+    revokers: retireRevokers(AREA_RUNTIMES),
+  };
   if (ctx.body["dryRun"] !== false) {
+    const { items } = await retireItems(asked);
     return {
       status: 200,
       body: {
         dryRun: true,
-        steps: [...RETIRE_STEPS.map((kind) => ({ kind, status: "planned" })), archiveNote],
+        steps: [
+          ...RETIRE_STEPS.map((kind) => ({ kind, status: "planned" })),
+          // What the retire leaves standing, as the retire itself says it.
+          ...items.filter((item) => item.status === "skipped"),
+          archiveNote,
+        ],
         nonce: mintNonce(entry.id, caller, ctx.deps.now()),
       },
       scrubDir: dir,
@@ -272,16 +290,14 @@ const retire: V1Handler = async (ctx) => {
     onHarness: dir,
     effect: async (receipt) => {
       const steps = retireSteps({
-        harnessDir: dir,
-        harnessId: entry.id,
-        hangarRoot: ctx.deps.hangarRoot,
+        ...asked,
         receipt,
         stop,
         stopDaemon: () => ctx.deps.stopDaemon(entry),
-        now: ctx.deps.now,
-        revokers: retireRevokers(AREA_RUNTIMES),
+        ...(ctx.deps.github !== undefined
+          ? { github: { secrets: ctx.deps.github.secrets, ports: ctx.deps.github.ports } }
+          : {}),
         sessionRoot: containedSessionRoot(dir, readHarnessEnvFiles(dir).vars) ?? null,
-        registry: ctx.deps.registry,
         holder: { pid: process.pid },
       });
       const outcomes = [];
@@ -291,11 +307,11 @@ const retire: V1Handler = async (ctx) => {
         if (!outcome.ok) break;
       }
       const ok = outcomes.length === RETIRE_STEPS.length && outcomes.every((o) => o.ok);
-      const ran = outcomes.map((o) => ({
-        kind: o.step,
-        status: o.ok ? "done" : "failed",
-        note: o.detail,
-      }));
+      const ran = outcomes.flatMap((o) => [
+        { kind: o.step, status: o.ok ? "done" : "failed", note: o.detail },
+        // What names another record is in this answer alone, a line each: the receipt counts it.
+        ...(o.told ?? []).map((note) => ({ kind: "github-access", status: "skipped", note })),
+      ]);
       const notRun = RETIRE_STEPS.slice(outcomes.length).map((kind) => ({
         kind,
         status: "skipped",

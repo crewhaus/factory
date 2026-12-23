@@ -12,7 +12,13 @@
 import type { CliTwin, OperationRow } from "../areas/types.js";
 import type { ErrorBody, ErrorCode } from "../errors.js";
 import { ERROR_CODES } from "../errors.js";
-import { API_PREFIX, IDEMPOTENCY_HEADER, PROTOCOL_HEADER, PROTOCOL_ID } from "../protocol.js";
+import {
+  API_PREFIX,
+  FILE_NAME_HEADER,
+  IDEMPOTENCY_HEADER,
+  PROTOCOL_HEADER,
+  PROTOCOL_ID,
+} from "../protocol.js";
 
 export { makeSeal, openIssued, type SealedAnswer, type SealPair } from "./sealed.js";
 export { readSse, type SseFrame } from "./sse.js";
@@ -26,6 +32,8 @@ export type ClientOperation = Pick<
 > & {
   readonly cliTwin?: CliTwin | null;
   readonly stream?: "sse";
+  /** The operation takes a file as its body, of at most this many bytes. */
+  readonly rawBody?: { readonly maxBytes: number };
 };
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -46,6 +54,8 @@ export type CallOptions = {
   /** Path parameters by name; a `{ref}` is `<scope>/<kind>/<id>` and spans three segments. */
   readonly params?: Readonly<Record<string, string>>;
   readonly body?: unknown;
+  /** A file to send as the body, for an operation that takes one. */
+  readonly file?: { readonly name: string; readonly bytes: Uint8Array };
   readonly query?: Readonly<Record<string, string | number | boolean | undefined>>;
   /** One per user action, reused on that action's retry. */
   readonly idempotencyKey?: string;
@@ -94,6 +104,7 @@ const CODE_FOR_STATUS: Readonly<Record<number, ErrorCode>> = {
   404: "not_found",
   409: "conflict",
   412: "precondition_failed",
+  413: "invalid",
   422: "invalid",
   429: "rate_limited",
   501: "unsupported",
@@ -289,15 +300,34 @@ export function createClient(options: ClientOptions): HangarClient {
         ),
       };
     }
+    if ((row.rawBody !== undefined) !== (opts.file !== undefined)) {
+      return {
+        ok: false,
+        status: 0,
+        error: localError(
+          "invalid",
+          row.rawBody !== undefined
+            ? `"${operationId}" takes a file as its body.`
+            : `"${operationId}" takes no file.`,
+        ),
+      };
+    }
     const extra: Record<string, string> = { accept: "application/json" };
-    if (opts.body !== undefined) extra["content-type"] = "application/json";
+    if (opts.file !== undefined) {
+      extra["content-type"] = "application/octet-stream";
+      extra[FILE_NAME_HEADER] = encodeURIComponent(opts.file.name);
+    } else if (opts.body !== undefined) extra["content-type"] = "application/json";
     if (opts.idempotencyKey !== undefined) extra[IDEMPOTENCY_HEADER] = opts.idempotencyKey;
     let response: Response;
     try {
       response = await options.fetch(`${base}${path}${queryString(opts.query)}`, {
         method: row.method,
         headers: headersFor(extra),
-        ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+        ...(opts.file !== undefined
+          ? { body: opts.file.bytes as unknown as NonNullable<RequestInit["body"]> }
+          : opts.body !== undefined
+            ? { body: JSON.stringify(opts.body) }
+            : {}),
       });
     } catch (err) {
       return {

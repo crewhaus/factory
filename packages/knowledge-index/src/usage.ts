@@ -56,6 +56,13 @@ export type ItemUsage = KnowledgeUsage & {
   readonly olderRuns: readonly string[];
 };
 
+/** How often an item was used, and by how many runs that saw an older version. */
+export type StoredUse = {
+  readonly runs: number;
+  readonly lastUsedAt?: string;
+  readonly older?: number;
+};
+
 /** A decision made in a run that used an item. */
 export type RunDecision = {
   readonly decision: string;
@@ -172,7 +179,10 @@ export class UsageFold {
     this.byRun = byRun;
   }
 
-  static async of(harnessDir: string): Promise<UsageFold> {
+  static async of(
+    harnessDir: string,
+    counts: (run: string) => boolean = () => true,
+  ): Promise<UsageFold> {
     const usage = readLog(
       harnessLedger(harnessDir, { dir: controlPaths(harnessDir).knowledgeUsageDir }),
     );
@@ -187,7 +197,7 @@ export class UsageFold {
       key: key.state === "present" ? key.hmac : undefined,
       lines: usage.lines.flatMap((raw) => {
         const line = usageLine(raw);
-        return line === undefined ? [] : [line];
+        return line === undefined || !counts(line.run) ? [] : [line];
       }),
       segments: usage.segments,
       evicted: usage.evicted,
@@ -228,6 +238,17 @@ export class UsageFold {
       recorded: true,
       uses,
       olderRuns: [...older].sort(),
+    };
+  }
+
+  /** An item's uses as an index keeps them, or `undefined` for one no run used. */
+  async storedUseOf(folded: Pick<FoldedItem, "item" | "record">): Promise<StoredUse | undefined> {
+    const { runs, lastUsedAt, olderRuns } = await this.usageOf(folded);
+    if (runs === 0) return undefined;
+    return {
+      runs,
+      ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
+      ...(olderRuns.length > 0 ? { older: olderRuns.length } : {}),
     };
   }
 
@@ -282,7 +303,13 @@ export class UsageFold {
   }
 }
 
-/** Fold one harness's usage. Reads only; a harness that recorded none answers that it did not. */
-export async function foldUsage(harnessDir: string): Promise<UsageFold> {
-  return UsageFold.of(harnessDir);
+/**
+ * Fold one harness's usage. Reads only; a harness that recorded none answers that it did not.
+ * With `counts`, a run it refuses is in no answer, as if it had used nothing.
+ */
+export async function foldUsage(
+  harnessDir: string,
+  counts?: (run: string) => boolean,
+): Promise<UsageFold> {
+  return UsageFold.of(harnessDir, counts);
 }

@@ -11,7 +11,7 @@
  * one release.
  */
 import { isAbsolute } from "node:path";
-import { GRAPH_CHECKPOINT_ID_RE, GRAPH_RUN_ID_RE } from "@crewhaus/control-contract";
+import { GRAPH_CHECKPOINT_ID_RE, GRAPH_RUN_ID_RE, isId } from "@crewhaus/control-contract";
 
 /** Job kinds the M2 action faces submit. Anything else is a 400. */
 export const JOB_KINDS = ["doctor", "compile", "eval", "dream-run"] as const;
@@ -96,6 +96,16 @@ export const OWNER_DECIDED_PERMISSION = "h.spec.edit.security";
  * that class, or `"owner"`, which holds both.
  */
 export const HOME_JOB_DECIDER_ENV = "CREWHAUS_HOME_JOB_DECIDER";
+
+/**
+ * Set beside {@link HOME_JOB_ENV} on every command Home runs as a job: the id (`cmd_…`) of the
+ * receipt the job carries out, or `""` when it carries none. A command records its finished
+ * work under this id only.
+ */
+export const HOME_JOB_COMMAND_ENV = "CREWHAUS_HOME_JOB_COMMAND";
+
+/** Set, to anything, on every command an agent's tool starts. */
+export const AGENT_TOOL_ENV = "CREWHAUS_AGENT_TOOL";
 
 /** The classes a job can carry for the person who asked. */
 export type HomeJobDecider = "maintainer" | "owner";
@@ -203,6 +213,103 @@ export function qualityChangeArgv(job: QualityChangeJob): string[] {
   return ["changes", "rollback", job.chg, "--expect", job.expect];
 }
 
+/**
+ * The jobs a creation session runs: reading its sources, its links and what the person
+ * gave it. They work under Home's root, not in a harness, and run no agent tools. Like the
+ * export, none is one of {@link JOB_KINDS}: only the creation operations queue them.
+ */
+export const WORKSPACE_JOB_KINDS = [
+  "creation-discover",
+  "creation-fetch",
+  "creation-reflect",
+] as const;
+
+export type WorkspaceJobKind = (typeof WORKSPACE_JOB_KINDS)[number];
+
+export function isWorkspaceJobKind(value: string): value is WorkspaceJobKind {
+  return (WORKSPACE_JOB_KINDS as readonly string[]).includes(value);
+}
+
+/** The argv a creation job runs: one of three words and a creation session id. */
+export function workspaceJobArgv(kind: WorkspaceJobKind, crs: string): string[] {
+  if (typeof kind !== "string" || !isWorkspaceJobKind(kind)) {
+    throw new JobArgumentError("create: the job is creation-discover, -fetch or -reflect");
+  }
+  if (!isId("crs", crs)) {
+    throw new JobArgumentError("create: the session must be a creation session id");
+  }
+  return ["create", "_job", kind.slice("creation-".length), crs];
+}
+
+/**
+ * The environment names a model provider's credential is taken from: the model router's
+ * `MODEL_CREDENTIAL_VARIABLES`, copied as plain data because this package loads no adapter. A
+ * test holds the two equal.
+ */
+export const MODEL_KEY_VARIABLES = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_PROFILE",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AZURE_OPENAI_API_KEY",
+  "CEREBRAS_API_KEY",
+  "CREWHAUS_LOCAL_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "TOGETHER_API_KEY",
+  "XAI_API_KEY",
+] as const;
+
+/**
+ * The environment a creation job runs in: Home's own, with Home's job names laid over it
+ * ({@link homeJobEnv}) and every model key blank, except the one Home's model connection
+ * names for a reflection job. A name is blanked rather than left out, so no file can fill it.
+ */
+export function workspaceJobEnv(
+  job: {
+    readonly kind: string;
+    readonly needs?: readonly string[];
+    readonly commandId?: string;
+  },
+  env: Readonly<Record<string, string | undefined>>,
+  keyVariable?: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) if (value !== undefined) out[name] = value;
+  for (const name of [
+    ...MODEL_KEY_VARIABLES,
+    ...(keyVariable !== undefined ? [keyVariable] : []),
+  ]) {
+    if (job.kind === "creation-reflect" && name === keyVariable) continue;
+    out[name] = "";
+  }
+  return {
+    ...out,
+    // No creation job carries a class or a harness's lease.
+    ...homeJobEnv(
+      {
+        ...(job.needs !== undefined ? { needs: job.needs } : {}),
+        ...(job.commandId !== undefined ? { commandId: job.commandId } : {}),
+      },
+      undefined,
+    ),
+  };
+}
+
 /** The env name a job's command reads to run under the mutating lease its parent holds. */
 export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
 
@@ -225,7 +332,8 @@ export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
   HOME_JOB_DECIDER_ENV,
-  "CREWHAUS_AGENT_TOOL",
+  HOME_JOB_COMMAND_ENV,
+  AGENT_TOOL_ENV,
   LEASE_REF_ENV,
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
   REMOTE_SERVER_ENV,
@@ -249,13 +357,18 @@ export function isReservedEnvName(
  * the job's environment: {@link HOME_JOB_ENV} is `"1"`; {@link HOME_JOB_OWNER_ENV} is `"1"`
  * only for a job that carries {@link OWNER_DECIDED_PERMISSION} and `""` for every other
  * job; {@link HOME_JOB_DECIDER_ENV} is the class the job carries, `"maintainer"` or
- * `"owner"`, and `""` for a job that carries none; {@link LEASE_REF_ENV} is the lease the
- * job holds, or `""` when it holds none. Each name is always present, so a command never
+ * `"owner"`, and `""` for a job that carries none; {@link HOME_JOB_COMMAND_ENV} is the
+ * receipt the job carries out, or `""` when it carries none; {@link LEASE_REF_ENV} is the lease
+ * the job holds, or `""` when it holds none. Each name is always present, so a command never
  * takes it from an env file. Only a job whose start Home allowed reaches a command, so the
  * class it carries is one Home decided again for the person who asked.
  */
 export function homeJobEnv(
-  job: { readonly needs?: readonly string[]; readonly decider?: string },
+  job: {
+    readonly needs?: readonly string[];
+    readonly decider?: string;
+    readonly commandId?: string;
+  },
   leaseRef: string | undefined,
 ): Record<string, string> {
   return {
@@ -263,6 +376,8 @@ export function homeJobEnv(
     [HOME_JOB_OWNER_ENV]: job.needs?.includes(OWNER_DECIDED_PERMISSION) === true ? "1" : "",
     [HOME_JOB_DECIDER_ENV]:
       job.decider === "maintainer" || job.decider === "owner" ? job.decider : "",
+    [HOME_JOB_COMMAND_ENV]:
+      job.commandId !== undefined && isId("cmd", job.commandId) ? job.commandId : "",
     [LEASE_REF_ENV]: leaseRef ?? "",
   };
 }

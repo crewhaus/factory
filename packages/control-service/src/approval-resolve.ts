@@ -29,6 +29,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type ActionDecisionRow,
+  type AgreementApprovalRow,
   type ApproverRead,
   type ChangeAdoptionRow,
   PROPOSAL_TTL_MS,
@@ -79,7 +80,12 @@ export type ResolveAnswer = {
     | "expired"
     | "forbidden"
     | "not-found"
-    | "invalid";
+    | "invalid"
+    /**
+     * Nothing could be written now, and nothing is wrong with the request: trying again may
+     * do it. A grant that was recorded is kept.
+     */
+    | "unavailable";
   /** The tool approval as it now stands; `null` for a request to the owner, or none. */
   readonly record: PendingApproval | null;
   readonly winner?: PendingApproval;
@@ -94,6 +100,8 @@ export type ResolveAnswer = {
   readonly adoption?: ChangeAdoptionRow;
   /** The merge or rollout decision this decided. */
   readonly actionDecision?: ActionDecisionRow;
+  /** The owner's approval of a creator's settings this decided. `consumed`: they are written. */
+  readonly agreement?: AgreementApprovalRow;
 };
 
 export type ToolApprovalRequest = {

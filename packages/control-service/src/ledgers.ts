@@ -8,23 +8,15 @@ import { join } from "node:path";
 import {
   type DigestKeyRead,
   type Ledger,
-  controlPaths,
+  commandsLedgerOf,
   ensureDigestKey,
-  harnessLedger,
   readDigestKey,
 } from "@crewhaus/control-records";
 
+export { commandsLedgerOf };
+
 /** Which ledger a command is written to. */
 export type LedgerChoice = { readonly harness: string } | "workspace";
-
-/** A harness's command ledger. What both heads and every test read receipts through. */
-export function commandsLedgerOf(harnessDir: string): Ledger {
-  return harnessLedger(
-    harnessDir,
-    { dir: join(controlPaths(harnessDir).controlDir, "commands") },
-    { machine: "command" },
-  );
-}
 
 /** The digest key's file under the Hangar root, relative to it. */
 export const WORKSPACE_DIGEST_KEY_FILE = join("control", "keys", "digest.key");

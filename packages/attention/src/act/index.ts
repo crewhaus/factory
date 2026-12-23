@@ -40,6 +40,7 @@ export type {
   ActPlan,
   ActRefusal,
   ActRequest,
+  PreferRequest,
   ReviewAnswer,
   StartAnswer,
 } from "./types";

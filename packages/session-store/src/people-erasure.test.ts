@@ -11,6 +11,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -138,6 +139,7 @@ describe("purgeSessions", () => {
     expect(sessionFilesOf(sessions, [TOUCHED], [RUN])).toEqual({
       files: [`${TOUCHED}.events.jsonl`, `${TOUCHED}.json`, `${TOUCHED}.jsonl`],
       dirs: [`proofs/demo/${TOUCHED}`, `tool-results/${RUN}`],
+      unread: 0,
     });
 
     const done = await purgeSessions(sessions, [TOUCHED], grantFor(sessions, [TOUCHED, RUN]), {
@@ -251,11 +253,35 @@ describe("purgeSessions", () => {
     mkdirSync(join(outside, "demo", TOUCHED), { recursive: true });
     writeFileSync(join(outside, "demo", TOUCHED, "turn-1.json"), "{}\n");
     const real = join(crewhaus, "proofs");
-    const { rmSync } = await import("node:fs");
     rmSync(real, { recursive: true, force: true });
     symlinkSync(outside, real);
+    const left = sessionFilesOf(sessions, [TOUCHED], [RUN]);
+    expect([left.dirs, left.unread]).toEqual([[`tool-results/${RUN}`], 1]);
     await purgeSessions(sessions, [TOUCHED], grantFor(sessions, [TOUCHED]), { now });
     expect(existsSync(join(outside, "demo", TOUCHED, "turn-1.json"))).toBe(true);
+  });
+
+  test("each link among what a conversation left is counted; a plain file beside it is not", () => {
+    const { crewhaus, sessions } = harness();
+    const outside = realpathSync(tempRoot("people-erasure-links-"));
+    const unread = () => sessionFilesOf(sessions, [TOUCHED], [RUN]).unread;
+    writeFileSync(join(crewhaus, "proofs", ".DS_Store"), "");
+    writeFileSync(join(sessions, ".DS_Store"), "");
+    expect(unread()).toBe(0);
+    const links = [
+      join(sessions, `${TOUCHED}.jsonl`),
+      join(crewhaus, "proofs", "demo", TOUCHED),
+      join(crewhaus, "proofs", "other"),
+      join(crewhaus, "tool-results", RUN),
+    ];
+    for (const [n, path] of links.entries()) {
+      rmSync(path, { recursive: true, force: true });
+      symlinkSync(outside, path);
+      expect([path, unread()]).toEqual([path, n + 1]);
+    }
+    // Another conversation's, or a run nobody named, is not this one's.
+    symlinkSync(outside, join(sessions, "sess_00000000000000f9.json"));
+    expect(unread()).toBe(links.length);
   });
 });
 

@@ -55,6 +55,7 @@ import {
   resolvePricing,
   resolveStrongest,
 } from "@crewhaus/cost-tracker";
+import { recordInitSession } from "@crewhaus/creation-engine/session";
 // B23 — `crewhaus dataset audit` (offline PII/secret scan of an existing
 // dataset) + the shared sync redaction the distill/mine ingestion surfaces
 // apply, in a side-effect-free module so it is unit-testable (this entry
@@ -1088,6 +1089,7 @@ import {
   runConversationalInterview,
 } from "./init-conversation";
 import {
+  DEFAULT_NEW_HARNESS_MODEL,
   HYBRID_INTERVIEW_QUESTION,
   type HybridPair,
   InitProvabilityError,
@@ -1107,6 +1109,7 @@ import {
   provabilityScaffoldNotes,
   provabilityScaffoldTools,
   provabilityShapeRefusal,
+  registerAgreementRevisionsHook,
   renderProvabilityBlock,
   renderProvabilityToolsBlock,
   setProvability,
@@ -1251,8 +1254,11 @@ import {
   formatPluginList,
   installLocationNotice,
   installedVersions,
+  notASpecTemplate,
+  openTemplateRegistry,
   resolveInstallTrustAnchors,
   resolveRegistryRef as resolveMarketplaceRegistryRef,
+  templatesToUse,
 } from "./marketplace-cli";
 // Item 38 — `crewhaus mcp doctor` core: per-server health scoring, listTools
 // drift diff, quarantine decision — in a side-effect-free module (this entry
@@ -1772,7 +1778,11 @@ import {
   runWatchmeAllReport,
   runWatchmeReport,
 } from "./watchme-report";
-import { WatchmeSynthesizeError, runWatchmeSynthesize } from "./watchme-synthesize";
+import {
+  WatchmeSynthesizeError,
+  digestInterview,
+  runWatchmeSynthesize,
+} from "./watchme-synthesize";
 // 0.3.0 memory release (design §3.1/§3.2, PR 9) — `crewhaus wiki
 // list|show|search|stats` helpers over @crewhaus/wiki-store.
 import {
@@ -2859,7 +2869,7 @@ function chooseHybridPair(seedModel: string): HybridPair {
       return { fast: cheapest.modelString, strong: seedModel };
     }
   }
-  return { fast: "claude-haiku-4-5", strong: "claude-opus-5" };
+  return { fast: "claude-haiku-4-5", strong: DEFAULT_NEW_HARNESS_MODEL };
 }
 
 /**
@@ -2920,6 +2930,24 @@ function writeNewHarnessIdentity(harnessDir: string): void {
   );
   if (!written.ok) {
     process.stderr.write(`crewhaus: harness.json was not written: ${written.reason}\n`);
+  }
+}
+
+/**
+ * Keep a record of a harness `init` made, so `crewhaus create list` and Home show it and
+ * `crewhaus create cleanup` can undo it. It never changes what init did: one that cannot be
+ * written warns.
+ */
+function recordNewHarness(targetDir: string, specText: string, madeDir: boolean): void {
+  const record = recordInitSession({
+    dir: targetDir,
+    specFile: "crewhaus.yaml",
+    specText,
+    madeDir,
+    env: process.env,
+  });
+  if (!record.recorded && record.why === "failed") {
+    process.stderr.write(`crewhaus: this init was not recorded: ${record.reason}\n`);
   }
 }
 
@@ -3024,12 +3052,13 @@ function runInit(args: ParsedArgs): void {
     }
     process.stdout.write(`kept ${targetFile} (already exists)\n`);
   } else {
+    const madeDir = !existsSync(targetDir);
     mkdirSync(targetDir, { recursive: true });
     const instructions =
       "You are a helpful assistant. Replace these instructions with your\nagent's actual behavior, persona, and constraints.";
     let yamlText: string;
     if (hybrid) {
-      const pair = chooseHybridPair("claude-opus-5");
+      const pair = chooseHybridPair(DEFAULT_NEW_HARNESS_MODEL);
       try {
         yamlText = buildHybridSpec({
           name: specName,
@@ -3055,7 +3084,7 @@ function runInit(args: ParsedArgs): void {
       yamlText = `name: ${specName}
 target: cli
 agent:
-  model: claude-opus-5
+  model: ${DEFAULT_NEW_HARNESS_MODEL}
   instructions: |
     You are a helpful assistant. Replace these instructions with your
     agent's actual behavior, persona, and constraints.
@@ -3065,6 +3094,7 @@ ${provability !== undefined ? `\n${scaffoldProvabilitySection(provability)}` : "
     if (!created.ok) die(created.reason);
     process.stdout.write(`wrote ${targetFile}\n`);
     writeNewHarnessIdentity(targetDir);
+    recordNewHarness(targetDir, yamlText, madeDir);
     if (provabilityLevel !== undefined) writeProvabilityNotes(yamlText, provabilityLevel);
     if (hybrid) {
       process.stdout.write(
@@ -3666,11 +3696,12 @@ async function runInitInteractive(args: ParsedArgs): Promise<void> {
   if (existsSync(targetFile)) {
     die(`${targetFile} already exists — refusing to overwrite`);
   }
+  const madeDir = !existsSync(targetDir);
 
   // Item 39 ↔ #40 — compose with --detect to prefill a default model. When a
   // local endpoint is reachable, offer its first model as `local/<m>@<url>`;
   // otherwise fall back to the standard claude default.
-  let defaultModel = "claude-opus-5";
+  let defaultModel = DEFAULT_NEW_HARNESS_MODEL;
   if (args.flags["detect"] === true) {
     const prefill = await detectDefaultModel();
     if (prefill !== undefined) defaultModel = prefill;
@@ -3767,6 +3798,7 @@ async function runInitInteractive(args: ParsedArgs): Promise<void> {
   if (!created.ok) die(created.reason);
   process.stdout.write(`wrote ${targetFile}\n`);
   writeNewHarnessIdentity(targetDir);
+  recordNewHarness(targetDir, yaml, madeDir);
   // 0.8.0 §11 — whichever path chose a proof floor, say what it still needs.
   const declared = provabilityLevelOf(
     (parseSpec(yaml) as { readonly provability?: SpecProvabilityBlock }).provability,
@@ -17447,6 +17479,7 @@ async function runEditVerb(
   args: ParsedArgs,
 ): Promise<void> {
   const mod = await import("./knowledge-edit-cmd");
+  const { nudgeKnowledgeIndex } = await import("./knowledge-cmd");
   const run = mod[verb] as (
     a: ParsedArgs,
     io: import("./knowledge-edit-cmd").KnowledgeEditIo,
@@ -17462,6 +17495,7 @@ async function runEditVerb(
         }
         return promptYesNo(prompt);
       },
+      changed: () => nudgeKnowledgeIndex(process.cwd(), process.env),
     });
     if (code !== 0) process.exit(code);
   } catch (err) {
@@ -19272,6 +19306,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
     forceUnverified: args.flags["force-unverified"] === true,
     includePeople,
     heavy: steps,
+    keychain: Bun.secrets,
   });
   for (const line of retired.lines) {
     (retired.exitCode === 0 ? process.stdout : process.stderr).write(`${line}\n`);
@@ -19567,18 +19602,6 @@ function createPublishPrDriver(): PublishPrDriver {
 }
 
 /**
- * E47 — what `templates use` says when the named template is an eval asset.
- * Deliberately does NOT route to `scaffold-evals --template <name>`: that flag
- * resolves the CLI's EMBEDDED families only, so it would answer "unknown
- * --template" for the very name `templates list` just advertised.
- */
-const EVAL_TEMPLATE_NO_CONSUMER =
-  "`templates use` scaffolds a crewhaus.yaml and cannot install it. Registry-hosted eval assets have no " +
-  "consumer verb yet: `scaffold-evals --template` resolves only the families embedded in this CLI " +
-  "(rag, summarize, extract, support, safety, classify). To use this one, fetch its graders.yaml and " +
-  "dataset from the registry by hand.";
-
-/**
  * Item 60 — `crewhaus templates {list,search,use}`. Wraps §40
  * `template-marketplace-client` over §40 `template-registry`. `use` scaffolds
  * a template's crewhaus.yaml into the workspace (the install verb, named
@@ -19592,6 +19615,11 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
         "  crewhaus templates search -q <text> [--target <t>]     search the catalog\n" +
         "  crewhaus templates use <name> [--into <dir>]           scaffold a template\n" +
         "       [--subdir <dir>] [--registry <ref>]\n" +
+        "       [--force]                  replace a crewhaus.yaml that is already there\n" +
+        "       [--trust-anchor <pem>]     also trust this publisher's key\n" +
+        "       [--allow-unsigned]         take a template nobody signed (development only)\n" +
+        "\n" +
+        "  `use` checks the template's signature against the publisher keys plugins use.\n" +
         "\n" +
         "  The registry backend is a directory of manifest JSONs (or file:<dir>) or an\n" +
         "  http(s):// index; falls back to CREWHAUS_TEMPLATE_REGISTRY, then the default\n" +
@@ -19606,17 +19634,7 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
     typeof args.flags["registry"] === "string"
       ? args.flags["registry"]
       : (process.env["CREWHAUS_TEMPLATE_REGISTRY"] ?? DEFAULT_TEMPLATE_REGISTRY_URL);
-  const resolved = resolveMarketplaceRegistryRef(registryRef, "template");
-
-  const { LocalRegistrySource, HttpRegistrySource } = await import("@crewhaus/template-registry");
-  const source =
-    resolved.kind === "http"
-      ? new HttpRegistrySource({
-          id: "git",
-          listUrl: resolved.baseUrl,
-          fetchUrl: (name: string) => `${resolved.baseUrl}/${name}.json`,
-        })
-      : new LocalRegistrySource({ rootDir: resolved.dir });
+  const source = await openTemplateRegistry(registryRef);
 
   const { MarketplaceClient } = await import("@crewhaus/template-marketplace-client");
 
@@ -19675,20 +19693,30 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
       // no consumer verb yet; say so plainly.
       const meta = await source.metadata(name).catch(() => undefined);
       if (meta?.kind === "grader-template") {
-        die(
-          `"${name}" is an eval-asset template, not a spec template. ${EVAL_TEMPLATE_NO_CONSUMER}`,
-        );
+        die(notASpecTemplate(name));
       }
       const intoFlag = args.flags["into"];
       const workspaceDir =
         typeof intoFlag === "string" ? resolve(intoFlag) : defaultTemplateWorkspaceDir();
-      const client = new MarketplaceClient({ registry: source, workspaceDir });
+      const allowUnsigned = args.flags["allow-unsigned"] === true;
+      const trustAnchorFlag = args.flags["trust-anchor"];
+      const checked = await templatesToUse(source, {
+        allowUnsigned,
+        trustAnchors: resolveInstallTrustAnchors({
+          allowUnsigned,
+          ...(typeof trustAnchorFlag === "string" ? { trustAnchorFlag } : {}),
+        }),
+      });
+      const client = new MarketplaceClient({ registry: checked.source, workspaceDir });
       const subdirFlag = args.flags["subdir"];
-      const result = await client.install(
-        name,
-        typeof subdirFlag === "string" ? { subdir: subdirFlag } : {},
+      const result = await client.install(name, {
+        ...(typeof subdirFlag === "string" ? { subdir: subdirFlag } : {}),
+        ...(args.flags["force"] === true ? { overwrite: true } : {}),
+      });
+      const { name: wrote, version } = result.manifest;
+      process.stdout.write(
+        `scaffolded ${printable(`${wrote} v${version}`)}${checked.unverified() ? " (UNVERIFIED: no signature was checked)" : ""} → ${result.path}\n`,
       );
-      process.stdout.write(`scaffolded ${result.manifest.name} → ${result.path}\n`);
       return;
     }
     die(`unknown templates action "${action}" (expected: list | search | use)`);
@@ -19707,17 +19735,20 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
  */
 async function runSpec(args: ParsedArgs, action: string): Promise<void> {
   if (args.flags["help"]) {
-    process.stdout.write(
-      "usage:\n" +
-        "  crewhaus spec put <name> <version> <spec.yaml> [--root-dir <dir>]\n" +
-        "  crewhaus spec list <name>                                   list versions\n" +
-        "  crewhaus spec get <name> <version>                          print yaml\n" +
-        "  crewhaus spec pin <name> <env> <version> [--tenant <id>]   pin env → version\n" +
-        "       [--require-approval] [--check-pr] [--actor <id>]      gate a protected env (item 59)\n" +
-        "  crewhaus spec alias <name> <env> [--tenant <id>]            resolve env → version\n" +
-        "  crewhaus spec log <name> [--root-dir <dir>]                 print the changelog (newest first;\n" +
-        '                                                              display names sanitize as on compile: "My Agent" → My-Agent)\n',
-    );
+    const { SPEC_EDIT_USAGE } = await import("./spec-cmd");
+    const usage = [
+      "usage:",
+      "  crewhaus spec put <name> <version> <spec.yaml> [--root-dir <dir>]",
+      "  crewhaus spec list <name>                                   list versions",
+      "  crewhaus spec get <name> <version>                          print yaml",
+      "  crewhaus spec pin <name> <env> <version> [--tenant <id>]   pin env → version",
+      "       [--require-approval] [--check-pr] [--actor <id>]      gate a protected env (item 59)",
+      "  crewhaus spec alias <name> <env> [--tenant <id>]            resolve env → version",
+      "  crewhaus spec log <name> [--root-dir <dir>]                 print the changelog (newest first;",
+      '                                                              display names sanitize as on compile: "My Agent" → My-Agent)',
+      ...SPEC_EDIT_USAGE,
+    ];
+    process.stdout.write(`${usage.join("\n")}\n`);
     return;
   }
   const rootDirFlag = args.flags["root-dir"];
@@ -23088,6 +23119,7 @@ const WATCHME_USAGE =
   "       crewhaus watchme intents [--all] [--json] [--root <dir>]\n" +
   "       crewhaus watchme synthesize [--spec <path>] [--out <file>] [--name <safeName>]\n" +
   "                [--interactive] [--propose] [--force]\n" +
+  "                (--interactive: a model interviews you, starting from what was observed)\n" +
   "       crewhaus watchme publish [--dry-run]\n" +
   '  Observe this harness\'s agent interactions ("watch me") and learn from them:\n' +
   "  start flips on live capture (+ an immediate deterministic backfill digest),\n" +
@@ -23096,6 +23128,21 @@ const WATCHME_USAGE =
   "  a validated mimic spec (a NEW file — existing specs are never touched), and\n" +
   "  publish shares redacted findings via the wiki/Thredz for co-learning.\n" +
   "  All conclusions are advisory — nothing is ever auto-applied.\n";
+
+/** The interview, with a run the provider stopped reported the way `init` reports one. */
+async function watchmeInterview(
+  opts: Parameters<typeof runConversationalInterview>[0],
+): Promise<{ readonly yaml: string }> {
+  try {
+    mkdirSync(opts.targetDir, { recursive: true, mode: 0o700 });
+    return await runConversationalInterview(opts);
+  } catch (err) {
+    if (!(err instanceof RunFailedError)) throw err;
+    const rendered = renderCliFailure(err);
+    process.stderr.write(`${rendered.text}\n`);
+    process.exit(rendered.exitCode);
+  }
+}
 
 /** Global watchme root: `--root` > `CREWHAUS_WATCHME_ROOT` > `~/.crewhaus/watchme`
  *  (the `~/.crewhaus/pricing` precedent). */
@@ -23852,11 +23899,18 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
       return;
     }
     case "synthesize": {
-      if (args.flags["interactive"] === true) {
-        // Reserved flag (watch-me §11 negative space): the digest-seeded
-        // interview needs an init-conversation seeding seam that has not
-        // landed; the flag dies loudly instead of silently not existing.
-        die("watchme synthesize --interactive is not yet implemented; see design/watch-me.md §7");
+      const interactive = args.flags["interactive"] === true;
+      if (interactive) {
+        const terminal = conversationalPathAllowed({
+          stdinIsTTY: process.stdin.isTTY === true,
+          assumeYes: false,
+        });
+        if (!terminal.allowed) die(`watchme synthesize --interactive: ${terminal.reason}`);
+        if ((await tryBuildInterviewer(DEFAULT_NEW_HARNESS_MODEL)) === undefined) {
+          die(
+            "watchme synthesize --interactive needs model credentials; without the flag it drafts the spec with no model",
+          );
+        }
       }
       const { ir, spec } = loadWatchmeIr(args);
       const store = openWatchmeStore(crewhausDir, { specName: ir.name });
@@ -23911,6 +23965,14 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
             mkdirp: (dir) => mkdirSync(dir, { recursive: true, mode: 0o700 }),
             write: (path, text) => writeFileSync(path, text, { mode: 0o600 }),
           },
+          ...(interactive
+            ? {
+                interview: digestInterview(watchmeInterview, {
+                  stateDir: join(crewhausDir, "watchme", "interviews"),
+                  model: DEFAULT_NEW_HARNESS_MODEL,
+                }),
+              }
+            : {}),
           ...(outFlag !== undefined ? { outFile: outPath } : {}),
           ...(args.flags["force"] === true ? { force: true } : {}),
           ...(args.flags["propose"] === true
@@ -24416,6 +24478,9 @@ async function runChannel(args: ParsedArgs, action: "provision" | "verify"): Pro
   process.exit(summary.exitCode);
 }
 
+// A command that changes what a harness may do leaves a row of which settings moved.
+registerAgreementRevisionsHook();
+
 const argv = process.argv.slice(2);
 const subcommand = argv[0] ?? "";
 const rest = argv.slice(1);
@@ -24868,16 +24933,45 @@ switch (subcommand) {
     }
     break;
   }
+  case "github": {
+    // Home's own GitHub App (./github-cmd); the writes work with Home stopped.
+    try {
+      const { runGithubCommand } = await import("./github-cmd");
+      const out = await runGithubCommand(rest, { keychain: Bun.secrets });
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
+  case "create": {
+    // Set a harness up step by step (./create-cmd), on the sessions Home shows.
+    try {
+      const out =
+        rest[0] === "_job"
+          ? await (await import("./create-job")).runCreateJob(rest.slice(1))
+          : await (await import("./create-cmd")).runCreateCommand(rest);
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
   case "repo":
   case "project": {
     // Repository connections (./repo-cmd) and the project record (./project-cmd), through the
     // same control service Home uses; the verbs work with Home stopped.
     try {
-      const run =
+      const out =
         subcommand === "repo"
-          ? (await import("./repo-cmd")).runRepoCommand
-          : (await import("./project-cmd")).runProjectCommand;
-      const out = await run(rest);
+          ? await (await import("./repo-cmd")).runRepoCommand(rest, { keychain: Bun.secrets })
+          : await (await import("./project-cmd")).runProjectCommand(rest);
       const sink = out.exitCode === 0 ? process.stdout : process.stderr;
       for (const line of out.lines) sink.write(`${line}\n`);
       if (out.exitCode !== 0) process.exit(out.exitCode);
@@ -25398,8 +25492,25 @@ switch (subcommand) {
   }
   case "spec": {
     const action = rest[0] ?? "";
-    if (!["put", "list", "get", "pin", "alias", "log"].includes(action)) {
-      die(`spec action must be one of: put, list, get, pin, alias, log (got "${action}")`);
+    const wantsHelp = rest.includes("--help") || rest.includes("-h");
+    if (["set", "unset", "replace", "rev", "drafts"].includes(action) && !wantsHelp) {
+      // Changes to a harness's crewhaus.yaml, through the editor's guarded commit (./spec-cmd).
+      try {
+        const { runSpecEdit } = await import("./spec-cmd");
+        const out = await runSpecEdit(action, rest.slice(1));
+        const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+        for (const line of out.lines) sink.write(`${line}\n`);
+        if (out.exitCode !== 0) process.exit(out.exitCode);
+      } catch (err) {
+        if (err instanceof Error) die(err.message);
+        throw err;
+      }
+      break;
+    }
+    if (!["put", "list", "get", "pin", "alias", "log"].includes(action) && !wantsHelp) {
+      die(
+        `spec action must be one of: put, list, get, pin, alias, log, set, unset, replace, rev, drafts (got "${action}")`,
+      );
     }
     await runSpec(parseFor(rest.slice(1), SPEC_SCHEMA), action);
     break;

@@ -52,7 +52,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(32);
+    expect(SOURCES.length).toBe(33);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -121,11 +121,16 @@ describe("what the package exports", () => {
       [
         "ACTION_DECISION_TTL_MS",
         "CACHE_INDEX_DIR",
+        "agreementRevisionsFileOf",
+        "appendAgreementRevision",
         "CHUNK_BYTES",
         "DEPLOY_QUORUM_TTL_MS",
         "attentionActionsLedger",
         "deployQuorumOf",
         "deployQuorumState",
+        "agreementApprovalOf",
+        "agreementApprovalState",
+        "readAgreementApprovals",
         "readDeployQuorums",
         "RESERVED_INDEX_NAMES",
         "_setIoTapForTest",
@@ -173,6 +178,7 @@ describe("what the package exports", () => {
         "appendTouchedRow",
         "claimedLog",
         "clearWorkspaceBindings",
+        "commandsLedgerOf",
         "createDelegationReader",
         "delegationLogLedger",
         "delegationLogLineOf",
@@ -219,6 +225,7 @@ describe("what the package exports", () => {
         "foldStates",
         "harnessLedger",
         "holderProvablyDead",
+        "holdsConnectionGrant",
         "parseProcBtime",
         "parseProcStartTime",
         "parsePsLstart",
@@ -228,6 +235,8 @@ describe("what the package exports", () => {
         "listClaims",
         "logComplete",
         "LOCAL_ACTOR_LABEL",
+        "PERSONAL_ITEM_LABEL",
+        "personalItemDigest",
         "PROPOSAL_TTL_MS",
         "RUN_SUBJECT_LABEL",
         "SEGMENT_UNREADABLE",
@@ -273,16 +282,24 @@ describe("what the package exports", () => {
         "CONNECTION_BINDING_RE",
         "CONNECTION_SUBJECT_LABEL",
         "appendConnection",
+        "changeConnections",
+        "connectionsWouldChange",
         "connectionBindingsFileOf",
+        "connectionLineFrom",
         "connectionLineProblem",
+        "connectionStanding",
         "connectionSubjectDigest",
         "connectionsLedger",
         "foldConnections",
         "projectDirOf",
         "projectSourcesLedger",
         "readConnectionBindings",
+        "readConnectionGrants",
+        "readHomeInstallationBindings",
         "readSubjects",
         "writeConnectionBindings",
+        "writeConnectionGrants",
+        "writeHomeInstallationBinding",
         "writeSubjects",
       ].sort(),
     );

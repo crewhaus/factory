@@ -14,6 +14,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -46,7 +47,7 @@ import { isCredentialKey } from "@crewhaus/spec-patch";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { createPeopleAdmin } from "./admin";
 import { type ErasureHarnessRow, RunNotCancelledError } from "./erasure";
-import { fixture, ok, removeTempDirs, scan } from "./test-helpers";
+import { fixture, ok, removeFolderLink, removeTempDirs, scan } from "./test-helpers";
 
 afterAll(removeTempDirs);
 
@@ -576,6 +577,68 @@ describe("an erasure that cannot reach a harness", () => {
     );
     expect(tree([victim])).toBe(before);
     expect(s.vault.row(s.sam)?.state).toBe("active");
+  }, 30_000);
+
+  test("a trash kept behind a link stops the run before anything is marked", async () => {
+    const s = await fleet();
+    const elsewhere = join(s.root, "elsewhere");
+    mkdirSync(elsewhere);
+    const trash = join(s.dirA, ".crewhaus", "trash");
+    rmSync(trash, { recursive: true, force: true });
+    symlinkSync(elsewhere, trash);
+    const plan = ok(await s.admin.planErasure(s.sam));
+    expect(plan.residue).toContainEqual({ code: "unread-harness", hrn: s.A });
+    expect(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).toEqual(
+      expect.objectContaining({ ok: false, reason: "unreadable" }),
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("active");
+  }, 30_000);
+
+  test("so does a log, or proofs, of a conversation behind a link", async () => {
+    for (const rel of [`sessions/${S1}.jsonl`, "proofs"]) {
+      const s = await fleet();
+      const path = join(s.crewhaus, rel);
+      const elsewhere = join(s.root, "elsewhere");
+      if (existsSync(path)) renameSync(path, elsewhere);
+      else mkdirSync(elsewhere);
+      symlinkSync(elsewhere, path);
+      const before = tree([elsewhere]);
+      const plan = ok(await s.admin.planErasure(s.sam));
+      expect(plan.residue).toContainEqual({ code: "unread-harness", hrn: s.A });
+      expect(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).toEqual(
+        expect.objectContaining({ ok: false, reason: "unreadable" }),
+      );
+      expect(s.vault.row(s.sam)?.state).toBe("active");
+      expect(tree([elsewhere])).toBe(before);
+    }
+  }, 30_000);
+
+  test("one already marked stops at a trash behind a link, and finishes once it is back", async () => {
+    let stop = true;
+    const s = await fleet((step) => {
+      if (stop && step === "grants") {
+        stop = false;
+        throw new Error("stopped after grants");
+      }
+    });
+    const plan = ok(await s.admin.planErasure(s.sam));
+    await expect(s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).rejects.toThrow(
+      "stopped after grants",
+    );
+    const trash = join(s.dirA, ".crewhaus", "trash");
+    const elsewhere = join(s.root, "elsewhere");
+    if (existsSync(trash)) renameSync(trash, elsewhere);
+    else mkdirSync(elsewhere);
+    symlinkSync(elsewhere, trash);
+    await expect(s.admin.runErasure(s.sam, { nonce: "", confirm: "" })).rejects.toThrow(
+      "could not be read, so it was not erased",
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("erasing");
+    expect(existsSync(join(s.sessions, `${S1}.jsonl`))).toBe(true);
+    removeFolderLink(trash);
+    renameSync(elsewhere, trash);
+    ok(await s.admin.runErasure(s.sam, { nonce: "", confirm: "" }));
+    await expectErased(s);
   }, 30_000);
 
   test("a session root the harness moved inside its folder is the one erased", async () => {

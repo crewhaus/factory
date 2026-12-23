@@ -1,0 +1,487 @@
+/**
+ * The three operations that send a person to GitHub, over a whole Home: each answers a path
+ * on Home, the page there takes the browser that started it to GitHub, and the callback
+ * finishes with the cookie the answer set. No answer, receipt or file holds a flow's state.
+ * Started from another address than Home's own, each is refused before anything is written.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadAccessSnapshot } from "@crewhaus/access-control";
+import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
+import { SCHEMAS } from "@crewhaus/control-contract/schemas";
+import {
+  appendConnection,
+  changeConnections,
+  connectionSubjectDigest,
+  foldStates,
+} from "@crewhaus/control-records";
+import { workspaceCommandsLedger } from "@crewhaus/control-service";
+import { connectionsById } from "@crewhaus/github-app";
+import { type FakeGitHub, fakeGitHub } from "service-fakes";
+import { type V1Home, v1Home } from "../__test__/v1-home";
+import { type TestServer, bootTestServer } from "../testkit";
+
+const SLOW = 60_000; // a whole Home boots, and each flow asks a loopback GitHub
+
+const APPS = "/api/v1/connections/github/apps";
+const LINK = "/api/v1/me/links/github";
+const APP_BODY = { account: "personal", access: "read", issuesWrite: false };
+
+let keys = 0;
+const key = () => ({ [IDEMPOTENCY_HEADER]: `flow-${++keys}` });
+
+function receiptsOf(root: string): Record<string, unknown>[] {
+  const fold = foldStates(workspaceCommandsLedger(root));
+  if (!fold.ok) throw new Error(fold.reason);
+  return [...fold.objects.values()].map((o) => o.record as Record<string, unknown>);
+}
+
+function everything(dir: string): string {
+  return (readdirSync(dir, { recursive: true }) as string[])
+    .map((name) => {
+      try {
+        return readFileSync(join(dir, name), "utf8");
+      } catch {
+        return "";
+      }
+    })
+    .join("\n");
+}
+
+/** Follow a start answer as the browser that asked would, to the address on GitHub. */
+async function follow(
+  t: Pick<TestServer, "fetchRaw">,
+  answer: { readonly body: Record<string, unknown>; readonly headers: Headers },
+  field: "formUrl" | "url",
+) {
+  const path = answer.body[field] as string;
+  expect(path).toMatch(
+    field === "formUrl"
+      ? /^\/oauth\/github\/form\/[0-9a-f]{48}$/
+      : /^\/oauth\/github\/go\/[0-9a-f]{48}$/,
+  );
+  const set = answer.headers.get("set-cookie") ?? "";
+  expect(set).toMatch(
+    /^crewhaus_github_flow_[0-9a-f]{16}=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Lax; Path=\/oauth\/github\/; Max-Age=3600$/,
+  );
+  const cookie = set.split(";")[0] as string;
+  // Another browser is refused, and does not use the page up.
+  const elsewhere = await t.fetchRaw(path, { redirect: "manual" });
+  expect(elsewhere.status).toBe(400);
+  const page = await t.fetchRaw(path, { headers: { cookie }, redirect: "manual" });
+  let target: string;
+  let name = "";
+  if (field === "formUrl") {
+    expect(page.status).toBe(200);
+    const doc = await page.text();
+    const action = /<form method="post" action="([^"]+)">/.exec(doc)?.[1] ?? "";
+    name = /&quot;name&quot;:&quot;([^&]*)&quot;/.exec(doc)?.[1] ?? "";
+    target = action.replace(/&amp;/g, "&");
+  } else {
+    expect(page.status).toBe(302);
+    target = page.headers.get("location") ?? "";
+  }
+  const state = new URL(target).searchParams.get("state") ?? "";
+  expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(JSON.stringify(answer.body)).not.toContain(state);
+  const back = (purpose: string, query: Record<string, string>) =>
+    t.fetchRaw(`/oauth/github/${purpose}?${new URLSearchParams({ ...query, state })}`, {
+      headers: { cookie },
+    });
+  return { target, state, name, back };
+}
+
+describe("connecting GitHub from a browser", () => {
+  let home: V1Home;
+  let fake: FakeGitHub;
+  beforeAll(async () => {
+    fake = fakeGitHub();
+    const server = { web: fake.url, api: fake.url };
+    home = await v1Home({ github: { ports: { allowLoopback: true, serverFor: () => server } } });
+  }, SLOW);
+  afterAll(async () => {
+    await home?.t.stop();
+    await fake?.stop();
+  });
+
+  test(
+    "an app, its installation and the owner's account are each connected through the answered address",
+    async () => {
+      const states: string[] = [];
+      const start = await home.call("POST", APPS, { body: APP_BODY, headers: key() });
+      expect(start.status).toBe(200);
+      expect(SCHEMAS["githubAppStartAnswer"]?.safeParse(start.body).success).toBe(true);
+      const con = start.body["connection"] as string;
+      const create = await follow(home.t, start, "formUrl");
+      states.push(create.state);
+      expect(create.target).toStartWith("https://github.com/settings/apps/new?state=");
+      const code = fake.submitManifest(
+        { name: "CrewHaus for sam", default_permissions: { metadata: "read" } },
+        { login: "sam", type: "User" },
+      );
+      const created = await create.back("manifest", { code });
+      expect(await created.text()).toContain("<h1>Your GitHub App is created</h1>");
+      expect(created.status).toBe(200);
+
+      const install = await home.call("POST", `${APPS}/${con}/installations`, {
+        body: {},
+        headers: key(),
+      });
+      expect(install.status).toBe(200);
+      expect(SCHEMAS["githubUrlAnswer"]?.safeParse(install.body).success).toBe(true);
+      const pick = await follow(home.t, install, "url");
+      states.push(pick.state);
+      expect(pick.target).toContain("/installations/new?state=");
+      const app = fake.apps().at(-1);
+      if (app === undefined) throw new Error("no app");
+      fake.install(app.id, { account: "sam", repos: ["sam/notes"] });
+      const installed = await pick.back("setup", { setup_action: "install" });
+      expect(await installed.text()).toContain("<h1>GitHub is connected</h1>");
+
+      const link = await home.call("POST", LINK, { body: {}, headers: key() });
+      expect(link.status).toBe(200);
+      const sign = await follow(home.t, link, "url");
+      states.push(sign.state);
+      expect(sign.target).toContain("/login/oauth/authorize?");
+      const signedIn = await sign.back("user", {
+        code: fake.authorizeUser(app.clientId, { id: 4242, login: "sam" }),
+      });
+      expect(await signedIn.text()).toContain("<h1>Your GitHub account is linked</h1>");
+      const read = loadAccessSnapshot(home.t.hangarRoot);
+      const links = read.state === "present" ? read.snapshot.links : [];
+      expect(links.filter((link) => link.provider !== "local")).toMatchObject([
+        { principal: home.owner, provider: "github", verifiedVia: "github", state: "active" },
+      ]);
+
+      // Each way back is one command of the person who started it.
+      const callbacks = receiptsOf(home.t.hangarRoot).filter(
+        (r) => r["kind"] === "github.callback",
+      );
+      expect(callbacks.map((r) => [r["actor"], r["state"]])).toEqual([
+        [home.owner, "succeeded"],
+        [home.owner, "succeeded"],
+        [home.owner, "succeeded"],
+      ]);
+      const kept = everything(home.t.hangarRoot);
+      for (const state of states) expect(kept).not.toContain(state);
+      // The link works once.
+      expect((await sign.back("user", { code: "x" })).status).toBe(400);
+
+      // Home's own answer to an account that is linked already, by whose it is.
+      const signIn = async (id: number) => {
+        const again = await home.call("POST", LINK, { body: {}, headers: key() });
+        const flow = await follow(home.t, again, "url");
+        const page = await flow.back("user", {
+          code: fake.authorizeUser(app.clientId, { id, login: "sam" }),
+        });
+        return page.text();
+      };
+      const mine = await signIn(4242);
+      expect(mine).toContain("<h1>Your GitHub account was already linked to you</h1>");
+      expect(mine).toContain("There is nothing else to do here.");
+      const ana = await home.member("Ana", "viewer");
+      const linked = await home.call("POST", "/api/v1/access/links", {
+        body: { subject: "github:5151", principal: ana.principal },
+        headers: key(),
+      });
+      expect(linked.status).toBe(200);
+      const theirs = await signIn(5151);
+      expect(theirs).toContain("github:5151 is already linked to Ana.");
+      expect(theirs).toContain("owner can change who an account is linked to.");
+    },
+    SLOW,
+  );
+
+  test(
+    "the app is installed and linked from the address it was created at, or the one its owner moves it to",
+    async () => {
+      const app = fake.apps().at(-1);
+      const status = await home.call("GET", "/api/v1/connections/github");
+      const [view] = status.body["apps"] as { connection: string; settingsUrl: string }[];
+      if (app === undefined || view === undefined) throw new Error("no app");
+      const created = new URL(home.t.server.url);
+      const other = `localhost:${created.port}`;
+      const starts = [`${APPS}/${view.connection}/installations`, LINK];
+      const from = (host: string, path: string) =>
+        home.call("POST", path, {
+          body: {},
+          headers: { ...key(), host, origin: `http://${host}` },
+        });
+      const before = receiptsOf(home.t.hangarRoot).length;
+      for (const path of starts) {
+        const refused = await from(other, path);
+        expect(`${path} ${refused.status}`).toBe(`${path} 412`);
+        const error = refused.body["error"] as Record<string, unknown>;
+        expect(error["reason"]).toBe("other_address");
+        expect(error["message"]).toContain("Open Home there to do this");
+        expect(error["message"]).toContain(created.origin);
+        expect(error["message"]).toContain(`(${view.settingsUrl})`);
+        expect(refused.headers.get("set-cookie")).toBeNull();
+      }
+      expect(receiptsOf(home.t.hangarRoot)).toHaveLength(before);
+
+      // Its owner changes the app's addresses on GitHub: both start here now, under a
+      // receipt that says the app's record changed, and no longer at the first address.
+      fake.setHomepage(app.id, `http://${other}/`);
+      const moved = await from(other, starts[0] as string);
+      expect(moved.status).toBe(200);
+      expect(moved.body["receipt"]).toMatchObject({
+        effects: [
+          { kind: "connection", ref: `home/connection/${view.connection}`, status: "done" },
+        ],
+      });
+      const linked = await from(other, LINK);
+      expect(linked.status).toBe(200);
+      expect(linked.body["receipt"]).toMatchObject({ effects: [] });
+      const left = await from(created.host, LINK);
+      expect((left.body["error"] as Record<string, unknown>)["message"]).toContain(
+        `to Home at http://${other}.`,
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "a browser on another address than Home takes for its own starts nothing, and is told what to set",
+    async () => {
+      const before = receiptsOf(home.t.hangarRoot).length;
+      // What a proxy that serves Home over https passes on: the Host it was asked for.
+      const host = new URL(home.t.server.url).host;
+      const asked = async (origin: string) => {
+        const refused = await home.call("POST", APPS, {
+          body: APP_BODY,
+          headers: { ...key(), origin },
+        });
+        expect(`${origin} ${refused.status}`).toBe(`${origin} 412`);
+        expect(refused.headers.get("set-cookie")).toBeNull();
+        return (refused.body["error"] as Record<string, unknown>)["message"] as string;
+      };
+      expect(await asked(`https://${host}`)).toContain(`Set links.baseUrl to https://${host} in`);
+      // Home takes no such address as its own, so it does not say to set one.
+      for (const origin of ["http://home.example.test", "null"]) {
+        const says = await asked(origin);
+        expect(says).not.toContain("links.baseUrl");
+        expect(says).toContain("Open Home there");
+      }
+      expect(receiptsOf(home.t.hangarRoot)).toHaveLength(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "an app's address is answered whole or not at all, whatever its organization is called",
+    async () => {
+      const create = async (org: string, name?: string) => {
+        const start = await home.call("POST", APPS, {
+          body: { account: "organization", org, access: "read", issuesWrite: false },
+          headers: key(),
+        });
+        const { name: proposed, back } = await follow(home.t, start, "formUrl");
+        const code = fake.submitManifest(
+          { name: name ?? proposed, default_permissions: { metadata: "read" } },
+          { login: org },
+        );
+        expect((await back("manifest", { code })).status).toBe(200);
+        const con = start.body["connection"] as string;
+        const status = await home.call("GET", "/api/v1/connections/github");
+        const view = (status.body["apps"] as Record<string, unknown>[]).find(
+          (a) => a["connection"] === con,
+        );
+        const gone = await home.call("POST", `${APPS}/${con}/disconnect`, {
+          body: { confirmName: view?.["name"] },
+          headers: key(),
+        });
+        expect(gone.body["receipt"]).toMatchObject({ state: "succeeded" });
+        return { proposed, url: view?.["settingsUrl"], next: gone.body["next"] as string };
+      };
+      const long = await create("widgets-and-gadgets-inc");
+      expect(long.proposed).toBe("CrewHaus for widgets-and-gadget");
+      const url =
+        "https://github.com/organizations/widgets-and-gadgets-inc/settings/apps/crewhaus-for-widgets-and-gadget";
+      expect(long.url).toBe(url);
+      expect(long.next).toBe(`Remove the app on GitHub too: ${url}`);
+      for (const unshown of [
+        // Its owner gave it a longer name on GitHub.
+        await create("acme", "CrewHaus for everyone at acme inc"),
+        // The organization's own name is part of the address.
+        await create(`acme-${"x".repeat(30)}`),
+        // One that reads as a credential is covered wherever Home answers it.
+        await create(["sk", "widgets-and-gadgets"].join("-")),
+      ]) {
+        expect(unshown.url).toBeNull();
+        expect(unshown.next).toStartWith("Remove the app on GitHub too: ");
+        expect(unshown.next).not.toContain("***");
+        expect(unshown.next).not.toContain("https://");
+      }
+    },
+    SLOW,
+  );
+});
+
+describe("a Home with sign-in turned off", () => {
+  test(
+    "creates its app and records a request to install it, as this computer's own user",
+    async () => {
+      const fake = fakeGitHub();
+      const server = { web: fake.url, api: fake.url };
+      const t = bootTestServer({
+        noAuth: true,
+        github: { ports: { allowLoopback: true, serverFor: () => server } },
+      });
+      try {
+        const post = async (path: string, body: unknown) => {
+          const res = await t.fetchRaw(path, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...key() },
+            body: JSON.stringify(body),
+          });
+          const text = await res.text();
+          expect(`${path} ${res.status} ${text}`).toStartWith(`${path} 200 `);
+          return { body: JSON.parse(text) as Record<string, unknown>, headers: res.headers };
+        };
+        const start = await post(APPS, APP_BODY);
+        const { name, back } = await follow(t, start, "formUrl");
+        const code = fake.submitManifest(
+          { name, default_permissions: { metadata: "read" } },
+          { login: "sam", type: "User" },
+        );
+        expect((await back("manifest", { code })).status).toBe(200);
+        const con = start.body["connection"] as string;
+        const pick = await follow(t, await post(`${APPS}/${con}/installations`, {}), "url");
+        const asked = await pick.back("setup", { setup_action: "request" });
+        expect(await asked.text()).toContain("asked the organization's owners");
+        const byId = connectionsById(t.hangarRoot);
+        if (typeof byId === "string") throw new Error(byId);
+        expect([...byId.values()].map((c) => [c.kind, c.state]).sort()).toEqual([
+          ["github-app", "connected"],
+          ["github-installation", "waiting"],
+        ]);
+        const owners = new Set([
+          ...[...byId.values()].map((c) => c.owner),
+          ...receiptsOf(t.hangarRoot).map((r) => r["actor"] as string),
+        ]);
+        expect([...owners]).toEqual([expect.stringMatching(/^local:#/)]);
+        // An account is linked to someone who signs in: here nobody does, and nothing starts.
+        const receipts = receiptsOf(t.hangarRoot).length;
+        const link = await t.fetchRaw(LINK, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...key() },
+          body: "{}",
+        });
+        expect(link.status).toBe(412);
+        expect(await link.text()).toContain("this Home has sign-in turned off");
+        expect(link.headers.get("set-cookie")).toBeNull();
+        expect(receiptsOf(t.hangarRoot)).toHaveLength(receipts);
+      } finally {
+        await t.stop();
+        await fake.stop();
+      }
+    },
+    SLOW,
+  );
+});
+
+describe("a Home whose own address is another one", () => {
+  const OWN = "home.example.test";
+  let home: V1Home;
+  beforeAll(async () => {
+    home = await v1Home({
+      prepare: ({ hangarRoot }) =>
+        writeFileSync(
+          join(hangarRoot, "settings.json"),
+          `${JSON.stringify({ links: { baseUrl: `https://${OWN}` } })}\n`,
+        ),
+    });
+  }, SLOW);
+  afterAll(async () => {
+    await home?.t.stop();
+  });
+
+  test(
+    "all three refuse to start there, name the address to open, and write nothing",
+    async () => {
+      const con = `con_${"0".repeat(26)}`;
+      for (const [path, body] of [
+        [APPS, APP_BODY],
+        [`${APPS}/${con}/installations`, {}],
+        [LINK, {}],
+      ] as const) {
+        for (const headers of [
+          {},
+          // The right Host, from a page at another origin.
+          { host: OWN, origin: home.t.server.url },
+        ] as Record<string, string>[]) {
+          const refused = await home.call("POST", path, {
+            body,
+            headers: { ...key(), ...headers },
+          });
+          expect(`${path} ${refused.status}`).toBe(`${path} 412`);
+          const error = refused.body["error"] as Record<string, unknown>;
+          expect(error["code"]).toBe("precondition_failed");
+          expect(error["message"]).toContain(`https://${OWN}`);
+          expect(refused.headers.get("set-cookie")).toBeNull();
+        }
+      }
+      // Home is open at the right address, and the proxy asks Home for another.
+      const proxied = await home.call("POST", APPS, {
+        body: APP_BODY,
+        headers: { ...key(), origin: `https://${OWN}` },
+      });
+      expect(proxied.status).toBe(412);
+      const says = (proxied.body["error"] as Record<string, unknown>)["message"];
+      expect(says).toContain("Have the proxy pass on the Host it was asked for");
+      expect(says).not.toContain("Open Home there");
+      expect(receiptsOf(home.t.hangarRoot)).toEqual([]);
+      expect(existsSync(join(home.t.hangarRoot, "connections"))).toBe(false);
+
+      const there = await home.call("POST", APPS, {
+        body: APP_BODY,
+        headers: { ...key(), host: OWN, origin: `https://${OWN}` },
+      });
+      expect(there.status).toBe(200);
+      expect(there.headers.get("set-cookie")).toContain("; Secure;");
+    },
+    SLOW,
+  );
+
+  test(
+    "an app created at another address is refused there, and the person is not sent to open Home at it",
+    async () => {
+      const root = home.t.hangarRoot;
+      const con = mintId("con");
+      const line = {
+        v: 1 as const,
+        at: new Date().toISOString(),
+        id: con,
+        event: "added" as const,
+        state: "creating" as const,
+        kind: "github-app" as const,
+        provider: "github" as const,
+        owner: mintId("prn"),
+        subjectDigest: await connectionSubjectDigest(root, "github", `app:${con}`),
+        access: "read" as const,
+        issuesWrite: false,
+        webhooks: false,
+      };
+      expect((await appendConnection(root, line)).ok).toBe(true);
+      const connected = { ...line, event: "state" as const, state: "connected" as const, appId: 7 };
+      expect((await appendConnection(root, connected)).ok).toBe(true);
+      const was = "http://127.0.0.1:7777";
+      const named = await changeConnections(root, (held) =>
+        held.name(con, { label: "x", host: "github.com", slug: "x", homeOrigin: was }),
+      );
+      expect(named.ok).toBe(true);
+      const refused = await home.call("POST", `${APPS}/${con}/installations`, {
+        body: {},
+        headers: { ...key(), host: OWN, origin: `https://${OWN}` },
+      });
+      expect(refused.status).toBe(412);
+      const says = (refused.body["error"] as Record<string, unknown>)["message"];
+      expect(says).toContain(`GitHub sends people back from this app to Home at ${was}.`);
+      expect(says).toContain(`change ${was} to https://${OWN}`);
+      expect(says).not.toContain("Open Home there");
+    },
+    SLOW,
+  );
+});

@@ -151,12 +151,51 @@ export function notificationCards(state, groupsPayload, fleetPayload, reload) {
   ];
 }
 
-/** Home settings (`#/settings/home`): read-only mode. Plugins have their own page. */
+/**
+ * Home settings (`#/settings/home`): read-only mode, and the model Home asks while it sets
+ * a harness up. Plugins have their own page.
+ */
 export async function renderHomeSettings(root) {
   clear(root).appendChild(skeleton(6));
-  const [readOnlyRes] = await Promise.allSettled([api.readOnly()]);
+  const [readOnlyRes, catalog] = await Promise.all([
+    Promise.allSettled([api.readOnly()]),
+    v1Call("creation.catalog"),
+  ]);
   clear(root);
-  root.appendChild(readOnlyCard(settled(readOnlyRes)));
+  root.appendChild(readOnlyCard(settled(readOnlyRes[0])));
+  root.appendChild(modelCard(catalog));
+}
+
+/**
+ * What the model card says: the model's name and how the owner changes it, never the key
+ * and never where it is kept. Exported for the unit tests. Pure.
+ */
+export function modelLines(answer) {
+  if (answer?.ok !== true) return { text: "Home could not say which model it uses.", note: null };
+  const r = answer.body?.reflection ?? {};
+  return {
+    text: typeof r.model === "string" ? r.model : "No model is set.",
+    note: typeof r.reason === "string" ? r.reason : null,
+  };
+}
+
+/** Read only here: naming where a key is kept is the owner's, from the terminal. */
+function modelCard(answer) {
+  const { text, note } = modelLines(answer);
+  const command = "crewhaus create model set <model>";
+  return el("div", { class: "card" }, [
+    el("h2", { class: "card-title", text: "Model for setting up harnesses" }),
+    el("p", {}, [el("code", { text })]),
+    note === null ? null : el("p", { class: "muted", text: note }),
+    el("p", {
+      class: "muted",
+      text: "The owner changes it from a terminal, naming the provider and the model, such as anthropic/claude-sonnet-5:",
+    }),
+    el("div", { class: "twin" }, [
+      el("code", { class: "twin-cmd", tabindex: "0", text: command }),
+      copyBtn(command),
+    ]),
+  ]);
 }
 
 /**

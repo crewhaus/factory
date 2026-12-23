@@ -35,13 +35,16 @@ import {
   type ConnectionCaller,
   type ConnectionHome,
   type ProjectCommandRefusal,
+  type ProjectCommandValue,
   type ProjectHead,
   type ProjectPlan,
   type ProjectPorts,
+  hasAccessOnRecord,
   projectCommands,
 } from "@crewhaus/control-service";
-import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
+import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import {
   discoverProject,
   projectStore,
@@ -50,6 +53,7 @@ import {
   weekBounds,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
+import { visibleToRequest } from "../access";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { fleetSnapshot, snapshotCursor } from "./lists";
@@ -59,13 +63,17 @@ import { humanOnly, refusalError } from "./work-shared";
 
 const LIST_CAP = 200;
 
-/** The head's ports: discovery, syncing and exclusion over this harness's own records. */
-function portsFor(dir: string): ProjectPorts {
+/**
+ * The head's ports: discovery, syncing and exclusion over this harness's own records. Home's
+ * own root decides whether a binding's connection still stands, never the harness's files.
+ */
+function portsFor(dir: string, hangarRoot: string): ProjectPorts {
   const env = () => loadEnvChain(dir).vars;
   return {
     sync: async (head, name, cmd) => {
       const answer = await syncBinding(head.harnessDir, name, {
         env: env(),
+        hangarRoot,
         actor: { by: "sys:home", via: "home", role: "system" },
         cmd,
       });
@@ -74,6 +82,7 @@ function portsFor(dir: string): ProjectPorts {
     discover: async (head, opts) => {
       const answer = await discoverProject(head.harnessDir, {
         env: env(),
+        hangarRoot,
         actor: { by: opts.by, cmd: opts.cmd },
         issues: opts.issues,
       });
@@ -91,6 +100,12 @@ function portsFor(dir: string): ProjectPorts {
   };
 }
 
+/** GitHub and Home's secret store, for the tokens a change to a binding ends. */
+function githubPorts(ctx: V1Context): ProjectPorts {
+  const github = ctx.deps.github;
+  return github !== undefined ? { github: { secrets: github.secrets, ports: github.ports } } : {};
+}
+
 function homeOf(ctx: V1Context): ConnectionHome {
   return {
     hangarRoot: ctx.deps.hangarRoot,
@@ -100,6 +115,11 @@ function homeOf(ctx: V1Context): ConnectionHome {
         .filter((e) => e.archived === undefined)
         .map((e) => liveDirOf(e))
         .filter((d): d is string => d !== undefined),
+    // As Home lists them, there or not: what is missing is the commands' to see.
+    registeredDirs: () => ctx.deps.registry.list().map((e) => ({ id: e.id, dir: e.dir })),
+    homes: () => ctx.deps.registry.homes(),
+    sees: visibleToRequest,
+    paths: callerOf(ctx).managesRegistry,
     now: ctx.deps.now,
   };
 }
@@ -125,6 +145,7 @@ async function receipted(
   command: {
     readonly target?: string;
     readonly ledger: "workspace" | { readonly harness: string };
+    readonly onHarness?: string;
     readonly scrubDir?: string;
   },
   plan: () => ProjectPlan | Promise<ProjectPlan>,
@@ -134,9 +155,10 @@ async function receipted(
   const planned = await plan();
   if (!planned.ok) throw asError(planned.refusal);
   const effect = planned.effect;
-  const submitted = await submitCommand<{ connection?: string; problem?: string }>(ctx, {
+  const submitted = await submitCommand<ProjectCommandValue>(ctx, {
     ...(command.target !== undefined ? { target: command.target } : {}),
     ledger: command.ledger,
+    ...(command.onHarness !== undefined ? { onHarness: command.onHarness } : {}),
     effect: async (receipt) => effect(receipt),
   });
   const value = submitted.value;
@@ -145,6 +167,9 @@ async function receipted(
     {
       ...(value?.connection !== undefined ? { connection: value.connection } : {}),
       ...(value?.problem !== undefined ? { problem: value.problem } : {}),
+      ...(value?.did !== undefined ? { did: value.did } : {}),
+      // For the person who asked, and not kept: a repeated request answers the receipt alone.
+      ...(value?.stands !== undefined ? { stands: value.stands } : {}),
     },
     command.scrubDir,
   );
@@ -169,6 +194,7 @@ function connectionViews(ctx: V1Context) {
   const seesPath = ctx.access.authorize("home.registry.manage").allow;
   const views = fold.connections.map((c) => {
     const subject = named[c.id];
+    const server = subject !== undefined ? otherServerOf(subject) : undefined;
     return {
       id: c.id,
       kind: "repository" as const,
@@ -176,6 +202,7 @@ function connectionViews(ctx: V1Context) {
       state: c.state,
       label: subject?.label ?? "(unnamed)",
       ...(subject?.repo !== undefined ? { repo: subject.repo } : {}),
+      ...(server !== undefined ? { server } : {}),
       ...(subject?.path !== undefined && seesPath ? { path: subject.path } : {}),
       ...(c.credentialRef !== undefined ? { credentialRef: c.credentialRef } : {}),
       owner: c.owner,
@@ -231,7 +258,8 @@ const connectionsRemove: V1Handler = async (ctx) =>
   receipted(
     ctx,
     { target: `home/connection/${ctx.params["con"] ?? ""}`, ledger: "workspace" },
-    () => projectCommands().remove(homeOf(ctx), callerOf(ctx), ctx.params["con"] ?? ""),
+    () =>
+      projectCommands(githubPorts(ctx)).remove(homeOf(ctx), callerOf(ctx), ctx.params["con"] ?? ""),
   );
 
 function onHarness(ctx: V1Context) {
@@ -246,10 +274,27 @@ function onHarness(ctx: V1Context) {
   };
 }
 
+/**
+ * A change to a harness's bindings, whose receipt is in Home's ledger: the harness can hold
+ * its own, and ending its access may not wait for that. Nor may it wait for the harness's
+ * folder: it is the one Home lists, there or not, and the command says what needs it.
+ */
+function onBinding(ctx: V1Context) {
+  const entry = harnessOf(ctx);
+  return {
+    entry,
+    dir: entry.dir,
+    target: `home/harness/${entry.id}`,
+    ledger: "workspace" as const,
+    onHarness: entry.dir,
+    scrubDir: entry.dir,
+  };
+}
+
 const connectionsBind: V1Handler = async (ctx) => {
-  const h = onHarness(ctx);
+  const h = onBinding(ctx);
   return receipted(ctx, h, () =>
-    projectCommands().bind(
+    projectCommands(githubPorts(ctx)).bind(
       homeOf(ctx),
       headFor(ctx, h.entry, h.dir),
       callerOf(ctx),
@@ -259,16 +304,60 @@ const connectionsBind: V1Handler = async (ctx) => {
 };
 
 const connectionsUnbind: V1Handler = async (ctx) => {
-  const h = onHarness(ctx);
+  const { h: id } = ctx.params;
+  // Access Home has on record for an id it does not list is ended by that id, by whoever
+  // manages Home's registry: no harness's own permissions are left to ask about it.
+  if (
+    HARNESS_ID_RE.test(id ?? "") &&
+    entryOf(ctx.deps, id) === undefined &&
+    callerOf(ctx).managesRegistry
+  ) {
+    const command = { target: `home/harness/${id}`, ledger: "workspace" as const };
+    // The first of two equal requests ended the access, so a repeat is looked for before that.
+    if (
+      (await replayedCommand(ctx, command)) !== undefined ||
+      hasAccessOnRecord(homeOf(ctx), id as string)
+    ) {
+      return receipted(ctx, command, () =>
+        projectCommands(githubPorts(ctx)).unbind(
+          homeOf(ctx),
+          { harness: id as string },
+          ctx.params["name"] ?? "",
+        ),
+      );
+    }
+  }
+  const h = onBinding(ctx);
   return receipted(ctx, h, () =>
-    projectCommands().unbind(headFor(ctx, h.entry, h.dir), ctx.params["name"] ?? ""),
+    projectCommands(githubPorts(ctx)).unbind(
+      homeOf(ctx),
+      headFor(ctx, h.entry, h.dir),
+      ctx.params["name"] ?? "",
+    ),
   );
 };
+
+/** `connections.grant` and `connections.ungrant`: who else may bind a connection. */
+function connectionsGrantOf(granted: boolean): V1Handler {
+  return async (ctx) =>
+    receipted(
+      ctx,
+      { target: `home/connection/${ctx.params["con"] ?? ""}`, ledger: "workspace" },
+      () =>
+        projectCommands().grant(
+          homeOf(ctx),
+          callerOf(ctx),
+          ctx.params["con"] ?? "",
+          ctx.params["prn"] ?? "",
+          granted,
+        ),
+    );
+}
 
 const connectionsSync: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).sync(
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).sync(
       homeOf(ctx),
       headFor(ctx, h.entry, h.dir),
       ctx.params["name"] ?? "",
@@ -284,7 +373,10 @@ const projectDiscover: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   const issues = (ctx.body as { issues?: readonly string[] }).issues;
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).discover(headFor(ctx, h.entry, h.dir), issues),
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).discover(
+      headFor(ctx, h.entry, h.dir),
+      issues,
+    ),
   );
 };
 
@@ -292,7 +384,7 @@ const projectExclude: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   const excluded = (ctx.body as { excluded?: boolean }).excluded === true;
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).exclude(
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).exclude(
       headFor(ctx, h.entry, h.dir),
       ctx.params["src"] ?? "",
       excluded,
@@ -655,6 +747,8 @@ export const PROJECT_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "connections.remove": connectionsRemove,
   "connections.bind": connectionsBind,
   "connections.unbind": connectionsUnbind,
+  "connections.grant": connectionsGrantOf(true),
+  "connections.ungrant": connectionsGrantOf(false),
   "connections.sync": connectionsSync,
   "project.discover": projectDiscover,
   "project.sources.list": sourcesList,
