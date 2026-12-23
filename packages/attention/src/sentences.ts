@@ -56,6 +56,7 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "quality-adoption.pending": () => "A change is ready to adopt",
   "decision.pending": (p) => {
     const kind = word(p["decisionKind"], "other");
+    if (kind === "agreement-approval") return "What a new harness may do needs its owner";
     return kind === "other" ? "A decision is waiting" : `A ${kind} decision is waiting`;
   },
   "checkpoint.waiting": (p) =>
@@ -134,6 +135,11 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "delegation-alert.suspended": (p) =>
     `A merge rule is paused: ${SUSPEND_WORDS[String(p["reason"])] ?? "something it depends on changed"}.`,
   "delegation-alert.ending": (p) => `A merge rule ends on ${p["date"] ?? "a date soon"}.`,
+  "source-conflict.knowledge": () => "Two things this harness knows disagree",
+  "source-conflict.dated-sources": () => "Two project sources disagree, and one is newer",
+  "why.sources-disagree": () => "They come from different places, so a person says which holds.",
+  "why.newer-source-disagrees": (p) =>
+    `The older one is from ${word(p["older"], "an earlier date")}, the newer from ${word(p["newer"], "a later one")}.`,
   "recommend.refused-before": () => "Refused before: the same request was refused recently.",
   "budget.raise-spec": () => "Raise the limit in the spec",
   "budget.raise-period": () => "Raise this period's limit",
@@ -167,6 +173,7 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "quality-adoption.adopt": "Opens the change, to review and adopt it.",
   "decision.grant": "Allows it to go ahead.",
   "decision.deny": "Refuses it. It does not go ahead.",
+  "decision.review": "Opens the settings it asks for, to grant them there.",
   "checkpoint.approve": "Lets the paused run go on.",
   "checkpoint.reject": "Skips the paused step, and the run goes on without it.",
   "deploy-approval.approve": "Adds your approval. Once enough people approve, it can be put there.",
@@ -204,6 +211,10 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "delegation-alert.turn-off": "Opens the rule, to turn it off.",
   "authority-proposal.apply": "Opens the spec editor, where the owner adds this limit.",
   "authority-proposal.decline": "Sets the proposal aside.",
+  "source-conflict.prefer-a": "Keeps the first. The second is set aside, and stays in history.",
+  "source-conflict.prefer-b": "Keeps the second. The first is set aside, and stays in history.",
+  "source-conflict.keep-both": "Keeps both. This isn't asked again unless one of them changes.",
+  "source-conflict.later": "Asks again in a week.",
 };
 
 /**

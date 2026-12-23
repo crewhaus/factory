@@ -20,7 +20,7 @@ import type { CommandReceipt } from "../commands.js";
 import type { ListEnvelope } from "../lists.js";
 import { NO_VERB, READ, WORKSPACE_COMMAND } from "../operations/shared.js";
 import { deepFreeze } from "../util.js";
-import type { AreaModule } from "./types.js";
+import type { AreaModule, CommandKindDecl } from "./types.js";
 
 /** One diagnostic, anchored to the setting it is about. */
 export type SpecSchemaIssue = {
@@ -582,6 +582,950 @@ export const PROJECT_EVENT_FAMILIES = [
 /** The stored excerpts: never served by the raw file browser. */
 export const PROJECT_RAW_EXCLUSIONS = [".crewhaus/run/project/bodies/"] as const;
 
+/**
+ * Creation sessions (#515, module brief 337): a person's way from "what would you like help
+ * with?" to a generated harness, durable under Home's root. A session, its steps and the
+ * resources it made are control-plane records: ids, states, codes and times.
+ */
+export const CREATION_OUTCOMES = deepFreeze([
+  "maintain-project",
+  "research-topic",
+  "help-customers",
+  "recurring-work",
+  "something-else",
+] as const);
+export type CreationOutcome = (typeof CREATION_OUTCOMES)[number];
+
+/** A session's steps. `build`, `rehearse` and `activate` stay `pending` until they ship. */
+export const CREATION_STEPS = deepFreeze([
+  "context",
+  "discover",
+  "reflect",
+  "agreement",
+  "generate",
+  "build",
+  "rehearse",
+  "activate",
+] as const);
+export type CreationStep = (typeof CREATION_STEPS)[number];
+
+/** A step's states. */
+export const CREATION_STEP_STATES = deepFreeze([
+  "pending",
+  "working",
+  "succeeded",
+  "failed",
+  "needs-user-action",
+  "cancelled",
+  "skipped",
+  "unknown",
+] as const);
+export type CreationStepState = (typeof CREATION_STEP_STATES)[number];
+
+/** A session's states. */
+export const CREATION_SESSION_STATES = deepFreeze([
+  "open",
+  "generated",
+  "ready",
+  "activated",
+  "cancelled",
+] as const);
+export type CreationSessionState = (typeof CREATION_SESSION_STATES)[number];
+
+/** What a step waiting for a person needs. Closed: a client words each one. */
+export const CREATION_REMEDIES = deepFreeze([
+  "connect-github",
+  "await-org-approval",
+  "install-app-on-repo",
+  "set-model-credential",
+  "allow-code-execution",
+  "answer-question",
+  "fix-spec",
+  "rate-limited",
+  "rediscover-sources",
+  "install-runtime-packages",
+  "owner-acknowledgement",
+  "resolve-conflict",
+] as const);
+export type CreationRemedy = (typeof CREATION_REMEDIES)[number];
+
+/** What a session made, so a resume reuses it and a cleanup removes only it. */
+export const CREATION_RESOURCE_KINDS = deepFreeze([
+  "harness-dir",
+  "spec-file",
+  "eval-file",
+  "knowledge-file",
+  "registry-entry",
+  "clone",
+  "upload",
+  "connection",
+] as const);
+export type CreationResourceKind = (typeof CREATION_RESOURCE_KINDS)[number];
+
+/** Why a session left a link out, beyond discovery's own reasons. */
+export const CREATION_LINK_OMISSIONS = deepFreeze(["private-address", "redirect-refused"] as const);
+
+/**
+ * A step's lifecycle. A step that succeeded may run again (sources changed), and one that did
+ * part of its work goes back to `pending` (links read, a repository still unread); a cancelled
+ * or skipped one is done.
+ */
+export const CREATION_STEP_MACHINE = {
+  states: [...CREATION_STEP_STATES],
+  entry: ["pending"],
+  terminal: ["cancelled", "skipped"],
+  transitions: {
+    pending: ["working", "skipped", "cancelled"],
+    working: ["succeeded", "failed", "needs-user-action", "cancelled", "unknown", "pending"],
+    succeeded: ["working", "cancelled"],
+    failed: ["working", "skipped", "cancelled"],
+    "needs-user-action": ["working", "skipped", "cancelled"],
+    unknown: ["working", "succeeded", "failed", "cancelled"],
+    cancelled: [],
+    skipped: [],
+  },
+  recoveryOwner: {
+    ...ALL_OPERATOR([
+      "pending",
+      "working",
+      "succeeded",
+      "failed",
+      "needs-user-action",
+      "unknown",
+    ] as const),
+    cancelled: "none",
+    skipped: "none",
+  },
+} as const;
+
+/** A session's lifecycle. `ready` and `activated` arrive with build and rehearse. */
+export const CREATION_SESSION_MACHINE = {
+  states: [...CREATION_SESSION_STATES],
+  entry: ["open"],
+  terminal: ["activated", "cancelled"],
+  transitions: {
+    open: ["generated", "cancelled"],
+    generated: ["ready", "cancelled"],
+    ready: ["activated", "cancelled"],
+    activated: [],
+    cancelled: [],
+  },
+  recoveryOwner: {
+    ...ALL_OPERATOR(["open", "generated", "ready"] as const),
+    activated: "none",
+    cancelled: "none",
+  },
+} as const;
+
+/**
+ * The decision that asks a harness's owner for the settings a creator chose and only an owner
+ * may grant: permissions, tools, what it is for, where it may publish. Its subject is ids and
+ * digests; the settings themselves stay in the creation session.
+ */
+export const AGREEMENT_APPROVAL_KIND = "agreement-approval";
+
+/** A row of a harness's agreement, by name: `publish`, `tools`, `as-written:permissions.rules`. */
+export const AGREEMENT_ROW_ID_RE = /^[a-z][a-zA-Z0-9:._-]{0,120}$/;
+
+/** What an agreement approval is about: the session, the spec's revision and the rows. */
+export type AgreementApprovalSubject = {
+  /** The creation session (`crs_…`) the choices were made in. */
+  readonly crs: string;
+  /** The revision of the spec the rows were chosen for: approving another one is refused. */
+  readonly specRev: string;
+  readonly rows: readonly string[];
+  /** The digest of the exact text the choices were frozen in. */
+  readonly rowsDigest: string;
+};
+
+/** One setting an owner is asked to approve: what it would be, and what it is now. */
+export type AgreementSettingView = {
+  readonly id: string;
+  readonly label: string;
+  readonly before?: unknown;
+  readonly beforeConsequence: string;
+  readonly beforeDetails: readonly string[];
+  readonly value?: unknown;
+  readonly consequence: string;
+  readonly details: readonly string[];
+};
+
+/** An agreement approval's subject as the API serves it. */
+export type AgreementApprovalSubjectView = Pick<AgreementApprovalSubject, "crs" | "rows"> & {
+  /** What each row says: only for a caller who may decide the request, while it waits. */
+  readonly settings?: readonly AgreementSettingView[];
+  /** Why granting it would write nothing: the spec or the choices changed since. */
+  readonly outOfDate?: string;
+  /** Why the settings cannot be shown now. */
+  readonly settingsUnavailable?: string;
+  /** Nobody can grant or deny it now; `settingsUnavailable` says what to do first. */
+  readonly undecidable?: true;
+};
+
+// ---------------------------------------------------------------------------
+// Creation sessions: what a client reads and sends
+// ---------------------------------------------------------------------------
+
+/** Where a session was started. */
+export const CREATION_FROM = deepFreeze(["home", "cli", "init", "wizard", "demo"] as const);
+export type CreationFrom = (typeof CREATION_FROM)[number];
+
+/** A question's id, as the outcome's questionnaire names it. */
+export const CREATION_QUESTION_RE = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** A choice a question offers, as a command line or a request names it. */
+export const CREATION_CHOICE_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** A kept spec draft's id. */
+export const SPEC_DRAFT_ID_RE = /^\d{8}T\d{6}Z-[0-9a-f]{8}$/;
+
+/** One thing a session made, named without its path: its kind and 16 hex. */
+export const CREATION_RESOURCE_ID_RE = /^[a-z][a-z-]{0,31}\.[0-9a-f]{16}$/;
+
+/** The largest file a session takes, in bytes. */
+export const CREATION_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+
+/** How the agreement decides what the harness does on its own. */
+export const AGREEMENT_PRESETS = deepFreeze(["observe", "prepare", "operate"] as const);
+export type AgreementPreset = (typeof AGREEMENT_PRESETS)[number];
+
+/** One question, with the person's answer when they gave one. */
+export type CreationQuestionView = {
+  readonly id: string;
+  readonly text: string;
+  readonly kind: "text" | "choice" | "confirm";
+  readonly class: "authority" | "budget" | "scope" | "style";
+  readonly choices?: readonly { readonly id: string; readonly label: string }[];
+  readonly hint?: string;
+  /** What "I don't know" uses. */
+  readonly default?: string;
+  readonly answer?: string;
+  /** What was agreed to about the same setting in place of the answer, in words. */
+  readonly agreed?: string;
+};
+
+export type CreationOutcomeView = {
+  readonly id: CreationOutcome;
+  readonly title: string;
+  readonly describe: string;
+  readonly runsContinuously: boolean;
+  readonly questions: readonly CreationQuestionView[];
+};
+
+export type CreationShapeView = {
+  readonly id: string;
+  readonly title: string;
+  readonly target: string;
+  readonly summary: string;
+  readonly scaffolds: readonly string[];
+  /** The fields its short form asks for. */
+  readonly answers: readonly string[];
+};
+
+/** Whether a session may ask a model to read what it was given, and which one. */
+export type CreationReflectionView = {
+  readonly available: boolean;
+  /** `provider/model`, when the owner set Home's model connection. */
+  readonly model: string | null;
+  /** Why it is not available, for a person. */
+  readonly reason: string | null;
+};
+
+/** `creation.catalog`: what a new harness can start from. */
+export type CreationCatalogAnswer = {
+  readonly outcomes: readonly CreationOutcomeView[];
+  readonly shapes: readonly CreationShapeView[];
+  readonly model: string;
+  readonly reflection: CreationReflectionView;
+  /** The example harnesses in a local checkout, for a caller who manages Home's harnesses. */
+  readonly demo: {
+    readonly available: boolean;
+    readonly source: string | null;
+    readonly starters: readonly string[];
+    readonly reason: string | null;
+    readonly remedy: string | null;
+  };
+  /**
+   * The templates a trusted publisher signed, in the registry this Home is told to use; empty
+   * when it is told of none, or none can be checked.
+   */
+  readonly registry: readonly {
+    readonly name: string;
+    readonly version: string;
+    readonly description: string;
+  }[];
+  /** Why that registry offers none; `null` when it does, or when this Home is told of none. */
+  readonly registryReason?: string | null;
+  /** How many folders Home looks for harnesses in; `null` for a caller who may not see them. */
+  readonly scanRootCount: number | null;
+  /** Why folders are not shown; `null` when they are. */
+  readonly note: string | null;
+  /** The permission that shows them, when they are not shown. */
+  readonly needs?: string;
+};
+
+/** One session in a list. */
+export type CreationSummary = {
+  readonly id: string;
+  /** The name the person gave it, else the repository it works on; `null` before either. */
+  readonly name: string | null;
+  readonly state: CreationSessionState;
+  readonly outcome: CreationOutcome | null;
+  readonly template: string | null;
+  readonly from: CreationFrom;
+  readonly createdAt: string;
+  /** Whether the caller started it. */
+  readonly mine: boolean;
+  /** The first step that is not done; `null` when none is left here. */
+  readonly next: CreationStep | null;
+  /** The harness it made, once it is registered; `null` again once a cleanup removed it. */
+  readonly harness: string | null;
+};
+
+export type CreationStepView = {
+  readonly step: string;
+  readonly state: CreationStepState;
+  readonly remedy?: CreationRemedy;
+};
+
+/** One source in the tray. `target` is what the person gave: a repository, a link, a file name. */
+export type CreationSourceView = {
+  readonly id: string;
+  readonly kind: "repo" | "path" | "url" | "upload";
+  /** `null` for a folder, for a caller who may not see folders on Home's computer. */
+  readonly target: string | null;
+  readonly included: boolean;
+  readonly read?: "read" | "omitted";
+  readonly reason?: string;
+  /** How many checked excerpts were kept from it. */
+  readonly excerpts: number;
+};
+
+/** One thing the session understood, with where it came from. */
+export type CreationClaimView = {
+  readonly id: string;
+  readonly kind: "user" | "project" | "inferred";
+  /** "You told me", "The project says" or "I inferred". */
+  readonly label: string;
+  readonly text: string;
+  readonly quote?: string;
+  /** The source it was read from (`csrc_…`). */
+  readonly source?: string;
+};
+
+export type CreationIntent = {
+  readonly purpose?: string;
+  readonly serves?: readonly string[];
+  readonly outcomes?: readonly string[];
+  readonly excludes?: readonly string[];
+};
+
+/** One row of the agreement: what the harness may do, and what that means. */
+export type AgreementRowView = {
+  readonly id: string;
+  readonly label: string;
+  readonly control: Readonly<Record<string, unknown>>;
+  readonly value?: unknown;
+  /** What it means, in plain words. */
+  readonly consequence: string;
+  /** The same as the spec has it: the cron lines, the tool names, the setting itself. */
+  readonly details: readonly string[];
+  /** The spec settings it writes. */
+  readonly paths: readonly string[];
+  /** Whether only an owner sets it beyond its safest value. */
+  readonly owner: boolean;
+};
+
+/** A check that is known and not required now, with who named it. */
+export type CreationSuggestedCheckView = {
+  readonly argv: readonly string[];
+  readonly from: "you" | "project";
+  /** The source it was read from, by id. */
+  readonly source?: string;
+};
+
+export type CreationAgreementView = {
+  readonly rev: number;
+  readonly rows: readonly AgreementRowView[];
+  /**
+   * The rows that wait for the owner's approval if the caller generates. Once the owner was
+   * asked: the rows of that request while it waits, whoever looks, with the values it froze.
+   */
+  readonly pending: readonly string[];
+  /**
+   * The rows the owner was asked for and did not approve, once the request ended. The rows
+   * here are then the ones the harness was made with.
+   */
+  readonly notApproved?: readonly string[];
+  readonly footer: string;
+  /** The checks required now, each as the command it runs. */
+  readonly checks: readonly (readonly string[])[];
+  /** Whether those checks may run on this computer, outside a sandbox. */
+  readonly checksOnThisComputer: boolean;
+  /** The other checks a person may require: their own, and the ones their project has. */
+  readonly suggestedChecks: readonly CreationSuggestedCheckView[];
+};
+
+/** How the generated harness would run. Credentials are named, never shown. */
+export type CreationDeploymentView = {
+  readonly host: string;
+  readonly start: readonly string[];
+  readonly autostart: boolean;
+  readonly requiredConnections: readonly string[];
+  readonly install: readonly string[];
+  readonly tenantsRoot: string;
+  readonly credentialNames: readonly string[];
+};
+
+/** Why a session makes no harness yet, in words for the person whose settings they are. */
+export type CreationProblemView = {
+  /** The question whose answer is at fault; `null` when it is another setting. */
+  readonly question: string | null;
+  readonly message: string;
+};
+
+/** `creation.get`: one session, as its owner reads it. */
+export type CreationSessionView = CreationSummary & {
+  readonly rev: number;
+  readonly steps: readonly CreationStepView[];
+  /** What is changing it now, in words; `null` when nothing is. */
+  readonly busy: string | null;
+  readonly sources: readonly CreationSourceView[];
+  readonly intent: { readonly rev: number; readonly value: CreationIntent };
+  readonly answersRev: number;
+  readonly questions: readonly CreationQuestionView[];
+  /** The questions that must be answered before a spec can be made. */
+  readonly missing: readonly string[];
+  /** Why what was said so far makes no harness, and the question to go back to when one is at fault. */
+  readonly problem: CreationProblemView | null;
+  readonly claims: readonly CreationClaimView[];
+  readonly agreement: CreationAgreementView | null;
+  readonly deployment: CreationDeploymentView | null;
+  readonly reflection: CreationReflectionView;
+  readonly cost: {
+    /** Millionths of a dollar; `null` when a call had no known price. */
+    readonly usdMicros: number | null;
+    readonly capUsdMicros: number;
+    readonly label: string;
+  };
+  /**
+   * The harness's folder, or the one it was started in, for a caller who may see folders on
+   * Home's computer.
+   */
+  readonly folder: string | null;
+  /** How many of the things it made a cleanup could still remove now. */
+  readonly made: number;
+  /** Whether a cleanup took its harness: the spec file or the registry entry. */
+  readonly removed: boolean;
+  /** What a cleanup had to leave of a harness, each with why it was kept; else empty. */
+  readonly kept: readonly CreationResourceView[];
+  /** The decision that asks the owner for what the creator chose. */
+  readonly approval: string | null;
+  /** Why folders are not shown; `null` when they are. */
+  readonly note: string | null;
+  readonly needs?: string;
+};
+
+export type CreationSessionAnswer = { readonly session: CreationSessionView };
+
+export type CreationStartRequest = {
+  readonly outcome?: CreationOutcome;
+  /** A shape to start from, in place of an outcome. It is kept as `something-else`. */
+  readonly template?: string;
+  readonly from?: "home" | "cli";
+};
+
+/** One source to add: a connected repository, a folder on Home's computer, or a link. */
+export type CreationSourceRequest = {
+  /** A repository connection's id, and the name the session reads it under. */
+  readonly connection?: string;
+  readonly name?: string;
+  readonly path?: string;
+  readonly url?: string;
+};
+
+/** What the router checks of an uploaded file: its name, size and digest. The file is the body. */
+export type CreationUploadRequest = {
+  readonly name: string;
+  readonly bytes: number;
+  readonly sha256: string;
+};
+
+export type CreationIntentRequest = {
+  readonly expectedRev: number;
+  readonly edits: CreationIntent;
+};
+
+/**
+ * One answer, in exactly one of these: a choice, a text, "I don't know", or `answer`, the
+ * person's own words read by the kind of question they answer.
+ */
+export type CreationAnswerRequest = {
+  readonly answer?: string;
+  readonly choice?: string;
+  readonly text?: string;
+  readonly unknown?: true;
+};
+
+export type CreationAgreementRequest = {
+  readonly expectedRev: number;
+  readonly preset?: AgreementPreset;
+  readonly checks?: readonly (readonly string[])[];
+  readonly checksOnThisComputer?: boolean;
+  readonly rows?: Readonly<Record<string, unknown>>;
+};
+
+export type CreationGenerateRequest = { readonly dir?: string };
+
+export type CreationCleanupRequest = {
+  /** Only `false` removes anything. */
+  readonly dryRun?: boolean;
+  /** The things to remove, by id. Absent: everything the session made. */
+  readonly resources?: readonly string[];
+  /** The harness folder's name, typed: needed for anything the dry run shows a name on. */
+  readonly confirmName?: string;
+};
+
+export type CreationResourceView = {
+  readonly id: string;
+  readonly kind: CreationResourceKind;
+  /** What it is, for a person: a path, a name or an id. `null` when it names a hidden folder. */
+  readonly label: string | null;
+  /** The name to type before the harness, its folder or a file in it is removed. */
+  readonly confirmName?: string;
+  /** Why it stays, for something a cleanup did not remove. */
+  readonly kept?: string;
+};
+
+/** What every session command answers: its receipt, the session and what the command made. */
+export type CreationCommandAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly session?: string;
+  /** The source an add or an exclude acted on. */
+  readonly source?: string;
+  /** The draft's new revision, for an edit. */
+  readonly rev?: number;
+  /** `creation.generate`: the harness, and the decision its owner has to make. */
+  readonly harness?: string;
+  readonly decision?: string;
+  /** `creation.resume`: the step to try again. */
+  readonly retry?: string | null;
+  /** `creation.cleanup`: what was, or would be, removed and kept. */
+  readonly dryRun?: boolean;
+  readonly removed?: readonly CreationResourceView[];
+  readonly kept?: readonly CreationResourceView[];
+};
+
+/** `specs.get`: one harness's spec as Home shows it, with hidden values masked. */
+export type SpecFileView = {
+  readonly harness: string;
+  readonly present: boolean;
+  readonly specName: string;
+  readonly target: string | null;
+  readonly yaml: string;
+  /** The revision a write sends back. */
+  readonly rev: string;
+  readonly readOnly: SpecReadOnlyState | null;
+  readonly truncated: boolean;
+};
+
+export type SpecEditRequest = {
+  readonly path: readonly string[];
+  readonly value?: unknown;
+  readonly rationale?: string;
+};
+
+/** `specs.commit`: a batch of edits, or the whole file. Exactly one of them. */
+export type SpecCommitRequest = {
+  readonly expectedRev: string;
+  readonly edits?: readonly SpecEditRequest[];
+  readonly replace?: string;
+  readonly confirmName?: string;
+  readonly rationale?: string;
+};
+
+export type SpecCommitAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly rev?: string;
+  readonly version?: string;
+  readonly changed?: boolean;
+};
+
+export type SpecDraftRow = {
+  readonly id: string;
+  readonly at: string | null;
+  readonly writer: string | null;
+  readonly baseRev: string | null;
+};
+
+export type SpecDraftAnswer = SpecDraftRow & {
+  readonly harness: string;
+  readonly currentRev: string;
+  readonly yaml: string | null;
+  readonly edits?: unknown;
+  readonly diff: string;
+};
+
+// ---------------------------------------------------------------------------
+// Creation sessions: operations, commands and events
+// ---------------------------------------------------------------------------
+
+const CREATE_TWINS = {
+  catalog: { argv: ["create", "catalog"] },
+  list: { argv: ["create", "list"] },
+  show: { argv: ["create", "show", "{crs}"] },
+  start: { argv: ["create", "start", "--outcome", "{outcome}"] },
+  exclude: { argv: ["create", "exclude", "{crs}", "{csrc}"] },
+  discover: { argv: ["create", "discover", "{crs}"] },
+  reflect: { argv: ["create", "reflect", "{crs}"] },
+  answer: { argv: ["create", "answer", "{crs}", "{question}", "{answer}"] },
+  agree: { argv: ["create", "agree", "{crs}", "--preset", "{preset}"] },
+  generate: { argv: ["create", "generate", "{crs}"] },
+  resume: { argv: ["create", "resume", "{crs}"] },
+  cancel: { argv: ["create", "cancel", "{crs}"] },
+  cleanup: {
+    argv: ["create", "cleanup", "{crs}", "--yes", "--confirm-name", "{folderName}"],
+  },
+  specRev: { argv: ["spec", "rev", "--harness", "{hrn}"] },
+  specDrafts: { argv: ["spec", "drafts", "--harness", "{hrn}"] },
+  specDraft: { argv: ["spec", "drafts", "{draft}", "--harness", "{hrn}"] },
+} as const;
+
+const SESSIONS = "/api/v1/creation";
+const SESSION = `${SESSIONS}/{crs}` as const;
+
+/**
+ * What a person writes in a session. It is checked in the process that calls the model, so
+ * generating writes it as it was given.
+ */
+const CHECKED_AT_USE = {
+  none: true,
+  reason:
+    "Checked as `api` before the one step of a session that asks a model, which ships turned off. A generated spec or eval file holds it as that person's own words.",
+} as const;
+const NAMES_AN_UPLOAD = {
+  none: true,
+  reason:
+    "Names the file in the session, for people. The step that asks a model is given the source's id, never this name.",
+} as const;
+const NAMES_A_RECORD = {
+  none: true,
+  reason: "Checked and used to read or write a file or a link; no model reads it.",
+} as const;
+const WRITES_THE_SPEC = {
+  none: true,
+  reason:
+    "Written to the harness's spec by the guarded commit, as an edit made in Home's editor is.",
+} as const;
+const CHOSEN_FOR_THE_SPEC = {
+  none: true,
+  reason:
+    "Written to the spec as the person's own choices. A row can hold text they wrote, such as what a scheduled run should do, and the spec holds it as their words.",
+} as const;
+
+const SESSION_COMMAND = {
+  ...WORKSPACE_COMMAND,
+  permission: "home.registry.manage",
+  response: "creationCommandAnswer",
+  qualifiers: [],
+} as const;
+
+const ADD_SOURCE_VERB =
+  "`crewhaus create add <session> <folder, link or connection>` adds a source from the terminal.";
+
+export const CREATION_SESSION_OPERATIONS = [
+  {
+    ...READ,
+    id: "creation.catalog",
+    method: "GET",
+    path: `${SESSIONS}/catalog`,
+    permission: "home.read",
+    request: "noBody",
+    response: "creationCatalogAnswer",
+    cliTwin: CREATE_TWINS.catalog,
+    qualifiers: [],
+  },
+  {
+    ...READ,
+    id: "creation.list",
+    method: "GET",
+    path: SESSIONS,
+    permission: "home.read",
+    request: "listQuery",
+    response: "creationList",
+    cliTwin: CREATE_TWINS.list,
+    qualifiers: ["filtered"],
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.start",
+    method: "POST",
+    path: SESSIONS,
+    request: "creationStartRequest",
+    cliTwin: CREATE_TWINS.start,
+  },
+  {
+    ...READ,
+    id: "creation.get",
+    method: "GET",
+    path: SESSION,
+    permission: "home.read",
+    request: "noBody",
+    response: "creationSessionAnswer",
+    cliTwin: CREATE_TWINS.show,
+    qualifiers: ["filtered"],
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.sources.add",
+    method: "POST",
+    path: `${SESSION}/sources`,
+    request: "creationSourceRequest",
+    cliTwin: null,
+    noTwinReason: ADD_SOURCE_VERB,
+    modelBound: { path: NAMES_A_RECORD, url: NAMES_A_RECORD },
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.sources.exclude",
+    method: "POST",
+    path: `${SESSION}/sources/{csrc}/exclude`,
+    request: "emptyRequest",
+    cliTwin: CREATE_TWINS.exclude,
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.uploads.add",
+    method: "POST",
+    path: `${SESSION}/uploads`,
+    request: "creationUploadRequest",
+    rawBody: { maxBytes: CREATION_UPLOAD_MAX_BYTES },
+    cliTwin: null,
+    noTwinReason:
+      "`crewhaus create add <session> <file>` adds a file from the terminal. Through the API: `crewhaus api creation.uploads.add --body-file <file>`.",
+    modelBound: { name: NAMES_AN_UPLOAD },
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.discover",
+    method: "POST",
+    path: `${SESSION}/discover`,
+    idempotency: "required",
+    request: "emptyRequest",
+    cliTwin: CREATE_TWINS.discover,
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.reflect",
+    method: "POST",
+    path: `${SESSION}/reflect`,
+    idempotency: "required",
+    request: "emptyRequest",
+    cliTwin: CREATE_TWINS.reflect,
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.intent.edit",
+    method: "PUT",
+    path: `${SESSION}/intent`,
+    request: "creationIntentRequest",
+    cliTwin: null,
+    noTwinReason: "`crewhaus api creation.intent.edit` sends this from the terminal.",
+    modelBound: { edits: CHECKED_AT_USE },
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.answer",
+    method: "POST",
+    path: `${SESSION}/questions/{q}/answer`,
+    request: "creationAnswerRequest",
+    cliTwin: CREATE_TWINS.answer,
+    modelBound: { answer: CHECKED_AT_USE, text: CHECKED_AT_USE },
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.agreement.edit",
+    method: "PUT",
+    path: `${SESSION}/agreement`,
+    request: "creationAgreementRequest",
+    cliTwin: CREATE_TWINS.agree,
+    modelBound: { checks: CHOSEN_FOR_THE_SPEC, rows: CHOSEN_FOR_THE_SPEC },
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.generate",
+    method: "POST",
+    path: `${SESSION}/generate`,
+    request: "creationGenerateRequest",
+    cliTwin: CREATE_TWINS.generate,
+    modelBound: { dir: NAMES_A_RECORD },
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.resume",
+    method: "POST",
+    path: `${SESSION}/resume`,
+    request: "emptyRequest",
+    cliTwin: CREATE_TWINS.resume,
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.cancel",
+    method: "POST",
+    path: `${SESSION}/cancel`,
+    request: "emptyRequest",
+    cliTwin: CREATE_TWINS.cancel,
+  },
+  {
+    ...SESSION_COMMAND,
+    id: "creation.cleanup",
+    method: "POST",
+    path: `${SESSION}/cleanup`,
+    request: "creationCleanupRequest",
+    cliTwin: CREATE_TWINS.cleanup,
+    modelBound: {
+      confirmName: {
+        none: true,
+        reason: "Compared with the folder's name; no model reads it.",
+      },
+    },
+  },
+  {
+    ...READ,
+    id: "specs.get",
+    method: "GET",
+    path: "/api/v1/harnesses/{h}/spec",
+    permission: "h.read",
+    request: "noBody",
+    response: "specFileView",
+    cliTwin: CREATE_TWINS.specRev,
+    qualifiers: [],
+  },
+  {
+    receipt: "harness",
+    idempotency: "accepted",
+    id: "specs.commit",
+    method: "POST",
+    path: "/api/v1/harnesses/{h}/spec/commits",
+    permission: "h.spec.edit",
+    request: "specCommitRequest",
+    response: "specCommitAnswer",
+    cliTwin: null,
+    noTwinReason:
+      "`crewhaus spec replace <file> --expect <revision> --harness <id>` writes a whole spec; `crewhaus spec set` and `spec unset` change one setting.",
+    qualifiers: [],
+    modelBound: {
+      edits: WRITES_THE_SPEC,
+      replace: WRITES_THE_SPEC,
+      confirmName: { none: true, reason: "Compared with the harness's name; no model reads it." },
+      rationale: { none: true, reason: "Kept for people with the change; no model reads it." },
+    },
+  },
+  {
+    ...READ,
+    id: "specs.drafts.list",
+    method: "GET",
+    path: "/api/v1/harnesses/{h}/spec/drafts",
+    permission: "h.read.content",
+    request: "listQuery",
+    response: "specDraftList",
+    cliTwin: CREATE_TWINS.specDrafts,
+    qualifiers: [],
+  },
+  {
+    ...READ,
+    id: "specs.drafts.get",
+    method: "GET",
+    path: "/api/v1/harnesses/{h}/spec/drafts/{draft}",
+    permission: "h.read.content",
+    request: "noBody",
+    response: "specDraftAnswer",
+    cliTwin: CREATE_TWINS.specDraft,
+    qualifiers: [],
+  },
+] as const satisfies AreaModule["operations"];
+
+/** A session command's kind: it changes only Home's own records, and says so twice the same way. */
+const sessionKind = <const I extends string>(
+  id: I,
+  cliTwin: CommandKindDecl["cliTwin"],
+  rest: { readonly idempotent?: boolean; readonly effect?: "local" | "external" } = {},
+) =>
+  ({
+    id,
+    permission: "home.registry.manage",
+    idempotent: rest.idempotent ?? true,
+    effect: rest.effect ?? "local",
+    cliTwin,
+  }) as const;
+
+export const CREATION_COMMAND_KINDS = [
+  // Starting twice makes two sessions, so an unknown outcome is looked up, never repeated.
+  sessionKind("creation.start", CREATE_TWINS.start, { idempotent: false }),
+  sessionKind("creation.sources.add", null),
+  sessionKind("creation.sources.exclude", CREATE_TWINS.exclude),
+  sessionKind("creation.uploads.add", null),
+  // Both reach outside: a code host and web pages, or the model provider.
+  sessionKind("creation.discover", CREATE_TWINS.discover, {
+    idempotent: false,
+    effect: "external",
+  }),
+  sessionKind("creation.reflect", CREATE_TWINS.reflect, {
+    idempotent: false,
+    effect: "external",
+  }),
+  sessionKind("creation.intent.edit", null),
+  sessionKind("creation.answer", CREATE_TWINS.answer),
+  sessionKind("creation.agreement.edit", CREATE_TWINS.agree),
+  sessionKind("creation.generate", CREATE_TWINS.generate, { idempotent: false }),
+  sessionKind("creation.resume", CREATE_TWINS.resume),
+  sessionKind("creation.cancel", CREATE_TWINS.cancel),
+  sessionKind("creation.cleanup", CREATE_TWINS.cleanup, { idempotent: false }),
+  {
+    id: "creation.model.set",
+    permission: "home.settings.manage",
+    // Set again after the owner changed it, it would undo what they set since.
+    idempotent: false,
+    effect: "local",
+    cliTwin: null,
+    noRowReason: "Home never writes the owner's settings; crewhaus create model submits this.",
+  },
+  {
+    id: "specs.commit",
+    permission: "h.spec.edit",
+    // The revision it was made from refuses a second write.
+    idempotent: true,
+    effect: "local",
+    cliTwin: null,
+  },
+] as const satisfies AreaModule["commandKinds"];
+
+/** Ids, states and codes only: never a path, a link, a name or an answer. */
+export const CREATION_EVENT_FAMILIES = [
+  {
+    family: "creation",
+    types: [
+      { type: "creation.started", sensitivity: "internal" },
+      { type: "creation.step.changed", sensitivity: "internal" },
+      { type: "creation.needs-you", sensitivity: "internal" },
+      { type: "creation.generated", sensitivity: "internal" },
+      { type: "creation.cancelled", sensitivity: "internal" },
+      { type: "creation.cleaned", sensitivity: "internal" },
+    ],
+  },
+  {
+    family: "spec",
+    types: [
+      { type: "spec.committed", sensitivity: "internal" },
+      { type: "spec.conflicted", sensitivity: "internal" },
+    ],
+  },
+  {
+    family: "agreement",
+    types: [{ type: "agreement.revised", sensitivity: "internal" }],
+  },
+] as const satisfies AreaModule["eventFamilies"];
+
 export const CREATION_MODULE = {
   area: "creation",
   operations: [
@@ -599,13 +1543,26 @@ export const CREATION_MODULE = {
     },
 
     ...PROJECT_OPERATIONS,
+    ...CREATION_SESSION_OPERATIONS,
   ],
-  // A project source.
-  grammars: [{ prefix: "src", grammar: "ulid" }],
-  refKinds: [{ kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] }],
-  eventFamilies: [...PROJECT_EVENT_FAMILIES],
-  machines: { connection: CONNECTION_MACHINE },
-  commandKinds: [...PROJECT_COMMAND_KINDS],
+  grammars: [
+    // A project source.
+    { prefix: "src", grammar: "ulid" },
+    // One source in a creation session's tray. Its path or link is never in an id.
+    { prefix: "csrc", grammar: "ulid" },
+  ],
+  refKinds: [
+    { kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] },
+    // One block of Home's own settings that its owner sets, by the block's name.
+    { kind: "settings", scope: "home", ids: [{ pattern: "model" }] },
+  ],
+  eventFamilies: [...PROJECT_EVENT_FAMILIES, ...CREATION_EVENT_FAMILIES],
+  machines: {
+    connection: CONNECTION_MACHINE,
+    creationStep: CREATION_STEP_MACHINE,
+    creationSession: CREATION_SESSION_MACHINE,
+  },
+  commandKinds: [...PROJECT_COMMAND_KINDS, ...CREATION_COMMAND_KINDS],
   permissions: [],
   rawExclusions: [...PROJECT_RAW_EXCLUSIONS],
 } as const satisfies AreaModule;

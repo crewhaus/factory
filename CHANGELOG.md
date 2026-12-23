@@ -1139,6 +1139,15 @@ these on: they reach every harness that uses what each one names.
   merge result of their own. A held-out check run by a program Home does not
   know needs the files that define it listed in `protected_paths`.
 
+- **Home reads article and record names from a harness's Thredz workspace.** On
+  a timer, a Home asks the workspace each registered harness's `thredz:` block
+  names for the names of its articles and records, so search can find them. It
+  asks with a key only when the harness's own `.env` or `.env.local` holds it,
+  over https or on this computer, for at most 250 names per key every 15
+  minutes. Names stay on this machine and no article's text is read. An owner
+  turns it off with `knowledge.thredz.index`
+  (`POST /api/v1/knowledge/thredz-index` with `enabled: false`).
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers

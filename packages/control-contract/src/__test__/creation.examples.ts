@@ -40,7 +40,144 @@ const SOURCE = {
 } as const;
 const CHUNK = { span: [0, 12], text: "Widgets docs", verdict: "clean" } as const;
 
+const CRS = mintId("crs");
+const SUMMARY = {
+  id: CRS,
+  name: "budget-steward",
+  state: "open",
+  outcome: "maintain-project",
+  template: null,
+  from: "home",
+  createdAt: AT,
+  mine: true,
+  next: "discover",
+  harness: null,
+} as const;
+const REFLECTION = { available: false, model: null, reason: "Not part of this release yet." };
+const SESSION = {
+  ...SUMMARY,
+  rev: 4,
+  steps: [{ step: "discover", state: "needs-user-action", remedy: "connect-github" }],
+  busy: null,
+  sources: [
+    {
+      id: mintId("csrc"),
+      kind: "url",
+      target: "https://example.com/docs",
+      included: true,
+      excerpts: 0,
+    },
+  ],
+  intent: { rev: 1, value: { purpose: "Keep widgets working." } },
+  answersRev: 1,
+  questions: [
+    { id: "purpose", text: "What is it for?", kind: "text", class: "scope", answer: "Widgets." },
+  ],
+  missing: [],
+  problem: null,
+  claims: [{ id: "u1", kind: "user", label: "You told me", text: "Widgets." }],
+  agreement: {
+    rev: 1,
+    rows: [
+      {
+        id: "budget",
+        label: "Spending",
+        control: { kind: "number", unit: "usd" },
+        value: 20,
+        consequence: "It stops at $20.",
+        details: ["budget.usd: 20"],
+        paths: ["budget.usd"],
+        owner: true,
+      },
+    ],
+    pending: ["budget"],
+    footer: "Saved as a draft. Nothing runs yet.",
+    checks: [["bun", "test"]],
+    checksOnThisComputer: false,
+    suggestedChecks: [{ argv: ["bun", "lint"], from: "project" }],
+  },
+  deployment: {
+    host: "this-computer",
+    start: ["crewhaus", "daemon", "start"],
+    autostart: false,
+    requiredConnections: ["project"],
+    install: [],
+    tenantsRoot: ".crewhaus/tenants",
+    credentialNames: ["ANTHROPIC_API_KEY"],
+  },
+  reflection: REFLECTION,
+  cost: { usdMicros: 0, capUsdMicros: 500_000, label: "$0.00" },
+  folder: null,
+  made: 1,
+  removed: false,
+  kept: [],
+  approval: null,
+  note: null,
+} as const;
+const REV = `sha256:${"a".repeat(64)}`;
+const DRAFT = { id: "20261218T000000Z-0a1b2c3d", at: AT, writer: "hangar", baseRev: REV } as const;
+
+const SESSION_EXAMPLES = {
+  creationCatalogAnswer: {
+    outcomes: [
+      {
+        id: "maintain-project",
+        title: "Look after a project",
+        describe: "Reads it, and proposes work.",
+        runsContinuously: true,
+        questions: SESSION.questions,
+      },
+    ],
+    shapes: [
+      {
+        id: "cli",
+        title: "Single agent (CLI)",
+        target: "cli",
+        summary: "One agent.",
+        scaffolds: ["crewhaus.yaml"],
+        answers: ["name"],
+      },
+    ],
+    model: "claude-opus-5",
+    reflection: REFLECTION,
+    demo: { available: false, source: null, starters: [], reason: "None here.", remedy: null },
+    registry: [{ name: "greeter", version: "1.0.0", description: "Says hello." }],
+    scanRootCount: null,
+    note: "Ask the owner.",
+    needs: "home.registry.manage",
+  },
+  creationSummary: SUMMARY,
+  creationList: { items: [SUMMARY], snapshotAt: CURSOR },
+  creationSessionView: SESSION,
+  creationSessionAnswer: { session: SESSION },
+  creationStartRequest: { outcome: "maintain-project" },
+  creationSourceRequest: { url: "https://example.com/docs" },
+  creationUploadRequest: { name: "notes.md", bytes: 12, sha256: "b".repeat(64) },
+  creationIntentRequest: { expectedRev: 0, edits: { purpose: "Keep widgets working." } },
+  creationAnswerRequest: { choice: "weekly" },
+  creationAgreementRequest: { expectedRev: 0, preset: "prepare" },
+  creationGenerateRequest: {},
+  creationCleanupRequest: { dryRun: true },
+  creationCommandAnswer: { receipt: RECEIPT, session: CRS },
+  specFileView: {
+    harness: HRN,
+    present: true,
+    specName: "widgets",
+    target: "cli",
+    yaml: "name: widgets\n",
+    rev: REV,
+    readOnly: null,
+    truncated: false,
+  },
+  specCommitRequest: { expectedRev: REV, edits: [{ path: ["budget", "usd"], value: 5 }] },
+  specCommitAnswer: { receipt: RECEIPT, rev: REV, changed: true },
+  specDraftRow: DRAFT,
+  specDraftList: { items: [DRAFT], snapshotAt: CURSOR },
+  specDraftAnswer: { ...DRAFT, harness: HRN, currentRev: REV, yaml: null, edits: [], diff: "" },
+};
+
 export const EXAMPLES = {
+  ...SESSION_EXAMPLES,
   connectionView: CONNECTION,
   connectionList: { items: [CONNECTION], snapshotAt: CURSOR },
   connectionAnswer: { connection: CONNECTION },

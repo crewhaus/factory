@@ -6,6 +6,7 @@ import type {
   TemplateManifest,
   TemplateMetadata,
 } from "@crewhaus/template-registry";
+import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 
 /**
  * Catalog F4 `template-marketplace-client` — Section 40 Studio
@@ -66,6 +67,8 @@ export type InstallOptions = {
   readonly subdir?: string;
   /** Filename. Default = "crewhaus.yaml". */
   readonly filename?: string;
+  /** Replace a file that is already there. Without it, an existing one refuses the install. */
+  readonly overwrite?: boolean;
 };
 
 export type InstallResult = {
@@ -151,7 +154,18 @@ export class MarketplaceClient {
       mkdirSync(targetDir, { recursive: true, mode: 0o700 });
     }
     const path = join(targetDir, filename);
-    writeFileSync(path, manifest.yaml, { mode: 0o600 });
+    // A link at the name is refused, told to overwrite or not: nothing is written through one.
+    const wrote = writeFileSafe(targetDir, filename, manifest.yaml, {
+      overwrite: opts.overwrite === true,
+      mode: 0o600,
+    });
+    if (!wrote.ok) {
+      throw new MarketplaceClientError(
+        wrote.code === "exists"
+          ? `${path} already exists; nothing was written`
+          : `nothing was written: ${wrote.reason}`,
+      );
+    }
     return { path, manifest };
   }
 }

@@ -3176,7 +3176,10 @@ dialog.inspector-full .modal-title {
   flex-basis: 100%;
 }
 
-/* One decision card everywhere: its input scrolls inside the card, never the page. */
+/* One decision card everywhere: its input scrolls inside the card, and a long word wraps in it. */
+.decision-card {
+  overflow-wrap: anywhere;
+}
 .decision-card .decision-input {
   max-width: 100%;
   overflow-x: auto;
@@ -3275,4 +3278,85 @@ dialog.inspector-full .modal-title {
 }
 .recovery-status:empty {
   display: none;
+}
+
+/* New harness (#/harnesses/new) */
+.create-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 14px 0 12px;
+  padding: 0;
+  list-style-position: inside;
+}
+.create-steps[hidden] {
+  display: none;
+}
+.create-steps [aria-current="step"] {
+  font-weight: 600;
+}
+.create-page {
+  max-width: 48rem;
+  overflow-wrap: anywhere;
+}
+.create-page > * + * {
+  margin-top: 14px;
+}
+.create-page .field > * {
+  max-width: 100%;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.create-page fieldset {
+  margin-inline: 0;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+}
+.create-tick {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 4px;
+  align-items: center;
+  padding: 2px 0;
+}
+.create-tick p {
+  grid-column: 2;
+  margin: 0;
+}
+.create-lines {
+  padding: 0;
+  list-style: none;
+}
+.create-lines li {
+  margin: 6px 0;
+}
+.create-page blockquote {
+  margin: 4px 0 4px 12px;
+  color: var(--ink-2);
+}
+.create-choices,
+.create-sources {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.create-choices {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+}
+.create-sources li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.create-add {
+  display: grid;
+  gap: 12px;
+}
+.create-foot {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
 }

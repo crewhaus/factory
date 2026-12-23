@@ -38,6 +38,12 @@ describe("touchesOf", () => {
     expect(touchesOf(BASE, BASE.replace("usd: 5", "usd: 2")).surfaces).toEqual(["budgets"]);
   });
 
+  test("a spec that holds itself is refused by which one it is, never compared", () => {
+    const itself = `${BASE}loop: &loop\n  again: *loop\n`;
+    expect(() => touchesOf(BASE, itself)).toThrow("the proposed spec does not parse");
+    expect(() => touchesOf(itself, BASE)).toThrow("the current spec does not parse");
+  });
+
   test("a lowered protected bar is protected, and needs the owner", () => {
     const touches = touchesOf(BASE, BASE.replace("threshold: 0.8", "threshold: 0.5"));
     expect(touches.protected).toBe(true);

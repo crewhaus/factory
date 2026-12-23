@@ -157,6 +157,11 @@ describe("what the plan tools store is screened as its text", () => {
       { title: SECOND },
     ],
     [
+      "a unit that itself holds a measure",
+      { title: FIRST, target: 10, current: 2, unit: "x (3/4 y" },
+      { title: SECOND },
+    ],
+    [
       "a target written with an exponent",
       { title: FIRST, target: 1e21, current: 0 },
       { title: SECOND },

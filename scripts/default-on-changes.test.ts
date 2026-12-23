@@ -5948,7 +5948,13 @@ describe("the release notes name the spec edits Home refuses for a hidden value'
       expect(stop).toBeGreaterThan(at);
       return source.slice(at, stop);
     };
-    const commit = bodyOf("export async function commitHomeEdits(", "\n}\n");
+    // Edits and a whole text are one commit, and it is the only one in the file.
+    const commit = bodyOf("async function commitHomeChange(", "\n}\n");
+    expect(source.split("await commitSpec(")).toHaveLength(2);
+    expect(commit).toContain("await commitSpec(");
+    expect(bodyOf("export async function commitHomeEdits(", "\n}\n")).toContain(
+      "return await commitHomeChange(ctx, file, {",
+    );
     const preview = bodyOf("export async function previewHomeEdits(", "\n}\n");
     expect(commit).toContain("placeholderRefusal(before, yamlText)");
     expect(preview.split("placeholderPreview(before, edits, preview)")).toHaveLength(3);
@@ -8069,5 +8075,47 @@ describe("the release notes name what a delegated merge protects", () => {
     expect(bullet).not.toBe("");
     expect(bullet).toContain("`package.json`");
     expect(bullet).toContain("case-insensitive");
+  });
+});
+
+describe("the release notes name what Home reads from Thredz", () => {
+  test("names are read on a timer unless it is turned off, with the harness's own key, and a bullet says so", async () => {
+    const { HOME_KNOWLEDGE } = await import("../packages/hangar-server/src/v1/knowledge");
+    const { openSettingsStore } = await import("../packages/hangar-server/src/settings");
+    const { NAMES_EVERY_MS, NAMES_MAX } = await import(
+      "../packages/hangar-server/src/thredz-index"
+    );
+    const { thredzIdentities } = await import("../packages/hangar-server/src/thredz");
+    expect(HOME_KNOWLEDGE.sweeps?.map((sweep) => sweep.name)).toContain("knowledge-thredz-names");
+    const root = mkdtempSync(join(tmpdir(), "default-on-thredz-"));
+    try {
+      // Absent is on: the setting exists only to turn it off.
+      expect(openSettingsStore(root).get().knowledge).toBeUndefined();
+      writeFileSync(
+        join(root, "crewhaus.yaml"),
+        "name: h\ntarget: cli\nthredz:\n  api_key: $NAMED_VALUE\n",
+      );
+      const usable = () => {
+        const found = thredzIdentities({ contain: (segments) => join(root, ...segments) });
+        return found.declared && found.identities.map(({ session }) => session !== null);
+      };
+      expect(usable()).toEqual([false]);
+      writeFileSync(join(root, ".env"), "NAMED_VALUE=not-a-credential\n");
+      expect(usable()).toEqual([true]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("names from a harness's Thredz workspace"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("On a timer");
+    expect(bullet).toContain(`at most ${NAMES_MAX} names per key`);
+    expect(bullet).toContain(`every ${NAMES_EVERY_MS / 60_000} minutes`);
+    expect(bullet).toContain("the harness's own `.env`");
+    expect(bullet).toContain("`knowledge.thredz.index`");
+    expect(bullet).toContain("`enabled: false`");
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { OPERATIONS, PROTOCOL_HEADER } from "../index.js";
+import { FILE_NAME_HEADER, OPERATIONS, PROTOCOL_HEADER } from "../index.js";
 import { buildPath, createClient, errorOf, makeSeal, readSse } from "./index.js";
 
 type Seen = { url: string; init: RequestInit | undefined };
@@ -88,6 +88,34 @@ describe("paths come from the operation table", () => {
     const client = createClient({ baseUrl: "http://home.test", fetch, operations: OPERATIONS });
     await client.call("harnesses.list");
     expect(seen.map((s) => s.url)).toEqual(["http://home.test/api/v1/harnesses"]);
+  });
+
+  test("a file goes as the body, byte for byte, with its name encoded in a header", async () => {
+    const { seen, fetch } = recorder(() => json({}));
+    const client = createClient({ baseUrl: "http://home.test", fetch, operations: OPERATIONS });
+    const bytes = Uint8Array.from([0, 255, 10, 13, 128]);
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    const file = { name: "r\u00e9sum\u00e9 1.pdf", bytes };
+    expect((await client.call("creation.uploads.add", { params: { crs }, file })).ok).toBe(true);
+    const [sent] = seen;
+    expect(sent?.url).toBe(`http://home.test/api/v1/creation/${crs}/uploads`);
+    expect(sent?.init?.body as unknown).toBe(bytes);
+    const headers = new Headers(sent?.init?.headers);
+    expect(headers.get("content-type")).toBe("application/octet-stream");
+    expect(headers.get(FILE_NAME_HEADER)).toBe("r%C3%A9sum%C3%A9%201.pdf");
+  });
+
+  test("a file is sent only to an operation that takes one, and one that does needs it", async () => {
+    const { seen, fetch } = recorder(() => json({}));
+    const client = createClient({ baseUrl: "http://home.test", fetch, operations: OPERATIONS });
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    const file = { name: "a.txt", bytes: new Uint8Array(1) };
+    const wrong = await client.call("creation.cancel", { params: { crs }, file });
+    const missing = await client.call("creation.uploads.add", { params: { crs }, body: {} });
+    for (const answer of [wrong, missing]) {
+      expect(answer.ok === false && answer.error.code).toBe("invalid");
+    }
+    expect(seen).toHaveLength(0);
   });
 
   test("an unknown operation or a missing param sends nothing", async () => {

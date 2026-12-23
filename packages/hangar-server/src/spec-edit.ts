@@ -68,22 +68,25 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { type Spec, parseSpec, specJsonSchema } from "@crewhaus/spec";
 import { autoRegisterSpecVersion } from "@crewhaus/spec-changelog/spec-changelog";
 import {
+  MAX_SETTINGS_DEPTH,
   OPTIMIZABLE_PATHS,
   REDACTED_VALUE,
   RESERVED_PATH_SEGMENTS,
   type SpecDiffEntry,
   type SpecEdit,
+  type SpecEscalation,
   applySpecEdits,
   diffSpecYaml,
   escalationFor,
+  isBoundedTree,
   isCredentialKey,
   isOptimizable,
   protectedBarChange,
+  securityChangesBetween,
   specHasPath,
   surfaceFor,
   surfaceMatchesFrom,
@@ -162,6 +165,15 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 // ---------------------------------------------------------------------------
 // the spec file
 // ---------------------------------------------------------------------------
+
+/** What a guarded spec write needs of a request: the harness, who asks, and what they sent. */
+export type SpecWriteContext = Pick<
+  M3Context,
+  "entry" | "harnessDir" | "adopted" | "contain" | "body" | "query" | "env" | "authorize"
+> & {
+  /** Who makes the change, as the spec's history names them. Absent: a local user with no record. */
+  readonly principal?: string;
+};
 
 export type SpecFileRead = {
   /** Absolute, contained path — safe to read and to write back through. */
@@ -330,8 +342,10 @@ async function managerCheck(
 ): Promise<SchemaCheck> {
   let issues: SpecIssueRow[];
   let version: string | null = null;
-  if (yamlText === "") {
-    issues = [];
+  // The schema walks every setting, so one that never ends is answered before it starts.
+  const endless = unfoldsWithoutEnd(yamlText);
+  if (yamlText === "" || endless) {
+    issues = endless ? [ENDLESS_SETTINGS_ISSUE] : [];
     version = specSchemaIdentity().version;
   } else {
     try {
@@ -346,7 +360,8 @@ async function managerCheck(
   let parsed: unknown;
   let parseError: string | undefined;
   try {
-    parsed = parseSpec(yamlText);
+    if (!endless) parsed = parseSpec(yamlText);
+    else parseError = ENDLESS_SETTINGS_ISSUE.message;
   } catch (err) {
     parseError = errText(err);
   }
@@ -378,6 +393,7 @@ export async function checkSpec(
   if (dir === null || ctx.adopted !== true) {
     return managerCheck(yamlText, op, notAdoptedNote(ctx.entry?.id));
   }
+  if (unfoldsWithoutEnd(yamlText)) return managerCheck(yamlText, op, null);
   let resolved: string;
   try {
     resolved = Bun.resolveSync("@crewhaus/spec", dir);
@@ -533,10 +549,13 @@ export async function requireEditable(
  * from the body, or `?expectedRev=` on a route with no body. A write without
  * one is answered 428.
  */
-export function requireExpectedRev(ctx: M3Context): string {
+export function requireExpectedRev(ctx: Pick<M3Context, "body" | "query" | "entry">): string {
   const raw = ctx.body["expectedRev"] ?? ctx.body["expectedHash"] ?? ctx.query.get("expectedRev");
   if (typeof raw !== "string" || raw === "") {
-    throw new HttpError(428, "send the revision you loaded as expectedRev", { verb: null });
+    const id = ctx.entry?.id;
+    throw new HttpError(428, "send the revision you loaded as expectedRev", {
+      verb: id === undefined ? null : `crewhaus spec rev --harness ${id}`,
+    });
   }
   return raw;
 }
@@ -553,7 +572,7 @@ function nameOf(yamlText: string): string | undefined {
 
 /** Record a version of `yamlText` in this harness's registry (`.crewhaus/specs`). */
 async function registerHomeVersion(
-  ctx: M3Context,
+  ctx: Pick<M3Context, "contain">,
   specName: string,
   yamlText: string,
 ): Promise<{ version: string }> {
@@ -580,6 +599,9 @@ export type HomeCommitOptions = {
 /** A commit refused for a reason about the WORLD (the 200 typed envelope). */
 export type HomeCommitRefusal = { readonly refused: Record<string, unknown> };
 
+/** The rule every door asks: where two specs differ on a security surface. */
+export { securityChangesBetween };
+
 /** The permission a spec change on a security surface, or one that can raise spending, needs. */
 export const SPEC_SECURITY_PERMISSION = "h.spec.edit.security";
 
@@ -587,97 +609,133 @@ export const SPEC_SECURITY_PERMISSION = "h.spec.edit.security";
 const SECURITY_EDIT_REFUSAL =
   "Only an owner of this harness can change this part of the spec: it touches what the agent may do or what it may spend.";
 
+/** Said when the new text of a spec cannot be read, to anyone. */
+export const UNREADABLE_TEXT_REFUSAL = "That text is not a spec Home can read.";
+
+/** Said to a caller without the security edit permission when the spec on disk cannot be read. */
+export const UNREADABLE_SPEC_REFUSAL =
+  "The current spec cannot be read, so only an owner can replace it.";
+
+/** Said to who may change it: no single edit applies to a spec that cannot be read. */
+export const UNREADABLE_SPEC_EDIT_REFUSAL =
+  "The current spec cannot be read, so no single setting can be changed. Replace the whole spec instead.";
+
 /**
- * The spec paths in a batch that need the security edit permission: every edit on a
- * security surface, and every path a raise of spending touches. Empty when none does.
+ * What a spec change needs of the caller, or that it cannot be told. A text that does not
+ * parse, holds a key twice, holds more than one document, holds itself or is no set of
+ * settings is `unreadable`, never "nothing changes". `escalations` are the confirmations the change
+ * asks for: a rename, a raise of spending, a loosened protected bar.
  */
-export function securityPathsOf(
-  target: string,
-  before: string,
-  edits: readonly SpecEdit[],
-): string[] {
-  const paths = new Set<string>();
-  for (const edit of edits) {
-    const row = classifyPath(target, segmentsOf(edit));
-    if (row.securitySurface) paths.add(row.path);
-  }
-  for (const escalation of escalationsFor(before, edits)) {
-    if (escalation.needs === SPEC_SECURITY_PERMISSION) {
-      for (const path of escalation.paths) paths.add(path);
+export type SecurityNeed =
+  | { readonly state: "none"; readonly escalations: readonly SpecEscalation[] }
+  | {
+      readonly state: "needs";
+      readonly paths: readonly string[];
+      readonly escalations: readonly SpecEscalation[];
     }
-  }
-  // By what the batch changes, not by where each edit points: one edit on a parent block
-  // can carry a security surface inside its value.
-  let after: string | undefined;
-  try {
-    after = applySpecEdits(before, edits, { parse: parseYamlOnly }).yaml;
-  } catch {
-    after = undefined;
-  }
-  if (after !== undefined) {
-    for (const path of securityChangesOf(before, after)) paths.add(path);
-  }
-  return [...paths];
+  | { readonly state: "unreadable"; readonly which: "before" | "after" };
+
+/**
+ * A spec's settings, or `undefined` for a text that has none to read: one that holds itself,
+ * or unfolds past what can be compared, is not read either. An empty one sets nothing.
+ */
+function settingsOf(text: string): Record<string, unknown> | undefined {
+  const tree = parsedTree(text)?.tree;
+  if (tree === null) return {};
+  return isPlainObject(tree) && isBoundedTree(tree) ? tree : undefined;
 }
 
-const isContainer = (value: unknown): value is Record<string, unknown> | unknown[] =>
-  typeof value === "object" && value !== null;
-
-/** A container's entries, a list's indexes as their own segments. */
-function entriesOf(value: Record<string, unknown> | unknown[]): Array<[string, unknown]> {
-  return Array.isArray(value)
-    ? value.map((item, index): [string, unknown] => [String(index), item])
-    : Object.entries(value);
+/** Whether a text parses to settings that hold themselves, or that unfold past reading. */
+function unfoldsWithoutEnd(text: string): boolean {
+  const parsed = parsedTree(text);
+  return parsed !== undefined && !isBoundedTree(parsed.tree);
 }
 
 /**
- * Every place two parsed specs differ that a security surface covers, as dotted paths.
- * Where a value is added, removed or replaced by one of another shape, every path inside
- * it counts, and the place itself (a whole step, node or role is a surface of its own).
+ * Whether an edit would leave a spec nobody can read: its value holds itself, or is nested or
+ * unfolds past reading, or the place it names is deeper than any setting. Asked before the
+ * edit is applied or compared, by every write and every preview.
+ */
+const unreadableEdit = (edit: SpecEdit): boolean =>
+  edit.path.length > MAX_SETTINGS_DEPTH || !isBoundedTree(edit.value);
+
+/**
+ * Whether the change from `before` to `after` needs the security edit permission: it touches
+ * a security surface, raises what may be spent or loosens a protected bar. The new text is
+ * read first, so one nobody can read is refused as that whoever sends it.
  *
- * First consumers: {@link securityPathsOf}, and the in-lock check in
- * {@link commitHomeEdits}.
+ * First consumers: every spec write and preview here, and a change proposed for review.
  */
-export function securityChangesBetween(before: unknown, after: unknown): string[] {
-  const found = new Set<string>();
-  const mark = (path: readonly string[]): void => {
-    if (path.length > 0 && surfaceFor(path) !== undefined) found.add(path.join("."));
-  };
-  const markAll = (value: unknown, path: readonly string[]): void => {
-    mark(path);
-    if (isContainer(value)) {
-      for (const [key, inner] of entriesOf(value)) markAll(inner, [...path, key]);
-    }
-  };
-  const walk = (a: unknown, b: unknown, path: readonly string[]): void => {
-    if (isDeepStrictEqual(a, b)) return;
-    if (isContainer(a) && isContainer(b) && Array.isArray(a) === Array.isArray(b)) {
-      const keys = new Set([...entriesOf(a).map(([k]) => k), ...entriesOf(b).map(([k]) => k)]);
-      const at = (value: Record<string, unknown> | unknown[], key: string): unknown =>
-        Array.isArray(value) ? value[Number(key)] : value[key];
-      for (const key of keys) walk(at(a, key), at(b, key), [...path, key]);
-      return;
-    }
-    markAll(a, path);
-    markAll(b, path);
-  };
-  walk(before, after, []);
-  return [...found];
-}
-
-/** {@link securityChangesBetween} over two spec texts; empty when either does not parse. */
-function securityChangesOf(before: string, after: string): string[] {
-  try {
-    return securityChangesBetween(parseYamlOnly(before), parseYamlOnly(after));
-  } catch {
-    return [];
-  }
+export function securityNeedOf(before: string, after: string): SecurityNeed {
+  const now = settingsOf(after);
+  if (now === undefined) return { state: "unreadable", which: "after" };
+  const was = settingsOf(before);
+  if (was === undefined) return { state: "unreadable", which: "before" };
+  const escalations = escalationFor(was, now);
+  const paths = new Set([
+    ...securityChangesBetween(was, now),
+    ...escalations.filter((e) => e.needs === SPEC_SECURITY_PERMISSION).flatMap((e) => e.paths),
+  ]);
+  return paths.size === 0
+    ? { state: "none", escalations }
+    : { state: "needs", paths: [...paths], escalations };
 }
 
 /**
- * Refuse a spec change the caller may not make: one that touches a security surface or
- * raises spending needs the security edit permission, whatever name was typed. A 403
- * naming what is missing, before any preview asks for a typed name.
+ * {@link securityNeedOf} for a batch of edits: what the batch changes, and every security
+ * surface an edit points at, since an edit on one counts whatever it would change. A batch
+ * that does not apply to a readable spec is judged by where it points; the commit refuses it.
+ */
+export function securityNeedOfEdits(before: string, edits: readonly SpecEdit[]): SecurityNeed {
+  if (settingsOf(before) === undefined) return { state: "unreadable", which: "before" };
+  if (edits.some(unreadableEdit)) return { state: "unreadable", which: "after" };
+  const pointed = edits.flatMap((edit) => {
+    const path = segmentsOf(edit);
+    return surfaceFor(path) === undefined ? [] : [path.join(".")];
+  });
+  let need: SecurityNeed = { state: "none", escalations: [] };
+  try {
+    need = securityNeedOf(before, applySpecEdits(before, edits, { parse: parseYamlOnly }).yaml);
+  } catch {
+    // Not applied, so nothing but where it points is known.
+  }
+  if (need.state === "unreadable" || pointed.length === 0) return need;
+  const paths = [...new Set([...pointed, ...(need.state === "needs" ? need.paths : [])])];
+  return { state: "needs", paths, escalations: need.escalations };
+}
+
+/** What a need says when it is refused: the sentence, and the settings it is about. */
+function needWords(need: Exclude<SecurityNeed, { readonly state: "none" }>): {
+  readonly message: string;
+  readonly paths: readonly string[];
+} {
+  if (need.state === "needs") return { message: SECURITY_EDIT_REFUSAL, paths: need.paths };
+  return { message: unreadableWords(need.which), paths: [] };
+}
+
+/** Which of the two texts cannot be read, in words. */
+const unreadableWords = (which: "before" | "after"): string =>
+  which === "before" ? UNREADABLE_SPEC_REFUSAL : UNREADABLE_TEXT_REFUSAL;
+
+/** The confirmations a change asks for, as a preview lists them. */
+function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
+  if (need.state !== "unreadable") return need.escalations;
+  return [
+    {
+      needs: SPEC_SECURITY_PERMISSION,
+      reason: unreadableWords(need.which),
+      paths: [],
+    },
+  ];
+}
+
+/**
+ * Refuse a spec change the caller may not make: one that touches a security surface, raises
+ * spending or starts from a spec that cannot be read needs the security edit permission,
+ * whatever name was typed. A 403
+ * naming what is missing, before any preview asks for a typed name. Edits that make a spec
+ * nobody can read are 422 for everyone, and edits of one that cannot be read are 409 for who
+ * may replace it whole.
  *
  * First consumers: every spec write this manager makes (the editor, a patch, advice,
  * synthesized edits, the builders' connector writes).
@@ -687,15 +745,24 @@ export function requireSpecEditAuthority(
   before: string,
   edits: readonly SpecEdit[],
 ): void {
-  let target = "unknown";
-  try {
-    target = readSpecHeader(before).target ?? "unknown";
-  } catch {
-    // An unreadable header still has its security surfaces, which no target changes.
+  const need = securityNeedOfEdits(before, edits);
+  if (need.state === "unreadable" && need.which === "after") {
+    throw new HttpError(422, UNREADABLE_TEXT_REFUSAL, {
+      code: "edit_rejected",
+      issues: [UNREADABLE_TEXT_ISSUE],
+    });
   }
-  const paths = securityPathsOf(target, before, edits);
-  if (paths.length === 0) return;
-  requirePermission(ctx, SPEC_SECURITY_PERMISSION, { paths, message: SECURITY_EDIT_REFUSAL });
+  requireNeed(ctx, need);
+  if (need.state === "unreadable") {
+    throw new HttpError(409, UNREADABLE_SPEC_EDIT_REFUSAL, { code: "unreadable" });
+  }
+}
+
+/** Refuse a caller who may not make a change with this need. */
+function requireNeed(ctx: Pick<M3Context, "authorize">, need: SecurityNeed): void {
+  if (need.state === "none") return;
+  const words = needWords(need);
+  requirePermission(ctx, SPEC_SECURITY_PERMISSION, { paths: words.paths, message: words.message });
 }
 
 /**
@@ -709,22 +776,39 @@ export function requireSpecEditAuthority(
  * `{ refused }`, the typed envelope the editor renders beside the field.
  */
 export async function commitHomeEdits(
-  ctx: M3Context,
+  ctx: SpecWriteContext,
   file: SpecFileRead,
   edits: readonly SpecEdit[],
   opts: HomeCommitOptions,
 ): Promise<CommitSuccess | HomeCommitRefusal> {
+  return await commitHomeChange(ctx, file, { kind: "edits", edits }, opts);
+}
+
+/** {@link commitHomeEdits} for either form of change: edits, or the whole text. */
+async function commitHomeChange(
+  ctx: SpecWriteContext,
+  file: SpecFileRead,
+  change:
+    | { readonly kind: "edits"; readonly edits: readonly SpecEdit[] }
+    | { readonly kind: "text"; readonly text: string },
+  opts: HomeCommitOptions,
+): Promise<CommitSuccess | HomeCommitRefusal> {
+  const edits = change.kind === "edits" ? change.edits : [];
   const check = await checkSpec(ctx, file.text, "issues");
-  let securityRefusal: { readonly role: unknown; readonly paths: readonly string[] } | undefined;
+  let securityRefusal:
+    | { readonly role: unknown; readonly message: string; readonly paths: readonly string[] }
+    | undefined;
   /** The check of the text the validator refused, so the answer names who refused it. */
   let refusedBy: SchemaCheck | undefined;
   const committed = await commitSpec(
     { specPath: file.path },
-    { kind: "edits", edits, ...(opts.restrict ? { restrictToOptimizable: true } : {}) },
+    change.kind === "text"
+      ? change
+      : { ...change, ...(opts.restrict ? { restrictToOptimizable: true } : {}) },
     {
       expectedRev: opts.expectedRev,
       writer: opts.writer,
-      actor: { kind: "person", by: ctx.principal },
+      actor: { kind: "person", ...(ctx.principal !== undefined ? { by: ctx.principal } : {}) },
       confirm: { ...(opts.confirmName !== undefined ? { name: opts.confirmName } : {}) },
       // The harness's own schema decides; this manager's must not refuse a key it does not know.
       ...(check.source === "harness" ? { parse: parseYamlOnly } : {}),
@@ -738,28 +822,16 @@ export async function commitHomeEdits(
         // A hidden value's placeholder is never written, whoever sends it.
         const masked = placeholderRefusal(before, yamlText);
         if (masked !== undefined) return { ok: false, ...masked };
-        if (before !== undefined) {
-          // On the text this commit writes, inside the lock: a change on a security surface
-          // or a raise of spending needs the security edit permission, whatever the
-          // caller's preview said.
-          const needing = [
-            ...new Set([
-              ...securityChangesOf(before, yamlText),
-              ...escalationBetween(before, yamlText)
-                .filter((e) => e.needs === SPEC_SECURITY_PERMISSION)
-                .flatMap((e) => e.paths),
-            ]),
-          ];
-          if (needing.length > 0) {
-            const verdict = ctx.authorize(SPEC_SECURITY_PERMISSION);
-            if (!verdict.allow) {
-              securityRefusal = { role: verdict.role, paths: needing };
-              return {
-                ok: false,
-                reason: SECURITY_EDIT_REFUSAL,
-                paths: securityRefusal.paths,
-              };
-            }
+        // On the text this commit writes, inside the lock, whatever the caller's preview said.
+        const need = securityNeedOf(before ?? "", yamlText);
+        if (need.state === "unreadable" && need.which === "after") {
+          return { ok: false, reason: UNREADABLE_TEXT_REFUSAL, issues: [UNREADABLE_TEXT_ISSUE] };
+        }
+        if (need.state !== "none") {
+          const verdict = ctx.authorize(SPEC_SECURITY_PERMISSION);
+          if (!verdict.allow) {
+            securityRefusal = { role: verdict.role, ...needWords(need) };
+            return { ok: false, reason: securityRefusal.message, paths: securityRefusal.paths };
           }
         }
         if (check.source === "harness") {
@@ -780,7 +852,7 @@ export async function commitHomeEdits(
   );
   if (committed.ok) return committed;
   if (securityRefusal !== undefined) {
-    throw new HttpError(403, SECURITY_EDIT_REFUSAL, {
+    throw new HttpError(403, securityRefusal.message, {
       code: "forbidden",
       reason: "permission",
       needs: SPEC_SECURITY_PERMISSION,
@@ -789,15 +861,6 @@ export async function commitHomeEdits(
     });
   }
   return await homeCommitFailure(ctx, file, edits, committed, check, opts.restrict, refusedBy);
-}
-
-/** The confirmations the change from `before` to `after` would need, by its text. */
-function escalationBetween(before: string, after: string): ReturnType<typeof escalationFor> {
-  try {
-    return escalationFor(parseYamlOnly(before), parseYamlOnly(after));
-  } catch {
-    return [];
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +975,15 @@ export function maskedPlaceholderPaths(before: string | undefined, after: string
   return placeholderHits(before, after).map((hit) => hit.path);
 }
 
+/**
+ * The refusal rows of {@link maskedPlaceholderPaths}: each place, and what to do about it.
+ *
+ * First consumer: creating a harness, where there is no text before the first one.
+ */
+export function placeholderIssues(before: string | undefined, after: string): EditIssueRow[] {
+  return placeholderHits(before, after).map(placeholderIssue);
+}
+
 /** A path as the refusal names it: a segment holding placeholder text is not quoted. */
 function placeholderPathText(path: readonly string[]): string {
   return path
@@ -993,6 +1065,20 @@ export type EditIssueRow = {
   readonly code: string | null;
 };
 
+/** The one issue of a text that cannot be read: it is about no field. */
+const ENDLESS_SETTINGS_ISSUE: SpecIssueRow = {
+  path: [],
+  message:
+    "These settings refer to themselves, or are nested too deep to read. Replace the whole spec.",
+  code: "endless_settings",
+};
+
+const UNREADABLE_TEXT_ISSUE: EditIssueRow = {
+  path: [],
+  message: UNREADABLE_TEXT_REFUSAL,
+  code: "unreadable",
+};
+
 /** Whether a value a validator handed back is an issue row this module can name. */
 function isIssueLike(
   value: unknown,
@@ -1048,7 +1134,7 @@ export async function editedIssues(
 
 /** Map a refused commit onto Home's answers. Throws for the request-level ones. */
 async function homeCommitFailure(
-  ctx: M3Context,
+  ctx: SpecWriteContext,
   file: SpecFileRead,
   edits: readonly SpecEdit[],
   failure: CommitFailure,
@@ -1136,19 +1222,6 @@ async function homeCommitFailure(
     }
     case "unwritable":
       return { refused: refusal("not_writable", maskText(failure.reason), { rev: file.rev }) };
-  }
-}
-
-/** The confirmations a batch would need: a rename, a budget raise. Empty when it needs none. */
-export function escalationsFor(
-  before: string,
-  edits: readonly SpecEdit[],
-): ReturnType<typeof escalationFor> {
-  try {
-    const after = applySpecEdits(before, edits, { parse: parseYamlOnly }).yaml;
-    return escalationFor(parseYamlOnly(before), parseYamlOnly(after));
-  } catch {
-    return [];
   }
 }
 
@@ -1451,12 +1524,7 @@ type Split = { readonly auto: SpecTrustRow[]; readonly human: SpecTrustRow[] };
 function splitByTier(target: string, edits: readonly SpecEdit[], current: string): Split {
   const auto: SpecTrustRow[] = [];
   const human: SpecTrustRow[] = [];
-  let doc: unknown;
-  try {
-    doc = parseYamlOnly(current);
-  } catch {
-    doc = undefined;
-  }
+  const doc = settingsOf(current);
   for (const edit of edits) {
     const row = classifyPath(target, segmentsOf(edit));
     if (row.tier === "auto-tunable" && doc !== undefined) {
@@ -1509,6 +1577,14 @@ export function previewSpecEdits(
   opts: { readonly parse?: (yamlText: string) => Spec; readonly restrict?: boolean } = {},
 ): SpecPreview {
   if (edits.length === 0) return { ok: true, entries: [], diff: "", error: null, yaml: before };
+  if (unfoldsWithoutEnd(before)) {
+    const error = UNREADABLE_SPEC_EDIT_REFUSAL;
+    return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
+  }
+  if (edits.some(unreadableEdit)) {
+    const error = UNREADABLE_TEXT_REFUSAL;
+    return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
+  }
   try {
     const after = applySpecEdits(before, edits, {
       ...(opts.parse !== undefined ? { parse: opts.parse } : {}),
@@ -1577,7 +1653,7 @@ export async function previewHomeEdits(
  * revision the editor loaded, and records a version.
  */
 async function applyBatch(
-  ctx: M3Context,
+  ctx: SpecWriteContext,
   edits: readonly SpecEdit[],
   gated = true,
   writer: WriterId = "home.spec",
@@ -1591,6 +1667,10 @@ async function applyBatch(
   // Before ANY of the rest: the read this batch would be applied to has to
   // be the whole document.
   requireWholeSpec(file);
+  // Nothing below can start from a spec that cannot be read, so this answers.
+  if (edits.length > 0 && settingsOf(file.text) === undefined) {
+    requireSpecEditAuthority(ctx, file.text, edits);
+  }
   const check = await checkSpec(ctx, file.text, "issues");
   const readOnly = readOnlyOf(check, ctx);
   const { auto, human } = splitByTier(file.target, edits, file.text);
@@ -1638,7 +1718,7 @@ async function applyBatch(
         tiers: { autoTunable: auto, humanOwned: human },
       };
     }
-    const escalations = escalationsFor(file.text, edits);
+    const escalations = escalationsOf(securityNeedOfEdits(file.text, edits));
     const warning = escalations.map((e) => e.reason).join(" ");
     throw new HttpError(
       409,
@@ -1693,6 +1773,67 @@ async function applyBatch(
       (committed.wrote
         ? `written and recorded as version ${committed.registered ?? "(none)"}`
         : "the spec already says this — nothing was written"),
+  };
+}
+
+/**
+ * Apply the batch a request's body holds, as the editor's own save does. The versioned API's
+ * `specs.commit` writes edits through this.
+ */
+export async function commitSpecBatch(
+  ctx: SpecWriteContext,
+  writer: WriterId,
+): Promise<Record<string, unknown>> {
+  return await applyBatch(ctx, parseEdits(ctx.body), true, writer);
+}
+
+/**
+ * Replace the whole spec with `text`, through the same commit. Replacing everything always
+ * asks for the spec's name, typed: a text has no list of edits to weigh one by one.
+ */
+export async function commitSpecText(
+  ctx: SpecWriteContext,
+  text: string,
+  writer: WriterId,
+): Promise<Record<string, unknown>> {
+  const file = readSpecFile(ctx);
+  if (!file.present) {
+    return refusal("no_spec", `this harness has no ${SPEC_FILE} to replace`, {
+      verb: "crewhaus init",
+    });
+  }
+  requireWholeSpec(file);
+  await requireEditable(ctx, file.text);
+  const expectedRev = requireExpectedRev(ctx);
+  const need = securityNeedOf(file.text, text);
+  if (need.state === "unreadable" && need.which === "after") {
+    return refusal("edit_rejected", UNREADABLE_TEXT_REFUSAL, {
+      specName: file.specName,
+      issues: [UNREADABLE_TEXT_ISSUE],
+      rev: file.rev,
+      hash: file.hash,
+    });
+  }
+  // Before a name is asked for, as for a batch of edits; the commit asks again on its text.
+  requireNeed(ctx, need);
+  requireTypedConfirm(ctx.body, file.specName);
+  const committed = await commitHomeChange(
+    ctx,
+    file,
+    { kind: "text", text },
+    {
+      writer,
+      expectedRev,
+      restrict: false,
+      confirmName: String(ctx.body["confirmName"]),
+    },
+  );
+  if ("refused" in committed) return committed.refused;
+  return {
+    ok: true,
+    wrote: committed.wrote,
+    rev: committed.rev,
+    registered: committed.registered ?? null,
   };
 }
 
@@ -1857,7 +1998,8 @@ export const specDiff: M3Handler = async (ctx) => {
   const readOnly = readOnlyOf(check, ctx);
   const { auto, human } = splitByTier(file.target, edits, file.text);
   const preview = await previewHomeEdits(ctx, file.text, edits, check);
-  const escalations = escalationsFor(file.text, edits);
+  const need = securityNeedOfEdits(file.text, edits);
+  const escalations = escalationsOf(need);
   // A refused preview names the edited text's issues, so the editor can put each beside its field.
   const refused = preview.ok
     ? null
@@ -2514,8 +2656,25 @@ function maskDraftEdit(raw: unknown): unknown {
  * tree) and the diff it would make on top of the spec as it is now. An id
  * that is not a draft id, or names no draft, is a 404.
  */
-export const specDraft: M3Handler = async (ctx) => {
-  const id = ctx.params["draft"] ?? "";
+export const specDraft: M3Handler = async (ctx) => ({
+  ...base(true, null, null),
+  ...(await specDraftView(ctx, ctx.params["draft"] ?? "")),
+});
+
+/** A kept draft and the diff it would make now. `specs.drafts.get` answers the same fields. */
+export async function specDraftView(
+  ctx: Pick<M3Context, "entry" | "harnessDir" | "adopted" | "contain" | "env">,
+  id: string,
+): Promise<{
+  readonly draftId: string;
+  readonly at: string | null;
+  readonly writer: string | null;
+  readonly baseRev: string | null;
+  readonly currentRev: string;
+  readonly yaml: string | null;
+  readonly edits: unknown;
+  readonly diff: string;
+}> {
   if (!DRAFT_ID_RE.test(id)) throw new HttpError(404, "no such draft");
   try {
     // Per file, through the dispatcher's closure: a draft is read only from inside the harness.
@@ -2547,7 +2706,6 @@ export const specDraft: M3Handler = async (ctx) => {
     diff = preview.ok ? preview.diff : (preview.error ?? "");
   }
   return {
-    ...base(true, null, null),
     draftId: id,
     at: typeof draft.at === "string" ? draft.at : null,
     writer: typeof draft.writer === "string" ? draft.writer : null,
@@ -2557,4 +2715,4 @@ export const specDraft: M3Handler = async (ctx) => {
     edits,
     diff,
   };
-};
+}

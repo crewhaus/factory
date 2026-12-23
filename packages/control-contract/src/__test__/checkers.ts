@@ -197,6 +197,10 @@ export function walkFieldNames(
     for (const option of inner.options as z.ZodTypeAny[]) walkFieldNames(option, visit, path);
     return;
   }
+  if (inner instanceof z.ZodTuple) {
+    for (const item of inner.items as z.ZodTypeAny[]) walkFieldNames(item, visit, `${path}[]`);
+    return;
+  }
   if (
     inner instanceof z.ZodString ||
     inner instanceof z.ZodNumber ||
@@ -205,6 +209,7 @@ export function walkFieldNames(
     inner instanceof z.ZodEnum ||
     inner instanceof z.ZodUnknown ||
     inner instanceof z.ZodUndefined ||
+    inner instanceof z.ZodNull ||
     inner instanceof z.ZodAny
   ) {
     return;
@@ -416,7 +421,8 @@ export function checkOperations(rows: readonly OperationRow[], env: OperationEnv
         if (JSON.stringify(kind.cliTwin) !== JSON.stringify(row.cliTwin)) {
           problems.push(`${id}: kind twin differs`);
         }
-        if (kind.effect === "external" && row.idempotency !== "required") {
+        // A service retries on its own, so it always names the request it repeats.
+        if (kind.effect === "external" && !row.idempotency.startsWith("required")) {
           problems.push(`${id}: an external effect does not require idempotency`);
         }
       }

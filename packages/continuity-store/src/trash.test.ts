@@ -2,7 +2,16 @@
  * §2.6 clearing: trash + undo, never hard-delete.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,8 +19,11 @@ import {
   listTrash,
   moveToTrash,
   parseTrashTimestamp,
+  planRestore,
   purgeTrash,
+  restoreBlockedBy,
   restoreFromTrash,
+  restoredBy,
 } from "./trash";
 
 let tmp: string; // stands in for the .crewhaus dir
@@ -129,6 +141,191 @@ describe("listTrash + restoreFromTrash", () => {
 
   test("listTrash on a store with no trash returns []", async () => {
     expect(await listTrash(tmp)).toEqual([]);
+  });
+});
+
+describe("what goes back, and where", () => {
+  const TS = "2026-07-13T19-04-12";
+  let outside: string;
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "continuity-elsewhere-"));
+  });
+  afterEach(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  const reasonOf = async (): Promise<string> => {
+    const planned = await planRestore(TS, tmp).then(
+      () => "planned",
+      (err: TrashError) => err.reason,
+    );
+    const restored = await restoreFromTrash(TS, tmp).then(
+      () => "restored",
+      (err: TrashError) => err.reason,
+    );
+    expect([planned, restored]).toEqual([planned, planned]);
+    return planned;
+  };
+  const snapshotIn = (root: string, rel: string, content = "x"): string => {
+    const file = join(root, TS, rel);
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, content);
+    return file;
+  };
+
+  test("a trash that is a link is no trash: nothing is listed, restored or moved to it", async () => {
+    const kept = snapshotIn(outside, "state/bot/focus.md");
+    symlinkSync(outside, join(tmp, "trash"));
+    expect(await listTrash(tmp)).toEqual([]);
+    expect(await reasonOf()).toBe("unknown");
+    expect(existsSync(kept)).toBe(true);
+    const goals = seed("state/bot/goals.yaml", "goals");
+    await expect(moveToTrash([goals], tmp, { now: fixedNow })).rejects.toThrow(TrashError);
+    expect(existsSync(goals)).toBe(true);
+  });
+
+  test("a snapshot that is a link is none", async () => {
+    const kept = snapshotIn(outside, "state/bot/focus.md");
+    mkdirSync(join(tmp, "trash"));
+    symlinkSync(join(outside, TS), join(tmp, "trash", TS));
+    expect(await listTrash(tmp)).toEqual([]);
+    expect(await reasonOf()).toBe("unknown");
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  test("only working memory goes back, and a snapshot goes back whole or not at all", async () => {
+    const focus = snapshotIn(join(tmp, "trash"), "state/bot/focus.md");
+    for (const rel of [
+      "run/control/standing-rules.jsonl",
+      "settings.json",
+      "state/loose.md",
+      "memories/bot/facts.jsonl",
+    ]) {
+      const other = snapshotIn(join(tmp, "trash"), rel);
+      expect([rel, await reasonOf()]).toEqual([rel, "unsafe"]);
+      expect([rel, existsSync(join(tmp, rel)), existsSync(focus)]).toEqual([rel, false, true]);
+      rmSync(other);
+    }
+    expect((await restoreFromTrash(TS, tmp)).restored).toEqual(["state/bot/focus.md"]);
+  });
+
+  test("a link in a snapshot, or on the way to a file's place, refuses the restore", async () => {
+    const focus = snapshotIn(join(tmp, "trash"), "state/bot/focus.md");
+    const link = join(focus, "..", "goals.yaml");
+    symlinkSync(join(outside, "goals.yaml"), link);
+    expect(await reasonOf()).toBe("unsafe");
+    rmSync(link);
+    mkdirSync(join(tmp, "state"), { recursive: true });
+    symlinkSync(outside, join(tmp, "state", "bot"));
+    expect(await reasonOf()).toBe("unsafe");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(existsSync(focus)).toBe(true);
+  });
+
+  test("a link that leads nowhere is something in its place", async () => {
+    snapshotIn(join(tmp, "trash"), "state/bot/focus.md");
+    mkdirSync(join(tmp, "state", "bot"), { recursive: true });
+    symlinkSync(join(outside, "gone"), join(tmp, "state", "bot", "focus.md"));
+    expect(await reasonOf()).toBe("occupied");
+  });
+});
+
+describe("what is cleared can be put back", () => {
+  const TS = "2026-07-13T19-04-12";
+  let outside: string;
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "continuity-elsewhere-"));
+  });
+  afterEach(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  test("nothing behind a link, and no link, is moved: not even what was asked for before it", async () => {
+    const focus = seed("state/bot/focus.md", "focus");
+    const plans = join(tmp, "state/bot/plans");
+    mkdirSync(plans);
+    writeFileSync(join(outside, "plan-0001-x.md"), "theirs");
+    symlinkSync(join(outside, "plan-0001-x.md"), join(plans, "plan-0001-x.md"));
+    await expect(moveToTrash([focus, plans], tmp, { now: fixedNow })).rejects.toThrow(TrashError);
+    expect([existsSync(focus), existsSync(join(tmp, "trash"))]).toEqual([true, false]);
+    rmSync(join(tmp, "state"), { recursive: true });
+
+    // The whole of working memory kept somewhere else.
+    mkdirSync(join(outside, "bot"));
+    writeFileSync(join(outside, "bot", "focus.md"), "kept");
+    symlinkSync(outside, join(tmp, "state"));
+    await expect(moveToTrash([focus], tmp, { now: fixedNow })).rejects.toThrow(/folder of its own/);
+    expect(readFileSync(join(outside, "bot", "focus.md"), "utf8")).toBe("kept");
+    expect(existsSync(join(tmp, "trash"))).toBe(false);
+  });
+
+  test("what an operating system leaves in a folder neither goes back nor stands in the way", async () => {
+    const focus = seed("state/bot/focus.md", "focus");
+    const { ts } = await moveToTrash([focus], tmp, { now: fixedNow });
+    for (const rel of [".DS_Store", "state/.DS_Store", "state/bot/._focus.md", "Thumbs.db"]) {
+      seed(join("trash", ts, rel), "x");
+    }
+    expect((await listTrash(tmp))[0]?.files).toEqual(["state/bot/focus.md"]);
+    expect(await restoreBlockedBy(ts, tmp)).toBeUndefined();
+    expect((await restoreFromTrash(ts, tmp)).restored).toEqual(["state/bot/focus.md"]);
+    expect(existsSync(join(tmp, ".DS_Store"))).toBe(false);
+    expect(readdirSync(join(tmp, "trash"))).toEqual([]);
+  });
+
+  test("a list learns what the restore would say, and what is in its way", async () => {
+    const paths = ["state/bot/focus.md", "state/bot/goals.yaml"];
+    const { ts } = await moveToTrash(
+      paths.map((rel) => seed(rel, "x")),
+      tmp,
+      { now: fixedNow },
+    );
+    expect(await restoreBlockedBy(ts, tmp)).toBeUndefined();
+    for (const rel of paths) seed(rel, "newer");
+    expect(await restoreBlockedBy(ts, tmp)).toMatchObject({ reason: "occupied", paths });
+    for (const rel of paths) rmSync(join(tmp, rel));
+    seed(join("trash", ts, "notes.txt"), "x");
+    expect(await restoreBlockedBy(ts, tmp)).toMatchObject({
+      reason: "unsafe",
+      paths: ["notes.txt"],
+    });
+    expect(await restoreBlockedBy("2020-01-01T00-00-00", tmp)).toMatchObject({ reason: "unknown" });
+  });
+
+  test("a restore is known by its command; a purge, or a restore by nobody, is not one", async () => {
+    const cleared = async () =>
+      (await moveToTrash([seed("state/bot/focus.md", "SECRETFOCUS")], tmp, { now: fixedNow })).ts;
+    expect(await restoredBy("cmd_one", tmp)).toBe(false);
+    await purgeTrash(tmp, { olderThanMs: 0, now: () => new Date("2027-01-01T00:00:00Z") });
+    expect(await restoredBy("cmd_one", tmp)).toBe(false);
+    await restoreFromTrash(await cleared(), tmp);
+    expect(await restoredBy("cmd_one", tmp)).toBe(false);
+    await restoreFromTrash(await cleared(), tmp, { cmd: "cmd_one", now: fixedNow });
+    expect([await restoredBy("cmd_one", tmp), await restoredBy("cmd_two", tmp)]).toEqual([
+      true,
+      false,
+    ]);
+    const record = readFileSync(join(tmp, "trash", "restored.jsonl"), "utf8");
+    expect(JSON.parse(record)).toEqual({
+      v: 1,
+      at: fixedNow().toISOString(),
+      snapshot: TS,
+      cmd: "cmd_one",
+    });
+    expect(await listTrash(tmp)).toEqual([]);
+
+    // A link where the record goes is neither written through nor read.
+    const theirs = join(outside, "theirs.jsonl");
+    writeFileSync(theirs, '{"cmd":"cmd_three"}\n');
+    rmSync(join(tmp, "trash", "restored.jsonl"));
+    symlinkSync(theirs, join(tmp, "trash", "restored.jsonl"));
+    rmSync(join(tmp, "state"), { recursive: true });
+    await restoreFromTrash(await cleared(), tmp, { cmd: "cmd_four", now: fixedNow });
+    expect(existsSync(join(tmp, "state", "bot", "focus.md"))).toBe(true);
+    expect(readFileSync(theirs, "utf8")).toBe('{"cmd":"cmd_three"}\n');
+    expect([await restoredBy("cmd_three", tmp), await restoredBy("cmd_four", tmp)]).toEqual([
+      false,
+      false,
+    ]);
   });
 });
 

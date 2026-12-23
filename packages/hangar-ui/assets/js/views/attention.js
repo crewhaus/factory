@@ -53,6 +53,7 @@ import {
   runSideAct,
   sendChoice,
   sideActs,
+  sideLines,
   verdictOf,
 } from "./attention-acts.js";
 
@@ -121,6 +122,7 @@ export const ATTENTION_TEXT = Object.freeze({
   "quality-adoption.pending": () => "A change is ready to adopt",
   "decision.pending": (p) => {
     const kind = word(p.decisionKind, "other");
+    if (kind === "agreement-approval") return "What a new harness may do needs its owner";
     return kind === "other" ? "A decision is waiting" : `A ${kind} decision is waiting`;
   },
   "checkpoint.waiting": (p) =>
@@ -197,6 +199,11 @@ export const ATTENTION_TEXT = Object.freeze({
   "delegation-alert.suspended": (p) =>
     `A merge rule is paused: ${SUSPEND_WORDS[p.reason] ?? "something it depends on changed"}.`,
   "delegation-alert.ending": (p) => `A merge rule ends on ${word(p.date, "a date soon")}.`,
+  "source-conflict.knowledge": () => "Two things this harness knows disagree",
+  "source-conflict.dated-sources": () => "Two project sources disagree, and one is newer",
+  "why.sources-disagree": () => "They come from different places, so a person says which holds.",
+  "why.newer-source-disagrees": (p) =>
+    `The older one is from ${word(p.older, "an earlier date")}, the newer from ${word(p.newer, "a later one")}.`,
   "recommend.refused-before": () => "Refused before: the same request was refused recently.",
   "budget.raise-spec": () => "Raise the limit in the spec",
   "budget.raise-period": () => "Raise this period's limit",
@@ -468,6 +475,7 @@ export const KIND_WORDS = Object.freeze({
   "authority-proposal": "Agreement suggestions",
   "merge-ready": "Pull requests to merge",
   "delegation-alert": "Delegation alerts",
+  "source-conflict": "Things it knows that disagree",
 });
 
 /** The old `?type=` addresses, as the kind each became. */
@@ -1076,7 +1084,12 @@ async function drawInbox(host, view, ctx, redraw, over) {
     choose: async (item, model, opener) => {
       const act = actContext(item, opener);
       const onDone = (done, stale) => act.onDone(done, stale, doneWords(model.id));
-      if (asksFirst(model)) confirmChoice(item, model, { ...act, onDone });
+      if (item.kind === "source-conflict" && asksFirst(model)) {
+        // What the two sides say is read now, from the harness: the list never holds it.
+        const full = await call("attention.get", { params: { ref: String(item.ref) } });
+        if (ctx.signal?.aborted) return;
+        confirmChoice(item, model, { ...act, onDone, says: full.ok ? sideLines(full.body) : [] });
+      } else if (asksFirst(model)) confirmChoice(item, model, { ...act, onDone });
       else onDone(await sendChoice(item, model, act), false);
     },
     side: (item, id, opener) => void runSideAct(id, item, actContext(item, opener)),

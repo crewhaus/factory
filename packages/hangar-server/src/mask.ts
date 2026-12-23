@@ -41,6 +41,23 @@ import { hasLineBreak, replaceQueryPairs } from "./linear-mask";
 export type TextScrubber = (text: string) => string;
 
 /**
+ * What value-shape masking leaves behind (`MASKED_TOKEN` in
+ * `@crewhaus/spec-patch`, which does not re-export it).
+ *
+ * It matters on the WRITE side: every text this server serves has been
+ * through `maskText`, so text that came from a console editor may carry a
+ * mark where a real span used to be. Persisting it replaces what it hid.
+ */
+export const MASK_MARK = "***";
+
+/** How many mask marks a document carries. Comparing the incoming count with
+ *  the stored one is what separates "the operator wrote three asterisks" from
+ *  "the masked view is being written back". */
+export function countMaskMarks(text: string): number {
+  return text.split(MASK_MARK).length - 1;
+}
+
+/**
  * Mask a JSON tree: values under credential-naming keys are replaced
  * wholesale; every other string is scrubbed (when a scrubber is supplied) and
  * then token-shape masked. Arrays/objects are walked; non-string scalars pass

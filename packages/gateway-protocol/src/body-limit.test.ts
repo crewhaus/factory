@@ -5,6 +5,7 @@ import {
   WEBHOOK_MAX_BYTES_ENV,
   WEBHOOK_MAX_BYTES_FLOOR,
   readRequestBodyCapped,
+  readRequestBytesCapped,
   resolveWebhookBodyLimit,
 } from "./body-limit";
 
@@ -98,6 +99,28 @@ describe("readRequestBodyCapped", () => {
     const read = await readRequestBodyCapped(post("x".repeat(100)), 100);
     expect(read.ok).toBe(true);
     expect(read.bytesRead).toBe(100);
+  });
+
+  test("a file's bytes come back as they were sent, however they were cut up", async () => {
+    const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const { stream } = streamOf([bytes.slice(0, 100), bytes.slice(100, 101), bytes.slice(101)]);
+    const read = await readRequestBytesCapped(post(stream), 256);
+    expect(read.ok && [...read.bytes]).toEqual([...bytes]);
+    const none = await readRequestBytesCapped(new Request("http://h.test/", { method: "POST" }), 8);
+    expect(none.ok && none.bytes.byteLength).toBe(0);
+  });
+
+  test("a file is held to the same limit, declared or counted", async () => {
+    const declared = streamOf([new Uint8Array(8)]);
+    const early = await readRequestBytesCapped(
+      post(declared.stream, { "content-length": "24" }),
+      16,
+    );
+    expect(!early.ok && [early.reason, early.bytesRead]).toEqual(["declared_too_large", 0]);
+    const counted = streamOf(Array.from({ length: 100 }, () => new Uint8Array(10)));
+    const late = await readRequestBytesCapped(post(counted.stream), 35);
+    expect(!late.ok && [late.reason, late.bytesRead]).toEqual(["too_large", 40]);
+    expect(counted.counter.cancelled).toBe(true);
   });
 
   test("a declared length over the limit is 413 before anything is read", async () => {

@@ -51,9 +51,30 @@ export async function renderOnboarding(root, opts = {}) {
       }),
     ]),
   );
+  const create = createCard(view);
+  if (create !== null) root.appendChild(create);
   root.appendChild(scanRootCard(view, twins, reload));
   root.appendChild(demoCard(view, twins, reload));
   root.appendChild(manualCard(twins, reload));
+}
+
+/** Where a new harness is made, when the server says this caller may make one. */
+export function createLink(view) {
+  const href = view?.create?.href;
+  return typeof href === "string" && href.startsWith("#/") ? href : null;
+}
+
+function createCard(view) {
+  const href = createLink(view);
+  if (href === null) return null;
+  return el("section", { class: "card" }, [
+    el("h3", { class: "card-title", text: "Make your first harness" }),
+    el("p", {
+      class: "muted",
+      text: "Say what you want help with, and answer a few questions.",
+    }),
+    el("a", { class: "btn btn-primary", href, text: "New harness" }),
+  ]);
 }
 
 function scanRootCard(view, twins, reload) {

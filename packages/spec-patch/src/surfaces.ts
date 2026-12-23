@@ -287,6 +287,82 @@ export function surfaceFor(segments: readonly string[]): SecuritySurface | undef
   return SECURITY_SURFACES.find((surface) => surfaceMatches(surface, segments));
 }
 
+const isContainer = (value: unknown): value is Record<string, unknown> | unknown[] =>
+  typeof value === "object" && value !== null;
+
+/** A container's entries, a list's indexes as their own segments. */
+function entriesOf(value: Record<string, unknown> | unknown[]): Array<[string, unknown]> {
+  return Array.isArray(value)
+    ? value.map((item, index): [string, unknown] => [String(index), item])
+    : Object.entries(value);
+}
+
+/** How many settings a spec may hold, counted once for every place an alias puts them. */
+export const MAX_SETTINGS = 200_000;
+/** How deep a spec's settings may be nested. */
+export const MAX_SETTINGS_DEPTH = 64;
+
+/**
+ * Whether a parsed spec is small enough to compare setting by setting: a few bytes of YAML
+ * can hold itself, or name one block so often that it unfolds without end.
+ *
+ * First consumers: {@link securityChangesBetween}, Home's spec editor, and the record of what
+ * a proposed change touches.
+ */
+export function isBoundedTree(tree: unknown): boolean {
+  const stack: { readonly node: unknown; readonly depth: number }[] = [{ node: tree, depth: 0 }];
+  let seen = 0;
+  for (let at = stack.pop(); at !== undefined; at = stack.pop()) {
+    seen += 1;
+    if (!isContainer(at.node)) continue;
+    const inner = Object.values(at.node);
+    if (at.depth >= MAX_SETTINGS_DEPTH && inner.length > 0) return false;
+    if (seen + stack.length + inner.length > MAX_SETTINGS) return false;
+    for (const node of inner) stack.push({ node, depth: at.depth + 1 });
+  }
+  return true;
+}
+
+/** Said of a spec {@link isBoundedTree} refuses. */
+export const UNBOUNDED_SPEC = "the spec is nested too deep, or too large, to read";
+
+/**
+ * Every place two parsed specs differ that a security surface covers, as dotted paths.
+ * Where a value is added, removed or replaced by one of another shape, every path inside
+ * it counts, and the place itself (a whole step, node or role is a surface of its own).
+ * Throws for a spec {@link isBoundedTree} refuses, so it is never taken for one unchanged.
+ *
+ * First consumers: Home's spec editor, which asks for the security edit permission, and the
+ * creation engine, which holds a creator's choice until an owner approves it.
+ */
+export function securityChangesBetween(before: unknown, after: unknown): string[] {
+  if (!isBoundedTree(before) || !isBoundedTree(after)) throw new Error(UNBOUNDED_SPEC);
+  const found = new Set<string>();
+  const mark = (path: readonly string[]): void => {
+    if (path.length > 0 && surfaceFor(path) !== undefined) found.add(path.join("."));
+  };
+  const markAll = (value: unknown, path: readonly string[]): void => {
+    mark(path);
+    if (isContainer(value)) {
+      for (const [key, inner] of entriesOf(value)) markAll(inner, [...path, key]);
+    }
+  };
+  const walk = (a: unknown, b: unknown, path: readonly string[]): void => {
+    if (Object.is(a, b)) return;
+    if (isContainer(a) && isContainer(b) && Array.isArray(a) === Array.isArray(b)) {
+      const keys = new Set([...entriesOf(a).map(([k]) => k), ...entriesOf(b).map(([k]) => k)]);
+      const at = (value: Record<string, unknown> | unknown[], key: string): unknown =>
+        Array.isArray(value) ? value[Number(key)] : value[key];
+      for (const key of keys) walk(at(a, key), at(b, key), [...path, key]);
+      return;
+    }
+    markAll(a, path);
+    markAll(b, path);
+  };
+  walk(before, after, []);
+  return [...found];
+}
+
 // ---------------------------------------------------------------------------
 // escalations: the changes that need the owner's typed confirmation
 // ---------------------------------------------------------------------------

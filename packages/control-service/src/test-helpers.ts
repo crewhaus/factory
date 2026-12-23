@@ -8,6 +8,8 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -35,6 +37,12 @@ export function tempDir(name = "control-service-"): string {
 
 export function removeTempDirs(): void {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
+}
+
+/** Remove a link to a folder and nothing it leads to. Windows removes one with rmdir. */
+export function removeFolderLink(link: string): void {
+  if (process.platform === "win32") rmdirSync(link);
+  else unlinkSync(link);
 }
 
 export const HOST = hostname();
@@ -133,6 +141,8 @@ export function rig(
     readonly approvers?: (harnessDir: string) => ApproverRead;
     readonly audit?: AuditSinkFor;
     readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
+    readonly agreements?: ControlDeps["agreements"];
+    readonly observeExternal?: ControlDeps["observeExternal"];
   } = {},
 ): Rig {
   const hangarRoot = options.hangarRoot ?? tempDir("control-service-home-");
@@ -162,6 +172,10 @@ export function rig(
       ...(options.audit !== undefined ? { audit: options.audit } : {}),
       ...(options.registeredHarnesses !== undefined
         ? { registeredHarnesses: options.registeredHarnesses }
+        : {}),
+      ...(options.agreements !== undefined ? { agreements: options.agreements } : {}),
+      ...(options.observeExternal !== undefined
+        ? { observeExternal: options.observeExternal }
         : {}),
     },
     {

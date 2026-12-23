@@ -36,6 +36,7 @@ import {
   metricsOf,
   readAdvisorSnapshot,
   readAuthoritySnapshot,
+  readConflictSnapshot,
   windowMs,
 } from "@crewhaus/attention";
 import { classReached } from "@crewhaus/attention/act";
@@ -53,6 +54,7 @@ import { type Projection, mergeItemOf, readModel } from "@crewhaus/control-servi
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
+import { conflictTextOf } from "../knowledge-conflicts";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
@@ -83,6 +85,8 @@ function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
     envVars: (d) => HOME_FACTS.envVars(d),
     envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
     authoritySnapshot: (d) => (d === dir ? readAuthoritySnapshot(hangarRoot, hrn) : undefined),
+    // What it knows that disagrees, which the `knowledge-conflicts` sweep keeps the same way.
+    knowledgeConflicts: (d) => (d === dir ? readConflictSnapshot(hangarRoot, hrn) : undefined),
     // A merge decision's pull request and repository, from the harness's own records.
     mergeItem: (d, ref) => {
       if (d !== dir) return undefined;
@@ -345,9 +349,24 @@ async function findItem(
   return dir === undefined ? { item } : { item, dir };
 }
 
+/**
+ * An item that names two things a harness knows, with what they are about and what each says,
+ * read from its stores now: only here, for one item, and only for a reader of the content.
+ */
+async function withSides(ctx: V1Context, item: AttentionItem, dir: string): Promise<AttentionItem> {
+  if (item.kind !== "source-conflict" || item.harness === undefined) return item;
+  if (!ctx.access.canReadContent(item.harness)) return { ...item, bodyWithheld: true };
+  const harness = { id: item.harness, dir };
+  const found = await conflictTextOf(harness, item.evidenceRev, ctx.deps.now);
+  return found === undefined
+    ? item
+    : { ...item, body: { about: found.about, a: found.a, b: found.b } };
+}
+
 const get: V1Handler = async (ctx) => {
   const { item, dir } = await findItem(ctx, ctx.params["ref"] ?? "");
-  return { status: 200, body: item, ...(dir !== undefined ? { scrubDir: dir } : {}) };
+  if (dir === undefined) return { status: 200, body: item };
+  return { status: 200, body: await withSides(ctx, item, dir), scrubDir: dir };
 };
 
 const metrics: V1Handler = async (ctx) => {

@@ -805,6 +805,7 @@ describe("vocabulary", () => {
       "policy-changed",
       "other",
       "revision-changed",
+      "not-applied",
       "run-cancelled",
       "retired",
       "re-asked",

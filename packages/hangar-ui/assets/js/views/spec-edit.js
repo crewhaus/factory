@@ -233,7 +233,9 @@ export function draftOf(edits, concealedAt) {
   const hides = typeof concealedAt === "function" ? concealedAt : () => true;
   const hideIn = (value, segments, depth) => {
     if (hides(segments)) return REDACTED;
-    if (depth > 64 || typeof value !== "object" || value === null) return value;
+    if (typeof value !== "object" || value === null) return value;
+    // Deeper than the walk goes, nothing is known about what a key holds: hide it.
+    if (depth > 64) return REDACTED;
     if (Array.isArray(value)) {
       return value.map((item, i) => hideIn(item, [...segments, String(i)], depth + 1));
     }
@@ -254,6 +256,24 @@ export function draftOf(edits, concealedAt) {
     return { ...edit, value: hideIn(edit.value, path, 0) };
   };
   return JSON.stringify(Array.isArray(edits) ? edits.map(one) : one(edits), null, 2);
+}
+
+/**
+ * The draft a conflict keeps of its own: `draftOf` for edits of one value each on a path
+ * the form named, else `null`, and the conflict view reads the server's masked draft
+ * instead. A value that is an object or a list, or a path a person typed, can hold a
+ * setting the form does not know to hide, so a draft never holds a hidden value.
+ */
+export function conflictDraft(edits, concealedAt, { typedPath = false } = {}) {
+  const list = Array.isArray(edits) ? edits : [edits];
+  const structured = list.some(
+    (edit) =>
+      typeof edit === "object" &&
+      edit !== null &&
+      typeof edit.value === "object" &&
+      edit.value !== null,
+  );
+  return typedPath || structured ? null : draftOf(edits, concealedAt);
 }
 
 /**
@@ -856,7 +876,7 @@ export function settingsCard(ctx, body, trust, live, reload) {
       }
       const conflict = {
         opener,
-        draft: draftOf(edit, concealedAt),
+        draft: conflictDraft(edit, concealedAt),
         retry: (rev) => api.specPatch({ id: ctx.id }, { edit, expectedRev: rev }),
         reload: useDisk,
         done: saved,
@@ -1391,7 +1411,19 @@ async function reviewAndApply(
  */
 async function applyEdits(
   ctx,
-  { edits, confirmName, expectedRev, label, okMessage, opener, form, concealedAt, reload, done },
+  {
+    edits,
+    confirmName,
+    expectedRev,
+    label,
+    okMessage,
+    opener,
+    form,
+    concealedAt,
+    reload,
+    done,
+    typedPath = false,
+  },
 ) {
   const typed = typeof confirmName === "string";
   const wrote = await api.specEdit(
@@ -1404,7 +1436,7 @@ async function applyEdits(
     return wrote;
   }
   const conflict = {
-    draft: draftOf(edits, concealedAt),
+    draft: conflictDraft(edits, concealedAt, { typedPath }),
     // The re-read goes back to the control that wrote, never to the page.
     reload: () => reload(focusOf(opener)),
     done,
@@ -1580,6 +1612,8 @@ function valueDialog(
     const apply = async (extra) => {
       const wrote = await applyEdits(ctx, {
         edits: batch.edits,
+        // A value typed into the JSON pane: the conflict keeps the server's masked draft.
+        typedPath: true,
         ...(typeof extra.confirmName === "string" ? { confirmName: extra.confirmName } : {}),
         expectedRev: previewRev,
         label: target,

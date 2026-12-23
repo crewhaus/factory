@@ -60,8 +60,9 @@
  *                 Exactly these paths delete: compaction (which archives
  *                 every line it drops first), the trash purge, the retention
  *                 sweep, and the one erasure door (data marked personal, or
- *                 everything about one person). Hangar ships no other
- *                 affordance that unlinks a memory file.
+ *                 everything about one person), which the versioned API's
+ *                 `knowledge.erase` opens too, its dry run first. Hangar
+ *                 ships no other affordance that unlinks a memory file.
  *   wiki        → writes carry `expectedVersion`; a `stale_article_version`
  *                 refusal is a FIRST-CLASS state (re-read, show the diff,
  *                 offer retry), identical for the local and Thredz backends.
@@ -107,7 +108,7 @@
  * never applying it. Apply is always a separate, explicit gesture that goes
  * back through the spec write path above.
  */
-import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-registry";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
 import type { PortChecker } from "@crewhaus/preflight";
 import { type CallerVerdict, TAB_ONLY_MESSAGE, permissionMessage } from "./access";
@@ -211,6 +212,8 @@ export type M3Context = {
   readonly hangarRoot?: string;
   /** Where installed plugins live. */
   readonly pluginsDir?: string;
+  /** The registry a new harness is entered in. A handler reads harnesses through `harnesses`. */
+  readonly registry?: Pick<HangarRegistry, "get" | "upsert">;
 };
 
 /** A route body. Return a plain value (masked + JSON-encoded for you) or a

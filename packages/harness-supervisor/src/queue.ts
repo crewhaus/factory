@@ -33,6 +33,7 @@
  */
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { isId } from "@crewhaus/control-contract";
 import { type Clock, systemClock } from "./types";
 
 /** Job kinds that only read. Everything else takes the harness mutex. */
@@ -53,8 +54,12 @@ export type JobState = "pending" | "running" | "done" | "failed" | "cancelled" |
 
 export type JobRecord = {
   readonly jobId: string;
-  /** Absolute harness dir the job runs against. */
-  readonly harnessDir: string;
+  /** What the job works on: a harness, or Home's own records. Absent reads `harness`. */
+  readonly scope?: "harness" | "workspace";
+  /** Absolute harness dir the job runs against. A workspace job has none. */
+  readonly harnessDir?: string;
+  /** The creation session (`crs_…`) a workspace job works in. A harness job has none. */
+  readonly crs?: string;
   /** Registry id, when the caller has one (pointer only — the record of
    *  record stays in the harness). */
   readonly harnessId?: string;
@@ -86,8 +91,52 @@ export type JobRecord = {
   readonly decider?: "maintainer" | "owner";
 };
 
+/** A job that runs against one harness. */
+export type HarnessJob = JobRecord & { readonly harnessDir: string };
+/** A job that works in one creation session under Home's root. */
+export type WorkspaceJob = JobRecord & { readonly scope: "workspace"; readonly crs: string };
+
+/** Whether a job works in a creation session rather than in a harness. */
+export function isWorkspaceJob(job: JobRecord): job is WorkspaceJob {
+  return job.scope === "workspace" && job.crs !== undefined;
+}
+
+/**
+ * Why a job row is not one, or `undefined` when it is: a harness row says where it runs (the
+ * empty directory is the server's own) and names no session; a workspace row names its
+ * session and no directory.
+ */
+export function jobRowProblem(
+  row: Pick<JobRecord, "scope" | "harnessDir" | "crs">,
+): string | undefined {
+  if (row.scope === "workspace") {
+    if (!isId("crs", row.crs)) {
+      return "a workspace job names its creation session";
+    }
+    return row.harnessDir !== undefined ? "a workspace job has no harness folder" : undefined;
+  }
+  if (row.scope !== undefined && row.scope !== "harness") return "the job's scope is not known";
+  if (typeof row.harnessDir !== "string") return "a harness job names its folder";
+  return row.crs !== undefined ? "a harness job has no creation session" : undefined;
+}
+
+/** What a mutating job holds while it runs: its session, or its harness. */
+function heldKey(job: JobRecord): string {
+  return isWorkspaceJob(job) ? `crs:${job.crs}` : `dir:${job.harnessDir ?? ""}`;
+}
+
+/** The full row a store takes: the first row of a job is checked, a patch is not. */
+function checkedRow(record: Partial<JobRecord>): void {
+  if (record.state !== "pending") return;
+  const problem = jobRowProblem(record);
+  if (problem !== undefined) throw new Error(`harness-supervisor: ${problem}`);
+}
+
 export type JobStore = {
-  /** Append a full record or a patch (folded by `jobId`). */
+  /**
+   * Append a full record or a patch (folded by `jobId`). A `pending` row is a job's first:
+   * one that {@link jobRowProblem} names is refused, and `read` leaves such a job out.
+   */
   append(record: Partial<JobRecord> & { readonly jobId: string }): void;
   /** Every job, folded, in first-appearance order. */
   read(): JobRecord[];
@@ -97,6 +146,7 @@ export type JobStore = {
 export function createFileJobStore(path: string): JobStore {
   return {
     append: (record) => {
+      checkedRow(record);
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
     },
@@ -126,7 +176,7 @@ export function createFileJobStore(path: string): JobStore {
           ...(rec as object),
         } as JobRecord);
       }
-      return [...byId.values()];
+      return [...byId.values()].filter((job) => jobRowProblem(job) === undefined);
     },
   };
 }
@@ -136,6 +186,7 @@ export function createMemoryJobStore(): JobStore {
   const lines: Array<Partial<JobRecord> & { jobId: string }> = [];
   return {
     append: (record) => {
+      checkedRow(record);
       lines.push(record);
     },
     read: () => {
@@ -144,7 +195,7 @@ export function createMemoryJobStore(): JobStore {
         const prior = byId.get(rec.jobId);
         byId.set(rec.jobId, { ...(prior ?? ({ jobId: rec.jobId } as JobRecord)), ...rec });
       }
-      return [...byId.values()];
+      return [...byId.values()].filter((job) => jobRowProblem(job) === undefined);
     },
   };
 }
@@ -173,8 +224,8 @@ export type JobRunContext = {
    *  has already swept the queue is signalled immediately, so a job that
    *  spawns during that window is stopped rather than orphaned. */
   register(child: CancellableChild): void;
-  /** True once this job has been signalled by `cancel()` or by shutdown —
-   *  for a runner that wants to stop polling and return early. */
+  /** True once this job has been cancelled, or stopped by shutdown, for a runner
+   *  that wants to stop polling and return early, or not to spawn at all. */
   isCancelled(): boolean;
 };
 
@@ -223,8 +274,7 @@ export type JobQueueOptions = {
   readonly stopGraceMs?: number;
 };
 
-export type SubmitInput = {
-  readonly harnessDir: string;
+type SubmitCommon = {
   readonly harnessId?: string;
   readonly kind: string;
   readonly argv: readonly string[];
@@ -239,6 +289,17 @@ export type SubmitInput = {
   /** The class the command's submit required of the person who asked; kept when given. */
   readonly decider?: "maintainer" | "owner";
 };
+
+/** A job to queue against a harness. */
+export type HarnessSubmitInput = SubmitCommon & { readonly harnessDir: string };
+
+/** A job to queue against a creation session. It names no harness and carries no class. */
+export type WorkspaceSubmitInput = Omit<SubmitCommon, "harnessId" | "decider"> & {
+  readonly scope: "workspace";
+  readonly crs: string;
+};
+
+export type SubmitInput = HarnessSubmitInput | WorkspaceSubmitInput;
 
 export type JobQueue = {
   /** Enqueue a job. Returns the persisted record (state `pending`). */
@@ -267,13 +328,22 @@ export type JobQueue = {
    * Cancel a job. A PENDING job is dropped and recorded `cancelled`. A
    * RUNNING job's child is signalled through the SIGTERM → grace → SIGKILL
    * ladder and recorded `cancelled` (with `forced: true` when the grace
-   * expired) once the runner returns.
+   * expired) once the runner returns. One whose child is not registered yet is
+   * marked, and its child is signalled the moment it registers.
    *
-   * False means nothing was done — an unknown id, or a running job whose
-   * runner never registered a child. Reporting `true` there would claim a
-   * cancellation that never reached anything.
+   * False means nothing was dropped or signalled: an unknown id, a job that already
+   * ended, or one that is only marked so far. Reporting `true` there would claim a
+   * cancellation that has not reached anything. A marked job whose runner returns
+   * without ever registering a child had nothing to stop, so its row says how it
+   * really ended. {@link JobQueue.ended} says when the row is final.
    */
   cancel(jobId: string): boolean;
+  /**
+   * Resolves when this job's row is final: `done`, `failed` or `cancelled`. At once
+   * for a job this queue neither holds nor runs. A job a shutdown left open never
+   * gets a final row here, so this resolves when its runner returns.
+   */
+  ended(jobId: string): Promise<void>;
   /**
    * Manager shutdown: signal every running job's child and wait for the
    * runners to return, bounded by `deadlineMs`.
@@ -345,11 +415,19 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
   const mintId = options.newJobId ?? defaultJobId;
   const queued: JobRecord[] = [];
   const active = new Map<string, ActiveJob>();
-  /** Harness dirs currently held by a mutating job. */
-  const heldHarnesses = new Set<string>();
+  /** The harnesses and sessions a mutating job holds (see {@link heldKey}). */
+  const held = new Set<string>();
   const idleWaiters: Array<() => void> = [];
+  /** Who waits for one job's row to be final, by job id (see {@link JobQueue.ended}). */
+  const endWaiters = new Map<string, Array<() => void>>();
   /** Latched by `terminateRunning()`: nothing new starts after that. */
   let shuttingDown = false;
+
+  const finished = (jobId: string): void => {
+    const waiting = endWaiters.get(jobId) ?? [];
+    endWaiters.delete(jobId);
+    for (const done of waiting) done();
+  };
 
   const settle = (): void => {
     if (queued.length === 0 && active.size === 0) {
@@ -364,8 +442,8 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
     }
     for (let i = 0; i < queued.length && active.size < concurrency; ) {
       const job = queued[i] as JobRecord;
-      if (job.mutating && heldHarnesses.has(job.harnessDir)) {
-        i += 1; // harness busy — try the next job rather than stall the queue
+      if (job.mutating && held.has(heldKey(job))) {
+        i += 1; // harness or session busy — try the next job rather than stall the queue
         continue;
       }
       queued.splice(i, 1);
@@ -417,7 +495,7 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
       markSettled,
     };
     active.set(job.jobId, entry);
-    if (job.mutating) heldHarnesses.add(job.harnessDir);
+    if (job.mutating) held.add(heldKey(job));
     options.store.append({
       jobId: job.jobId,
       state: "running",
@@ -438,17 +516,21 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
       outcome = { error: err instanceof Error ? err.message : String(err) };
     }
     active.delete(job.jobId);
-    if (job.mutating) heldHarnesses.delete(job.harnessDir);
+    if (job.mutating) held.delete(heldKey(job));
     clearGrace(entry);
     entry.markSettled();
     if (entry.abandoned) {
       // Deliberately no terminal append. The row stays `running`, and the
       // next manager's `restore()` reopens it as `interrupted` — never
       // re-runs it. See `terminateRunning()`.
+      finished(job.jobId);
       settle();
       return;
     }
-    if (entry.cancelled || outcome.cancelled === true) {
+    // A cancel that never had a child to signal stopped nothing: the runner's own
+    // answer says how the job ended.
+    const stopped = entry.cancelled && entry.child !== undefined;
+    if (stopped || outcome.cancelled === true) {
       options.store.append({
         jobId: job.jobId,
         state: "cancelled",
@@ -456,6 +538,7 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
         ...(entry.forced ? { forced: true } : {}),
         ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
       });
+      finished(job.jobId);
       pump();
       return;
     }
@@ -467,6 +550,7 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
       ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     });
+    finished(job.jobId);
     pump();
   };
 
@@ -475,8 +559,13 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
       const mutating = input.mutating ?? !isReadOnlyJob(input.kind);
       const record: JobRecord = {
         jobId: mintId(),
-        harnessDir: input.harnessDir,
-        ...(input.harnessId !== undefined ? { harnessId: input.harnessId } : {}),
+        ...("scope" in input
+          ? { scope: input.scope, crs: input.crs }
+          : {
+              harnessDir: input.harnessDir,
+              ...(input.harnessId !== undefined ? { harnessId: input.harnessId } : {}),
+              ...(input.decider !== undefined ? { decider: input.decider } : {}),
+            }),
         kind: input.kind,
         argv: [...input.argv],
         mutating,
@@ -485,7 +574,6 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
         ...(input.commandId !== undefined ? { commandId: input.commandId } : {}),
         ...(input.by !== undefined ? { by: input.by } : {}),
         ...(input.needs !== undefined && input.needs.length > 0 ? { needs: [...input.needs] } : {}),
-        ...(input.decider !== undefined ? { decider: input.decider } : {}),
       };
       options.store.append(record);
       queued.push(record);
@@ -540,17 +628,25 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
           state: "cancelled",
           endedAt: new Date(now()).toISOString(),
         });
+        finished(jobId);
         settle();
         return true;
       }
       const entry = active.get(jobId);
-      // A running job whose runner never handed us a child cannot be
-      // reached. Saying so is the honest answer; `true` here is how "cancel"
-      // came to mean "removed a row from a list" while the process ran on.
-      if (entry === undefined || entry.child === undefined) return false;
+      if (entry === undefined) return false;
+      // With no child yet this only marks the job, and says so: `register` signals
+      // the child, and a runner that spawns nothing reports its own end.
       entry.cancelled = true;
       signalChild(entry, stopGraceMs);
-      return true;
+      return entry.child !== undefined;
+    },
+    ended: (jobId) => {
+      if (!active.has(jobId) && !queued.some((job) => job.jobId === jobId)) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        endWaiters.set(jobId, [...(endWaiters.get(jobId) ?? []), resolve]);
+      });
     },
     terminateRunning: async (stopOptions = {}) => {
       shuttingDown = true;

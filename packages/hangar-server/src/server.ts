@@ -58,7 +58,7 @@
  * only be about their own subject. Each handler's docblock carries the write
  * covenant it honours.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname as osHostname, uptime, userInfo } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import {
@@ -96,6 +96,7 @@ import {
   wireControl,
   withOwnStartTime,
 } from "@crewhaus/control-service";
+import { agreementCommitPort, registerAgreementRevisionsHook } from "@crewhaus/creation-engine";
 import { readRunIndex } from "@crewhaus/eval-report";
 import {
   type BuildInventoryDeps,
@@ -116,6 +117,7 @@ import {
   type ApiRunInput,
   type GateDecision,
   type HostFacts,
+  type JobRecord,
   type RunfileObservation,
   SpawnPlanError,
   type StartResult,
@@ -123,6 +125,7 @@ import {
   cliTwin,
   createProcessOps,
   isUnforceable,
+  isWorkspaceJob,
   observeRunfile,
   readHarnessEnvFiles,
   readHostFacts,
@@ -229,6 +232,9 @@ import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
 import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
+import { thredzArticlesIndexed } from "./knowledge-backends";
+import { homeObserver } from "./knowledge-observe";
+import { withSuccessor } from "./legacy-successors";
 import {
   HOME_SOCKET,
   PROXY_SOCKET,
@@ -253,7 +259,7 @@ import {
 } from "./memory";
 import { createHomeNotifications, mineOf } from "./notification-ports";
 import { type HarnessSignal, type NotificationSinks, sendersFromSinks } from "./notifications";
-import { OMNI_LIMIT, type OmniIndex, createOmniIndex, harnessOwnerLookup } from "./omnibox";
+import { type OmniIndex, createOmniIndex, harnessOwnerLookup, searchHome } from "./omnibox";
 import {
   DEMOS_DIR_ENV,
   REGISTRY_MANAGE,
@@ -262,6 +268,7 @@ import {
   gateOnboarding,
   gateScanRoots,
   installStarter,
+  recordStarter,
   suggestScanRoots,
 } from "./onboarding";
 import {
@@ -300,7 +307,13 @@ import {
   restartAfterReboot,
   writeRecoveryReport,
 } from "./reboot-recovery";
-import { commandFields, createReceipts, currentCommand, noteNeed } from "./receipts";
+import {
+  changesKnowledge,
+  commandFields,
+  createReceipts,
+  currentCommand,
+  noteNeed,
+} from "./receipts";
 import { type ReviewHarness, adjudicateReview, isReviewVerdict, reviewInbox } from "./review";
 import { type HarnessRollup, openRollupCache } from "./rollups";
 import { type RequestMatch, matchRequest } from "./route-match";
@@ -335,7 +348,7 @@ import {
   readOnlyRefusal,
 } from "./settings";
 import { SIGN_IN_ROUTES, isSignInPath, serveSignIn } from "./sign-in-routes";
-import { SPEC_SECURITY_PERMISSION } from "./spec-edit";
+import { SPEC_SECURITY_PERMISSION, placeholderIssues } from "./spec-edit";
 import { readSpecFile } from "./spec-read";
 import {
   BADGE_KEYS,
@@ -346,8 +359,10 @@ import {
   specView,
 } from "./spec-view";
 import { assetResponse } from "./static-cache";
+import { wikiAuthorityOf } from "./store-layout";
 import type { HomePorts } from "./sweeps";
-import { readThredzTasks } from "./thredz";
+import { type SessionContext, readThredzTasks } from "./thredz";
+import { type ThredzPort, createThredzNames } from "./thredz-index";
 import {
   HOME_AREAS,
   type HomeAreaRuntime,
@@ -358,8 +373,11 @@ import {
   sweepsOf,
 } from "./v1/areas";
 import { harnessAttentionOf } from "./v1/attention";
+import type { V1Deps } from "./v1/context";
+import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
+import { indexedNow } from "./v1/knowledge-index-sweep";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
@@ -434,6 +452,13 @@ export type HangarServerOptions = {
   /** M4 (HM-12): the demos checkout demo mode copies starters from.
    *  Defaults to `CREWHAUS_DEMOS_DIR` in `env`. */
   readonly demosDir?: string;
+  /** The folder a new harness goes in when nobody names one. Defaults to `~/harnesses`. */
+  readonly harnessParent?: string;
+  /**
+   * The signed templates a new harness can start from. The CLI passes it, since it holds the
+   * publisher keys and the registry's address. Absent: none is offered.
+   */
+  readonly signedTemplates?: NonNullable<V1Deps["creationPlaces"]>["templates"];
   /** M4 (HM-12): the directory shown as "where you started the manager" in
    *  the scan-root picker. Defaults to `process.cwd()`. */
   readonly cwd?: string;
@@ -609,6 +634,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   // anyone else. Decided before anything is read, written or bound.
   const noAuthRefused = noAuth ? noAuthRefusal(hangarRoot) : undefined;
   if (noAuthRefused !== undefined) throw new Error(`hangar-server: ${noAuthRefused}`);
+  // Every change to what a harness may do leaves a row of which settings moved, never of what
+  // they say.
+  registerAgreementRevisionsHook();
   const hostname = opts.hostname ?? "127.0.0.1";
   // Sign-in off answers on this computer only: never on another address, nor beside a LAN one.
   if (noAuth && (!isLoopbackHostname(hostname) || opts.lanHost !== undefined)) {
@@ -722,15 +750,64 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     now,
     domains: homeAccess.domains,
   });
+  const liveDirOfHarness = (hrn: string): string | undefined => {
+    const entry = registry.get(hrn);
+    return entry !== undefined && entry.missingSince === null && existsSync(entry.dir)
+      ? entry.dir
+      : undefined;
+  };
+  /** What a harness's Thredz keys are resolved from, its environment read only when asked for. */
+  const thredzContextOf = ({ dir }: { readonly dir: string }): SessionContext => ({
+    get env() {
+      return mergedSpawnEnv(env, dir).env;
+    },
+    contain: (segments) => {
+      const found = harnessPathOf(dir, hangarRoot, segments);
+      if (found.ok) return found.path;
+      throw new HttpError(400, "path escapes the harness directory");
+    },
+  });
+  const thredzIndexed = (): boolean => settings.get().knowledge?.thredzIndex !== false;
+  const thredzNames = createThredzNames({
+    enabled: thredzIndexed,
+    contextOf: thredzContextOf,
+    now,
+  });
+  const thredz: ThredzPort = {
+    contextOf: thredzContextOf,
+    names: thredzNames,
+    indexed: thredzIndexed,
+    setIndexed: (on) => {
+      settings.update({ knowledge: { thredzIndex: on } });
+    },
+  };
+  /** After a change to what a harness knows: what its receipt says of search. */
+  const knowledgeIndexed = (entry: { readonly id: string; readonly dir: string }) =>
+    indexedNow({
+      hangarRoot,
+      harness: { id: entry.id, dir: entry.dir },
+      retired: registry.get(entry.id)?.archived !== undefined,
+      now: now(),
+      warn: onWarn,
+      thredzOf: thredzNames.of,
+    });
   const controlService = wireControl(
     {
       hangarRoot,
       approvers,
-      harnessDirOf: (hrn) => {
-        const entry = registry.get(hrn);
-        return entry !== undefined && entry.missingSince === null && existsSync(entry.dir)
-          ? entry.dir
+      harnessDirOf: liveDirOfHarness,
+      observeExternal: homeObserver({
+        hangarRoot,
+        harnessDirOf: liveDirOfHarness,
+        slugOf: (hrn) => registry.get(hrn)?.slug,
+        thredz,
+        now,
+      }),
+      jobEffects: async (receipt, dir) => {
+        const entry = changesKnowledge(receipt.kind)
+          ? registry.list().find((e) => e.dir === dir)
           : undefined;
+        return entry === undefined ? [] : [await knowledgeIndexed(entry)];
       },
       harnessDirs: () => liveHarnesses().map((h) => h.dir),
       supervisorFor: (dir) => {
@@ -764,6 +841,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           .filter((e) => e.missingSince === null && existsSync(e.dir))
           .map((e) => ({ id: e.id, dir: e.dir, groups: e.groups, target: e.target })),
       domains: homeAccess.domains,
+      // An owner's approval of a creator's settings is one commit to the harness's spec.
+      agreements: agreementCommitPort({
+        hangarRoot,
+        writer: "home.creation",
+        check: placeholderIssues,
+      }),
     },
     { mode: homeMode === "resident" ? "resident" : "server" },
   );
@@ -1232,7 +1315,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const facts = factFiles.some((f) => f.live === null)
       ? null
       : factFiles.reduce((n, f) => n + (f.live ?? 0), 0);
-    const articles = wikiView(dir).articles.length;
+    // Where the wiki is in Thredz, its articles are counted from the index, or not at all.
+    const articles =
+      wikiAuthorityOf(dir) === "thredz"
+        ? thredzArticlesIndexed(hangarRoot, entry.id, dir)
+        : wikiView(dir).articles.length;
     return {
       entry,
       missing: false,
@@ -2156,6 +2243,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       warn: onWarn,
       hangarRoot,
       pluginsDir,
+      registry,
     };
     let result: unknown;
     try {
@@ -3133,6 +3221,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       }
       const starter = requireString(body, "starter");
       const destDir = requireAbsoluteDir(body["dir"], "dir");
+      const madeDir = !existsSync(destDir);
       let install: ReturnType<typeof installStarter>;
       try {
         install = installStarter({ demosDir: availability.source, starter, destDir });
@@ -3146,35 +3235,52 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         throw err;
       }
       const header = readHeaderSafe(install.dir);
+      // A folder can be registered while it is empty: that entry is not this install's. A new
+      // one names the real folder, as a generated harness's does, so a cleanup finds it.
+      const real = realpathSync(install.dir);
+      const known = registry.get(install.dir) ?? registry.get(real);
       const entry = registry.upsert({
-        dir: install.dir,
+        dir: known?.dir ?? real,
         ...(header.name !== undefined ? { specName: header.name } : {}),
         ...(header.target !== undefined ? { target: header.target } : {}),
         origin: "manual",
         originDetail: "demo",
       });
       settings.update({ onboarding: { completedAt: new Date(now()).toISOString() } });
-      return json({ ok: true, entry, install }, 201);
+      let crs: string | undefined;
+      try {
+        const command = currentCommand();
+        crs = recordStarter(hangarRoot, install, {
+          id: entry.id,
+          newEntry: known === undefined,
+          madeDir,
+          createdBy: command?.by ?? null,
+          ...(command !== undefined ? { cmd: command.commandId } : {}),
+          now: () => new Date(now()),
+        });
+      } catch (err) {
+        onWarn(
+          `hangar-server: the demo install was not recorded: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return json({ ok: true, entry, install, ...(crs !== undefined ? { crs } : {}) }, 201);
     }
 
     if (head === "search" && rest.length === 0) {
       if (method !== "GET") throw new HttpError(405, "method not allowed");
-      const q = url.searchParams.get("q") ?? "";
-      const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
-      const limit =
-        Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 100) : OMNI_LIMIT;
       const harnesses = indexHarnesses();
-      const access = currentRequestAccess();
-      // An owner chip names only a person a live grant on that harness covers.
-      const ownerOf = harnessOwnerLookup(
+      const answer = await searchHome(omni, {
+        query: url.searchParams,
         harnesses,
-        controlService.approvers,
-        scopedNamer(signIn.snapshot(), now()),
-      );
-      // An action is offered only where the caller holds what it needs.
-      const answer = omni.search(q, harnesses, limit, {
-        ownerOf,
-        allowed: (permission, harness) => access?.authorize(permission, { harness }).allow === true,
+        hangarRoot,
+        now,
+        access: currentRequestAccess(),
+        // An owner chip names only a person a live grant on that harness covers.
+        ownerOf: harnessOwnerLookup(
+          harnesses,
+          controlService.approvers,
+          scopedNamer(signIn.snapshot(), now()),
+        ),
       });
       return json(maskDeep(answer, fleetScrub()));
     }
@@ -3356,9 +3462,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // visible to the operator it exists to inform.
       const limitRaw = url.searchParams.get("recent");
       const limit = limitRaw === null ? undefined : Number.parseInt(limitRaw, 10);
-      // Only the jobs of harnesses this caller may read.
-      const mine = <T extends { readonly harnessId?: string }>(jobs: readonly T[]): T[] =>
-        jobs.filter((job) => job.harnessId === undefined || visibleToRequest(job.harnessId));
+      // Only the jobs of harnesses this caller may read, and a creation session's jobs only
+      // for who may see that session.
+      const mine = (jobs: readonly JobRecord[]): JobRecord[] =>
+        jobs.filter((job) =>
+          isWorkspaceJob(job)
+            ? sessionVisibleToRequest(hangarRoot, job.crs, signIn.snapshot())
+            : job.harnessId === undefined || visibleToRequest(job.harnessId),
+        );
       return json({
         pending: mine(processes.jobs.pending()),
         running: mine(processes.jobs.running()),
@@ -3607,6 +3718,25 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         commandId: command.commandId,
         by: command.by,
       }),
+    // What a creation session's step starts: its own closed command, in its own folder.
+    submitCreationJob: (job, command) =>
+      processes.jobs.submitWorkspace({
+        kind: job.kind,
+        crs: job.crs,
+        commandId: command.commandId,
+        by: command.by,
+        needs: [...job.needs],
+      }),
+    cancelWorkspaceJobs: async (crs) => {
+      await processes.jobs.cancelWorkspace(crs);
+      await controlService.jobs.idle();
+    },
+    creationPlaces: {
+      scanRootCount: () => registry.listScanRoots().length,
+      demo: () => demoAvailability(env, demosDir),
+      harnessParent: opts.harnessParent ?? join(homedir(), "harnesses"),
+      ...(opts.signedTemplates !== undefined ? { templates: opts.signedTemplates } : {}),
+    },
     // What an inbox item's choice starts: a closed command in the harness folder.
     submitItemJob: (entry, job, command) =>
       processes.jobs.submit({
@@ -3638,15 +3768,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     streamSignal,
     // The Work view's one read of a harness's Thredz tasks, under the harness's own session.
-    thredzTasks: async (entry) =>
-      readThredzTasks({
-        env: mergedSpawnEnv(env, entry.dir).env,
-        contain: (segments) => {
-          const found = harnessPathOf(entry.dir, hangarRoot, segments);
-          if (found.ok) return found.path;
-          throw new HttpError(400, "path escapes the harness directory");
-        },
-      }),
+    thredzTasks: async (entry) => readThredzTasks(thredzContextOf(entry)),
+    thredz,
+    knowledgeThredz: thredzNames.of,
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
     streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
@@ -3656,6 +3780,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     control: controlService,
     harness: (id) => registry.get(id),
     scrubFor: (dir) => (dir === undefined ? fleetScrub() : harnessScrub(dir)),
+    indexEffect: knowledgeIndexed,
     // The receipt's actor is the signed-in principal; Home's own key and a Home with
     // sign-in turned off leave it to the head's own user, which is the owner.
     actorOf: () => {
@@ -3883,7 +4008,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const access = requestAccessFor(caller, view);
       return await withRequestAccess(access, async () => {
         try {
-          const response = await withReceipt(req, segs, () => api(req, url, segs.slice(1)));
+          const answered = await withReceipt(req, segs, () => api(req, url, segs.slice(1)));
+          const response = withSuccessor(answered, matched.row, matched.params);
           return matched.row.qualifiers.includes("filtered")
             ? await peopleExit(response, access)
             : response;
@@ -3935,6 +4061,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const homePorts: HomePorts = {
     hangarRoot,
     liveHarnesses: () => liveHarnesses().map((h) => ({ id: h.id, dir: h.dir })),
+    registeredHarnesses: () =>
+      registry.list().flatMap((entry) => (entry.archived === undefined ? [entry.id] : [])),
+    knowledgeThredz: thredzNames.of,
+    refreshThredzNames: thredzNames.refresh,
     accessHarnesses: () =>
       registry.list().map((entry) => ({ id: entry.id, dir: entry.dir, groups: entry.groups })),
     adoptIfRunfile: async (dir) => {

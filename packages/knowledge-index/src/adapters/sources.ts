@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
+import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
 import { controlPaths } from "@crewhaus/control-records";
 import {
   DatasetRegistryError,
@@ -90,9 +91,9 @@ export const sessionsAdapter: KnowledgeAdapter = {
 // Lessons
 // ---------------------------------------------------------------------------
 
-const LESSONS_FILE = "LESSONS.md";
-const LESSONS_MARKER = "<!-- crewhaus:lessons -->";
-const LESSONS_DIR = relOf(".crewhaus", "lessons");
+export const LESSONS_FILE = "LESSONS.md";
+export const LESSONS_MARKER = "<!-- crewhaus:lessons -->";
+export const LESSONS_DIR = relOf(".crewhaus", "lessons");
 const LESSON_ID_RE = /^l[0-9a-f]{16}$/;
 
 /** One lesson as `crewhaus lessons update` writes it. */
@@ -435,6 +436,13 @@ function thredzPartition(row: { readonly role?: string; readonly space?: string 
   return row.role !== undefined ? `r.${row.role}${space}` : `c${space}`;
 }
 
+/** What Home can do with each, through the harness's own key. No verb of the CLI reaches them. */
+const THREDZ_OFFERS: Readonly<Record<"wiki" | "records" | "tasks", KnowledgeItem["operations"]>> = {
+  wiki: ["revise", "archive", "rollback", "signals", "trash"].map((op) => can(op, null)),
+  records: [can("revise-fields", null)],
+  tasks: [cannot("edit", "This is kept in Thredz. Edit it there.")],
+};
+
 /** Thredz articles, records and tasks by name, through a client the caller supplies. */
 export const thredzAdapter: KnowledgeAdapter = {
   name: "thredz",
@@ -447,6 +455,14 @@ export const thredzAdapter: KnowledgeAdapter = {
     } catch {
       read.note("unreadable", "thredz", "Thredz could not be reached.");
       return [];
+    }
+    if (rows.unaddressable !== undefined && rows.unaddressable > 0) {
+      read.note(
+        "unaddressable",
+        "thredz",
+        "Something kept in Thredz has a name too long to address, so it is left out.",
+        rows.unaddressable,
+      );
     }
     const out: FoldedItem[] = [];
     for (const [store, list] of [
@@ -462,6 +478,8 @@ export const thredzAdapter: KnowledgeAdapter = {
           partition: thredzPartition(row),
           localId: row.id,
           title: row.title,
+          // A record is named by what it holds: only a reader of content gets its name.
+          titleIsText: store === "records",
           ...(row.status !== undefined ? { status: row.status } : {}),
           ...(row.version !== undefined ? { version: row.version } : {}),
           ...isoField("updatedAt", row.updatedAt),
@@ -471,13 +489,14 @@ export const thredzAdapter: KnowledgeAdapter = {
           ...(store === "wiki"
             ? { record: { store: "wiki", backend: "thredz", localId: row.id } as const }
             : {}),
-          operations: [cannot("edit", "This is kept in Thredz. Edit it there.")],
+          operations: THREDZ_OFFERS[store],
         });
         if (item !== undefined) out.push(item);
       }
     }
     return out;
   },
-  marks: () => ({}),
+  marks: (read): Readonly<Record<string, string>> =>
+    read.thredz?.mark !== undefined ? { thredz: read.thredz.mark } : {},
   current: (read, ids) => pick(thredzAdapter, read, ids),
 };

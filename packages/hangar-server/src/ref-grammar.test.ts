@@ -47,6 +47,7 @@ const IDS = [
   mintId("crs"),
   `att_${"0".repeat(26)}`,
   "notes.md",
+  "model",
   "x",
   "",
   "a b",

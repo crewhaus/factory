@@ -8,6 +8,8 @@
   "references": [
     { "path": "../control-contract" },
     { "path": "../control-records" },
+    { "path": "../creation-engine" },
+    { "path": "../dataset-ops" },
     { "path": "../eval-grader" },
     { "path": "../eval-report" },
     { "path": "../eval-runner" },

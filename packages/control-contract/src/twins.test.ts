@@ -49,6 +49,13 @@ const ACCESS = {
   cmd: mintId("cmd"),
 };
 
+const KNOWN = {
+  item: "facts~support~-~mem_0123456789abcdef",
+  fact: "mem_0123456789abcdef",
+  lesson: "l0123456789abcdef",
+  stamp: "2026-11-07T10-20-30",
+};
+
 /** What a revocation names: any of the access ids, or a member's. */
 const REVOCATION = { revocationTarget: mintId("prn") };
 
@@ -83,6 +90,17 @@ const PROJECT = {
   sink: "email",
 };
 
+const CREATION = {
+  crs: mintId("crs"),
+  csrc: mintId("csrc"),
+  outcome: "maintain-project",
+  question: "cadence",
+  answer: "weekly",
+  folderName: "steward",
+  preset: "prepare",
+  draft: "20261218T000000Z-0a1b2c3d",
+};
+
 const SAMPLES = [
   {
     hrn: HRN,
@@ -106,8 +124,10 @@ const SAMPLES = [
     run: RUN,
     att: ATT,
     ...ACT,
+    ...KNOWN,
     ...WORK,
     ...PROJECT,
+    ...CREATION,
     declineReason: "not-now",
     correctionScope: "item",
     usd: "50",
@@ -142,10 +162,16 @@ const SAMPLES = [
     attChoice: "wait-for-renewal",
     graphDecision: "reject",
     version: DEP,
+    ...KNOWN,
+    item: "wiki~support~-~billing-faq",
+    stamp: "2026-11-07T10-20-30-2",
     lane: "schedule:discovery",
     wiRev: "12",
     ...WORK,
     ...PROJECT,
+    ...CREATION,
+    outcome: "something-else",
+    preset: "observe",
     scope: "propose",
     declineReason: "needs-evidence",
     correctionScope: "all",
@@ -327,11 +353,44 @@ test("the placeholders, pinned, with empty flags", () => {
     "{scope}",
     "{repoSlug}",
     "{week}",
+    "{crs}",
+    "{csrc}",
+    "{outcome}",
+    "{question}",
+    "{answer}",
+    "{preset}",
+    "{draft}",
+    "{folderName}",
     "{lane}",
     "{wiRev}",
     "{sink}",
+    "{item}",
+    "{fact}",
+    "{lesson}",
+    "{stamp}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
+});
+
+test("the creation placeholders take an id, a closed name or one line of answer, never a flag", () => {
+  const grammar = TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>;
+  const refused = (name: string, values: readonly string[]) =>
+    values.filter((value) => (grammar[name] as RegExp).test(value));
+  expect(refused("{crs}", ["", "crs_1", "../crs", CREATION.crs.toUpperCase()])).toEqual([]);
+  expect(refused("{csrc}", [CREATION.crs, "https://example.com", "/srv/poly"])).toEqual([]);
+  expect(refused("{outcome}", ["", "anything", "Chat", "chat x"])).toEqual([]);
+  expect(refused("{question}", ["", "--yes", "a b", "../x"])).toEqual([]);
+  expect(refused("{answer}", ["--yes", "-x", "a\nb", "a\u0000", "x".repeat(2_001)])).toEqual([]);
+  // No answer at all is one to a question that may have none, such as which checks to run.
+  expect(refused("{answer}", ["", "weekly", "acme/widgets", "$50", "Keep it fresh."])).toHaveLength(
+    5,
+  );
+  expect(refused("{preset}", ["", "mature", "autonomous"])).toEqual([]);
+  expect(refused("{draft}", ["", "../x", "d_1"])).toEqual([]);
+  expect(refused("{folderName}", ["", "--yes", "a/b", "a\\b", "a\nb", "x".repeat(256)])).toEqual(
+    [],
+  );
+  expect(refused("{folderName}", ["steward", "My harness", ".notes"])).toHaveLength(3);
 });
 
 test("{lane} is the one lane grammar: it agrees with isLaneId", () => {
@@ -639,4 +698,16 @@ test("a choice, a decision and a name are their own grammar, never a flag", () =
   // An environment has no dot; a name and a version may.
   expect(fits("{env}", "prod.eu")).toBe(false);
   expect(fits("{version}", "v1.2.0")).toBe(true);
+});
+
+test("a knowledge twin takes an item's own id, and nothing that reads as a flag or a path", () => {
+  const holds = (token: string, value: string) =>
+    ((TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)[token] as RegExp).test(value);
+  expect(holds("{item}", KNOWN.item)).toBe(true);
+  for (const bad of ["--item", "../facts~support~-~x", "facts~support", `${KNOWN.item}\n`, ""]) {
+    expect(holds("{item}", bad)).toBe(false);
+  }
+  expect([holds("{fact}", KNOWN.fact), holds("{fact}", "mem_x")]).toEqual([true, false]);
+  expect([holds("{lesson}", KNOWN.lesson), holds("{lesson}", "-l")]).toEqual([true, false]);
+  expect([holds("{stamp}", KNOWN.stamp), holds("{stamp}", "../x")]).toEqual([true, false]);
 });

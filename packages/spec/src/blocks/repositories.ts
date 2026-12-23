@@ -100,6 +100,15 @@ export const checkArgv = z
     "a check is an argv, never a shell: name the program itself, and put each argument in its own item",
   );
 
+/**
+ * Whether an argv is one a spec takes as a check.
+ *
+ * First consumer: `@crewhaus/creation-engine`, where a person types the command.
+ */
+export function isCheckCommand(argv: readonly string[]): boolean {
+  return checkArgv.safeParse(argv).success;
+}
+
 const originText = z
   .string()
   .max(300)

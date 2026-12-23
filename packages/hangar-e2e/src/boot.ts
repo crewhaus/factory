@@ -27,6 +27,7 @@ export type BootHomeOptions = {
   /** Supervision over these ops rather than real children. */
   readonly ops?: ProcessLayerOptions["ops"];
   readonly clock?: ProcessLayerOptions["clock"];
+  /** What runs a queued job, in place of a child process. */
   readonly runJob?: ProcessLayerOptions["runJob"];
   /** Variables added to the server's environment. */
   readonly env?: Readonly<Record<string, string>>;
@@ -39,6 +40,8 @@ export type Home = HomeAddress & {
   readonly port: number;
   /** Where this Home looks for installed plugins (empty until a journey installs one). */
   readonly pluginsDir: string;
+  /** Where a harness made here goes unless its folder is named: never the real home folder. */
+  readonly harnessParent: string;
   /** Home's own root, where its control records (plugin grants among them) live. */
   readonly hangarRoot: string;
   readonly fleet: Fleet;
@@ -59,7 +62,7 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
   const onWarn = (): void => {};
 
   const processLayer =
-    opts.ops === undefined
+    opts.ops === undefined && opts.runJob === undefined
       ? undefined
       : createProcessLayer({
           registry: openHangarRegistry({ root: fleet.registryRoot, env, now, onWarn }),
@@ -69,18 +72,20 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
           hangarRoot: root,
           managerVersion: "e2e",
           noPreflight: true,
-          ops: opts.ops,
+          ...(opts.ops !== undefined ? { ops: opts.ops } : {}),
           ...(opts.clock !== undefined ? { clock: opts.clock } : {}),
           ...(opts.runJob !== undefined ? { runJob: opts.runJob } : {}),
         });
 
   const pluginsDir = join(scratch, "plugins");
+  const harnessParent = join(scratch, "harnesses");
   const server = startHangarServer({
     port: 0,
     root,
     registryRoot: fleet.registryRoot,
     assets: hangarAssets,
     pluginsDir,
+    harnessParent,
     cwd,
     env,
     now,
@@ -105,6 +110,7 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
     url: server.url,
     port: server.port,
     pluginsDir,
+    harnessParent,
     hangarRoot: root,
     bootPath,
     token,

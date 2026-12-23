@@ -174,3 +174,18 @@ export function attentionActionsLedger(harnessDir: string): Ledger {
 export function runsLedger(root: string): Ledger {
   return harnessLedger(root, { dir: controlPaths(root).runsDir }, { machine: "run" });
 }
+
+/**
+ * A harness's command receipts, on the `command` machine: what both heads and every test
+ * read receipts through.
+ *
+ * First consumers: the control service's commands, and a setup's cleanup, which reads whose
+ * receipts a harness holds.
+ */
+export function commandsLedgerOf(harnessDir: string): Ledger {
+  return harnessLedger(
+    harnessDir,
+    { dir: join(controlPaths(harnessDir).controlDir, "commands") },
+    { machine: "command" },
+  );
+}

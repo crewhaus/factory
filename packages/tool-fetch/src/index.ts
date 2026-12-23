@@ -641,6 +641,144 @@ async function performFetch(
   throw new FetchPermissionError(`too many redirects (>${MAX_REDIRECTS})`);
 }
 
+/** The content types {@link guardedGet} reads. */
+export const GUARDED_GET_TYPES: readonly string[] = Object.freeze([
+  "text/html",
+  "text/plain",
+  "text/markdown",
+]);
+
+export type GuardedGetOptions = {
+  /** The most body bytes read; a longer body is refused `too-large`. */
+  readonly maxBytes: number;
+  /** Bound on the whole request, redirects included. */
+  readonly timeoutMs: number;
+  /** Aborts the request. */
+  readonly signal?: AbortSignal;
+};
+
+/** Why {@link guardedGet} read nothing. */
+export type GuardedGetRefusal =
+  | "invalid-url"
+  | "private-address"
+  | "redirect-refused"
+  | "too-large"
+  | "unsupported"
+  | "status"
+  | "failed";
+
+export type GuardedGetResult =
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly contentType: string;
+      readonly text: string;
+    }
+  | { readonly ok: false; readonly code: GuardedGetRefusal; readonly reason: string };
+
+/**
+ * One GET through the same guarded path as {@link guardedHead}: http(s) only, the
+ * private-address check on the literal and the resolved address of every hop, the
+ * connection pinned to the vetted address, every redirect re-checked, and the body read
+ * through the bounded reader. Only `text/html`, `text/plain` and `text/markdown` are read.
+ * A link to a private address is never requested; a redirect to one is refused after the
+ * one request that named it. Never throws: a refusal is an answer with its reason.
+ */
+export async function guardedGet(
+  rawUrl: string,
+  opts: GuardedGetOptions,
+): Promise<GuardedGetResult> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { ok: false, code: "invalid-url", reason: "the link is not a URL" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, code: "invalid-url", reason: "only http and https links are read" };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(
+    () => ctrl.abort(new Error(`the request timed out after ${opts.timeoutMs}ms`)),
+    opts.timeoutMs,
+  );
+  const signal = opts.signal;
+  const onAbort = (): void => ctrl.abort(signal?.reason);
+  if (signal !== undefined) {
+    if (signal.aborted) ctrl.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  let onStop: (() => void) | undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    onStop = () => reject(ctrl.signal.reason);
+    if (ctrl.signal.aborted) onStop();
+    else ctrl.signal.addEventListener("abort", onStop, { once: true });
+  });
+  let hops = 0;
+  try {
+    let res: Response;
+    try {
+      res = await Promise.race([
+        performFetch(url, "GET", undefined, undefined, ctrl.signal, () => {
+          hops += 1;
+        }),
+        stopped,
+      ]);
+    } catch (err) {
+      if (err instanceof FetchPermissionError) {
+        return hops > 1
+          ? {
+              ok: false,
+              code: "redirect-refused",
+              reason: "the link redirected somewhere it may not go",
+            }
+          : {
+              ok: false,
+              code: "private-address",
+              reason: "the link names a private or local address",
+            };
+      }
+      return { ok: false, code: "failed", reason: "the link could not be read" };
+    }
+    if (res.status < 200 || res.status >= 300) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // nothing to drain
+      }
+      return { ok: false, code: "status", reason: `the link answered ${res.status}` };
+    }
+    const contentType =
+      (res.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!GUARDED_GET_TYPES.includes(contentType)) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // nothing to drain
+      }
+      return { ok: false, code: "unsupported", reason: "the link is not a page of text" };
+    }
+    const body = await Promise.race([readBodyBounded(res, opts.maxBytes), stopped]);
+    if (!body.ok) {
+      return body.code === "too-large"
+        ? { ok: false, code: "too-large", reason: `the page is over ${opts.maxBytes} bytes` }
+        : { ok: false, code: "unsupported", reason: "the page's encoding cannot be read" };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      contentType,
+      text: new TextDecoder("utf-8", { fatal: false }).decode(body.bytes),
+    };
+  } catch {
+    return { ok: false, code: "failed", reason: "the link could not be read" };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    if (onStop !== undefined) ctrl.signal.removeEventListener("abort", onStop);
+  }
+}
+
 export const fetch: RegisteredTool = buildTool({
   name: "Fetch",
   description:

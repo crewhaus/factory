@@ -38,7 +38,7 @@ test("every job a release waits on has a timeout", () => {
     }
   }
   expect(unbounded).toEqual([]);
-  // ci, windows-supervision, windows-tools, the five ui-e2e jobs (its scope job,
-  // three shards and the aggregate) and smoke-runtime.
-  expect(jobs).toBe(9);
+  // ci and its two parts (checks, tests), windows-supervision, windows-tools, the five
+  // ui-e2e jobs (its scope job, three shards and the aggregate) and smoke-runtime.
+  expect(jobs).toBe(11);
 });

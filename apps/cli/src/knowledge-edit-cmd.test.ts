@@ -3,11 +3,12 @@
  * injected clock and confirm: each verb's happy path, and every refusal.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type ParsedArgs, parseArgs } from "@crewhaus/infra-utils";
+import { retireLesson } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import * as SCHEMAS from "./arg-schemas";
@@ -277,6 +278,25 @@ describe("state clear, trash and restore --trash", () => {
     );
   });
 
+  test("nothing is cleared into a trash behind a link, and what can't go back says why in the list", async () => {
+    await store().writeFocus("ship it");
+    const focus = join(cwd, ".crewhaus", "state", "bot", "focus.md");
+    const trash = join(cwd, ".crewhaus", "trash");
+    symlinkSync(cwd, trash);
+    const clear = () => runStateClear(stateArgs(["clear", "--scope", "focus", "--yes"]), io());
+    await expect(clear()).rejects.toThrow(KnowledgeEditError);
+    expect(existsSync(focus)).toBe(true);
+    rmSync(trash);
+    expect(await clear()).toBe(0);
+    out = [];
+    await runStateTrash(stateArgs(["trash"]), io());
+    expect(out.join("\n")).not.toContain("can't be restored");
+    await store().writeFocus("since");
+    out = [];
+    await runStateTrash(stateArgs(["trash"]), io());
+    expect(out.join("\n")).toContain("can't be restored now");
+  });
+
   test("refusals: a bad scope, no working memory, a bad session, a bad stamp; an empty trash says why", async () => {
     await expect(runStateClear(stateArgs(["clear", "--scope", "kv"]), io())).rejects.toThrow(
       "--scope must be one of",
@@ -318,6 +338,29 @@ describe("lessons retire and update provenance", () => {
     const retired = readRetiredLessons(cwd);
     const fresh = lessons.filter((l) => !retired.has(lessonId(l)));
     expect(mergeLessons(after.lessons, fresh).map((l) => l.text)).toEqual(["Watch out: Y."]);
+  });
+
+  test("Home retires a lesson to the same file and the same record", async () => {
+    const files = (dir: string) => [
+      readFileSync(join(dir, "LESSONS.md"), "utf8"),
+      readFileSync(join(dir, ".crewhaus", "lessons", "retired.jsonl"), "utf8"),
+    ];
+    const other = mkdtempSync(join(tmpdir(), "crewhaus-knowledge-edit-"));
+    try {
+      for (const each of lessons) {
+        for (const dir of [cwd, other]) {
+          writeFileSync(join(dir, "LESSONS.md"), renderLessonsMd(lessons, "# My notes"));
+          rmSync(join(dir, ".crewhaus"), { recursive: true, force: true });
+        }
+        const id = lessonId(each);
+        await runLessonsRetire(lessonArgs(["retire", id, "--reason", "it was wrong"]), io());
+        const at = NOW.toISOString();
+        expect(retireLesson(other, id, { at, reason: "it was wrong" })).toEqual({ ok: true });
+        expect(files(other)).toEqual(files(cwd));
+      }
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 
   test("an unknown lesson id is refused, listing the ids there are", async () => {
@@ -370,5 +413,59 @@ describe("lessons retire and update provenance", () => {
       },
     ]);
     expect(JSON.stringify(lines)).not.toContain("avoid");
+  });
+});
+
+describe("what Home's search index is told", () => {
+  test("a verb that changed something says so once; a refusal, a dry run and a read say nothing", async () => {
+    let told = 0;
+    const telling = (): KnowledgeEditIo => ({
+      ...io(),
+      changed: () => {
+        told += 1;
+      },
+    });
+    const toldBy = async (run: () => Promise<unknown>): Promise<number> => {
+      const before = told;
+      await run();
+      return told - before;
+    };
+    const fact = await memory().remember("the office is on floor 3");
+    const correct = ["correct", fact.id, "--text", "floor 4", "--reason", "moved"];
+    answer = false;
+    expect(await toldBy(() => runMemoryCorrect(memArgs(correct), telling()))).toBe(0);
+    answer = true;
+    expect(await toldBy(() => runMemoryCorrect(memArgs(correct), telling()))).toBe(1);
+    const live = (await memory().list()).find((i) => i.status === "live")?.entry.id as string;
+    const mark = memArgs(["mark", live, "--personal"]);
+    expect(await toldBy(() => runMemoryMark(mark, telling()))).toBe(1);
+
+    writeFileSync(join(cwd, "page.md"), "Open at eight.\n");
+    const write = (expect: string) =>
+      wikiArgs([
+        "write",
+        "hours",
+        "--body-file",
+        "page.md",
+        "--title",
+        "Hours",
+        "--expect",
+        expect,
+      ]);
+    writeFileSync(join(cwd, "crewhaus.yaml"), "name: bot\ntarget: cli\n");
+    expect(await toldBy(() => runWikiWrite(write("0"), telling()))).toBe(1);
+    expect(await toldBy(() => runWikiWrite(write("7"), telling()))).toBe(0);
+    const archive = wikiArgs(["archive", "hours", "--expect", "1"]);
+    expect(await toldBy(() => runWikiArchive(archive, telling()))).toBe(1);
+
+    const state = createContinuityStore({
+      specName: "bot",
+      rootDir: join(cwd, ".crewhaus", "state"),
+    });
+    await state.writeFocus("finish the report");
+    const clear = (more: string[]) => stateArgs(["clear", "--scope", "focus", ...more]);
+    expect(await toldBy(() => runStateClear(clear([]), telling()))).toBe(0);
+    expect(await toldBy(() => runStateClear(clear(["--yes"]), telling()))).toBe(1);
+    expect(await toldBy(() => runStateTrash(stateArgs(["trash"]), telling()))).toBe(0);
   });
 });

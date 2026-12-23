@@ -24,7 +24,7 @@ import { INSPECTION_MODULE } from "./inspection.js";
 
 import { INTEGRATIONS_MODULE } from "./integrations.js";
 
-// import { KNOWLEDGE_MODULE } from "./knowledge.js";
+import { KNOWLEDGE_MODULE } from "./knowledge.js";
 
 import { PEOPLE_MODULE } from "./people.js";
 
@@ -51,7 +51,7 @@ export const AREA_MODULES = [
 
   INTEGRATIONS_MODULE,
 
-  // KNOWLEDGE_MODULE,
+  KNOWLEDGE_MODULE,
 
   PEOPLE_MODULE,
 

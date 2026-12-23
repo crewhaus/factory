@@ -304,10 +304,11 @@ async function boot() {
         return ok;
       });
     });
-    startRouter((route) => {
+    startRouter((route, left) => {
       // Only `?inspect=` changed: the inspector opens or closes over the page as it
       // is, and focus goes back to what opened it. The page is not drawn again.
       if (
+        !left &&
         route.view !== "inspect-ref" &&
         !viewStale &&
         drawnPage !== null &&

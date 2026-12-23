@@ -40,6 +40,7 @@ export const HARNESS_VIEWS = Object.freeze([
   { id: "health", title: "Health", describe: "Every harness's health score, worst first.", load: () => import("./views/health.js"), render: (m, root, ctx) => m.renderHealthBoard(root, ctx) },
   { id: "feedback", title: "Feedback", describe: "Ratings and comments across every harness.", load: () => import("./views/feedback.js"), render: (m, root, ctx) => m.renderFeedbackBoard(root, ctx) },
   { id: "spend", title: "Spend", describe: "This period's spending of every harness, against its limit.", load: () => import("./views/spend.js"), render: (m, root, ctx) => m.renderSpend(root, ctx) },
+  { id: "new", title: "New harness", describe: "Say what you want help with, and Home sets a harness up with you.", load: () => import("./views/create.js"), render: (m, root, ctx) => m.renderCreate(root, ctx) },
 ]);
 
 /** People's pages. None yet: the index says where profiles are kept. */

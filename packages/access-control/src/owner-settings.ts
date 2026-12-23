@@ -1,9 +1,9 @@
 /**
- * The owner's two blocks of the Hangar settings file (`<hangarRoot>/settings.json`):
- * `access` (a trusted reverse proxy, extra host names) and `links` (the address Home is
- * reached at). Only the owner writes them, by hand or with `crewhaus access proxy`; Home
- * reads them once at boot and never writes them, and its own settings writes carry them
- * through untouched.
+ * The owner's blocks of the Hangar settings file (`<hangarRoot>/settings.json`):
+ * `access` (a trusted reverse proxy, extra host names), `links` (the address Home is
+ * reached at) and `model` (the model Home itself may ask). Only the owner writes them, by
+ * hand or with `crewhaus access proxy` and `crewhaus create model`; Home never writes
+ * them, and its own settings writes carry them through untouched.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -23,7 +23,7 @@ export const SETTINGS_FILENAME = "settings.json";
  *
  * First consumer: Home's settings store, which carries them through its writes.
  */
-export const OWNER_BLOCKS = ["access", "links"] as const;
+export const OWNER_BLOCKS = ["access", "links", "model"] as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -215,6 +215,89 @@ export function readOwnerSettings(hangarRoot: string): OwnerSettingsRead {
     },
     warnings,
   };
+}
+
+/**
+ * The providers Home's model connection takes, with the environment name each key is read from.
+ *
+ * First consumer: `crewhaus create model set`.
+ */
+export const MODEL_CONNECTION_PROVIDERS = Object.freeze({
+  anthropic: "ANTHROPIC_API_KEY",
+  openai: "OPENAI_API_KEY",
+  gemini: "GEMINI_API_KEY",
+  groq: "GROQ_API_KEY",
+  mistral: "MISTRAL_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+} as const);
+export type ModelConnectionProvider = keyof typeof MODEL_CONNECTION_PROVIDERS;
+
+/** The model Home itself asks. It names where the key is, never the key. */
+export type ModelConnection = {
+  readonly provider: ModelConnectionProvider;
+  readonly model: string;
+  /** The environment name Home's own process holds the key under. */
+  readonly keyVariable: string;
+};
+
+export type ModelConnectionRead =
+  | { readonly state: "absent" }
+  | { readonly state: "set"; readonly connection: ModelConnection }
+  | { readonly state: "invalid"; readonly reason: string };
+
+const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+const KEY_VARIABLE_RE = /^[A-Z][A-Z0-9_]{1,127}$/;
+
+/**
+ * Check a model connection as an owner gives it.
+ *
+ * First consumer: `crewhaus create model set`.
+ */
+export function modelConnectionOf(value: unknown): ModelConnectionRead {
+  if (value === undefined) return { state: "absent" };
+  const bad = (reason: string): ModelConnectionRead => ({ state: "invalid", reason });
+  if (!isRecord(value)) return bad("model must be an object");
+  const extra = Object.keys(value).find((k) => !["provider", "model", "keyVariable"].includes(k));
+  if (extra !== undefined) return bad(`model.${extra} is not a setting Home knows`);
+  const { provider, model, keyVariable } = value;
+  if (typeof provider !== "string" || !Object.hasOwn(MODEL_CONNECTION_PROVIDERS, provider)) {
+    return bad(
+      `model.provider must be one of: ${Object.keys(MODEL_CONNECTION_PROVIDERS).join(", ")}`,
+    );
+  }
+  if (typeof model !== "string" || !MODEL_NAME_RE.test(model)) {
+    return bad("model.model must be a model's name");
+  }
+  if (
+    keyVariable !== undefined &&
+    (typeof keyVariable !== "string" || !KEY_VARIABLE_RE.test(keyVariable))
+  ) {
+    return bad("model.keyVariable must name an environment variable, never hold the key");
+  }
+  const known = provider as ModelConnectionProvider;
+  return {
+    state: "set",
+    connection: {
+      provider: known,
+      model,
+      keyVariable: keyVariable ?? MODEL_CONNECTION_PROVIDERS[known],
+    },
+  };
+}
+
+/**
+ * The model connection the owner set for Home itself, read when it is needed.
+ *
+ * First consumers: a creation session's reflection, and Home's settings page.
+ */
+export function readModelConnection(hangarRoot: string): ModelConnectionRead {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(hangarRoot, SETTINGS_FILENAME), "utf8"));
+  } catch {
+    return { state: "absent" };
+  }
+  return modelConnectionOf(isRecord(raw) ? raw["model"] : undefined);
 }
 
 /**

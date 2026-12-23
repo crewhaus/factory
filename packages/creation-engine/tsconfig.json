@@ -1,0 +1,91 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    {
+      "path": "../adapter-anthropic"
+    },
+    {
+      "path": "../boundary-classifier"
+    },
+    {
+      "path": "../claim-ledger"
+    },
+    {
+      "path": "../compiler"
+    },
+    {
+      "path": "../control-contract"
+    },
+    {
+      "path": "../control-records"
+    },
+    {
+      "path": "../cost-tracker"
+    },
+    {
+      "path": "../errors"
+    },
+    {
+      "path": "../eval-dataset"
+    },
+    {
+      "path": "../feedback-distill"
+    },
+    {
+      "path": "../harness-registry"
+    },
+    {
+      "path": "../ir"
+    },
+    {
+      "path": "../memory-service"
+    },
+    {
+      "path": "../permission-engine"
+    },
+    {
+      "path": "../run-context"
+    },
+    {
+      "path": "../runtime-core"
+    },
+    {
+      "path": "../session-store"
+    },
+    {
+      "path": "../skills-registry"
+    },
+    {
+      "path": "../spec"
+    },
+    {
+      "path": "../spec-patch"
+    },
+    {
+      "path": "../tool-builder"
+    },
+    {
+      "path": "../tool-catalog"
+    },
+    {
+      "path": "../tool-categories"
+    },
+    {
+      "path": "../tool-fetch"
+    },
+    {
+      "path": "../tool-project"
+    },
+    {
+      "path": "../tool-safety"
+    },
+    {
+      "path": "../tool-work"
+    }
+  ],
+  "include": ["src/**/*"]
+}

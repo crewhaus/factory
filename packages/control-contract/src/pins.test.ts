@@ -174,7 +174,7 @@ describe("closed lists", () => {
       forbidden: { statuses: [403], retryable: false },
       authorization_unavailable: { statuses: [403], retryable: false },
       not_found: { statuses: [404], retryable: false },
-      invalid: { statuses: [400, 422], retryable: false },
+      invalid: { statuses: [400, 413, 422], retryable: false },
       conflict: { statuses: [409], retryable: false },
       already_decided: { statuses: [409], retryable: false },
       precondition_failed: { statuses: [412], retryable: false },

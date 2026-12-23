@@ -296,6 +296,8 @@ export async function resolveApproval(args: {
       };
     case "invalid":
       return { outcome: "invalid", reason: answer.reason ?? "the request is not valid" };
+    case "unavailable":
+      return { outcome: "unreachable", reason: answer.reason ?? "try again in a moment" };
     case "already-decided":
     case "stale":
     case "expired":

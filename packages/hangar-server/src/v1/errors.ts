@@ -53,10 +53,14 @@ export function v1ErrorBody(input: V1ErrorInput): { readonly error: Record<strin
   };
 }
 
-/** The headers an error answer carries: `WWW-Authenticate` on a 401, `Retry-After` with a wait. */
+/**
+ * The headers an error answer carries: `WWW-Authenticate` on a 401, `Retry-After` with a
+ * wait, and `Connection: close` on a 413, since the rest of that body was never read.
+ */
 export function v1ErrorHeaders(input: V1ErrorInput): Record<string, string> {
   return {
     ...(input.status === 401 ? { "www-authenticate": "Bearer" } : {}),
+    ...(input.status === 413 ? { connection: "close" } : {}),
     ...(input.retryAfterMs !== undefined
       ? { "retry-after": String(Math.max(1, Math.ceil(input.retryAfterMs / 1000))) }
       : {}),
