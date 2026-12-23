@@ -91,6 +91,22 @@ export function codehostServerOf(
     : { api: `https://api.${tenant}`, git: `https://${tenant}` };
 }
 
+/**
+ * The web address of the server a connection names, when that is not GitHub's own;
+ * `undefined` when it is, or when the connection names none. A connection names its server by
+ * an API origin or, reached through a GitHub App, by the app's host. What is not a URL is no
+ * server of GitHub's, and is answered as it stands.
+ */
+export function otherServerOf(named: {
+  readonly apiOrigin?: string;
+  readonly host?: string;
+}): string | undefined {
+  const at = named.apiOrigin ?? (named.host !== undefined ? `https://${named.host}` : undefined);
+  if (at === undefined) return undefined;
+  const server = codehostServerOf(at);
+  return server?.api === GITHUB_SERVER.api ? undefined : (server?.git ?? at);
+}
+
 /** The API base of the GitHub server at `host`; see {@link githubApiBaseAt}. */
 export function githubApiBaseOf(host: string): string {
   return githubApiBaseAt(`https://${host}`);

@@ -30,8 +30,10 @@ import {
   foldStates,
   readConnectionBindings,
   readHomeInstallationBindings,
+  readSubjects,
   writeConnectionBindings,
   writeHarnessIdentity,
+  writeSubjects,
 } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
@@ -157,6 +159,44 @@ describe("crewhaus repo", () => {
     expect(removed.lines.join("\n")).toContain("try: crewhaus repo unbind");
     expect((await w.repo(["unbind", "widgets", "--harness", w.harness])).exitCode).toBe(0);
     expect((await w.repo(["remove", con])).exitCode).toBe(0);
+  });
+
+  test("list says which server a repository is on when that is not GitHub's own, in text and in --json", async () => {
+    const w = world();
+    const own = conOf((await w.repo(["add", "acme/widgets"])).lines);
+    const con = mintId("con");
+    const wrote = await appendConnection(w.hangarRoot, {
+      v: 1,
+      id: con,
+      event: "added",
+      kind: "repository",
+      state: "pending",
+      owner: mintId("prn"),
+      at: new Date().toISOString(),
+      provider: "github",
+      subjectDigest: await connectionSubjectDigest(w.hangarRoot, "github", "company"),
+    });
+    expect(wrote).toMatchObject({ ok: true });
+    const subjects = readSubjects(w.hangarRoot);
+    const subject = {
+      label: "acme/widgets",
+      repo: "acme/widgets",
+      apiOrigin: "https://api.acme.ghe.com",
+    };
+    const rev = subjects.state === "present" ? subjects.rev : 0;
+    await writeSubjects(w.hangarRoot, { con, subject }, rev);
+    const { lines } = await w.repo(["list"]);
+    const line = (id: string) => lines.find((l) => l.startsWith(id));
+    expect(line(con)).toEndWith("acme/widgets  on https://acme.ghe.com");
+    expect(line(own)).toEndWith("acme/widgets");
+    const { connections } = JSON.parse((await w.repo(["list", "--json"])).lines.join("\n"));
+    const servers = connections.map((c: { id: string; server?: string }) => [c.id, c.server]);
+    expect(new Map(servers)).toEqual(
+      new Map([
+        [own, undefined],
+        [con, "https://acme.ghe.com"],
+      ]),
+    );
   });
 
   test("remove sees every registry entry: an archived harness that binds the connection refuses it, and a missing folder refuses too", async () => {

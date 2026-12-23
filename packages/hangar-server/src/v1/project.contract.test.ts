@@ -94,6 +94,11 @@ describe("connections", () => {
     expect(problemsOf("connectionList", list.body)).toEqual([]);
     const row = (list.body["items"] as Array<Record<string, unknown>>).find((c) => c["id"] === con);
     expect(row).toMatchObject({ state: "pending", label: REPO, repo: REPO, provider: "github" });
+    // It is not on GitHub's own server, so the server is said; one that is names none.
+    expect(row?.["server"]).toBe(b.fake.url);
+    const own = (await addRepo({ provider: "github", repo: "acme/own" })).body["connection"];
+    const plain = await home.call("GET", `/api/v1/connections/${own}`);
+    expect(plain.body["connection"]).not.toHaveProperty("server");
     const one = await home.call("GET", `/api/v1/connections/${con}`);
     expect(one.status).toBe(200);
     expect(problemsOf("connectionAnswer", one.body)).toEqual([]);

@@ -39,6 +39,7 @@ import {
 } from "@crewhaus/control-service";
 import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
+import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import {
   discoverProject,
   isoWeekOf,
@@ -188,6 +189,7 @@ function connectionViews(ctx: V1Context) {
   const seesPath = ctx.access.authorize("home.registry.manage").allow;
   const views = fold.connections.map((c) => {
     const subject = named[c.id];
+    const server = subject !== undefined ? otherServerOf(subject) : undefined;
     return {
       id: c.id,
       kind: "repository" as const,
@@ -195,6 +197,7 @@ function connectionViews(ctx: V1Context) {
       state: c.state,
       label: subject?.label ?? "(unnamed)",
       ...(subject?.repo !== undefined ? { repo: subject.repo } : {}),
+      ...(server !== undefined ? { server } : {}),
       ...(subject?.path !== undefined && seesPath ? { path: subject.path } : {}),
       ...(c.credentialRef !== undefined ? { credentialRef: c.credentialRef } : {}),
       owner: c.owner,

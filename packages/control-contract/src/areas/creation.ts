@@ -208,6 +208,8 @@ export type ConnectionView = {
   /** `owner/name` for a hosted repository, the folder's name for a local one. */
   readonly label: string;
   readonly repo?: string;
+  /** The web address of the server it is on, when that is not GitHub's own. */
+  readonly server?: string;
   readonly path?: string;
   readonly credentialRef?: ConnectionCredentialRef;
   /** The stored actor that added it. */
@@ -1233,6 +1235,8 @@ export type CreationCommandAnswer = {
   readonly retry?: string | null;
   /** `creation.cleanup`: what was, or would be, removed and kept. */
   readonly dryRun?: boolean;
+  /** A dry run whose cleanup would be refused; `kept` says why, and what ends that. */
+  readonly blocked?: boolean;
   readonly removed?: readonly CreationResourceView[];
   readonly kept?: readonly CreationResourceView[];
 };

@@ -4,6 +4,7 @@
  * the terminal read the same records through here.
  */
 import { foldConnections, readSubjects } from "@crewhaus/control-records";
+import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import type { RepositoryCredential, SourceAdd } from "./sources";
 import { SessionError } from "./store";
 
@@ -22,19 +23,46 @@ function sourceName(target: string): string {
   return name === "" ? "project" : name;
 }
 
-/** A connection Home holds, as a source a session can read; refused when there is none. */
+type Connected = ReturnType<typeof connectionsOf>[number];
+type Subjects = Extract<ReturnType<typeof readSubjects>, { readonly state: "present" }>["subjects"];
+
+const subjectsOf = (hangarRoot: string): Subjects => {
+  const read = readSubjects(hangarRoot);
+  return read.state === "present" ? read.subjects : {};
+};
+
+/**
+ * Why a setup cannot use this connection, in the words every head answers; `undefined` when
+ * it can. A plan names its repository by `owner/name` alone, which is one on GitHub's own
+ * server, and a setup has no GitHub App token to read with.
+ */
+function unusable(found: Connected, subject: Subjects[string]): string | undefined {
+  const server = otherServerOf(subject);
+  if (server !== undefined) {
+    return `${subject.repo ?? subject.label} is on ${server}. For now, a setup makes harnesses for GitHub's own server only. The repository stays connected for the harnesses that use it.`;
+  }
+  return found.credentialRef?.kind === "installation"
+    ? "A setup cannot read a repository connected through the GitHub App yet. You can still name it as the repository to work on."
+    : undefined;
+}
+
+/**
+ * A connection Home holds, as a source a session can read. Refused when there is none, and
+ * when a setup cannot use it: every way to add one goes through here.
+ */
 export function connectionSource(
   hangarRoot: string,
   connection: string,
   name?: string,
 ): Extract<SourceAdd, { readonly kind: "repo" }> {
   const found = connectionsOf(hangarRoot).find((c) => c.id === connection);
-  const subjects = readSubjects(hangarRoot);
-  const subject = subjects.state === "present" ? subjects.subjects[connection] : undefined;
+  const subject = subjectsOf(hangarRoot)[connection];
   const target = subject?.repo ?? subject?.path;
-  if (found === undefined || target === undefined) {
+  if (found === undefined || subject === undefined || target === undefined) {
     throw new SessionError("not_found", "No connection has that id.");
   }
+  const problem = unusable(found, subject);
+  if (problem !== undefined) throw new SessionError("invalid", problem);
   return {
     kind: "repo",
     connection,
@@ -44,11 +72,22 @@ export function connectionSource(
   };
 }
 
-/** The connection to a hosted repository, `owner/name`, when Home has one. */
+/**
+ * The connection to a hosted repository, `owner/name` in any case, when Home has one. The
+ * name means the one on GitHub's own server, whichever was added last; one on another server
+ * is answered only when no other has the name, so that its own refusal says why.
+ */
 export function connectionTo(hangarRoot: string, repo: string): string | undefined {
-  const subjects = readSubjects(hangarRoot);
-  if (subjects.state !== "present") return undefined;
-  return connectionsOf(hangarRoot).find((c) => subjects.subjects[c.id]?.repo === repo)?.id;
+  const subjects = subjectsOf(hangarRoot);
+  const named = connectionsOf(hangarRoot).flatMap((c) => {
+    const subject = subjects[c.id];
+    return subject?.repo?.toLowerCase() === repo.toLowerCase() ? [{ c, subject }] : [];
+  });
+  const best =
+    named.find(({ c, subject }) => unusable(c, subject) === undefined) ??
+    named.find(({ subject }) => otherServerOf(subject) === undefined) ??
+    named[0];
+  return best?.c.id;
 }
 
 /**

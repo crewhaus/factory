@@ -39,6 +39,7 @@ import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registr
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
+import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
@@ -241,7 +242,15 @@ function connectionLines(home: ConnectionHome, json: boolean, only?: string): Re
   const named = subjects.state === "present" ? subjects.subjects : {};
   const rows = fold.connections
     .filter((c) => only === undefined || c.id === only)
-    .map((c) => ({ ...c, ...(named[c.id] !== undefined ? { subject: named[c.id] } : {}) }));
+    .map((c) => {
+      const subject = named[c.id];
+      const server = subject !== undefined ? otherServerOf(subject) : undefined;
+      return {
+        ...c,
+        ...(server !== undefined ? { server } : {}),
+        ...(subject !== undefined ? { subject } : {}),
+      };
+    });
   if (only !== undefined && rows.length === 0) {
     throw new RepoCmdError(`repo show: no connection ${terminalSafe(only)}`, "not_found");
   }
@@ -263,6 +272,7 @@ function connectionLines(home: ConnectionHome, json: boolean, only?: string): Re
         c.provider.padEnd(6),
         c.state.padEnd(11),
         terminalSafe(c.subject?.label ?? "(unnamed)"),
+        ...(c.server !== undefined ? [`on ${terminalSafe(c.server)}`] : []),
         ...(c.subject?.path !== undefined ? [terminalSafe(c.subject.path)] : []),
         ...(c.credentialRef?.kind === "env"
           ? [`credential from ${terminalSafe(c.credentialRef.name)}`]

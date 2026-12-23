@@ -271,8 +271,9 @@ export type HangarRegistry = {
   /** Why this harness keeps its id and its place on the list, in words: the GitHub access
    *  Home records for it, and the command that ends it. `undefined` when there is none. A
    *  directory no row lists is asked about by the id its own file names, unless that is
-   *  another row's. Reads only. */
-  heldBy(dirOrId: string): string | undefined;
+   *  another row's. With `forAnyone`, in the words without another Home's folder
+   *  ({@link HarnessHeldError}). Reads only. */
+  heldBy(dirOrId: string, opts?: { readonly forAnyone?: boolean }): string | undefined;
   /** The Home roots whose records count for this list: this handle's own first, then the
    *  registry's default place and each one {@link noteHome} was told of. Reads only. */
   homes(): readonly string[];
@@ -858,15 +859,18 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     return wrote && result !== undefined;
   };
 
-  const heldBy = (dirOrId: string): string | undefined => {
+  const heldBy = (
+    dirOrId: string,
+    { forAnyone = false }: { readonly forAnyone?: boolean } = {},
+  ): string | undefined => {
     const { doc } = read();
     const entry = findEntry(doc, dirOrId);
-    if (entry !== undefined) return holdOn(doc, entry.id);
-    if (HARNESS_ID_RE.test(dirOrId)) return holdOn(doc, dirOrId);
+    if (entry !== undefined) return holdOn(doc, entry.id, !forAnyone);
+    if (HARNESS_ID_RE.test(dirOrId)) return holdOn(doc, dirOrId, !forAnyone);
     const own = readHarnessIdentityFile(resolve(dirOrId));
     return own === undefined || doc.harnesses.some((e) => e.id === own.id)
       ? undefined
-      : holdOn(doc, own.id);
+      : holdOn(doc, own.id, !forAnyone);
   };
 
   const homes = (): readonly string[] => homesOf(read().doc);

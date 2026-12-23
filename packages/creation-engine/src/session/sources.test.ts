@@ -22,7 +22,7 @@ import {
 import { _setDnsLookup, _setRawFetch } from "@crewhaus/tool-fetch";
 import { planGeneration } from "../plan";
 import { sessionView } from "../view";
-import { connectionSource, credentialFrom } from "./connections";
+import { credentialFrom } from "./connections";
 import { htmlText, scanHtml } from "./html-text";
 import {
   LINK_MAX_BYTES,
@@ -159,7 +159,13 @@ describe("a repository", () => {
       const apiOrigin = company.url.origin;
       const subject = { label: "acme/widgets", repo: "acme/widgets", apiOrigin };
       expect(await writeSubjects(hangarRoot, { con, subject }, 0)).toMatchObject({ ok: true });
-      addSource(root, crs, connectionSource(hangarRoot, con));
+      addSource(root, crs, {
+        kind: "repo",
+        connection: con,
+        binding: "widgets",
+        provider: "github",
+        target: "acme/widgets",
+      });
       await discoverSources(root, crs, {
         ...deps,
         env: { COMPANY_HOST: "planted-value" },

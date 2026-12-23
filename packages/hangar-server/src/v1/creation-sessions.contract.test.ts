@@ -22,7 +22,7 @@ import {
 } from "node:fs";
 import { request } from "node:http";
 import { homedir, hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   CREATION_UPLOAD_MAX_BYTES,
   type CommandReceipt,
@@ -31,7 +31,14 @@ import {
   mintId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { agreementRevisionsFileOf, readAgreementApprovals } from "@crewhaus/control-records";
+import {
+  agreementRevisionsFileOf,
+  appendConnection,
+  connectionSubjectDigest,
+  readAgreementApprovals,
+  readSubjects,
+  writeSubjects,
+} from "@crewhaus/control-records";
 import { CREATION_RUNTIME, fileAgreementApproval } from "@crewhaus/control-service";
 import { SHAPE_TEMPLATES, generateHarness } from "@crewhaus/creation-engine";
 import {
@@ -46,7 +53,7 @@ import {
   underLease,
   writeReflection,
 } from "@crewhaus/creation-engine/session";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { HOME_ACCESS_REL, openHangarRegistry } from "@crewhaus/harness-registry";
 import { type JobRunner, writeRunfile } from "@crewhaus/harness-supervisor";
 import { specRev } from "@crewhaus/spec-patch/commit";
 import { bearer } from "../__test__/browser";
@@ -281,6 +288,63 @@ describe("the tray", () => {
       body: { connection: "con_01m9d71tf97bs89yc8be9e9zsg" },
     });
     expect([unknown.status, errorOf(unknown.body)["reason"]]).toEqual([404, "connection_unknown"]);
+  });
+
+  test("a repository a setup cannot use is refused in words, and nothing of the setup changes", async () => {
+    const { hangarRoot } = home.t;
+    const connect = async (body: object) => {
+      const made = await home.call("POST", "/api/v1/connections/repositories", {
+        body: { provider: "github", repo: "acme/widgets", ...body },
+        headers: key(),
+      });
+      expect(made.status).toBe(200);
+      return made.body["connection"] as string;
+    };
+    const own = await connect({});
+    const other = await connect({ apiOrigin: "https://api.acme.ghe.com" });
+    // One a GitHub App reaches, as an installation's sync records it.
+    const byApp = mintId("con");
+    const installation = mintId("con");
+    const wrote = await appendConnection(hangarRoot, {
+      v: 1,
+      id: byApp,
+      event: "added",
+      kind: "repository",
+      state: "pending",
+      owner: mintId("prn"),
+      at: new Date().toISOString(),
+      provider: "github",
+      subjectDigest: await connectionSubjectDigest(hangarRoot, "github", "acme/by-app"),
+      credentialRef: { kind: "installation", connection: installation, repoId: 7 },
+      installation,
+      repoId: 7,
+    });
+    expect(wrote).toMatchObject({ ok: true });
+    const subjects = readSubjects(hangarRoot);
+    const subject = { label: "acme/by-app", repo: "acme/by-app", host: "github.com" };
+    const rev = subjects.state === "present" ? subjects.rev : 0;
+    expect(await writeSubjects(hangarRoot, { con: byApp, subject }, rev)).toMatchObject({
+      ok: true,
+    });
+
+    const crs = await started();
+    const before = await sessionOf(crs);
+    for (const [connection, message] of [
+      [
+        other,
+        "acme/widgets is on https://acme.ghe.com. For now, a setup makes harnesses for GitHub's own server only. The repository stays connected for the harnesses that use it.",
+      ],
+      [
+        byApp,
+        "A setup cannot read a repository connected through the GitHub App yet. You can still name it as the repository to work on.",
+      ],
+    ]) {
+      const got = await post(`/${crs}/sources`, { body: { connection } });
+      expect([got.status, errorOf(got.body)]).toMatchObject([400, { code: "invalid", message }]);
+    }
+    expect(await sessionOf(crs)).toEqual(before);
+    expect((await post(`/${crs}/sources`, { body: { connection: own } })).status).toBe(200);
+    expect(readSources(creationRootOf(hangarRoot), crs).map((s) => s.connection)).toEqual([own]);
   });
 
   test("a file's bytes are stored as they were sent", async () => {
@@ -1294,6 +1358,46 @@ describe("the folder a setup starts in, and cleaning it up", () => {
       expect(requests()[1]?.subject.specRev).toBe(specRev(readFileSync(spec, "utf8")));
       await home.sync();
       expect((await resolve(harness, decision as string, "grant")).status).toBe(200);
+    },
+    SLOW,
+  );
+
+  test(
+    "a harness with GitHub access is kept whole, the list says why, and it goes once that ends",
+    async () => {
+      const crs = await ready("held");
+      const dir = inMade("held");
+      const { harness } = await generated(crs);
+      await home.sync();
+      const file = join(home.t.hangarRoot, HOME_ACCESS_REL);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ v: 1, bindings: { [harness]: { app: {} } } }));
+      try {
+        const before = filesIn(dir);
+        const dry = await clean(crs, {});
+        expect(problemsOf("creationCommandAnswer", dry.body)).toEqual([]);
+        expect(dry.body).toMatchObject({ dryRun: true, blocked: true, removed: [] });
+        const kept = new Map(rowsOf(dry.body, "kept") as [string, string][]);
+        expect([...kept.keys()].sort()).toEqual([
+          "eval-file",
+          "harness-dir",
+          "registry-entry",
+          "spec-file",
+        ]);
+        const why = kept.get("registry-entry") as string;
+        expect(why).toEndWith(`crewhaus repo unbind app --harness ${harness}`);
+        const refused = await clean(crs, { dryRun: false, confirmName: "held" });
+        expect([refused.status, errorOf(refused.body)["message"]]).toEqual([409, why]);
+        expect(filesIn(dir)).toEqual(before);
+        expect(await sessionOf(crs)).toMatchObject({ harness, removed: false });
+        expect((await home.call("GET", `/api/v1/harnesses/${harness}`)).status).toBe(200);
+      } finally {
+        rmSync(file);
+      }
+      const done = await clean(crs, { dryRun: false, confirmName: "held" });
+      expect(done.body).not.toHaveProperty("blocked");
+      expect([rowsOf(done.body, "kept"), existsSync(dir)]).toEqual([[], false]);
+      expect((await home.call("GET", `/api/v1/harnesses/${harness}`)).status).toBe(404);
     },
     SLOW,
   );

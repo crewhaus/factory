@@ -115,6 +115,7 @@ export const connectionView = z
     state: oneOf(CONNECTION_STATES),
     label: z.string(),
     repo: repoSlug.optional(),
+    server: z.string().optional(),
     path: z.string().optional(),
     credentialRef: z
       .union([
@@ -596,6 +597,7 @@ export const creationCommandAnswer = z
     decision: ulidOf("dec").optional(),
     retry: z.string().nullable().optional(),
     dryRun: z.boolean().optional(),
+    blocked: z.boolean().optional(),
     removed: z.array(resourceView).optional(),
     kept: z.array(resourceView).optional(),
   })

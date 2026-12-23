@@ -222,6 +222,8 @@ describe("a row with GitHub access on record", () => {
     expect(refusal().forAnyone).toBe(
       `Harness ${A} keeps its id and its place on Home's list: another Home that serves this list has GitHub access on record for it (app). Someone who manages that Home can end it.`,
     );
+    expect(plain.heldBy(dir, { forAnyone: true })).toBe(refusal().forAnyone);
+    expect(plain.heldBy(A, { forAnyone: true })).toBe(refusal().forAnyone);
     w.record("{", "other home");
     expect(refusal().forAnyone).toEndWith("Someone who manages that Home can repair it.");
     expect(refusal().forAnyone).not.toContain(w.root);

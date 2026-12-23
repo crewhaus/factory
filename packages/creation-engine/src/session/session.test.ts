@@ -65,6 +65,7 @@ import {
   readSteps,
   recordResource,
   sessionHolder,
+  sessionPaths,
   transition,
   underLease,
   writeDraft,
@@ -842,13 +843,66 @@ describe("cleanup", () => {
     expect(harnessRemoved(h.root, h.crs)).toBe(true);
   }, 20_000);
 
-  test("a harness with GitHub access keeps its place on Home's list, and what ends it is said", async () => {
-    const h = await made("bound");
+  /** Record GitHub access for the one harness on the list; answers what takes it back. */
+  const bound = (h: Awaited<ReturnType<typeof made>>) => {
     const [row] = h.registry.list();
     const file = join(h.root, "..", "registry", "hangar", HOME_ACCESS_REL);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ v: 1, bindings: { [row?.id ?? ""]: { app: {} } } }));
-    const { kept } = await h.clean({});
+    return { row, end: () => rmSync(file) };
+  };
+
+  test("a harness with GitHub access keeps everything, the plan says so and why, and it goes once that ends", async () => {
+    const h = await made("held");
+    const { row, end } = bound(h);
+    // The session's own folder holds a clone, which goes when the harness can.
+    const clone = join(sessionPaths(h.root, h.crs).work, "clone");
+    mkdirSync(clone, { recursive: true });
+    recordResource(h.root, h.crs, { kind: "clone", path: clone, state: "finished" });
+    const held = (dir: string) => h.registry.heldBy(dir, { forAnyone: true });
+    const why = held(h.dir) ?? "none";
+    expect(why).toEndWith(`crewhaus repo unbind app --harness ${row?.id}`);
+    const before = readdirSync(h.dir, { recursive: true });
+    const harness = { ...MAY, held };
+    const dry = await cleanup(h.root, h.crs, cleanupPlan(h.root, h.crs), { harness });
+    expect([dry.dryRun, dry.blocked, dry.removed]).toEqual([true, true, []]);
+    const stays = "it stays as long as the harness keeps its place on Home's list";
+    expect(dry.kept.map((k) => [k.item.kind, k.why])).toEqual([
+      ["clone", "it goes when the harness can be removed"],
+      ["eval-file", stays],
+      ["eval-file", stays],
+      ["spec-file", stays],
+      ["harness-dir", stays],
+      ["registry-entry", why],
+    ]);
+    const refused = { code: "conflict", message: why };
+    await expect(h.clean({ held })).rejects.toMatchObject(refused);
+    // Who may not remove it is told that, and one thing asked for by itself says why too.
+    await expect(h.clean({ held, mayRemove: () => false })).rejects.toMatchObject({
+      code: "forbidden",
+    });
+    const spec = cleanupPlan(h.root, h.crs).filter((item) => item.kind === "spec-file");
+    const one = await cleanup(h.root, h.crs, spec, { harness });
+    expect([one.blocked, one.removed, one.kept.map((k) => k.why)]).toEqual([true, [], [why]]);
+    await expect(
+      cleanup(h.root, h.crs, spec, { confirm: true, confirmName: "helper", harness }),
+    ).rejects.toMatchObject(refused);
+    expect(readdirSync(h.dir, { recursive: true })).toEqual(before);
+    expect([existsSync(clone), h.registry.list().map((e) => e.id)]).toEqual([
+      true,
+      [row?.id ?? "none"],
+    ]);
+    expect(harnessRemoved(h.root, h.crs)).toBe(false);
+
+    end();
+    expect((await h.clean({ held })).kept).toEqual([]);
+    expect([existsSync(h.dir), existsSync(clone), h.registry.list()]).toEqual([false, false, []]);
+  }, 20_000);
+
+  test("access recorded after a cleanup looked keeps the harness's place, and what ends it is said", async () => {
+    const h = await made("bound");
+    const { row } = bound(h);
+    const { kept } = await h.clean({ held: () => undefined });
     expect(kept.find((k) => k.item.kind === "registry-entry")?.why).toContain(
       `crewhaus repo unbind app --harness ${row?.id}`,
     );

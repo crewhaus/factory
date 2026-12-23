@@ -16,6 +16,7 @@ import {
   githubApiBaseOf,
   leaseCredentialProvider,
   leasePathOf,
+  otherServerOf,
   readLease,
   refreshVerb,
   serverHolds,
@@ -289,6 +290,29 @@ describe("installation mode's configuration", () => {
     ]) {
       expect(serverHolds(tenant.api, [other])).toBe(false);
       expect(serverHolds(other, [tenant.git])).toBe(false);
+    }
+  });
+});
+
+describe("the server a connection names", () => {
+  test("is said by its web address when it is not GitHub's own", () => {
+    for (const own of [
+      {},
+      { apiOrigin: GITHUB_SERVER.api },
+      { apiOrigin: GITHUB_SERVER.git },
+      { apiOrigin: "https://API.github.com:443/" },
+      { host: "github.com" },
+    ]) {
+      expect(otherServerOf(own)).toBeUndefined();
+    }
+    for (const [named, server] of [
+      [{ apiOrigin: "https://ghe.example.com" }, "https://ghe.example.com"],
+      [{ host: "ghe.example.com" }, "https://ghe.example.com"],
+      [{ apiOrigin: "https://api.acme.ghe.com" }, "https://acme.ghe.com"],
+      [{ apiOrigin: "http://github.com" }, "http://github.com"],
+      [{ apiOrigin: "github" }, "github"],
+    ] as const) {
+      expect(otherServerOf(named)).toBe(server);
     }
   });
 });

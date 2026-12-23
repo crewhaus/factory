@@ -92,11 +92,11 @@ function setup(name: string) {
         },
       }),
     ).rejects.toThrow("crashed");
-  const clean = (confirmName: string) =>
+  const clean = (confirmName: string, checks: Partial<HarnessChecks> = {}) =>
     cleanup(root, crs, cleanupPlan(root, crs), {
       confirm: true,
       confirmName,
-      harness: MAY,
+      harness: { ...MAY, ...checks },
       unregister: (key) => {
         registry.remove(key);
       },
@@ -372,8 +372,21 @@ describe("a setup that stopped on its own folder", () => {
     for (const name of ["one", "two"]) {
       rmSync(join(base, name, "crewhaus.yaml"));
     }
-    const done = await s.clean("one");
+    // One that is kept as it is stops its own removal, by its own name, and not the other's.
+    const held = (dir: string) => (dir === join(base, "two") ? "It is held." : undefined);
+    const dry = await cleanup(s.root, s.crs, cleanupPlan(s.root, s.crs), {
+      harness: { ...MAY, held },
+    });
+    expect(dry.blocked).toBeUndefined();
+    expect(new Set(dry.removed.map((item) => item.confirmName))).toEqual(new Set(["one"]));
+    expect(dry.kept.every((k) => k.item.confirmName === "two")).toBe(true);
+    await expect(s.clean("two", { held })).rejects.toMatchObject({
+      code: "conflict",
+      message: "It is held.",
+    });
+    const done = await s.clean("one", { held });
     expect(existsSync(join(base, "one"))).toBe(false);
+    expect(existsSync(join(base, "two"))).toBe(true);
     expect(done.kept.map((k) => k.item.confirmName)).toEqual(done.kept.map(() => "two"));
     await s.clean("two");
     expect(readdirSync(base)).toEqual([]);

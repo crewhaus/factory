@@ -193,7 +193,8 @@ A tool that overstates its coverage is worse than one that is narrow and says so
   `credential_unavailable` naming that key, never a value), and `assertCodehostOrigin`, the SSRF
   check for a code host origin. A caller names every origin it will send the token to, and
   `serverHolds` is the one answer to whether they all belong to the server a credential was
-  added for (its API origin and its git origin). A loopback host, `http:` included, is admitted only when the
+  added for (its API origin and its git origin). `otherServerOf` is the address of the server a
+  connection names when that is not GitHub's own. A loopback host, `http:` included, is admitted only when the
   caller passes `allowLoopback` because a spec declared that host private; RFC1918, link-local and
   CGNAT addresses are refused whatever it says. No tool sets it, and no environment variable can.
 

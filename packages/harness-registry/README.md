@@ -75,7 +75,8 @@ registerHook, seedFromWatchme, heldBy, homes, noteHome }`.
   the access. `remove` throws `HarnessHeldError` for such a row, and
   `heldBy(dirOrId)` answers the same sentence, or `undefined`. A record that
   cannot be read counts as access. The error's `forAnyone` says it without
-  another Home's folder, for a caller who does not manage this one.
+  another Home's folder, for a caller who does not manage this one, and so
+  does `heldBy(dirOrId, { forAnyone: true })`.
 - `noteHome(hangarRoot)` remembers a Home root that serves this list, so its
   records count for every reader; `homes()` lists them. A list that is there
   and cannot be read is left as it is, and `onWarn` gives its path.

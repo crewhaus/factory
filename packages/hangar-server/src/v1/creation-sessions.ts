@@ -468,12 +468,12 @@ const start: V1Handler = async (ctx) => {
   });
 };
 
-/** The connection a source names, as the tray keeps it: one Home still holds. */
+/** The connection a source names, as the tray keeps it: one Home still holds and a setup can use. */
 function connectedRepository(ctx: V1Context, con: string, name: string | undefined): SourceAdd {
   try {
     return connectionSource(ctx.deps.hangarRoot, con, name);
   } catch (err) {
-    if (!(err instanceof SessionError)) throw err;
+    if (!(err instanceof SessionError) || err.code !== "not_found") throw err;
     throw new V1Error({
       status: 404,
       code: "not_found",
@@ -727,7 +727,7 @@ const cancel: V1Handler = async (ctx) => {
 
 /**
  * What a cleanup asks before it removes a harness: removing one here is its owner's, as it is
- * from the harness's own page, and never while it runs.
+ * from the harness's own page, and never while it runs or has GitHub access on record.
  */
 function harnessChecks(ctx: V1Context, viewer: SessionViewer): HarnessChecks {
   const entryOf = (dir: string) => ctx.deps.registry.get(dir);
@@ -745,6 +745,7 @@ function harnessChecks(ctx: V1Context, viewer: SessionViewer): HarnessChecks {
       const state = await ctx.deps.observedDaemonState(entry);
       return state === "running" || state === "starting" || state === "draining";
     },
+    held: (dir) => ctx.deps.registry.heldBy(dir, { forAnyone: true }),
   };
 }
 
@@ -767,6 +768,7 @@ const cleanUp: V1Handler = async (ctx) => {
     });
     return {
       dryRun: done.dryRun,
+      ...(done.blocked === true ? { blocked: true } : {}),
       removed: done.removed.map((item) => resourceView(item, viewer)),
       kept: done.kept.map(({ item, why }) => resourceView(item, viewer, why)),
     };
