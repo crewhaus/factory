@@ -26,7 +26,7 @@
  * applied ONCE at the M3 dispatch site (plus the M1/M2 payload seams), rather
  * than remembered per handler. A handler that forgets it inherits it anyway.
  */
-import { beforeMask } from "@crewhaus/run-inspect";
+import { beforeMask, isSecretFlag, withoutUnseen } from "@crewhaus/run-inspect";
 import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { hasLineBreak, replaceQueryPairs } from "./linear-mask";
 
@@ -61,7 +61,9 @@ export function countMaskMarks(text: string): number {
  * Mask a JSON tree: values under credential-naming keys are replaced
  * wholesale; every other string is scrubbed (when a scrubber is supplied) and
  * then token-shape masked. Arrays/objects are walked; non-string scalars pass
- * through.
+ * through. In an array, every string in the element after a credential flag
+ * (`--api-key`) is replaced as well. A key or a flag is read without its
+ * invisible characters, so a split one is the same name.
  *
  * **Naming hazard — read before adding a response field.** Redaction is by
  * KEY NAME: `isCredentialKey` matches an exact `key` and any camel-case
@@ -92,9 +94,10 @@ function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrub
     // ARGV PAIRS. `["--api-key", "kZ8b…"]` splits the context word from the
     // value across two elements, so no value-shape rule can ever see them
     // adjacent — the flag has to be carried forward explicitly. That is the
-    // shape an MCP stdio connector's `args` takes.
+    // shape an MCP stdio connector's `args` takes. The flag, like a key
+    // below, is read without its invisible characters and served as written.
     return value.map((v, i) =>
-      maskTree(v, underCredentialKey || isCredentialFlag(value[i - 1]), scrub),
+      maskTree(v, underCredentialKey || isSecretFlag(value[i - 1], isCredentialKey), scrub),
     );
   }
   if (typeof value === "object" && value !== null) {
@@ -102,7 +105,7 @@ function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrub
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>).map(([k, v]) => [
         k,
-        maskTree(v, underCredentialKey || isCredentialKey(k), scrub),
+        maskTree(v, underCredentialKey || isCredentialKey(withoutUnseen(k)), scrub),
       ]),
     );
   }
@@ -110,14 +113,17 @@ function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrub
 }
 
 /**
- * A payload made ready for {@link maskDeep}: run-inspect's `beforeMask`, with this
- * masker's own credential names and marker. Every string and key is read with its controls
- * and format characters taken out, so a value split by one is matched whole: a value under
- * a credential's name inside a string that holds JSON, or after a quoted credential name in
- * any text, is replaced, and a string that `maskDeep` (with `scrub`, the scrubber it is
- * given) would change without them is served without them. Any other string is served as it
- * came, line endings, joined emoji and direction marks included, and no two keys become one.
- * A payload with nothing to replace or mask comes back equal.
+ * A payload made ready for {@link maskDeep}: run-inspect's `beforeMask`, with this masker's
+ * own credential names and marker. Every string and key is read with its invisible
+ * characters taken out, so a value split by one is matched whole: a value under a
+ * credential's name or after a credential flag inside a string that holds JSON, or after a
+ * quoted credential name or a quoted credential flag in any text, is replaced, and a string
+ * that `maskDeep` (with `scrub`, the scrubber it is given) would change, with them or without,
+ * is served without them. In a string that holds JSON, what `maskText` finds without the layout,
+ * or in one of its strings as that reads, is replaced where it stands; the rest of it stays as
+ * it came. Any other string is served as it came, line endings, joined emoji and direction
+ * marks included, and no two keys become one. A payload with nothing to replace or mask comes
+ * back equal, unless one of its strings takes more reading than `beforeMask` gives it.
  *
  * First consumers: the dispatch sites, the v1 router's exits and the legacy transcript
  * exits, each once, before `maskDeep` with the same scrubber.
@@ -126,7 +132,8 @@ export function readyForMask(value: unknown, scrub?: TextScrubber): unknown {
   return beforeMask(value, {
     isSecretName: isCredentialKey,
     redacted: REDACTED_VALUE,
-    wouldMask: (text) => maskText(scrub === undefined ? text : scrub(text)) !== text,
+    mask: (text) => maskText(scrub === undefined ? text : scrub(text)),
+    keepsUnseen: true,
   });
 }
 
@@ -139,8 +146,7 @@ export function maskText(text: string): string {
   out = maskUrlsIn(out);
   out = out.replace(CAMEL_KEYED_OPAQUE_RE, `$1${MASKED_TOKEN}`);
   out = out.replace(SNAKE_KEYED_OPAQUE_RE, `$1${MASKED_TOKEN}`);
-  out = out.replace(ARGV_FLAG_VALUE_RE, `$1${MASKED_TOKEN}$3`);
-  return out;
+  return maskFlagValues(out);
 }
 
 // ---------------------------------------------------------------------------
@@ -167,9 +173,34 @@ const MASKED_TOKEN = "***";
  * so its shape is irrelevant — an 8-character key is still a key. The value
  * is bounded and the separators are a fixed-size class, so this cannot
  * backtrack the way a variable-length prefix would.
+ *
+ * The search is for the word that ends the flag's name, and {@link FLAG_START_RE}
+ * then looks in front of it, so a long run of dashes is read once.
  */
 const ARGV_FLAG_VALUE_RE =
-  /(--?[A-Za-z0-9_-]{0,32}(?:key|token|secret|password|credential|auth)["']?[,:=\s]{1,4}["']?)([A-Za-z0-9+/_.-]{8,})(["']?)/gi;
+  /(?:key|token|secret|password|credential|auth)["']?[,:=\s]{1,4}["']?(?=([A-Za-z0-9+/_.-]{8,}))/gi;
+
+/** A flag's last dash in front of that word and what may stand between the two, at most so long. */
+const FLAG_START_RE = /-\w*$/;
+const FLAG_START_MAX = 33;
+
+/**
+ * `text` with the value after each credential flag masked. What stands after one may be the next
+ * flag or name of the line (`--no-auth --api-key=<value>`), with a value of its own, so a match
+ * ends where the value begins, and the text is read on from there.
+ */
+function maskFlagValues(text: string): string {
+  let out = "";
+  let from = 0;
+  for (const match of text.matchAll(ARGV_FLAG_VALUE_RE)) {
+    const before = text.slice(Math.max(0, match.index - FLAG_START_MAX), match.index);
+    if (!FLAG_START_RE.test(before)) continue;
+    const at = match.index + match[0].length;
+    out += text.slice(from, at) + MASKED_TOKEN;
+    from = at + (match[1] as string).length;
+  }
+  return out + text.slice(from);
+}
 
 /** Mirrors `OPAQUE_TOKEN_RE` there: a standalone word shaped like an opaque
  *  credential (Alchemy/Infura-style `/v2/<key>`). */
@@ -208,15 +239,6 @@ const SNAKE_KEYED_OPAQUE_RE =
  *  run of scheme-legal characters with no `://` cannot backtrack quadratically
  *  (see {@link CAMEL_KEYED_OPAQUE_RE}); no real scheme is 32 characters. */
 const URL_IN_TEXT_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"'`<>()[\]{},\\]+/gi;
-
-/** A `--flag` / `-f` whose NAME says credential. */
-const FLAG_RE = /^--?([A-Za-z][A-Za-z0-9_-]*)$/;
-
-function isCredentialFlag(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const m = FLAG_RE.exec(value);
-  return m !== null && isCredentialKey(m[1] as string);
-}
 
 function maskUrlsIn(text: string): string {
   if (!text.includes("://")) return text;

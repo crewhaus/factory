@@ -472,6 +472,47 @@ describe("crewhaus runs inspect", () => {
     }
   }, 20_000); // one full run and two inspections over real files
 
+  test("a credential split by a variation selector prints as its name, and no selector prints", async () => {
+    const dir = harness();
+    const sessions = join(dir, ".crewhaus", "sessions");
+    const marks = ["\ufe0f", "\ufe00"];
+    const tool = buildTool({
+      name: "selector",
+      description: "returns a value split by a variation selector, once for each of two",
+      inputSchema: z.object({ x: z.number() }).strict(),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      execute: async () =>
+        marks
+          .map((mark) => `value=${SECRET_VALUE.slice(0, 9)}${mark}${SECRET_VALUE.slice(9)} end`)
+          .join("\n"),
+    });
+    const context = createRunContext();
+    await runChatLoop({
+      ...LOOP,
+      runContext: context,
+      sessionRootDir: sessions,
+      runLedgerDir: dir,
+      permissionMode: "bypass",
+      tools: [tool],
+      _adapter: scriptedAdapter("selector"),
+    });
+    for (const argv of [
+      ["inspect", context.runId, "--timeline", "full"],
+      ["inspect", context.runId, "--timeline", "full", "--json"],
+    ]) {
+      const out = await runRunsCommand(argv, { cwd: dir, env: env(dir) });
+      expect([argv.join(" "), out.exitCode]).toEqual([argv.join(" "), 0]);
+      const text = out.lines.join("\n");
+      expect(text).toContain("Used selector");
+      expect(text.split("value=«SERVICE_PASSWORD» end").length - 1).toBeGreaterThanOrEqual(2);
+      expect(text).not.toContain(SECRET_VALUE.slice(0, 9));
+      expect(text).not.toContain(SECRET_VALUE.slice(9));
+      for (const mark of marks) expect(text.includes(mark)).toBe(false);
+    }
+  }, 20_000); // one full run and two inspections over real files
+
   test("an operator wake's reason holding a newline and a direction override prints on one line", async () => {
     const dir = harness();
     const sessions = join(dir, ".crewhaus", "sessions");
@@ -537,5 +578,68 @@ describe("maskedView", () => {
     expect(masked.detail).toContain("SERVICE_PASSWORD");
     const text = JSON.stringify(masked);
     for (const raw of [keyed, slack, SECRET_VALUE]) expect(text).not.toContain(raw);
+  });
+
+  test("the value after a credential flag in a list of arguments is hidden", () => {
+    const value = ["kv", "short", "77q"].join("-");
+    const view = {
+      did: { input: { command: "npx", args: ["--api-key", value, "--port", "3000"] } },
+    };
+    expect(maskedView(view, harness())).toEqual({
+      did: {
+        input: { command: "npx", args: ["--api-key", REDACTED_VALUE, "--port", "3000"] },
+      },
+    });
+    // The same list as ASCII JSON text, its flag split by two lone surrogate halves.
+    const text = `{"args":["--api\\udb40\\u0007\\udc41-key","${value}"]}`;
+    expect(maskedView({ output: text }, harness())).toEqual({
+      output: text.replace(value, REDACTED_VALUE),
+    });
+    // A text that is two JSON documents, one cut short, or one with its list's key twice.
+    const list = JSON.stringify({ args: ["--api-key", value] });
+    for (const output of [
+      `${list}\n${list}`,
+      list.slice(0, -3),
+      `${list.slice(0, -1)},"args":[]}`,
+    ]) {
+      const shown = maskedView({ output }, harness()) as { output: string };
+      expect([output, shown.output.includes("short")]).toEqual([output, false]);
+      expect(shown.output).toContain(`"--api-key","${REDACTED_VALUE}`);
+    }
+  });
+
+  test("a value with only a name in front of it, and an env value with space of its own, are hidden in a field's JSON text of any layout", () => {
+    const dir = harness();
+    const account = `{ "bob": "${["hunter", "5d2a"].join("-")}" }`;
+    writeFileSync(join(dir, ".env"), `ACCOUNTS='${account}'\n`);
+    const opaque = ["Zz9", "Yy8", "Xx7", "Ww6"].join("").repeat(3);
+    for (const extra of ["", '"password": "x", ']) {
+      const say = (named: string, own: string, token: string): string =>
+        `{ ${named}"accounts": ${own},\n  "tokens":            "${token}", "note": "kept" }`;
+      const shown = maskedView({ output: say(extra, account, opaque) }, dir);
+      expect(shown).toEqual({
+        output: say(extra.replace('"x"', `"${REDACTED_VALUE}"`), "«ACCOUNTS»", MASKED_TOKEN),
+      });
+    }
+    // So is a token split by an escaped invisible character, also beside a quote too many.
+    const rest = ["S3cret", "Zq7wKLm9"].join("");
+    for (const note of ["kept", 'say "hi" now']) {
+      for (const token of ["Bearer partOneXyz", ["sk", "partOneXyz"].join("-")]) {
+        const output = `{"note":"${note}","h":"${token}\\u200b${rest}"}`;
+        const shown = maskedView({ output }, dir) as { output: string };
+        expect(shown.output).toBe(
+          `{"note":"${note}","h":"${token.startsWith("B") ? "Bearer " : ""}${MASKED_TOKEN}"}`,
+        );
+      }
+    }
+    const plain = JSON.stringify({ password: "x", note: "kept" }, null, 2);
+    expect(maskedView({ output: plain }, dir)).toEqual({
+      output: plain.replace('"x"', `"${REDACTED_VALUE}"`),
+    });
+  });
+
+  test("an emoji keeps its variation selector", () => {
+    const view = { did: { output: "\u{1f6e0}\ufe0f built, \u2764\ufe0f, 1\ufe0f\u20e3" } };
+    expect(maskedView(view, harness())).toEqual(view);
   });
 });

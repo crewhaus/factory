@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./run-detail": "./src/run-detail.ts",
-    "./job-kinds": "./src/job-kinds.ts"
+    "./job-kinds": "./src/job-kinds.ts",
+    "./unseen": "./src/unseen.ts"
   },
   "scripts": {
     "test": "bun test src"
