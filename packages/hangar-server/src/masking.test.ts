@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { feedbackRecord, logLine, makeFixtureHarness } from "./fixture";
-import { inspectStore } from "./inspect";
+import { inspectStore, maskRawText } from "./inspect";
 import type { M3Context } from "./m3";
 import { maskDeep, maskKeyedText, maskSpecYaml, maskText, readyForMask } from "./mask";
 import { runDetail, safeSpawnEnvScrubber, specCredentialValues } from "./runs";
@@ -1105,6 +1105,58 @@ describe("credentials the manager can identify from the SPEC, not just .env", ()
     // Benign flags must survive, or the console redacts its own output.
     expect(maskText("bun run dev --port 3000")).toContain("3000");
     expect(maskText("a --keyboard shortcut")).toContain("--keyboard");
+  });
+
+  test("a flag behind bearer is shown and its value is not, in the raw browser too", () => {
+    const value = ["plain", "value", "1"].join("");
+    for (const flag of ["--api-key", "--password", "--secret", "--api-token"]) {
+      for (const between of [" ", "="]) {
+        const line = (shown: string): string =>
+          `args: run --auth-type bearer ${flag}${between}${shown} -v`;
+        expect(maskText(line(value))).toBe(line("***"));
+        expect(maskRawText(`name: demo\n${line(value)}\n`)).toBe(`name: demo\n${line("***")}\n`);
+      }
+    }
+  });
+
+  test("a credential behind bearer, a URL or a colour code is hidden, in JSON and in the raw browser", () => {
+    const value = "aB3d".repeat(10);
+    for (const say of [
+      (shown: string) => `auth:\n  type: bearer\n  access-token: ${shown}`,
+      (shown: string) => `AUTH_TYPE=bearer\nMY_API_KEY=${shown}`,
+      (shown: string) => `token_type: bearer\n  access_token: ${shown}`,
+      (shown: string) => `\nbearer access_token=${shown}`,
+      (shown: string) => `see https://x.test/login?a=1&next=https://user:${shown}@y.test/`,
+      (shown: string) => `see https://x.test/?proxy=http://y.test/v2/${shown}`,
+      (shown: string) => `\u001b[1m${["wh", "sec_"].join("")}${shown}\u001b[0m`,
+      (shown: string) => `+\u001b[m\u001b[32mAuthorization: Bearer ${shown}\u001b[m`,
+      (shown: string) => `\u001b[01;31m\u001b[Ksecret: ${shown}`,
+    ]) {
+      let text = say(value);
+      for (let depth = 0; depth <= 3; depth += 1) {
+        for (const shown of [
+          maskText(text),
+          maskRawText(text),
+          JSON.stringify(maskDeep(readyForMask({ out: text }))),
+        ]) {
+          expect(shown).not.toContain(value.slice(0, 8));
+        }
+        text = JSON.stringify({ stdout: text })
+          .replaceAll("&", "\\u0026")
+          .replaceAll("\u001b", "\\u001b");
+      }
+    }
+  });
+
+  test("a token in a line of JSON is hidden, behind a line break, a tab or a colour code too", () => {
+    const token = ["sk", "abcdefgh12345678"].join("-");
+    for (const before of ["", "\n", "\t", "\u001b[1m"]) {
+      const line = (shown: string): string =>
+        JSON.stringify({ stdout: `keys:${before}${shown}`, id: 7 });
+      expect(maskText(line(token))).toBe(line("***"));
+      expect(maskRawText(line(token))).toBe(line("***"));
+      expect(maskDeep(readyForMask({ out: line(token) }))).toEqual({ out: line("***") });
+    }
   });
 
   test("a flag is found by the word that ends its name, with its dash at most 33 characters in front", () => {

@@ -2,6 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { HIDDEN, TOKEN_READINGS, inTurn } from "./__test__/by-expression";
+import { charactersRead } from "./__test__/read-count";
+import {
+  ALNUM,
+  BASE64,
+  IN_FRONT,
+  UPPER,
+  URL_SAFE,
+  WRITERS,
+  leftOf,
+  readBack,
+  seeded,
+  writtenBy,
+} from "./__test__/written-json";
 import {
   CREDENTIAL_FORM_WORDS,
   type CredentialForm,
@@ -9,7 +23,17 @@ import {
   credentialFormIn,
   isCredentialKey,
   maskCredentialTokens,
+  tokenStretches,
 } from "./redact";
+
+// Built at run time from random parts: no credential-shaped literal sits in the source.
+const short = (): string => randomBytes(6).toString("hex");
+/** A webhook signing secret: its base64 holds a `+` and a `/`. */
+const whsec = (bytes = 32): string =>
+  ["wh", "sec_"].join("") + Buffer.alloc(bytes, 0xfb).toString("base64");
+/** A Telegram bot token: digits, a colon, 35 characters. */
+const botToken = (): string =>
+  ["123456789", randomBytes(30).toString("base64url").slice(0, 35)].join(":");
 
 describe("isCredentialKey (adversarial review F1)", () => {
   test("matches the credential-key set and close variants, case-insensitively", () => {
@@ -137,6 +161,18 @@ describe("maskCredentialTokens: CrewHaus issued secrets", () => {
     expect(maskCredentialTokens(run)).toBe(run);
     expect(maskCredentialTokens(`${run} then ${scoped()}`)).toBe(`${run} then ***`);
   });
+
+  test("a token inside another's run, or right behind another token, is masked", () => {
+    const own = [["ch", "p_"].join(""), "a1B2_".repeat(9)].join("");
+    const secret = ["sk", "abcdefgh12345678"].join("-");
+    const keyId = [["AK", "IA"].join(""), "A1B2".repeat(4)].join("");
+    const slack = [["xox", "b"].join(""), "1234567890"].join("-");
+    expect(maskCredentialTokens(`${["ch", "x_"].join("")}abc-${secret} x`)).toBe(
+      `${["ch", "x_"].join("")}abc-*** x`,
+    );
+    expect(maskCredentialTokens(`${keyId}${own} x`)).toBe("****** x");
+    expect(maskCredentialTokens(`${slack}-${own} x`)).not.toContain("a1B2");
+  });
 });
 
 describe("maskCredentialTokens: PEM private keys", () => {
@@ -247,9 +283,324 @@ describe("carriesCredential", () => {
   });
 });
 
+describe("maskCredentialTokens: webhook signing secrets and bot tokens", () => {
+  test("a signing secret is masked whole, with no, one or two = at its end", () => {
+    for (const [bytes, padding] of [
+      [33, ""],
+      [32, "="],
+      [31, "=="],
+    ] as const) {
+      const secret = whsec(bytes);
+      expect(secret.replace(/^[^=]*/, "")).toBe(padding);
+      expect(secret).toMatch(/\+.*\//);
+      expect(maskCredentialTokens(`use ${secret} here`)).toBe("use *** here");
+      expect(maskCredentialTokens(`secret: "${secret}"`)).toBe('secret: "***"');
+      expect(maskCredentialTokens(`HOOK=${secret}`)).toBe("HOOK=***");
+    }
+  });
+
+  test("a signing secret in the URL-safe alphabet is masked whole", () => {
+    const secret = whsec(33).replaceAll("+", "-").replaceAll("/", "_");
+    expect(secret).toMatch(/_.*-.*_/);
+    expect(maskCredentialTokens(`use ${secret} here`)).toBe("use *** here");
+  });
+
+  test("a bot token is masked whole, alone and in both API URLs", () => {
+    const token = botToken();
+    expect(maskCredentialTokens(`use ${token.slice(3)} here`)).toBe("use *** here");
+    expect(maskCredentialTokens(`use ${token} here`)).toBe("use *** here");
+    expect(maskCredentialTokens(`TELEGRAM_BOT_TOKEN=${token}`)).toBe("TELEGRAM_BOT_TOKEN=***");
+    expect(maskCredentialTokens(`Bearer ${token}`)).toBe("Bearer ***");
+    const api = "https://api.telegram.org";
+    expect(maskCredentialTokens(`${api}/bot${token}/sendMessage`)).toBe(
+      `${api}/bot***/sendMessage`,
+    );
+    expect(maskCredentialTokens(`${api}/file/bot${token}/a.jpg`)).toBe(`${api}/file/bot***/a.jpg`);
+  });
+
+  test("an identifier, a digest and a time are left as written", () => {
+    const prefix = ["wh", "sec_"].join("");
+    for (const text of [
+      `${prefix}test`,
+      `${prefix}${"A".repeat(15)}`,
+      `sha256:${"a1".repeat(32)}`,
+      `1756723200:${"a1".repeat(20)}`,
+      "123456:123e4567-e89b-12d3-a456-426614174000",
+      `123456789:${"a".repeat(34)}`,
+      `123456789:${"a".repeat(36)}`,
+      `12345:${"a".repeat(35)}`,
+      "at 12:30:45",
+    ]) {
+      expect(maskCredentialTokens(text)).toBe(text);
+    }
+  });
+});
+
+describe("maskCredentialTokens: a flag behind bearer", () => {
+  test("a flag or a name of a credential stays, and any other word is masked", () => {
+    for (const text of [
+      "--auth-type bearer --api-key plainvalue1",
+      "--auth-type bearer --password=plainvalue1",
+      "bearer --secret plainvalue1",
+      "Bearer   --api-token plainvalue1",
+      "bearer --api-key\\u003dplainvalue1",
+      "type: bearer\n  password: hunter2",
+      "AUTH_TYPE=bearer\nMY_API_KEY=hunter2",
+      'bearer "access_token" : "x"',
+      "a bearer*** that was here before",
+    ]) {
+      expect(maskCredentialTokens(text)).toBe(text);
+    }
+    for (const [text, wanted] of [
+      ["bearer --verbose-output", "bearer ***"],
+      ["Bearer -abcDEFghiJKLmno", "Bearer ***"],
+      ["Bearer my_api_key and more", "Bearer *** and more"],
+      ["Bearer my_api_key==", "Bearer ***"],
+      [`Bearer ${"aB3_".repeat(8)}_key: x`, "Bearer ***: x"],
+      ["Bearer  \n abcdefgh12345==", "Bearer ***"],
+      ["bearer*** and Bearer abcdefgh12345", "bearer*** and Bearer ***"],
+    ] as const) {
+      expect(maskCredentialTokens(text)).toBe(wanted);
+    }
+  });
+});
+
+describe("maskCredentialTokens in a text that JSON wrote", () => {
+  test("it hides what it hides in the text the JSON holds, and the text still parses", () => {
+    const kinds: ReadonlyArray<readonly [string, () => string]> = [
+      ["sk", () => `${["sk", ""].join("-")}${chars(30, URL_SAFE)}`],
+      ["gh", () => `${["gh", "p_"].join("")}${chars(36, ALNUM)}`],
+      ["xox", () => `${["xox", "b-"].join("")}${chars(24, ALNUM)}`],
+      ["akia", () => `${["AK", "IA"].join("")}${chars(16, UPPER)}`],
+      ["chp", () => `${["ch", "p_"].join("")}${chars(43, URL_SAFE)}`],
+      ["chx", () => `${["ch", "x_"].join("")}${chars(20, URL_SAFE)}.${chars(43, URL_SAFE)}`],
+      ["whsec", () => whsec(31 + below(3))],
+      ["bot", () => `123456789:${chars(35, URL_SAFE)}`],
+      ["bearer", () => `Bearer ${chars(24, BASE64)}+/==`],
+      ["bearer on the next line", () => `Bearer\n${chars(24, BASE64)}+/==`],
+      ["context", () => `token: ${chars(40, BASE64)}+/`],
+      ["context on the next line", () => `password:\n\t${chars(40, BASE64)}+/`],
+      ["assigned", () => `SECRETS='${chars(40, BASE64)}+/'`],
+      ["a field", () => `"apiKey":"${chars(40, URL_SAFE)}"`],
+      ["a laid out field", () => `{\n  "api_key": "${chars(40, BASE64)}+/"\n}`],
+    ];
+    const seed = 98;
+    const { below, chars } = seeded(seed);
+    const wrong: unknown[] = [];
+    let hidden = 0;
+    for (let round = 0; round < 6; round += 1) {
+      for (const [kind, make] of kinds) {
+        for (const before of IN_FRONT) {
+          const text = `said:${before}${make()} and more`;
+          const wanted = maskCredentialTokens(text);
+          if (wanted.includes("***") && wanted.length < text.length) hidden += 1;
+          for (const [writer, write] of WRITERS) {
+            let written = text;
+            for (let depth = 1; depth <= 3; depth += 1) {
+              written = write({ log: written });
+              const got = readBack(maskCredentialTokens(written), depth);
+              if (got !== wanted) wrong.push({ seed, kind, writer, depth, before, got, wanted });
+            }
+          }
+        }
+      }
+    }
+    expect(wrong.slice(0, 3)).toEqual([]);
+    // Every kind is hidden, whatever character stands in front of it.
+    expect(hidden).toBe(6 * kinds.length * IN_FRONT.length);
+  }, 30_000);
+
+  test("a text that only looks like one is left as written", () => {
+    for (const text of [
+      "a \\task-runner-of-the-week",
+      "C:\\temp\\ask-me-anything",
+      "C:\\new\\table\\bin\\run",
+      "\\u0031\\u0032 plain",
+      "monkey: business as usual here",
+      "see https://x.test/a/b/c?d=e",
+    ]) {
+      expect(maskCredentialTokens(text)).toBe(text);
+    }
+  });
+
+  test("the digits of an escaped character in front of a bot token stay", () => {
+    const token = botToken();
+    for (const escaped of ["\\u2028", "\\u00e9", "\\u000a", "\\u0009", "\\\\\\u2028"]) {
+      expect(maskCredentialTokens(`x${escaped}${token}"`)).toBe(`x${escaped}***"`);
+    }
+  });
+});
+
+describe("maskCredentialTokens beside names, URLs and colour codes", () => {
+  const { chars } = seeded(41);
+  const value = chars(40, ALNUM);
+
+  test("a token right behind a colour code is masked, in plain text and up to three JSON texts deep", () => {
+    const signing = `${["wh", "sec_"].join("")}${value}`;
+    for (const colour of [
+      "\u001b[1m",
+      "\u001b[32m",
+      "\u001b[38;2;255;128;0m",
+      "\u001b[01;31m\u001b[K",
+      "+\u001b[m\u001b[32m",
+      "[1m",
+      "[01;31m[K",
+    ]) {
+      for (const [say, wanted] of [
+        [`${colour}${signing}\u001b[0m`, `${colour}***\u001b[0m`],
+        [`${colour}Bearer ${value}\u001b[0m`, `${colour}Bearer ***\u001b[0m`],
+        [`${colour}secret: ${value}\u001b[0m`, `${colour}secret: ***\u001b[0m`],
+        [
+          `"token"\u001b[0m\u001b[1;39m: ${colour}"${value}"`,
+          `"token"\u001b[0m\u001b[1;39m: ${colour}"***"`,
+        ],
+        [`Bearer ${colour}${value}`, "Bearer ***"],
+      ] as const) {
+        // The sign a changed line begins with stands before a name, not behind it.
+        if (colour.startsWith("+") && !say.startsWith(colour)) continue;
+        for (const [, write] of WRITERS) {
+          for (let depth = 0; depth <= 3; depth += 1) {
+            const got = readBack(maskCredentialTokens(writtenBy(write, say, depth)), depth);
+            expect(got).toBe(wanted);
+          }
+        }
+      }
+    }
+  });
+
+  test("a name inside or right behind a token's run still names the value after it", () => {
+    for (const text of [
+      `${["wh", "sec_"].join("")}prod_signing_secret/key: ${value}`,
+      `token: ${chars(33, ALNUM)}/api-key: ${value}`,
+      `Bearer ${chars(33, ALNUM)}/bearer ${value}`,
+    ]) {
+      for (const [, write] of WRITERS) {
+        for (let depth = 0; depth <= 3; depth += 1) {
+          expect(leftOf(value, maskCredentialTokens(writtenBy(write, text, depth)))).toBe(
+            undefined,
+          );
+        }
+      }
+    }
+  });
+
+  test("a signing secret inside another token's run is masked whole", () => {
+    const slack = `${["xox", "b-"].join("")}1234567890`;
+    const signing = `${["wh", "sec_"].join("")}${value}`;
+    expect(maskCredentialTokens(`${slack}-${signing} x`)).toBe("*** x");
+  });
+});
+
+describe("maskCredentialTokens on plain text", () => {
+  // Each shape as one expression, one after the other, hides no character that the function shows,
+  // and the function hides none that they show, in turn or each alone in the text as it came.
+  test("200,000 made-up texts read as their expressions read them", () => {
+    const seed = 2_026;
+    const { below, chars } = seeded(seed);
+    const words =
+      "key token secret password credential KEY Keys TOKENS api api_ API- monkey Token bearer x s".split(
+        " ",
+      );
+    const marks = [" ", "  ", "\n", ":", "=", "'", '"', "-", "---", "_", ".", "/", "+", "***", "é"];
+    const starts = [
+      ["s", "k-"],
+      ["gh", "p_"],
+      ["xo", "xb-"],
+      ["AK", "IA"],
+      ["ch", "p_"],
+      ["ch", "x_"],
+      ["wh", "sec_"],
+      ["Bear", "er "],
+      ["bearer", "\n"],
+      ["--api", "-key"],
+      ["1234567", ":"],
+    ].map((parts) => parts.join(""));
+    const lengths = [3, 7, 8, 9, 10, 12, 15, 16, 17, 31, 32, 33, 35, 42, 43, 44];
+    const alphabets = [UPPER, ALNUM, URL_SAFE, BASE64];
+    const pick = <T>(from: readonly T[]): T => from[below(from.length)] as T;
+    /** A dash or an `s` between a name and its value. */
+    const beforeValue = (text: string, inOrder: string, at: number): boolean => {
+      let from = at;
+      while (inOrder[from - 1] === HIDDEN) from -= 1;
+      return /^[-sS]+$/.test(text.slice(from, at + 1));
+    };
+    /** Whether a reading hides it, begun at the text's start or at a word inside another's match. */
+    const isHidden = (text: string, at: number): boolean => {
+      for (let from = 0; from <= at; from += 1) {
+        if (/\w/.test(text.charAt(from - 1))) continue;
+        const rest = text.slice(from);
+        if (TOKEN_READINGS.some((reading) => reading(rest)[at - from] === HIDDEN)) return true;
+      }
+      return false;
+    };
+    const differ: unknown[] = [];
+    let masked = 0;
+    for (let i = 0; i < 200_000; i += 1) {
+      let text = "";
+      for (let k = 1 + below(5); k > 0; k -= 1) {
+        text += pick([words, marks, starts][below(3)] as readonly string[]);
+        if (below(2) === 0) text += chars(pick(lengths), pick(alphabets));
+        text += pick(marks);
+      }
+      const inOrder = inTurn(text, TOKEN_READINGS);
+      if (inOrder !== text) masked += 1;
+      const hidden = new Uint8Array(text.length);
+      for (const [start, end] of tokenStretches(text)) hidden.fill(1, start, end);
+      const at = [...hidden].findIndex((is, place) => {
+        if (inOrder[place] === HIDDEN) return is === 0 && !beforeValue(text, inOrder, place);
+        // The gap behind `bearer` goes with its token.
+        return is === 1 && !/\s/.test(text.charAt(place)) && !isHidden(text, place);
+      });
+      if (at !== -1) differ.push({ seed, text, inOrder, at });
+    }
+    expect(differ.slice(0, 3)).toEqual([]);
+    expect(masked).toBeGreaterThan(40_000);
+  }, 120_000);
+});
+
+describe("maskCredentialTokens reads a long run a bounded number of times", () => {
+  // Counted, not timed: what the function reads by hand, and what its patterns match. A run read
+  // again from every place in it stops at the bound at once.
+  const N = 20_000;
+  const runs: ReadonlyArray<readonly [string, string]> = [
+    ["xsk-", "xsk-"],
+    ["key", "key"],
+    ["key-", "key-"],
+    ["digits", "1"],
+    ["digits and colons", "1234567:"],
+    ["bearer", "bearer "],
+    ["backslashes", "\\"],
+    ["chx_-", ["ch", "x_-"].join("")],
+    ["signing-secret starts", ["wh", "sec_"].join("")],
+    ["escaped slashes", "\\/"],
+    ["token and an escaped quote", 'token\\"'],
+    ["names and dashes", "token-token "],
+    ["colour codes", "\u001b[1m"],
+    ["colour codes behind a name", "key\u001b[1m"],
+  ];
+  for (const [label, unit] of runs) {
+    test(label, () => {
+      const run = (length: number): string => unit.repeat(Math.ceil(length / unit.length));
+      const once = charactersRead(`token: ${run(N)}`, maskCredentialTokens);
+      const twice = charactersRead(`token: ${run(2 * N)}`, maskCredentialTokens);
+      expect(once).toBeGreaterThanOrEqual(N);
+      expect(twice / once).toBeLessThan(2.05);
+    });
+  }
+
+  test("a token of any length is masked whole, however its characters are written", () => {
+    // Past some hundred thousand repeats of a group the engine answers "not found".
+    const long = 1_000_000;
+    for (const unit of ["a", "\\/", "\\u002B", "aB3\\/"]) {
+      const run = unit.repeat(long);
+      expect(maskCredentialTokens(`token:${run}`)).toBe("token:***");
+      expect(maskCredentialTokens(`bearer ${run}`)).toBe("bearer ***");
+      expect(maskCredentialTokens(`${["wh", "sec_"].join("")}${run}`)).toBe("***");
+    }
+  }, 60_000);
+});
+
 describe("credentialFormIn names the form a credential takes", () => {
-  // Built at run time from random parts: no credential-shaped literal sits in the source.
-  const short = (): string => randomBytes(6).toString("hex");
   const long = (): string => randomBytes(20).toString("hex");
   const token = ["sk", "ant", "api03", "x".repeat(24)].join("-");
   const bearer = ["tok", "en", "0123456789abcdef0123456789abcdef"].join("");
@@ -314,6 +665,32 @@ describe("credentialFormIn names the form a credential takes", () => {
     ["attached-password", `kubectl exec db -- mysql -p${short()}`],
     ["header", `wget --header=X-Auth-Token:${short()} https://x.test`],
     ["header", `wget --header=Cookie:sid=${short()} https://x.test`],
+    ["flag", `cli '--password' '${short()}'`],
+    ["flag", `cli "--token" "${short()}"`],
+    ["flag", `cli "--token"=${short()}`],
+    ["flag", `cli --password '$${short()}'`],
+    ["flag", `cli --password='$${short()}'`],
+    ["flag", `cli '--password' '$${short()}'`],
+    ["flag", `cli --auth-type bearer --api-key ${short()}`],
+    ["header", `curl -HCookie:sid=${short()} https://x.test`],
+    ["header", `curl -sSHCookie:sid=${short()} https://x.test`],
+    ["header", `curl -HX-Api-Key:${short()} https://x.test`],
+    ["header", `curl -HAUTHORIZATION:${short()} https://x.test`],
+    ["header", `curl -HX-Api-Key:"${short()}" https://x.test`],
+    ["header", `curl -HX-Api-Key:'$${short()}' https://x.test`],
+    ["header", `curl -HCookie:"sid=${short()}" https://x.test`],
+    ["header", `curl -HX-Api-Key:/${short()} https://x.test`],
+    ["header", `curl -H"X-Api-Key":${short()} https://x.test`],
+    ["flag", `cli --auth-type bearer --api-key -${short()}`],
+    ["flag", `cli --auth-type bearer --api-key $'${short()}'`],
+    ["flag", `cli --auth-type bearer --api-key=-${short()}`],
+    ["header", `say "bearer access_token: '${short()}'"`],
+    ["header", `say "bearer access_token: /${short()}"`],
+    ["assignment", `env MODE=bearer access_token='${short()}'`],
+    ["webhook-url", `https://api.telegram.org/file/bot1:${short()}/a.jpg`],
+    ["token", `hooks verify ${whsec()}`],
+    ["token", `https://api.telegram.org/bot${botToken()}/sendMessage`],
+    ["token", `https://api.telegram.org/file/bot${botToken()}/a.jpg`],
   ];
 
   const negatives: ReadonlyArray<string> = [
@@ -353,6 +730,22 @@ describe("credentialFormIn names the form a credential takes", () => {
     "curl -H 'X-Request-Id: 1' -u admin https://x.test",
     "wget --header=Accept:text/plain https://x.test",
     "docker run --label=env:prod img",
+    'gh "--token" "$GH_TOKEN"',
+    "gh '--token' $GH_TOKEN",
+    'rg "use --token" src',
+    'grep "--verbose" src',
+    "cli '--password' '-x'",
+    'curl "--key" client.pem https://x.test',
+    "curl -HAccept:text/plain https://x.test",
+    "curl -sHX-Request-Id:1 https://x.test",
+    'curl -HX-Api-Key:"$KEY" https://x.test',
+    "curl -HX-Api-Key:$KEY https://x.test",
+    'curl -HAccept:"text/plain" https://x.test',
+    "cli --auth-type bearer --api-key $KEY",
+    'cli --auth-type bearer --api-key "${KEY}" -v',
+    "cli --auth-type bearer --api-key",
+    "https://api.telegram.org/file/",
+    "https://api.telegram.org/files/bot1:x",
   ];
 
   test("each form is found and named", () => {
@@ -419,6 +812,16 @@ describe("credentialFormIn names the form a credential takes", () => {
       [`curl ${"-sS".repeat(16_667)}`, undefined],
       [`${"--header=".repeat(5_556)}`, undefined],
       [`${"bash -c ".repeat(6_250)}"curl -u a:b x"`, "user-password"],
+      ["1".repeat(50_000), undefined],
+      [`${"1".repeat(50_000)}:x`, undefined],
+      [`${["wh", "sec_"].join("")} `.repeat(8_000), undefined],
+      [["wh", "sec_"].join("").repeat(8_000), "token"],
+      ["bearer ".repeat(8_000), undefined],
+      [`bearer ${"a".repeat(50_000)}_key: x`, "token"],
+      [`-${"a".repeat(50_000)}`, undefined],
+      [`-${"H".repeat(50_000)}`, undefined],
+      ['"--a" '.repeat(8_000), undefined],
+      [`-${"a".repeat(50_000)} -HCookie:sid=x`, "header"],
     ];
     for (const [value, form] of rows) {
       expect({ value: value.slice(0, 40), form: credentialFormIn(value) }).toEqual({

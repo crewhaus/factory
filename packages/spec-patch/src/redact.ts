@@ -9,10 +9,13 @@
  *   2. `maskCredentialTokens` — value-based: strings that are NOT under a
  *      credential key (instructions prose, command args, URLs) are scanned
  *      for well-known credential token shapes (`sk-…`, `ghp_…`, `xoxb-…`,
- *      `AKIA…`, CrewHaus's `ch*_…`, `Bearer <token>`) plus high-length opaque
- *      tokens preceded by key-ish context words. Deliberately conservative: a
- *      bare 32-char identifier with no "key/token/secret/password" context is
- *      left alone so normal prose never gets chewed up.
+ *      `AKIA…`, CrewHaus's `ch*_…`, a webhook signing secret `whsec_…`, a
+ *      Telegram bot token, `Bearer <token>`) plus high-length opaque
+ *      tokens preceded by key-ish context words. Each is found in plain text
+ *      and in a text that JSON wrote, up to three texts deep. Deliberately
+ *      conservative: a bare 32-char identifier with no
+ *      "key/token/secret/password" context is left alone so normal prose
+ *      never gets chewed up.
  *   3. `carriesCredential` — a yes/no screen built on both layers: whether a
  *      value (a permission rule's pattern, a command line) carries a
  *      credential, so the caller can refuse to store or show it at all.
@@ -82,53 +85,335 @@ export function isCredentialKey(key: string): boolean {
  *  (Alchemy/Infura-style `/v2/<key>`): 32+ chars of token alphabet. */
 export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{32,}$/;
 
-/** Well-known credential token shapes, masked wherever they appear. */
-const TOKEN_SHAPE_RES: ReadonlyArray<RegExp> = [
-  // A PEM private-key block, from its BEGIN line through its END line, or through the end
-  // of its base64 run when the END line is missing (a truncated paste). The body is one
-  // character class that cannot hold a dash, so it stops at the END line; a JSON-escaped
-  // newline (a backslash and an n) stays inside it. First, so no other shape splits it.
-  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[A-Za-z0-9+/=\\\s]*(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?/g,
-  /\bsk-[A-Za-z0-9_-]{8,}/g, // OpenAI/Anthropic/Stripe-style secret keys
-  /\bgh[oprsu]_[A-Za-z0-9]{16,}/g, // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_)
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
-  /\bAKIA[A-Z0-9]{12,}/g, // AWS access key ids
-  /\bch[apsi]_[A-Za-z0-9_-]{43,}/g, // CrewHaus session, personal, service and invite secrets
+/**
+ * A PEM private-key block, from its BEGIN line through its END line, or through the end of its
+ * base64 run when the END line is missing (a truncated paste). The body is one character class
+ * that cannot hold a dash, so it stops at the END line; a JSON-escaped newline (a backslash and
+ * an n) stays inside it.
+ */
+const PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[A-Za-z0-9+/=\\\s]*(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?/g;
+
+// The masking patterns, from here to `maskCredentialTokens`, read whole logs and transcripts, often
+// several times each. So none of them has a lookbehind, which the engine runs without its compiler:
+// each search is for how a token or a name begins, and what stands in front of it is asked in code.
+// And none repeats a group without a bound, which the engine gives up on in a long text and then
+// answers "not found": a run that may hold escapes is read by `runFrom`.
+
+/**
+ * How the well-known credential tokens begin; {@link TOKEN_REST} has the rest of each by its
+ * first two characters. The search goes on behind a token it found, so shapes that may stand
+ * inside another's run and reach past it have a search of their own. CrewHaus's are looked for
+ * twice, the second time for one right behind an AWS key id.
+ */
+const TOKEN_START_RES: ReadonlyArray<RegExp> = [
+  /sk-|gh[oprsu]_|ch[apsix]_/g,
+  /xox[abprs]-|AKIA|ch[apsix]_/g,
+  /whsec_/g,
 ];
+const TOKEN_REST: Readonly<Record<string, RegExp>> = {
+  sk: /[A-Za-z0-9_-]{8,}/y, // OpenAI/Anthropic/Stripe-style secret keys
+  gh: /[A-Za-z0-9]{16,}/y, // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_)
+  xo: /[A-Za-z0-9-]{10,}/y, // Slack tokens
+  AK: /[A-Z0-9]{12,}/y, // AWS access key ids
+  ch: /[A-Za-z0-9_-]{43,}/y, // CrewHaus session, personal, service and invite secrets
+};
 
 /**
- * A CrewHaus scoped token, `chx_<payload>.<mac>`. Its `.<mac>` is OPTIONAL in the
- * pattern, and only a match that carries it is masked: a run of `chx_` with no mac is
- * then consumed whole and the search resumes after it. With the mac required, a run like
- * `chx_-chx_-…` was rescanned to its end from every `chx_` in it, quadratic in the run.
- * No class spans the dot, so neither part can give characters back to the other.
+ * A CrewHaus scoped token, `chx_<payload>.<mac>`, behind its prefix. Only one that carries its
+ * mac is masked; one without tells where its run ends, so that a run like `chx_-chx_-…` is read
+ * once and not again from every `chx_` in it.
  */
-const SCOPED_TOKEN_RE = /\bchx_[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]{43,})?/g;
+const SCOPED_REST_RE = /[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]{43,})?/y;
 
-/** `Bearer <token>` — the scheme word is kept, the token is masked. */
-const BEARER_RE = /\b(bearer)\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
+/** A webhook signing secret behind `whsec_`: base64 in either alphabet, at least so many. */
+const SIGNING_SECRET_MIN = 16;
+const BASE64_RE = /[A-Za-z0-9+/_-]+/y;
+const BASE64_PADDING_RE = /(?:=|\\+u003[Dd]){0,2}/y;
 
 /**
- * Generic 32+-char opaque token, masked ONLY when preceded by a key-ish
- * context word — `key: XXXX…`, `token=XXXX…` — so hashes/ids in ordinary
- * prose survive. Group 1 (the context) is kept; the token is masked.
+ * A Telegram bot token from its colon on: exactly 35 characters. At least six digits stand in
+ * front of the colon; they are read back from it.
  */
-const CONTEXTUAL_OPAQUE_RE =
-  /\b((?:api[-_ ]?)?(?:key|token|secret|password|credential)s?\b["'\s:=-]{0,5})([A-Za-z0-9+/_-]{32,})/gi;
+const BOT_TOKEN_REST_RE = /:[A-Za-z0-9_-]{35}/g;
+const BOT_ID_MIN = 6;
 
 /**
- * Mask credential-shaped tokens inside a string. Non-credential text is
- * returned unchanged (hit/no-hit cases are unit-tested in both packages).
+ * A terminal's colour or erase code, its escape character as it is or as JSON writes it, or a
+ * colour code whose escape character was taken out. It ends in a letter, and the text it colours
+ * begins right behind it.
+ */
+const COLOUR_CODE = String.raw`(?:(?:\u001b|\\{1,7}u001[Bb])\[[0-9;:?]{0,24}[A-Za-z]|\[[0-9;:]{1,24}m(?:\[K)?)`;
+const COLOUR_CODE_BEFORE_RE = new RegExp(`${COLOUR_CODE}$`);
+/** The longest such code. */
+const COLOUR_CODE_MAX = 40;
+
+/** `Bearer <token>`: the scheme word is kept, the token is masked. */
+const BEARER_RE = /bearer/gi;
+const BEARER_MIN = 8;
+const BEARER_CHARS_RE = /[A-Za-z0-9._~+/-]+/y;
+const EQUALS_RE = /=+/y;
+const ESCAPED_EQUALS_RE = /\\+u003[Dd]/y;
+
+/** The words that name a credential, for a search: the last word of its name is one of them. */
+export const CREDENTIAL_WORDS = "key|token|secret|password|credential";
+
+/**
+ * A generic opaque token of 32 characters or more is masked only when a key-ish context word
+ * stands before it (`key: XXXX…`, `token=XXXX…`), so hashes and ids in ordinary prose survive.
+ */
+const CONTEXT_RE = new RegExp(CREDENTIAL_WORDS, "gi");
+const CONTEXT_WORD_END_RE = /[sS]?\b/y;
+const OPAQUE_MIN = 32;
+const OPAQUE_CHARS_RE = /[A-Za-z0-9+/_-]+/y;
+
+/**
+ * What stands between a name and its value, at most five of them: a quote, a space, `:`, `=` or
+ * `-`, as it is or as JSON writes it up to three texts deep (`\"`, `\\\"`, `\n`, `\u0022`). Colour
+ * codes may stand between them.
+ */
+const NAME_VALUE_GAP_RE = new RegExp(
+  String.raw`(?:(?:${COLOUR_CODE}){0,3}(?:\\{0,7}["'\s:=-]|\\{1,7}(?:[nrt]|u00(?:22|27|3[Dd])))){0,5}(?:${COLOUR_CODE}){0,3}`,
+  "y",
+);
+
+/** White space, and a line break, a tab or a colour code. */
+const SPACE_RE = /\s+/y;
+const ESCAPED_SPACE_RE = new RegExp(String.raw`\\{1,7}[nrt]|${COLOUR_CODE}`, "y");
+
+/** What stands behind a name that a value follows: a quote or not, then `:` or a single `=`. */
+const NAME_END_RE =
+  /(?:\\{0,7}["']|\\{1,7}u002[27])?[ \t]{0,3}(?::|(?:=|\\{1,7}u003[Dd])(?!=|\\{1,7}u003[Dd]))/y;
+
+/** `/` and `+` as some JSON writers write them (`\/`, `\u002B`), at any depth. */
+const ESCAPED_SLASH_OR_PLUS_RE = /\\+(?:\/|u002[BbFf])/y;
+
+/**
+ * May a word begin at `at`: at a word boundary, or right after a character that JSON writes
+ * with a letter or a number (`\n`, `\u001b`), however many backslashes stand in front, or right
+ * after a colour code?
+ */
+function wordBegins(text: string, at: number): boolean {
+  const before = text.charAt(at - 1);
+  if (at === 0 || !/\w/.test(before)) return true;
+  if (/[bfnrt]/.test(before) && text.charAt(at - 2) === "\\") return true;
+  if (/^\\u[0-9A-Fa-f]{4}$/.test(text.slice(Math.max(0, at - 6), at))) return true;
+  return (
+    /[A-Za-z]/.test(before) &&
+    COLOUR_CODE_BEFORE_RE.test(text.slice(Math.max(0, at - COLOUR_CODE_MAX), at))
+  );
+}
+
+/** Where `rest`, a sticky pattern, ends when it stands at `at`, or -1. */
+function endOf(text: string, rest: RegExp, at: number): number {
+  rest.lastIndex = at;
+  return rest.test(text) ? rest.lastIndex : -1;
+}
+
+/**
+ * The run that begins at `at`: characters `chars` takes and escapes `escaped` takes one at a
+ * time (both sticky), where it ends and how many characters it stands for.
+ */
+function runFrom(
+  text: string,
+  at: number,
+  chars: RegExp,
+  escaped: RegExp,
+): { readonly end: number; readonly length: number } {
+  let end = at;
+  let length = 0;
+  for (;;) {
+    const plain = endOf(text, chars, end);
+    if (plain !== -1) {
+      length += plain - end;
+      end = plain;
+    }
+    const written = endOf(text, escaped, end);
+    if (written === -1) return { end, length };
+    length += 1;
+    end = written;
+  }
+}
+
+/** A stretch of a text to mask: its start, its end, and what to put there if not the marker. */
+export type Stretch = readonly [start: number, end: number, put?: string];
+
+/** `text` with each stretch masked, and stretches that overlap masked as one. */
+export function maskStretches(text: string, stretches: ReadonlyArray<Stretch>): string {
+  let out = "";
+  let from = 0;
+  let last = -1;
+  for (const [start, end, put = MASKED_TOKEN] of [...stretches].sort((a, b) => a[0] - b[0])) {
+    if (start >= from && start !== last) {
+      out += text.slice(from, start) + put;
+      last = start;
+    }
+    from = Math.max(from, end);
+  }
+  return out + text.slice(from);
+}
+
+/**
+ * The opaque value behind a name that ends at `from`, with at most five separators between, or
+ * nothing, also when it stands inside the value found before it, which ends at `masked`.
+ * `plural`, a sticky pattern, takes an `s` at the name's end. A dash is a separator and a value's
+ * character too: it goes to a value that is too short without it, and so does the `s`.
+ */
+export function opaqueAfter(
+  text: string,
+  from: number,
+  masked: number,
+  plural?: RegExp,
+): Stretch | undefined {
+  const named = plural === undefined ? from : endOf(text, plural, from);
+  let start = endOf(text, NAME_VALUE_GAP_RE, named);
+  if (start < masked) return undefined;
+  const run = runFrom(text, start, OPAQUE_CHARS_RE, ESCAPED_SLASH_OR_PLUS_RE);
+  let { length } = run;
+  while (length < OPAQUE_MIN && start > from && /[-sS]/.test(text.charAt(start - 1))) {
+    start -= 1;
+    length += 1;
+  }
+  return length < OPAQUE_MIN ? undefined : [start, run.end];
+}
+
+/** A text being read, and what was found in it. */
+type Reading = {
+  readonly text: string;
+  /** Whether a word may begin there. */
+  readonly begins: (at: number) => boolean;
+  /** Whether a token that was found begins there. */
+  readonly holds: (at: number) => boolean;
+  readonly mask: (start: number, end: number, put?: string) => void;
+};
+
+/** Every token of a well-known shape that begins as `start` finds. */
+function readPrefixedTokens({ text, begins, mask }: Reading, start: RegExp): void {
+  let scopedEnd = 0;
+  start.lastIndex = 0;
+  for (let m = start.exec(text); m !== null; m = start.exec(text)) {
+    const at = m.index;
+    const end = start.lastIndex;
+    if (!begins(at)) continue;
+    let stop = -1;
+    if (text.startsWith("chx_", at)) {
+      if (at < scopedEnd) continue;
+      SCOPED_REST_RE.lastIndex = end;
+      const scoped = SCOPED_REST_RE.exec(text);
+      if (scoped === null) continue;
+      scopedEnd = end + scoped[0].length;
+      if (scoped[1] !== undefined) stop = scopedEnd;
+    } else if (text.startsWith("wh", at)) {
+      const secret = runFrom(text, end, BASE64_RE, ESCAPED_SLASH_OR_PLUS_RE);
+      if (secret.length >= SIGNING_SECRET_MIN) stop = endOf(text, BASE64_PADDING_RE, secret.end);
+    } else {
+      stop = endOf(text, TOKEN_REST[text.slice(at, at + 2)] as RegExp, end);
+    }
+    if (stop === -1) continue;
+    mask(at, stop);
+    start.lastIndex = stop;
+  }
+  start.lastIndex = 0;
+}
+
+/** Every Telegram bot token, alone or in an API URL. */
+function readBotTokens({ text, holds, mask }: Reading): void {
+  for (const match of text.matchAll(BOT_TOKEN_REST_RE)) {
+    const at = match.index;
+    const end = at + match[0].length;
+    // A longer run is another shape's, unless what goes on is a token of its own.
+    if (/[A-Za-z0-9_-]/.test(text.charAt(end)) && !holds(end)) continue;
+    let start = at;
+    while (start > 0 && /[0-9]/.test(text.charAt(start - 1))) start -= 1;
+    // The digits of a character JSON writes as `\uXXXX` are no part of the token.
+    const window = Math.max(0, start - 5);
+    const written = /\\u[0-9A-Fa-f]{4}/.exec(text.slice(window, start + 4));
+    if (written !== null) start = window + written.index + written[0].length;
+    if (at - start >= BOT_ID_MIN) mask(start, end);
+  }
+}
+
+/**
+ * Is the word behind `bearer` a name and no token: the next flag, one that names a credential, or
+ * a name that does and has a value behind it (`type: bearer`, then `access_token: …`)? A longer
+ * word is a token, whatever it ends in.
+ */
+function namesCredential(text: string, start: number, end: number): boolean {
+  const named = /^(-{0,2})([A-Za-z_][A-Za-z0-9_-]{0,31})$/.exec(text.slice(start, end));
+  if (named === null || !isCredentialKey(named[2] as string)) return false;
+  return named[1] !== "" || endOf(text, NAME_END_RE, end) !== -1;
+}
+
+/**
+ * The token behind each `bearer`, with one space in front of it. A name of a credential is no
+ * token: `--auth-type bearer --api-key …` keeps the flag.
+ */
+function readBearerTokens({ text, begins, mask }: Reading): void {
+  for (const match of text.matchAll(BEARER_RE)) {
+    const end = match.index + match[0].length;
+    if (!begins(match.index)) continue;
+    const gap = runFrom(text, end, SPACE_RE, ESCAPED_SPACE_RE);
+    if (gap.length === 0) continue;
+    const token = runFrom(text, gap.end, BEARER_CHARS_RE, ESCAPED_SLASH_OR_PLUS_RE);
+    if (token.length < BEARER_MIN || namesCredential(text, gap.end, token.end)) continue;
+    const padded = runFrom(text, token.end, EQUALS_RE, ESCAPED_EQUALS_RE);
+    mask(end, padded.end, ` ${MASKED_TOKEN}`);
+  }
+}
+
+/** Every opaque token behind a key-ish context word; the word is kept. */
+function readOpaqueInContext({ text, begins, mask }: Reading): void {
+  let masked = 0;
+  for (const match of text.matchAll(CONTEXT_RE)) {
+    const at = match.index;
+    if (!begins(at)) {
+      // `apikey` and `api_key` are one word with their `api`.
+      const api = /api_?$/i.exec(text.slice(Math.max(0, at - 4), at));
+      if (api === null || !begins(at - api[0].length)) continue;
+    }
+    const named = endOf(text, CONTEXT_WORD_END_RE, at + match[0].length);
+    const value = named === -1 ? undefined : opaqueAfter(text, named, masked);
+    if (value === undefined) continue;
+    mask(...value);
+    masked = value[1];
+  }
+}
+
+/**
+ * Where a text, plain or one that JSON wrote, holds a credential-shaped token. Each shape is read
+ * in the text as it came, so what one of them takes is still a name to the next.
+ */
+export function tokenStretches(text: string): Stretch[] {
+  const found: Stretch[] = [];
+  const starts = new Set<number>();
+  const ends = new Set<number>();
+  const reading: Reading = {
+    text,
+    // A word also begins right behind a token.
+    begins: (at) => ends.has(at) || wordBegins(text, at),
+    holds: (at) => starts.has(at),
+    mask: (start, end, put) => {
+      found.push(put === undefined ? [start, end] : [start, end, put]);
+      starts.add(start);
+      ends.add(end);
+    },
+  };
+  for (const block of text.matchAll(PRIVATE_KEY_RE)) {
+    reading.mask(block.index, block.index + block[0].length);
+  }
+  for (const start of TOKEN_START_RES) readPrefixedTokens(reading, start);
+  readBotTokens(reading);
+  readBearerTokens(reading);
+  readOpaqueInContext(reading);
+  return found;
+}
+
+/**
+ * Mask credential-shaped tokens inside a string, plain text or a text that JSON wrote.
+ * Non-credential text is returned unchanged (hit/no-hit cases are unit-tested in both packages).
  */
 export function maskCredentialTokens(text: string): string {
-  let out = text;
-  for (const re of TOKEN_SHAPE_RES) out = out.replace(re, MASKED_TOKEN);
-  out = out.replace(SCOPED_TOKEN_RE, (whole: string, mac: string | undefined) =>
-    mac === undefined ? whole : MASKED_TOKEN,
-  );
-  out = out.replace(BEARER_RE, `$1 ${MASKED_TOKEN}`);
-  out = out.replace(CONTEXTUAL_OPAQUE_RE, `$1${MASKED_TOKEN}`);
-  return out;
+  return maskStretches(text, tokenStretches(text));
 }
 
 /**
@@ -139,8 +424,22 @@ export function maskCredentialTokens(text: string): string {
 const URL_IN_TEXT = /(?<![A-Za-z0-9+.-])[0-9+.-]*([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+)/g;
 /** `NAME=value`, a variable a command sets. */
 const ASSIGNMENT_IN_TEXT = /(?:^|[\s"'])([A-Za-z_][A-Za-z0-9_]*)=[^\s"']/g;
-/** `Name: value`, a header line a command sends. */
+/** `Name: value`, a header line a command sends: group 1 is the name. */
 const HEADER_IN_TEXT = /(?:^|[\s"'])([A-Za-z][A-Za-z0-9-]*)\s*:\s*[^\s/"']/g;
+/**
+ * A header line attached to a short option that ends in `H` (`-HName:value`, `-sSHName:"value"`):
+ * group 1 is the name. Only a header can stand there, so its value may begin with any character
+ * but a `$`, a variable the shell expands, unless a single quote opens it.
+ */
+const ATTACHED_HEADER_IN_TEXT =
+  /(?:^|[\s"'])-[A-GI-Za-z0-9#]*H["']?([A-Za-z][A-Za-z0-9-]*)["']?\s*:\s*(?:"?[^\s"'$]|'[^\s"'])/g;
+/**
+ * A name behind `bearer` and the first character of its value: group 1 is a flag's dashes, group 2
+ * the name, group 3 what stands between. A value that is one variable the shell expands, bare or in
+ * double quotes, is none.
+ */
+const NAME_BEHIND_BEARER =
+  /\bbearer\s+(-{0,2})([A-Za-z_][A-Za-z0-9_-]*)["']?(\s*[:=]\s*|\s+)(?![:=]|"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?(?:["\s]|$))\S/gi;
 
 /**
  * The form a credential takes in a value, as {@link credentialFormIn} names it:
@@ -196,11 +495,13 @@ const CREDENTIAL_HEADER_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `--name value` or `--name=value` (one dash too): group 1 is the name. The value is
- * what follows the `=` or the spaces, after one optional quote, and starts with
- * neither `-` (the next flag) nor `$` (a variable the shell expands).
+ * `--name value` or `--name=value` (one dash too): group 2 is the name, which may stand in
+ * quotes of its own. The value is what follows the `=` or the spaces, after one optional quote.
+ * It does not start with `-` (the next flag), nor with `$` (a variable the shell expands)
+ * unless a single quote opens it. The match ends at the value's first character.
  */
-const FLAG_IN_TEXT = /(?:^|[\s"'])--?([A-Za-z][A-Za-z0-9_-]*)(?:=|[ \t]+)["']?[^\s"'$-]/g;
+const FLAG_IN_TEXT =
+  /(?:^|\s|(["']))--?([A-Za-z][A-Za-z0-9_-]*)\1?(?:=|[ \t]+)(?:"?[^\s"'$-]|'[^\s"'-])/g;
 
 /**
  * Flag names that hold a credential's container or file, not the credential: `--env`
@@ -342,7 +643,7 @@ const WEBHOOK_PATHS: ReadonlyMap<string, RegExp> = new Map([
   ["discordapp.com", DISCORD_HOOK_PATH],
   ["ptb.discord.com", DISCORD_HOOK_PATH],
   ["canary.discord.com", DISCORD_HOOK_PATH],
-  ["api.telegram.org", /^\/bot[^/]/],
+  ["api.telegram.org", /^\/(?:file\/)?bot[^/]/],
 ]);
 
 /** Whether a URL query or fragment key carries a signature. */
@@ -467,7 +768,7 @@ function commandFormOf(line: string, depth: number): CredentialForm | undefined 
  * `user:password` or attached `-p<password>`.
  */
 export function credentialFormIn(value: string): CredentialForm | undefined {
-  if (maskCredentialTokens(value) !== value) return "token";
+  if (tokenStretches(value).length > 0) return "token";
   for (const url of urlsIn(value)) {
     if (url.password !== "") return "url-password";
     for (const key of url.searchParams.keys()) if (isCredentialKey(key)) return "url-query";
@@ -477,6 +778,16 @@ export function credentialFormIn(value: string): CredentialForm | undefined {
   }
   for (const match of value.matchAll(HEADER_IN_TEXT)) {
     if (isCredentialKey(match[1] as string)) return "header";
+  }
+  for (const match of value.matchAll(ATTACHED_HEADER_IN_TEXT)) {
+    if (isCredentialHeader(match[1] as string)) return "header";
+  }
+  for (const match of value.matchAll(NAME_BEHIND_BEARER)) {
+    const [, dashes, name = "", between = ""] = match;
+    if (!isCredentialKey(name)) continue;
+    if (dashes !== "") return "flag";
+    if (between.includes("=")) return "assignment";
+    if (between.includes(":")) return "header";
   }
   for (const url of urlsIn(value)) {
     const form = urlFormOf(url);
@@ -490,7 +801,7 @@ export function credentialFormIn(value: string): CredentialForm | undefined {
     if (isCredentialHeader(match[1] as string)) return "header";
   }
   for (const match of value.matchAll(FLAG_IN_TEXT)) {
-    const name = match[1] as string;
+    const name = match[2] as string;
     const folded = name.toLowerCase();
     if (folded.startsWith("no-") || FLAG_CONTAINER_NAMES.has(folded)) continue;
     if (folded !== "cookie" && !isCredentialKey(name)) continue;

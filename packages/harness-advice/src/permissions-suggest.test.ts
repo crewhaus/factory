@@ -987,6 +987,10 @@ describe("a recorded call is screened for every form of credential", () => {
   // Built at run time from random parts: no credential-shaped literal sits in the source.
   const short = (): string => randomBytes(6).toString("hex");
   const long = (): string => randomBytes(20).toString("hex");
+  const whsec = (bytes = 32): string =>
+    ["wh", "sec_"].join("") + Buffer.alloc(bytes, 0xfb).toString("base64");
+  const botToken = (): string =>
+    ["123456789", randomBytes(30).toString("base64url").slice(0, 35)].join(":");
   const positives: ReadonlyArray<readonly [string, Record<string, string>]> = [
     ["Bash", { command: `deploy --token ${short()}` }],
     ["Bash", { command: `psql --password=${short()}` }],
@@ -1026,6 +1030,14 @@ describe("a recorded call is screened for every form of credential", () => {
     ["Bash", { command: `kubectl exec db -- mysql -p${short()}` }],
     ["Bash", { command: `wget --header=X-Auth-Token:${short()} https://x.test` }],
     ["Bash", { command: `wget --header=Cookie:sid=${short()} https://x.test` }],
+    ["Bash", { command: `hooks verify ${whsec()}` }],
+    ["Bash", { command: `cli '--password' '${short()}'` }],
+    ["Bash", { command: `cli --password '$${short()}'` }],
+    ["Bash", { command: `curl -HCookie:sid=${short()} https://x.test` }],
+    ["Bash", { command: `curl -HX-Api-Key:"${short()}" https://x.test` }],
+    ["Bash", { command: `cli --auth-type bearer --api-key -${short()}` }],
+    ["WebFetch", { url: `https://api.telegram.org/file/bot1:${short()}/a.jpg` }],
+    ["WebFetch", { url: `https://api.telegram.org/file/bot${botToken()}/a.jpg` }],
   ];
   const negatives: ReadonlyArray<readonly [string, Record<string, string>]> = [
     ["Bash", { command: "cli --verbose" }],
@@ -1051,6 +1063,10 @@ describe("a recorded call is screened for every form of credential", () => {
     ["Bash", { command: "docker run --env NODE_ENV=production img" }],
     ["Bash", { command: "curl --key client.pem https://x.test" }],
     ["Bash", { command: "docker run -p 8080:80 mysql" }],
+    ["Bash", { command: 'gh "--token" "$GH_TOKEN"' }],
+    ["Bash", { command: 'curl -HX-Api-Key:"$KEY" https://x.test' }],
+    ["Bash", { command: "cli --auth-type bearer --api-key $KEY" }],
+    ["Bash", { command: "curl -HAccept:text/plain https://x.test" }],
   ];
   const approvedThrice = (name: string, input: unknown) =>
     session("sess_00000000000000ef", [

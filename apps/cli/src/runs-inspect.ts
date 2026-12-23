@@ -9,8 +9,9 @@
  * Everything printed is masked first. Invisible characters are taken out of every string,
  * so a secret split by one is whole when it is matched, and a JSON text's credential-named
  * values and the value after a credential flag in an argument list are replaced
- * (`beforeMask`); then the harness's own env values are scrubbed, credential-shaped tokens
- * are masked, and a value under a credential's key name is replaced. Only then is long
+ * (`beforeMask`); then the harness's own env values are scrubbed, what `maskText` finds in
+ * a text is masked (credential-shaped tokens, a URL's credentials, the value after a
+ * credential flag), and a value under a credential's key name is replaced. Only then is long
  * content cut short, so a cut never leaves part of a secret unmasked. Text output then has
  * its terminal control characters removed, and `--json` escapes the ones JSON leaves raw, so
  * a tool's output cannot drive the terminal it is read in.
@@ -45,7 +46,7 @@ import {
   loadRun,
   terminalSafe,
 } from "@crewhaus/run-inspect";
-import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
+import { REDACTED_VALUE, isCredentialKey, maskText } from "@crewhaus/spec-patch";
 import { resolveHarness } from "./daemon-cmd";
 import { jsonOut } from "./printable";
 import type { RunsDeps, RunsOutput } from "./runs-cmd";
@@ -76,12 +77,12 @@ function refused(answer: InspectRefusal): RunsOutput {
  * A view as it may leave this process: made ready for the masker (invisible characters out;
  * a JSON text's credential-named values, the value after a credential flag in an argument
  * list, and what the masker finds in the text only without its layout replaced), then the
- * harness's env values scrubbed, token shapes masked in every string, and every value under a
- * credential's key name replaced.
+ * harness's env values scrubbed, what `maskText` finds in every string masked, and every
+ * value under a credential's key name replaced.
  */
 export function maskedView(view: unknown, harnessDir: string): unknown {
   const scrub = harnessScrubber(harnessDir);
-  const mask = (text: string): string => maskCredentialTokens(scrub(text));
+  const mask = (text: string): string => maskText(scrub(text));
   const ready = beforeMask(view, {
     isSecretName: isCredentialKey,
     redacted: REDACTED_VALUE,

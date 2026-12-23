@@ -7,59 +7,6 @@
  * what its pattern did; linear-mask.test.ts compares them.
  */
 
-const isQuerySeparator = (code: number): boolean =>
-  code === 0x3f /* ? */ || code === 0x26 /* & */ || code === 0x3b; /* ; */
-
-const isPairBreak = (code: number): boolean => code === 0x26 /* & */ || code === 0x3b; /* ; */
-
-/**
- * `query.replace(/([?&;])([^=&;]*)=([^&;]*)/g, replace)`.
- *
- * A pair starts at a `?`, `&` or `;` and its name runs to the first `=`, `&`
- * or `;` after it. When that is not `=`, every `?` before it meets the same
- * end and fails the same way, so the search resumes there: a run of `?` with
- * no `=` is read once, where the pattern read the rest of it from every `?`.
- */
-export function replaceQueryPairs(
-  query: string,
-  replace: (whole: string, sep: string, name: string, value: string) => string,
-): string {
-  let out = "";
-  let kept = 0;
-  let from = 0;
-  const end = query.length;
-  for (;;) {
-    let sep = from;
-    while (sep < end && !isQuerySeparator(query.charCodeAt(sep))) sep++;
-    if (sep >= end) break;
-    let eq = sep + 1;
-    while (
-      eq < end &&
-      query.charCodeAt(eq) !== 0x3d /* = */ &&
-      !isPairBreak(query.charCodeAt(eq))
-    ) {
-      eq++;
-    }
-    if (eq < end && query.charCodeAt(eq) === 0x3d /* = */) {
-      let stop = eq + 1;
-      while (stop < end && !isPairBreak(query.charCodeAt(stop))) stop++;
-      out +=
-        query.slice(kept, sep) +
-        replace(
-          query.slice(sep, stop),
-          query.charAt(sep),
-          query.slice(sep + 1, eq),
-          query.slice(eq + 1, stop),
-        );
-      kept = stop;
-      from = stop;
-    } else {
-      from = eq;
-    }
-  }
-  return kept === 0 ? query : out + query.slice(kept);
-}
-
 const BEGIN = "-----BEGIN ";
 const END = "-----END ";
 const TAIL = "PRIVATE KEY";

@@ -52,6 +52,7 @@ import {
   NO_HARNESS_LINE,
   displayPattern,
   isKnownHarness,
+  masked,
   runApprovalsCommand,
   settingsApplyGate,
 } from "./approvals-cmd";
@@ -769,6 +770,18 @@ describe("what an approval holds prints with its controls escaped", () => {
     expect(rawMarks(shown)).toEqual([...noneRaw]);
     expect((JSON.parse(shown) as PendingApproval).input).toEqual(input);
   }, 30_000);
+});
+
+describe("masked", () => {
+  test("a flag's value, a URL's password and a named query value in a tool input are masked", () => {
+    const value = ["plain", "value", "1"].join("");
+    const input = (shown: string) => ({
+      command: `run --auth-type bearer --api-key ${shown}`,
+      url: `https://x.test/a?api_key=${shown}&b=c`,
+      lines: [`https://user:${shown}@x.test/a`, "kept"],
+    });
+    expect(masked(input(value))).toEqual(input("***"));
+  });
 });
 
 describe("a rule's pattern prints as it is held", () => {

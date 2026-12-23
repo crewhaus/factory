@@ -275,6 +275,15 @@ describe("isCredentialShapedName covers every other copy in the repo", () => {
     expect(copies.functions).toHaveLength(2);
   });
 
+  test("each word the maskers look for in a text names a credential here too", () => {
+    // ir and spec-patch keep these words in one string, from which their expressions are made.
+    for (const file of copies.functions) {
+      const words = /CREDENTIAL_WORDS = "([a-z|]+)"/.exec(readFileSync(file, "utf8"))?.[1];
+      expect(words?.split("|").length).toBeGreaterThan(3);
+      expect(words?.split("|").filter((word) => !isCredentialShapedName(word))).toEqual([]);
+    }
+  });
+
   /** Names built from every capitalised word the copies mention, in every spelling they accept. */
   function corpus(): string[] {
     const words = new Set<string>();
