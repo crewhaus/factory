@@ -86,12 +86,18 @@ export function commandLedgerOf(
 /**
  * Whether the caller may see a receipt found by {@link commandLedgerOf} or in one harness's
  * ledger: a harness's receipt is seen by whoever may read that harness (it is only looked
- * for there), and a receipt in Home's own ledger only by its own actor and by the owner.
- * `commands.get` and `refs.resolve` both decide by it.
+ * for there), and so is one in Home's own ledger for a change to that harness
+ * (`home/harness/<id>`: binding a repository, retiring it). Any other receipt in Home's
+ * ledger is seen only by its own actor and by the owner. `commands.get` and `refs.resolve`
+ * both decide by it.
  */
 export function receiptVisible(deps: V1Deps, caller: Caller, found: FoundCommand): boolean {
   if (found.harness !== undefined) return true;
   if (found.receipt.actor === caller.principal) return true;
+  const changed = /^home\/harness\/([^/]+)$/.exec(found.receipt.target)?.[1];
+  if (changed !== undefined && deps.registry.get(changed) !== undefined) {
+    if (visibleToRequest(changed)) return true;
+  }
   return isOwnerCaller(caller, deps.home.signIn.snapshot());
 }
 

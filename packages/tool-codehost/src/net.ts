@@ -84,7 +84,18 @@ export const DEFAULT_BASE_URL: Record<HostKind, string> = {
 // config
 // ---------------------------------------------------------------------------
 
+/** A binding's name, as Home's binding file spells it (a test holds the two equal). */
+export const LEASE_BINDING_RE = /^[a-z][a-z0-9-]{0,39}$/;
+
+/** Where `tool_config` names the binding whose installation lease the tools use. */
+export const INSTALLATION_KEY = "tool_config.codehost.installation";
+
 export type CodehostConfig = {
+  /**
+   * The binding whose installation lease every call uses (`installation: {binding}`).
+   * With it, no call reads an environment variable for its token.
+   */
+  readonly installation?: { readonly binding: string };
   /** Canonical origins. Empty (the default) denies every request. */
   readonly allowedOrigins: ReadonlySet<string>;
   /** Base URL for calls that do not name one. */
@@ -120,6 +131,7 @@ export type CodehostConfigInput = {
   readonly token_envs?: TokenEnvsInput;
   readonly tokenEnvs?: TokenEnvsInput;
   readonly host?: string;
+  readonly installation?: { readonly binding?: unknown };
 };
 
 const EMPTY_CONFIG: CodehostConfig = { allowedOrigins: new Set<string>(), tokenEnvs: new Map() };
@@ -135,13 +147,51 @@ export function buildCodehostConfig(input: CodehostConfigInput): CodehostConfig 
   const tokenEnv = input.tokenEnv ?? input.token_env;
   const host = input.host === "github" || input.host === "gitlab" ? input.host : undefined;
   const tokenEnvs = buildTokenEnvs(input.tokenEnvs ?? input.token_envs, origins);
+  const installation = buildInstallation(input, tokenEnv, tokenEnvs, input.host);
   return {
     allowedOrigins: origins,
     tokenEnvs,
+    ...(installation !== undefined ? { installation } : {}),
     ...(baseUrl !== undefined ? { baseUrl } : {}),
     ...(tokenEnv !== undefined ? { tokenEnv } : {}),
     ...(host !== undefined ? { host } : {}),
   };
+}
+
+/**
+ * Check `installation` at boot: a binding's name, and no variable or GitLab host beside
+ * it, since an installation's lease is the only credential its calls use.
+ */
+function buildInstallation(
+  input: CodehostConfigInput,
+  tokenEnv: string | undefined,
+  tokenEnvs: ReadonlyMap<string, unknown>,
+  host: string | undefined,
+): { readonly binding: string } | undefined {
+  const raw = input.installation;
+  if (raw === undefined) return undefined;
+  const binding = typeof raw === "object" && raw !== null ? raw.binding : undefined;
+  if (typeof binding !== "string" || !LEASE_BINDING_RE.test(binding)) {
+    throw new CodehostPermissionError(
+      `${INSTALLATION_KEY}.binding names a repository binding (a-z, 0-9 and -, from a letter)`,
+    );
+  }
+  if (tokenEnv !== undefined) {
+    throw new CodehostPermissionError(
+      `${INSTALLATION_KEY} and tool_config.codehost.token_env cannot both be set: an installation's lease is its only credential`,
+    );
+  }
+  if (tokenEnvs.size > 0) {
+    throw new CodehostPermissionError(
+      `${INSTALLATION_KEY} and ${TOKEN_ENVS_KEY} cannot both be set: an installation's lease is its only credential`,
+    );
+  }
+  if (host === "gitlab") {
+    throw new CodehostPermissionError(
+      `${INSTALLATION_KEY} is a GitHub App's: tool_config.codehost.host cannot be gitlab with it`,
+    );
+  }
+  return { binding };
 }
 
 /**

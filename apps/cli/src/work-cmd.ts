@@ -51,6 +51,7 @@ import {
   workRefOf,
   workspaceCommands,
 } from "@crewhaus/control-service";
+import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { issueSource } from "@crewhaus/tool-project/repo-discovery";
 import {
@@ -336,7 +337,10 @@ async function publishVerb(
   deps: WorkDeps,
   opts: DaemonCommandOptions,
 ): Promise<WorkOutput> {
-  const plan = workspaceCommands(deps.workspace).publish(head, PERSON, wi);
+  const plan = workspaceCommands({
+    hangarRoot: resolveHangarRoot(opts.env ?? process.env),
+    ...deps.workspace,
+  }).publish(head, PERSON, wi);
   if (!plan.ok) return refusedOutput("publish", plan.refusal);
   const control = deps.control?.() ?? directControl(opts);
   const answer = await control.commands.submit(
@@ -631,7 +635,10 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
   // own environment files name.
   const work = workCommands({
     githubIssue: (h, ref) =>
-      issueSource(h.harnessDir, ref, { env: loadEnvChain(h.harnessDir).vars }),
+      issueSource(h.harnessDir, ref, {
+        env: loadEnvChain(h.harnessDir).vars,
+        hangarRoot: resolveHangarRoot(opts.env ?? process.env),
+      }),
   });
   const home = (deps.home ?? cliRunHome(opts, deps.now))(dir);
   const control = (): ControlService => deps.control?.() ?? directControl(opts);

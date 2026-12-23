@@ -13,9 +13,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { classifyBoundary } from "@crewhaus/boundary-classifier";
 import { mintId } from "@crewhaus/control-contract";
+import {
+  appendConnection,
+  connectionSubjectDigest,
+  readConnectionBindings,
+  writeSubjects,
+} from "@crewhaus/control-records";
 import { _setDnsLookup, _setRawFetch } from "@crewhaus/tool-fetch";
 import { planGeneration } from "../plan";
 import { sessionView } from "../view";
+import { credentialFrom } from "./connections";
 import { htmlText, scanHtml } from "./html-text";
 import {
   LINK_MAX_BYTES,
@@ -82,8 +89,13 @@ describe("a repository", () => {
     try {
       const server = { api: host.url.origin, git: host.url.origin };
       for (const [i, credentialOf] of [
-        // The connection names a variable that nothing here sets.
-        () => ({ ok: true, credentialRef: { kind: "env", name: "PROJECT_HOST" } }) as const,
+        // The connection is for this host, and names a variable that nothing here sets.
+        () =>
+          ({
+            ok: true,
+            credentialRef: { kind: "env", name: "PROJECT_HOST" },
+            apiOrigin: host.url.origin,
+          }) as const,
         // The connection is not one this session may use.
         () => ({ ok: false, remedy: "connect-github" }) as const,
       ].entries()) {
@@ -109,6 +121,68 @@ describe("a repository", () => {
       expect(asked).toEqual([]);
     } finally {
       host.stop(true);
+    }
+  });
+
+  test("on a company's server is read with its credential named for that server only", async () => {
+    const root = home("company");
+    const hangarRoot = dirname(root);
+    const { crs } = open(root);
+    const con = mintId("con");
+    const added = await appendConnection(hangarRoot, {
+      v: 1,
+      id: con,
+      event: "added",
+      kind: "repository",
+      state: "pending",
+      owner: mintId("prn"),
+      at: "2026-12-01T00:00:00.000Z",
+      provider: "github",
+      subjectDigest: await connectionSubjectDigest(hangarRoot, "github", "acme/widgets"),
+      credentialRef: { kind: "env", name: "COMPANY_HOST" },
+    });
+    expect(added).toMatchObject({ ok: true });
+    // With no word of which server it is for, the credential is lent to none.
+    expect(credentialFrom(hangarRoot)(con)).toEqual({ ok: false, remedy: "connect-github" });
+    const asked: string[] = [];
+    const serve = (who: string) =>
+      Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          asked.push(`${who} ${req.headers.has("authorization") ? "credential" : "nothing"}`);
+          return new Response("no", { status: 500 });
+        },
+      });
+    const [company, other] = [serve("company"), serve("other")];
+    try {
+      const apiOrigin = company.url.origin;
+      const subject = { label: "acme/widgets", repo: "acme/widgets", apiOrigin };
+      expect(await writeSubjects(hangarRoot, { con, subject }, 0)).toMatchObject({ ok: true });
+      addSource(root, crs, {
+        kind: "repo",
+        connection: con,
+        binding: "widgets",
+        provider: "github",
+        target: "acme/widgets",
+      });
+      await discoverSources(root, crs, {
+        ...deps,
+        env: { COMPANY_HOST: "planted-value" },
+        server: { api: other.url.origin, git: other.url.origin },
+        allowPrivateTarget: true,
+        credentialOf: credentialFrom(hangarRoot),
+      });
+      expect([...new Set(asked)]).toEqual(["company credential"]);
+      const read = readConnectionBindings(sessionPaths(root, crs).work);
+      expect(read.state === "present" && read.file.bindings["widgets"]).toMatchObject({
+        connection: con,
+        credentialRef: { kind: "env", name: "COMPANY_HOST" },
+        apiOrigin,
+      });
+    } finally {
+      company.stop(true);
+      other.stop(true);
     }
   });
 });

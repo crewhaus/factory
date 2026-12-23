@@ -82,6 +82,7 @@ const WORK = {
 };
 const PROJECT = {
   con: mintId("con"),
+  appName: "CrewHaus for acme",
   src: mintId("src"),
   binding: "app",
   scope: "read",
@@ -348,6 +349,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{call}",
     "{sess}",
     "{con}",
+    "{appName}",
     "{src}",
     "{binding}",
     "{scope}",
@@ -656,6 +658,12 @@ describe("the work placeholders", () => {
     expect(fits("{con}", mintId("con"))).toBe(true);
     expect(fits("{src}", mintId("src"))).toBe(true);
     expect(fits("{con}", mintId("src"))).toBe(false);
+    for (const ok of ["CrewHaus Home", "CrewHaus for acme", "CrewHaus for a-1"]) {
+      expect(fits("{appName}", ok)).toBe(true);
+    }
+    for (const bad of ["CrewHaus for -x", "CrewHaus for ", "--confirm", "CrewHaus for a b"]) {
+      expect(fits("{appName}", bad)).toBe(false);
+    }
     for (const ok of ["app", "web-2"]) expect(fits("{binding}", ok)).toBe(true);
     for (const bad of ["App", "-app", "2app", ""]) expect(fits("{binding}", bad)).toBe(false);
     for (const ok of ["read", "propose"]) expect(fits("{scope}", ok)).toBe(true);

@@ -72,6 +72,7 @@ import {
   loadAccessSnapshot,
   localActorOf,
   noAuthRefusal,
+  openAccess,
   openDeviceRequests,
   openSignIn,
   readOwnerSettings,
@@ -98,6 +99,7 @@ import {
 } from "@crewhaus/control-service";
 import { agreementCommitPort, registerAgreementRevisionsHook } from "@crewhaus/creation-engine";
 import { readRunIndex } from "@crewhaus/eval-report";
+import type { GithubPorts, GithubServer } from "@crewhaus/github-app";
 import {
   type BuildInventoryDeps,
   buildHarnessHealth,
@@ -110,6 +112,7 @@ import {
   HARNESS_ID_RE,
   type HangarHarnessEntry,
   type HangarRegistry,
+  HarnessHeldError,
   openHangarRegistry,
   runsOwnCode,
 } from "@crewhaus/harness-registry";
@@ -137,6 +140,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { EXPORT_JOB_KIND } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PortChecker, runPreflight } from "@crewhaus/preflight";
+import { type HomeSecrets, type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import {
   type AccessView,
   type Caller,
@@ -212,6 +216,7 @@ import {
   evalsView,
   isRunId,
 } from "./evals";
+import { type GithubServing, githubArea, githubCallback, githubPages } from "./github";
 import {
   GROUP_VERBS,
   type GroupPlan,
@@ -482,6 +487,15 @@ export type HangarServerOptions = {
    * binds only when this is set and at least one receiver is composed.
    */
   readonly ingress?: { readonly port: number };
+  /**
+   * This computer's keychain, for Home's own secrets (a GitHub App's key). Absent, they are
+   * kept in 0600 files under Home's directory.
+   */
+  readonly keychain?: KeychainPort;
+  /** How Home reaches GitHub; injected in tests, which point it at a fake. */
+  readonly github?: {
+    readonly ports?: GithubPorts & { readonly serverFor?: (host: string) => GithubServer };
+  };
   /** The areas Home composes: its sweeps and receivers. Defaults to the shipped ones. */
   readonly areas?: readonly HomeAreaRuntime[];
   /** The timers Home's tick arms; injected in tests, which drive `scheduler.tick()`. */
@@ -650,14 +664,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   if (homeMode === "resident" && noAuth) {
     throw new Error("hangar-server: the installed service always runs with sign-in on");
   }
-  // What the areas compose, checked before anything is written or bound.
-  const areas = opts.areas ?? HOME_AREAS;
-  const compositionRefused = homeCompositionProblems(areas);
-  if (compositionRefused.length > 0) {
-    throw new Error(
-      `hangar-server: Home's composition is refused:\n  ${compositionRefused.join("\n  ")}`,
-    );
-  }
   const hostBootedAt = opts.hostBootedAt ?? (() => Date.now() - uptime() * 1000);
 
   // ---- signing in: the owner's settings, the sign-in handle, the Host allowlist ----
@@ -667,6 +673,45 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   if (!ownerRead.ok) throw new Error(`hangar-server: ${ownerRead.reason}`);
   for (const warning of ownerRead.warnings) onWarn(`hangar-server: ${warning}`);
   const ownerSettings = ownerRead.settings;
+  // ---- GitHub: Home's own app, its browser pages and its leases ----------------------
+  let homeSecrets: Promise<HomeSecrets> | undefined;
+  const githubServing: GithubServing = {
+    hangarRoot,
+    secrets: () => {
+      homeSecrets ??= createHomeSecrets(
+        hangarRoot,
+        opts.keychain !== undefined ? { keychain: opts.keychain } : {},
+      );
+      return homeSecrets;
+    },
+    submit: (request, effect) => controlService.commands.submit(request, effect),
+    ports: opts.github?.ports ?? {},
+    now,
+    registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
+    ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),
+    linkSelf: async (principal, subject) => {
+      const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
+        verifiedVia: "github",
+      });
+      return done.ok
+        ? { ok: true }
+        : {
+            ok: false,
+            reason: done.reason,
+            ...(done.holder !== undefined ? { holder: done.holder } : {}),
+          };
+    },
+  };
+  const githubDocs = githubPages(githubServing);
+  // Everything Home runs, GitHub's pieces included in the shipped composition, checked
+  // before anything is written or bound.
+  const areas = opts.areas === undefined ? [...HOME_AREAS, githubArea(githubServing)] : opts.areas;
+  const compositionRefused = homeCompositionProblems(areas);
+  if (compositionRefused.length > 0) {
+    throw new Error(
+      `hangar-server: Home's composition is refused:\n  ${compositionRefused.join("\n  ")}`,
+    );
+  }
   const trustedProxy = ownerSettings.trustedProxy;
   if (trustedProxy !== undefined) {
     if (!isLoopbackHostname(hostname)) {
@@ -705,10 +750,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   }
   const registry: HangarRegistry = openHangarRegistry({
     ...(opts.registryRoot !== undefined ? { root: opts.registryRoot } : {}),
+    hangarRoot,
     env,
     now,
     onWarn,
   });
+  // The list remembers this Home, so what it records holds a row for every reader of the list.
+  registry.noteHome(hangarRoot);
   const signIn: SignInHandle = openSignIn(hangarRoot, {
     now,
     localActor: localActorOf(osIdentity(env)),
@@ -3562,7 +3610,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             ),
           );
         }
-        if (method === "DELETE") return json({ removed: registry.remove(entry.id) });
+        if (method === "DELETE") {
+          try {
+            return json({ removed: registry.remove(entry.id) });
+          } catch (err) {
+            if (err instanceof HarnessHeldError) {
+              // Another Home's folder is said only to someone who manages this one.
+              const manages = requestAllows("home.registry.manage");
+              throw new HttpError(409, manages ? err.message : err.forAnyone);
+            }
+            throw err;
+          }
+        }
         throw new HttpError(405, "method not allowed");
       }
       return handleHarnessSub(req, url, entry, rest.slice(1));
@@ -3674,6 +3733,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     onWarn,
     version,
     ...(ownerSettings.baseUrl !== undefined ? { baseUrl: ownerSettings.baseUrl } : {}),
+    github: { ...githubServing, issuePage: (page) => githubDocs.issue(page) },
     harnessScrub,
     fleetScrub,
     daemonState: async (entry) => daemonStateOf((await processFor(entry)).snapshot().state),
@@ -3909,6 +3969,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           "referrer-policy": "no-referrer",
         },
       });
+    }
+
+    // GitHub's pages: the single-use ones that take a browser there, and the ones it comes
+    // back to. Answered before sign-in by necessity; each acts only on a single-use flow
+    // Home started, in the browser that started it.
+    if (pathname.startsWith("/oauth/github/")) {
+      const answered = githubDocs.open(req) ?? (await githubCallback(req, githubServing));
+      if (answered !== undefined) return answered;
     }
 
     // An invite link (`/invite#c=…`) opens the console, which reads the code itself.
@@ -4267,8 +4335,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     );
   }
   // ---- receivers: a loopback listener of their own, never the console's -----
-  const receivers = receiversOf(areas);
-  const ingressPort = opts.ingress?.port;
+  // GitHub delivers only to a public address, so the shipped composition's receivers are
+  // served once the owner set one (`ingress` in the owner's settings).
+  const receivers =
+    opts.areas === undefined && ownerSettings.ingress === undefined
+      ? receiversOf(HOME_AREAS)
+      : receiversOf(areas);
+  const ingressPort = opts.ingress?.port ?? ownerSettings.ingress?.port;
   const ingress =
     ingressPort !== undefined && receivers.length > 0
       ? createIngress({ hangarRoot, receivers, control: controlService, now, onWarn })

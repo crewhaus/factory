@@ -1,6 +1,9 @@
 /**
  * file backend — reads `<rootDir>/<name>` (mode 0o600 enforced on write).
- * Rotation is an atomic rewrite: write to `.<name>.tmp`, then rename.
+ * Rotation is an atomic rewrite: the value is written to a new file of its
+ * own, `.<name>.<random>.tmp` (created exclusively, so nothing already at
+ * that name, a link included, is written through), then renamed over
+ * `<name>`.
  *
  * The file content is the raw secret value (no JSON wrapper, no
  * trailing newline-stripping ambiguity). Whitespace is preserved as-is
@@ -12,6 +15,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -22,13 +26,23 @@ export type FileBackendOptions = {
   readonly rootDir: string;
 };
 
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function createFileBackend(opts: FileBackendOptions): SecretsBackend {
   const rootDir = opts.rootDir;
 
-  function pathFor(name: string): string {
+  function checkName(name: string): void {
     if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
       throw new SecretsError("invalid secret name (must match [A-Za-z0-9_.-]+)");
     }
+  }
+
+  function pathFor(name: string): string {
+    checkName(name);
     return join(rootDir, name);
   }
 
@@ -49,10 +63,31 @@ export function createFileBackend(opts: FileBackendOptions): SecretsBackend {
       // already exists. 0o700 keeps the directory owner-only, consistent with
       // the 0o600 secret files written into it.
       mkdirSync(rootDir, { recursive: true, mode: 0o700 });
-      const tmp = `${p}.tmp`;
-      writeFileSync(tmp, newValue, { encoding: "utf8", mode: 0o600 });
-      renameSync(tmp, p);
+      // A name no one can know in advance, created exclusively: an entry already at it
+      // (a link included) is refused, never written through.
+      const tmp = join(rootDir, `.${name}.${randomHex(16)}.tmp`);
+      writeFileSync(tmp, newValue, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      try {
+        renameSync(tmp, p);
+      } catch (err) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // Nothing more can be done; list() never shows a temp file.
+        }
+        throw err;
+      }
       return newValue;
+    },
+    async delete(name: string): Promise<boolean> {
+      const p = pathFor(name);
+      try {
+        unlinkSync(p);
+        return true;
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code === "ENOENT") return false;
+        throw new SecretsError("secret file delete failed", err);
+      }
     },
     async list(): Promise<ReadonlyArray<string>> {
       if (!existsSync(rootDir)) return [];
@@ -63,7 +98,5 @@ export function createFileBackend(opts: FileBackendOptions): SecretsBackend {
 
 function generateRandomSecret(): string {
   // 32 bytes hex → 64 chars; sufficient for tokens.
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return randomHex(32);
 }

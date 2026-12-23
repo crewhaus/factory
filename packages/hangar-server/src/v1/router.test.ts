@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
 import { decodeCursor, mintId } from "@crewhaus/control-contract";
 import { deploymentsLedger } from "@crewhaus/control-records";
+import { HOME_HISTORY_NOTE } from "@crewhaus/control-service";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 
 let home: V1Home;
@@ -121,11 +122,16 @@ describe("what a request must be", () => {
 
 describe("lists", () => {
   test("cursors are stable: list, append, and the next page repeats nothing", async () => {
+    // Which changes are in Home's own history instead goes with every list, an empty one too.
+    const quiet = await home.harness("quiet");
+    const none = await home.call("GET", `/api/v1/harnesses/${quiet.id}/commands`);
+    expect(none.body).toMatchObject({ items: [], note: HOME_HISTORY_NOTE });
     for (let i = 0; i < 3; i++) {
       const res = await home.call("POST", `/api/v1/harnesses/${a.id}/controls/pause`, { body: {} });
       expect([200, 202]).toContain(res.status);
     }
     const first = await home.call("GET", `/api/v1/harnesses/${a.id}/commands?limit=2`);
+    expect(first.body["note"]).toBe(HOME_HISTORY_NOTE);
     expect(first.status).toBe(200);
     const firstIds = (first.body["items"] as { id: string }[]).map((r) => r.id);
     expect(firstIds).toHaveLength(2);

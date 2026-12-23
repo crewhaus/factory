@@ -1,8 +1,10 @@
 /**
  * Command receipts through the API: one receipt, wherever it is kept, and a harness's
  * receipts, newest first, a page at a time over its command ledger. A receipt in Home's
- * own ledger is shown to its own actor and to the owner.
+ * own ledger is shown to its own actor and to the owner, and one for a change to a harness
+ * also to whoever may read that harness; the list does not hold those, and its `note` says so.
  */
+import { HOME_HISTORY_NOTE } from "@crewhaus/control-service";
 import type { V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
@@ -32,6 +34,7 @@ const list: V1Handler = async (ctx) => {
         items: [],
         snapshotAt: snapshotCursor("commands", []),
         empty: { reason: "unreachable", remedy: "The harness folder is missing." },
+        note: HOME_HISTORY_NOTE,
       },
     };
   }
@@ -53,7 +56,8 @@ const list: V1Handler = async (ctx) => {
             },
           }
         : {}),
-      ...emptyOf(page.items, "no-data", "Nothing has been asked of this harness yet."),
+      ...emptyOf(page.items, "no-data", "Nothing is recorded in this harness's own history yet."),
+      note: HOME_HISTORY_NOTE,
     },
     scrubDir: dir,
   };

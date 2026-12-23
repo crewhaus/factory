@@ -455,6 +455,8 @@ describe("grant scopes and link subjects", () => {
   const subjects = [
     ["slack:T123:U456", "slack"],
     ["github:12345", "github"],
+    ["github:ghe.example.com:12345", "github"],
+    ["github:ghe.example.com:8443:12345", "github"],
     ["proxy:X-User:sam", "proxy"],
     ["local:sam@laptop", "local"],
   ] as const;
@@ -465,6 +467,11 @@ describe("grant scopes and link subjects", () => {
     "slack:t1:u1",
     `slack:${"T".repeat(33)}:U`,
     "github:abc",
+    "github:ghe.example.com:",
+    "github:github.com:12345",
+    "github:ghe:12345",
+    "github:GHE.example.com:12345",
+    "github:a/b.example.com:12345",
     `github:${"1".repeat(21)}`,
     "email:a@b",
   ]) {

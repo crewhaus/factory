@@ -359,6 +359,7 @@ export function createCommands(core: ControlCore): CommandsInternals {
         settle = await executor({
           receipt: running,
           harnessDir,
+          hangarRoot: core.hangarRoot,
           ...(supervisor !== undefined ? { supervisor } : {}),
           drainRequest: core.drainRequest(harnessDir),
           now: core.now,

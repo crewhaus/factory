@@ -5,7 +5,7 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { type CommandReceipt, EXIT_FOR_ERROR, isId } from "@crewhaus/control-contract";
-import type { ControlService } from "@crewhaus/control-service";
+import { type ControlService, HOME_HISTORY_NOTE } from "@crewhaus/control-service";
 import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
@@ -119,13 +119,15 @@ async function commandsCommand(argv: readonly string[], deps: CommandsDeps): Pro
       };
     }
     const page = control.commands.list({ harness: dir }, { limit });
-    if (args.json) return { lines: [jsonOut(page.items)], exitCode: 0 };
-    if (page.items.length === 0)
-      return { lines: ["Nothing has been asked of this harness yet."], exitCode: 0 };
+    if (args.json)
+      return { lines: [jsonOut({ items: page.items, note: HOME_HISTORY_NOTE })], exitCode: 0 };
     return {
       lines: [
-        ...page.items.map(line),
+        ...(page.items.length === 0
+          ? ["Nothing is recorded in this harness's own history yet."]
+          : page.items.map(line)),
         ...(page.next !== undefined ? [`(the newest ${limit}; pass --limit for more)`] : []),
+        HOME_HISTORY_NOTE,
       ],
       exitCode: 0,
     };

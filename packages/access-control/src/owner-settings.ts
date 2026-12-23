@@ -23,7 +23,7 @@ export const SETTINGS_FILENAME = "settings.json";
  *
  * First consumer: Home's settings store, which carries them through its writes.
  */
-export const OWNER_BLOCKS = ["access", "links", "model"] as const;
+export const OWNER_BLOCKS = ["access", "links", "ingress", "model"] as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -33,6 +33,11 @@ export type OwnerSettings = {
   readonly allowedHosts: readonly string[];
   /** `links.baseUrl`: https, or http on a loopback host. */
   readonly baseUrl?: string;
+  /**
+   * `ingress`: Home's public address for webhooks (https only) and the loopback port its
+   * ingress listener binds, as the owner writes them in `settings.json`.
+   */
+  readonly ingress?: { readonly publicUrl: string; readonly port: number };
 };
 
 export type OwnerSettingsRead =
@@ -66,6 +71,22 @@ function hostNameValue(value: unknown): string | undefined {
 function isLoopbackHostName(host: string): boolean {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   return bare === "localhost" || isLoopbackAddress(bare);
+}
+
+/**
+ * An address Home takes as its own (`links.baseUrl`), as its origin: https, or http on this
+ * computer; `undefined` for anything else.
+ *
+ * First consumers: {@link readOwnerSettings}, and Home's GitHub start operations, which say
+ * what to set it to only when it would be taken.
+ */
+export function homeAddressOf(candidate: unknown): string | undefined {
+  if (typeof candidate !== "string" || !URL.canParse(candidate)) return undefined;
+  const url = new URL(candidate);
+  if (url.username !== "" || url.password !== "") return undefined;
+  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostName(url.hostname))
+    ? url.origin
+    : undefined;
 }
 
 function fieldFault(path: string, field: string, problem: string): OwnerSettingsRead {
@@ -185,25 +206,42 @@ export function readOwnerSettings(hangarRoot: string): OwnerSettingsRead {
     if (!isRecord(links)) {
       warnings.push(`${path}: links must be an object; it is ignored`);
     } else if (links["baseUrl"] !== undefined) {
-      const candidate = links["baseUrl"];
-      let parsed: URL | undefined;
-      try {
-        parsed = typeof candidate === "string" ? new URL(candidate) : undefined;
-      } catch {
-        parsed = undefined;
-      }
-      const ok =
-        parsed !== undefined &&
-        parsed.username === "" &&
-        parsed.password === "" &&
-        (parsed.protocol === "https:" ||
-          (parsed.protocol === "http:" && isLoopbackHostName(parsed.hostname)));
-      if (ok && parsed !== undefined) baseUrl = parsed.origin;
+      const address = homeAddressOf(links["baseUrl"]);
+      if (address !== undefined) baseUrl = address;
       else {
         warnings.push(
           `${path}: links.baseUrl must be an https address, or http on this computer; it is ignored`,
         );
       }
+    }
+  }
+  let ingress: { publicUrl: string; port: number } | undefined;
+  const ingressRaw = raw["ingress"];
+  if (ingressRaw !== undefined) {
+    let parsed: URL | undefined;
+    try {
+      parsed =
+        isRecord(ingressRaw) && typeof ingressRaw["publicUrl"] === "string"
+          ? new URL(ingressRaw["publicUrl"])
+          : undefined;
+    } catch {
+      parsed = undefined;
+    }
+    const port = isRecord(ingressRaw) ? ingressRaw["port"] : undefined;
+    const ok =
+      parsed !== undefined &&
+      parsed.protocol === "https:" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      typeof port === "number" &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65535;
+    if (ok && parsed !== undefined) ingress = { publicUrl: parsed.origin, port: port as number };
+    else {
+      warnings.push(
+        `${path}: ingress must name an https publicUrl and a port from 1 to 65535; it is ignored`,
+      );
     }
   }
   return {
@@ -212,6 +250,7 @@ export function readOwnerSettings(hangarRoot: string): OwnerSettingsRead {
       ...(trustedProxy !== undefined ? { trustedProxy } : {}),
       allowedHosts: allowed,
       ...(baseUrl !== undefined ? { baseUrl } : {}),
+      ...(ingress !== undefined ? { ingress } : {}),
     },
     warnings,
   };

@@ -6,16 +6,17 @@
  *
  * - The command line is matched against the operation table's twins with `parseTwin`, and
  *   the request is built from the twin's params through one closed table: nothing from the
- *   command line reaches a request any other way. A twin whose params cannot fill its
- *   request is listed in {@link REMOTE_UNSUPPORTED} and answered with the `crewhaus api`
- *   call that does it.
+ *   command line reaches a request any other way. A twin that does not run against a Home
+ *   elsewhere is listed in {@link REMOTE_UNSUPPORTED} and answered with why, and with what
+ *   does it.
  * - Each command is exactly one request. A command that writes a receipt carries an
  *   `Idempotency-Key`, the one given with `--idempotency-key` or a fresh one, and goes
  *   through the control service's client head (`wireClientControl`), which carries nothing
  *   out on this computer. A read sends no key.
  * - What Home answers is printed at this module's one exit, with every display control
  *   escaped (`./printable`): its words and the twin it names on a refusal, `Done`,
- *   `Accepted` or `Not done` with the receipt's id, or the body of a read.
+ *   `Accepted` or `Not done` with the receipt's id, what went wrong, what was left undone
+ *   (a token that stays valid, and until when) and what to do next, or the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
  *   is named, with the same command to run on Home's computer.
  * - A command line no twin takes is answered with the usage of the ones that run there. One
@@ -54,12 +55,15 @@ import { type CallAnswer, type HangarClient, createClient } from "@crewhaus/cont
 import {
   type RemoteSubmit,
   type SubmitRequest,
+  openLines,
   wireClientControl,
 } from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import { closestOperations } from "./api-cmd";
 import { type FamilyArgs, parseFamilyArgs } from "./family-args";
+import { needsGithubPage } from "./github-page";
 import { exitLines } from "./printable";
 import {
   SERVER_ENV,
@@ -68,7 +72,6 @@ import {
   remoteOriginOf,
   writeMarkerRefusal,
 } from "./remote-homes";
-import { shellQuote } from "./schedule-generate";
 
 export type RemoteTwinDeps = {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -87,10 +90,36 @@ export type RemoteTwinResult = {
 };
 
 /**
- * Rows a twin matches whose request the twin's params cannot fill, each with why. Each is
- * answered `unsupported` with the `crewhaus api` call that does it.
+ * Why a personal token never carries a permission, whatever its member holds. This command
+ * and `crewhaus api` send that token, so a row asking for one runs on Home's computer.
+ */
+export const ON_HOMES_COMPUTER: Readonly<Record<string, string>> = {
+  "home.settings.manage": "it changes Home's settings, which is done on Home's computer",
+  "home.access.manage": "it manages who can use Home, which is done on Home's computer",
+};
+
+const SETTINGS = ON_HOMES_COMPUTER["home.settings.manage"] as string;
+const ACCESS = ON_HOMES_COMPUTER["home.access.manage"] as string;
+
+/**
+ * Rows a twin matches that do not run against a Home elsewhere, each with why: the twin's
+ * params cannot fill the request, or the row is done on Home's computer
+ * ({@link ON_HOMES_COMPUTER}). Each is answered `unsupported`; the first kind with the
+ * `crewhaus api` call that does it.
  */
 export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
+  "github.disconnect": SETTINGS,
+  "plugins.revoke": SETTINGS,
+  "people.vault.setup": SETTINGS,
+  "people.vault.get": SETTINGS,
+  "access.members.list": ACCESS,
+  "access.members.remove": ACCESS,
+  "access.tokens.list": ACCESS,
+  "access.tokens.revoke": ACCESS,
+  "access.invites.revoke": ACCESS,
+  "access.grants.revoke": ACCESS,
+  "access.links.revoke": ACCESS,
+  "access.revocations.preview": ACCESS,
   "decisions.get": "its twin names a folder on Home's computer with --dir",
   "decisions.resolve": "its twin names a folder on Home's computer with --dir",
   "decisions.supersede": "its twin names a folder on Home's computer with --dir",
@@ -133,7 +162,6 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "knowledge.working.restore": "its twin does not name the harness",
   "knowledge.lessons.retire": "its twin does not name the harness",
   "knowledge.reindex": "its twin does not name the harness",
-  "people.vault.setup": "it needs a custody choice its twin does not carry",
   "people.persons.create": "it needs a label its twin does not carry",
   "people.claims.create": "it needs the note's text, which its twin does not carry",
   "people.claims.revise": "it needs the profile, the revision read and the new text",
@@ -182,6 +210,7 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
   correctionScope: { field: "scope" },
   binding: { field: "name" },
   con: { field: "connection" },
+  appName: { field: "confirmName" },
   scope: { field: "scope" },
   sink: { field: "sink" },
   repoSlug: { field: "repo" },
@@ -295,9 +324,10 @@ async function noTwin(
           ];
     return { lines: [`${local} has no remote form.`, ...lines], code: "unsupported" };
   }
-  // Only a row that runs there has a usage to give.
+  // Only a row that runs there has a usage with --server to give.
   const runs = near.filter((row) => !Object.hasOwn(REMOTE_UNSUPPORTED, row.id));
-  if (runs.length === 0) {
+  // A row no personal token may ask for has no `crewhaus api` call that works either.
+  if (runs.length === 0 && !near.some((row) => Object.hasOwn(ON_HOMES_COMPUTER, row.permission))) {
     const why = [...new Set(near.map((row) => REMOTE_UNSUPPORTED[row.id]))].join("; ");
     const ways = elsewhere.length > 0 ? elsewhere : api(near.map((row) => row.id));
     return { lines: [`${local} has no remote form: ${why}.`, ...ways], code: "unsupported" };
@@ -309,6 +339,11 @@ async function noTwin(
         (usage) => `  ${usage} --server <url>`,
       ),
       ...runs.flatMap((row) => TWIN_NOTES[row.id] ?? []).map((note) => `  ${note}`),
+      ...new Set(
+        near
+          .filter((row) => Object.hasOwn(REMOTE_UNSUPPORTED, row.id))
+          .map((row) => `  On Home's computer: ${twinUsage(row.cliTwin as CliTwin)}`),
+      ),
       ...elsewhere,
     ],
     code: "invalid",
@@ -570,24 +605,39 @@ function receiptLines(
   receipt: CommandReceipt,
   origin: string,
 ): { readonly lines: string[]; readonly exitCode: number } {
+  const text = (field: string): string[] =>
+    typeof body[field] === "string" && body[field] !== "" ? [`  ${body[field]}`] : [];
   const lines = typeof body["line"] === "string" ? [body["line"]] : [];
+  // What it did, in Home's words, when that is not all it was asked.
+  if (typeof body["did"] === "string" && body["did"] !== "") lines.push(body["did"]);
   const { id, state } = receipt;
   const outcome = receipt.outcome;
-  if (state === "succeeded") return { lines: [...lines, `Done (${id})`], exitCode: 0 };
+  /** What the command left undone or standing, where the lines before do not say it already. */
+  const unfinished = (before: readonly string[]): string[] =>
+    openLines(Array.isArray(receipt.effects) ? receipt.effects : [], body["stands"])
+      .filter((note, i, all) => all.indexOf(note) === i && !before.some((l) => l.includes(note)))
+      .map((note) => `  ${note}`);
+  if (state === "succeeded") {
+    const said = [...lines, `Done (${id})`, ...text("problem")];
+    return { lines: [...said, ...unfinished(said), ...text("next")], exitCode: 0 };
+  }
   if (state === "accepted" || state === "running") {
     return {
       lines: [
         ...lines,
         `Accepted (${id}): follow it with crewhaus commands show ${id} --server ${origin}`,
+        ...text("next"),
       ],
       exitCode: 0,
     };
   }
-  const notDone = [
+  const why = [
     ...lines,
     `Not done (${id})`,
     ...(typeof outcome?.message === "string" ? [`  ${outcome.message}`] : []),
+    ...(body["problem"] !== outcome?.message ? text("problem") : []),
   ];
+  const notDone = [...why, ...unfinished(why), ...text("next")];
   if (state === "rejected") {
     return {
       lines: notDone,
@@ -623,8 +673,9 @@ export async function runRemoteTwin(
   const flags = takeFlags(argv);
   if ("problem" in flags) return done([flags.problem], EXIT_FOR_ERROR.invalid);
   json = flags.json;
-  // As it can be typed again: a word with a space in it is one word still.
-  const local = ["crewhaus", ...flags.rest].map(shellQuote).join(" ");
+  // The same command for Home's computer, as it is pasted there: a word with a space in it is
+  // one word still.
+  const local = ["crewhaus", ...flags.rest].map((word) => shellWord(word)).join(" ");
   const home = remoteOriginOf({ server: flags.server, allowHttp: flags.allowHttp, env });
   if ("line" in home) return done([home.line], home.exitCode);
   if (home.note !== undefined) said.note = home.note;
@@ -637,6 +688,8 @@ export async function runRemoteTwin(
     );
   }
 
+  const needsPage = needsGithubPage(flags.rest);
+  if (needsPage !== undefined) return done([needsPage], EXIT_FOR_ERROR.unsupported);
   const words = answerAsOne(flags.rest);
   const rows = matchingRows(words);
   if (rows.length !== 1) {
@@ -653,7 +706,9 @@ export async function runRemoteTwin(
     return done(
       [
         `${local} has no remote form: ${unsupported ?? "its request cannot be built"}.`,
-        `  try: crewhaus api ${row.id} --server ${origin}`,
+        ...(Object.hasOwn(ON_HOMES_COMPUTER, row.permission)
+          ? []
+          : [`  try: crewhaus api ${row.id} --server ${origin}`]),
         `  On Home's computer: ${local}`,
       ],
       EXIT_FOR_ERROR.unsupported,

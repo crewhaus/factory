@@ -5,7 +5,9 @@
 import { z } from "zod";
 import {
   AGREEMENT_PRESETS,
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
+  CONNECTION_KINDS,
   CONNECTION_PROVIDERS,
   CONNECTION_SCOPES,
   CONNECTION_STATES,
@@ -108,15 +110,24 @@ const nullableText = z.string().nullable();
 export const connectionView = z
   .object({
     id: ulidOf("con"),
-    kind: z.literal("repository"),
+    kind: oneOf(CONNECTION_KINDS),
     provider: oneOf(CONNECTION_PROVIDERS),
     state: oneOf(CONNECTION_STATES),
     label: z.string(),
     repo: repoSlug.optional(),
+    server: z.string().optional(),
     path: z.string().optional(),
     credentialRef: z
-      .object({ kind: z.literal("env"), name: z.string() })
-      .passthrough()
+      .union([
+        z.object({ kind: z.literal("env"), name: z.string() }).passthrough(),
+        z
+          .object({
+            kind: z.literal("installation"),
+            connection: z.string(),
+            repoId: z.number().int().positive(),
+          })
+          .passthrough(),
+      ])
       .optional(),
     owner: storedActor,
     at: timestamp,
@@ -134,6 +145,7 @@ export const connectionAddRequest = z
     repo: repoSlug.optional(),
     path: folderPath.optional(),
     credentialRef: credentialRef.optional(),
+    apiOrigin: z.string().regex(CONNECTION_API_ORIGIN_RE).optional(),
   })
   .strict()
   .superRefine((body, ctx) => {
@@ -144,7 +156,10 @@ export const connectionAddRequest = z
         message: "A hosted repository names repo (owner/name); a local folder names path.",
       });
     }
-    if (!hosted && (body.repo !== undefined || body.credentialRef !== undefined)) {
+    if (
+      !hosted &&
+      (body.repo !== undefined || body.credentialRef !== undefined || body.apiOrigin !== undefined)
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "A local folder takes no repo and no credential.",
@@ -582,6 +597,7 @@ export const creationCommandAnswer = z
     decision: ulidOf("dec").optional(),
     retry: z.string().nullable().optional(),
     dryRun: z.boolean().optional(),
+    blocked: z.boolean().optional(),
     removed: z.array(resourceView).optional(),
     kept: z.array(resourceView).optional(),
   })

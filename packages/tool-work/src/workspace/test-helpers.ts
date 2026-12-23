@@ -12,10 +12,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
 import { mintId } from "@crewhaus/control-contract";
+import {
+  appendConnection,
+  connectionLineFrom,
+  connectionSubjectDigest,
+  foldConnections,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
+import { type CodehostLease, leasePathOf } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import { type WorkActor, type WorkInput, openWorkStore } from "../work-items/index";
 import type { AcceptanceJudge } from "./acceptance";
@@ -283,10 +291,101 @@ export async function bench(given?: string): Promise<Bench> {
       }),
     stop: async () => {
       await fake.stop();
-      if (given === undefined) rmSync(dir, { recursive: true, force: true });
+      if (given === undefined) {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(`${dir}-home`, { recursive: true, force: true });
+      }
     },
   };
   return self;
+}
+
+/** The variable a connection's own token is in, beside the build's {@link TOKEN_VARIABLE}. */
+export const CONNECTION_VARIABLE = "CONNECTION_FAKE_HOST";
+
+/**
+ * Bind the bench's repository as `app` to a connection in a Home's log, reached with that
+ * connection's own variable or with a GitHub App lease: both hold the fake host's token, for
+ * the fake host's server.
+ */
+export async function connectApp(
+  b: Bench,
+  credential: "variable" | "lease",
+): Promise<{ readonly hangarRoot: string; readonly remove: () => Promise<void> }> {
+  const hangarRoot = join(b.dir, "..", `${basename(b.dir)}-home`);
+  mkdirSync(hangarRoot, { recursive: true });
+  const at = new Date().toISOString();
+  const [con, installation, owner] = [mintId("con"), mintId("con"), mintId("prn")];
+  const credentialRef =
+    credential === "variable"
+      ? ({ kind: "env", name: CONNECTION_VARIABLE } as const)
+      : ({ kind: "installation", connection: installation, repoId: 77 } as const);
+  const added = await appendConnection(hangarRoot, {
+    v: 1,
+    at,
+    id: con,
+    event: "added",
+    state: "pending",
+    kind: "repository",
+    provider: "github",
+    owner,
+    credentialRef,
+    ...(credential === "lease" ? { installation, repoId: 77 } : {}),
+    subjectDigest: await connectionSubjectDigest(hangarRoot, "github", REPO),
+  });
+  if (!added.ok) throw new Error(added.reason);
+  const wrote = await writeConnectionBindings(
+    b.dir,
+    {
+      set: "app",
+      binding: {
+        connection: con,
+        kind: "repository",
+        provider: "github",
+        scope: "propose",
+        repo: REPO,
+        credentialRef,
+        apiOrigin: b.fake.url,
+        boundAt: at,
+        boundBy: owner,
+      },
+    },
+    { expectedRev: 0 },
+  );
+  if (!wrote.ok) throw new Error(wrote.reason);
+  if (credential === "variable") b.env[CONNECTION_VARIABLE] = b.token;
+  else {
+    const lease: CodehostLease = {
+      v: 1,
+      binding: "app",
+      connection: con,
+      repo: REPO,
+      repoId: 77,
+      installation,
+      host: "127.0.0.1",
+      apiBase: b.fake.url,
+      permissions: { contents: "write", pull_requests: "write" },
+      issuedAt: at,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      token: b.token,
+    };
+    const file = join(b.dir, leasePathOf("app"));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(lease), { mode: 0o600 });
+  }
+  return {
+    hangarRoot,
+    remove: async () => {
+      const fold = foldConnections(hangarRoot, { cap: 10 });
+      const record = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
+      if (record === undefined) throw new Error("the connection was not recorded");
+      const gone = await appendConnection(
+        hangarRoot,
+        connectionLineFrom(record, { event: "removed", state: "removed", at }),
+      );
+      if (!gone.ok) throw new Error(gone.reason);
+    },
+  };
 }
 
 /** A judge that always answers one label, with what it was asked. */

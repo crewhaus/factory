@@ -92,7 +92,8 @@ export type LinkRow = RowBase & {
   readonly provider: LinkProviderStored;
   /** A keyed digest of the readable subject, under the Hangar root's subject key. */
   readonly subjectRef: string;
-  readonly verifiedVia: "owner" | "bootstrap";
+  /** Who vouched for the link: the owner, Home's first boot, or GitHub's own sign-in. */
+  readonly verifiedVia: "owner" | "bootstrap" | "github";
   readonly state: "active" | "revoked";
   readonly revokedAt?: string;
 };
@@ -186,7 +187,9 @@ const CHECKS: { readonly [K in keyof RowOf]: (row: Record<string, unknown>) => b
     ["slack", "github", "proxy", "local"].includes(row["provider"] as string) &&
     typeof row["subjectRef"] === "string" &&
     HEX64_RE.test(row["subjectRef"]) &&
-    (row["verifiedVia"] === "owner" || row["verifiedVia"] === "bootstrap") &&
+    (row["verifiedVia"] === "owner" ||
+      row["verifiedVia"] === "bootstrap" ||
+      row["verifiedVia"] === "github") &&
     (row["state"] === "active" || row["state"] === "revoked") &&
     ended(row, "revoked", "revokedAt"),
   governed: (row) => base(row, "hrn") && row["state"] === "governed" && isTime(row["since"]),

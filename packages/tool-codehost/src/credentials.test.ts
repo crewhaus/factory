@@ -13,7 +13,7 @@ import { getPull, withPullsCall } from "./pulls";
 const TOKEN = ["fake", "host", "token", "value"].join("-");
 
 describe("tokenEnvProvider", () => {
-  const ask = { origin: "https://api.github.com", repo: "acme/app" };
+  const ask = { origins: ["https://api.github.com"], repo: "acme/app" };
 
   test("answers the named variable's value", async () => {
     const provider = tokenEnvProvider({

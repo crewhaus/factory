@@ -8,6 +8,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   SETTINGS_FILENAME,
+  homeAddressOf,
   modelConnectionOf,
   readModelConnection,
   readOwnerSettings,
@@ -139,6 +140,43 @@ describe("writeOwnerBlock", () => {
     writeFileSync(join(dir, SETTINGS_FILENAME), "[1]");
     expect(() => writeOwnerBlock(dir, "access", {})).toThrow(/not a JSON object/);
   });
+});
+
+describe("the ingress block", () => {
+  test("an https public address and a port are read; anything else is refused with a warning", () => {
+    const good = tempDir();
+    writeFileSync(
+      join(good, SETTINGS_FILENAME),
+      JSON.stringify({ ingress: { publicUrl: "https://home.example.com/x", port: 8788 } }),
+    );
+    const read = readOwnerSettings(good);
+    expect(read.ok && read.settings.ingress).toEqual({
+      publicUrl: "https://home.example.com",
+      port: 8788,
+    });
+    for (const ingress of [
+      { publicUrl: "http://home.example.com", port: 8788 },
+      { publicUrl: "https://home.example.com", port: 0 },
+      { publicUrl: "https://home.example.com", port: 70000 },
+      { publicUrl: "https://u:p@home.example.com", port: 8788 },
+      { port: 8788 },
+    ]) {
+      const dir = tempDir();
+      writeFileSync(join(dir, SETTINGS_FILENAME), JSON.stringify({ ingress }));
+      const bad = readOwnerSettings(dir);
+      expect(bad.ok && bad.settings.ingress).toBeUndefined();
+      expect(bad.ok && bad.warnings.join("\n")).toContain("ingress");
+    }
+  });
+});
+
+test("Home's own address is https, or http on this computer, as an origin", () => {
+  expect(homeAddressOf("https://home.example.test/console?x=1")).toBe("https://home.example.test");
+  expect(homeAddressOf("http://localhost:7777")).toBe("http://localhost:7777");
+  const userinfo = `https://${["sam", "pw"].join(":")}@home.example.test`;
+  for (const other of ["http://home.example.test", "null", null, 7, userinfo]) {
+    expect(homeAddressOf(other)).toBeUndefined();
+  }
 });
 
 describe("the model Home itself asks", () => {

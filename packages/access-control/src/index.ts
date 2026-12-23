@@ -118,6 +118,7 @@ export {
   type OwnerSettings,
   type OwnerSettingsRead,
   SETTINGS_FILENAME,
+  homeAddressOf,
   modelConnectionOf,
   readModelConnection,
   readOwnerSettings,

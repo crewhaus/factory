@@ -136,6 +136,7 @@ export {
   CREATION_RUNTIME,
   type ConnectionCaller,
   type ConnectionHome,
+  HOME_HISTORY_NOTE,
   MODEL_SETTINGS_REF,
   MODEL_SET_KIND,
   PROJECT_NOT_SERVED,
@@ -150,6 +151,7 @@ export {
   modelSetBody,
   projectCommands,
   recordGeneratedOnHarness,
+  type RegisteredHarness,
 } from "./areas/creation";
 export { DELEGATION_RUNTIME } from "./areas/delegation";
 export {
@@ -325,6 +327,7 @@ export {
   type RetireStepsOptions,
   lifecycleLedger,
   reconcileRetire,
+  retireItems,
   retireSteps,
 } from "./retire";
 export {
@@ -484,3 +487,20 @@ export {
   servedOverview,
   servedRunRow,
 } from "./projector";
+export {
+  GITHUB_LEASES_REVOKER,
+  type GithubCommandHome,
+  type GithubCommands,
+  type GithubPage,
+  INTEGRATIONS_RUNTIME,
+  githubCommands,
+  retireRefusal,
+} from "./areas/integrations";
+export { type AccessRecords, hasAccessOnRecord } from "./areas/access-on-record";
+export {
+  type GithubAccessPorts,
+  leftEffects,
+  openLines,
+  syncEffects,
+  unfinishedLines,
+} from "./areas/lease-effects";

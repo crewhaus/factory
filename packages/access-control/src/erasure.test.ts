@@ -132,6 +132,19 @@ describe("unlink", () => {
     });
     expect(again).toEqual(expect.objectContaining({ ok: false, code: "conflict" }));
     if (!again.ok) expect(again.reason).toContain("Ana");
+    // Whoever links their own account is told whose it is already: theirs, or another's.
+    const verified = { verifiedVia: "github" } as const;
+    ok(await home.access.link(home.actor, { subject: "github:12345", member: home.owner }));
+    ok(await home.access.link(home.actor, { subject: "github:67890", member: "Ana" }));
+    expect(await home.access.linkSelf(home.actor, "github:12345", verified)).toMatchObject({
+      ok: false,
+      holder: "self",
+    });
+    expect(await home.access.linkSelf(home.actor, "github:67890", verified)).toMatchObject({
+      ok: false,
+      holder: "other",
+    });
+    expect(again).not.toHaveProperty("holder");
     const local = home.snapshot().links.find((row) => row.provider === "local");
     const refused = await home.access.unlink(home.actor, local?.id as string);
     expect(refused).toEqual(expect.objectContaining({ ok: false, code: "home-owner" }));

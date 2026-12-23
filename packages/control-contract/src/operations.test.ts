@@ -608,10 +608,13 @@ describe("the table holds together", () => {
   );
 
   test("every twin verb and placeholder is used, by a row or by a kind the CLI submits first", () => {
-    // Only the inbox's two and Home's own model, which its owner sets in a terminal.
+    // The inbox's two, Home's own model, which its owner sets in a terminal, and GitHub's
+    // delivery and callback, which no API caller submits: every quality kind has its row.
     expect(cliFirst.map((op) => op.id).sort()).toEqual([
       "creation.model.set",
       "deployments.approve",
+      "github.callback",
+      "github.delivery",
       "graphs.resume",
     ]);
     expect(unusedTwinVocabulary([...OPERATIONS, ...cliFirst], ENV, ["grant", "deny"])).toEqual([]);
@@ -1281,6 +1284,8 @@ describe("the creation area's rows", () => {
       "connections.remove",
       "connections.bind",
       "connections.unbind",
+      "connections.grant",
+      "connections.ungrant",
       "connections.sync",
       "project.discover",
       "project.sources.list",

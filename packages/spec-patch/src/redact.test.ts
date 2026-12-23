@@ -139,6 +139,50 @@ describe("maskCredentialTokens: CrewHaus issued secrets", () => {
   });
 });
 
+describe("maskCredentialTokens: PEM private keys", () => {
+  // Built from parts at run time: no key-shaped literal sits in the source.
+  const head = (kind: string) => ["-----BEGIN ", kind, "PRIVATE KEY-----"].join("");
+  const tail = (kind: string) => ["-----END ", kind, "PRIVATE KEY-----"].join("");
+  const body = ["MIIEowIBAAKCAQEA", "x".repeat(64), "\n", "y".repeat(64), "=="].join("");
+
+  test("a whole block of each kind is masked, with the text around it kept", () => {
+    for (const kind of ["RSA ", "", "EC ", "OPENSSH ", "ENCRYPTED "]) {
+      const block = `${head(kind)}\n${body}\n${tail(kind)}`;
+      expect(maskCredentialTokens(`before ${block} after`)).toBe("before *** after");
+    }
+  });
+
+  test("a block with no END line is masked through the end of its base64 run", () => {
+    const truncated = `${head("RSA ")}\n${"A".repeat(40)}\n${"B".repeat(40)}`;
+    expect(maskCredentialTokens(`key: ${truncated}`)).toBe("key: ***");
+    expect(maskCredentialTokens(`${truncated}, then more`)).toBe("***, then more");
+  });
+
+  test("a block inside JSON, its newlines escaped, is masked whole", () => {
+    const pem = `${head("RSA ")}\n${"C".repeat(64)}\n${tail("RSA ")}\n`;
+    const text = JSON.stringify({ pem, id: 7 });
+    expect(text).toContain("\\n");
+    const masked = maskCredentialTokens(text);
+    expect(masked).not.toContain("CCCC");
+    expect(masked).toContain('"id":7');
+  });
+
+  test("a public key, a certificate and a header alone are left alone", () => {
+    for (const text of [
+      ["-----BEGIN ", "PUBLIC KEY-----\nMIIBIjAN\n-----END ", "PUBLIC KEY-----"].join(""),
+      ["-----BEGIN ", "CERTIFICATE-----\nMIIC\n-----END ", "CERTIFICATE-----"].join(""),
+      "a line that says BEGIN PRIVATE KEY in prose",
+    ]) {
+      expect(maskCredentialTokens(text)).toBe(text);
+    }
+  });
+
+  test("a long run of headers with no key is read correctly", () => {
+    const run = ["-----BEGIN ", "RSA ".repeat(15)].join("").repeat(500);
+    expect(maskCredentialTokens(run)).toBe(run);
+  });
+});
+
 describe("redact.ts keep-in-sync duplication", () => {
   test("packages/ir/src/redact.ts and packages/spec-patch/src/redact.ts are byte-identical", () => {
     // The module is duplicated because @crewhaus/ir keeps zero package

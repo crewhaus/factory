@@ -10,6 +10,7 @@
  */
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type ConnectionCredentialRef,
   PROJECT_OMISSION_REASONS,
@@ -248,9 +249,16 @@ export type DiscoverDeps = {
   readonly credentialOf?: (connection: string) => RepositoryCredential;
 };
 
-/** How a connected repository is read: the variable that holds its token, or a refusal. */
+/**
+ * How a connected repository is read: the variable that holds its token and the server the
+ * connection was added for (GitHub's own when it names none), or a refusal.
+ */
 export type RepositoryCredential =
-  | { readonly ok: true; readonly credentialRef?: ConnectionCredentialRef }
+  | {
+      readonly ok: true;
+      readonly credentialRef?: ConnectionCredentialRef;
+      readonly apiOrigin?: string;
+    }
   | { readonly ok: false; readonly remedy: "connect-github" };
 
 export type DiscoverResult = {
@@ -295,7 +303,7 @@ const innerRef = (source: SourceRow, ref: string): string =>
 async function bindInWork(
   work: string,
   source: SourceRow,
-  credentialRef: ConnectionCredentialRef | undefined,
+  { credentialRef, apiOrigin }: Extract<RepositoryCredential, { readonly ok: true }>,
   by: string,
   at: string,
 ): Promise<ConnectionBinding> {
@@ -307,7 +315,8 @@ async function bindInWork(
   if (
     existing !== undefined &&
     existing.connection === source.connection &&
-    existing.credentialRef?.name === credentialRef?.name
+    isDeepStrictEqual(existing.credentialRef, credentialRef) &&
+    existing.apiOrigin === apiOrigin
   ) {
     return existing;
   }
@@ -318,6 +327,8 @@ async function bindInWork(
     scope: "read",
     repo: source.target,
     ...(credentialRef !== undefined ? { credentialRef } : {}),
+    // The credential is lent only to the server its connection was added for.
+    ...(apiOrigin !== undefined ? { apiOrigin } : {}),
     boundAt: at,
     boundBy: by,
   };
@@ -410,7 +421,7 @@ export async function discoverSources(
       const binding = await bindInWork(
         paths.work,
         source,
-        credential.credentialRef,
+        credential,
         deps.by,
         new Date(deps.now?.() ?? Date.now()).toISOString(),
       );

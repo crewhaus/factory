@@ -34,6 +34,7 @@ import {
   TOKEN_VARIABLE,
   bench,
   commitFiles,
+  connectApp,
   filesUnder,
   hostHistory,
   hostRunner,
@@ -1450,5 +1451,84 @@ describe("the owner's agreement line: the project's checks run on this computer"
     },
     // Bounded waits (the marker, then each process going) can add up past bun's 5 s.
     20_000,
+  );
+});
+
+describe("a connection's credential reaches its own server, and only while it stands", () => {
+  for (const credential of ["variable", "lease"] as const) {
+    test(
+      `a build that names another git server never gets the connection's ${credential}: no fetch, no push`,
+      async () => {
+        const b = await fresh();
+        const { hangarRoot } = await connectApp(b, credential);
+        // The connection's is the only credential there is.
+        Reflect.deleteProperty(b.env, TOKEN_VARIABLE);
+        const seen: string[] = [];
+        const other = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch: (req) => {
+            seen.push(`${req.method} ${new URL(req.url).pathname}`);
+            return new Response("no", { status: 401 });
+          },
+        });
+        try {
+          const engine = b.engine({ hangarRoot });
+          const own = b.bindings;
+          const elsewhere = {
+            ...own,
+            repositories: [
+              b.binding({
+                server: { api: b.fake.url, git: `http://127.0.0.1:${other.port}` },
+              }),
+            ],
+          };
+          b.bindings = elsewhere;
+          const asked = b.fake.requests().length;
+          const refused = await engine.open(await b.item({ title: "Elsewhere" }), {
+            actor: HARNESS,
+          });
+          expect(refused).toMatchObject({ ok: false, code: "credential_unavailable" });
+          expect(b.fake.requests().length).toBe(asked);
+          // Opened at its own server, and the build's git server changed before the push.
+          b.bindings = own;
+          const { wi, worktree } = await opened(b, engine);
+          b.write(worktree, "src/dates.ts", "export const parse = 2;\n");
+          b.bindings = elsewhere;
+          expect(await b.publish(engine, wi)).toMatchObject({
+            ok: false,
+            code: "credential_unavailable",
+          });
+          expect(seen).toEqual([]);
+          expect(b.hostWrites()).toEqual([]);
+          b.bindings = own;
+          expect(await b.publish(engine, wi)).toMatchObject({ ok: true });
+        } finally {
+          await other.stop(true);
+        }
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a connection removed from Home's log lends nothing: opening and publishing ask the host nothing",
+    async () => {
+      const b = await fresh();
+      const { hangarRoot, remove } = await connectApp(b, "variable");
+      const engine = b.engine({ hangarRoot });
+      const { wi, worktree } = await opened(b, engine);
+      b.write(worktree, "src/dates.ts", "export const parse = 2;\n");
+      await remove();
+      const asked = b.fake.requests().length;
+      const gone = { ok: false, code: "credential_unavailable" };
+      const another = await b.item({ title: "Another" });
+      const reopened = await engine.open(another, { actor: HARNESS });
+      expect(reopened).toMatchObject(gone);
+      expect(reopened.ok === false && reopened.message).toContain("connection was removed");
+      expect(await b.publish(engine, wi)).toMatchObject(gone);
+      expect(b.fake.requests().length).toBe(asked);
+    },
+    SLOW,
   );
 });

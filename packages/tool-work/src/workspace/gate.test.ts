@@ -529,6 +529,69 @@ describe("the clone reader", () => {
 
 describe("the credential a connection names", () => {
   test(
+    "a connection's credential goes only to its own server: the build naming another gets the build's variable, and nothing is pushed or proposed with the connection's",
+    async () => {
+      const b = await fresh();
+      const base64 = (t: string) => Buffer.from(`x-access-token:${t}`).toString("base64");
+      // The connection's variable holds the token the build's server would take; the
+      // connection was added for GitHub's own server, and the build names the fake.
+      const ALT = "ALT_GITHUB_COM_HOST";
+      b.env[ALT] = b.token;
+      Reflect.deleteProperty(b.env, TOKEN_VARIABLE);
+      const wrote = await writeConnectionBindings(
+        b.dir,
+        {
+          set: "app",
+          binding: {
+            connection: mintId("con"),
+            kind: "repository",
+            provider: "github",
+            scope: "propose",
+            repo: REPO,
+            credentialRef: { kind: "env", name: ALT },
+            boundAt: new Date().toISOString(),
+            boundBy: PERSON.by,
+          },
+        },
+        { expectedRev: 0 },
+      );
+      expect(wrote).toMatchObject({ ok: true });
+      const spy = spyGit();
+      const engine = b.engine({ git: spy.run });
+      expect(await engine.sync("app", { actor: HARNESS })).toMatchObject({
+        ok: false,
+        code: "credential_unavailable",
+      });
+      const wi = await b.item();
+      expect(await engine.open(wi, { actor: HARNESS })).toMatchObject({
+        ok: false,
+        code: "credential_unavailable",
+      });
+      for (const call of spy.calls) {
+        expect(JSON.stringify(call.env)).not.toContain(base64(b.token));
+      }
+      expect(pushes(b)).toEqual([]);
+      expect(posts(b)).toEqual([]);
+
+      // The build's own variable is what that server is offered.
+      const other = ["build", "own", Math.random().toString(36).slice(2), "value"].join("-");
+      b.env[TOKEN_VARIABLE] = other;
+      const spy2 = spyGit();
+      await b.engine({ git: spy2.run }).sync("app", { actor: HARNESS });
+      const fetched = spy2.calls.find((c) => c.args.includes("fetch"));
+      expect(fetched?.env["GIT_CONFIG_VALUE_1"]).toContain(base64(other));
+      expect(fetched?.env["GIT_CONFIG_VALUE_1"]).not.toContain(base64(b.token));
+      for (const call of spy2.calls) {
+        if (call.args.includes("--version")) continue;
+        expect(call.drop).toContain(ALT);
+      }
+      expect(pushes(b)).toEqual([]);
+      expect(posts(b)).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
     "without a binding file, git carries the build's variable; with one, the connection's, and its variable stays out of every child",
     async () => {
       const b = await fresh();
@@ -555,6 +618,7 @@ describe("the credential a connection names", () => {
             scope: "propose",
             repo: REPO,
             credentialRef: { kind: "env", name: ALT },
+            apiOrigin: b.fake.url,
             boundAt: new Date().toISOString(),
             boundBy: PERSON.by,
           },
@@ -596,6 +660,7 @@ describe("the credential a connection names", () => {
               scope,
               repo,
               credentialRef: { kind: "env", name: ALT },
+              apiOrigin: b.fake.url,
               boundAt: new Date().toISOString(),
               boundBy: PERSON.by,
             },

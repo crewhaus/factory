@@ -23,7 +23,15 @@ A file is a session's own while it holds the bytes the session recorded. An inte
 when the answers change, and stops at one a person edited. Cleanup removes only the session's own files, then the folder
 when nothing but that setup's records is left in it, then the registry entry. What has to stay of a harness that is not
 finished is let go: the session makes it in another folder next. Once a harness is registered, only someone who may
-remove it can clean it up, with the folder's name typed, and never while it runs.
+remove it can clean it up, with the folder's name typed, and never while it runs. A harness with GitHub access on record
+keeps its files and its entry until that access is ended; the plan and the refusal name the command that ends it. When
+another Home of this computer recorded the access, the terminal's answer names that Home, and Home's own answer says only
+that another one has it.
+
+A setup reads a connected repository on GitHub's own server, with the variable its connection names. One on another server
+is refused, because the harness would be made for the repository of that name on GitHub's own; when Home has no connection
+to that one, the refusal says how to connect it. One connected through the
+GitHub App is refused too, and can still be named as the repository to work on.
 
 One command changes a session at a time, and a second one is told what it is waiting for. The last thing a command
 writes, once it did what it was asked, is a row in the session's `commands.jsonl`: the time, its receipt's id and its

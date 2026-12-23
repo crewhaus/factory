@@ -438,7 +438,10 @@ export const runResult = z
   .passthrough();
 
 export const runList = listOf(run);
-export const commandList = listOf(commandReceipt);
+/** `note`: which changes to the harness are recorded somewhere else, and how to read one. */
+export const commandList = listOf(commandReceipt)
+  .extend({ note: z.string().optional() })
+  .passthrough();
 
 // ---------------------------------------------------------------------------
 // Decisions and standing rules

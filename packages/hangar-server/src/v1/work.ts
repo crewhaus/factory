@@ -418,7 +418,10 @@ function commandsFor(ctx: V1Context, entry: HangarHarnessEntry): WorkCommands {
   return workCommands({
     thredzTask: (_head, id) => thredzTaskSource(read, id),
     githubIssue: (head, ref) =>
-      issueSource(head.harnessDir, ref, { env: loadEnvChain(head.harnessDir).vars }),
+      issueSource(head.harnessDir, ref, {
+        env: loadEnvChain(head.harnessDir).vars,
+        hangarRoot: ctx.deps.hangarRoot,
+      }),
   });
 }
 

@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { checkMachine } from "./__test__/checkers.js";
 import type { MachineDef } from "./areas/types.js";
-import { CORE_MODULE, HARNESS_DISPLAY_STATES, MACHINES, canTransition } from "./index.js";
+import {
+  CONNECTION_KIND_ENTRY,
+  CORE_MODULE,
+  HARNESS_DISPLAY_STATES,
+  MACHINES,
+  canTransition,
+} from "./index.js";
 
 const ENTRIES = Object.entries(MACHINES) as [string, MachineDef][];
 
@@ -323,5 +329,34 @@ describe("the promises in the data", () => {
       "disabled",
       "disconnected",
     ]);
+  });
+});
+
+describe("the connection machine", () => {
+  const machine = MACHINES.connection;
+
+  test("every state has a recovery owner, and only removed ends", () => {
+    for (const state of machine.states) {
+      expect({ state, owner: machine.recoveryOwner[state] }).toEqual({
+        state,
+        owner: state === "removed" ? "none" : "operator",
+      });
+    }
+    expect([...machine.terminal]).toEqual(["removed"]);
+  });
+
+  test("each kind starts at an entry, and the GitHub moves are the listed ones", () => {
+    for (const entry of Object.values(CONNECTION_KIND_ENTRY)) {
+      expect(machine.entry).toContain(entry);
+    }
+    expect(CONNECTION_KIND_ENTRY["github-app"]).toBe("creating");
+    expect(CONNECTION_KIND_ENTRY.repository).toBe("pending");
+    expect(canTransition("connection", "creating", "connected")).toBe(true);
+    expect(canTransition("connection", "pending", "waiting")).toBe(true);
+    expect(canTransition("connection", "connected", "needs-permissions")).toBe(true);
+    expect(canTransition("connection", "suspended", "connected")).toBe(true);
+    expect(canTransition("connection", "waiting", "suspended")).toBe(false);
+    expect(canTransition("connection", "failed", "connected")).toBe(false);
+    expect(canTransition("connection", "removed", "pending")).toBe(false);
   });
 });

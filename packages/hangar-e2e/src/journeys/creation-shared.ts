@@ -33,7 +33,10 @@ export function projectHost(files: Readonly<Record<string, string>>): FakeGitHub
   return fake;
 }
 
-/** What a reading job reads with, when the code host is the fake one at `url`. */
+/**
+ * What a reading job reads with, when the code host is the fake one at `url`. The connection's
+ * credential names that host as its server: a credential is lent to its own server only.
+ */
 export function fakeHost(url: string): JobDeps {
   return {
     env: { PATH: process.env["PATH"], [TOKEN_VARIABLE]: HOST_TOKEN },
@@ -41,7 +44,11 @@ export function fakeHost(url: string): JobDeps {
     mayReadFolders: true,
     server: { api: url, git: url },
     allowPrivateTarget: true,
-    credentialOf: () => ({ ok: true, credentialRef: { kind: "env", name: TOKEN_VARIABLE } }),
+    credentialOf: () => ({
+      ok: true,
+      credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+      apiOrigin: url,
+    }),
   };
 }
 

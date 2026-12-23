@@ -8,8 +8,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { authorize, loadAccessSnapshot, openDeviceRequests } from "@crewhaus/access-control";
 import {
   type CliTwin,
+  EXIT_FOR_ERROR,
   OPERATIONS,
   PROTOCOL_ID,
   attIdFromDigest,
@@ -22,19 +24,31 @@ import { buildPath } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { OUTCOMES } from "@crewhaus/creation-engine";
+import { refreshLeases } from "@crewhaus/github-app";
 import {
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
   qualityChangeArgv,
   runsResumeArgv,
 } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
+import {
+  REVOKE,
+  type TestHome,
+  interrupting,
+  seedHome,
+  timeOf,
+} from "../../../packages/github-app/src/test-helpers";
 import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
+import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runGithubCommand } from "./github-cmd";
 import { type SecretsStore, remoteStore } from "./remote-homes";
 import {
+  ON_HOMES_COMPUTER,
   REMOTE_UNSUPPORTED,
   SHARED_TWINS,
   matchingRows,
@@ -43,7 +57,6 @@ import {
   runRemoteTwin,
   twinUsage,
 } from "./remote-twin";
-import { shellQuote } from "./schedule-generate";
 
 function memorySecrets(): SecretsStore {
   const kept = new Map<string, string>();
@@ -148,6 +161,112 @@ describe("a twinned verb with --server", () => {
       );
       expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(answer);
     }
+  });
+
+  test("what to do next and what went wrong are printed wherever Home's answer carries them", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const run = (body: unknown) =>
+      runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE], {
+        ...home,
+        fetch: fakeHome(() => Response.json(body)).fetch,
+      });
+    const line = "Paused new work; the daemon confirmed";
+    const next = "Run crewhaus repo bind app to finish.";
+    const problem = "GitHub refused a token (404).";
+    const done = await run(receiptBody("succeeded", { next }));
+    expect(done?.lines).toEqual([line, `Done (${CMD})`, `  ${next}`]);
+    const accepted = await run(receiptBody("accepted", { next }));
+    expect(accepted?.lines.slice(2)).toEqual([`  ${next}`]);
+    const failed = receiptBody("failed", { problem });
+    const outcome = { code: "unavailable", message: "It did not finish." };
+    const not = await run({ ...failed, receipt: { ...failed.receipt, outcome } });
+    expect(not?.exitCode).toBe(52);
+    expect(not?.lines).toEqual([line, `Not done (${CMD})`, "  It did not finish.", `  ${problem}`]);
+    // What a step left undone follows, done or not, and is said once.
+    const note = "GitHub did not confirm that app's token is over.";
+    const effects = [
+      { kind: "lease", status: "failed", note },
+      { kind: "lease", status: "failed", note: problem },
+      { kind: "lease", status: "done", note: "nothing to say" },
+    ];
+    for (const [state, head] of [
+      ["succeeded", "Done"],
+      ["failed", "Not done"],
+    ] as const) {
+      const left = receiptBody(state, { problem, next });
+      const said = await run({ ...left, receipt: { ...left.receipt, effects } });
+      expect(said?.lines).toEqual([
+        line,
+        `${head} (${CMD})`,
+        `  ${problem}`,
+        `  ${note}`,
+        `  ${next}`,
+      ]);
+    }
+    // What it did, in Home's words; what stands is named by the answer, and counted without it.
+    const did = "Took app out of this folder only.";
+    const stands = ["Another Home still has access as app.", "And one more."];
+    const counted = "1 record of GitHub access that may be this harness's still stands.";
+    for (const names of [true, false]) {
+      const left = receiptBody("succeeded", { did, ...(names ? { stands } : {}) });
+      const kept = [{ kind: "access", status: "failed", note: counted }, effects[0]];
+      const said = await run({ ...left, receipt: { ...left.receipt, effects: kept } });
+      const lines = names ? stands : [counted];
+      expect(said?.lines.slice(0, 3)).toEqual([line, did, `Done (${CMD})`]);
+      expect(said?.lines.slice(3).sort()).toEqual([...lines, note].map((l) => `  ${l}`).sort());
+    }
+    // Said once when the outcome is the same sentence.
+    const same = await run({
+      ...failed,
+      receipt: { ...failed.receipt, outcome: { code: "unavailable", message: problem } },
+    });
+    expect(same?.lines).toEqual([line, `Not done (${CMD})`, `  ${problem}`]);
+  });
+
+  test("github connect and install say the same against a Home elsewhere as they do here", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    for (const verb of ["connect", "install"]) {
+      const here = await runGithubCommand([verb], { env: home.env });
+      const there = await runRemoteTwin(["github", verb, "--server", FAKE], {
+        ...home,
+        fetch: fake.fetch,
+      });
+      expect(there?.lines).toEqual([...here.lines]);
+      expect(there?.lines.join("\n")).toContain("this version of Home does not have");
+      expect(there?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+    }
+    expect(fake.seen).toEqual([]);
+  });
+
+  test("a command only Home's computer may run says so, and suggests no call that would be refused", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    const con = mintId("con");
+    const argv = ["github", "disconnect", con, "--confirm", "CrewHaus for acme"];
+    const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+    const local = `crewhaus github disconnect ${con} --confirm ${shellWord("CrewHaus for acme")}`;
+    expect(local).not.toContain("--confirm CrewHaus for");
+    expect(out?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+    expect(out?.lines).toEqual([
+      `${local} has no remote form: it changes Home's settings, which is done on Home's computer.`,
+      `  On Home's computer: ${local}`,
+    ]);
+    // Without the app's name the usage is the form that runs, and offers no --server.
+    const bare = await runRemoteTwin(["github", "disconnect", con, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(bare?.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(bare?.lines.slice(1)).toEqual([
+      "  On Home's computer: crewhaus github disconnect <con> --confirm <appName>",
+    ]);
+    const sync = await runRemoteTwin(["github", "sync", "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(sync?.lines.slice(1)).toEqual(["  crewhaus github sync <con> --server <url>"]);
+    expect(fake.seen).toEqual([]);
   });
 
   test("the guard prints and exits, and the local verb never runs", async () => {
@@ -337,7 +456,7 @@ describe("what is refused before anything is sent", () => {
       test(`${argv.join(" ").replace(crs, "<session>")}`, async () => {
         const got = await said(argv);
         expect([...got.api].sort()).toEqual([...api].sort());
-        const typed = ["crewhaus", ...argv].map(shellQuote).join(" ");
+        const typed = ["crewhaus", ...argv].map((word) => shellWord(word)).join(" ");
         expect(got.here).toEqual(here ? [typed] : []);
         // A usage it names is one that runs there, and one with nowhere else to go has one.
         for (const line of got.usage) expect(line).not.toContain("create agree");
@@ -596,6 +715,7 @@ describe("every twin maps to exactly one request", () => {
     belowWi: mintId("wi"),
     workSource: "continuity-goal:goal-0001",
     con: mintId("con"),
+    appName: "CrewHaus for acme",
     src: mintId("src"),
     binding: "app",
     repoSlug: "acme/widgets",
@@ -703,8 +823,20 @@ describe("every twin maps to exactly one request", () => {
         mapped++;
       }
     }
-    expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(53);
+    // The others are the rows a personal token never carries the permission for.
+    const atHome = OPERATIONS.filter(
+      (row) =>
+        row.cliTwin !== null &&
+        !Object.hasOwn(SHARED_TWINS, row.id) &&
+        Object.hasOwn(ON_HOMES_COMPUTER, row.permission),
+    ).map((row) => row.id);
+    for (const id of atHome) {
+      expect(Object.values(ON_HOMES_COMPUTER)).toContain(REMOTE_UNSUPPORTED[id] ?? `${id}: none`);
+    }
+    expect(Object.keys(REMOTE_UNSUPPORTED).sort()).toEqual(
+      [...new Set([...failing, ...atHome])].sort(),
+    );
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(64);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 
@@ -736,6 +868,53 @@ describe("every twin maps to exactly one request", () => {
     const request = requestFor(accept, { hrn: HRN, wi: BASE.wi, wiRev: "12" });
     expect("problem" in request ? request.problem : request.body).toEqual({ expect: 12 });
   });
+
+  test("disconnecting GitHub sends the app's name as the typed confirmation", () => {
+    const disconnect = OPERATIONS.find((row) => row.id === "github.disconnect");
+    if (disconnect === undefined) throw new Error("no github.disconnect");
+    const request = requestFor(disconnect, { con: BASE.con, appName: BASE.appName });
+    expect(request).toEqual({
+      params: { con: BASE.con },
+      query: {},
+      body: { confirmName: "CrewHaus for acme" },
+    });
+  });
+});
+
+describe("ending a harness's GitHub access from another computer", () => {
+  test("an unbind whose token GitHub did not confirm over says so, and until when", async () => {
+    const fake = fakeGitHub();
+    const server = { web: fake.url, api: fake.url };
+    const { ports } = interrupting({ ports: {} } as TestHome, {
+      match: REVOKE,
+      answer: () => new Response(null, { status: 503 }),
+    }).home;
+    const there = await v1Home({
+      github: { ports: { ...ports, allowLoopback: true, serverFor: () => server } },
+    });
+    try {
+      const h = await there.harness("through-an-app");
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: there.t.hangarRoot, harnessDir: h.dir, harness: h.id },
+      });
+      await refreshLeases({ ...seeded, harnesses: [h] });
+      const origin = new URL(there.t.server.url).origin;
+      const operator = await there.member("Opal", "maintainer");
+      const out = await runRemoteTwin(
+        ["repo", "unbind", "app", "--harness", h.id, "--server", origin],
+        await signedIn(origin, operator.secret),
+      );
+      expect(out?.exitCode).toBe(0);
+      expect(out?.lines.find((l) => l.startsWith("Done ("))).toBeDefined();
+      expect(out?.lines).toContain(
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      );
+      expect(fake.revokedTokens()).toEqual([]);
+    } finally {
+      await there.t.stop();
+      await fake.stop();
+    }
+  }, 60_000); // A whole Home boots, and a loopback GitHub is asked.
 });
 
 describe("against a test Home", () => {
@@ -749,6 +928,32 @@ describe("against a test Home", () => {
   }, 60_000);
   afterAll(async () => {
     await home?.t.stop();
+  });
+
+  test("a personal token is refused each permission listed as only for Home's computer, whatever its member holds", async () => {
+    // The owner, who holds everything, with a personal token of their own.
+    const devices = openDeviceRequests(home.t.hangarRoot);
+    const start = await devices.start({ requestedFrom: { via: "home" } });
+    if (!start.ok) throw new Error(start.reason);
+    await devices.decide({ caller: home.owner, code: start.userCode, choice: "allow" });
+    const polled = await devices.poll(start.pollRef);
+    if (!polled.ok || polled.state !== "allowed") throw new Error("no personal token");
+    const credential = polled.token.id;
+    const read = loadAccessSnapshot(home.t.hangarRoot);
+    if (read.state !== "present") throw new Error(read.state);
+    const may = (permission: string, how: { readonly credential?: string } = {}) =>
+      authorize(
+        read.snapshot,
+        { principal: home.owner, ...how },
+        permission,
+        { scope: "home" },
+        { now: Date.now() },
+      ).allow;
+    for (const permission of Object.keys(ON_HOMES_COMPUTER)) {
+      const answers = `${permission} ${may(permission)} ${may(permission, { credential })}`;
+      expect(answers).toBe(`${permission} true false`);
+    }
+    expect(may("home.registry.manage", { credential })).toBe(true);
   });
 
   test("a viewer's daemon pause is refused 51 with Home's words", async () => {

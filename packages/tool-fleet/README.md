@@ -130,7 +130,8 @@ or sets its `hidden`, `groups`, `group` or `order`, only when the row's director
 its symlinks, is inside the workspace or is gone, and a dry run answers the same as the real call.
 Any other row is the operator's, and the refusal names the verb: `crewhaus harness relocate`,
 `crewhaus harness remove`, `crewhaus harness group`, or the Library in `crewhaus hangar` for
-`hidden`. `tags`, `notes` and `pinned` work on every row.
+`hidden`. `tags`, `notes` and `pinned` work on every row. A row whose harness has GitHub access on
+Home's record is not removed, and the refusal names the command that ends the access.
 
 The exception is deliberate and no input can move it. The two machine-wide files —
 `<registryRoot>/harnesses.json` and `<hangarRoot>/jobs.jsonl` — are resolved from the environment

@@ -45,6 +45,7 @@ export const CREATE_COPY = Object.freeze({
   cancelAsk: "Cancel this setup? Your answers can't be picked up again.",
   stopping: "Stopping…",
   nothingLeft: "There is nothing left to remove.",
+  blocked: "Nothing can be removed now. This stays:",
   noHarness: "No harness can be made from this setup. Start a new one.",
   busy: (what) => `Working: ${what}`,
   saving: "Saving.",
@@ -401,11 +402,20 @@ export const isVariableName = (text) => /^[A-Z][A-Z0-9_]{0,63}$/.test(String(tex
 
 /**
  * The connection Home already has to a repository, when the person named no other variable
- * for its token. Pure.
+ * for its token. The name means the one on GitHub's own server, whichever was added last. One
+ * a setup cannot use is answered all the same: Home says why when it is added, and no
+ * variable would change that. Pure.
  */
 export function connectedAs(items, repo, variable) {
-  const found = list(items).find((c) => String(c?.repo ?? "").toLowerCase() === repo.toLowerCase());
+  const same = list(items).filter(
+    (c) => String(c?.repo ?? "").toLowerCase() === repo.toLowerCase(),
+  );
+  const elsewhere = (c) => typeof c.server === "string";
+  const byApp = (c) => c.credentialRef?.kind === "installation";
+  const found =
+    same.find((c) => !elsewhere(c) && !byApp(c)) ?? same.find((c) => !elsewhere(c)) ?? same[0];
   if (found === undefined) return {};
+  if (elsewhere(found) || byApp(found)) return { connection: String(found.id) };
   const held = found.credentialRef?.name ?? "";
   if (variable === "" || variable === held) return { connection: String(found.id) };
   return {
@@ -1751,9 +1761,9 @@ export async function renderCreate(root, ctx) {
   };
 
   /**
-   * What the session made, listed first, then removed when told to. When all of it has to
-   * stay and `started` says the harness is not made yet, it can be left there for another
-   * folder.
+   * What the session made, listed first, then removed when told to. While the harness is kept
+   * as it is, only what stays and why is shown. When all of it has to stay and `started`
+   * says the harness is not made yet, it can be left there for another folder.
    */
   const undo = (slot, started) => async () => {
     const look = { params: params(), body: { dryRun: true } };
@@ -1762,9 +1772,14 @@ export async function renderCreate(root, ctx) {
     if (plan === null) return;
     const made = list(plan.removed);
     if (made.length === 0) {
-      const stays = started() && list(plan.kept).length > 0;
-      const words = stays ? CREATE_COPY.staying : CREATE_COPY.nothingLeft;
-      const line = el(stays ? "h3" : "p", { tabindex: "-1", text: words });
+      const blocked = plan.blocked === true;
+      const stays = !blocked && started() && list(plan.kept).length > 0;
+      const words = blocked
+        ? CREATE_COPY.blocked
+        : stays
+          ? CREATE_COPY.staying
+          : CREATE_COPY.nothingLeft;
+      const line = el(stays || blocked ? "h3" : "p", { tabindex: "-1", text: words });
       slot.appendChild(line);
       if (list(plan.kept).length > 0) slot.appendChild(keptRows(plan.kept));
       if (stays) {

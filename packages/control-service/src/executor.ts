@@ -28,6 +28,8 @@ import type {
 } from "@crewhaus/control-contract/delegation";
 import { type ApproverRead, type LeaseProbe, holderProvablyDead } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
+import type { AccessRecords } from "./areas/access-on-record";
+import type { GithubAccessPorts } from "./areas/lease-effects";
 import type { Outcome } from "./refusal";
 
 /**
@@ -43,6 +45,8 @@ export type Settlement = {
 export type ExecutorContext = {
   readonly receipt: CommandReceipt;
   readonly harnessDir: string;
+  /** Home's root, where the head keeps its records (the connection log among them). */
+  readonly hangarRoot?: string;
   /**
    * The supervisor the head lends for this harness. Absent only for a kind its area
    * declares `unsupervised`: those act on records alone.
@@ -133,26 +137,47 @@ export type ActivationGate = {
 /** What a retire shows each revoker: the harness, who retires it, and when. */
 export type RetireRevokerContext = {
   readonly harnessDir: string;
-  /** The harness's `hrn_` id, when it has one. */
+  /** The `hrn_` id Home lists this folder under; absent when Home does not list it. */
   readonly harnessId?: string;
+  /** Home's root, where Home keeps its own records of the harness's bindings. */
+  readonly hangarRoot?: string;
   /** The stored actor ref that retires it. */
   readonly actor: string;
   readonly now: number;
   /** The retire's receipt, which a revoker's own records name. */
   readonly cmd?: string;
+  /** GitHub and Home's secret store, for the tokens Home issued to the harness. */
+  readonly github?: GithubAccessPorts;
+  /** Home's list and every Home root that serves it: what says whose access a record is. */
+  readonly list?: Omit<AccessRecords, "hangarRoot">;
+  /**
+   * The names the harness's own files gave for access through a GitHub App before any
+   * revoker ran; `undefined` when they could not be read, so it may be any name.
+   */
+  readonly folderNames?: readonly string[] | undefined;
+  /**
+   * Say a line to the person who retires it, and only to them: another harness's id, a
+   * folder or a command goes here, and never into an effect, which the receipt keeps for
+   * everyone who may read the harness.
+   */
+  readonly tell?: (line: string) => void;
 };
 
 /** One thing a revoker will end, as a retire's plan lists it. */
 export type RetireItem = {
   readonly kind: string;
-  /** `manual`: a person does this by hand, where it was issued. */
-  readonly status: "planned" | "manual";
+  /**
+   * `manual`: a person does this by hand, where it was issued. `skipped`: it stands, and the
+   * retire does not end it.
+   */
+  readonly status: "planned" | "manual" | "skipped";
   readonly note?: string;
 };
 
 /**
  * What an area ends when a harness is retired: its grants, leases or connections. `plan`
- * reads and changes nothing; `revoke` ends them and answers one receipt effect each.
+ * reads and changes nothing; `revoke` ends them and answers one receipt effect each. What
+ * `revoke` tells the person, `plan` lists too.
  */
 export type RetireRevoker = {
   readonly name: string;
@@ -184,6 +209,8 @@ export type RunSweep = (harnessDir: string, ctx: RunSweepContext) => Promise<num
 export type DelegatedActionContext = {
   readonly harnessDir: string;
   readonly now: number;
+  /** Home's root, when the head lends it: its connection log decides whose bindings stand. */
+  readonly hangarRoot?: string;
 };
 
 /** What a gate is asked to check: the exact revision a verdict binds to. */

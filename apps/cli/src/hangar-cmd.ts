@@ -1279,6 +1279,8 @@ async function hangarServe(
     now,
     ...(version !== undefined ? { version } : {}),
     ...(homeCrewhaus !== undefined ? { homeCrewhaus } : {}),
+    // Home's own secrets (a GitHub App's key) go to this computer's keychain.
+    ...(opts.startServer === undefined && !flags.smoke ? { keychain: Bun.secrets } : {}),
     signedTemplates: signedTemplates(env),
   });
 

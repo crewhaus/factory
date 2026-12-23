@@ -20,10 +20,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type LocalIdentity, ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
-import { readAgreementApprovals } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  connectionSubjectDigest,
+  readAgreementApprovals,
+  readSubjects,
+  writeSubjects,
+} from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
   type ControlService,
@@ -31,8 +37,13 @@ import {
   wireControl,
 } from "@crewhaus/control-service";
 import { OUTCOMES, SHAPE_TEMPLATES, generateHarness } from "@crewhaus/creation-engine";
-import { readFinishedCommands, readSession, sessionPaths } from "@crewhaus/creation-engine/session";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import {
+  readFinishedCommands,
+  readSession,
+  readSources,
+  sessionPaths,
+} from "@crewhaus/creation-engine/session";
+import { HOME_ACCESS_REL, openHangarRegistry, unbindCommand } from "@crewhaus/harness-registry";
 import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
 import { HOME_JOB_ENV, workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
@@ -895,6 +906,128 @@ describe("crewhaus create", () => {
         const next = await ready(w);
         expect((await w.create(["generate", next])).exitCode).toBe(0);
       }
+    }
+  }, 60_000);
+
+  test("a harness with GitHub access is kept whole, the plan says why, and it goes once that ends", async () => {
+    const w = world();
+    const crs = await ready(w);
+    await w.create(["generate", crs]);
+    const dir = join(w.work, "note-helper");
+    const [row] = openHangarRegistry({ env: w.env }).list();
+    const file = join(w.hangarRoot, HOME_ACCESS_REL);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ v: 1, bindings: { [row?.id ?? ""]: { app: {} } } }));
+    const files = filesIn(dir);
+    const plan = (await w.create(["cleanup", crs])).lines;
+    expect(plan[0]).toBe("Nothing can be removed now. This would stay:");
+    const ends = `crewhaus repo unbind app --harness ${row?.id}`;
+    expect(plan.filter((line) => line.includes(ends))).toEqual([
+      expect.stringContaining("registry-entry."),
+    ]);
+    expect(plan.find((line) => line.includes("crewhaus.yaml"))).toContain("kept: it stays");
+    expect(plan.join("\n")).not.toContain("--yes");
+    const json = JSON.parse((await w.create(["cleanup", crs, "--json"])).lines.join("\n"));
+    expect(json).toMatchObject({ dryRun: true, blocked: true, removed: [] });
+
+    const clean = ["cleanup", crs, "--yes", "--confirm-name", "note-helper"];
+    const refused = await w.create(clean);
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(refused.lines).toEqual([expect.stringContaining(ends)]);
+    expect(filesIn(dir)).toEqual(files);
+    expect((await w.create(["show", crs])).lines.join("\n")).not.toContain("was removed");
+
+    // Another Home of this computer recorded it: the command that ends it names that Home.
+    const other = join(w.env.CREWHAUS_REGISTRY_ROOT, "hangar");
+    mkdirSync(dirname(join(other, HOME_ACCESS_REL)), { recursive: true });
+    renameSync(file, join(other, HOME_ACCESS_REL));
+    const there = expect.stringContaining(unbindCommand("app", row?.id ?? "", other));
+    expect((await w.create(["cleanup", crs])).lines).toContainEqual(there);
+    expect(await w.create(clean)).toMatchObject({
+      exitCode: EXIT_FOR_ERROR.conflict,
+      lines: [there],
+    });
+    expect(filesIn(dir)).toEqual(files);
+
+    rmSync(join(other, HOME_ACCESS_REL));
+    expect((await w.create(clean)).exitCode).toBe(0);
+    expect([existsSync(dir), openHangarRegistry({ env: w.env }).list()]).toEqual([false, []]);
+  }, 60_000);
+
+  test("a repository a setup cannot use is refused by id and by name, and one on GitHub's own server is added", async () => {
+    const REPO = "acme/widgets";
+    const onServer =
+      "create add: acme/widgets is on https://ghe.example.com. For now, a setup makes harnesses for GitHub's own server only. The repository stays connected for the harnesses that use it.";
+    const onlyThere = `${onServer} If you mean the one on GitHub, connect it first, with: crewhaus repo add acme/widgets`;
+    const throughApp =
+      "create add: A setup cannot read a repository connected through the GitHub App yet. You can still name it as the repository to work on.";
+    for (const order of [
+      ["other", "own"],
+      ["own", "other"],
+      ["app", "other"],
+    ]) {
+      const w = world();
+      const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+      const sources = () => readSources(join(w.hangarRoot, "creation"), crs);
+      const cons: Record<string, string> = {};
+      const connect = async (which: string, at: number) => {
+        const con = mintId("con", { now: Date.parse("2026-12-01T00:00:00.000Z") + at });
+        const installation = mintId("con");
+        const wrote = await appendConnection(w.hangarRoot, {
+          v: 1,
+          id: con,
+          event: "added",
+          kind: "repository",
+          state: "pending",
+          owner: mintId("prn"),
+          at: "2026-12-01T00:00:00.000Z",
+          provider: "github",
+          subjectDigest: await connectionSubjectDigest(w.hangarRoot, "github", which),
+          ...(which === "app"
+            ? {
+                credentialRef: { kind: "installation", connection: installation, repoId: 7 },
+                installation,
+                repoId: 7,
+              }
+            : { credentialRef: { kind: "env", name: "WIDGETS_HOST" } }),
+        });
+        expect(wrote).toMatchObject({ ok: true });
+        const read = readSubjects(w.hangarRoot);
+        const subject = {
+          label: REPO,
+          repo: REPO,
+          ...(which === "other" ? { apiOrigin: "https://ghe.example.com" } : {}),
+          ...(which === "app" ? { host: "github.com" } : {}),
+        };
+        const rev = read.state === "present" ? read.rev : 0;
+        await writeSubjects(w.hangarRoot, { con, subject }, rev);
+        cons[which] = con;
+      };
+      const add = (word: string) => w.create(["add", crs, word]);
+      const invalid = (lines: readonly string[]) => ({
+        exitCode: EXIT_FOR_ERROR.invalid,
+        lines,
+      });
+      for (const [at, which] of order.entries()) {
+        await connect(which, at);
+        // The only one of that name is on another server: its own refusal, with the way to
+        // the one on GitHub, not "not connected".
+        if (which === "other" && at === 0) {
+          for (const word of [REPO, cons["other"] ?? ""])
+            expect(await add(word)).toMatchObject(invalid([onlyThere]));
+        }
+      }
+      expect(await add(cons["other"] ?? "")).toMatchObject(invalid([onServer]));
+      if (order.includes("app")) {
+        for (const word of [REPO, cons["app"] ?? ""]) {
+          expect(await add(word)).toMatchObject(invalid([throughApp]));
+        }
+        expect(sources()).toEqual([]);
+        continue;
+      }
+      expect(sources()).toEqual([]);
+      expect((await add(REPO)).exitCode).toBe(0);
+      expect(sources().map((s) => s.connection)).toEqual([cons["own"]]);
     }
   }, 60_000);
 

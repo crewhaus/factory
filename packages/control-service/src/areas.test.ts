@@ -44,6 +44,7 @@ describe("the composition", () => {
       "core",
       "creation",
       "delegation",
+      "integrations",
       "knowledge",
       "runtime",
     ]);
@@ -99,11 +100,13 @@ describe("the composition", () => {
       "protected-environment",
     ]);
     // The creation area's revoker ends the harness's repository bindings, the delegation
-    // area's every rule with the harness, and the runtime area's closes its worktrees; the
-    // next area to register one changes this on purpose.
+    // area's every rule with the harness, the integrations area's its GitHub leases, and the
+    // runtime area's closes its worktrees; the next area to register one changes this on
+    // purpose.
     expect(retireRevokers(AREA_RUNTIMES).map((revoker) => revoker.name)).toEqual([
       "repository-bindings",
       "delegations",
+      "github-leases",
       "workspaces",
     ]);
     // The runtime area registers merging a harness's own pull requests, and nothing else is
@@ -300,7 +303,6 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
     "COMPILER",
     "HOME",
     "INSPECTION",
-    "INTEGRATIONS",
     "PEOPLE",
     "QUALITY",
     "VERIFICATION",
@@ -308,7 +310,7 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
   // A Windows checkout may carry CRLF line ends.
   const lines = readFileSync(join(import.meta.dir, "areas.ts"), "utf8").split(/\r?\n/);
 
-  test("eight commented imports and eight commented list entries, each between blank lines", () => {
+  test("seven commented imports and seven commented list entries, each between blank lines", () => {
     const imports = lines
       .map((line, at) => ({ line, at }))
       .filter(({ line }) =>
@@ -317,8 +319,8 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
     const entries = lines
       .map((line, at) => ({ line, at }))
       .filter(({ line }) => /^ {2}\/\/ [A-Z]+_RUNTIME,$/.test(line));
-    expect(imports).toHaveLength(8);
-    expect(entries).toHaveLength(8);
+    expect(imports).toHaveLength(7);
+    expect(entries).toHaveLength(7);
     expect(imports.map(({ line }) => line.split(" ")[3])).toEqual(AREAS.map((a) => `${a}_RUNTIME`));
     expect(entries.map(({ line }) => line.trim().slice(3, -1))).toEqual(
       AREAS.map((a) => `${a}_RUNTIME`),

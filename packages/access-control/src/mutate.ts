@@ -45,10 +45,16 @@ export type Refusal = {
   readonly code: RefusalCode;
   /** One sentence for the person who asked. It names no secret and no file content. */
   readonly reason: string;
+  /** Whose the account already is, when a self-link is refused for that. */
+  readonly holder?: "self" | "other";
 };
 
-export function refusal(code: RefusalCode, reason: string): Refusal {
-  return { ok: false, code, reason };
+export function refusal(
+  code: RefusalCode,
+  reason: string,
+  more: Pick<Refusal, "holder"> = {},
+): Refusal {
+  return { ok: false, code, reason, ...more };
 }
 
 export type AccessContext = {

@@ -12,7 +12,12 @@ import { join } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { readConnectionBindings } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  connectionLineFrom,
+  foldConnections,
+  readConnectionBindings,
+} from "@crewhaus/control-records";
 import { createWorkTools } from "@crewhaus/tool-work";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../../tool-work/src/workspace/bindings";
@@ -74,6 +79,8 @@ describe("connections", () => {
       provider: "github",
       repo: REPO,
       credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+      // The fake code host's server: the one this connection's credential goes to.
+      apiOrigin: b.fake.url,
     });
     expect(added.status).toBe(200);
     expect(problemsOf("projectCommandAnswer", added.body)).toEqual([]);
@@ -87,6 +94,11 @@ describe("connections", () => {
     expect(problemsOf("connectionList", list.body)).toEqual([]);
     const row = (list.body["items"] as Array<Record<string, unknown>>).find((c) => c["id"] === con);
     expect(row).toMatchObject({ state: "pending", label: REPO, repo: REPO, provider: "github" });
+    // It is not on GitHub's own server, so the server is said; one that is names none.
+    expect(row?.["server"]).toBe(b.fake.url);
+    const own = (await addRepo({ provider: "github", repo: "acme/own" })).body["connection"];
+    const plain = await home.call("GET", `/api/v1/connections/${own}`);
+    expect(plain.body["connection"]).not.toHaveProperty("server");
     const one = await home.call("GET", `/api/v1/connections/${con}`);
     expect(one.status).toBe(200);
     expect(problemsOf("connectionAnswer", one.body)).toEqual([]);
@@ -143,7 +155,7 @@ describe("connections", () => {
       expect(removed.status).toBe(409);
       expect(errorOf(removed.body)).toMatchObject({
         reason: "connection_bound",
-        verb: "crewhaus repo unbind",
+        verb: `crewhaus repo unbind app --harness ${h.id}`,
       });
     },
     SLOW,
@@ -315,6 +327,65 @@ describe("adopting an issue", () => {
         reason: "needs_connection",
         verb: "crewhaus repo bind",
       });
+    },
+    SLOW,
+  );
+});
+
+describe("a removed connection", () => {
+  test(
+    "Home's sync and its discovery refuse a binding whose connection its own log holds as removed, whatever the harness's files name, and asks the host nothing",
+    async () => {
+      const other = await home.harness("project-removed", { specExtra: "tools: [read]" });
+      writeBindings(other.dir, b.bindings);
+      // The harness's own files name another registry root; Home's root still decides.
+      writeFileSync(
+        join(other.dir, ".env"),
+        `${TOKEN_VARIABLE}=${b.token}\nCREWHAUS_REGISTRY_ROOT=${join(folder, "elsewhere")}\n`,
+        { mode: 0o600 },
+      );
+      const added = await addRepo({
+        provider: "github",
+        repo: REPO,
+        credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+        apiOrigin: b.fake.url,
+      });
+      const list = await home.call("GET", "/api/v1/connections");
+      const con = (list.body["items"] as Array<Record<string, unknown>>).find(
+        (c) => c["repo"] === REPO,
+      )?.["id"] as string;
+      void added;
+      const bind = await home.call("POST", `/api/v1/harnesses/${other.id}/connections`, {
+        body: { name: "app", connection: con, scope: "read" },
+      });
+      expect(bind.status).toBe(200);
+      // A removal line in Home's log: what removing it, or disconnecting its app, writes.
+      const fold = foldConnections(home.t.hangarRoot, { cap: 1000 });
+      const record = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
+      if (record === undefined) throw new Error("the connection is not in Home's log");
+      const gone = await appendConnection(
+        home.t.hangarRoot,
+        connectionLineFrom(record, {
+          event: "removed",
+          state: "removed",
+          at: new Date().toISOString(),
+        }),
+      );
+      expect(gone.ok).toBe(true);
+      const before = b.fake.requests().length;
+      const sync = await home.call("POST", `/api/v1/harnesses/${other.id}/connections/app/sync`, {
+        body: {},
+        headers: key(),
+      });
+      expect(JSON.stringify(sync.body)).toContain("connection was removed");
+      expect(sync.body["receipt"]).not.toMatchObject({ state: "succeeded" });
+      const discover = await home.call("POST", `/api/v1/harnesses/${other.id}/project/discover`, {
+        body: { issues: ["app#3"] },
+        headers: key(),
+      });
+      expect(JSON.stringify(discover.body)).toContain("connection was removed");
+      expect(discover.body["receipt"]).not.toMatchObject({ state: "succeeded" });
+      expect(b.fake.requests().length).toBe(before);
     },
     SLOW,
   );

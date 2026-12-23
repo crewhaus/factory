@@ -30,6 +30,7 @@ import {
   ensureHarnessIdentity,
   projectCommands,
 } from "@crewhaus/control-service";
+import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import {
@@ -143,12 +144,16 @@ async function projectCommandLines(
   }
 }
 
-/** The CLI's ports: discovery and exclusion over the harness's own records and environment. */
-function cliPorts(dir: string): ProjectPorts {
+/**
+ * The CLI's ports: discovery and exclusion over the harness's own records and environment.
+ * Home's own root (`hangarRoot`) decides whether a binding's connection still stands.
+ */
+function cliPorts(dir: string, hangarRoot: string): ProjectPorts {
   return {
     discover: async (head, opts) => {
       const answer = await discoverProject(head.harnessDir, {
         env: loadEnvChain(dir).vars,
+        hangarRoot,
         actor: { by: opts.by, cmd: opts.cmd },
         issues: opts.issues,
       });
@@ -304,7 +309,9 @@ async function runVerb(
   // discover and exclude are receipted commands.
   const id = harnessIdOf(dir, opts) ?? ensureIdentity(dir);
   const head = { harnessDir: dir, harness: id, now };
-  const commands = projectCommands(deps.ports ?? cliPorts(dir));
+  const commands = projectCommands(
+    deps.ports ?? cliPorts(dir, resolveHangarRoot(deps.env ?? process.env)),
+  );
   let plan: ProjectPlan;
   let body: Record<string, unknown> = {};
   if (verb === "discover") {

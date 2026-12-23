@@ -19306,6 +19306,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
     forceUnverified: args.flags["force-unverified"] === true,
     includePeople,
     heavy: steps,
+    keychain: Bun.secrets,
   });
   for (const line of retired.lines) {
     (retired.exitCode === 0 ? process.stdout : process.stderr).write(`${line}\n`);
@@ -24932,6 +24933,20 @@ switch (subcommand) {
     }
     break;
   }
+  case "github": {
+    // Home's own GitHub App (./github-cmd); the writes work with Home stopped.
+    try {
+      const { runGithubCommand } = await import("./github-cmd");
+      const out = await runGithubCommand(rest, { keychain: Bun.secrets });
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
   case "create": {
     // Set a harness up step by step (./create-cmd), on the sessions Home shows.
     try {
@@ -24953,11 +24968,10 @@ switch (subcommand) {
     // Repository connections (./repo-cmd) and the project record (./project-cmd), through the
     // same control service Home uses; the verbs work with Home stopped.
     try {
-      const run =
+      const out =
         subcommand === "repo"
-          ? (await import("./repo-cmd")).runRepoCommand
-          : (await import("./project-cmd")).runProjectCommand;
-      const out = await run(rest);
+          ? await (await import("./repo-cmd")).runRepoCommand(rest, { keychain: Bun.secrets })
+          : await (await import("./project-cmd")).runProjectCommand(rest);
       const sink = out.exitCode === 0 ? process.stdout : process.stderr;
       for (const line of out.lines) sink.write(`${line}\n`);
       if (out.exitCode !== 0) process.exit(out.exitCode);

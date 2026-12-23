@@ -75,6 +75,9 @@
       "path": "../tool-categories"
     },
     {
+      "path": "../tool-codehost"
+    },
+    {
       "path": "../tool-fetch"
     },
     {

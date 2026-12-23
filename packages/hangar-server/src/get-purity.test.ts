@@ -230,7 +230,9 @@ describe("GET routes change nothing", () => {
         sessionId: "sess_00000000000000dd",
       };
       const excluded = new Set(EXCLUDED.map(([path]) => path));
-      // Every GET Home answers: the route table's, and the two outside `/api`.
+      // Every GET Home answers: the route table's, and those outside `/api`. GitHub's pages
+      // are asked here as anyone may ask them, with no flow of this browser's: they change
+      // nothing. What one does with a flow is `github-callback.test.ts`'s.
       const every = [
         ...ROUTE_TABLE.filter((row) => row.method === "GET").map((row) => ({
           key: row.key,
@@ -354,7 +356,11 @@ describe("GET routes change nothing", () => {
       expect(rows.some((row) => row.path === "/healthz")).toBe(true);
       expect(EXCLUDED).toHaveLength(1);
       expect(driven).toBe(every.length - EXCLUDED.length);
-      expect(driven).toBe(ROUTE_TABLE.filter((row) => row.method === "GET").length + 1);
+      expect(driven).toBe(
+        ROUTE_TABLE.filter((row) => row.method === "GET").length +
+          OFF_MAP_OUTSIDE_API.length -
+          EXCLUDED.length,
+      );
       expect(adoptions).toBe(0);
       expect((t.sinks?.os.length ?? 0) + (t.sinks?.webhook.length ?? 0)).toBe(sinksBefore);
       expect(existsSync(join(stale.dir, ".crewhaus", "run", "daemon.json"))).toBe(true);

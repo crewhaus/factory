@@ -528,6 +528,36 @@ describe("what it sends", () => {
     expect(connectedAs([held], "acme/other", "B")).toEqual({});
   });
 
+  test("a repository's name is the one on GitHub's own server, whichever was added last", () => {
+    const env = { kind: "env", name: "A" };
+    const own = { id: "con_own", repo: "acme/widgets", credentialRef: env };
+    const other = { ...own, id: "con_other", server: "https://ghe.example.com" };
+    for (const items of [
+      [own, other],
+      [other, own],
+    ]) {
+      expect(connectedAs(items, "acme/widgets", "A")).toEqual({ connection: "con_own" });
+    }
+    // The only one there is, so Home says why a setup cannot use it, whatever was typed.
+    for (const variable of ["", "A", "B"]) {
+      expect(connectedAs([other], "acme/widgets", variable)).toEqual({ connection: "con_other" });
+    }
+  });
+
+  test("a repository a GitHub App reaches is never one to disconnect: Home says why it is not read", () => {
+    const credentialRef = { kind: "installation", connection: "con_2", repoId: 7 };
+    const byApp = { id: "con_app", repo: "acme/widgets", credentialRef };
+    for (const variable of ["", "GITHUB_TOKEN"]) {
+      expect(connectedAs([byApp], "acme/widgets", variable)).toEqual({ connection: "con_app" });
+      const other = { ...byApp, id: "con_other", server: "https://ghe.example.com" };
+      expect(connectedAs([other, byApp], "acme/widgets", variable)).toEqual({
+        connection: "con_app",
+      });
+    }
+    const env = { id: "con_env", repo: "acme/widgets", credentialRef: { kind: "env", name: "A" } };
+    expect(connectedAs([byApp, env], "acme/widgets", "A")).toEqual({ connection: "con_env" });
+  });
+
   test("every operation it calls is one Home offers", () => {
     const offered = new Set<string>(CREATION_MODULE.operations.map((op) => op.id));
     const used = [...SOURCE.matchAll(/"((?:creation|connections)\.[a-z.]+)"/g)].map((m) => m[1]);
@@ -1073,6 +1103,24 @@ describe("the screen, used", () => {
       expect([focused(), find("create-repo").value]).toEqual(["create-repo", "typed meanwhile"]);
       expect(find("create-link").value).toBe("");
       expect(said.polite.at(-1)).toBe("Added. What it works from.");
+    });
+
+    test("hears why a setup cannot use the repository, and nothing is connected again", async () => {
+      await open();
+      const says = "A setup cannot read a repository connected through the GitHub App yet.";
+      const credentialRef = { kind: "installation", connection: "con_2", repoId: 7 };
+      on["connections.list"] = () =>
+        ok({ items: [{ id: "con_app", repo: "acme/budget-app", credentialRef }] });
+      on["creation.sources.add"] = () => refused(400, "session_invalid", says);
+      type("create-repo", "acme/budget-app");
+      type("create-variable", "GITHUB_TOKEN");
+      await press("create-add-repo");
+      expect(sent.map((s) => [s.id, s.body])).toEqual([
+        ["connections.list", {}],
+        ["creation.sources.add", { connection: "con_app" }],
+      ]);
+      expect(find("create-repo-error").textContent).toContain(says);
+      expect(fakeBody.textContent).not.toContain("crewhaus repo remove");
     });
 
     for (const [what, page, id, op, next, answer, says] of [
@@ -2303,6 +2351,27 @@ describe("the screen, used", () => {
       expect(link("Open the harness")).toBeDefined();
       expect(find("create-undo")).toBeNull();
     });
+
+    for (const started of [false, true]) {
+      test(`a harness Home keeps as it is offers nothing but why${started ? ", also when it was only started" : ""}`, async () => {
+        const why = "End it first: crewhaus repo unbind app --harness hrn_0123456789abcdef";
+        const kept = [item("registry-entry", { kept: why })];
+        const ready = {
+          questions: [q("name", "a")],
+          sources: [read()],
+          agreement: { ...session().agreement, rev: 1 },
+          folder: "/srv/steward",
+          made: 2,
+        };
+        await open(started ? ready : generated());
+        on["creation.cleanup"] = () => ok({ dryRun: true, blocked: true, removed: [], kept });
+        await press("create-undo");
+        expect(fakeDocument.activeElement.textContent).toBe(CREATE_COPY.blocked);
+        expect(said.polite.at(-1)).toBe(CREATE_COPY.blocked);
+        expect(text()).toContain(`(${why})`);
+        expect([find("create-remove"), find("create-leave")]).toEqual([null, null]);
+      });
+    }
 
     describe("a harness that was started and has to stay", () => {
       const why = "it was edited after the session wrote it";

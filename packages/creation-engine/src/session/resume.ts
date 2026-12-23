@@ -11,7 +11,9 @@
  * bytes are the ones the session wrote: a file a person has edited stays, and so does the
  * registry entry of the harness it is the spec of. It takes the files first, then the folder,
  * then the entry. Anything that is the harness's needs the folder's name typed and, once the
- * harness was registered, someone who may remove it; and it is never removed while it runs.
+ * harness was registered, someone who may remove it; and it is never removed while it runs,
+ * or while something keeps it as it is, such as GitHub access on record for it. Then nothing
+ * goes at all, and the plan says so before anyone confirms.
  * The folder goes only when nothing but this setup's own records is left in it, and a folder
  * that was the person's before loses those records alone. What has to stay of the harness is
  * let go: the session still names it, and makes its harness in another folder next.
@@ -19,6 +21,7 @@
 import { existsSync, rmSync, unlinkSync } from "node:fs";
 import { basename } from "node:path";
 import type { CreationResourceKind } from "@crewhaus/control-contract";
+import { HarnessHeldError } from "@crewhaus/harness-registry";
 import { isBelow } from "../contained";
 import { REFLECTION_RELEASED } from "../release";
 import {
@@ -268,6 +271,14 @@ function cleanable(root: string, crs: string): readonly CleanupItem[] {
   return made.filter((item) => !left.some((r) => r.kind === item.kind && r.path === item.path));
 }
 
+/** Why a harness folder is kept as it is, by folder, in the words of the head that asked. */
+type Holds = ReadonlyMap<string, string>;
+
+/** A file of a harness that has to stay; its registry entry says why, and what ends that. */
+const WITH_HARNESS = "it stays as long as the harness keeps its place on Home's list";
+/** Anything else a cleanup that cannot remove the harness leaves for later. */
+const LATER = "it goes when the harness can be removed";
+
 const UNREADABLE = "it cannot be read now";
 const LINKED = "a folder on the way to it is a link";
 const EDITED = "it was edited after the session wrote it";
@@ -389,19 +400,31 @@ function leftByAStop(rows: readonly ResourceRow[], named: ReadonlySet<string>): 
 
 /**
  * What would go, in order, and what would stay and why, with only `items` asked for. A
- * `whole` cleanup also names what stays that is not the session's to remove. Pure.
+ * `whole` cleanup also names what stays that is not the session's to remove. Nothing of a
+ * harness in `holds` goes; its registry entry, or each thing when that is not asked for,
+ * says why. Pure.
  */
 function judged(
   root: string,
   crs: string,
   items: readonly CleanupItem[],
   whole = true,
+  holds: Holds = new Map(),
 ): { readonly go: readonly CleanupItem[]; readonly kept: readonly Kept[] } {
   const gone = new Set<string>();
   const go: CleanupItem[] = [];
   const kept: Kept[] = [];
+  const rows = readResources(root, crs);
+  const folders = harnessFolders(rows);
+  const listed = new Set(items.flatMap((i) => (i.kind === "registry-entry" ? [i.path] : [])));
+  const heldFor = (item: CleanupItem): string | undefined => {
+    const dir = folderOf(item, folders);
+    const hold = dir !== undefined ? holds.get(dir) : undefined;
+    if (hold === undefined) return undefined;
+    return item.kind === "registry-entry" || !listed.has(dir) ? hold : WITH_HARNESS;
+  };
   for (const item of items) {
-    const why = keptFor(root, crs, item, gone);
+    const why = heldFor(item) ?? keptFor(root, crs, item, gone);
     if (why !== undefined) {
       kept.push({ item, why });
       continue;
@@ -409,7 +432,6 @@ function judged(
     if (item.path !== undefined && item.kind !== "registry-entry") gone.add(item.path);
     go.push(item);
   }
-  const rows = readResources(root, crs);
   for (const dir of whole ? ownFolders(rows) : []) {
     const why = ownFolderKept(dir, crs, rows, gone);
     if (why !== undefined) kept.push({ item: ownFolderItem(dir), why });
@@ -468,6 +490,11 @@ export type HarnessChecks = {
     readonly id: string | null;
   }) => boolean | Promise<boolean>;
   readonly running: (dir: string) => boolean | Promise<boolean>;
+  /**
+   * Why Home keeps the folder's harness as it is, and what ends that, in words anyone who may
+   * see the session can be told; `undefined` when nothing does.
+   */
+  readonly held?: (dir: string) => string | undefined;
 };
 
 export type CleanupOptions = {
@@ -487,6 +514,8 @@ export type CleanupAnswer = {
   readonly dryRun: boolean;
   readonly removed: readonly CleanupItem[];
   readonly kept: readonly Kept[];
+  /** A dry run whose cleanup would be refused: the harness is kept, so nothing goes. */
+  readonly blocked?: true;
 };
 
 /** Who may remove a harness this session made, in the words both heads answer. */
@@ -516,6 +545,7 @@ async function checkHarness(
   crs: string,
   asked: readonly CleanupItem[],
   named: readonly CleanupItem[],
+  hold: string | undefined,
   opts: CleanupOptions,
 ): Promise<void> {
   const rows = readResources(root, crs);
@@ -543,6 +573,7 @@ async function checkHarness(
       `Type the folder's name (${unnamed.confirmName}) to remove it.`,
     );
   }
+  if (hold !== undefined) throw new SessionError("conflict", hold);
   for (const dir of touched) {
     if (existsSync(dir) && (await opts.harness?.running(dir)) === true) {
       throw new SessionError("conflict", "It is running. Stop it first.");
@@ -565,18 +596,38 @@ async function cleanupUnderLease(
   const all = cleanable(root, crs);
   const whole = judged(root, crs, all).go.every(asks);
   const items = whole ? all : made.filter(asks);
-  const { go, kept: stays } = judged(root, crs, items, whole);
-  // A dry run removes nothing, so it lists the harness before anyone types its name.
-  if (opts.confirm !== true) return { dryRun: true, removed: go, kept: stays };
+  const folders = harnessFolders(readResources(root, crs));
+  const holds = new Map<string, string>();
+  for (const dir of new Set(items.map((item) => folderOf(item, folders)))) {
+    const hold = dir !== undefined ? opts.harness?.held?.(dir) : undefined;
+    if (dir !== undefined && hold !== undefined) holds.set(dir, hold);
+  }
+  const { go, kept: stays } = judged(root, crs, items, whole, holds);
+  if (opts.confirm !== true) {
+    // Another harness of this setup can still go, by its own name.
+    if (holds.size > 0 && !go.some((item) => item.confirmName !== undefined)) {
+      const later = go.map((item) => ({ item, why: LATER }));
+      return { dryRun: true, removed: [], kept: [...later, ...stays], blocked: true };
+    }
+    // A dry run removes nothing, so it lists the harness before anyone types its name.
+    return { dryRun: true, removed: go, kept: stays };
+  }
   // Asked for by itself, a thing needs its name even when it would have to stay.
-  const names = new Set(go.map((item) => item.confirmName).filter((name) => name !== undefined));
+  const names = new Set([
+    ...go.map((item) => item.confirmName).filter((name) => name !== undefined),
+    ...[...holds.keys()].map((dir) => basename(dir)),
+  ]);
   // Two folders an earlier cleanup left: the name that was typed says which one this is about.
   const about = (item: CleanupItem): boolean =>
     !whole ||
     item.confirmName === undefined ||
     item.confirmName === opts.confirmName ||
     !names.has(opts.confirmName ?? "");
-  await checkHarness(root, crs, items, (whole ? go : items).filter(about), opts);
+  const hold = items
+    .filter(about)
+    .map((item) => holds.get(folderOf(item, folders) ?? ""))
+    .find((why) => why !== undefined);
+  await checkHarness(root, crs, items, (whole ? go : items).filter(about), hold, opts);
   const removed: CleanupItem[] = [];
   const kept: Kept[] = [];
   /** The harness is the person's now: the session names it and goes on in another folder. */
@@ -606,8 +657,10 @@ async function cleanupUnderLease(
         state: "removed",
       });
       removed.push(item);
-    } catch {
-      kept.push({ item, why: "it could not be removed" });
+    } catch (err) {
+      // Access recorded since this cleanup looked: the entry stays, and the words say what ends it.
+      const why = err instanceof HarnessHeldError ? err.forAnyone : "it could not be removed";
+      kept.push({ item, why });
       release(item);
     }
   }

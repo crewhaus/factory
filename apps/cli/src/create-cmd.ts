@@ -1028,6 +1028,8 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
         mayRemove: ({ dir }) =>
           specOwnerCheck(dir, { env: cx.env, identity: cx.identity, control: cx.control() }).ok,
         running: (dir) => daemonIsLive(dir, { env: cx.env }),
+        // Whoever runs this is at the computer, so another Home's folder is named too.
+        held: (dir) => registry.heldBy(dir),
       },
       unregister: (named) => {
         const entry = registry.get(named);
@@ -1044,9 +1046,11 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
         ? [`Removed ${done.removed.length}.`, ...done.removed.map(row), ...kept]
         : done.removed.length === 0
           ? [
-              "This session has nothing to remove.",
+              done.blocked === true
+                ? "Nothing can be removed now. This would stay:"
+                : "This session has nothing to remove.",
               ...kept,
-              ...(kept.length > 0 && only === undefined && goesOn
+              ...(done.blocked !== true && kept.length > 0 && only === undefined && goesOn
                 ? [
                     `Leave that where it is, and use another folder, with: crewhaus create cleanup ${crs} --yes`,
                   ]
@@ -1061,6 +1065,7 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
       extra: {
         session: crs,
         dryRun: done.dryRun,
+        ...(done.blocked === true ? { blocked: true } : {}),
         removed: done.removed.map(resourceId),
         kept: done.kept.map(({ item, why }) => ({ id: resourceId(item), kept: why })),
       },
