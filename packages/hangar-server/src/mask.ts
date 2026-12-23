@@ -1,7 +1,7 @@
 /**
  * Credential hygiene for everything the server serializes. Composes the two
  * `@crewhaus/spec-patch` layers — key-based redaction (`isCredentialKey`)
- * and value-shape masking (`maskCredentialTokens`) — into helpers for JSON
+ * and value-shape masking (`maskText`) — into helpers for JSON
  * trees and raw YAML text, and adds the third layer neither of them can be:
  * the harness's own env SCRUBBER.
  *
@@ -12,10 +12,11 @@
  *                 `env` is redacted whatever it looks like. Blind to prose and
  *                 to a credential parked under an innocent key (`body`,
  *                 `note`, `patch`, an `args[]` element).
- *   VALUE SHAPE — `maskCredentialTokens` (plus the widenings below): catches
- *                 `sk-…`, `ghp_…`, `Bearer …`, and long opaque tokens NEXT TO
- *                 a key-ish word. Blind to a credential with no shape and no
- *                 neighbouring context word.
+ *   VALUE SHAPE — `maskText`, the function the terminal's views use too:
+ *                 catches `sk-…`, `ghp_…`, `Bearer …`, long opaque tokens NEXT
+ *                 TO a key-ish word, and the credentials in a URL or after a
+ *                 flag. Blind to a credential with no shape and no neighbouring
+ *                 context word.
  *   ENV VALUE   — {@link TextScrubber}: the value this manager demonstrably
  *                 holds, because it read the harness `.env` chain under its
  *                 own environment. Replaces it with its NAME (`«BOT_TOKEN»`)
@@ -27,8 +28,15 @@
  * than remembered per handler. A handler that forgets it inherits it anyway.
  */
 import { beforeMask, isSecretFlag, withoutUnseen } from "@crewhaus/run-inspect";
-import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
-import { hasLineBreak, replaceQueryPairs } from "./linear-mask";
+import { REDACTED_VALUE, isCredentialKey, maskText } from "@crewhaus/spec-patch";
+import { hasLineBreak } from "./linear-mask";
+
+/**
+ * Mask one free-text document (a transcript chunk, a memory fact, a wiki body, a continuity
+ * note). Key-based redaction does not apply to prose, so this is value-shape masking only: the
+ * same pass `maskDeep` gives every string it walks.
+ */
+export { maskText };
 
 /**
  * Rewrites one string on its way out — the harness env scrubber
@@ -135,165 +143,6 @@ export function readyForMask(value: unknown, scrub?: TextScrubber): unknown {
     mask: (text) => maskText(scrub === undefined ? text : scrub(text)),
     keepsUnseen: true,
   });
-}
-
-/** Mask one free-text document (a transcript chunk, a memory fact, a wiki
- *  body, a continuity note). Key-based redaction does not apply to prose, so
- *  this is value-shape masking only — the same pass `maskDeep` gives every
- *  string it walks. */
-export function maskText(text: string): string {
-  let out = maskCredentialTokens(text);
-  out = maskUrlsIn(out);
-  out = out.replace(CAMEL_KEYED_OPAQUE_RE, `$1${MASKED_TOKEN}`);
-  out = out.replace(SNAKE_KEYED_OPAQUE_RE, `$1${MASKED_TOKEN}`);
-  return maskFlagValues(out);
-}
-
-// ---------------------------------------------------------------------------
-// The value-shape widenings — the two blind spots `maskCredentialTokens` has
-// ---------------------------------------------------------------------------
-
-/** Mirrors `MASKED_TOKEN` in `@crewhaus/spec-patch`'s redactor, which the
- *  package index does not re-export. */
-const MASKED_TOKEN = "***";
-
-/**
- * `--api-key", "<value>"` — an argv pair rendered as TEXT.
- *
- * `maskDeep` carries a credential flag forward onto the next ARRAY element,
- * which covers the parsed shape. But the same `args` list is also served as
- * spec text (the raw browser, a spec view, a diff), and there the pair is
- * just characters: the flag and its value are separated by `", "`, whose
- * COMMA no keyed rule's separator class allows. So one value was masked when
- * the payload happened to be JSON and verbatim when it happened to be text —
- * the same inconsistency that let the raw browser serve what `/spec`
- * redacted.
- *
- * No length floor here, deliberately. The flag NAMES the value a credential,
- * so its shape is irrelevant — an 8-character key is still a key. The value
- * is bounded and the separators are a fixed-size class, so this cannot
- * backtrack the way a variable-length prefix would.
- *
- * The search is for the word that ends the flag's name, and {@link FLAG_START_RE}
- * then looks in front of it, so a long run of dashes is read once.
- */
-const ARGV_FLAG_VALUE_RE =
-  /(?:key|token|secret|password|credential|auth)["']?[,:=\s]{1,4}["']?(?=([A-Za-z0-9+/_.-]{8,}))/gi;
-
-/** A flag's last dash in front of that word and what may stand between the two, at most so long. */
-const FLAG_START_RE = /-\w*$/;
-const FLAG_START_MAX = 33;
-
-/**
- * `text` with the value after each credential flag masked. What stands after one may be the next
- * flag or name of the line (`--no-auth --api-key=<value>`), with a value of its own, so a match
- * ends where the value begins, and the text is read on from there.
- */
-function maskFlagValues(text: string): string {
-  let out = "";
-  let from = 0;
-  for (const match of text.matchAll(ARGV_FLAG_VALUE_RE)) {
-    const before = text.slice(Math.max(0, match.index - FLAG_START_MAX), match.index);
-    if (!FLAG_START_RE.test(before)) continue;
-    const at = match.index + match[0].length;
-    out += text.slice(from, at) + MASKED_TOKEN;
-    from = at + (match[1] as string).length;
-  }
-  return out + text.slice(from);
-}
-
-/** Mirrors `OPAQUE_TOKEN_RE` there: a standalone word shaped like an opaque
- *  credential (Alchemy/Infura-style `/v2/<key>`). */
-const OPAQUE_SEGMENT_RE = /^[A-Za-z0-9_-]{32,}$/;
-
-/**
- * `signingSecret: <32+ opaque chars>` — the CAMEL-CASE half of the blind
- * spot.
- *
- * `CONTEXTUAL_OPAQUE_RE` opens with `\b` before its context word, and there
- * is no word boundary inside `signingSecret` / `botToken` / `appToken`, so
- * that rule never fires on precisely the keys `isCredentialKey`'s camel-case
- * suffix rule exists for. The two matchers disagreed, and the raw browser
- * served in cleartext what the spec view redacted.
- *
- * The capital letter is load-bearing: `monkey` must NOT match, which is why
- * this is case-SENSITIVE and demands `[a-z0-9]` immediately before `Key`.
- *
- * LOOKBEHIND, NOT A PREFIX GROUP. Every quantifier here is anchored or
- * bounded on purpose: a variable-length prefix (`[A-Za-z0-9_]*`) in front of
- * an alternation backtracks over every split point at every start offset,
- * which is quadratic per line and hangs outright on a 256 KiB document — the
- * exact documents this masker exists to serve.
- */
-const CAMEL_KEYED_OPAQUE_RE =
-  /(?<=[a-z0-9])((?:Key|Token|Secret|Password|Credential)s?["'\s:=-]{0,5})([A-Za-z0-9+/_-]{32,})/g;
-
-/** `SLACK_SIGNING_SECRET=<32+>` / `bot-token: <32+>` — the same blind spot on
- *  the snake/kebab side, where the `\b` lands inside the word too. The
- *  separator is required (and un-consumed, via lookbehind), so `monkey`
- *  cannot match here either. */
-const SNAKE_KEYED_OPAQUE_RE =
-  /(?<=[_-])((?:key|token|secret|password|credential)s?["'\s:=-]{0,5})([A-Za-z0-9+/_-]{32,})/gi;
-
-/** A URL anywhere inside a string. The scheme is length-BOUNDED so a long
- *  run of scheme-legal characters with no `://` cannot backtrack quadratically
- *  (see {@link CAMEL_KEYED_OPAQUE_RE}); no real scheme is 32 characters. */
-const URL_IN_TEXT_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"'`<>()[\]{},\\]+/gi;
-
-function maskUrlsIn(text: string): string {
-  if (!text.includes("://")) return text;
-  return text.replace(URL_IN_TEXT_RE, (url) => maskUrlCredentials(url));
-}
-
-/**
- * Mask the credential-bearing parts of a URL: userinfo, path segments shaped
- * like opaque credentials (`/v2/<key>` → `/v2/***`), and query values that
- * are either credential-NAMED or opaque-shaped.
- *
- * This is where hosted MCP servers put their keys — Alchemy `/v2/<key>`,
- * Zapier `/api/mcp/s/<token>/mcp` — and it is invisible to both other layers:
- * the key sits under the innocent field name `url`, and a path segment has no
- * neighbouring context word for the shape rule to anchor on.
- *
- * Regex-driven rather than `new URL()`: a not-quite-parseable URL must still
- * get masked rather than fall through raw.
- */
-function maskUrlCredentials(url: string): string {
-  let out = url.replace(
-    /^([a-z][a-z0-9+.-]*:\/\/)([^/?#@]*)@/i,
-    (whole: string, scheme: string, userinfo: string): string => {
-      const colon = userinfo.indexOf(":");
-      // `user:password@` — the user identifies, the password never does.
-      if (colon !== -1) return `${scheme}${userinfo.slice(0, colon)}:${MASKED_TOKEN}@`;
-      // A userinfo with no password is a username (`ssh://git@…`) until it is
-      // long enough to be a token instead.
-      if (userinfo.length >= 16) return `${scheme}${MASKED_TOKEN}@`;
-      return whole;
-    },
-  );
-  const hash = out.indexOf("#");
-  const fragment = hash === -1 ? "" : out.slice(hash);
-  if (hash !== -1) out = out.slice(0, hash);
-  const q = out.indexOf("?");
-  const query = q === -1 ? "" : maskQueryValues(out.slice(q));
-  const base = q === -1 ? out : out.slice(0, q);
-  const origin = base.match(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i)?.[0] ?? "";
-  const path = base
-    .slice(origin.length)
-    .split("/")
-    .map((segment) => (OPAQUE_SEGMENT_RE.test(segment) ? MASKED_TOKEN : segment))
-    .join("/");
-  return `${origin}${path}${query}${fragment}`;
-}
-
-function maskQueryValues(query: string): string {
-  return replaceQueryPairs(
-    query,
-    (whole: string, sep: string, name: string, value: string): string =>
-      isCredentialKey(name) || OPAQUE_SEGMENT_RE.test(value)
-        ? `${sep}${name}=${MASKED_TOKEN}`
-        : whole,
-  );
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,334 @@
+/**
+ * What a person may see of a free text (a transcript, a log line, a tool's input, a spec): the
+ * text with the credentials found in it replaced by `***`. Home, `crewhaus runs inspect` and
+ * `crewhaus inbox` mask a text with this one function, and so does `crewhaus approvals` where it
+ * previews what a rule would cover and shows a request for settings.
+ *
+ * It reads what `maskCredentialTokens` reads (tokens by their shape, and long opaque tokens behind
+ * a word such as `key:`) and three things that need more than a shape: the credentials in a URL,
+ * a long opaque value behind a name in camel or snake case (`botToken`, `SIGNING_SECRET`), and the
+ * value behind a command-line flag that names a credential. Each is read in the text as it came
+ * and all are masked at once, so what one of them hides is still a name, a scheme or a word to
+ * the others.
+ *
+ * The text may be JSON, or hold JSON up to three texts deep: a character is read as it is and as
+ * JSON writers escape it, and only what is masked changes.
+ */
+import {
+  CREDENTIAL_WORDS,
+  type Stretch,
+  isCredentialKey,
+  maskStretches,
+  opaqueAfter,
+  tokenStretches,
+} from "./redact";
+
+/** Mask the credentials in one free text. Text that holds none comes back as it came. */
+export function maskText(text: string): string {
+  return maskStretches(text, credentialStretches(text));
+}
+
+/** Where `maskText` finds a credential, in no order; some may overlap. */
+export function credentialStretches(text: string): Stretch[] {
+  const { plain, at } = readEscapes(text);
+  const found = [...namedStretches(plain), ...urlStretches(plain), ...flagStretches(plain)];
+  return [...tokenStretches(text), ...found.map(([start, end]): Stretch => [at(start), at(end)])];
+}
+
+// ---------------------------------------------------------------------------
+// A text without its JSON escapes
+// ---------------------------------------------------------------------------
+
+/** A run of backslashes, whatever stands behind it, so that a long one is read once. */
+const ESCAPE_RE = /\\+(\/|u[0-9A-Fa-f]{4})?/g;
+
+/** What ends a URL or a value: a space, a control character, a quote, a backslash or a bracket. */
+const ENDS = String.raw`\s\u0000-\u001f\u007f"'\`<>\\`;
+const BRACKETS = String.raw`()[\]{},`;
+const ENDS_A_WORD_RE = new RegExp(`[${ENDS}${BRACKETS}]`);
+
+/**
+ * `text` as it reads once the characters that JSON writers escape without having to (`\/`,
+ * `\u0026`, `\u003d`, `\u002b`, `\u00e9`) are read, and where each of its characters is written. The
+ * escape of a character that ends a word stays, and its backslash ends the word too.
+ */
+function readEscapes(text: string): { plain: string; at: (index: number) => number } {
+  let plain = "";
+  let from = 0;
+  let places: Uint32Array | undefined;
+  const keep = (to: number): void => {
+    if (places !== undefined) {
+      for (let i = from; i < to; i += 1) places[plain.length + i - from] = i;
+    }
+    plain += text.slice(from, to);
+  };
+  for (const { 0: written, 1: escaped, index } of text.matchAll(ESCAPE_RE)) {
+    if (escaped === undefined) continue;
+    const char = escaped === "/" ? "/" : String.fromCharCode(Number.parseInt(escaped.slice(1), 16));
+    if (ENDS_A_WORD_RE.test(char)) continue;
+    places ??= new Uint32Array(text.length + 1);
+    keep(index);
+    places[plain.length] = index;
+    plain += char;
+    from = index + written.length;
+  }
+  if (places === undefined) return { plain: text, at: (index) => index };
+  keep(text.length);
+  places[plain.length] = text.length;
+  const where = places;
+  return { plain, at: (index) => where[index] as number };
+}
+
+// ---------------------------------------------------------------------------
+// A long opaque value behind a name in camel or snake case
+// ---------------------------------------------------------------------------
+
+/**
+ * A name whose last word begins inside another word: `signingSecret`, `SLACK_SIGNING_SECRET`,
+ * `bot-token`. What stands in front of that word decides. The capital of `botToken` is
+ * load-bearing: `monkey` must NOT match, so a word right after a letter or a digit has to begin
+ * with one. After `_` or `-` its case is free.
+ */
+const NAME_WORD_RE = new RegExp(CREDENTIAL_WORDS, "gi");
+const SNAKE_PLURAL_RE = /[sS]?/y;
+const CAMEL_PLURAL_RE = /s?/y;
+
+function namedStretches(text: string): Stretch[] {
+  const found: Stretch[] = [];
+  let masked = 0;
+  NAME_WORD_RE.lastIndex = 0;
+  for (let m = NAME_WORD_RE.exec(text); m !== null; m = NAME_WORD_RE.exec(text)) {
+    // `secret` and `token` may share a letter, so the search goes on one character further.
+    NAME_WORD_RE.lastIndex = m.index + 1;
+    const before = text.charAt(m.index - 1);
+    const snake = /[_-]/.test(before);
+    if (!snake && !(/[a-z0-9]/.test(before) && /^[A-Z][a-z]+$/.test(m[0]))) continue;
+    const plural = snake ? SNAKE_PLURAL_RE : CAMEL_PLURAL_RE;
+    const value = opaqueAfter(text, m.index + m[0].length, masked, plural);
+    if (value === undefined) continue;
+    found.push(value);
+    masked = value[1];
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// The value behind a credential flag
+// ---------------------------------------------------------------------------
+
+/**
+ * `--api-key", "<value>"`: an argv pair rendered as TEXT.
+ *
+ * A reader that walks a list carries a credential flag forward onto the next element, which
+ * covers the parsed shape. But the same `args` list is also served as spec text (the raw
+ * browser, a spec view, a diff), and there the pair is just characters.
+ *
+ * The flag NAMES the value a credential, so its shape is irrelevant: an 8-character key is still
+ * a key. The match ends where the value begins. The search is for the word that ends the flag's
+ * name, and {@link FLAG_START_RE} then looks in front of it, so a long run of dashes is read once.
+ */
+const QUOTE = String.raw`(?:\\{0,7}["']|\\{1,7}u002[27])?`;
+const FLAG_WORD_RE = new RegExp(
+  String.raw`(?:${CREDENTIAL_WORDS}|auth)${QUOTE}(?:[,:=\s]|\\{1,7}[nrt]){1,4}${QUOTE}`,
+  "gi",
+);
+const FLAG_VALUE_RE = /[A-Za-z0-9+/_.-]{8,}/y;
+
+/** A flag's last dash in front of that word and what may stand between the two, at most so long. */
+const FLAG_START_RE = /-\w*$/;
+const FLAG_START_MAX = 33;
+
+/**
+ * The value after each credential flag. What stands after one may be the next flag or name of the
+ * line (`--no-auth --api-key=<value>`), with a value of its own, so the text is read on from where
+ * the value begins.
+ */
+function flagStretches(text: string): Stretch[] {
+  const found: Stretch[] = [];
+  for (const match of text.matchAll(FLAG_WORD_RE)) {
+    const before = text.slice(Math.max(0, match.index - FLAG_START_MAX), match.index);
+    if (!FLAG_START_RE.test(before)) continue;
+    const at = match.index + match[0].length;
+    FLAG_VALUE_RE.lastIndex = at;
+    if (FLAG_VALUE_RE.test(text)) found.push([at, FLAG_VALUE_RE.lastIndex]);
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// The credentials in a URL
+// ---------------------------------------------------------------------------
+
+/** The scheme in front of a `://` is at most 32 characters; no real one is. */
+const URL_SCHEME_RE = /[a-z][a-z0-9+.-]{0,31}$/i;
+const URL_SCHEME_MAX = 32;
+const URL_CHARS_RE = new RegExp(`[^${ENDS}${BRACKETS}]+`, "y");
+
+/**
+ * `user:password@`, up to the last `@` in front of a URL's path, query and fragment. A bracket or a
+ * comma ends a URL in a text, but a password may hold one: not right behind what may be a port.
+ */
+const USERINFO_RE = new RegExp(
+  String.raw`[^${ENDS}${BRACKETS}/?#:]*:(?!\d{0,5}[${BRACKETS}])[^${ENDS}/?#]*@`,
+  "y",
+);
+/** A user name with no password. */
+const USER_ONLY_RE = new RegExp(`[^${ENDS}${BRACKETS}/?#@]*@`, "y");
+
+/**
+ * The credentials of each URL: userinfo, path segments shaped like opaque credentials
+ * (`/v2/<key>` → `/v2/***`), and query values that are either credential-NAMED or opaque-shaped.
+ * A URL inside another one (`?next=https://…`) is read as a URL of its own.
+ *
+ * This is where hosted MCP servers put their keys (Alchemy `/v2/<key>`, Zapier
+ * `/api/mcp/s/<token>/mcp`), and it is invisible to the other readings: the key sits under the
+ * innocent field name `url`, and a path segment has no neighbouring context word.
+ *
+ * It reads characters rather than calling `new URL()`: a not-quite-parseable URL must still get
+ * masked rather than fall through raw.
+ */
+function urlStretches(text: string): Stretch[] {
+  const found: Stretch[] = [];
+  let end = 0;
+  let readRest: (at: number) => void = () => {};
+  for (const { index } of text.matchAll(/:\/\//g)) {
+    if (!URL_SCHEME_RE.test(text.slice(Math.max(0, index - URL_SCHEME_MAX), index))) continue;
+    const start = index + 3;
+    const host = readUserinfo(text, start, found);
+    if (host >= end) {
+      URL_CHARS_RE.lastIndex = host;
+      end = URL_CHARS_RE.test(text) ? URL_CHARS_RE.lastIndex : host;
+      readRest = urlReader(text.slice(host, end), host, found);
+    }
+    readRest(host);
+  }
+  return found;
+}
+
+/** Put the credential of the userinfo at `start` in `found`; answer where the host begins. */
+function readUserinfo(text: string, start: number, found: Stretch[]): number {
+  USERINFO_RE.lastIndex = USER_ONLY_RE.lastIndex = start;
+  const info = (USERINFO_RE.exec(text) ?? USER_ONLY_RE.exec(text))?.[0].slice(0, -1);
+  if (info === undefined) return start;
+  const end = start + info.length;
+  // `user:password@`: the user identifies, the password never does. A user name that no password
+  // follows is a name (`ssh://git@…`) until it is long enough to be a token instead.
+  const colon = info.indexOf(":");
+  if (colon !== -1) found.push([start + colon + 1, end]);
+  const user = info.split("@", 1)[0] as string;
+  if (!user.includes(":") && user.length >= 16) found.push([start, start + user.length]);
+  return end + 1;
+}
+
+/**
+ * An opaque value from its start, also when a character that base64 or a query writes, or one
+ * outside ASCII, follows it.
+ */
+const OPAQUE_START_RE = /[A-Za-z0-9_-]{32,}(?![^+/=&;#\u0080-\uffff])/y;
+
+function isOpaqueAt(text: string, at: number): boolean {
+  OPAQUE_START_RE.lastIndex = at;
+  return OPAQUE_START_RE.test(text);
+}
+
+/**
+ * Where the first of some characters stands in `text` from a place on, or its length. Asked for
+ * places in order, it reads the text once.
+ */
+function nextOf(text: string, one: RegExp): (from: number) => number {
+  let at = -1;
+  return (from) => {
+    if (at < from) {
+      one.lastIndex = from;
+      at = one.exec(text)?.index ?? text.length;
+    }
+    return at;
+  };
+}
+
+/** So many of a name's last characters tell whether it names a credential. */
+const NAME_MAX = 64;
+
+/**
+ * Reads the paths and queries of the URLs in `run`, which stands at `offset` in its text and holds
+ * no space. Asked for the host of each in order, it finds in every one what it would find in that
+ * one alone, and reads the run a bounded number of times.
+ */
+function urlReader(run: string, offset: number, found: Stretch[]): (host: number) => void {
+  const pathEnd = nextOf(run, /[?#]/g);
+  const queryEnd = nextOf(run, /#/g);
+  const nameEnd = nextOf(run, /[=&;]/g);
+  const pairEnd = nextOf(run, /[&;]/g);
+  const mask = (start: number, end: number): void => {
+    found.push([offset + start, offset + end]);
+  };
+  // How far a path and a query are read. A URL that begins in front of either shares its end.
+  let pathRead = 0;
+  let queryRead = 0;
+  return (host) => {
+    const from = host - offset;
+    const question = pathEnd(from);
+    if (from >= pathRead) {
+      let at = from;
+      for (const segment of run.slice(from, question).split("/")) {
+        if (at > from && isOpaqueAt(segment, 0)) mask(at, at + segment.length);
+        at += segment.length + 1;
+      }
+      pathRead = question;
+    }
+    if (run.charAt(question) !== "?") return;
+    const end = queryEnd(question);
+    if (question >= queryRead) {
+      const query = run.slice(question, end);
+      for (const { name, value } of queryPairs(query)) {
+        if (isCredentialKey(query.slice(...name)) || isOpaqueAt(query, value[0])) {
+          mask(question + value[0], question + value[1]);
+        }
+      }
+      queryRead = end;
+      return;
+    }
+    // This URL is a value of a query that is read already, and so are the pairs behind it: only
+    // the name between its `?` and the next `=` is new.
+    const equals = nameEnd(question + 1);
+    if (equals >= end || run.charAt(equals) !== "=") return;
+    const name = run.slice(Math.max(question + 1, equals - NAME_MAX), equals);
+    if (isCredentialKey(name) || isOpaqueAt(run, equals + 1)) {
+      mask(equals + 1, Math.min(pairEnd(equals), end));
+    }
+  };
+}
+const isQuerySeparator = (code: number): boolean =>
+  code === 0x3f /* ? */ || code === 0x26 /* & */ || code === 0x3b; /* ; */
+
+const isPairBreak = (code: number): boolean => code === 0x26 /* & */ || code === 0x3b; /* ; */
+
+/**
+ * Where the name and the value of each pair of a query stand: `/[?&;]([^=&;]*)=([^&;]*)/g`, from
+ * `from` on, looking at each character a bounded number of times.
+ *
+ * A pair starts at a `?`, `&` or `;` and its name runs to the first `=`, `&` or `;` after it. When
+ * that is not `=`, every `?` before it meets the same end and fails the same way, so the search
+ * resumes there: a run of `?` with no `=` is read once.
+ */
+export function* queryPairs(
+  text: string,
+  from = 0,
+): Generator<{ readonly name: [number, number]; readonly value: [number, number] }> {
+  const end = text.length;
+  let at = from;
+  for (;;) {
+    while (at < end && !isQuerySeparator(text.charCodeAt(at))) at += 1;
+    if (at >= end) return;
+    const name = at + 1;
+    let stop = name;
+    while (stop < end && text.charCodeAt(stop) !== 0x3d && !isPairBreak(text.charCodeAt(stop))) {
+      stop += 1;
+    }
+    at = stop;
+    if (stop >= end || text.charCodeAt(stop) !== 0x3d /* = */) continue;
+    at = stop + 1;
+    while (at < end && !isPairBreak(text.charCodeAt(at))) at += 1;
+    yield { name: [name, stop], value: [stop + 1, at] };
+  }
+}

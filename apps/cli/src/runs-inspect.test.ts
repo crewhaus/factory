@@ -580,6 +580,44 @@ describe("maskedView", () => {
     for (const raw of [keyed, slack, SECRET_VALUE]) expect(text).not.toContain(raw);
   });
 
+  test("a flag's value, a URL's credentials and a named value in a text are hidden", () => {
+    const value = ["plain", "value", "1"].join("");
+    const opaque = "aB3d".repeat(10);
+    const token = ["sk", "abcdefgh12345678"].join("-");
+    for (const say of [
+      (shown: string) => `run --auth-type bearer --api-key ${shown} -v`,
+      (shown: string) => `run --auth-type bearer --password=${shown} -v`,
+      (shown: string) => `run --secret ${shown}`,
+      (shown: string) => `https://user:${shown}@x.test/a`,
+      (shown: string) => `https://x.test/a?b=c&api_key=${shown}`,
+    ]) {
+      expect(maskedView({ detail: say(value) }, harness())).toEqual({ detail: say(MASKED_TOKEN) });
+    }
+    for (const say of [
+      (shown: string) => `https://x.test/v2/${shown}/mcp`,
+      (shown: string) => `signingSecret: ${shown}`,
+      (shown: string) => `SLACK_SIGNING_SECRET=${shown}`,
+    ]) {
+      expect(maskedView({ detail: say(opaque) }, harness())).toEqual({ detail: say(MASKED_TOKEN) });
+    }
+    for (const say of [
+      (shown: string) => `auth:\n  type: bearer\n  access-token: ${shown}`,
+      (shown: string) => `AUTH_TYPE=bearer\nMY_API_KEY=${shown}`,
+      (shown: string) => `token_type: bearer\n  access_token: ${shown}`,
+      (shown: string) => `see https://x.test/login?a=1&next=https://user:${shown}@y.test/`,
+      (shown: string) => `\u001b[1m${["wh", "sec_"].join("")}${shown}\u001b[0m`,
+      (shown: string) => `\u001b[32msecret: ${shown}\u001b[m`,
+    ]) {
+      let text = say(opaque);
+      for (let depth = 0; depth <= 3; depth += 1) {
+        expect(JSON.stringify(maskedView({ detail: text }, harness()))).not.toContain("aB3daB3d");
+        text = JSON.stringify({ stdout: text });
+      }
+    }
+    const line = (shown: string): string => JSON.stringify({ stdout: `keys:\n${shown}` });
+    expect(maskedView({ detail: line(token) }, harness())).toEqual({ detail: line(MASKED_TOKEN) });
+  });
+
   test("the value after a credential flag in a list of arguments is hidden", () => {
     const value = ["kv", "short", "77q"].join("-");
     const view = {

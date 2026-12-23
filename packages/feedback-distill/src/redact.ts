@@ -26,7 +26,9 @@ import {
  *   - `gh[oprsu]_…`      GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_)
  *   - `xox[abprs]-…`     Slack tokens
  *   - `AKIA…`            AWS access key ids
- *   - `Bearer <token>`   bearer auth headers pasted into prose
+ *   - `whsec_…`          webhook signing secrets
+ *   - `<digits>:<35>`    Telegram bot tokens, with the `bot` an API URL puts in front
+ *   - `Bearer <token>`   bearer auth headers pasted into prose, a bot token whole
  *   - a 32+ char opaque token preceded by key/token/secret/password/
  *     credential context (so ordinary long ids/hashes in prose survive)
  *
@@ -36,7 +38,7 @@ import {
 export const SECRET_KEY_DETECTOR: PiiDetector = {
   kind: "secret",
   regex:
-    /\bsk-[A-Za-z0-9_-]{8,}\b|\bgh[oprsu]_[A-Za-z0-9]{16,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b|\bAKIA[A-Z0-9]{12,}\b|\bbearer\s+[A-Za-z0-9._~+/-]{8,}=*|\b(?:api[-_ ]?)?(?:key|token|secret|password|credential)s?\b["'\s:=-]{0,5}[A-Za-z0-9+/_-]{32,}/gi,
+    /\bsk-[A-Za-z0-9_-]{8,}\b|\bgh[oprsu]_[A-Za-z0-9]{16,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b|\bAKIA[A-Z0-9]{12,}\b|\bwhsec_[A-Za-z0-9+/_-]{16,}={0,2}|\b(?:bot)?[0-9]{6,}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])|\bbearer\s+[A-Za-z0-9._~+/-]{8,}(?::[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])|=*)|\b(?:api[-_ ]?)?(?:key|token|secret|password|credential)s?\b["'\s:=-]{0,5}[A-Za-z0-9+/_-]{32,}/gi,
 };
 
 /** The full ingestion detector set: the shared PII defaults plus the

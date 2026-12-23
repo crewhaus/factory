@@ -70,7 +70,7 @@ import {
   foldReadOnly,
   parseDeferUntil,
 } from "@crewhaus/session-store";
-import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
+import { REDACTED_VALUE, isCredentialKey, maskText } from "@crewhaus/spec-patch";
 import { cliAgreementSettings } from "./agreement-port";
 import {
   DEFER_REASON_CODES,
@@ -476,11 +476,11 @@ function ruleCommand(deps: ApprovalsDeps, harnessDir: string) {
 }
 
 /**
- * A tool input as the preview shows it: a value under a credential's key, and a token in
- * text, hidden. `crewhaus inbox` shows a request's input the same way.
+ * A tool input as the preview shows it: a value under a credential's key, and what `maskText`
+ * finds in a text, hidden. `crewhaus inbox` shows a request's input the same way.
  */
 export function masked(value: unknown, underKey = false): unknown {
-  if (typeof value === "string") return underKey ? REDACTED_VALUE : maskCredentialTokens(value);
+  if (typeof value === "string") return underKey ? REDACTED_VALUE : maskText(value);
   if (Array.isArray(value)) return value.map((item) => masked(item, underKey));
   if (typeof value === "object" && value !== null) {
     return Object.fromEntries(

@@ -436,6 +436,10 @@ describe("a value that carries a credential is never a rule", () => {
   // Built at run time from random parts: no credential-shaped literal sits in the source.
   const short = (): string => randomBytes(6).toString("hex");
   const long = (): string => randomBytes(20).toString("hex");
+  const whsec = (bytes = 32): string =>
+    ["wh", "sec_"].join("") + Buffer.alloc(bytes, 0xfb).toString("base64");
+  const botToken = (): string =>
+    ["123456789", randomBytes(30).toString("base64url").slice(0, 35)].join(":");
   const formRows: ReadonlyArray<readonly [CredentialForm, string, Record<string, string>]> = [
     ["flag", "Bash", { command: `deploy --token ${short()}` }],
     ["flag", "Bash", { command: `psql --password=${short()}` }],
@@ -478,6 +482,14 @@ describe("a value that carries a credential is never a rule", () => {
     ["header", "Bash", { command: `wget --header=X-Auth-Token:${short()} https://x.test` }],
     ["webhook-url", "WebFetch", { url: `https://discord.com/api/v10/webhooks/1/${short()}` }],
     ["webhook-url", "WebFetch", { url: `https://hooks.slack.com./services/T0/B0/${short()}` }],
+    ["token", "Bash", { command: `hooks verify ${whsec()}` }],
+    ["flag", "Bash", { command: `cli '--password' '${short()}'` }],
+    ["flag", "Bash", { command: `cli --password '$${short()}'` }],
+    ["header", "Bash", { command: `curl -HCookie:sid=${short()} https://x.test` }],
+    ["header", "Bash", { command: `curl -HX-Api-Key:"${short()}" https://x.test` }],
+    ["flag", "Bash", { command: `cli --auth-type bearer --api-key -${short()}` }],
+    ["webhook-url", "WebFetch", { url: `https://api.telegram.org/file/bot1:${short()}/a.jpg` }],
+    ["token", "WebFetch", { url: `https://api.telegram.org/file/bot${botToken()}/a.jpg` }],
   ];
   const passRows: ReadonlyArray<readonly [string, Record<string, string>]> = [
     ["Bash", { command: "cli --verbose" }],
@@ -502,6 +514,10 @@ describe("a value that carries a credential is never a rule", () => {
     ["Bash", { command: "docker run --env NODE_ENV=production img" }],
     ["Bash", { command: "curl --key client.pem https://x.test" }],
     ["Bash", { command: "docker run -p 8080:80 mysql" }],
+    ["Bash", { command: 'gh "--token" "$GH_TOKEN"' }],
+    ["Bash", { command: 'curl -HX-Api-Key:"$KEY" https://x.test' }],
+    ["Bash", { command: "cli --auth-type bearer --api-key $KEY" }],
+    ["Bash", { command: "curl -HAccept:text/plain https://x.test" }],
   ];
 
   test("each form of credential is refused with the form it takes, never the value", () => {

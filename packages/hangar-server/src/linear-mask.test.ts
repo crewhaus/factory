@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { scanWork } from "./__test__/scan-work";
 import { maskRawText } from "./inspect";
-import { hasLineBreak, replacePrivateKeyBlocks, replaceQueryPairs } from "./linear-mask";
+import { hasLineBreak, replacePrivateKeyBlocks } from "./linear-mask";
 import { maskKeyedText, maskText } from "./mask";
 
 const QUERY_PAIR = /([?&;])([^=&;]*)=([^&;]*)/g;
@@ -82,20 +82,6 @@ const tag = (whole: string, sep: string, name: string, value: string): string =>
   `<${whole}|${sep}|${name}|${value}>`;
 
 describe("each helper does what its pattern did", () => {
-  test("replaceQueryPairs", () => {
-    const pieces = ["?", "&", ";", "=", "a", "b"];
-    const differ: string[] = [];
-    const visit = (t: string): void => {
-      if (replaceQueryPairs(t, tag) !== t.replace(QUERY_PAIR, tag)) differ.push(t);
-    };
-    const checked = everyText(pieces, 6, visit);
-    for (const t of randomTexts(pieces, 20_000, 24)) visit(t);
-    for (const t of ["?apikey=abc&x=1", "?a=1;b=2#f", "??a=b", "?a&b=c", "?=", "?a=b=c&&d="])
-      visit(t);
-    expect(differ).toEqual([]);
-    expect(checked).toBe((6 ** 7 - 1) / 5);
-  }, 20_000);
-
   test("replacePrivateKeyBlocks", () => {
     const pieces = [
       "-----BEGIN ",
@@ -205,11 +191,7 @@ describe("each helper reads a long run a bounded number of times", () => {
   const N = 20_000;
   const PER_CHARACTER = 8;
   const fill = (unit: string): string => unit.repeat(Math.ceil(N / unit.length)).slice(0, N);
-  const same = (whole: string): string => whole;
   const cases: ReadonlyArray<readonly [string, (text: string) => unknown, string]> = [
-    ["a query that is a run of ?", (t) => replaceQueryPairs(t, same), "?".repeat(N)],
-    ["a query of names with no =", (t) => replaceQueryPairs(t, same), fill("?a")],
-    ["a query of pairs", (t) => replaceQueryPairs(t, same), fill("?a=b&")],
     [
       "private-key BEGIN lines with no END line",
       (t) => replacePrivateKeyBlocks(t, "[k]"),

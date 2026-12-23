@@ -58,6 +58,7 @@ export {
   isCredentialKey,
   maskCredentialTokens,
 } from "./redact";
+export { maskText } from "./mask-text";
 export { DELTA_090_KEYS, type OwnerKey } from "./owner-keys";
 export {
   type ProtectedBarChange,
