@@ -1135,7 +1135,7 @@ describe("crewhaus run", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("[sandbox] disabled");
     expect(result.stdout).toContain("will be denied");
-  }, 90_000); // starts the command line several times
+  }, 90_000); // starts the command line and a run; the limit is only a guard against a hang
 
   test("run does NOT print a sandbox diagnostic when no code-exec tools are declared", async () => {
     const result = await runCli(["run", HELLO_SPEC], {

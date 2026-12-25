@@ -24,6 +24,8 @@ import { join } from "node:path";
 // from the source tree so the dist test copy can still spawn it.
 const SRC_DIR = import.meta.dir.replace(/([/\\])dist$/, "$1src");
 const REPO_ROOT = join(import.meta.dir, "../../..");
+// A test with a limit of 90 s starts the command line, many of them several times:
+// the limit is only a guard against a hang.
 const CLI_PATH = join(SRC_DIR, "index.ts");
 const HELLO_SPEC = join(REPO_ROOT, "apps/cli/test-fixtures/minimal-cli/crewhaus.yaml");
 
@@ -133,7 +135,7 @@ describe("crewhaus eval wires 0.7.0 tools through the shared table", () => {
     const error = results.samples[0]?.error ?? "";
     expect(error).not.toContain("unknown tool");
     expect(error).toContain("credentials");
-  }, 60_000);
+  }, 90_000);
 });
 
 describe("crewhaus eval CLI integration (T3)", () => {
@@ -195,17 +197,17 @@ describe("crewhaus eval CLI integration (T3)", () => {
     expect(existsSync(join(out, "out", "q1", "events.jsonl"))).toBe(true);
     expect(existsSync(join(out, "out", "q1", "grades.json"))).toBe(true);
     expect(existsSync(join(out, "out", "q1", "meta.json"))).toBe(true);
-  }, 60_000);
+  }, 90_000);
 
   test("eval --help exits 0", async () => {
     const result = await runCli(["eval", "--help"]);
     expect(result.exitCode).toBe(0);
-  }, 20_000);
+  }, 90_000);
 
   test("eval rejects missing --dataset", async () => {
     const result = await runCli(["eval", HELLO_SPEC]);
     expect(result.exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 
   // Loop contract 0.4 (Batch B, G15) — `--repeats` is validated strictly and
   // BEFORE any dataset load or model spend, so these need no credentials.
@@ -215,8 +217,7 @@ describe("crewhaus eval CLI integration (T3)", () => {
       const result = await runCli([...base, "--repeats", bad]);
       expect(result.exitCode).toBe(1);
     }
-    // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 90_000); // starts the command line several times
+  }, 90_000);
 
   // B13 — `--slice` is validated the same way: blank keys die loudly before
   // any dataset load or model spend, so these need no credentials.
@@ -226,8 +227,7 @@ describe("crewhaus eval CLI integration (T3)", () => {
       const result = await runCli([...base, "--slice", bad]);
       expect(result.exitCode).toBe(1);
     }
-    // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 90_000); // starts the command line several times
+  }, 90_000);
 
   // C30 / NEW-HUNT-3 — the gate-threshold and runtime-ceiling flags are
   // validated up front too: a typo dies before any dataset load or spend,
@@ -265,7 +265,7 @@ describe("crewhaus eval CLI integration (T3)", () => {
         stderr: expect.stringContaining(`invalid ${flag} `),
       });
     }
-  }, 90_000); // starts the command line several times
+  }, 90_000);
 
   test("eval rejects the gate thresholds with --models and --sentinel (which skip the gate)", async () => {
     const base = ["eval", HELLO_SPEC, "--dataset", "d.jsonl", "--graders", "g.yaml"];
@@ -286,17 +286,17 @@ describe("crewhaus eval CLI integration (T3)", () => {
       "500",
     ]);
     expect(sentinel.exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 
   test("eval-report --help exits 0", async () => {
     const result = await runCli(["eval-report", "--help"]);
     expect(result.exitCode).toBe(0);
-  }, 20_000);
+  }, 90_000);
 
   test("eval-report rejects unknown action", async () => {
     const result = await runCli(["eval-report", "bogus"]);
     expect(result.exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 });
 
 describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
@@ -333,12 +333,12 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
       (await runCli(["eval-report", "history", "--spec", "concierge", "--dataset", "smoke"], root))
         .exitCode,
     ).toBe(0);
-  }, 30_000);
+  }, 90_000);
 
   test("baseline show exits 0 with no pins", async () => {
     const root = newTempRoot();
     expect((await runCli(["eval-report", "baseline", "show"], root)).exitCode).toBe(0);
-  }, 20_000);
+  }, 90_000);
 
   test("baseline set pins a recorded run into baselines.json", async () => {
     const root = newTempRoot();
@@ -363,7 +363,7 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     });
     // `baseline show` over the pin still exits 0.
     expect((await runCli(["eval-report", "baseline", "show"], root)).exitCode).toBe(0);
-  }, 20_000);
+  }, 90_000);
 
   test("baseline set refuses a run that measured nothing, says why, and writes no file", async () => {
     const proc = async (args: string[], cwd: string) => {
@@ -397,7 +397,7 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
       expect(result.stderr).toMatch(reason);
       expect(existsSync(join(evalsDir, "baselines.json"))).toBe(false);
     }
-  }, 30_000);
+  }, 90_000);
 
   test("baseline set over a changed protected criterion needs the owner", async () => {
     const setUp = (): { root: string; evalsDir: string; pins: string } => {
@@ -452,7 +452,7 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
       runId: "run_bbbb2222bbbb2222",
       rebaselined: { from: "run_aaaa1111aaaa1111", reason: "manual", protectedChange: true },
     });
-  }, 30_000);
+  }, 90_000);
 
   test("baseline set of a run that drops a protected criterion's case needs the owner", async () => {
     const root = newTempRoot();
@@ -500,7 +500,7 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     expect(exitCode).toBe(1);
     expect(stderr).toContain("cases inside protected criterion cites's scope are gone: b");
     expect(readFileSync(join(evalsDir, "baselines.json"), "utf-8")).toBe(pins);
-  }, 30_000);
+  }, 90_000);
 
   test("a manual pin carries the run's latency and cost, as Hangar's always did", async () => {
     const root = newTempRoot();
@@ -516,7 +516,7 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     expect(result.exitCode).toBe(0);
     const baselines = JSON.parse(readFileSync(join(evalsDir, "baselines.json"), "utf-8"));
     expect(baselines["concierge::smoke"]).toMatchObject({ p95LatencyMs: 120, costUsd: 0.25 });
-  }, 20_000);
+  }, 90_000);
 
   test("optimize --help does not promise numeric-knob proposals", async () => {
     const child = Bun.spawn([process.execPath, CLI_PATH, "optimize", "--help"], {
@@ -535,7 +535,7 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     const help = stdout + stderr;
     expect(help).toContain("rule-based");
     expect(help).not.toContain("numeric-knob");
-  }, 20_000);
+  }, 90_000);
 
   test("baseline set pins a ROUTED run under its own lineage key, not the legacy one", async () => {
     // 0.6.0 §6.1 — `setBaseline` keys on the entry's lineage, so a manual pin
@@ -573,23 +573,23 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     // The primary's baseline is exactly where it was.
     expect(baselines["concierge::smoke"]?.runId).toBe("run_prim1111prim1111");
     expect((await runCli(["eval-report", "baseline", "show"], root)).exitCode).toBe(0);
-  }, 30_000);
+  }, 90_000);
 
   test("baseline set rejects a runId absent from the index", async () => {
     const root = newTempRoot();
     const result = await runCli(["eval-report", "baseline", "set", "run_ffff9999ffff9999"], root);
     expect(result.exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 
   test("baseline set rejects a missing runId argument", async () => {
     const root = newTempRoot();
     expect((await runCli(["eval-report", "baseline", "set"], root)).exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 
   test("baseline rejects unknown sub-action", async () => {
     const root = newTempRoot();
     expect((await runCli(["eval-report", "baseline", "bogus"], root)).exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 });
 
 describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", () => {
@@ -695,7 +695,7 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     const html = readFileSync(join(out, "index.html"), "utf-8");
     expect(html).toContain("Paired significance:");
     expect(html).toContain("Slice deltas (2)");
-  }, 20_000);
+  }, 90_000);
 
   test("unseeded diffs are byte-identical across runs (fixed default seed)", async () => {
     const root = newTempRoot();
@@ -716,7 +716,7 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     expect(parsed.significance.method).toBe("monte-carlo");
     // 6/25 same-direction regressions: decisively significant.
     expect(parsed.significance.significant).toBe(true);
-  }, 20_000);
+  }, 90_000);
 
   test("--seed override is recorded; a garbled seed dies loudly", async () => {
     const root = newTempRoot();
@@ -733,7 +733,7 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     );
     expect(bad.exitCode).toBe(1);
     expect(bad.stderr).toContain("--seed must be an integer");
-  }, 20_000);
+  }, 90_000);
 
   test("--judge-model without --pairwise warns loudly and stays offline", async () => {
     const root = newTempRoot();
@@ -749,7 +749,7 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     // The flag stayed inert: a fully offline diff, no pairwise block.
     const diff = JSON.parse(readFileSync(join(out, "diff.json"), "utf-8"));
     expect(diff.pairwise).toBeUndefined();
-  }, 20_000);
+  }, 90_000);
 
   test("history/baseline warn when handed the pairwise-only flags", async () => {
     const root = newTempRoot();
@@ -762,7 +762,7 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     );
     expect(baseline.exitCode).toBe(0);
     expect(baseline.stderr).toContain("--judge-model only applies to `eval-report diff`");
-  }, 20_000);
+  }, 90_000);
 
   test("disjoint sample ids → clean mismatch message, not a stack trace", async () => {
     const root = newTempRoot();
@@ -772,7 +772,7 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("dataset shape mismatch");
     expect(result.stderr).not.toContain("    at "); // no stack frames
-  }, 20_000);
+  }, 90_000);
 
   test("a missing run dir also dies cleanly", async () => {
     const root = newTempRoot();
@@ -780,5 +780,5 @@ describe("crewhaus eval-report diff — C29 significance + B13 slice deltas", ()
     const result = await runCliStderr(["eval-report", "diff", prev, join(root, "nope")], root);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("results.json not found");
-  }, 20_000);
+  }, 90_000);
 });

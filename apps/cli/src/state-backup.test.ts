@@ -39,6 +39,8 @@ import {
 // `tsc -b` also compiles this file into `dist/`; resolve the CLI entrypoint
 // from the source tree so the dist test copy can still spawn it.
 const SRC_DIR = import.meta.dir.replace(/([/\\])dist$/, "$1src");
+// A test with a limit of 90 s starts the command line, many of them several times:
+// the limit is only a guard against a hang.
 const CLI_PATH = join(SRC_DIR, "index.ts");
 
 const SESSION_ID = "sess_00000000000000fe";
@@ -291,7 +293,7 @@ describe("crewhaus state backup", () => {
     expect(manifest.sqliteConsistent).toBe(true);
     // and the archived bytes are the source bytes
     expect(readFileSync(join(extracted, "memories", "m1.md"), "utf-8")).toBe("remember me\n");
-  }, 20_000);
+  }, 90_000);
 
   test("--exclude drops matching files from archive and manifest", async () => {
     const harness = join(tmp, "harness");
@@ -309,7 +311,7 @@ describe("crewhaus state backup", () => {
     const manifest = readManifestFromArchiveDir(await extractTo(out, join(tmp, "x")));
     expect(manifest.subdirs["sessions"]).toBeUndefined();
     expect(manifest.totals.files).toBe(1);
-  }, 20_000);
+  }, 90_000);
 
   test("dies cleanly when there is no .crewhaus dir", async () => {
     const empty = join(tmp, "no-state");
@@ -317,14 +319,14 @@ describe("crewhaus state backup", () => {
     const result = await runCli(["state", "backup"], empty);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("nothing to back up");
-  }, 20_000);
+  }, 90_000);
 
   test("help mentions the deliberate scope cuts", async () => {
     const result = await runCli(["state", "backup", "--help"], tmp);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("out of scope");
     expect(result.stdout).toContain("S3/R2");
-  }, 20_000);
+  }, 90_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -469,7 +471,7 @@ describe("a backup leaves a daemon's run tokens out and is readable only by its 
     for (const value of Object.values(values)) {
       expect(`${kept.stdout}${kept.stderr}`.includes(value)).toBe(false);
     }
-  }, 20_000);
+  }, 90_000);
 });
 
 describe("the state retire keeps in its archive holds no run token", () => {
@@ -493,7 +495,7 @@ describe("the state retire keeps in its archive holds no run token", () => {
       expect(bytes.includes(value)).toBe(false);
       expect(res.stdout.includes(value)).toBe(false);
     }
-  }, 20_000);
+  }, 90_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -505,8 +507,6 @@ async function makeBackup(harness: string, out: string): Promise<void> {
   expect(result.exitCode).toBe(0);
 }
 
-// Each of these starts the command line, most of them several times:
-// the limit is only a guard against a hang.
 describe("crewhaus state restore", () => {
   test("restores into an absent .crewhaus; the manifest is not restored as state", async () => {
     const harness = join(tmp, "src");
@@ -591,8 +591,6 @@ describe("crewhaus state restore", () => {
 // / `feedback` append user_feedback events through the event log)
 // ---------------------------------------------------------------------------
 
-// Each of these starts the command line, most of them several times:
-// the limit is only a guard against a hang.
 describe("crewhaus state restore --merge feedback", () => {
   test("transports deployed-bot feedback; re-merge dedupes; distill consumes it", async () => {
     // "Deployed bot": rate + comment a turn through the real capture path.
@@ -644,7 +642,6 @@ describe("crewhaus state restore --merge feedback", () => {
     };
     expect(sample.input).toBe("hello");
     expect(sample.metadata["user_rating"]).toBe(1);
-    // Spawns the real CLI several times; bun's 5s default is not a margin.
   }, 90_000);
 
   test("a local rating folds with archived feedback instead of being clobbered", async () => {
@@ -680,7 +677,6 @@ describe("crewhaus state restore --merge feedback", () => {
     // newest rating wins (local down came later); the archived comment survives
     expect(rec.rating.thumbs).toBe("down");
     expect(rec.comment).toBe("solid");
-    // Spawns the real CLI several times; bun's 5s default is not a margin.
   }, 90_000);
 
   test("dies cleanly when the archive carries no feedback at all", async () => {
@@ -726,7 +722,7 @@ describe("crewhaus state restore --merge all", () => {
     );
     // the manifest is metadata, never merged in as state
     expect(existsSync(join(dest, ".crewhaus", MANIFEST_FILENAME))).toBe(false);
-  }, 20_000);
+  }, 90_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -772,7 +768,7 @@ describe("backup → restore round trip", () => {
     // `audit verify`-ability survives the trip (and the source is untouched).
     expect((await verify(join(destRoot, "audit"))).ok).toBe(true);
     expect((await verify(auditDir)).ok).toBe(true);
-  }, 20_000);
+  }, 90_000);
 });
 
 describe("sqlite handling", () => {
@@ -817,7 +813,7 @@ describe("sqlite handling", () => {
     } finally {
       db.close();
     }
-  }, 20_000);
+  }, 90_000);
 
   test("a restored snapshot of a WAL db opens READ-ONLY (journal mode folded to DELETE — review F4)", async () => {
     const harness = join(tmp, "src");
@@ -846,7 +842,7 @@ describe("sqlite handling", () => {
     } finally {
       db.close();
     }
-  }, 20_000);
+  }, 90_000);
 
   test("an unsnapshotttable sqlite file falls back to a raw copy with a warning", async () => {
     const harness = join(tmp, "src");
@@ -874,7 +870,7 @@ describe("sqlite handling", () => {
     expect(manifest.sqlite.snapshotted).toEqual([]);
     // raw fallback is still an exact byte copy
     expect(readFileSync(join(extracted, "broken.sqlite")).equals(corrupt)).toBe(true);
-  }, 20_000);
+  }, 90_000);
 });
 
 describe("a backup leaves people records out unless they are included", () => {

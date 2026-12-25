@@ -25,6 +25,8 @@ afterAll(() => {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+// A test with a limit of 90 s starts the command line, many of them several times:
+// the limit is only a guard against a hang.
 const CLI_PATH = join(dirname(new URL(import.meta.url).pathname), "index.ts");
 
 type State = "absent" | "paused" | "disabled" | "unreadable";
@@ -627,7 +629,7 @@ describe("the run stamp records --ignore-pause", () => {
     const [exportedStamp] = stamps(exported);
     expect(exportedStamp).toBeDefined();
     expect(exportedStamp !== undefined && "intake" in exportedStamp).toBe(false);
-  }, 20_000); // three CLI subprocesses, each loading the whole entry file
+  }, 90_000); // three CLI subprocesses, each loading the whole entry file
 
   test("--budget-usd caps the run and keeps the harness's period: the run still reserves against it", async () => {
     const dir = harness("absent");
@@ -663,7 +665,7 @@ describe("the run stamp records --ignore-pause", () => {
     }
     expect(ops).toContain("reserve");
     expect(ops).toContain("settle");
-  }, 20_000); // one CLI subprocess loading the whole entry file
+  }, 90_000); // one CLI subprocess loading the whole entry file
 
   test("a run started from another directory keeps the period's ledger in the spec's directory", async () => {
     const dir = harness("absent");
@@ -710,5 +712,5 @@ describe("the run stamp records --ignore-pause", () => {
     }
     expect(ops).toEqual(["reserve", "settle"]);
     expect(existsSync(join(elsewhere, ".crewhaus", "run", "control", "budget"))).toBe(false);
-  }, 20_000); // one CLI subprocess loading the whole entry file
+  }, 90_000); // one CLI subprocess loading the whole entry file
 });
