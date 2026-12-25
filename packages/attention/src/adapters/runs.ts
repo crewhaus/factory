@@ -18,7 +18,12 @@
  * A row is a run only when its id is one the ledger's writers mint and its time is one;
  * a failure class or a spec hash outside its grammar is left out.
  */
-import { CANONICAL_RUN_ID_RE, SESSION_ID_RE, isId } from "@crewhaus/control-contract";
+import {
+  CANONICAL_RUN_ID_RE,
+  EXECUTION_RUN_ID_RE,
+  SESSION_ID_RE,
+  isId,
+} from "@crewhaus/control-contract";
 import { CHUNK_BYTES } from "@crewhaus/control-records";
 import { NON_FAILURE_CLASSES, clusterFailures } from "@crewhaus/harness-advice/failure-clusters";
 import { containedSessionRoot } from "@crewhaus/session-store";
@@ -77,6 +82,8 @@ export function foldRunLine(
   const deployment = str(record["deployment"]) ?? str(record["deploymentId"]) ?? before?.deployment;
   const specHash = matching(record["specHash"], SPEC_HASH_RE) ?? before?.specHash;
   const failureClass = matching(record["failureClass"], FAILURE_CLASS_RE);
+  // The row a run writes when it ends names no execution: the first one that did counts.
+  const execution = matching(record["execution"], EXECUTION_RUN_ID_RE) ?? before?.execution;
   const next: RunFact = {
     id,
     state: runState,
@@ -85,6 +92,7 @@ export function foldRunLine(
     ...(session !== undefined && SESSION_ID_RE.test(session) ? { session } : {}),
     ...(deployment !== undefined && isId("dep", deployment) ? { deployment } : {}),
     ...(specHash !== undefined ? { specHash } : {}),
+    ...(execution !== undefined ? { execution } : {}),
   };
   if (before === undefined) {
     const ids = Object.keys(state.runs);
@@ -99,14 +107,16 @@ export function foldRunLine(
 
 /** A kept fact held to the grammars a fresh read holds it to, or `undefined`. */
 export function closedRunFact(fact: RunFact): RunFact | undefined {
-  const { failureClass: cls, specHash: hash, ...rest } = fact;
+  const { failureClass: cls, specHash: hash, execution: ran, ...rest } = fact;
   if (!CANONICAL_RUN_ID_RE.test(fact.id) || timeOf(fact.at) === undefined) return undefined;
   const failureClass = matching(cls, FAILURE_CLASS_RE);
   const specHash = matching(hash, SPEC_HASH_RE);
+  const execution = matching(ran, EXECUTION_RUN_ID_RE);
   return {
     ...rest,
     ...(failureClass !== undefined ? { failureClass } : {}),
     ...(specHash !== undefined ? { specHash } : {}),
+    ...(execution !== undefined ? { execution } : {}),
   };
 }
 
@@ -256,7 +266,13 @@ export function runGroups(model: AttentionModel, facts: CauseFacts): GroupDraft[
     if (row.state !== "failed") continue;
     const cause = causeOf(row, facts);
     const group = byCause.get(cause.id) ?? { cause, runs: [] };
-    group.runs.push({ id: row.id, at: row.at, harness: facts.harness });
+    group.runs.push({
+      id: row.id,
+      at: row.at,
+      harness: facts.harness,
+      ...(row.failureClass !== undefined ? { failureClass: row.failureClass } : {}),
+      ...(row.execution !== undefined ? { execution: row.execution } : {}),
+    });
     byCause.set(cause.id, group);
   }
   const out: GroupDraft[] = [];
@@ -269,12 +285,16 @@ export function runGroups(model: AttentionModel, facts: CauseFacts): GroupDraft[
       (run) => newestSuccess === undefined || (msOf(run.at) ?? 0) > newestSuccess,
     );
     const cleared = after.length === 0 && newestSuccess !== undefined && newest !== undefined;
+    const shown = cleared ? kept : after;
+    const listed = new Set(shown);
+    const earlier = runs.filter((run) => !listed.has(run));
     const draft: GroupDraft = {
       kind: cause.itemKind,
       cause: { id: cause.id, kind: cause.kind, label: cause.label },
       params: cause.params,
       titleTemplate: cause.titleTemplate,
-      runs: cleared ? kept : after,
+      runs: shown,
+      ...(earlier.length > 0 ? { earlier } : {}),
       ...(cleared ? { clearedAt: new Date(newestSuccess as number).toISOString() } : {}),
       ...(model.failures.unreadable === true &&
       (cause.kind === "failure-class" || cause.kind === "message")

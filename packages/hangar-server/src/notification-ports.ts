@@ -935,7 +935,11 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
       ...(rule?.mutedGroups ?? []),
       ...(record?.mutedGroups ?? []),
     ]);
-    return !groupsOf(harnesses).some((g) => muted.has(g));
+    const mutedIn = (ids: readonly string[]) => groupsOf(ids).some((g) => muted.has(g));
+    // As it was planned: a condition of several harnesses goes unless each of them is muted.
+    return line.reason === "signal" && harnesses.length > 0
+      ? !harnesses.every((h) => mutedIn([h]))
+      : !mutedIn(harnesses);
   };
 
   const inApp = (person: NotifiedPerson, reader: NoticeReader): ShownList => {

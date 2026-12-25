@@ -14,7 +14,8 @@
  *    escalation time, to a person who holds the class it escalates to), `urgent` (a
  *    producer's immediate item, to a person who may decide in that harness), `signal` (a
  *    rule kind, under its rule) and the daily `digest`. One notice per item per person: the
- *    strongest reason. `assigned`, `escalated` and `urgent` always go (in Home, and to the
+ *    strongest reason. Runs that fail for one cause are one `signal`, their group's
+ *    (`failed-runs.ts`). `assigned`, `escalated` and `urgent` always go (in Home, and to the
  *    person's own sinks), whatever a rule or a group mute says.
  * 3. A closed item, one put off, and one the person hid from themselves until a later time,
  *    are not told.
@@ -35,6 +36,7 @@ import { groupAcross } from "../groups";
 import { msOf } from "../items";
 import { currentFor, hiddenNow, idOfItem, overlaidGroup } from "../overlays";
 import type { Drafted, HarnessAttention } from "../types";
+import { causeKinds, groupedExits, justEnded } from "./failed-runs";
 import {
   type HarnessSignal,
   KIND_LABELS,
@@ -519,10 +521,64 @@ export function planNotices(input: PlanInput): Plan {
     rule: e.kind,
   });
 
-  const events = deriveEvents(input.signals);
-  const conditions = events.flatMap(({ stateKey, count }) =>
-    stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
+  // A run some group holds is told with the group, or not at all. One that ended just now may
+  // still find its group: a later tick decides.
+  const grouped = groupedExits(input.attention);
+  const events = deriveEvents(input.signals).filter(
+    (e) => e.exit === undefined || !(grouped(e) || justEnded(e, now)),
   );
+
+  /** The causes failed runs share, over every harness: the items that are open for Home. */
+  const kindsOf = (item: AttentionItem) => causeKinds(item, harnessesOfItem(item), attentionById);
+  const everyHarness = input.attention.map((a) => a.harness);
+  const causes = new Set(
+    draftedOver(everyHarness)
+      .filter(({ item }) => OPEN_STATES.has(item.state) && kindsOf(item).length > 0)
+      .map(({ item }) => idOfItem(item)),
+  );
+  const causeCandidate = (d: Drafted, kind: NotificationKind): Candidate => {
+    // Its runs are not in the key, so one more failure is no other notice.
+    const { evidenceRev: _runs, ...candidate } = itemCandidate(d, "signal");
+    return { ...candidate, ...keyOfState(candidate.ref), kind, rule: kind };
+  };
+  /** A cause is muted where every harness it names is: any other one is still told of. */
+  const allMuted = (harnesses: readonly string[], muted: ReadonlySet<string>): boolean =>
+    harnesses.every((h) => groupsOf([h]).some((g) => muted.has(g)));
+
+  /**
+   * Tell `r` of a cause while it holds for Home: one notice, under the first of its kinds
+   * whose rule is on and does not mute it for them.
+   */
+  const tellCause = (
+    r: PlanRecipient,
+    record: MemberRecord | undefined,
+    d: Drafted,
+    quiet: Quiet,
+  ): void => {
+    const harnesses = harnessesOfItem(d.item);
+    const kinds = kindsOf(d.item);
+    const newest = kinds[0];
+    if (newest === undefined || !causes.has(idOfItem(d.item))) return;
+    if (choiceFor(record, harnesses) !== "all") {
+      suppress(r.id, causeCandidate(d, newest), "harness-off");
+      return;
+    }
+    for (const kind of kinds) {
+      const rule = effectiveRule(home, kind, r, record);
+      if (!rule.enabled || allMuted(harnesses, rule.muted)) continue;
+      emit(r, causeCandidate(d, kind), rule.sinks, quiet, false);
+      return;
+    }
+    const { enabled } = effectiveRule(home, newest, r, record);
+    suppress(r.id, causeCandidate(d, newest), enabled ? "group-muted" : "rule-off");
+  };
+
+  const conditions = [
+    ...events.flatMap(({ stateKey, count }) =>
+      stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
+    ),
+    ...[...causes].map((key) => ({ key })),
+  ];
 
   // ---- each person ----
   for (const r of input.recipients) {
@@ -566,7 +622,10 @@ export function planNotices(input: PlanInput): Plan {
         reasons.push("decision");
       }
       const reason = reasons.sort((a, b) => (REASON_RANK[a] ?? 9) - (REASON_RANK[b] ?? 9))[0];
-      if (reason === undefined) continue;
+      if (reason === undefined) {
+        tellCause(r, record, d, quiet);
+        continue;
+      }
       const candidate = itemCandidate(d, reason);
       const choice = choiceFor(record, harnesses);
       // A harness turned off is off for every reason; one kept for the summary still
@@ -653,13 +712,22 @@ export function planNotices(input: PlanInput): Plan {
   const webhookOn = (kind: NotificationKind) =>
     homeRule(kind)?.enabled === true && (homeRule(kind)?.sinks ?? []).includes("webhook");
   const homeMember = { id: HOME_MEMBER };
+  const homes = openOf(draftedOver(everyHarness).filter(without(() => false)));
   if (webhookOn("approval-parked")) {
-    const drafted = draftedOver(input.attention.map((a) => a.harness)).filter(without(() => false));
-    for (const d of openOf(drafted)) {
+    for (const d of homes) {
       if (d.item.band !== "decide") continue;
       const candidate = itemCandidate(d, "decision");
       if (homeMuted("approval-parked", candidate.groups)) continue;
       emit(homeMember, candidate, ["webhook"], homeQuiet, false);
+    }
+  }
+  for (const d of homes) {
+    const harnesses = harnessesOfItem(d.item);
+    const kind = kindsOf(d.item).find(
+      (k) => webhookOn(k) && !harnesses.every((h) => homeMuted(k, groupsOf([h]))),
+    );
+    if (kind !== undefined) {
+      emit(homeMember, causeCandidate(d, kind), ["webhook"], homeQuiet, false);
     }
   }
   for (const e of events) {

@@ -15,7 +15,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintRunId } from "@crewhaus/control-contract";
+import { append, runsLedger } from "@crewhaus/control-records";
 import { EXIT_CODES } from "@crewhaus/errors";
+import { appendRunLedger, newRunId, patchRunLedger } from "@crewhaus/harness-supervisor";
 import { makeFixtureHarness } from "./fixture";
 import {
   DEFAULT_QUIET_HOURS,
@@ -510,6 +513,66 @@ describe("GET/PUT /api/notifications", () => {
       const cleared = await t.api("/api/notifications/clear", { method: "POST" });
       expect(cleared.body["badge"]).toBe(0);
       expect(((await t.api("/api/notifications")).body["inApp"] as unknown[]).length).toBe(0);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("a supervised run that failed is one entry: its exit and its own ledger's row are one cause", async () => {
+    // Both ledgers as their writers leave them: the supervisor's names the execution it
+    // started, the harness's gives the run its own id and names that execution once.
+    const now = Date.now();
+    const at = (ago: number): string => new Date(now - ago).toISOString();
+    const t = bootTestServer({ now: () => now });
+    try {
+      const dir = join(t.harnessesRoot, "failed");
+      makeFixtureHarness(dir, { specName: "failed" });
+      const failRun = (ago: number): string => {
+        const execution = newRunId();
+        appendRunLedger(dir, {
+          runId: execution,
+          kind: "daemon",
+          argv: ["bun", "daemon.ts"],
+          startedAt: at(ago + 60_000),
+          logFile: `logs/${execution}.log`,
+        });
+        patchRunLedger(dir, { runId: execution, endedAt: at(ago), exitCode: EXIT_CODES.auth });
+        const id = mintRunId({ now: now - ago - 60_000 });
+        for (const row of [
+          { state: "running", at: at(ago + 60_000), execution },
+          { state: "failed", at: at(ago), failureClass: "auth" },
+        ]) {
+          const written = append(runsLedger(dir), { id, trigger: { kind: "daemon" }, ...row });
+          if (!written.ok) throw new Error(written.reason);
+        }
+        return execution;
+      };
+      const executions = [failRun(60_000), failRun(180_000)];
+      const added = await t.api("/api/harnesses", {
+        method: "POST",
+        body: JSON.stringify({ dir }),
+      });
+      const harness = (added.body["entry"] as { id: string }).id;
+      const put = await t.api("/api/notifications", {
+        method: "PUT",
+        body: JSON.stringify({ rules: [{ kind: "exit-30", enabled: true, sinks: ["in-app"] }] }),
+      });
+      expect(put.status).toBe(200);
+      await t.server.scheduler.tick();
+      const inApp = (await t.api("/api/notifications")).body["inApp"] as Array<{
+        kind: string;
+        ref: string;
+      }>;
+      expect(inApp.map((d) => d.kind)).toEqual(["exit-30"]);
+      expect(inApp[0]?.ref).toMatch(/^att_[0-9a-z]{26}$/);
+      // Both exits are there to be told, under ids that are in neither of the runs' rows' own.
+      const runs = (await t.api(`/api/h/${harness}/runs`)).body["runs"] as Array<{
+        runId: string;
+        exitCode: number;
+      }>;
+      expect(runs.map((r) => [r.runId, r.exitCode]).sort()).toEqual(
+        executions.map((id) => [id, EXIT_CODES.auth]).sort(),
+      );
     } finally {
       await t.stop();
     }

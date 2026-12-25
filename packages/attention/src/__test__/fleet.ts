@@ -140,6 +140,9 @@ export function run(
     readonly state: "succeeded" | "failed";
     readonly failureClass?: string;
     readonly session?: string;
+    readonly deployment?: string;
+    /** The execution that ran it (`run_` and 16 hex): only the row a run starts with names it. */
+    readonly execution?: string;
   },
 ): string {
   const id = mintRunId({ now: opts.at });
@@ -152,6 +155,8 @@ export function run(
     at: iso(opts.at - 1000),
     trigger,
     session,
+    ...(opts.deployment !== undefined ? { deployment: opts.deployment } : {}),
+    ...(opts.execution !== undefined ? { execution: opts.execution } : {}),
   });
   if (!started.ok) throw new Error(started.reason);
   const ended = append(ledger, {

@@ -32,6 +32,7 @@
  * lines alone. A person sends at most one test notice a minute on each sink, and
  * {@link TESTS_PER_DAY} a day.
  */
+import { ATTENTION_ID_RE } from "@crewhaus/control-contract";
 import {
   append,
   expireClaim,
@@ -667,7 +668,10 @@ export async function runNotificationsTick(
     }
   }
   await state.sender.offer(jobs, ports.budgetMs ?? SEND_BUDGET_MS);
-  await memory.forget(plan, () => false);
+  // A cause is judged over every harness: while one could not be read, none has ended.
+  const read = new Set(input.attention.map((a) => a.harness));
+  const partial = input.harnesses.some((h) => !read.has(h.id));
+  await memory.forget(plan, (key) => partial && ATTENTION_ID_RE.test(key));
   await expireOld(ports, state, now);
   const { sent, failed, skipped } = state.tally;
   state.tally = noTally();

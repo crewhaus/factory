@@ -2,7 +2,7 @@
  * The tick over a real delivery ledger: a notice is claimed before it is sent and kept as
  * sent after, so a restart, a second tick and a second process find it done; a new evidence
  * revision is a new notice; a group is one notice per person, naming the harnesses they may
- * read; each time a condition holds is told under an id of its own, which a retry keeps, and
+ * read, and so are the runs that fail for one cause; each time a condition holds is told under an id of its own, which a retry keeps, and
  * a counted one again only when its count rises; a sink that fails is tried three times and
  * no more; a sink that cannot carry it claims nothing; a receiver that
  * never answers holds up its own lane and nothing else, and a busy harness only its own
@@ -509,6 +509,139 @@ describe("each time a condition holds", () => {
       await runNotificationsTick(ports, state, NOW + 2 * MIN);
       expect(kinds()).toEqual(new Set(["try", "sent"]));
     });
+  });
+});
+
+describe("runs that fail for one cause", () => {
+  const HOOK = "https://hooks.example.test/home";
+  type Exit = HarnessSignal["recentExits"][number];
+
+  /** Home over harnesses that fail for one credential each, told in its list and its webhook. */
+  function failing(names: readonly string[]) {
+    const root = rootDir();
+    const hangar = hangarIn(root);
+    const dirs = names.map((name) => harnessDir(root, name));
+    for (const dir of dirs) writeFileSync(join(dir, ".env"), "ANTHROPIC_API_KEY=x\n");
+    const exits = new Map<string, Exit[]>(dirs.map((dir) => [dir, []]));
+    let executions = 0;
+    let unread: string | undefined;
+    const { senders, recorded } = recordingSenders();
+    const ports = portsOf(
+      hangar,
+      (now) =>
+        tickInput({
+          home: home({
+            rules: ruleOn("exit-30", ["in-app", "webhook"], allOff),
+            webhookUrl: HOOK,
+          }),
+          recipients: [person(PRN.owner, "owner")],
+          attention: foldAll(dirs, now).filter((_, i) => dirs[i] !== unread),
+          harnesses: harnessesOf(dirs.length),
+          signals: dirs.map((dir, i) =>
+            signal({ harnessId: H[i] as string, recentExits: exits.get(dir) ?? [] }),
+          ),
+          webhook: { url: HOOK },
+        }),
+      senders,
+    );
+    return {
+      hangar,
+      dirs,
+      ports,
+      exits,
+      fail: (dir: string, at: number) => {
+        const execution = `run_${(++executions).toString(16).padStart(16, "0")}`;
+        run(dir, { at, state: "failed", failureClass: "auth", execution });
+        exits.get(dir)?.push({ runId: execution, exitCode: 30, endedAt: iso(at) });
+      },
+      unreadable: (dir: string | undefined) => {
+        unread = dir;
+      },
+      posts: () => recorded.webhook.map((r) => r.headers["webhook-id"] as string),
+      refs: () => deliveredTo(hangar, PRN.owner).lines.map((l) => l.ref),
+    };
+  }
+
+  test("are one post and one line however many fail, and the next outage is another", async () => {
+    const { hangar, dirs, ports, exits, fail, posts, refs } = failing(["a"]);
+    const dir = dirs[0] as string;
+    for (let n = 10; n > 0; n--) fail(dir, NOW - n * MIN);
+    const group = itemsOf(dirs, NOW).find((i) => i.kind === "credential");
+    expect(group?.affected.count).toBe(10);
+    const att = group?.ref.split("/").pop() as string;
+    const state = createTickState();
+    expect(await runNotificationsTick(ports, state, NOW)).toMatchObject({ planned: 2, sent: 2 });
+    expect([posts().length, refs()]).toEqual([1, [att]]);
+
+    // An eleventh failure, a restart and a quiet minute tell nothing more.
+    fail(dir, NOW + MIN);
+    for (const [i, s] of [state, createTickState(), state].entries()) {
+      expect((await runNotificationsTick(ports, s, NOW + (i + 2) * MIN)).sent).toBe(0);
+    }
+    expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toHaveLength(1);
+
+    // A success clears it. The next failure is told, with every old exit still in the signals.
+    run(dir, { at: NOW + 10 * MIN, state: "succeeded" });
+    expect((await runNotificationsTick(ports, state, NOW + 11 * MIN)).planned).toBe(0);
+    expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toEqual([]);
+    fail(dir, NOW + 12 * MIN);
+    expect(exits.get(dir)).toHaveLength(12);
+    expect((await runNotificationsTick(ports, state, NOW + 13 * MIN)).sent).toBe(2);
+    expect((await runNotificationsTick(ports, createTickState(), NOW + 14 * MIN)).sent).toBe(0);
+    expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
+    expect(refs()).toEqual([att, att]);
+  });
+
+  test("two causes are two notices, each over on its own", async () => {
+    const { dirs, ports, fail, posts, refs } = failing(["a", "b"]);
+    const [a, b] = dirs as [string, string];
+    for (const dir of dirs) fail(dir, NOW - 5 * MIN);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    expect([posts().length, new Set(refs()).size]).toEqual([2, 2]);
+    run(a, { at: NOW + MIN, state: "succeeded" });
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    for (const dir of [a, b]) fail(dir, NOW + 3 * MIN);
+    await runNotificationsTick(ports, state, NOW + 4 * MIN);
+    // Only the one that had cleared is told again.
+    expect([posts().length, new Set(posts()).size]).toEqual([3, 3]);
+  });
+
+  test("a harness that could not be read once does not look like one that recovered", async () => {
+    const { hangar, dirs, ports, exits, fail, unreadable, posts } = failing(["a", "b"]);
+    const [a, b] = dirs as [string, string];
+    fail(b, NOW - 5 * MIN);
+    // Its exits are out of view, so only its group could tell of it.
+    exits.set(b, []);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    expect(posts()).toHaveLength(1);
+    const claims = claimsOf(hangar);
+    unreadable(b);
+    await runNotificationsTick(ports, state, NOW + MIN);
+    expect(claimsOf(hangar)).toEqual(claims);
+    // Another harness's failure is told meanwhile, on its own cause.
+    fail(a, NOW + MIN);
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    expect(posts()).toHaveLength(2);
+    unreadable(undefined);
+    await runNotificationsTick(ports, state, NOW + 3 * MIN);
+    expect(posts()).toHaveLength(2);
+    // Read again and recovered, it is over.
+    for (const dir of dirs) run(dir, { at: NOW + 4 * MIN, state: "succeeded" });
+    await runNotificationsTick(ports, state, NOW + 5 * MIN);
+    expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toEqual([]);
+  });
+
+  test("an exit just now waits for its group, and goes alone a minute later when none came", async () => {
+    const { dirs, ports, exits, posts, refs } = failing(["a"]);
+    const alone = "run_00000000000000ff";
+    exits.set(dirs[0] as string, [{ runId: alone, exitCode: 30, endedAt: iso(NOW - 10_000) }]);
+    const state = createTickState();
+    expect(await runNotificationsTick(ports, state, NOW)).toMatchObject({ planned: 0, sent: 0 });
+    await runNotificationsTick(ports, state, NOW + MIN);
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    expect([posts().length, refs()]).toEqual([1, [alone]]);
   });
 });
 

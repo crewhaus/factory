@@ -3,7 +3,8 @@
  * people is asked about with the one rule a request is answered by; a sink whose secret
  * cannot be read claims and sends nothing until it can; a waiting notice goes only as Home's
  * records and settings are when its own send starts; a harness is named by its registry slug
- * or its id; a removed member's preferences are deleted and nothing more is kept for them;
+ * or its id; a cause several harnesses fail for stays in a person's list while one of them is
+ * not muted; a removed member's preferences are deleted and nothing more is kept for them;
  * and a stopping Home starts no send.
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -45,8 +46,8 @@ import {
   runNotificationsTick,
   writeMemberRecord,
 } from "@crewhaus/attention/notifications";
-import { mintId } from "@crewhaus/control-contract";
-import { listClaims, readPage } from "@crewhaus/control-records";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
+import { append, listClaims, readPage, runsLedger } from "@crewhaus/control-records";
 import { standardSignature } from "@crewhaus/tool-notify/sign";
 import { type Caller, requestAccessFor } from "./access";
 import { makeFixtureHarness } from "./fixture";
@@ -451,6 +452,54 @@ describe("a harness's name in what Home tells", () => {
         .entries.map((d) => d.specName)
         .sort(),
     ).toEqual([...names].sort());
+  });
+});
+
+describe("a cause two harnesses fail for", () => {
+  test("stays in a person's list, as it was told, until both are muted", async () => {
+    const root = scratch();
+    const at = scratch();
+    writeFileSync(join(at, "shared.env"), "ANTHROPIC_API_KEY=x\n");
+    const harnesses = ["one", "two"].map((name, i) => {
+      const dir = makeFixtureHarness(join(at, name), { specName: name });
+      writeFileSync(
+        join(dir, ".crewhaus", "settings.json"),
+        JSON.stringify({ manager: { envFiles: ["../shared.env"] } }),
+      );
+      const id = mintRunId({ now: NOW - 5 * MIN });
+      for (const row of [
+        { state: "running", at: new Date(NOW - 6 * MIN).toISOString() },
+        { state: "failed", at: new Date(NOW - 5 * MIN).toISOString(), failureClass: "auth" },
+      ]) {
+        const written = append(runsLedger(dir), { id, trigger: { kind: "api" }, ...row });
+        if (!written.ok) throw new Error(written.reason);
+      }
+      return { id: `hrn_00000000000000a${i + 1}`, dir, specName: name, slug: name, groups: [name] };
+    });
+    let mutedGroups: string[] = ["one"];
+    const { svc, posts } = serviceOver(root, {
+      harnesses: () => harnesses,
+      signals: () => [],
+      attentionOf: (h, now) => harnessAttentionOf(root, h, h.dir, now, false),
+      settings: () => ({
+        ...HOME,
+        mutedGroups,
+        rules: DEFAULT_RULES.map((r) =>
+          r.kind === "exit-30" ? { ...r, enabled: true, sinks: ["in-app", "webhook"] } : r,
+        ),
+      }),
+    });
+    await runNotificationsTick(svc.ports, svc.state, NOW);
+    expect(posts).toHaveLength(1);
+    const owner: NotifiedPerson = { member: "owner", owner: true, manages: true };
+    const list = () =>
+      svc.inApp(owner, { canRead: () => true, seesPeople: () => true }).entries.map((d) => d.label);
+    const told = ["one and 1 more: a run exited 30 (provider rejected the credentials)"];
+    expect(list()).toEqual(told);
+    mutedGroups = ["one", "two"];
+    expect(list()).toEqual([]);
+    mutedGroups = [];
+    expect(list()).toEqual(told);
   });
 });
 

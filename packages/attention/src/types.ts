@@ -185,6 +185,8 @@ export type RunFact = {
   readonly session?: string;
   readonly deployment?: string;
   readonly specHash?: string;
+  /** The execution that ran it, as the row it started with names it: `run_` and 16 hex. */
+  readonly execution?: string;
 };
 
 /** Which failure-message cluster a session's failure of one class fell in. */
@@ -231,8 +233,17 @@ export const RUNS_KEPT = 2_000;
 // One harness's answer
 // ---------------------------------------------------------------------------
 
-/** Where an item's runs came from, with their times, before groups are merged. */
-export type GroupRun = { readonly id: string; readonly at: string; readonly harness: string };
+/**
+ * Where an item's runs came from, with their times, before groups are merged. How each failed
+ * and the execution that ran it are for the delivery planner, and are not served.
+ */
+export type GroupRun = {
+  readonly id: string;
+  readonly at: string;
+  readonly harness: string;
+  readonly failureClass?: string;
+  readonly execution?: string;
+};
 
 /** Runs failing for one cause, before the groups of several harnesses are merged. */
 export type GroupDraft = {
@@ -242,6 +253,13 @@ export type GroupDraft = {
   readonly params: Readonly<Record<string, string | number>>;
   readonly titleTemplate: string;
   readonly runs: readonly GroupRun[];
+  /**
+   * Runs of this cause that `runs` leaves out, such as those that failed before the newest
+   * success. The delivery planner alone reads them: no item names or counts them.
+   */
+  readonly earlier?: readonly GroupRun[];
+  /** The group is about people: only a reader who may see such items hears of it. */
+  readonly sensitivity?: "people";
   /** The newest success after these failures, when one cleared them. */
   readonly clearedAt?: string;
   /** An item this one replaced (a newer spec failing the same way). */

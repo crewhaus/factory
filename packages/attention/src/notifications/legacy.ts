@@ -215,6 +215,11 @@ export type NotificationEvent = {
    * the reader, which uses the harness id.
    */
   readonly ref: string | null;
+  /**
+   * The run whose exit it is, to find the group that holds it. The id can be any text: it
+   * goes into no notice, row, claim or label.
+   */
+  readonly exit?: { readonly runId: string; readonly endedAt: string | null };
 };
 
 /** Exit codes that are their own kind. */
@@ -222,6 +227,13 @@ const NOTIFIED_EXITS: Readonly<Record<number, NotificationKind>> = {
   30: "exit-30",
   31: "exit-31",
   33: "exit-33",
+};
+
+/** The same kinds by the failure class a run's own ledger row gives. */
+export const FAILURE_KINDS: Readonly<Record<string, NotificationKind>> = {
+  auth: "exit-30",
+  billing: "exit-31",
+  crewhaus_budget: "exit-33",
 };
 
 /**
@@ -263,6 +275,7 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
     label: string,
     ref: string | null,
     counted?: { readonly state: string; readonly count: number },
+    exit?: NotificationEvent["exit"],
   ): void => {
     const key = `${kind}:${s.harnessId}:${keySuffix}`;
     events.push({
@@ -278,6 +291,7 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
           : {}),
       label,
       ref,
+      ...(exit !== undefined ? { exit } : {}),
     });
   };
 
@@ -292,6 +306,8 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
         known ? exit.runId : digestOf(exit.runId),
         `${s.specName}: run exited ${exit.exitCode}`,
         known ? exit.runId : s.harnessId,
+        undefined,
+        { runId: exit.runId, endedAt: exit.endedAt },
       );
     }
     if (s.evalHealthy === false) {

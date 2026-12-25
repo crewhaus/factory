@@ -2,11 +2,13 @@
  * The delivery planner over real harness records: who is told about a request their class
  * can decide, an assignee, a snooze and a deferral, an escalation, quiet hours across a
  * daylight-saving change, the daily summary in a person's own time zone, what a notice names
- * a run and a harness by, and who hears of an item about people. `now` is an argument
- * throughout: no clock is read.
+ * a run and a harness by, failed runs told by the cause they share, and who hears of an item
+ * about people. `now` is an argument throughout: no clock is read.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { type AttentionItem, mintRunId } from "@crewhaus/control-contract";
+import { symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { type AttentionItem, mintId, mintRunId } from "@crewhaus/control-contract";
 import { DAY, HOUR, MIN, NOW, harnessDir, iso, run, tempRoot } from "../__test__/fleet";
 import {
   ALL_REACH,
@@ -495,6 +497,325 @@ test("a slug that is no text names its harness by id, and the others are told as
     });
     expect(p.notices.map((n) => n.slug)).toEqual([H[0], "harness-b"]);
   }
+});
+
+describe("failed runs that share a cause", () => {
+  const HOOK = "https://hooks.example.test/home";
+  const owner = person(PRN.owner, "owner");
+  const EXIT = { auth: 30, billing: 31, crewhaus_budget: 33 } as const;
+  type Failure = keyof typeof EXIT;
+  let executions = 0;
+  const execution = (): string => `run_${(++executions).toString(16).padStart(16, "0")}`;
+
+  /** Harnesses whose env chains are one shared file, so that they share a credential's cause. */
+  function sharing(n: number): string[] {
+    const t = tempRoot();
+    cleanups.push(t.cleanup);
+    const shared = join(t.root, "shared.env");
+    writeFileSync(shared, "ANTHROPIC_API_KEY=x\n");
+    return ["a", "b", "c"].slice(0, n).map((name) => {
+      const dir = harnessDir(t.root, name);
+      symlinkSync(shared, join(dir, ".env"));
+      return dir;
+    });
+  }
+
+  type Exit = HarnessSignal["recentExits"][number];
+  /** A run that failed as both ledgers say it: the exit names its execution, never its own id. */
+  function fail(
+    dir: string,
+    cls: Failure,
+    at: number,
+    more: { readonly deployment?: string } = {},
+  ): Exit {
+    const id = execution();
+    const runId = run(dir, { at, state: "failed", failureClass: cls, execution: id, ...more });
+    expect(runId).not.toBe(id);
+    return { runId: id, exitCode: EXIT[cls], endedAt: iso(at) };
+  }
+
+  /** Home's rules for these kinds in its own list, and on its webhook. */
+  const ruled = (kinds: ReadonlyArray<"exit-30" | "exit-31" | "exit-33">, muted: string[] = []) =>
+    home({
+      rules: kinds.reduce((all, kind) => ruleOn(kind, ["in-app", "webhook"], all), allOff),
+      webhookUrl: HOOK,
+      mutedGroups: muted,
+    });
+  const signalsOf = (exits: ReadonlyArray<readonly Exit[]>): HarnessSignal[] =>
+    exits.map((recentExits, i) => signal({ harnessId: H[i] as string, recentExits }));
+  const rows = (p: ReturnType<typeof plan>, member: string) =>
+    p.notices
+      .filter((n) => n.member === member)
+      .map((n) => [n.reason, n.kind, n.sink, n.ref, n.harnesses ?? n.harness]);
+  /** The one group these harnesses' failed runs fold into. */
+  const groupOf = (dirs: readonly string[], kind = "credential"): AttentionItem => {
+    const groups = itemsOf(dirs, NOW).filter((i) => i.kind === kind);
+    expect(groups).toHaveLength(1);
+    return groups[0] as AttentionItem;
+  };
+  const idOf = (item: AttentionItem): string => item.ref.split("/").pop() as string;
+
+  test("are one notice for a person, naming only the harnesses they may read, and one for the webhook", () => {
+    const dirs = sharing(3);
+    const exits = dirs.map((dir, i) =>
+      [1, 2, 3].map((n) => fail(dir, "auth", NOW - (i + n) * MIN)),
+    );
+    const att = idOf(groupOf(dirs));
+    expect(att).toMatch(/^att_/);
+    const p = plan(dirs, NOW, [owner, person(PRN.viewer, "viewer", { harnesses: [H[1]] })], {
+      home: ruled(["exit-30"]),
+      signals: signalsOf(exits),
+      reach: ALL_REACH,
+    });
+    expect(rows(p, PRN.owner)).toEqual([["signal", "exit-30", "in-app", att, [...H]]]);
+    expect(rows(p, PRN.viewer)).toEqual([["signal", "exit-30", "in-app", att, H[1]]]);
+    expect(rows(p, "home")).toEqual([["signal", "exit-30", "webhook", att, [...H]]]);
+    expect(p.notices.every((n) => n.evidenceRev === undefined && n.stateKey === att)).toBe(true);
+    expect(p.conditions).toEqual([{ key: att }]);
+    const [first] = p.notices;
+    expect(first?.label).toBe(
+      "harness-a and 2 more: a run exited 30 (provider rejected the credentials)",
+    );
+    // One more failure is the same notice: its runs are not in the key.
+    fail(dirs[0] as string, "auth", NOW - 10_000);
+    const later = plan(dirs, NOW, [owner], { home: ruled(["exit-30"]), reach: ALL_REACH });
+    expect(later.notices.map((n) => n.notice)).toContain(first?.notice as string);
+  });
+
+  test("an exit no group holds as its kind is told by itself, once its run could have a row", () => {
+    const [dir] = sharing(1) as [string];
+    const grouped = fail(dir, "auth", NOW - 5 * MIN);
+    const other = execution();
+    run(dir, { at: NOW - 4 * MIN, state: "failed", failureClass: "tool", execution: other });
+    const quota = execution();
+    run(dir, { at: NOW - 3 * MIN, state: "failed", failureClass: "billing", execution: quota });
+    const ended = (runId: string, ago: number | null): Exit => ({
+      runId,
+      exitCode: 30,
+      endedAt: ago === null ? null : iso(NOW - ago),
+    });
+    const none = execution();
+    const att = idOf(groupOf([dir]));
+    const refsAt = (exits: readonly Exit[], now = NOW) =>
+      plan([dir], now, [owner], {
+        home: ruled(["exit-30"]),
+        signals: signalsOf([exits]),
+      }).notices.map((n) => n.ref);
+    // Held by its group; held by one of a class with no rule; held as another kind; by none.
+    expect(refsAt([grouped])).toEqual([att]);
+    for (const id of [other, quota, none]) {
+      expect(refsAt([grouped, ended(id, 5 * MIN)])).toEqual([att, id]);
+      expect(refsAt([ended(id, null)])).toEqual([att, id]);
+      // Ended just now, or by a clock a little ahead: its group may still come.
+      for (const ago of [10_000, 0, -10_000]) {
+        expect(refsAt([ended(id, ago)])).toEqual([att]);
+        expect(refsAt([ended(id, ago)], NOW + MIN)).toEqual([att, id]);
+      }
+    }
+    // A harness that could not be read has no group to tell with.
+    const unread = planNotices({
+      ...inputOf([dir], NOW, [owner], {
+        home: ruled(["exit-30"]),
+        signals: signalsOf([[grouped]]),
+      }),
+      attention: [],
+    });
+    expect(unread.notices.map((n) => n.ref)).toEqual([grouped.runId]);
+  });
+
+  test("runs from before a success are held by their group too, and by nothing a reader sees", () => {
+    const [dir] = sharing(1) as [string];
+    const before = [5, 4].map((h) => fail(dir, "auth", NOW - h * HOUR));
+    run(dir, { at: NOW - 3 * HOUR, state: "succeeded" });
+    const cleared = plan([dir], NOW, [owner], {
+      home: ruled(["exit-30"]),
+      signals: signalsOf([before]),
+      reach: ALL_REACH,
+    });
+    expect([cleared.notices, cleared.suppressed, cleared.conditions]).toEqual([[], [], []]);
+    const after = fail(dir, "auth", NOW - HOUR);
+    const again = plan([dir], NOW, [owner], {
+      home: ruled(["exit-30"]),
+      signals: signalsOf([[...before, after]]),
+    });
+    const group = groupOf([dir]);
+    expect(again.notices.map((n) => n.ref)).toEqual([idOf(group)]);
+    expect(group.affected.count).toBe(1);
+  });
+
+  describe("under the rules of the kinds its runs are", () => {
+    test("a credential refused and unfunded is one notice, of the newest kind whose rule is on", () => {
+      const [dir] = sharing(1) as [string];
+      const exits = [
+        fail(dir, "billing", NOW - 9 * MIN),
+        fail(dir, "auth", NOW - 5 * MIN),
+        fail(dir, "auth", NOW - 4 * MIN),
+      ];
+      const att = idOf(groupOf([dir]));
+      const with_ = (kinds: Parameters<typeof ruled>[0]) =>
+        plan([dir], NOW, [owner], {
+          home: ruled(kinds),
+          signals: signalsOf([exits]),
+          reach: ALL_REACH,
+        });
+      for (const [kinds, kind] of [
+        [["exit-31"], "exit-31"],
+        [["exit-30", "exit-31"], "exit-30"],
+      ] as const) {
+        const p = with_(kinds);
+        expect(rows(p, PRN.owner)).toEqual([["signal", kind, "in-app", att, H[0]]]);
+        expect(rows(p, "home")).toEqual([["signal", kind, "webhook", att, H[0]]]);
+        expect(p.suppressed).toEqual([]);
+      }
+      // With neither on it is one row that says why, for the newest kind.
+      const off = with_([]);
+      expect(off.notices).toEqual([]);
+      expect(off.suppressed).toEqual([
+        { member: PRN.owner, kind: "exit-30", key: att, harness: H[0], reason: "rule-off" },
+      ]);
+    });
+
+    test("a deployment whose budget ran out is one exit-33", () => {
+      const [dir] = sharing(1) as [string];
+      const deployment = mintId("dep", { now: NOW - HOUR });
+      const exits = [3, 2].map((n) => fail(dir, "crewhaus_budget", NOW - n * MIN, { deployment }));
+      const group = groupOf([dir], "run-failures");
+      expect(group.cause?.kind).toBe("deployment");
+      const p = plan([dir], NOW, [owner], {
+        home: ruled(["exit-30", "exit-33"]),
+        signals: signalsOf([exits]),
+        reach: ALL_REACH,
+      });
+      expect(rows(p, PRN.owner)).toEqual([["signal", "exit-33", "in-app", idOf(group), H[0]]]);
+      expect(rows(p, "home")).toEqual([["signal", "exit-33", "webhook", idOf(group), H[0]]]);
+    });
+
+    test("a muted group of harnesses mutes it only when every harness it names is in one", () => {
+      const dirs = sharing(2);
+      const exits = dirs.map((dir) => [fail(dir, "auth", NOW - 5 * MIN)]);
+      const att = idOf(groupOf(dirs));
+      const harnesses = harnessesOf(2).map((h, i) => ({
+        ...h,
+        groups: [["quiet", "loud"][i] ?? ""],
+      }));
+      const muting = (groups: string[], mine: string[] = []) =>
+        plan(dirs, NOW, [owner], {
+          home: ruled(["exit-30"], groups),
+          harnesses,
+          records: new Map([[PRN.owner, record({ mutedGroups: mine })]]),
+          signals: signalsOf(exits),
+          reach: ALL_REACH,
+        });
+      const one = muting(["quiet"]);
+      expect([rows(one, PRN.owner).length, rows(one, "home").length]).toEqual([1, 1]);
+      const both = muting(["quiet", "loud"]);
+      expect([rows(both, PRN.owner).length, rows(both, "home").length]).toEqual([0, 0]);
+      expect(both.suppressed).toEqual([
+        { member: PRN.owner, kind: "exit-30", key: att, harness: H[0], reason: "group-muted" },
+      ]);
+      // A person's own mutes are theirs.
+      const own = muting([], ["quiet", "loud"]);
+      expect([rows(own, PRN.owner).length, rows(own, "home").length]).toEqual([0, 1]);
+    });
+
+    test("a harness turned off, a snooze and a stronger reason keep it from a person", async () => {
+      const [dir] = sharing(1) as [string];
+      const exits = signalsOf([[fail(dir, "auth", NOW - 5 * MIN)]]);
+      const item = groupOf([dir]);
+      const att = idOf(item);
+      const over = { home: ruled(["exit-30"]), signals: exits, reach: ALL_REACH };
+      for (const choice of ["off", "digest"] as const) {
+        const records = new Map([[PRN.owner, record({ harnesses: { [H[0]]: choice } })]]);
+        const p = plan([dir], NOW, [owner], { ...over, records });
+        expect(rows(p, PRN.owner)).toEqual([]);
+        expect(p.suppressed).toEqual([
+          { member: PRN.owner, kind: "exit-30", key: att, harness: H[0], reason: "harness-off" },
+        ]);
+      }
+      await act(dir, item, {
+        state: "open",
+        event: "snoozed",
+        at: iso(NOW - 2 * MIN),
+        by: PRN.owner,
+        member: PRN.owner,
+        until: iso(NOW + HOUR),
+      });
+      await act(dir, item, {
+        state: "assigned",
+        event: "assigned",
+        at: iso(NOW - MIN),
+        by: PRN.owner,
+        to: PRN.operator,
+      });
+      const p = plan([dir], NOW, [owner, person(PRN.operator, "operator")], over);
+      expect(rows(p, PRN.owner)).toEqual([]);
+      expect(rows(p, PRN.operator).map((r) => r[0])).toEqual(["assigned"]);
+      // Put off by one person, it still holds for Home and its webhook.
+      expect([p.conditions, rows(p, "home").length]).toEqual([[{ key: att }], 1]);
+    });
+  });
+
+  test("set aside, it is over for Home, whatever part of it a reader sees; a newer failure brings it back", async () => {
+    const dirs = sharing(2);
+    for (const dir of dirs) fail(dir, "auth", NOW - 5 * MIN);
+    const item = groupOf(dirs);
+    for (const dir of dirs) {
+      await act(dir, item, {
+        state: "resolved",
+        event: "dismissed",
+        at: iso(NOW - MIN),
+        by: PRN.owner,
+        how: "dismissed",
+      });
+    }
+    const readers = [owner, person(PRN.viewer, "viewer", { harnesses: [H[0]] })];
+    const over = { home: ruled(["exit-30"]), reach: ALL_REACH };
+    const aside = plan(dirs, NOW, readers, over);
+    expect([aside.conditions, aside.notices]).toEqual([[], []]);
+    fail(dirs[1] as string, "auth", NOW - 10_000);
+    const back = plan(dirs, NOW, readers, over);
+    expect(back.conditions).toEqual([{ key: idOf(item) }]);
+    expect(rows(back, PRN.owner)).toHaveLength(1);
+  });
+
+  test("marked as about people, it reaches only a reader who may see it, and no run of it goes alone", () => {
+    const dirs = sharing(2);
+    const exits = dirs.map((dir) => [fail(dir, "auth", NOW - 5 * MIN)]);
+    const att = idOf(groupOf(dirs));
+    const quiet = { enabled: true, startHour: 0, endHour: 23, utcOffsetMinutes: 0 };
+    const sees = person(PRN.maintainer, "maintainer", { seesPeople: true });
+    const doesNot = person(PRN.operator, "operator");
+    const mine = record({ sinks: { slack: true } });
+    const input = inputOf(dirs, NOW, [doesNot, sees], {
+      records: new Map([
+        [PRN.maintainer, mine],
+        [PRN.operator, mine],
+      ]),
+      signals: signalsOf(exits),
+      reach: ALL_REACH,
+    });
+    // Nothing writes the mark on a group yet: it is planted on one harness's part of it.
+    const [first, ...rest] = input.attention;
+    if (first === undefined) throw new Error("no harness");
+    const attention = [
+      { ...first, groups: first.groups.map((g) => ({ ...g, sensitivity: "people" as const })) },
+      ...rest,
+    ];
+    expect(attention[0]?.groups).toHaveLength(1);
+    for (const rules of [
+      ruled(["exit-30"]),
+      { ...ruled(["exit-30"]), quietHours: quiet },
+      ruled([]),
+    ]) {
+      const p = planNotices({ ...input, attention, home: rules });
+      const of = (member: string) =>
+        [...p.notices, ...p.held, ...p.suppressed].filter((row) => row.member === member);
+      expect([of(PRN.operator), of("home")]).toEqual([[], []]);
+      const told = of(PRN.maintainer);
+      expect(told.length).toBeGreaterThan(0);
+      for (const row of told) expect(row).toMatchObject({ key: att, peopleRef: groupOf(dirs).ref });
+    }
+  });
 });
 
 describe("an item about people", () => {
