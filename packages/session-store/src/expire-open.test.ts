@@ -4,12 +4,15 @@
  * refused as expired, and every record stays in the file.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { mintRunId } from "@crewhaus/control-contract";
+import { IN_PROPORTION, growth } from "../../control-records/src/__test__/work";
 import {
   type ConsumeRequest,
   type PendingApproval,
   createPendingApprovalStore,
+  evictExpiredApprovals,
   expireOpenApprovals,
 } from "./index";
 import {
@@ -114,3 +117,29 @@ describe("expireOpenApprovals", () => {
     expect(existsSync(root)).toBe(true);
   });
 });
+
+test("both passes over very many records cost what the records cost", async () => {
+  const rootOf = (count: number): string => {
+    const root = tempRoot();
+    const at = new Date().toISOString();
+    const lines = Array.from({ length: count }, (_, i) => {
+      const id = `appr_${i.toString(16).padStart(16, "0")}`;
+      const inputHash = i.toString(16).padStart(64, "0");
+      return `${JSON.stringify({ ...pending({ createdAt: at }), id, inputHash, input: {}, decision: "deny", decidedAt: at })}\n`;
+    });
+    writeFileSync(join(root, "approvals.jsonl"), lines.join(""));
+    return root;
+  };
+  // Every one of them is decided and fresh, so neither pass has anything to log.
+  const passes = async (root: string): Promise<void> => {
+    expect(await expireOpenApprovals(root, { reason: "retired", now: () => AT })).toEqual({
+      expired: [],
+    });
+    expect(await evictExpiredApprovals({ rootDir: root })).toEqual({ evictedIds: [] });
+  };
+  const grows = await growth((count) => {
+    const root = rootOf(count);
+    return () => passes(root);
+  }, 400);
+  expect(grows).toBeLessThan(IN_PROPORTION);
+}, 60_000);

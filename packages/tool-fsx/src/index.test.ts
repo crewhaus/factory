@@ -1349,6 +1349,48 @@ describe("archives", () => {
     expect(existsSync(path.join(tmp, "out/.crewhaus-extract"))).toBe(false);
   });
 
+  test.if(hasTar)(
+    "the tar it starts is marked as an agent's and names no remote Home",
+    async () => {
+      const real = Bun.which("tar") as string;
+      const saved = { PATH: process.env["PATH"], CREWHAUS_SERVER: process.env["CREWHAUS_SERVER"] };
+      const seen = path.join(outside(), "seen.txt");
+      write(".env", "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n");
+      const record = write(
+        "bin/record.cjs",
+        `require("node:fs").appendFileSync(${JSON.stringify(seen)}, JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]) + "\\n");\n`,
+      );
+      const shim = write(
+        "bin/tar",
+        `#!/bin/sh\n${JSON.stringify(process.execPath)} ${JSON.stringify(record)}\nexec ${JSON.stringify(real)} "$@"\n`,
+      );
+      chmodSync(shim, 0o755);
+      write("payload/a.txt", "aaa");
+      try {
+        process.env["PATH"] = `${path.join(tmp, "bin")}:${saved.PATH ?? ""}`;
+        for (const [n, parent] of [undefined, "https://other.example"].entries()) {
+          if (parent === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+          else process.env["CREWHAUS_SERVER"] = parent;
+          const archive = `b${n}.tar`;
+          const made = await run(archiveCreate, { source: "payload", output: archive });
+          expect(made.created).toBe(true);
+          const out = await run(archiveExtract, { archive, destination: `out${n}` });
+          expect(out.extracted).toBe(true);
+          const pairs = readFileSync(seen, "utf8").trim().split("\n");
+          expect([...new Set(pairs)]).toEqual(['["ArchiveCreate",""]', '["ArchiveExtract",""]']);
+          rmSync(seen);
+        }
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) Reflect.deleteProperty(process.env, name);
+          else process.env[name] = value;
+        }
+      }
+      // Real child processes; CI starts one far slower than a laptop.
+    },
+    20_000,
+  );
+
   test.if(hasTar)("an existing output is refused, and dryRun changes nothing", async () => {
     write("payload/a.txt", "aaa");
     await run(archiveCreate, { source: "payload", output: "bundle.tar" });
@@ -1559,7 +1601,11 @@ describe("spawning", () => {
     // The schema having a `timeout` field proves nothing about whether it is
     // enforced; this runs a process that would outlive the test suite.
     const started = Date.now();
-    const result = await runProcess(["sleep", "60"], { cwd: tmp, timeoutMs: 400 });
+    const result = await runProcess(["sleep", "60"], {
+      agentTool: "ArchiveCreate",
+      cwd: tmp,
+      timeoutMs: 400,
+    });
     const elapsed = Date.now() - started;
     expect(result.timedOut).toBe(true);
     expect(result.code).not.toBe(0);
@@ -1568,7 +1614,11 @@ describe("spawning", () => {
   });
 
   test("a missing executable is reported rather than thrown", async () => {
-    const result = await runProcess(["crewhaus-no-such-binary"], { cwd: tmp, timeoutMs: 5000 });
+    const result = await runProcess(["crewhaus-no-such-binary"], {
+      agentTool: "ArchiveCreate",
+      cwd: tmp,
+      timeoutMs: 5000,
+    });
     expect(result.missing).toBe(true);
     expect(result.timedOut).toBe(false);
     expect(describeFailure(["crewhaus-no-such-binary"], result)).toContain("is not installed");
@@ -1578,6 +1628,7 @@ describe("spawning", () => {
     const controller = new AbortController();
     const started = Date.now();
     const pending = runProcess(["sleep", "60"], {
+      agentTool: "ArchiveCreate",
       cwd: tmp,
       timeoutMs: 30_000,
       signal: controller.signal,

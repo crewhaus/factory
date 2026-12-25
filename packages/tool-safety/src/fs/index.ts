@@ -77,7 +77,9 @@ export {
 export {
   type ContainedFd,
   type ContainedRead,
+  type OpenForReadFdOptions,
   type OpenForReadOptions,
+  type ReadLimit,
   _setOpenHooksForTest,
   openForRead,
   openForReadFd,
@@ -96,6 +98,7 @@ export {
   type WriteOptions,
   type WriteResult,
   appendContained,
+  appendRefusal,
   beginAtomicWrite,
   createExclusive,
   ensureDirContained,

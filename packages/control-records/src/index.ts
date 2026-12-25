@@ -19,6 +19,7 @@ export {
   type AppendAnswer,
   type AppendClaimAnswer,
   type CasAnswer,
+  type CasMove,
   type CasPrecondition,
   type ClaimContent,
   type ClaimList,
@@ -27,13 +28,16 @@ export {
   type FoldAnswer,
   type FoldGap,
   type FoldedObject,
+  type AppendAllAnswer,
   type LedgerRecord,
   type LockedAppend,
   type PublishAnswer,
   append,
+  appendAllLocked,
   appendClaim,
   appendClaimLocked,
   casAppend,
+  casAppendEachLocked,
   casAppendLocked,
   foldStates,
   publishClaim,
@@ -50,12 +54,14 @@ export {
   type TouchedRowInput,
   type TouchedSessions,
   appendTouchedRow,
+  holdsPeopleRecords,
   readTouchedSessions,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
 export { appendRecord, openRecordFd, readAt, readRecordFile, withControlLock } from "./io";
 export { CHUNK_BYTES } from "./lines";
+export { joinRow, keepNewest, takeOut } from "./rows";
 export {
   type RetainedSegments,
   _setRollBytesForTest,
@@ -94,6 +100,7 @@ export {
 export {
   type GapEdge,
   type ResumeAnswer,
+  type TornEnd,
   type ResumeCaps,
   type ResumeItem,
   type ResumeSources,

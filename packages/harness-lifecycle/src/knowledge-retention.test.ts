@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -174,6 +175,17 @@ describe("the sweep ages out fallback markers", () => {
       `${controlPaths(root).knowledgeBackendsFile} changed while it was read`,
     ]);
     expect(tiers()).toEqual(["t2", "t3", "t900", "t4"]);
+  });
+
+  test("a file larger than is read of it is left as it is, and said so", async () => {
+    const past = 64 * 1024 * 1024 + 1;
+    markers(800);
+    truncateSync(markersFile(), past);
+    const report = await sweep();
+    expect(report.knowledge?.skipped).toEqual([
+      expect.stringContaining(`${controlPaths(root).knowledgeBackendsFile} is larger than`),
+    ]);
+    expect(statSync(markersFile()).size).toBe(past);
   });
 
   test("a link planted at the file is never followed", async () => {

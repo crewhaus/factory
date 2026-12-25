@@ -4,8 +4,10 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { ResumeItem } from "@crewhaus/control-records";
+import { IN_PROPORTION, growth } from "../../control-records/src/__test__/work";
 import { NOW, SESSION, runId } from "./__fixtures__/build";
 import {
+  INSPECT_MODEL_MAX,
   childrenFromModel,
   emptyInspectModel,
   foldInspectModel,
@@ -138,4 +140,54 @@ describe("the inspect read model", () => {
     expect(scanned.execution.value).toEqual({ id: "run_00000000000000a1" });
     expect(fromModel).toEqual(scanned);
   });
+});
+
+describe("a model past its limit", () => {
+  const ids = (n: number, from = 0) => Array.from({ length: n }, (_, i) => runId(from + i));
+
+  test("the oldest run goes, from its lists too, and nothing else does", () => {
+    const runs = ids(INSPECT_MODEL_MAX, 10);
+    let state = emptyInspectModel();
+    const rows = (id: string, i: number) => ({
+      id,
+      state: "running",
+      session: i % 2 === 0 ? SESSION : "sess_00000000000000c9",
+      parent: runId(i < 3 ? 1 : 2),
+      workItem: WI,
+    });
+    for (const item of items(runs.map(rows))) state = foldInspectModel(state, item);
+    expect(state.truncated).toBeUndefined();
+    const before = structuredClone(state);
+    const [first, second, third] = runs as [string, string, string];
+    for (const item of items([
+      // A row of a run that is kept moves nobody.
+      { id: second, state: "succeeded" },
+      { id: runId(5), state: "queued" },
+    ])) {
+      state = foldInspectModel(state, item);
+    }
+    expect(state.truncated).toBe(true);
+    expect(Object.keys(state.runs)).toEqual([...runs.slice(1), runId(5)]);
+    expect(state.bySession[SESSION]).toEqual((before.bySession[SESSION] ?? []).slice(1));
+    expect(state.bySession["sess_00000000000000c9"]).toEqual(
+      before.bySession["sess_00000000000000c9"],
+    );
+    expect(state.byWork[WI]).toEqual(runs.slice(1));
+    expect(state.children[runId(1)]).toEqual([second, third]);
+    expect(state.children[runId(2)]).toEqual(before.children[runId(2)]);
+    expect(first in state.runs).toBe(false);
+  });
+
+  test("a run costs the same however many its session has", async () => {
+    const fold = (count: number) => {
+      const rows = items(ids(count, 10).map((id) => ({ id, state: "running", session: SESSION })));
+      return () => {
+        let state = emptyInspectModel();
+        for (const item of rows) state = foldInspectModel(state, item);
+        return state;
+      };
+    };
+    expect(fold(INSPECT_MODEL_MAX + 1_000)().bySession[SESSION]?.length).toBe(INSPECT_MODEL_MAX);
+    expect(await growth(fold, 500)).toBeLessThan(IN_PROPORTION);
+  }, 20_000);
 });

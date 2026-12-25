@@ -15,9 +15,10 @@
  * directory, but `--root` and CREWHAUS_WATCHME_ROOT can put it in a workspace,
  * where a model could plant a link; one at the file is refused, naming it.
  */
-import { closeSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { openForReadFd, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { RECORD_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import type { HarnessEntry } from "./types.js";
 
 export type HarnessRegistry = {
@@ -61,7 +62,10 @@ export function openHarnessRegistry(
 
   const readText = (): string | undefined => {
     if (!existsSync(globalRoot)) return undefined;
-    const opened = openForReadFd(globalRoot, REGISTRY_FILENAME, { followLeafSymlink: false });
+    const opened = openForReadFd(globalRoot, REGISTRY_FILENAME, {
+      maxBytes: RECORD_MAX_BYTES,
+      followLeafSymlink: false,
+    });
     if (!opened.ok) {
       if (opened.code === "not-found") return undefined;
       throw new Error(
@@ -69,7 +73,9 @@ export function openHarnessRegistry(
       );
     }
     try {
-      return readFileSync(opened.fd, "utf8");
+      // As it was at the open: what is added meanwhile is never read in part.
+      const { size } = opened.stats;
+      return readFrom(opened.fd, 0, size, size).toString("utf8");
     } finally {
       closeSync(opened.fd);
     }

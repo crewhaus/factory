@@ -19,6 +19,7 @@
  * over fake process ops.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
 import { makeFixtureHarness } from "./fixture";
@@ -187,6 +188,26 @@ describe("runtime — the mcp-server projection", () => {
       const view = await t.api(`/api/h/${id}/mcp-servers`);
       expect(view.body["present"]).toBe(false);
       expect(String(view.body["note"])).toContain("does not project");
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("a start whose run can't be noted goes ahead, and says which file by its place in the harness", async () => {
+    const seen: JobRecord[] = [];
+    const t = bootTestServer({ now: () => NOW, runJob: parkingRunner(seen) });
+    try {
+      const dir = cliHarness(t, "mcp-unnoted");
+      const id = await register(t, dir);
+      mkdirSync(join(dir, ".crewhaus", "run", "runs.jsonl"), { recursive: true });
+      const { status, body } = await t.api(`/api/h/${id}/mcp-servers/start`, {
+        method: "POST",
+        body: JSON.stringify({ transport: "stdio" }),
+      });
+      expect(status).toBe(200);
+      expect(body["started"]).toBe(true);
+      expect(body["ledgerError"]).toContain("runs.jsonl");
+      expect(body["ledgerError"]).not.toContain(dir);
     } finally {
       await t.stop();
     }

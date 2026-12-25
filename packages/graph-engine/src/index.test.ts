@@ -618,6 +618,28 @@ describe("a pause is found, checked and resumed once", () => {
     expect((await store.meta(grun))?.pendingHitl?.checkpointId).toBe(second as string);
   });
 
+  test("a pause names the run it was written in, and the root its process was started for", async () => {
+    const { graph } = gated();
+    const runContext = createRunContext();
+    const before = process.env["CREWHAUS_RUN_ID"];
+    const root = "run_01jd0000000000000000000001";
+    try {
+      for (const named of [root, undefined]) {
+        if (named === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_RUN_ID");
+        else process.env["CREWHAUS_RUN_ID"] = named;
+        let grun: string | undefined;
+        for await (const ev of graph.run({ topic: "moon" }, { runContext })) {
+          if (ev.kind === "hitl_pause") grun = ev.graphRunId;
+        }
+        const pending = (await store.meta(grun as string))?.pendingHitl;
+        expect([pending?.run, pending?.root]).toEqual([runContext.runId, named]);
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_RUN_ID");
+      else process.env["CREWHAUS_RUN_ID"] = before;
+    }
+  });
+
   test("of two resumes of one pause, one runs and the other was already decided", async () => {
     const { graph, turns } = gated();
     const { grun, ckpt } = await pausedRun(graph);

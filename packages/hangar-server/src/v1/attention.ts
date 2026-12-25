@@ -50,7 +50,7 @@ import {
   parseRef,
 } from "@crewhaus/control-contract";
 import { attentionActionsLedger, writeIndexRecord } from "@crewhaus/control-records";
-import { type Projection, mergeItemOf, readModel } from "@crewhaus/control-service";
+import { type Projection, mergeItemOf, mergeRecordsOf, readModel } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
@@ -81,6 +81,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
  * `attention-authority` sweep keeps for it in Home's index. No read gathers it.
  */
 function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
+  const records = mergeRecordsOf(dir);
   return {
     envVars: (d) => HOME_FACTS.envVars(d),
     envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
@@ -90,7 +91,7 @@ function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
     // A merge decision's pull request and repository, from the harness's own records.
     mergeItem: (d, ref) => {
       if (d !== dir) return undefined;
-      const item = mergeItemOf(d, ref);
+      const item = mergeItemOf(d, ref, records);
       return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
     },
   };

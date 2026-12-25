@@ -19,9 +19,10 @@
  * resets them, clock skew inverts them) — and the verdict says so, because a
  * caller gating a daemon spawn needs to know which of the two answers it got.
  */
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { specRevision } from "@crewhaus/ir/policy";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 
 /** The `name` the compile stamps into manifests it owns. */
 export const BUNDLE_MANIFEST_NAME = "crewhaus-compiled-bundle";
@@ -65,7 +66,7 @@ export function readBundleStamp(
 ): { readonly specHash: string; readonly compiledWith?: string } | undefined {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(join(outDir, "package.json"), "utf8"));
+    parsed = JSON.parse(readRegularText(join(outDir, "package.json"), RECORD_MAX_BYTES));
   } catch {
     return undefined;
   }

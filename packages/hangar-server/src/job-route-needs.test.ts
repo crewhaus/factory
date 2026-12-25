@@ -922,6 +922,7 @@ describe("every job route carries what it checked into the job's start-time chec
       "access.ts (top level)",
       "access.ts (top level)",
       "access.ts authorizeCaller",
+      "access.ts peopleReleasedTo",
       "access.ts requestAccessFor",
       "access.ts systemAccess",
       "actions.ts pinBaseline",
@@ -993,7 +994,7 @@ describe("every job route carries what it checked into the job's start-time chec
     expect(reached.has("spec-edit.commitHomeEdits")).toBe(false);
     expect(reached.has("spec-edit.commitHomeChange")).toBe(false);
     expect(reached.has("spec-edit.homeCommitFailure")).toBe(false);
-  });
+  }, 20_000); // reads and masks every source file of the package, several times over
 });
 
 describe("the checker can fail", () => {

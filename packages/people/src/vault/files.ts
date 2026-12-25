@@ -82,7 +82,7 @@ export function readWithMode(
 ):
   | { readonly state: "absent" }
   | { readonly state: "present"; readonly text: string; readonly mode: number } {
-  const opened = openForReadFd(root, rel, { followLeafSymlink: false });
+  const opened = openForReadFd(root, rel, { maxBytes: "in-parts", followLeafSymlink: false });
   if (!opened.ok) {
     if (opened.code === "not-found") return { state: "absent" };
     throw failed(opened);

@@ -67,7 +67,7 @@ afterEach(() => {
 });
 
 // Two runtime loops write real logs and rows: slower than the 5 s default on a loaded runner.
-test("a loop's own seed in a job a person started never counts as a person's words", async () => {
+test("a later loop's seed in a job a person started never counts as a person's words", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tool-work-evidence-runtime-"));
   dirs.push(dir);
   const sessions = join(dir, ".crewhaus", "sessions");

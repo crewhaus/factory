@@ -56,6 +56,17 @@ export type OpenedNames = {
   readonly hardLinks?: "allow" | "refuse";
 };
 
+/**
+ * How a reader takes the file it opens. A number: whole, and a larger file is refused as
+ * `too-large`. `"in-parts"`: a bounded part at a time (the newest lines, a log line by line),
+ * where the reader itself says how far it goes. Required, so every reader names its limit.
+ */
+export type ReadLimit = number | "in-parts";
+
+export type OpenForReadFdOptions = OpenedNames & {
+  readonly maxBytes: ReadLimit;
+};
+
 export type OpenForReadOptions = OpenedNames & {
   /** Most bytes returned: a finite number >= 0. The file is never read past this plus one byte. */
   readonly maxBytes: number;
@@ -226,13 +237,26 @@ function checkOpened(
     : swapped(given);
 }
 
+function tooLarge(given: string, maxBytes: number): SafeFsFailure {
+  const mib = maxBytes / (1024 * 1024);
+  const most = Number.isInteger(mib) && mib > 0 ? `${mib} MiB` : `${maxBytes} bytes`;
+  return fail("too-large", given, `${quote(given)} is larger than the ${most} that are read of it`);
+}
+
 /**
  * Open `given` (relative to `root`, or absolute inside it) for reading, with
  * every check {@link openForRead} makes, and hand over the descriptor: for
- * a reader that streams (`ReadLines` to line N, `TailFile`). The caller must
+ * a reader that streams (`ReadLines` to line N, `TailFile`) or reads the file
+ * whole; `maxBytes` says which ({@link ReadLimit}). The caller must
  * `closeSync(fd)`.
  */
-export function openForReadFd(root: string, given: string, options: OpenedNames = {}): ContainedFd {
+export function openForReadFd(
+  root: string,
+  given: string,
+  options: OpenForReadFdOptions,
+): ContainedFd {
+  const { maxBytes } = options;
+  if (maxBytes !== "in-parts") requireLimit("maxBytes", maxBytes, true);
   const located = locate(root, given, options.followLeafSymlink ?? true);
   if ("ok" in located) return located;
   const { at } = located;
@@ -240,12 +264,17 @@ export function openForReadFd(root: string, given: string, options: OpenedNames 
   const opened = openRegularFile(at.real, { followSymlinks: false });
   if (!opened.ok) return mapFailure(given, opened);
   hooks.afterOpen?.(at.real);
-  const checked = checkOpened(located, given, opened.fd, opened.stats, options.hardLinks);
+  const { fd, stats } = opened;
+  const checked = checkOpened(located, given, fd, stats, options.hardLinks);
   if ("ok" in checked) {
-    closeSync(opened.fd);
+    closeSync(fd);
     return checked;
   }
-  const { fd, stats } = opened;
+  // Last, so a file that is not to be read at all says nothing about its size.
+  if (maxBytes !== "in-parts" && stats.size > maxBytes) {
+    closeSync(fd);
+    return tooLarge(given, maxBytes);
+  }
   return { ok: true, fd, stats, real: at.real, rel: at.rel, root: checked.root };
 }
 
@@ -293,7 +322,7 @@ export function openForReadSync(
   options: OpenForReadOptions,
 ): ContainedRead {
   requireLimit("maxBytes", options.maxBytes, true);
-  const opened = openForReadFd(root, given, options);
+  const opened = openForReadFd(root, given, { ...options, maxBytes: "in-parts" });
   if (!opened.ok) return opened;
   try {
     const r = readOpenedFileSync(

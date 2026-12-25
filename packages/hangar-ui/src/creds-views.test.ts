@@ -70,6 +70,12 @@ describe("creds/channels/security views", () => {
     expect(unknown).toEqual([]);
   });
 
+  test("the credentials card shows the server's note beside the keys it names", () => {
+    expect(viewSource("creds.js")).toContain(
+      'if (keys.length > 0 && typeof body.note === "string") {',
+    );
+  });
+
   test("the value inputs are password fields that are never re-populated", () => {
     const creds = viewSource("creds.js");
     // A value goes IN and is cleared; nothing ever writes a server value back
