@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { auditToolScopes } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { PATH_MAX } from "@crewhaus/tool-safety/fs";
 import { buildTar, buildZip } from "./archive-fixtures";
 import {
   FSX_TOOLS,
@@ -970,6 +971,33 @@ describe("MakeDirectory, TouchFile and TempDir", () => {
     expect(again.created).toBe(false);
     expect(again.timestampsSet).toBe(false);
     expect(readFileSync(path.join(tmp, "kept.txt"), "utf8")).toBe("contents");
+  });
+
+  test("what they say of a path is of the place they act on, however the path is written", async () => {
+    // A link to the directory it is in, written until the path is longer than the system takes.
+    const long = "L".repeat(250);
+    symlinkSync(".", path.join(tmp, long));
+    const many = `${long}/`.repeat(Math.ceil(PATH_MAX / 251));
+    write("dir/kept.txt", "contents");
+    write("scratch/old.txt", "old");
+    expect(await run(makeDirectory, { path: `${many}dir` })).toMatchObject({ created: false });
+    expect(await run(makeDirectory, { path: `${many}dir/new` })).toMatchObject({ created: true });
+    expect(await run(touchFile, { path: `${many}dir/kept.txt` })).toMatchObject({ created: false });
+    expect(await run(touchFile, { path: `${many}dir/mark` })).toMatchObject({ created: true });
+    expect(readdirSync(path.join(tmp, "dir")).sort()).toEqual(["kept.txt", "mark", "new"]);
+    expect(await run(tempDir, { base: many, name: "scratch", clear: true })).toMatchObject({
+      existed: true,
+      cleared: true,
+    });
+    expect(readdirSync(path.join(tmp, "scratch"))).toEqual([]);
+    expect(await run(tempDir, { base: many, name: "other" })).toMatchObject({ created: true });
+    expect(existsSync(path.join(tmp, "other"))).toBe(true);
+    expect(await run(stat, { path: `${many}dir/kept.txt` })).toMatchObject({ exists: true });
+    // The name itself is still seen as the link it is.
+    symlinkSync("dir", path.join(tmp, "to-dir"));
+    expect(await run(makeDirectory, { path: `${many}to-dir` })).toContain("is a symlink");
+    expect(await run(removePath, { path: `${many}dir/kept.txt` })).toMatchObject({ removed: true });
+    expect(existsSync(path.join(tmp, "dir", "kept.txt"))).toBe(false);
   });
 
   test("a supplied mtime is what gets set", async () => {

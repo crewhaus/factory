@@ -7,7 +7,13 @@
  *   the way the kernel follows them, refused if outside the root.
  * - {@link physicalPath}: the same walk for an absolute path, with no root to
  *   stay inside; it throws where the kernel would fail (a link loop, a
- *   directory that cannot be searched).
+ *   directory that cannot be searched, a path longer than the system takes).
+ *   {@link physicalPlace} returns that as a failure,
+ *   {@link unresolvedReason} is why a place could not be looked up, and
+ *   {@link resolveAmong} asks for a place inside one root of several.
+ * - {@link samePlace} / {@link placeKey} / {@link placesOverlap} /
+ *   {@link relativeToPlace}: whether two paths lead to the same entry, or one
+ *   beneath the other, however each is spelled.
  * - {@link openForRead}: at most N bytes of a contained regular file.
  * - {@link writeFileSafe} / {@link beginAtomicWrite}: temp + rename, never
  *   through a link, permission bits kept on overwrite.
@@ -31,6 +37,7 @@
  *   spilled tool results, proof bundles) and the files that control it (the
  *   harness's run files, settings, gate records, environment files, compiled
  *   bundle and dependencies, Hangar's directory), which a tool that writes beneath a directory refuses to reach.
+ *   {@link keptPlaces} asks the same of many paths and looks the roots up once,
  *   {@link protectedRootLinkedInto} names the root a link carries a path into,
  *   {@link rootsBesideStore} leaves out the root a tool keeps its own store
  *   in, and {@link foldedName} is one name as a filesystem that folds names
@@ -54,6 +61,7 @@ export {
   type SafeFsCode,
   type SafeFsFailure,
   SafeFsError,
+  unresolvedReason,
 } from "./failure";
 export { type FileKind, fileKind } from "../streams/file";
 export {
@@ -72,8 +80,13 @@ export {
   joinRel,
   lstatEntry,
   physicalPath,
+  physicalPlace,
+  placesOverlap,
+  relativeToPlace,
+  resolveAmong,
   resolveContained,
 } from "./resolve";
+export { placeKey, samePlace } from "./place";
 export {
   type ContainedFd,
   type ContainedRead,
@@ -128,10 +141,13 @@ export {
   credentialRootsOf,
   foldedName,
   gitDirectoryWriteRefusal,
+  type KeptPlaces,
+  type PlacedPath,
   heldFileRefusal,
   heldInTree,
   isCredentialFileName,
   isHeldFile,
+  keptPlaces,
   landsInGitDirectory,
   namesGitDirectory,
   protectedRootBeneath,
@@ -141,4 +157,5 @@ export {
   protectedRootsOf,
   protectedWriteRefusal,
   rootsBesideStore,
+  unplacedRefusal,
 } from "./protected";

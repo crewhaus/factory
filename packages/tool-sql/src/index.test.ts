@@ -14,6 +14,8 @@
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -50,6 +52,17 @@ import { MAX_PATH_CHARS, ToolPermissionError, resolveSafe } from "./paths";
 let workspace = "";
 let originalCwd = "";
 const outsideDirs: string[] = [];
+
+/** Whether the disk under the temp directory opens one entry under another letter case. */
+const FOLDS_CASE = ((): boolean => {
+  const dir = mkdtempSync(join(tmpdir(), "crewhaus-case-"));
+  try {
+    writeFileSync(join(dir, "a"), "");
+    return existsSync(join(dir, "A"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
 
 /** A workspace with a populated database in it. */
 function seedDatabase(file = "app.db"): void {
@@ -957,6 +970,32 @@ describe("export and backup", () => {
     const itself = await run(databaseBackup, { database: "app.db", out: "app.db" });
     expect(itself).toContain("the database itself");
   });
+
+  /** The backup names the database it reads: refused, and every row still there. */
+  async function refusedAsItself(out: string): Promise<void> {
+    const said = await run(databaseBackup, { database: "app.db", out, overwrite: true });
+    expect(said).toContain("the database itself");
+    const rows = await run(sqlQuery, {
+      database: "app.db",
+      sql: "SELECT count(*) AS n FROM users",
+    });
+    expect(rows.rows).toEqual([{ n: 3 }]);
+  }
+
+  test("DatabaseBackup knows its source by another name, with overwrite: true", async () => {
+    linkSync(join(workspace, "app.db"), join(workspace, "second-name.db"));
+    await refusedAsItself("second-name.db");
+    symlinkSync("app.db", join(workspace, "link.db"));
+    await refusedAsItself("link.db");
+  });
+
+  test.skipIf(!FOLDS_CASE)(
+    "DatabaseBackup knows its source in another letter case, with overwrite: true (skipped where the disk tells case apart)",
+    async () => {
+      await refusedAsItself("APP.DB");
+      expect(existsSync(join(workspace, "app.db"))).toBe(true);
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1301,7 +1340,7 @@ describe("bounded work", () => {
  * Regression — a RELATIVE symlink target resolves against the directory that
  * actually CONTAINS the link, not against the link's lexical parent. The two
  * part company exactly when that parent is itself reached through a symlink,
- * and the `readlink` hop inside `resolveLocation` is where it first bites:
+ * and following the link by its text is where it first bites:
  * the leaf stays in the RESOLVED part of the path, so reading its target from
  * the wrong directory names a location the caller's path does not lead to.
  *

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolResultContent } from "@crewhaus/tool-catalog";
-import { openForReadFd, resolveContained } from "@crewhaus/tool-safety/fs";
+import { openForReadFd, resolveContained, unresolvedReason } from "@crewhaus/tool-safety/fs";
 import { readOpenedFileSync } from "@crewhaus/tool-safety/streams";
 import { z } from "zod";
 
@@ -64,7 +64,7 @@ function resolveSafe(toolName: string, rel: string, root: string = process.cwd()
   //    as the kernel does, following dangling links too; the copy that lived
   //    here folded a dangling link's target as text (C068). Fails closed.
   const resolved = resolveContained(rootResolved, abs);
-  if (!resolved.ok) throw new ToolPermissionError(toolName, rel);
+  if (!resolved.ok) throw new ToolPermissionError(toolName, rel, unresolvedReason(resolved));
   return resolved.real;
 }
 

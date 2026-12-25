@@ -208,8 +208,9 @@ these on: they reach every harness that uses what each one names.
   there with these roots, and on a `channel` or `managed` run with the credential
   files the run keeps. Rules and approvals read that place too: an allow covers
   the call only when it covers that place. Where a path leads cannot always be told:
-  it runs into a loop of links, is far longer than the system takes, or, on macOS,
-  goes through a dotted name at the root such as `/.vol/…`. Such a path may lie
+  it runs into a loop of links, or, on macOS, goes through a dotted name at the
+  root such as `/.vol/…`, or it is far longer than the system takes and reads as
+  inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
   covers the call, so write the file's ordinary path. Read from a tool that
   declares no paths, a relative path that leads out of the working directory is
@@ -1172,6 +1173,12 @@ these on: they reach every harness that uses what each one names.
   Thredz here over http. No redirect is followed, so `thredz.base_url` has to be
   the final address, and so does `CREWHAUS_THREDZ_BASE`. An answer is read up to
   8 MiB.
+
+- **Every tool that takes a path works out where it lands with one shared walk.**
+  It reads the path the way the system does, link by link. A path that cannot be
+  looked up (too long, a loop of links, a directory that may not be searched, a
+  link whose text is not UTF-8) is refused, and the message says why. A tool's own
+  checks that keep it out of the run's own files read a path with the same walk.
 
 ## [0.8.3] - 2026-11-15
 

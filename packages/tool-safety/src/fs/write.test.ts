@@ -604,23 +604,28 @@ describe.if(posix)("appendContained", () => {
     });
   });
 
-  test("appends where writeFileSafe cannot: a writable file in a read-only directory", () => {
-    mkdirSync(join(f.ws, "ro"));
-    writeFileSync(join(f.ws, "ro", "state.txt"), "a");
-    chmodSync(join(f.ws, "ro"), 0o555);
-    try {
-      // The atomic replace needs a temp beside the file, so it is refused:
-      // by design, as a write that cannot be atomic is not attempted.
-      expect(writeFileSafe(f.ws, "ro/state.txt", "b", { overwrite: true })).toMatchObject({
-        ok: false,
-        code: "permission-denied",
-      });
-      expect(appendContained(f.ws, "ro/state.txt", "b")).toMatchObject({ ok: true, size: 2 });
-      expect(readFileSync(join(f.ws, "ro", "state.txt"), "utf8")).toBe("ab");
-    } finally {
-      chmodSync(join(f.ws, "ro"), 0o755);
-    }
-  });
+  // Root writes in a read-only directory, so there is nothing to refuse.
+  const asRoot = process.getuid?.() === 0;
+  test.skipIf(asRoot)(
+    "appends where writeFileSafe cannot: a writable file in a read-only directory",
+    () => {
+      mkdirSync(join(f.ws, "ro"));
+      writeFileSync(join(f.ws, "ro", "state.txt"), "a");
+      chmodSync(join(f.ws, "ro"), 0o555);
+      try {
+        // The atomic replace needs a temp beside the file, so it is refused:
+        // by design, as a write that cannot be atomic is not attempted.
+        expect(writeFileSafe(f.ws, "ro/state.txt", "b", { overwrite: true })).toMatchObject({
+          ok: false,
+          code: "permission-denied",
+        });
+        expect(appendContained(f.ws, "ro/state.txt", "b")).toMatchObject({ ok: true, size: 2 });
+        expect(readFileSync(join(f.ws, "ro", "state.txt"), "utf8")).toBe("ab");
+      } finally {
+        chmodSync(join(f.ws, "ro"), 0o755);
+      }
+    },
+  );
 
   describe("with a directory swapped around the open", () => {
     const ws = join(f.base, "append-swap-ws");

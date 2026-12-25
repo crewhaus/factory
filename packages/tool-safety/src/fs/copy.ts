@@ -11,7 +11,6 @@ import {
   mkdirSync,
   openSync,
   readSync,
-  readlinkSync,
   rmdirSync,
   symlinkSync,
   unlinkSync,
@@ -26,14 +25,18 @@ import {
   isSymlink,
   quote,
   requireLimit,
-  unresolvable,
 } from "./failure";
 import {
+  type Placed,
   type PlannedEntry,
   isWithin,
+  notPlaced,
   physicalFrom,
-  physicalPath,
+  physicalFromIn,
+  physicalIn,
   prepareRoot,
+  readLinkText,
+  resolveIn,
   toPosix,
 } from "./resolve";
 import { walkPhysical } from "./walk";
@@ -272,19 +275,9 @@ export function copyTreeSafe(
   if ("ok" in sRoot) return sRoot;
   const sLex = lexicalIn(sRoot, src);
   if ("ok" in sLex) return sLex;
-  let srcTop: string;
-  try {
-    srcTop =
-      sLex.abs === sLex.base
-        ? sRoot.physical
-        : path.join(
-            physicalPath(path.dirname(sLex.abs), { known: sLex.known }),
-            path.basename(sLex.abs),
-          );
-  } catch (err) {
-    return unresolvable(src, err);
-  }
-  if (!isWithin(sRoot.physical, srcTop)) return escapes(src);
+  const srcAt = resolveIn(sRoot, src, { followLeaf: false });
+  if (!srcAt.ok) return srcAt;
+  const srcTop = srcAt.real;
   let topStats: Stats;
   try {
     topStats = lstatSync(srcTop);
@@ -306,13 +299,14 @@ export function copyTreeSafe(
     );
   }
   const dstRel = toPosix(path.relative(dLex.base, dLex.abs));
-  let dstDir: string;
+  let dstAt: Placed;
   try {
-    dstDir = physicalPath(path.dirname(dLex.abs), { known: dLex.known });
+    dstAt = physicalIn(dRoot.physical, path.dirname(dLex.abs), { known: dLex.known });
   } catch (err) {
-    return unresolvable(dst, err);
+    return notPlaced(dRoot, dst, err, "its directory");
   }
-  if (!isWithin(dRoot.physical, dstDir)) return escapes(dst, "its directory");
+  if (!dstAt.inside) return escapes(dst, "its directory");
+  const dstDir = dstAt.at;
   try {
     if (!lstatSync(dstDir).isDirectory()) {
       return fail("not-directory", dst, `the parent of ${quote(dst)} is not a directory`);
@@ -357,7 +351,7 @@ export function copyTreeSafe(
       }
       let text: string;
       try {
-        text = readlinkSync(srcReal);
+        text = readLinkText(srcReal);
       } catch (err) {
         return nothingCopied(fromErrno(srcPath, err, "read"));
       }
@@ -476,24 +470,22 @@ export function copyTreeSafe(
   const outsideLinks: string[] = [];
   for (const p of planned) {
     if (p.kind !== "symlink") continue;
-    let target: string;
+    let to: Placed;
     try {
-      target = physicalFrom(path.dirname(p.destReal), p.text ?? "", { overlay });
+      to = physicalFromIn(dRoot.physical, path.dirname(p.destReal), p.text ?? "", { overlay });
     } catch (err) {
-      return nothingCopied(unresolvable(p.srcPath, err));
+      return nothingCopied(notPlaced(dRoot, p.srcPath, err));
     }
-    if (!isWithin(dRoot.physical, target) && keepUnchanged && landsAt(p, target)) {
-      p.outsideLanding = target;
-      outsideLinks.push(p.destPath);
-      continue;
-    }
-    if (!isWithin(dRoot.physical, target)) {
+    if (to.inside) continue;
+    if (!keepUnchanged || !landsAt(p, to.at)) {
       return fail(
         "escapes-root",
         p.srcPath,
         `${quote(p.srcPath)} is a symbolic link that would lead outside the workspace once copied to ${quote(p.destPath)}; nothing was copied`,
       );
     }
+    p.outsideLanding = to.at;
+    outsideLinks.push(p.destPath);
   }
 
   if (replaced.length > 0 && options.overwrite !== true) {
@@ -572,14 +564,13 @@ export function copyTreeSafe(
   // A link created early can change what a later one resolves to, and the
   // tree can change under the copy: check the links against the real tree.
   for (const { p, made } of links) {
-    let target: string | undefined;
+    let to: Placed | undefined;
     try {
-      target = physicalPath(p.destReal);
+      to = physicalIn(dRoot.physical, p.destReal);
     } catch {
-      target = undefined;
+      to = undefined;
     }
-    const kept = target !== undefined && target === p.outsideLanding;
-    if (target === undefined || (!isWithin(dRoot.physical, target) && !kept)) {
+    if (to === undefined || (!to.inside && to.at !== p.outsideLanding)) {
       unlinkIfSame(p.destReal, made);
       return fail(
         "changed",
