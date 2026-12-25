@@ -34,6 +34,7 @@ import {
   type Placed,
   type Root,
   isWithin,
+  lstatEntry,
   notPlaced,
   physicalIn,
   prepareRoot,
@@ -152,7 +153,7 @@ export function ensureDirIn(
     const next = path.join(cur, pending[i] as string);
     let st: Stats | undefined;
     try {
-      st = lstatSync(next);
+      st = lstatEntry(next);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       if (code !== "ENOENT") return fromErrno(given, err, "created");
@@ -340,7 +341,7 @@ function examineLeaf(
   const leafReal = path.join(dir.real, name);
   let st: Stats | undefined;
   try {
-    st = lstatSync(leafReal);
+    st = lstatEntry(leafReal);
   } catch (err) {
     if ((err as { code?: unknown }).code !== "ENOENT") return fromErrno(given, err, "written");
   }

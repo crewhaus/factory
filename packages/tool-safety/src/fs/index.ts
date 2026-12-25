@@ -77,6 +77,7 @@ export {
   type Contained,
   PATH_MAX,
   type ResolveOptions,
+  diskName,
   joinRel,
   lstatEntry,
   physicalPath,

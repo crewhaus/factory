@@ -9,8 +9,8 @@ import {
   quote,
   unresolvable,
 } from "./failure";
-import { isWithin, sameNames } from "./names";
-import { holderOf, samePlace } from "./place";
+import { isWithin, sameName } from "./names";
+import { holderOf, sameEntry } from "./place";
 
 export { isWithin } from "./names";
 
@@ -67,20 +67,42 @@ class LinkLoop extends Error {
   readonly code = "ELOOP";
 }
 
+const WINDOWS_PATH_MAX = 32_767;
+
 /** The longest text the OS takes for a path: bytes, on Windows UTF-16 units. */
 export const PATH_MAX =
-  process.platform === "darwin" ? 1_024 : process.platform === "win32" ? 32_767 : 4_096;
+  process.platform === "darwin" ? 1_024 : process.platform === "win32" ? WINDOWS_PATH_MAX : 4_096;
 
+/** As the system's own error does, it carries the path that is too long. */
 class PathTooLong extends Error {
   readonly code = "ENAMETOOLONG";
+  constructor(readonly path: string) {
+    super("the path, or a name in it, is too long");
+  }
+}
+
+/** The longest name a volume on Windows holds, in UTF-16 units; a file's stream has a name of its own. */
+const WINDOWS_NAME_MAX = 255;
+
+/**
+ * Is `p` too long to ask the system about, where the answer would be that nothing is there? Bun
+ * gives that answer for a path of exactly {@link PATH_MAX} bytes, and Windows for a last name
+ * longer than any volume holds.
+ */
+export function tooLongToAsk(p: string, platform: string = process.platform): boolean {
+  if (platform !== "win32") return Buffer.byteLength(p) === PATH_MAX;
+  const name = path.win32.basename(p);
+  return (
+    p.length >= WINDOWS_PATH_MAX || name.split(":").some((part) => part.length > WINDOWS_NAME_MAX)
+  );
 }
 
 /**
- * `lstatSync` that throws for a path of exactly {@link PATH_MAX} bytes as for every longer one.
- * Bun answers for that one length that nothing is there, whatever is.
+ * `lstatSync` that throws `ENAMETOOLONG` for every path, and every last name, longer than the
+ * system takes ({@link tooLongToAsk}). Asked name by name, no "nothing there" is about a length.
  */
 export function lstatEntry(p: string): Stats {
-  if (Buffer.byteLength(p) === PATH_MAX) throw new PathTooLong("the path is too long");
+  if (tooLongToAsk(p)) throw new PathTooLong(p);
   return lstatSync(p);
 }
 
@@ -142,47 +164,73 @@ function place(abs: string, options: PhysicalOptions = {}): Landing {
   return walk(root, components(abs.slice(root.length)), options.overlay);
 }
 
-/** The system's own name for what is at `at`; undefined when it gives none. */
-function systemName(at: string): string | undefined {
+/**
+ * The system's own name for what is at `at`, links followed, each name as the
+ * disk holds it; undefined when it gives none. Asked through `native`: on
+ * Windows plain `realpathSync` repeats the names as they were asked.
+ */
+export function diskName(at: string): string | undefined {
   try {
-    return realpathSync(at);
+    return realpathSync.native(at);
   } catch {
     return undefined;
   }
 }
 
 /**
- * What the disk calls the entry at physical path `at`, which a filesystem that
- * folds names opens under other spellings too. Only the spelling is taken from
- * the system's answer, `said`: the names have to be the same but for that, and
- * the entry the same entry. So a file with a second name, or a name the system
- * reports in another form, keeps its own name as written, below a directory
- * spelled as the disk does.
+ * Physical path `at` with each name below `above`, a directory on it, spelled
+ * as the disk spells it: a filesystem that folds names opens an entry under
+ * other spellings too. `above` keeps its own. `said` is the system's name for
+ * `at`, and only spelling is taken from it: a name counts where it is the same
+ * but for that, for the same entry of the same directory. So a file with a
+ * second name, a directory the system reports under another one, or an entry it
+ * gives no name for (a file that may not be read) keeps its name as written, and
+ * every other name on the path is still spelled.
  */
-function diskSpelling(at: string, said = systemName(at)): string {
-  const own = (p: string, name: string | undefined): string | undefined =>
-    name !== undefined && (name === p || (sameNames(p, name) && samePlace(p, name)))
-      ? name
-      : undefined;
-  const whole = own(at, said);
-  if (whole !== undefined) return whole;
-  const up = path.dirname(at);
-  const dir = own(up, systemName(up));
-  return dir === undefined ? at : path.join(dir, path.basename(at));
+function diskSpelling(above: string, at: string, system?: string): string {
+  if (at === above) return at;
+  const said = system ?? diskName(at);
+  if (said === at) return at;
+  const names = components(at.slice(above.length));
+  const theirs = said?.split(path.sep).slice(-names.length) ?? [];
+  // All of them at once, when nothing but their spelling differs.
+  if (
+    said !== undefined &&
+    theirs.length === names.length &&
+    names.every((name, i) => sameName(name, theirs[i] as string)) &&
+    sameEntry(at, said)
+  ) {
+    return path.join(above, theirs.join(path.sep));
+  }
+  let written = above;
+  let spelled = above;
+  for (const name of names) {
+    written = path.join(written, name);
+    const whole = diskName(written);
+    const own = whole === undefined ? name : path.basename(whole);
+    const same =
+      own === name || (whole !== undefined && sameName(name, own) && sameEntry(written, whole));
+    spelled = path.join(spelled, same ? own : name);
+  }
+  return spelled;
 }
 
 /**
  * {@link physicalPath} with the part of the path that is there spelled as the
- * disk spells it. `named` is the system's own name for the place where that is
- * another one (a file's second name, a short name on Windows).
+ * disk spells it, below `known` when it lies there. `named` is the system's own
+ * name for the place where that is another one (a file's second name, a short
+ * name on Windows).
  */
 export function placeOnDisk(
   abs: string,
   options: PhysicalOptions = {},
 ): { readonly at: string; readonly named?: string } {
   const landing = place(abs, options);
-  const said = systemName(landing.there);
-  const at = joined({ ...landing, there: diskSpelling(landing.there, said) });
+  const { there } = landing;
+  const base = options.known?.physical;
+  const above = base !== undefined && isWithin(base, there) ? base : path.parse(there).root;
+  const said = diskName(there);
+  const at = joined({ ...landing, there: diskSpelling(above, there, said) });
   if (said === undefined) return { at };
   const named = joined({ ...landing, there: said });
   return named === at ? { at } : { at, named };
@@ -502,9 +550,9 @@ export type ResolveOptions = {
    */
   readonly followLeaf?: boolean;
   /**
-   * How `real` spells the part of the path that is there: "written" (the
-   * default) as the caller and the links on the way do, "disk" as the
-   * directories that hold it do. A name that is not there yet, and the link
+   * How `real` spells the part of the path that is there, below the root:
+   * "written" (the default) as the caller and the links on the way do, "disk"
+   * as the directories that hold it do. A name that is not there yet, and the link
    * itself with `followLeaf: false`, stay as written.
    */
   readonly spelling?: "written" | "disk";
@@ -561,7 +609,7 @@ export function resolveIn(
     if (holder === undefined) return escapes(given);
     there = path.join(root.physical, holder.rel);
   }
-  if (options.spelling === "disk" && abs !== base) there = diskSpelling(there);
+  if (options.spelling === "disk") there = diskSpelling(root.physical, there);
   const real = path.join(joined({ ...landing, there }), leaf);
   return { ok: true, given, abs, real, rel: toPosix(path.relative(base, abs)) };
 }

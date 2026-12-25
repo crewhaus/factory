@@ -1,7 +1,8 @@
 /**
  * What a walk says of a path it cannot place, and when two paths are one place.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as nodeFs from "node:fs";
 import {
   existsSync,
   linkSync,
@@ -16,12 +17,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, sep } from "node:path";
 import {
   PATH_MAX,
   type SafeFsCode,
   checkRelocatedLinks,
   copyTreeSafe,
+  diskName,
   physicalPlace,
   placeKey,
   placesOverlap,
@@ -34,7 +36,14 @@ import {
   walkContained,
   writeFileSafe,
 } from "./index";
-import { type Overlay, type PlannedEntry, physicalFromIn } from "./resolve";
+import { sameName } from "./names";
+import {
+  type Overlay,
+  type PlannedEntry,
+  physicalFromIn,
+  placeOnDisk,
+  tooLongToAsk,
+} from "./resolve";
 
 let base: string;
 let foldsCase: boolean;
@@ -93,6 +102,47 @@ describe("why a place could not be looked up", () => {
       ok: false,
       code: "path-too-long",
     });
+  });
+});
+
+describe("what is too long to ask about", () => {
+  test("a write and a copy to such a name say so, as a read does", () => {
+    const long = "n".repeat(300);
+    const exact = "n".repeat(PATH_MAX - Buffer.byteLength(base) - 1);
+    for (const name of [long, exact, `${long}/x`]) {
+      for (const said of [
+        writeFileSafe(base, name, "x", {}),
+        writeFileSafe(base, name, "x", { createParents: true }),
+        copyTreeSafe(base, "store/a.txt", base, name, { maxEntries: 10 }),
+        checkRelocatedLinks(base, name, base, "moved"),
+      ]) {
+        expect(said).toMatchObject({ ok: false, code: "path-too-long" });
+      }
+    }
+    expect(readdirSync(base).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("on Windows a name longer than a volume holds, each part of it by itself; elsewhere the one length", () => {
+    const at = (name: string): string => `C:\\ws\\${name}`;
+    for (const [p, tooLong] of [
+      [at("n".repeat(255)), false],
+      [at("n".repeat(256)), true],
+      // Units of UTF-16, not bytes.
+      [at("é".repeat(255)), false],
+      [at("é".repeat(256)), true],
+      // A stream is a second name behind the file's.
+      [at(`${"n".repeat(255)}:${"s".repeat(255)}`), false],
+      [at(`n:${"s".repeat(256)}`), true],
+      [at(`${"d".repeat(200)}\\`.repeat(163).slice(0, 32_766 - at("").length)), false],
+      [at(`${"d".repeat(200)}\\`.repeat(163).slice(0, 32_767 - at("").length)), true],
+    ] as const) {
+      expect([p.length, tooLongToAsk(p, "win32")]).toEqual([p.length, tooLong]);
+    }
+    if (process.platform === "win32") return;
+    // The system itself refuses any other length, so it is asked.
+    for (const more of [-1, 0, 1]) {
+      expect(tooLongToAsk(`/${"n".repeat(PATH_MAX - 1 + more)}`)).toBe(more === 0);
+    }
   });
 });
 
@@ -155,6 +205,68 @@ describe("the spelling of a place", () => {
     expect(real("OTHER/Second-Name.txt", "disk").startsWith(join(base, "other/"))).toBe(true);
     const link = resolveContained(base, "STORE/../ALIAS", { spelling: "disk", followLeaf: false });
     expect(link).toMatchObject({ ok: true, real: join(base, "ALIAS") });
+  });
+
+  test("each name the system calls another way stays as written, and those around it are spelled", () => {
+    if (!foldsCase) return;
+    // The system's name for `store` here is the link beside it, as Windows gives
+    // the long name for a short one.
+    const ws = basename(base);
+    const native = nodeFs.realpathSync.native;
+    const answers = spyOn(nodeFs.realpathSync, "native").mockImplementation(((p: string) =>
+      native(p).replace(join(ws, "store"), join(ws, "alias"))) as typeof native);
+    try {
+      expect(real("STORE/Deep/New", "disk")).toBe(join(base, "STORE", "deep", "New"));
+      expect(real("OTHER/A.txt", "disk")).toBe(join(base, "other", "a.txt"));
+      expect(diskName(join(base, "STORE", "Deep"))?.endsWith(join(ws, "alias", "deep"))).toBe(true);
+    } finally {
+      answers.mockRestore();
+    }
+  });
+
+  test("a file the system gives no name for is still in a folder spelled as the disk does", () => {
+    if (!foldsCase) return;
+    const native = nodeFs.realpathSync.native;
+    const answers = spyOn(nodeFs.realpathSync, "native").mockImplementation(((p: string) => {
+      if (/a\.txt$/i.test(p)) throw Object.assign(new Error("closed"), { code: "EACCES" });
+      return native(p);
+    }) as typeof native);
+    try {
+      expect(real("OTHER/A.txt", "disk")).toBe(join(base, "other", "A.txt"));
+    } finally {
+      answers.mockRestore();
+    }
+  });
+
+  test("a place reached by another name of its volume is spelled below it", () => {
+    // macOS has a second way to a directory of the data volume, with no link in it.
+    const second = join("/System/Volumes/Data", base);
+    if (!foldsCase || !existsSync(second) || realpathSync(second) !== base) return;
+    expect(placeOnDisk(join(second, "STORE", "Deep", "New"))).toEqual({
+      at: join(second, "store", "deep", "New"),
+      named: join(base, "store", "deep", "New"),
+    });
+  });
+
+  test("a directory already known keeps its own spelling", () => {
+    if (!foldsCase) return;
+    const at = join(base, "STORE");
+    const known = { lexical: at, physical: at };
+    expect(placeOnDisk(join(at, "Deep"), { known }).at).toBe(join(at, "deep"));
+    expect(placeOnDisk(join(base, "OTHER"), { known }).at.endsWith(`${sep}other`)).toBe(true);
+  });
+
+  test("the system's own name for a place, and none for what is not there", () => {
+    const written = join(base, foldsCase ? "OTHER" : "other", "a.txt");
+    expect(diskName(written)?.endsWith(join("other", "a.txt"))).toBe(true);
+    expect(diskName(join(base, "gone"))).toBeUndefined();
+  });
+
+  test("a name with a stream behind it is not the file's own name", () => {
+    expect(sameName("Store", "store")).toBe(true);
+    expect(sameName("a.txt:Notes", "a.txt:notes")).toBe(true);
+    expect(sameName("a.txt:notes", "a.txt")).toBe(false);
+    expect(sameName("a.txt", "b.txt")).toBe(false);
   });
 
   test("the name itself is never followed when it is asked about", () => {

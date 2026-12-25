@@ -40,6 +40,14 @@ export function samePlace(a: string, b: string): boolean {
 }
 
 /**
+ * Are `a` and `b` one entry of one directory: the same file or directory, in
+ * directories that are the same? A second name elsewhere is not.
+ */
+export function sameEntry(a: string, b: string): boolean {
+  return samePlace(a, b) && samePlace(path.dirname(a), path.dirname(b));
+}
+
+/**
  * The first of directories `dirs` that is `there` or holds it, and the path of
  * `there` below it. Each directory above `there` is compared as a place, so
  * none has to be spelled like another. `there` is the part of a path a walk

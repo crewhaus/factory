@@ -6,6 +6,7 @@ import {
   type Placed,
   type PlannedEntry,
   isWithin,
+  lstatEntry,
   notPlaced,
   physicalFrom,
   physicalFromIn,
@@ -86,7 +87,7 @@ function movedTree(srcTop: string, dstTop: string): Overlay {
     const from = path.join(srcTop, path.relative(dstTop, p));
     let entry: PlannedEntry | undefined;
     try {
-      const st = lstatSync(from);
+      const st = lstatEntry(from);
       entry = st.isSymbolicLink()
         ? { kind: "symlink", text: readLinkText(from) }
         : st.isDirectory()
@@ -147,7 +148,7 @@ export function checkRelocatedLinks(
   const srcTop = srcAt.real;
   let top: Stats;
   try {
-    top = lstatSync(srcTop);
+    top = lstatEntry(srcTop);
   } catch (err) {
     return fromErrno(src, err, "moved");
   }

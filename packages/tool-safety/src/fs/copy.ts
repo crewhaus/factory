@@ -30,6 +30,7 @@ import {
   type Placed,
   type PlannedEntry,
   isWithin,
+  lstatEntry,
   notPlaced,
   physicalFrom,
   physicalFromIn,
@@ -280,7 +281,7 @@ export function copyTreeSafe(
   const srcTop = srcAt.real;
   let topStats: Stats;
   try {
-    topStats = lstatSync(srcTop);
+    topStats = lstatEntry(srcTop);
   } catch (err) {
     return fromErrno(src, err, "copied");
   }
@@ -427,7 +428,7 @@ export function copyTreeSafe(
   for (const p of planned) {
     let st: Stats | undefined;
     try {
-      st = lstatSync(p.destReal);
+      st = lstatEntry(p.destReal);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       if (code !== "ENOENT") return nothingCopied(fromErrno(p.destPath, err, "written"));

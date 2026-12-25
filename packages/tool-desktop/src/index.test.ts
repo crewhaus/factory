@@ -53,7 +53,7 @@ import {
   windowList,
 } from "./index";
 import { POWERSHELL_FLAGS, osascriptProgramText, registeredPowerShellSources } from "./lib/escape";
-import { type HostFs, type PathFacts, _setFs } from "./lib/fsseam";
+import { fs, type HostFs, type PathFacts, _setFs } from "./lib/fsseam";
 import { extensionOf, refusePath } from "./lib/open";
 import { type RunRequest, type RunResult, _resetRunSeams, _setDetacher, _setRunner } from "./run";
 
@@ -1459,6 +1459,12 @@ describe("OpenExternal and the spellings of one name", () => {
     for (const [name, type] of RESPELLED) {
       expect(refusePath(join(dir, name), PLAIN_FILE)).toContain(`".${type}"`);
     }
+  });
+
+  test("the disk's own name is asked of the system, not repeated as written", () => {
+    const shouted = join(dir, "NOTE.FILELOC");
+    const asked = existsSync(shouted) ? shouted : join(dir, "note.fileloc");
+    expect(fs().diskName(asked)?.endsWith(`${sep}note.fileloc`)).toBe(true);
   });
 
   test("a name the disk cannot give is not opened", async () => {

@@ -45,12 +45,11 @@ export function foldedName(name: string): string {
   return folded === "" || folded === "." || folded === ".." ? name : folded;
 }
 
-/** Do two absolute paths hold the same names, each compared by {@link foldedName}? */
-export function sameNames(a: string, b: string): boolean {
-  if (a === b) return true;
-  const [mine, theirs] = [a.split(path.sep), b.split(path.sep)];
-  return (
-    mine.length === theirs.length &&
-    mine.every((name, i) => foldedName(name) === foldedName(theirs[i] as string))
-  );
+/**
+ * Are two names one but for how they are spelled, as {@link foldedName} reads
+ * them? A name with a `:` is not one without: what follows it may be a stream,
+ * which is not the file.
+ */
+export function sameName(a: string, b: string): boolean {
+  return a === b || (foldedName(a) === foldedName(b) && a.includes(":") === b.includes(":"));
 }

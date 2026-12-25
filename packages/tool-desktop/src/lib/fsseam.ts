@@ -12,17 +12,9 @@
  * umask of whoever ran it, and a test that wrote a real state file would be
  * racing every other test in the same process.
  */
-import {
-  type Stats,
-  chmodSync,
-  lstatSync,
-  mkdirSync,
-  realpathSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
+import { type Stats, chmodSync, lstatSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import { openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { diskName, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
 
 /** What this package needs to know about a path, and nothing else. */
 export type PathFacts = {
@@ -131,13 +123,7 @@ const nodeFs: HostFs = {
       sizeBytes: stats.size,
     };
   },
-  diskName(absolutePath) {
-    try {
-      return realpathSync(absolutePath);
-    } catch {
-      return undefined;
-    }
-  },
+  diskName,
   readText(absolutePath) {
     const dir = dirname(absolutePath);
     if (checkPrivateDir(dir, false) === "absent") return undefined;
