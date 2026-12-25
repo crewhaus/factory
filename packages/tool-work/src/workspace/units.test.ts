@@ -28,7 +28,14 @@ import {
 } from "./bindings";
 import { type CheckResult, checkImageFor, runDeclaredChecks, sandboxCheckRunner } from "./checks";
 import { credentialValues, scanSecrets, secretIn } from "./egress";
-import { gitIsRecent, parseAddedLines, parseNumstat, strangeConfigKeys } from "./git";
+import {
+  exactPatch,
+  gitIsRecent,
+  parseAddedLines,
+  parseNumstat,
+  strangeCloneConfig,
+  strangeConfigKeys,
+} from "./git";
 import { pullBody, pullTitle } from "./pr-body";
 import { appendAttempt, takePublishHold, worktreeNameOf, writeCheckFile } from "./records";
 import { PLANTED, judgeThat, plantedClassifier } from "./test-helpers";
@@ -188,6 +195,27 @@ describe("reading a change", () => {
     ).toEqual(["filter.clean", "http.proxy", "url.insteadof"]);
   });
 
+  test("a clone's configuration is git's own only while every core.bare in it is true", () => {
+    const plain = "core.repositoryformatversion\n0\0core.filemode\ntrue\0";
+    expect(strangeCloneConfig(`${plain}core.bare\ntrue\0`)).toEqual([]);
+    for (const bare of [
+      "",
+      "core.bare\nfalse\0",
+      "core.bare\0",
+      "core.bare\ntrue\0core.bare\nfalse\0",
+      "core.bare\nfalse\0core.bare\ntrue\0",
+    ]) {
+      expect([bare, strangeCloneConfig(`${plain}${bare}`)]).toEqual([bare, ["core.bare"]]);
+    }
+    // A value is never read as a key, and is never repeated.
+    expect(strangeCloneConfig(`${plain}core.bare\ntrue\0core.hookspath\nx\nhttp.proxy\0`)).toEqual(
+      [],
+    );
+    expect(strangeCloneConfig(`${plain}core.bare\ntrue\0http.proxy\nhttp://x\0`)).toEqual([
+      "http.proxy",
+    ]);
+  });
+
   test("git older than 2.38 is not recent", () => {
     expect(gitIsRecent("git version 2.54.0 (Apple Git-157)")).toBe(true);
     expect(gitIsRecent("git version 2.38.0")).toBe(true);
@@ -199,6 +227,44 @@ describe("reading a change", () => {
   test("a worktree is named by its branch's last part", () => {
     expect(worktreeNameOf("crewhaus/01abc-fix-it")).toBe("01abc");
     expect(worktreeNameOf("a/b/01abc")).toBe("01abc");
+  });
+});
+
+describe("one change, compared with another", () => {
+  const patch = (body: string, over: { at?: string; index?: string; mode?: string } = {}) =>
+    `diff --git a/a.ts b/a.ts\n${over.mode ?? ""}index ${over.index ?? "1111..2222"} 100644\n--- a/a.ts\n+++ b/a.ts\n@@ -${over.at ?? "1"} +1 @@ fn()\n${body}`;
+  const plain = patch("-one\n+two\n");
+
+  test("where it sits in the file and the file's other work do not count", () => {
+    expect(exactPatch(patch("-one\n+two\n", { at: "90", index: "3333..4444" }))).toBe(
+      exactPatch(plain),
+    );
+  });
+
+  test("a space, a line end, a mode and a word do", () => {
+    for (const other of [
+      patch("-one\n+ two\n"),
+      patch("-one\n+two\r\n"),
+      patch("-one\n+two\n\\ No newline at end of file\n"),
+      patch("-one\n+two\n", { mode: "old mode 100644\nnew mode 100755\n" }),
+      patch("-one\n+index 1111..2222\n"),
+      patch("-one\n+@@ -1 +1 @@\n"),
+    ]) {
+      expect(exactPatch(other)).not.toBe(exactPatch(plain));
+    }
+  });
+
+  test("a file that is not plain text is compared by its two versions", () => {
+    const binary = (index: string) =>
+      `diff --git a/l.bin b/l.bin\nindex ${index} 100644\nBinary files a/l.bin and b/l.bin differ\n`;
+    expect(exactPatch(binary("1111..2222"))).toBe(exactPatch(binary("1111..2222")));
+    expect(exactPatch(binary("1111..2222"))).not.toBe(exactPatch(binary("1111..3333")));
+    const latin = (index: string) => patch("-one\n+\uFFFD\n", { index });
+    expect(exactPatch(latin("1111..2222"))).not.toBe(exactPatch(latin("1111..3333")));
+    // The file after it is plain text again.
+    expect(exactPatch(binary("1..2") + patch("+a\n", { index: "3..4" }))).toBe(
+      exactPatch(binary("1..2") + patch("+a\n", { index: "5..6" })),
+    );
   });
 });
 
