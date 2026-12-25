@@ -6,9 +6,19 @@
  * run, model text included, appended to that file.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LINE_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { openEventLog } from "./index";
 
 const ROOTS: string[] = [];
@@ -73,6 +83,22 @@ describe("event-log appends (0.7.1)", () => {
     await expect(drain()).rejects.toThrow(/refusing to read .*\(code is-symlink\)/);
     expect(seen).toEqual([]);
   });
+
+  test("a line far longer than any event ends the read with an error, never as the end of the log", async () => {
+    const { sessions } = layout();
+    const log = await openEventLog(ID, { rootDir: sessions });
+    await log.append({ kind: "user_message", payload: { text: "one" } });
+    const file = join(sessions, `${ID}.jsonl`);
+    truncateSync(file, statSync(file).size + LINE_MAX_BYTES + 1);
+    const seen: unknown[] = [];
+    const drain = async (): Promise<void> => {
+      for await (const ev of log.read()) seen.push(ev.payload);
+    };
+    await expect(drain()).rejects.toThrow(
+      /refusing to read .*a line of more than .*\(code EFBIG\)/,
+    );
+    expect(seen).toEqual([{ text: "one" }]);
+  }, 20_000); // reads a line of the largest size
 
   test("control: a plain log still appends and reads back", async () => {
     const { sessions } = layout();

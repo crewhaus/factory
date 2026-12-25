@@ -10,7 +10,8 @@
     { "path": "../dataset-registry" },
     { "path": "../eval-dataset" },
     { "path": "../event-log" },
-    { "path": "../pii-redactor" }
+    { "path": "../pii-redactor" },
+    { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]
 }

@@ -32,6 +32,7 @@ import {
   loadSettingsRules,
   narrowPatternFor,
   removeSettingsRule,
+  removeSettingsRules,
   writeSettingsFile,
 } from "./index";
 
@@ -365,6 +366,35 @@ describe("removeSettingsRule", () => {
       PermissionConfigError,
     );
     expect(readFileSync(join(dir, ".crewhaus", "settings.json"), "utf8")).toBe("{ torn");
+  });
+});
+
+describe("removeSettingsRules", () => {
+  test("removes every pattern of the set under that type in one write, and nothing else", () => {
+    const dir = harness();
+    const rule = (type: string, pattern: string) => ({ type, pattern });
+    settings(dir, {
+      hooks: [],
+      permissions: {
+        rules: [
+          rule("alwaysAllow", "Write(a)"),
+          rule("alwaysDeny", "Write(a)"),
+          rule("alwaysAllow", "Write(b)"),
+          rule("alwaysAllow", "Write(c)"),
+        ],
+      },
+    });
+    const remove = (...patterns: string[]) =>
+      removeSettingsRules(dir, { type: "alwaysAllow", patterns: new Set(patterns) }).removed;
+    expect(remove("Write(a)", "Write(c)", "Write(d)")).toBe(true);
+    const path = join(dir, ".crewhaus", "settings.json");
+    const left = readFileSync(path, "utf8");
+    expect(JSON.parse(left)).toEqual({
+      hooks: [],
+      permissions: { rules: [rule("alwaysDeny", "Write(a)"), rule("alwaysAllow", "Write(b)")] },
+    });
+    expect([remove("Write(d)"), remove()]).toEqual([false, false]);
+    expect(readFileSync(path, "utf8")).toBe(left);
   });
 });
 

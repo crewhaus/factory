@@ -440,7 +440,7 @@ function periodReader(ledger: Ledger): PeriodReader {
         return state;
       }
       for (const seg of segs.segs) {
-        const opened = openRecordFd(ledger.root, segmentRel(ledger.records, seg));
+        const opened = openRecordFd(ledger.root, segmentRel(ledger.records, seg), "in-parts");
         if (!opened.ok) {
           if (opened.code !== "not-found") state.truncated = true;
           continue;

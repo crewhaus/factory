@@ -20,7 +20,7 @@
  * Reads never write: a review folds the ledger and the manifests and computes the
  * state word ("waiting", "allowed", "asks-for-more", "revoked") at read time.
  */
-import { closeSync, existsSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import {
   type PluginGrantSet,
@@ -41,6 +41,7 @@ import { type PluginEntry, grantedBridgeTools } from "@crewhaus/plugin-loader";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
 import { MAX_TEXT_BYTES } from "./constants";
 import { harnessPathOf } from "./harness-paths";
+import { readRegularHead } from "./jsonl";
 import {
   type PluginGrantStanding,
   type PluginInventory,
@@ -319,24 +320,6 @@ function asPluginEntry(item: unknown): PluginEntry | undefined {
   return { name, tools };
 }
 
-/** A spec file's head, at most {@link MAX_TEXT_BYTES}, or undefined when it cannot be read. */
-function readSpecHead(path: string): { text: string; truncated: boolean } | undefined {
-  let fd: number | undefined;
-  try {
-    const stat = statSync(path);
-    if (!stat.isFile()) return undefined;
-    fd = openSync(path, "r");
-    const take = Math.min(stat.size, MAX_TEXT_BYTES);
-    const buf = Buffer.alloc(take);
-    const read = readSync(fd, buf, 0, take, 0);
-    return { text: buf.subarray(0, read).toString("utf8"), truncated: stat.size > MAX_TEXT_BYTES };
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
-
 /**
  * The spec file a harness builds from, chosen as the supervisor chooses it
  * (`crewhaus.yaml`, else `crewhaus.yml`): its name, `absent` when neither is there,
@@ -384,7 +367,7 @@ function toolsLoadedAt(
   const at = harnessPathOf(harness.dir, hangarRoot, [file]);
   // Nothing outside the harness is read, so a spec file that resolves there cannot tell.
   if (!at.ok) return null;
-  const head = readSpecHead(at.path);
+  const head = readRegularHead(at.path, MAX_TEXT_BYTES);
   if (head === undefined) return null;
   const { text, truncated } = head;
   if (truncated) return mayLoadPlugins(readSpecHeader(text).target) ? null : undefined;

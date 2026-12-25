@@ -19,7 +19,7 @@
  * is unit-testable — the CLI entry file runs an argv switch on import.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   type SpecDiffEntry,
@@ -28,6 +28,12 @@ import {
   parseWriteBackHeader,
 } from "@crewhaus/spec-patch";
 import type { RegistryAdapter } from "@crewhaus/spec-registry";
+import {
+  LOG_MAX_BYTES,
+  RECORD_MAX_BYTES,
+  readRegularText,
+  writeRegularFile,
+} from "@crewhaus/tool-safety/regular-file";
 
 /** The per-spec changelog file, beside the registry's `manifest.json`. */
 export const CHANGELOG_FILE = "CHANGELOG.md";
@@ -118,7 +124,7 @@ export function extractOptimizeMetadata(
   let rationale: string | undefined;
   if (patchJsonPath !== undefined && existsSync(patchJsonPath)) {
     try {
-      const parsed = JSON.parse(readFileSync(patchJsonPath, "utf-8")) as {
+      const parsed = JSON.parse(readRegularText(patchJsonPath, RECORD_MAX_BYTES)) as {
         rationale?: unknown;
       };
       if (typeof parsed.rationale === "string" && parsed.rationale.length > 0) {
@@ -227,9 +233,9 @@ export function appendChangelogEntry(opts: AppendChangelogOptions): string {
   const dir = join(opts.registryRootDir, opts.name);
   mkdirSync(dir, { recursive: true });
   const path = join(dir, CHANGELOG_FILE);
-  const existing = existsSync(path) ? readFileSync(path, "utf-8") : "";
+  const existing = existsSync(path) ? readRegularText(path, LOG_MAX_BYTES) : "";
   const entry = renderChangelogEntry(opts);
-  writeFileSync(path, insertNewestFirst(existing, opts.name, entry), { mode: 0o600 });
+  writeRegularFile(path, insertNewestFirst(existing, opts.name, entry), { mode: 0o600 });
   return path;
 }
 

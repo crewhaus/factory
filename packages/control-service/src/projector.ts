@@ -53,6 +53,7 @@ import {
   eventIdOf,
   homeProjectionRel,
   keepFleetSegments,
+  keepNewest,
   positionsAtEnd,
   positionsAtEndChecked,
   projectionRel,
@@ -62,6 +63,7 @@ import {
   runsLedger,
   sourcePathOf,
   takeNudgeMarkers,
+  takeOut,
   writeIndexRecord,
   writeNudgeMarker,
 } from "@crewhaus/control-records";
@@ -317,17 +319,7 @@ function capped<T>(
   id: string,
   value: T,
 ): { readonly id: string; readonly value: T } | undefined {
-  let dropped: { id: string; value: T } | undefined;
-  if (!Object.hasOwn(map, id)) {
-    const keys = Object.keys(map);
-    if (keys.length >= RUN_MODEL_MAX) {
-      const oldest = keys[0] as string;
-      dropped = { id: oldest, value: map[oldest] as T };
-      delete map[oldest];
-    }
-  }
-  setOwn(map, id, value);
-  return dropped;
+  return keepNewest(map, id, value, RUN_MODEL_MAX);
 }
 
 /** A mark's class, sticky: the more sensitive of what was kept and what the row marks. */
@@ -411,14 +403,14 @@ function takeBack(
   if (state.goneMarks !== undefined) {
     state.goneMarks = ownMap(state.goneMarks);
     gone = ownOf(state.goneMarks, id);
-    if (gone !== undefined) delete state.goneMarks[id];
+    if (gone !== undefined) takeOut(state.goneMarks, id);
   }
   const partial = gone !== undefined ? gone.lost === true : goneMarkLost(state, id);
   let named: GoneExecutions | undefined;
   if (state.goneExecutions !== undefined) {
     state.goneExecutions = ownMap(state.goneExecutions);
     named = ownOf(state.goneExecutions, id);
-    if (named !== undefined) delete state.goneExecutions[id];
+    if (named !== undefined) takeOut(state.goneExecutions, id);
   }
   const over =
     named !== undefined
@@ -496,7 +488,7 @@ function raiseExecution(
     if (state.executionsGone !== undefined) {
       state.executionsGone = ownMap(state.executionsGone);
       gone = ownOf(state.executionsGone, execution);
-      if (gone !== undefined) delete state.executionsGone[execution];
+      if (gone !== undefined) takeOut(state.executionsGone, execution);
     }
     kept = gone ?? (state.executionsGoneOver === true ? { partial: true } : {});
   } else kept = typeof held === "string" ? { partial: true } : held;

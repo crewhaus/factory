@@ -26,10 +26,12 @@
  * the root the same env-override-aware, containment-checked way the sessions
  * browser does (§3.7).
  */
+import { constants, accessSync } from "node:fs";
 import { join } from "node:path";
 import { APPROVAL_ID_RE } from "@crewhaus/control-contract";
 import { readTail } from "@crewhaus/control-records";
 import type { DecisionActor, Decisions } from "@crewhaus/control-service";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
 import {
   type ApprovalDecision,
   type PendingApproval,
@@ -244,6 +246,18 @@ export type ResolveApprovalResult =
   | { readonly outcome: "forbidden"; readonly reason: string }
   | { readonly outcome: "invalid"; readonly reason: string };
 
+/** Why the approvals under `root` are not reached: this account may not read them, or they lie outside. */
+function unreachedReason(root: string | undefined): string {
+  try {
+    if (root !== undefined) accessSync(join(root, APPROVALS_FILENAME), constants.R_OK);
+  } catch (err) {
+    const { code } = err as { code?: unknown };
+    if (code === "EACCES" || code === "EPERM")
+      return `${APPROVALS_FILENAME} can't be read (${code})`;
+  }
+  return UNREACHABLE_REASON;
+}
+
 /**
  * Record a decision through the decision service, so the CLI verbs and the
  * runtime's re-resolve path see exactly the record they expect, and the first
@@ -271,7 +285,7 @@ export async function resolveApproval(args: {
   if (!isApprovalId(args.approvalId)) return { outcome: "not-found" };
   const root = approvalsRootOf(args.harnessDir);
   if (root === undefined || resolveContained(root, APPROVALS_FILENAME) === undefined) {
-    return { outcome: "unreachable", reason: UNREACHABLE_REASON };
+    return { outcome: "unreachable", reason: unreachedReason(root) };
   }
   const answer = await args.decisions.resolve({
     harnessDir: args.harnessDir,
@@ -297,7 +311,10 @@ export async function resolveApproval(args: {
     case "invalid":
       return { outcome: "invalid", reason: answer.reason ?? "the request is not valid" };
     case "unavailable":
-      return { outcome: "unreachable", reason: answer.reason ?? "try again in a moment" };
+      return {
+        outcome: "unreachable",
+        reason: namedFromInside(args.harnessDir, answer.reason ?? "try again in a moment"),
+      };
     case "already-decided":
     case "stale":
     case "expired":

@@ -67,6 +67,7 @@ import {
   type RunLedgerEntry,
   appendRunLedger,
   defaultPortProbe,
+  namedFromInside,
   readRunLedgerView,
   readRunfile,
 } from "@crewhaus/harness-supervisor";
@@ -352,7 +353,7 @@ function openLedgerRow(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     ctx.warn(`hangar-server: could not open a run-ledger row for ${runId}: ${message}`);
-    return message;
+    return namedFromInside(dir, message);
   }
 }
 

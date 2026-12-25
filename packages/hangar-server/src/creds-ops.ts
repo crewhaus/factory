@@ -52,14 +52,19 @@
  * harness through that harness's own `upsertEnvVar`, it reports per-harness
  * outcomes, and it keeps NOTHING.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import {
   ENV_ASSIGN_RE,
+  ENV_FILE_MAX_BYTES,
   ENV_KEY_RE,
   ENV_STUB_RE,
+  type EnvFileRef,
   EnvWriteError,
   type EnvWriteResult,
+  SHARED_ENV_BYTES_MAX,
+  SHARED_ENV_FILES_MAX,
+  readEnvFileText,
   unquoteEnvValue as supervisorUnquoteEnvValue,
   unsetEnvVar as supervisorUnsetEnvVar,
   upsertEnvVar as supervisorUpsertEnvVar,
@@ -202,7 +207,7 @@ export const ENV_CHAIN = [".env", ".env.local"] as const;
 /** What the harness's own env files say — the RAW file view, distinct from
  *  the merged spawn environment. Values stay inside this object. */
 export type EnvFileFacts = {
-  /** Chain files that exist, in read order. */
+  /** Chain files that were read, in read order. */
   readonly files: readonly string[];
   /** Key → the chain file that last assigned it. */
   readonly assignedIn: Readonly<Record<string, string>>;
@@ -214,7 +219,8 @@ export type EnvFileFacts = {
 
 /** Read the harness's env-file chain. Every file is resolved through the
  *  containment helper FIRST — a `.env` symlinked out of the harness is not
- *  this harness's `.env`. */
+ *  this harness's `.env` — and then read as a spawn's chain reads it: a regular
+ *  file within the env cap, never waiting. Anything else supplies nothing here. */
 export function readEnvFileFacts(
   harnessDir: string,
   contain: (segments: readonly string[]) => string | undefined,
@@ -225,15 +231,11 @@ export function readEnvFileFacts(
   const stubs = new Set<string>();
   for (const name of ENV_CHAIN) {
     const path = contain([name]);
-    if (path === undefined || !existsSync(path)) continue;
-    let text: string;
-    try {
-      text = readFileSync(path, "utf8");
-    } catch {
-      continue; // unreadable — presence degrades, never throws
-    }
+    if (path === undefined) continue;
+    const file = readEnvFileText(path);
+    if (file.kind !== "read") continue; // presence degrades, never throws
     files.push(name);
-    for (const line of text.split("\n")) {
+    for (const line of file.text.split("\n")) {
       const stub = line.match(ENV_STUB_RE);
       if (stub?.[1] !== undefined) {
         stubs.add(stub[1]);
@@ -566,22 +568,65 @@ export function containProbe(ctx: M3Context): (segments: readonly string[]) => s
   };
 }
 
+/** The most env files past the shared limit that an answer names. */
+const PAST_LIMIT_NAMED = 3;
+
+const MIB = 1024 * 1024;
+
+/**
+ * The env files a start does not read, by the name each is declared under, and why: the
+ * ones preflight warns about, from the chain the harness's environment was merged from.
+ */
+function unreadEnvFiles(refs: readonly EnvFileRef[]): {
+  readonly names: readonly string[];
+  readonly notes: readonly string[];
+} {
+  const named = (past: boolean): string[] => [
+    ...new Set(
+      refs
+        .filter((ref) => !ref.present && (ref.pastLimit === true) === past)
+        .map((r) => r.declaredAs),
+    ),
+  ];
+  const unread = named(false);
+  const past = named(true);
+  const shown = past.slice(0, PAST_LIMIT_NAMED);
+  const more = past.length - shown.length;
+  const notes: string[] = [];
+  if (unread.length > 0) {
+    notes.push(
+      `${unread.join(", ")} ${unread.length === 1 ? "was" : "were"} not read, so no value is taken from there: an env file is read only when it is a regular, readable file of at most ${ENV_FILE_MAX_BYTES / MIB} MiB`,
+    );
+  }
+  if (past.length > 0) {
+    notes.push(
+      `${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""} ${past.length === 1 ? "was" : "were"} not read, because the shared env files are past their limit: a start reads the first ${SHARED_ENV_FILES_MAX} entries of manager.envFiles, holding at most ${SHARED_ENV_BYTES_MAX / MIB} MiB together`,
+    );
+  }
+  return { names: [...new Set([...unread, ...shown])], notes };
+}
+
 /** The per-harness credential picture, presence only. */
 function envView(ctx: M3Context): Record<string, unknown> {
   const dir = harnessDirOf(ctx);
   const spec = readHarnessSpec(dir);
   const facts = readEnvFileFacts(dir, containProbe(ctx));
+  const unread = unreadEnvFiles(ctx.envFileRefs);
   const { requirements } = requirementsFor(spec, ctx.env);
   const keys = credentialKeys(requirements, facts, ctx.env);
   const ambient = requirements
     .filter((requirement) => requirement.informational)
     .map((requirement) => ({ requiredBy: requirement.requiredBy, detail: requirement.detail }));
+  const notes = [
+    ...(keys.length === 0 && ambient.length === 0
+      ? ["this spec names no credential requirement — no model, channel or MCP server asks for one"]
+      : []),
+    ...unread.notes,
+  ];
   return {
     ...m3Base(
       keys.length > 0 || ambient.length > 0,
-      keys.length === 0 && ambient.length === 0
-        ? "this spec names no credential requirement — no model, channel or MCP server asks for one"
-        : null,
+      notes.length > 0 ? notes.join("; ") : null,
       "crewhaus doctor",
     ),
     keys,
@@ -592,8 +637,11 @@ function envView(ctx: M3Context): Record<string, unknown> {
       commentedStub: keys.filter((key) => key.state === "commented-stub").length,
       informational: keys.filter((key) => key.state === "informational").length,
     },
-    /** Chain files that exist. The editor writes the FIRST one. */
+    /** The harness's own chain files that were read, lowest first. */
     files: facts.files,
+    /** Env files a start does not read, shared ones too, by their declared names. */
+    unread: unread.names,
+    /** The one the editor writes. */
     editTarget: ENV_CHAIN[0],
     anthropic: anthropicPrecedence(ctx.env),
     /** Stubs no requirement asked for — left over, and still visible. */

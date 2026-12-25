@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -16,6 +17,7 @@ import {
   casAppend,
   controlPaths,
   deploymentsLedger,
+  keyedDigest,
   readDeployQuorums,
   readDeployments,
   readDigestKey,
@@ -371,6 +373,31 @@ describe("activateDeployment", () => {
     expect(answer.ok && answer.record["envChain"]).toMatchObject({ files: [".env"] });
     expect(JSON.stringify(readDeployments(dir))).not.toContain(secret);
   });
+
+  test("the env chain's digest is taken over each file's own bytes", async () => {
+    const dir = harness();
+    const bytes = Buffer.concat([
+      Buffer.from("TOKEN="),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from("\n"),
+    ]);
+    writeFileSync(join(dir, ".env"), bytes);
+    const dep = await prepare(dir);
+    const answer = await activateDeployment({
+      harnessDir: dir,
+      dep,
+      actor: ACTOR,
+      cmd: CMD,
+      gates,
+    });
+    const key = await readDigestKey(dir);
+    if (key.state !== "present") throw new Error("no digest key");
+    const digest = await keyedDigest(key.hmac, "env-chain", [
+      ".env",
+      createHash("sha256").update(bytes).digest("hex"),
+    ]);
+    expect(answer.ok && answer.record["envChain"]).toEqual({ files: [".env"], digest });
+  });
 });
 
 function protectProd(dir: string, approvedFor: readonly string[]): void {
@@ -601,6 +628,15 @@ describe("a start's record names only the spec revision its build came from", ()
 });
 
 describe("a build runs from regular files only", () => {
+  test("a start whose spec is past the size limit records nothing and says the spec can't be read", async () => {
+    const dir = harness();
+    put(dir, "crewhaus.yaml", `${SPEC}#${"x".repeat(16 * 1024 * 1024)}\n`);
+    const answer = await admitExplicitStart(dir, "channel", { head: "home", actor: ACTOR });
+    expect(answer).toMatchObject({ ok: false });
+    expect(!answer.ok && answer.message).toContain("The spec can't be read");
+    expect(readDeployments(dir).state).toBe("absent");
+  }, 20_000); // writes a 16 MiB file
+
   function linked(dir: string): void {
     const outside = mkdtempSync(join(tmpdir(), "cs-link-"));
     put(outside, "lib.ts", "// elsewhere\n");
@@ -1040,3 +1076,40 @@ describe("with decideOnly, every refusal of a start's activation is decided and 
     }
   });
 });
+
+test.skipIf(process.platform === "win32")(
+  "a named pipe for the spec: an activation into a named environment answers",
+  async () => {
+    const dir = harness();
+    const dep = await prepare(dir);
+    unlinkSync(join(dir, "crewhaus.yaml"));
+    expect(Bun.spawnSync(["mkfifo", join(dir, "crewhaus.yaml")]).exitCode).toBe(0);
+    const from = (file: string): string => JSON.stringify(join(import.meta.dir, file));
+    // Asked in a child with a deadline: a read that waited is killed there and fails here.
+    const script = join(tempDir(), "probe.ts");
+    writeFileSync(
+      script,
+      `import { AREA_RUNTIMES, activationGates } from ${from("areas.ts")};
+import { activateDeployment } from ${from("deployments.ts")};
+const answer = await activateDeployment({
+  harnessDir: ${JSON.stringify(dir)},
+  dep: ${JSON.stringify(dep)},
+  environment: "staging",
+  actor: ${JSON.stringify(ACTOR)},
+  cmd: ${JSON.stringify(CMD)},
+  gates: activationGates(AREA_RUNTIMES),
+});
+console.log(JSON.stringify(answer.ok));
+process.exit(0);
+`,
+    );
+    const child = Bun.spawnSync({
+      cmd: [process.execPath, script],
+      env: { ...process.env },
+      timeout: 15_000,
+    });
+    expect(child.stdout.toString().trim()).toBe("true");
+    expect(stateOf(dir, dep)).toBe("active");
+  },
+  25_000, // a child process, bounded by its own deadline
+);
