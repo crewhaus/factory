@@ -346,160 +346,65 @@ describe("every exported tool is reachable from a spec", () => {
 });
 
 /**
- * Path containment is implemented once and copied, so it can drift.
- *
- * Every package that takes a path from a caller carries its own copy of the
- * resolver. They started as copies of one another, and one of them was found
- * admitting a DANGLING symlink: `existsSync` follows links, so a link whose
- * target does not exist yet reads as "missing", the walk steps past it, and
- * the link's own name is re-appended to the resolved root — where it passes
- * the containment check. A write through that name then lands wherever the
- * link points.
- *
- * The behavioural test for this lives in
- * `packages/tool-fsx/src/dangling.test.ts`. It can only cover one copy, so
- * this asserts the others did not drift back to the unsafe probe.
- *
- * Copies are found by WHAT THEY CONTAIN, not by filename. The earlier version
- * of this test looked only at `src/paths.ts` and `continue`d past anything
- * else, so it silently skipped every package that keeps its resolver
- * somewhere else — `tool-fs` and `tool-image` in `index.ts`, `tool-proc` in
- * `safe-path.ts`, `tool-git` in `git-run.ts` — which is exactly where the
- * unsafe probe survived. A guard that inspects nothing passes, so the count
- * is asserted too.
+ * Path containment is implemented once, in `@crewhaus/tool-safety/fs`, and
+ * every package that takes a path from a caller asks it where the path lands.
+ * What they all answer is held in `scripts/one-path-walk.test.ts`; this holds
+ * which packages ask, wherever they keep their resolver: most in `paths.ts`,
+ * some in `index.ts`, `safe-path.ts` or `git-run.ts`.
  */
-describe("every copy of the path resolver probes with lstat, not existsSync", () => {
-  /** Files that implement the walk-up-to-an-existing-ancestor resolver. */
-  function resolverFiles(): Array<{ pkg: string; file: string; text: string }> {
-    const repoRoot = join(import.meta.dir, "..", "..", "..");
-    const pkgDir = join(repoRoot, "packages");
-    const found: Array<{ pkg: string; file: string; text: string }> = [];
-    // EVERY package, not just `tool-*`. Scoping this sweep to tool packages
-    // is the same blind spot as scoping it to `paths.ts`: `packages/crawler`
-    // carries its own copy of the resolver (it checks against a list of
-    // allowed roots rather than one workspace root) and was the last one
-    // still walking with `existsSync`, precisely because nothing looked.
-    for (const pkg of readdirSync(pkgDir)) {
-      const srcDir = join(pkgDir, pkg, "src");
+describe("every path resolver asks tool-safety where a path lands", () => {
+  const packagesDir = join(import.meta.dir, "..", "..", "..", "packages");
+
+  /** How a source that places a caller's path names the function that does. */
+  const RESOLVER = /function (?:resolveSafe|resolveInsideRoot|fetchFile)\(/;
+
+  test("the sweep finds them all, and each takes the walk from tool-safety", () => {
+    const found: Array<{ pkg: string; asks: boolean; imports: boolean }> = [];
+    for (const pkg of readdirSync(packagesDir).sort()) {
+      const srcDir = join(packagesDir, pkg, "src");
       if (!existsSync(srcDir)) continue;
       for (const entry of readdirSync(srcDir)) {
         if (!entry.endsWith(".ts") || entry.endsWith(".test.ts")) continue;
-        const file = join(srcDir, entry);
-        const text = readFileSync(file, "utf-8");
-        // The signature of the resolver: a loop that walks up while the
-        // component is not there. Any probe name counts — the point is to
-        // find the walk, then judge what it probes WITH.
-        if (/while \(!\w+\(probe\)\)/.test(text)) found.push({ pkg, file: entry, text });
-      }
-    }
-    return found;
-  }
-
-  test("no copy walks with existsSync, and each follows a dangling link by hand", () => {
-    const copies = resolverFiles();
-    const offenders: Array<{ pkg: string; file: string; why: string }> = [];
-    for (const { pkg, file, text } of copies) {
-      // `existsSync` may appear in a comment explaining why it is wrong, or
-      // as a genuine "does this really exist" check elsewhere in the file;
-      // what matters is that nothing WALKS with it.
-      if (/while \(!existsSync\(/.test(text)) {
-        offenders.push({ pkg, file, why: "walks with existsSync" });
-      }
-      if (!text.includes("lstatSync")) {
-        offenders.push({ pkg, file, why: "does not probe with lstat" });
-      }
-      if (!text.includes("readlinkSync")) {
-        offenders.push({ pkg, file, why: "cannot follow a dangling link, so it over-refuses" });
-      }
-      // The second defect in the same hop: a RELATIVE link target must be
-      // resolved against the directory that really CONTAINS the link, not
-      // against its lexical parent. They differ when that parent is itself a
-      // symlink, and the lexical reading then names an in-root path the
-      // caller's path does not lead to — so the operation lands somewhere
-      // else inside the workspace, or a legitimate link is refused.
-      if (/resolve\(\s*(path\.)?dirname\(probe\)\s*,/.test(text)) {
-        offenders.push({
+        const text = readFileSync(join(srcDir, entry), "utf-8");
+        if (!RESOLVER.test(text)) continue;
+        found.push({
           pkg,
-          file,
-          why: "resolves a relative link target against the lexical parent",
+          asks: /\b(?:resolveContained|resolveAmong)\(/.test(text),
+          imports: text.includes('from "@crewhaus/tool-safety/fs"'),
         });
       }
     }
-    expect(offenders).toEqual([]);
-  });
-
-  test("the sweep actually finds the copies it is meant to guard", () => {
-    // Without this, renaming or moving a resolver makes the test above pass
-    // by inspecting nothing — which is how the unsafe probe survived in five
-    // packages while this file reported green. The floor and the named list
-    // are both load-bearing: the floor catches a copy that disappears from
-    // the sweep, the list catches the ones that do not follow the filename
-    // or the `tool-` prefix convention.
-    const copies = resolverFiles();
-    const pkgs = [...new Set(copies.map((c) => c.pkg))].sort();
-    expect(copies.length).toBeGreaterThanOrEqual(17);
-    // The ones that do NOT use the conventional paths.ts filename are the
-    // ones a filename-based sweep loses, so name them explicitly.
-    for (const pkg of ["tool-proc", "tool-git", "crawler"]) {
+    expect(found.filter((f) => !f.asks || !f.imports)).toEqual([]);
+    // 39 paths.ts, and the six below. The ones that keep their resolver under
+    // another name are the ones a filename-based sweep loses.
+    expect(found.length).toBe(45);
+    const pkgs = found.map((f) => f.pkg);
+    for (const pkg of [
+      "crawler",
+      "tool-document-ingest",
+      "tool-fs",
+      "tool-git",
+      "tool-image",
+      "tool-proc",
+    ]) {
       expect(pkgs).toContain(pkg);
     }
-  });
-
-  test("a package that retired its copy resolves through tool-safety instead", () => {
-    // 0.7.1: these five dropped their copy for tool-safety's resolveContained,
-    // which walks a dangling link's target one component at a time (the
-    // copies folded it as text: `evil -> a/y/../x` with `a/y -> ..` read as
-    // inside). A copy that leaves the sweep must have been REPLACED, not
-    // deleted, or the floor above is all that notices.
-    const repoRoot = join(import.meta.dir, "..", "..", "..");
-    const retired = [
-      ["tool-fs", "index.ts"],
-      ["tool-fsx", "paths.ts"],
-      ["tool-hostfs", "paths.ts"],
-      ["tool-image", "index.ts"],
-      ["tool-document-ingest", "index.ts"],
-    ] as const;
-    const copies = new Set(resolverFiles().map((c) => c.pkg));
-    let checked = 0;
-    for (const [pkg, file] of retired) {
-      const text = readFileSync(join(repoRoot, "packages", pkg, "src", file), "utf-8");
-      expect({ pkg, copy: copies.has(pkg) }).toEqual({ pkg, copy: false });
-      expect({ pkg, delegates: /resolveContained\(/.test(text) }).toEqual({
-        pkg,
-        delegates: true,
-      });
-      expect({ pkg, imports: text.includes('from "@crewhaus/tool-safety/fs"') }).toEqual({
-        pkg,
-        imports: true,
-      });
-      checked += 1;
-    }
-    expect(checked).toBe(5);
   });
 });
 
 /**
- * 0.7.1 review — the walk every copy of the resolver makes to a path's
- * deepest existing name is linear, and a path no filesystem can hold is
- * refused before it starts.
+ * A walk to a path's deepest existing name is linear in the path, and a path
+ * no filesystem can hold is refused before it starts: past MAX_PATH_CHARS
+ * (twice the longest any platform opens), a count the model picks.
  *
- * Each step of the old walk took one name off and handed the whole rest of
- * the path to `path.dirname` and `path.basename` (and `tail.unshift` moved
- * every name already found): about 2·d² characters for d missing names, a
- * count the model picks, and 4·d² in the permission gate, which walked twice
- * on the runtime's thread before any rule was read. The copies now share one
- * `deepestName`, worked by index on the path, and refuse a path past
- * MAX_PATH_CHARS (twice the longest any platform opens) before walking.
- *
- * Copies are found by what they contain, at any depth, and counted, so one
- * that drifts back or leaves the sweep fails here. Nothing is timed: the
- * work is counted.
+ * Resolvers are found by what they contain, at any depth, and counted, so one
+ * that leaves the sweep fails here. Nothing is timed: the work is counted.
  */
-describe("every copy of the resolver climbs by index and refuses a path no filesystem holds", () => {
+describe("every resolver refuses a path no filesystem holds, and its walk is linear", () => {
   const repoRoot = join(import.meta.dir, "..", "..", "..");
 
-  /** Every non-test source that defines the resolver's walk. */
-  function walkCopies(): Array<{ file: string; text: string }> {
+  /** Every non-test source that places a caller's path and holds it to the limit. */
+  function resolvers(): Array<{ file: string; text: string }> {
     const found: Array<{ file: string; text: string }> = [];
     const walk = (dir: string): void => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -508,7 +413,7 @@ describe("every copy of the resolver climbs by index and refuses a path no files
         if (entry.isDirectory()) walk(full);
         else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
           const text = readFileSync(full, "utf-8");
-          if (text.includes("function resolveLocation(")) {
+          if (text.includes("export const MAX_PATH_CHARS =")) {
             found.push({ file: full.slice(repoRoot.length + 1), text });
           }
         }
@@ -521,7 +426,7 @@ describe("every copy of the resolver climbs by index and refuses a path no files
     return found.sort((a, b) => a.file.localeCompare(b.file));
   }
 
-  /** `function deepestName(…) {…}`, with `path.` dropped (crawler imports the names). */
+  /** `function deepestName(…) {…}`, with `path.` dropped. */
   function climbOf(text: string): string | undefined {
     const from = text.indexOf("function deepestName(");
     if (from === -1) return undefined;
@@ -534,30 +439,29 @@ describe("every copy of the resolver climbs by index and refuses a path no files
     return from === -1 ? undefined : text.slice(from, text.indexOf(";\n", from) + 1);
   }
 
-  test("the sweep finds every copy, and each carries the same climb and the same limit", () => {
-    const found = walkCopies();
+  /** The permission gate, which reads a path as the tools place it and keeps a climb of its own. */
+  const GATE = "packages/runtime-core/src/path-canonical.ts";
+
+  test("the sweep finds every resolver, each with the same limit, and one climb", () => {
+    const found = resolvers();
     // 37 paths.ts, tool-git's git-run.ts, tool-proc's safe-path.ts, crawler,
-    // and the permission gate (runtime-core path-canonical.ts).
+    // and the permission gate.
     expect(found.length).toBe(41);
-    const climbs = new Set(found.map((c) => climbOf(c.text)));
     const limits = new Set(found.map((c) => limitOf(c.text)));
-    expect(climbs.size).toBe(1);
     expect(limits.size).toBe(1);
-    expect([...climbs][0]).toBeDefined();
     expect([...limits][0]).toBeDefined();
-    const drifted = found
-      .filter(
-        (c) =>
-          !c.text.includes("const { probe, tail } = deepestName(target);") ||
-          c.text.includes("tail.unshift(") ||
-          !/[aA]bs\.length > MAX_PATH_CHARS\)/.test(c.text),
-      )
-      .map((c) => c.file);
-    expect(drifted).toEqual([]);
+    expect(
+      found.filter((c) => !/[aA]bs\.length > MAX_PATH_CHARS\)/.test(c.text)).map((c) => c.file),
+    ).toEqual([]);
+    // The rest ask tool-safety's walk (scripts/one-path-walk.test.ts holds them to it).
+    expect(found.filter((c) => climbOf(c.text) !== undefined).map((c) => c.file)).toEqual([GATE]);
+    const gate = found.find((c) => c.file === GATE)?.text ?? "";
+    expect(gate).toContain("const { probe, tail } = deepestName(target);");
+    expect(gate).not.toContain("tail.unshift(");
   });
 
   test("the climb is path.dirname and path.basename, on POSIX and Windows paths alike", () => {
-    const text = climbOf(walkCopies()[0]?.text ?? "") ?? "";
+    const text = climbOf(resolvers().find((c) => c.file === GATE)?.text ?? "") ?? "";
     const js = new Bun.Transpiler({ loader: "ts" }).transformSync(text);
     type Impl = typeof posix;
     type Climb = (t: string) => { probe: string; tail: string };
@@ -654,12 +558,12 @@ describe("every copy of the resolver climbs by index and refuses a path no files
   });
 
   test("counted: linear at d and 2d names, the whole path up to the limit, refused unwalked past it", () => {
-    const files = walkCopies().map((c) => join(repoRoot, c.file));
+    const files = resolvers().map((c) => join(repoRoot, c.file));
     const dir = mkdtempSync(join(tmpdir(), "walk-count-"));
     const script = join(dir, "count.ts");
     // In a process of its own, so node:path and node:fs are wrapped before
-    // any copy (or anything else) imports them: Bun's namespace takes the
-    // module's functions as they are at the first import. Every copy's walk
+    // any resolver (or anything else) imports them: Bun's namespace takes the
+    // module's functions as they are at the first import. Every walk
     // probes each name with lstat, so a path refused before the walk makes no
     // lstat call, and one refused after it makes one per name.
     writeFileSync(
@@ -755,14 +659,14 @@ console.log(JSON.stringify({ MAX, rows }));
     expect(rows.filter((r) => r.cannotDrive).map((r) => r.file)).toEqual([]);
     expect(rows.length).toBe(41 * 5);
     const by = (at: string) => rows.filter((r) => r.at === at);
-    // Up to the limit every copy resolves the whole path.
+    // Up to the limit every one resolves the whole path.
     for (const at of ["d", "2d", "limit"]) {
       expect({ at, notWhole: by(at).filter((r) => r.whole !== true) }).toEqual({
         at,
         notWhole: [],
       });
     }
-    // One character past it, every copy refuses, naming the length and the limit.
+    // One character past it, every one refuses, naming the length and the limit.
     const why = `${MAX + 1} characters once resolved, over the ${MAX}-character limit`;
     expect(
       by("past")

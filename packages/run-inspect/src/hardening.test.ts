@@ -9,6 +9,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -47,6 +48,7 @@ import {
   timelineAll,
   withoutUnseen,
 } from "./index";
+import { sessionsPlace } from "./lines";
 
 const outsideDirs: string[] = [];
 afterAll(() => {
@@ -114,6 +116,26 @@ describe("recorded names resolve only to a table's own entries", () => {
     );
     const titles = full(fromText(c.text(), run)).entries.map((e) => e.title);
     expect(titles).toContain("Check: deny");
+  });
+});
+
+describe("where a session root sits inside its harness", () => {
+  test("its links followed, a part not made yet by its name, and nowhere when that cannot be told", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "run-inspect-place-")));
+    outsideDirs.push(base);
+    const harness = join(base, "harness");
+    mkdirSync(join(harness, "logs"), { recursive: true });
+    symlinkSync("logs", join(harness, "to-logs"));
+    symlinkSync("loop", join(harness, "loop"));
+    symlinkSync(harness, join(base, "alias"));
+    const relOf = (root: string) => sessionsPlace(join(base, "alias"), root)?.rel;
+    expect(relOf(join(harness, "logs"))).toBe("logs");
+    expect(relOf(join(base, "alias", "to-logs", "new", "x"))).toBe(join("logs", "new", "x"));
+    expect(relOf(harness)).toBe("");
+    expect(relOf(join(harness, "loop", "x"))).toBeUndefined();
+    expect(relOf(base)).toBeUndefined();
+    const shouted = join(base, "HARNESS", "logs");
+    expect(relOf(shouted)).toBe(existsSync(shouted) ? "logs" : undefined);
   });
 });
 

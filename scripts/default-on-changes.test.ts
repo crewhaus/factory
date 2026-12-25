@@ -248,9 +248,11 @@ import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
 import { gitCommit } from "../packages/tool-git/src/index";
+import { resolveSafe as resolveToolPath } from "../packages/tool-pkg/src/paths";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { routeControl } from "../packages/tool-routing/src/index";
+import { protectedRootHolding } from "../packages/tool-safety/src/fs";
 import { openForReadFd } from "../packages/tool-safety/src/fs/read";
 import {
   LINE_MAX_BYTES,
@@ -1857,6 +1859,35 @@ describe("the release notes name every change a harness without provability: see
     } finally {
       process.chdir(cwd);
       rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the release notes name the one walk that places a tool's path", () => {
+  test("a path that cannot be looked up is refused with why, and the bullet says so", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-walk-")));
+    try {
+      writeFileSync(join(base, "a.txt"), "a");
+      symlinkSync("loop", join(base, "loop"));
+      expect(resolveToolPath("Read", "a.txt", base).real).toBe(join(base, "a.txt"));
+      let said = "";
+      try {
+        resolveToolPath("Read", "loop", base);
+      } catch (err) {
+        said = (err as Error).message;
+      }
+      if (!said.includes("cannot be looked up")) return;
+      const bullet =
+        defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes("one shared walk")) ??
+        "";
+      expect(bullet).toContain("cannot be looked up (too long, a loop of links,");
+      expect(bullet).toContain("a link whose text is not UTF-8) is refused");
+      expect(bullet).toContain("the message says why");
+      if (protectedRootHolding("loop", ["kept"], base) !== undefined) {
+        expect(bullet).toContain("A tool's own checks that keep it out of the run's own files");
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });

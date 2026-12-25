@@ -55,6 +55,18 @@ const ALL = [...MUTATORS, ...READERS];
 const SPEC = "name: demo\ntarget: cli\nagent:\n  model: claude-sonnet-4-5\n  instructions: hi\n";
 
 const originalCwd = process.cwd();
+
+/** Whether the disk under the temp directory opens one entry under another letter case. */
+const FOLDS_CASE = ((): boolean => {
+  const dir = mkdtempSync(path.join(tmpdir(), "crewhaus-case-"));
+  try {
+    writeFileSync(path.join(dir, "a"), "");
+    return existsSync(path.join(dir, "A"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 const originalEnv = { ...process.env };
 let tmp: string;
 let registryRoot: string;
@@ -985,6 +997,17 @@ describe("CompileBundle and the runtime-state roots on its bridge", () => {
     }
   }
 
+  test("an output directory whose place cannot be looked up is refused with that reason", async () => {
+    harness("other", "name: other\ntarget: channel\n");
+    symlinkSync("dist", path.join(tmp, "other", "dist"));
+    const out = await withRoots({ dir: "other", target: "channel", allowExternalCli: true }, [
+      "dist",
+    ]);
+    expect(out["status"]).toBe("refused");
+    expect(String(out["reason"])).toContain("its links loop");
+    expect(String(out["reason"])).not.toContain("own record");
+  });
+
   // The compile writes its output there and the install adds `node_modules` and
   // the lockfile, so an output directory that holds a root is refused too.
   for (const [linkTo, roots] of [
@@ -1573,6 +1596,23 @@ test("CliVersionPin counts one harness once, however many spellings it is given"
   // an operator reads to decide whether the fleet is on one CLI.
   expect(r["compiledWith"]).toEqual({ "0.6.0": 1 });
 });
+
+test.skipIf(!FOLDS_CASE)(
+  "another letter case is the same harness (skipped where the disk tells case apart)",
+  async () => {
+    harness("h1");
+    bundle("h1", hashSpecSource(SPEC), "0.6.0");
+    const versions = await call(cliVersionPin, { dirs: ["h1", "H1"] });
+    expect(versions["count"]).toBe(1);
+    const register = { action: "register", dryRun: false };
+    expect((await call(harnessRegister, { ...register, dir: "h1" }))["created"]).toBe(true);
+    const again = await call(harnessRegister, { ...register, dir: "H1" });
+    expect(again["created"]).toBe(false);
+    expect(readRegistry().harnesses.map((row) => row["dir"])).toEqual([
+      at(again, "entry", "dir") as string,
+    ]);
+  },
+);
 
 test("HarnessRegister says when a group membership names a group nobody defined", async () => {
   harness("h1");

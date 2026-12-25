@@ -32,7 +32,16 @@ import {
   quote,
   unresolvable,
 } from "./failure";
-import { type Root, isWithin, physicalPath, prepareRoot, toPosix } from "./resolve";
+import {
+  type Placed,
+  type Root,
+  isWithin,
+  lstatEntry,
+  notPlaced,
+  physicalIn,
+  prepareRoot,
+  toPosix,
+} from "./resolve";
 
 /**
  * Writing to a caller-named path inside a root, without writing THROUGH
@@ -146,7 +155,7 @@ export function ensureDirIn(
     const next = path.join(cur, pending[i] as string);
     let st: Stats | undefined;
     try {
-      st = lstatSync(next);
+      st = lstatEntry(next);
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       if (code !== "ENOENT") return fromErrno(given, err, "created");
@@ -174,13 +183,13 @@ export function ensureDirIn(
           "a directory on its path is a symbolic link, and links are not followed here",
         );
       }
-      let real: string;
+      let to: Placed;
       try {
-        real = physicalPath(next);
+        to = physicalIn(root.physical, next);
       } catch (err) {
-        return unresolvable(given, err);
+        return notPlaced(root, given, err, "a directory on its path");
       }
-      if (!isWithin(root.physical, real)) return escapes(given, "a directory on its path");
+      if (!to.inside) return escapes(given, "a directory on its path");
       if (depth > 8) return unresolvable(given, { code: "ELOOP" });
       // A dangling in-root link names a directory still to be created: make
       // it, by the same component-at-a-time rule, then carry on beneath it.
@@ -188,7 +197,7 @@ export function ensureDirIn(
         root,
         given,
         {
-          abs: real,
+          abs: to.at,
           base: root.physical,
           known: { lexical: root.physical, physical: root.physical },
         },
@@ -288,12 +297,14 @@ function locateLeaf(
     if (!ensured.ok) return ensured;
     dirReal = ensured.real;
   } else {
+    let to: Placed;
     try {
-      dirReal = physicalPath(parent.abs, { known: target.known });
+      to = physicalIn(root.physical, parent.abs, { known: target.known });
     } catch (err) {
-      return unresolvable(given, err);
+      return notPlaced(root, given, err, "its directory");
     }
-    if (!isWithin(root.physical, dirReal)) return escapes(given, "its directory");
+    if (!to.inside) return escapes(given, "its directory");
+    dirReal = to.at;
     let st: Stats;
     try {
       st = lstatSync(dirReal);
@@ -332,7 +343,7 @@ function examineLeaf(
   const leafReal = path.join(dir.real, name);
   let st: Stats | undefined;
   try {
-    st = lstatSync(leafReal);
+    st = lstatEntry(leafReal);
   } catch (err) {
     if ((err as { code?: unknown }).code !== "ENOENT") return fromErrno(given, err, "written");
   }
@@ -341,13 +352,14 @@ function examineLeaf(
     if (options.leafSymlink !== "follow-contained" || hops > 0) {
       return isSymlink(given, "it was not written through or replaced");
     }
-    let real: string;
+    let to: Placed;
     try {
-      real = physicalPath(leafReal);
+      to = physicalIn(root.physical, leafReal);
     } catch (err) {
-      return unresolvable(given, err);
+      return notPlaced(root, given, err);
     }
-    if (!isWithin(root.physical, real)) return escapes(given);
+    if (!to.inside) return escapes(given);
+    const real = to.at;
     const realDir = checkDir(path.dirname(real));
     if (realDir === undefined) {
       return fail(

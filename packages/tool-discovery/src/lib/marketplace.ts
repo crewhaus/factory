@@ -103,7 +103,14 @@ export function openLocalRegistry(toolName: string, registryDir: string): Loaded
     const rel = dir.rel === "" ? name : `${dir.rel}/${name}`;
     // Too long to open or create: it leads nowhere, so it is no escape.
     if (pastPathLimit(rel)) continue;
-    if (!contain(toolName, rel).ok) {
+    const resolved = contain(toolName, rel);
+    if (!resolved.ok && resolved.code === "unreadable") {
+      return fail(
+        "unreadable",
+        `"${renderPath(name)}" in "${renderPath(registryDir)}" could not be resolved, so this tool cannot prove that listing the directory would read only the workspace. ${resolved.reason}`,
+      );
+    }
+    if (!resolved.ok) {
       return fail(
         "refused",
         `"${renderPath(name)}" in "${renderPath(registryDir)}" resolves outside the workspace root — the registry source reads every *.json in that directory, so listing it would read through the link. Remove it and run again; there is no flag for reading through it.`,
