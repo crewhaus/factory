@@ -10,21 +10,46 @@
  * gone, its seed is the run's first message a person or a caller sent, read whole from
  * its session log, unmasked: a masked read is a view, never the source of a new run.
  *
+ * The plan also says what the new run is marked with ({@link inheritedMarksOf}): a head
+ * passes that on, and decides nothing about it.
+ *
  * It reads only; the new run's input is classified at `api` where it starts, like any
  * other.
  */
 import { hostname } from "node:os";
 import { join } from "node:path";
 import {
+  CANONICAL_RUN_ID_RE,
+  RUN_SENSITIVITY_FIELDS,
+  isRef,
+  runSensitivityOf,
+} from "@crewhaus/control-contract";
+import {
+  type Ledger,
+  type LedgerPage,
   type LedgerRecord,
+  RUN_MARK_REFS_MAX,
+  type RunSensitivityMarks,
   controlPaths,
+  holdsPeopleRecords,
+  positionsAtEnd,
   publishClaim,
   readPage,
   readRecordFile,
   runsLedger,
 } from "@crewhaus/control-records";
 import { foldSummary, loadRun } from "@crewhaus/run-inspect";
-import type { RunRefusal } from "./runs";
+import {
+  type ModelRead,
+  type RunLineage,
+  type RunsState,
+  namesNoRun,
+  ownOf,
+  runKnownOf,
+  runLineageOf,
+  wholeRunsRead,
+} from "./projector";
+import { type RunRefusal, runRefOf } from "./runs";
 
 /** As large as a request body the API takes: a larger input is not started again here. */
 export const RERUN_INPUT_MAX_BYTES = 256 * 1024;
@@ -109,6 +134,8 @@ export type PlannedRerun =
       readonly rows: readonly LedgerRecord[];
       /** The lines read reach the start of the ledger: `rows` are every row the run has. */
       readonly whole: boolean;
+      /** What the new run is marked with from its first row on; absent when it is not. */
+      readonly marks?: RunSensitivityMarks;
     }
   | { readonly ok: false; readonly refusal: RunRefusal };
 
@@ -120,15 +147,32 @@ export function runRowsOf(harnessDir: string, runId: string): LedgerRecord[] {
   return runRowsWindow(harnessDir, runId).rows;
 }
 
+/**
+ * Whether a page of the run ledger's newest lines is all of it, each line read and known to
+ * be of the run it names: no older line, none that could not be read or that says something
+ * of a run it does not name, and none the ledger ends in with no newline.
+ *
+ * First consumers: {@link planRerun}, and hangar-server's run lookup.
+ */
+export function wholeRunPage(ledger: Ledger, page: LedgerPage): boolean {
+  return (
+    page.next === undefined &&
+    page.gaps.length === 0 &&
+    !page.items.some((item) => namesNoRun(item.record)) &&
+    positionsAtEnd({ runs: ledger }, { runs: page.snapshotAt })
+  );
+}
+
 /** A run's rows among the run ledger's newest lines, newest first, and whether they are all. */
 function runRowsWindow(
   harnessDir: string,
   runId: string,
 ): { readonly rows: LedgerRecord[]; readonly whole: boolean } {
-  const page = readPage(runsLedger(harnessDir), { limit: RERUN_LEDGER_LINES });
+  const ledger = runsLedger(harnessDir);
+  const page = readPage(ledger, { limit: RERUN_LEDGER_LINES });
   return {
     rows: page.items.map((item) => item.record).filter((record) => record["id"] === runId),
-    whole: page.next === undefined,
+    whole: wholeRunPage(ledger, page),
   };
 }
 
@@ -144,20 +188,100 @@ export function newestRunState(rows: readonly LedgerRecord[]): string {
 /** The states a run may be retried from: it ended without finishing its work. */
 export const RETRYABLE_STATES: ReadonlySet<string> = new Set(["interrupted", "failed"]);
 
+/** The field that carries each class, as the contract's table names it. */
+const MARK_FIELD_OF = Object.fromEntries(
+  Object.entries(RUN_SENSITIVITY_FIELDS).map(([field, of]) => [of, field]),
+) as Readonly<Record<"people" | "restricted", keyof RunSensitivityMarks>>;
+
+/**
+ * The marks a run started again from `source.runId` carries from its first row on, or
+ * `undefined` when the source reads `internal`. The class is the source's own as every
+ * reader has it (`lineage`, {@link runLineageOf}), and what the rows given say.
+ *
+ * The refs are the ones the source's rows carry, those that are refs. The source run's own
+ * ref (one that names the run it was inherited from) stands for what they do not say: for
+ * the class when no ref was found for it, and for `people` also when the rows are not all
+ * of them or the model cannot vouch for the source. So a source whose class cannot be read
+ * is carried as `people`, by its own ref, and what is answered here is always a mark a row
+ * may hold. Pure.
+ *
+ * First consumer: {@link planRerun}.
+ */
+export function inheritedMarksOf(
+  source: {
+    /** The harness id (`hrn_…`). */
+    readonly harness: string;
+    readonly runId: string;
+    readonly rows: readonly LedgerRecord[];
+    /** `rows` are every row the run has. */
+    readonly whole: boolean;
+  },
+  lineage: RunLineage,
+): RunSensitivityMarks | undefined {
+  const { harness, runId, rows, whole } = source;
+  const inRows = runSensitivityOf(rows);
+  const read = lineage.classOf(runId) ?? "people";
+  const people = inRows === "people" || read === "people";
+  const restricted =
+    read === "restricted" || rows.some((row) => row[MARK_FIELD_OF.restricted] !== undefined);
+  if (!people && !restricted) return undefined;
+  const own = runRefOf(harness, runId);
+  const fieldOf = (of: "people" | "restricted", ownToo: boolean): string[] => {
+    const refs = new Set<string>();
+    for (const row of rows) {
+      const value = row[MARK_FIELD_OF[of]];
+      if (!Array.isArray(value)) continue;
+      for (const ref of value) if (isRef(ref)) refs.add(ref);
+    }
+    if (ownToo || refs.size === 0) refs.add(own);
+    const sorted = [...refs].sort();
+    if (sorted.length <= RUN_MARK_REFS_MAX) return sorted;
+    // More refs than a row holds: the run's own ref stands for the rest.
+    return [...sorted.filter((ref) => ref !== own).slice(0, RUN_MARK_REFS_MAX - 1), own];
+  };
+  const unvouched = lineage.peopleOf(runId) === undefined;
+  return {
+    ...(people ? { [MARK_FIELD_OF.people]: fieldOf("people", !whole || unvouched) } : {}),
+    ...(restricted ? { [MARK_FIELD_OF.restricted]: fieldOf("restricted", false) } : {}),
+  };
+}
+
+/** What a harness's runs say of their marks: from `runs`, else from the whole ledger. */
+function lineageToInherit(
+  harnessDir: string,
+  runs: ModelRead<RunsState> | undefined,
+  now: number,
+): RunLineage {
+  try {
+    return runLineageOf(runs ?? wholeRunsRead(harnessDir, now), {
+      peopleHeld: holdsPeopleRecords(harnessDir),
+    });
+  } catch {
+    // Not read is not vouched for.
+    return runLineageOf(undefined);
+  }
+}
+
 /**
  * The one path every head takes to start a recorded run again. The run must have rows
  * in this harness (`not_found`). A retry also needs the run to have ended `interrupted`
  * or `failed` (`conflict`, naming its state and `runs create --from` for any other), and
  * when its request was not kept it answers `conflict` with the verb that starts new work.
- * Then the input is {@link rerunInputOf}'s. It reads only.
+ * Then the input is {@link rerunInputOf}'s, and `marks` what the new run must carry: the
+ * head gives them to `createRun` as they are. `runs` is the read of the runs model a head
+ * already has; without one the whole run ledger is folded, however long. It reads only.
  */
 export function planRerun(
   harnessDir: string,
   runId: string,
-  opts: RerunOptions & { readonly mode: RerunMode; readonly harness?: string },
+  opts: RerunOptions & {
+    readonly mode: RerunMode;
+    /** The harness id (`hrn_…`): the new run may be marked with the source run's ref. */
+    readonly harness: string;
+    readonly runs?: ModelRead<RunsState>;
+  },
 ): PlannedRerun {
   const { rows, whole } = runRowsWindow(harnessDir, runId);
-  const label = opts.harness ?? "<harness>";
   if (rows.length === 0) {
     return {
       ok: false,
@@ -174,7 +298,7 @@ export function planRerun(
           reason: "not_retryable",
           message: `Only an interrupted or failed run is retried; this one is ${state}. Start it again from its request instead.`,
           current: state,
-          verb: `crewhaus runs create ${label} --from ${runId}`,
+          verb: `crewhaus runs create ${opts.harness} --from ${runId}`,
         },
       };
     }
@@ -188,13 +312,94 @@ export function planRerun(
           code: "conflict",
           reason: input.refusal.reason ?? "input_not_kept",
           message: "This run's request was not kept: start new work.",
-          verb: `crewhaus runs create ${label} --input-file <path>`,
+          verb: `crewhaus runs create ${opts.harness} --input-file <path>`,
         },
       };
     }
     return input;
   }
-  return { ok: true, input: input.input, source: input.source, rows, whole };
+  const marks = inheritedMarksOf(
+    { harness: opts.harness, runId, rows, whole },
+    lineageToInherit(harnessDir, opts.runs, opts.now),
+  );
+  return {
+    ok: true,
+    input: input.input,
+    source: input.source,
+    rows,
+    whole,
+    ...(marks !== undefined ? { marks } : {}),
+  };
+}
+
+/** What a run's `queued` row says of the run whose saved work it goes on from. */
+export type ContinuedRun = {
+  /** The run it goes on from, when the ledger knows it. */
+  readonly continues?: string;
+  /** What the new run is marked with from its first row on; absent when it is not. */
+  readonly marks?: RunSensitivityMarks;
+};
+
+/**
+ * What a new run that goes on from saved work (a paused graph's checkpoint) names and
+ * carries: the run that saved it, and that run's marks as any other re-run inherits them
+ * ({@link inheritedMarksOf}). The saved work names the run it was written in (`run`) and
+ * the job that run belonged to (`root`); the root is named when that run's rows say it is
+ * its parent, since that is the run a person started. When it names no run this ledger
+ * knows, no one can say whose records it holds, so on a harness that holds people records
+ * or a marked run the new run is carried as `people`, by its own ref. It reads only.
+ *
+ * First consumer: `crewhaus runs resume <grun_…>`, which Home's act on a paused graph runs.
+ */
+export function continuedRunOf(
+  harnessDir: string,
+  opts: {
+    /** The harness id (`hrn_…`). */
+    readonly harness: string;
+    /** The new run. */
+    readonly runId: string;
+    readonly saved: { readonly run?: unknown; readonly root?: unknown };
+    readonly now: number;
+  },
+): ContinuedRun {
+  const canonical = (id: unknown): string | undefined =>
+    typeof id === "string" && CANONICAL_RUN_ID_RE.test(id) ? id : undefined;
+  let read: ModelRead<RunsState> | undefined;
+  try {
+    read = wholeRunsRead(harnessDir, opts.now);
+  } catch {
+    // Not read: no run is known, and none is vouched for.
+  }
+  const known = runKnownOf(read);
+  const [run, root] = [opts.saved.run, opts.saved.root].map((id) => {
+    const named = canonical(id);
+    return named !== undefined && known(named) ? named : undefined;
+  });
+  const parents =
+    run === undefined || read === undefined
+      ? undefined
+      : (ownOf(read.state.runs, run)?.links ?? ownOf(read.state.goneLinks ?? {}, run))?.parents;
+  const source =
+    run !== undefined && root !== undefined && parents?.includes(root) !== true
+      ? run
+      : (root ?? run);
+  if (source !== undefined) {
+    const { rows, whole } = runRowsWindow(harnessDir, source);
+    const marks = inheritedMarksOf(
+      { harness: opts.harness, runId: source, rows, whole },
+      lineageToInherit(harnessDir, read, opts.now),
+    );
+    return { continues: source, ...(marks !== undefined ? { marks } : {}) };
+  }
+  if (
+    read !== undefined &&
+    !read.stale &&
+    read.state.marksSeen !== true &&
+    !holdsPeopleRecords(harnessDir)
+  ) {
+    return {};
+  }
+  return { marks: { [MARK_FIELD_OF.people]: [runRefOf(opts.harness, opts.runId)] } };
 }
 
 export type RetryClaim =

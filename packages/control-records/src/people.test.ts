@@ -4,7 +4,12 @@ import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { append } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
-import { appendTouchedRow, readTouchedSessions, touchedUndetermined } from "./people";
+import {
+  appendTouchedRow,
+  holdsPeopleRecords,
+  readTouchedSessions,
+  touchedUndetermined,
+} from "./people";
 import { removeTempDirs, snapshotTree, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -177,6 +182,37 @@ describe("one touched rule", () => {
     peopleDir(root);
     projected(root, S1);
     expect(readTouchedSessions(root).sessions).toEqual([S1]);
+  });
+
+  test("a harness holds people records once its people directory is there as anything at all, in both layouts", () => {
+    const root = tempDir();
+    const people = dirname(controlPaths(root).peopleTouchedFile);
+    const inState = people.replace(/^\.crewhaus[\\/]/, "");
+    expect(inState).not.toBe(people);
+    for (const [layout, rel] of [
+      [undefined, people],
+      ["harness", people],
+      ["state", inState],
+    ] as const) {
+      for (const as of ["absent", "directory", "file"] as const) {
+        const at = tempDir();
+        if (as === "directory") mkdirSync(join(at, rel), { recursive: true });
+        if (as === "file") {
+          mkdirSync(dirname(join(at, rel)), { recursive: true });
+          writeFileSync(join(at, rel), "");
+        }
+        const options = layout === undefined ? {} : { layout };
+        const before = snapshotTree(at);
+        expect([layout, as, holdsPeopleRecords(at, options)]).toEqual([
+          layout,
+          as,
+          as !== "absent",
+        ]);
+        expect(snapshotTree(at)).toEqual(before);
+      }
+    }
+    // Where the session logs are says nothing yet.
+    expect(holdsPeopleRecords(root, { sessionRoot: join(root, "logs") })).toBe(false);
   });
 
   test("a walk the depth cap ends while it still finds children is truncated", () => {
