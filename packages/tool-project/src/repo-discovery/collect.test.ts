@@ -697,6 +697,7 @@ describe("one cap and one signal bound a whole folder", () => {
     expect(got).toMatchObject(LATE);
   });
 
+  // On one processor (a container with `--cpuset-cpus 0`) no file lookup takes a turn of its own.
   test("a deadline's own timer fires between two files, and between two commits", async () => {
     const root = folder();
     const docs = Array.from({ length: 20 }, (_, i) => [`docs/${i}.md`, `Page ${i}.\n`] as const);

@@ -803,7 +803,9 @@ export async function collectRepository(
   for (const [i, { entry, rule }] of candidates.entries()) {
     const at = where(entry.path);
     if (root !== undefined) {
-      // A turn for the deadline's timer, and for a disk that no longer answers.
+      // A turn for the deadline's timer: a file lookup may be answered without one. Then
+      // a lookup, for a disk that no longer answers.
+      await turn();
       const path = join(root, entry.path);
       await withinSignal(
         signal,
