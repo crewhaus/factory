@@ -1388,7 +1388,10 @@ export const deployInspect: RegisteredTool = buildTool({
           ...nameFields(name),
           present: "unknown",
           code: versionPaths.code,
-          reason: `a version this spec pins to resolves outside the workspace, so its pins were not examined: ${versionPaths.reason}`,
+          reason:
+            versionPaths.code === "unreadable"
+              ? `where a version this spec pins to leads could not be looked up, so its pins were not examined: ${versionPaths.reason}`
+              : `a version this spec pins to resolves outside the workspace, so its pins were not examined: ${versionPaths.reason}`,
         });
         continue;
       }

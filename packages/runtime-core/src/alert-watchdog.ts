@@ -468,7 +468,7 @@ function metricsRefusal(op: string, abs: string, failure: SafeFsFailure): Error 
  */
 function readHistoryTail(metricsDir: string): string | undefined {
   const { root, rel, abs } = metricsLocation(metricsDir);
-  const opened = openForReadFd(root, rel, { followLeafSymlink: false });
+  const opened = openForReadFd(root, rel, { maxBytes: "in-parts", followLeafSymlink: false });
   if (!opened.ok) {
     if (opened.code === "not-found") return undefined;
     throw metricsRefusal("read", abs, opened);

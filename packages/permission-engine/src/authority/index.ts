@@ -81,6 +81,7 @@ export * from "./setup-paths";
 export {
   SHIP_COMMAND_FAMILIES,
   commandWrapperOf,
+  holdsRunWord,
   shipCommandFamilyOf,
 } from "@crewhaus/tool-categories";
 export { type ProposedAllow, guardsOverridden, overrideNote } from "./override";

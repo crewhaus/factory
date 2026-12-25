@@ -3,10 +3,12 @@
  * inspection and stream routes and by Home's session, transcript, raw file and run-detail
  * routes.
  *
- * - **One source.** A run's class is what the harness's runs read model vouches for
- *   (control-service `runMarksOf`, through v1's `modelMarksOf`), and a run it cannot vouch
- *   for is read as `people`. A `people` run is shown only to a caller the people domain
- *   releases it to (`peopleAllowed` on the run's ref). Nothing here keeps a second rule.
+ * - **One source.** A run's class is its lineage's, as the harness's runs read model
+ *   vouches for it (control-service `runLineageOf`): the most sensitive mark of the run and
+ *   of every run it came from. A run the model cannot vouch for is read as `people`. A
+ *   `people` run is shown only to a caller the people domain releases every marked run of
+ *   that lineage to (`peopleAllowed` on each run's ref), and to no one when the model cannot
+ *   list them all. Nothing here keeps a second rule.
  * - **One read.** The runs read model is read once per check built here, and every run the
  *   check is asked about is decided from that read.
  * - **Fail closed.** No request access is no release; a session whose records cannot be
@@ -16,12 +18,11 @@
  * listener is not sure to run inside the request's scope, so it never reads it per frame.
  */
 import { CANONICAL_RUN_ID_RE, type EventSensitivity } from "@crewhaus/control-contract";
+import { holdsPeopleRecords } from "@crewhaus/control-records";
 import {
   type ModelRead,
-  RUNS_PROJECTION,
   type RunsState,
-  executionPeopleOf,
-  readModel,
+  mayMissRunsOf,
   runKnownOf,
   runNamesExecutionOf,
   runRefOf,
@@ -30,24 +31,24 @@ import { type LoadedRun, loadRun, stampParentsOf } from "@crewhaus/run-inspect";
 import type { RequestAccess } from "./access";
 import { readHarnessEnvFiles } from "./env-file";
 import type { RunDetail } from "./runs";
-import { modelMarksOf } from "./v1/runs";
+import { lineageOfRead, runsReadOf } from "./v1/runs";
 
 /** What a people check reads with: Home's root and its clock. */
 export type PeopleMarkDeps = { readonly hangarRoot: string; readonly now: () => number };
 
 /** One read of a harness's runs model, answering every people question one route asks. */
 export type PeopleMarks = {
-  /** A run's class as the model vouches for it; `people` when it cannot. */
+  /** A run's class, its lineage's, as the model vouches for it; `people` when it cannot. */
   mark(run: string): EventSensitivity;
   /** Whether this caller may read what a run wrote. */
   shown(run: string): boolean;
   /**
-   * The run whose mark decides `run`: `run` itself when the model holds it or remembers
-   * its mark, else the nearest run the `parents` map says started it that the model does
-   * (a sub-agent's run has no rows of its own), else the last run that map names.
+   * The run whose class decides `run`: `run` itself when the model holds it or remembers
+   * its mark or its links, else the nearest run the `parents` map says started it that the
+   * model does (a sub-agent's run has no rows of its own), else the last run that map names.
    */
   ownerOf(run: string, parents: ReadonlyMap<string, string>): string;
-  /** The runs the model holds, or remembers a mark of, whose rows name this session. */
+  /** The runs the model holds, or remembers a mark or links of, whose rows name this session. */
   runsOfSession(session: string): readonly string[];
   /** The model cannot say that no run it does not know of names a session. */
   readonly mayMissRuns: boolean;
@@ -62,37 +63,6 @@ export type ExecutionShown = {
   /** What the execution itself wrote (its output, its prose tail). */
   readonly prose: boolean;
 };
-
-/** The most runs a `parents` chain is followed through. */
-const LINEAGE_MAX = 32;
-
-/** The harness's runs read model, or `undefined` when it cannot be read. */
-function runsRead(
-  deps: PeopleMarkDeps,
-  harness: string,
-  dir: string,
-): ModelRead<RunsState> | undefined {
-  try {
-    return readModel<RunsState>(deps.hangarRoot, harness, dir, RUNS_PROJECTION, deps.now());
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Whether a runs read model may not know of a run that names a session: it cannot be read,
- * it is behind, or it let go of a mark (or knows a mark row's run but not its session).
- */
-function missesRuns(read: ModelRead<RunsState> | undefined): boolean {
-  if (read === undefined || read.stale) return true;
-  const state = read.state;
-  return (
-    state.truncated === true ||
-    state.goneMarksMax !== undefined ||
-    state.goneMarksOver === true ||
-    state.goneMarksSessionless === true
-  );
-}
 
 /**
  * The run a trace line of a supervisor execution belongs to: its `runId` when the runs
@@ -131,8 +101,8 @@ export function executionMarksOf(
   dir: string,
   execution: string,
 ): { readonly own: EventSensitivity; trace(record: unknown): EventSensitivity } {
-  const read = runsRead(deps, harness, dir);
-  const marks = modelMarksOf(deps, harness, dir, read);
+  const read = runsReadOf(deps, harness, dir);
+  const marks = lineageOfRead(dir, read).classOf;
   const owner = traceOwnerOf(read, execution);
   const markOf = (id: string): EventSensitivity => marks(id) ?? "people";
   return { own: markOf(execution), trace: (record) => markOf(owner(record)) };
@@ -148,18 +118,19 @@ export function peopleMarksOf(
   harness: string,
   dir: string,
 ): PeopleMarks {
-  const read = runsRead(deps, harness, dir);
-  const marks = modelMarksOf(deps, harness, dir, read);
-  const peopleOf = executionPeopleOf(read);
+  const read = runsReadOf(deps, harness, dir);
+  const { classOf, releasedTo } = lineageOfRead(dir, read);
   const known = runKnownOf(read);
-  const released = (run: string): boolean =>
-    access?.peopleAllowed({ ref: runRefOf(harness, run), sensitivity: "people" }) ?? false;
-  const mark = (run: string): EventSensitivity => marks(run) ?? "people";
+  /** Released for every marked run a run or execution that reads `people` owes that to. */
+  const released = releasedTo(
+    (run) => access?.peopleAllowed({ ref: runRefOf(harness, run), sensitivity: "people" }) === true,
+  );
+  const mark = (run: string): EventSensitivity => classOf(run) ?? "people";
   const shown = (run: string): boolean => mark(run) !== "people" || released(run);
   const ownerOf = (run: string, parents: ReadonlyMap<string, string>): string => {
     let at = run;
     const seen = new Set<string>([at]);
-    for (let hop = 0; hop < LINEAGE_MAX && !known(at); hop++) {
+    while (!known(at)) {
       const parent = parents.get(at);
       if (parent === undefined || seen.has(parent)) break;
       seen.add(parent);
@@ -181,19 +152,20 @@ export function peopleMarksOf(
       for (const [run, gone] of Object.entries(read?.state.goneMarks ?? {})) {
         add(gone.session, run);
       }
+      for (const [run, gone] of Object.entries(read?.state.goneLinks ?? {})) {
+        // One remembered for its mark too is listed once.
+        if (gone.session !== read?.state.goneMarks?.[run]?.session) add(gone.session, run);
+      }
       bySession = index;
     }
     return bySession.get(session) ?? [];
   };
   const execution = (id: string): ExecutionShown => {
-    const own = marks(id);
-    const people = peopleOf(id);
     const ownerOfLine = traceOwnerOf(read, id);
-    // The execution's own lines: shown when no run naming it is `people`, or when the
-    // caller is released for every one that is. One the model cannot vouch for is not.
-    const whole =
-      own !== undefined &&
-      (own !== "people" || (people !== undefined && people.length > 0 && people.every(released)));
+    // The execution's own lines: shown when no run naming it reads `people`, or when the
+    // caller is released for every marked run that decides it. One the model cannot vouch
+    // for is not.
+    const whole = shown(id);
     return {
       prose: whole,
       event(record) {
@@ -202,12 +174,13 @@ export function peopleMarksOf(
       },
     };
   };
-  return { mark, shown, ownerOf, runsOfSession, mayMissRuns: missesRuns(read), execution };
+  const mayMissRuns = mayMissRunsOf(read, { peopleHeld: holdsPeopleRecords(dir) });
+  return { mark, shown, ownerOf, runsOfSession, mayMissRuns, execution };
 }
 
 /**
- * Which of a harness's runs this caller may read what they wrote: a run marked `people`
- * (or one whose marks cannot be read) only when the people domain releases it.
+ * Which of a harness's runs this caller may read what they wrote: a run that reads
+ * `people` only when the people domain releases every marked run of its lineage.
  */
 export function runShownOf(
   deps: PeopleMarkDeps,

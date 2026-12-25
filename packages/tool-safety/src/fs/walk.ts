@@ -2,7 +2,7 @@ import { type Stats, closeSync, lstatSync, opendirSync, readdirSync, readlinkSyn
 import * as path from "node:path";
 import { type FileKind, fileKind } from "../streams/file";
 import { type SafeFsFailure, fail, quote, requireLimit } from "./failure";
-import { isWithin, physicalPath, prepareRoot, resolveIn } from "./resolve";
+import { physicalIn, prepareRoot, resolveIn } from "./resolve";
 
 /**
  * The one directory walk tools use.
@@ -113,14 +113,14 @@ function describeLink(state: State, real: string): WalkEntry["link"] {
     return { text: "", inside: false, dangling: true };
   }
   try {
-    const target = physicalPath(real);
+    const { at: target, inside } = physicalIn(state.rootPhysical, real);
     let dangling = false;
     try {
       lstatSync(target);
     } catch {
       dangling = true;
     }
-    return { text, inside: isWithin(state.rootPhysical, target), dangling };
+    return { text, inside, dangling };
   } catch {
     return { text, inside: false, dangling: true };
   }

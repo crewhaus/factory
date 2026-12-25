@@ -22,11 +22,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { readRunIndex } from "@crewhaus/eval-report";
 import { extractFeedbackRecords, mergeFeedback } from "@crewhaus/feedback-distill";
 import { type LastEval, lastEvalFor } from "@crewhaus/harness-inventory";
 import { SESSION_JSONL_RE, SESSION_JSON_RE } from "./constants";
 import { type HarnessCosts, foldHarnessCosts } from "./costs";
+import { readEvalIndex } from "./eval-files";
 import { readJsonlCapped } from "./jsonl";
 import { resolveContained } from "./safety";
 import { reachableSessionRoot } from "./sessions";
@@ -137,7 +137,7 @@ export function computeRollup(harnessDir: string, nowMs: number): HarnessRollup 
   const costs = foldHarnessCosts(harnessDir, nowMs);
   let lastEval: LastEval | null = null;
   try {
-    lastEval = lastEvalFor(readRunIndex(join(harnessDir, ".crewhaus", "evals"))) ?? null;
+    lastEval = lastEvalFor(readEvalIndex(join(harnessDir, ".crewhaus", "evals"))) ?? null;
   } catch {
     lastEval = null; // unreadable index — absence, not error
   }

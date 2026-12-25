@@ -12,9 +12,9 @@
  * The archive helpers of the original are dropped — nothing in this package
  * extracts an archive.
  */
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
+import { resolveContained, unresolvedReason } from "@crewhaus/tool-safety/fs";
 
 /**
  * How much of a caller-supplied path is echoed back in a message.
@@ -55,7 +55,7 @@ function tooLong(abs: string): string {
 
 /**
  * Raised when a caller-supplied path resolves outside the workspace root, or
- * is longer than any path can be.
+ * when where it leads cannot be looked up.
  */
 export class ToolPermissionError extends CrewhausError {
   override readonly name = "ToolPermissionError";
@@ -63,7 +63,8 @@ export class ToolPermissionError extends CrewhausError {
   readonly path: string;
   /**
    * Why, when it is not that the location escapes the workspace root: a path
-   * longer than any path can be. A caller that rewords the refusal says this.
+   * too long, a loop of links, a directory that may not be searched. A caller
+   * that rewords the refusal says this.
    */
   readonly reason: string | undefined;
 
@@ -107,97 +108,18 @@ export function workspaceRoot(): string {
  * Resolve `rel` inside the workspace, or throw `ToolPermissionError`.
  *
  * The leaf is allowed not to exist — every tool here that creates something
- * needs to validate a destination before it is made — so the deepest
- * EXISTING ancestor is realpath'd and the missing tail re-appended. Any
- * failure other than that walk fails closed.
- */
-
-/**
- * True when the NAME exists, whether or not it leads anywhere.
+ * needs to validate a destination before it is made. Where the path lands is
+ * tool-safety's `resolveContained`, the one walk the tool packages share: one
+ * name at a time from the workspace root, the way the system does it, each
+ * link followed where it sits (one that leads to nothing yet included: an
+ * `open(…, "w")` through it creates what it names), and a `..` after a link
+ * going up from where the link leads. A place that cannot be looked up is
+ * refused, and the error's `reason` says why.
  *
- * `existsSync` FOLLOWS symlinks, so it answers false for a link whose target
- * is missing — and that is exactly the case that matters: a dangling link is
- * still a door, because `open(…, "w")` through `evil -> /outside/x` CREATES
- * `/outside/x`. Probing with `lstat` keeps the link's name in the part of the
- * path that gets resolved, rather than in the "does not exist yet" tail that
- * is re-appended to the root verbatim and so passes the containment check.
+ * `real` spells what is there as the disk does and a name that is not there yet
+ * as it was written. A file can have a second name, so two places are compared
+ * with tool-safety's `samePlace`, not as text.
  */
-function nameExists(p: string): boolean {
-  try {
-    lstatSync(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Where `target` would actually land, with every symlink on the way already
- * followed — including one whose own target does not exist yet.
- *
- * `realpathSync` gives up with ENOENT on a dangling link, which would leave
- * that link unresolved and let it stand in for a plain missing file. So the
- * deepest ancestor that exists as a NAME is resolved, a dangling one is
- * followed a hop by hand, and the components that do not exist are appended.
- * The result is the path an `open` would create, which is the only path worth
- * checking containment against.
- */
-function resolveLocation(target: string, depth = 0): string {
-  if (depth > 40) throw new Error(`symlink chain at "${target}" is too long to resolve`);
-  const { probe, tail } = deepestName(target);
-  let probeReal: string;
-  try {
-    probeReal = realpathSync(probe);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    // The name is there but `realpath` cannot finish it: a symlink with a
-    // missing target. `readlinkSync` throws EINVAL on anything else, which
-    // fails closed.
-    const link = readlinkSync(probe);
-    // A RELATIVE target resolves against the directory that actually CONTAINS
-    // the link, which is not the link's lexical parent when that parent is
-    // itself reached through a symlink. `<root>/dirlink/x -> ../y` with
-    // `dirlink` pointing out of the root really lands at `<elsewhere>/y`, but
-    // measured from the lexical parent it reads as `<root>/y` — an in-root
-    // path the caller's path does not lead to. So the parent is made real
-    // first. An absolute target ignores the base.
-    const base = realpathSync(path.dirname(probe));
-    probeReal = resolveLocation(path.resolve(base, link), depth + 1);
-  }
-  // One string, not one argument per name: Bun's `path.join` keeps only
-  // (argument count mod 65,536) of its arguments.
-  return tail.length > 0 ? path.join(probeReal, tail) : probeReal;
-}
-
-/**
- * `target`, an absolute path, split where its deepest prefix that exists as
- * a NAME ends: that prefix, and the names below it, which do not exist, as
- * one string ("" when `target` itself exists). This is `path.dirname` and
- * `path.basename` worked by index on `target` itself: handing them each
- * shorter prefix in turn copied the rest of the path once per missing name,
- * the square of a count the caller picks.
- */
-function deepestName(target: string): { readonly probe: string; readonly tail: string } {
-  const top = path.parse(target).root.length;
-  const isSep = (i: number): boolean => target[i] === "/" || target[i] === path.sep;
-  let probe = target;
-  let start = target.length;
-  let stop = -1;
-  while (!nameExists(probe)) {
-    // `path.basename(probe)` is `target.slice(start, end)`, and
-    // `path.dirname(probe)` is `target.slice(0, up)`.
-    let end = probe.length;
-    while (end > top && isSep(end - 1)) end--;
-    if (stop < 0) stop = end;
-    start = end;
-    while (start > top && !isSep(start - 1)) start--;
-    const up = start > top ? start - 1 : top;
-    if (up === probe.length) break; // reached the filesystem root
-    probe = target.slice(0, up);
-  }
-  return { probe, tail: stop < 0 ? "" : target.slice(start, stop) };
-}
-
 export function resolveSafe(toolName: string, rel: string, root = workspaceRoot()): SafePath {
   // A NUL truncates the path at the syscall boundary, so `a\0/../../etc` can
   // resolve differently in the check than in the open. Refused at the gate
@@ -212,22 +134,13 @@ export function resolveSafe(toolName: string, rel: string, root = workspaceRoot(
   }
   // Longer than any path can be: refused before the walk below reads it.
   if (abs.length > MAX_PATH_CHARS) throw new ToolPermissionError(toolName, rel, tooLong(abs));
-  let real: string;
-  try {
-    const rootReal = realpathSync(rootResolved);
-    real = resolveLocation(abs);
-    // 2) Symlink-aware containment. The real path must land inside the real
-    //    root, so an in-workspace symlink pointing at /etc is refused here.
-    if (real !== rootReal && !real.startsWith(`${rootReal}${path.sep}`)) {
-      throw new ToolPermissionError(toolName, rel);
-    }
-  } catch (err) {
-    if (err instanceof ToolPermissionError) throw err;
-    throw new ToolPermissionError(toolName, rel);
-  }
+  // 2) Symlink-aware containment. The real path must land inside the real
+  //    root, so an in-workspace symlink pointing at /etc is refused here.
+  const resolved = resolveContained(rootResolved, abs, { spelling: "disk" });
+  if (!resolved.ok) throw new ToolPermissionError(toolName, rel, unresolvedReason(resolved));
   return {
     abs,
-    real,
+    real: resolved.real,
     given: rel,
     rel: toPosix(path.relative(rootResolved, abs)),
   };

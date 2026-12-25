@@ -111,6 +111,8 @@ export function fileKind(st: Stats): FileKind {
 
 const O_NONBLOCK = (constants as Record<string, number | undefined>)["O_NONBLOCK"] ?? 0;
 const O_NOFOLLOW = (constants as Record<string, number | undefined>)["O_NOFOLLOW"] ?? 0;
+// A terminal swapped in before the open never becomes this process's controlling one.
+const O_NOCTTY = (constants as Record<string, number | undefined>)["O_NOCTTY"] ?? 0;
 
 type Failure = FileFailure;
 
@@ -179,7 +181,7 @@ function checkAfterOpen(path: string, pre: Stats, post: Stats): Failure | undefi
 }
 
 function openFlags(followSymlinks: boolean): number {
-  return constants.O_RDONLY | O_NONBLOCK | (followSymlinks ? 0 : O_NOFOLLOW);
+  return constants.O_RDONLY | O_NONBLOCK | O_NOCTTY | (followSymlinks ? 0 : O_NOFOLLOW);
 }
 
 /** Unused capacity a result may keep rather than copy its bytes out. */

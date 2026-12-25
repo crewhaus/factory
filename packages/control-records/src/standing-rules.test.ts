@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { casAppend, casAppendLocked, withLedgerLock } from "./ledger";
+import { _setIoTapForTest } from "./io";
+import { casAppend, casAppendEachLocked, casAppendLocked, withLedgerLock } from "./ledger";
 import { controlPaths } from "./paths";
 import {
   PROPOSAL_TTL_MS,
@@ -203,6 +204,112 @@ describe("casAppendLocked", () => {
     const claims = join(root, controlPaths(root).claimsDir, "gen", dec);
     expect(readFileSync(join(claims, "2.json"), "utf8")).toContain('"state":"');
   });
+});
+
+describe("casAppendEachLocked", () => {
+  const RULES = (n: number) => Array.from({ length: n }, () => mintId("rule"));
+  /** A harness with a live rule under each id. */
+  const withRules = (ids: readonly string[]): string => {
+    const root = tempDir();
+    const lines = ids.map((id) => `${JSON.stringify(rule(id))}\n`).join("");
+    plant(join(root, controlPaths(root).standingRulesFile), lines);
+    return root;
+  };
+  const expired = (id: string, expectState: string | null = "active") => ({
+    id,
+    expectState,
+    next: rule(id, { state: "expired", expiredAt: iso(T0) }),
+  });
+  const move = (root: string, moves: Parameters<typeof casAppendEachLocked>[1]) =>
+    withLedgerLock(standingRulesLedger(root), () =>
+      casAppendEachLocked(standingRulesLedger(root), moves),
+    );
+
+  test("each object moves once, and the answers stand in the order asked", async () => {
+    const [a, b, c, absent] = RULES(4) as [string, string, string, string];
+    const root = withRules([a, b, c]);
+    const answers = await move(root, [
+      expired(c),
+      expired(b, "revoked"),
+      expired(c),
+      expired(absent),
+      expired(a),
+      { id: b, expectState: "active", next: rule(b, { state: "pending" }) },
+    ]);
+    expect(
+      answers.map((each) => {
+        if (!each.ok) return each.code;
+        return each.applied ? `moved:${each.record["id"]}` : (each.current?.["state"] ?? "absent");
+      }),
+    ).toEqual([`moved:${c}`, "active", "expired", "absent", `moved:${a}`, "active"]);
+    const read = readStandingRules(root);
+    expect(read.state === "present" && read.rows.map(({ id, state }) => [id, state])).toEqual([
+      [a, "expired"],
+      [b, "active"],
+      [c, "expired"],
+    ]);
+    // Nothing is appended for a move that did not happen.
+    const text = readFileSync(join(root, controlPaths(root).standingRulesFile), "utf8");
+    expect(text.trimEnd().split("\n")).toHaveLength(5);
+  });
+
+  test("the ledger is read as often for many moves as for few", async () => {
+    const reads: number[] = [];
+    for (const n of [2, 40]) {
+      const ids = RULES(n);
+      const root = withRules(ids);
+      let count = 0;
+      _setIoTapForTest({
+        read: (_at, length) => {
+          if (length > 1) count += 1;
+        },
+      });
+      try {
+        await move(
+          root,
+          ids.map((id) => expired(id)),
+        );
+      } finally {
+        _setIoTapForTest(undefined);
+      }
+      reads.push(count);
+    }
+    expect(reads[1]).toBe(reads[0] as number);
+  });
+
+  test("a ledger that cannot be read answers every move with that, and nothing is written", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, controlPaths(root).standingRulesFile), { recursive: true });
+    const before = snapshotTree(root);
+    const [a, b] = RULES(2) as [string, string];
+    const answers = await move(root, [expired(a), expired(b)]);
+    expect(answers.map((each) => each.ok)).toEqual([false, false]);
+    expect(snapshotTree(root)).toEqual(before);
+    expect(await move(root, [])).toEqual([]);
+  });
+
+  test("other work of the process gets its turn between many moves", async () => {
+    const ids = RULES(350);
+    const root = withRules(ids);
+    let turns = 0;
+    let done = false;
+    const turn = (): void => {
+      if (done) return;
+      turns += 1;
+      setImmediate(turn);
+    };
+    const moved = withLedgerLock(standingRulesLedger(root), async () => {
+      setImmediate(turn);
+      const answers = await casAppendEachLocked(
+        standingRulesLedger(root),
+        ids.map((id) => expired(id)),
+      );
+      done = true;
+      return answers;
+    });
+    expect((await moved).filter((each) => each.ok && each.applied)).toHaveLength(350);
+    expect(turns).toBeGreaterThanOrEqual(3);
+  }, 20_000);
 });
 
 describe("a request to the owner", () => {

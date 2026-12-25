@@ -22,9 +22,18 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { type AuditRecord, recomputeRecordHash } from "@crewhaus/audit-log";
+import { LINE_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { dashboardUrlFor, signSynthetic } from "./channels-ops";
 import { credentialsMatrix, unsetEnvVar, upsertEnvVar } from "./creds-ops";
 import { makeFixtureHarness } from "./fixture";
@@ -908,6 +917,28 @@ describe("security", () => {
     }
   });
 
+  test("a log that can't be read to its end gets no verdict, and the answer says why", async () => {
+    const t = boot();
+    try {
+      const { id, dir } = await seed(t);
+      // One line, with no end within what is read of a line.
+      const day = join(dir, ".crewhaus", "audit", "2099-01-01.jsonl");
+      writeFileSync(day, "");
+      truncateSync(day, LINE_MAX_BYTES + 1);
+      const { status, body } = await t.api(`/api/h/${id}/audit/verify`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(status).toBe(409);
+      const why = `2099-01-01.jsonl has a line of more than ${LINE_MAX_BYTES} bytes`;
+      expect(body).toEqual({
+        error: `the audit chain could not be verified, which is not a tamper finding: ${why}`,
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
   test("egress rows carry lineage, and a triage is an APPEND beside the decision", async () => {
     const t = boot();
     try {
@@ -1144,6 +1175,50 @@ describe("security", () => {
       });
       expect(wrote.body["wrote"]).toBe(true);
       expect(readFileSync(join(dir, ".crewhaus", "pii-policy.json"), "utf8")).toContain("email");
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test("a pii policy that is there and was not read is said to be, and is never replaced", async () => {
+    const t = boot();
+    try {
+      const { id, dir } = await seed(t);
+      const path = join(dir, ".crewhaus", "pii-policy.json");
+      const own = '{"version":1,"allow":[{"kind":"email","hash":"abc"}]}';
+      const tune = (dryRun: boolean) =>
+        t.api(`/api/h/${id}/security/pii`, {
+          method: "POST",
+          body: JSON.stringify({ policy: { version: 1 }, dryRun, confirmName: "area-harness" }),
+        });
+      const unread: ReadonlyArray<readonly [string, () => void, string]> = [
+        ["past the limit", () => truncateSync(path, 8 * 1024 * 1024 + 1), "at most 8 MiB"],
+        ["not JSON", () => writeFileSync(path, own.slice(0, -1)), "not valid JSON"],
+      ];
+      for (const [what, make, why] of unread) {
+        writeFileSync(path, own);
+        const ok = await t.api(`/api/h/${id}/security/pii`);
+        expect([what, ok.body["note"], ok.body["allowEntries"]]).toEqual([what, null, 1]);
+        make();
+        const before = statSync(path).size;
+        const view = await t.api(`/api/h/${id}/security/pii`);
+        expect([what, view.status, view.body["policy"]]).toEqual([what, 200, null]);
+        expect(String(view.body["note"])).toContain("is there and was not read");
+        expect(String(view.body["note"])).toContain(why);
+        const preview = await tune(true);
+        expect(preview.body["wrote"]).toBe(false);
+        expect(String(preview.body["note"])).toContain("can't be applied yet");
+        const refused = await tune(false);
+        expect([what, refused.status]).toEqual([what, 409]);
+        expect(String(refused.body["error"])).toContain("is there and was not read");
+        expect([what, statSync(path).size]).toEqual([what, before]);
+        expect(readFileSync(path, "utf8").startsWith(own.slice(0, -1))).toBe(true);
+      }
+      rmSync(path);
+      expect(String((await t.api(`/api/h/${id}/security/pii`)).body["note"])).toContain(
+        "has no pii-policy.json",
+      );
+      expect((await tune(false)).body["wrote"]).toBe(true);
     } finally {
       await t.stop();
     }

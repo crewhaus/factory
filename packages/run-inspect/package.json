@@ -17,11 +17,11 @@
     "@crewhaus/event-log": "workspace:*",
     "@crewhaus/feedback-distill": "workspace:*",
     "@crewhaus/harness-supervisor": "workspace:*",
-    "@crewhaus/session-store": "workspace:*"
+    "@crewhaus/session-store": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*"
   },
   "devDependencies": {
-    "@crewhaus/spec-patch": "workspace:*",
-    "@crewhaus/tool-safety": "workspace:*"
+    "@crewhaus/spec-patch": "workspace:*"
   },
   "license": "Apache-2.0",
   "author": {

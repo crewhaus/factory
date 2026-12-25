@@ -33,6 +33,7 @@ import {
   HARNESS_SETUP_TEXT,
   NO_AGREEMENT_ROW,
   PRESETS,
+  SHIP_COMMANDS,
   WHOLE_DIRECTORY_NOTE,
   WORK_ITEM_CHECKOUTS,
   actionClassOf,
@@ -1380,4 +1381,166 @@ describe("the draft row says what the policy's own rules let commands do", () =>
       otherwise: "Any other command asks",
     });
   });
+});
+
+describe("a listed command that starts with a program that runs another command, and the ship asks", () => {
+  const RUNNERS = [
+    "corepack",
+    "corepack pnpm",
+    "mise exec",
+    "direnv exec",
+    "direnv exec .",
+    "doppler run",
+    "su bob make",
+    "watch make",
+    "cmd /c",
+    "gtimeout 10",
+    "sometool run --quiet",
+    "bundle exec bash",
+    "yarn workspace",
+    "npm exe",
+    "git rebase",
+  ];
+  const prepare = (commands: string[]): AuthorityBlock => ({
+    preset: "prepare",
+    classes: { draft: { commands, checks_on: "this-computer" } },
+  });
+
+  test("a runner in the list gets no allow; its lines ask, and a listed program still runs", () => {
+    const expanded = expandAuthority(prepare(RUNNERS), { tools: ["bash", "runCommand"] });
+    expect(expanded.rules.filter((r) => r.type === "alwaysAllow")).toEqual([]);
+    const rules = ruleSetOf(prepare([...RUNNERS, "bun test"]), { tools: ["bash"] });
+    for (const command of [
+      "corepack pnpm publish",
+      "mise exec -- git push --force origin main",
+      "direnv exec . git push origin main",
+      "doppler run -- npm publish",
+      "su bob make -c 'git push origin main'",
+      "watch make '; git push origin main'",
+      "cmd /c git push origin main",
+      "gtimeout 10 git push origin main",
+      "sometool run --quiet git push origin main",
+      "bundle exec bash -c 'git push origin main'",
+      "yarn workspace web npm publish",
+      "npm exe git push origin main",
+      "git rebase --exec 'git push' main",
+    ]) {
+      expect({ command, decision: decide(rules, callOf("Bash", { command })) }).toEqual({
+        command,
+        decision: "ask",
+      });
+    }
+    expect(decide(rules, callOf("Bash", { command: "bun test src" }))).toBe("allow");
+  });
+
+  /** Every ship entry, written out, so an entry the code lacks fails the test. */
+  const SHIP_ENTRIES = [
+    "gh pr merge",
+    "gh pr merge *",
+    "git push --force",
+    "git push --force *",
+    "git push * --force",
+    "git push * --force *",
+    "git push --force-with-lease*",
+    "git push * --force-with-lease*",
+    "git push -f",
+    "git push -f *",
+    "git push * -f",
+    "git push * -f *",
+    "gh release create",
+    "gh release create *",
+    "npm publish",
+    "npm publish *",
+    "crewhaus deploy promote",
+    "crewhaus deploy promote *",
+    "crewhaus work merge",
+    "crewhaus work merge *",
+    "crewhaus work revert",
+    "crewhaus work revert *",
+    "git push",
+    "git push *",
+    "bun publish",
+    "bun publish *",
+    "pnpm publish",
+    "pnpm publish *",
+    "yarn publish",
+    "yarn publish *",
+    "yarn npm publish",
+    "yarn npm publish *",
+    "gh api",
+    "gh api *",
+  ];
+
+  test("every ship entry asks a person, for a command line and for a program run by its words", () => {
+    expect([...SHIP_COMMANDS]).toEqual(SHIP_ENTRIES);
+    const { rules } = expandAuthority(prepare(["bun test"]), { tools: ["bash", "runCommand"] });
+    for (const tool of ["Bash", "RunCommand"]) {
+      for (const entry of SHIP_ENTRIES) {
+        const pattern = `${tool}(${entry})`;
+        expect({ pattern, rule: rules.find((r) => r.pattern === pattern) }).toEqual({
+          pattern,
+          rule: expect.objectContaining({ type: "alwaysAsk", class: "ship" }),
+        });
+      }
+    }
+  });
+
+  test("the ship asks decide on their own, with no ask for the whole tool behind them", () => {
+    const expanded = expandAuthority(prepare(["bun test"]), { tools: ["bash", "runCommand"] });
+    const tools = ["Bash", "RunCommand"] as const;
+    for (const tool of tools) {
+      const bare = expanded.rules.filter((r) => r.type === "alwaysAsk" && r.pattern === tool);
+      expect({ tool, bare: bare.length }).toEqual({ tool, bare: 1 });
+    }
+    // The ask for the whole tool becomes an allow, so only a ship ask can ask.
+    const open = expanded.rules.map((r) =>
+      r.type === "alwaysAsk" && tools.some((tool) => tool === r.pattern)
+        ? { ...r, type: "alwaysAllow" as const }
+        : r,
+    );
+    const asSet = (rules: typeof open): RuleSet => ({
+      ...emptyRuleSet,
+      yaml: rules.map((r) => ({ type: r.type, pattern: r.pattern, source: "yaml" as const })),
+      builtin: [...BUILTIN_DEFAULT_RULES],
+    });
+    const callFor = (tool: (typeof tools)[number], line: string): ToolCallContext =>
+      tool === "Bash"
+        ? callOf(tool, { command: line })
+        : {
+            ...callOf(tool, { argv: line.split(" ") }),
+            operativeValues: [{ kind: "command", canonical: [line] }],
+          };
+    const samples = [
+      ["git push", "origin"],
+      ["gh pr merge", "12"],
+      ["gh release create", "v1"],
+      ["gh api", "user"],
+      ["npm publish", "--tag x"],
+      ["bun publish", "--tag x"],
+      ["pnpm publish", "--tag x"],
+      ["yarn publish", "--tag x"],
+      ["yarn npm publish", "--tag x"],
+      ["crewhaus deploy promote", "web"],
+      ["crewhaus work merge", "w1"],
+      ["crewhaus work revert", "w1"],
+    ].flatMap(([command, argument]) => [`${command}`, `${command} ${argument}`]);
+    samples.push("git push --force origin main");
+    const withAsks = asSet(open);
+    const withoutAsks = asSet(open.filter((r) => r.class !== "ship"));
+    for (const tool of tools) {
+      expect({ tool, echo: decide(withAsks, callFor(tool, "echo hi")) }).toEqual({
+        tool,
+        echo: "allow",
+      });
+      for (const line of samples) {
+        const call = callFor(tool, line);
+        expect({
+          tool,
+          line,
+          asks: decide(withAsks, call),
+          without: decide(withoutAsks, call),
+        }).toEqual({ tool, line, asks: "ask", without: "allow" });
+      }
+    }
+  }, 20_000); // two decisions for each sample and tool, each over every generated rule: slow on CI runners
 });

@@ -49,17 +49,34 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { CANONICAL_RUN_ID_RE, type Trigger } from "@crewhaus/control-contract";
-import { type LocalityFence, intersectFences } from "./hosts";
+import {
+  type FenceEndpoint,
+  type LocalityFence,
+  PROXY_VARIABLES,
+  type ProxyEnvironment,
+  fenceRefusal,
+  intersectFences,
+  withProxies,
+} from "./hosts";
 import type { TrustOrigin } from "./index";
 
 export {
   type FenceEndpoint,
+  type GoogleEndpoint,
+  type GoogleFamily,
   type LocalityFence,
+  type ProxyEnvironment,
+  type ProxyHop,
+  endpointLocality,
+  endpointOfUrl,
   fenceCovers,
   fenceRefusal,
+  googleEndpointOf,
   hostOfUrl,
   intersectFences,
   isLoopbackHost,
+  proxiesOf,
+  withProxies,
 } from "./hosts";
 
 /** Run input a library classified and kept, waiting for the run's first context. */
@@ -120,6 +137,46 @@ export type RunScope = {
 /** The locality fence the current scope arms, or `undefined` with none. */
 export function currentLocality(): LocalityFence | undefined {
   return ambient().getStore()?.run?.locality;
+}
+
+/** Where the values seen are kept, on `globalThis`. */
+export const PROXY_VALUES_KEY = Symbol.for("@crewhaus/run-context/proxy-values");
+
+/**
+ * What the proxy variables (`PROXY_VARIABLES`) may hold for this process's next request, for
+ * `withProxies` and `proxiesOf`: every value seen here since this module loaded, with one
+ * that is not set seen as empty. A runtime may keep a value that was replaced, emptied or
+ * removed from `process.env`, or not take up a new one, so a change made while the process
+ * runs only adds: a proxy that was set stays one a request may go through, and a bypass
+ * list counts only when it named the host from the start. Two copies of this package in one
+ * process share the values.
+ *
+ * They are read as this module loads and at each call, with the options the process was
+ * started with counted as `BUN_OPTIONS`. A value set and taken away again between two reads
+ * is not seen.
+ */
+export function proxyVariablesInEffect(): ProxyEnvironment {
+  const holder = globalThis as unknown as Record<symbol, Map<string, Set<string>> | undefined>;
+  const seen = holder[PROXY_VALUES_KEY] ?? new Map<string, Set<string>>();
+  holder[PROXY_VALUES_KEY] = seen;
+  for (const name of PROXY_VARIABLES) {
+    const values = seen.get(name) ?? new Set<string>();
+    seen.set(name, values.add(process.env[name] ?? ""));
+  }
+  seen.get("BUN_OPTIONS")?.add(process.execArgv.join(" "));
+  return Object.fromEntries([...seen].map(([name, values]) => [name, [...values]]));
+}
+proxyVariablesInEffect();
+
+/**
+ * Why the current scope's fence refuses a request to `endpoint` made now, or `undefined` when
+ * it allows it or there is none. The proxies are worked out here, on every call, from the
+ * variables in effect. The one check before a request is sent.
+ */
+export function requestRefusal(endpoint: FenceEndpoint): string | undefined {
+  const fence = currentLocality();
+  if (fence === undefined) return undefined;
+  return fenceRefusal(fence, withProxies(endpoint, proxyVariablesInEffect()));
 }
 
 /** Shared and mutable, like {@link InboundSlot}: the first context takes it. */

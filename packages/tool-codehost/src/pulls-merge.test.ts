@@ -44,14 +44,16 @@ type CheckLists = {
 };
 const firstChecks = (): CheckLists => ({
   runs: [
-    { status: "completed", conclusion: "skipped" },
-    { status: "queued", conclusion: null },
-    { status: "completed", conclusion: "success" },
+    { id: 1, status: "completed", conclusion: "skipped" },
+    { id: 2, status: "queued", conclusion: null },
+    { id: 3, status: "completed", conclusion: "success" },
   ],
-  statuses: [{ state: "failure" }],
+  statuses: [{ id: 1, state: "failure" }],
   state: "failure",
 });
 let lists: CheckLists = firstChecks();
+/** What changes on the host once the first page of a list was answered. */
+let afterFirstPage: (() => void) | undefined;
 
 /** One page of a list, as GitHub pages one: 30 rows unless `per_page` says more, at most 100. */
 function pageOf(url: URL, rows: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -62,6 +64,17 @@ function pageOf(url: URL, rows: Record<string, unknown>[]): Record<string, unkno
 
 const totalOf = (rows: unknown[], total: number | null | undefined) =>
   total === null ? {} : { total_count: total ?? rows.length };
+
+/** One page's answer. A change waits for the first page of a list that has a second one. */
+function listed(url: URL, more: boolean, body: Record<string, unknown>): Response {
+  const answer = Response.json(body);
+  if (more && (url.searchParams.get("page") ?? "1") === "1") {
+    const change = afterFirstPage;
+    afterFirstPage = undefined;
+    change?.();
+  }
+  return answer;
+}
 
 beforeAll(() => {
   __setPrivateHostsAllowedForTest(false);
@@ -95,13 +108,13 @@ beforeAll(() => {
         );
       }
       if (req.method === "GET" && url.pathname === `${base}/commits/${HEAD}/check-runs`) {
-        return Response.json({
+        return listed(url, lists.runs.length > 100, {
           ...totalOf(lists.runs, lists.runsTotal),
           check_runs: pageOf(url, lists.runs),
         });
       }
       if (req.method === "GET" && url.pathname === `${base}/commits/${HEAD}/status`) {
-        return Response.json({
+        return listed(url, lists.statuses.length > 100, {
           state: lists.state ?? "pending",
           ...totalOf(lists.statuses, lists.statusesTotal),
           statuses: pageOf(url, lists.statuses),
@@ -132,6 +145,7 @@ beforeEach(() => {
   mergeable = true;
   fileCount = 0;
   lists = firstChecks();
+  afterFirstPage = undefined;
 });
 
 function call<T>(fn: Parameters<typeof withPullsCall<T>>[1]): Promise<T> {
@@ -211,7 +225,12 @@ describe("what a merge is decided on", () => {
 });
 
 describe("every check on a commit is read before it counts", () => {
-  const success = (name: string) => ({ status: "completed", conclusion: "success", name });
+  let nextId = 0;
+  const row = (more: Record<string, unknown>): Record<string, unknown> => {
+    nextId += 1;
+    return { id: nextId, ...more };
+  };
+  const success = (name: string) => row({ status: "completed", conclusion: "success", name });
   const reads = (list: "check-runs" | "status") =>
     requests.filter((r) => r.startsWith(`GET /repos/acme/app/commits/${HEAD}/${list}?`));
   /** Whether a fail-closed rollup of the list could read it as a success. */
@@ -224,7 +243,7 @@ describe("every check on a commit is read before it counts", () => {
     lists = {
       runs: [
         ...Array.from({ length: 100 }, (_, i) => success(`run ${i + 1}`)),
-        { status: "completed", conclusion: "failure", name: "run 101" },
+        row({ status: "completed", conclusion: "failure", name: "run 101" }),
       ],
       statuses: [],
     };
@@ -244,8 +263,8 @@ describe("every check on a commit is read before it counts", () => {
     lists = {
       runs: [],
       statuses: [
-        ...Array.from({ length: 30 }, (_, i) => ({ state: "success", context: `ctx ${i + 1}` })),
-        { state: "failure", context: "ctx 31" },
+        ...Array.from({ length: 30 }, (_, i) => row({ state: "success", context: `ctx ${i + 1}` })),
+        row({ state: "failure", context: "ctx 31" }),
       ],
       // The combined state says nothing here, so only the context itself can fail it.
       state: "success",
@@ -259,7 +278,7 @@ describe("every check on a commit is read before it counts", () => {
   });
 
   test("a failing combined state fails the answer, whatever its contexts read", async () => {
-    lists = { runs: [success("build")], statuses: [{ state: "success" }], state: "failure" };
+    lists = { runs: [success("build")], statuses: [row({ state: "success" })], state: "failure" };
     const answer = await call((c) => commitChecks(c, REPO, HEAD));
     if (!answer.ok) throw new Error(answer.message);
     expect(answer.complete).toBe(true);
@@ -287,11 +306,60 @@ describe("every check on a commit is read before it counts", () => {
     expect(runs.complete).toBe(false);
     expect(allPassed(runs.checks)).toBe(false);
 
-    lists = { runs: [success("a")], statuses: [{ state: "success" }], statusesTotal: null };
+    lists = { runs: [success("a")], statuses: [row({ state: "success" })], statusesTotal: null };
     const statuses = await call((c) => commitChecks(c, REPO, HEAD));
     if (!statuses.ok) throw new Error(statuses.message);
     expect(statuses.complete).toBe(false);
     expect(allPassed(statuses.checks)).toBe(false);
+  });
+
+  test("a list that changes while its pages are read is pending, never a success", async () => {
+    const passed = (list: "runs" | "statuses", n: number) =>
+      list === "runs" ? success(`run ${n}`) : row({ state: "success", context: `ctx ${n}` });
+    const failed = (list: "runs" | "statuses") =>
+      list === "runs"
+        ? row({ status: "completed", conclusion: "failure", name: "last" })
+        : row({ state: "failure", context: "last" });
+    const waiting = (list: "runs" | "statuses") =>
+      list === "runs"
+        ? row({ status: "queued", conclusion: null, name: "last" })
+        : row({ state: "pending", context: "last" });
+    for (const list of ["runs", "statuses"] as const) {
+      const other = list === "runs" ? { statuses: [] } : { runs: [success("build")] };
+      // Newest first, as the host lists them. One more, failing, is added at the front.
+      const rows = Array.from({ length: 101 }, (_, i) => passed(list, 101 - i));
+      lists = { runs: [], statuses: [], state: "success", ...other, [list]: rows };
+      afterFirstPage = () => {
+        rows.unshift(failed(list));
+      };
+      const added = await call((c) => commitChecks(c, REPO, HEAD));
+      if (!added.ok) throw new Error(added.message);
+      expect([list, afterFirstPage, added.complete]).toEqual([list, undefined, false]);
+      expect(allPassed(added.checks)).toBe(false);
+      // The last one failed and runs again: it is pending at the front, and the count is the same.
+      const again = [...Array.from({ length: 100 }, (_, i) => passed(list, i)), failed(list)];
+      lists = { runs: [], statuses: [], state: "success", ...other, [list]: again };
+      afterFirstPage = () => {
+        again.pop();
+        again.unshift(waiting(list));
+      };
+      const rerun = await call((c) => commitChecks(c, REPO, HEAD));
+      if (!rerun.ok) throw new Error(rerun.message);
+      expect(again).toHaveLength(101);
+      expect([list, afterFirstPage, rerun.complete]).toEqual([list, undefined, false]);
+      expect(allPassed(rerun.checks)).toBe(false);
+    }
+  });
+
+  test("a row with no id does not count, and a failing one still fails the answer", async () => {
+    lists = {
+      runs: [success("a"), { status: "completed", conclusion: "failure", name: "b" }],
+      statuses: [],
+    };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.complete).toBe(false);
+    expect(failing(answer.checks)).toEqual([{ conclusion: "FAILURE", name: "b" }]);
   });
 
   test("a commit with check runs and no status at all is a success", async () => {

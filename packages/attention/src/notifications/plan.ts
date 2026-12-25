@@ -6,7 +6,9 @@
  * ones quiet hours hold, and why the rest are not sent.
  *
  * In order, per person and item:
- * 1. Only a person who may read every harness an item is about hears of it.
+ * 1. Only a person who may read every harness an item is about hears of it, and an item
+ *    marked as about people is told, held, counted and referred to only for someone who may
+ *    see it. Home's webhook never carries one.
  * 2. Why: `decision` (a request their class can decide, under the `approval-parked` rule),
  *    `assigned` (they are its assignee), `escalated` (a request waiting past its
  *    escalation time, to a person who holds the class it escalates to), `urgent` (a
@@ -21,9 +23,10 @@
  * 5. Home's webhook is planned once, for member `home`, from Home's rules and Home's quiet
  *    hours and mutes alone.
  *
- * Every word a notice carries is a closed template: a kind, a harness's lower-kebab slug
- * (never its spec's free-text name), counts, ids and a reason. Never an item's title, a
- * tool's input, a question, a thread, a person's name or an address.
+ * Every word a notice carries is a closed template: a kind, a harness's name in the registry
+ * (its slug, made lower-kebab, or its id when it has none), counts, ids of a known form, dates
+ * and a reason. Never a spec's or a dream's free-text name, an item's title, a tool's input, a
+ * question, a thread, a person's name or an address.
  */
 import type { AttentionItem, DecisionClass } from "@crewhaus/control-contract";
 import { buildDigest, digestToText } from "@crewhaus/tool-notify/digest";
@@ -50,8 +53,8 @@ import {
   type NoticeReason,
   type NoticeSink,
   URGENT_REASONS,
-  closedSlug,
   confirmedEmailOf,
+  harnessNameOf,
   noticeIdOf,
 } from "./records";
 
@@ -65,14 +68,19 @@ export type PlanRecipient = {
   may(permission: string, harness: string): boolean;
   /** Whether they may decide at `requiredClass` on `harness`. */
   decides(harness: string, requiredClass: DecisionClass): boolean;
+  /** Whether they may see an item marked as about people, by the item's whole `ref`. */
+  seesPeople(itemRef: string): boolean;
   /** Who they are in `harness`'s own records, as its overlays name them. */
   actorOn(harness: string): string | undefined;
 };
 
 export type PlanHarness = {
   readonly id: string;
-  /** The name the words show: the registry's slug, made lower-kebab again here. */
-  readonly slug: string;
+  /**
+   * The registry's slug, which the words show made lower-kebab again here. When the registry
+   * gives none, the words show the harness's id.
+   */
+  readonly slug?: string;
   readonly groups: readonly string[];
 };
 
@@ -119,15 +127,17 @@ export type PlannedNotice = {
   readonly kind: string;
   readonly harness?: string;
   readonly harnesses?: readonly string[];
-  /** An `att_` id, a `run_` id, a legacy ref, or a date. */
+  /** An `att_` id, a run id of a known form, a harness id, or a date. */
   readonly ref: string;
   readonly evidenceRev?: string;
-  /** The harness name the words show, when it is about one. */
+  /** The harness's slug or id the words show, when it is about one. */
   readonly slug: string | null;
   /** The closed words: kind, harness name and counts. */
   readonly label: string;
   /** A condition deduplicated while it holds: its key. */
   readonly stateKey?: string;
+  /** The whole ref of the item it tells of, when that is marked as about people. */
+  readonly peopleRef?: string;
   readonly digest?: DigestContent;
   /**
    * A test notice that carries a confirmation code to an address its person has not
@@ -149,6 +159,8 @@ export type SuppressedNotice = {
   readonly key: string;
   readonly harness: string | null;
   readonly reason: SuppressedReason;
+  /** The whole ref of the item it is about, when that is marked as about people. */
+  readonly peopleRef?: string;
 };
 
 export type Plan = {
@@ -314,6 +326,12 @@ function choiceFor(
   return choices.includes("all") ? "all" : choices.includes("digest") ? "digest" : "off";
 }
 
+/** Drops the items about people a reader may not see. */
+const without =
+  (seesPeople: (itemRef: string) => boolean) =>
+  ({ item }: Drafted): boolean =>
+    item.sensitivity !== "people" || seesPeople(item.ref);
+
 type Candidate = {
   readonly reason: NoticeReason;
   readonly key: string;
@@ -324,6 +342,7 @@ type Candidate = {
   readonly groups: readonly string[];
   readonly slug: string | null;
   readonly stateKey?: string;
+  readonly peopleRef?: string;
   /** The rule it is under, for a reason a rule governs. */
   readonly rule?: NotificationKind;
   readonly digest?: DigestContent;
@@ -339,10 +358,7 @@ export function planNotices(input: PlanInput): Plan {
   const suppressed: SuppressedNotice[] = [];
 
   const slugOf = (harnesses: readonly string[]): string | null => {
-    const names = harnesses.map((h) => {
-      const slug = harnessById.get(h)?.slug;
-      return slug !== undefined ? closedSlug(slug) : h;
-    });
+    const names = harnesses.map((h) => harnessNameOf(h, harnessById.get(h)?.slug));
     if (names.length === 0) return null;
     return names.length === 1 ? (names[0] as string) : `${names[0]} and ${names.length - 1} more`;
   };
@@ -351,7 +367,8 @@ export function planNotices(input: PlanInput): Plan {
   ];
 
   // A group is folded over the harnesses a person may read, so it names and counts only
-  // those: one fold per set of harnesses, shared by everyone who reads that set.
+  // those: one fold per set of harnesses, shared by everyone who reads that set. Whoever
+  // uses a fold filters what it answers, and never keeps the filtered list here.
   const folds = new Map<string, Drafted[]>();
   const draftedOver = (ids: readonly string[]): Drafted[] => {
     const key = ids.join(",");
@@ -385,6 +402,18 @@ export function planNotices(input: PlanInput): Plan {
     );
   };
 
+  /** Keep why a candidate is not sent to someone. */
+  const suppress = (member: string, candidate: Candidate, reason: SuppressedReason): void => {
+    suppressed.push({
+      member,
+      kind: candidate.kind,
+      key: candidate.key,
+      harness: candidate.harnesses[0] ?? null,
+      reason,
+      ...(candidate.peopleRef !== undefined ? { peopleRef: candidate.peopleRef } : {}),
+    });
+  };
+
   const emit = (
     r: { readonly id: string },
     candidate: Candidate,
@@ -395,13 +424,7 @@ export function planNotices(input: PlanInput): Plan {
     for (const sink of sinks) {
       const reachable = sink === "in-app" || input.reach[sink];
       if (!reachable) {
-        suppressed.push({
-          member: r.id,
-          kind: candidate.kind,
-          key: candidate.key,
-          harness: candidate.harnesses[0] ?? null,
-          reason: "sink-unavailable",
-        });
+        suppress(r.id, candidate, "sink-unavailable");
         continue;
       }
       const notice: PlannedNotice = {
@@ -427,6 +450,7 @@ export function planNotices(input: PlanInput): Plan {
           ...(candidate.digest !== undefined ? { waiting: candidate.digest.waiting } : {}),
         }),
         ...(candidate.stateKey !== undefined ? { stateKey: candidate.stateKey } : {}),
+        ...(candidate.peopleRef !== undefined ? { peopleRef: candidate.peopleRef } : {}),
         ...(candidate.digest !== undefined ? { digest: candidate.digest } : {}),
       };
       const holdable = sink !== "in-app";
@@ -456,6 +480,7 @@ export function planNotices(input: PlanInput): Plan {
       evidenceRev: item.evidenceRev,
       groups: groupsOf(harnesses),
       slug: slugOf(harnesses),
+      ...(item.sensitivity === "people" ? { peopleRef: item.ref } : {}),
       ...(reason === "decision" ? { rule: "approval-parked" as const } : {}),
     };
   };
@@ -470,7 +495,7 @@ export function planNotices(input: PlanInput): Plan {
     const letUrgent = record?.letUrgentThrough === true;
     const drafted = draftedOver(
       input.attention.map((a) => a.harness).filter((h) => r.may("h.read", h)),
-    );
+    ).filter(without((itemRef) => r.seesPeople(itemRef)));
 
     for (const d of openOf(drafted)) {
       const { item } = d;
@@ -515,34 +540,16 @@ export function planNotices(input: PlanInput): Plan {
         continue;
       }
       if (choice !== "all") {
-        suppressed.push({
-          member: r.id,
-          kind: item.kind,
-          key: candidate.key,
-          harness: first,
-          reason: "harness-off",
-        });
+        suppress(r.id, candidate, "harness-off");
         continue;
       }
       const rule = effectiveRule(home, "approval-parked", r, record);
       if (!rule.enabled) {
-        suppressed.push({
-          member: r.id,
-          kind: item.kind,
-          key: candidate.key,
-          harness: first,
-          reason: "rule-off",
-        });
+        suppress(r.id, candidate, "rule-off");
         continue;
       }
       if (candidate.groups.some((g) => rule.muted.has(g))) {
-        suppressed.push({
-          member: r.id,
-          kind: item.kind,
-          key: candidate.key,
-          harness: first,
-          reason: "group-muted",
-        });
+        suppress(r.id, candidate, "group-muted");
         continue;
       }
       emit(r, candidate, rule.sinks, quiet, letUrgent && URGENT_REASONS.has(reason));
@@ -557,39 +564,21 @@ export function planNotices(input: PlanInput): Plan {
         harnesses: [e.harnessId],
         ref: e.ref ?? e.harnessId,
         groups: e.groups,
-        slug: closedSlug(harnessById.get(e.harnessId)?.slug ?? e.specName),
+        slug: slugOf([e.harnessId]),
         ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
         rule: e.kind,
       };
       if (choiceFor(record, [e.harnessId]) !== "all") {
-        suppressed.push({
-          member: r.id,
-          kind: e.kind,
-          key: e.key,
-          harness: e.harnessId,
-          reason: "harness-off",
-        });
+        suppress(r.id, candidate, "harness-off");
         continue;
       }
       const rule = effectiveRule(home, e.kind, r, record);
       if (!rule.enabled) {
-        suppressed.push({
-          member: r.id,
-          kind: e.kind,
-          key: e.key,
-          harness: e.harnessId,
-          reason: "rule-off",
-        });
+        suppress(r.id, candidate, "rule-off");
         continue;
       }
       if (e.groups.some((g) => rule.muted.has(g))) {
-        suppressed.push({
-          member: r.id,
-          kind: e.kind,
-          key: e.key,
-          harness: e.harnessId,
-          reason: "group-muted",
-        });
+        suppress(r.id, candidate, "group-muted");
         continue;
       }
       emit(r, candidate, rule.sinks, quiet, false);
@@ -639,7 +628,8 @@ export function planNotices(input: PlanInput): Plan {
     homeRule(kind)?.enabled === true && (homeRule(kind)?.sinks ?? []).includes("webhook");
   const homeMember = { id: HOME_MEMBER };
   if (webhookOn("approval-parked")) {
-    for (const d of openOf(draftedOver(input.attention.map((a) => a.harness)))) {
+    const drafted = draftedOver(input.attention.map((a) => a.harness)).filter(without(() => false));
+    for (const d of openOf(drafted)) {
       if (d.item.band !== "decide") continue;
       const candidate = itemCandidate(d, "decision");
       if (homeMuted("approval-parked", candidate.groups)) continue;
@@ -657,7 +647,7 @@ export function planNotices(input: PlanInput): Plan {
         harnesses: [e.harnessId],
         ref: e.ref ?? e.harnessId,
         groups: e.groups,
-        slug: closedSlug(harnessById.get(e.harnessId)?.slug ?? e.specName),
+        slug: slugOf([e.harnessId]),
         ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
       },
       ["webhook"],
@@ -698,7 +688,7 @@ function digestFor(
   now: number,
   snoozedFor: (item: AttentionItem, r: PlanRecipient) => boolean,
 ): DigestContent {
-  const slugOf = new Map(input.harnesses.map((h) => [h.id, closedSlug(h.slug)]));
+  const slugOf = new Map(input.harnesses.map((h) => [h.id, harnessNameOf(h.id, h.slug)]));
   const readable = drafted.filter(({ item }) => {
     const harnesses = harnessesOfItem(item);
     return (

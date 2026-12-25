@@ -26,8 +26,11 @@
  * With only `CREWHAUS_SERVER` set, a verb runs remotely when its noun and verb are a
  * twin's; any other sub-verb (starting Home, opening it, a verb with no twin) runs here,
  * and so does every command Home runs as a job (`CREWHAUS_HOME_JOB` set): a job acts on
- * the Home that started it. An explicit `--server` on a twinned noun always runs
- * remotely, or says why it cannot.
+ * the Home that started it. In a folder whose `.env` files define either name, a twinned
+ * verb is refused with what to change: nothing is sent and nothing runs here. An explicit
+ * `--server` on a twinned noun always runs remotely, or says why it cannot; one reason is
+ * that such a file names Home's directory, where the sign-in is kept, or a proxy for plain
+ * http.
  *
  * A command that writes a receipt is refused before anything is sent when an agent's tool
  * started it (`CREWHAUS_AGENT_TOOL`), or when Home runs it as a job for someone it did not
@@ -58,22 +61,24 @@ import {
   openLines,
   wireClientControl,
 } from "@crewhaus/control-service";
-import { resolveHangarRoot } from "@crewhaus/harness-registry";
-import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import { closestOperations } from "./api-cmd";
 import { type FamilyArgs, parseFamilyArgs } from "./family-args";
 import { needsGithubPage } from "./github-page";
 import { exitLines } from "./printable";
 import {
-  SERVER_ENV,
+  type CommandFolder,
   type SecretsStore,
+  envServerOf,
+  homeJobRefusalOf,
   keptTokenFor,
+  remoteFetch,
   remoteOriginOf,
+  signInRootOf,
   writeMarkerRefusal,
 } from "./remote-homes";
 
-export type RemoteTwinDeps = {
+export type RemoteTwinDeps = CommandFolder & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof fetch;
   readonly secrets?: SecretsStore;
@@ -581,17 +586,23 @@ function answerAsOne(argv: readonly string[]): readonly string[] {
   return [noun, verb, crs, question, words.join(" ")];
 }
 
+/** The verbs of a twinned noun, or `undefined` for any other first word. */
+function twinnedVerbs(argv: readonly string[]): readonly string[] | undefined {
+  const noun = argv[0] ?? "";
+  return Object.hasOwn(CLI_VERBS, noun)
+    ? (CLI_VERBS as Readonly<Record<string, readonly string[]>>)[noun]
+    : undefined;
+}
+
 /** Whether this command line is one the remote twin answers (see the module's docblock). */
 export function remoteApplies(
   argv: readonly string[],
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  const verbs = (CLI_VERBS as Readonly<Record<string, readonly string[]>>)[argv[0] ?? ""];
-  if (verbs === undefined || !Object.hasOwn(CLI_VERBS, argv[0] ?? "")) return false;
+  const verbs = twinnedVerbs(argv);
+  if (verbs === undefined) return false;
   if (argv.some((token) => token === "--server" || token.startsWith("--server="))) return true;
-  // A command Home runs as a job acts on that Home, whatever its environment names.
-  if ((env[HOME_JOB_ENV] ?? "") !== "") return false;
-  return (env[SERVER_ENV] ?? "") !== "" && verbs.includes(argv[1] ?? "");
+  return envServerOf(env) !== undefined && verbs.includes(argv[1] ?? "");
 }
 
 const isReceiptState = (receipt: unknown): receipt is CommandReceipt =>
@@ -662,7 +673,17 @@ export async function runRemoteTwin(
   deps: RemoteTwinDeps = {},
 ): Promise<RemoteTwinResult | undefined> {
   const env = deps.env ?? process.env;
-  if (!remoteApplies(argv, env)) return undefined;
+  const folder: CommandFolder = {
+    ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
+    ...(deps.readFile !== undefined ? { readFile: deps.readFile } : {}),
+  };
+  if (!remoteApplies(argv, env)) {
+    if (!twinnedVerbs(argv)?.includes(argv[1] ?? "")) return undefined;
+    const job = homeJobRefusalOf({ env, ...folder });
+    return job !== undefined
+      ? { lines: exitLines([job.line], false), exitCode: job.exitCode }
+      : undefined;
+  }
   let json = false;
   // Set once the address is known: the line that names a Home taken from the environment.
   const said: { note?: string } = {};
@@ -677,7 +698,12 @@ export async function runRemoteTwin(
   // The same command for Home's computer, as it is pasted there: a word with a space in it is
   // one word still.
   const local = ["crewhaus", ...flags.rest].map((word) => shellWord(word)).join(" ");
-  const home = remoteOriginOf({ server: flags.server, allowHttp: flags.allowHttp, env });
+  const home = remoteOriginOf({
+    server: flags.server,
+    allowHttp: flags.allowHttp,
+    env,
+    ...folder,
+  });
   if ("line" in home) return done([home.line], home.exitCode);
   if (home.note !== undefined) said.note = home.note;
   const { origin } = home;
@@ -720,13 +746,14 @@ export async function runRemoteTwin(
     if (refused !== undefined) return done([`${local}: ${refused}`], EXIT_FOR_ERROR.forbidden);
   }
 
-  const kept = await keptTokenFor(origin, deps.hangarRoot ?? resolveHangarRoot(env), deps.secrets);
+  const root = signInRootOf({ env, command: `crewhaus ${flags.rest[0]}`, ...folder });
+  if ("line" in root) return done([root.line], root.exitCode);
+  const kept = await keptTokenFor(origin, deps.hangarRoot ?? root.hangarRoot, deps.secrets);
   if ("line" in kept) return done([kept.line], kept.exitCode);
-  const fetchImpl = deps.fetch ?? fetch;
   const client = createClient({
     baseUrl: origin,
     token: kept.token,
-    fetch: (input, init) => fetchImpl(input, init),
+    fetch: remoteFetch(deps.fetch),
     operations: OPERATIONS,
   });
 

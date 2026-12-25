@@ -137,6 +137,14 @@ export const EVAL_RUN_ID_RE = /^run_[0-9a-f]{16}$/;
 export const QUALITY_FILE_RE =
   /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}$/;
 
+/**
+ * What a change is proposed from: an optimizer run's id, the graders file Home's distill
+ * writes, or a `.yaml` or `.yml` file inside the harness folder that lies under no hidden
+ * folder and is named like no env file, in any letter case.
+ */
+export const QUALITY_PROPOSAL_RE =
+  /^(?:opt_[A-Za-z0-9_-]{1,64}|\.crewhaus\/distilled\/graders\.yaml|(?=.{1,256}$)(?!(?:.*\/)?[^/]*\.[eE][nN][vV](?:\/|$))(?!-)(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ya?ml)$/;
+
 /** What every quality read answers beside its data: found or not, why, and what fills it. */
 export type QualityReadBase = {
   readonly present: boolean;
@@ -352,9 +360,23 @@ export type QualityCases = QualityReadBase & {
   readonly datasets: readonly { readonly name: string }[];
 };
 
+/**
+ * One read of a dataset version's held-out cases. `version` is the one its record is filed
+ * under; a field the record does not hold in its own type is absent.
+ */
+export type QualityHoldoutUse = {
+  readonly version: string;
+  readonly at?: string;
+  readonly split?: "test" | "holdout";
+  readonly purpose?: string;
+  readonly via?: string;
+  readonly runId?: string;
+  readonly change?: string;
+};
+
 export type QualityHoldoutUses = QualityReadBase & {
   readonly dataset: string;
-  readonly uses: readonly Readonly<Record<string, unknown>>[];
+  readonly uses: readonly QualityHoldoutUse[];
 };
 
 export type QualityChanges = QualityReadBase & {
@@ -363,9 +385,37 @@ export type QualityChanges = QualityReadBase & {
 
 export type QualityChange = QualityReadBase & { readonly change: QualityChangeLine | null };
 
+/** How many labelled cases fell in one bucket; the example case ids need content access. */
+export type QualityAgreementCount = {
+  readonly count: number;
+  readonly exemplars?: readonly string[];
+};
+
+/**
+ * How far one grader agrees with people's labels: figures, and nothing else of the report
+ * they come from. A figure the report does not hold in its own type is absent.
+ */
+export type QualityAgreementReport = {
+  readonly name?: string;
+  readonly kind?: "deterministic" | "llm_judge" | "registry";
+  readonly total?: number;
+  readonly graded?: number;
+  readonly agreements?: number;
+  readonly agreementRate?: number;
+  readonly agreementInterval?: { readonly lower: number; readonly upper: number };
+  readonly kappa?: number;
+  readonly scoreMae?: { readonly mae: number; readonly count: number };
+  readonly falsePositives?: QualityAgreementCount;
+  readonly falseNegatives?: QualityAgreementCount;
+  readonly abstained?: QualityAgreementCount;
+  readonly errors?: QualityAgreementCount;
+  readonly at?: string | null;
+  readonly note?: string;
+};
+
 export type QualityAgreement = QualityReadBase & {
   readonly grader: string;
-  readonly report: Readonly<Record<string, unknown>> | null;
+  readonly report: QualityAgreementReport | null;
 };
 
 export type QualityProof = QualityReadBase & {
@@ -419,7 +469,7 @@ const QUALITY_OPERATIONS = [
     ...QUALITY_READ,
     response: "qualityCriterion",
     cliTwin: { argv: ["criteria", "show", "{criterion}"] },
-    qualifiers: ["content-fields"],
+    qualifiers: [],
   },
   {
     id: "quality.criteria.save",
@@ -442,7 +492,7 @@ const QUALITY_OPERATIONS = [
     permission: "h.read",
     receipt: "none",
     idempotency: "none",
-    noReceiptReason: "A preview regrades recorded answers in memory and writes nothing.",
+    noReceiptReason: "A preview compares the edited criteria in memory and writes nothing.",
     request: "qualityCriteriaPreviewRequest",
     response: "qualityCriteriaPreview",
     cliTwin: null,
@@ -469,7 +519,7 @@ const QUALITY_OPERATIONS = [
     cliTwin: null,
     noTwinReason:
       "`crewhaus eval-report export --runs <run-dir> --format jsonl` writes the same rows, unmasked.",
-    qualifiers: ["content-fields"],
+    qualifiers: [],
   },
   {
     id: "quality.trends.get",
@@ -564,7 +614,7 @@ const QUALITY_OPERATIONS = [
     ...QUALITY_READ,
     response: "qualityChange",
     cliTwin: { argv: ["changes", "show", "{chg}"] },
-    qualifiers: ["content-fields"],
+    qualifiers: [],
   },
   {
     id: "quality.changes.create",
