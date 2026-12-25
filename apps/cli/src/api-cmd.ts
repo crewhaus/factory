@@ -4,9 +4,10 @@
  * On this computer it reaches the running Home: on macOS and Linux Home's own key goes
  * only over Home's own socket, and on Windows over loopback only to a running Home at a
  * loopback IP address. Otherwise it sends nothing and says why. With
- * `--server <url>`, or `CREWHAUS_SERVER` when no `--server` is given, it uses the personal
- * token `crewhaus login` kept for that Home; plain http to another computer needs
- * `--allow-http`. Paths are built from the operation table Home publishes, so the CLI keeps
+ * `--server <url>`, or `CREWHAUS_SERVER` when no `--server` is given (refused when a
+ * dotenv file in the folder defines it, and never used in a command Home runs as a job), it
+ * uses the personal token `crewhaus login` kept for that Home; plain http to another computer
+ * needs `--allow-http`. Paths are built from the operation table Home publishes, so the CLI keeps
  * no route map. It prints the answer as Home sent it (a masked field stays masked), with
  * every display control escaped (`./printable`), and exits 0 on success, or with the
  * control band's code for the error Home named.
@@ -21,13 +22,17 @@ import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
 import { createClient } from "@crewhaus/control-contract/http";
-import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
 import {
+  type CommandFolder,
   type SecretsStore,
+  envServerOf,
+  homeJobRefusalOf,
   localTransport,
+  remoteFetch,
   remoteHomeOf,
+  signInRootOf,
   writeMarkerRefusal,
 } from "./remote-homes";
 import type { CliFamily } from "./verbs";
@@ -54,7 +59,8 @@ export const CLI_FAMILY = {
   },
 } as const satisfies CliFamily;
 
-export type ApiDeps = {
+/** The folder's dotenv files choose neither Home, nor its directories, nor the way there. */
+export type ApiDeps = CommandFolder & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof fetch;
   readonly secrets?: SecretsStore;
@@ -218,20 +224,32 @@ export async function runApiCommand(
       };
     }
   }
-  const hangarRoot = resolveHangarRoot(env);
+  const folder: CommandFolder = {
+    ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
+    ...(deps.readFile !== undefined ? { readFile: deps.readFile } : {}),
+  };
+  // Home's own key and every kept sign-in are under one directory, on either way to Home.
+  const root = signInRootOf({ env, command: "crewhaus api", ...folder });
+  if ("line" in root) return { lines: exitLines([root.line], false), exitCode: root.exitCode };
+  const { hangarRoot } = root;
+  const job = parsed.server === undefined ? homeJobRefusalOf({ env, ...folder }) : undefined;
+  if (job !== undefined) {
+    return { lines: exitLines([`api: ${job.line}`], false), exitCode: job.exitCode };
+  }
   const fetchImpl = deps.fetch ?? fetch;
   let transport: {
     baseUrl: string;
     token?: string;
     fetch: (input: string, init?: RequestInit) => Promise<Response>;
   };
-  const server = parsed.server ?? (env["CREWHAUS_SERVER"] || undefined);
+  const server = parsed.server ?? envServerOf(env);
   if (server !== undefined) {
     const remote = await remoteHomeOf({
       server: parsed.server,
       allowHttp: parsed.allowHttp,
       env,
       hangarRoot,
+      ...folder,
       ...(deps.secrets !== undefined ? { secrets: deps.secrets } : {}),
     });
     if ("line" in remote) {
@@ -243,10 +261,11 @@ export async function runApiCommand(
     transport = {
       baseUrl: remote.origin,
       token: remote.token,
-      fetch: (i, init) => fetchImpl(i, init),
+      fetch: remoteFetch(fetchImpl),
     };
   } else {
     const local = localTransport(hangarRoot, fetchImpl, {
+      ...folder,
       ...(deps.isPidAlive !== undefined ? { isPidAlive: deps.isPidAlive } : {}),
       ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
       ...(deps.processStartMs !== undefined ? { processStartMs: deps.processStartMs } : {}),

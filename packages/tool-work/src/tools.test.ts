@@ -486,7 +486,7 @@ describe("WorkPropose's accept policy and the proposer's own records", () => {
     }
   });
 
-  test("a message is read only from the session directory the runtime keeps the run's tools from writing", async () => {
+  test("a message is read only from the session directory the runtime keeps the run's file tools from writing", async () => {
     const dir = harness();
     registerWorkConfig({ accept: ["feature"] });
     const tools = createWorkTools({ harnessDir: dir, classify: countingClassifier().classify });

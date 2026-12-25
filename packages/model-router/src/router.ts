@@ -8,13 +8,20 @@
  *
  * Caching: one adapter instance per `(providerId, baseUrl, family)`
  * key kept in a module-local Map so repeat resolutions are free.
+ * A cached adapter is kept with the endpoint its client was built for, which
+ * is what a locality fence checks, whatever the environment says later.
  * `clearAdapterCache()` is exposed for tests that need a fresh
  * dynamic-import sequence.
  */
 
 import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
 import { ConfigError, ProviderAuthError } from "@crewhaus/errors";
-import { assertFenceAllows, fencedAdapter, modelEndpointOf } from "./locality.js";
+import {
+  type ModelEndpoint,
+  assertFenceAllows,
+  builtEndpointOf,
+  fencedAdapter,
+} from "./locality.js";
 import type { ParsedModelString, ProviderId } from "./parse.js";
 import { parseModelString } from "./parse.js";
 
@@ -24,7 +31,10 @@ export interface ModelResolution {
   readonly providerId: ProviderId;
 }
 
-const adapterCache = new Map<string, ProviderAdapter>();
+/** An adapter and the endpoint its client was built for. */
+type CachedAdapter = { readonly adapter: ProviderAdapter; readonly at: ModelEndpoint };
+
+const adapterCache = new Map<string, CachedAdapter>();
 
 /**
  * Dynamic-import seam for the optional provider adapters. Each entry is the
@@ -148,27 +158,31 @@ export function resolveOpenAICompatApiKey(
  * model the fence refuses is refused here, before an adapter is loaded or
  * handed out, with `LocalityRefusedError`. Every adapter returned checks the
  * fence again on each request (see `fencedAdapter`), so one resolved before
- * the fence was armed sends nothing the fence refuses.
+ * the fence was armed sends nothing the fence refuses. The endpoint checked is
+ * the one the adapter's client was built for.
  */
 export async function resolveModel(
   modelString: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ModelResolution> {
   const parsed = parseModelString(modelString);
-  const at = modelEndpointOf(parsed, env);
-  assertFenceAllows(at);
   const key = cacheKey(parsed);
   const cached = adapterCache.get(key);
   if (cached !== undefined) {
+    assertFenceAllows(cached.at);
     return {
-      adapter: fencedAdapter(cached, at),
+      adapter: fencedAdapter(cached.adapter, cached.at),
       modelId: parsed.modelId,
       providerId: parsed.providerId,
     };
   }
 
-  const adapter = await loadAdapter(parsed, env);
-  adapterCache.set(key, adapter);
+  // One copy of the environment for the check and the client: loading an adapter awaits.
+  const from = { ...env };
+  const at = builtEndpointOf(parsed, from);
+  assertFenceAllows(at);
+  const adapter = await loadAdapter(parsed, from);
+  adapterCache.set(key, { adapter, at });
   return {
     adapter: fencedAdapter(adapter, at),
     modelId: parsed.modelId,

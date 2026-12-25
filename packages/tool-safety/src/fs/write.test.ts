@@ -25,6 +25,7 @@ import {
   _setLinkForTest,
   _setTempSuffixForTest,
   appendContained,
+  appendRefusal,
   beginAtomicWrite,
   createExclusive,
   ensureDirContained,
@@ -537,6 +538,32 @@ describe.if(posix)("appendContained", () => {
     });
   });
 
+  test("whether it would be refused can be asked first, and asking makes and writes nothing", () => {
+    writeFileSync(join(f.ws, "there.log"), "a");
+    mkdirSync(join(f.ws, "folder.log"));
+    writeFileSync(join(f.outside, "asked.log"), "victim");
+    symlinkSync(join(f.outside, "asked.log"), join(f.ws, "asked.log"));
+    expect(appendRefusal(f.ws, "there.log")).toBeUndefined();
+    expect(appendRefusal(f.ws, "not-yet.log")).toBeUndefined();
+    expect(appendRefusal(f.ws, "no/such/folder/yet.log")).toBeUndefined();
+    expect(appendRefusal(f.ws, "folder.log")).toMatchObject({ code: "not-regular-file" });
+    expect(appendRefusal(f.ws, "asked.log")).toMatchObject({ code: "is-symlink" });
+    expect(appendRefusal(f.ws, "../outside/asked.log")).toMatchObject({ code: "escapes-root" });
+    expect(appendRefusal(f.ws, "there.log/x.log")).toBeDefined();
+    chmodSync(join(f.ws, "there.log"), 0o700);
+    expect(appendRefusal(f.ws, "there.log/a/x.log")).toMatchObject({ code: "not-directory" });
+    expect(existsSync(join(f.ws, "not-yet.log"))).toBe(false);
+    expect(existsSync(join(f.ws, "no"))).toBe(false);
+    expect(readFileSync(join(f.ws, "there.log"), "utf8")).toBe("a");
+    // Root writes a file whatever its mode says.
+    if (process.getuid?.() === 0) return;
+    chmodSync(join(f.ws, "there.log"), 0o400);
+    mkdirSync(join(f.ws, "closed"), { mode: 0o500 });
+    expect(appendRefusal(f.ws, "there.log")).toMatchObject({ ok: false });
+    expect(appendRefusal(f.ws, "closed/new.log")).toMatchObject({ ok: false });
+    expect(appendRefusal(f.ws, "closed/a/b/new.log")).toMatchObject({ ok: false });
+  });
+
   test("a link at the leaf is refused, and what it points at is untouched (flag-truth-4#3)", () => {
     writeFileSync(join(f.outside, "victim.log"), "victim");
     symlinkSync(join(f.outside, "victim.log"), join(f.ws, "linked.log"));
@@ -604,23 +631,27 @@ describe.if(posix)("appendContained", () => {
     });
   });
 
-  test("appends where writeFileSafe cannot: a writable file in a read-only directory", () => {
-    mkdirSync(join(f.ws, "ro"));
-    writeFileSync(join(f.ws, "ro", "state.txt"), "a");
-    chmodSync(join(f.ws, "ro"), 0o555);
-    try {
-      // The atomic replace needs a temp beside the file, so it is refused:
-      // by design, as a write that cannot be atomic is not attempted.
-      expect(writeFileSafe(f.ws, "ro/state.txt", "b", { overwrite: true })).toMatchObject({
-        ok: false,
-        code: "permission-denied",
-      });
-      expect(appendContained(f.ws, "ro/state.txt", "b")).toMatchObject({ ok: true, size: 2 });
-      expect(readFileSync(join(f.ws, "ro", "state.txt"), "utf8")).toBe("ab");
-    } finally {
-      chmodSync(join(f.ws, "ro"), 0o755);
-    }
-  });
+  // Root writes in a directory whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "appends where writeFileSafe cannot: a writable file in a read-only directory",
+    () => {
+      mkdirSync(join(f.ws, "ro"));
+      writeFileSync(join(f.ws, "ro", "state.txt"), "a");
+      chmodSync(join(f.ws, "ro"), 0o555);
+      try {
+        // The atomic replace needs a temp beside the file, so it is refused:
+        // by design, as a write that cannot be atomic is not attempted.
+        expect(writeFileSafe(f.ws, "ro/state.txt", "b", { overwrite: true })).toMatchObject({
+          ok: false,
+          code: "permission-denied",
+        });
+        expect(appendContained(f.ws, "ro/state.txt", "b")).toMatchObject({ ok: true, size: 2 });
+        expect(readFileSync(join(f.ws, "ro", "state.txt"), "utf8")).toBe("ab");
+      } finally {
+        chmodSync(join(f.ws, "ro"), 0o755);
+      }
+    },
+  );
 
   describe("with a directory swapped around the open", () => {
     const ws = join(f.base, "append-swap-ws");

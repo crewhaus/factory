@@ -696,12 +696,36 @@ export function requestAccessFor(caller: Caller, view: AccessView): RequestAcces
       ),
     canRead: (harness) => check("h.read", harness),
     canReadContent: (harness) => check("h.read.content", harness),
-    peopleAllowed: (item) => {
-      const ref = objectRefOf(item["ref"]);
-      if (ref === undefined) return false;
-      return authorizeCaller(caller, view, "people.derived.read", { scope: "home" }, ref).allow;
-    },
+    peopleAllowed: (item) => peopleReleasedTo(caller.actor, item["ref"], view),
   };
+}
+
+/**
+ * Whether an item about people may be released to `actor`: a people domain allows
+ * `people.derived.read` on the object the item's `ref` names. Home's own key and a Home with
+ * sign-in turned off (`null`) hold no domain's permission; a ref that names nothing, access
+ * records that are not there or cannot be read, and a Home with no people domain release
+ * nothing.
+ *
+ * This is the one place the rule lives, for what a request is answered and for whom a notice
+ * goes to: a change to it is made here and nowhere else.
+ *
+ * First consumers: {@link requestAccessFor}, and Home's notifications.
+ */
+export function peopleReleasedTo(
+  actor: AccessActor | null,
+  itemRef: unknown,
+  view: Pick<AccessView, "read" | "now" | "domains">,
+): boolean {
+  const ref = objectRefOf(itemRef);
+  if (actor === null || ref === undefined || view.read.state !== "present") return false;
+  return authorize(
+    view.read,
+    actor,
+    "people.derived.read",
+    { scope: "home" },
+    { now: view.now, domains: view.domains, ref },
+  ).allow;
 }
 
 /** An item's `ref` as a domain names objects: `{kind, id}`, or a `<scope>/<kind>/<id>` string. */

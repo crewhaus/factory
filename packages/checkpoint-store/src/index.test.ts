@@ -409,6 +409,16 @@ describe("a run waiting for a decision", () => {
     expect(Object.keys((await store.meta(grun)) ?? {})).not.toContain("pendingHitl");
   });
 
+  test("names the run it was written in, and that run's root, when it is given them", async () => {
+    const grun = newGraphRunId();
+    const cp = await store.save({ graphRunId: grun, nodeName: "ship", state: 1 });
+    const at = { checkpointId: cp.id, nodeName: "ship", prompt: "ship it?" };
+    await store.markWaiting(grun, { ...at, run: "run_a", root: "run_b" });
+    expect((await store.meta(grun))?.pendingHitl).toMatchObject({ run: "run_a", root: "run_b" });
+    await store.markWaiting(grun, at);
+    expect(Object.keys((await store.meta(grun))?.pendingHitl ?? {})).not.toContain("run");
+  });
+
   test("a branch of a waiting run does not wait", async () => {
     const grun = newGraphRunId();
     const cp = await store.save({ graphRunId: grun, nodeName: "ship", state: 1 });

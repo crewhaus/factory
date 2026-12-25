@@ -1410,6 +1410,7 @@ export const mediaProbe: RegisteredTool = buildTool({
         path.real,
       ];
       const result = await runProcess(argv, {
+        agentTool: "MediaProbe",
         cwd: process.cwd(),
         timeoutMs: input.timeout ?? DEFAULT_PROCESS_TIMEOUT_MS,
         ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),

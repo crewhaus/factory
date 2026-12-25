@@ -480,14 +480,25 @@ function buildSegment(
   };
 }
 
+/** The rows of a run index by their run; of two rows of one run the later one. */
+export function runsById(entries: Iterable<RunIndexEntry>): ReadonlyMap<string, RunIndexEntry> {
+  const byId = new Map<string, RunIndexEntry>();
+  for (const e of entries) byId.set(e.runId, e);
+  return byId;
+}
+
 /**
  * Segment one trend series: its points, joined back to their index rows by
  * `runId` (a point with no row is left out), in the series' order. The pinned
- * mark comes from the points.
+ * mark comes from the points. `runs` is the index the series was built from,
+ * or its {@link runsById}, which the series of one index share: an index may
+ * hold a series for each of its rows.
  */
-export function segmentSeries(series: TrendSeries, entries: ReadonlyArray<RunIndexEntry>): Walk {
-  const byId = new Map<string, RunIndexEntry>();
-  for (const e of entries) byId.set(e.runId, e);
+export function segmentSeries(
+  series: TrendSeries,
+  runs: ReadonlyArray<RunIndexEntry> | ReadonlyMap<string, RunIndexEntry>,
+): Walk {
+  const byId = runs instanceof Map ? runs : runsById(runs as ReadonlyArray<RunIndexEntry>);
   const ordered: RunIndexEntry[] = [];
   for (const point of series.points) {
     const entry = byId.get(point.runId);

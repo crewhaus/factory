@@ -38,7 +38,6 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
-  readFileSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -52,6 +51,7 @@ import {
   openForReadFd,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import type {
   WatchmeAggregate,
   WatchmeJudgment,
@@ -338,13 +338,18 @@ export function openWatchmeStore(rootDir: string, opts: WatchmeStoreOptions = {}
    */
   const readText = (file: string): string | undefined => {
     if (!existsSync(dir)) return undefined;
-    const opened = openForReadFd(rootDir, `watchme/${file}`, { followLeafSymlink: false });
+    const opened = openForReadFd(rootDir, `watchme/${file}`, {
+      maxBytes: LOG_MAX_BYTES,
+      followLeafSymlink: false,
+    });
     if (!opened.ok) {
       if (opened.code === "not-found") return undefined;
       throw refused("read", file, opened);
     }
     try {
-      return readFileSync(opened.fd, "utf8");
+      // As it was at the open: what is added meanwhile is never read in part.
+      const { size } = opened.stats;
+      return readFrom(opened.fd, 0, size, size).toString("utf8");
     } finally {
       closeSync(opened.fd);
     }

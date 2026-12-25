@@ -7,18 +7,24 @@
  * they left it, a refusal names the variable and never the value, and the
  * file ends up 0600 however loose it was.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ENV_FILE_MAX_BYTES } from "./env-read";
 import {
   ENV_ASSIGN_RE,
   ENV_KEY_RE,
@@ -26,6 +32,7 @@ import {
   EnvWriteError,
   unsetEnvVar,
   upsertEnvVar,
+  writeEnvFile,
 } from "./env-writer";
 import { RESERVED_ENV_NAMES } from "./job-kinds";
 import { parseEnvText } from "./spawn-contracts";
@@ -174,6 +181,134 @@ describe("refusals", () => {
   });
 });
 
+describe("a write follows only a whole read of a regular file", () => {
+  const value = ["kept", "out", "0123456789"].join("-");
+  const refusal = (write: () => unknown): string => {
+    try {
+      write();
+    } catch (err) {
+      expect(err).toBeInstanceOf(EnvWriteError);
+      return (err as Error).message;
+    }
+    throw new Error("the write was not refused");
+  };
+
+  test("a file past the cap is refused, naming the key and the file, and left as it was", () => {
+    const path = envPath();
+    writeFileSync(path, "KEEP=yes\n");
+    truncateSync(path, ENV_FILE_MAX_BYTES + 1);
+    for (const write of [
+      () => upsertEnvVar(path, "ADDED", value),
+      () => unsetEnvVar(path, "ADDED"),
+    ]) {
+      const message = refusal(write);
+      expect(message).toContain("ADDED");
+      expect(message).toContain(".env");
+      expect(message).toContain("1 MiB");
+      expect(message).not.toContain(value);
+      expect(message).not.toContain(path);
+    }
+    expect(statSync(path).size).toBe(ENV_FILE_MAX_BYTES + 1);
+    expect(read(path).startsWith("KEEP=yes\n\u0000")).toBe(true);
+  });
+
+  test("a write that would take the file past the cap is refused, and the file is left as it was", () => {
+    const path = envPath();
+    const content = `KEEP=${"x".repeat(ENV_FILE_MAX_BYTES - 10)}\n`;
+    writeFileSync(path, content);
+    expect(refusal(() => upsertEnvVar(path, "ADDED", value))).toContain("1 MiB");
+    expect(read(path) === content).toBe(true);
+  });
+
+  test("a shorter write leaves nothing of the longer text behind", () => {
+    const path = envPath();
+    writeFileSync(path, `LONG=${"x".repeat(500)}\nKEEP=yes\n`);
+    upsertEnvVar(path, "LONG", "y");
+    expect(read(path)).toBe("LONG=y\nKEEP=yes\n");
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a file that can't be read is not rewritten, and the failure is thrown as it came",
+    () => {
+      const path = envPath();
+      writeFileSync(path, "KEEP=yes\n");
+      chmodSync(path, 0o200);
+      for (const write of [
+        () => upsertEnvVar(path, "ADDED", value),
+        () => unsetEnvVar(path, "ADDED"),
+      ]) {
+        let caught: unknown;
+        try {
+          write();
+        } catch (err) {
+          caught = err;
+        }
+        expect((caught as { code?: unknown }).code).toBe("EACCES");
+        expect(caught).not.toBeInstanceOf(EnvWriteError);
+      }
+      chmodSync(path, 0o600);
+      expect(read(path)).toBe("KEEP=yes\n");
+    },
+  );
+
+  // Each call runs in a child with a deadline: one that waited is killed and fails here.
+  test.skipIf(process.platform === "win32")(
+    "a named pipe is refused at once and stays a pipe",
+    () => {
+      const path = envPath();
+      const made = Bun.spawnSync({ cmd: ["mkfifo", path], env: { ...process.env } });
+      expect(made.exitCode).toBe(0);
+      const script = `${path}-probe.ts`;
+      writeFileSync(
+        script,
+        `import { closeSync, constants, openSync, readSync } from "node:fs";
+import { EnvWriteError, unsetEnvVar, upsertEnvVar, writeEnvFile } from ${JSON.stringify(join(import.meta.dir, "env-writer.ts"))};
+const path = ${JSON.stringify(path)};
+const outcome = (write: () => unknown): string => {
+  try {
+    write();
+    return "written";
+  } catch (err) {
+    return err instanceof EnvWriteError ? "refused" : "thrown";
+  }
+};
+const answers = {
+  upsert: outcome(() => upsertEnvVar(path, "A", "1")),
+  unset: outcome(() => unsetEnvVar(path, "A")),
+  direct: outcome(() => writeEnvFile(path, ["A=1"], "A")) !== "written",
+};
+// A pipe somebody reads can be opened for writing: it is refused for what it is.
+const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+const read = outcome(() => writeEnvFile(path, ["A=1"], "A"));
+let arrived = 0;
+try {
+  arrived = readSync(reader, Buffer.alloc(16), 0, 16, null);
+} catch {
+  // nothing in the pipe
+}
+closeSync(reader);
+console.log(JSON.stringify({ ...answers, read, arrived }));
+`,
+      );
+      const child = Bun.spawnSync({
+        cmd: [process.execPath, script],
+        env: { ...process.env },
+        timeout: 10_000,
+      });
+      expect(child.exitCode).toBe(0);
+      expect(JSON.parse(child.stdout.toString().trim())).toEqual({
+        upsert: "refused",
+        unset: "refused",
+        direct: true,
+        read: "refused",
+        arrived: 0,
+      });
+      expect(statSync(path).isFIFO()).toBe(true);
+    },
+    20_000, // a child process, bounded by its own deadline
+  );
+});
+
 describe("the file mode", () => {
   test("is 0600 after a write, even over a 0644 file", () => {
     const path = envPath();
@@ -186,6 +321,35 @@ describe("the file mode", () => {
     if (process.platform === "win32") expect(mode & 0o600).toBe(0o600);
     else expect(mode).toBe(0o600);
   });
+
+  test.skipIf(process.platform === "win32")(
+    "is set on the file that was written, never on what has its name by then",
+    () => {
+      const path = envPath();
+      writeFileSync(path, "LOOSE=yes\n", { mode: 0o644 });
+      const other = `${path}-other`;
+      writeFileSync(other, "theirs\n");
+      chmodSync(other, 0o644);
+      const real = fs.writeSync;
+      // The name becomes a link to another file once the writer has its own file open.
+      const spy = spyOn(fs, "writeSync").mockImplementation(((...args: Parameters<typeof real>) => {
+        if (!existsSync(`${path}-moved`)) {
+          renameSync(path, `${path}-moved`);
+          symlinkSync(other, path);
+        }
+        return real(...args);
+      }) as typeof real);
+      try {
+        writeEnvFile(path, ["A=1"], "A");
+      } finally {
+        spy.mockRestore();
+      }
+      expect(statSync(`${path}-moved`).mode & 0o777).toBe(0o600);
+      expect(readFileSync(`${path}-moved`, "utf8")).toBe("A=1\n");
+      expect(statSync(other).mode & 0o777).toBe(0o644);
+      expect(readFileSync(other, "utf8")).toBe("theirs\n");
+    },
+  );
 });
 
 describe("the line grammar the readers share", () => {
