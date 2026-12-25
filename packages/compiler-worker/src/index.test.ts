@@ -1427,11 +1427,11 @@ describe("compiler-worker: the text about a refused spec stays short", () => {
   }, 20_000); // Reads a refused spec nine times, and its problems again each time.
 
   test("a problem's path and message are short on each route", async () => {
-    const yaml = JSON.stringify({ ...base, ["k".repeat(600)]: 1 });
+    const yaml = JSON.stringify({ ...base, ["k".repeat(1_100)]: 1 });
     const long = JSON.stringify({ ...base, models: { ["m".repeat(200)]: { model: 1 } } });
     for (const route of ["/compile", "/validate", "/loop"]) {
       const [issue] = (await answer(route, yaml)).issues;
-      expect(issue?.message).toHaveLength(500);
+      expect(issue?.message).toHaveLength(1_000);
       expect(issue?.message.endsWith("\u2026")).toBe(true);
       const { issues } = await answer(route, long);
       expect(issues.map((one) => one.path[1])).toContain(`${"m".repeat(79)}\u2026`);

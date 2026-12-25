@@ -4314,9 +4314,12 @@ export type SpecIssue = {
 
 /** The most problems a message about a refused spec names. */
 const NAMED_PROBLEMS = 50;
-/** The most characters of one path segment, and of one problem's own message. */
+/**
+ * The most characters of one path segment, and of one problem's own message: the longest the
+ * spec writes itself, on what a listed command may hold, takes about 500 beside the command.
+ */
 const SEGMENT_CHARS = 80;
-const MESSAGE_CHARS = 500;
+const MESSAGE_CHARS = 1_000;
 /** The most segments of one path. No key of the spec's own grammar sits this deep. */
 const PATH_SEGMENTS = 32;
 /**
@@ -4371,8 +4374,8 @@ const moreOf = (count: number, what: string): string =>
 
 /**
  * The first problems of a refused spec, each with a short path and message, for text that is
- * sent to someone: the first 50, a path segment over 80 characters and a message over 500 cut
- * to end in `…`, then one entry (`code: "more_problems"`) saying how many more there are.
+ * sent to someone: the first 50, a path segment over 80 characters and a message over 1,000
+ * cut to end in `…`, then one entry (`code: "more_problems"`) saying how many more there are.
  * `clean` is applied to each message and path segment that is kept, before it is cut. A list
  * within the limits comes back equal. An editor that marks every problem at its exact path
  * reads {@link parseSpecIssues} itself.

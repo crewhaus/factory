@@ -68,10 +68,10 @@ describe("the message about a refused spec", () => {
   });
 
   test("a problem found after the schema check is cut the same way", () => {
-    const text = MINIMAL_CLI.replace("model: m", `model: $${"p".repeat(600)}`);
-    expect(parseSpecIssues(text)[0]?.message.length).toBeGreaterThan(600);
+    const text = MINIMAL_CLI.replace("model: m", `model: $${"p".repeat(1_100)}`);
+    expect(parseSpecIssues(text)[0]?.message.length).toBeGreaterThan(1_100);
     const message = messageOf(text);
-    expect(message).toHaveLength(500);
+    expect(message).toHaveLength(1_000);
     expect(message.endsWith("\u2026")).toBe(true);
   });
 });
@@ -87,12 +87,12 @@ describe("the limits", () => {
   });
 
   test("a list within the limits comes back equal, and each limit is met exactly", () => {
-    const at = issue(["a".repeat(80), 3], "m".repeat(500));
+    const at = issue(["a".repeat(80), 3], "m".repeat(1_000));
     expect(shortSpecIssues([at])).toEqual([at]);
     expect(shortSpecIssues([])).toEqual([]);
-    const [over] = shortSpecIssues([issue(["a".repeat(81), 3], "m".repeat(501))]);
+    const [over] = shortSpecIssues([issue(["a".repeat(81), 3], "m".repeat(1_001))]);
     expect(over?.path).toEqual([`${"a".repeat(79)}\u2026`, 3]);
-    expect(over?.message).toBe(`${"m".repeat(499)}\u2026`);
+    expect(over?.message).toBe(`${"m".repeat(999)}\u2026`);
     // A character written as two code units is kept whole or left out.
     const [pair] = shortSpecIssues([issue([`${"a".repeat(78)}\u{1F600}bc`], "m")]);
     expect(pair?.path).toEqual([`${"a".repeat(78)}\u2026`]);
