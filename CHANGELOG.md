@@ -1087,6 +1087,16 @@ these on: they reach every harness that uses what each one names.
   the harness's own setup, waits for the owner. Recompile a daemon to pick this
   up.
 
+- **An agreement's listed commands are checked for programs that run another
+  command.** `permissions.authority.classes.draft.commands` refuses runners
+  such as `corepack`, `mise exec`, `direnv exec` and `pipenv run` without the
+  program they run, a command with nothing after its `run`, `exec` or `x`
+  (`npm run`) or with such a runner there (`bundle exec bash`, `npm run watch`),
+  one that holds `--`, and one that holds `git push`, `gh pr merge`,
+  `npm publish` or another of the commands that always ask. List the command
+  itself, such as `npx tsc`. Suggestions made from what people approve leave
+  these out too.
+
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
   is read in its declared `timezone`, in UTC when none is declared, and a wake

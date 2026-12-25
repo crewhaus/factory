@@ -7616,6 +7616,27 @@ describe("the release notes name the agreement's default-on changes", () => {
       " ",
     );
 
+  /** What the spec answers for an agreement that lists `command`: its refusal, or "". */
+  const listedCommandRefusal = async (command: string): Promise<string> => {
+    const { parseSpec } = await import("../packages/spec/src/index");
+    try {
+      parseSpec(
+        [
+          "name: x",
+          "target: cli",
+          "agent: {model: claude-opus-4-7, instructions: Help.}",
+          "tools: [bash]",
+          "permissions:",
+          "  authority:",
+          `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
+        ].join("\n"),
+      );
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return "";
+  };
+
   test("every tool has an action class: each merge, deploy, money and owner-only tool is named", async () => {
     const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
       "../packages/tool-registry-manifest/src/flags"
@@ -7948,7 +7969,6 @@ describe("the release notes name the agreement's default-on changes", () => {
 
   test("a rule's pattern refuses every default-ignorable character but the emoji selectors", async () => {
     const { holdsDisplayControl } = await import("../packages/permission-engine/src/index");
-    const { parseSpec } = await import("../packages/spec/src/index");
     for (const ch of ["ㅤ", "͏", "ᅟ", "\u{E0100}", "\u{E0080}"]) {
       expect({ ch: ch.codePointAt(0), held: holdsDisplayControl(`a${ch}b`) }).toEqual({
         ch: ch.codePointAt(0),
@@ -7964,28 +7984,65 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(bullet).toContain(
       "An agreement's `sources`, `commands` and `destinations` (`permissions.authority`) refuse the same characters.",
     );
-    const agreement = (command: string): string => {
-      try {
-        parseSpec(
-          [
-            "name: x",
-            "target: cli",
-            "agent: {model: claude-opus-4-7, instructions: Help.}",
-            "tools: [bash]",
-            "permissions:",
-            "  authority:",
-            `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
-          ].join("\n"),
-        );
-      } catch (err) {
-        return (err as Error).message;
-      }
-      return "";
-    };
-    expect(agreement("bun\u3164test")).toContain(
+    expect(await listedCommandRefusal("bun\u3164test")).toContain(
       "holds no parenthesis, control or invisible character",
     );
-    expect(agreement("bun test")).toBe("");
+    expect(await listedCommandRefusal("bun test")).toBe("");
+  });
+
+  test("listed commands are checked for programs that run another command, and a bullet says which are refused", async () => {
+    const { GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, mineAuthorityGrowth } = await import(
+      "../packages/harness-advice/src/authority-growth"
+    );
+    const bullet = bulletFor("listed commands are checked for programs that run another");
+    expect(bullet).not.toBe("");
+    const named = [
+      "corepack",
+      "mise exec",
+      "direnv exec",
+      "pipenv run",
+      "npm run",
+      "bundle exec bash",
+      "npm run watch",
+    ];
+    for (const words of [...named, "--"]) {
+      expect({ words, named: bullet.includes(`\`${words}\``) }).toEqual({ words, named: true });
+    }
+    for (const command of [
+      ...named,
+      "bun test -- x",
+      "sometool git push",
+      "sometool gh pr merge",
+    ]) {
+      expect({ command, refusal: await listedCommandRefusal(command) }).toEqual({
+        command,
+        refusal: expect.stringContaining("can run another command"),
+      });
+    }
+    for (const command of ["npx tsc", "vitest run"]) {
+      expect({ command, refusal: await listedCommandRefusal(command) }).toEqual({
+        command,
+        refusal: "",
+      });
+    }
+    // Suggestions from what people approve: the same approvals of a plain command make one.
+    const approved = (command: string) =>
+      mineAuthorityGrowth(
+        Array.from({ length: GROWTH_MIN_APPROVALS }, (_, i) => {
+          const day = (i * GROWTH_MIN_DAYS) / (GROWTH_MIN_APPROVALS - 1);
+          const at = new Date(Date.UTC(2026, 9, 1) + Math.round(day * 86_400_000)).toISOString();
+          return {
+            toolName: "Bash",
+            input: { command },
+            createdAt: at,
+            decidedAt: at,
+            decision: "grant" as const,
+          };
+        }),
+      ).map((p) => p.limit.value);
+    expect(approved("bun test")).toEqual(["bun test"]);
+    expect(approved("mise exec -- bun test")).toEqual([]);
+    expect(bullet).toContain("Suggestions made from what people approve leave these out too");
   });
 });
 
