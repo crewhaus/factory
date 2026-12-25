@@ -1022,11 +1022,16 @@ describe("Home's directories and dotenv files", () => {
     ["CREWHAUS_HANGAR_ROOT", "CREWHAUS_HANGAR_ROOT='/tmp/sq'  # comment\n"],
     ["CREWHAUS_HANGAR_ROOT", "CREWHAUS_HANGAR_ROOT=`/tmp/bt`\n"],
     ["CREWHAUS_HANGAR_ROOT", "  export CREWHAUS_HANGAR_ROOT = /tmp/spaced\r\n"],
+    ["CREWHAUS_HANGAR_ROOT", "CREWHAUS_HANGAR_ROOT\n=/tmp/own-line\n"],
+    // One character is one byte: \xa0 alone is a space to Bun, and no UTF-8 text.
+    ["CREWHAUS_HANGAR_ROOT", "\xa0CREWHAUS_HANGAR_ROOT=/tmp/before\n"],
+    ["CREWHAUS_REGISTRY_ROOT", "CREWHAUS_REGISTRY_ROOT\xa0=/tmp/after\n"],
+    ["CREWHAUS_HANGAR_ROOT", "A=1\nexport\xa0CREWHAUS_HANGAR_ROOT=/tmp/exported\n"],
   ])(
     "%s from Bun's own loading of %j is refused",
     async (name, text) => {
       const dir = mkdtempSync(join(tmpdir(), "hangar-dotenv-"));
-      writeFileSync(join(dir, ".env"), text);
+      writeFileSync(join(dir, ".env"), Buffer.from(text, "latin1"));
       const script = [
         `import { dotenvRootRefusal } from ${JSON.stringify(join(import.meta.dir, "hangar-env.ts"))};`,
         "const refusal = dotenvRootRefusal({ cwd: process.cwd() });",

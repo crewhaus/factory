@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FILENAME, openAccess, openDeviceRequests } from "@crewhaus/access-control";
-import { PROTOCOL_ID } from "@crewhaus/control-contract";
+import { OPERATIONS, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { signInFromBootLink } from "../../../packages/hangar-server/src/__test__/browser";
 import { makeFixtureHarness } from "../../../packages/hangar-server/src/fixture";
 import { type TestServer, bootTestServer } from "../../../packages/hangar-server/src/testkit";
@@ -494,6 +494,76 @@ describe("crewhaus api on this computer: which lock and which socket count", () 
       lstat: socketOf(uid),
     });
     expect("baseUrl" in used ? used.baseUrl : used.reason).toBe("http://localhost");
+  });
+});
+
+describe("crewhaus api and the folder's dotenv files", () => {
+  const FAR = "https://home.example";
+  // A token-shaped value built from parts: never a real credential.
+  const token = ["chp", "_", "k".repeat(32)].join("");
+  const setup = async () => {
+    const root = mkdtempSync(join(tmpdir(), "crewhaus-api-dotenv-"));
+    scratchDirs.push(root);
+    const secrets = memorySecrets();
+    await remoteStore(root, secrets).write({ origin: FAR, token });
+    const urls: string[] = [];
+    const fetchStub = (async (input: string | URL | Request) => {
+      urls.push(String(input));
+      return Response.json(
+        String(input) === `${FAR}/api/v1`
+          ? { protocol: PROTOCOL_ID, signIn: { methods: ["device"] }, operations: OPERATIONS }
+          : {},
+      );
+    }) as unknown as typeof fetch;
+    const files = (text: string) => (path: string) => (path.endsWith("/.env") ? text : undefined);
+    return { root, secrets, urls, fetchStub, files };
+  };
+  const scratchDirs: string[] = [];
+  afterAll(() => {
+    for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a Home named in ./.env is refused with 55 and nothing is sent; --server is sent", async () => {
+    const { root, secrets, urls, fetchStub, files } = await setup();
+    const home = { CREWHAUS_HANGAR_ROOT: root };
+    const deps = { secrets, fetch: fetchStub, cwd: "/work", note: () => undefined };
+    for (const value of [FAR, "https://other.example"]) {
+      const out = await runApiCommand(["home.status"], {
+        ...deps,
+        env: { ...home, CREWHAUS_SERVER: value },
+        readFile: files(`CREWHAUS_SERVER=${FAR}\n`),
+      });
+      expect(out.exitCode).toBe(55);
+      expect(out.lines.join("\n")).toStartWith("api: CREWHAUS_SERVER is set in ./.env.");
+    }
+    expect(urls).toEqual([]);
+    const env = { ...home, CREWHAUS_SERVER: FAR };
+    const exported = await runApiCommand(["home.status"], { ...deps, env, readFile: files("") });
+    expect(exported.exitCode).toBe(0);
+    const explicit = await runApiCommand(["home.status", "--server", FAR], {
+      ...deps,
+      env,
+      readFile: files(`CREWHAUS_SERVER=${FAR}\n`),
+    });
+    expect(explicit.exitCode).toBe(0);
+    expect(urls.every((url) => url.startsWith(FAR))).toBe(true);
+    expect(urls.length).toBeGreaterThan(1);
+  });
+
+  test("Home's directories named in ./.env are refused with 55 before Home here is asked", async () => {
+    const { root, secrets, urls, fetchStub, files } = await setup();
+    for (const name of ["CREWHAUS_HANGAR_ROOT", "CREWHAUS_REGISTRY_ROOT"]) {
+      const out = await runApiCommand(["home.status"], {
+        env: { CREWHAUS_HANGAR_ROOT: root },
+        secrets,
+        fetch: fetchStub,
+        cwd: "/work",
+        readFile: files(`${name}=${root}\n`),
+      });
+      expect(out.exitCode).toBe(55);
+      expect(out.lines.join("\n")).toStartWith(`crewhaus api: ${name} is set in ./.env.`);
+    }
+    expect(urls).toEqual([]);
   });
 });
 
