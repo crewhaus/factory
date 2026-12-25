@@ -1670,8 +1670,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const caller = access?.caller ?? requestCaller();
     const manages = requestAllows("home.settings.manage");
     const person = notifications.personOf(caller, manages);
-    const canRead = (harness: string): boolean => visibleToRequest(harness);
-    const list = notifications.inApp(person, canRead);
+    const reader = {
+      canRead: (harness: string): boolean => visibleToRequest(harness),
+      seesPeople: (ref: string): boolean => access?.peopleAllowed({ ref }) ?? false,
+    };
+    const list = notifications.inApp(person, reader);
     const inApp = list.entries;
     return {
       rules: current.rules,
@@ -1683,9 +1686,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       /** Where a notice can reach this caller now, and why not. */
       sinkAvailability: notifications.sinkRows(person),
       /** What reached the caller in the last minute, newest first: the toast list. */
-      delivered: notifications.recent(person, canRead, manages),
+      delivered: notifications.recent(person, reader, manages),
       /** What the last tick held or did not send to the caller, with the reason. */
-      suppressed: notifications.suppressed(person, canRead, manages),
+      suppressed: notifications.suppressed(person, reader, manages),
       /** The caller's own list, newest first, with their preferences as they stand now. */
       inApp,
       badge: inApp.length,
@@ -3336,14 +3339,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       if (method === "PUT") {
         const body = await readBody(req);
         // The top-level fields are Home's, one block shared by everyone (the rules, quiet
-        // hours, muted groups and the webhook): changing any of them is managing Home's
-        // settings. `mine` is the caller's own preferences, and writes only their file.
-        const current = settings.get().notifications as Readonly<Record<string, unknown>>;
+        // hours, muted groups and the webhook): naming any of them, whatever its value, is
+        // managing Home's settings. `mine` is the caller's own preferences, and writes only
+        // their file.
         const homeFields = HOME_NOTIFICATION_FIELDS.filter((field) => Object.hasOwn(body, field));
-        const changes = homeFields.some(
-          (field) => JSON.stringify(body[field]) !== JSON.stringify(current[field]),
-        );
-        if (changes && !requestAllows("home.settings.manage")) {
+        if (homeFields.length > 0 && !requestAllows("home.settings.manage")) {
           throw forbiddenOn("home.settings.manage");
         }
         const person = notifications.personOf(
@@ -3352,8 +3352,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         );
         const mine = body["mine"];
         if (mine !== undefined) {
-          const readOnly = notifications.readOnlyRefusal(requestCaller());
-          if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+          const refused = notifications.personRefusal(requestCaller());
+          if (refused !== undefined) throw new HttpError(refused.status, refused.message);
           const problem = notifications.mineProblem(person, mine);
           if (problem !== undefined) throw new HttpError(400, problem);
         }
@@ -3381,12 +3381,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "notifications" && rest[0] === "clear" && rest.length === 1) {
       if (method !== "POST") throw new HttpError(405, "method not allowed");
       // Each person's list is their own: a caller clears theirs, and nobody else's.
-      const readOnly = notifications.readOnlyRefusal(requestCaller());
-      if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+      const refused = notifications.personRefusal(requestCaller());
+      if (refused !== undefined) throw new HttpError(refused.status, refused.message);
       const cleared = notifications.clear(
         notifications.personOf(requestCaller(), requestAllows("home.settings.manage")),
       );
-      if (!cleared.ok) throw new HttpError(500, cleared.reason);
+      if (!cleared.ok) throw new HttpError(cleared.status ?? 500, cleared.reason);
       return json({ ok: true, badge: 0 });
     }
 
@@ -4482,9 +4482,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     stop: async () => {
       if (stopped) return;
       stopped = true;
-      // The tick first, before any listener or supervisor goes: a sweep in flight ends.
+      // The tick first, before any listener or supervisor goes: a sweep in flight ends, no
+      // notice starts after, and the ones on their way out get a short while to finish.
       scheduler.stop();
+      const sendsEnded = notifications.stopSending();
       await scheduler.idle();
+      await sendsEnded;
       await ingressServer?.stop(true);
       await ingress?.idle();
       // Release timers and subscriptions; the CHILDREN are deliberately left

@@ -740,11 +740,11 @@ describe("handlers that escalate by what is asked", () => {
       400,
       "This computer: only the owner of the machine running Home",
     ]);
-    // Asking for what is already set changes nothing, and is answered.
+    // Naming one of Home's fields takes managing Home's settings, whatever its value.
     const same = await call(h, viewer.headers, "PUT", "/api/notifications", {
       mutedGroups: owners["mutedGroups"],
     });
-    expect(same.status).toBe(200);
+    expect([same.status, same.body["needs"]]).toEqual([403, "home.settings.manage"]);
     const owned = await call(h, h.owner, "PUT", "/api/notifications", {
       webhookUrl: "https://hooks.example.test/x",
       mutedGroups: ["prod"],

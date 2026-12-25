@@ -89,13 +89,15 @@ describe("vocabularies", () => {
 });
 
 describe("field names survive the masker", () => {
-  test("every field of every attention schema, the cause and the item included", () => {
+  test("every field of every attention schema that is not marked secret, the cause and the item included", () => {
+    // A secret goes in under a name the masker hides, and its operation says so.
+    const secret = new Set(ATTENTION_MODULE.operations.flatMap((op) => op.secretFields ?? []));
     const hits: string[] = [];
     const seen = new Set<string>();
     for (const [id, schema] of Object.entries(ATTENTION_SCHEMAS)) {
       walkFieldNames(schema as z.ZodTypeAny, (name, path) => {
         seen.add(name);
-        if (isCredentialKey(name)) hits.push(`${id}.${path}`);
+        if (isCredentialKey(name) && !secret.has(name)) hits.push(`${id}.${path}`);
       });
     }
     expect(hits).toEqual([]);

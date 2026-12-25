@@ -3,6 +3,16 @@
  * tick and the CLI runs its `test` through the same steps, each with its own ports: this
  * package never reaches Home's server, its access records or a harness's command service.
  *
+ * A tick writes the in-app lines itself and hands every other notice to the sender it keeps
+ * between ticks (`sender.ts`), waiting for it only a short budget. Each tick's plan replaces
+ * what has not started, and a send that gets no answer within its cap counts as failed. When
+ * a notice's own send starts, it is planned once more with who may hear of it, their
+ * preferences and Home's settings as they are then, and goes only as that plan has it.
+ *
+ * What one tick writes and hands over is bounded for each sink by itself, and harnesses and
+ * people take turns inside that bound, so neither a slow sink nor a busy harness keeps the
+ * rest waiting.
+ *
  * Deduplicated by claims on the delivery ledger, which a restart keeps: before attempt `n`
  * of a notice its `try/<notice>-<n>` claim is published, and after a send that worked its
  * `sent/<notice>` claim. A notice with `sent`, or with three attempts, is not sent again;
@@ -53,6 +63,14 @@ import {
   tryClaimOf,
 } from "./records";
 import {
+  type NoticeSender,
+  type OutsideSink,
+  SEND_BUDGET_MS,
+  SEND_CAP_MS,
+  type SendJob,
+  createNoticeSender,
+} from "./sender";
+import {
   type NotificationSenders,
   type OutgoingNotice,
   type SendAnswer,
@@ -75,13 +93,34 @@ export type NotificationPorts = {
   readonly hangarRoot: string;
   /** Everything a tick reads, gathered once. */
   gather(now: number): Promise<TickInput>;
+  /**
+   * What `gathered` says once more for `member` alone, as a waiting notice's send starts: the
+   * member with what they may read now (none when they may hear of nothing any more), their
+   * record, Home's settings and sinks, and the time. The items and signals stay those of the
+   * tick that planned it at `at`. {@link HOME_MEMBER} stands for Home's webhook.
+   */
+  refresh(
+    gathered: TickInput,
+    member: string,
+    at: number,
+  ): Promise<TickInput & Pick<PlanInput, "now">>;
   readonly senders: NotificationSenders;
   /** `process.platform`, for the OS notifier's argv. */
   readonly platform?: string;
   readonly onWarn?: (message: string) => void;
+  /** How long a tick waits for the sends it handed over. For tests; {@link SEND_BUDGET_MS}. */
+  readonly budgetMs?: number;
+  /** How long one send may take. For tests; {@link SEND_CAP_MS}. */
+  readonly sendCapMs?: number;
+  /** How long a stop waits for the sends on their way out. For tests. */
+  readonly stopWaitMs?: number;
 };
 
-/** What the last tick did, for the screens. */
+/**
+ * What the last tick did, for the screens. `sent`, `failed` and `skipped` count its in-app
+ * lines and every outside send that ended since the report before, so one that took longer
+ * than its tick is counted once, in a later report.
+ */
 export type TickReport = {
   readonly at: string;
   readonly planned: number;
@@ -93,16 +132,39 @@ export type TickReport = {
   readonly suppressed: readonly SuppressedNotice[];
 };
 
-/** What a process keeps between ticks: notices it knows are done, and where expiry is. */
+/** How notices ended since the last report. */
+type Tally = { sent: number; failed: number; skipped: number };
+
+/**
+ * What a process keeps between ticks: notices it knows are done, what carries notices out of
+ * Home and how those ended since the last report, whose turn it was last, and where expiry is.
+ */
 export type TickState = {
   readonly done: Set<string>;
+  readonly sender: NoticeSender;
+  /** The turn each harness and person last had on a sink, by {@link turnOf}, and the newest. */
+  readonly turns: Map<string, number>;
+  turn: number;
+  /** The last tick with a waiting notice that could not be checked again. */
+  uncheckedAt?: number;
+  tally: Tally;
   expiryAt: number;
   expiryOffset: number;
   last?: TickReport;
 };
 
+const noTally = (): Tally => ({ sent: 0, failed: 0, skipped: 0 });
+
 export function createTickState(): TickState {
-  return { done: new Set(), expiryAt: 0, expiryOffset: 0 };
+  return {
+    done: new Set(),
+    sender: createNoticeSender(),
+    turns: new Map(),
+    turn: 0,
+    tally: noTally(),
+    expiryAt: 0,
+    expiryOffset: 0,
+  };
 }
 
 const DAY_MS = 86_400_000;
@@ -113,8 +175,10 @@ const EXPIRY_EVERY_MS = 60 * 60_000;
 const EXPIRY_BATCH = 100;
 const EXPIRY_LIST_CAP = 5_000;
 const STATE_LIST_CAP = 500;
-/** Most notices one tick sends; the rest wait for the next. */
-const SENDS_PER_TICK = 200;
+/** Most in-app lines one tick writes; the rest wait for the next. */
+export const IN_APP_PER_TICK = 200;
+/** Most notices one tick hands to each outside sink's lane; the rest wait for the next. */
+export const OFFERED_PER_SINK = 200;
 
 /** The claims a notice can hold. */
 const claimsOfNotice = (notice: string): string[] => [
@@ -261,7 +325,42 @@ async function carry(
       }
     }
   } catch (err) {
+    // The sender's own words may hold where it was sending to, so the warning has none.
+    ports.onWarn?.(`notifications: a send by ${planned.sink} broke off`);
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** A stopping Home stopped waiting for the send: whatever it answers later is not kept. */
+const LEFT = Symbol("left");
+
+/**
+ * Carry one outside notice with a bound: past the cap it has failed, and once `left` aborts
+ * nobody waits for it any more. A later answer is ignored. No timer stays armed after.
+ */
+async function carryWithin(
+  ports: NotificationPorts,
+  input: TickInput,
+  planned: PlannedNotice,
+  at: string,
+  left: AbortSignal | undefined,
+): Promise<SendAnswer | typeof LEFT> {
+  if (planned.sink === "in-app") return await carry(ports, input, planned, at);
+  let giveUp: (answer: SendAnswer | typeof LEFT) => void = () => {};
+  const over = new Promise<SendAnswer | typeof LEFT>((resolve) => {
+    giveUp = resolve;
+  });
+  const timer = setTimeout(
+    () => giveUp({ ok: false, error: "there was no answer in time" }),
+    ports.sendCapMs ?? SEND_CAP_MS,
+  );
+  const onLeft = (): void => giveUp(LEFT);
+  left?.addEventListener("abort", onLeft, { once: true });
+  try {
+    return await Promise.race([carry(ports, input, planned, at), over]);
+  } finally {
+    clearTimeout(timer);
+    left?.removeEventListener("abort", onLeft);
   }
 }
 
@@ -280,6 +379,7 @@ function lineOf(
     ...(planned.harness !== undefined ? { harness: planned.harness } : {}),
     ...(planned.harnesses !== undefined ? { harnesses: [...planned.harnesses] } : {}),
     ref: planned.ref,
+    ...(planned.peopleRef !== undefined ? { people: true as const } : {}),
     ...(planned.evidenceRev !== undefined ? { evidenceRev: planned.evidenceRev } : {}),
     member: planned.member,
     sink: planned.sink,
@@ -309,7 +409,24 @@ export async function sendNotice(
   planned: PlannedNotice,
   now: number,
 ): Promise<SendOutcome> {
+  const outcome = await claimAndSend(ports, input, planned, now, undefined);
+  return outcome.state === "left" ? { state: "skipped" } : outcome;
+}
+
+/**
+ * {@link sendNotice}, for a send a stopping Home may stop waiting for: once `left` aborts its
+ * outcome is `left`. Its attempt's claim stands with no line, as after a crash, so the next
+ * start's tick makes the next attempt.
+ */
+async function claimAndSend(
+  ports: NotificationPorts,
+  input: TickInput,
+  planned: PlannedNotice,
+  now: number,
+  left: AbortSignal | undefined,
+): Promise<SendOutcome | { readonly state: "left" }> {
   const ledger = notificationsLedger(ports.hangarRoot);
+  if (left?.aborted === true) return { state: "left" };
   const why = unavailable(ports, input, planned);
   if (why !== undefined) return { state: "unavailable", error: why };
   const next = nextAttempt(ports.hangarRoot, planned.notice);
@@ -331,7 +448,8 @@ export async function sendNotice(
     publishClaim(ledger, stateClaimOf(planned.stateKey), { key: planned.stateKey });
   }
   const at = new Date(now).toISOString();
-  const answer = await carry(ports, input, planned, at);
+  const answer = await carryWithin(ports, input, planned, at, left);
+  if (answer === LEFT) return { state: "left" };
   const written = append(
     notificationsLedger(ports.hangarRoot, planned.member),
     lineOf(planned, at, answer.ok ? "sent" : "failed", next.attempt),
@@ -346,7 +464,11 @@ export async function sendNotice(
   return { state: "sent", attempt: next.attempt };
 }
 
-/** Remove the claims of every condition no longer seen, so its next time is told again. */
+/**
+ * Remove the claims of every condition no longer seen, so its next time is told again. A
+ * condition one of whose notices is on its way out is left whole for a later tick: that send
+ * still writes its own claim, and a part removed now would keep the next time from being told.
+ */
 async function expireCleared(
   ports: NotificationPorts,
   state: TickState,
@@ -358,7 +480,7 @@ async function expireCleared(
   if (!listed.ok) return;
   if (listed.truncated)
     ports.onWarn?.("notifications: more conditions are kept than one tick checks");
-  const present = new Set(plan.stateKeys.map(stateClaimOf));
+  const present = new Set([...plan.stateKeys, ...state.sender.sendingStates()].map(stateClaimOf));
   for (const claim of listed.names) {
     if (present.has(claim)) continue;
     const read = readClaim(ledger, claim);
@@ -404,46 +526,180 @@ async function expireOld(ports: NotificationPorts, state: TickState, now: number
   }
 }
 
+/** Count how a notice ended, and remember one that needs no further tick. */
+function settle(state: TickState, notice: string, outcome: SendOutcome): void {
+  switch (outcome.state) {
+    case "sent":
+      state.done.add(notice);
+      state.tally.sent += 1;
+      return;
+    case "failed":
+      state.tally.failed += 1;
+      if (outcome.attempt >= MAX_ATTEMPTS) state.done.add(notice);
+      return;
+    case "unavailable":
+      state.tally.skipped += 1;
+      return;
+    case "skipped":
+    case "limited":
+      state.done.add(notice);
+      state.tally.skipped += 1;
+  }
+}
+
+/** Whose turn a notice takes on its sink: one harness's (or several's), told to one person. */
+const turnOf = (planned: PlannedNotice): string =>
+  [planned.sink, planned.member, planned.harness ?? planned.harnesses?.join(",") ?? ""].join("|");
+
+function takeTurn(state: TickState, planned: PlannedNotice): void {
+  state.turn += 1;
+  state.turns.set(turnOf(planned), state.turn);
+}
+
 /**
- * One tick: gather, plan, send what is due (bounded), forget conditions that cleared and
- * old claims. Answers what it did; the report is kept on `state` for the screens.
+ * The notices of one sink in the order they go: one of each turn, whoever waited longest for
+ * theirs first, then the next of each. However many new ones a harness has every tick, one
+ * for each of its people goes before the others' turn comes.
+ */
+function inTurn<T extends PlannedNotice>(state: TickState, due: readonly T[]): T[] {
+  const waiting = new Map<string, T[]>();
+  for (const planned of due) {
+    const turn = turnOf(planned);
+    const queue = waiting.get(turn);
+    if (queue === undefined) waiting.set(turn, [planned]);
+    else queue.push(planned);
+  }
+  let queues = [...waiting]
+    .sort(([a], [b]) => (state.turns.get(a) ?? 0) - (state.turns.get(b) ?? 0))
+    .map(([, queue]) => queue);
+  const out: T[] = [];
+  for (let n = 0; queues.length > 0; n++) {
+    queues = queues.filter((queue) => n < queue.length);
+    for (const queue of queues) out.push(queue[n] as T);
+  }
+  return out;
+}
+
+/**
+ * A waiting notice as it stands when its own send starts, and what to send it with: planned
+ * again for its member with who may hear of it, their preferences and Home's settings as
+ * they are now. `undefined` when that plan has it no more. Nothing was claimed for it, so
+ * the next tick decides afresh.
+ */
+async function asItStands(
+  ports: NotificationPorts,
+  state: TickState,
+  gathered: TickInput,
+  planned: PlannedNotice,
+  at: number,
+): Promise<{ readonly input: TickInput; readonly planned: PlannedNotice } | undefined> {
+  let input: TickInput & Pick<PlanInput, "now">;
+  try {
+    input = await ports.refresh(gathered, planned.member, at);
+  } catch {
+    // Said once for each tick's plan, however many notices of it were waiting.
+    if (state.uncheckedAt !== at) {
+      ports.onWarn?.("notifications: a waiting notice could not be checked again and was not sent");
+    }
+    state.uncheckedAt = at;
+    return undefined;
+  }
+  const again = planNotices(input).notices.find((n) => n.notice === planned.notice);
+  return again === undefined ? undefined : { input, planned: again };
+}
+
+/** One outside notice as the sender runs it, from this tick's input. */
+function jobFor(
+  ports: NotificationPorts,
+  state: TickState,
+  input: TickInput,
+  planned: PlannedNotice & { readonly sink: OutsideSink },
+  now: number,
+): SendJob {
+  return {
+    sink: planned.sink,
+    notice: planned.notice,
+    ...(planned.stateKey !== undefined ? { stateKey: planned.stateKey } : {}),
+    run: async (left) => {
+      takeTurn(state, planned);
+      try {
+        const due = await asItStands(ports, state, input, planned, now);
+        if (due === undefined) {
+          state.tally.skipped += 1;
+          return;
+        }
+        // Home began to stop while that was read: nothing is claimed, so no send starts.
+        if (state.sender.stopped()) return;
+        const outcome = await claimAndSend(ports, due.input, due.planned, now, left);
+        if (outcome.state !== "left") settle(state, planned.notice, outcome);
+      } catch {
+        state.tally.failed += 1;
+        ports.onWarn?.(`notifications: a send by ${planned.sink} broke off`);
+      }
+    },
+  };
+}
+
+const isOutside = (
+  planned: PlannedNotice,
+): planned is PlannedNotice & { readonly sink: OutsideSink } => planned.sink !== "in-app";
+
+/**
+ * One tick: forget what the last one planned and did not start, gather, plan, write the in-app
+ * lines, hand over the rest and wait for it at most the budget, then forget conditions that
+ * cleared and old claims. Answers what ended since the last report, kept on `state` for the
+ * screens. People's own lists come first, and count against no other sink's bound.
  */
 export async function runNotificationsTick(
   ports: NotificationPorts,
   state: TickState,
   now: number,
 ): Promise<TickReport> {
+  // Before anything is read, so a read that fails leaves no older plan sending.
+  state.sender.dropWaiting();
   const input = await ports.gather(now);
   const plan = planNotices({ ...input, now });
-  let sent = 0;
-  let failed = 0;
-  let skipped = 0;
-  let sends = 0;
-  for (const planned of plan.notices) {
-    if (state.done.has(planned.notice)) {
-      skipped += 1;
-      continue;
-    }
-    if (sends >= SENDS_PER_TICK) break;
+  const due = plan.notices.filter((planned) => {
+    // Its attempt is claimed already: planned again it would take the next one.
+    if (state.sender.sending(planned.notice)) return false;
+    if (!state.done.has(planned.notice)) return true;
+    state.tally.skipped += 1;
+    return false;
+  });
+  let written = 0;
+  for (const planned of inTurn(
+    state,
+    due.filter((n) => !isOutside(n)),
+  )) {
+    if (written >= IN_APP_PER_TICK) break;
     const outcome = await sendNotice(ports, input, planned, now);
-    if (outcome.state === "unavailable") {
-      skipped += 1;
-      continue;
-    }
-    if (outcome.state === "skipped" || outcome.state === "limited") {
-      state.done.add(planned.notice);
-      skipped += 1;
-      continue;
-    }
-    sends += 1;
-    if (outcome.state === "sent") {
-      state.done.add(planned.notice);
-      sent += 1;
-    } else {
-      failed += 1;
-      if (outcome.attempt >= MAX_ATTEMPTS) state.done.add(planned.notice);
+    settle(state, planned.notice, outcome);
+    if (outcome.state !== "sent" && outcome.state !== "failed") continue;
+    takeTurn(state, planned);
+    written += 1;
+  }
+  const outside = due.filter(isOutside);
+  const jobs: SendJob[] = [];
+  for (const sink of new Set(outside.map((n) => n.sink))) {
+    let offered = 0;
+    for (const planned of inTurn(
+      state,
+      outside.filter((n) => n.sink === sink),
+    )) {
+      if (offered >= OFFERED_PER_SINK) break;
+      if (unavailable(ports, input, planned) !== undefined) {
+        state.tally.skipped += 1;
+        continue;
+      }
+      if ("done" in nextAttempt(ports.hangarRoot, planned.notice)) {
+        settle(state, planned.notice, { state: "skipped" });
+        continue;
+      }
+      jobs.push(jobFor(ports, state, input, planned, now));
+      offered += 1;
     }
   }
+  await state.sender.offer(jobs, ports.budgetMs ?? SEND_BUDGET_MS);
   await expireCleared(
     ports,
     state,
@@ -451,6 +707,8 @@ export async function runNotificationsTick(
     input.recipients.map((r) => r.id),
   );
   await expireOld(ports, state, now);
+  const { sent, failed, skipped } = state.tally;
+  state.tally = noTally();
   const report: TickReport = {
     at: new Date(now).toISOString(),
     planned: plan.notices.length,
@@ -514,12 +772,15 @@ export type TestNoticeOptions = {
   readonly label?: string;
   /** An address the person has not confirmed yet, for the mail that confirms it. */
   readonly confirmTo?: string;
+  /** Aborts when a stopping Home stops waiting for it: the outcome is then `left`. */
+  readonly left?: AbortSignal;
 };
 
 /**
  * Send one `test` notice to `member` on `sink` through the same claims and sinks, and keep
  * its line: at most one a minute and {@link TESTS_PER_DAY} a day on each sink, counted only
- * when the sink can carry it. Answers what happened.
+ * when the sink can carry it. Answers what happened: `left` when a stopping Home stopped
+ * waiting for it, and then no line is kept.
  */
 export async function sendTestNotice(
   ports: NotificationPorts,
@@ -528,7 +789,7 @@ export async function sendTestNotice(
   sink: NoticeSink,
   now: number,
   options: TestNoticeOptions = {},
-): Promise<SendOutcome> {
+): Promise<SendOutcome | { readonly state: "left" }> {
   const key = testKeyOf(now);
   const planned: PlannedNotice = {
     notice: noticeIdOf("test", key, member, sink),
@@ -565,12 +826,20 @@ export async function sendTestNotice(
     }
   }
   if (!counted) return { state: "limited", error: ENOUGH_TODAY };
-  const outcome = await sendNotice(ports, input, planned, now);
+  const outcome = await claimAndSend(ports, input, planned, now, options.left);
   return outcome.state === "skipped" ? { state: "limited", error: ONE_A_MINUTE } : outcome;
 }
 
 /** How many delivery lines a read looks through at most in one person's ledger. */
 export const DELIVERY_SCAN_LINES = 2_000;
+
+/**
+ * How far behind newer lines an older one can stand. A line keeps the time of the tick that
+ * planned it and is appended when its send ends, which is at most the wait for its lane (until
+ * the next tick, ten seconds) and the cap on one send (thirty) later. A read by time passes
+ * over old lines, and stops only at one older than its window by more than this.
+ */
+export const LINES_OUT_OF_ORDER_MS = 5 * 60_000;
 
 /** A person's lines as a read found them, and whether older ones were left unread. */
 export type DeliveredRead = {
@@ -606,7 +875,11 @@ export function deliveredTo(
       }
       scanned += 1;
       const at = Date.parse(String(record["at"]));
-      if (options.after !== undefined && !(at > options.after)) return { lines, truncated: false };
+      if (!Number.isFinite(at)) continue;
+      if (options.after !== undefined && at <= options.after) {
+        if (at < options.after - LINES_OUT_OF_ORDER_MS) return { lines, truncated: false };
+        continue;
+      }
       if (
         record["v"] === 1 &&
         record["member"] === member &&
@@ -639,9 +912,11 @@ export function deliveryCounts(hangarRoot: string, member: string, since: number
   for (;;) {
     const page = readPage(ledger, { limit: 500, ...(before !== undefined ? { before } : {}) });
     for (const { record } of page.items) {
-      if (!(Date.parse(String(record["at"])) >= since)) return { sent, failed, truncated: false };
+      const at = Date.parse(String(record["at"]));
+      if (at < since - LINES_OUT_OF_ORDER_MS) return { sent, failed, truncated: false };
       if (scanned >= DELIVERY_SCAN_LINES) return { sent, failed, truncated: true };
       scanned += 1;
+      if (!(at >= since)) continue;
       if (record["member"] !== member) continue;
       if (record["outcome"] === "sent") sent += 1;
       else if (record["outcome"] === "failed") failed += 1;
