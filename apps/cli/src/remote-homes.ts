@@ -7,6 +7,11 @@
  * named by the Home's origin) or, where there is none, in a `0600` file under
  * `<hangarRoot>/remotes/`. The index of origins holds no secret. No flag ever takes a
  * token. The keychain is injected in tests, so no test touches a real one.
+ *
+ * The dotenv files of the folder a command starts in decide nothing about a sign-in, since
+ * Bun has loaded them by then: not which Home a command goes to ({@link remoteOriginOf}),
+ * not where its token is kept ({@link signInRootOf}), not the way it takes over plain http,
+ * and not whether a certificate is checked ({@link remoteFetch}).
  */
 import { createHash } from "node:crypto";
 import {
@@ -27,8 +32,16 @@ import {
   socketsSupported,
 } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV, HOME_JOB_OWNER_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { type RunningLockOptions, runningLock } from "./hangar-cmd";
+import {
+  type DotenvInput,
+  dotenvHomeJobRefusal,
+  dotenvProxyRefusal,
+  dotenvRootRefusal,
+  dotenvServerRefusal,
+} from "./hangar-env";
 
 /** One kept sign-in: the token, the credential it is recorded as, and when it ends. */
 export type RemoteToken = {
@@ -210,18 +223,31 @@ export function originOf(
   return { origin: url.origin };
 }
 
-/** Whether an address is this computer. */
+/** Whether an address is this computer: the name `localhost`, or a loopback IP address. */
 export function isLoopbackOrigin(origin: string): boolean {
   const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "localhost" || host === "::1" || /^127\./.test(host);
+  return host === "localhost" || isLoopbackAddress(host);
 }
 
 /** The environment variable that names a remote Home for every twinned verb and `crewhaus api`. */
 export const SERVER_ENV = "CREWHAUS_SERVER";
 
 /**
- * The marker `tool-bash` sets on every command an agent's tool runs (`AGENT_TOOL_ENV` in
- * `./approvals-cmd`, named here so this module stays light to import).
+ * The remote Home the environment names for this command, or `undefined`: an empty value
+ * names none, and a command Home runs as a job acts on the Home that started it, whatever
+ * its environment names. The one reader of {@link SERVER_ENV}'s value. Whether a folder's
+ * `.env` may have set it is {@link remoteOriginOf}'s question, and whether one may have set
+ * the job's name {@link homeJobRefusalOf}'s.
+ */
+export function envServerOf(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  if ((env[HOME_JOB_ENV] ?? "") !== "") return undefined;
+  return env[SERVER_ENV] || undefined;
+}
+
+/**
+ * The marker every agent's tool that starts a program for the project sets on it
+ * (`agentChildEnv` in `@crewhaus/tool-safety/env`; `AGENT_TOOL_ENV` in `./approvals-cmd`,
+ * named here so this module stays light to import). A marker, not a boundary.
  */
 const AGENT_TOOL_MARKER = "CREWHAUS_AGENT_TOOL";
 
@@ -256,30 +282,112 @@ export type RemoteHome = {
 /** Why a remote Home was not used: the line to print and the control band's code for it. */
 export type RemoteHomeRefusal = { readonly line: string; readonly exitCode: number };
 
+/** The folder a command starts in: Bun has loaded its dotenv files before any code runs. */
+export type CommandFolder = {
+  /** Default: `process.cwd()`. */
+  readonly cwd?: string;
+  /** A file's text, or `undefined` when it is not there: injected in tests. */
+  readonly readFile?: (path: string) => string | undefined;
+};
+
+const dotenvOf = (folder: CommandFolder): DotenvInput => ({
+  cwd: folder.cwd ?? process.cwd(),
+  ...(folder.readFile !== undefined ? { readFile: folder.readFile } : {}),
+});
+
+const invalid = (line: string): RemoteHomeRefusal => ({ line, exitCode: EXIT_FOR_ERROR.invalid });
+
 /**
- * The remote Home's address a command names, from `--server` or else {@link SERVER_ENV}.
- * An address that is not one, and plain http to another computer without `--allow-http`,
- * are refused with the line to print.
+ * Why a command without `--server` is not run, or `undefined`: {@link SERVER_ENV} names a
+ * Home, the command would stay here as one of Home's jobs, and a dotenv file in the folder
+ * holds the name that says so.
  */
-export function remoteOriginOf(input: {
-  readonly server: string | undefined;
-  readonly allowHttp: boolean;
-  readonly env: Readonly<Record<string, string | undefined>>;
-}): { readonly origin: string; readonly note?: string } | RemoteHomeRefusal {
+export function homeJobRefusalOf(
+  input: { readonly env: Readonly<Record<string, string | undefined>> } & CommandFolder,
+): RemoteHomeRefusal | undefined {
+  if ((input.env[SERVER_ENV] ?? "") === "" || (input.env[HOME_JOB_ENV] ?? "") === "") {
+    return undefined;
+  }
+  const refusal = dotenvHomeJobRefusal(dotenvOf(input));
+  return refusal !== undefined ? invalid(refusal) : undefined;
+}
+
+/**
+ * The directory the kept sign-ins are under, or why it is not used: a dotenv file in the
+ * folder names Home's directories, which come from the shell only. Every command that keeps,
+ * reads or deletes a sign-in asks this first, an explicit `--server` or not.
+ */
+export function signInRootOf(
+  input: {
+    readonly env: Readonly<Record<string, string | undefined>>;
+    /** The command that says so, like `crewhaus login`. */
+    readonly command: string;
+  } & CommandFolder,
+): { readonly hangarRoot: string } | RemoteHomeRefusal {
+  const refusal = dotenvRootRefusal({ ...dotenvOf(input), command: input.command });
+  return refusal !== undefined ? invalid(refusal) : { hangarRoot: resolveHangarRoot(input.env) };
+}
+
+/**
+ * Why nothing is sent to `origin` from this folder, or `undefined`: over plain http a proxy
+ * reads the token, and a dotenv file in the folder names one.
+ */
+export function plainHttpRefusalOf(
+  origin: string,
+  folder: CommandFolder,
+): RemoteHomeRefusal | undefined {
+  if (!origin.startsWith("http:")) return undefined;
+  const refusal = dotenvProxyRefusal(dotenvOf(folder));
+  return refusal !== undefined ? invalid(refusal) : undefined;
+}
+
+/**
+ * The `fetch` every request to a Home elsewhere goes through: the server's certificate is
+ * always checked, whatever the environment says about that. A Home with a certificate of its
+ * own authority is trusted through `NODE_EXTRA_CA_CERTS`, set in the shell.
+ */
+export function remoteFetch(fetchImpl: typeof fetch = fetch): typeof fetch {
+  return ((input: string | URL | Request, init?: RequestInit) =>
+    fetchImpl(input, {
+      ...init,
+      tls: { rejectUnauthorized: true },
+    } as RequestInit)) as typeof fetch;
+}
+
+/**
+ * The remote Home's address a command names, from `--server` or else {@link SERVER_ENV}
+ * ({@link envServerOf}). {@link SERVER_ENV} counts only when no dotenv file in the working
+ * folder defines it (`dotenvServerRefusal`); `--server` always does. An address that is
+ * not one, plain http to another computer without `--allow-http`, and plain http through a
+ * proxy that such a file names ({@link plainHttpRefusalOf}) are refused with the line to
+ * print.
+ */
+export function remoteOriginOf(
+  input: {
+    readonly server: string | undefined;
+    readonly allowHttp: boolean;
+    readonly env: Readonly<Record<string, string | undefined>>;
+  } & CommandFolder,
+): { readonly origin: string; readonly note?: string } | RemoteHomeRefusal {
   const fromEnv = input.server === undefined;
-  const server = input.server ?? input.env[SERVER_ENV];
+  const server = input.server ?? envServerOf(input.env);
   if (server === undefined || server === "") {
-    return { line: "name the Home with --server <url>", exitCode: EXIT_FOR_ERROR.invalid };
+    return invalid("name the Home with --server <url>");
+  }
+  if (fromEnv) {
+    const refusal = dotenvServerRefusal(dotenvOf(input));
+    if (refusal !== undefined) return invalid(refusal);
   }
   const parsed = originOf(server);
-  if ("reason" in parsed) return { line: parsed.reason, exitCode: EXIT_FOR_ERROR.invalid };
+  if ("reason" in parsed) return invalid(parsed.reason);
   const { origin } = parsed;
   if (origin.startsWith("http:") && !isLoopbackOrigin(origin) && !input.allowHttp) {
-    return {
-      line: `${origin} is not encrypted, so the token would cross the network in the clear. Use https, or pass --allow-http if this network is yours.`,
-      exitCode: EXIT_FOR_ERROR.invalid,
-    };
+    return invalid(
+      `${origin} is not encrypted, so the token would cross the network in the clear. Use https, or pass --allow-http if this network is yours.`,
+    );
   }
+  const proxied = plainHttpRefusalOf(origin, input);
+  if (proxied !== undefined) return proxied;
   return { origin, ...(fromEnv ? { note: `using Home at ${origin} (${SERVER_ENV})` } : {}) };
 }
 
@@ -303,13 +411,15 @@ export async function keptTokenFor(
  * The remote Home a command names ({@link remoteOriginOf}) with the token kept for it
  * ({@link keptTokenFor}). Nothing is sent.
  */
-export async function remoteHomeOf(input: {
-  readonly server: string | undefined;
-  readonly allowHttp: boolean;
-  readonly env: Readonly<Record<string, string | undefined>>;
-  readonly hangarRoot: string;
-  readonly secrets?: SecretsStore;
-}): Promise<RemoteHome | RemoteHomeRefusal> {
+export async function remoteHomeOf(
+  input: {
+    readonly server: string | undefined;
+    readonly allowHttp: boolean;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly hangarRoot: string;
+    readonly secrets?: SecretsStore;
+  } & CommandFolder,
+): Promise<RemoteHome | RemoteHomeRefusal> {
   const home = remoteOriginOf(input);
   if ("line" in home) return home;
   const kept = await keptTokenFor(home.origin, input.hangarRoot, input.secrets);
@@ -324,20 +434,22 @@ export type Transport = {
 };
 
 /** What `localTransport` takes from the computer it runs on: injected in tests. */
-export type LocalTransportOptions = RunningLockOptions & {
-  // `platform` (from RunningLockOptions) also decides whether Home has its own socket.
-  /** What is at a path, not following a link (default: `lstatSync`). */
-  readonly lstat?: (path: string) => Pick<Stats, "isSocket" | "isSymbolicLink" | "uid">;
-  /** This OS user's id (default: `process.getuid()`). */
-  readonly uid?: number;
-};
+export type LocalTransportOptions = RunningLockOptions &
+  CommandFolder & {
+    // `platform` (from RunningLockOptions) also decides whether Home has its own socket.
+    /** What is at a path, not following a link (default: `lstatSync`). */
+    readonly lstat?: (path: string) => Pick<Stats, "isSocket" | "isSymbolicLink" | "uid">;
+    /** This OS user's id (default: `process.getuid()`). */
+    readonly uid?: number;
+  };
 
 /** Why `localTransport` sent nothing, and the control band's code for it. */
 export type LocalRefusal = {
   readonly reason: string;
   /** `unavailable`: no Home is set up or running here. `unauthenticated`: a Home runs
-   *  here, at an address this computer's key is not sent to. */
-  readonly code: "unavailable" | "unauthenticated";
+   *  here, at an address this computer's key is not sent to. `invalid`: this folder's
+   *  dotenv files name a proxy the key would go through. */
+  readonly code: "unavailable" | "unauthenticated" | "invalid";
   /** What to do about it, when there is something to say. */
   readonly hint?: string;
 };
@@ -419,5 +531,7 @@ export function localTransport(
       hint: "Start Home without --host or --lan, or sign in with `crewhaus login --server <url>` and pass --server.",
     };
   }
+  const proxied = plainHttpRefusalOf(baseUrl, opts);
+  if (proxied !== undefined) return { reason: proxied.line, code: "invalid" };
   return { baseUrl, token, fetch: (input, init) => fetchImpl(input, init) };
 }

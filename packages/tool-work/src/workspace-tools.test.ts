@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { isRunFailedError } from "@crewhaus/errors";
@@ -221,6 +221,57 @@ describe("a delivery through the tools", () => {
       expect(refused).toContain("gate_failed");
       expect(refused).toContain("acceptance: fail");
       expect(refused).not.toContain(MARKER);
+    },
+    SLOW,
+  );
+});
+
+describe("a check that runs on this computer", () => {
+  test(
+    "carries the name of the tool that asked for it, and no remote Home",
+    async () => {
+      const print =
+        "require('node:fs').appendFileSync('seen.txt', JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]) + '\\n')";
+      const { b } = await booted(
+        {},
+        {
+          checks: [[process.execPath, "-e", print]],
+          pullRequests: { require: ["checks"] },
+        },
+      );
+      const wi = await b.item();
+      const tools = createWorkspaceTools({
+        harnessDir: b.dir,
+        judge: judgeThat("meets", false, "It fits.").judge,
+        engine: {
+          env: { ...b.env, CREWHAUS_SANDBOX: "noop", CREWHAUS_SERVER: "https://home.example" },
+          localChecks: () => true,
+          agentTool: "an engine option never names the tool",
+        },
+      });
+      const { worktree } = JSON.parse(await call(tools.workspaceOpen, { work: wi })) as {
+        worktree: string;
+      };
+      b.write(worktree, "src/dates.ts", "export const parse = 2;\n");
+      b.write(
+        worktree,
+        ".env",
+        "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n",
+      );
+      const seen = () => {
+        const path = join(b.dir, worktree, "seen.txt");
+        const lines = readFileSync(path, "utf8").trim().split("\n");
+        rmSync(path);
+        return [...new Set(lines)];
+      };
+      await call(tools.workspaceCheck, { work: wi });
+      expect(seen()).toEqual(['["WorkspaceCheck",""]']);
+      await call(
+        tools.workspacePublish,
+        { work: wi, title: "Fix", summary: "Done." },
+        bridge(createRunContext()),
+      ).catch((err: Error) => err.message);
+      expect(seen()).toEqual(['["WorkspacePublish",""]']);
     },
     SLOW,
   );

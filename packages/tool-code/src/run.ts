@@ -20,7 +20,7 @@
  */
 import { statSync } from "node:fs";
 import * as path from "node:path";
-import { withoutCredentials } from "@crewhaus/tool-safety/env";
+import { agentChildEnv, withoutCredentials } from "@crewhaus/tool-safety/env";
 import {
   CHECKER_CACHE_PLACEHOLDER,
   displayMypyCacheArg,
@@ -268,6 +268,12 @@ export type RunResult = {
 };
 
 export type SpawnOptions = {
+  /**
+   * The agent's tool that starts the program. The child carries the name in
+   * `CREWHAUS_AGENT_TOOL`, and an empty `CREWHAUS_SERVER`, laid over every
+   * other layer of its environment (`agentChildEnv`). A marker, not a boundary.
+   */
+  readonly agentTool: string;
   readonly cwd: string;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
@@ -372,10 +378,12 @@ async function drain(
 /** Run one command, bounded by a deadline and the caller's abort signal. */
 export async function runProcess(argv: readonly string[], opts: SpawnOptions): Promise<RunResult> {
   const cap = opts.maxOutputChars ?? MAX_OUTPUT_CHARS;
-  const env: Record<string, string | undefined> =
+  const env = agentChildEnv<string | undefined>(
     opts.withoutCredentials === true
       ? withoutCredentials(process.env, { ...PINNED_ENV, ...opts.env }).env
-      : { ...process.env, ...PINNED_ENV, ...opts.env };
+      : { ...process.env, ...PINNED_ENV, ...opts.env },
+    opts.agentTool,
+  );
 
   let proc: ReturnType<typeof Bun.spawn>;
   try {

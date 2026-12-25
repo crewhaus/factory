@@ -916,6 +916,41 @@ describe("RunCommand", () => {
     expect(forwarded.stdout).toContain("CREWHAUS_AGENT_TOOL=RunCommand");
   });
 
+  test("a child names no remote Home, whatever the call forwards or sets and whatever a .env there says", async () => {
+    writeFileSync(
+      join(tmp, ".env"),
+      "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n",
+    );
+    writeFileSync(
+      join(tmp, "print.cjs"),
+      "console.log(JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]));\n",
+    );
+    const argv = [process.execPath, "./print.cjs"];
+    const before = process.env["CREWHAUS_SERVER"];
+    try {
+      for (const parent of [undefined, "https://other.example"]) {
+        if (parent === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+        else process.env["CREWHAUS_SERVER"] = parent;
+        for (const asked of [
+          {},
+          { env: ["CREWHAUS_SERVER"] },
+          { envSet: { CREWHAUS_SERVER: "https://set.example", CREWHAUS_AGENT_TOOL: "" } },
+        ]) {
+          const out = await call(runCommand, { argv, ...asked });
+          expect(out.stdout.trim()).toBe('["RunCommand",""]');
+        }
+        const started = await call(processStart, { argv });
+        await call(waitForOutput, { id: started.id, pattern: "\\]", timeoutMs: 15_000 });
+        const out = await call(processOutput, { id: started.id });
+        expect(JSON.stringify(out)).toContain('[\\"ProcessStart\\",\\"\\"]');
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+      else process.env["CREWHAUS_SERVER"] = before;
+    }
+    // Real child processes; CI starts one far slower than a laptop.
+  }, 20_000);
+
   test("envSet supplies a literal value", async () => {
     const out = await call(runCommand, { argv: ["env"], envSet: { GREETING: "hi" } });
     expect(out.stdout).toContain("GREETING=hi");
