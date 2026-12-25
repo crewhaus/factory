@@ -1150,6 +1150,9 @@ these on: they reach every harness that uses what each one names.
   merge result of their own. A held-out check run by a program Home does not
   know needs the files that define it listed in `protected_paths`.
 
+- **An overdue dream's webhook notice names its harness.** On Home's webhook,
+  `ref` on an overdue dream's notice is the harness id.
+
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block
   names for the names of its articles and records, so search can find them. It

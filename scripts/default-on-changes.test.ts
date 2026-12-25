@@ -8320,3 +8320,54 @@ describe("the release notes name what Home reads from Thredz", () => {
     }
   });
 });
+
+describe("the release notes name what a webhook notice about an overdue dream points at", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("its ref is the harness id, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, planNotices } = await import(
+      "../packages/attention/src/notifications/index"
+    );
+    const harness = "hrn_00000000000000a1";
+    const plan = planNotices({
+      now: Date.parse("2026-11-10T12:00:00.000Z"),
+      home: {
+        rules: DEFAULT_RULES.map((rule) =>
+          rule.kind === "dream-overdue" ? { ...rule, enabled: true, sinks: ["webhook"] } : rule,
+        ),
+        quietHours: DEFAULT_QUIET_HOURS,
+        mutedGroups: [],
+        webhookUrl: "https://hooks.example.test/home",
+      },
+      recipients: [],
+      records: new Map(),
+      harnesses: [{ id: harness, slug: "notes", groups: [] }],
+      attention: [],
+      signals: [
+        {
+          harnessId: harness,
+          specName: "notes",
+          groups: [],
+          procState: null,
+          evalHealthy: null,
+          openIncidents: 0,
+          overdueDreams: ["nightly"],
+          recentExits: [],
+          budgetUsedRatio: null,
+          credentialProbeFailed: false,
+        },
+      ],
+      reach: { os: false, webhook: true, email: false, slack: false },
+    });
+    expect(plan.notices.map((n) => [n.sink, n.kind, n.ref])).toEqual([
+      ["webhook", "dream-overdue", harness],
+    ]);
+    const bullet = bulletFor("An overdue dream's webhook notice names its harness");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`ref` on an overdue dream's notice is the harness id");
+  });
+});
