@@ -1036,6 +1036,68 @@ describe("empty states", () => {
   });
 });
 
+describe("the judge calibration a harness holds", () => {
+  const AT = "2026-08-01T00:00:00.000Z";
+  const EXTRA = ["Qq1Rr2", "Ss3Tt4", "Uu5Vv6"].join("");
+
+  async function read(name: string, file: unknown) {
+    const t = boot();
+    const dir = makeFixtureHarness(join(t.harnessesRoot, name), { specName: name });
+    writeJson(dir, [".crewhaus", "judge-calibration.json"], file);
+    const { status, body } = await t.api(`/api/h/${await register(t, dir)}/evals/judge`);
+    expect(status).toBe(200);
+    return body;
+  }
+
+  test("is served as each spec's cut, judge model, time and pair count, and nothing else of the file", async () => {
+    const entry = {
+      minScore: 0.72,
+      model: "judge-model",
+      correlation: 0.91,
+      bias: -0.03,
+      pairCount: 24,
+      updatedAt: AT,
+    };
+    const body = await read("calibrated", {
+      version: 1,
+      calibrations: {
+        calibrated: {
+          ...entry,
+          answer: EXTRA,
+          roc: { points: [EXTRA] },
+          byPair: { "arm::judge-model": { arm: EXTRA, ...entry } },
+        },
+        other: { minScore: 0.5, updatedAt: `Jan 1 2001 (${EXTRA})`, model: "m".repeat(201) },
+        uncut: { model: EXTRA, pairCount: 3 },
+        ["s".repeat(201)]: entry,
+      },
+    });
+    expect(Object.keys(body).sort()).toEqual(["appliesTo", "note", "present", "specs", "verb"]);
+    expect(body["appliesTo"]).toBe("calibrated");
+    expect(body["specs"]).toEqual([
+      { spec: "calibrated", cut: 0.72, judgeModel: "judge-model", calibratedAt: AT, pairs: 24 },
+      { spec: "other", cut: 0.5, judgeModel: null, calibratedAt: null, pairs: null },
+    ]);
+    expect(JSON.stringify(body)).not.toContain(EXTRA);
+  });
+
+  test("is read from a file keyed by spec at its top level too", async () => {
+    const body = await read("flat", {
+      version: 1,
+      flat: { cut: 0.6, judgeModel: "judge-model", calibratedAt: AT, pairs: 8, roc: { a: EXTRA } },
+    });
+    expect(body["specs"]).toEqual([
+      { spec: "flat", cut: 0.6, judgeModel: "judge-model", calibratedAt: AT, pairs: 8 },
+    ]);
+    expect(JSON.stringify(body)).not.toContain(EXTRA);
+  });
+
+  test("is absent when the file holds no cut", async () => {
+    const body = await read("no-cut", { version: 1, calibrations: {} });
+    expect([body["present"], body["specs"]]).toEqual([false, []]);
+  });
+});
+
 describe("the flywheel's workflow listing", () => {
   /** Write one `.github/workflows` entry into a harness tree. */
   function writeWorkflow(dir: string, filename: string): void {
