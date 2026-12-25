@@ -1,8 +1,11 @@
 /**
  * Whether a success is one Home gave. Any server at an address can answer 200: a sign-in
- * page, a network's own page, another program. `crewhaus <verb> --server` and `crewhaus api`
- * ask {@link notHomesAnswer} before they print a success, so a command that changes
- * something exits 0 only when Home answered with a receipt for it.
+ * page, a network's own page, another program. A success is Home's when it names Home's
+ * protocol in its headers and has the shape the operation answers with. `crewhaus <verb>
+ * --server`, `crewhaus api`, `crewhaus login` and `crewhaus logout` ask
+ * {@link notHomesAnswer} before they go by one, so a verb or an API call that writes a
+ * receipt exits 0 only when Home's answer holds one, or what {@link RECEIPT_MAY_BE_ABSENT}
+ * lists in its place.
  *
  * Side-effect free: it reads the answer and the request it answers, and nothing else.
  */
@@ -13,12 +16,18 @@ import {
   type ErrorCode,
   HARNESS_ID_RE,
   type OperationRow,
+  PROTOCOL_HEADER,
+  PROTOCOL_ID,
 } from "@crewhaus/control-contract";
 
 type Fields = Readonly<Record<string, unknown>>;
 
 const isObject = (value: unknown): value is Fields =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Whether an answer names Home's protocol, as the answers of Home's versioned API do. */
+export const namesHome = (headers: Headers): boolean =>
+  headers.get(PROTOCOL_HEADER)?.trim() === PROTOCOL_ID;
 
 /** Whether a value is a receipt: it has an id, and says what state the command is in. */
 export const isReceiptState = (receipt: unknown): receipt is CommandReceipt =>
@@ -57,48 +66,63 @@ function harnessOf({ params, query }: AnswerFrom): string | undefined {
   );
 }
 
-function refusal(op: OperationRow, from: AnswerFrom): NotHomesAnswer {
+/** What to say of an answer that is not a Home's; `changes` when more than a read was asked. */
+export function notAHome(origin: string | undefined, changes = false): NotHomesAnswer {
+  const undone = changes ? " This may not have been done." : "";
+  return {
+    code: "unsupported_protocol",
+    message:
+      origin === undefined
+        ? `Home on this computer did not answer as a Home.${undone}`
+        : `Home at ${origin} did not answer as a Home.${undone} Check the address.`,
+  };
+}
+
+function refusal(op: OperationRow, answer: HomeSuccess, from: AnswerFrom): NotHomesAnswer {
   const { origin } = from;
-  const write = op.receipt !== "none";
-  const say = (message: string): NotHomesAnswer => ({ code: "unsupported_protocol", message });
-  if (origin === undefined) {
-    return say(
-      `Home on this computer did not answer as a Home.${write ? " This may not have been done." : ""}`,
-    );
-  }
-  if (!write) return say(`Home at ${origin} did not answer as a Home. Check the address.`);
+  if (origin === undefined || op.receipt === "none") return notAHome(origin, op.method !== "GET");
+  const { body } = answer;
+  const how =
+    isObject(body) && isReceiptState(body["receipt"])
+      ? "did not answer as a Home"
+      : "answered without a receipt";
   // `commands list` shows a harness's own commands, not those of the whole Home.
   const harness = op.receipt === "harness" ? harnessOf(from) : undefined;
-  return say(
-    `Home at ${origin} answered without a receipt, so this may not have been done. Check the address${
+  return {
+    code: "unsupported_protocol",
+    message: `Home at ${origin} ${how}, so this may not have been done. Check the address${
       harness === undefined
         ? "."
         : `, then look with crewhaus commands list --harness ${harness} --server ${origin}`
     }`,
-  );
+  };
 }
 
 /**
- * Why a success is not one Home gives to this operation, or `undefined` when it is: a
- * stream answers as events, anything else as a JSON object, and an operation that writes a
- * receipt holds one unless {@link RECEIPT_MAY_BE_ABSENT} says what it holds instead.
+ * Why a success is not one Home gives to this operation, or `undefined` when it is: it names
+ * Home's protocol, a stream answers as events and anything else as a JSON object, and an
+ * operation that writes a receipt holds one unless {@link RECEIPT_MAY_BE_ABSENT} says what
+ * it holds instead.
  */
 export function notHomesAnswer(
   op: OperationRow,
   answer: HomeSuccess,
   from: AnswerFrom,
 ): NotHomesAnswer | undefined {
+  const { body, headers } = answer;
+  if (!namesHome(headers)) return refusal(op, answer, from);
   if (op.stream === "sse") {
-    const type = answer.headers.get("content-type") ?? "";
-    return type.toLowerCase().startsWith("text/event-stream") ? undefined : refusal(op, from);
+    const type = headers.get("content-type") ?? "";
+    return typeof body === "string" && type.toLowerCase().startsWith("text/event-stream")
+      ? undefined
+      : refusal(op, answer, from);
   }
-  const { body } = answer;
-  if (!isObject(body)) return refusal(op, from);
+  if (!isObject(body)) return refusal(op, answer, from);
   if (op.receipt === "none" || isReceiptState(body["receipt"])) return undefined;
   const without = Object.hasOwn(RECEIPT_MAY_BE_ABSENT, op.id)
     ? RECEIPT_MAY_BE_ABSENT[op.id]
     : undefined;
-  return without?.(body) === true ? undefined : refusal(op, from);
+  return without?.(body) === true ? undefined : refusal(op, answer, from);
 }
 
 /** The exit a receipt stands for: 0 while it is on its way or done, else what Home said. */

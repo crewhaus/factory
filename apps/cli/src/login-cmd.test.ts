@@ -6,6 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { loadAccessSnapshot, openDeviceRequests } from "@crewhaus/access-control";
+import { PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { signInFromBootLink } from "../../../packages/hangar-server/src/__test__/browser";
 import { type TestServer, bootTestServer } from "../../../packages/hangar-server/src/testkit";
 import { runApiCommand } from "./api-cmd";
@@ -162,5 +163,81 @@ describe("crewhaus login", () => {
     });
     expect(login.exitCode).toBe(51);
     expect(await remoteStore(t.hangarRoot, secrets).read(origin)).toBeUndefined();
+  });
+});
+
+describe("an answer that is not Home's", () => {
+  const FAR = "https://home.example";
+  // A token-shaped value built from parts: never a real credential.
+  const token = ["chp", "_", "k".repeat(32)].join("");
+  const HOME = { [PROTOCOL_HEADER]: PROTOCOL_ID };
+  const receipt = (state: string) => ({ receipt: { id: "cmd_01m9d71tf97bs89yc8be9e9zsg", state } });
+  const json = (body: unknown, headers: Record<string, string> = {}, status = 200) =>
+    Response.json(body, { status, headers });
+
+  test("logout says the token is revoked only when Home said so", async () => {
+    const cases: readonly [string, () => Response, boolean][] = [
+      ["a page", () => new Response("<html>Sign in</html>"), false],
+      ["an empty body", () => new Response(null, { status: 200 }), false],
+      ["null", () => json(null), false],
+      ["{}", () => json({}), false],
+      ["another program's receipt", () => json(receipt("succeeded")), false],
+      ["another program's 401", () => new Response("<html>Sign in</html>", { status: 401 }), false],
+      ["Home's {}", () => json({}, HOME), false],
+      ["Home's null", () => json(null, HOME), false],
+      ["not done yet", () => json(receipt("accepted"), HOME), false],
+      ["not done", () => json(receipt("failed"), HOME), false],
+      ["done", () => json(receipt("succeeded"), HOME), true],
+      ["a token Home takes no more", () => json({ error: "no" }, HOME, 401), true],
+    ];
+    for (const [name, answer, revoked] of cases) {
+      const secrets = memorySecrets();
+      const store = remoteStore(t.hangarRoot, secrets);
+      await store.write({ origin: FAR, token, credentialRef: "crd_1" });
+      const out = await runLogoutCommand(["--server", FAR], {
+        env,
+        secrets,
+        fetch: (async () => answer()) as unknown as typeof fetch,
+      });
+      expect([name, out.lines]).toEqual([
+        name,
+        [
+          revoked
+            ? `Signed out of ${FAR}: the token is revoked and deleted from this computer.`
+            : `Deleted the token for ${FAR} from this computer. It stays valid until it is revoked in Home or it expires.`,
+        ],
+      ]);
+      expect(await store.read(FAR)).toBeUndefined();
+    }
+  });
+
+  test("login goes by no answer but Home's, and keeps nothing", async () => {
+    const origin = new URL(t.server.url).origin;
+    const page = () => new Response("<html>Sign in</html>");
+    for (const path of ["/api/v1/auth/device", "/api/v1/auth/device/poll"]) {
+      for (const answer of [page, () => json(null), () => json({ state: "pending" })]) {
+        const secrets = memorySecrets();
+        let waits = 0;
+        const out = await runLoginCommand(["--server", origin], {
+          env,
+          secrets,
+          stdout: () => undefined,
+          sleep: async () => {
+            if (++waits > 1) throw new Error("it asked again");
+          },
+          fetch: (async (input: string | URL | Request, init?: RequestInit) =>
+            new URL(String(input)).pathname === path
+              ? answer()
+              : fetch(input, init)) as unknown as typeof fetch,
+        });
+        expect(out).toEqual({
+          lines: [
+            `login: Home at ${origin} did not answer as a Home. This may not have been done. Check the address.`,
+          ],
+          exitCode: 54,
+        });
+        expect(await remoteStore(t.hangarRoot, secrets).read(origin)).toBeUndefined();
+      }
+    }
   });
 });

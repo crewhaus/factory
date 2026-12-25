@@ -1593,6 +1593,63 @@ describe("a lock is known by its process's boot and start tick on Linux, whateve
     expect(asked).toEqual([PID]);
   });
 
+  // Nothing stands in for the reader, nor for the pid: the lock holds what /proc says.
+  test.if(process.platform === "linux")("serve records its own mark from /proc", async () => {
+    const ws = newWorkspace();
+    const baseline = process.listenerCount("SIGTERM");
+    const run = runHangarCommand(["serve", "--no-open"], {
+      env: ws.env,
+      write: () => {},
+      startServer: () => fakeServer({ handles: new Map(), runningJobs: [] }, []),
+      exit: () => {},
+    });
+    await awaitSignalWait(baseline);
+    const lock = readHangarLock(ws.hangarRoot);
+    process.emit("SIGTERM");
+    await run;
+    const mark = processMark(process.pid);
+    expect(mark).toBeDefined();
+    expect(lock).toMatchObject({ pid: process.pid, ...mark });
+  });
+
+  // Home's socket is where its key goes, and Windows has none.
+  test.skipIf(process.platform === "win32")(
+    "hangar open signs in to a running Home after the clock moved",
+    async () => {
+      // A short directory: a unix socket's path is capped near 104 bytes on macOS.
+      const root = mkdtempSync(join(tmpdir(), "cho-"));
+      TMP_ROOTS.push(root);
+      const key = ["hk", "_", "w".repeat(40)].join("");
+      const minted = `/boot/${"ab".repeat(32)}`;
+      writeFileSync(join(root, "token"), `${key}\n`, { mode: 0o600 });
+      const listener = Bun.listen({
+        unix: join(root, "home.sock"),
+        socket: { open: (socket) => void socket.end(), data: () => {} },
+      });
+      try {
+        for (const [mark, stepS, exit] of [
+          [MARK, 3600, 0],
+          [MARK, -3600, 0],
+          // Without the mark the times decide, and they no longer agree.
+          [{}, 3600, 1],
+        ] as const) {
+          writeHangarLock(root, { ...written, ...mark });
+          const opened: string[] = [];
+          const out = await runHangarCommand(["open"], {
+            env: { ...newWorkspace().env, CREWHAUS_HANGAR_ROOT: root },
+            ...linux({ stepS }),
+            fetch: (async () => Response.json({ bootPath: minted })) as unknown as typeof fetch,
+            openBrowser: (url) => opened.push(url),
+          });
+          expect([stepS, out.exitCode]).toEqual([stepS, exit]);
+          expect(opened).toEqual(exit === 0 ? [`${written.url}${minted}`] : []);
+        }
+      } finally {
+        listener.stop(true);
+      }
+    },
+  );
+
   test("a lock with this process's own pid and another start tick does not stop a boot", async () => {
     const ws = newWorkspace();
     writeHangarLock(ws.hangarRoot, { ...written, ...MARK });

@@ -4,7 +4,12 @@
  * is noticed here.
  */
 import { describe, expect, test } from "bun:test";
-import { OPERATIONS, type OperationRow } from "@crewhaus/control-contract";
+import {
+  OPERATIONS,
+  type OperationRow,
+  PROTOCOL_HEADER,
+  PROTOCOL_ID,
+} from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { RECEIPT_MAY_BE_ABSENT, notHomesAnswer, receiptExit } from "./home-answer";
 
@@ -21,7 +26,7 @@ const rowOf = (id: string): OperationRow => {
 const ask = (id: string, body: unknown, type = "application/json") =>
   notHomesAnswer(
     rowOf(id),
-    { body, headers: new Headers({ "content-type": type }) },
+    { body, headers: new Headers({ "content-type": type, [PROTOCOL_HEADER]: PROTOCOL_ID }) },
     { origin: ORIGIN, params: { h: HRN } },
   );
 
@@ -86,6 +91,25 @@ describe("notHomesAnswer", () => {
     }
   });
 
+  test("an answer that does not name Home's protocol is not Home's, whatever it holds", () => {
+    const cases = [
+      ["controls.stop", { receipt: RECEIPT }],
+      ["runs.list", { items: [] }],
+      ["auth.signOut", { ok: true }],
+      ["access.tokens.mint", { issued: {} }],
+      ["events.fleet", "event: x\ndata: {}\n\n"],
+    ] as const;
+    for (const named of [undefined, "", "crewhaus.hangar.v2", PROTOCOL_ID, ` ${PROTOCOL_ID} `]) {
+      const isHome = named?.trim() === PROTOCOL_ID;
+      for (const [id, body] of cases) {
+        const headers = new Headers({ "content-type": "text/event-stream" });
+        if (named !== undefined) headers.set(PROTOCOL_HEADER, named);
+        const said = notHomesAnswer(rowOf(id), { body, headers }, { origin: ORIGIN });
+        expect([named, id, said === undefined]).toEqual([named, id, isHome]);
+      }
+    }
+  });
+
   test("a retire's plan passes without a receipt; a retire that ran does not", () => {
     expect(ask("controls.retire", { dryRun: true, steps: [] })).toBeUndefined();
     expect(ask("controls.retire", { dryRun: false, steps: [] })).toBeDefined();
@@ -108,6 +132,10 @@ describe("notHomesAnswer", () => {
     }
     expect(ask("events.fleet", "<html>", "text/html")).toBeDefined();
     expect(ask("events.fleet", {}, "application/json")).toBeDefined();
+    // Home opens a stream with a line of its own, so an empty one is not Home's.
+    for (const body of [undefined, null, {}]) {
+      expect(ask("events.fleet", body, "text/event-stream")).toBeDefined();
+    }
   });
 
   test("what it says names the Home, and where to look only when that shows the command", () => {
@@ -131,6 +159,17 @@ describe("notHomesAnswer", () => {
     // Kept in Home's own history, which a harness's list does not show.
     expect(rowOf("connections.bind").receipt).toBe("workspace");
     expect(said("connections.bind", { origin: ORIGIN, params: { h: HRN } })).toBe(`${undone}.`);
+    // One that was sent to do something, and writes no receipt.
+    expect(said("auth.signOut", { origin: ORIGIN })).toBe(
+      `Home at ${ORIGIN} did not answer as a Home. This may not have been done. Check the address.`,
+    );
+    expect(said("auth.signOut", {})).toBe(
+      "Home on this computer did not answer as a Home. This may not have been done.",
+    );
+    // It holds a receipt, so only that it is not Home's is said.
+    expect(said("connections.bind", { origin: ORIGIN }, { receipt: RECEIPT })).toBe(
+      `Home at ${ORIGIN} did not answer as a Home, so this may not have been done. Check the address.`,
+    );
     expect(said("runs.list", {})).toBe("Home on this computer did not answer as a Home.");
     expect(said("controls.stop", { params: { h: HRN } })).toBe(
       "Home on this computer did not answer as a Home. This may not have been done.",

@@ -14,8 +14,9 @@
  *   `Idempotency-Key`, the one given with `--idempotency-key` or a fresh one, and goes
  *   through the control service's client head (`wireClientControl`), which carries nothing
  *   out on this computer. A read sends no key.
- * - A success counts only when it is one Home gives (`./home-answer`): a command that writes
- *   a receipt exits 0 only when the answer holds one that says it is done or on its way.
+ * - A success counts only when it is one Home gives (`./home-answer`), for a read too: a
+ *   command that writes a receipt exits 0 only when the answer holds one that says it is
+ *   done or on its way.
  * - What Home answers is printed at this module's one exit, with every display control
  *   escaped (`./printable`): its words and the twin it names on a refusal, `Done`,
  *   `Accepted` or `Not done` with the receipt's id, what went wrong, a new run's id, Home's
@@ -184,6 +185,16 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "budget.extend": "it needs the period's revision, which its twin does not carry",
   "project.usage.connect": "its twin names a file on Home's computer",
   "creation.agreement.edit": "it needs the agreement's revision, which its twin does not carry",
+};
+
+/**
+ * What a twin leaves out that the verb is refused without on Home's computer too, by row:
+ * shown after the command there, for the person to fill in.
+ */
+const LOCAL_NEEDS: Readonly<Record<string, string>> = {
+  "work.create": "--title <title>",
+  "work.update": "--title <title>",
+  "people.grants.create": "--slot <slot> --purpose <purpose> --processing <where>",
 };
 
 /**
@@ -774,7 +785,7 @@ export async function runRemoteTwin(
         ...(Object.hasOwn(ON_HOMES_COMPUTER, row.permission)
           ? []
           : [`  try: crewhaus api ${row.id} --server ${origin}`]),
-        `  On Home's computer: ${local}`,
+        `  On Home's computer: ${[local, LOCAL_NEEDS[row.id] ?? []].flat().join(" ")}`,
       ],
       EXIT_FOR_ERROR.unsupported,
     );

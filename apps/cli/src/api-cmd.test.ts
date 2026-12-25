@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FILENAME, openAccess, openDeviceRequests } from "@crewhaus/access-control";
-import { OPERATIONS, PROTOCOL_ID } from "@crewhaus/control-contract";
+import { OPERATIONS, PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { signInFromBootLink } from "../../../packages/hangar-server/src/__test__/browser";
 import { makeFixtureHarness } from "../../../packages/hangar-server/src/fixture";
 import { type TestServer, bootTestServer } from "../../../packages/hangar-server/src/testkit";
@@ -35,6 +35,10 @@ function memorySecrets(): SecretsStore & { readonly kept: Map<string, string> } 
     delete: async (name) => kept.delete(name),
   };
 }
+
+/** An answer as Home gives it: JSON, under Home's protocol header. */
+const homeJson = (body: unknown): Response =>
+  Response.json(body, { headers: { [PROTOCOL_HEADER]: PROTOCOL_ID } });
 
 let t: TestServer;
 let harness: string;
@@ -300,7 +304,7 @@ describe("crewhaus api on this computer: which lock and which socket count", () 
       if (new Headers(init?.headers).get("authorization") === `Bearer ${key}`) {
         seen.push(String(input));
       }
-      return Response.json({ items: [] });
+      return homeJson({ protocol: PROTOCOL_ID, operations: OPERATIONS, items: [] });
     };
     return { seen, fetch: fake as unknown as typeof fetch };
   };
@@ -509,7 +513,7 @@ describe("crewhaus api and the folder's dotenv files", () => {
     const urls: string[] = [];
     const fetchStub = (async (input: string | URL | Request) => {
       urls.push(String(input));
-      return Response.json(
+      return homeJson(
         String(input) === `${FAR}/api/v1`
           ? { protocol: PROTOCOL_ID, signIn: { methods: ["device"] }, operations: OPERATIONS }
           : {},
@@ -588,7 +592,7 @@ describe("crewhaus api prints what Home answered, and exits by it", () => {
   const STOP = ["controls.stop", "--param", `h=${HRN}`];
   const READ = ["runs.list", "--param", `h=${HRN}`];
   const discovery = () =>
-    Response.json({
+    homeJson({
       protocol: PROTOCOL_ID,
       signIn: { methods: ["device"] },
       operations: OPERATIONS,
@@ -633,9 +637,42 @@ describe("crewhaus api prints what Home answered, and exits by it", () => {
       () => new Response("<html>Sign in</html>", { headers: { "content-type": "text/html" } }),
       () => new Response(null, { status: 200 }),
       () => Response.json(null),
+      () => Response.json({ error: "login_required" }),
     ]) {
       await refused(FAR, (await homeAt(FAR, answer)).deps);
     }
+  });
+
+  test("a sign-out, or a receipt, that something else answered exits 54 and says it may not be done", async () => {
+    const undone = `Home at ${FAR} did not answer as a Home. This may not have been done. Check the address.`;
+    const signOut = await homeAt(FAR, () => Response.json({ error: "login_required" }));
+    const out = await runApiCommand(["auth.signOut", "--server", FAR], signOut.deps);
+    expect(out).toEqual({ lines: [undone], exitCode: 54 });
+    const body = { receipt: { id: CMD, state: "succeeded" } };
+    const stop = await homeAt(FAR, () => Response.json(body));
+    const stopped = await runApiCommand([...STOP, "--server", FAR], stop.deps);
+    expect(stopped.exitCode).toBe(54);
+    expect(stopped.lines[0]).toStartWith(`Home at ${FAR} did not answer as a Home, so this may`);
+  });
+
+  test("an address that answers its own JSON to everything exits 54, and is asked for nothing", async () => {
+    const urls: string[] = [];
+    const gateway = (async (input: string | URL | Request) => {
+      urls.push(String(input));
+      return Response.json({ error: "login_required" });
+    }) as unknown as typeof fetch;
+    const deps = { ...(await signedIn(FAR)), fetch: gateway };
+    const message = `Home at ${FAR} did not answer as a Home. Check the address.`;
+    for (const argv of [STOP, READ]) {
+      const text = await runApiCommand([...argv, "--server", FAR], deps);
+      expect(text).toEqual({ lines: [message], exitCode: 54 });
+      const json = await runApiCommand([...argv, "--server", FAR, "--json"], deps);
+      expect(json).toEqual({
+        lines: [JSON.stringify({ error: { code: "unsupported_protocol", message } })],
+        exitCode: 54,
+      });
+    }
+    expect(urls).toEqual(Array(4).fill(`${FAR}/api/v1`));
   });
 
   test("a redirect to a sign-in page exits 54, and the page is not printed", async () => {
@@ -674,7 +711,7 @@ describe("crewhaus api prints what Home answered, and exits by it", () => {
     ] as const;
     for (const [receipt, exit] of cases) {
       const body = { problem: "why", receipt: { id: CMD, ...receipt } };
-      const { deps } = await homeAt(FAR, () => Response.json(body));
+      const { deps } = await homeAt(FAR, () => homeJson(body));
       for (const format of [[], ["--json"]]) {
         const out = await runApiCommand([...STOP, "--server", FAR, ...format], deps);
         expect([receipt, format, out.exitCode]).toEqual([receipt, format, exit]);
@@ -682,32 +719,37 @@ describe("crewhaus api prints what Home answered, and exits by it", () => {
       }
     }
     for (const body of [{}, { receipt: { id: CMD } }]) {
-      const { deps } = await homeAt(FAR, () => Response.json(body));
+      const { deps } = await homeAt(FAR, () => homeJson(body));
       expect((await runApiCommand([...STOP, "--server", FAR], deps)).exitCode).toBe(54);
     }
   });
 
   test("a read that shows a rejected command's receipt exits 0", async () => {
     const receipt = { id: CMD, state: "rejected", outcome: { code: "disabled", message: "Off." } };
-    const { deps } = await homeAt(FAR, () => Response.json({ ...receipt, receipt }));
+    const { deps } = await homeAt(FAR, () => homeJson({ ...receipt, receipt }));
     const argv = ["commands.get", "--param", `cmd=${CMD}`, "--server", FAR];
     expect((await runApiCommand(argv, deps)).exitCode).toBe(0);
   });
 
   test("a stream's events are printed", async () => {
     const events = 'event: run.started\ndata: {"n":1}\n\n';
-    const { deps } = await homeAt(
-      FAR,
-      () =>
-        new Response(events, { headers: { "content-type": "text/event-stream; charset=utf-8" } }),
-    );
-    const out = await runApiCommand(["events.fleet", "--server", FAR], deps);
+    const stream = async (body: string | null) => {
+      const headers = {
+        "content-type": "text/event-stream; charset=utf-8",
+        [PROTOCOL_HEADER]: PROTOCOL_ID,
+      };
+      const { deps } = await homeAt(FAR, () => new Response(body, { headers }));
+      return runApiCommand(["events.fleet", "--server", FAR], deps);
+    };
+    const out = await stream(events);
     expect(out.exitCode).toBe(0);
     expect(JSON.parse(out.lines.join("\n"))).toBe(events);
+    // One with nothing in it is not a stream Home opened.
+    for (const body of [null, "", "null"]) expect((await stream(body)).exitCode).toBe(54);
   });
 
   test("plain http to an address on the network is refused with nothing sent, and sent with --allow-http", async () => {
-    const { urls, deps } = await homeAt(LAN, () => Response.json({ ok: true }));
+    const { urls, deps } = await homeAt(LAN, () => homeJson({ ok: true }));
     const out = await runApiCommand(["home.status", "--server", LAN], deps);
     expect(out.exitCode).toBe(55);
     expect(out.lines.join("\n")).toStartWith(`api: ${LAN} is not encrypted`);

@@ -13,6 +13,7 @@ import {
   type CliTwin,
   EXIT_FOR_ERROR,
   OPERATIONS,
+  PROTOCOL_HEADER,
   PROTOCOL_ID,
   attIdFromDigest,
   mintId,
@@ -93,8 +94,14 @@ type Seen = {
   readonly body: string | undefined;
 };
 
-/** A remote Home as a fetch stub: every request recorded, each answered by `answer`. */
-function fakeHome(answer: (req: Seen) => Response) {
+/**
+ * A remote Home as a fetch stub: every request recorded, each answered by `answer` under
+ * Home's protocol header. With `{}` for the headers it is some other program that answers.
+ */
+function fakeHome(
+  answer: (req: Seen) => Response,
+  headers: Readonly<Record<string, string>> = { [PROTOCOL_HEADER]: PROTOCOL_ID },
+) {
   const seen: Seen[] = [];
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const req: Seen = {
@@ -104,7 +111,9 @@ function fakeHome(answer: (req: Seen) => Response) {
       body: typeof init?.body === "string" ? init.body : undefined,
     };
     seen.push(req);
-    return answer(req);
+    const res = answer(req);
+    for (const [name, value] of Object.entries(headers)) res.headers.set(name, value);
+    return res;
   }) as unknown as typeof globalThis.fetch;
   return { seen, fetch };
 }
@@ -447,6 +456,7 @@ describe("a success that is not Home's", () => {
       }),
     "an empty body": () => new Response(null, { status: 200 }),
     null: () => Response.json(null),
+    "another program's JSON": () => Response.json({ error: "login_required" }),
   };
 
   /** Both formats of one command line, each refused as not a Home's answer. */
@@ -467,7 +477,7 @@ describe("a success that is not Home's", () => {
 
   for (const [name, answer] of Object.entries(answers)) {
     test(`${name} answered 200 exits 54, for a command that writes and for a read`, async () => {
-      const home = { ...(await signedIn(FAKE, TOKEN)), fetch: fakeHome(answer).fetch };
+      const home = { ...(await signedIn(FAKE, TOKEN)), fetch: fakeHome(answer, {}).fetch };
       await refusedAs(
         WRITE,
         FAKE,
@@ -515,6 +525,16 @@ describe("a success that is not Home's", () => {
     } finally {
       await server.stop(true);
     }
+  });
+
+  test("a receipt from something that does not name Home's protocol is not Home's", async () => {
+    const elsewhere = fakeHome(() => Response.json(receiptBody()), {});
+    await refusedAs(
+      WRITE,
+      FAKE,
+      { ...(await signedIn(FAKE, TOKEN)), fetch: elsewhere.fetch },
+      `Home at ${FAKE} did not answer as a Home, so this may not have been done. Check the address${look} ${FAKE}`,
+    );
   });
 
   test("a write answered with no whole receipt exits 54, and the client head hands on none", async () => {
@@ -612,6 +632,34 @@ describe("what is refused before anything is sent", () => {
       expect([argv, out?.exitCode]).toEqual([argv, 54]);
       expect([argv, named.map((m) => m[1])]).toEqual([argv, [...ops]]);
       expect(named.every((m) => m[2] === FAKE)).toBe(true);
+    }
+    expect(fake.seen).toEqual([]);
+  });
+
+  test("the command for Home's computer names what the verb there also needs", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    const wi = mintId("wi");
+    const psn = mintId("psn");
+    for (const [argv, op, needs] of [
+      [["work", "edit", wi, "--expect", "1", "--harness", HRN], "work.update", "--title <title>"],
+      [["work", "add", "--harness", HRN], "work.create", "--title <title>"],
+      [
+        ["people", "grant", psn, "--harness", HRN],
+        "people.grants.create",
+        "--slot <slot> --purpose <purpose> --processing <where>",
+      ],
+    ] as const) {
+      const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+      const local = `crewhaus ${argv.join(" ")}`;
+      expect(out).toEqual({
+        lines: [
+          `${local} has no remote form: ${REMOTE_UNSUPPORTED[op]}.`,
+          `  try: crewhaus api ${op} --server ${FAKE}`,
+          `  On Home's computer: ${local} ${needs}`,
+        ],
+        exitCode: 54,
+      });
     }
     expect(fake.seen).toEqual([]);
   });

@@ -21,10 +21,21 @@
  */
 import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { EXIT_FOR_ERROR, OPERATIONS, type OperationRow } from "@crewhaus/control-contract";
-import { createClient } from "@crewhaus/control-contract/http";
+import {
+  EXIT_FOR_ERROR,
+  OPERATIONS,
+  type OperationRow,
+  PROTOCOL_ID,
+} from "@crewhaus/control-contract";
+import { type CallAnswer, createClient } from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { isReceiptState, notHomesAnswer, receiptExit } from "./home-answer";
+import {
+  type NotHomesAnswer,
+  isReceiptState,
+  notAHome,
+  notHomesAnswer,
+  receiptExit,
+} from "./home-answer";
 import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
 import {
   type CommandFolder,
@@ -292,12 +303,23 @@ export async function runApiCommand(
     ...(transport.token !== undefined ? { token: transport.token } : {}),
     fetch: transport.fetch,
   });
-  const answer = await client.call(op.id, {
-    params: parsed.params,
-    query: parsed.query,
-    ...(body !== undefined ? { body } : {}),
-    ...(file !== undefined ? { file } : {}),
+  const notHomes = (refusal: NotHomesAnswer): ApiResult => ({
+    lines: parsed.json
+      ? [jsonSafe(JSON.stringify({ error: refusal }))]
+      : exitLines([refusal.message], false),
+    exitCode: EXIT_FOR_ERROR[refusal.code],
   });
+  // The table is read first. What answers it without Home's protocol gets no request.
+  const table = await client.discover();
+  if (table.ok && table.protocol !== PROTOCOL_ID) return notHomes(notAHome(origin));
+  const answer: CallAnswer = table.ok
+    ? await client.call(op.id, {
+        params: parsed.params,
+        query: parsed.query,
+        ...(body !== undefined ? { body } : {}),
+        ...(file !== undefined ? { file } : {}),
+      })
+    : table;
   // What Home sent is printed with its display controls escaped: as indented JSON, or one
   // compact line under --json; a refusal's words line by line.
   if (answer.ok) {
@@ -306,14 +328,7 @@ export async function runApiCommand(
       params: parsed.params,
       query: parsed.query,
     });
-    if (refusal !== undefined) {
-      return {
-        lines: parsed.json
-          ? [jsonSafe(JSON.stringify({ error: refusal }))]
-          : exitLines([refusal.message], false),
-        exitCode: EXIT_FOR_ERROR[refusal.code],
-      };
-    }
+    if (refusal !== undefined) return notHomes(refusal);
     const receipt = (answer.body as { readonly receipt?: unknown }).receipt;
     return {
       lines: [parsed.json ? jsonSafe(JSON.stringify(answer.body)) : jsonOut(answer.body)],

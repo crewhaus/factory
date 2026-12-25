@@ -1,13 +1,21 @@
 /**
  * `crewhaus logout [--server <url>]`: end this computer's sign-in to a Home elsewhere.
  * The token is revoked in Home, as its own (a token may always end itself), then deleted
- * here. Offline, it is deleted here and stays valid until it is revoked in Home or ends.
+ * here. It is said to be revoked only when Home answered so (`./home-answer`); offline, or
+ * when something else answers, it is deleted here and stays valid until it is revoked in
+ * Home or ends.
  * The dotenv files of the folder it starts in choose neither which kept sign-ins it reads
  * nor the way a token takes: it stops with what to change, and nothing is sent or deleted.
  */
-import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
-import { createClient } from "@crewhaus/control-contract/http";
+import {
+  type CommandReceipt,
+  EXIT_FOR_ERROR,
+  OPERATIONS,
+  type OperationRow,
+} from "@crewhaus/control-contract";
+import { type CallAnswer, createClient } from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { namesHome, notHomesAnswer } from "./home-answer";
 import {
   type CommandFolder,
   type SecretsStore,
@@ -36,6 +44,22 @@ const USAGE = [
   "usage: crewhaus logout [--server <url>]",
   "  Ends this computer's sign-in to a Home elsewhere: the token is revoked there and deleted here.",
 ];
+
+const REVOKE = "access.tokens.revoke";
+
+/** Whether Home itself says the token no longer works: it revoked it, or takes it no more. */
+function endedByHome(answer: CallAnswer, origin: string): boolean {
+  if (!answer.ok) {
+    return (
+      answer.error.code === "unauthenticated" &&
+      answer.headers !== undefined &&
+      namesHome(answer.headers)
+    );
+  }
+  const row = OPERATIONS.find((op) => op.id === REVOKE) as OperationRow;
+  if (notHomesAnswer(row, answer, { origin }) !== undefined) return false;
+  return (answer.body as { readonly receipt: CommandReceipt }).receipt.state === "succeeded";
+}
 
 export async function runLogoutCommand(
   argv: readonly string[],
@@ -99,12 +123,11 @@ export async function runLogoutCommand(
       fetch: remoteFetch(deps.fetch),
       operations: OPERATIONS,
     });
-    const answer = await client.call("access.tokens.revoke", {
+    const answer = await client.call(REVOKE, {
       params: { crd: kept.credentialRef },
       body: {},
     });
-    // A token Home no longer takes is already as good as revoked.
-    revoked = answer.ok || answer.error.code === "unauthenticated";
+    revoked = endedByHome(answer, origin);
     offline = !answer.ok && answer.status === 0;
   }
   await store.remove(origin);
