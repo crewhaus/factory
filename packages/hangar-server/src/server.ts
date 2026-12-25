@@ -387,7 +387,6 @@ import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { indexedNow } from "./v1/knowledge-index-sweep";
 import { createV1Router, daemonStateOf } from "./v1/router";
-import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
 
@@ -4197,7 +4196,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           return "refused";
         }
       }
-      const marks = marksToInherit({ hangarRoot, now }, harness.id, harness.dir, run.runId);
       const plan = await planRetry({
         harnessDir: harness.dir,
         harness: harness.id,
@@ -4208,7 +4206,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         now: now(),
         home: await recoveryRunHome(entry),
         automatic: true,
-        ...(marks !== undefined ? { marks } : {}),
       });
       if (!plan.ok) {
         // Nothing a later pass would change: the run's one retry is spent, as skipped.

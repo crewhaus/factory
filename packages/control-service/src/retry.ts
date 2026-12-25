@@ -1,4 +1,3 @@
-import type { RunSensitivityMarks } from "@crewhaus/control-records";
 /**
  * Retry a run that ended without finishing its work: the one re-run primitive with
  * `runs.create`'s `from` ({@link planRerun}), plus the run's one retry claim.
@@ -8,8 +7,9 @@ import type { RunSensitivityMarks } from "@crewhaus/control-records";
  * claim starts the new run (its `queued` row carries `attemptOf`), and any later one
  * starts nothing and answers `conflict` naming the attempt already started. A retry
  * queues (`admission: queue`), so a managed daemon that is not running picks it up when
- * it starts.
+ * it starts. The new run carries the marks the plan answers, whichever head asked.
  */
+import type { ModelRead, RunsState } from "./projector";
 import { outcomeOf } from "./refusal";
 import { claimRetry, newestRunState, planRerun } from "./rerun";
 import {
@@ -36,8 +36,8 @@ export type RetryRequest = {
   readonly expect?: string;
   /** A retry Home started on its own (`retry-once`): the new run's trigger kind is `retry`. */
   readonly automatic?: boolean;
-  /** The marks the new run carries from its first row on: the retried run's. */
-  readonly marks?: RunSensitivityMarks;
+  /** The read of the runs model the head already has; without one the ledger is folded. */
+  readonly runs?: ModelRead<RunsState>;
 };
 
 /** What a retry's effect answers: the new run, or the attempt a first retry already started. */
@@ -50,6 +50,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
     harness: req.harness,
     envVars: req.envVars,
     now: req.now,
+    ...(req.runs !== undefined ? { runs: req.runs } : {}),
   });
   if (!planned.ok) return planned;
   const state = newestRunState(planned.rows);
@@ -71,7 +72,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
     admission: "queue",
     attemptOf: req.runId,
     ...(req.automatic === true ? { triggerKind: "retry" as const } : {}),
-    ...(req.marks !== undefined ? { marks: req.marks } : {}),
+    ...(planned.marks !== undefined ? { marks: planned.marks } : {}),
     home: req.home,
   });
   if (!create.ok) return create;

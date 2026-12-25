@@ -8113,31 +8113,25 @@ describe("the release notes name where a run's people mark decides what Home ser
   });
 
   test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
-    const { inheritedMarksOf } = await import("../packages/hangar-server/src/v1/runs");
+    const { inheritedMarksOf } = await import("../packages/control-service/src/rerun");
+    const { runLineageOf } = await import("../packages/control-service/src/projector");
     const { mintRunId } = await import("../packages/control-contract/src/index");
     const source = mintRunId();
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-rerun-")));
-    try {
-      const deps = { hangarRoot: root, now: () => Date.now() };
-      const rows = [
-        { id: source, state: "interrupted" },
-        { id: source, mark: "sensitivity", peopleProjection: [person] },
-        { id: source, state: "queued" },
-      ];
-      expect(
-        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, { rows, whole: true }),
-      ).toEqual({
-        peopleProjection: [person],
-      });
-      expect(
-        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, {
-          rows: [{ id: source, state: "queued" }],
-          whole: true,
-        }),
-      ).toBeUndefined();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const lineage = runLineageOf({
+      state: { runs: {}, executions: {} },
+      freshness: "projection",
+      stale: false,
+    });
+    const from = { harness: "hrn_0000000000000001", runId: source, whole: true };
+    const rows = [
+      { id: source, state: "interrupted" },
+      { id: source, mark: "sensitivity", peopleProjection: [person] },
+      { id: source, state: "queued" },
+    ];
+    expect(inheritedMarksOf({ ...from, rows }, lineage)).toEqual({ peopleProjection: [person] });
+    expect(
+      inheritedMarksOf({ ...from, rows: [{ id: source, state: "queued" }] }, lineage),
+    ).toBeUndefined();
     const bullet = bulletFor("Run again and retry of a run that read a person's").replace(
       /\s+/g,
       " ",
@@ -8179,6 +8173,138 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain(`${RUN_MODEL_MAX.toLocaleString("en-US")} runs`);
     expect(bullet).toContain("stays `internal`");
     expect(bullet).toContain("treated as people-marked");
+  });
+
+  /** A runs fold over rows given in order; `"gap"` is a line that cannot be read. */
+  const foldRuns = async (rows: ReadonlyArray<Record<string, unknown> | "gap">) => {
+    const { RUNS_PROJECTION } = await import("../packages/control-service/src/projector");
+    let state = RUNS_PROJECTION.empty();
+    for (const [off, record] of rows.entries()) {
+      const at = { seg: 1, off };
+      const after = { seg: 1, off: off + 1, tail: "" };
+      state = RUNS_PROJECTION.fold(
+        state,
+        record === "gap"
+          ? { kind: "gap", source: "runs", from: at, to: after, reason: "unreadable", after }
+          : { kind: "line", source: "runs", ...at, record, digest: "", after },
+      );
+    }
+    return { state, freshness: "projection" as const, stale: false };
+  };
+
+  test("a run takes the mark of the runs it came from, and a bullet names the links", async () => {
+    const { runMarksOf } = await import("../packages/control-service/src/projector");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const [a, b, c, later] = [mintRunId(), mintRunId(), mintRunId(), mintRunId()];
+    const at = "2026-11-20T00:00:00.000Z";
+    const marks = runMarksOf(
+      await foldRuns([
+        { id: a, state: "failed", at },
+        { id: b, state: "queued", at, attemptOf: a },
+        { id: c, state: "running", at, parent: b },
+        { id: b, at, mark: "sensitivity", peopleProjection: [person] },
+        { id: later, state: "running", at, continues: a },
+      ]),
+    );
+    expect([a, b, c, later].map(marks)).toEqual(["internal", "people", "people", "internal"]);
+    const bullet = bulletFor("A run started from a people-marked run").replace(/\s+/g, " ");
+    for (const word of ["`parent`", "`attemptOf`", "`continues`", "share a mark"]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("the command line's re-runs carry the source's mark, and a bullet names both verbs", async () => {
+    const { append, controlPaths, runsLedger } = await import(
+      "../packages/control-records/src/index"
+    );
+    const { planRerun } = await import("../packages/control-service/src/rerun");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-rerun-")));
+    try {
+      const [marked, plain] = [mintRunId(), mintRunId()];
+      const at = "2026-11-20T00:00:00.000Z";
+      const inputs = join(dir, controlPaths(dir).inputsDir);
+      mkdirSync(inputs, { recursive: true });
+      for (const id of [marked, plain]) {
+        expect(append(runsLedger(dir), { id, state: "failed", at }).ok).toBe(true);
+        writeFileSync(join(inputs, `${id}.txt`), "Brief.");
+      }
+      const mark = { id: marked, at, mark: "sensitivity", peopleProjection: [person] };
+      expect(append(runsLedger(dir), mark).ok).toBe(true);
+      for (const mode of ["create-from", "retry"] as const) {
+        const planned = (id: string) => {
+          const plan = planRerun(dir, id, {
+            mode,
+            harness: "hrn_0000000000000001",
+            envVars: {},
+            now: Date.parse(at),
+          });
+          return plan.ok ? plan.marks : plan.refusal;
+        };
+        expect([mode, planned(marked), planned(plain)]).toEqual([
+          mode,
+          { peopleProjection: [person] },
+          undefined,
+        ]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // A paused graph's resume: from the run its pause names, and from a pause that names none.
+    const { continuedRunOf } = await import("../packages/control-service/src/rerun");
+    const graph = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-resume-")));
+    try {
+      const [paused, next] = [mintRunId(), mintRunId()];
+      const at = "2026-11-20T00:00:00.000Z";
+      const row = { id: paused, state: "waiting-for-approval", at, peopleProjection: [person] };
+      expect(append(runsLedger(graph), row).ok).toBe(true);
+      const from = (run?: string) =>
+        continuedRunOf(graph, {
+          harness: "hrn_0000000000000001",
+          runId: next,
+          saved: run === undefined ? {} : { run },
+          now: Date.parse(at),
+        });
+      expect(from(paused)).toEqual({ continues: paused, marks: { peopleProjection: [person] } });
+      expect(from()).toEqual({
+        marks: { peopleProjection: [`hrn_0000000000000001/run/${next}`] },
+      });
+    } finally {
+      rmSync(graph, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("carry the source run's people mark").replace(/\s+/g, " ");
+    expect(bullet).toContain("`crewhaus runs resume`");
+    expect(bullet).toContain("the pause names no run");
+    expect(bullet).toContain("`crewhaus runs create --from`");
+    expect(bullet).toContain("`crewhaus runs retry`");
+  });
+
+  test("an unreadable run-ledger line withholds the runs up to it where people records are held, and a bullet says so", async () => {
+    const { RUN_GAP_SKEW_MS, runMarksOf } = await import(
+      "../packages/control-service/src/projector"
+    );
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const t0 = Date.parse("2026-11-20T00:00:00.000Z");
+    const after = t0 + 20 + RUN_GAP_SKEW_MS;
+    const [before, later] = [mintRunId({ now: t0 }), mintRunId({ now: after })];
+    const read = await foldRuns([
+      { id: before, state: "running", at: new Date(t0).toISOString() },
+      "gap",
+      { id: before, state: "failed", at: new Date(t0 + 10).toISOString() },
+      { id: later, state: "queued", at: new Date(after).toISOString() },
+    ]);
+    const held = runMarksOf(read, { peopleHeld: true });
+    expect([held(before), held(later)]).toEqual([undefined, "internal"]);
+    const none = runMarksOf(read, { peopleHeld: false });
+    expect([none(before), none(later)]).toEqual(["internal", "internal"]);
+    // While the ledger ends in the line, every run.
+    expect(runMarksOf({ ...read, torn: true }, { peopleHeld: true })(later)).toBeUndefined();
+    const bullet = bulletFor("runs recorded up to an unreadable").replace(/\s+/g, " ");
+    expect(bullet).toContain("On a harness that uses profiles");
+    expect(bullet).toContain("is withheld from every caller");
+    expect(bullet).toContain("within half a minute of it");
+    expect(bullet).toContain("While the ledger ends in such a line, that is every run");
+    expect(bullet).toContain("no people records and no marked run");
   });
 });
 
