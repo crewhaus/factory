@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
@@ -155,6 +155,39 @@ describe("one touched rule", () => {
     projected(root, S2, OTHER_GRANT);
     expect(readTouchedSessions(root).sessions).toEqual([S1, S2]);
     expect(readTouchedSessions(root, { grants: [OTHER_GRANT] }).sessions).toEqual([S2]);
+  });
+
+  test("a line that runs over many chunks is read back whole, and each of its pieces copied once", () => {
+    const root = tempDir();
+    peopleDir(root);
+    projected(root, S1);
+    const file = join(root, ".crewhaus", "sessions", `${S2}.jsonl`);
+    const long = 9 * 1024 * 1024 + 7;
+    const of = (grant: string): string =>
+      JSON.stringify({ kind: "people_projected", payload: { grant, note: "n".repeat(long) } });
+    // The first line ends inside a chunk, and the last one has no newline yet.
+    writeFileSync(file, `${of(GRANT)}\n${of(OTHER_GRANT)}`);
+    const joined: number[] = [];
+    const concat = Buffer.concat.bind(Buffer);
+    const spied = spyOn(Buffer, "concat").mockImplementation(((
+      parts: readonly Uint8Array[],
+      total?: number,
+    ) => {
+      const out = concat(parts, total);
+      joined.push(out.length);
+      return out;
+    }) as typeof Buffer.concat);
+    try {
+      expect(readTouchedSessions(root, { grants: [OTHER_GRANT] })).toMatchObject({
+        sessions: [S2],
+        unread: 0,
+        truncated: false,
+      });
+    } finally {
+      spied.mockRestore();
+    }
+    // Two lines, each put together once in each of the two walks over the log.
+    expect(joined.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(4 * (long + 1024));
   });
 
   test("a harness with no people records reads no log, past the log cap too, and is determined", () => {

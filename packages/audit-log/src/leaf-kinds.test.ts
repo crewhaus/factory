@@ -19,6 +19,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -92,6 +93,42 @@ describe("verify refuses what the writer never makes", () => {
     },
     20_000,
   );
+
+  test("a line far longer than any record is no verdict: verify and read() say it was not read", async () => {
+    await seed();
+    truncateSync(join(tmp, `${DAY}.jsonl`), 1024 ** 4);
+    const checked = await verify(tmp).catch((err: unknown) => err);
+    expect(checked).toBeInstanceOf(AuditLogError);
+    expect((checked as Error).message).toMatch(
+      /could not be verified, .*: 2026-05-08\.jsonl has a line of more than \d+ bytes/,
+    );
+    const seen: number[] = [];
+    const drain = async (): Promise<void> => {
+      const log = await openAuditLog({ rootDir: tmp });
+      for await (const record of log.read({ day: DAY })) seen.push(record.seq);
+    };
+    await expect(drain()).rejects.toThrow(AuditLogError);
+    expect(seen).toEqual([0, 1, 2]);
+  });
+
+  test.skipIf(process.platform === "win32")("no verdict leaves a file open", async () => {
+    await seed();
+    const file = join(tmp, `${DAY}.jsonl`);
+    const good = readFileSync(file, "utf8");
+    const open = () => readdirSync("/dev/fd").length;
+    const before = open();
+    const lines = good.trimEnd().split("\n");
+    for (const broken of [
+      good,
+      `${good}not json\n`,
+      lines.slice(1).join("\n"),
+      good.replace('"i":1', '"i":7'),
+    ]) {
+      writeFileSync(file, broken);
+      expect((await verify(tmp)).ok).toBe(broken === good);
+    }
+    expect(open()).toBe(before);
+  });
 
   test("an untouched chain still verifies, with the anchor checked", async () => {
     await seed();

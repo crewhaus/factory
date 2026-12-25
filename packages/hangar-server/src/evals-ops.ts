@@ -47,7 +47,7 @@
  * coverage artifacts are read from their out-dirs with the same caps and
  * containment checks as every other reader here.
  */
-import { appendFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SESSION_ID_RE as SESSION_ID_SHAPE } from "@crewhaus/control-contract";
 import { createFileBackedRegistry } from "@crewhaus/dataset-registry";
@@ -55,6 +55,7 @@ import {
   type RunIndexEntry,
   breakBoundaries,
   buildTrends,
+  runsById,
   segmentSeries,
 } from "@crewhaus/eval-report";
 import { buildFeedbackRecord } from "@crewhaus/feedback-distill";
@@ -74,7 +75,13 @@ import {
 } from "./eval-inputs";
 import { isOptRunId } from "./evals";
 import { HttpError } from "./http";
-import { readJsonlCapped, readTextCapped } from "./jsonl";
+import {
+  appendJsonLine,
+  makeLogFolder,
+  readJsonlCapped,
+  readTextCapped,
+  requireAppendable,
+} from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { jobArg, requireString } from "./m3";
 import { maskText } from "./mask";
@@ -130,8 +137,11 @@ export function safeContain(ctx: M3Context, segments: readonly string[]): string
  * (`reachableSessionRoot`); false when that folder is unreachable.
  */
 function transcriptPresent(ctx: M3Context, sessionId: string): boolean {
-  if (ctx.harnessDir === null) return false;
-  const reach = reachableSessionRoot(ctx.harnessDir);
+  return ctx.harnessDir !== null && transcriptIn(reachableSessionRoot(ctx.harnessDir), sessionId);
+}
+
+/** The same in a session root that is already known, for a list of many. */
+function transcriptIn(reach: ReturnType<typeof reachableSessionRoot>, sessionId: string): boolean {
   return reach.reachable && isFileAt(resolveContained(reach.root, `${sessionId}.jsonl`));
 }
 
@@ -709,7 +719,7 @@ export const evalSuiteRun: M3Handler = (ctx) => {
  * route and the Quality section's `quality.trends.get` both answer it.
  */
 export function trendSeries(entries: readonly RunIndexEntry[], pinned: ReadonlySet<string>) {
-  const byRun = new Map(entries.map((e) => [e.runId, e]));
+  const byRun = runsById(entries);
   return buildTrends(entries, { pinnedRunIds: pinned }).map((s) => {
     const points = s.points.map((p) => {
       const entry = byRun.get(p.runId);
@@ -730,7 +740,7 @@ export function trendSeries(entries: readonly RunIndexEntry[], pinned: ReadonlyS
     );
     // Cut where the instrument changed; the delta is the last segment's, over
     // the runs in it that measured something.
-    const { segments, boundaries } = segmentSeries(s, entries);
+    const { segments, boundaries } = segmentSeries(s, byRun);
     const lastTrend = segments[segments.length - 1]?.trend ?? null;
     return {
       specName: s.specName,
@@ -1682,8 +1692,13 @@ export const annotateSample: M3Handler = (ctx) => {
     ts: nowIso,
     ...(sessionId !== undefined ? { sessionId } : {}),
   };
-  const runSinkPath = ctx.contain(evalsSegments(runId, sampleId, "annotations.jsonl"));
-  appendJsonl(runSinkPath, runScoped);
+
+  const lines: { readonly sink: string; readonly record: unknown }[] = [
+    {
+      sink: ctx.contain(evalsSegments(runId, sampleId, "annotations.jsonl")),
+      record: runScoped,
+    },
+  ];
 
   // 2) The FeedbackRecord — only when a schema-valid session id exists.
   let feedbackRecord: unknown = null;
@@ -1701,8 +1716,18 @@ export const annotateSample: M3Handler = (ctx) => {
       ...(note !== undefined ? { comment: note } : {}),
       ...(correction !== undefined ? { correction } : {}),
     });
-    appendJsonl(ctx.contain([".crewhaus", "feedback", `${ANNOTATION_SINK}.jsonl`]), feedbackRecord);
+    lines.push({
+      sink: ctx.contain([".crewhaus", "feedback", `${ANNOTATION_SINK}.jsonl`]),
+      record: feedbackRecord,
+    });
   }
+
+  // Each sink is looked at before the first line is added: it is on all of them, or on none.
+  for (const { sink } of lines) {
+    makeLogFolder(sink);
+    requireAppendable(sink);
+  }
+  for (const { sink, record } of lines) appendJsonLine(sink, record);
 
   const transcriptInSessionsRoot = joinable && transcriptPresent(ctx, sessionId);
   return {
@@ -1718,13 +1743,6 @@ export const annotateSample: M3Handler = (ctx) => {
     join: joinResolution(joinable, transcriptInSessionsRoot),
   };
 };
-
-/** Append one JSONL line with owner-only permissions. The two annotation
- *  sinks are append-only ledgers; nothing here ever rewrites a line. */
-function appendJsonl(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(value)}\n`, { mode: 0o600 });
-}
 
 type JoinResolution = {
   readonly state: "resolves" | "recorded-not-joinable" | "no-session-id";
@@ -1772,6 +1790,7 @@ function joinResolution(joinable: boolean, transcriptPresent: boolean): JoinReso
  */
 export const annotations: M3Handler = (ctx) => {
   const rows: Array<Record<string, unknown>> = [];
+  const reach = ctx.harnessDir === null ? undefined : reachableSessionRoot(ctx.harnessDir);
   for (const runId of listNames(safeContain(ctx, evalsSegments()))) {
     if (!isDirAt(safeContain(ctx, evalsSegments(runId)))) continue;
     for (const sampleId of listNames(safeContain(ctx, evalsSegments(runId)))) {
@@ -1782,7 +1801,7 @@ export const annotations: M3Handler = (ctx) => {
         if (row === undefined) continue;
         const sessionId = str(row["sessionId"]);
         const joinable = sessionId !== undefined && SESSION_ID_SHAPE.test(sessionId);
-        const transcriptHere = joinable && transcriptPresent(ctx, sessionId);
+        const transcriptHere = joinable && reach !== undefined && transcriptIn(reach, sessionId);
         rows.push({
           runId,
           sampleId,
@@ -1832,7 +1851,3 @@ export const annotations: M3Handler = (ctx) => {
     },
   };
 };
-
-/** Append one JSONL line, exported so the feedback growers in this area
- *  write their ledgers exactly the way the annotation sinks do. */
-export { appendJsonl };

@@ -22,7 +22,6 @@
  *   - Bundle staleness and durability findings are warn.
  */
 
-import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseSpec, parseSpecIssues } from "@crewhaus/spec";
 import {
@@ -37,6 +36,7 @@ import { type EnvChainFile, envChainItems } from "./env-chain";
 import { type HookDisclosure, hookItems } from "./hooks";
 import { type McpServersSpec, mcpDryRunItems } from "./mcp";
 import { type PortChecker, type PortRequest, checkPortFree, portItems } from "./ports";
+import { type SpecReadProblem, readSpecFile } from "./spec-file";
 import {
   type PreflightEnv,
   type PreflightItem,
@@ -91,18 +91,12 @@ function tolerantParse(specYaml: string): LooseSpec | undefined {
 
 function specAreaItems(
   specYaml: string | undefined,
-  readError: string | undefined,
+  problem: SpecReadProblem | undefined,
   compileWarnings: readonly string[],
 ): PreflightItem[] {
   const items: PreflightItem[] = [];
-  if (readError !== undefined) {
-    items.push({
-      id: "spec.missing",
-      area: "spec",
-      level: "blocking",
-      message: readError,
-      remediation: "run preflight from a harness root containing crewhaus.yaml",
-    });
+  if (problem !== undefined) {
+    items.push({ id: "spec.missing", area: "spec", level: "blocking", ...problem });
   } else if (specYaml !== undefined) {
     const issues = parseSpecIssues(specYaml);
     issues.forEach((issue, i) => {
@@ -158,31 +152,31 @@ function collectPortRequests(
  * Run every preflight area and assemble the typed report. Pure with
  * respect to the environment (only the injected `env` is consulted); the
  * filesystem is touched only to read `crewhaus.yaml` (when `specYaml` is
- * not supplied, and only when it is a regular file), to resolve the harness directory and to stat the bundle
- * (both when `harnessDir` is supplied),
- * and the network is never touched — every check is the offline
+ * not supplied, and only when it is a regular file of at most
+ * `PREFLIGHT_SPEC_MAX_BYTES`; the read never waits, and anything else is the
+ * blocking `spec.missing` item saying which, with no content parsed), to
+ * resolve the harness directory and to stat the bundle (both when `harnessDir`
+ * is supplied), and the network is never touched — every check is the offline
  * counterpart of its live cousin.
  */
 export async function runPreflight(opts: RunPreflightOptions): Promise<PreflightReport> {
   let specYaml = opts.specYaml;
-  let readError: string | undefined;
+  let problem: SpecReadProblem | undefined;
   if (specYaml === undefined && opts.harnessDir !== undefined) {
-    const specPath = join(opts.harnessDir, "crewhaus.yaml");
-    try {
-      // Only a regular file is read: a named pipe or a device there is never opened.
-      if (!statSync(specPath).isFile()) throw new Error("not a regular file");
-      specYaml = readFileSync(specPath, "utf8");
-    } catch {
-      readError = `crewhaus.yaml not found or unreadable at ${specPath}`;
-    }
+    const read = readSpecFile(join(opts.harnessDir, "crewhaus.yaml"));
+    if (read.ok) specYaml = read.text;
+    else problem = read.problem;
   } else if (specYaml === undefined) {
-    readError = "no spec supplied — pass specYaml or harnessDir";
+    problem = {
+      message: "no spec supplied — pass specYaml or harnessDir",
+      remediation: "run preflight from a harness root containing crewhaus.yaml",
+    };
   }
 
   const items: PreflightItem[] = [];
 
   // spec
-  items.push(...specAreaItems(specYaml, readError, opts.compileWarnings ?? []));
+  items.push(...specAreaItems(specYaml, problem, opts.compileWarnings ?? []));
 
   const spec = specYaml !== undefined ? tolerantParse(specYaml) : undefined;
 

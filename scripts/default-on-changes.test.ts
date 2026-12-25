@@ -42,6 +42,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -52,6 +53,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -121,6 +123,7 @@ import {
   FEDERATION_VERSION,
   encodeFederationEnvelope,
 } from "../packages/federation-protocol/src/index";
+import { readReviewQueue } from "../packages/feedback-distill/src/index";
 import {
   CONTROL_ROUTES,
   CONTROL_RUN_DIR,
@@ -142,6 +145,7 @@ import {
 } from "../packages/gateway-server/src/managed-runs";
 import { groupPlan } from "../packages/hangar-server/src/group-ops";
 import { exclusionFor, isIdentityPath } from "../packages/hangar-server/src/inspect";
+import { ARMS_MAX_BYTES } from "../packages/hangar-server/src/models";
 import { gateOnboarding } from "../packages/hangar-server/src/onboarding";
 import {
   absolutePathEnv,
@@ -153,7 +157,12 @@ import { createTestProcessOps } from "../packages/hangar-server/src/testkit";
 import { openHangarRegistry } from "../packages/harness-registry/src/index";
 import {
   BUILD_NOT_ACTIVE_MESSAGE,
+  ENV_FILE_MAX_BYTES,
+  EnvWriteError,
   LOADER_ENV_KEYS,
+  RUN_EVENTS_REPLAY_MAX_BYTES,
+  SHARED_ENV_BYTES_MAX,
+  SHARED_ENV_FILES_MAX,
   SPEC_NOT_ACTIVE_MESSAGE,
   TERMINAL_EXIT_CODES,
   buildSpawnEnv,
@@ -162,6 +171,7 @@ import {
   evaluateGate,
   loadEnvChain,
   resolveBundle,
+  upsertEnvVar,
   verifyActiveBuild,
 } from "../packages/harness-supervisor/src/index";
 import { writeSupervisionRecord } from "../packages/harness-supervisor/src/runfiles";
@@ -189,7 +199,13 @@ import {
   loadSettingsRules,
   narrowPatternFor,
 } from "../packages/permission-engine/src/index";
-import { buildReport, runPreflight, workspaceItems } from "../packages/preflight/src/index";
+import {
+  PREFLIGHT_SPEC_MAX_BYTES,
+  buildReport,
+  runPreflight,
+  workspaceItems,
+} from "../packages/preflight/src/index";
+import { openScoreboard } from "../packages/routing-store/src/index";
 import { createRunContext, tagContent } from "../packages/run-context/src/index";
 import { requiredClassFor } from "../packages/runtime-core/src/decision-binding";
 import {
@@ -233,6 +249,12 @@ import { harnessRegister } from "../packages/tool-fleet/src/index";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { routeControl } from "../packages/tool-routing/src/index";
+import { openForReadFd } from "../packages/tool-safety/src/fs/read";
+import {
+  LINE_MAX_BYTES,
+  LOG_MAX_BYTES,
+  RECORD_MAX_BYTES,
+} from "../packages/tool-safety/src/streams/regular-file";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -5915,7 +5937,7 @@ describe("the release notes name what the run pump's lease changes for every har
       join(ROOT, "packages/harness-supervisor/src/runfiles.ts"),
       "utf8",
     );
-    expect(runfiles).toContain("!recordPruned(harnessDir, evict, now())");
+    expect(runfiles).toContain("!recordPruned(harnessDir, [...evict], now())");
     const bullet = bulletFor("One manager writes a run's events at a time.");
     expect(bullet).not.toBe("");
     for (const word of ["lease", "`<run>.pump.lock`", "waits", "`ingestedAt`", "pruned.jsonl"]) {
@@ -8270,5 +8292,164 @@ describe("the release notes name what Home reads from Thredz", () => {
     ]) {
       expect(bullet).toContain(named);
     }
+  });
+});
+
+describe("the release notes name which env and spec files are read", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+  const tempHarness = (prefix: string, target: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    writeFileSync(join(dir, "crewhaus.yaml"), `name: demo\ntarget: ${target}\n`);
+    return dir;
+  };
+  const mib = (bytes: number): string => `${bytes / (1024 * 1024)} MiB`;
+
+  test("an env file past the cap is not present and not written to, and a bullet says so", () => {
+    const dir = tempHarness("crewhaus-default-on-env-cap-", "channel");
+    try {
+      const env = join(dir, ".env");
+      writeFileSync(env, "A=1\n");
+      truncateSync(env, ENV_FILE_MAX_BYTES);
+      expect(loadEnvChain(dir, { sharedFiles: [] }).files).toEqual([".env"]);
+      truncateSync(env, ENV_FILE_MAX_BYTES + 1);
+      const chain = loadEnvChain(dir, { sharedFiles: [] });
+      expect([chain.vars, chain.refs.map((r) => r.present)]).toEqual([{}, [false]]);
+      expect(() => upsertEnvVar(env, "B", "2")).toThrow(EnvWriteError);
+      const names = Array.from({ length: SHARED_ENV_FILES_MAX + 1 }, (_, i) => `shared-${i}.env`);
+      for (const name of names) writeFileSync(join(dir, name), "S=1\n");
+      expect(loadEnvChain(dir, { sharedFiles: names }).files).toEqual(names.slice(0, -1));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("An env file is read only when it is a regular file");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain(`at most ${mib(ENV_FILE_MAX_BYTES)}`);
+    expect(bullet).toContain("named pipe");
+    expect(bullet).toContain("say it was not read");
+    expect(bullet).toContain("Home refuses to write to it");
+    expect(bullet).toContain(
+      `the first ${SHARED_ENV_FILES_MAX} entries, holding at most ${mib(SHARED_ENV_BYTES_MAX)} together`,
+    );
+    expect(bullet).toContain("export the values before you start the manager");
+  });
+
+  test("an env file that can't be read leaves every loader setting but PATH out, and a bullet says so", () => {
+    const dir = tempHarness("crewhaus-default-on-env-unread-", "channel");
+    const managerCwd = tempHarness("crewhaus-default-on-env-manager-", "channel");
+    try {
+      const processEnv = { NODE_OPTIONS: "--x", LD_PRELOAD: "/x.so", PATH: "/usr/bin", KEPT: "1" };
+      const spawn = () =>
+        buildSpawnEnv({ harnessRoot: dir, managerCwd, processEnv, platform: "linux" });
+      expect(spawn().dropped).toEqual([]);
+      mkdirSync(join(managerCwd, ".env"));
+      expect([...spawn().dropped].sort()).toEqual(["LD_PRELOAD", "NODE_OPTIONS"]);
+      expect(spawn().env).toMatchObject({ PATH: "/usr/bin", KEPT: "1" });
+    } finally {
+      for (const d of [dir, managerCwd]) rmSync(d, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("While an env file can't be read");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("every loader setting except `PATH`");
+    expect(bullet).toContain("the directory the manager was started in");
+    expect(bullet).toContain("`NODE_OPTIONS`");
+    expect(bullet).toContain("`LD_PRELOAD`");
+    expect(bullet).toContain("A directory named `.env`");
+  });
+
+  test("preflight parses nothing of a spec past its cap, and a bullet says so", async () => {
+    const dir = tempHarness("crewhaus-default-on-spec-cap-", "cli");
+    try {
+      truncateSync(join(dir, "crewhaus.yaml"), PREFLIGHT_SPEC_MAX_BYTES + 1);
+      const report = await runPreflight({ harnessDir: dir, env: {} });
+      const ofSpec = report.items.filter((item) => item.id.startsWith("spec."));
+      expect(ofSpec.map((item) => [item.id, item.level])).toEqual([["spec.missing", "blocking"]]);
+      expect(ofSpec[0]?.message).toContain(mib(PREFLIGHT_SPEC_MAX_BYTES));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("Preflight reads `crewhaus.yaml` only when it is a regular file");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain(`at most ${mib(PREFLIGHT_SPEC_MAX_BYTES)}`);
+    expect(bullet).toContain("in Home and in the CLI");
+    expect(bullet).toContain("`spec.missing`");
+  });
+
+  test("a harness's record past its limit is not read, a save that can't be noted is not made, and a bullet says so", async () => {
+    const dir = tempHarness("crewhaus-default-on-records-", "cli");
+    try {
+      const settings = join(dir, ".crewhaus", "settings.json");
+      const arms = join(dir, ".crewhaus", "routing", "arms.jsonl");
+      const queue = join(dir, ".crewhaus", "review", "queue.jsonl");
+      const sessions = join(dir, ".crewhaus", "sessions");
+      const approvals = join(sessions, "approvals.jsonl");
+      for (const path of [settings, arms, queue, approvals]) {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, path === settings ? "{}" : "");
+      }
+      expect(loadSettingsRules(dir)).toEqual([]);
+      truncateSync(settings, RECORD_MAX_BYTES + 1);
+      expect(() => loadSettingsRules(dir)).toThrow("cannot read settings file");
+      // Sized, never written: past the limit, no byte of them is read.
+      truncateSync(arms, ARMS_MAX_BYTES + 1);
+      truncateSync(queue, LOG_MAX_BYTES + 1);
+      const open = () => openScoreboard(join(dir, ".crewhaus"), { maxBytes: ARMS_MAX_BYTES });
+      expect(open).toThrow("larger than is read here");
+      expect(() => readReviewQueue(dir)).toThrow("larger than is read here");
+      expect(foldReadOnly(sessions).state).toBe("read");
+      truncateSync(approvals, LOG_MAX_BYTES + 1);
+      expect(foldReadOnly(sessions)).toMatchObject({ state: "unreadable", records: [] });
+
+      const spec = join(dir, "crewhaus.yaml");
+      const saved =
+        "name: demo\ntarget: cli\nagent:\n  model: claude-opus-5\n  instructions: Help.\n";
+      writeFileSync(spec, saved);
+      mkdirSync(join(dir, ".crewhaus", "run", "spec", "commits.jsonl"), { recursive: true });
+      const save = await commitSpec(
+        { specPath: spec },
+        { kind: "text", text: `${saved}# noted\n` },
+        { expectedRev: specRev(saved), writer: "home.spec", actor: { kind: "person" } },
+      );
+      expect(save).toMatchObject({ ok: false, code: "unwritable" });
+      expect(readFileSync(spec, "utf8")).toBe(saved);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor(
+      "Home reads and writes a harness's records only when they are regular files",
+    );
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("never waits for one");
+    expect(bullet).toContain("counts as not there or is named as unreadable");
+    expect(bullet).toContain(`the newest ${mib(RUN_EVENTS_REPLAY_MAX_BYTES)} of a run's events`);
+    expect(bullet).toContain("named pipe");
+    expect(bullet).toContain(`a routing scoreboard of up to ${mib(ARMS_MAX_BYTES)}`);
+    expect(bullet).toContain(`a line at a time, each line up to ${mib(LINE_MAX_BYTES)}`);
+    expect(bullet).toContain(
+      "such as a spec save, a review verdict or the start of its daemon, is refused",
+    );
+    expect(bullet).toContain(`a file of run records past ${mib(LOG_MAX_BYTES)} is not read`);
+  });
+
+  test("a file is opened for a tool only with a limit or in parts, and a bullet says so", () => {
+    const dir = tempHarness("crewhaus-default-on-open-", "cli");
+    try {
+      writeFileSync(join(dir, "notes.txt"), "four");
+      const open = (maxBytes: number | "in-parts") => {
+        const opened = openForReadFd(dir, "notes.txt", { maxBytes });
+        if (opened.ok) closeSync(opened.fd);
+        return opened.ok ? "open" : opened.code;
+      };
+      expect([open(3), open(4), open("in-parts")]).toEqual(["too-large", "open", "open"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("A tool of your own that calls `openForReadFd`");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("has to pass `maxBytes`");
+    expect(bullet).toContain('`"in-parts"`');
   });
 });

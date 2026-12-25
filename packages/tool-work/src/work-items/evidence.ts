@@ -285,7 +285,10 @@ function readLogLine(
   n: number,
   budget: Budget,
 ): Readonly<Record<string, unknown>> | undefined {
-  const opened = openForReadFd(sessionRoot, `${sid}.jsonl`, { followLeafSymlink: false });
+  const opened = openForReadFd(sessionRoot, `${sid}.jsonl`, {
+    maxBytes: "in-parts",
+    followLeafSymlink: false,
+  });
   if (!opened.ok) return undefined;
   try {
     const buf = Buffer.allocUnsafe(CHUNK);

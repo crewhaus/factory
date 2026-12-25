@@ -16,9 +16,18 @@
  *     reported honestly rather than faked.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { _setRegularFileHooksForTest } from "@crewhaus/tool-safety/regular-file";
 import { Glob } from "bun";
 import { runCorpusEval } from "./__test__/eval-corpus";
 import { evalArgv } from "./eval-inputs";
@@ -919,6 +928,8 @@ describe("F-7 — the annotation → distill join", () => {
     writeJson(dir, [".crewhaus", "evals", "run_000000000000aa01", "s1", "meta.json"], {
       latencyMs: 5,
     });
+    // It writes no feedback record, so where the feedback folder leads is no matter.
+    symlinkSync(tmpdir(), `${dir}/.crewhaus/feedback`);
     const id = await register(t, dir);
     const res = await t.api(`/api/h/${id}/evals/run_000000000000aa01/s1/annotate`, {
       method: "POST",
@@ -941,6 +952,37 @@ describe("F-7 — the annotation → distill join", () => {
     expect(rows[0]?.verdict).toBe("fail");
     // The console says so out loud rather than showing an empty pipeline.
     expect(String(listed.body["note"])).toContain("cannot reach distill");
+  });
+
+  test("the list reads the env files once, however many annotations it shows", async () => {
+    const t = boot();
+    const dir = labHarness(t);
+    writeFileSync(join(dir, ".env"), "PLACE=here\n");
+    const id = await register(t, dir);
+    const log = join(dir, ".crewhaus", "evals", "run_000000000000aa01", "s1", "annotations.jsonl");
+    const opensWith = async (n: number): Promise<number> => {
+      const row = (i: number) => ({
+        verdict: "fail",
+        sessionId: `sess_${`${i}`.padStart(16, "0")}`,
+      });
+      writeFileSync(
+        log,
+        Array.from({ length: n }, (_, i) => `${JSON.stringify(row(i))}\n`).join(""),
+      );
+      let opens = 0;
+      _setRegularFileHooksForTest({
+        beforeOpen: (path) => {
+          if (path.endsWith(`${sep}.env`)) opens += 1;
+        },
+      });
+      const { body } = await t.api(`/api/h/${id}/evals/annotations`);
+      _setRegularFileHooksForTest({});
+      expect((body["annotations"] as unknown[]).length).toBe(n);
+      return opens;
+    };
+    const forOne = await opensWith(1);
+    expect(forOne).toBeGreaterThan(0);
+    expect(await opensWith(20)).toBe(forOne);
   });
 
   test("writes a real FeedbackRecord when the sample recorded a session id", async () => {

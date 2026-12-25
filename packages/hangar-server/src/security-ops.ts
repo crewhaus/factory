@@ -48,22 +48,22 @@
  * projects from the durable `permission_justification_evaluated` record and
  * the spec's own permission rules.
  */
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type AuditRecord, recomputeRecordHash, verify } from "@crewhaus/audit-log";
+import {
+  AuditLogError,
+  type AuditRecord,
+  type VerifyResult,
+  recomputeRecordHash,
+  verify,
+} from "@crewhaus/audit-log";
 import { loadRetentionConfig } from "@crewhaus/data-retention-engine";
-import { MAX_JSONL_LINES, SAFE_SEGMENT_RE } from "./constants";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
+import { readRegularFile, writeRegularFile } from "@crewhaus/tool-safety/regular-file";
+import { MAX_JSONL_BYTES, MAX_JSONL_LINES, SAFE_SEGMENT_RE } from "./constants";
 import { containProbe, harnessDirOf, m3Base, readHarnessSpec } from "./creds-ops";
 import { HttpError } from "./http";
-import { readJsonlCapped } from "./jsonl";
+import { appendJsonLine, makeLogFolder, readJsonCapped, readJsonlCapped } from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { isDryRun, jobArg, requirePermission, requireString, requireTypedConfirm } from "./m3";
 import { maskDeep, maskText } from "./mask";
@@ -254,7 +254,14 @@ export const auditVerify: M3Handler = async (ctx) => {
       limitations: [],
     };
   }
-  const result = await verify(root);
+  let result: VerifyResult;
+  try {
+    result = await verify(root);
+  } catch (err) {
+    // A file that can't be read to its end: no verdict, and never a broken chain.
+    if (!(err instanceof AuditLogError)) throw err;
+    throw new HttpError(409, maskText(err.message));
+  }
   if (!result.ok) {
     return {
       ok: false,
@@ -412,8 +419,8 @@ export const egressReview: M3Handler = (ctx) => {
  *  on first write. Append-only by construction: nothing here rewrites a
  *  line, so a torn write costs one record and never the ledger. */
 function appendJsonl(path: string, record: unknown): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  makeLogFolder(path, 0o700);
+  appendJsonLine(path, record);
 }
 
 // ---------------------------------------------------------------------------
@@ -423,27 +430,55 @@ function appendJsonl(path: string, record: unknown): void {
 const PII_POLICY = [".crewhaus", "pii-policy.json"] as const;
 
 function readJsonFile(path: string | undefined): unknown {
-  if (path === undefined || !existsSync(path)) return undefined;
+  return path === undefined ? undefined : readJsonCapped(path);
+}
+
+/** The policy file: not there, its value, or there and not one Home can read. */
+type PiiPolicyRead =
+  | { readonly state: "absent" }
+  | { readonly state: "read"; readonly policy: unknown }
+  | { readonly state: "unread"; readonly why: string };
+
+/** Absent is only "no such file": a policy that is there and was not read is never called that. */
+function readPiiPolicy(path: string | undefined): PiiPolicyRead {
+  if (path === undefined) return { state: "unread", why: "it leads out of the harness" };
+  const file = readRegularFile(path, MAX_JSONL_BYTES);
+  if (file.kind === "absent") return { state: "absent" };
+  if (file.kind === "unreadable") {
+    return {
+      state: "unread",
+      why: `it is read only when it is a regular, readable file of at most ${MAX_JSONL_BYTES / (1024 * 1024)} MiB`,
+    };
+  }
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
+    return { state: "read", policy: JSON.parse(file.text) as unknown };
   } catch {
-    return undefined;
+    return { state: "unread", why: "it is not valid JSON" };
   }
 }
+
+/** What to do about a policy that is there and was not read. */
+const PII_REPLACE = "Repair the file or move it away, then apply the policy again.";
+
+const piiUnread = (why: string): string =>
+  `pii-policy.json is there and was not read, so the policy in it is not shown: ${why}`;
 
 /** `GET /api/h/:id/security/pii` — the redactor's policy, as written. */
 export const pii: M3Handler = (ctx) => {
   const dir = harnessDirOf(ctx);
   const spec = readHarnessSpec(dir);
-  const policy = readJsonFile(containProbe(ctx)([...PII_POLICY]));
+  const read = readPiiPolicy(containProbe(ctx)([...PII_POLICY]));
+  const policy = read.state === "read" ? read.policy : undefined;
   const record = asRecord(policy);
   const allow = record?.["allow"];
   return {
     ...m3Base(
       policy !== undefined,
-      policy === undefined
+      read.state === "absent"
         ? "this harness has no pii-policy.json — the redactor is running on its built-in detector set"
-        : null,
+        : read.state === "unread"
+          ? piiUnread(read.why)
+          : null,
       "crewhaus pii tune --write",
     ),
     policy: maskDeep(policy ?? null),
@@ -464,7 +499,8 @@ export const pii: M3Handler = (ctx) => {
  * `dryRun` DEFAULTS TO TRUE and the before/after preview is mandatory: a
  * redaction policy decides what leaves the process, and an operator who did
  * not see the diff did not consent to it. The real write additionally needs
- * the typed harness name.
+ * the typed harness name, and is refused while a policy is there that Home
+ * could not read: its before side cannot be shown.
  */
 export const piiTune: M3Handler = (ctx) => {
   const dir = harnessDirOf(ctx);
@@ -472,7 +508,8 @@ export const piiTune: M3Handler = (ctx) => {
   const proposed = ctx.body["policy"];
   if (asRecord(proposed) === undefined) throw new HttpError(400, 'missing "policy" object');
   const path = ctx.contain([...PII_POLICY]);
-  const current = readJsonFile(path) ?? null;
+  const read = readPiiPolicy(path);
+  const current = read.state === "read" ? read.policy : null;
   const preview = {
     before: maskDeep(current),
     after: maskDeep(proposed),
@@ -484,15 +521,21 @@ export const piiTune: M3Handler = (ctx) => {
       wrote: false,
       preview,
       confirmWith: spec.specName,
-      note: "nothing was written — send dryRun:false with the typed harness name to apply this policy",
+      note:
+        read.state === "unread"
+          ? `nothing was written, and this policy can't be applied yet: ${piiUnread(read.why)}. ${PII_REPLACE}`
+          : "nothing was written — send dryRun:false with the typed harness name to apply this policy",
       deriveVerb: "crewhaus pii tune",
     };
+  }
+  if (read.state === "unread") {
+    throw new HttpError(409, `${piiUnread(read.why)}. ${PII_REPLACE}`);
   }
   requireTypedConfirm(ctx.body, spec.specName);
   // A harness that has never been run has no `.crewhaus/` yet, and a policy
   // write must not 500 on that — the directory IS the store.
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(proposed, null, 2)}\n`, { mode: 0o600 });
+  writeRegularFile(path, `${JSON.stringify(proposed, null, 2)}\n`, { mode: 0o600 });
   return { dryRun: false, wrote: true, preview };
 };
 
@@ -1065,7 +1108,11 @@ export const retention: M3Handler = async (ctx) => {
     // half-understands its policy must not run, and the console must say so
     // rather than render the defaults as if they were configured.
     return {
-      ...m3Base(true, maskText((err as Error).message), "crewhaus retention sweep --dry-run"),
+      ...m3Base(
+        true,
+        maskText(namedFromInside(dir, (err as Error).message)),
+        "crewhaus retention sweep --dry-run",
+      ),
       malformed: true,
       pins: [],
       sessionMaxAgeDays: null,

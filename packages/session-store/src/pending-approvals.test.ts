@@ -5,16 +5,18 @@
  * input hash both runtime-core and the approval verbs derive.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RuntimeError } from "@crewhaus/errors";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import {
   DEFAULT_APPROVALS_FILENAME,
   DEFAULT_ROOT_DIR,
   type PendingApproval,
   createPendingApprovalStore,
   evictExpiredApprovals,
+  foldReadOnly,
   generateApprovalId,
   hashApprovalInput,
 } from "./index";
@@ -309,6 +311,42 @@ describe("#383 — standing (always) grants", () => {
     const again = await store.list();
     expect(again[0]?.always).toBe(true);
   });
+});
+
+describe("an approvals file past the size that is read of it", () => {
+  const TOLD = "is larger than the 256 MiB that are read of it";
+
+  /** A store with one parked approval, whose file holds nothing more up to `size` bytes. */
+  async function grownTo(size: number) {
+    const store = createPendingApprovalStore({ rootDir: root });
+    const parked = pending();
+    await store.persist(parked);
+    const file = join(root, DEFAULT_APPROVALS_FILENAME);
+    truncateSync(file, size);
+    return { store, parked, file };
+  }
+
+  test("nothing is answered or decided from it, and it is left as it is", async () => {
+    const { store, parked, file } = await grownTo(2 ** 40);
+    expect(foldReadOnly(root)).toMatchObject({
+      state: "unreadable",
+      records: [],
+      reason: `${file} ${TOLD}`,
+    });
+    await expect(store.list()).rejects.toThrow(TOLD);
+    await expect(store.get(parked.toolName, parked.inputHash)).rejects.toThrow(TOLD);
+    await expect(store.resolve(parked.id, "grant", "max")).rejects.toThrow(TOLD);
+    await expect(store.persist(pending())).rejects.toThrow(TOLD);
+    await expect(evictExpiredApprovals({ rootDir: root })).rejects.toThrow(TOLD);
+    expect(statSync(file).size).toBe(2 ** 40);
+  });
+
+  test("a file at the limit is read, and one byte more is not", async () => {
+    const { parked, file } = await grownTo(LOG_MAX_BYTES);
+    expect(foldReadOnly(root).records.map((record) => record.id)).toEqual([parked.id]);
+    truncateSync(file, LOG_MAX_BYTES + 1);
+    expect(foldReadOnly(root).state).toBe("unreadable");
+  }, 20_000); // reads a whole file of the largest size
 });
 
 describe("the store names its session root", () => {

@@ -110,6 +110,7 @@ import { currentRequestAccess } from "./access";
 import { MAX_TEXT_BYTES } from "./constants";
 import { realOr, realThroughLinks } from "./harness-paths";
 import { HttpError } from "./http";
+import { READ_FLAGS } from "./jsonl";
 import { replacePrivateKeyBlocks } from "./linear-mask";
 import type { M3Context, M3Handler } from "./m3";
 import { requirePermission, requireTypedConfirm } from "./m3";
@@ -603,7 +604,7 @@ const NOTHING_OPEN: OpenedHandle = { read: NOTHING_READ, close: () => undefined 
 function readOpened(path: string): OpenedHandle {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    fd = openSync(path, READ_FLAGS);
   } catch {
     return NOTHING_OPEN;
   }

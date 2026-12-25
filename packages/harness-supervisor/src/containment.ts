@@ -20,7 +20,7 @@
  * second copy of realpath containment is how two readers drift apart.
  */
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 /** One decoded path segment that may safely be joined onto a directory:
  *  non-empty, no separators, no NUL, not `.`/`..`. */
@@ -95,4 +95,15 @@ export function resolveInside(rootDir: string, segments: readonly string[]): str
     if (!isSafePathSegment(s)) return undefined;
   }
   return resolveContained(rootDir, segments.join("/"));
+}
+
+/**
+ * `text`, with every file of `rootDir` named by its path inside it. For an error a page
+ * shows: it says which file, not where on this computer the harness is.
+ */
+export function namedFromInside(rootDir: string, text: string): string {
+  const root = resolve(rootDir);
+  // The longer first: the one may end in the other (`/private/var/…`, `/var/…`).
+  const roots = [root, realOf(root) ?? root].sort((a, b) => b.length - a.length);
+  return roots.reduce((named, dir) => named.replaceAll(`${dir}${sep}`, () => ""), text);
 }

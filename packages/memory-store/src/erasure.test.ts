@@ -10,13 +10,14 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
 import { _setPurgeSeamsForTest, purge, purgeWhere } from "./erasure";
-import { _setCompactSeamsForTest, createMemoryStore } from "./index";
+import { MEMORY_FILE_MAX_BYTES, _setCompactSeamsForTest, createMemoryStore } from "./index";
 
 let root: string;
 beforeEach(() => {
@@ -67,6 +68,15 @@ function snapshot(dir = root): string[] {
 }
 
 describe("purge", () => {
+  test("a memory file larger than is read of it is left as it is, and the refusal says so", async () => {
+    const fact = await store().remember("a fact");
+    const file = join(root, `${SPEC}.jsonl`);
+    truncateSync(file, MEMORY_FILE_MAX_BYTES + 1);
+    const erased = purge(at(), [fact.id], grantFor([fact.id]));
+    await expect(erased).rejects.toThrow("so it was not read");
+    expect(lstatSync(file).size).toBe(MEMORY_FILE_MAX_BYTES + 1);
+  });
+
   test("removes the fact, its chain, its tombstones and its marks, live and archived, and nothing else", async () => {
     const s = store();
     const keep = await s.remember("refunds over 500 need a manager", ["billing"]);
