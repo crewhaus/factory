@@ -295,6 +295,10 @@ One heuristic for "this name holds a credential": KEY, TOKEN, SECRET, PASSWORD, 
 
 `looksLikePastedSecret(value)` spots a "name" that is really a token (`ghp_…`, `sk_live_…`, `AKIA…`, a long random string).
 
+### `agentChildEnv(env, tool)`
+
+A tool that starts a program the project chooses (a linter, a test suite, a git hook, the agent's own command) passes the finished environment through this, last. The copy it returns has `CREWHAUS_AGENT_TOOL` set to the tool's name and `CREWHAUS_SERVER` set to an empty string, in every spelling `env` already had. `crewhaus` reads the first to refuse what a person decides, and an empty second means it acts on this computer. Both are set rather than removed, because Bun fills a missing name from the `.env` files of the folder a program starts in. It is a marker, not a boundary: a program can change either name for what it starts itself. `scripts/agent-started-programs.test.ts` lists every file in the tool packages that starts a process, and how each one marks it or why it needs no marker.
+
 ### Redaction
 
 - `redactKnownSecrets(text, values)` and `createSecretRedactor(values)` replace each known secret in text. They also catch its URL-encoded, base64, base64url and JSON-escaped spellings (including `\/` for `/`, which PHP's `json_encode` writes) and a trimmed copy.

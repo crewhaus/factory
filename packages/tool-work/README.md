@@ -55,10 +55,11 @@ linked member's Slack message. It must sit at the top level of a run a person st
 Home or Slack, and that run must be outside the proposer's family: its top
 run, the runs it continues, starts again or shares a root or a session with, the runs that
 belong to it, and every sub-agent session any of them started. A run started again counts only
-when the run it repeats passes the same test. The message is read from the session directory
-the runtime writes the proposing run's logs to and keeps that run's file tools from writing (a
-shell is not stopped); when the runtime has not said which directory that is, nothing counts. A
-run's own conversation, a sub-agent's, a tool result, a harness turn, a loop's own seed, a
+when the run it repeats passes the same test. A reply resumed after an approval never counts;
+the message it answers counts from the run that first took it. The message is read from the
+session directory the runtime writes the proposing run's logs to and keeps that run's file
+tools from writing (a shell is not stopped); when the runtime has not said which directory that
+is, nothing counts. A run's own conversation, a sub-agent's, a tool result, a harness turn, a
 runtime notice, a judge's feedback, another loop's seed, a service- or system-started run and a
 work item's own run (its first message is composed by the runtime) never count, and neither
 does a label, a run reference or an adopted item on its own: those are evidence for people to

@@ -667,6 +667,8 @@ async function mintBootPath(
   // Lazily: remote-homes imports this module.
   const { localTransport } = await import("./remote-homes");
   const transport = localTransport(hangarRoot, opts.fetch ?? fetch, {
+    ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
     ...(opts.isPidAlive !== undefined ? { isPidAlive: opts.isPidAlive } : {}),
     ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
     ...(opts.processStartMs !== undefined ? { processStartMs: opts.processStartMs } : {}),

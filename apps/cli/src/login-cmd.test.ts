@@ -11,7 +11,7 @@ import { type TestServer, bootTestServer } from "../../../packages/hangar-server
 import { runApiCommand } from "./api-cmd";
 import { runLoginCommand } from "./login-cmd";
 import { runLogoutCommand } from "./logout-cmd";
-import { type SecretsStore, remoteStore } from "./remote-homes";
+import { type SecretsStore, remoteOriginOf, remoteStore } from "./remote-homes";
 
 function memorySecrets(): SecretsStore {
   const kept = new Map<string, string>();
@@ -101,6 +101,45 @@ describe("crewhaus login", () => {
     expect(out.exitCode).toBe(55);
     expect(calls).toBe(0);
     expect(out.lines.join("\n")).toContain("--allow-http");
+  });
+
+  test("plain http needs no flag only for this computer: localhost or a loopback IP address", async () => {
+    const secrets = memorySecrets();
+    const tried = async (server: string) => {
+      const seen: string[] = [];
+      const out = await runLoginCommand(["--server", server], {
+        env,
+        secrets,
+        fetch: (async (input: string | URL | Request) => {
+          seen.push(String(input));
+          return new Response("{}", { status: 503 });
+        }) as unknown as typeof fetch,
+      });
+      const origin = remoteOriginOf({ server, allowHttp: false, env });
+      return { out, seen, origin };
+    };
+    for (const server of [
+      "http://127.0.0.1.example.test:8080",
+      "http://127.example.test",
+      "http://localhost.example.test",
+    ]) {
+      const { out, seen, origin } = await tried(server);
+      expect(`${server} ${out.exitCode} ${seen.length}`).toBe(`${server} 55 0`);
+      expect(out.lines.join("\n")).toContain("is not encrypted");
+      expect(origin).toMatchObject({ exitCode: 55 });
+      expect("line" in origin ? origin.line : "").toContain("is not encrypted");
+    }
+    for (const server of [
+      "http://127.0.0.1:4200",
+      "http://[::1]:4200",
+      "http://localhost:4200",
+      "http://127.1:4200",
+    ]) {
+      const { out, seen, origin } = await tried(server);
+      expect(out.lines.join("\n")).toContain("did not answer as a Home");
+      expect(seen.length).toBeGreaterThan(0);
+      expect(origin).toEqual({ origin: new URL(server).origin });
+    }
   });
 
   test("a denied sign-in exits 51 and keeps nothing", async () => {

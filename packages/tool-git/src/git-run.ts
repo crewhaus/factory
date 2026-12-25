@@ -33,7 +33,11 @@
  */
 import { statSync } from "node:fs";
 import * as path from "node:path";
-import { redactUrlCredentialsInText, withoutCredentials } from "@crewhaus/tool-safety/env";
+import {
+  agentChildEnv,
+  redactUrlCredentialsInText,
+  withoutCredentials,
+} from "@crewhaus/tool-safety/env";
 import { resolveContained, unresolvedReason } from "@crewhaus/tool-safety/fs";
 import {
   FILTER_PROBE_ARGS,
@@ -335,6 +339,14 @@ export type RunOptions = {
    * entries configure the run. Existing callers leave it unset and run as before.
    */
   readonly isolatedEnv?: { readonly dropNames?: readonly string[] };
+  /**
+   * The agent's tool this git runs for, `Git` when the caller names none. Every
+   * git this runner starts, and so every hook that git runs, carries it in
+   * `CREWHAUS_AGENT_TOOL` with an empty `CREWHAUS_SERVER` (`agentChildEnv`),
+   * whoever asked: a run Home makes through it is marked too. A marker, not a
+   * boundary.
+   */
+  readonly agentTool?: string;
 };
 
 /** The inherited variables an isolated run never passes on: git configuration and askpass. */
@@ -553,13 +565,15 @@ export async function runGit(args: readonly string[], opts: RunOptions): Promise
   // A write keeps the full environment: a commit may sign through an agent,
   // and its hooks are the repository's, approved with the write. An isolated
   // run keeps nothing that could configure git but what the caller pins.
-  const env: Record<string, string | undefined> =
+  const env = agentChildEnv<string | undefined>(
     opts.isolatedEnv !== undefined
       ? withoutCredentials(isolatedInherited(inherited, opts.isolatedEnv.dropNames ?? []), pinned)
           .env
       : readOnly
         ? withoutCredentials(inherited, pinned).env
-        : { ...inherited, ...pinned };
+        : { ...inherited, ...pinned },
+    opts.agentTool ?? "Git",
+  );
 
   let proc: ReturnType<typeof Bun.spawn>;
   try {
@@ -695,6 +709,7 @@ export async function openRepo(
           timeoutMs,
           ...(signal !== undefined ? { signal } : {}),
           ...opts,
+          agentTool: toolName,
           env: { ...indexEnv, ...opts?.env },
           // Only a read loses the repository's filters: a write that skipped
           // a clean filter would store the wrong bytes.
@@ -767,6 +782,7 @@ export async function locateRepository(
       cwd,
       timeoutMs: opts.timeoutMs,
       readOnly: true,
+      agentTool: toolName,
       discoverAboveRoot: true,
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     },
@@ -856,6 +872,7 @@ export async function locateRepository(
         cwd,
         timeoutMs: opts.timeoutMs,
         readOnly: true,
+        agentTool: toolName,
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       },
     );
@@ -884,7 +901,7 @@ export async function probeRepositoryFilters(
   cwd: string,
   opts: { readonly timeoutMs: number; readonly signal?: AbortSignal },
 ): Promise<Resolved<{ configArgs: readonly string[]; neutralised: readonly string[] }>> {
-  const runOpts = { cwd, readOnly: true, ...opts };
+  const runOpts = { cwd, readOnly: true, agentTool: toolName, ...opts };
   let withScope = true;
   let probe = await runGit(FILTER_PROBE_ARGS, runOpts);
   // 129 is git's usage error: a git older than 2.26 has no --show-scope.

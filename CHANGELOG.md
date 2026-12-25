@@ -402,13 +402,20 @@ these on: they reach every harness that uses what each one names.
   exits 34 (time limit), 35 (evaluation), 37 (provability) or 38 (disabled),
   and the exit-code table gains 38 and 39. Recompile a daemon to pick this up.
 
-- **`Bash` and `RunCommand` children carry `CREWHAUS_AGENT_TOOL`.** Every command
-  `Bash` runs and every program `RunCommand`, `RunPipeline`, `Retry` and
-  `ProcessStart` start has `CREWHAUS_AGENT_TOOL` set to the tool's name, whatever
-  the call's `envSet` says, and `crewhaus approvals` refuses to decide, supersede,
-  defer or revoke under it (exit 51). It marks a tool's child; it is not a
-  boundary. `Bash` hands its command the environment as it is when the command
-  starts, so a variable the run set after it started reaches it too.
+- **An agent's tools' children carry `CREWHAUS_AGENT_TOOL`.** The programs these
+  tools start have it set to the tool's name, whatever the call's `envSet` or
+  `forwardEnv` says: `Bash`; `RunCommand`, `RunPipeline`, `Retry` and
+  `ProcessStart`; `RunTests`, `RunBuild`, `Typecheck`, `Lint`, `Format`,
+  `FormatCheck` and `Diagnostics`; the Git tools, hooks included, and `DiffLint`;
+  `WorkspaceCheck` and `WorkspacePublish`, for checks that run on this computer;
+  `ArchiveCreate`, `ArchiveExtract` and `MediaProbe`; `CompileBundle` and
+  `CliVersionPin`. `crewhaus approvals` refuses to decide, supersede, defer or
+  revoke under it (exit 51). The same programs get an empty `CREWHAUS_SERVER`, so
+  a `crewhaus` command in them acts on this computer unless it names a Home with
+  `--server`. It marks a tool's child; it is not a boundary. A test suite that
+  runs `crewhaus approvals` itself passes that command an environment of its own.
+  `Bash` hands its command the environment as it is when the command starts, so a
+  variable the run set after it started reaches it too.
 
 - **A standing allow covers the call it came from, expires, and stops when
   revoked.** `crewhaus approvals grant <id> --always` writes `Tool(<the call's
