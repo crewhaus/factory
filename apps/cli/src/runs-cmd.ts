@@ -24,6 +24,7 @@ import {
 } from "@crewhaus/control-contract";
 import { readPage, runsLedger } from "@crewhaus/control-records";
 import {
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type ControlService,
   type RunHome,
   type RunPlan,
@@ -172,7 +173,11 @@ function optionsOf(deps: RunsDeps): DaemonCommandOptions {
   };
 }
 
-/** What the CLI lends a run command: its own supervisor for one job, and the daemon client. */
+/**
+ * What the CLI lends a run command: its own supervisor for one job, and the daemon client.
+ * A start here waits for no turn: whether whoever asked for the run may still start it is
+ * asked before it begins, and by the supervisor again once its preparation is done.
+ */
 export function cliRunHome(
   opts: DaemonCommandOptions,
   now?: () => number,
@@ -180,8 +185,15 @@ export function cliRunHome(
   return (dir) => {
     const harness = resolveHarness(dir, opts);
     return {
-      startRunJob: async (_harnessDir, apiRun) =>
-        supervisorFor(harness, opts, { enabled: true }, {}, { apiRun }).start(),
+      startRunJob: async (_harnessDir, apiRun, mayStart) =>
+        mayStart()
+          ? supervisorFor(harness, opts, { enabled: true }, {}, { apiRun, mayStart }).start()
+          : {
+              ok: false,
+              reason: "plan-failed",
+              stage: "spawn",
+              error: new Error(API_RUN_NOT_ALLOWED_MESSAGE),
+            },
       controlClient: createControlClient(),
       controlTarget: () => controlTargetFor(harness),
       ...(now !== undefined ? { now } : {}),
@@ -267,6 +279,12 @@ function lineOf(view: Record<string, unknown>): string {
 }
 
 const refusalExit = (code: ErrorCode): number => EXIT_FOR_ERROR[code] ?? 1;
+
+/** Whether a start ended refused because whoever asked for it may not start it. */
+function startForbidden(receipt: { readonly state: string; readonly outcome?: unknown }): boolean {
+  const outcome = receipt.outcome as { readonly code?: unknown } | undefined;
+  return receipt.state === "rejected" && outcome?.code === "forbidden";
+}
 
 /** Run a planned command through the control service; its receipt, or the refusal. */
 async function carryOut<T>(
@@ -605,10 +623,11 @@ async function ledgerCommand(
       };
     }
     const value = done.value;
+    const forbidden = startForbidden(done.receipt);
     if (args.json) {
       return {
         lines: [jsonOut({ run: value?.run ?? { id: runId }, receipt: done.receipt })],
-        exitCode: 0,
+        exitCode: forbidden ? EXIT_FOR_ERROR.forbidden : 0,
       };
     }
     if (done.receipt.state !== "succeeded") {
@@ -617,7 +636,7 @@ async function ledgerCommand(
           `runs create: run ${runId} was not started${value?.problem !== undefined ? `: ${value.problem}` : ""}`,
           `  receipt ${done.receipt.id}`,
         ],
-        exitCode: EXIT_FOR_ERROR.unavailable,
+        exitCode: forbidden ? EXIT_FOR_ERROR.forbidden : EXIT_FOR_ERROR.unavailable,
       };
     }
     return {
@@ -676,7 +695,8 @@ async function ledgerCommand(
 /**
  * `runs retry <run>`: start an interrupted or failed run again with its recorded request,
  * once, through the same planner Home uses. Exits 53 when the run cannot be retried or was
- * already retried (naming the attempt), 56 when there is no such run.
+ * already retried (naming the attempt), 51 when whoever asks may not start it, 56 when there
+ * is no such run.
  */
 async function runsRetry(
   args: ReturnType<typeof flagsOf>,
@@ -722,7 +742,8 @@ async function runsRetry(
     };
   }
   const value = done.value;
-  if (value?.attempt !== undefined || done.receipt.state === "rejected") {
+  const forbidden = startForbidden(done.receipt);
+  if (!forbidden && (value?.attempt !== undefined || done.receipt.state === "rejected")) {
     return {
       lines: [
         `runs retry: ${runId} was already retried${value?.attempt !== undefined ? ` as ${value.attempt}` : ""}`,
@@ -736,7 +757,7 @@ async function runsRetry(
       lines: [
         JSON.stringify({ run: value?.run ?? { id: newRunId }, receipt: done.receipt }, null, 2),
       ],
-      exitCode: 0,
+      exitCode: forbidden ? EXIT_FOR_ERROR.forbidden : 0,
     };
   }
   if (done.receipt.state !== "succeeded") {
@@ -745,7 +766,7 @@ async function runsRetry(
         `runs retry: run ${newRunId} was not started${value?.problem !== undefined ? `: ${value.problem}` : ""}`,
         `  receipt ${done.receipt.id}`,
       ],
-      exitCode: EXIT_FOR_ERROR.unavailable,
+      exitCode: forbidden ? EXIT_FOR_ERROR.forbidden : EXIT_FOR_ERROR.unavailable,
     };
   }
   return {

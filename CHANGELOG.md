@@ -48,7 +48,9 @@ these on: they reach every harness that uses what each one names.
   `crewhaus approvals grant`, `deny`, `supersede` and `revoke`, and every
   change made in Home, first write a receipt under the harness's
   `.crewhaus/run/control/` (ids and states, never arguments or secrets). A
-  verb whose receipt cannot be written does nothing and exits 52. `crewhaus
+  verb whose receipt cannot be written does nothing and exits 52. A job Home
+  queued runs only once its receipt says `running`: when that cannot be
+  written, the job is cancelled. `crewhaus
   eval --rebaseline`, `crewhaus eval --regrade-baseline` and `crewhaus
   eval-report baseline set` write a receipt before they move a baseline,
   creating the harness's `harness.json` when it has none; when the receipt

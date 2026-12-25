@@ -18,13 +18,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RESUME_CHECKPOINT_ENV, createCheckpointStore } from "@crewhaus/checkpoint-store";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { readPage, runsLedger } from "@crewhaus/control-records";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
+import { append, readPage, runsLedger } from "@crewhaus/control-records";
+import { commandsLedgerOf, wireControl } from "@crewhaus/control-service";
 import {
   type ApiRunInput,
   GRAPH_RESUME_CHECKPOINT_ENV,
   type StartResult,
 } from "@crewhaus/harness-supervisor";
+import { HOME_JOB_COMMAND_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
 import {
@@ -87,15 +89,21 @@ async function paused(): Promise<string> {
 
 const resume = (
   argv: readonly string[],
-  over: { env?: Record<string, string>; start?: StartResult } = {},
+  over: {
+    env?: Record<string, string>;
+    start?: StartResult;
+    control?: ReturnType<typeof directControl>;
+    onStart?: () => void;
+  } = {},
 ) =>
   runRunsCommand(["resume", ...argv], {
     env: over.env ?? env,
     cwd: dir,
-    control: () => directControl({ env, cwd: dir }),
+    control: () => over.control ?? directControl({ env, cwd: dir }),
     home: () => ({
       startRunJob: async (_dir, apiRun) => {
         starts.push(apiRun);
+        over.onStart?.();
         return over.start ?? { ok: true, runId: "run_0000000000000001", pid: 1 };
       },
     }),
@@ -204,6 +212,160 @@ describe("crewhaus runs resume <grun_…>", () => {
     expect(out.lines[0]).toBe(`runs resume: ${GRUN} was not resumed: no bun here`);
     expect(runRows().map((row) => row["state"])).toEqual(["queued", "cancelled"]);
     expect(receipts().map((r) => r["state"])).toEqual(["failed"]);
+  });
+
+  test("someone who may not start runs there starts none: refused before the start, and again when it answers no", async () => {
+    for (const loses of ["before", "during"]) {
+      starts = [];
+      rmSync(join(dir, ".crewhaus"), { recursive: true, force: true });
+      await paused();
+      const direct = directControl({ env, cwd: dir });
+      let may = loses === "during";
+      const control: typeof direct = {
+        ...direct,
+        commands: {
+          ...direct.commands,
+          submit: (request, effect) =>
+            direct.commands.submit(
+              request,
+              effect === undefined ? undefined : (receipt) => effect(receipt, () => may),
+            ),
+        },
+      };
+      const out = await resume([GRUN, "--decision", "approve"], {
+        control,
+        onStart: () => {
+          may = false;
+        },
+        start: { ok: false, reason: "plan-failed", stage: "spawn", error: new Error("no") },
+      });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+      expect(out.lines[0]).toStartWith(`runs resume: ${GRUN} was not resumed: Whoever asked for`);
+      expect(starts).toHaveLength(loses === "during" ? 1 : 0);
+      expect(runRows().map((row) => row["state"])).toEqual(["queued", "cancelled"]);
+      expect(receipts().map((r) => [r["state"], (r["outcome"] as { code?: string }).code])).toEqual(
+        [["rejected", "forbidden"]],
+      );
+    }
+  });
+
+  describe("as a job Home queued", () => {
+    const ANA = mintId("prn");
+    const came = { credentialRef: mintId("crd"), sessionRef: mintId("crd") };
+    /** The command the job carries out, as Home's ledger in the harness holds it. */
+    function jobCommand(state: string, actor = ANA): Record<string, string> {
+      const id = mintId("cmd");
+      for (const each of state === "accepted" ? ["accepted"] : ["accepted", state]) {
+        const written = append(commandsLedgerOf(dir), {
+          v: 1,
+          id,
+          kind: "attention.resolve",
+          target: "home/harness/hrn_0123456789abcdef",
+          actor,
+          ...came,
+          via: "home",
+          fingerprint: "f".repeat(64),
+          state: each,
+          acceptedAt: new Date().toISOString(),
+          executor: { pid: 1, startedAt: new Date().toISOString(), host: "h", head: "server" },
+          effects: [],
+          retry: { retryable: false, safety: "unsafe" },
+        });
+        if (!written.ok) throw new Error(written.reason);
+      }
+      return { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: id };
+    }
+
+    test("it acts for whoever submitted that command: the resume and its run name them and what they came through", async () => {
+      await paused();
+      const asked: unknown[][] = [];
+      const out = await resume([GRUN, "--decision", "approve"], {
+        env: jobCommand("running"),
+        control: wireControl(
+          {
+            hangarRoot: join(base, "hangar"),
+            identity: { username: "ada", hostname: "host" },
+            probe: { isAlive: () => true, startTimeMs: () => undefined },
+            supervisorFor: () => undefined,
+            drainRequest: () => async () => undefined,
+            authorizeActor: (...args) => {
+              asked.push(args);
+              return true;
+            },
+          },
+          { mode: "direct" },
+        ),
+      });
+      expect([out.exitCode, out.lines[0]]).toEqual([0, expect.stringContaining("resumes as run")]);
+      expect(starts).toHaveLength(1);
+      expect(runRows()[0]).toMatchObject({
+        state: "queued",
+        by: ANA,
+        byCredential: came.credentialRef,
+        bySession: came.sessionRef,
+      });
+      const mine = receipts().find((r) => r["kind"] === "graphs.resume");
+      expect(mine).toMatchObject({ actor: ANA, ...came });
+      expect(asked.length).toBeGreaterThan(0);
+      for (const args of asked) {
+        expect([args[0], args[1], args[3], args[4]]).toEqual([
+          ANA,
+          "h.run.submit",
+          came.credentialRef,
+          came.sessionRef,
+        ]);
+      }
+    });
+
+    test("a command nobody signed in submitted resumes it as this computer's user, as from a terminal", async () => {
+      await paused();
+      const home = directControl({ env, cwd: dir });
+      const submitted = await home.commands.submit({
+        kind: "attention.resolve",
+        target: "home/harness/hrn_0123456789abcdef",
+        ledger: { harness: dir },
+        via: "home",
+        queued: true,
+      });
+      if (!submitted.ok) throw new Error(submitted.refusal.message);
+      const { receipt } = submitted;
+      expect(receipt.actor).toMatch(/^local:#[0-9a-f]{64}$/);
+      const moved = append(commandsLedgerOf(dir), { ...receipt, state: "running" });
+      expect(moved.ok).toBe(true);
+      const out = await resume([GRUN, "--decision", "approve"], {
+        env: { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: receipt.id },
+      });
+      expect([out.exitCode, out.lines[0]]).toEqual([0, expect.stringContaining("resumes as run")]);
+      expect(starts).toHaveLength(1);
+      expect(runRows()[0]).toMatchObject({ state: "queued", by: receipt.actor });
+      const mine = receipts().find((r) => r["kind"] === "graphs.resume");
+      expect(mine).toMatchObject({ actor: receipt.actor, state: "succeeded" });
+    });
+
+    test("a command whose submitter cannot be told starts nothing", async () => {
+      await paused();
+      const out = await resume([GRUN, "--decision", "approve"], {
+        env: jobCommand("running", "someone"),
+      });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(starts).toEqual([]);
+    });
+
+    test("a command that is not being carried out here, or is nowhere, starts nothing", async () => {
+      await paused();
+      for (const from of [
+        jobCommand("accepted"),
+        jobCommand("rejected"),
+        { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: mintId("cmd") },
+        { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: "not a command" },
+      ]) {
+        const out = await resume([GRUN, "--decision", "approve"], { env: from });
+        expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+        expect(out.lines[0]).toContain("the command Home queued this for could not be read");
+      }
+      expect(starts).toEqual([]);
+      expect(runRows()).toEqual([]);
+    });
   });
 
   const refusals: ReadonlyArray<{

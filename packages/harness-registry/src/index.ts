@@ -30,6 +30,7 @@ export {
 } from "./identity.js";
 export {
   HarnessHeldError,
+  RegistryUnreadableError,
   isAdopted,
   openHangarRegistry,
   registerHarnessHook,
@@ -40,6 +41,7 @@ export {
   type HangarRegistry,
   type ListOptions,
   type OpenHangarRegistryOptions,
+  type ReadOptions,
   type RegisterHookFields,
   type RegisterHookResult,
   type UpsertFields,

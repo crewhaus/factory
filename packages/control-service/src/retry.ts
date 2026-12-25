@@ -8,15 +8,18 @@ import type { RunSensitivityMarks } from "@crewhaus/control-records";
  * claim starts the new run (its `queued` row carries `attemptOf`), and any later one
  * starts nothing and answers `conflict` naming the attempt already started. A retry
  * queues (`admission: queue`), so a managed daemon that is not running picks it up when
- * it starts.
+ * it starts. Whether whoever asked may start it is asked before the claim is taken, so a
+ * retry refused there leaves the run's one retry to someone who may.
  */
 import { outcomeOf } from "./refusal";
 import { claimRetry, newestRunState, planRerun } from "./rerun";
 import {
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type RunCreateValue,
   type RunHome,
   type RunPlan,
   type RunRefusal,
+  START_PERMISSION,
   runAdapterFor,
 } from "./runs";
 
@@ -77,7 +80,13 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
   if (!create.ok) return create;
   return {
     ok: true,
-    async effect(receipt) {
+    async effect(receipt, check) {
+      if (!check(START_PERMISSION)) {
+        return {
+          settle: { state: "rejected", outcome: outcomeOf("forbidden") },
+          value: { problem: API_RUN_NOT_ALLOWED_MESSAGE, warnings: [] },
+        };
+      }
       const claimed = claimRetry(req.harnessDir, req.runId, { cmd: receipt.id, by: receipt.actor });
       if (!claimed.ok) {
         return {
@@ -94,7 +103,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
           },
         };
       }
-      return create.effect(receipt);
+      return create.effect(receipt, check);
     },
   };
 }

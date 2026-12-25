@@ -124,7 +124,7 @@ export function runSensitivityOf(
 /**
  * The fields of the `run` schema a run is served with: every declared field but the
  * sensitivity marks. A ledger's own bookkeeping (`claim`, `gen`, `repaired`,
- * `byCredential`) and any field the schema does not declare are never among them.
+ * `byCredential`, `bySession`) and any field the schema does not declare are never among them.
  */
 export const RUN_SERVED_FIELDS: readonly string[] = deepFreeze([
   "id",

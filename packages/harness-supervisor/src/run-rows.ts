@@ -76,6 +76,9 @@ export function openRootRun(
   return preparing.ok ? { ok: true } : { ok: false, reason: preparing.reason };
 }
 
+/** Why a start is refused whose asker may not make it any more. */
+export const API_START_NOT_ALLOWED = "whoever asked for it may not start it now";
+
 /** What holds an API run's root: the supervising process. */
 export type ApiRootHolder = { readonly pid: number; readonly host: string };
 
@@ -85,7 +88,8 @@ export type ApiRootHolder = { readonly pid: number; readonly host: string };
  * from `waiting-for-approval` (a resume, whose first start still holds the claim) append
  * `preparing` by compare-and-set. The row copies the run's trigger and names the
  * execution. Anything else, a lost claim or a lost compare-and-set refuses, and nothing is
- * written.
+ * written. `mayStart`, when given, is asked under the lock, right before either write: on
+ * `false` the start is refused, and the run stays as it is.
  */
 export async function openApiRoot(
   harnessDir: string,
@@ -94,6 +98,7 @@ export async function openApiRoot(
     readonly execution: string;
     readonly at: string;
     readonly holder: ApiRootHolder;
+    readonly mayStart?: () => boolean;
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   if (!CANONICAL_RUN_ID_RE.test(run.id)) {
@@ -118,6 +123,10 @@ export async function openApiRoot(
       // The run's own loop reads its newest row: a run for a work item resumes as the item.
       ...(isId("wi", workItem) ? { workItem } : {}),
     };
+    const startable = current?.state === "queued" || current?.state === "waiting-for-approval";
+    if (startable && run.mayStart?.() === false) {
+      return { ok: false as const, reason: API_START_NOT_ALLOWED };
+    }
     if (current?.state === "queued") {
       const claimed = publishClaim(ledger, `run/${run.id}`, { ...run.holder });
       if (!claimed.ok) {

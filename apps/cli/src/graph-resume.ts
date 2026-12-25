@@ -10,6 +10,10 @@
  * that was already decided,
  * a harness with no build or one too old, a harness that takes no new work, and a command
  * an agent's tool started. A refusal writes nothing.
+ *
+ * As a job Home queued, it acts for whoever submitted the command that job carries out: the
+ * resume and the run it starts name that person, the credential and the sign-in session they
+ * came through, so the start is checked for them and a revocation of theirs reaches the run.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -23,12 +27,16 @@ import {
   EXIT_FOR_ERROR,
   type ErrorCode,
   GRAPH_CHECKPOINT_ID_RE,
+  isId,
   mintRunId,
+  parseActor,
 } from "@crewhaus/control-contract";
 import { append, runsLedger } from "@crewhaus/control-records";
 import {
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type ControlService,
   type RunHome,
+  START_PERMISSION,
   intakeRefusal,
   outcomeOf,
   runBundleRefusal,
@@ -36,6 +44,7 @@ import {
   withdrawQueued,
 } from "@crewhaus/control-service";
 import type { StartResult } from "@crewhaus/harness-supervisor";
+import { HOME_JOB_COMMAND_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import type { ResolvedHarness } from "./daemon-cmd";
 import { printable } from "./printable";
@@ -77,6 +86,40 @@ export function graphDecisionProblem(decision: string | undefined): string | und
   if (decision.includes("\u0000") || Buffer.byteLength(decision, "utf8") > GRAPH_DECISION_MAX_BYTES)
     return "a decision is text of at most 4 KiB";
   return undefined;
+}
+
+/** Who a resume is submitted as, and what they came through. */
+type Submitter = {
+  readonly actor?: string;
+  readonly credentialRef?: string;
+  readonly sessionRef?: string;
+};
+
+/**
+ * Who a resume acts for: nobody but this computer's user from a terminal, and in a job Home
+ * queued whoever submitted the command the job carries out, read from its receipt. A receipt
+ * that names this computer's user, and no principal, is carried out as that user, as from a
+ * terminal: a command is submitted as a principal or a system actor, or as nobody else.
+ * `undefined` when the job names a command that is not being carried out in this harness, or
+ * whose submitter cannot be told.
+ */
+function submitterOf(
+  env: GraphResumeDeps["env"],
+  control: ControlService,
+  harnessDir: string,
+): Submitter | undefined {
+  const cmd = env[HOME_JOB_COMMAND_ENV];
+  if (env[HOME_JOB_ENV] !== "1" || cmd === undefined || cmd === "") return {};
+  const receipt = isId("cmd", cmd) ? control.commands.get({ harness: harnessDir }, cmd) : undefined;
+  if (receipt === undefined || receipt.state !== "running") return undefined;
+  const form = parseActor(receipt.actor)?.form;
+  if (form === "stored-local") return {};
+  if (form !== "principal" && form !== "system") return undefined;
+  return {
+    actor: receipt.actor,
+    ...(receipt.credentialRef !== undefined ? { credentialRef: receipt.credentialRef } : {}),
+    ...(receipt.sessionRef !== undefined ? { sessionRef: receipt.sessionRef } : {}),
+  };
 }
 
 type Waiting =
@@ -180,39 +223,59 @@ export async function startGraphResume(
   }
   const startRunJob = deps.home(harness.dir).startRunJob;
   if (startRunJob === undefined) return refuse("unavailable", "nothing here can start it");
+  const control = deps.control();
+  const submitter = submitterOf(deps.env, control, harness.dir);
+  if (submitter === undefined) {
+    return refuse("unavailable", "the command Home queued this for could not be read");
+  }
   const id = deps.harnessId(harness.dir);
   const runId = mintRunId();
-  const answer = await deps.control().commands.submit<{ readonly problem?: string }>(
+  const answer = await control.commands.submit<{ readonly problem?: string }>(
     {
       kind: "graphs.resume",
       target: `home/harness/${id}`,
       ledger: { harness: harness.dir },
       via: "cli",
+      ...submitter,
       body: { grun, ckpt: waiting.ckpt, decision },
     },
-    async (receipt) => {
+    async (receipt, check) => {
       const notStarted = (message: string, code: "unavailable" | "disabled" = "unavailable") => ({
         settle: { state: "failed" as const, outcome: outcomeOf(code) },
         value: { problem: message },
       });
+      const mayStart = (): boolean => check(START_PERMISSION);
+      const notAllowed = () => {
+        withdrawQueued(harness.dir, runId, receipt);
+        return {
+          settle: { state: "rejected" as const, outcome: outcomeOf("forbidden") },
+          value: { problem: API_RUN_NOT_ALLOWED_MESSAGE },
+        };
+      };
       const queued = append(runsLedger(harness.dir), {
         id: runId,
         state: "queued",
         at: new Date(deps.now()).toISOString(),
         trigger: { kind: "api" },
         by: receipt.actor,
+        ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
+        ...(receipt.sessionRef !== undefined ? { bySession: receipt.sessionRef } : {}),
         cmd: receipt.id,
       });
       if (!queued.ok) return notStarted(`its run could not be recorded (${queued.code})`);
+      // Asked once the row is on the ledger, and again when the start answers no.
+      if (!mayStart()) return notAllowed();
       let started: StartResult;
       try {
-        started = await startRunJob(harness.dir, {
-          runId,
-          graphResume: { grun, ckpt: waiting.ckpt, decision },
-        });
+        started = await startRunJob(
+          harness.dir,
+          { runId, graphResume: { grun, ckpt: waiting.ckpt, decision } },
+          mayStart,
+        );
       } catch (err) {
         started = { ok: false, reason: "plan-failed", stage: "spawn", error: err as Error };
       }
+      if (!started.ok && !mayStart()) return notAllowed();
       if (!started.ok) {
         withdrawQueued(harness.dir, runId, receipt);
         return notStarted(
@@ -239,7 +302,7 @@ export async function startGraphResume(
     ? { ok: true, runId, receipt }
     : {
         ok: false,
-        code: "unavailable",
+        code: answer.receipt.state === "rejected" ? "forbidden" : "unavailable",
         message: `${grun} was not resumed: ${notStarted}`,
         receipt,
       };

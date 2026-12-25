@@ -39,7 +39,7 @@
  * a later list. A new kind of default-on change adds a check here and a bullet
  * in the `## [Unreleased]` list.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -96,6 +96,7 @@ import {
   mintId,
   mintRunId,
 } from "../packages/control-contract/src/index";
+import * as controlRecords from "../packages/control-records/src/index";
 import {
   casAppend,
   foldStates,
@@ -159,6 +160,8 @@ import {
   buildSpawnEnv,
   buildSpawnPlan,
   createHarnessSupervisor,
+  createJobQueue,
+  createMemoryJobStore,
   evaluateGate,
   loadEnvChain,
   resolveBundle,
@@ -3959,6 +3962,74 @@ describe("the release notes name what the decision service changes for every har
     );
     expect(standing).toContain("`--always` is refused with exit 55 and nothing is decided");
   }, 20_000); // two CLI decisions through the real command ledger
+
+  test("a job a command queued runs only once its receipt says running", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-jobs-")));
+    try {
+      const harness = join(root, "harness");
+      mkdirSync(harness, { recursive: true });
+      const env = {
+        CREWHAUS_HANGAR_ROOT: join(root, "hangar"),
+        CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+      };
+      const service = directControl({ env, identity: { username: "owner", hostname: "laptop" } });
+      const ran: string[] = [];
+      const queue = createJobQueue({
+        store: service.jobs.wrapStore(createMemoryJobStore()),
+        run: service.jobs.wrapRun(async (job) => {
+          ran.push(job.jobId);
+          return { exitCode: 0 };
+        }),
+      });
+      const queued = async () => {
+        const answer = await service.commands.submit({
+          kind: "legacy.submitJob",
+          target: "home/harness/hrn_0123456789abcdef",
+          ledger: { harness },
+          via: "home",
+          queued: true,
+        });
+        if (!answer.ok) throw new Error(answer.refusal.message);
+        const commandId = answer.receipt.id;
+        const job = queue.submit({
+          harnessDir: harness,
+          kind: "eval",
+          argv: ["eval"],
+          commandId,
+        });
+        await queue.idle();
+        await service.jobs.idle();
+        return {
+          job: job.jobId,
+          ended: queue.recent().find((row) => row.jobId === job.jobId)?.state,
+          command: service.commands.get({ harness }, commandId)?.state,
+        };
+      };
+      const runs = await queued();
+      expect([runs.ended, runs.command]).toEqual(["done", "succeeded"]);
+      // The ledger takes no move while the next job starts.
+      const full = spyOn(controlRecords, "casAppend").mockImplementation(async () => {
+        throw new Error("no space left");
+      });
+      try {
+        const held = await queued();
+        expect([held.ended, held.command]).toEqual(["cancelled", "accepted"]);
+        expect(full).toHaveBeenCalled();
+      } finally {
+        full.mockRestore();
+      }
+      expect(ran).toEqual([runs.job]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const receipts = bulletFor("Daemon verbs and Home's changes leave a receipt").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(receipts).toContain(
+      "A job Home queued runs only once its receipt says `running`: when that cannot be written, the job is cancelled.",
+    );
+  }, 20_000); // two commands through the real command ledger
 
   test("the floor holds the files a hook names and a spec record kept elsewhere", () => {
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-hooks-")));

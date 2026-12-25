@@ -18,9 +18,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ensureAccessSetUp } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, controlPaths, runsLedger } from "@crewhaus/control-records";
-import type { ApiRunInput } from "@crewhaus/harness-supervisor";
+import { type ApiRunInput, createProcessOps } from "@crewhaus/harness-supervisor";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -31,7 +32,7 @@ import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { RUNS_SCHEMA } from "./arg-schemas";
 import { directControl } from "./daemon-cmd";
 import { readRunInputRecord, resolveRunsResumeTarget } from "./runs";
-import { CLI_FAMILY, runRunsCommand } from "./runs-cmd";
+import { CLI_FAMILY, cliRunHome, runRunsCommand } from "./runs-cmd";
 
 const EXIT_INVALID = EXIT_FOR_ERROR.invalid;
 
@@ -453,6 +454,125 @@ describe("crewhaus runs list, show and create", () => {
         `${flag.name} ${flag.takesValue === true ? "value" : "boolean"}`,
       );
     }
+  });
+});
+
+describe("crewhaus runs create and retry, by someone who may not start the run", () => {
+  /** The CLI's own service, whose user is a principal this Home knows nothing of. */
+  async function asStranger(starts: ApiRunInput[]) {
+    const setUp = await ensureAccessSetUp(env["CREWHAUS_HANGAR_ROOT"] as string, {
+      localActor: "local:owner@elsewhere",
+    });
+    if (!setUp.ok) throw new Error(setUp.reason);
+    const direct = directControl({ env, cwd: dir });
+    const actor = mintId("prn");
+    const control: typeof direct = {
+      ...direct,
+      commands: {
+        ...direct.commands,
+        submit: (request, effect) => direct.commands.submit({ ...request, actor }, effect),
+      },
+    };
+    return {
+      env,
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async (_d: string, apiRun: ApiRunInput) => {
+          starts.push(apiRun);
+          return { ok: true as const, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    };
+  }
+
+  test("starts nothing, prints why and exits 51, with --json too; a retry never says it was already retried", async () => {
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const file = join(base, "input.txt");
+    writeFileSync(file, "Summarise the quarterly report.");
+    const old = mintRunId();
+    for (const state of ["queued", "running", "interrupted"]) plant({ id: old, state });
+    const inputs = join(dir, controlPaths(dir).inputsDir);
+    mkdirSync(inputs, { recursive: true });
+    writeFileSync(join(inputs, `${old}.txt`), "Summarise.", { mode: 0o600 });
+    const starts: ApiRunInput[] = [];
+    const deps = await asStranger(starts);
+    for (const argv of [
+      ["create", dir, "--input-file", file],
+      ["retry", old, "--harness", dir],
+    ]) {
+      const verb = argv[0] as string;
+      const said = await runRunsCommand(argv, deps);
+      expect([verb, said.exitCode]).toEqual([verb, 51]);
+      expect(said.lines[0]).toMatch(
+        new RegExp(`^runs ${verb}: run run_\\w{26} was not started: Whoever asked for this run`),
+      );
+      expect(said.lines[1]).toMatch(/^ {2}receipt cmd_/);
+      expect(said.lines.join("\n")).not.toContain("already retried");
+      const json = await runRunsCommand([...argv, "--json"], deps);
+      expect([verb, json.exitCode]).toEqual([verb, 51]);
+      const printed = JSON.parse(json.lines.join("\n")) as {
+        run: { id: string };
+        receipt: { state: string; outcome: { code: string } };
+      };
+      expect(printed.run.id).toMatch(/^run_/);
+      expect([printed.receipt.state, printed.receipt.outcome.code]).toEqual([
+        "rejected",
+        "forbidden",
+      ]);
+    }
+    expect(starts).toEqual([]);
+  });
+
+  test("the CLI's own starter hands its supervisor the check, which asks again before it spawns", async () => {
+    writeFileSync(
+      join(dir, "crewhaus.yaml"),
+      "name: alpha\ntarget: workflow\nmodel: claude-sonnet-5\nsteps:\n  - name: one\n    instructions: Summarise.\n",
+    );
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    const runId = mintRunId();
+    plant({ id: runId, state: "queued" });
+    const stdinFile = join(base, "input.txt");
+    writeFileSync(stdinFile, "Summarise.");
+    let spawned = 0;
+    const ops = {
+      ...createProcessOps(),
+      spawn: () => {
+        spawned += 1;
+        throw new Error("nothing is spawned here");
+      },
+    };
+    const start = cliRunHome({ env: { ...env, ANTHROPIC_API_KEY: "x" }, cwd: dir, ops })(
+      dir,
+    ).startRunJob;
+    if (start === undefined) throw new Error("the CLI starts jobs");
+    const answers = [true, false];
+    const answer = await start(dir, { runId, stdinFile }, () => answers.shift() ?? false);
+    expect(answers).toEqual([]);
+    expect("error" in answer ? answer.error.message : answer).toContain("may not start it now");
+    expect(spawned).toBe(0);
+  });
+
+  test("the CLI's own starter asks once before it begins, and begins nothing on a no", async () => {
+    const start = cliRunHome({ env, cwd: dir })(dir).startRunJob;
+    if (start === undefined) throw new Error("the CLI starts jobs");
+    let asked = 0;
+    const answer = await start(dir, { runId: mintRunId(), stdinFile: join(base, "x") }, () => {
+      asked += 1;
+      return false;
+    });
+    expect(asked).toBe(1);
+    expect(answer).toMatchObject({ ok: false, reason: "plan-failed", stage: "spawn" });
+    expect("error" in answer ? answer.error.message : "").toContain("may not start it now");
   });
 });
 
