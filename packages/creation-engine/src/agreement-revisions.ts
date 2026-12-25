@@ -8,7 +8,7 @@
  * a library.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { lowerWithWarnings } from "@crewhaus/compiler";
 import { isStoredActor } from "@crewhaus/control-contract";
 import { agreementRevisionsFileOf, appendAgreementRevision } from "@crewhaus/control-records";
@@ -70,19 +70,27 @@ export function agreementRowsOf(fields: readonly string[]): AgreementRowId[] {
   return [...rows].sort();
 }
 
-function specTextIn(dir: string): string | undefined {
+function specIn(dir: string): { readonly text: string; readonly specFile: string } | undefined {
   for (const name of ["crewhaus.yaml", "crewhaus.yml"]) {
-    const path = join(dir, name);
-    if (existsSync(path)) return readFileSync(path, "utf8");
+    const specFile = resolve(dir, name);
+    if (existsSync(specFile)) return { text: readFileSync(specFile, "utf8"), specFile };
   }
   return undefined;
 }
 
-/** The policy revision a spec's text lowers to, or `null` when it does not lower. */
-export function policyRevisionOfText(text: string | undefined): string | null {
+/**
+ * The policy revision a spec's text lowers to, or `null` when it does not lower. `specFile` is
+ * the path the text was read from, so that the revision is the one a compile there records, or
+ * `undefined` for a text that is in no file.
+ */
+export function policyRevisionOfText(
+  text: string | undefined,
+  specFile: string | undefined,
+): string | null {
   if (text === undefined) return null;
   try {
-    return policyRevision(lowerWithWarnings(parseSpec(text)).ir);
+    const { ir } = lowerWithWarnings(parseSpec(text), specFile !== undefined ? { specFile } : {});
+    return policyRevision(ir);
   } catch {
     return null;
   }
@@ -106,12 +114,13 @@ export function recordAgreementRevision(
   const rows = agreementRowsOf(event.fields ?? event.paths);
   if (rows.length === 0) return false;
   const by = event.actor.by;
+  const spec = specIn(event.specDir);
   appendAgreementRevision(event.specDir, {
     at: (opts.now ?? (() => new Date()))().toISOString(),
     rev: countRows(event.specDir) + 1,
     specRev: event.toRev,
     rows,
-    policyRevision: policyRevisionOfText(specTextIn(event.specDir)),
+    policyRevision: policyRevisionOfText(spec?.text, spec?.specFile),
     actor: typeof by === "string" && isStoredActor(by) ? by : null,
     cmd: opts.cmd ?? null,
   });

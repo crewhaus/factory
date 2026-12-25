@@ -7660,6 +7660,64 @@ describe("the release notes name the agreement's default-on changes", () => {
         classAllows: Object.hasOwn(stamps, "classAllows"),
       }).toEqual({ path, actionClass: "govern", requiredClass: "owner", classAllows: false });
     }
+
+    // A linked file asks at the path it leads to, and the bullet says so.
+    expect(bullet).toContain(
+      "When the spec, a memory file, `skills/` or one of these files is a link, or sits under one, the file it leads to inside the harness's directory asks too, and so does what a link kept in `skills/` or in an MCP server's directory leads to.",
+    );
+    const { lower } = await import("../packages/compiler/src/index");
+    const { parseSpec } = await import("../packages/spec/src/index");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-landing-")));
+    try {
+      mkdirSync(join(dir, "data", "eval"), { recursive: true });
+      symlinkSync(join("data", "eval"), join(dir, "eval"));
+      mkdirSync(join(dir, "skills"));
+      mkdirSync(join(dir, "kit"));
+      symlinkSync(join("..", "kit"), join(dir, "skills", "kit"));
+      const spec = parseSpec(
+        "name: s\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\ntools: [write]\npermissions: {authority: {preset: prepare}}\n",
+      );
+      const patterns = (specFile?: string) =>
+        (
+          lower(spec, specFile !== undefined ? { specFile } : {}) as unknown as {
+            permissions: { rules: Array<{ type: string; pattern: string }> };
+          }
+        ).permissions.rules
+          .filter((r) => r.type === "alwaysAsk")
+          .map((r) => r.pattern);
+      expect(patterns(join(dir, "crewhaus.yaml"))).toContain("Write(data/eval/graders.yaml)");
+      expect(patterns(join(dir, "crewhaus.yaml"))).toContain("Write(kit/**)");
+      expect(patterns()).not.toContain("Write(data/eval/graders.yaml)");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the message about a refused spec names the first 50 problems and counts the rest, and a bullet says so", async () => {
+    const { parseSpec, parseSpecIssues, shortSpecIssues } = await import(
+      "../packages/spec/src/index"
+    );
+    const spec = JSON.stringify({
+      name: "s",
+      target: "cli",
+      agent: { model: "m", instructions: "i" },
+      permissions: { rules: Array.from({ length: 51 }, () => ({ type: "x", pattern: "Read" })) },
+    });
+    let message = "";
+    try {
+      parseSpec(spec);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    const lines = message.split("\n").slice(1);
+    expect(lines).toHaveLength(51);
+    expect(lines.at(-1)?.trim()).toBe("and 1 more problem");
+    expect(parseSpecIssues(spec)).toHaveLength(51);
+    expect(shortSpecIssues(parseSpecIssues(spec)).at(-1)?.message).toBe("and 1 more problem");
+    const bullet = bulletFor("The message about a refused spec stays short");
+    expect(bullet).toContain("names the first 50 problems, each with a short path");
+    expect(bullet).toContain("says how many more there are");
+    expect(bullet).toContain("The `issues` a hosted compile answers with do the same");
   });
 
   test("the floor follows a workspace link to a root outside, and the floor bullet says so", async () => {

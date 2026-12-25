@@ -733,6 +733,11 @@ export function globIncludedIn(
   });
 }
 
+/** Is there a string both globs match? Both are globs in this module's grammar. */
+export function globsMeet(a: string, b: string): boolean {
+  return automataIntersect(buildAutomaton(tokenizeGlob(a)), buildAutomaton(tokenizeGlob(b)), false);
+}
+
 /**
  * The longest Glob pattern a rule is checked against as a pattern. A longer
  * one gets no allow and every deny: a person does not write one.

@@ -34,6 +34,7 @@
  *
  * Pure data and functions: no filesystem, no runtime.
  */
+import { isAbsolute, join } from "node:path";
 import type {
   IrActionClass,
   IrClassPolicy,
@@ -46,6 +47,7 @@ import { BUILTIN_TOOLS, commandWrapperOf, shipCommandFamilyOf } from "@crewhaus/
 import {
   compilePattern,
   escapeGlobLiteral,
+  globsMeet,
   matchesToolName,
 } from "@crewhaus/tool-permission-matcher";
 import {
@@ -68,8 +70,10 @@ import {
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_ROOT_PATHS,
   HARNESS_SETUP_TEXT,
+  WHOLE_DIRECTORY,
   WORK_ITEM_CHECKOUTS,
   commandSetupPatterns,
+  isCommandSetupPattern,
 } from "./setup-paths";
 
 export * from "./classes";
@@ -80,6 +84,10 @@ export {
   shipCommandFamilyOf,
 } from "@crewhaus/tool-categories";
 export { type ProposedAllow, guardsOverridden, overrideNote } from "./override";
+
+/** What a person reads when {@link WHOLE_DIRECTORY} is carried. */
+export const WHOLE_DIRECTORY_NOTE =
+  "Every tool that writes a file in the harness's directory asks the owner first: its skills, an MCP server's directory or another directory of its setup holds more files or links than a compile follows, or one it cannot read. Keep those directories small and readable, or start the server from a directory of its own.";
 
 export type Preset = "observe" | "prepare" | "operate";
 export type ClassPolicy = IrClassPolicy;
@@ -255,9 +263,11 @@ export type CarriedTools = {
   readonly mcpServerFiles?: readonly string[];
   /**
    * Other files the spec names for itself, as permission globs relative to the spec's
-   * directory: its `learning.exam` dataset and graders, and the spec's own file when it is
+   * directory: its `learning.exam` dataset and graders, the spec's own file when it is
    * named other than `crewhaus.yaml` or `crewhaus.yml` ({@link setupFilePath}, then
-   * `escapeGlobLiteral`). A writer asks before changing one, and its park is the owner's.
+   * `escapeGlobLiteral`), and where one of these or of the harness's own setup lands when a
+   * link leads there, or {@link WHOLE_DIRECTORY}. A writer asks before changing one, and its
+   * park is the owner's.
    */
   readonly setupFiles?: readonly string[];
   /** The `owner/name` of each `repositories:` binding on GitHub. */
@@ -360,8 +370,9 @@ function carriedOf(tool: string): Carried {
 /**
  * A path a spec names, relative to the spec's directory, as one normalised path: `\` read
  * as `/`, `.` and empty parts dropped, `..` resolved; a leading `/` is kept. `undefined`
- * for a path that leaves the spec's directory (outside the workspace, where every ask
- * already fires) or names nothing. Unescaped: a caller escapes it for a glob.
+ * for a path written above the spec's directory, or one that names nothing: a path outside
+ * the workspace satisfies every ask, and the compiler carries one written above the spec's
+ * directory where it lands when that is inside. Unescaped: a caller escapes it for a glob.
  */
 export function setupFilePath(path: string): string | undefined {
   const absolute = path.startsWith("/");
@@ -380,6 +391,39 @@ export function setupFilePath(path: string): string | undefined {
 /** A script's extension: a word with one names a file the program runs. */
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|rb|pl|php|lua|sh|bash|zsh|ps1|jar|wasm)$/i;
 
+/** What a stdio MCP server's command line starts from, as its words name it. */
+export type McpServerPaths = {
+  /** The words that name a file (a path, or a script by its extension), as written. */
+  readonly files: readonly string[];
+  /** The top-level names of the modules run with `-m` (`tools` in `python -m tools.server`). */
+  readonly modules: readonly string[];
+};
+
+/**
+ * The paths in a stdio MCP server's command line, as written: the command or an argument
+ * that names a file, an option's value written `--x=file` included, and each module run with
+ * `-m`. {@link mcpServerFiles} gives the permission globs for them.
+ */
+export function mcpServerPaths(command: string, args: readonly string[]): McpServerPaths {
+  const files: string[] = [];
+  const modules: string[] = [];
+  const words = [command, ...args];
+  for (let i = 0; i < words.length; i++) {
+    const raw = words[i] ?? "";
+    if (raw === "-m" && i + 1 < words.length) {
+      const mod = (words[i + 1] ?? "").split(".")[0] ?? "";
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(mod)) modules.push(mod);
+      i++;
+      continue;
+    }
+    const word = raw.startsWith("-") ? raw.slice(raw.indexOf("=") + 1) : raw;
+    if (raw.startsWith("-") && !raw.includes("=")) continue;
+    if (word.startsWith("@") || word.includes("://")) continue;
+    if (word.includes("/") || word.includes("\\") || SCRIPT_FILE.test(word)) files.push(word);
+  }
+  return { files, modules };
+}
+
 /**
  * The files a stdio MCP server's command line starts from, as permission globs relative
  * to the spec's directory: the command or an argument that names a file (a path, or a
@@ -390,33 +434,22 @@ const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|rb|pl|php|lua|sh|bash|zsh|ps1|jar|wasm
  */
 export function mcpServerFiles(command: string, args: readonly string[]): string[] {
   const out = new Set<string>();
-  const words = [command, ...args];
-  const addFile = (word: string): void => {
-    // Above the spec's directory: outside the workspace, where every ask fires.
+  const { files, modules } = mcpServerPaths(command, args);
+  for (const word of files) {
+    // A path outside the workspace satisfies every ask; the compiler carries one written
+    // above the spec's directory where it lands when that is inside.
     const file = setupFilePath(word);
-    if (file === undefined) return;
+    if (file === undefined) continue;
     const absolute = file.startsWith("/");
     const parts = (absolute ? file.slice(1) : file).split("/");
     out.add(escapeGlobLiteral(file));
     if (!absolute && parts.length > 1) {
       out.add(`${escapeGlobLiteral(parts.slice(0, -1).join("/"))}/**`);
     }
-  };
-  for (let i = 0; i < words.length; i++) {
-    const raw = words[i] ?? "";
-    if (raw === "-m" && i + 1 < words.length) {
-      const mod = (words[i + 1] ?? "").split(".")[0] ?? "";
-      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(mod)) {
-        out.add(`${mod}/**`);
-        out.add(`${mod}.py`);
-      }
-      i++;
-      continue;
-    }
-    const word = raw.startsWith("-") ? raw.slice(raw.indexOf("=") + 1) : raw;
-    if (raw.startsWith("-") && !raw.includes("=")) continue;
-    if (word.startsWith("@") || word.includes("://")) continue;
-    if (word.includes("/") || word.includes("\\") || SCRIPT_FILE.test(word)) addFile(word);
+  }
+  for (const mod of modules) {
+    out.add(`${mod}/**`);
+    out.add(`${mod}.py`);
   }
   return [...out].sort();
 }
@@ -532,6 +565,8 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
   const carriedSetup = [
     ...new Set([...(carried.mcpServerFiles ?? []), ...(carried.setupFiles ?? [])]),
   ].sort();
+  const carriedInCheckouts = carriedSetup.filter((glob) => globsMeet(glob, WORK_ITEM_CHECKOUTS));
+  if (carriedSetup.includes(WHOLE_DIRECTORY)) notes.push(WHOLE_DIRECTORY_NOTE);
 
   // A listed command runs on its own on this computer only once the owner confirmed it;
   // otherwise it runs on its own only in a sandbox, through a sandboxed tool.
@@ -567,6 +602,10 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     // or a file the spec names for itself. One that acts beneath a directory reads the
     // setup at the root alone; a work item's checkout is not the setup.
     if (policy === "auto" && !tool.readOnly && tool.writesPath === true) {
+      // A carried file in a work item's checkout is the setup all the same: its ask is first.
+      for (const glob of cls === "draft" ? carriedInCheckouts : []) {
+        ask(shipAsks, `${tool.name}(${glob})`, "govern", HARNESS_SETUP_ASK);
+      }
       if (cls === "draft") {
         allow(
           `${tool.name}(${WORK_ITEM_CHECKOUTS})`,
@@ -737,7 +776,7 @@ export function generatedRuleClass(
   const { tool, arg } = partsOf(pattern);
   const carried = policy?.setupFiles ?? [];
   if (COMMAND_TOOLS.has(tool) && arg !== undefined && SHIP_COMMANDS.includes(arg)) return "ship";
-  if (COMMAND_TOOLS.has(tool) && arg !== undefined && commandSetupPatterns(carried).includes(arg)) {
+  if (COMMAND_TOOLS.has(tool) && arg !== undefined && isCommandSetupPattern(arg, carried)) {
     return "govern";
   }
   const flags = flagsOf(tool);
@@ -761,6 +800,46 @@ export function generatedRuleClass(
   );
 }
 
+/**
+ * Whether an allow covers some call an agreement's ask names, its tool name and its scope read
+ * as the patterns they are.
+ *
+ * The tool names meet when some tool has both: `*`, `W*` and `mcp__*` are read this way. Then
+ * an allow with no argument covers every call the ask names, and an ask with none names every
+ * call the allow covers. With an argument on both, a tool that acts on a path is compared by
+ * path: `alwaysAllow Write(exam/**)` covers `Write(exam/graders.yaml)`, and
+ * `alwaysAllow Write(kit/*\/SKILL.md)` covers a file of `Write(kit/**)`. A name the ask gives
+ * at any depth (`**\/<name>`) is read at the root, where the harness keeps it: a setting for
+ * one directory of the project is not a conflict because a file of that name could be made in
+ * it. Relative and absolute globs are compared at `cwd`, the harness's directory.
+ */
+function allowMeetsAsk(allow: string, ask: string, cwd: string): boolean {
+  const { tool, arg } = partsOf(ask);
+  let read: ReturnType<typeof compilePattern>;
+  try {
+    read = compilePattern(allow);
+  } catch {
+    return false;
+  }
+  if (!matchesToolName(read, tool) && !globsMeet(read.toolGlob, tool)) return false;
+  if (read.argGlob === null || arg === undefined) return true;
+  if (flagsOf(tool)?.operativeArgs?.[0]?.kind !== "path") return false;
+  const granted = read.argGlob.replace(/^(?:\.\/+)+/, "");
+  const asked = arg.replace(/^\*\*\//, "");
+  if (!isAbsolute(granted)) return !isAbsolute(asked) && globsMeet(granted, asked);
+  if (isAbsolute(asked)) return globsMeet(granted, asked);
+  const root = escapeGlobLiteral(cwd.replaceAll("\\", "/").replace(/\/+$/, ""));
+  return globsMeet(granted, `${root}/${asked}`);
+}
+
+/** Whether a settings or spec allow decides some call an agreement's ask covers. */
+function allowOutranksAsk(allow: PermissionRule, ask: PermissionRule, cwd: string): boolean {
+  return (
+    guardsOverridden(proposedOf(allow), [ask], cwd).length > 0 ||
+    allowMeetsAsk(allow.pattern, ask.pattern, cwd)
+  );
+}
+
 /** A settings-layer allow that decides calls an agreement's ask covers, before it is read. */
 export type AuthorityConflict = {
   readonly setting: PermissionRule;
@@ -781,12 +860,11 @@ export function conflictsWith(
   const out: AuthorityConflict[] = [];
   for (const setting of settingsRules) {
     if (setting.type !== "alwaysAllow") continue;
-    const proposed = proposedOf(setting);
     const classes = new Set<ActionClass>();
     for (const rule of generated) {
       if (rule.type !== "alwaysAsk" || classes.has(rule.class)) continue;
       const asRule: PermissionRule = { type: rule.type, pattern: rule.pattern, source: "yaml" };
-      if (guardsOverridden(proposed, [asRule], cwd).length > 0) {
+      if (allowOutranksAsk(setting, asRule, cwd)) {
         classes.add(rule.class);
         out.push({ setting, agreement: rule });
       }
@@ -835,15 +913,8 @@ export function previewAuthority(
     const overriddenBy = earlier
       .filter((other) => {
         if (other.type === rule.type) return false;
-        let compiled: ReturnType<typeof compilePattern>;
-        try {
-          compiled = compilePattern(other.pattern);
-        } catch {
-          return other.type !== "alwaysAllow";
-        }
-        if (!matchesToolName(compiled, partsOf(rule.pattern).tool)) return false;
         return other.type === "alwaysAllow"
-          ? guardsOverridden(proposedOf(other), [asRule], cwd).length > 0
+          ? allowOutranksAsk(other, asRule, cwd)
           : guardsOverridden(proposedOf(rule), [other], cwd).length > 0;
       })
       .map((other) => `${other.type} ${other.pattern} (${other.source})`);
@@ -1013,6 +1084,8 @@ export function authorityView(
   const commandTool = [...COMMAND_TOOLS].some((t) => ruled.has(t));
   const listed = limits.commands ?? [];
   const runsHere = commandTool && policy.localChecks === true && listed.length > 0;
+  // With this carried, no write by path runs on its own.
+  const everyWriteAsks = policy.setupFiles?.includes(WHOLE_DIRECTORY) === true;
   const commandLines = (): string[] => [
     ...(runsHere
       ? [`These commands run on their own: ${listed.join(", ")}`]
@@ -1051,7 +1124,12 @@ export function authorityView(
           ...(p !== undefined ? { policy: p } : {}),
           policyText: words(p),
           limits: [
-            ...(p === "auto" ? ["Writes in the workspace on its own", ...commandLines()] : []),
+            ...(p === "auto"
+              ? [
+                  everyWriteAsks ? WHOLE_DIRECTORY_NOTE : "Writes in the workspace on its own",
+                  ...commandLines(),
+                ]
+              : []),
             ...(p !== undefined
               ? [`Asks the owner before changing its own setup (${HARNESS_SETUP_TEXT})`]
               : []),

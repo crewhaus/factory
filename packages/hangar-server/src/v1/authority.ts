@@ -8,6 +8,7 @@
  * redacted diff and types the harness name, and the change is saved, not active, until a
  * person activates it. Each answer says `{present, note, verb}`.
  */
+import { join } from "node:path";
 import { previewAgreement } from "@crewhaus/compile-service";
 import { AUTHORITY_PRESET_IDS } from "@crewhaus/control-contract";
 import { readAuthority } from "@crewhaus/control-service";
@@ -69,6 +70,7 @@ const preview: V1Handler = async (ctx) => {
         ? { preset: asked as (typeof AUTHORITY_PRESET_IDS)[number] }
         : {}),
       existing: settings,
+      specFile: join(dir, "crewhaus.yaml"),
     });
     return {
       status: 200,

@@ -16066,7 +16066,7 @@ function specGuardRules(cwd: string): {
     return { rules: BUILTIN_DEFAULT_RULES, label: "the spec" };
   }
   try {
-    const ir = lower(parseSpec(readFileSync(specPath, "utf-8"))) as {
+    const ir = lower(parseSpec(readFileSync(specPath, "utf-8")), { specFile: specPath }) as {
       readonly permissions?: {
         readonly rules?: ReadonlyArray<{
           type: "alwaysAllow" | "alwaysDeny" | "alwaysAsk";
