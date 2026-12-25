@@ -613,7 +613,7 @@ async function applyOrPropose(
       applied: false,
       code: "spec_unreadable",
       diff: [],
-      note: describeFailure(err),
+      note: describeFailure(ctx, err),
     };
   }
   // Checked with the schema this harness is built against before any edit is
@@ -767,7 +767,7 @@ function proposalEdits(
   try {
     diff = diffSpecYaml(liveText, proposalYaml);
   } catch (err) {
-    return { edits: [], error: describeFailure(err) };
+    return { edits: [], error: describeFailure(ctx, err) };
   }
   return {
     edits: diff.map((entry) => {
@@ -903,7 +903,7 @@ export const watchmeApply: M3Handler = async (ctx) => {
       applied: false,
       edits: [],
       skipped: wanted,
-      note: `the proposal does not validate against this manager's schema — apply it with the CLI instead (${describeFailure(err)})`,
+      note: `the proposal does not validate against this manager's schema — apply it with the CLI instead (${describeFailure(ctx, err)})`,
     };
   }
 

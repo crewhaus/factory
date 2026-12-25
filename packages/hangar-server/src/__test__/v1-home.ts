@@ -40,6 +40,8 @@ export type V1Home = {
    * reconcile sweep does on its tick.
    */
   sync(): Promise<void>;
+  /** A personal token of the owner's: a session ends within the day, this one doesn't. */
+  ownToken(): Promise<string>;
   /** A member with this role on the whole Home, signed in with a personal token. */
   member(
     name: string,
@@ -55,6 +57,20 @@ export async function v1Home(opts: BootOptions = {}): Promise<V1Home> {
   if (read.state !== "present" || read.snapshot.owner === undefined) throw new Error("no owner");
   const owner = read.snapshot.owner;
   const access = () => openAccess(t.hangarRoot);
+  /** Ask for a personal token as a computer does, and allow it as `caller`. */
+  const personalToken = async (caller: string, readOnly: boolean) => {
+    const devices = openDeviceRequests(t.hangarRoot);
+    const start = await devices.start({
+      requestedFrom: { via: "home" },
+      ...(readOnly ? { readOnly: true } : {}),
+    });
+    if (!start.ok) throw new Error(start.reason);
+    const decided = await devices.decide({ caller, code: start.userCode, choice: "allow" });
+    if (!decided.ok) throw new Error(decided.reason);
+    const polled = await devices.poll(start.pollRef);
+    if (!polled.ok || polled.state !== "allowed") throw new Error("no personal token");
+    return polled;
+  };
   const call: V1Home["call"] = async (method, path, o = {}) => {
     const secret = o.secret === undefined ? browser.session : o.secret;
     const res = await t.fetchRaw(path, {
@@ -118,26 +134,16 @@ export async function v1Home(opts: BootOptions = {}): Promise<V1Home> {
         principal: done.result.principal,
       };
     },
+    async ownToken() {
+      return (await personalToken(owner, false)).secret;
+    },
     async member(name, role, o = {}) {
       const granted = await access().grant(
         { principal: owner },
         { member: name, create: true, role, scope: o.scope ?? "home" },
       );
       if (!granted.ok) throw new Error(granted.reason);
-      const devices = openDeviceRequests(t.hangarRoot);
-      const start = await devices.start({
-        requestedFrom: { via: "home" },
-        ...(o.readOnly === true ? { readOnly: true } : {}),
-      });
-      if (!start.ok) throw new Error(start.reason);
-      const decided = await devices.decide({
-        caller: granted.result.principal,
-        code: start.userCode,
-        choice: "allow",
-      });
-      if (!decided.ok) throw new Error(decided.reason);
-      const polled = await devices.poll(start.pollRef);
-      if (!polled.ok || polled.state !== "allowed") throw new Error("no personal token");
+      const polled = await personalToken(granted.result.principal, o.readOnly === true);
       return {
         principal: granted.result.principal,
         secret: polled.secret,

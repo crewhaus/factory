@@ -36,7 +36,7 @@ import {
 import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
 import { approvalSettings } from "@crewhaus/creation-engine";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
-import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import { namedFromInside, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import {
   type PendingApproval,
   containedSessionRoot,
@@ -730,7 +730,10 @@ function refusalOf(
         details,
       });
     case "unavailable":
-      return notWritten(answer.reason ?? "This could not be written now.", receipt);
+      return notWritten(
+        namedFromInside(located.dir, answer.reason ?? "This could not be written now."),
+        receipt,
+      );
     case "stale":
       return new V1Error({
         status: 409,

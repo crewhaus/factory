@@ -24,7 +24,7 @@ import {
   SESSION_ID_RE,
   isId,
 } from "@crewhaus/control-contract";
-import { CHUNK_BYTES } from "@crewhaus/control-records";
+import { CHUNK_BYTES, keepNewest } from "@crewhaus/control-records";
 import { NON_FAILURE_CLASSES, clusterFailures } from "@crewhaus/harness-advice/failure-clusters";
 import { containedSessionRoot } from "@crewhaus/session-store";
 import { type CauseFacts, causeOf } from "../causes";
@@ -94,14 +94,7 @@ export function foldRunLine(
     ...(specHash !== undefined ? { specHash } : {}),
     ...(execution !== undefined ? { execution } : {}),
   };
-  if (before === undefined) {
-    const ids = Object.keys(state.runs);
-    if (ids.length >= RUNS_KEPT) {
-      Reflect.deleteProperty(state.runs, ids[0] as string);
-      state.runsTruncated = true;
-    }
-  }
-  state.runs[id] = next;
+  if (keepNewest(state.runs, id, next, RUNS_KEPT) !== undefined) state.runsTruncated = true;
   return state;
 }
 

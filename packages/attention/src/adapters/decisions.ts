@@ -413,6 +413,8 @@ export function decisionItems(
     lines = read.state === "present" ? read.lines : [];
     return lines;
   };
+  // So is the class the agreement asks for a merge.
+  let ship: DecisionClass | undefined;
   for (const fact of Object.values(model.decisions)) {
     const kind = decisionKindOf(fact);
     decisions.push({
@@ -444,9 +446,10 @@ export function decisionItems(
     // Home decides a merge at the class it holds for the action (the agreement's ship
     // class, maintainer at least), and a quorum vote at maintainer at least, whatever a row
     // says: a row's own class never lowers either.
+    if (fact.kind === "merge") ship ??= shipDecisionClass(ctx.dir);
     const needs: DecisionClass =
       fact.kind === "merge"
-        ? higherClass(own, shipDecisionClass(ctx.dir))
+        ? higherClass(own, ship ?? "owner")
         : fact.kind === DEPLOY_QUORUM_KIND
           ? higherClass(own, "maintainer")
           : fact.kind === AGREEMENT_APPROVAL_KIND

@@ -140,7 +140,7 @@ export const readImage: RegisteredTool = buildTool({
     // leaf or directory swapped for a link out of the workspace after the
     // check above is refused on the descriptor, and the size is read from
     // the descriptor before a byte is.
-    const opened = openForReadFd(process.cwd(), input.path);
+    const opened = openForReadFd(process.cwd(), input.path, { maxBytes: "in-parts" });
     if (!opened.ok) {
       if (opened.code === "escapes-root") throw new ToolPermissionError("ReadImage", input.path);
       if (opened.code === "not-found") {

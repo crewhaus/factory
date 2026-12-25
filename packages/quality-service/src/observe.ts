@@ -130,6 +130,7 @@ async function watchedEvidenceOf(harnessDir: string, row: ChangeRow): Promise<Wa
  */
 function readIndexTail(harnessDir: string): string | undefined | "unreadable" {
   const opened = openForReadFd(harnessDir, join(".crewhaus", "evals", "index.jsonl"), {
+    maxBytes: "in-parts",
     followLeafSymlink: false,
   });
   if (!opened.ok) return opened.code === "not-found" ? undefined : "unreadable";

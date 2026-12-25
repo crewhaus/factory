@@ -8,7 +8,8 @@
  * `@crewhaus/hangar-server`, which still re-exports it for one release, so
  * that `crewhaus daemon` reaches it without depending on the HTTP server.
  */
-import { readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { readEnvFileText } from "./env-read";
 import {
   type EnvFileRef,
   buildSpawnEnv,
@@ -88,13 +89,8 @@ export function envNameSource(
   for (let i = refs.length - 1; i >= 0; i--) {
     const ref = refs[i] as EnvFileRef;
     if (!ref.present) continue;
-    let text: string;
-    try {
-      text = readFileSync(ref.path, "utf8");
-    } catch {
-      continue;
-    }
-    if (!dotenvAssignedNames(text).has(name)) continue;
+    const file = readEnvFileText(ref.path);
+    if (file.kind !== "read" || !dotenvAssignedNames(file.text).has(name)) continue;
     try {
       return { file: realpathSync(ref.path) };
     } catch {

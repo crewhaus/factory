@@ -25,6 +25,7 @@ import {
   readSpecDraft,
   registerPostCommitHook,
   specDraftPath,
+  specFileRev,
   specRev,
   specStateDir,
 } from "./commit";
@@ -159,6 +160,63 @@ describe("commitSpec: the revision check", () => {
     const result = await commitSpec({ specPath: path }, instructions("x\n"), base("whatever"));
     expect(result.ok === false && result.code).toBe("too-large");
   }, 20_000); // writes and reads a file past 4 MiB
+
+  test("a directory at the spec's path is refused, and no draft is kept", async () => {
+    const path = harness();
+    rmSync(path);
+    mkdirSync(path);
+    const result = await commitSpec({ specPath: path }, instructions("x\n"), base("whatever"));
+    expect(result).toEqual({
+      ok: false,
+      code: "unwritable",
+      reason: "the spec is not a regular file; nothing was written",
+    });
+    expect(existsSync(specStateDir(path))).toBe(false);
+    expect(() => specFileRev(path)).toThrow("not a regular file");
+  });
+
+  // Each call runs in a child with a deadline: one that waited is killed and fails here.
+  test.skipIf(process.platform === "win32")(
+    "a named pipe at the spec's path is refused at once, before the change and under the lock",
+    () => {
+      const path = harness();
+      const script = join(harness(), "..", "probe.ts");
+      writeFileSync(
+        script,
+        `import { renameSync } from "node:fs";
+import { commitSpec, specFileRev } from ${JSON.stringify(join(import.meta.dir, "commit.ts"))};
+const specPath = ${JSON.stringify(path)};
+const change = { kind: "edits", edits: [{ path: ["agent", "instructions"], value: "x" }] } as const;
+const opts = { expectedRev: specFileRev(specPath), writer: "home.spec", actor: { kind: "person" } } as const;
+const pipe = () => {
+  renameSync(specPath, specPath + ".aside");
+  if (Bun.spawnSync({ cmd: ["mkfifo", specPath], env: { ...process.env } }).exitCode !== 0) throw new Error("mkfifo");
+};
+const second = await commitSpec({ specPath }, change, { ...opts, hooks: { afterRead: pipe } });
+const first = await commitSpec({ specPath }, change, opts);
+let rev = "answered";
+try { specFileRev(specPath); } catch { rev = "thrown"; }
+const codeOf = (r: typeof first) => (r.ok ? "ok" : [r.code, r.reason, r.draft === undefined]);
+console.log(JSON.stringify({ first: codeOf(first), second: codeOf(second), rev }));
+`,
+      );
+      const child = Bun.spawnSync({
+        cmd: [process.execPath, script],
+        env: { ...process.env },
+        timeout: 10_000,
+      });
+      expect({ exit: child.exitCode, err: child.stderr.toString() }).toEqual({ exit: 0, err: "" });
+      const refused = ["unwritable", "the spec is not a regular file; nothing was written", true];
+      expect(JSON.parse(child.stdout.toString().trim())).toEqual({
+        first: refused,
+        second: refused,
+        rev: "thrown",
+      });
+      expect(statSync(path).isFIFO()).toBe(true);
+      expect(existsSync(join(specStateDir(path), "drafts"))).toBe(false);
+    },
+    20_000, // a child process, bounded by its own deadline
+  );
 });
 
 describe("commitSpec: the file it writes", () => {
@@ -367,6 +425,61 @@ describe("commitSpec: what it keeps", () => {
     if (!result.ok) return;
     expect(result.registered).toBeUndefined();
     expect(result.note).toContain("registry offline");
+  });
+
+  test("a change that can't be noted is not made: the spec stays as it was, and nothing registers it", async () => {
+    const path = harness();
+    const commits = join(specStateDir(path), "commits.jsonl");
+    mkdirSync(commits, { recursive: true });
+    const registered: string[] = [];
+    const heard: string[] = [];
+    registerPostCommitHook((event) => {
+      heard.push(event.toRev);
+    });
+    const save = () =>
+      commitSpec(
+        { specPath: path },
+        instructions("Mine.\n"),
+        base(specRev(SPEC), {
+          register: async (yaml) => {
+            registered.push(yaml);
+            return { version: "v1" };
+          },
+        }),
+      );
+    expect(await save()).toMatchObject({
+      ok: false,
+      code: "unwritable",
+      reason: expect.stringMatching(
+        /^nothing was written, because the list of changes can't be added to: .*commits\.jsonl is a directory/,
+      ),
+    });
+    expect(readFileSync(path, "utf8")).toBe(SPEC);
+    expect({ registered, heard }).toEqual({ registered: [], heard: [] });
+
+    // The same save goes through once the list can be added to again.
+    rmSync(commits, { recursive: true });
+    expect(await save()).toMatchObject({ ok: true, wrote: true });
+    expect(readFileSync(commits, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(registered).toHaveLength(1);
+    expect(heard).toHaveLength(1);
+  });
+
+  test("a list of changes that is a link is not added to, and no change is made", async () => {
+    const path = harness();
+    const state = specStateDir(path);
+    mkdirSync(state, { recursive: true });
+    const elsewhere = join(path, "..", "elsewhere.jsonl");
+    writeFileSync(elsewhere, "kept\n");
+    symlinkSync(elsewhere, join(state, "commits.jsonl"));
+    const result = await commitSpec(
+      { specPath: path },
+      instructions("Mine.\n"),
+      base(specRev(SPEC)),
+    );
+    expect(result).toMatchObject({ ok: false, code: "unwritable" });
+    expect(readFileSync(elsewhere, "utf8")).toBe("kept\n");
+    expect(readFileSync(path, "utf8")).toBe(SPEC);
   });
 
   test("drafts older than thirty days are pruned on the next commit, younger ones kept", async () => {

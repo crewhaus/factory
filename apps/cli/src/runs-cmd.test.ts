@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -17,9 +18,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { EXIT_FOR_ERROR, mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, runsLedger } from "@crewhaus/control-records";
+import { append, controlPaths, readPage, runsLedger } from "@crewhaus/control-records";
+import { READ_CAPS, recordRunSensitivity, runRefOf } from "@crewhaus/control-service";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import {
   createPendingApprovalStore,
@@ -29,7 +31,7 @@ import {
 } from "@crewhaus/session-store";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { RUNS_SCHEMA } from "./arg-schemas";
-import { directControl } from "./daemon-cmd";
+import { directControl, harnessIdOf } from "./daemon-cmd";
 import { readRunInputRecord, resolveRunsResumeTarget } from "./runs";
 import { CLI_FAMILY, runRunsCommand } from "./runs-cmd";
 
@@ -356,6 +358,74 @@ describe("crewhaus runs list, show and create", () => {
     expect(unknown.exitCode).toBe(56);
     expect(starts).toHaveLength(1);
   });
+
+  test("create --from and retry carry the source's people mark to the new run, and nothing for an unmarked one", async () => {
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const inputs = join(dir, controlPaths(dir).inputsDir);
+    mkdirSync(inputs, { recursive: true });
+    const failed = (): string => {
+      const id = mintRunId();
+      plant({ id, state: "queued", cmd: mintId("cmd") });
+      plant({ id, state: "failed" });
+      writeFileSync(join(inputs, `${id}.txt`), "Summarise.", { mode: 0o600 });
+      return id;
+    };
+    const control = directControl({ env, cwd: dir });
+    const deps = {
+      env,
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async () => ({ ok: true as const, runId: "run_0000000000000001", pid: 1 }),
+      }),
+    };
+    /** The people mark on the queued row of what each verb starts from `source`. */
+    const carried = async (source: string) => {
+      const out: unknown[] = [];
+      for (const argv of [
+        ["create", dir, "--from", source, "--json"],
+        ["retry", source, "--harness", dir, "--json"],
+      ]) {
+        const done = await runRunsCommand(argv, deps);
+        expect([argv[0], done.exitCode]).toEqual([argv[0] as string, 0]);
+        const { run } = JSON.parse(done.lines.join("\n")) as { run: { id: string } };
+        const page = readPage(runsLedger(dir), { limit: Number.MAX_SAFE_INTEGER });
+        const queued = page.items.map((item) => item.record).findLast((r) => r["id"] === run.id);
+        expect(queued?.["attemptOf"]).toBe(source);
+        out.push(queued?.["peopleProjection"]);
+      }
+      return out;
+    };
+    const person = `home/person/${mintId("psn")}`;
+    const marked = failed();
+    expect(await recordRunSensitivity(dir, marked, { peopleProjection: [person] })).toEqual({
+      ok: true,
+    });
+    expect(await carried(marked)).toEqual([[person], [person]]);
+    // The harness holds a marked run, and more lines than one read of a model folds.
+    const plain = failed();
+    const lines = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at: new Date().toISOString() }),
+    ).join("\n");
+    const ledger = join(dir, controlPaths(dir).runsDir, "000001.jsonl");
+    appendFileSync(ledger, `${lines}\n`);
+    plant({ id: plain, state: "failed" });
+    expect(await carried(plain)).toEqual([undefined, undefined]);
+    // A line that cannot be read may have been about any run minted before the next row.
+    const unvouched = failed();
+    mkdirSync(join(dir, dirname(controlPaths(dir).peopleTouchedFile)), { recursive: true });
+    writeFileSync(ledger, `${readFileSync(ledger, "utf8")}{"id":"run_\n`);
+    const own = runRefOf(harnessIdOf(dir, { env, cwd: dir }) as string, unvouched);
+    expect(await carried(unvouched)).toEqual([[own], [own]]);
+  }, 30_000); // ten thousand ledger lines read by six starts
 
   test("create --queue-for needs --admission queue and at most 7d; --on-interrupt is ask or retry-once", async () => {
     const file = join(base, "input.txt");

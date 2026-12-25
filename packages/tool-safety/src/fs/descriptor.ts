@@ -1,5 +1,4 @@
 import {
-  constants,
   type Stats,
   closeSync,
   fstatSync,
@@ -9,6 +8,7 @@ import {
   statSync,
 } from "node:fs";
 import * as path from "node:path";
+import { READ_NO_WAIT_FLAGS } from "../streams/regular-file";
 import { isWithin } from "./resolve";
 
 /**
@@ -61,7 +61,7 @@ export function descriptorPathSupported(knownDir: string): boolean {
   if (supported !== undefined) return supported;
   let fd: number | undefined;
   try {
-    fd = openSync(knownDir, constants.O_RDONLY);
+    fd = openSync(knownDir, READ_NO_WAIT_FLAGS);
     const held = descriptorPath(fd);
     supported = held !== undefined && sameFile(held, fd);
   } catch {

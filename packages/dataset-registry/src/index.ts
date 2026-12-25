@@ -34,7 +34,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   readdirSync,
   writeFileSync,
@@ -43,6 +42,12 @@ import {
 import { join } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import type { Sample } from "@crewhaus/eval-dataset";
+import {
+  LOG_MAX_BYTES,
+  readRegularFile,
+  readRegularText,
+  writeRegularFile,
+} from "@crewhaus/tool-safety/regular-file";
 
 export class DatasetRegistryError extends CrewhausError {
   override readonly name = "DatasetRegistryError";
@@ -204,17 +209,12 @@ const O_NOFOLLOW = (fsConstants as Record<string, number | undefined>)["O_NOFOLL
 
 /**
  * Rewrite an existing record file in place, never through a symbolic link at
- * its name: `O_NOFOLLOW` fails with ELOOP there instead of writing wherever
- * the link points.
+ * its name: the open fails with ELOOP there instead of writing wherever the
+ * link points.
  */
 function rewriteNoFollow(path: string, data: string, what: string): void {
-  let fd: number;
   try {
-    fd = openSync(
-      path,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | O_NOFOLLOW,
-      0o600,
-    );
+    writeRegularFile(path, data, { mode: 0o600, followLinks: false });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ELOOP") {
       throw new DatasetRegistryError(
@@ -223,11 +223,6 @@ function rewriteNoFollow(path: string, data: string, what: string): void {
       );
     }
     throw err;
-  }
-  try {
-    writeFileSync(fd, data);
-  } finally {
-    closeSync(fd);
   }
 }
 
@@ -366,7 +361,7 @@ export function appendReleaseEntry(opts: AppendReleaseEntryOptions): DatasetReco
   if (!existsSync(path)) {
     throw new DatasetRegistryError(`dataset "${opts.name}@${opts.version}" not found at ${path}`);
   }
-  const record = JSON.parse(readFileSync(path, "utf8")) as DatasetRecord;
+  const record = JSON.parse(readRegularText(path, LOG_MAX_BYTES)) as DatasetRecord;
   const updated: DatasetRecord = {
     ...record,
     releases: [...(record.releases ?? []), opts.entry],
@@ -594,16 +589,22 @@ export function readHeldOutUses(rootDir: string, name: string, version: string):
   const path = heldOutUsesPath(rootDir, name, version);
   const recordPath = join(rootDir, name, `${version}.json`);
   let releases: ReadonlyArray<ReleaseEntry> = [];
-  try {
-    const record = JSON.parse(readFileSync(recordPath, "utf8")) as Partial<DatasetRecord>;
-    if (Array.isArray(record.releases)) {
-      releases = record.releases.filter(
-        (r): r is ReleaseEntry =>
-          r !== null && typeof r === "object" && typeof (r as ReleaseEntry).runId === "string",
-      );
+  let recordNote: string | undefined;
+  const recordFile = readRegularFile(recordPath, LOG_MAX_BYTES);
+  if (recordFile.kind === "read") {
+    try {
+      const record = JSON.parse(recordFile.text) as Partial<DatasetRecord>;
+      if (Array.isArray(record.releases)) {
+        releases = record.releases.filter(
+          (r): r is ReleaseEntry =>
+            r !== null && typeof r === "object" && typeof (r as ReleaseEntry).runId === "string",
+        );
+      }
+    } catch {
+      // A torn record carries no legacy releases.
     }
-  } catch {
-    // An absent or torn record carries no legacy releases.
+  } else if (recordFile.kind === "unreadable") {
+    recordNote = "the dataset record could not be read, so releases only it lists are not counted";
   }
   let text = "";
   let windowCut = false;
@@ -651,6 +652,7 @@ export function readHeldOutUses(rootDir: string, name: string, version: string):
     uses.filter((u) => u.split === "test" && u.runId !== undefined).map((u) => u.runId),
   );
   const legacyReleases = releases.filter((r) => !testRuns.has(r.runId));
+  note ??= recordNote;
   return {
     present,
     uses,
@@ -783,7 +785,7 @@ export function createFileBackedRegistry(opts: FileBackedRegistryOptions): Datas
       if (!existsSync(p)) {
         throw new DatasetRegistryError(`dataset "${name}@${version}" not found at ${p}`);
       }
-      const record = JSON.parse(readFileSync(p, "utf8")) as DatasetRecord;
+      const record = JSON.parse(readRegularText(p, LOG_MAX_BYTES)) as DatasetRecord;
       const samples = record.splits[split];
       if (!samples) {
         throw new DatasetRegistryError(`split "${split}" not present in "${name}@${version}"`);
@@ -806,7 +808,7 @@ export function createFileBackedRegistry(opts: FileBackedRegistryOptions): Datas
       if (!existsSync(p)) {
         throw new DatasetRegistryError(`dataset "${name}@${version}" not found at ${p}`);
       }
-      return JSON.parse(readFileSync(p, "utf8")) as DatasetRecord;
+      return JSON.parse(readRegularText(p, LOG_MAX_BYTES)) as DatasetRecord;
     },
 
     recordUse(name, version, split, use): void {
