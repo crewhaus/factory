@@ -3,9 +3,10 @@
  * page, a network's own page, another program. A success is Home's when it names Home's
  * protocol in its headers and has the shape the operation answers with. `crewhaus <verb>
  * --server`, `crewhaus api`, `crewhaus login` and `crewhaus logout` ask
- * {@link notHomesAnswer} before they go by one, so a verb or an API call that writes a
+ * {@link notHomesAnswer} before they go by one. So a remote verb or an API call that writes a
  * receipt exits 0 only when Home's answer holds one, or what {@link RECEIPT_MAY_BE_ABSENT}
- * lists in its place.
+ * lists in its place. `crewhaus logout` goes by it only for what it says of the token: it
+ * deletes the sign-in from this computer and exits 0 either way.
  *
  * Side-effect free: it reads the answer and the request it answers, and nothing else.
  */
