@@ -8371,3 +8371,93 @@ describe("the release notes name what a webhook notice about an overdue dream po
     expect(bullet).toContain("`ref` on an overdue dream's notice is the harness id");
   });
 });
+
+describe("the release notes say failed runs with one cause are one notice", () => {
+  test("two runs of one group are one webhook notice whose ref is their item, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, planNotices } = await import(
+      "../packages/attention/src/notifications/index"
+    );
+    const harness = "hrn_00000000000000a1";
+    const now = Date.parse("2026-11-10T12:00:00.000Z");
+    const at = (minutes: number): string => new Date(now - minutes * 60_000).toISOString();
+    const runs = [5, 9].map((minutes, i) => ({
+      id: `run_${String(i).padStart(26, "0")}`,
+      at: at(minutes),
+      harness,
+      failureClass: "auth",
+      execution: `run_${String(i).padStart(16, "0")}`,
+    }));
+    const plan = planNotices({
+      now,
+      home: {
+        rules: DEFAULT_RULES.map((rule) =>
+          rule.kind === "exit-30" ? { ...rule, enabled: true, sinks: ["webhook"] } : rule,
+        ),
+        quietHours: DEFAULT_QUIET_HOURS,
+        mutedGroups: [],
+        webhookUrl: "https://hooks.example.test/home",
+      },
+      recipients: [],
+      records: new Map(),
+      harnesses: [{ id: harness, slug: "notes", groups: [] }],
+      attention: [
+        {
+          harness,
+          items: [],
+          groups: [
+            {
+              kind: "credential",
+              cause: {
+                id: `credential:anthropic:ANTHROPIC_API_KEY@${harness}`,
+                kind: "credential",
+                label: "anthropic ANTHROPIC_API_KEY",
+              },
+              params: { provider: "anthropic", envName: "ANTHROPIC_API_KEY" },
+              titleTemplate: "credential.failing",
+              runs,
+            },
+          ],
+          decisions: [],
+          freshness: { asOf: at(0), mode: "projection" },
+          overlays: {},
+        },
+      ],
+      signals: [
+        {
+          harnessId: harness,
+          specName: "notes",
+          groups: [],
+          procState: null,
+          evalHealthy: null,
+          openIncidents: 0,
+          overdueDreams: [],
+          recentExits: runs.map((run) => ({
+            runId: run.execution,
+            exitCode: 30,
+            endedAt: run.at,
+          })),
+          budgetUsedRatio: null,
+          credentialProbeFailed: false,
+        },
+      ],
+      reach: { os: false, webhook: true, email: false, slack: false },
+    });
+    expect(plan.notices.map((n) => [n.sink, n.kind, n.harness])).toEqual([
+      ["webhook", "exit-30", harness],
+    ]);
+    expect(plan.notices[0]?.ref).toMatch(/^att_[0-9a-z]{26}$/);
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Failed runs with one cause are one notice"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "one provider credential, its funding or a budget",
+      "they share one notice",
+      "its `ref` is the id of their item in Needs you (`att_…`)",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});

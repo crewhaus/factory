@@ -1153,6 +1153,10 @@ these on: they reach every harness that uses what each one names.
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
 
+- **Failed runs with one cause are one notice.** While runs keep failing on one
+  provider credential, its funding or a budget, they share one notice, and its
+  `ref` is the id of their item in Needs you (`att_…`).
+
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block
   names for the names of its articles and records, so search can find them. It
