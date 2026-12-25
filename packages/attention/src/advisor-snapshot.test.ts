@@ -107,7 +107,7 @@ describe("the Advisor snapshot", () => {
       ["/h/b", OTHER],
     ]);
     const facts = withAdvisorSnapshots(
-      { envVars: () => ({}), envNameSource: () => undefined },
+      { envVars: () => ({}), envNameFile: () => undefined },
       root,
       (dir) => ids.get(dir),
     );

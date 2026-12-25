@@ -83,7 +83,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
   return {
     envVars: (d) => HOME_FACTS.envVars(d),
-    envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
+    envNameFile: (d, name) => HOME_FACTS.envNameFile(d, name),
     authoritySnapshot: (d) => (d === dir ? readAuthoritySnapshot(hangarRoot, hrn) : undefined),
     // What it knows that disagrees, which the `knowledge-conflicts` sweep keeps the same way.
     knowledgeConflicts: (d) => (d === dir ? readConflictSnapshot(hangarRoot, hrn) : undefined),

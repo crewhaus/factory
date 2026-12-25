@@ -26,10 +26,10 @@ export type HarnessFacts = {
   /** The env chain's folded names and values (the session root may be relocated there). */
   envVars(dir: string): Readonly<Record<string, string | undefined>>;
   /**
-   * Where a name is set: the real path of the last chain file that assigns it, `process`
-   * when the process environment supplies it (it wins over the chain), or `undefined`.
+   * The real path of the last file of the env chain that assigns a name, or `undefined` when
+   * none does, whatever the process environment holds.
    */
-  envNameSource(dir: string, name: string): { readonly file: string } | "process" | undefined;
+  envNameFile(dir: string, name: string): { readonly file: string } | undefined;
   /** The Advisor's findings as Home last gathered them; absent before its first check. */
   advisorSnapshot?(dir: string): AdvisorSnapshot | undefined;
   /** The agreement's conflicts and proposals as Home last gathered them; absent before. */

@@ -134,13 +134,13 @@ export function readAdvisorSnapshot(hangarRoot: string, hrn: string): AdvisorSna
  * `idOf` names the registered harness a directory is.
  */
 export function withAdvisorSnapshots(
-  facts: Pick<HarnessFacts, "envVars" | "envNameSource">,
+  facts: Pick<HarnessFacts, "envVars" | "envNameFile">,
   hangarRoot: string,
   idOf: (dir: string) => string | undefined,
 ): HarnessFacts {
   return {
     envVars: (dir) => facts.envVars(dir),
-    envNameSource: (dir, name) => facts.envNameSource(dir, name),
+    envNameFile: (dir, name) => facts.envNameFile(dir, name),
     advisorSnapshot: (dir) => {
       const hrn = idOf(dir);
       return hrn === undefined ? undefined : readAdvisorSnapshot(hangarRoot, hrn);

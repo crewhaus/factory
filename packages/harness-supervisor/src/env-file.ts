@@ -106,18 +106,25 @@ export function envNameSource(
 
 /**
  * What a reader of a harness's records asks of its env chain, as one object: the folded
- * names and values (the sessions folder may be relocated there) and where a name is set.
- * Home and `crewhaus inbox` both build the attention fold's facts with it, so the two
- * group failed runs by the same credential source.
+ * names and values (the sessions folder may be relocated there), where a spawn would take a
+ * name from (`envNameSource`), and the chain file that assigns it whatever the process
+ * environment holds (`envNameFile`). Home and `crewhaus inbox` both build the attention
+ * fold's facts with it and group failed runs by `envNameFile`, so each gives a failed
+ * credential the same id.
  */
 export function harnessEnvFacts(
   processEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): {
   envVars(dir: string): Readonly<Record<string, string | undefined>>;
   envNameSource(dir: string, name: string): { readonly file: string } | "process" | undefined;
+  envNameFile(dir: string, name: string): { readonly file: string } | undefined;
 } {
   return {
     envVars: (dir) => readHarnessEnvFiles(dir).vars,
     envNameSource: (dir, name) => envNameSource(dir, name, processEnv),
+    envNameFile: (dir, name) => {
+      const source = envNameSource(dir, name, {});
+      return source === "process" ? undefined : source;
+    },
   };
 }

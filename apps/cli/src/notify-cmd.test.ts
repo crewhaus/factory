@@ -34,7 +34,12 @@ let base: string;
 let env: Record<string, string>;
 let osCalls: number;
 
+/** The credential the fixture spec's model uses. Home, booted here, reads this process's own. */
+const CREDENTIAL = "ANTHROPIC_API_KEY";
+const own = process.env[CREDENTIAL];
+
 beforeEach(() => {
+  Reflect.deleteProperty(process.env, CREDENTIAL);
   base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-notify-")));
   env = {
     CREWHAUS_HANGAR_ROOT: join(base, "hangar"),
@@ -47,6 +52,8 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(base, { recursive: true, force: true });
+  if (own === undefined) Reflect.deleteProperty(process.env, CREDENTIAL);
+  else process.env[CREDENTIAL] = own;
 });
 
 const hangarRoot = (): string => env["CREWHAUS_HANGAR_ROOT"] as string;
@@ -195,6 +202,37 @@ describe("crewhaus notify", () => {
     expect(treeOf(base)).toEqual(before);
   });
 
+  test("a stored webhook URL Home does not use is said to be so, with why, and never shown", async () => {
+    const parts = ["hookuser", "hookpass"];
+    const url = `https://${parts.join(":")}@hooks.example.test/in`;
+    mkdirSync(hangarRoot(), { recursive: true });
+    writeFileSync(
+      join(hangarRoot(), "settings.json"),
+      JSON.stringify({ version: 1, notifications: { webhookUrl: url } }),
+    );
+    const before = treeOf(base);
+    const text = (await notify(["status"])).lines.join("\n");
+    expect(text).toContain("  Webhook: set, but not used");
+    expect(text).toContain("no: Home keeps a webhook URL it does not use: ");
+    const json = (await notify(["status", "--json"])).lines.join("\n");
+    const shown = JSON.parse(json) as {
+      home: { webhookSet: boolean };
+      you: { sinks: Array<{ sink: string; available: boolean; reason: string }> };
+    };
+    expect(shown.home.webhookSet).toBe(true);
+    const row = shown.you.sinks.find((s) => s.sink === "webhook");
+    expect(row?.available).toBe(false);
+    const test = await notify(["test", "--sink", "webhook"]);
+    expect([test.exitCode, test.lines]).toEqual([EXIT_FOR_ERROR.conflict, [row?.reason as string]]);
+    expect(treeOf(base)).toEqual(before);
+    // A test on another sink goes out, and its warning does not quote the URL either.
+    const os = (await notify(["test", "--sink", "os", "--json"])).lines.join("\n");
+    expect(JSON.parse(os)).toMatchObject({ sent: true });
+    for (const said of [text, json, test.lines.join("\n"), os]) {
+      for (const part of [...parts, "hooks.example.test"]) expect(said).not.toContain(part);
+    }
+  });
+
   test("a user who is no one in Home's records sees Home's settings only, and is sent nothing", async () => {
     const set = await ensureAccessSetUp(hangarRoot(), {
       localActor: "local:sam@laptop",
@@ -217,7 +255,9 @@ describe("crewhaus notify", () => {
 });
 
 describe("work given out while Home was stopped", () => {
-  test("its assignee is told when Home runs, and no one else is", async () => {
+  const toldAlone = async (atHome: boolean, inTerminal: boolean): Promise<void> => {
+    if (atHome) process.env[CREDENTIAL] = "set";
+    if (inTerminal) env[CREDENTIAL] = "set";
     const a = harness("alpha");
     failRun(a.dir);
     const set = await ensureAccessSetUp(hangarRoot(), {
@@ -320,5 +360,16 @@ describe("work given out while Home was stopped", () => {
     } finally {
       await home.stop();
     }
-  }, 60_000);
+  };
+
+  // The item has one id wherever its credential is set, so Home knows what a terminal gave out.
+  test("its assignee is told when Home runs, and no one else is", () => toldAlone(false, false), {
+    timeout: 60_000,
+  });
+  test("so it is with the credential set only for Home", () => toldAlone(true, false), {
+    timeout: 60_000,
+  });
+  test("so it is with the credential set only in the terminal", () => toldAlone(false, true), {
+    timeout: 60_000,
+  });
 });

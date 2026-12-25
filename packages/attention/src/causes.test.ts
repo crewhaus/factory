@@ -1,8 +1,9 @@
 /**
- * Failed runs grouped by cause. A credential supplied by one shared env file groups the
- * runs of every harness reading it; two files, or a name the process supplies, keep them
- * apart. Failure messages never group across harnesses. Rate limits group by episode, a
- * success clears a group, and a newer spec failing the same way replaces the older one.
+ * Failed runs grouped by cause. A credential one shared env file assigns groups the runs of
+ * every harness reading it, and two files keep them apart; what the process environment
+ * holds changes no group and no id. Failure messages never group across harnesses. Rate
+ * limits group by episode, a success clears a group, and a newer spec failing the same way
+ * replaces the older one.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { symlinkSync, writeFileSync } from "node:fs";
@@ -46,6 +47,14 @@ function inbox(
   );
 }
 
+/** What a process may hold of the provider's credential names: none, either, or both. */
+const PROCESSES: ReadonlyArray<Readonly<Record<string, string>>> = [
+  {},
+  { ANTHROPIC_API_KEY: "set" },
+  { ANTHROPIC_AUTH_TOKEN: "set" },
+  { ANTHROPIC_API_KEY: "set", ANTHROPIC_AUTH_TOKEN: "set" },
+];
+
 /** Ten failed `auth` runs spread over the harnesses given. */
 function tenAuthFailures(dirs: readonly string[]): void {
   for (let i = 0; i < 10; i++) {
@@ -87,18 +96,41 @@ describe("credential causes", () => {
     expect(groups.map((g) => g.affected.count).sort()).toEqual([5, 5]);
   });
 
-  test("a name the process environment supplies groups per harness", () => {
+  test("harnesses that share an env file are one group, whatever the process holds", () => {
     const r = root();
     const shared = join(r, "shared.env");
     writeFileSync(shared, "ANTHROPIC_API_KEY=x\n");
     const dirs = ["a", "b", "c"].map((name) => harnessDir(r, name));
     for (const dir of dirs) symlinkSync(shared, join(dir, ".env"));
     tenAuthFailures(dirs);
-    const groups = inbox(dirs, testFacts({ ANTHROPIC_AUTH_TOKEN: "set" })).items.filter(
-      (i) => i.kind === "credential",
-    );
-    expect(groups).toHaveLength(3);
-    for (const group of groups) expect(group.cause?.id).toMatch(/@hrn_[0-9a-f]{16}$/);
+    for (const processEnv of PROCESSES) {
+      const groups = inbox(dirs, testFacts(processEnv)).items.filter(
+        (i) => i.kind === "credential",
+      );
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.harnesses).toEqual([...H]);
+      expect(groups[0]?.cause?.id).toMatch(/^credential:anthropic:ANTHROPIC_API_KEY@[0-9a-f]{16}$/);
+    }
+  });
+
+  test("a failed credential has one id, whichever of its names the process holds", () => {
+    const dir = harnessDir(root(), "a");
+    run(dir, { at: NOW - MIN, state: "failed", failureClass: "auth" });
+    const seen = () =>
+      PROCESSES.map((processEnv) => {
+        const [item] = inbox([dir], testFacts(processEnv)).items;
+        return [item?.ref, item?.cause?.id];
+      });
+    // No file assigns a name: the provider's first one, keyed to the harness.
+    const without = seen();
+    expect(without[0]?.[1]).toMatch(new RegExp(`^credential:anthropic:ANTHROPIC_[A-Z_]+@${H[0]}$`));
+    expect(new Set(without.map(String)).size).toBe(1);
+    // A file that assigns one: that name and the file, in the process as well or not.
+    writeFileSync(join(dir, ".env"), "ANTHROPIC_API_KEY=x\n");
+    const assigned = seen();
+    expect(assigned[0]?.[1]).toMatch(/^credential:anthropic:ANTHROPIC_API_KEY@[0-9a-f]{16}$/);
+    expect(new Set(assigned.map(String)).size).toBe(1);
+    expect(assigned[0]?.[0]).not.toBe(without[0]?.[0]);
   });
 
   test("a group shows only the harnesses it is given", () => {
