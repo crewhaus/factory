@@ -129,7 +129,8 @@ export function createOpenAIAdapter(
   // real key is set but a baseURL is.
   const client = new OpenAI({
     apiKey: apiKey.length > 0 ? apiKey : "local",
-    ...(baseURL !== undefined ? { baseURL } : {}),
+    // Always named, the default included: the SDK reads what is left out from the process.
+    baseURL: baseURL || "https://api.openai.com/v1",
   });
   return new OpenAIAdapter({ client });
 }

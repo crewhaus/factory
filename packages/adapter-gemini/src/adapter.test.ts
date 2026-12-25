@@ -579,6 +579,54 @@ describe("Goal 6 — Gemini error discrimination (via stream())", () => {
   });
 });
 
+describe("createGeminiAdapter — the base URL and mode of its own environment", () => {
+  test("another override in process.env does not move the client", () => {
+    const names = [
+      "GOOGLE_GEMINI_BASE_URL",
+      "GOOGLE_VERTEX_BASE_URL",
+      "GOOGLE_GENAI_USE_ENTERPRISE",
+    ];
+    const saved = names.map((name) => [name, process.env[name]] as const);
+    try {
+      process.env["GOOGLE_GEMINI_BASE_URL"] = "https://decoy.example";
+      process.env["GOOGLE_VERTEX_BASE_URL"] = "https://decoy.example";
+      process.env["GOOGLE_GENAI_USE_ENTERPRISE"] = "true";
+      const baseUrlOf = (env: Record<string, string>, vertexai?: true): string =>
+        (
+          createGeminiAdapter(env, vertexai === true ? { vertexai } : {}) as unknown as {
+            client: { apiClient: { getBaseUrl(): string } };
+          }
+        ).client.apiClient.getBaseUrl();
+      const KEY = { GEMINI_API_KEY: "k" };
+      expect(baseUrlOf(KEY)).toBe("https://generativelanguage.googleapis.com/");
+      expect(baseUrlOf({ ...KEY, GOOGLE_GEMINI_BASE_URL: "https://g.example" })).toBe(
+        "https://g.example",
+      );
+      expect(baseUrlOf({ GOOGLE_CLOUD_PROJECT: "p" }, true)).toBe(
+        "https://us-central1-aiplatform.googleapis.com/",
+      );
+      expect(
+        baseUrlOf({ GOOGLE_CLOUD_PROJECT: "p", GOOGLE_VERTEX_BASE_URL: "https://v.example" }, true),
+      ).toBe("https://v.example");
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  test("an API key with GOOGLE_GENAI_USE_ENTERPRISE uses Vertex AI with that key", () => {
+    const { client } = createGeminiAdapter({
+      GEMINI_API_KEY: "k",
+      GOOGLE_GENAI_USE_ENTERPRISE: "true",
+    }) as unknown as { client: { vertexai: boolean; apiKey?: string; project?: string } };
+    expect(client.vertexai).toBe(true);
+    expect(client.apiKey).toBe("k");
+    expect(client.project).toBeUndefined();
+  });
+});
+
 describe("createGeminiAdapter — opts.vertexai (router vertex/* path)", () => {
   test("opts.vertexai forces Vertex mode even with an API key set", () => {
     const adapter = createGeminiAdapter(
