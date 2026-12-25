@@ -748,18 +748,21 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
 
   /** Read the live file from `position`; `undefined` when it is not there. */
   function readFrom(position: number): Snapshot | undefined {
-    const opened = openForReadFd(rootDir, fileName, { followLeafSymlink: false });
+    const opened = openForReadFd(rootDir, fileName, {
+      maxBytes: MEMORY_FILE_MAX_BYTES,
+      followLeafSymlink: false,
+    });
     if (!opened.ok) {
       if (opened.code === "not-found") return undefined;
-      throw refused("read", opened.reason);
-    }
-    try {
-      const size = opened.stats.size;
-      if (size > MEMORY_FILE_MAX_BYTES) {
+      if (opened.code === "too-large") {
         throw new MemoryStoreError(
           `${fileName} in ${rootDir} is larger than ${MEMORY_FILE_MAX_BYTES} bytes, so it was not read; archive or trim it (crewhaus memory sweep --compact rewrites it without forgotten entries)`,
         );
       }
+      throw refused("read", opened.reason);
+    }
+    try {
+      const size = opened.stats.size;
       const length = Math.max(0, size - position);
       const bytes = Buffer.alloc(length);
       let done = 0;

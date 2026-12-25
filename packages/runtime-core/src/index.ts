@@ -298,6 +298,7 @@ import {
   recordRunPark,
   resumeScopeOf,
   runFactsOf,
+  runMarkPlaceOf,
   runSubjectRef,
   withRunRows,
 } from "./run-ledger";
@@ -10074,12 +10075,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                     rc: runContext,
                     sessionId,
                     runId: runContext.runId,
-                    // The run ledger the run's rows go to: its sensitivity mark goes there too.
-                    ...(persistSession &&
-                    opts.runLedgerDir !== null &&
-                    process.env["CREWHAUS_RUN_LEDGER"] !== "0"
-                      ? { harnessDir: ledgerRoot(opts, opts.settingsDir) }
-                      : {}),
+                    // The run the sensitivity mark goes on, in the ledger that holds it.
+                    markPlace: runMarkPlaceOf(runContext, opts, opts.settingsDir, persistSession),
                     logEvent: (kind, payload) => logEvent(kind, payload),
                     publish: (event) =>
                       bus.publish({ ...bus.envelope(), kind: "people_context", ...event }),

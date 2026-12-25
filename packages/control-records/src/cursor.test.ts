@@ -48,11 +48,22 @@ describe("resume", () => {
     expect(first.items.map((i) => i.kind === "line" && i.record["n"])).toEqual([1, 2]);
     expect(first.waiting).toBe(true);
     expect(first.next.runs?.[0]?.off).toBe(head.length);
+    // Where it begins, and that every line there was is read.
+    expect(first.torn).toEqual([
+      { source: "runs", seg: 1, off: head.length, end: head.length + '{"n":3'.length },
+    ]);
+    expect(first.stopped).toBe(false);
 
     plant(path, `${head}${jsonLine({ n: 3 })}`);
     const second = resume({ runs }, first.next, CAPS);
     expect(second.items.map((i) => i.kind === "line" && i.record["n"])).toEqual([3]);
-    expect(second.waiting).toBe(false);
+    expect([second.waiting, second.torn]).toEqual([false, []]);
+    // A cap ends a read before its source does.
+    expect(resume({ runs }, undefined, { ...CAPS, maxLines: 2 }).stopped).toBe(true);
+    expect(resume({ runs }, undefined, { ...CAPS, maxBytes: head.length }).stopped).toBe(true);
+    // An absent file ends in no line, and stops nothing.
+    const absent = resume({ runs: runsLedger(tempDir()) }, undefined, CAPS);
+    expect([absent.waiting, absent.torn, absent.stopped]).toEqual([true, [], false]);
 
     const third = resume({ runs }, second.next, CAPS);
     expect(third.items).toEqual([]);

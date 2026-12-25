@@ -135,7 +135,7 @@ function tooLarge(toolName: string, given: string, size: number | undefined): Er
  * refused too, never returned cut short.
  */
 function readWorkspaceText(toolName: string, given: string): string {
-  const opened = openForReadFd(process.cwd(), given);
+  const opened = openForReadFd(process.cwd(), given, { maxBytes: "in-parts" });
   if (!opened.ok) throw fsError(toolName, given, opened);
   try {
     if (opened.stats.size > readMaxBytes) throw tooLarge(toolName, given, opened.stats.size);

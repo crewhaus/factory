@@ -22,11 +22,9 @@ export function revisionOf(
   id: string,
   digest: string,
 ): string {
-  const digests: string[] = [];
-  for (const line of history) {
-    if (line.criterion === id && !digests.includes(line.digest)) digests.push(line.digest);
-  }
-  const at = digests.indexOf(digest);
+  const digests = new Set<string>();
+  for (const line of history) if (line.criterion === id) digests.add(line.digest);
+  const at = [...digests].indexOf(digest);
   return at >= 0 ? `r${at + 1}` : "edited outside Home";
 }
 

@@ -2,7 +2,9 @@ import { randomBytes } from "node:crypto";
 import {
   constants,
   type Stats,
+  accessSync,
   closeSync,
+  existsSync,
   fchmodSync,
   fstatSync,
   linkSync,
@@ -682,6 +684,31 @@ export function appendContained(
     } finally {
       closeSync(fd);
     }
+  }
+}
+
+/**
+ * Why {@link appendContained} would refuse `given`, or `undefined` when it would append: asked before
+ * something that the append is to put on record. Nothing is written and nothing is made. Of a file
+ * that is not there yet, the nearest directory that is there is asked whether it takes a new one.
+ *
+ * First consumers: an approval's decision, and the rating a review leaves.
+ */
+export function appendRefusal(
+  root: string,
+  given: string,
+  options: Pick<AppendOptions, "hardLinks" | "leafSymlink"> = {},
+): SafeFsFailure | undefined {
+  const asked = appendContained(root, given, "", { ...options, create: false });
+  if (asked.ok) return undefined;
+  if (asked.code !== "not-found" && asked.code !== "parent-missing") return asked;
+  let dir = path.dirname(path.resolve(root, given));
+  while (!existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
+  try {
+    accessSync(dir, constants.W_OK | constants.X_OK);
+    return undefined;
+  } catch (err) {
+    return fromErrno(given, err, "created");
   }
 }
 

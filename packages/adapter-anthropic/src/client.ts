@@ -115,6 +115,9 @@ export const CLAUDE_CODE_HEADERS: {
 export const CLAUDE_CODE_SYSTEM_PREFIX =
   "You are Claude Code, Anthropic's official CLI for Claude.";
 
+/** The Anthropic API's own base URL. */
+const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+
 export function createAnthropicClient(
   auth: ResolvedAuth,
   env: NodeJS.ProcessEnv = process.env,
@@ -128,8 +131,8 @@ export function createAnthropicClient(
       "no Anthropic credentials found: set ANTHROPIC_AUTH_TOKEN (Claude subscription, recommended) or ANTHROPIC_API_KEY (pay-per-token) — see .env.example",
     );
   }
-  const baseURL = env["ANTHROPIC_BASE_URL"];
-  const baseURLOption = baseURL !== undefined && baseURL !== "" ? { baseURL } : {};
+  // Always named, the default included: the SDK reads what is left out from the process.
+  const baseURL = env["ANTHROPIC_BASE_URL"] || ANTHROPIC_BASE_URL;
   if (auth.mode === "oauth") {
     return {
       isOAuth: true,
@@ -141,12 +144,12 @@ export function createAnthropicClient(
           "anthropic-beta": OAUTH_BETAS.join(","),
           ...CLAUDE_CODE_HEADERS,
         },
-        ...baseURLOption,
+        baseURL,
       }),
     };
   }
   return {
     isOAuth: false,
-    client: new Anthropic({ apiKey: auth.token, authToken: null, ...baseURLOption }),
+    client: new Anthropic({ apiKey: auth.token, authToken: null, baseURL }),
   };
 }

@@ -356,6 +356,9 @@ function continuationOf(
     const newest = rows.at(-1);
     const state = newest?.["state"];
     if (typeof state !== "string") continue;
+    // One cancelled before anything started it went on from nothing: the run still waits.
+    const started = rows.some((row) => row["execution"] ?? row["session"]);
+    if (state === "cancelled" && !started) continue;
     const failureClass = newest?.["failureClass"];
     return { id, state, ...(typeof failureClass === "string" ? { failureClass } : {}) };
   }

@@ -37,9 +37,15 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { controlPaths, harnessLedger, publishClaim, readClaim } from "@crewhaus/control-records";
+import {
+  LOG_MAX_BYTES,
+  appendRegularFile,
+  openRegularForAppend,
+  readRegularText,
+} from "@crewhaus/tool-safety/regular-file";
 
 export const REVIEW_QUEUE_SCHEMA_VERSION = 1 as const;
 
@@ -87,6 +93,9 @@ export type ReviewQueueEntry = {
 };
 
 export const REVIEW_QUEUE_SUBDIR = join(".crewhaus", "review");
+
+/** The queue is `0600` when it is made here. */
+const QUEUE_OPEN = { mode: 0o600 } as const;
 
 /** The queue file under a harness root. */
 export function reviewQueuePath(rootDir: string): string {
@@ -147,7 +156,7 @@ export function readReviewQueue(rootDir: string): ReviewQueueEntry[] {
   const path = reviewQueuePath(rootDir);
   if (!existsSync(path)) return [];
   const byId = new Map<string, ReviewQueueEntry>();
-  for (const entry of parseQueueLines(readFileSync(path, "utf-8"))) {
+  for (const entry of parseQueueLines(readRegularText(path, LOG_MAX_BYTES))) {
     // Map.set on an existing key keeps the original insertion position:
     // later lines win on VALUE, first-enqueued order wins on ORDER.
     byId.set(entry.id, entry);
@@ -174,10 +183,10 @@ export function enqueueReviewEntries(
   }
   if (fresh.length > 0) {
     mkdirSync(join(rootDir, REVIEW_QUEUE_SUBDIR), { recursive: true });
-    appendFileSync(
+    appendRegularFile(
       reviewQueuePath(rootDir),
       `${fresh.map((e) => JSON.stringify(e)).join("\n")}\n`,
-      { mode: 0o600 },
+      QUEUE_OPEN,
     );
   }
   return { added: fresh.length, skipped: entries.length - fresh.length };
@@ -234,13 +243,20 @@ function holderOf(content: {
  * Take an entry for one resolver, before it writes anything: `claimed` for the first,
  * `taken` naming the holder for everyone else. A claim {@link REVIEW_CLAIM_STALE_MS} old
  * whose entry is still open was left by a taker that never finished; the next resolver
- * takes it over, again exclusively. The claim holds ids only.
+ * takes it over, again exclusively. The claim holds ids only. A queue that can't take the
+ * resolution is `unavailable`, and nothing is claimed.
  */
 export function claimReviewEntry(
   rootDir: string,
   id: string,
   opts: { readonly at: string; readonly actor?: ReviewActor },
 ): ReviewClaimAnswer {
+  try {
+    closeSync(openRegularForAppend(reviewQueuePath(rootDir), QUEUE_OPEN));
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    return { outcome: "unavailable", reason: `the review queue can't take a resolution: ${why}` };
+  }
   const ledger = reviewClaims(rootDir);
   const record = { id, at: opts.at, ...(opts.actor !== undefined ? { ...opts.actor } : {}) };
   for (let takeover = 0; takeover <= REVIEW_CLAIM_TAKEOVERS; takeover++) {
@@ -303,7 +319,7 @@ export function resolveReviewEntry(
     resolvedTs,
     ...(actor !== undefined ? { resolvedBy: actor.by, via: actor.via } : {}),
   };
-  appendFileSync(reviewQueuePath(rootDir), `${JSON.stringify(updated)}\n`, { mode: 0o600 });
+  appendRegularFile(reviewQueuePath(rootDir), `${JSON.stringify(updated)}\n`, QUEUE_OPEN);
   return { outcome: "resolved", entry: updated };
 }
 

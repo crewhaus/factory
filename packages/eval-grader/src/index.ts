@@ -23,7 +23,8 @@ export type {
   StatusReason,
   ToolCall,
 } from "./types";
-export { GraderError } from "./errors";
+export { GraderError, GradersRuleError } from "./errors";
+export { yamlParseReason } from "./yaml-reason";
 
 export {
   exactMatch,

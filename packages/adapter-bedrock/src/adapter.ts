@@ -196,7 +196,13 @@ export function createBedrockAdapter(
   // hardcoded fallback here silently sent AWS_PROFILE users to the
   // wrong region, where their model may not even be enabled.
   const region = opts.region ?? env["AWS_REGION"] ?? env["AWS_DEFAULT_REGION"];
-  const client = new BedrockRuntimeClient(region !== undefined ? { region } : {});
+  // An endpoint the environment names is passed too, so the client keeps the one it was
+  // built with; with none, the SDK resolves it.
+  const endpoint = env["AWS_ENDPOINT_URL_BEDROCK_RUNTIME"] || env["AWS_ENDPOINT_URL"];
+  const client = new BedrockRuntimeClient({
+    ...(region !== undefined ? { region } : {}),
+    ...(endpoint ? { endpoint } : {}),
+  });
   return new BedrockAdapter({ client, family: opts.family });
 }
 

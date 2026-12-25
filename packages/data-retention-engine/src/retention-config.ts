@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 
 /**
  * `.crewhaus/retention.json` — the shared on-disk retention policy for a
@@ -124,7 +124,7 @@ export async function loadRetentionConfig(
   const path = join(rootDir, RETENTION_CONFIG_RELPATH);
   let raw: string;
   try {
-    raw = await readFile(path, "utf8");
+    raw = readRegularText(path, RECORD_MAX_BYTES);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       return {

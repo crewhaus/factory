@@ -197,6 +197,53 @@ describe("harness show", () => {
     expect(json.envFiles.map((r) => r.declaredAs)).toEqual(["../.env", ".env"]);
   });
 
+  test("an env file that can't be read: show and preflight say so, and what it leaves out", async () => {
+    const dir = seedHarness("unread", "unread");
+    mkdirSync(join(dir, ".env"));
+    await run(["add", dir]);
+    const before = process.env["NODE_OPTIONS"];
+    process.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    try {
+      const shown = (await run(["show", dir])).lines.join("\n");
+      expect(shown).toContain(".env  [NOT READ: only a regular, readable file of at most 1 MiB");
+      for (const text of [shown, (await run(["preflight", dir])).lines.join("\n")]) {
+        expect(text).toMatch(/left out of a supervised start: .*NODE_OPTIONS.*can't be read/);
+        expect(text).not.toContain("taken only from the manager's own environment");
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "NODE_OPTIONS");
+      else process.env["NODE_OPTIONS"] = before;
+    }
+  });
+
+  test("one in the directory crewhaus runs from counts the same, in the text and in --json", async () => {
+    const dir = seedHarness("fine", "fine");
+    await run(["add", dir]);
+    const from = join(root, "manager");
+    mkdirSync(join(from, ".env"), { recursive: true });
+    const before = { cwd: process.cwd(), options: process.env["NODE_OPTIONS"] };
+    process.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    process.chdir(from);
+    try {
+      for (const verb of ["show", "preflight"]) {
+        const text = (await run([verb, dir])).lines.join("\n");
+        expect(text).toMatch(/left out of a supervised start: .*NODE_OPTIONS.*can't be read/);
+        const json = JSON.parse((await run([verb, dir, "--json"])).lines.join("\n"));
+        expect(json.loaderFileUnread).toBe(true);
+        expect(json.droppedEnv).toContain("NODE_OPTIONS");
+      }
+      process.chdir(before.cwd);
+      const json = JSON.parse((await run(["show", dir, "--json"])).lines.join("\n"));
+      expect(json.loaderFileUnread).toBe(false);
+    } finally {
+      process.chdir(before.cwd);
+      if (before.options === undefined) Reflect.deleteProperty(process.env, "NODE_OPTIONS");
+      else process.env["NODE_OPTIONS"] = before.options;
+    }
+  });
+
   test("names the operator hooks a supervised start will run", async () => {
     const dir = seedHarness("alpha");
     mkdirSync(join(dir, ".crewhaus"), { recursive: true });

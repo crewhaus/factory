@@ -813,6 +813,8 @@ describe("no source keeps a walk of its own", () => {
       "a harness's session root, where a link that leads to nothing is refused",
     "packages/tool-safety/src/fs/copy.ts": "which directory each one above a copy is",
     "packages/tool-safety/src/fs/place.ts": "whether a directory above a place is a given one",
+    "packages/tool-safety/src/fs/write.ts":
+      "whether the nearest directory above a file to append to takes a new one",
     "packages/tool-fsx/src/index.ts": "which filesystem the nearest existing directory is on",
   };
 

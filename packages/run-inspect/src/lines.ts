@@ -79,7 +79,7 @@ const REFUSED: Readonly<Record<string, string>> = Object.freeze({
  * link out of it at any time before the open is refused, never read.
  */
 export function openContained(place: SessionsPlace, name: string): OpenedLog {
-  const opened = openRecordFd(place.harness, join(place.rel, name));
+  const opened = openRecordFd(place.harness, join(place.rel, name), "in-parts");
   if (opened.ok) return { ok: true, fd: opened.fd, size: opened.stats.size };
   if (opened.code === "not-found") {
     return { ok: false, missing: true, reason: "the session log is not there" };

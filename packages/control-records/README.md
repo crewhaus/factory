@@ -8,8 +8,8 @@ missing or repeating a line.
 
 The design is in [module brief 324](https://github.com/crewhaus/docs/blob/main/module-briefs/324-control-records.md).
 It is light and node-only: it imports `@crewhaus/control-contract`, `@crewhaus/infra-utils`,
-`@crewhaus/tool-safety/fs` and Node built-ins, and it spawns no process, so a compiled daemon can
-import it. `surface.test.ts` holds that.
+`@crewhaus/tool-safety`'s `/fs` and `/regular-file`, and Node built-ins, and it spawns no process, so
+a compiled daemon can import it. `surface.test.ts` holds that.
 
 Primitives land here ahead of their callers. One caller is wired today, Hangar's approvals inbox, and
 each export names its first consumer below.
@@ -60,10 +60,12 @@ and its append is repaired like any other (first consumer: idempotency keys).
 |---|---|---|
 | `append(ledger, record)` | One `O_APPEND` line, no lock and no read. A line of 4,096 bytes or more, its `\n` counted, is refused with `too-large`. | the run rows |
 | `withLedgerLock(ledger, fn)` | `fn` runs under the lock with a locked append that first seals a torn final line. | the run ledger and the receipts |
+| `appendAllLocked(ledger, records)` | Many lines for a caller already holding the lock, in one write per block of about 256 KB, with a turn for other work between two blocks. Answers how many were appended, and why no more. | Home's change log |
 | `publishClaim(ledger, claim, record)`, `readClaim(ledger, claim)` | `<kind>/<name>` or `gen/<object>/<n>`; a second publish answers `code: "exists"`; anything else is refused. | session-store's `decide` |
 | `appendClaim(ledger, {claim, record})` | Publish, then append stamped with `claim`. Answers `{won: true}` or `{won: false, winner}`. A claim whose `seg` is below the watermark is never repaired. | decisions, idempotency, receipts |
 | `appendClaimLocked(ledger, {claim, record})` | `appendClaim` for a caller already holding the lock, so one lock covers the claim and the writes that act on it. | the invite accept |
 | `casAppend(ledger, id, expectState, next, precondition?)` | Fold, check, publish `gen/<id>/<g+1>`, append `{...next, id, gen}`. Answers `{applied: true}` or `{applied: false, current, illegal?, precondition?}`. A `precondition` `{inState, exactly: [{id, gen}]}` is checked on the same fold, under the lock: the objects in `inState` must be exactly the listed ids at their generations, or the answer is `precondition: "changed"` and nothing is claimed or appended. Generation claims are never removed. | activation, `dec_` decisions, attention overlays |
+| `casAppendEachLocked(ledger, moves)` | `casAppend` for many moves of a caller already holding the lock, all decided from one fold, with a turn for other work every 100 of them. | rules past their end |
 | `foldStates(ledger)` | Every retained segment, uncapped, through the machine. An illegal row is kept, returned as an anomaly `{id, from, to, at}` and never applied. | the run ledger and the receipts |
 | `expireClaim(ledger, claim, notBefore)` | Under the lock, re-reads the claim and removes it only while its `at` is older than `notBefore` (epoch ms). A younger, missing or unreadable-time claim stays; a generation claim is refused and never removed. The removal never follows a link. | idempotency keys, honoured for seven days |
 | `expireClaimHeldBy(ledger, claim, receiptId)` | Under the lock, re-reads the claim and removes it only while its record's `id` is `receiptId`. A claim held by another id, or missing, stays; an unreadable claim is a failure answer; a generation claim is refused and never removed. The removal never follows a link. | Home's delivery receivers |
@@ -194,6 +196,9 @@ the Hangar masker would redact as a credential: `digestKeyFile`, never `digestKe
 - **A lock stolen inside a lease break.** The lock orders breakers and the exclusive publish decides the
   holder, but a breaker whose lock is stolen between its re-read and its removal can remove a lease it
   no longer judged.
+- **A ledger file past 256 MiB.** It is refused as a whole, never read in part: a fold, and a write
+  decided by one, answer `too-large`, and a page or a resumed read shows one gap that says so. No writer
+  comes near that size; a segment rolls at 8 MiB.
 - **A line two rolls late.** `next` holds two segments, so a line landing in a segment two rolls behind
   the reader is not delivered.
 - **A crash-torn line in a lock-free ledger.** `append` never seals, so the next row joins a torn line
