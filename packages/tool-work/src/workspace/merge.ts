@@ -29,7 +29,7 @@
  *   a person.
  */
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   type CallCtx,
@@ -46,6 +46,7 @@ import {
 } from "@crewhaus/tool-codehost/pulls";
 import type { GitRun } from "@crewhaus/tool-git/run";
 import { ensureDirContained } from "@crewhaus/tool-safety/fs";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import {
   type FoldedWorkspace,
   type WorkspaceLine,
@@ -1108,9 +1109,7 @@ export function createMergeOps(port: MergePort): MergeOps {
 /** A worktree's `.git` link, as text; `undefined` when it is not a plain file. */
 function readLink(dir: string): string | undefined {
   try {
-    const path = join(dir, ".git");
-    if (!lstatSync(path).isFile()) return undefined;
-    return readFileSync(path, "utf8");
+    return readRegularText(join(dir, ".git"), RECORD_MAX_BYTES, { followLinks: false });
   } catch {
     return undefined;
   }

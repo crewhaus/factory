@@ -91,7 +91,8 @@ export function newestRunRows(source: RecordSource): ReadonlyMap<string, LedgerR
 /** The row that closes a run its turn never reached. */
 export type UnstartedClose = {
   readonly state: "cancelled" | "failed" | "interrupted";
-  readonly at: string;
+  /** When it is closed: asked under the ledger's lock, so a row's time follows its place. */
+  readonly at: () => string;
   /** The fields the row carries beside `id`, `state`, `at` and `trigger`. */
   readonly fields: Readonly<Record<string, unknown>>;
 };
@@ -121,7 +122,7 @@ export async function settleUnstartedRun(
       ...close.fields,
       id,
       state: close.state,
-      at: close.at,
+      at: close.at(),
       ...(row["trigger"] !== undefined ? { trigger: row["trigger"] } : {}),
     });
     return written.ok ? { ok: true, settled: true } : written;
@@ -217,7 +218,6 @@ export async function recordRunSensitivity(
   if (!checked.ok) return checked;
   const fields = checked.fields;
   const ledger = runsLedger(harnessDir);
-  const at = new Date(options.now?.() ?? Date.now()).toISOString();
   const answer = await withLedgerLock<RunMarkAnswer>(ledger, (lockedAppend) => {
     const fold = foldStates(ledger);
     if (!fold.ok) {
@@ -228,6 +228,8 @@ export async function recordRunSensitivity(
     if (!fold.objects.has(runId)) {
       return { ok: false, refused: "unknown-run", reason: "the run ledger holds no such run" };
     }
+    // Stamped where it is written: the lock and the fold above may have taken a while.
+    const at = new Date(options.now?.() ?? Date.now()).toISOString();
     const written = lockedAppend({ id: runId, at, mark: "sensitivity", ...fields });
     return written.ok ? { ok: true } : written;
   });

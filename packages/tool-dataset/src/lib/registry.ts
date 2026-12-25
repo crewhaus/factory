@@ -89,7 +89,11 @@ export function resolveRegistryRoot(toolName: string, given?: string): Loaded<Re
       return fail(
         "refused",
         source === "env"
-          ? `CREWHAUS_DATASETS_DIR points at "${renderGiven(target)}", which resolves outside the workspace — this tool will not read or write a registry there`
+          ? `CREWHAUS_DATASETS_DIR points at "${renderGiven(target)}", which ${
+              err.reason === undefined
+                ? "resolves outside the workspace"
+                : `is refused: ${err.reason}`
+            } — this tool will not read or write a registry there`
           : err.message,
       );
     }

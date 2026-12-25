@@ -35,7 +35,7 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path
 import { CrewhausError } from "@crewhaus/errors";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
-import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
+import { openForReadSync, resolveContained, unresolvedReason } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 
 export type DocumentParserResult = {
@@ -82,10 +82,10 @@ export class ToolPermissionError extends CrewhausError {
   readonly toolName: string;
   readonly path: string;
 
-  constructor(toolName: string, attemptedPath: string) {
+  constructor(toolName: string, attemptedPath: string, reason?: string) {
     super(
       "tool",
-      `tool "${toolName}" rejected path "${attemptedPath}": resolved location escapes the workspace root`,
+      `tool "${toolName}" rejected path "${attemptedPath}": ${reason ?? "resolved location escapes the workspace root"}`,
     );
     this.toolName = toolName;
     this.path = attemptedPath;
@@ -113,7 +113,7 @@ function resolveSafe(toolName: string, rel: string, root: string = process.cwd()
   //    as the kernel does, following dangling links too; the copy that lived
   //    here folded a dangling link's target as text (C068). Fails closed.
   const resolved = resolveContained(rootResolved, abs);
-  if (!resolved.ok) throw new ToolPermissionError(toolName, rel);
+  if (!resolved.ok) throw new ToolPermissionError(toolName, rel, unresolvedReason(resolved));
   return resolved.real;
 }
 

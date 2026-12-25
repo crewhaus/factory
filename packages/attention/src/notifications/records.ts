@@ -89,6 +89,15 @@ export function closedSlug(name: string): string {
   return slug === "" ? "harness" : slug;
 }
 
+/**
+ * The one name a notice carries for a harness: its registry slug made lower-kebab, else its
+ * id as it is. The registry keeps a row's slug as it finds it, so anything but text with a
+ * letter or a digit in it is no slug. Pure.
+ */
+export function harnessNameOf(id: string, slug: unknown): string {
+  return typeof slug === "string" && /[a-z0-9]/i.test(slug) ? closedSlug(slug) : id;
+}
+
 /** How a person hears about one harness. */
 export const HARNESS_CHOICES = ["all", "digest", "off"] as const;
 export type HarnessChoice = (typeof HARNESS_CHOICES)[number];
@@ -678,6 +687,8 @@ export type DeliveryLine = {
   readonly harness?: string;
   readonly harnesses?: readonly string[];
   readonly ref: string;
+  /** Present on a line about an item about people, `ref`: a list asks again who may see it. */
+  readonly people?: true;
   readonly evidenceRev?: string;
   readonly member: string;
   readonly sink: NoticeSink;

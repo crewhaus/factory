@@ -17,17 +17,19 @@
  * the workspace, glob-escaped, and checked to grant that call. A wider glob is the
  * owner's own, typed and confirmed at a terminal.
  */
-import { readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   type LedgerRead,
   type ProposalRow,
   type StandingRuleReason,
   type StandingRuleRow,
+  casAppendEachLocked,
   casAppendLocked,
   proposalState,
   readProposals,
+  readRecordFile,
   readStandingRules,
   ruleIsLive,
   standingRulesLedger,
@@ -44,11 +46,13 @@ import {
   narrowPatternFor,
   parsePermissionsConfig,
   removeSettingsRule,
+  removeSettingsRules,
   settingsFilePath,
 } from "@crewhaus/permission-engine";
 import { CREDENTIAL_FORM_WORDS, type CredentialForm, credentialFormIn } from "@crewhaus/spec-patch";
 import { lexicalPathValues, operativeValuesOf } from "@crewhaus/tool-executor";
 import { TOOL_REGISTRY } from "@crewhaus/tool-registry-manifest";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { DecisionActor, Decisions } from "./decisions";
 
 export { carriesCredential } from "@crewhaus/spec-patch";
@@ -249,10 +253,20 @@ export function widenedPatternProblem(
   return verdict === "allow" ? undefined : `${pattern} does not cover the call it is made from`;
 }
 
-/** The spec's revision, when the harness's spec can be read. */
+/** The largest spec read for its revision: the limit preflight and Home's views use. */
+export const SPEC_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The spec's revision, when the harness's spec can be read: a regular file within the limit,
+ * links followed, never waiting. It is read through control-records because a process that
+ * answers an approval loads this module, and none of Home's packages.
+ */
 function policyRevisionOf(harnessDir: string): string | undefined {
   try {
-    return specRevision(readFileSync(join(harnessDir, "crewhaus.yaml"), "utf8"));
+    const real = realpathSync(join(harnessDir, "crewhaus.yaml"));
+    const read = readRecordFile(dirname(real), basename(real), SPEC_MAX_BYTES);
+    if (!read.ok || read.truncated) return undefined;
+    return specRevision(Buffer.from(read.bytes).toString("utf8"));
   } catch {
     return undefined;
   }
@@ -267,20 +281,22 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 async function endExpiredLocked(harnessDir: string, nowMs: number): Promise<void> {
   const read = readStandingRules(harnessDir);
   if (read.state !== "present") return;
-  const ended = new Set<string>();
-  for (const row of read.rows) {
-    if (row.state !== "active" || ruleIsLive(row, nowMs)) continue;
-    const answer = await casAppendLocked(standingRulesLedger(harnessDir), row.id, "active", {
-      ...row,
-      state: "expired",
-      expiredAt: iso(nowMs),
-    });
-    if (answer.ok && answer.applied) ended.add(row.pattern);
+  const due = read.rows.filter((row) => row.state === "active" && !ruleIsLive(row, nowMs));
+  const answers = await casAppendEachLocked(
+    standingRulesLedger(harnessDir),
+    due.map((row) => ({
+      id: row.id,
+      expectState: "active",
+      next: { ...row, state: "expired", expiredAt: iso(nowMs) },
+    })),
+  );
+  const patterns = new Set<string>();
+  for (const [i, row] of due.entries()) {
+    const answer = answers[i];
+    if (answer?.ok && answer.applied) patterns.add(row.pattern);
   }
-  for (const pattern of ended) {
-    if (read.rows.some((row) => row.pattern === pattern && ruleIsLive(row, nowMs))) continue;
-    removeSettingsRule(harnessDir, { type: "alwaysAllow", pattern });
-  }
+  for (const row of read.rows) if (ruleIsLive(row, nowMs)) patterns.delete(row.pattern);
+  if (patterns.size > 0) removeSettingsRules(harnessDir, { type: "alwaysAllow", patterns });
 }
 
 /**
@@ -596,7 +612,7 @@ export type LegacyAllow = {
 function settingsAllows(harnessDir: string): readonly string[] | undefined {
   let root: unknown;
   try {
-    root = JSON.parse(readFileSync(settingsFilePath(harnessDir), "utf8"));
+    root = JSON.parse(readRegularText(settingsFilePath(harnessDir), RECORD_MAX_BYTES));
   } catch (err) {
     return (err as { code?: unknown }).code === "ENOENT" ? [] : undefined;
   }

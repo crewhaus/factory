@@ -32,6 +32,7 @@ import {
   tokenEnvProvider,
 } from "@crewhaus/tool-codehost/credentials";
 import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
+import { LOG_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { type BindingsFile, bindingDirOf } from "./bindings";
 import { type GitPort, SHA_RE, git } from "./git";
 
@@ -208,11 +209,10 @@ export function rewritesHistory(gitDir: string): boolean {
     }
   }
   const holds = (path: string): boolean => {
-    try {
-      return readFileSync(path).includes("refs/replace/");
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code !== "ENOENT";
-    }
+    const refs = readRegularFile(path, LOG_MAX_BYTES);
+    if (refs.kind === "read") return refs.bytes.includes("refs/replace/");
+    // Something there that was not read may name one: only "no such file" says there is none.
+    return refs.kind !== "absent" || (refs.error as NodeJS.ErrnoException).code !== "ENOENT";
   };
   if (holds(join(gitDir, "packed-refs"))) return true;
   let tables: string[] = [];

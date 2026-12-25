@@ -376,7 +376,10 @@ export function readLease(harnessDir: string, binding: string): LeaseRead {
   }
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
   } catch {
     return { state: "unreadable", reason: "The lease could not be opened." };
   }

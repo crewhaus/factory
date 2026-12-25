@@ -5,24 +5,13 @@
     "outDir": "dist"
   },
   "references": [
-    {
-      "path": "../ir"
-    },
-    {
-      "path": "../migration-engine"
-    },
-    {
-      "path": "../migration-runner"
-    },
-    {
-      "path": "../spec"
-    },
-    {
-      "path": "../spec-patch"
-    },
-    {
-      "path": "../spec-registry"
-    }
+    { "path": "../ir" },
+    { "path": "../migration-engine" },
+    { "path": "../migration-runner" },
+    { "path": "../spec" },
+    { "path": "../spec-patch" },
+    { "path": "../spec-registry" },
+    { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]
 }

@@ -14,12 +14,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +41,17 @@ import { APPROVALS_TOOLS, approvalStatus, approvalsInbox, permissionsSuggest } f
 
 const originalCwd = process.cwd();
 let tmp: string;
+
+/** Whether the disk under the temp directory opens one entry under another letter case. */
+const FOLDS_CASE = ((): boolean => {
+  const dir = mkdtempSync(path.join(tmpdir(), "crewhaus-case-"));
+  try {
+    writeFileSync(path.join(dir, "a"), "");
+    return existsSync(path.join(dir, "A"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
 
 beforeEach(() => {
   tmp = mkdtempSync(path.join(tmpdir(), "crewhaus-tool-approvals-"));
@@ -406,6 +419,17 @@ describe("ApprovalsInbox", () => {
     ]);
   });
 
+  test("a log that cannot be looked up says why, and not that it lies outside", async () => {
+    makeHarness(tmp, "round");
+    const dir = path.join(tmp, "round", ".crewhaus", "sessions");
+    mkdirSync(dir, { recursive: true });
+    symlinkSync("approvals.jsonl", path.join(dir, "approvals.jsonl"));
+    const out = await callJson(approvalsInbox, {});
+    const [left] = out["unreadableHarnesses"] as Array<{ reason: string }>;
+    expect(left?.reason).toContain("could not be looked up: its links loop");
+    expect(left?.reason).not.toContain("outside");
+  });
+
   test("ONE unreadable harness does not blind the operator to the rest, and the totals become a FLOOR", async () => {
     makeHarness(tmp, "good");
     makeHarness(tmp, "broken");
@@ -499,6 +523,17 @@ describe("ApprovalsInbox", () => {
     expect(plain["total"]).toBe(0);
     expect(plain["unknown"]).toEqual([]);
   });
+
+  test.skipIf(!FOLDS_CASE)(
+    "another letter case is the same harness (skipped where the disk tells case apart)",
+    async () => {
+      makeHarness(tmp, "alpha");
+      writeApprovals(path.join(tmp, "alpha"), [approval({ id: approvalId(1) })]);
+      const out = await callJson(approvalsInbox, { harnesses: ["alpha", "ALPHA"] });
+      expect(out["harnessCount"]).toBe(1);
+      expect(out["totals"]).toMatchObject({ pending: 1 });
+    },
+  );
 
   test("an explicit harness list is used verbatim, and two spellings of one harness count once", async () => {
     makeHarness(tmp, "alpha");

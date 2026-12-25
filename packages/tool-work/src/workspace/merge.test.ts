@@ -17,6 +17,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -271,6 +272,26 @@ describe("held-out checks on the merge result", () => {
       const before = existsSync(packed) ? readFileSync(packed, "utf8") : "";
       writeFileSync(packed, `${before}${p.head} refs/replace/${p.head}\n`);
       expect(rewritesHistory(repo)).toBe(true);
+      // One that is there and can't be read may name a replace ref.
+      rmSync(packed);
+      mkdirSync(packed);
+      expect(rewritesHistory(repo)).toBe(true);
+      rmdirSync(packed);
+      if (process.platform !== "win32") {
+        // Asked in a child with a deadline: a read that waited is killed there.
+        expect(Bun.spawnSync(["mkfifo", packed]).exitCode).toBe(0);
+        const child = Bun.spawnSync({
+          cmd: [
+            process.execPath,
+            "-e",
+            `import { rewritesHistory } from ${JSON.stringify(join(import.meta.dir, "reader.ts"))}; console.log(rewritesHistory(${JSON.stringify(repo)}));`,
+          ],
+          env: { ...process.env },
+          timeout: 10_000,
+        });
+        expect(child.stdout.toString().trim()).toBe("true");
+        rmSync(packed);
+      }
       writeFileSync(packed, before);
       mkdirSync(join(repo, "info"), { recursive: true });
       writeFileSync(join(repo, "info", "grafts"), `${p.head}\n`);

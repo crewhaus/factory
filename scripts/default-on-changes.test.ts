@@ -42,6 +42,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -52,6 +53,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -121,6 +123,7 @@ import {
   FEDERATION_VERSION,
   encodeFederationEnvelope,
 } from "../packages/federation-protocol/src/index";
+import { readReviewQueue } from "../packages/feedback-distill/src/index";
 import {
   CONTROL_ROUTES,
   CONTROL_RUN_DIR,
@@ -142,6 +145,7 @@ import {
 } from "../packages/gateway-server/src/managed-runs";
 import { groupPlan } from "../packages/hangar-server/src/group-ops";
 import { exclusionFor, isIdentityPath } from "../packages/hangar-server/src/inspect";
+import { ARMS_MAX_BYTES } from "../packages/hangar-server/src/models";
 import { gateOnboarding } from "../packages/hangar-server/src/onboarding";
 import {
   absolutePathEnv,
@@ -153,7 +157,12 @@ import { createTestProcessOps } from "../packages/hangar-server/src/testkit";
 import { openHangarRegistry } from "../packages/harness-registry/src/index";
 import {
   BUILD_NOT_ACTIVE_MESSAGE,
+  ENV_FILE_MAX_BYTES,
+  EnvWriteError,
   LOADER_ENV_KEYS,
+  RUN_EVENTS_REPLAY_MAX_BYTES,
+  SHARED_ENV_BYTES_MAX,
+  SHARED_ENV_FILES_MAX,
   SPEC_NOT_ACTIVE_MESSAGE,
   TERMINAL_EXIT_CODES,
   buildSpawnEnv,
@@ -162,6 +171,7 @@ import {
   evaluateGate,
   loadEnvChain,
   resolveBundle,
+  upsertEnvVar,
   verifyActiveBuild,
 } from "../packages/harness-supervisor/src/index";
 import { writeSupervisionRecord } from "../packages/harness-supervisor/src/runfiles";
@@ -189,7 +199,13 @@ import {
   loadSettingsRules,
   narrowPatternFor,
 } from "../packages/permission-engine/src/index";
-import { buildReport, runPreflight, workspaceItems } from "../packages/preflight/src/index";
+import {
+  PREFLIGHT_SPEC_MAX_BYTES,
+  buildReport,
+  runPreflight,
+  workspaceItems,
+} from "../packages/preflight/src/index";
+import { openScoreboard } from "../packages/routing-store/src/index";
 import { createRunContext, tagContent } from "../packages/run-context/src/index";
 import { requiredClassFor } from "../packages/runtime-core/src/decision-binding";
 import {
@@ -228,11 +244,21 @@ import {
   type ToolShape,
   resolveBuiltinTools,
 } from "../packages/tool-categories/src/index";
+import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
+import { gitCommit } from "../packages/tool-git/src/index";
+import { resolveSafe as resolveToolPath } from "../packages/tool-pkg/src/paths";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { routeControl } from "../packages/tool-routing/src/index";
+import { protectedRootHolding } from "../packages/tool-safety/src/fs";
+import { openForReadFd } from "../packages/tool-safety/src/fs/read";
+import {
+  LINE_MAX_BYTES,
+  LOG_MAX_BYTES,
+  RECORD_MAX_BYTES,
+} from "../packages/tool-safety/src/streams/regular-file";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -1833,6 +1859,35 @@ describe("the release notes name every change a harness without provability: see
     } finally {
       process.chdir(cwd);
       rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the release notes name the one walk that places a tool's path", () => {
+  test("a path that cannot be looked up is refused with why, and the bullet says so", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-walk-")));
+    try {
+      writeFileSync(join(base, "a.txt"), "a");
+      symlinkSync("loop", join(base, "loop"));
+      expect(resolveToolPath("Read", "a.txt", base).real).toBe(join(base, "a.txt"));
+      let said = "";
+      try {
+        resolveToolPath("Read", "loop", base);
+      } catch (err) {
+        said = (err as Error).message;
+      }
+      if (!said.includes("cannot be looked up")) return;
+      const bullet =
+        defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes("one shared walk")) ??
+        "";
+      expect(bullet).toContain("cannot be looked up (too long, a loop of links,");
+      expect(bullet).toContain("a link whose text is not UTF-8) is refused");
+      expect(bullet).toContain("the message says why");
+      if (protectedRootHolding("loop", ["kept"], base) !== undefined) {
+        expect(bullet).toContain("A tool's own checks that keep it out of the run's own files");
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });
@@ -3742,6 +3797,29 @@ describe("the release notes name what the decision service changes for every har
       envSet: { CREWHAUS_AGENT_TOOL: "" },
     });
     expect(String(program)).toContain("CREWHAUS_AGENT_TOOL=RunCommand");
+    // A command a code tool runs and a hook git runs, in a repository of their own.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-marked-")));
+    const cwd = process.cwd();
+    try {
+      const show = 'echo "[$CREWHAUS_AGENT_TOOL][${CREWHAUS_SERVER-unset}]" > "$1"';
+      const git = (...args: string[]) =>
+        Bun.spawnSync(["git", ...args], { cwd: dir, env: { ...process.env } }).exitCode;
+      expect(git("init", "-q")).toBe(0);
+      expect(git("config", "user.name", "A U Thor")).toBe(0);
+      expect(git("config", "user.email", "author@example.com")).toBe(0);
+      expect(git("config", "commit.gpgsign", "false")).toBe(0);
+      const hook = join(dir, ".git", "hooks", "pre-commit");
+      writeFileSync(hook, `#!/bin/sh\nset -- hook.txt\n${show}\n`, { mode: 0o755 });
+      process.chdir(dir);
+      await runBuild.execute({ command: ["sh", "-c", show, "sh", "build.txt"] });
+      expect(readFileSync(join(dir, "build.txt"), "utf8")).toBe("[RunBuild][]\n");
+      expect(git("add", "build.txt")).toBe(0);
+      await gitCommit.execute({ message: "a change" });
+      expect(readFileSync(join(dir, "hook.txt"), "utf8")).toBe("[GitCommit][]\n");
+    } finally {
+      process.chdir(cwd);
+      rmSync(dir, { recursive: true, force: true });
+    }
     let said = "";
     const code = await runApprovalsCommand(
       { positional: ["appr_0123456789abcdef"], flags: {} },
@@ -3765,9 +3843,32 @@ describe("the release notes name what the decision service changes for every har
     expect(code).toBe(51);
     expect(said).toContain("a person decides approvals");
     const bullet = bulletFor("children carry `CREWHAUS_AGENT_TOOL`").replace(/\s+/g, " ");
-    for (const name of ["`Bash`", "`RunCommand`", "`RunPipeline`", "`Retry`", "`ProcessStart`"]) {
-      expect(bullet).toContain(name);
+    for (const name of [
+      "Bash",
+      "RunCommand",
+      "RunPipeline",
+      "Retry",
+      "ProcessStart",
+      "RunTests",
+      "RunBuild",
+      "Typecheck",
+      "Lint",
+      "Format",
+      "FormatCheck",
+      "Diagnostics",
+      "DiffLint",
+      "WorkspaceCheck",
+      "WorkspacePublish",
+      "ArchiveCreate",
+      "ArchiveExtract",
+      "MediaProbe",
+      "CompileBundle",
+      "CliVersionPin",
+    ]) {
+      expect(bullet).toContain(`\`${name}\``);
     }
+    expect(bullet).toContain("the Git tools, hooks included");
+    expect(bullet).toContain("an empty `CREWHAUS_SERVER`");
     expect(bullet).toContain("exit 51");
     expect(bullet).toContain("it is not a boundary");
   }, 20_000);
@@ -5915,7 +6016,7 @@ describe("the release notes name what the run pump's lease changes for every har
       join(ROOT, "packages/harness-supervisor/src/runfiles.ts"),
       "utf8",
     );
-    expect(runfiles).toContain("!recordPruned(harnessDir, evict, now())");
+    expect(runfiles).toContain("!recordPruned(harnessDir, [...evict], now())");
     const bullet = bulletFor("One manager writes a run's events at a time.");
     expect(bullet).not.toBe("");
     for (const word of ["lease", "`<run>.pump.lock`", "waits", "`ingestedAt`", "pruned.jsonl"]) {
@@ -7546,6 +7647,27 @@ describe("the release notes name the agreement's default-on changes", () => {
       " ",
     );
 
+  /** What the spec answers for an agreement that lists `command`: its refusal, or "". */
+  const listedCommandRefusal = async (command: string): Promise<string> => {
+    const { parseSpec } = await import("../packages/spec/src/index");
+    try {
+      parseSpec(
+        [
+          "name: x",
+          "target: cli",
+          "agent: {model: claude-opus-4-7, instructions: Help.}",
+          "tools: [bash]",
+          "permissions:",
+          "  authority:",
+          `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
+        ].join("\n"),
+      );
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return "";
+  };
+
   test("every tool has an action class: each merge, deploy, money and owner-only tool is named", async () => {
     const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
       "../packages/tool-registry-manifest/src/flags"
@@ -7878,7 +8000,6 @@ describe("the release notes name the agreement's default-on changes", () => {
 
   test("a rule's pattern refuses every default-ignorable character but the emoji selectors", async () => {
     const { holdsDisplayControl } = await import("../packages/permission-engine/src/index");
-    const { parseSpec } = await import("../packages/spec/src/index");
     for (const ch of ["ㅤ", "͏", "ᅟ", "\u{E0100}", "\u{E0080}"]) {
       expect({ ch: ch.codePointAt(0), held: holdsDisplayControl(`a${ch}b`) }).toEqual({
         ch: ch.codePointAt(0),
@@ -7894,28 +8015,65 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(bullet).toContain(
       "An agreement's `sources`, `commands` and `destinations` (`permissions.authority`) refuse the same characters.",
     );
-    const agreement = (command: string): string => {
-      try {
-        parseSpec(
-          [
-            "name: x",
-            "target: cli",
-            "agent: {model: claude-opus-4-7, instructions: Help.}",
-            "tools: [bash]",
-            "permissions:",
-            "  authority:",
-            `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
-          ].join("\n"),
-        );
-      } catch (err) {
-        return (err as Error).message;
-      }
-      return "";
-    };
-    expect(agreement("bun\u3164test")).toContain(
+    expect(await listedCommandRefusal("bun\u3164test")).toContain(
       "holds no parenthesis, control or invisible character",
     );
-    expect(agreement("bun test")).toBe("");
+    expect(await listedCommandRefusal("bun test")).toBe("");
+  });
+
+  test("listed commands are checked for programs that run another command, and a bullet says which are refused", async () => {
+    const { GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, mineAuthorityGrowth } = await import(
+      "../packages/harness-advice/src/authority-growth"
+    );
+    const bullet = bulletFor("listed commands are checked for programs that run another");
+    expect(bullet).not.toBe("");
+    const named = [
+      "corepack",
+      "mise exec",
+      "direnv exec",
+      "pipenv run",
+      "npm run",
+      "bundle exec bash",
+      "npm run watch",
+    ];
+    for (const words of [...named, "--"]) {
+      expect({ words, named: bullet.includes(`\`${words}\``) }).toEqual({ words, named: true });
+    }
+    for (const command of [
+      ...named,
+      "bun test -- x",
+      "sometool git push",
+      "sometool gh pr merge",
+    ]) {
+      expect({ command, refusal: await listedCommandRefusal(command) }).toEqual({
+        command,
+        refusal: expect.stringContaining("can run another command"),
+      });
+    }
+    for (const command of ["npx tsc", "vitest run"]) {
+      expect({ command, refusal: await listedCommandRefusal(command) }).toEqual({
+        command,
+        refusal: "",
+      });
+    }
+    // Suggestions from what people approve: the same approvals of a plain command make one.
+    const approved = (command: string) =>
+      mineAuthorityGrowth(
+        Array.from({ length: GROWTH_MIN_APPROVALS }, (_, i) => {
+          const day = (i * GROWTH_MIN_DAYS) / (GROWTH_MIN_APPROVALS - 1);
+          const at = new Date(Date.UTC(2026, 9, 1) + Math.round(day * 86_400_000)).toISOString();
+          return {
+            toolName: "Bash",
+            input: { command },
+            createdAt: at,
+            decidedAt: at,
+            decision: "grant" as const,
+          };
+        }),
+      ).map((p) => p.limit.value);
+    expect(approved("bun test")).toEqual(["bun test"]);
+    expect(approved("mise exec -- bun test")).toEqual([]);
+    expect(bullet).toContain("Suggestions made from what people approve leave these out too");
   });
 });
 
@@ -8043,31 +8201,25 @@ describe("the release notes name where a run's people mark decides what Home ser
   });
 
   test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
-    const { inheritedMarksOf } = await import("../packages/hangar-server/src/v1/runs");
+    const { inheritedMarksOf } = await import("../packages/control-service/src/rerun");
+    const { runLineageOf } = await import("../packages/control-service/src/projector");
     const { mintRunId } = await import("../packages/control-contract/src/index");
     const source = mintRunId();
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-rerun-")));
-    try {
-      const deps = { hangarRoot: root, now: () => Date.now() };
-      const rows = [
-        { id: source, state: "interrupted" },
-        { id: source, mark: "sensitivity", peopleProjection: [person] },
-        { id: source, state: "queued" },
-      ];
-      expect(
-        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, { rows, whole: true }),
-      ).toEqual({
-        peopleProjection: [person],
-      });
-      expect(
-        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, {
-          rows: [{ id: source, state: "queued" }],
-          whole: true,
-        }),
-      ).toBeUndefined();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const lineage = runLineageOf({
+      state: { runs: {}, executions: {} },
+      freshness: "projection",
+      stale: false,
+    });
+    const from = { harness: "hrn_0000000000000001", runId: source, whole: true };
+    const rows = [
+      { id: source, state: "interrupted" },
+      { id: source, mark: "sensitivity", peopleProjection: [person] },
+      { id: source, state: "queued" },
+    ];
+    expect(inheritedMarksOf({ ...from, rows }, lineage)).toEqual({ peopleProjection: [person] });
+    expect(
+      inheritedMarksOf({ ...from, rows: [{ id: source, state: "queued" }] }, lineage),
+    ).toBeUndefined();
     const bullet = bulletFor("Run again and retry of a run that read a person's").replace(
       /\s+/g,
       " ",
@@ -8109,6 +8261,138 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain(`${RUN_MODEL_MAX.toLocaleString("en-US")} runs`);
     expect(bullet).toContain("stays `internal`");
     expect(bullet).toContain("treated as people-marked");
+  });
+
+  /** A runs fold over rows given in order; `"gap"` is a line that cannot be read. */
+  const foldRuns = async (rows: ReadonlyArray<Record<string, unknown> | "gap">) => {
+    const { RUNS_PROJECTION } = await import("../packages/control-service/src/projector");
+    let state = RUNS_PROJECTION.empty();
+    for (const [off, record] of rows.entries()) {
+      const at = { seg: 1, off };
+      const after = { seg: 1, off: off + 1, tail: "" };
+      state = RUNS_PROJECTION.fold(
+        state,
+        record === "gap"
+          ? { kind: "gap", source: "runs", from: at, to: after, reason: "unreadable", after }
+          : { kind: "line", source: "runs", ...at, record, digest: "", after },
+      );
+    }
+    return { state, freshness: "projection" as const, stale: false };
+  };
+
+  test("a run takes the mark of the runs it came from, and a bullet names the links", async () => {
+    const { runMarksOf } = await import("../packages/control-service/src/projector");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const [a, b, c, later] = [mintRunId(), mintRunId(), mintRunId(), mintRunId()];
+    const at = "2026-11-20T00:00:00.000Z";
+    const marks = runMarksOf(
+      await foldRuns([
+        { id: a, state: "failed", at },
+        { id: b, state: "queued", at, attemptOf: a },
+        { id: c, state: "running", at, parent: b },
+        { id: b, at, mark: "sensitivity", peopleProjection: [person] },
+        { id: later, state: "running", at, continues: a },
+      ]),
+    );
+    expect([a, b, c, later].map(marks)).toEqual(["internal", "people", "people", "internal"]);
+    const bullet = bulletFor("A run started from a people-marked run").replace(/\s+/g, " ");
+    for (const word of ["`parent`", "`attemptOf`", "`continues`", "share a mark"]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("the command line's re-runs carry the source's mark, and a bullet names both verbs", async () => {
+    const { append, controlPaths, runsLedger } = await import(
+      "../packages/control-records/src/index"
+    );
+    const { planRerun } = await import("../packages/control-service/src/rerun");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-rerun-")));
+    try {
+      const [marked, plain] = [mintRunId(), mintRunId()];
+      const at = "2026-11-20T00:00:00.000Z";
+      const inputs = join(dir, controlPaths(dir).inputsDir);
+      mkdirSync(inputs, { recursive: true });
+      for (const id of [marked, plain]) {
+        expect(append(runsLedger(dir), { id, state: "failed", at }).ok).toBe(true);
+        writeFileSync(join(inputs, `${id}.txt`), "Brief.");
+      }
+      const mark = { id: marked, at, mark: "sensitivity", peopleProjection: [person] };
+      expect(append(runsLedger(dir), mark).ok).toBe(true);
+      for (const mode of ["create-from", "retry"] as const) {
+        const planned = (id: string) => {
+          const plan = planRerun(dir, id, {
+            mode,
+            harness: "hrn_0000000000000001",
+            envVars: {},
+            now: Date.parse(at),
+          });
+          return plan.ok ? plan.marks : plan.refusal;
+        };
+        expect([mode, planned(marked), planned(plain)]).toEqual([
+          mode,
+          { peopleProjection: [person] },
+          undefined,
+        ]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // A paused graph's resume: from the run its pause names, and from a pause that names none.
+    const { continuedRunOf } = await import("../packages/control-service/src/rerun");
+    const graph = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-resume-")));
+    try {
+      const [paused, next] = [mintRunId(), mintRunId()];
+      const at = "2026-11-20T00:00:00.000Z";
+      const row = { id: paused, state: "waiting-for-approval", at, peopleProjection: [person] };
+      expect(append(runsLedger(graph), row).ok).toBe(true);
+      const from = (run?: string) =>
+        continuedRunOf(graph, {
+          harness: "hrn_0000000000000001",
+          runId: next,
+          saved: run === undefined ? {} : { run },
+          now: Date.parse(at),
+        });
+      expect(from(paused)).toEqual({ continues: paused, marks: { peopleProjection: [person] } });
+      expect(from()).toEqual({
+        marks: { peopleProjection: [`hrn_0000000000000001/run/${next}`] },
+      });
+    } finally {
+      rmSync(graph, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("carry the source run's people mark").replace(/\s+/g, " ");
+    expect(bullet).toContain("`crewhaus runs resume`");
+    expect(bullet).toContain("the pause names no run");
+    expect(bullet).toContain("`crewhaus runs create --from`");
+    expect(bullet).toContain("`crewhaus runs retry`");
+  });
+
+  test("an unreadable run-ledger line withholds the runs up to it where people records are held, and a bullet says so", async () => {
+    const { RUN_GAP_SKEW_MS, runMarksOf } = await import(
+      "../packages/control-service/src/projector"
+    );
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const t0 = Date.parse("2026-11-20T00:00:00.000Z");
+    const after = t0 + 20 + RUN_GAP_SKEW_MS;
+    const [before, later] = [mintRunId({ now: t0 }), mintRunId({ now: after })];
+    const read = await foldRuns([
+      { id: before, state: "running", at: new Date(t0).toISOString() },
+      "gap",
+      { id: before, state: "failed", at: new Date(t0 + 10).toISOString() },
+      { id: later, state: "queued", at: new Date(after).toISOString() },
+    ]);
+    const held = runMarksOf(read, { peopleHeld: true });
+    expect([held(before), held(later)]).toEqual([undefined, "internal"]);
+    const none = runMarksOf(read, { peopleHeld: false });
+    expect([none(before), none(later)]).toEqual(["internal", "internal"]);
+    // While the ledger ends in the line, every run.
+    expect(runMarksOf({ ...read, torn: true }, { peopleHeld: true })(later)).toBeUndefined();
+    const bullet = bulletFor("runs recorded up to an unreadable").replace(/\s+/g, " ");
+    expect(bullet).toContain("On a harness that uses profiles");
+    expect(bullet).toContain("is withheld from every caller");
+    expect(bullet).toContain("within half a minute of it");
+    expect(bullet).toContain("While the ledger ends in such a line, that is every run");
+    expect(bullet).toContain("no people records and no marked run");
   });
 });
 
@@ -8270,5 +8554,215 @@ describe("the release notes name what Home reads from Thredz", () => {
     ]) {
       expect(bullet).toContain(named);
     }
+  });
+});
+
+describe("the release notes name which env and spec files are read", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+  const tempHarness = (prefix: string, target: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    writeFileSync(join(dir, "crewhaus.yaml"), `name: demo\ntarget: ${target}\n`);
+    return dir;
+  };
+  const mib = (bytes: number): string => `${bytes / (1024 * 1024)} MiB`;
+
+  test("an env file past the cap is not present and not written to, and a bullet says so", () => {
+    const dir = tempHarness("crewhaus-default-on-env-cap-", "channel");
+    try {
+      const env = join(dir, ".env");
+      writeFileSync(env, "A=1\n");
+      truncateSync(env, ENV_FILE_MAX_BYTES);
+      expect(loadEnvChain(dir, { sharedFiles: [] }).files).toEqual([".env"]);
+      truncateSync(env, ENV_FILE_MAX_BYTES + 1);
+      const chain = loadEnvChain(dir, { sharedFiles: [] });
+      expect([chain.vars, chain.refs.map((r) => r.present)]).toEqual([{}, [false]]);
+      expect(() => upsertEnvVar(env, "B", "2")).toThrow(EnvWriteError);
+      const names = Array.from({ length: SHARED_ENV_FILES_MAX + 1 }, (_, i) => `shared-${i}.env`);
+      for (const name of names) writeFileSync(join(dir, name), "S=1\n");
+      expect(loadEnvChain(dir, { sharedFiles: names }).files).toEqual(names.slice(0, -1));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("An env file is read only when it is a regular file");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain(`at most ${mib(ENV_FILE_MAX_BYTES)}`);
+    expect(bullet).toContain("named pipe");
+    expect(bullet).toContain("say it was not read");
+    expect(bullet).toContain("Home refuses to write to it");
+    expect(bullet).toContain(
+      `the first ${SHARED_ENV_FILES_MAX} entries, holding at most ${mib(SHARED_ENV_BYTES_MAX)} together`,
+    );
+    expect(bullet).toContain("export the values before you start the manager");
+  });
+
+  test("an env file that can't be read leaves every loader setting but PATH out, and a bullet says so", () => {
+    const dir = tempHarness("crewhaus-default-on-env-unread-", "channel");
+    const managerCwd = tempHarness("crewhaus-default-on-env-manager-", "channel");
+    try {
+      const processEnv = { NODE_OPTIONS: "--x", LD_PRELOAD: "/x.so", PATH: "/usr/bin", KEPT: "1" };
+      const spawn = () =>
+        buildSpawnEnv({ harnessRoot: dir, managerCwd, processEnv, platform: "linux" });
+      expect(spawn().dropped).toEqual([]);
+      mkdirSync(join(managerCwd, ".env"));
+      expect([...spawn().dropped].sort()).toEqual(["LD_PRELOAD", "NODE_OPTIONS"]);
+      expect(spawn().env).toMatchObject({ PATH: "/usr/bin", KEPT: "1" });
+    } finally {
+      for (const d of [dir, managerCwd]) rmSync(d, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("While an env file can't be read");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("every loader setting except `PATH`");
+    expect(bullet).toContain("the directory the manager was started in");
+    expect(bullet).toContain("`NODE_OPTIONS`");
+    expect(bullet).toContain("`LD_PRELOAD`");
+    expect(bullet).toContain("A directory named `.env`");
+  });
+
+  test("preflight parses nothing of a spec past its cap, and a bullet says so", async () => {
+    const dir = tempHarness("crewhaus-default-on-spec-cap-", "cli");
+    try {
+      truncateSync(join(dir, "crewhaus.yaml"), PREFLIGHT_SPEC_MAX_BYTES + 1);
+      const report = await runPreflight({ harnessDir: dir, env: {} });
+      const ofSpec = report.items.filter((item) => item.id.startsWith("spec."));
+      expect(ofSpec.map((item) => [item.id, item.level])).toEqual([["spec.missing", "blocking"]]);
+      expect(ofSpec[0]?.message).toContain(mib(PREFLIGHT_SPEC_MAX_BYTES));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("Preflight reads `crewhaus.yaml` only when it is a regular file");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain(`at most ${mib(PREFLIGHT_SPEC_MAX_BYTES)}`);
+    expect(bullet).toContain("in Home and in the CLI");
+    expect(bullet).toContain("`spec.missing`");
+  });
+
+  test("a harness's record past its limit is not read, a save that can't be noted is not made, and a bullet says so", async () => {
+    const dir = tempHarness("crewhaus-default-on-records-", "cli");
+    try {
+      const settings = join(dir, ".crewhaus", "settings.json");
+      const arms = join(dir, ".crewhaus", "routing", "arms.jsonl");
+      const queue = join(dir, ".crewhaus", "review", "queue.jsonl");
+      const sessions = join(dir, ".crewhaus", "sessions");
+      const approvals = join(sessions, "approvals.jsonl");
+      for (const path of [settings, arms, queue, approvals]) {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, path === settings ? "{}" : "");
+      }
+      expect(loadSettingsRules(dir)).toEqual([]);
+      truncateSync(settings, RECORD_MAX_BYTES + 1);
+      expect(() => loadSettingsRules(dir)).toThrow("cannot read settings file");
+      // Sized, never written: past the limit, no byte of them is read.
+      truncateSync(arms, ARMS_MAX_BYTES + 1);
+      truncateSync(queue, LOG_MAX_BYTES + 1);
+      const open = () => openScoreboard(join(dir, ".crewhaus"), { maxBytes: ARMS_MAX_BYTES });
+      expect(open).toThrow("larger than is read here");
+      expect(() => readReviewQueue(dir)).toThrow("larger than is read here");
+      expect(foldReadOnly(sessions).state).toBe("read");
+      truncateSync(approvals, LOG_MAX_BYTES + 1);
+      expect(foldReadOnly(sessions)).toMatchObject({ state: "unreadable", records: [] });
+
+      const spec = join(dir, "crewhaus.yaml");
+      const saved =
+        "name: demo\ntarget: cli\nagent:\n  model: claude-opus-5\n  instructions: Help.\n";
+      writeFileSync(spec, saved);
+      mkdirSync(join(dir, ".crewhaus", "run", "spec", "commits.jsonl"), { recursive: true });
+      const save = await commitSpec(
+        { specPath: spec },
+        { kind: "text", text: `${saved}# noted\n` },
+        { expectedRev: specRev(saved), writer: "home.spec", actor: { kind: "person" } },
+      );
+      expect(save).toMatchObject({ ok: false, code: "unwritable" });
+      expect(readFileSync(spec, "utf8")).toBe(saved);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor(
+      "Home reads and writes a harness's records only when they are regular files",
+    );
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("never waits for one");
+    expect(bullet).toContain("counts as not there or is named as unreadable");
+    expect(bullet).toContain(`the newest ${mib(RUN_EVENTS_REPLAY_MAX_BYTES)} of a run's events`);
+    expect(bullet).toContain("named pipe");
+    expect(bullet).toContain(`a routing scoreboard of up to ${mib(ARMS_MAX_BYTES)}`);
+    expect(bullet).toContain(`a line at a time, each line up to ${mib(LINE_MAX_BYTES)}`);
+    expect(bullet).toContain(
+      "such as a spec save, a review verdict or the start of its daemon, is refused",
+    );
+    expect(bullet).toContain(`a file of run records past ${mib(LOG_MAX_BYTES)} is not read`);
+  });
+
+  test("a file is opened for a tool only with a limit or in parts, and a bullet says so", () => {
+    const dir = tempHarness("crewhaus-default-on-open-", "cli");
+    try {
+      writeFileSync(join(dir, "notes.txt"), "four");
+      const open = (maxBytes: number | "in-parts") => {
+        const opened = openForReadFd(dir, "notes.txt", { maxBytes });
+        if (opened.ok) closeSync(opened.fd);
+        return opened.ok ? "open" : opened.code;
+      };
+      expect([open(3), open(4), open("in-parts")]).toEqual(["too-large", "open", "open"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("A tool of your own that calls `openForReadFd`");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("has to pass `maxBytes`");
+    expect(bullet).toContain('`"in-parts"`');
+  });
+});
+
+describe("the release notes name what a webhook notice about an overdue dream points at", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("its ref is the harness id, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, planNotices } = await import(
+      "../packages/attention/src/notifications/index"
+    );
+    const harness = "hrn_00000000000000a1";
+    const plan = planNotices({
+      now: Date.parse("2026-11-10T12:00:00.000Z"),
+      home: {
+        rules: DEFAULT_RULES.map((rule) =>
+          rule.kind === "dream-overdue" ? { ...rule, enabled: true, sinks: ["webhook"] } : rule,
+        ),
+        quietHours: DEFAULT_QUIET_HOURS,
+        mutedGroups: [],
+        webhookUrl: "https://hooks.example.test/home",
+      },
+      recipients: [],
+      records: new Map(),
+      harnesses: [{ id: harness, slug: "notes", groups: [] }],
+      attention: [],
+      signals: [
+        {
+          harnessId: harness,
+          specName: "notes",
+          groups: [],
+          procState: null,
+          evalHealthy: null,
+          openIncidents: 0,
+          overdueDreams: ["nightly"],
+          recentExits: [],
+          budgetUsedRatio: null,
+          credentialProbeFailed: false,
+        },
+      ],
+      reach: { os: false, webhook: true, email: false, slack: false },
+    });
+    expect(plan.notices.map((n) => [n.sink, n.kind, n.ref])).toEqual([
+      ["webhook", "dream-overdue", harness],
+    ]);
+    const bullet = bulletFor("An overdue dream's webhook notice names its harness");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`ref` on an overdue dream's notice is the harness id");
   });
 });

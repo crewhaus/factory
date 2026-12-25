@@ -85,7 +85,7 @@ describe("the notifications operations", () => {
       expect(op.cliTwin !== null || (op.noTwinReason ?? "") !== "").toBe(true);
     }
     const put = ops.find((op) => op.id === "notifications.settings.put");
-    expect(put?.secretFields).toEqual(["webhookSigning", "smtpPass"]);
+    expect(put?.secretFields).toEqual(["webhookSigningSecret", "smtpPassword"]);
   });
 
   test("status says how Home tells people, and names no one", async () => {
@@ -186,7 +186,7 @@ describe("the notifications operations", () => {
     });
     expect(settings.status).toBe(403);
     const short = await home.call("PUT", "/api/v1/notifications/settings", {
-      body: { webhookSigning: "too-short" },
+      body: { webhookSigningSecret: "too-short" },
       headers: once(),
     });
     expect(short.status).toBe(400);
@@ -221,7 +221,7 @@ describe("the notifications operations", () => {
     const put = await home.call("PUT", "/api/v1/notifications/settings", {
       body: {
         webhookUrl: url,
-        webhookSigning: signing,
+        webhookSigningSecret: signing,
         smtp: {
           host: "smtp.example.test",
           port: 587,
@@ -229,7 +229,7 @@ describe("the notifications operations", () => {
           from: ["home", "example.test"].join("@"),
           username: "home",
         },
-        smtpPass: password,
+        smtpPassword: password,
       },
       headers: once(),
     });
@@ -269,7 +269,7 @@ describe("the notifications operations", () => {
 
     // Removing them is a null; the URL stays until it is cleared too.
     const cleared = await home.call("PUT", "/api/v1/notifications/settings", {
-      body: { webhookSigning: null, smtpPass: null, smtp: null },
+      body: { webhookSigningSecret: null, smtpPassword: null, smtp: null },
       headers: once(),
     });
     expect([200, 202]).toContain(cleared.status);

@@ -22,7 +22,7 @@
  * control-service or access-control: cancelling a run and withdrawing a request are ports.
  */
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, readSync, realpathSync, rmSync, statSync } from "node:fs";
+import { closeSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {
   ERASURE_RESIDUE,
@@ -62,6 +62,7 @@ import {
 } from "@crewhaus/session-store";
 import { purgeSessions, sessionFilesOf } from "@crewhaus/session-store/erasure";
 import { openForReadFd, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 
 /** A registered harness, as the registry lists it. */
 export type ErasureHarnessRow = {
@@ -257,23 +258,24 @@ type TouchedFile = {
   readonly ino: number;
 };
 
-/** `touched.jsonl`, whole, with its identity; `undefined` when it is not there. A link is not followed. */
+/**
+ * `touched.jsonl`, whole, with its identity; `undefined` when it is not there. Throws when
+ * something is there and was not read (a link, which is not followed, or more than
+ * {@link LOG_MAX_BYTES}): it may still name the person.
+ */
 function readTouchedFile(dir: string): TouchedFile | undefined {
   const opened = openForReadFd(dir, controlPaths(dir).peopleTouchedFile, {
+    maxBytes: LOG_MAX_BYTES,
     followLeafSymlink: false,
   });
-  if (!opened.ok) return undefined;
+  if (!opened.ok) {
+    if (opened.code === "not-found") return undefined;
+    throw new Error(`the people records could not be read: ${opened.reason}`);
+  }
   try {
     const { size, dev, ino } = opened.stats;
-    const bytes = Buffer.alloc(size);
-    let done = 0;
-    while (done < size) {
-      const got = readSync(opened.fd, bytes, done, size - done, done);
-      if (got === 0) break;
-      done += got;
-    }
-    const read = bytes.subarray(0, done);
-    return { bytes: read, text: read.toString("utf8"), dev, ino };
+    const bytes = readFrom(opened.fd, 0, size, size);
+    return { bytes, text: bytes.toString("utf8"), dev, ino };
   } finally {
     closeSync(opened.fd);
   }
@@ -360,7 +362,12 @@ async function partOf(
   } catch {
     unread();
   }
-  const records = peopleRecordsOf(row.dir, new Set(grants));
+  let records: PeopleRecords = { rows: 0, inboxes: [] };
+  try {
+    records = peopleRecordsOf(row.dir, new Set(grants));
+  } catch {
+    unread();
+  }
   let door: ErasurePlan | undefined;
   if (sessions.length > 0) {
     const harnesses: ErasureHarness[] = ports

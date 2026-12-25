@@ -1292,6 +1292,24 @@ describe("DatasetPut, where a dataset lands against the roots on its bridge", ()
     expect(readdirSync(path.join(tmp, ".crewhaus", "run"))).toEqual([]);
   });
 
+  test("a dataset whose place cannot be looked up is refused with that reason", async () => {
+    mkdirSync(path.join(tmp, "x"));
+    symlinkSync("ds", path.join(tmp, "x", "ds"));
+    const out = await put({ registryDir: "x", name: "ds" }, ".crewhaus/run");
+    expect(out).toStartWith('DatasetPut: refused — dataset "ds": its links loop');
+  });
+
+  test("a registry reached through many links is placed where they lead", async () => {
+    const long = "L".repeat(250);
+    symlinkSync(".", path.join(tmp, long));
+    mkdirSync(path.join(tmp, ".crewhaus", "run"), { recursive: true });
+    const registryDir = `${`${long}/`.repeat(6)}.crewhaus/run`;
+    expect(await put({ registryDir, name: "control" }, ".crewhaus/run")).toStartWith(
+      "DatasetPut: refused",
+    );
+    expect(readdirSync(path.join(tmp, ".crewhaus", "run"))).toEqual([]);
+  });
+
   test("a dataset elsewhere is written, with the roots on the bridge", async () => {
     const out = await put({ name: "qa" }, ".crewhaus/run");
     expect(JSON.parse(out).wrote).toBe(true);

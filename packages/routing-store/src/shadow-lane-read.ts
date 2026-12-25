@@ -22,8 +22,9 @@
  * Welford) and honest — a lane line with no `at` stamp lands in neither set,
  * because "unattributed" is a different answer from "the candidate".
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { NO_LIMIT_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import { SHADOW_LANE_PREFIX, SHADOW_LANE_PRIMARY_ARM, SHADOW_LANE_SHADOW_ARM } from "./lanes.js";
 
 /** Which arm ids the shadow lane recorded on each side of the audition. */
@@ -47,7 +48,7 @@ export function readShadowLaneSides(rootDir: string): ShadowLaneSides {
   const unattributed = new Set<string>();
   const path = join(rootDir, "routing", "arms.jsonl");
   if (!existsSync(path)) return { shadow, primary, unattributed };
-  for (const raw of readFileSync(path, "utf8").split("\n")) {
+  for (const raw of readRegularText(path, NO_LIMIT_BYTES).split("\n")) {
     const line = raw.trim();
     if (line.length === 0) continue;
     let rec: Record<string, unknown>;

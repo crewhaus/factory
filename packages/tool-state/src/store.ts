@@ -48,9 +48,10 @@ import {
 } from "node:fs";
 import * as path from "node:path";
 import {
-  protectedRootHolding,
-  protectedRootLinkedInto,
+  type KeptPlaces,
+  keptPlaces,
   protectedWriteRefusal,
+  unplacedRefusal,
 } from "@crewhaus/tool-safety/fs";
 import { compareStrings } from "./lib/names";
 import {
@@ -80,7 +81,7 @@ export class ProtectedWriteError extends Error {}
 
 const protectedWrites = new AsyncLocalStorage<{
   readonly tool: string;
-  readonly roots: readonly string[];
+  readonly kept: KeptPlaces;
 }>();
 
 /**
@@ -94,12 +95,21 @@ export function withProtectedRoots<T>(
   roots: readonly string[],
   run: () => Promise<T>,
 ): Promise<T> {
-  return roots.length > 0 ? protectedWrites.run({ tool, roots }, run) : run();
+  if (roots.length === 0) return run();
+  return protectedWrites.run({ tool, kept: keptPlaces(roots, workspaceRoot()) }, run);
+}
+
+/** What a call keeps out of: the places looked up for it already, or `roots` looked up now. */
+export function keptForCall(roots: readonly string[]): KeptPlaces {
+  return protectedWrites.getStore()?.kept ?? keptPlaces(roots, workspaceRoot());
 }
 
 function refuseProtected(abs: string): void {
   const scope = protectedWrites.getStore();
-  if (scope !== undefined && protectedRootHolding(abs, scope.roots) !== undefined) {
+  if (scope === undefined) return;
+  const at = scope.kept.placed(abs);
+  if (!at.known) throw new ProtectedWriteError(unplacedRefusal(scope.tool, "this call", abs));
+  if (scope.kept.holding(at) !== undefined) {
     throw new ProtectedWriteError(protectedWriteRefusal(scope.tool, "this call"));
   }
 }
@@ -110,11 +120,11 @@ export type ReadOutcome<T> =
   | { readonly kind: "missing" }
   | { readonly kind: "corrupt"; readonly reason: string };
 
-/** A state directory, and the roots a call that writes beneath it keeps out of. */
-export type StateRoot = SafePath & { readonly protectedRoots?: readonly string[] };
+/** A state directory, and the places a call that writes beneath it keeps out of. */
+export type StateRoot = SafePath & { readonly kept?: KeptPlaces };
 
 /**
- * Raised by {@link statePath} when a link would carry a write into a protected
+ * Raised by {@link stateEntry} when a link would carry a write into a protected
  * root. Its message is the refusal the tool returns.
  */
 class ProtectedStateWrite extends ToolPermissionError {
@@ -137,7 +147,7 @@ export function stateRoot(
   protectedRoots: readonly string[] = [],
 ): StateRoot {
   const root = resolveSafe(toolName, stateDir ?? DEFAULT_STATE_DIR);
-  return protectedRoots.length > 0 ? { ...root, protectedRoots } : root;
+  return protectedRoots.length > 0 ? { ...root, kept: keptForCall(protectedRoots) } : root;
 }
 
 /**
@@ -148,17 +158,49 @@ export function stateRoot(
  * may be anything. Then through `resolveWithin`, because a lexical check is
  * blind to the case that actually gets exploited: an ordinary-looking
  * `kv/cache` that is a symlink to `/tmp`, which makes a textually-contained
- * path write outside the workspace (CWE-59). A dangling symlink is refused
- * for the same reason — `open(…, "a")` would follow it and create the target.
+ * path write outside the workspace (CWE-59). A dangling symlink is followed
+ * too, because `open(…, "a")` would follow it and create the target.
  *
- * The returned path is the lexical one, which is what the result messages and
- * `relativeToRoot` are expressed in; the residual check-to-use window is the
- * usual one, and is narrower than the lifetime of any single tool call.
+ * The returned path is the place that was checked, so what is opened is what
+ * was allowed: what a read opens and an append adds to. What is replaced or
+ * deleted is a name, which {@link stateEntry} gives.
  *
  * For a root opened to write, a path that resolves into a protected root
  * through a link is refused here, before anything is opened or created.
  */
 export function statePath(toolName: string, root: StateRoot, ...segments: string[]): string {
+  const { joined, label } = joinBeneath(toolName, root, segments);
+  const at = resolveWithin(toolName, root.real, joined, label);
+  refuseLinkedIn(toolName, root, joined, at, label);
+  return at;
+}
+
+/** A record of the store: the name it goes by, and where that name leads. */
+export type StateEntry = {
+  /**
+   * Its directory's place, with the last name kept, a link there too. A record
+   * is replaced, made and deleted by this, so a link between two records takes
+   * neither with the other.
+   */
+  readonly entry: string;
+  /** Where it leads now: what a read opens. Asked again under the lock, which another writer held. */
+  readonly at: () => string;
+};
+
+/** {@link statePath}, for a record that is replaced whole or deleted. Both places are checked. */
+export function stateEntry(toolName: string, root: StateRoot, ...segments: string[]): StateEntry {
+  const { joined, label } = joinBeneath(toolName, root, segments);
+  const at = resolveWithin(toolName, root.real, joined, label);
+  const entry = resolveWithin(toolName, root.real, joined, label, { followLeaf: false });
+  for (const place of new Set([at, entry])) refuseLinkedIn(toolName, root, joined, place, label);
+  return { entry, at: () => statePath(toolName, root, ...segments) };
+}
+
+function joinBeneath(
+  toolName: string,
+  root: StateRoot,
+  segments: readonly string[],
+): { readonly joined: string; readonly label: string } {
   const label = segments.join("/");
   // One string, not one argument per segment: Bun's `path.join` keeps only
   // (argument count mod 65,536) of its arguments, and StateImport's count is
@@ -166,19 +208,24 @@ export function statePath(toolName: string, root: StateRoot, ...segments: string
   // so `a/` still names `a` and not `a/`.
   const joined = path.join(root.abs, segments.filter((s) => s !== "").join(path.sep));
   if (!isInside(root.abs, joined)) throw new ToolPermissionError(toolName, label);
-  const landsAt = resolveWithin(toolName, root.real, joined, label);
-  if (
-    root.protectedRoots !== undefined &&
-    protectedRootLinkedInto(joined, landsAt, root.protectedRoots, workspaceRoot()) !== undefined
-  ) {
+  return { joined, label };
+}
+
+function refuseLinkedIn(
+  toolName: string,
+  root: StateRoot,
+  joined: string,
+  landsAt: string,
+  label: string,
+): void {
+  if (root.kept?.linkedInto(joined, landsAt) !== undefined) {
     throw new ProtectedStateWrite(toolName, label);
   }
-  return joined;
 }
 
 /** Path relative to the state root, `/`-separated, for echoing in results. */
 export function relativeToRoot(root: SafePath, abs: string): string {
-  return toPosix(path.relative(root.abs, abs));
+  return toPosix(path.relative(root.real, abs));
 }
 
 export function ensureDir(abs: string): void {

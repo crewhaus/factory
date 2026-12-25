@@ -28,9 +28,9 @@
  *      (not retryable). Collapsing them into one "conflict" would tell an
  *      operator to retry into a process that is exiting.
  */
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLaneId } from "@crewhaus/control-contract";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import {
   CONTROL_PATH_PREFIX,
   CONTROL_PROTOCOL,
@@ -251,9 +251,9 @@ export function parseControlPort(text: string): number | undefined {
  */
 function readTokenFile(harnessDir: string): string | undefined {
   try {
-    const token = readFileSync(
+    const token = readRegularText(
       join(harnessDir, CONTROL_RUN_DIR, CONTROL_TOKEN_FILENAME),
-      "utf8",
+      RECORD_MAX_BYTES,
     ).trim();
     return token === "" ? undefined : token;
   } catch {

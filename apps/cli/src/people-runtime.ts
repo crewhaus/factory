@@ -17,7 +17,7 @@ import { readTouchedSessions } from "@crewhaus/control-records";
 import { type AreaRuntime, NEEDS_DECISION, outcomeOf } from "@crewhaus/control-service";
 import type { Redactor } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
-import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import { mergedSpawnEnv, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { dataPathManifest } from "@crewhaus/ir/slots";
 import { withBootInputs } from "@crewhaus/model-service/slots";
 import type { HarnessDataPathEntry } from "@crewhaus/people-service";
@@ -173,7 +173,8 @@ export function grantRevocationFor(
 
 /**
  * Every place a registered harness sends text, from its compiled spec as it boots here
- * (its environment files and this environment's endpoint overrides applied), or
+ * (in the environment a spawn from its folder gets: its environment files under this
+ * process's own variables), with the proxies each place may be reached through, or
  * `undefined` when that can't be told: no such harness, or a spec that doesn't read or
  * compile. A grant is checked against it.
  */
@@ -185,7 +186,7 @@ export function harnessDataPathFor(
       const dir = harnessesOf(opts).find((h) => h.hrn === hrn)?.dir;
       if (dir === undefined) return undefined;
       const ir = lower(parseSpec(readFileSync(join(dir, "crewhaus.yaml"), "utf8")));
-      const env = { ...opts.env, ...readHarnessEnvFiles(dir).vars };
+      const { env } = mergedSpawnEnv(opts.env, dir);
       const classifierModel = env["CREWHAUS_PI_CLASSIFIER_MODEL"];
       const manifest = withBootInputs(dataPathManifest(ir), {
         env,
@@ -193,10 +194,11 @@ export function harnessDataPathFor(
       });
       return manifest.entries.map((entry) => ({
         label: entry.label,
-        local: entry.locality === "loopback",
         provider: entry.provider,
         ...(entry.host !== undefined ? { host: entry.host } : {}),
         ...(entry.fixed === true ? { fixed: true } : {}),
+        ...(entry.origin !== undefined ? { origin: entry.origin } : {}),
+        ...(entry.via !== undefined ? { via: entry.via } : {}),
       }));
     } catch {
       return undefined;

@@ -389,6 +389,28 @@ describe("runDreamPhase1 — open plans counted as continuity.proof counts them"
   });
 });
 
+describe("runDreamPhase1 — a session whose log can't be read", () => {
+  test("is left out and named, and every other one is folded in", async () => {
+    const stores = await seedFixture();
+    // Listed before the sessions of the fixture.
+    const odd = [0, 1, 2, 3].map((n) => `sess_000000000000000${n}`);
+    for (const id of odd) mkdirSync(join(tmp, "sessions", `${id}.jsonl`));
+    const report = await runDreamPhase1({
+      specName: "bot",
+      crewhausDir: tmp,
+      ...stores,
+      now: fixedNow,
+    });
+    expect(report.counts.sessionsIndexed).toBe(EXPECTED_FIRST_RUN.sessionsIndexed);
+    const said = report.findings.filter((finding) => finding.includes("sessions-index"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toStartWith('(step "sessions-index" left out 4 session(s): ');
+    for (const id of odd.slice(0, 3)) expect(said[0]).toContain(`${id}: `);
+    expect(said[0]).not.toContain(`${odd[3]}: `);
+    expect(said[0]).toEndWith("; and 1 more)");
+  });
+});
+
 describe("runDreamPhase1 — a conversation that used a person's profile is never folded in", () => {
   test("its log gives no summary; its untouched twin's does", async () => {
     const stores = await seedFixture();

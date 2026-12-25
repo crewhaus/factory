@@ -920,12 +920,21 @@ describe("a start that cannot launch", () => {
   });
 
   test("a throw AFTER the spawn kills the orphan rather than leaving it unobserved", async () => {
-    const h = setup("channel");
-    // Make the run ledger un-appendable (stands in for ENOSPC/EMFILE): the
-    // child is already spawned when this throws, and it used to be left with
-    // no exit handler at all — its exit was never observed and `stop()`
-    // awaited an event that could never fire.
-    mkdirSync(join(runDir(h.dir), "runs.jsonl"), { recursive: true });
+    // The run ledger can't be appended to once the child is spawned (stands in
+    // for ENOSPC/EMFILE): the start is refused and the child is killed, its
+    // exit observed.
+    const h = setup("channel", {
+      wrapOps: (ops) => ({
+        ...ops,
+        spawn: (request) => {
+          const child = ops.spawn(request);
+          const ledger = join(request.cwd, ".crewhaus", "run", "runs.jsonl");
+          rmSync(ledger, { force: true });
+          mkdirSync(ledger);
+          return child;
+        },
+      }),
+    });
     const result = await h.supervisor.start();
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error("unreachable");
@@ -986,6 +995,69 @@ describe("a start that cannot launch", () => {
     expect(seen).toEqual([{ acknowledge: ["x"] }, {}]);
     expect(h.ops.children).toHaveLength(1);
     expect(h.supervisor.snapshot().state).toBe("stopped");
+  });
+});
+
+describe("a run whose records can't be written", () => {
+  /** Put a folder where a run's file is: nothing can be written there, nor renamed over it. */
+  function blocked(path: string): void {
+    rmSync(path, { force: true });
+    mkdirSync(join(path, "x"), { recursive: true });
+  }
+
+  test("a run that ends is over all the same, and a warning says what is not recorded", async () => {
+    const warnings: string[] = [];
+    const h = setup("channel", { warn: (line) => warnings.push(line) });
+    const started = await h.supervisor.start();
+    if (!started.ok) throw new Error("not started");
+    blocked(join(runDir(h.dir), "runs.jsonl"));
+    h.ops.last()?.exit(0);
+    await tick();
+    expect(h.supervisor.snapshot().pid).toBeUndefined();
+    expect(h.events.filter((e) => e.type === "exit")).toEqual([
+      expect.objectContaining({ runId: started.runId }),
+    ]);
+    // No runfile is left for the next start to trip over.
+    expect(readRunfile(h.dir)).toBeUndefined();
+    expect(
+      warnings.filter((w) => w.startsWith(`the end of ${started.runId} not recorded: `)),
+    ).toHaveLength(1);
+  });
+
+  test("the last output of a run that can't be recorded costs only itself: its end is noted", async () => {
+    const warnings: string[] = [];
+    const h = setup("channel", { warn: (line) => warnings.push(line) });
+    const started = await h.supervisor.start();
+    if (!started.ok) throw new Error("not started");
+    blocked(runCursorPath(h.dir, started.runId));
+    h.ops.last()?.writeLog("a line without its end");
+    h.ops.last()?.exit(0);
+    await tick();
+    expect(readRunfile(h.dir)).toBeUndefined();
+    expect(readRunLedger(h.dir)).toEqual([
+      expect.objectContaining({ runId: started.runId, endedAt: expect.any(String) }),
+    ]);
+    expect(
+      warnings.filter((w) => w.startsWith(`the last output of ${started.runId} not recorded: `)),
+    ).toHaveLength(1);
+  });
+
+  test("a run whose log or whose line in the run ledger can't be written is not started", async () => {
+    for (const [file, path] of [
+      ["logs/run_0000000000000001.log", (dir: string) => runLogPath(dir, "run_0000000000000001")],
+      ["runs.jsonl", (dir: string) => join(runDir(dir), "runs.jsonl")],
+    ] as const) {
+      const h = setup("channel");
+      blocked(path(h.dir));
+      const result = await h.supervisor.start();
+      expect(result).toMatchObject({ ok: false, reason: "plan-failed", stage: "spawn" });
+      expect(h.ops.children).toEqual([]);
+      expect(readStartLock(h.dir)).toBeUndefined();
+      // A page shows why: the file by its place in the harness.
+      expect(h.supervisor.snapshot().lastExit?.title).toBe(
+        `could not launch: .crewhaus/run/${file} is a directory`,
+      );
+    }
   });
 });
 
@@ -1548,7 +1620,7 @@ describe("a pump lease another process holds", () => {
     h.clock.advance(PUMP_HELD_REPORT_MS);
     refresh();
     expect(captureOf(h, runId)).toMatchObject({ traceCapture: "held-elsewhere" });
-    // The ledger's name is now a folder: every append to it fails with EISDIR.
+    // The ledger's name is now a folder: every append to it fails.
     const ledger = join(runDir(h.dir), "runs.jsonl");
     rmSync(ledger);
     mkdirSync(ledger);
@@ -1559,7 +1631,9 @@ describe("a pump lease another process holds", () => {
         `${JSON.stringify({ kind: "turn_end", runId: "run_x", sessionId: "sess_0123456789abcdef" })}\n`,
       );
     expect(() => h.clock.advance(250)).not.toThrow();
-    expect(warnings.some((w) => w.includes("not recorded") && w.includes("EISDIR"))).toBe(true);
+    expect(warnings.some((w) => w.includes("not recorded") && w.includes("is a directory"))).toBe(
+      true,
+    );
     h.ops.last()?.writeLog(`${JSON.stringify({ kind: "turn_end", runId: "run_y" })}\n`);
     expect(() => h.clock.advance(250)).not.toThrow();
     expect(() => h.clock.advance(250)).not.toThrow();

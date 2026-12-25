@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1624,4 +1625,110 @@ describe("a document entry 65,535 to 65,537 segments deep", () => {
     expect(readFileSync(statePath("kv", "ns", "victim.json"), "utf8")).toBe("keep");
     expect(readdirSync(statePath("kv", "ns"))).toEqual(["victim.json"]);
   }, 120_000);
+});
+
+describe("a record goes by its own name", () => {
+  const ns = (...names: string[]): string => statePath("kv", "ns", ...names);
+  const valueIn = (file: string): unknown => JSON.parse(readFileSync(file, "utf8")).value;
+  const set = (key: string, value: unknown) => run(kvSet, { namespace: "ns", key, value });
+  /** A record `a`, and a link `b` to it. */
+  const linked = async (): Promise<void> => {
+    await set("a", 1);
+    symlinkSync("a.json", ns("b.json"));
+  };
+  const record = (key: string, value: unknown) => ({
+    path: `kv/ns/${key}.json`,
+    encoding: "utf8",
+    content: JSON.stringify({ key, value, version: 1 }),
+  });
+
+  test("a delete takes the name it was given, and leaves the record a link there leads to", async () => {
+    await linked();
+    expect(await run(kvDelete, { namespace: "ns", key: "b" })).toMatchObject({ deleted: true });
+    expect(readdirSync(ns())).toEqual(["a.json"]);
+    expect(valueIn(ns("a.json"))).toBe(1);
+  });
+
+  test("a store replaces the name it was given, and leaves the record a link there leads to", async () => {
+    await linked();
+    expect(await set("b", 2)).toMatchObject({ stored: true });
+    expect([valueIn(ns("a.json")), valueIn(ns("b.json"))]).toEqual([1, 2]);
+    expect(lstatSync(ns("b.json")).isFile()).toBe(true);
+
+    const [counters, notes] = [statePath("counters"), statePath("notes")];
+    await run(counterIncrement, { name: "a" });
+    symlinkSync("a.json", path.join(counters, "b.json"));
+    expect(await run(counterIncrement, { name: "b", by: 4 })).toMatchObject({ value: 5 });
+    expect(valueIn(path.join(counters, "a.json"))).toBe(1);
+    await run(noteWrite, { id: "a", text: "first" });
+    symlinkSync("a.json", path.join(notes, "b.json"));
+    await run(noteWrite, { id: "b", text: "second" });
+    expect(JSON.parse(readFileSync(path.join(notes, "a.json"), "utf8")).text).toBe("first");
+  });
+
+  test("a mark is made at its own name: a link there, to nothing yet, is a mark", async () => {
+    await run(dedupeMark, { scope: "s", id: "a" });
+    const dir = statePath("dedupe", "s");
+    symlinkSync("later.json", path.join(dir, "b.json"));
+    expect(await run(dedupeMark, { scope: "s", id: "b" })).toMatchObject({ alreadySeen: true });
+    expect(readdirSync(dir).sort()).toEqual(["a.json", "b.json"]);
+  });
+
+  test("an import writes every entry it counts, in each mode", async () => {
+    for (const mode of ["merge", "replace"]) {
+      rmSync(statePath(), { recursive: true, force: true });
+      await linked();
+      const document = { version: 1, files: [record("a", 10), record("b", 20)] };
+      expect(await run(stateImport, { document, mode })).toMatchObject({ written: 2 });
+      expect([valueIn(ns("a.json")), valueIn(ns("b.json"))]).toEqual([10, 20]);
+    }
+  });
+
+  test("a replace makes each entry under the name the document gives it", async () => {
+    await set("a", 1);
+    symlinkSync("ns", statePath("kv", "alias"));
+    const document = { version: 1, files: [{ ...record("z", 3), path: "kv/alias/z.json" }] };
+    expect(await run(stateImport, { document, mode: "replace" })).toMatchObject({ written: 1 });
+    expect(await run(kvGet, { namespace: "alias", key: "z" })).toMatchObject({ value: 3 });
+    expect(readdirSync(statePath("kv"))).toEqual(["alias"]);
+  });
+
+  test("a merge says when two of its entries are one file", async () => {
+    await set("a", 1);
+    symlinkSync("ns", statePath("kv", "alias"));
+    const files = [record("z", 1), { ...record("z", 2), path: "kv/alias/z.json" }];
+    const out = await run(stateImport, { document: { version: 1, files } });
+    expect(out).toMatchObject({
+      written: 1,
+      refused: [{ path: "kv/alias/z.json", reason: 'is the same file as "kv/ns/z.json"' }],
+    });
+    expect(valueIn(ns("z.json"))).toBe(1);
+    const both = await run(stateImport, { document: { version: 1, files }, mode: "replace" });
+    expect(both).toMatchObject({ written: 2 });
+  });
+
+  test("an entry is refused by its name as well as by where it lands", async () => {
+    mkdirSync(path.join(tmp, "st"));
+    mkdirSync(path.join(tmp, "st", "plain"));
+    symlinkSync("plain", path.join(tmp, "st", ".git"));
+    const files = [{ path: ".git/config", encoding: "utf8", content: "x" }];
+    const out = String(
+      await stateImport.execute(
+        { stateDir: "st", document: { version: 1, files } } as never,
+        { bridge: { protectedRoots: [".crewhaus/run"] } } as never,
+      ),
+    );
+    expect(out).toContain("StateImport: refused");
+    expect(existsSync(path.join(tmp, "st", "plain", "config"))).toBe(false);
+  });
+
+  test("replace never empties the workspace through a link to it", async () => {
+    mkdirSync(path.join(tmp, "kv"));
+    symlinkSync("..", path.join(tmp, "kv", "here"));
+    writeFileSync(path.join(tmp, "kv", "mine.txt"), "mine");
+    const document = { version: 1, files: [] };
+    const input = { stateDir: "kv/here", mode: "replace", document };
+    expect(String(await stateImport.execute(input as never))).toContain("will not replace");
+    expect(existsSync(path.join(tmp, "kv", "mine.txt"))).toBe(true);
+  });
 });

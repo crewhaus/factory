@@ -5,10 +5,20 @@
  * nothing; a sessions folder that cannot be reached takes no rating.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { adjudicateReviewEntry, isAdjudicable, isReviewVerdict } from "./adjudicate";
+import { adjudicateReviewEntry, isAdjudicable, isReviewVerdict, ratingRefusal } from "./adjudicate";
 import { type ReviewQueueEntry, enqueueReviewEntries, reviewQueuePath } from "./review-queue";
 
 const TS = "2026-11-19T10:00:00.000Z";
@@ -119,6 +129,107 @@ describe("a verdict on a review entry", () => {
     expect(lines(dir)).toHaveLength(1);
     expect(ratings(sessions)).toEqual([]);
     expect(existsSync(join(dir, ".crewhaus", "run", "control", "claims"))).toBe(false);
+  });
+
+  test("a review queue that is no regular file takes no verdict, and says so", async () => {
+    const { dir, sessions } = harness();
+    rmSync(reviewQueuePath(dir));
+    mkdirSync(reviewQueuePath(dir));
+    const answer = await adjudicateReviewEntry({
+      harnessDir: dir,
+      itemId: "rev_rater_disagreement_sess_00000000000000aa_t1",
+      verdict: "up",
+      by: ANA.by,
+      nowIso: TS,
+      sessionRoot: () => ({ root: sessions }),
+    });
+    expect(answer).toEqual({
+      outcome: "rejected",
+      reason: expect.stringMatching(/^the review queue could not be read: .*is a directory/),
+    });
+    expect(ratings(sessions)).toEqual([]);
+  });
+
+  describe("a verdict that can't be recorded claims nothing, so the next one can be", () => {
+    const TURN = "rev_rater_disagreement_sess_00000000000000aa_t1";
+    const ask = (at: ReturnType<typeof harness>, verdict: "up" | "pass") =>
+      adjudicateReviewEntry({
+        harnessDir: at.dir,
+        itemId: TURN,
+        verdict,
+        by: ANA.by,
+        actor: ANA,
+        nowIso: TS,
+        sessionRoot: () => ({ root: at.sessions }),
+      });
+    const claimed = (dir: string) => existsSync(join(dir, ".crewhaus", "run", "control", "claims"));
+
+    test("a session log that is no file", async () => {
+      const at = harness();
+      const log = join(at.sessions, `${SESSION}.jsonl`);
+      mkdirSync(log, { recursive: true });
+      for (let i = 0; i < 2; i += 1) {
+        expect(await ask(at, "up")).toEqual({
+          outcome: "rejected",
+          reason: expect.stringMatching(/^the session's log can't take a rating: /),
+        });
+      }
+      expect([claimed(at.dir), lines(at.dir).length]).toEqual([false, 1]);
+      // A verdict on the entry itself needs no session log.
+      rmSync(log, { recursive: true });
+      expect((await ask(at, "up")).outcome).toBe("resolved");
+      expect(ratings(at.sessions)).toHaveLength(1);
+    });
+
+    // Root writes a file whatever its mode says.
+    test.skipIf(process.getuid?.() === 0)(
+      "no session log, in a folder that takes no file",
+      async () => {
+        const at = harness();
+        mkdirSync(at.sessions, { recursive: true });
+        chmodSync(at.sessions, 0o500);
+        try {
+          for (let i = 0; i < 2; i += 1) {
+            expect(await ask(at, "up")).toEqual({
+              outcome: "rejected",
+              reason: expect.stringMatching(/^the session's log can't take a rating: /),
+            });
+          }
+        } finally {
+          chmodSync(at.sessions, 0o700);
+        }
+        expect([claimed(at.dir), lines(at.dir).length]).toEqual([false, 1]);
+        expect((await ask(at, "up")).outcome).toBe("resolved");
+      },
+    );
+
+    test.skipIf(process.getuid?.() === 0)("a queue that may not be written", async () => {
+      const at = harness();
+      const queue = reviewQueuePath(at.dir);
+      chmodSync(queue, 0o400);
+      for (const verdict of ["up", "pass", "up"] as const) {
+        expect(await ask(at, verdict)).toEqual({
+          outcome: "rejected",
+          reason: expect.stringMatching(/^the review queue can't take a resolution: /),
+        });
+      }
+      expect([claimed(at.dir), lines(at.dir).length]).toEqual([false, 1]);
+      expect(ratings(at.sessions)).toEqual([]);
+      chmodSync(queue, 0o600);
+      expect((await ask(at, "up")).outcome).toBe("resolved");
+    });
+
+    test("asking whether a log can take a rating writes nothing, and makes no log", () => {
+      const at = harness();
+      expect(ratingRefusal(at.sessions, SESSION)).toBeUndefined();
+      expect(existsSync(at.sessions)).toBe(false);
+      mkdirSync(at.sessions, { recursive: true });
+      expect(ratingRefusal(at.sessions, SESSION)).toBeUndefined();
+      expect(readdirSync(at.sessions)).toEqual([]);
+      writeFileSync(join(at.sessions, `${SESSION}.jsonl`), "x\n");
+      expect(ratingRefusal(at.sessions, SESSION)).toBeUndefined();
+      expect(readFileSync(join(at.sessions, `${SESSION}.jsonl`), "utf8")).toBe("x\n");
+    });
   });
 
   test("an unknown entry, and words that are not verdicts", async () => {

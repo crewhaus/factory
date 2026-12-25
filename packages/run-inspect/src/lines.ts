@@ -4,9 +4,10 @@
  * parse becomes a `torn` gap and reading goes on; a size limit becomes a `truncated`
  * gap. It takes no lock and creates nothing.
  */
-import { existsSync, readSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { readSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { openRecordFd } from "@crewhaus/control-records";
+import { physicalPlace, relativeToPlace } from "@crewhaus/tool-safety/fs";
 import type { InspectGap } from "./model";
 
 /** One parsed session-log line, and where it starts. */
@@ -51,22 +52,11 @@ export function sessionsPlace(harnessDir: string, root: string): SessionsPlace |
   } catch {
     return undefined;
   }
-  // The root's real path; a part not made yet keeps its name.
-  let existing = root;
-  let rest = "";
-  while (!existsSync(existing)) {
-    const parent = dirname(existing);
-    if (parent === existing) return undefined;
-    rest = rest === "" ? relative(parent, existing) : join(relative(parent, existing), rest);
-    existing = parent;
-  }
-  let real: string;
-  try {
-    real = join(realpathSync(existing), rest);
-  } catch {
-    return undefined;
-  }
-  return inside(harness, real) ? { harness, rel: relative(harness, real) } : undefined;
+  // Where the root lands; a part not made yet keeps its name.
+  const place = physicalPlace(resolve(root));
+  if (!place.ok) return undefined;
+  const rel = relativeToPlace(harness, place.real);
+  return rel === undefined ? undefined : { harness, rel };
 }
 
 export type OpenedLog =
@@ -89,7 +79,7 @@ const REFUSED: Readonly<Record<string, string>> = Object.freeze({
  * link out of it at any time before the open is refused, never read.
  */
 export function openContained(place: SessionsPlace, name: string): OpenedLog {
-  const opened = openRecordFd(place.harness, join(place.rel, name));
+  const opened = openRecordFd(place.harness, join(place.rel, name), "in-parts");
   if (opened.ok) return { ok: true, fd: opened.fd, size: opened.stats.size };
   if (opened.code === "not-found") {
     return { ok: false, missing: true, reason: "the session log is not there" };

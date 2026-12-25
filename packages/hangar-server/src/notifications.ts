@@ -179,10 +179,11 @@ export function evaluateNotifications(input: EvaluateInput): EvaluateResult {
 
 export type NotificationSinks = {
   /** Post one delivery to the OS notification centre. Absent when this
-   *  platform has no notifier this manager knows how to drive. */
-  readonly os?: (delivery: Delivery) => void;
+   *  platform has no notifier this manager knows how to drive. A promise is
+   *  waited for: the delivery is made once it settles. */
+  readonly os?: (delivery: Delivery) => void | Promise<void>;
   /** POST one delivery to the configured webhook. */
-  readonly webhook?: (delivery: Delivery, url: string) => void;
+  readonly webhook?: (delivery: Delivery, url: string) => void | Promise<void>;
 };
 
 /** What the console shows beside a sink checkbox: whether this manager can
@@ -401,7 +402,7 @@ export function sendersFromSinks(sinks: NotificationSinks): NotificationSenders 
     ...(os !== undefined
       ? {
           os: async (_argv: readonly string[], notice: OutgoingNotice) => {
-            os(deliveryOf(notice));
+            await os(deliveryOf(notice));
             return { ok: true as const };
           },
         }
@@ -409,7 +410,7 @@ export function sendersFromSinks(sinks: NotificationSinks): NotificationSenders 
     ...(webhook !== undefined
       ? {
           webhook: async (request: { readonly url: string }, notice: OutgoingNotice) => {
-            webhook(deliveryOf(notice), request.url);
+            await webhook(deliveryOf(notice), request.url);
             return { ok: true as const };
           },
         }

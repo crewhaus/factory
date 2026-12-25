@@ -374,7 +374,10 @@ function refusal(op: string, what: string, failure: SafeFsFailure): RuntimeError
 
 /** The record's last byte is `\n`; `undefined` when the file cannot say (the append will). */
 function endsInNewline(abs: string): boolean | undefined {
-  const opened = openForReadFd(dirname(abs), basename(abs), { followLeafSymlink: false });
+  const opened = openForReadFd(dirname(abs), basename(abs), {
+    maxBytes: "in-parts",
+    followLeafSymlink: false,
+  });
   if (!opened.ok) return undefined;
   try {
     if (opened.stats.size === 0) return true;
@@ -1334,9 +1337,8 @@ export async function sweepApprovals(
       (approvalIsExpired(record, cutoffMs) ? evicted : live).push(record);
     }
     // Repairs can park a fresh request that the file did not hold yet.
-    for (const [id, record] of touch.records) {
-      if (!touch.order.includes(id)) live.push(record);
-    }
+    const inFile = new Set(touch.order);
+    for (const [id, record] of touch.records) if (!inFile.has(id)) live.push(record);
     const at = now().toISOString();
     for (const record of evicted) {
       if (expiresBeforeEviction(record)) {
@@ -1400,12 +1402,9 @@ export async function expireOpenApprovals(
     await seam.afterFold?.();
     const nowMs = options.now().getTime();
     const at = options.now().toISOString();
-    const order = [...touch.order];
-    // Repairs can park a fresh request that the file did not hold yet.
-    for (const id of touch.records.keys()) if (!order.includes(id)) order.push(id);
     const kept: PendingApproval[] = [];
     const expired: string[] = [];
-    for (const id of order) {
+    for (const id of lockedOrder(touch)) {
       const record = touch.records.get(id);
       if (record === undefined) continue;
       if (
@@ -1475,11 +1474,12 @@ export function openApprovalsIn(
     .sort();
 }
 
-/** The records of a root, under the lock, in file order, repairs folded in. */
+/**
+ * The records of a root, under the lock, in file order, repairs folded in: one can park a
+ * fresh request that the file did not hold yet.
+ */
 function lockedOrder(touch: Touch): string[] {
-  const order = [...touch.order];
-  for (const id of touch.records.keys()) if (!order.includes(id)) order.push(id);
-  return order;
+  return [...new Set([...touch.order, ...touch.records.keys()])];
 }
 
 /**
