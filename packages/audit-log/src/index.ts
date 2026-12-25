@@ -78,11 +78,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { closeSync, createReadStream, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { CrewhausError, RuntimeError } from "@crewhaus/errors";
 import { type FileKind, openForReadFd, probeKind } from "@crewhaus/tool-safety/fs";
+import { readLines } from "@crewhaus/tool-safety/regular-file";
 import { LeafError, appendLeaf, overwriteLeaf, readLeaf } from "./leaf";
 
 export const GENESIS_HASH = "GENESIS";
@@ -489,8 +489,8 @@ function couldNotVerify(reason: string): string {
 }
 
 /**
- * Open `name` in `rootDir` for streaming, refusing a link or special file at
- * it (`O_NOFOLLOW`, checked on the open descriptor). The stream owns the fd.
+ * Open `name` in `rootDir` for reading, refusing a link or special file at
+ * it (`O_NOFOLLOW`, checked on the open descriptor). The caller closes `fd`.
  * `tamper` says whether the refusal is evidence (a link or special file at a
  * name the writer only ever creates as a regular file) or only a failure to
  * read (`permission denied`).
@@ -498,10 +498,8 @@ function couldNotVerify(reason: string): string {
 function openChainFile(
   rootDir: string,
   name: string,
-):
-  | { ok: true; stream: ReturnType<typeof createReadStream> }
-  | { ok: false; tamper: boolean; reason: string } {
-  const opened = openForReadFd(rootDir, name, { followLeafSymlink: false });
+): { ok: true; fd: number } | { ok: false; tamper: boolean; reason: string } {
+  const opened = openForReadFd(rootDir, name, { maxBytes: "in-parts", followLeafSymlink: false });
   if (!opened.ok) {
     const tamper = opened.code === "is-symlink" || opened.code === "not-regular-file";
     return {
@@ -510,11 +508,29 @@ function openChainFile(
       reason: tamper ? notRegularReason(name, opened.kind ?? "symlink") : opened.reason,
     };
   }
-  try {
-    return { ok: true, stream: createReadStream("", { fd: opened.fd, encoding: "utf8" }) };
-  } catch (err) {
-    closeSync(opened.fd);
-    throw err;
+  return { ok: true, fd: opened.fd };
+}
+
+/**
+ * The lines of the chain file open at `fd`, one held at a time. A file that cannot be read
+ * to its end (an I/O error, or a line far longer than any record) throws what `failed`
+ * makes of the reason: what was not read is no verdict on the chain.
+ */
+async function* chainLines(
+  fd: number,
+  name: string,
+  failed: (reason: string) => AuditLogError,
+): AsyncGenerator<string, void, undefined> {
+  const lines = readLines(fd, name);
+  for (;;) {
+    let next: IteratorResult<string, void>;
+    try {
+      next = await lines.next();
+    } catch (err) {
+      throw failed((err as Error).message);
+    }
+    if (next.done === true) return;
+    yield next.value;
   }
 }
 
@@ -598,16 +614,16 @@ export async function openAuditLog(opts: OpenAuditLogOptions): Promise<AuditLog>
 }
 
 async function* readDay(rootDir: string, day: string): AsyncIterable<AuditRecord> {
-  const file = join(rootDir, `${day}.jsonl`);
+  const name = `${day}.jsonl`;
+  const file = join(rootDir, name);
   const present = probeKind(file);
   if (!present.ok && present.code === "not-found") return;
-  const opened = openChainFile(rootDir, `${day}.jsonl`);
+  const opened = openChainFile(rootDir, name);
   if (!opened.ok) throw new AuditLogError(opened.reason);
-  const stream = opened.stream;
-  const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
   let lineNumber = 0;
   try {
-    for await (const raw of rl) {
+    const failed = (reason: string) => new AuditLogError(`${name} could not be read: ${reason}`);
+    for await (const raw of chainLines(opened.fd, name, failed)) {
       lineNumber += 1;
       if (raw === "") continue;
       let parsed: AuditRecord;
@@ -619,8 +635,7 @@ async function* readDay(rootDir: string, day: string): AsyncIterable<AuditRecord
       yield parsed;
     }
   } finally {
-    rl.close();
-    stream.close();
+    closeSync(opened.fd);
   }
 }
 
@@ -696,10 +711,11 @@ export type VerifyOptions = {
  * cross-checked; `false` on either means that gap could not be ruled out
  * (a limitation, not a pass — see the file header on same-uid tamper).
  *
- * THROWS {@link AuditLogError} when a chain file cannot be read at all
- * (permission denied, an I/O error): that is "could not verify", and is
- * never returned as a broken link. A link, FIFO, device or directory at a
- * chain file's name IS returned as the break: the writer never makes one.
+ * THROWS {@link AuditLogError} when a chain file cannot be read to its end
+ * (permission denied, an I/O error, a line far longer than any record): that
+ * is "could not verify", and is never returned as a broken link. A link, FIFO,
+ * device or directory at a chain file's name IS returned as the break: the
+ * writer never makes one.
  */
 export async function verify(rootDir: string, options: VerifyOptions = {}): Promise<VerifyResult> {
   // Fetch the external anchor BEFORE the walk so the walk can capture the
@@ -755,19 +771,16 @@ export async function verify(rootDir: string, options: VerifyOptions = {}): Prom
       if (!opened.tamper) throw new AuditLogError(couldNotVerify(opened.reason));
       return { ok: false, recordsChecked, file, line: 0, reason: opened.reason };
     }
-    const stream = opened.stream;
-    const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
     let lineNumber = 0;
     try {
-      for await (const raw of rl) {
+      const failed = (reason: string) => new AuditLogError(couldNotVerify(reason));
+      for await (const raw of chainLines(opened.fd, f, failed)) {
         lineNumber += 1;
         if (raw === "") continue;
         let r: AuditRecord;
         try {
           r = JSON.parse(raw) as AuditRecord;
         } catch (err) {
-          stream.close();
-          rl.close();
           return {
             ok: false,
             recordsChecked,
@@ -777,8 +790,6 @@ export async function verify(rootDir: string, options: VerifyOptions = {}): Prom
           };
         }
         if (r.prevHash !== prevHash) {
-          stream.close();
-          rl.close();
           return {
             ok: false,
             recordsChecked,
@@ -788,8 +799,6 @@ export async function verify(rootDir: string, options: VerifyOptions = {}): Prom
           };
         }
         if (r.seq !== expectedSeq) {
-          stream.close();
-          rl.close();
           return {
             ok: false,
             recordsChecked,
@@ -801,8 +810,6 @@ export async function verify(rootDir: string, options: VerifyOptions = {}): Prom
         const body = { ts: r.ts, version: r.version, kind: r.kind, seq: r.seq, payload: r.payload };
         const expected = hashBody(body, r.prevHash);
         if (r.hash !== expected) {
-          stream.close();
-          rl.close();
           return {
             ok: false,
             recordsChecked,
@@ -819,8 +826,7 @@ export async function verify(rootDir: string, options: VerifyOptions = {}): Prom
         recordsChecked += 1;
       }
     } finally {
-      rl.close();
-      stream.close();
+      closeSync(opened.fd);
     }
   }
 

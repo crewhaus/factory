@@ -23,9 +23,11 @@
  * hold any link ({@link linkEntriesOf}).
  */
 import { createHash } from "node:crypto";
-import { type Dirent, lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, readlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { type BuildFile, bundleDigest } from "@crewhaus/ir/policy";
+import { readRegularFile, regularFileError } from "@crewhaus/tool-safety/regular-file";
+import { namedFromInside } from "./containment";
 
 /** The fields of a deployment record's artifact the collector reads. */
 export type BuildArtifact = {
@@ -46,6 +48,9 @@ const INSTALL_LOCKFILES: ReadonlySet<string> = new Set(["bun.lock", "bun.lockb"]
 export const RESOLVER_FILES = ["tsconfig.json", "jsconfig.json", "package.json", "bunfig.toml"];
 
 const EXTENDS_DEPTH = 8;
+
+/** The largest file of a build that is recorded or checked. */
+const BUILD_FILE_MAX_BYTES = 256 * 1024 * 1024;
 
 function sha256Hex(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -82,8 +87,14 @@ function probe(abs: string): Probe {
   }
   if (stats.isSymbolicLink()) return { kind: "link", target: readlinkSync(abs) };
   if (stats.isDirectory()) return { kind: "dir" };
-  if (stats.isFile()) return { kind: "file", bytes: readFileSync(abs) };
-  return { kind: "other" };
+  if (!stats.isFile()) return { kind: "other" };
+  const file = readRegularFile(abs, BUILD_FILE_MAX_BYTES, { followLinks: false });
+  if (file.kind === "read") return { kind: "file", bytes: file.bytes };
+  if (file.kind === "absent") return { kind: "absent" };
+  // Swapped for something that is no file since it was looked at.
+  if (file.why === "directory") return { kind: "dir" };
+  if (file.why === "not-regular") return { kind: "other" };
+  throw regularFileError(abs, file);
 }
 
 /** What one directory segment on the way to a name is, never followed and never read. */
@@ -282,8 +293,8 @@ export function bundleDirOf(entry: string): string {
 }
 
 /**
- * The inputs of a build, sorted by path. Refuses (`unreadable`) only when the harness
- * cannot be read at all; a missing file is recorded absent.
+ * The inputs of a build, sorted by path. Refuses (`unreadable`, naming a file by its place in
+ * the harness) only when the harness cannot be read at all; a missing file is recorded absent.
  *
  * First consumers: compile's `prepared` record and `verifyActiveBuild`.
  */
@@ -303,7 +314,8 @@ export function collectBuildFiles(
     collectResolverChain(out, harnessDir, bundleRel);
     for (const file of artifact.bootInputs ?? []) record(out, harnessDir, file);
   } catch (err) {
-    return { unreadable: err instanceof Error ? err.message : String(err) };
+    const why = err instanceof Error ? err.message : String(err);
+    return { unreadable: namedFromInside(harnessDir, why) };
   }
   return [...out.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }

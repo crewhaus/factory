@@ -12,6 +12,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -20,14 +21,18 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { _setOpenHooksForTest } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import {
   createPendingApprovalStore,
   createSessionStore,
   evictExpiredApprovals,
+  foldReadOnly,
   generateApprovalId,
   summarizeSessionIntoIndex,
 } from "./index";
@@ -134,6 +139,23 @@ describe("the approvals log (0.7.1)", () => {
   });
 });
 
+test("an approvals log that grows past the limit while it is read is unreadable, never read in part", () => {
+  const { sessions } = layout();
+  const log = join(sessions, "approvals.jsonl");
+  writeFileSync(log, "");
+  truncateSync(log, LOG_MAX_BYTES);
+  _setOpenHooksForTest({ afterOpen: () => appendFileSync(log, "\n") });
+  try {
+    expect(foldReadOnly(sessions)).toMatchObject({
+      state: "unreadable",
+      reason: expect.stringContaining("is larger than the 256 MiB that are read of it"),
+      records: [],
+    });
+  } finally {
+    _setOpenHooksForTest({});
+  }
+}, 20_000); // it reads a file of the largest size
+
 describe("the session summary index (0.7.1)", () => {
   test("a link planted at <index>/<id>.json is refused, and the outside file is untouched", () => {
     const { sessions, victim } = layout();
@@ -180,6 +202,42 @@ describe("the session summary index (0.7.1)", () => {
       /the session log .*\(code is-symlink\)/,
     );
     expect(existsSync(join(indexDir, `${id}.json`))).toBe(false);
+  });
+
+  test("a session log past the limit is refused, and nothing is summarized from a part of it", () => {
+    const { sessions } = layout();
+    const id = "sess_0123456789abcdef";
+    const log = join(sessions, `${id}.jsonl`);
+    writeFileSync(
+      log,
+      `${JSON.stringify({ ts: 1, version: 1, kind: "user_message", payload: { text: "hi" } })}\n`,
+    );
+    truncateSync(log, LOG_MAX_BYTES + 1);
+    const indexDir = join(sessions, "..", "sessions-index");
+    expect(() => summarizeSessionIntoIndex(id, log, indexDir)).toThrow(
+      /the session log .*\(code too-large\)/,
+    );
+    expect(existsSync(join(indexDir, `${id}.json`))).toBe(false);
+  });
+
+  test("a session log that grows while it is read is summarized as it was at the open", () => {
+    const { sessions } = layout();
+    const id = "sess_0123456789abcdef";
+    const log = join(sessions, `${id}.jsonl`);
+    const turn = `${JSON.stringify({ ts: 1, version: 1, kind: "user_message", payload: { content: "hi" } })}\n`;
+    writeFileSync(log, turn);
+    _setOpenHooksForTest({
+      afterOpen: (real) => {
+        if (real.endsWith(`${id}.jsonl`)) appendFileSync(log, turn);
+      },
+    });
+    try {
+      const indexDir = join(sessions, "..", "sessions-index");
+      expect(summarizeSessionIntoIndex(id, log, indexDir)?.turnCount).toBe(1);
+      expect(summarizeSessionIntoIndex(id, log, indexDir)?.turnCount).toBe(2);
+    } finally {
+      _setOpenHooksForTest({});
+    }
   });
 
   test("an ordinary summary still lands in .crewhaus/sessions-index", () => {

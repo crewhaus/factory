@@ -30,7 +30,7 @@
  * References: `claude-code/utils/sessionStorage.ts`, `agent-framework/_sessions.py`.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
 import {
@@ -57,6 +57,7 @@ import {
   openForReadSync,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import {
   type ApprovalDecisions,
   allowSingleOwner,
@@ -734,17 +735,23 @@ export function summarizeSessionIntoIndex(
 
 /**
  * A session log's text, or undefined when there is none. A link, FIFO or
- * directory at the name is refused (thrown), never read.
+ * directory at the name is refused (thrown), never read, and so is a log of
+ * more than {@link LOG_MAX_BYTES}.
  */
 function readSessionLog(logPath: string): string | undefined {
   const abs = resolve(logPath);
-  const opened = openForReadFd(dirname(abs), basename(abs), { followLeafSymlink: false });
+  const opened = openForReadFd(dirname(abs), basename(abs), {
+    maxBytes: LOG_MAX_BYTES,
+    followLeafSymlink: false,
+  });
   if (!opened.ok) {
     if (opened.code === "not-found") return undefined;
     throw refusal("read", "the session log", abs, opened);
   }
   try {
-    return readFileSync(opened.fd, "utf-8");
+    // As it was at the open: what is added meanwhile is never read in part.
+    const { size } = opened.stats;
+    return readFrom(opened.fd, 0, size, size).toString("utf8");
   } finally {
     closeSync(opened.fd);
   }

@@ -16,6 +16,7 @@ import {
   standingPatternFor,
   widenedPatternProblem,
 } from "@crewhaus/control-service";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { CREDENTIAL_FORM_WORDS } from "@crewhaus/spec-patch";
 import { foldApprovals } from "../approvals";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
@@ -193,7 +194,7 @@ const create: V1Handler = async (ctx) => {
       status: 503,
       code: "unavailable",
       reason: "rule_write",
-      message: made.reason,
+      message: namedFromInside(dir, made.reason),
       details: { receipt: submitted.receipt },
     });
   }
@@ -259,7 +260,7 @@ const revoke: V1Handler = async (ctx) => {
           : answer.outcome === "ended"
             ? "That standing rule has already ended."
             : "reason" in answer
-              ? answer.reason
+              ? namedFromInside(dir, answer.reason)
               : "The rule could not be ended.",
       details: { receipt: submitted.receipt },
     });

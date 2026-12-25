@@ -19,15 +19,7 @@
  * built from the binding: no model text and no request body.
  */
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  lstatSync,
-  openSync,
-  readSync,
-  readdirSync,
-  realpathSync,
-} from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { type TrustOrigin, classifyBoundary } from "@crewhaus/boundary-classifier";
 import type {
@@ -57,6 +49,7 @@ import {
 } from "@crewhaus/tool-codehost/pulls";
 import { type GitRun, runGit } from "@crewhaus/tool-git/run";
 import { ensureDirContained } from "@crewhaus/tool-safety/fs";
+import { readRegularHead } from "@crewhaus/tool-safety/regular-file";
 import {
   type FoldedAttempt,
   type FoldedWorkItem,
@@ -444,19 +437,7 @@ function worktreeAdmins(repoDir: string): string[] {
 
 /** A small file's text, never through a link; `undefined` when it is not one. */
 function readSmallFile(path: string, max = 4096): string | undefined {
-  try {
-    if (!lstatSync(path).isFile()) return undefined;
-    const fd = openSync(path, "r");
-    try {
-      const buf = Buffer.alloc(max);
-      const n = readSync(fd, buf, 0, max, 0);
-      return buf.subarray(0, n).toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return undefined;
-  }
+  return readRegularHead(path, max, { followLinks: false })?.text;
 }
 
 export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {

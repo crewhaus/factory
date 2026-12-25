@@ -184,17 +184,18 @@ function intervalFound(
   const anchors = [before.length > 0 ? (before[before.length - 1] as number) : windowStart];
   anchors.push(...inWindow);
   let capped = false;
-  for (let i = 0; i < anchors.length; i++) {
+  // From the newest tick back, so that none past the cap is visited.
+  gaps: for (let i = anchors.length - 1; i >= 0; i--) {
     const from = anchors[i] as number;
     const end = anchors[i + 1];
     const limit = end !== undefined ? end - slack : input.now - slack;
-    for (let tick = from + every; tick < limit; tick += every) {
+    for (let n = Math.ceil((limit - from) / every) - 1; n > 0; n--) {
+      const tick = from + n * every;
+      if (tick < windowStart) break;
       if (out.length >= TICKS_PER_SCHEDULE_MAX) {
-        // Keep the newest: drop the oldest as later ones come in.
-        out.shift();
         capped = true;
+        break gaps;
       }
-      if (tick < windowStart) continue;
       const late = end !== undefined && end < tick + every;
       out.push({
         lane: schedule.lane,
@@ -203,7 +204,7 @@ function intervalFound(
       });
     }
   }
-  return { found: out, capped };
+  return { found: out.reverse(), capped };
 }
 
 /** Fold the inputs into the missed ticks over the last week. Pure. */

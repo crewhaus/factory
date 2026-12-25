@@ -937,7 +937,7 @@ describe("crewhaus daemon", () => {
         JSON.stringify({ manager: { envFiles: ["../fleet.env"] } }),
       );
       const text = (await runDaemonCommand(["status"], f.opts)).lines.join("\n");
-      expect(text).toContain("MISSING — nothing is read from it");
+      expect(text).toContain("[shared, NOT READ: it is missing");
     } finally {
       f.cleanup();
     }

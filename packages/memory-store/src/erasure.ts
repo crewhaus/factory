@@ -126,18 +126,21 @@ async function eraseFacts(
   function readFrom(
     position: number,
   ): { readonly bytes: Buffer; readonly dev: number; readonly ino: number } | undefined {
-    const opened = openForReadFd(root, fileName, { followLeafSymlink: false });
+    const opened = openForReadFd(root, fileName, {
+      maxBytes: MEMORY_FILE_MAX_BYTES,
+      followLeafSymlink: false,
+    });
     if (!opened.ok) {
       if (opened.code === "not-found") return undefined;
-      throw new MemoryStoreError(`refusing to read ${fileName} in ${root}: ${opened.reason}`);
-    }
-    try {
-      const { size, dev, ino } = opened.stats;
-      if (size > MEMORY_FILE_MAX_BYTES) {
+      if (opened.code === "too-large") {
         throw new MemoryStoreError(
           `${fileName} in ${root} is larger than ${MEMORY_FILE_MAX_BYTES} bytes, so it was not read`,
         );
       }
+      throw new MemoryStoreError(`refusing to read ${fileName} in ${root}: ${opened.reason}`);
+    }
+    try {
+      const { size, dev, ino } = opened.stats;
       const bytes = Buffer.alloc(Math.max(0, size - position));
       let done = 0;
       while (done < bytes.length) {

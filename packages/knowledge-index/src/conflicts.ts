@@ -400,18 +400,22 @@ export async function readConflicts(
     ["source", sourceGroup(read, opts.sources?.() ?? [])],
   ];
   // Two keys over the same statements are one conflict, so it is asked about once.
-  const found = new Map<string, FoundConflict>();
+  const found = new Map<
+    string,
+    { readonly one: Omit<FoundConflict, "about">; readonly about: string[] }
+  >();
   for (const [kind, group] of groups) {
     for (const [key, statements] of group) {
       const one = conflictOf(kind, statements);
       if (one === undefined) continue;
-      const before = found.get(one.conflict.rev);
-      found.set(one.conflict.rev, { ...one, about: [...(before?.about ?? []), key].sort() });
+      const about = found.get(one.conflict.rev)?.about ?? [];
+      about.push(key);
+      found.set(one.conflict.rev, { one, about });
     }
   }
-  const all = [...found.values()].sort(
-    (x, y) => y.b.time - x.b.time || (x.conflict.rev < y.conflict.rev ? -1 : 1),
-  );
+  const all = [...found.values()]
+    .map(({ one, about }): FoundConflict => ({ ...one, about: about.sort() }))
+    .sort((x, y) => y.b.time - x.b.time || (x.conflict.rev < y.conflict.rev ? -1 : 1));
   return { conflicts: all.slice(0, CONFLICTS_MAX), truncated: all.length > CONFLICTS_MAX };
 }
 

@@ -1854,6 +1854,34 @@ describe("builders", () => {
     }
   });
 
+  test.skipIf(process.platform === "win32")(
+    "graders: a file that is there and was not read is said to be, and is never replaced",
+    async () => {
+      const t = boot();
+      try {
+        const dir = specHarness(t, "graders-unread");
+        const id = await register(t, dir);
+        const path = join(dir, "eval", "graders.yaml");
+        mkdirSync(path, { recursive: true });
+        const seen = await t.api(`/api/h/${id}/builders/graders`);
+        expect(seen.body["present"]).toBe(true);
+        expect(String(seen.body["note"])).toContain("was not read");
+        const refused = await t.api(
+          `/api/h/${id}/builders/graders`,
+          post({
+            yaml: "graders:\n  - name: cites\n    type: contains\n    substring: http\n",
+            confirmName: "spec-edit-fixture",
+            expectedRev: seen.body["hash"],
+          }),
+        );
+        expect(refused.status).toBe(409);
+        expect(String(refused.body["error"])).toContain("so it is not replaced");
+      } finally {
+        await t.stop();
+      }
+    },
+  );
+
   test("graders: the YAML pane writes, and a body with neither form says what it takes", async () => {
     const t = boot();
     try {

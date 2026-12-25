@@ -13,7 +13,8 @@
  * 2. An in-place append (`appendFileSync`, `appendFile`), which follows a link
  *    AT the file. 0.7.0's event log, approvals log, routing observations,
  *    watch-me capture sidecar, alert history, watch-me logs and eval tool
- *    cassette all did this.
+ *    cassette all did this. The appends of @crewhaus/tool-safety/regular-file
+ *    count here unless the call refuses a link.
  *
  * 0.7.1 moved each of those to @crewhaus/tool-safety/fs (`writeFileSafe`: a
  * random temp opened O_EXCL|O_NOFOLLOW, a leaf check, the rename;
@@ -77,26 +78,10 @@ const EXEMPT: Readonly<Record<string, Exemption>> = {
     sites: 2,
     reason: "each temp name carries 4 random bytes, so it cannot be planted in advance",
   },
-  "packages/hangar-server/src/actions.ts": {
-    sites: 1,
-    reason: `.crewhaus/retention.json pins, named by the server's pid. ${WORKSPACE_FOLLOW_UP}`,
-  },
   "packages/hangar-server/src/rollups.ts": { sites: 1, reason: `the rollup cache; ${HOME}` },
   "packages/harness-registry/src/registry.ts": {
     sites: 1,
     reason: `the harness registry; ${HOME}, and the name carries random characters`,
-  },
-  "packages/harness-supervisor/src/prepare.ts": {
-    sites: 1,
-    reason: `.crewhaus/run/hooks.json under a fixed temp name. ${WORKSPACE_FOLLOW_UP}`,
-  },
-  "packages/harness-supervisor/src/runfiles.ts": {
-    sites: 1,
-    reason: `.crewhaus/run's runfile, named by the manager's pid. ${WORKSPACE_FOLLOW_UP}`,
-  },
-  "packages/harness-supervisor/src/trace-pump.ts": {
-    sites: 1,
-    reason: `the trace-pump cursor, named by the manager's pid. ${WORKSPACE_FOLLOW_UP}`,
   },
   "packages/secrets-manager/src/backends/file.ts": {
     sites: 1,
@@ -148,28 +133,28 @@ const APPEND_EXEMPT: Readonly<Record<string, Exemption>> = {
     reason: `a research run's fetches.jsonl and citations.jsonl under .crewhaus/research, written while the model runs. ${APPEND_FOLLOW_UP}`,
   },
   "packages/feedback-distill/src/review-queue.ts": {
-    sites: 2,
-    reason: `the feedback review queue under .crewhaus/feedback. ${APPEND_FOLLOW_UP}`,
+    sites: 3,
+    reason: `the review queue under .crewhaus/review; one site only looks whether it takes a line. ${APPEND_FOLLOW_UP}`,
   },
   "packages/hangar-server/src/advisor.ts": {
+    sites: 1,
+    reason: `the Hangar's advisor reports in a harness's .crewhaus. ${APPEND_FOLLOW_UP}`,
+  },
+  "packages/hangar-server/src/jsonl.ts": {
     sites: 2,
-    reason: `the Hangar's advisor ledger and reports in a harness's .crewhaus. ${APPEND_FOLLOW_UP}`,
+    reason: `the Hangar's advisor, eval and security ledgers in a harness's .crewhaus, and the look at one before a change. ${APPEND_FOLLOW_UP}`,
   },
-  "packages/hangar-server/src/evals-ops.ts": {
+  "packages/harness-supervisor/src/process-ops.ts": {
     sites: 1,
-    reason: `the Hangar's eval ledgers in a harness's .crewhaus. ${APPEND_FOLLOW_UP}`,
-  },
-  "packages/hangar-server/src/security-ops.ts": {
-    sites: 1,
-    reason: `the Hangar's security ledger in a harness's .crewhaus. ${APPEND_FOLLOW_UP}`,
+    reason: `the log a supervised process writes under .crewhaus/run. ${APPEND_FOLLOW_UP}`,
   },
   "packages/harness-supervisor/src/queue.ts": {
     sites: 1,
     reason: `the supervisor's job store under .crewhaus/run. ${APPEND_FOLLOW_UP}`,
   },
   "packages/harness-supervisor/src/runfiles.ts": {
-    sites: 2,
-    reason: `the supervisor's run ledger under .crewhaus/run. ${APPEND_FOLLOW_UP}`,
+    sites: 3,
+    reason: `the supervisor's run ledger under .crewhaus/run, and the look at it before a start. ${APPEND_FOLLOW_UP}`,
   },
   "packages/harness-supervisor/src/supervisor.ts": {
     sites: 2,
@@ -182,6 +167,10 @@ const APPEND_EXEMPT: Readonly<Record<string, Exemption>> = {
   "packages/smoke-harness/src/runtime.ts": {
     sites: 1,
     reason: "GITHUB_STEP_SUMMARY, a file the CI runner creates outside the workspace",
+  },
+  "packages/spec-patch/src/commit.ts": {
+    sites: 2,
+    reason: "the list of spec changes, opened with COMMITS_OPEN, which refuses a link there",
   },
   "packages/target-channel-bot/src/index.ts": {
     sites: 1,
@@ -221,12 +210,30 @@ function derivedTempSites(source: string): number {
  * Raw in-place appends on non-comment lines: `appendFileSync(` and a bare
  * `appendFile(` call (node:fs/promises, or emitted code), not a method on a
  * seam object (`fs.appendFile(`) and not a declaration (`appendFile(path: string)`).
+ * What stands in front of the word is read in code: Bun runs a pattern with a
+ * lookbehind without its compiler, and this one reads the whole tree.
  */
-const RAW_APPEND = /\bappendFileSync\s*\(|(?<![.\w])appendFile\s*\((?!\s*\w+\??\s*:)/g;
+const RAW_APPEND = /\bappendFile(?:Sync\s*\(|\s*\((?!\s*\w+\??\s*:))/g;
+
+/** A call that adds to a regular file. It follows a link there unless it says `followLinks: false`. */
+const REGULAR_APPEND = /\b(?:appendRegularFile|openRegularForAppend)\s*\(/g;
 
 function rawAppendSites(source: string): number {
+  const code = codeLines(source).join("\n");
   let count = 0;
-  for (const code of codeLines(source)) count += (code.match(RAW_APPEND) ?? []).length;
+  for (const call of code.matchAll(RAW_APPEND)) {
+    if (call[0].startsWith("appendFileSync") || code[call.index - 1] !== ".") count++;
+  }
+  for (const call of code.matchAll(REGULAR_APPEND)) {
+    // Up to the parenthesis that ends the call.
+    let open = 1;
+    let end = call.index + call[0].length;
+    for (; open > 0 && end < code.length; end++) {
+      if (code[end] === "(") open++;
+      else if (code[end] === ")") open--;
+    }
+    if (!/\bfollowLinks:\s*false\b/.test(code.slice(call.index, end))) count++;
+  }
   return count;
 }
 
@@ -274,11 +281,27 @@ test("the append judge counts raw appends, not seams, declarations or comments",
   expect(rawAppendSites("appendFileSync(path, line, { mode: 0o600 });")).toBe(1);
   expect(rawAppendSites("await appendFile(FILE, line);")).toBe(1);
   expect(rawAppendSites("fs.appendFileSync(p, x);")).toBe(1);
+  expect(rawAppendSites("appendFile(p, x);")).toBe(1);
   expect(rawAppendSites("deps.fs.appendFile(p, x);")).toBe(0);
+  expect(rawAppendSites("myappendFile(p, x); my_appendFile(p, x);")).toBe(0);
   expect(rawAppendSites("  appendFile(path: string, text: string): void;")).toBe(0);
   expect(rawAppendSites("// appendFileSync(p, x) in a comment\n * appendFileSync(q)")).toBe(0);
   expect(rawAppendSites("appendContained(root, rel, line, { mode: 0o600 });")).toBe(0);
   expect(rawAppendSites('import { appendFileSync, existsSync } from "node:fs";')).toBe(0);
+  // Of a call that adds to a regular file, whether it refuses a link there.
+  expect(rawAppendSites("appendRegularFile(path, line);\nopenRegularForAppend(log);")).toBe(2);
+  expect(rawAppendSites("appendRegularFile(\n  join(a, b),\n  line,\n  { mode },\n);")).toBe(1);
+  expect(
+    rawAppendSites("appendRegularFile(\n  join(a, b),\n  line,\n  { followLinks: false },\n);"),
+  ).toBe(0);
+  expect(rawAppendSites("appendRegularFile(p, x);\nread(p, { followLinks: false });")).toBe(1);
+  expect(rawAppendSites("import { appendRegularFile } from '…';")).toBe(0);
+});
+
+test("no judge looks behind: each pattern reads the whole tree", () => {
+  for (const pattern of [TEMP_TEMPLATE, TEMP_CONCAT, RAW_APPEND, REGULAR_APPEND]) {
+    expect(pattern.source).not.toMatch(/\(\?<[!=]/);
+  }
 });
 
 /**
@@ -320,8 +343,9 @@ test("no write goes through a temp name derived from its target, unless listed w
   expect([...found.values()].reduce((a, b) => a + b, 0)).toBe(
     Object.values(EXEMPT).reduce((a, e) => a + e.sites, 0),
   );
-  expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(18);
-}, 20_000); // slow by construction: reads the whole repository
+  expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(14);
+  // Reads every source file of the tree; bun's 5s default is not a margin.
+}, 20_000);
 
 test("no append goes through a link at its file, unless listed with its reason", () => {
   const { files, found, unlisted, stale } = checkAgainst(rawAppendSites, APPEND_EXEMPT);
@@ -329,4 +353,5 @@ test("no append goes through a link at its file, unless listed with its reason",
   expect(stale).toEqual([]);
   expect(files).toBeGreaterThan(1000);
   expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(20);
-}, 20_000); // slow by construction: reads the whole repository
+  // Reads every source file of the tree; bun's 5s default is not a margin.
+}, 20_000);

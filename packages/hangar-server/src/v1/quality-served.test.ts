@@ -218,6 +218,28 @@ describe("a regressed change reads regressed, before the sweep records it and af
 });
 
 describe("a trend, as the Results table reads it", () => {
+  test("the runs of an index are read once for all its series", () => {
+    // An index with a series of its own for each run.
+    const reads = (runs: number): number => {
+      let count = 0;
+      const entries = Array.from({ length: runs }, (_, i) => ({
+        get runId() {
+          count += 1;
+          return `run_${i}`;
+        },
+        specName: `s${i}`,
+        datasetName: `d${i}`,
+        ts: "2026-01-01T00:00:00Z",
+        passRate: 1,
+        meanScore: 1,
+        sampleCount: 1,
+      }));
+      expect(trendSeries(entries as never, new Set())).toHaveLength(runs);
+      return count;
+    };
+    expect(reads(200)).toBe(10 * reads(20));
+  });
+
   test("a run measured with other checks starts a labelled break; one that measured nothing is hollow", () => {
     const row = (runId: string, ts: string, extra: Record<string, unknown> = {}) => ({
       runId,

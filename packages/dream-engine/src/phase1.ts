@@ -61,6 +61,9 @@ export const STALE_WIKI_UNVERIFIED_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
 const SESSION_LOG_REGEX = /^(sess_[0-9a-f]{16})\.jsonl$/;
 
+/** How many of the sessions left out of the index the report names; the rest are counted. */
+const LEFT_OUT_NAMED = 3;
+
 /** What the deterministic pass counted — persisted verbatim into
  *  `state.json.phase1Counts` and rendered by `crewhaus dream`. */
 export type DreamPhase1Counts = {
@@ -174,18 +177,31 @@ export async function runDreamPhase1(opts: DreamPhase1Options): Promise<DreamPha
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
       throw err;
     }
+    const leftOut: string[] = [];
     for (const entry of entries.sort()) {
       const match = entry.match(SESSION_LOG_REGEX);
       const id = match?.[1];
       if (id === undefined) continue;
       const logPath = join(sessionRootDir, entry);
       const indexPath = join(indexDir, `${id}.json`);
-      if (existsSync(indexPath) && statSync(indexPath).mtimeMs >= statSync(logPath).mtimeMs) {
-        continue; // already folded in and up to date
+      try {
+        if (existsSync(indexPath) && statSync(indexPath).mtimeMs >= statSync(logPath).mtimeMs) {
+          continue; // already folded in and up to date
+        }
+        if (summarizeSessionIntoIndex(id, logPath, indexDir, now) !== undefined) {
+          sessionsIndexed += 1;
+        }
+      } catch (err) {
+        // The other sessions are folded in all the same.
+        leftOut.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (summarizeSessionIntoIndex(id, logPath, indexDir, now) !== undefined) {
-        sessionsIndexed += 1;
-      }
+    }
+    if (leftOut.length > 0) {
+      const named = leftOut.slice(0, LEFT_OUT_NAMED);
+      const more = leftOut.length - named.length;
+      findings.push(
+        `(step "sessions-index" left out ${leftOut.length} session(s): ${named.join("; ")}${more > 0 ? `; and ${more} more` : ""})`,
+      );
     }
   });
 

@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -2488,6 +2489,20 @@ describe("crewhaus audit verify", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("0 record(s)");
     expect(result.stdout).toContain("~ on-host chain-tail anchor absent");
+  }, 20_000);
+
+  test("a file that can't be read to its end exits 1 and says so, without a stack trace", async () => {
+    const auditDir = join(tmp, "audit");
+    await seedAuditLog(auditDir, ["policy_decision", "model_call"]);
+    // Past the last record, one line longer than any that is read.
+    const day = readdirSync(auditDir).find((name) => name.endsWith(".jsonl")) as string;
+    truncateSync(join(auditDir, day), 65 * 1024 * 1024);
+    const result = await runCli(["audit", "verify", "--dir", auditDir]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("audit verify: ");
+    expect(result.stderr).toContain(day);
+    expect(result.stderr.trim().split("\n")).toHaveLength(1);
   }, 20_000);
 
   test("a tampered payload exits 1 with the finding's file:line + reason", async () => {

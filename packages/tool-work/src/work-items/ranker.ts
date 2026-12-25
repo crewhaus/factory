@@ -166,7 +166,9 @@ export function rankWork(
   const bands = new Map<number, RankInput[]>();
   for (const item of base) {
     const p = item.priority ?? DEFAULT_PRIORITY;
-    bands.set(p, [...(bands.get(p) ?? []), item]);
+    const band = bands.get(p) ?? [];
+    band.push(item);
+    bands.set(p, band);
   }
 
   const newestFirst = [...(options.corrections ?? [])].sort((a, b) => b.seq - a.seq);
@@ -207,7 +209,11 @@ export function rankWork(
     // a moved item lands right above the item it was put above, not at the band's top.
     const before = new Map<string, string[]>();
     for (const [from, outs] of edges) {
-      for (const to of outs) before.set(to, [...(before.get(to) ?? []), from]);
+      for (const to of outs) {
+        const firsts = before.get(to) ?? [];
+        firsts.push(from);
+        before.set(to, firsts);
+      }
     }
     const rank = new Map(members.map((m, i) => [m.wi, i]));
     const emitted = new Set<string>();

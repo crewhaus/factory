@@ -30,6 +30,7 @@ import {
   isId,
   isStoredActor,
 } from "@crewhaus/control-contract";
+import { keepNewest } from "@crewhaus/control-records";
 import { msOf, timeOf } from "./items";
 import { effectiveAttentionState } from "./lifecycle";
 import {
@@ -210,13 +211,7 @@ export function foldActionLine(
   const before = state.overlays[line.id];
   const after = applied(before, line);
   if (after === undefined || after === before) return state;
-  if (before === undefined) {
-    const ids = Object.keys(state.overlays);
-    if (ids.length >= OVERLAYS_KEPT) {
-      Reflect.deleteProperty(state.overlays, ids[0] as string);
-    }
-  }
-  state.overlays[line.id] = after;
+  keepNewest(state.overlays, line.id, after, OVERLAYS_KEPT);
   return state;
 }
 
