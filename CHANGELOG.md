@@ -1115,16 +1115,33 @@ these on: they reach every harness that uses what each one names.
   what such a run wrote, unless the people domain releases it to the caller; the
   sessions list leaves out such a session's summary. A sub-agent's conversation
   goes by the run that started it. A run Home's run index cannot vouch for is
-  treated the same way: one the index is still catching up on, and those the
-  last bullet below names. With no people domain configured, that refusal
-  reaches every caller, the owner included. The same check decides the `api/v1`
-  reads.
+  withheld from every caller: one the index is still catching up on, and those
+  the bullets below on 20,000 runs and on an unreadable line name. With no
+  people domain configured, the refusal of a marked run reaches every caller
+  too, the owner included. The same check decides the `api/v1` reads.
+
+- **A run started from a people-marked run, or started by one, is shown only to
+  a caller the marked run is released to.** A run takes its class from its own
+  records and from every run it came from, over any number of steps: the ones
+  its records name as `parent`, `attemptOf` or `continues`. A job's root and its
+  loop, which is a run of its own, share a mark. A mark written later counts
+  too, and a run takes none from an attempt or a continuation that came after
+  it. A supervisor execution reads as the runs its log belongs to.
 
 - **Run again and retry of a run that read a person's records need its
   release, and the new run carries its marks.** `runs.create` with `from` and
   `runs.retry` refuse such a run with `people_withheld` to a caller the people
   domain does not release it to. The run a released caller, or Home's automatic
   retry, starts is marked as its source was from its first row on.
+
+- **`crewhaus runs create --from` and `crewhaus runs retry` carry the source
+  run's people mark to the new run.** Its first row holds the refs the source's
+  records carry, or the source run's own ref when the class comes from another
+  run or its records cannot be read. A paused graph resumed with `crewhaus runs
+  resume`, or from Home, does the same: the new run names the run that paused as
+  the one it `continues`. When the pause names no run the ledger knows, the new
+  run is treated as people-marked on a harness that uses profiles or has a
+  marked run.
 
 - **On a harness past 20,000 runs, a run reads as people-marked only when its
   records mark it or Home's run index has let go of a mark that may be its.**
@@ -1136,7 +1153,21 @@ these on: they reach every harness that uses what each one names.
   go of more than 20,000 marked executions; and every execution, once a mark
   lands on a run whose executions it has let go of. Once the index has let go of
   a mark, or a mark lands on a run it has pushed out, the saved summary of a
-  session with no transcript left is withheld too.
+  session with no transcript left is withheld too. On a harness that has a
+  marked run, an older run is also treated as people-marked, and such a summary
+  withheld, once the index has let go of the links of more than 20,000
+  pushed-out runs that came from another.
+
+- **On a harness that uses profiles, runs recorded up to an unreadable
+  run-ledger line are withheld.** The line may have been a run's people mark, so
+  every run started before the next readable row, or within half a minute of it,
+  is withheld from every caller, and so is each run that came from one. While
+  the ledger ends in such a line, that is every run. A run whose own first row
+  cannot be found after the line is withheld too, and a line that marks or links
+  a run without naming it counts as unreadable. This covers a supervisor
+  execution such a run names, or that no readable row names, and the saved
+  summary of a session with no transcript left. Runs started later are
+  unaffected, and so is a harness with no people records and no marked run.
 
 - **A delegated merge never changes what judges it.** With
   `permissions.delegation.merge` set, a pull request waits for a person when it

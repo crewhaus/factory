@@ -232,6 +232,7 @@ describe("what the package exports", () => {
         "foldStates",
         "harnessLedger",
         "holderProvablyDead",
+        "holdsPeopleRecords",
         "holdsConnectionGrant",
         "parseProcBtime",
         "parseProcStartTime",

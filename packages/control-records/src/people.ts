@@ -166,7 +166,7 @@ export function readTouchedSessions(
   // without its row: one rule, whichever record survived. The seam creates the harness's
   // people records before it writes any such line, so a harness that holds none has used
   // no profile, and its logs are not read.
-  const projected = holdsPeopleRecords(root, layout)
+  const projected = holdsPeopleRecords(root, { layout, sessionRoot })
     ? projectedSessions(sessionRoot, grants)
     : { found: [], unread: 0, truncated: false };
   for (const id of projected.found) sessions.add(id);
@@ -288,9 +288,18 @@ function childSessionsOf(
 
 /**
  * Whether the harness holds people records: its people directory exists (as anything at
- * all). Could not tell counts as holding them, so the logs are read.
+ * all). Could not tell counts as holding them. `layout` is {@link readTouchedSessions}'s;
+ * `sessionRoot`, where the session logs are, is not read. Never writes.
+ *
+ * First consumers: {@link readTouchedSessions}, which reads the logs only then, and the
+ * reads of a run's people mark, which withhold what an unreadable run-ledger line may have
+ * been about only then.
  */
-function holdsPeopleRecords(root: string, layout: TouchedLayout): boolean {
+export function holdsPeopleRecords(
+  root: string,
+  options: { readonly layout?: TouchedLayout; readonly sessionRoot?: string } = {},
+): boolean {
+  const layout = options.layout ?? "harness";
   const dir = join(root, relFor(layout, dirname(controlPaths(root).peopleTouchedFile)));
   try {
     lstatSync(dir);

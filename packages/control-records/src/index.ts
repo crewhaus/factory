@@ -54,6 +54,7 @@ export {
   type TouchedRowInput,
   type TouchedSessions,
   appendTouchedRow,
+  holdsPeopleRecords,
   readTouchedSessions,
   touchedUndetermined,
 } from "./people";
@@ -99,6 +100,7 @@ export {
 export {
   type GapEdge,
   type ResumeAnswer,
+  type TornEnd,
   type ResumeCaps,
   type ResumeItem,
   type ResumeSources,

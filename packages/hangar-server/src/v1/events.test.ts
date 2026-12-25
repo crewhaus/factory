@@ -4,7 +4,7 @@
  * repeated, says what it missed, what was replaced and what it withheld, ends its
  * re-check when it ends, and closes when its caller loses access.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { appendFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
@@ -51,6 +51,7 @@ import { acceptInvite, bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { maskRawText } from "../inspect";
 import { maskDeep } from "../mask";
+import { LIVE_MARKS_REFRESH_MS } from "../people-marks";
 import { _takeFleetSkipsForTest, fleetEnvelopeOf } from "./events";
 import { RUN_LOOKUP_LINES } from "./runs";
 import {
@@ -1283,6 +1284,8 @@ describe("one event, one id", () => {
     row(h.dir, run, "running");
     row(h.dir, mintRunId(), "running");
     row(h.dir, run, "succeeded");
+    // The run's class is read from the saved run index, which has every line already.
+    await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
     let digests = 0;
     let ids = 0;
     _setEventIdTapForTest({
@@ -1306,10 +1309,11 @@ describe("one event, one id", () => {
     }
   });
 
-  test("resuming a run stream opens no key file and no read model: its cursor is opened in memory", async () => {
+  test("resuming a run stream opens no key file, and no read model but the runs' own: its cursor is opened in memory", async () => {
     const h = await home.harness("eid-resume-opens");
     const run = mintRunId();
     row(h.dir, run, "running");
+    await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
     const first = await open(`/api/v1/runs/${run}/events`);
     await first.until((f) => f.length >= 1);
     await first.close();
@@ -1326,7 +1330,10 @@ describe("one event, one id", () => {
       _setIoTapForTest(undefined);
     }
     expect(opened.length).toBeGreaterThan(0);
-    expect(opened.filter((p) => /keys|stream-cursor|cache[\\/]index[\\/]hrn_/.test(p))).toEqual([]);
+    expect(opened.filter((p) => /keys|stream-cursor/.test(p))).toEqual([]);
+    // Whose records its class comes from is what the runs model says.
+    const models = opened.filter((p) => /cache[\\/]index[\\/]hrn_/.test(p));
+    expect([...new Set(models.map((p) => p.split(/[\\/]/).at(-1)))]).toEqual(["runs.json"]);
   });
 
   test("a frame a stream makes about itself carries no eid", async () => {
@@ -1567,6 +1574,191 @@ describe("a people mark holds a run's frames back on every stream", () => {
     expect(feed.frames().some((f) => f.event.startsWith("run."))).toBe(false);
     expect(withheld(feed.frames()).length).toBeGreaterThanOrEqual(3);
   }, 20_000); // a thousand ledger lines read by the stream; slow on a loaded runner
+
+  test("a mark that lands on the run it came from holds back an open run stream's next frame", async () => {
+    let clock = Date.now();
+    const own = await v1Home({
+      now: () => clock,
+      streamTimings: { pollMs: 10, heartbeatMs: 60_000 },
+    });
+    try {
+      const h = await own.harness("people-lineage-stream");
+      const [root, loop] = [mintRunId(), mintRunId()];
+      row(h.dir, root, "running");
+      row(h.dir, loop, "running", { parent: root });
+      const feed = await open(`/api/v1/runs/${loop}/events`, {
+        secret: own.session,
+        on: own,
+      });
+      expect(await feed.until((f) => f.some((x) => x.event === "run.started"))).toBe(true);
+      expect(await recordRunSensitivity(h.dir, root, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      clock += LIVE_MARKS_REFRESH_MS;
+      row(h.dir, loop, "succeeded");
+      expect(await feed.until((f) => withheld(f).length >= 1)).toBe(true);
+      await feed.close();
+      expect(states(feed.frames())).toEqual(["running"]);
+      expect(withheld(feed.frames())).toHaveLength(1);
+    } finally {
+      await own.t.stop();
+    }
+  }, 30_000); // a Home of its own; slow on a loaded runner
+
+  /** An open stream of an unmarked run on a Home of its own, whose clock the test moves. */
+  async function openPlainRun(name: string, before?: (dir: string) => void) {
+    let clock = Date.now();
+    const own = await v1Home({
+      now: () => clock,
+      streamTimings: { pollMs: 10, heartbeatMs: 60_000 },
+    });
+    const h = await own.harness(name);
+    const run = mintRunId();
+    before?.(h.dir);
+    row(h.dir, run, "queued");
+    const feed = await open(`/api/v1/runs/${run}/events`, { secret: own.session, on: own });
+    return {
+      own,
+      h,
+      run,
+      feed,
+      later: () => {
+        clock += LIVE_MARKS_REFRESH_MS;
+      },
+    };
+  }
+
+  test("a run stream goes on when another run's row lands while its mark is read, on a harness with no mark", async () => {
+    const { own, h, run, feed, later } = await openPlainRun("people-stream-landing");
+    const fold = RUNS_PROJECTION.fold;
+    let landed = 0;
+    const spy = spyOn(RUNS_PROJECTION, "fold").mockImplementation((...args) => {
+      if (landed < 1) {
+        landed += 1;
+        row(h.dir, mintRunId(), "running");
+      }
+      return fold(...args);
+    });
+    try {
+      expect(await feed.until((f) => states(f).includes("queued"))).toBe(true);
+      landed = 0;
+      later();
+      row(h.dir, run, "running");
+      expect(await feed.until((f) => states(f).includes("running"))).toBe(true);
+      expect(landed).toBe(1);
+      later();
+      row(h.dir, run, "succeeded");
+      expect(await feed.until((f) => states(f).includes("succeeded"))).toBe(true);
+      expect(withheld(feed.frames())).toEqual([]);
+    } finally {
+      spy.mockRestore();
+      await feed.close();
+      await own.t.stop();
+    }
+  }, 30_000); // a Home of its own; slow on a loaded runner
+
+  test("a run stream holds back what it is sent while the run's mark cannot be read, and goes on once it can", async () => {
+    const { own, h, run, feed, later } = await openPlainRun("people-stream-unread");
+    try {
+      expect(await feed.until((f) => states(f).includes("queued"))).toBe(true);
+      const spy = spyOn(RUNS_PROJECTION, "sources").mockImplementation(() => {
+        throw new Error("not now");
+      });
+      try {
+        later();
+        row(h.dir, run, "running");
+        expect(await feed.until((f) => withheld(f).length >= 1)).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      // The clock stands still: a class that could not be read is asked for again.
+      row(h.dir, run, "succeeded");
+      expect(await feed.until((f) => states(f).includes("succeeded"))).toBe(true);
+      expect(states(feed.frames())).toEqual(["queued", "succeeded"]);
+      expect(withheld(feed.frames())).toHaveLength(1);
+    } finally {
+      await feed.close();
+      await own.t.stop();
+    }
+  }, 30_000); // a Home of its own; slow on a loaded runner
+
+  test("a run stream opened while the run index is behind goes on once the index has caught up", async () => {
+    const behind = (dir: string): void => {
+      const lines = Array.from({ length: READ_CAPS.maxLines + 10 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at: AT }),
+      ).join("\n");
+      row(dir, mintRunId(), "queued");
+      appendFileSync(join(dir, controlPaths(dir).runsDir, "000001.jsonl"), `${lines}\n`);
+    };
+    const { own, h, run, feed } = await openPlainRun("people-stream-behind", behind);
+    try {
+      row(h.dir, run, "running");
+      expect(await feed.until((f) => withheld(f).length >= 1)).toBe(true);
+      expect(states(feed.frames())).toEqual([]);
+      const held = withheld(feed.frames()).length;
+      await projectOnce({
+        hangarRoot: own.t.hangarRoot,
+        harnesses: [h],
+        now: Date.now(),
+        projections: [RUNS_PROJECTION],
+      });
+      // No wait for the next refresh: a class that could not be read is asked for again.
+      row(h.dir, run, "waiting-for-approval");
+      row(h.dir, run, "succeeded");
+      expect(await feed.until((f) => states(f).includes("succeeded"))).toBe(true);
+      expect(states(feed.frames())).toEqual(["waiting-for-approval", "succeeded"]);
+      expect(withheld(feed.frames())).toHaveLength(held);
+    } finally {
+      await feed.close();
+      await own.t.stop();
+    }
+  }, 30_000); // a Home of its own, and five thousand ledger lines folded
+
+  test("the loop of a marked run is held back on the harness's, Home's and its execution's streams", async () => {
+    const h = await home.harness("people-lineage-streams");
+    const root = home.t.hangarRoot;
+    const execution = "run_00000000000000ec";
+    const [marked, loop, plain] = [mintRunId(), mintRunId(), mintRunId()];
+    row(h.dir, marked, "running");
+    expect(await recordRunSensitivity(h.dir, marked, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const cursor = await harnessCursorNow(h);
+    const state = readFleetState(root);
+    const from = encodeCursor({
+      v: 1,
+      kind: "fleet",
+      epoch: state.state === "present" ? state.fleet.epoch : 1,
+      seq: state.state === "present" ? state.fleet.seq : 0,
+    });
+    appendRunLedger(h.dir, { runId: execution, kind: "daemon", argv: ["crewhaus"], startedAt: AT });
+    row(h.dir, loop, "running", { parent: marked, execution });
+    row(h.dir, plain, "running", { execution });
+    for (const run of [loop, plain]) {
+      traceLine(h.dir, execution, { kind: "tool_call_start", runId: run, timestamp: AT });
+    }
+    patchRunLedger(h.dir, { runId: execution, endedAt: AT, exitCode: 0 });
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    for (const [name, path, headers] of [
+      ["harness", `/api/v1/harnesses/${h.id}/events`, { "last-event-id": cursor }],
+      ["Home", `/api/v1/events?after=${from}`, {}],
+    ] as const) {
+      const feed = await open(path, { headers });
+      await feed.until((f) => f.some((x) => x.data["run"] === plain) && withheld(f).length >= 1);
+      await feed.close();
+      const about = feed.frames().map((f) => f.data["run"]);
+      expect([name, about.includes(plain), about.includes(loop)]).toEqual([name, true, false]);
+      expect([name, withheld(feed.frames()).length]).toEqual([name, 1]);
+    }
+    const byExecution = await open(`/api/v1/runs/${execution}/events`);
+    await byExecution.until(() => false, 2000);
+    await byExecution.close();
+    const traced = byExecution.frames().filter((f) => f.event === "run.trace");
+    expect(traced.map((f) => f.data["sensitivity"])).toEqual(["internal"]);
+    // The execution's own two lines, and the loop's trace line.
+    expect(withheld(byExecution.frames())).toHaveLength(3);
+  }, 20_000); // four streams read
 
   test("a marked run's execution stream holds back the frames its run stream holds back", async () => {
     const h = await home.harness("people-execution");

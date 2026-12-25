@@ -23,11 +23,13 @@ import {
   type CapabilityDescriptor,
   type CommandReceipt,
   RUN_CONTROL_SHAPES,
+  RUN_SENSITIVITY_FIELDS,
   SHAPE_RUN_CONTROLS,
   mintId,
   mintRunId,
 } from "@crewhaus/control-contract";
 import {
+  RUN_MARK_REFS_MAX,
   append,
   controlPaths,
   foldStates,
@@ -42,7 +44,7 @@ import {
   createPendingApprovalStore,
   foldReadOnly,
 } from "@crewhaus/session-store";
-import { planRerun } from "./rerun";
+import { inheritedMarksOf, planRerun } from "./rerun";
 import { type RetryRequest, planRetry } from "./retry";
 import {
   HOME_RUN_TENANT,
@@ -581,7 +583,12 @@ describe("starting a run", () => {
       stamp(r.harness, "0.9.0", "daemon.ts");
       const old = endedRun(r, "interrupted");
       const again = mintRunId();
-      const rerun = planRerun(r.harness, old, { mode: "create-from", envVars: {}, now: NOW });
+      const rerun = planRerun(r.harness, old, {
+        mode: "create-from",
+        harness: HRN,
+        envVars: {},
+        now: NOW,
+      });
       expect(rerun.ok).toBe(true);
       const created = await submit(
         r,
@@ -617,6 +624,142 @@ describe("starting a run", () => {
         expect.objectContaining({ state: "queued", attemptOf: second }),
       ]);
       expect(inputsOf(r.harness)).toContain(`${newRun}.json`);
+    });
+
+    /** The marks on the queued row of the run each verb starts from `source`. */
+    async function carriedBy(r: Rig, source: string, verb: "create-from" | "retry") {
+      const runId = mintRunId();
+      let plan: RunPlan<unknown>;
+      if (verb === "retry") plan = await retryOf(r, source, { newRunId: runId });
+      else {
+        const rerun = planRerun(r.harness, source, {
+          mode: "create-from",
+          harness: HRN,
+          envVars: {},
+          now: NOW,
+        });
+        if (!rerun.ok) throw new Error(rerun.refusal.message);
+        plan = await runAdapterFor("managed").createRun({
+          harnessDir: r.harness,
+          harness: HRN,
+          target: "managed",
+          runId,
+          input: rerun.input,
+          admission: "queue",
+          attemptOf: source,
+          ...(rerun.marks !== undefined ? { marks: rerun.marks } : {}),
+          home,
+        });
+      }
+      const kind = verb === "retry" ? "runs.retry" : "runs.create";
+      const done = await submit(r, kind, verb === "retry" ? source : runId, plan);
+      const [queued] = runRows(r.harness, runId);
+      const marks = Object.fromEntries(
+        Object.keys(RUN_SENSITIVITY_FIELDS)
+          .filter((field) => queued?.[field] !== undefined)
+          .map((field) => [field, queued?.[field]]),
+      );
+      return { done: done.refusal ?? done.receipt?.state, marks };
+    }
+
+    test("by either verb, the new run's queued row carries the source's refs, and the source's own for what they do not say", async () => {
+      const person = `home/person/${mintId("psn")}`;
+      const evidence = `${HRN}/run/${mintRunId()}`;
+      for (const verb of ["create-from", "retry"] as const) {
+        for (const [row, want] of [
+          [{ peopleProjection: [person] }, () => ({ peopleProjection: [person] })],
+          [{ peopleProjection: [person, "not a ref", 7] }, () => ({ peopleProjection: [person] })],
+          [{ peopleProjection: [] }, (own: string) => ({ peopleProjection: [own] })],
+          [{ peopleProjection: "x" }, (own: string) => ({ peopleProjection: [own] })],
+          [{ peopleProjection: ["not a ref"] }, (own: string) => ({ peopleProjection: [own] })],
+          [{ restrictedEvidence: [evidence] }, () => ({ restrictedEvidence: [evidence] })],
+          [{ restrictedEvidence: [] }, (own: string) => ({ restrictedEvidence: [own] })],
+          [
+            { peopleProjection: [person], restrictedEvidence: "x" },
+            (own: string) => ({ peopleProjection: [person], restrictedEvidence: [own] }),
+          ],
+          [{}, () => ({})],
+        ] as const) {
+          const r = rig();
+          stamp(r.harness, "0.9.0", "daemon.ts");
+          const source = endedRun(r, "interrupted");
+          if (Object.keys(row).length > 0) {
+            plant(r.harness, { id: source, mark: "sensitivity", ...row });
+          }
+          // Another run's mark makes every link count.
+          const other = endedRun(r, "failed");
+          plant(r.harness, { id: other, mark: "sensitivity", peopleProjection: [person] });
+          const { done, marks } = await carriedBy(r, source, verb);
+          expect([verb, row, done, marks]).toEqual([
+            verb,
+            row,
+            "succeeded",
+            want(runRefOf(HRN, source)),
+          ]);
+        }
+      }
+    }, 20_000); // eighteen starts, each under its own ledger lock
+
+    test("a source that takes its class from another run is carried by its own ref", async () => {
+      const person = `home/person/${mintId("psn")}`;
+      for (const verb of ["create-from", "retry"] as const) {
+        const r = rig();
+        stamp(r.harness, "0.9.0", "daemon.ts");
+        const root = endedRun(r, "failed");
+        const loop = mintRunId();
+        plant(r.harness, { id: loop, state: "failed", parent: root });
+        plant(r.harness, { id: loop, mark: "sensitivity", peopleProjection: [person] });
+        const { marks } = await carriedBy(r, root, verb);
+        expect([verb, marks]).toEqual([verb, { peopleProjection: [runRefOf(HRN, root)] }]);
+      }
+    });
+
+    test("a marked source is carried by its own ref too when a line among those its rows are read from is unreadable", () => {
+      const r = rig();
+      const person = `home/person/${mintId("psn")}`;
+      plant(r.harness, { id: mintRunId({ now: NOW - 5000 }), state: "failed" });
+      const ledger = join(r.harness, controlPaths(r.harness).runsDir, "000001.jsonl");
+      writeFileSync(ledger, `${readFileSync(ledger, "utf8")}{"id":"run_\n`);
+      plant(r.harness, { id: mintRunId({ now: NOW - 5000 }), state: "failed" });
+      // Minted after the row that follows the line: it is vouched for.
+      const source = mintRunId({ now: NOW + 1 });
+      plant(r.harness, { id: source, state: "failed", peopleProjection: [person] });
+      const inputs = join(r.harness, controlPaths(r.harness).inputsDir);
+      mkdirSync(inputs, { recursive: true });
+      writeFileSync(join(inputs, `${source}.txt`), "Summarise.");
+      const plan = planRerun(r.harness, source, {
+        mode: "create-from",
+        harness: HRN,
+        envVars: {},
+        now: NOW,
+      });
+      if (!plan.ok) throw new Error(plan.refusal.message);
+      expect(plan.whole).toBe(false);
+      expect(plan.marks).toEqual({ peopleProjection: [person, runRefOf(HRN, source)].sort() });
+    });
+
+    test("a row holds at most its limit of refs: the source's own stands for the rest", () => {
+      const source = mintRunId();
+      const refs = Array.from(
+        { length: RUN_MARK_REFS_MAX + 5 },
+        () => `home/person/${mintId("psn")}`,
+      );
+      const rows = [
+        { id: source, peopleProjection: refs.slice(0, RUN_MARK_REFS_MAX) },
+        { id: source, peopleProjection: refs.slice(RUN_MARK_REFS_MAX) },
+      ];
+      const marked = { classOf: () => "people" as const, peopleOf: () => [source] };
+      const carried = inheritedMarksOf({ harness: HRN, runId: source, rows, whole: true }, marked);
+      expect(carried?.peopleProjection).toHaveLength(RUN_MARK_REFS_MAX);
+      expect(carried?.peopleProjection).toContain(runRefOf(HRN, source));
+      // A source no model vouches for is carried as a person's, by its own ref.
+      const unread = { classOf: () => undefined, peopleOf: () => undefined };
+      expect(
+        inheritedMarksOf(
+          { harness: HRN, runId: source, rows: [{ id: source, state: "failed" }], whole: true },
+          unread,
+        ),
+      ).toEqual({ peopleProjection: [runRefOf(HRN, source)] });
     });
 
     test("each shape that starts a run retries one through its adapter", async () => {
