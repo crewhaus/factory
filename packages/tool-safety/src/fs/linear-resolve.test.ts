@@ -22,6 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import * as path from "node:path";
+import { _onPlaceAskedForTest } from "./place";
 import {
   type Overlay,
   type PlannedEntry,
@@ -29,6 +30,7 @@ import {
   isWithin,
   physicalFrom,
   physicalPath,
+  resolveAmong,
   resolveContained,
 } from "./resolve";
 import { fixture, posix } from "./test-helpers";
@@ -37,6 +39,7 @@ const f = fixture("linear-resolve");
 afterAll(() => f.cleanup());
 const wsReal = realpathSync(f.ws);
 mkdirSync(path.join(wsReal, "real"));
+symlinkSync(realpathSync(f.outside), path.join(wsReal, "beside"));
 
 // ---------------------------------------------------------------------------
 // the meter
@@ -51,7 +54,8 @@ const ARRAY_ITERATOR = Object.getPrototypeOf([][Symbol.iterator]()) as Methods;
 
 /**
  * Run `body`, counting the characters the walk's path operations return
- * (through its test seam) and the array work around them: the elements
+ * (through its test seam), the characters of the paths a place is compared
+ * by, and the array work around them: the elements
  * `shift`, `reverse` and `slice` move or copy, the characters `join` and a
  * string `split` produce or read, and each element an array iterator hands
  * out (a spread). Past `limit` the next charge throws, so a quadratic walk
@@ -118,6 +122,7 @@ function walkWork<T>(limit: number, body: () => T): { value: T | undefined; work
       return out;
     },
   });
+  _onPlaceAskedForTest((p) => charge(p.length));
   // The iterator last, and everything from here on by index.
   wrap(
     ARRAY_ITERATOR,
@@ -140,6 +145,7 @@ function walkWork<T>(limit: number, body: () => T): { value: T | undefined; work
       one.target[one.name] = one.real;
     }
     _setPathOpsForTest(undefined);
+    _onPlaceAskedForTest(undefined);
   }
   return counter.over
     ? { value: undefined, work: Number.POSITIVE_INFINITY }
@@ -178,6 +184,21 @@ describe.if(posix)("the walk is linear in the path", () => {
       (d) => {
         const rel = `missing/${"a/".repeat(d)}${"../".repeat(d + 1)}real`;
         return { run: () => physicalFrom(wsReal, rel), chars: wsReal.length + rel.length };
+      },
+    ],
+    [
+      "thousands of names behind a link to a neighbour",
+      (d) => {
+        const rel = `beside/${"a/".repeat(d)}f`;
+        return { run: () => resolveContained(f.ws, rel), chars: wsReal.length + rel.length };
+      },
+    ],
+    [
+      "the same names, asked of several roots",
+      (d) => {
+        const abs = path.join(wsReal, "beside", `${"a/".repeat(d)}f`);
+        const roots = [wsReal, path.join(wsReal, "real"), path.join(wsReal, "none")];
+        return { run: () => resolveAmong(roots, abs), chars: abs.length };
       },
     ],
   ];

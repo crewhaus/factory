@@ -14,6 +14,7 @@
     { "path": "../knowledge-index" },
     { "path": "../memory-store" },
     { "path": "../people" },
+    { "path": "../run-context" },
     { "path": "../session-store" },
     { "path": "../spec-patch" },
     { "path": "../tool-safety" },

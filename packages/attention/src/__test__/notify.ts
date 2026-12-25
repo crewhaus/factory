@@ -15,7 +15,7 @@ import { DEFAULT_QUIET_HOURS, DEFAULT_RULES, type NotificationRule } from "../no
 import type { PlanHarness, PlanRecipient, SinkReach } from "../notifications/plan";
 import type { HomeNotifications, MemberRecord } from "../notifications/records";
 import type { NotificationSenders, OutgoingMail, WebhookRequest } from "../notifications/sinks";
-import type { TickInput } from "../notifications/task";
+import type { NotificationPorts, TickInput } from "../notifications/task";
 import type { HarnessAttention } from "../types";
 import { MIN, NOW, iso, testFacts } from "./fleet";
 
@@ -34,7 +34,12 @@ type Role = "owner" | "maintainer" | "operator" | "viewer";
 export function person(
   id: string,
   role: Role,
-  opts: { readonly harnesses?: readonly string[]; readonly owner?: boolean } = {},
+  opts: {
+    readonly harnesses?: readonly string[];
+    readonly owner?: boolean;
+    /** Whether they may see items about people; by default they may not. */
+    readonly seesPeople?: boolean;
+  } = {},
 ): PlanRecipient {
   const reads = (h: string) => opts.harnesses === undefined || opts.harnesses.includes(h);
   const decideClass: DecisionClass | undefined = role === "viewer" ? undefined : role;
@@ -46,6 +51,7 @@ export function person(
       (permission === "h.read" || (permission === "h.decision.resolve" && role !== "viewer")),
     decides: (h, required) =>
       reads(h) && decideClass !== undefined && classAllows(decideClass, required),
+    seesPeople: () => opts.seesPeople ?? false,
     actorOn: () => id,
   };
 }
@@ -99,6 +105,8 @@ export async function parkRequest(
     readonly kind?: "tool" | "input";
     readonly requiredClass?: DecisionClass;
     readonly escalation?: { readonly at: string; readonly toClass: DecisionClass };
+    /** The mark a request about people carries on its record. */
+    readonly sensitivity?: "people";
   } = {},
 ): Promise<string> {
   const at = opts.at ?? NOW - 10 * MIN;
@@ -121,6 +129,7 @@ export async function parkRequest(
     ...(opts.kind !== undefined ? { kind: opts.kind } : {}),
     ...(opts.requiredClass !== undefined ? { requiredClass: opts.requiredClass } : {}),
     ...(opts.escalation !== undefined ? { escalation: opts.escalation } : {}),
+    ...(opts.sensitivity !== undefined ? { sensitivity: opts.sensitivity } : {}),
   } as never);
   return id;
 }
@@ -209,6 +218,12 @@ export function recordingSenders(
     },
   };
 }
+
+/** A refresh that finds everything as the tick gathered it. */
+export const unchanged: NotificationPorts["refresh"] = async (gathered, _member, at) => ({
+  ...gathered,
+  now: at,
+});
 
 /** A tick's input around a plan input. */
 export function tickInput(

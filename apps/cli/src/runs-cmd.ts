@@ -26,6 +26,7 @@ import { readPage, runsLedger } from "@crewhaus/control-records";
 import {
   API_RUN_NOT_ALLOWED_MESSAGE,
   type ControlService,
+  type CreateRunRequest,
   type RunHome,
   type RunPlan,
   ensureHarnessIdentity,
@@ -565,10 +566,14 @@ async function ledgerCommand(
         : undefined;
     const harness = harnessOf(deps, args.positional[0]);
     let input: string;
+    let marks: CreateRunRequest["marks"];
+    let id: string;
     if (from !== undefined) {
+      id = harnessIdOf(harness.dir, opts) ?? ensureIdentity(harness.dir);
       // The recorded request, read whole: never a masked view. The same path Home takes.
       const rerun = planRerun(harness.dir, from, {
         mode: "create-from",
+        harness: id,
         envVars: readHarnessEnvFiles(harness.dir).vars,
         now: nowMs,
       });
@@ -583,11 +588,12 @@ async function ledgerCommand(
         };
       }
       input = rerun.input;
+      marks = rerun.marks;
     } else {
       const path = file as string;
       input = readCreateInput(isAbsolute(path) ? path : resolve(deps.cwd ?? process.cwd(), path));
+      id = harnessIdOf(harness.dir, opts) ?? ensureIdentity(harness.dir);
     }
-    const id = harnessIdOf(harness.dir, opts) ?? ensureIdentity(harness.dir);
     const runId = mintRunId();
     const plan = await runAdapterFor(harness.target).createRun({
       harnessDir: harness.dir,
@@ -597,6 +603,7 @@ async function ledgerCommand(
       input,
       admission,
       ...(from !== undefined ? { attemptOf: from } : {}),
+      ...(marks !== undefined ? { marks } : {}),
       ...(onInterrupt === "retry-once" ? { onInterrupt } : {}),
       ...(queuedUntil !== undefined ? { queuedUntil } : {}),
       home: home(harness.dir),

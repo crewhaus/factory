@@ -24,7 +24,7 @@ import {
   runsLedger,
 } from "@crewhaus/control-records";
 import { removeApiRunInput } from "@crewhaus/harness-supervisor";
-import { newestRunState, runRowsOf } from "./rerun";
+import { newestRunLines, newestRunState, runRowsOf } from "./rerun";
 import { type RunCreator, type RunHome, creatorOf, runRowOf } from "./runs";
 
 /** A run Home retries once on its own: who queued it, and what they came through when they did. */
@@ -46,9 +46,17 @@ export type RetryOnceCandidate = {
 export function retryOnceCandidates(harnessDir: string): RetryOnceCandidate[] {
   const ledger = runsLedger(harnessDir);
   const out: RetryOnceCandidate[] = [];
-  for (const [id, newest] of newestRunRows(ledger)) {
-    if (newest["state"] !== "interrupted") continue;
-    const queued = runRowsOf(harnessDir, id).find((row) => row["state"] === "queued");
+  const interrupted = [...newestRunRows(ledger)].filter(
+    ([, newest]) => newest["state"] === "interrupted",
+  );
+  if (interrupted.length === 0) return out;
+  // Read once for all of them: each run's newest `queued` row.
+  const queuedRows = new Map<unknown, LedgerRecord>();
+  for (const row of newestRunLines(harnessDir)) {
+    if (row["state"] === "queued" && !queuedRows.has(row["id"])) queuedRows.set(row["id"], row);
+  }
+  for (const [id] of interrupted) {
+    const queued = queuedRows.get(id);
     if (queued === undefined) continue;
     if (queued["onInterrupt"] !== "retry-once" || queued["attemptOf"] !== undefined) continue;
     const creator = creatorOf(queued);

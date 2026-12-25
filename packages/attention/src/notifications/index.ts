@@ -83,6 +83,7 @@ export {
   confirmedEmailOf,
   emailCodeHash,
   effectiveMemberRecord,
+  harnessNameOf,
   isLoopbackHost,
   isMemberRecordId,
   isTimeZone,
@@ -99,6 +100,7 @@ export {
   withEmailCheck,
   writeMemberRecord,
 } from "./records";
+export { STOP_WAIT_MS } from "./sender";
 export {
   type DefaultSendersDeps,
   type NotificationSenders,

@@ -33,7 +33,7 @@ import {
   mintRunId,
   parseRef,
 } from "@crewhaus/control-contract";
-import { readOperatorRecord, readPage, runsLedger } from "@crewhaus/control-records";
+import { keepNewest, readOperatorRecord, readPage, runsLedger } from "@crewhaus/control-records";
 import {
   type Projection,
   type WorkCaller,
@@ -686,17 +686,11 @@ export const WORK_PROJECTION: Projection<WorkModelState> = {
     }
     if (from !== undefined && counted(from)) state.counts[from] -= 1;
     if (counted(to)) state.counts[to] += 1;
-    if (from === undefined) {
-      const keys = Object.keys(state.states);
-      if (keys.length >= WORK_MODEL_MAX) {
-        const oldest = keys[0] as string;
-        const gone = state.states[oldest];
-        if (gone !== undefined && counted(gone)) state.counts[gone] -= 1;
-        delete state.states[oldest];
-        state.truncated = true;
-      }
+    const oldest = keepNewest(state.states, id, to, WORK_MODEL_MAX);
+    if (oldest !== undefined) {
+      if (counted(oldest.value)) state.counts[oldest.value] -= 1;
+      state.truncated = true;
     }
-    state.states[id] = to;
     return state;
   },
 };

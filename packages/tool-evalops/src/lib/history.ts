@@ -34,6 +34,7 @@ import {
   lineageOfEntry,
   parseRunIndex,
 } from "@crewhaus/eval-report";
+import { probeKind } from "@crewhaus/tool-safety/fs";
 import { type SafePath, workspaceRoot } from "../paths";
 import {
   type Loaded,
@@ -260,7 +261,7 @@ export function readPins(dir: SafePath, dirRel: string): Loaded<BaselinesRead> {
   const leafRel = joinRel(dir.rel, BASELINES_FILENAME);
   const read = readLeaf(leafRel, `${dirRel}/${BASELINES_FILENAME}`, MAX_BASELINES_BYTES);
   if (!read.ok) {
-    if (read.code === "missing" && !nameExists(path.join(workspaceRoot(), leafRel))) {
+    if (read.code === "missing" && isAbsent(path.join(workspaceRoot(), leafRel))) {
       return { ok: true, value: { present: false, file: {}, linked: false } };
     }
     if (read.code === "missing") {
@@ -302,14 +303,10 @@ export function readPins(dir: SafePath, dirRel: string): Loaded<BaselinesRead> {
   };
 }
 
-/** True when the NAME exists, whether or not it leads anywhere (`lstat`). */
-function nameExists(p: string): boolean {
-  try {
-    lstatSync(p);
-    return true;
-  } catch {
-    return false;
-  }
+/** True when nothing has this name. A link that leads to nothing has it, and so does what cannot be looked at. */
+function isAbsent(p: string): boolean {
+  const probe = probeKind(p);
+  return !probe.ok && (probe.code === "not-found" || probe.code === "not-directory");
 }
 
 function isSymlink(p: string): boolean {

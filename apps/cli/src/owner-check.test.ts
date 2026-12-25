@@ -17,6 +17,7 @@ import { BASELINES_FILENAME, type RunIndexEntry, pinRun } from "@crewhaus/eval-r
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { INTAKE_PAUSE_IGNORED_ENV } from "@crewhaus/runtime-core";
 import { upsertEnvVar as upsertServiceEnvVar } from "@crewhaus/service-setup";
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 import {
   governedHome,
   governedTmp,
@@ -34,7 +35,7 @@ import {
   homeOwnerCheck,
   ownerCheck,
 } from "./owner-check";
-import { SERVER_ENV } from "./remote-homes";
+import { SERVER_ENV, envServerOf, writeMarkerRefusal } from "./remote-homes";
 
 afterAll(removeGovernedDirs);
 
@@ -201,6 +202,14 @@ describe("the names CrewHaus sets for the commands it starts are one set", () =>
     for (const name of [AGENT_TOOL_ENV, LEASE_REF_ENV, INTAKE_PAUSE_IGNORED_ENV, SERVER_ENV]) {
       expect(RESERVED_ENV_NAMES.has(name)).toBe(true);
     }
+  });
+
+  test("the names an agent's tool sets on what it starts are the ones these commands read", () => {
+    expect(agentChildEnv({}, "Lint")).toEqual({ [AGENT_TOOL_ENV]: "Lint", [SERVER_ENV]: "" });
+    expect(writeMarkerRefusal(agentChildEnv({}, "Lint"))).toContain("started by an agent's tool");
+    expect(envServerOf(agentChildEnv({ [SERVER_ENV]: "https://home.example" }, "Lint"))).toBe(
+      undefined,
+    );
   });
 
   test("crewhaus services setup's writer refuses every name in the set, in any letter case", () => {

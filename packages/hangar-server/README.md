@@ -556,7 +556,7 @@ permission:
 | Sweep | Every | What it keeps true |
 |---|---|---|
 | `reconcile` | 10 s | a daemon started from a terminal is attached (and a stale runfile cleared); commands whose process died are recovered; `unknown` receipts settle by what their reconciler observes; approver lists follow group moves and grant ends |
-| `notifications` | 10 s | the rules people turned on are delivered, on the sinks they chose |
+| `notifications` | 10 s | the rules people turned on are delivered, on the sinks they chose; a receiver slow to answer holds up only its own sink, and a removed member's saved preferences are deleted |
 | `standing-rules` | 10 s | a standing rule past its end is ended |
 | `claims` | 1 h | an idempotency key older than seven days can be used again |
 

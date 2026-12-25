@@ -146,7 +146,7 @@ const SPEC_MAX_BYTES = 512 * 1024;
 /** The harness's spec text, read contained and capped; `undefined` when there is none. */
 function specText(dir: string): string | undefined {
   for (const name of SPEC_FILES) {
-    const opened = openForReadFd(dir, name, { followLeafSymlink: true });
+    const opened = openForReadFd(dir, name, { maxBytes: "in-parts", followLeafSymlink: true });
     if (!opened.ok) continue;
     try {
       const buffer = Buffer.alloc(SPEC_MAX_BYTES);

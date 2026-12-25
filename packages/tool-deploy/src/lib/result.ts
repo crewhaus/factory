@@ -20,7 +20,7 @@
  */
 import { lstatSync, statSync } from "node:fs";
 import * as path from "node:path";
-import { protectedRootHolding, protectedWriteRefusal } from "@crewhaus/tool-safety/fs";
+import { keptPlaces, protectedWriteRefusal } from "@crewhaus/tool-safety/fs";
 import { MAX_PATH_CHARS, type SafePath, ToolPermissionError, resolveSafe } from "../paths";
 
 /** Compact JSON — the reader is a model, and every byte is context. */
@@ -123,6 +123,11 @@ export function pastPathLimit(rel: string): boolean {
   return path.resolve(process.cwd(), rel).length > MAX_PATH_CHARS;
 }
 
+/** True when a name in `rel` is longer than the 255 bytes a file system takes for one. */
+function holdsOverlongName(rel: string): boolean {
+  return rel.split("/").some((name) => Buffer.byteLength(name) > 255);
+}
+
 /**
  * Resolve a caller-supplied path inside the workspace.
  *
@@ -142,8 +147,9 @@ export function contain(toolName: string, rel: string): Loaded<SafePath> {
     if (err instanceof ToolPermissionError) {
       // The error's own message carries the path unrendered; rebuild it so a
       // control character in the caller's input cannot reach the output.
+      // Where it leads could not be looked up: unreadable, which is no escape.
       return fail(
-        "refused",
+        err.reason === undefined || pastPathLimit(rel) ? "refused" : "unreadable",
         `tool "${toolName}" rejected path "${render(rel)}": ${err.reason ?? "resolved location escapes the workspace root"}`,
       );
     }
@@ -183,18 +189,28 @@ export function containUnder(
   protectedRoots: readonly string[] = [],
 ): Failure | undefined {
   const shownRoot = root.rel === "" ? "." : root.rel;
+  const kept = keptPlaces(protectedRoots);
   for (const rel of rels) {
     const under = root.rel === "" ? rel : `${root.rel}/${rel}`;
     // Too long to open or create: it leads nowhere, so it is no escape.
     if (pastPathLimit(under)) continue;
     const resolved = contain(toolName, under);
     if (!resolved.ok) {
+      if (resolved.code === "unreadable") {
+        // A version the manifest lists under a name no disk holds: nothing is
+        // opened by it, so it keeps no other version from being read.
+        if (holdsOverlongName(rel)) continue;
+        return fail(
+          "unreadable",
+          `"${render(rel)}" under "${render(shownRoot)}" could not be resolved, so this tool cannot prove the operation would stay inside the workspace root and refuses. ${resolved.reason}`,
+        );
+      }
       return fail(
         "refused",
         `"${render(rel)}" under "${render(shownRoot)}" resolves outside the workspace root — a symlink on that path leads out, so the registry would read or write the link's target rather than something inside "${render(shownRoot)}". Remove the link and run again; there is no flag for working through it.`,
       );
     }
-    if (protectedRootHolding(resolved.value.real, protectedRoots) !== undefined) {
+    if (kept.holding(resolved.value.real) !== undefined) {
       return fail(
         "refused",
         protectedWriteRefusal(toolName, `"${render(rel)}" under "${render(shownRoot)}"`),

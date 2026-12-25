@@ -16,11 +16,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { RESUME_CHECKPOINT_ENV, createCheckpointStore } from "@crewhaus/checkpoint-store";
-import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
-import { append, readPage, runsLedger } from "@crewhaus/control-records";
-import { commandsLedgerOf, wireControl } from "@crewhaus/control-service";
+import { EXIT_FOR_ERROR, mintId, mintRunId } from "@crewhaus/control-contract";
+import { append, controlPaths, readPage, runsLedger } from "@crewhaus/control-records";
+import {
+  commandsLedgerOf,
+  recordRunSensitivity,
+  runLineageOf,
+  runRefOf,
+  wholeRunsRead,
+  wireControl,
+} from "@crewhaus/control-service";
 import {
   type ApiRunInput,
   GRAPH_RESUME_CHECKPOINT_ENV,
@@ -28,7 +35,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { HOME_JOB_COMMAND_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
-import { directControl } from "./daemon-cmd";
+import { directControl, harnessIdOf } from "./daemon-cmd";
 import {
   GRAPH_DECISION_MAX_BYTES,
   GRAPH_RESUME_AGENT_REFUSAL,
@@ -77,14 +84,36 @@ afterEach(() => {
 const store = () => createCheckpointStore({ rootDir: join(dir, ".crewhaus", "graphs") });
 
 /** A run paused at its one checkpoint, as graph-engine leaves it. */
-async function paused(): Promise<string> {
+async function paused(by: { run?: string; root?: string } = {}): Promise<string> {
   const saved = await store().save({ graphRunId: GRUN, nodeName: "review", state: {} });
   await store().markWaiting(GRUN, {
     checkpointId: saved.id,
     nodeName: "review",
     prompt: "Ship it?",
+    ...by,
   });
   return saved.id;
+}
+
+/** A job that paused: its root, and the loop that wrote its state, marked or not. */
+async function pausedJob(marked: boolean): Promise<{ root: string; loop: string }> {
+  const [root, loop] = [mintRunId(), mintRunId()];
+  const row = (id: string, state: string, more: Record<string, unknown> = {}) =>
+    expect(append(runsLedger(dir), { id, state, at: new Date().toISOString(), ...more }).ok).toBe(
+      true,
+    );
+  row(root, "queued");
+  row(root, "running");
+  row(loop, "running", { parent: root, session: "sess_00000000000000c1" });
+  if (marked) {
+    const person = `home/person/${mintId("psn")}`;
+    expect(await recordRunSensitivity(dir, loop, { peopleProjection: [person] })).toEqual({
+      ok: true,
+    });
+  }
+  row(loop, "waiting-for-approval", { parent: root });
+  row(root, "waiting-for-approval");
+  return { root, loop };
 }
 
 const resume = (
@@ -201,6 +230,72 @@ describe("crewhaus runs resume <grun_…>", () => {
     expect(starts).toEqual([]);
     expect(treeOf(base)).toEqual(before);
     expect(await graphRunWaiting(dir, GRUN)).toEqual({ state: "waiting", ckpt: next.id });
+  });
+
+  test("the run that goes on carries the mark of the run that paused, and so do its loops", async () => {
+    for (const named of ["loop and root", "loop alone"] as const) {
+      const { root, loop } = await pausedJob(true);
+      await paused(named === "loop alone" ? { run: loop } : { run: loop, root });
+      starts = [];
+      expect((await resume([GRUN, "--decision", "approve"])).exitCode).toBe(0);
+      const next = String(starts[0]?.runId);
+      const source = named === "loop alone" ? loop : root;
+      const queued = runRows().find((row) => row["id"] === next);
+      expect([named, queued?.["continues"]]).toEqual([named, source]);
+      const refs = queued?.["peopleProjection"] as string[];
+      expect(refs).toHaveLength(1);
+      if (named === "loop and root") expect(refs).toEqual([runRefOf(harnessIdOf(dir), root)]);
+      const child = mintRunId();
+      const at = new Date().toISOString();
+      append(runsLedger(dir), { id: child, state: "running", at, parent: next, session: "s" });
+      const lineage = runLineageOf(wholeRunsRead(dir));
+      for (const run of [next, child]) {
+        expect(lineage.classOf(run)).toBe("people");
+        expect(lineage.peopleOf(run)).toContain(loop);
+        // Released for the runs of the second job alone is not released.
+        expect(lineage.releasedTo((id) => id !== loop)(run)).toBe(false);
+        expect(lineage.releasedTo(() => true)(run)).toBe(true);
+      }
+      rmSync(join(dir, ".crewhaus", "graphs"), { recursive: true, force: true });
+    }
+  });
+
+  test("a mark that lands on the paused run after it was resumed reaches the run that goes on", async () => {
+    const { root, loop } = await pausedJob(false);
+    await paused({ run: loop, root });
+    expect((await resume([GRUN, "--decision", "approve"])).exitCode).toBe(0);
+    const next = String(starts[0]?.runId);
+    const queued = runRows().find((row) => row["id"] === next);
+    expect(queued?.["continues"]).toBe(root);
+    expect("peopleProjection" in (queued ?? {})).toBe(false);
+    expect(runLineageOf(wholeRunsRead(dir)).classOf(next)).toBe("internal");
+    const person = `home/person/${mintId("psn")}`;
+    await recordRunSensitivity(dir, loop, { peopleProjection: [person] });
+    expect(runLineageOf(wholeRunsRead(dir)).classOf(next)).toBe("people");
+  });
+
+  test("a pause that names no run the ledger knows is carried as marked where a person's records may be", async () => {
+    const queuedRow = () => runRows().find((row) => row["id"] === starts[0]?.runId);
+    const again = async (by: { run?: string; root?: string }) => {
+      rmSync(join(dir, ".crewhaus", "graphs"), { recursive: true, force: true });
+      await paused(by);
+      starts = [];
+      expect((await resume([GRUN, "--decision", "approve"])).exitCode).toBe(0);
+      return queuedRow();
+    };
+    // Nothing here is about a person.
+    const plain = await again({});
+    expect([plain?.["continues"], plain?.["peopleProjection"]]).toEqual([undefined, undefined]);
+    mkdirSync(dirname(join(dir, controlPaths(dir).peopleTouchedFile)), { recursive: true });
+    for (const by of [{}, { run: mintRunId() }, { run: "not a run", root: "../x" }]) {
+      const row = await again(by);
+      expect(row?.["continues"]).toBeUndefined();
+      expect(row?.["peopleProjection"]).toEqual([runRefOf(harnessIdOf(dir), String(row?.["id"]))]);
+    }
+    // A function-only graph has no loop, so its root is the run that is known.
+    const { root } = await pausedJob(false);
+    const row = await again({ run: mintRunId(), root });
+    expect([row?.["continues"], row?.["peopleProjection"]]).toEqual([root, undefined]);
   });
 
   test("a start that fails ends the run it queued, and says why", async () => {

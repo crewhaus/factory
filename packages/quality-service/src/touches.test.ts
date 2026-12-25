@@ -68,6 +68,62 @@ describe("touchesOf", () => {
   });
 });
 
+describe("a file that does not parse", () => {
+  /** Opaque, and in the broken place of each text. */
+  const HELD = ["Qq1Rr2", "Ss3Tt4", "Uu5Vv6"].join("");
+  const BROKEN: Readonly<Record<string, string>> = {
+    "an implicit key over two lines": `KEY=${HELD}\nfoo: [`,
+    "an unresolved alias": `a: *${HELD}\n`,
+    "a bad escape": `a: "\\U${HELD}"\n`,
+    "a block scalar header": `a: |${HELD}\n  x\n`,
+    "an unknown tag handle": `a: !${HELD}!x y\n`,
+    "an unclosed quote": `a: "${HELD}\n`,
+  };
+  const GRADERS = "graders:\n  - name: exact\n    type: exact_match\n";
+  const said = (act: () => unknown): string => {
+    try {
+      act();
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return "";
+  };
+
+  for (const [what, text] of Object.entries(BROKEN)) {
+    test(`${what} is refused in one line, by which file it is, without its text`, () => {
+      for (const [file, message] of [
+        ["the proposed spec", said(() => touchesOf(BASE, text))],
+        ["the current spec", said(() => touchesOf(text, BASE))],
+        ["the proposed graders file", said(() => touchesOfGraders(GRADERS, text))],
+        ["the current graders file", said(() => touchesOfGraders(text, GRADERS))],
+      ] as const) {
+        expect([file, message.startsWith(`${file} does not parse: `)]).toEqual([file, true]);
+        expect([file, message.includes("\n"), message.includes(HELD)]).toEqual([
+          file,
+          false,
+          false,
+        ]);
+      }
+    });
+  }
+
+  test("the reason says why and where", () => {
+    expect(said(() => touchesOf(BASE, `KEY=${HELD}\nfoo: [`))).toBe(
+      "the proposed spec does not parse: Implicit keys need to be on a single line at line 1, column 1",
+    );
+  });
+
+  test("a graders file that is YAML and no graders config is refused in fixed words", () => {
+    const invalid = `${GRADERS}criteria:\n  - id: c1\n    title: One\n    measured_by: [exact]\n    mode: ${HELD}\n`;
+    expect(said(() => touchesOfGraders(GRADERS, invalid))).toBe(
+      "the proposed graders file is not a valid graders config",
+    );
+    expect(said(() => touchesOfGraders(invalid, GRADERS))).toBe(
+      "the current graders file is not a valid graders config",
+    );
+  });
+});
+
 describe("touchesOfGraders", () => {
   const GRADERS = `graders:
   - name: exact

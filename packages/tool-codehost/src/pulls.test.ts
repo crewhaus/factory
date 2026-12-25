@@ -12,7 +12,9 @@ import {
   getPull,
   listBaseCommits,
   parseRepoName,
+  pullInfoOf,
   pullReview,
+  pullsOfCommit,
   updatePull,
   withPullsCall,
 } from "./pulls";
@@ -109,6 +111,9 @@ beforeAll(() => {
           { sha: "c".repeat(40), commit: { message: `Revert "x"\n\nThis reverts commit ${SHA}.` } },
         ]);
       }
+      if (req.method === "GET" && url.pathname === `${base}/commits/${SHA}/pulls`) {
+        return Response.json([{ number: 7 }, { number: "8" }, null, { number: 1.5 }]);
+      }
       return Response.json({}, { status: 404 });
     },
   });
@@ -167,12 +172,39 @@ describe("pull requests", () => {
     });
   });
 
+  test("how many commits it holds is read when the host says a whole number of them", () => {
+    const pull = {
+      number: 1,
+      state: "open",
+      head: { ref: "crewhaus/x", sha: SHA },
+      base: { ref: "main" },
+    };
+    expect(pullInfoOf({ ...pull, commits: 3 })?.commits).toBe(3);
+    expect(pullInfoOf({ ...pull, commits: 0 })?.commits).toBe(0);
+    for (const commits of [-1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1, undefined]) {
+      const read = pullInfoOf({ ...pull, commits });
+      expect(read?.number).toBe(1);
+      expect(read !== undefined && "commits" in read).toBe(false);
+    }
+  });
+
   test("the base branch's commits, with their messages", async () => {
     const answer = await call((c) =>
       listBaseCommits(c, REPO, { sha: "main", since: "2026-11-01T00:00:00Z" }),
     );
     expect(answer).toMatchObject({ ok: true, commits: [{ sha: "c".repeat(40) }] });
     if (answer.ok) expect(answer.commits[0]?.message).toContain(`This reverts commit ${SHA}`);
+  });
+
+  test("the pull requests that brought a commit, by number; a commit the host does not know is a failure", async () => {
+    expect(await call((c) => pullsOfCommit(c, REPO, SHA))).toEqual({ ok: true, numbers: [7] });
+    expect(await call((c) => pullsOfCommit(c, REPO, "d".repeat(40)))).toMatchObject({
+      ok: false,
+      status: 404,
+    });
+    const asked = requests.length;
+    expect(await call((c) => pullsOfCommit(c, REPO, "main"))).toMatchObject({ ok: false });
+    expect(requests).toHaveLength(asked);
   });
 
   test("a rate limit answers rateLimited with the wait the host asked for", async () => {

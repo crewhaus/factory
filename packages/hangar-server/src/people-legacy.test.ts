@@ -31,6 +31,7 @@ import { logLine, makeFixtureHarness } from "./fixture";
 import {
   LIVE_MARKS_REFRESH_MS,
   liveExecutionShown,
+  peopleMarksOf,
   sessionWithheld,
   sessionsWithheldOf,
 } from "./people-marks";
@@ -410,6 +411,91 @@ describe("every file and run a marked run's records reach", () => {
         sessionWithheld(deps, undefined, hrn, harness, s),
       ),
     ).toEqual([true, false, false]);
+  }, 30_000); // twenty thousand ledger lines folded
+});
+
+describe("what a run that came from a marked run wrote", () => {
+  test("a sub-agent's conversation goes by the run that started it, over a chain of any length", async () => {
+    const t = bootTestServer();
+    try {
+      const [source, loop] = [mintRunId(), mintRunId()];
+      const chain = Array.from({ length: 40 }, () => mintRunId());
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "people-legacy-chain"), {
+        specName: "people-legacy-chain",
+        sessions: [
+          {
+            id: SESSION,
+            log: [
+              ...chain.map((run, i) =>
+                logLine("run_stamp", { run, parent: i === 0 ? loop : chain[i - 1] }, AT),
+              ),
+              logLine("assistant_message", { content: [{ type: "text", text: CANARY }] }, AT),
+            ],
+          },
+        ],
+      });
+      const id = await register(t, dir);
+      row(dir, source, "running");
+      row(dir, loop, "running", { parent: source });
+      const path = `/api/h/${id}/sessions/${SESSION}`;
+      // Read by a chain of runs none of which reads people.
+      const other = mintRunId();
+      row(dir, other, "running");
+      expect(await recordRunSensitivity(dir, other, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      expect((await t.api(path)).status).toBe(200);
+      expect(await recordRunSensitivity(dir, source, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      const res = await t.api(path);
+      expect([res.status, res.body["reason"]]).toEqual([403, "people_withheld"]);
+      expect(JSON.stringify(res.body)).not.toContain(CANARY);
+      const deps = { hangarRoot: t.hangarRoot, now: Date.now };
+      const parents = new Map(chain.map((run, i) => [run, i === 0 ? loop : (chain[i - 1] ?? "")]));
+      const { ownerOf } = peopleMarksOf(deps, undefined, id, dir);
+      expect(ownerOf(chain.at(-1) as string, parents)).toBe(loop);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("the saved summary of a loop pushed out of the run index is withheld, in the list and on the route", async () => {
+    const root = mkdtempSync(join(tmpdir(), "people-loop-root-"));
+    const harness = mkdtempSync(join(tmpdir(), "people-loop-"));
+    dirs.push(root, harness);
+    const hrn = "hrn_0000000000000001";
+    const t0 = Date.parse(AT);
+    const [mine, plain] = ["sess_00000000000000e1", "sess_00000000000000e2"];
+    const [source, loop, other] = [0, 1, 2].map((i) => mintRunId({ now: t0 + i })) as [
+      string,
+      string,
+      string,
+    ];
+    row(harness, source, "running");
+    expect(await recordRunSensitivity(harness, source, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(harness, loop, "succeeded", { parent: source, session: mine });
+    row(harness, other, "succeeded", { session: plain });
+    const lines = Array.from({ length: RUN_MODEL_MAX + 1 }, () =>
+      JSON.stringify({ id: mintRunId({ now: t0 + 1000 }), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(harness, controlPaths(harness).runsDir, "000001.jsonl"), `${lines}\n`);
+    await projectOnce({
+      hangarRoot: root,
+      harnesses: [{ id: hrn, dir: harness }],
+      now: t0,
+      projections: [RUNS_PROJECTION],
+      caps: { maxLines: 50_000, maxBytes: 64 * 1024 * 1024 },
+    });
+    const deps = { hangarRoot: root, now: () => t0 };
+    const listed = sessionsWithheldOf(deps, undefined, hrn, harness);
+    expect([mine, plain].map((s) => listed(s, true))).toEqual([true, false]);
+    expect([mine, plain].map((s) => sessionWithheld(deps, undefined, hrn, harness, s))).toEqual([
+      true,
+      false,
+    ]);
   }, 30_000); // twenty thousand ledger lines folded
 });
 

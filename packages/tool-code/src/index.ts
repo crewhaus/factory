@@ -498,6 +498,7 @@ export const runTests: RegisteredTool = buildTool({
         : [...resolution.argv, ...(paths.length > 0 ? ["--", ...paths] : [])];
 
     const run = await runProcess(argv, {
+      agentTool: "RunTests",
       cwd: dir.value,
       timeoutMs: input.timeout ?? DEFAULT_TIMEOUT_MS,
       ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
@@ -713,6 +714,7 @@ export const runBuild: RegisteredTool = buildTool({
     if (!resolution.ok) return resolution.message;
 
     const run = await runProcess(resolution.argv, {
+      agentTool: "RunBuild",
       cwd: dir.value,
       timeoutMs: input.timeout ?? DEFAULT_TIMEOUT_MS,
       ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
@@ -759,6 +761,7 @@ export const typecheck: RegisteredTool = buildTool({
     if (!resolution.ok) return resolution.message;
 
     const run = await runProcess(resolution.argv, {
+      agentTool: "Typecheck",
       cwd: dir.value,
       timeoutMs: input.timeout ?? DEFAULT_TIMEOUT_MS,
       withoutCredentials: true,
@@ -819,6 +822,7 @@ export const lint: RegisteredTool = buildTool({
 
     const argv = [...resolution.argv, ...targets(resolution, paths)];
     const run = await runProcess(argv, {
+      agentTool: "Lint",
       cwd: dir.value,
       timeoutMs: input.timeout ?? DEFAULT_TIMEOUT_MS,
       withoutCredentials: true,
@@ -879,6 +883,7 @@ export const format: RegisteredTool = buildTool({
 
     const argv = [...resolution.argv, ...targets(resolution, paths)];
     const run = await runProcess(argv, {
+      agentTool: "Format",
       cwd: dir.value,
       timeoutMs: input.timeout ?? DEFAULT_TIMEOUT_MS,
       ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
@@ -958,6 +963,7 @@ export const formatCheck: RegisteredTool = buildTool({
 
     const argv = [...resolution.argv, ...targets(resolution, [])];
     const run = await runProcess(argv, {
+      agentTool: "FormatCheck",
       cwd: dir.value,
       timeoutMs: input.timeout ?? DEFAULT_TIMEOUT_MS,
       withoutCredentials: true,
@@ -1039,6 +1045,7 @@ export const diagnostics: RegisteredTool = buildTool({
         continue;
       }
       const run = await runProcess(argv, {
+        agentTool: "Diagnostics",
         cwd: dir.value,
         timeoutMs: remaining,
         withoutCredentials: true,

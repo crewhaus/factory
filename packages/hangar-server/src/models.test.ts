@@ -8,11 +8,20 @@
  * behaviour is covered here, against a fixture this area controls.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { hashSpecSource } from "./bundle-freshness";
 import { logLine, makeFixtureHarness } from "./fixture";
 import {
+  ARMS_MAX_BYTES,
+  ARMS_UNREAD,
   buildLeaderboard,
   foldRouteStats,
   readModelRegistry,
@@ -503,6 +512,27 @@ describe("GET /api/h/:id/models/{arms,leaderboard,routes/:sess}", () => {
     const before = readFileSync(path, "utf8");
     await t.api(`/api/h/${id}/models/arms`);
     expect(readFileSync(path, "utf8")).toBe(before);
+  });
+
+  test("a scoreboard past its limit is said to be unread, in every view of it", async () => {
+    const t = boot();
+    const dir = hybridHarness(t);
+    const id = await register(t, dir);
+    // Sized, never written: past the limit, no byte of it is read.
+    truncateSync(join(dir, ".crewhaus", "routing", "arms.jsonl"), ARMS_MAX_BYTES + 1);
+    for (const view of ["models", "models/arms", "models/leaderboard"]) {
+      const { status, body } = await t.api(`/api/h/${id}/${view}`);
+      expect([view, status]).toEqual([view, 200]);
+      expect(body[view === "models/leaderboard" ? "leaderboard" : "arms"]).toEqual([]);
+      expect(String(body["note"])).toContain("was not read");
+      expect(String(body["note"])).toContain("at most 32 MiB");
+    }
+    const { status, body } = await t.api(`/api/h/${id}/advisor/reports`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "routing" }),
+    });
+    expect(status).toBe(200);
+    expect(body["report"]).toMatchObject({ body: { arms: [], finding: ARMS_UNREAD } });
   });
 
   test("leaderboard is empty-but-explained on a harness that never routed", async () => {

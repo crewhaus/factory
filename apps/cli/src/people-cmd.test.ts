@@ -588,4 +588,137 @@ describe("grants", () => {
     registerHarness(local, "local/qwen3@http://127.0.0.1:11434/v1");
     expect((await grant(local, "this-computer")).exitCode).toBe(0);
   });
+
+  /** Ask for a grant on `hrn` and answer the exit code and the lines. */
+  const ask = async (psn: string, hrn: string, ...processing: string[]) => {
+    const out = await run([
+      "grant",
+      psn,
+      "--harness",
+      hrn,
+      "--slot",
+      "asker",
+      "--purpose",
+      "communication",
+      "--processing",
+      ...processing,
+    ]);
+    return { given: out.exitCode === 0, text: out.lines.join("\n") };
+  };
+  const envFile = (hrn: string, text: string) =>
+    writeFileSync(join(base, `harness-${hrn}`, ".env"), text);
+
+  test("the check reads the environment a start from the harness's folder gets", async () => {
+    await setUp();
+    const psn = await addMe();
+    const HERE = "http://127.0.0.1:4000";
+    const THERE = "https://proxy.example/v1";
+    const rows: readonly (readonly [file: string | undefined, own: string | undefined, boolean])[] =
+      [
+        [undefined, undefined, false],
+        [HERE, undefined, true],
+        [undefined, HERE, true],
+        // The process's own variable wins over the file's, an empty one included.
+        [THERE, HERE, true],
+        [HERE, THERE, false],
+        [HERE, "", false],
+      ];
+    const plain = env;
+    for (const [i, [file, own, given]] of rows.entries()) {
+      const hrn = `hrn_00000000000000f${i}`;
+      registerHarness(hrn, "claude-sonnet-4-5");
+      if (file !== undefined) envFile(hrn, `ANTHROPIC_BASE_URL=${file}\n`);
+      env = own !== undefined ? { ...plain, ANTHROPIC_BASE_URL: own } : plain;
+      const answer = await ask(psn, hrn, "this-computer");
+      expect([file, own, answer.given]).toEqual([file, own, given]);
+    }
+    // Setting the profiles up and each grant derive keys, which is slow on a busy machine.
+  }, 20_000);
+
+  test("a harness whose environment selects Vertex AI does not fit a grant for gemini", async () => {
+    await setUp();
+    const psn = await addMe();
+    const hrn = "hrn_00000000000000a1";
+    registerHarness(hrn, "gemini/gemini-2.5-pro");
+    envFile(hrn, "GOOGLE_GENAI_USE_VERTEXAI=true\n");
+    const refused = await ask(psn, hrn, "listed", "--service", "gemini");
+    expect(refused.given).toBe(false);
+    expect(refused.text).toContain("not one of the services listed");
+    expect((await ask(psn, hrn, "listed", "--service", "vertex")).given).toBe(true);
+    envFile(hrn, "");
+    expect((await ask(psn, hrn, "listed", "--service", "gemini")).given).toBe(true);
+    // Setting the profiles up and each grant derive keys, which is slow on a busy machine.
+  }, 20_000);
+
+  test("a proxy elsewhere refuses a this-computer grant, unless NO_PROXY covers the model's host", async () => {
+    await setUp();
+    const psn = await addMe();
+    const hrn = "hrn_00000000000000a2";
+    registerHarness(hrn, "local/qwen3@http://127.0.0.1:11434/v1");
+    const proxy = "http_proxy=http://user:word@proxy.example:3128\n";
+    envFile(hrn, proxy);
+    const refused = await ask(psn, hrn, "this-computer");
+    expect(refused.given).toBe(false);
+    expect(refused.text).toContain("proxy.example");
+    expect(refused.text).toContain("NO_PROXY");
+    expect(refused.text).not.toContain("word");
+    // Each list that is set has to name the host, and the refusal says so.
+    envFile(hrn, `${proxy}NO_PROXY=127.0.0.1\nno_proxy=corp.example\n`);
+    const other = await ask(psn, hrn, "this-computer");
+    expect(other.given).toBe(false);
+    expect(other.text).toContain("add 127.0.0.1 to NO_PROXY, and to no_proxy if that is set");
+    envFile(hrn, `${proxy}NO_PROXY=127.0.0.1\nno_proxy=corp.example,127.0.0.1\n`);
+    expect((await ask(psn, hrn, "this-computer")).given).toBe(true);
+    envFile(hrn, `${proxy}NO_PROXY=127.0.0.1\n`);
+    expect((await ask(psn, hrn, "this-computer")).given).toBe(true);
+    // A server here that is reached over https has a proxy too.
+    const secure = "hrn_00000000000000a3";
+    registerHarness(secure, "local/qwen3@https://localhost:8443/v1");
+    envFile(secure, "HTTPS_PROXY=http://proxy.example:3128\n");
+    const https = await ask(psn, secure, "this-computer");
+    expect([https.given, https.text.includes("proxy.example")]).toEqual([false, true]);
+    envFile(secure, "HTTPS_PROXY=http://proxy.example:3128\nNO_PROXY=localhost\n");
+    expect((await ask(psn, secure, "this-computer")).given).toBe(true);
+    // Setting the profiles up and each grant derive keys, which is slow on a busy machine.
+  }, 20_000);
+
+  test("a named service is judged by its proxy once its certificate may be the proxy's, unless NO_PROXY names its host", async () => {
+    await setUp();
+    const psn = await addMe();
+    const hrn = "hrn_00000000000000a5";
+    registerHarness(hrn, "groq/llama-3.3-70b");
+    const proxy = "HTTPS_PROXY=http://proxy.example:3128\n";
+    envFile(hrn, proxy);
+    expect((await ask(psn, hrn, "listed", "--service", "groq")).given).toBe(true);
+    for (const trust of [
+      "NODE_TLS_REJECT_UNAUTHORIZED=0",
+      "NODE_EXTRA_CA_CERTS=/etc/ssl/corp.pem",
+      "SSL_CERT_FILE=/etc/ssl/corp.pem",
+    ]) {
+      envFile(hrn, `${proxy}${trust}\n`);
+      const refused = await ask(psn, hrn, "listed", "--service", "groq");
+      expect([trust, refused.given]).toEqual([trust, false]);
+      expect(refused.text).toContain("proxy.example");
+      expect(refused.text).toContain("add api.groq.com to NO_PROXY");
+      // The advice settles it, as it does for the run itself.
+      envFile(hrn, `${proxy}${trust}\nNO_PROXY=api.groq.com\n`);
+      expect((await ask(psn, hrn, "listed", "--service", "groq")).given).toBe(true);
+    }
+    // Setting the profiles up and each grant derive keys, which is slow on a busy machine.
+  }, 20_000);
+
+  test("the injection classifier's model is one of the places checked, as a start would name it", async () => {
+    await setUp();
+    const psn = await addMe();
+    const hrn = "hrn_00000000000000a4";
+    registerHarness(hrn, "local/qwen3@http://127.0.0.1:11434/v1");
+    envFile(hrn, "CREWHAUS_PI_CLASSIFIER_MODEL=openai/gpt-4o-mini\n");
+    const refused = await ask(psn, hrn, "this-computer");
+    expect(refused.given).toBe(false);
+    expect(refused.text).toContain("CREWHAUS_PI_CLASSIFIER_MODEL");
+    // The process's own variable wins over the file's.
+    env = { ...env, CREWHAUS_PI_CLASSIFIER_MODEL: "local/guard@http://127.0.0.1:11434/v1" };
+    expect((await ask(psn, hrn, "this-computer")).given).toBe(true);
+    // Setting the profiles up and each grant derive keys, which is slow on a busy machine.
+  }, 20_000);
 });

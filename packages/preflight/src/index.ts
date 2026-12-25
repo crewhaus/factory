@@ -8,7 +8,8 @@
  *   - workspace   — a harness directory that holds the home directory
  *   - env         — the env-file chain the injected `env` was merged from,
  *                   including shared fleet files declared in
- *                   `manager.envFiles` (warn when a declared one is absent)
+ *                   `manager.envFiles` (warn when a declared one is absent, or
+ *                   when a harness's own file was not read)
  *   - credentials — provider env-var matrix for the UNION of every model
  *                   the spec can route to (agent.model, model_fallbacks,
  *                   model_tiers, model_pool candidates, the evaluation
@@ -111,3 +112,4 @@ export { durabilityItems } from "./durability";
 
 export type { RunPreflightOptions } from "./preflight";
 export { preflightHarness, runPreflight } from "./preflight";
+export { PREFLIGHT_SPEC_MAX_BYTES } from "./spec-file";

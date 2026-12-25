@@ -18,7 +18,10 @@ const RETENTION_FILE_MAX_BYTES = 1024 * 1024;
 type Read = { readonly bytes: Buffer; readonly dev: number; readonly ino: number };
 
 function readPolicy(rootDir: string): Read | undefined {
-  const opened = openForReadFd(rootDir, RETENTION_CONFIG_RELPATH, { followLeafSymlink: true });
+  const opened = openForReadFd(rootDir, RETENTION_CONFIG_RELPATH, {
+    maxBytes: RETENTION_FILE_MAX_BYTES,
+    followLeafSymlink: true,
+  });
   if (!opened.ok) {
     if (opened.code === "not-found") return undefined;
     throw new RetentionConfigError(
@@ -27,11 +30,6 @@ function readPolicy(rootDir: string): Read | undefined {
   }
   try {
     const { size, dev, ino } = opened.stats;
-    if (size > RETENTION_FILE_MAX_BYTES) {
-      throw new RetentionConfigError(
-        `${RETENTION_CONFIG_RELPATH} is larger than ${RETENTION_FILE_MAX_BYTES} bytes, so its pins were left as they are`,
-      );
-    }
     const bytes = Buffer.alloc(size);
     let done = 0;
     while (done < size) {

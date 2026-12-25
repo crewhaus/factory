@@ -31,9 +31,14 @@
  * This module is also `@crewhaus/tool-git/run`, so tool-changeset's DiffLint
  * spawns git through the same hardened runner instead of a copy of it.
  */
-import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import * as path from "node:path";
-import { redactUrlCredentialsInText, withoutCredentials } from "@crewhaus/tool-safety/env";
+import {
+  agentChildEnv,
+  redactUrlCredentialsInText,
+  withoutCredentials,
+} from "@crewhaus/tool-safety/env";
+import { resolveContained, unresolvedReason } from "@crewhaus/tool-safety/fs";
 import {
   FILTER_PROBE_ARGS,
   FILTER_PROBE_ARGS_LEGACY,
@@ -103,98 +108,14 @@ function tooLong(abs: string): string {
 }
 
 /**
- * True when the NAME exists, whether or not it leads anywhere.
- *
- * `existsSync` follows symlinks, so it answers false for a link whose target
- * is missing — and a missing target is exactly the case that matters here: a
- * dangling link is still a door. A walk that probes with it steps straight
- * past the link, treats it as a plain missing leaf, and re-appends the name
- * to the realpath'd parent, so containment is decided on a path the link does
- * not lead to. `lstat` keeps that name in the part that gets RESOLVED.
- */
-function nameExists(p: string): boolean {
-  try {
-    lstatSync(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Where `target` would actually land, with every symlink already followed —
- * including one whose own target does not exist yet.
- *
- * `realpathSync` gives up with ENOENT on a dangling link, so the deepest
- * ancestor that exists as a NAME is resolved, a dangling one is followed a
- * hop by hand, and the missing components are appended. This is the path
- * `git worktree add` would really create, which is the only one worth
- * checking containment against.
- */
-function resolveLocation(target: string, depth = 0): string {
-  if (depth > 40) throw new Error(`symlink chain at "${target}" is too long to resolve`);
-  const { probe, tail } = deepestName(target);
-  let probeReal: string;
-  try {
-    probeReal = realpathSync(probe);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    // The name is there but `realpath` cannot finish it: a dangling link.
-    // `readlinkSync` throws EINVAL on anything else, which fails closed.
-    // Recursing (rather than returning the raw target) resolves an absolute
-    // target such as /var/folders/... to its real /private/var/... form, so a
-    // legitimate in-workspace dangling link is not wrongly refused.
-    const link = readlinkSync(probe);
-    // A RELATIVE target resolves against the directory that actually CONTAINS
-    // the link, which is not its lexical parent when that parent is itself
-    // reached through a symlink. So the parent is made real first.
-    const base = realpathSync(path.dirname(probe));
-    probeReal = resolveLocation(path.resolve(base, link), depth + 1);
-  }
-  // One string, not one argument per name: Bun's `path.join` keeps only
-  // (argument count mod 65,536) of its arguments.
-  return tail.length > 0 ? path.join(probeReal, tail) : probeReal;
-}
-
-/**
- * `target`, an absolute path, split where its deepest prefix that exists as
- * a NAME ends: that prefix, and the names below it, which do not exist, as
- * one string ("" when `target` itself exists). This is `path.dirname` and
- * `path.basename` worked by index on `target` itself: handing them each
- * shorter prefix in turn copied the rest of the path once per missing name,
- * the square of a count the caller picks.
- */
-function deepestName(target: string): { readonly probe: string; readonly tail: string } {
-  const top = path.parse(target).root.length;
-  const isSep = (i: number): boolean => target[i] === "/" || target[i] === path.sep;
-  let probe = target;
-  let start = target.length;
-  let stop = -1;
-  while (!nameExists(probe)) {
-    // `path.basename(probe)` is `target.slice(start, end)`, and
-    // `path.dirname(probe)` is `target.slice(0, up)`.
-    let end = probe.length;
-    while (end > top && isSep(end - 1)) end--;
-    if (stop < 0) stop = end;
-    start = end;
-    while (start > top && !isSep(start - 1)) start--;
-    const up = start > top ? start - 1 : top;
-    if (up === probe.length) break; // reached the filesystem root
-    probe = target.slice(0, up);
-  }
-  return { probe, tail: stop < 0 ? "" : target.slice(start, stop) };
-}
-
-/**
  * Resolve `rel` against the workspace root and refuse anything that escapes it.
  *
- * Mirrors the two-stage check the filesystem tools use: a lexical test that
- * rejects `..` and absolute escapes cheaply, then a realpath test that catches
- * an in-root symlink pointing outside (CWE-59). The leaf may not exist yet — a
- * worktree is about to be created there — so the deepest ancestor that EXISTS
- * AS A NAME is resolved and the missing tail re-appended. "As a name" rather
- * than "exists": a dangling link is still followed by whatever creates the
- * path later, so `resolveLocation` follows it here too.
+ * The two-stage check the filesystem tools make: a lexical test that rejects
+ * `..` and absolute escapes cheaply, then where the path lands (CWE-59), asked
+ * of tool-safety's `resolveContained`, the one walk the tool packages share.
+ * The leaf may not exist yet, as where a worktree is about to be created, and a
+ * link that leads to nothing yet is followed too, as whatever creates the path
+ * later follows it. A place that cannot be looked up is refused, with why.
  */
 export function resolveInsideRoot(
   toolName: string,
@@ -212,14 +133,12 @@ export function resolveInsideRoot(
   if (abs.length > MAX_PATH_CHARS) {
     return refuse(`${toolName} refused the path "${shownPath(rel)}": ${tooLong(abs)}.`);
   }
-  try {
-    const rootReal = realpathSync(rootResolved);
-    const real = resolveLocation(abs);
-    if (real !== rootReal && !real.startsWith(`${rootReal}${path.sep}`)) return deny();
-    return { ok: true, value: real };
-  } catch {
-    return deny();
-  }
+  const landed = resolveContained(rootResolved, abs, { spelling: "disk" });
+  if (landed.ok) return { ok: true, value: landed.real };
+  const why = unresolvedReason(landed);
+  return why === undefined
+    ? deny()
+    : refuse(`${toolName} refused the path "${shownPath(rel)}": ${why}.`);
 }
 
 /**
@@ -420,6 +339,14 @@ export type RunOptions = {
    * entries configure the run. Existing callers leave it unset and run as before.
    */
   readonly isolatedEnv?: { readonly dropNames?: readonly string[] };
+  /**
+   * The agent's tool this git runs for, `Git` when the caller names none. Every
+   * git this runner starts, and so every hook that git runs, carries it in
+   * `CREWHAUS_AGENT_TOOL` with an empty `CREWHAUS_SERVER` (`agentChildEnv`),
+   * whoever asked: a run Home makes through it is marked too. A marker, not a
+   * boundary.
+   */
+  readonly agentTool?: string;
 };
 
 /** The inherited variables an isolated run never passes on: git configuration and askpass. */
@@ -638,13 +565,15 @@ export async function runGit(args: readonly string[], opts: RunOptions): Promise
   // A write keeps the full environment: a commit may sign through an agent,
   // and its hooks are the repository's, approved with the write. An isolated
   // run keeps nothing that could configure git but what the caller pins.
-  const env: Record<string, string | undefined> =
+  const env = agentChildEnv<string | undefined>(
     opts.isolatedEnv !== undefined
       ? withoutCredentials(isolatedInherited(inherited, opts.isolatedEnv.dropNames ?? []), pinned)
           .env
       : readOnly
         ? withoutCredentials(inherited, pinned).env
-        : { ...inherited, ...pinned };
+        : { ...inherited, ...pinned },
+    opts.agentTool ?? "Git",
+  );
 
   let proc: ReturnType<typeof Bun.spawn>;
   try {
@@ -780,6 +709,7 @@ export async function openRepo(
           timeoutMs,
           ...(signal !== undefined ? { signal } : {}),
           ...opts,
+          agentTool: toolName,
           env: { ...indexEnv, ...opts?.env },
           // Only a read loses the repository's filters: a write that skipped
           // a clean filter would store the wrong bytes.
@@ -852,6 +782,7 @@ export async function locateRepository(
       cwd,
       timeoutMs: opts.timeoutMs,
       readOnly: true,
+      agentTool: toolName,
       discoverAboveRoot: true,
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     },
@@ -941,6 +872,7 @@ export async function locateRepository(
         cwd,
         timeoutMs: opts.timeoutMs,
         readOnly: true,
+        agentTool: toolName,
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       },
     );
@@ -969,7 +901,7 @@ export async function probeRepositoryFilters(
   cwd: string,
   opts: { readonly timeoutMs: number; readonly signal?: AbortSignal },
 ): Promise<Resolved<{ configArgs: readonly string[]; neutralised: readonly string[] }>> {
-  const runOpts = { cwd, readOnly: true, ...opts };
+  const runOpts = { cwd, readOnly: true, agentTool: toolName, ...opts };
   let withScope = true;
   let probe = await runGit(FILTER_PROBE_ARGS, runOpts);
   // 129 is git's usage error: a git older than 2.26 has no --show-scope.

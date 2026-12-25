@@ -916,6 +916,41 @@ describe("RunCommand", () => {
     expect(forwarded.stdout).toContain("CREWHAUS_AGENT_TOOL=RunCommand");
   });
 
+  test("a child names no remote Home, whatever the call forwards or sets and whatever a .env there says", async () => {
+    writeFileSync(
+      join(tmp, ".env"),
+      "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n",
+    );
+    writeFileSync(
+      join(tmp, "print.cjs"),
+      "console.log(JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]));\n",
+    );
+    const argv = [process.execPath, "./print.cjs"];
+    const before = process.env["CREWHAUS_SERVER"];
+    try {
+      for (const parent of [undefined, "https://other.example"]) {
+        if (parent === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+        else process.env["CREWHAUS_SERVER"] = parent;
+        for (const asked of [
+          {},
+          { env: ["CREWHAUS_SERVER"] },
+          { envSet: { CREWHAUS_SERVER: "https://set.example", CREWHAUS_AGENT_TOOL: "" } },
+        ]) {
+          const out = await call(runCommand, { argv, ...asked });
+          expect(out.stdout.trim()).toBe('["RunCommand",""]');
+        }
+        const started = await call(processStart, { argv });
+        await call(waitForOutput, { id: started.id, pattern: "\\]", timeoutMs: 15_000 });
+        const out = await call(processOutput, { id: started.id });
+        expect(JSON.stringify(out)).toContain('[\\"ProcessStart\\",\\"\\"]');
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+      else process.env["CREWHAUS_SERVER"] = before;
+    }
+    // Real child processes; CI starts one far slower than a laptop.
+  }, 20_000);
+
   test("envSet supplies a literal value", async () => {
     const out = await call(runCommand, { argv: ["env"], envSet: { GREETING: "hi" } });
     expect(out.stdout).toContain("GREETING=hi");
@@ -2523,21 +2558,11 @@ describe("EnvInspect", () => {
 // ---------------------------------------------------------------------------
 
 /**
- * Regression — the DANGLING-symlink hole in `resolveSafe` itself.
- *
- * The containment walk used to probe for the deepest existing ancestor with
- * `existsSync`, which FOLLOWS symlinks: a link whose target is missing
- * answers false, so the walk strode past it, treated it as a plain missing
- * leaf, and re-appended the name to the realpath'd parent. Containment was
- * then decided on a path that pointed back into the workspace while the link
- * pointed anywhere at all. Nothing in this package writes through a resolved
- * path today — `WaitForFile` only polls for a size — so the hole was latent
- * rather than live here, and `recheckContainment` caught the escape at the
- * moment the outside target appeared. But "the tool that uses it is
- * read-only" is not a property of the resolver, and the next tool to be
- * handed a resolved path would inherit the hole. `resolveSafe` now refuses
- * an outward dangling link UP FRONT; `recheckContainment` stays as the
- * at-use guard for links planted or swapped after the check.
+ * A link that leads to nothing yet is followed as any other link is: where it
+ * leads has to lie inside the workspace, and one that leads out is refused up
+ * front. `recheckContainment` is asked again at every poll, for a link that is
+ * planted or swapped after that. The table in `scripts/one-path-walk.test.ts`
+ * holds `resolveSafe` to the same answers as every other package's.
  */
 describe("dangling-symlink containment in resolveSafe", () => {
   test("an outward dangling symlink is refused up front, as a containment failure", async () => {
@@ -2549,13 +2574,10 @@ describe("dangling-symlink containment in resolveSafe", () => {
       call(waitForFile, { path: "dangling.bin", timeoutMs: 2_000, intervalMs: 20 }),
     );
 
-    // The specific refusal matters. Before the fix the path was admitted and
-    // the tool polled it to the deadline (returning `satisfied: false`), and
-    // the only thing standing between a caller and an outside oracle was the
-    // per-poll recheck, whose wording is different ("it NOW resolves
-    // outside…"). This asserts the up-front check did the refusing, and no
-    // poll slept before it, so it came before the polling, not at the
-    // deadline.
+    // The specific refusal matters: the per-poll recheck words its own another
+    // way ("it NOW resolves outside…"). This asserts the up-front check did
+    // the refusing, and no poll slept before it, so it came before the
+    // polling, not at the deadline.
     expect(typeof out).toBe("string");
     expect(out).toMatch(/a symlink on it leads outside the workspace root/);
     expect(timers).toBe(0);

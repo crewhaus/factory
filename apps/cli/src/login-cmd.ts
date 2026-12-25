@@ -5,14 +5,21 @@
  * collects arrives sealed to a key this process made for that one request, and is kept
  * in the keychain (or a `0600` file under the Hangar root where there is none). No flag
  * takes a token. Plain `http://` to another computer needs `--allow-http`: the token would
- * cross the network unencrypted, and TLS is the proxy's job, not CrewHaus's.
+ * cross the network unencrypted, and TLS is the proxy's job, not CrewHaus's. The dotenv files
+ * of the folder it starts in choose neither where the token is kept nor the way it takes.
  */
 import { hostname } from "node:os";
 import { EXIT_FOR_ERROR, OPERATIONS, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { createClient, makeSeal } from "@crewhaus/control-contract/http";
-import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { type SecretsStore, isLoopbackOrigin, originOf, remoteStore } from "./remote-homes";
+import {
+  type CommandFolder,
+  type SecretsStore,
+  remoteFetch,
+  remoteOriginOf,
+  remoteStore,
+  signInRootOf,
+} from "./remote-homes";
 import type { CliFamily } from "./verbs";
 
 export const CLI_FAMILY = {
@@ -24,7 +31,7 @@ export const CLI_FAMILY = {
   },
 } as const satisfies CliFamily;
 
-export type LoginDeps = {
+export type LoginDeps = CommandFolder & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof fetch;
   readonly secrets?: SecretsStore;
@@ -76,16 +83,22 @@ export async function runLoginCommand(
   const flags = parse(argv);
   if (flags.server === undefined)
     return fail("name the Home with --server <url>", EXIT_FOR_ERROR.invalid);
-  const parsed = originOf(flags.server);
-  if ("reason" in parsed) return fail(parsed.reason, EXIT_FOR_ERROR.invalid);
-  const { origin } = parsed;
-  if (origin.startsWith("http:") && !isLoopbackOrigin(origin) && !flags.allowHttp) {
-    return fail(
-      `${origin} is not encrypted, so the token would cross the network in the clear. Use https, or pass --allow-http if this network is yours.`,
-      EXIT_FOR_ERROR.invalid,
-    );
-  }
-  const fetchImpl = deps.fetch ?? fetch;
+  const env = deps.env ?? process.env;
+  const folder: CommandFolder = {
+    ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
+    ...(deps.readFile !== undefined ? { readFile: deps.readFile } : {}),
+  };
+  const home = remoteOriginOf({
+    server: flags.server,
+    allowHttp: flags.allowHttp,
+    env,
+    ...folder,
+  });
+  if ("line" in home) return fail(home.line, home.exitCode);
+  const { origin } = home;
+  const root = signInRootOf({ env, command: "crewhaus login", ...folder });
+  if ("line" in root) return { lines: [root.line], exitCode: root.exitCode };
+  const fetchImpl = remoteFetch(deps.fetch);
   const sleep = deps.sleep ?? ((ms: number) => Bun.sleep(ms));
   const client = createClient({ baseUrl: origin, fetch: fetchImpl, operations: OPERATIONS });
   const found = await client.discover();
@@ -158,8 +171,7 @@ export async function runLoginCommand(
       );
     }
     const token = await seal.open(body["issued"], "auth.device.poll");
-    const hangarRoot = resolveHangarRoot(deps.env ?? process.env);
-    await remoteStore(hangarRoot, deps.secrets).write({
+    await remoteStore(root.hangarRoot, deps.secrets).write({
       origin,
       token,
       ...(typeof body["credentialRef"] === "string"

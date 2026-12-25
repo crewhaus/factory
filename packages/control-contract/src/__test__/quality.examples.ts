@@ -18,6 +18,32 @@ const CHANGE = {
 };
 const LINE = { runId: RUN, ts: AT, dataset: "support", passed: 42, failed: 2, total: 45 };
 const PROOF = { state: "not-declared", note: "Proof checks are off for this harness." };
+const HELD_OUT_USE = {
+  version: "v1",
+  at: AT,
+  split: "holdout",
+  purpose: "release",
+  via: "cli",
+  runId: RUN,
+  change: CHANGE.id,
+};
+const AGREEMENT = {
+  name: "judge",
+  kind: "llm_judge",
+  total: 50,
+  graded: 40,
+  agreements: 34,
+  agreementRate: 0.85,
+  agreementInterval: { lower: 0.71, upper: 0.93 },
+  kappa: 0.6,
+  scoreMae: { mae: 0.1, count: 12 },
+  falsePositives: { count: 4, exemplars: ["case-1"] },
+  falseNegatives: { count: 2 },
+  abstained: { count: 6, exemplars: [] },
+  errors: { count: 4, exemplars: ["case-9"] },
+  at: AT,
+  note: "Agreement with people's labels, not accuracy.",
+};
 const READ = { present: true, note: "", verb: null };
 
 export const EXAMPLES = {
@@ -78,9 +104,9 @@ export const EXAMPLES = {
     ],
   },
   qualityCases: { ...READ, datasets: [{ name: "support" }] },
-  qualityHoldoutUses: { ...READ, dataset: "support", uses: [] },
+  qualityHoldoutUses: { ...READ, dataset: "support", uses: [HELD_OUT_USE] },
   qualityChanges: { ...READ, changes: [CHANGE] },
   qualityChange: { ...READ, change: CHANGE },
-  qualityAgreement: { ...READ, grader: "judge", report: null },
+  qualityAgreement: { ...READ, grader: "judge", report: AGREEMENT },
   qualityProof: { ...READ, run: RUN, session: null, claims: [], proof: PROOF },
 };

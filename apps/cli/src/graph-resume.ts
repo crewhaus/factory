@@ -4,7 +4,8 @@
  * build is started with the decision through the same supervisor `crewhaus runs create`
  * uses, bound to that pause: the build's own engine resumes the run only at the checkpoint
  * this command saw waiting (or the one `--checkpoint` names), checks the decision before the
- * paused node reads it, and takes the one resume of that pause.
+ * paused node reads it, and takes the one resume of that pause. The new run names the run that
+ * paused (`continues`) and carries its marks from its first row on.
  *
  * Refused before anything starts: a run that is not waiting, or not at the pause named, one
  * that was already decided,
@@ -31,12 +32,13 @@ import {
   mintRunId,
   parseActor,
 } from "@crewhaus/control-contract";
-import { append, runsLedger } from "@crewhaus/control-records";
+import { append, runMarkFieldsOf, runsLedger } from "@crewhaus/control-records";
 import {
   API_RUN_NOT_ALLOWED_MESSAGE,
   type ControlService,
   type RunHome,
   START_PERMISSION,
+  continuedRunOf,
   intakeRefusal,
   outcomeOf,
   runBundleRefusal,
@@ -123,7 +125,13 @@ function submitterOf(
 }
 
 type Waiting =
-  | { readonly state: "waiting"; readonly ckpt: string }
+  | {
+      readonly state: "waiting";
+      readonly ckpt: string;
+      /** The run the pause was written in, and its root, as the record names them. */
+      readonly run?: string;
+      readonly root?: string;
+    }
   | { readonly state: "decided" | "not-waiting" | "unknown" | "unreadable" };
 
 /**
@@ -156,7 +164,14 @@ export async function graphRunWaiting(
   const ckpt = meta?.pendingHitl?.checkpointId;
   if (at !== undefined && at !== ckpt) return { state: taken(at) ? "decided" : "not-waiting" };
   if (ckpt === undefined) return { state: taken(meta?.head) ? "decided" : "not-waiting" };
-  return taken(ckpt) ? { state: "decided" } : { state: "waiting", ckpt };
+  if (taken(ckpt)) return { state: "decided" };
+  const { run, root } = meta?.pendingHitl ?? {};
+  return {
+    state: "waiting",
+    ckpt,
+    ...(run !== undefined ? { run } : {}),
+    ...(root !== undefined ? { root } : {}),
+  };
 }
 
 export type GraphResumeRequest = {
@@ -252,6 +267,14 @@ export async function startGraphResume(
           value: { problem: API_RUN_NOT_ALLOWED_MESSAGE },
         };
       };
+      const { continues, marks } = continuedRunOf(harness.dir, {
+        harness: id,
+        runId,
+        saved: waiting,
+        now: deps.now(),
+      });
+      const marked = marks === undefined ? undefined : runMarkFieldsOf(marks);
+      if (marked?.ok === false) return notStarted(`its run could not be marked (${marked.reason})`);
       const queued = append(runsLedger(harness.dir), {
         id: runId,
         state: "queued",
@@ -261,6 +284,8 @@ export async function startGraphResume(
         ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
         ...(receipt.sessionRef !== undefined ? { bySession: receipt.sessionRef } : {}),
         cmd: receipt.id,
+        ...(continues !== undefined ? { continues } : {}),
+        ...marked?.fields,
       });
       if (!queued.ok) return notStarted(`its run could not be recorded (${queued.code})`);
       // Asked once the row is on the ledger, and again when the start answers no.
