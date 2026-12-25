@@ -28,6 +28,7 @@ import {
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import {
+  appendRecord,
   decodeStrict,
   ioFailure,
   openRecordFd,
@@ -39,7 +40,7 @@ import {
 } from "./io";
 import { classifyLine, scanForward } from "./lines";
 import type { Ledger } from "./paths";
-import { appendTarget, readWatermark, retainedSegments, segmentRel } from "./segments";
+import { appendTarget, openSegment, readWatermark, retainedSegments, segmentRel } from "./segments";
 
 /** What a ledger line holds. */
 export type LedgerRecord = Readonly<Record<string, unknown>>;
@@ -107,7 +108,7 @@ export function append(ledger: Ledger, record: LedgerRecord): AppendAnswer {
 
 /** The record's last byte is `\n`; `undefined` when the file cannot say (the append will). */
 function endsInNewline(ledger: Ledger, rel: string): boolean | undefined {
-  const opened = openRecordFd(ledger.root, rel);
+  const opened = openRecordFd(ledger.root, rel, "in-parts");
   if (!opened.ok) return undefined;
   try {
     if (opened.stats.size === 0) return true;
@@ -135,6 +136,41 @@ function lockedAppendFor(ledger: Ledger): LockedAppend {
     });
     return written.ok ? { ok: true, seg: target.seg } : written;
   };
+}
+
+/** The lines of a long write go down in blocks of about so many characters. */
+const BLOCK_CHARS = 256 * 1024;
+
+/** What {@link appendAllLocked} wrote: how many of the records, in order, and why no more. */
+export type AppendAllAnswer = { readonly appended: number; readonly refused?: SafeFsFailure };
+
+/**
+ * Append many records for a caller that holds the ledger's lock, each as a line of its own, in one
+ * write for each block of them, so that many cost what their bytes cost. Other work of the process
+ * gets its turn between two blocks.
+ *
+ * First consumer: the changes Home's projector logs in one pass.
+ */
+export async function appendAllLocked(
+  ledger: Ledger,
+  records: readonly LedgerRecord[],
+): Promise<AppendAllAnswer> {
+  for (let done = 0; done < records.length; ) {
+    let block = "";
+    let next = done;
+    while (next < records.length && block.length < BLOCK_CHARS) {
+      block += `${JSON.stringify(records[next])}\n`;
+      next += 1;
+    }
+    const target = appendTarget(ledger);
+    if (!target.ok) return { appended: done, refused: target };
+    const seal = endsInNewline(ledger, target.rel) === false ? "\n" : "";
+    const written = appendRecord(ledger.root, target.rel, seal + block);
+    if (!written.ok) return { appended: done, refused: written };
+    done = next;
+    if (done < records.length) await new Promise((turn) => setImmediate(turn));
+  }
+  return { appended: records.length };
 }
 
 /**
@@ -279,8 +315,7 @@ function claimHasLine(
   if (!retained.ok) return retained;
   for (const seg of retained.segs) {
     if (seg < from) continue;
-    const rel = segmentRel(ledger.records, seg);
-    const opened = openRecordFd(ledger.root, rel);
+    const opened = openSegment(ledger, seg);
     if (!opened.ok) {
       if (opened.code === "not-found") continue;
       return opened;
@@ -296,7 +331,7 @@ function claimHasLine(
         return found ? "stop-after" : "go";
       });
     } catch (err) {
-      return ioFailure(rel, err, "read");
+      return ioFailure(segmentRel(ledger.records, seg), err, "read");
     } finally {
       closeSync(opened.fd);
     }
@@ -589,9 +624,9 @@ function rowIsLegal(ledger: Ledger, from: string | undefined, to: unknown): bool
 /**
  * Every retained segment, read whole, folded by `id` through the ledger's machine, one
  * record per claim and id (the first line; a row without a string `id` by its claim
- * alone). It is uncapped because a fold decides writes: a capped read is only a view, and
- * a list uses `readPage`. A segment that cannot be read is refused rather than folded
- * around.
+ * alone). A fold decides writes, so nothing is left out of it: a capped read is only a
+ * view, and a list uses `readPage`. A segment that cannot be read, one past the size
+ * `openSegment` takes among them, is refused rather than folded around.
  *
  * First consumers: the run ledger and the receipts.
  */
@@ -605,8 +640,7 @@ export function foldStates(ledger: Ledger): FoldAnswer {
   const gaps: FoldGap[] = [];
   let records = 0;
   for (const seg of retained.segs) {
-    const rel = segmentRel(ledger.records, seg);
-    const opened = openRecordFd(ledger.root, rel);
+    const opened = openSegment(ledger, seg);
     if (!opened.ok) {
       if (opened.code === "not-found") continue;
       return opened;
@@ -653,7 +687,7 @@ export function foldStates(ledger: Ledger): FoldAnswer {
         return "go";
       });
     } catch (err) {
-      return ioFailure(rel, err, "read");
+      return ioFailure(segmentRel(ledger.records, seg), err, "read");
     } finally {
       closeSync(opened.fd);
     }
@@ -755,6 +789,41 @@ export async function casAppendLocked(
   return casUnderLock(ledger, lockedAppendFor(ledger), seams, id, expectState, next, precondition);
 }
 
+/** One object's move, as {@link casAppendEachLocked} takes them. */
+export type CasMove = {
+  readonly id: string;
+  readonly expectState: string | null;
+  readonly next: LedgerRecord;
+};
+
+/**
+ * {@link casAppendLocked} for one move of each of many objects, decided from one fold of the
+ * ledger: the lock the caller holds keeps every other writer out until the last one. The answers
+ * stand in the order of the moves. Other work of the process gets its turn between them.
+ *
+ * First consumer: the standing rules past their end.
+ */
+export async function casAppendEachLocked(
+  ledger: Ledger,
+  moves: readonly CasMove[],
+): Promise<readonly CasAnswer[]> {
+  if (moves.length === 0) return [];
+  const answers: CasAnswer[] = [];
+  const fold = foldStates(ledger);
+  const lockedAppend = lockedAppendFor(ledger);
+  for (const { id, expectState, next } of moves) {
+    answers.push(
+      fold.ok
+        ? await casOnFold(ledger, fold, lockedAppend, seams, id, expectState, next, undefined)
+        : fold,
+    );
+    if (answers.length % MOVES_PER_TURN === 0) await new Promise((turn) => setImmediate(turn));
+  }
+  return answers;
+}
+
+const MOVES_PER_TURN = 100;
+
 async function casUnderLock(
   ledger: Ledger,
   lockedAppend: LockedAppend,
@@ -766,6 +835,19 @@ async function casUnderLock(
 ): Promise<CasAnswer> {
   const fold = foldStates(ledger);
   if (!fold.ok) return fold;
+  return casOnFold(ledger, fold, lockedAppend, seam, id, expectState, next, precondition);
+}
+
+async function casOnFold(
+  ledger: Ledger,
+  fold: Extract<FoldAnswer, { ok: true }>,
+  lockedAppend: LockedAppend,
+  seam: LedgerSeams,
+  id: string,
+  expectState: string | null,
+  next: LedgerRecord,
+  precondition: CasPrecondition | undefined,
+): Promise<CasAnswer> {
   const current = fold.objects.get(id);
   const holds = expectState === null ? current === undefined : current?.state === expectState;
   if (!holds) return { ok: true, applied: false, current: current?.record ?? null };

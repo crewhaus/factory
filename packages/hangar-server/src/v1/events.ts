@@ -65,7 +65,7 @@ import {
   sourcePathOf,
 } from "@crewhaus/control-records";
 import type { RequestAccess } from "../access";
-import { executionMarksOf } from "../people-marks";
+import { LIVE_MARKS_REFRESH_MS, executionMarksOf } from "../people-marks";
 import { reachableSessionRoot } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -86,7 +86,6 @@ import {
   findExecution,
   findRun,
   modelMarksOf,
-  runMarkOf,
   supervisorLedgerOf,
 } from "./runs";
 import { type StreamBatch, type StreamFrame, type StreamPlan, streamEnvelope } from "./stream";
@@ -553,11 +552,31 @@ async function canonicalRunStream(
       : newest;
   const session = execution === undefined ? newestSession(found.rows) : undefined;
   const noTrace = execution === undefined && session === undefined;
-  // The run's marks, sticky: what all of its rows say now (`people` when that cannot be
-  // read), raised by each mark row read later.
-  let marked: EventSensitivity = runMarkOf(ctx.deps, found, runId);
+  // The run's mark, sticky: every class found for it, by its rows, by its lineage, and by a
+  // mark that lands on another run of the lineage while the stream is open.
+  let marked: EventSensitivity = runSensitivityOf(found.rows);
+  // Whether the runs read model vouched for the run when it was last asked. While it does
+  // not, a frame is `people`, and the model is asked again at the next batch: it may only
+  // have been behind.
+  let vouched = false;
+  let markedAt: number | undefined;
+  let askedInBatch = false;
+  const raiseMark = (): void => {
+    if (marked === "people") return;
+    const now = ctx.deps.now();
+    const recent =
+      markedAt !== undefined && now >= markedAt && now - markedAt < LIVE_MARKS_REFRESH_MS;
+    if (vouched ? recent : askedInBatch) return;
+    markedAt = now;
+    askedInBatch = true;
+    const mark = modelMarksOf(ctx.deps, harness, found.dir)(runId);
+    vouched = mark !== undefined;
+    if (mark !== undefined) marked = moreSensitive(marked, mark);
+  };
+  // Asked for a frame that may be sent, so a stream with nothing to say reads no model.
   const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
-    const out = raised(fields, marked);
+    if (fields !== undefined) raiseMark();
+    const out = raised(fields, vouched ? marked : "people");
     if (out === undefined || hiddenBy(view, out.sensitivity, access, harness)) return undefined;
     return out;
   };
@@ -622,6 +641,7 @@ async function canonicalRunStream(
   // trace is read, whichever frame the stream resumed from.
   let ended = TERMINAL_RUN_STATES.has(String(newestStateful(found.rows)?.["state"]));
   const plan = planOf(ctx, start, (access) => {
+    askedInBatch = false;
     const batch = reader.read(access, (item) => {
       if (item.source !== "rows" || item.record["id"] !== runId) return false;
       const named = item.record["execution"];

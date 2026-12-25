@@ -12,9 +12,23 @@
  * never the value. Every other failure (a filesystem error) is thrown as it
  * came, so a caller can tell "this value cannot be written" from "the write
  * failed".
+ *
+ * A write follows only a whole read, or finding no file there: it goes to a regular
+ * file the chain reads (at most `ENV_FILE_MAX_BYTES`) or makes a new one, it never waits,
+ * and in every other case nothing is written.
  */
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  constants,
+  closeSync,
+  fchmodSync,
+  fstatSync,
+  ftruncateSync,
+  openSync,
+  writeSync,
+} from "node:fs";
 import { basename } from "node:path";
+import { NO_WAIT_FLAGS } from "@crewhaus/tool-safety/regular-file";
+import { ENV_FILE_MAX_BYTES, readEnvFileText } from "./env-read";
 import { RESERVED_ENV_NAMES } from "./job-kinds";
 
 /** A syntactically valid environment variable name. Checked before any name
@@ -29,9 +43,11 @@ const ENV_EXPORT_PREFIX_RE = /^[ \t]*export[ \t]+/;
 
 /**
  * The writer refused: the name is not a variable name, the name is one CrewHaus
- * sets for the commands it starts (`RESERVED_ENV_NAMES`, in any letter case), or
- * the value holds a character one `.env` line cannot represent. The message
- * names the variable and never the value.
+ * sets for the commands it starts (`RESERVED_ENV_NAMES`, in any letter case),
+ * the value holds a character one `.env` line cannot represent, or the env file
+ * is not a regular file, or is past the size the chain reads (or would be with
+ * this line in it). The message names the variable, and the file by its base
+ * name, and never the value.
  */
 export class EnvWriteError extends Error {
   override readonly name = "EnvWriteError";
@@ -69,7 +85,7 @@ export type EnvWriteResult = {
  * rewritten in place (keeping any `export ` prefix), a `# KEY=` stub is
  * promoted in place so the key stays where the operator left it, and only a
  * genuinely new key is appended. The file is written 0600 AND chmod'ed to
- * 0600 afterwards — `writeFileSync`'s `mode` only applies at CREATION, so an
+ * 0600 afterwards — the open's `mode` only applies at CREATION, so an
  * already-loose `.env` would otherwise stay loose.
  *
  * A name CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES`) is
@@ -89,7 +105,7 @@ export function upsertEnvVar(path: string, key: string, value: string): EnvWrite
   if (value.includes("\n") || value.includes("\0")) {
     throw new EnvWriteError(`the value for ${key} contains a newline — .env cannot represent that`);
   }
-  const lines = readEnvLines(path);
+  const lines = readEnvLines(path, key);
   const encoded = encodeEnvValue(value);
   let how: EnvWriteResult["how"] = "appended";
   let written = false;
@@ -110,7 +126,7 @@ export function upsertEnvVar(path: string, key: string, value: string): EnvWrite
     }
   }
   if (!written) appendEnvLine(lines, `${key}=${encoded}`);
-  writeEnvFile(path, lines);
+  writeEnvFile(path, lines, key);
   return { variable: key, state: "set", how, file: basename(path) };
 }
 
@@ -124,7 +140,7 @@ export function upsertEnvVar(path: string, key: string, value: string): EnvWrite
  */
 export function unsetEnvVar(path: string, key: string): EnvWriteResult {
   if (!ENV_KEY_RE.test(key)) throw new EnvWriteError(`"${key}" is not a valid variable name`);
-  const lines = readEnvLines(path);
+  const lines = readEnvLines(path, key);
   let how: EnvWriteResult["how"] = "appended";
   let written = false;
   for (let i = 0; i < lines.length; i += 1) {
@@ -142,7 +158,7 @@ export function unsetEnvVar(path: string, key: string): EnvWriteResult {
     }
   }
   if (!written) appendEnvLine(lines, `# ${key}=`);
-  writeEnvFile(path, lines);
+  writeEnvFile(path, lines, key);
   return { variable: key, state: "commented-stub", how, file: basename(path) };
 }
 
@@ -152,29 +168,70 @@ export function unsetEnvVar(path: string, key: string): EnvWriteResult {
  * `writeEnvFile` re-adds exactly one terminating newline, so carrying that
  * empty element through would append a blank line on every single write —
  * a `.env` that grows a line each time the operator touches a variable.
+ *
+ * No file has no lines. A file that is there and was not read whole throws, so
+ * the write that would follow never replaces content it has not seen.
  */
-function readEnvLines(path: string): string[] {
-  if (!existsSync(path)) return [];
-  try {
-    const text = readFileSync(path, "utf8");
-    if (text === "") return [];
-    const lines = text.split("\n");
-    if (lines[lines.length - 1] === "") lines.pop();
-    return lines;
-  } catch {
-    return [];
+function readEnvLines(path: string, key: string): string[] {
+  const file = readEnvFileText(path);
+  if (file.kind === "absent") return [];
+  if (file.kind === "unreadable") {
+    if (file.why === "not-regular") throw notRegular(path, key);
+    if (file.why === "too-large") throw tooLarge(path, key);
+    throw file.error ?? Object.assign(new Error("the env file is a directory"), { code: "EISDIR" });
   }
+  if (file.text === "") return [];
+  const lines = file.text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function notRegular(path: string, key: string): EnvWriteError {
+  return new EnvWriteError(
+    `${key} was not written: ${basename(path)} is not a regular file, and only a regular file is written`,
+  );
+}
+
+function tooLarge(path: string, key: string): EnvWriteError {
+  return new EnvWriteError(
+    `${key} was not written: an env file is read up to ${ENV_FILE_MAX_BYTES / (1024 * 1024)} MiB, and ${basename(path)} is, or would be, larger`,
+  );
 }
 
 function appendEnvLine(lines: string[], line: string): void {
   lines.push(line);
 }
 
-function writeEnvFile(path: string, lines: readonly string[]): void {
-  writeFileSync(path, `${lines.join("\n")}\n`, { mode: 0o600 });
+/**
+ * Open for writing without waiting, making the file when there is none; a terminal at that
+ * path never becomes this process's controlling terminal.
+ */
+const WRITE_FLAGS = constants.O_WRONLY | constants.O_CREAT | NO_WAIT_FLAGS;
+
+/**
+ * Replace the file's content with `lines`. The descriptor is checked before anything is
+ * truncated or written, so only a regular file is ever changed. `key` is the variable a
+ * refusal names.
+ */
+export function writeEnvFile(path: string, lines: readonly string[], key: string): void {
+  const bytes = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+  // A file past the cap supplies nothing to a spawn, so a write never makes one.
+  if (bytes.length > ENV_FILE_MAX_BYTES) throw tooLarge(path, key);
+  const fd = openSync(path, WRITE_FLAGS, 0o600);
   try {
-    chmodSync(path, 0o600);
-  } catch {
-    // a filesystem without POSIX modes — the write itself still succeeded
+    if (!fstatSync(fd).isFile()) throw notRegular(path, key);
+    ftruncateSync(fd, 0);
+    let written = 0;
+    while (written < bytes.length) {
+      written += writeSync(fd, bytes, written, bytes.length - written, written);
+    }
+    try {
+      // On the open file, never by its name: what is at the name by now may be another file.
+      fchmodSync(fd, 0o600);
+    } catch {
+      // a filesystem without POSIX modes — the write itself still succeeded
+    }
+  } finally {
+    closeSync(fd);
   }
 }

@@ -3,8 +3,10 @@
  * sent after, so a restart, a second tick and a second process send it no second time; a new
  * evidence revision is a new notice; a group is one notice per person, naming the harnesses
  * they may read; a condition that clears and holds again is told again; a sink that fails is
- * tried three times and no more; a sink that cannot carry it claims nothing; and nothing a
- * person wrote leaves Home on any sink.
+ * tried three times and no more; a sink that cannot carry it claims nothing; a receiver that
+ * never answers holds up its own lane and nothing else, and a busy harness only its own
+ * notices; a waiting notice goes only as its member stands when its own send starts; and
+ * nothing a person wrote leaves Home on any sink.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
@@ -37,15 +39,19 @@ import {
   recordingSenders,
   ruleOn,
   tickInput,
+  unchanged,
 } from "../__test__/notify";
 import { addMessage } from "../act/threads";
 import type { HarnessSignal } from "./legacy";
-import { type MemberRecord, notificationsLedger } from "./records";
-import { type NotificationSenders, sendOutgoingMail } from "./sinks";
+import { type MemberRecord, closedSlug, notificationsLedger } from "./records";
+import { type NotificationSenders, type SendAnswer, sendOutgoingMail } from "./sinks";
 import {
   CLAIMS_KEPT_MS,
   DELIVERY_SCAN_LINES,
+  IN_APP_PER_TICK,
+  LINES_OUT_OF_ORDER_MS,
   type NotificationPorts,
+  OFFERED_PER_SINK,
   TESTS_PER_DAY,
   type TickInput,
   createTickState,
@@ -79,6 +85,7 @@ function portsOf(
   return {
     hangarRoot: hangar,
     gather: async (now) => input(now),
+    refresh: async (_gathered, _member, at) => ({ ...input(at), now: at }),
     senders,
     platform: "darwin",
     onWarn: (message) => warnings.push(message),
@@ -506,6 +513,679 @@ describe("each person's own lines", () => {
       truncated: false,
     });
   }, 20_000); // two thousand appends, each its own write
+
+  test("a line kept after newer ones is still found inside its window", () => {
+    const hangar = hangarIn(rootDir());
+    const ledger = notificationsLedger(hangar, PRN.owner);
+    // In the order they were kept: a slow send's line comes after newer ones, and one line's
+    // time cannot be read.
+    const kept = [
+      lineFor(PRN.owner, NOW - HOUR, 1),
+      lineFor(PRN.owner, NOW - 3 * MIN, 2),
+      lineFor(PRN.owner, NOW - MIN, 3),
+      { ...lineFor(PRN.owner, NOW, 4), at: "not a time" },
+      lineFor(PRN.owner, NOW - 4 * MIN, 5),
+    ];
+    for (const line of kept) expect(append(ledger, line).ok).toBe(true);
+    const window = NOW - 3 * MIN - 1;
+    expect(
+      deliveredTo(hangar, PRN.owner, { after: window }).lines.map((l) => l.notice.slice(-1)),
+    ).toEqual(["3", "2"]);
+    expect(deliveryCounts(hangar, PRN.owner, window)).toEqual({
+      sent: 2,
+      failed: 0,
+      truncated: false,
+    });
+    // A line far older than the window ends the read: what stands before it is not looked at.
+    append(ledger, lineFor(PRN.owner, window - LINES_OUT_OF_ORDER_MS - 1, 6));
+    expect(deliveredTo(hangar, PRN.owner, { after: window }).lines).toEqual([]);
+    expect(deliveryCounts(hangar, PRN.owner, window).sent).toBe(0);
+  });
+});
+
+describe("sends that take their time", () => {
+  const HOOK = "https://hooks.example.test/home";
+  /** A webhook whose answers the test gives, and the ids it was asked to post, in order. */
+  function heldWebhook() {
+    const asked: string[] = [];
+    const answers: Array<(answer: SendAnswer) => void> = [];
+    const cameIn: Array<() => void> = [];
+    const webhook: NotificationSenders["webhook"] = (request) => {
+      asked.push(request.headers["webhook-id"] as string);
+      for (const tell of cameIn.splice(0)) tell();
+      return new Promise((resolve) => answers.push(resolve));
+    };
+    return {
+      webhook,
+      asked,
+      answer: (n: number, answer: SendAnswer = { ok: true }) => answers[n]?.(answer),
+      /** Resolves once `n` posts were asked for. */
+      until: async (n: number): Promise<void> => {
+        while (asked.length < n) await new Promise<void>((resolve) => cameIn.push(resolve));
+      },
+    };
+  }
+
+  /** Home's webhook hears of a crash loop on the harnesses `looping` names. */
+  function crashPorts(
+    hangar: string,
+    senders: NotificationSenders,
+    looping: () => readonly string[],
+    over: Partial<NotificationPorts> = {},
+  ): NotificationPorts {
+    return {
+      ...portsOf(
+        hangar,
+        () =>
+          tickInput({
+            home: home({
+              rules: ruleOn("crash-looping", ["in-app", "webhook"], allOff),
+              webhookUrl: HOOK,
+            }),
+            recipients: [person(PRN.owner, "owner")],
+            attention: [],
+            harnesses: harnessesOf(3),
+            signals: looping().map((harnessId) =>
+              signal({ harnessId, procState: "crash-looping" }),
+            ),
+            webhook: { url: HOOK },
+          }),
+        senders,
+      ),
+      budgetMs: 0,
+      ...over,
+    };
+  }
+  const homeLines = (hangar: string) => linesOf(hangar).filter((l) => l["member"] === "home");
+  const triesOf = (hangar: string, notice: string | undefined) =>
+    claimsOf(hangar).filter((c) => c.startsWith(`try/${notice}`));
+  /** Resolves once the lane has nothing on its way out: its last answer was written. */
+  const settled = async (state: ReturnType<typeof createTickState>, notice: string) => {
+    while (state.sender.sending(notice)) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+
+  test("a receiver that never answers holds up neither a person's list nor another sink", async () => {
+    const root = rootDir();
+    const dir = harnessDir(root, "a");
+    const hangar = hangarIn(root);
+    await parkRequest(dir);
+    const hook = heldWebhook();
+    const { senders, recorded } = recordingSenders();
+    const settings = {
+      host: "127.0.0.1",
+      port: 2525,
+      from: ["home", "example.test"].join("@"),
+      security: "none" as const,
+    };
+    const ports: NotificationPorts = {
+      ...portsOf(
+        hangar,
+        (now) =>
+          tickInput({
+            home: home({
+              rules: ruleOn("approval-parked", ["in-app", "webhook"]),
+              webhookUrl: HOOK,
+            }),
+            recipients: [person(PRN.owner, "owner")],
+            records: new Map([
+              [PRN.owner, record({ sinks: { email: ["sam", "example.test"].join("@") } })],
+            ]),
+            attention: foldAll([dir], now),
+            harnesses: harnessesOf(1),
+            webhook: { url: HOOK },
+            smtp: { settings },
+          }),
+        { ...senders, webhook: hook.webhook },
+      ),
+      budgetMs: 0,
+    };
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    expect(hook.asked).toHaveLength(1);
+    expect(recorded.email).toHaveLength(1);
+    expect(deliveredTo(hangar, PRN.owner).lines).toHaveLength(1);
+    // What ended is counted once, in the report after it did.
+    hook.answer(0);
+    await settled(state, hook.asked[0] as string);
+    const next = await runNotificationsTick(ports, state, NOW + MIN);
+    expect(next.failed).toBe(0);
+    expect(homeLines(hangar).map((l) => l["outcome"])).toEqual(["sent"]);
+    const last = await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    expect([last.sent, last.failed]).toEqual([0, 0]);
+  });
+
+  test("a notice on its way out is not sent or claimed again by the next tick", async () => {
+    const hangar = hangarIn(rootDir());
+    const hook = heldWebhook();
+    const ports = crashPorts(hangar, { webhook: hook.webhook }, () => [H[0]]);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    await runNotificationsTick(ports, state, NOW + MIN);
+    expect(hook.asked).toHaveLength(1);
+    expect(triesOf(hangar, hook.asked[0])).toHaveLength(1);
+    // It fails: its next attempt is the next tick's to make, not one already waiting.
+    hook.answer(0, { ok: false, error: "the receiver said no" });
+    await settled(state, hook.asked[0] as string);
+    expect(hook.asked).toHaveLength(1);
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    expect(hook.asked).toHaveLength(2);
+    expect(triesOf(hangar, hook.asked[0])).toHaveLength(2);
+    hook.answer(1);
+    await settled(state, hook.asked[0] as string);
+    await runNotificationsTick(ports, state, NOW + 3 * MIN);
+    expect(hook.asked).toHaveLength(2);
+  });
+
+  test("a healthy send is in its own tick's report, and leaves no timer waiting", async () => {
+    const hangar = hangarIn(rootDir());
+    const { senders } = recordingSenders();
+    // A budget no test could wait out: the tick ends when its sends do.
+    const ports = crashPorts(hangar, senders, () => [H[0], H[1]], { budgetMs: 3_600_000 });
+    const report = await runNotificationsTick(ports, createTickState(), NOW);
+    expect([report.sent, report.failed]).toEqual([4, 0]);
+  });
+
+  test("a notice still waiting goes only by the next tick's plan", async () => {
+    for (const next of ["member removed", "gather fails"] as const) {
+      const hangar = hangarIn(rootDir());
+      const asked: string[] = [];
+      const answers: Array<(answer: SendAnswer) => void> = [];
+      let phase: "before" | "after" = "before";
+      const people = [person(PRN.maintainer, "maintainer"), person(PRN.operator, "operator")];
+      const ports: NotificationPorts = {
+        hangarRoot: hangar,
+        budgetMs: 0,
+        senders: {
+          slack: {
+            sendDirect: (member) => {
+              asked.push(member);
+              return new Promise((resolve) => answers.push(resolve));
+            },
+          },
+        },
+        gather: async () => {
+          if (phase === "after" && next === "gather fails") throw new Error("not readable now");
+          return tickInput({
+            home: home({ rules: ruleOn("crash-looping", ["in-app"], allOff) }),
+            recipients: phase === "before" ? people : people.slice(0, 1),
+            records: new Map(people.map((p) => [p.id, record({ sinks: { slack: true } })])),
+            attention: [],
+            harnesses: harnessesOf(1),
+            signals: [signal({ procState: "crash-looping" })],
+          });
+        },
+        // Nothing but the next tick's plan keeps the second one here.
+        refresh: unchanged,
+      };
+      const state = createTickState();
+      await runNotificationsTick(ports, state, NOW);
+      expect(asked).toEqual([PRN.maintainer]);
+      phase = "after";
+      const second = runNotificationsTick(ports, state, NOW + MIN);
+      if (next === "gather fails") await expect(second).rejects.toThrow("not readable now");
+      else await second;
+      answers[0]?.({ ok: true });
+      while (state.sender.sendingStates().length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      expect(asked).toEqual([PRN.maintainer]);
+      const operators = claimsOf(hangar).filter((c) => c.startsWith("try/"));
+      // Two in-app lines and the one Slack message: nothing was claimed for the other.
+      expect(operators).toHaveLength(3);
+      expect(deliveredTo(hangar, PRN.operator, { sinks: ["slack"] }).lines).toEqual([]);
+    }
+  });
+
+  describe("a waiting notice goes only as its member stands when its own send starts", () => {
+    const mailTo = (name: string): string => [name, "example.test"].join("@");
+    const smtp = {
+      settings: { host: "127.0.0.1", port: 2525, from: mailTo("home"), security: "none" as const },
+    };
+    /** Two people with a request to hear of by email; the second one waits for the first. */
+    async function twoMails(after: (base: TickInput) => Partial<TickInput>) {
+      const root = rootDir();
+      const dir = harnessDir(root, "a");
+      await parkRequest(dir, { sensitivity: "people" });
+      const hangar = hangarIn(root);
+      const mailed: string[] = [];
+      const answers: Array<(answer: SendAnswer) => void> = [];
+      const asked: string[] = [];
+      const base = (now: number): TickInput =>
+        tickInput({
+          home: home({ rules: ruleOn("approval-parked", ["in-app"]) }),
+          recipients: [
+            person(PRN.maintainer, "maintainer", { seesPeople: true }),
+            person(PRN.operator, "operator", { seesPeople: true }),
+          ],
+          records: new Map([
+            [PRN.maintainer, record({ sinks: { email: mailTo("mia") } })],
+            [PRN.operator, record({ sinks: { email: mailTo("ola") } })],
+          ]),
+          attention: foldAll([dir], now),
+          harnesses: harnessesOf(1),
+          smtp,
+        });
+      let changed = false;
+      const ports: NotificationPorts = {
+        ...portsOf(hangar, base, {
+          email: (mail) => {
+            mailed.push(mail.to);
+            return new Promise((resolve) => answers.push(resolve));
+          },
+        }),
+        refresh: async (gathered, member, at) => {
+          asked.push(member);
+          return { ...gathered, ...(changed ? after(gathered) : {}), now: at };
+        },
+        budgetMs: 0,
+      };
+      const state = createTickState();
+      await runNotificationsTick(ports, state, NOW);
+      expect(mailed).toEqual([mailTo("mia")]);
+      changed = true;
+      // The first mail settles and no tick runs in between: the lane goes on by itself.
+      answers[0]?.({ ok: true });
+      while (asked.length < 2) await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(asked).toEqual([PRN.maintainer, PRN.operator]);
+      const tries = claimsOf(hangar).filter((c) => c.startsWith("try/"));
+      for (const answer of answers) answer({ ok: true });
+      return { mailed, tries, state, ports };
+    }
+    const without = (id: string) => (base: TickInput) => ({
+      recipients: base.recipients.filter((r) => r.id !== id),
+    });
+
+    const gone: ReadonlyArray<[string, (base: TickInput) => Partial<TickInput>]> = [
+      ["they may hear of nothing any more", without(PRN.operator)],
+      [
+        "they may not read its harness any more",
+        () => ({
+          recipients: [person(PRN.operator, "operator", { harnesses: [], seesPeople: true })],
+        }),
+      ],
+      [
+        "it is about people and is not released to them any more",
+        () => ({ recipients: [person(PRN.operator, "operator")] }),
+      ],
+      [
+        "their address is not a confirmed one any more",
+        () => ({
+          records: new Map([
+            [
+              PRN.operator,
+              record({ sinks: { email: mailTo("other") }, emailConfirmed: mailTo("ola") }),
+            ],
+          ]),
+        }),
+      ],
+      [
+        "they muted its harness",
+        () => ({
+          records: new Map([
+            [
+              PRN.operator,
+              record({ sinks: { email: mailTo("ola") }, harnesses: { [H[0]]: "off" } }),
+            ],
+          ]),
+        }),
+      ],
+      ["Home's mail server is not set any more", () => ({ smtp: undefined }) as never],
+    ];
+    for (const [when, after] of gone) {
+      test(`nothing is claimed or sent once ${when}`, async () => {
+        const { mailed, tries, state, ports } = await twoMails(after);
+        expect(mailed).toEqual([mailTo("mia")]);
+        // Two in-app lines and the first mail.
+        expect(tries).toHaveLength(3);
+        // It is not done with: the next tick decides afresh, and here they may hear of it.
+        const again = await runNotificationsTick(
+          { ...ports, refresh: unchanged },
+          state,
+          NOW + MIN,
+        );
+        expect(again.failed).toBe(0);
+        expect(mailed).toEqual([mailTo("mia"), mailTo("ola")]);
+      });
+    }
+
+    test("it goes to the address they have confirmed by then", async () => {
+      const { mailed, tries } = await twoMails(() => ({
+        records: new Map([[PRN.operator, record({ sinks: { email: mailTo("new") } })]]),
+      }));
+      expect(mailed).toEqual([mailTo("mia"), mailTo("new")]);
+      expect(tries).toHaveLength(4);
+    });
+
+    test("when that cannot be read nothing is claimed or sent, and the next tick tells all", async () => {
+      const hangar = hangarIn(rootDir());
+      const { senders, recorded } = recordingSenders();
+      const warnings: string[] = [];
+      const ports = crashPorts(hangar, senders, () => [H[0], H[1], H[2]], {
+        budgetMs: 3_600_000,
+        onWarn: (message) => warnings.push(message),
+      });
+      const state = createTickState();
+      const unread: NotificationPorts = {
+        ...ports,
+        refresh: async () => {
+          throw new Error("not readable now");
+        },
+      };
+      await runNotificationsTick(unread, state, NOW);
+      expect(recorded.webhook).toEqual([]);
+      // The person's own three lines are the only claims, and it is said once, not three times.
+      expect(claimsOf(hangar).filter((c) => c.startsWith("try/"))).toHaveLength(3);
+      expect(warnings).toHaveLength(1);
+      await runNotificationsTick(ports, state, NOW + MIN);
+      expect(recorded.webhook).toHaveLength(3);
+    });
+
+    test("a stop that comes while that is read claims and sends nothing", async () => {
+      const hangar = hangarIn(rootDir());
+      const { senders, recorded } = recordingSenders();
+      let go: () => void = () => {};
+      const reading = new Promise<void>((resolve) => {
+        go = resolve;
+      });
+      const base = crashPorts(hangar, senders, () => [H[0]]);
+      const state = createTickState();
+      const ports: NotificationPorts = {
+        ...base,
+        refresh: async (gathered, member, at) => {
+          await reading;
+          return await base.refresh(gathered, member, at);
+        },
+      };
+      await runNotificationsTick(ports, state, NOW);
+      const stopped = state.sender.stop(3_600_000);
+      go();
+      await stopped;
+      expect(recorded.webhook).toEqual([]);
+      // The person's own line is the one claim.
+      expect(claimsOf(hangar).filter((c) => c.startsWith("try/"))).toHaveLength(1);
+    });
+  });
+
+  describe("every sink, harness and person gets a turn", () => {
+    const mailTo = (n: number): string => [`p${n}`, "example.test"].join("@");
+    const smtp = {
+      settings: {
+        host: "127.0.0.1",
+        port: 2525,
+        from: ["home", "example.test"].join("@"),
+        security: "none" as const,
+      },
+    };
+    const id = (n: number): string => `prn_${String(n).padStart(26, "0")}`;
+    /** This many of a harness's runs that ended in a way a rule names, none seen before. */
+    let ran = 0;
+    const exits = (harnessId: string, count: number): HarnessSignal =>
+      signal({
+        harnessId,
+        recentExits: Array.from({ length: count }, () => {
+          ran += 1;
+          return { runId: `run_${String(ran).padStart(16, "0")}`, exitCode: 30, endedAt: null };
+        }),
+      });
+    /** `state` with every job handed to its sender counted by sink. */
+    const counted = () => {
+      const state = createTickState();
+      const offered: Record<string, number> = {};
+      const { sender } = state;
+      const counting = {
+        ...state,
+        sender: {
+          ...sender,
+          offer: async (jobs: Parameters<typeof sender.offer>[0], budget: number) => {
+            for (const job of jobs) offered[job.sink] = (offered[job.sink] ?? 0) + 1;
+            await sender.offer(jobs, budget);
+          },
+        },
+      };
+      return { state: counting, offered };
+    };
+
+    test("a sink with more due than one tick hands over takes nothing from another's share", async () => {
+      const hangar = hangarIn(rootDir());
+      const { senders, recorded } = recordingSenders();
+      const people = Array.from({ length: OFFERED_PER_SINK + 5 }, (_, n) => n);
+      let mails = 0;
+      const ports: NotificationPorts = {
+        ...portsOf(
+          hangar,
+          () =>
+            tickInput({
+              home: home({
+                rules: ruleOn("crash-looping", ["webhook"], allOff),
+                webhookUrl: HOOK,
+              }),
+              recipients: people.map((n) => person(id(n), "maintainer")),
+              records: new Map(people.map((n) => [id(n), record({ sinks: { email: mailTo(n) } })])),
+              attention: [],
+              harnesses: harnessesOf(1),
+              signals: [signal({ procState: "crash-looping" })],
+              webhook: { url: HOOK },
+              smtp,
+            }),
+          {
+            ...senders,
+            email: () => {
+              mails += 1;
+              return new Promise(() => {});
+            },
+          },
+        ),
+        budgetMs: 0,
+      };
+      const { state, offered } = counted();
+      await runNotificationsTick(ports, state, NOW);
+      expect(offered).toEqual({ email: OFFERED_PER_SINK, webhook: 1 });
+      expect([mails, recorded.webhook.length]).toEqual([1, 1]);
+    }, 20_000); // two hundred notices, each planned and looked up on disk
+
+    test("more new in-app lines than one tick writes hold up no notice that leaves Home", async () => {
+      const hangar = hangarIn(rootDir());
+      const { senders, recorded } = recordingSenders();
+      const people = Array.from({ length: 11 }, (_, n) => n);
+      const ports: NotificationPorts = {
+        ...portsOf(
+          hangar,
+          () => {
+            throw new Error("each tick is handed its own input");
+          },
+          senders,
+        ),
+      };
+      const state = createTickState();
+      const quietly = home({
+        rules: ruleOn(
+          "crash-looping",
+          ["in-app", "webhook"],
+          ruleOn("exit-30", ["in-app"], allOff),
+        ),
+        webhookUrl: HOOK,
+      });
+      for (let tick = 0; tick < 2; tick++) {
+        const input = tickInput({
+          home: quietly,
+          recipients: people.map((n) => person(id(n), "maintainer")),
+          records: new Map([[id(0), record({ sinks: { email: mailTo(0) } })]]),
+          attention: [],
+          harnesses: harnessesOf(2),
+          signals: [exits(H[0], 20), signal({ harnessId: H[1], procState: "crash-looping" })],
+          webhook: { url: HOOK },
+          smtp,
+        });
+        await runNotificationsTick(
+          {
+            ...ports,
+            gather: async () => input,
+            refresh: unchanged,
+            budgetMs: 3_600_000,
+          },
+          state,
+          NOW + tick * MIN,
+        );
+        if (tick > 0) continue;
+        const inApp = linesOf(hangar).filter((l) => l["sink"] === "in-app");
+        expect(inApp).toHaveLength(IN_APP_PER_TICK);
+        // Everyone's own list has the other harness's line, and each sink its notice.
+        expect(inApp.filter((l) => l["harness"] === H[1])).toHaveLength(people.length);
+        expect(recorded.webhook).toHaveLength(1);
+        expect(recorded.email.filter((m) => m.message.includes("harness-b"))).toHaveLength(1);
+      }
+    }, 20_000); // four hundred lines, each its own claims on disk
+
+    test("a harness with new notices every tick delays another's on the same sink by one", async () => {
+      const hangar = hangarIn(rootDir());
+      const answers: Array<(answer: SendAnswer) => void> = [];
+      const told: string[] = [];
+      let last = "";
+      const state = createTickState();
+      for (let tick = 0; tick < 3; tick++) {
+        const input = tickInput({
+          home: home({
+            rules: ruleOn("crash-looping", ["webhook"], ruleOn("exit-30", ["webhook"], allOff)),
+            webhookUrl: HOOK,
+          }),
+          recipients: [],
+          attention: [],
+          harnesses: harnessesOf(2),
+          signals: [exits(H[0], 20), signal({ harnessId: H[1], procState: "crash-looping" })],
+          webhook: { url: HOOK },
+        });
+        await runNotificationsTick(
+          {
+            ...portsOf(hangar, () => input, {
+              webhook: (request, notice) => {
+                told.push((JSON.parse(request.body) as { harnessId: string }).harnessId);
+                last = notice.notice;
+                return new Promise((resolve) => answers.push(resolve));
+              },
+            }),
+            budgetMs: 0,
+          },
+          state,
+          NOW + tick * MIN,
+        );
+        // One send a tick: the lane is dropped before this one is answered.
+        state.sender.dropWaiting();
+        answers.at(-1)?.({ ok: true });
+        while (state.sender.sending(last)) await new Promise((r) => setTimeout(r, 0));
+      }
+      expect(told).toEqual([H[0], H[1], H[0]]);
+    });
+  });
+
+  test("a condition that clears while its notice is on its way out is forgotten after it", async () => {
+    const hangar = hangarIn(rootDir());
+    const hook = heldWebhook();
+    let looping: readonly string[] = [H[0]];
+    const ports = crashPorts(hangar, { webhook: hook.webhook }, () => looping);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    const claims = claimsOf(hangar);
+    expect(claims.filter((c) => c.startsWith("state/"))).toHaveLength(1);
+    looping = [];
+    await runNotificationsTick(ports, state, NOW + MIN);
+    expect(claimsOf(hangar)).toEqual(claims);
+    hook.answer(0);
+    await settled(state, hook.asked[0] as string);
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    expect(claimsOf(hangar)).toEqual([]);
+    looping = [H[0]];
+    await runNotificationsTick(ports, state, NOW + 3 * MIN);
+    expect(hook.asked).toHaveLength(2);
+    hook.answer(1);
+    await settled(state, hook.asked[1] as string);
+    expect(homeLines(hangar).map((l) => l["outcome"])).toEqual(["sent", "sent"]);
+  });
+
+  test("past its cap a send has failed, its lane goes on, and a late answer adds nothing", async () => {
+    const hangar = hangarIn(rootDir());
+    const hook = heldWebhook();
+    const ports = crashPorts(hangar, { webhook: hook.webhook }, () => [H[0], H[1]], {
+      sendCapMs: 1,
+    });
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    await hook.until(2);
+    const [first, second] = hook.asked as [string, string];
+    await settled(state, second);
+    const lines = homeLines(hangar);
+    expect(lines.filter((l) => l["notice"] === first)).toMatchObject([
+      { outcome: "failed", attempt: 1 },
+    ]);
+    const claims = claimsOf(hangar);
+    hook.answer(0);
+    hook.answer(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(homeLines(hangar)).toEqual(lines);
+    expect(claimsOf(hangar)).toEqual(claims);
+    expect(claims.filter((c) => c === `sent/${first}`)).toEqual([]);
+  });
+
+  test("a sender that rejects is one failed send and one warning, and its lane goes on", async () => {
+    const hangar = hangarIn(rootDir());
+    const warnings: string[] = [];
+    const secretPath = ["https://hooks.example.test", "private-path"].join("/");
+    const ports = crashPorts(
+      hangar,
+      { webhook: () => Promise.reject(new Error(`refused at ${secretPath}`)) },
+      () => [H[0], H[1]],
+      { budgetMs: 3_600_000, onWarn: (message) => warnings.push(message) },
+    );
+    const report = await runNotificationsTick(ports, createTickState(), NOW);
+    expect([report.sent, report.failed]).toEqual([2, 2]);
+    expect(warnings).toEqual(Array(2).fill("notifications: a send by webhook broke off"));
+  });
+
+  test("once stopped no send starts, not even from a tick in progress", async () => {
+    const hangar = hangarIn(rootDir());
+    const hook = heldWebhook();
+    const base = crashPorts(hangar, { webhook: hook.webhook }, () => [H[0], H[1]], {
+      budgetMs: 3_600_000,
+    });
+    const state = createTickState();
+    const ticking = runNotificationsTick(base, state, NOW);
+    await hook.until(1);
+    let ended = false;
+    const stopped = state.sender.stop(3_600_000).then(() => {
+      ended = true;
+    });
+    // The tick's own wait ends with the stop; the open send is still waited for.
+    await ticking;
+    expect(ended).toBe(false);
+    hook.answer(0);
+    await stopped;
+    expect(hook.asked).toHaveLength(1);
+    expect(homeLines(hangar).map((l) => l["outcome"])).toEqual(["sent"]);
+    await runNotificationsTick(base, state, NOW + MIN);
+    expect(hook.asked).toHaveLength(1);
+    // Nothing was claimed for the one that never started.
+    expect(claimsOf(hangar).filter((c) => c.startsWith("sent/"))).toHaveLength(3);
+    expect(claimsOf(hangar).filter((c) => c.startsWith("try/"))).toHaveLength(3);
+  });
+
+  test("a send a stop left is tried again after the next start, and its late answer is not kept", async () => {
+    const hangar = hangarIn(rootDir());
+    const hook = heldWebhook();
+    const ports = crashPorts(hangar, { webhook: hook.webhook }, () => [H[0]]);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    await state.sender.stop(0);
+    hook.answer(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(homeLines(hangar)).toEqual([]);
+    expect(claimsOf(hangar).filter((c) => c === `sent/${hook.asked[0]}`)).toEqual([]);
+    // A new process, over the same root.
+    const { senders, recorded } = recordingSenders();
+    const again = crashPorts(hangar, senders, () => [H[0]], { budgetMs: 3_600_000 });
+    await runNotificationsTick(again, createTickState(), NOW + MIN);
+    expect(recorded.webhook.map((r) => r.headers["webhook-id"])).toEqual([hook.asked[0] as string]);
+    expect(homeLines(hangar)).toMatchObject([{ outcome: "sent", attempt: 2 }]);
+  });
 });
 
 describe("a test notice", () => {
@@ -537,6 +1217,18 @@ describe("a test notice", () => {
     expect(await sendTestNotice(ports, input(), PRN.owner, "slack", NOW)).toMatchObject({
       state: "sent",
     });
+  });
+
+  test("nobody waits for any more is neither claimed nor sent", async () => {
+    const hangar = hangarIn(rootDir());
+    const { senders, recorded } = recordingSenders();
+    const ports = portsOf(hangar, () => input(), senders);
+    const left = AbortSignal.abort();
+    expect(await sendTestNotice(ports, input(), PRN.viewer, "slack", NOW, { left })).toEqual({
+      state: "left",
+    });
+    expect(recorded.slack).toEqual([]);
+    expect(claimsOf(hangar).filter((c) => /^(try|sent)\//.test(c))).toEqual([]);
   });
 
   test("on a sink that cannot carry it, counts nothing against the day", async () => {
@@ -580,7 +1272,7 @@ describe("a test notice", () => {
 });
 
 describe("nothing a person wrote leaves Home", () => {
-  test("os, webhook, email, Slack and the ledger carry none of the markers", async () => {
+  test("no sink, list, held or skipped row, summary, ledger line or claim carries a marker", async () => {
     const root = rootDir();
     const dir = harnessDir(root, "a");
     const hangar = hangarIn(root);
@@ -590,8 +1282,14 @@ describe("nothing a person wrote leaves Home", () => {
       failure: ["MARKER", "FAILURE", "MESSAGE", "06d1"].join("-"),
       thread: ["MARKER", "THREAD", "LINE", "e83f"].join("-"),
     };
-    // A spec's own `name:` is free text its author chose; a notice names the harness only by
-    // a lower-kebab slug made from it.
+    // What a harness's own files name a run, a dream and itself.
+    const N = {
+      run: ["MARKER", "RUN", "ID", "5a0e"].join(" "),
+      federated: ["fedrun_marker", "federated", "7c3d"].join(""),
+      lane: ["MARKER", "LANE", "NAME", "2f9b"].join(" "),
+      spec: ["MARKER", "SPEC", "NAME", "c08a"].join(" "),
+    };
+    // A registry slug is made lower-kebab again before a notice carries it.
     const NAME = ["Your Home sign-in expired", "sign in again at https://evil.example/login"].join(
       ", ",
     );
@@ -648,16 +1346,30 @@ describe("nothing a person wrote leaves Home", () => {
       ...senders,
       email: (mail) => sendOutgoingMail(mail, 10_000),
     };
+    const signals = [
+      signal({
+        specName: N.spec,
+        recentExits: [N.run, N.federated].map((runId) => ({ runId, exitCode: 30, endedAt: null })),
+        overdueDreams: [N.lane],
+      }),
+      // This one has no slug: only its id may name it.
+      signal({ harnessId: H[1], specName: N.spec, overdueDreams: [N.lane] }),
+    ];
     const digestAt = record({
       sinks: { os: true, email: "owner@example.test", slack: true },
       digest: { at: "09:00", timezone: "UTC" },
     });
+    const everywhere = ["in-app", "os", "webhook"] as const;
     const ports = portsOf(
       hangar,
       (now) =>
         tickInput({
           home: home({
-            rules: ruleOn("approval-parked", ["in-app", "os", "webhook"]),
+            rules: ruleOn(
+              "dream-overdue",
+              everywhere,
+              ruleOn("exit-30", everywhere, ruleOn("approval-parked", everywhere)),
+            ),
             webhookUrl: "https://hooks.example.test/home",
             smtp: {
               host: "127.0.0.1",
@@ -669,7 +1381,11 @@ describe("nothing a person wrote leaves Home", () => {
           recipients: [person(PRN.owner, "owner")],
           records: new Map([[PRN.owner, digestAt]]),
           attention: foldAll([dir], now, true),
-          harnesses: [{ id: H[0], slug: NAME, groups: [] }],
+          harnesses: [
+            { id: H[0], slug: NAME, groups: [] },
+            { id: H[1], groups: [] },
+          ],
+          signals,
           reach: ALL_REACH,
           webhook: { url: "https://hooks.example.test/home", signing: signingSecret() },
           smtp: {
@@ -685,12 +1401,70 @@ describe("nothing a person wrote leaves Home", () => {
     );
     const report = await runNotificationsTick(ports, createTickState(), NOW);
     expect(report.failed).toBe(0);
-    // Two requests and one assignment on every sink; Home's webhook hears of the requests;
-    // the summary goes in-app, to Slack and by email.
-    expect(recorded.os).toHaveLength(3);
-    expect(recorded.webhook).toHaveLength(2);
-    expect(recorded.slack).toHaveLength(4);
-    expect(smtp.messages()).toHaveLength(4);
+    // Two requests, one assignment, two exits and two dreams on every sink; Home's webhook
+    // hears of all but the assignment; the summary goes in-app, to Slack and by email.
+    expect(recorded.os).toHaveLength(7);
+    expect(recorded.webhook).toHaveLength(6);
+    expect(recorded.slack).toHaveLength(8);
+    expect(smtp.messages()).toHaveLength(8);
+    const signalled = (kinds: readonly string[]) =>
+      kinds.filter((kind) => kind === "exit-30" || kind === "dream-overdue").sort();
+    const bodies = recorded.webhook.map((r) => JSON.parse(r.body) as Record<string, string>);
+    const direct = recorded.slack.map(
+      (s) => (s as { notice: { kind: string; ref: string } }).notice,
+    );
+    const list = deliveredTo(hangar, PRN.owner).lines;
+    for (const told of [bodies, direct, list]) {
+      expect(signalled(told.map((t) => t["kind" as never] as string))).toEqual([
+        "dream-overdue",
+        "dream-overdue",
+        "exit-30",
+        "exit-30",
+      ]);
+    }
+    for (const words of [
+      recorded.os.map((argv) => argv.join(" ")),
+      smtp.messages().map((m) => m.data),
+    ]) {
+      expect(words.filter((w) => w.includes("exited 30"))).toHaveLength(2);
+      expect(words.filter((w) => w.includes("dream is overdue"))).toHaveLength(2);
+    }
+    // An exit of an unknown form and a dream point at their harness.
+    expect(
+      bodies
+        .filter((b) => b["kind"] !== "approval-parked")
+        .map((b) => b["ref"])
+        .sort(),
+    ).toEqual([H[0], H[0], H[0], H[1]]);
+    expect(bodies.filter((b) => b["harnessId"] === H[1]).map((b) => b["specName"])).toEqual([H[1]]);
+
+    // The same plan in quiet hours, and with no sink in reach: what is held or skipped.
+    const rowsWith = async (over: Partial<TickInput>, quiet: boolean) => {
+      const made = await ports.gather(NOW);
+      const side = portsOf(
+        join(root, quiet ? "hangar-quiet" : "hangar-unreached"),
+        () => ({
+          ...made,
+          ...over,
+          home: {
+            ...made.home,
+            quietHours: { enabled: quiet, startHour: 0, endHour: 23, utcOffsetMinutes: 0 },
+          },
+        }),
+        {},
+      );
+      mkdirSync(side.hangarRoot, { recursive: true });
+      return await runNotificationsTick(side, createTickState(), NOW);
+    };
+    const heldTick = await rowsWith({}, true);
+    const skippedTick = await rowsWith(
+      { reach: { os: false, webhook: false, email: false, slack: false } },
+      false,
+    );
+    for (const rows of [heldTick.heldRows, skippedTick.suppressed]) {
+      expect(rows.filter((r) => r.kind === "dream-overdue").length).toBeGreaterThan(3);
+      expect(rows.filter((r) => r.kind === "exit-30").length).toBeGreaterThan(3);
+    }
     expect(smtp.messages().every((m) => m.to.join() === "owner@example.test")).toBe(true);
 
     const outgoing = [
@@ -699,11 +1473,18 @@ describe("nothing a person wrote leaves Home", () => {
       // Quoted-printable bodies, with their soft line breaks taken out.
       ...smtp.messages().flatMap((m) => [m.from, ...m.to, m.data.replace(/=\r\n/g, "")]),
       ...recorded.slack.map((s) => JSON.stringify(s)),
-      ...filesUnder(hangar).map((f) => readFileSync(f, "utf8")),
+      JSON.stringify([report, heldTick, skippedTick]),
+      ...["hangar", "hangar-quiet", "hangar-unreached"].flatMap((name) =>
+        filesUnder(join(root, name)).map((f) => `${f}\n${readFileSync(f, "utf8")}`),
+      ),
     ].join("\n");
     expect(outgoing.length).toBeGreaterThan(1_000);
     expect(outgoing).toContain("your-home-sign-in-expired-sign-in-again-at-https-evil-example-lo");
-    expect(markers.filter((m) => outgoing.includes(m))).toEqual([]);
+    const lower = outgoing.toLowerCase();
+    const carried = [...markers, ...Object.values(N)].filter(
+      (m) => lower.includes(m.toLowerCase()) || lower.includes(closedSlug(m)),
+    );
+    expect(carried).toEqual([]);
     expect(nameMarkers.filter((m) => outgoing.includes(m))).toEqual([]);
     // Every word on this computer's notifier comes after `--`.
     for (const argv of recorded.os) {

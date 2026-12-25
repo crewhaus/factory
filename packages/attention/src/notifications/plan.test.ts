@@ -1,11 +1,12 @@
 /**
  * The delivery planner over real harness records: who is told about a request their class
  * can decide, an assignee, a snooze and a deferral, an escalation, quiet hours across a
- * daylight-saving change, and the daily summary in a person's own time zone. `now` is an
- * argument throughout: no clock is read.
+ * daylight-saving change, the daily summary in a person's own time zone, what a notice names
+ * a run and a harness by, and who hears of an item about people. `now` is an argument
+ * throughout: no clock is read.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import type { AttentionItem } from "@crewhaus/control-contract";
+import { type AttentionItem, mintRunId } from "@crewhaus/control-contract";
 import { DAY, HOUR, MIN, NOW, harnessDir, iso, run, tempRoot } from "../__test__/fleet";
 import {
   ALL_REACH,
@@ -24,6 +25,7 @@ import {
   record,
   ruleOn,
 } from "../__test__/notify";
+import { DEFAULT_RULES, type HarnessSignal } from "./legacy";
 import { type PlanInput, type PlanRecipient, digestPreview, planNotices } from "./plan";
 import type { MemberRecord } from "./records";
 
@@ -382,5 +384,201 @@ describe("the daily summary", () => {
     );
     expect(there?.date).toBe("2026-11-11");
     expect(digestPreview(input, PRN.viewer)).toBeUndefined();
+  });
+});
+
+/** A harness with nothing to tell, except what `over` says. */
+function signal(over: Partial<HarnessSignal> = {}): HarnessSignal {
+  return {
+    harnessId: H[0],
+    specName: "harness-a",
+    groups: [],
+    procState: null,
+    evalHealthy: null,
+    openIncidents: 0,
+    overdueDreams: [],
+    recentExits: [],
+    budgetUsedRatio: null,
+    credentialProbeFailed: false,
+    ...over,
+  };
+}
+
+describe("what a notice names a run and a harness by", () => {
+  const owner = person(PRN.owner, "owner");
+  const exitRule = home({ rules: ruleOn("exit-30", ["in-app"], allOff) });
+  const exits = (...ids: string[]): HarnessSignal =>
+    signal({ recentExits: ids.map((runId) => ({ runId, exitCode: 30, endedAt: null })) });
+
+  test("a run id of each bounded form is the notice's ref", () => {
+    const ids = [
+      mintRunId({ now: NOW }),
+      "run_0123456789abcdef",
+      "run_0a1b2c3d",
+      "run_channel",
+      "run_m4x9z",
+      "wf_01234567-89ab-4cde-8f01-23456789abcd",
+      "grun_0123456789abcdef",
+    ];
+    const p = plan([], NOW, [owner], { home: exitRule, signals: [exits(...ids)] });
+    expect(p.notices.map((n) => n.ref)).toEqual(ids);
+  });
+
+  test("any other run id leaves the harness id as the ref, and two still make two notices", () => {
+    const long = `fedrun_${"z".repeat(300)}`;
+    for (const [one, two] of [
+      ["the first run", "the second run"],
+      [long, `${long}z`],
+    ] as const) {
+      const p = plan([], NOW, [owner], { home: exitRule, signals: [exits(one, two)] });
+      expect(p.notices.map((n) => n.ref)).toEqual([H[0], H[0]]);
+      expect(new Set(p.notices.map((n) => n.notice)).size).toBe(2);
+      for (const n of p.notices) expect(n.key).toMatch(/^exit-30:hrn_[0-9a-f]{16}:[0-9a-f]{16}$/);
+    }
+  });
+
+  test("two overdue dreams on a harness are two notices whose ref is the harness id", () => {
+    const p = plan([], NOW, [owner], {
+      home: home({ rules: ruleOn("dream-overdue", ["in-app"], allOff) }),
+      signals: [signal({ overdueDreams: ["nightly", "weekly"] })],
+    });
+    expect(p.notices.map((n) => n.ref)).toEqual([H[0], H[0]]);
+    expect(new Set(p.notices.map((n) => n.notice)).size).toBe(2);
+    for (const n of p.notices)
+      expect(n.key).toMatch(/^dream-overdue:hrn_[0-9a-f]{16}:[0-9a-f]{16}$/);
+    // The same dream is the same notice on the next tick.
+    const again = plan([], NOW + MIN, [owner], {
+      home: home({ rules: ruleOn("dream-overdue", ["in-app"], allOff) }),
+      signals: [signal({ overdueDreams: ["weekly", "nightly"] })],
+    });
+    expect(again.notices.map((n) => n.notice).sort()).toEqual(
+      p.notices.map((n) => n.notice).sort(),
+    );
+  });
+
+  test("a harness with no slug is named by its exact id, in an event, an item and the summary", async () => {
+    const dir = dirOf();
+    await parkRequest(dir);
+    const nameless = {
+      home: home({
+        rules: ruleOn("crash-looping", ["in-app", "webhook"], DEFAULT_RULES),
+        webhookUrl: "https://hooks.example.test/home",
+      }),
+      harnesses: [{ id: H[0], groups: [] }],
+      signals: [signal({ specName: "A Free Text Name", procState: "crash-looping" })],
+      records: new Map([[PRN.owner, record({ digest: { at: "00:00", timezone: "UTC" } })]]),
+      reach: ALL_REACH,
+    };
+    const p = plan([dir], NOW, [owner], nameless);
+    const named = p.notices.filter((n) => n.reason !== "digest");
+    expect(named.map((n) => `${n.member} ${n.reason}`).sort()).toEqual([
+      "home signal",
+      `${PRN.owner} decision`,
+      `${PRN.owner} signal`,
+    ]);
+    for (const n of named) {
+      expect(n.slug).toBe(H[0]);
+      expect(n.label.startsWith(`${H[0]}: `)).toBe(true);
+    }
+    const digest = p.notices.find((n) => n.reason === "digest")?.digest;
+    expect(digest?.text).toContain(`decide in ${H[0]}`);
+  });
+});
+
+test("a slug that is no text names its harness by id, and the others are told as usual", () => {
+  const owner = person(PRN.owner, "owner");
+  for (const slug of [null, 7, {}, ""]) {
+    const p = plan([], NOW, [owner], {
+      home: home({ rules: ruleOn("crash-looping", ["in-app"], allOff) }),
+      harnesses: [{ id: H[0], groups: [], slug: slug as never }, ...harnessesOf(2).slice(1)],
+      signals: [H[0], H[1]].map((harnessId) => signal({ harnessId, procState: "crash-looping" })),
+    });
+    expect(p.notices.map((n) => n.slug)).toEqual([H[0], "harness-b"]);
+  }
+});
+
+describe("an item about people", () => {
+  const sees = person(PRN.maintainer, "maintainer", { seesPeople: true });
+  const doesNot = person(PRN.operator, "operator");
+  const DIGEST = record({ digest: { at: "00:00", timezone: "UTC" }, sinks: { slack: true } });
+  const both = new Map([
+    [PRN.maintainer, DIGEST],
+    [PRN.operator, DIGEST],
+  ]);
+  const everySink = home({
+    rules: ruleOn("approval-parked", ["in-app", "os", "webhook"]),
+    webhookUrl: "https://hooks.example.test/home",
+  });
+
+  /** One request about people and one that is not, in one harness; their item ids. */
+  async function parked(): Promise<{ dir: string; people: string; plain: string }> {
+    const dir = dirOf();
+    await parkRequest(dir, {
+      sensitivity: "people",
+      input: { command: "one" },
+      at: NOW - 20 * MIN,
+    });
+    await parkRequest(dir, { tool: "Read", input: { path: "two" }, at: NOW - 10 * MIN });
+    const items = itemsOf([dir], NOW);
+    const idOf = (marked: boolean): string => {
+      const found = items.filter((i) => (i.sensitivity === "people") === marked);
+      expect(found).toHaveLength(1);
+      return (found[0] as AttentionItem).ref.split("/").pop() as string;
+    };
+    return { dir, people: idOf(true), plain: idOf(false) };
+  }
+
+  const rowsOf = (p: ReturnType<typeof plan>, member: string) =>
+    [...p.notices, ...p.held, ...p.suppressed].filter((row) => row.member === member);
+
+  test("is told, held, counted and referred to only for a decider who may see it", async () => {
+    const { dir, people, plain } = await parked();
+    const quiet = { enabled: true, startHour: 0, endHour: 23, utcOffsetMinutes: 0 };
+    for (const over of [
+      { home: everySink, reach: ALL_REACH },
+      { home: { ...everySink, quietHours: quiet }, reach: ALL_REACH },
+      { home: everySink, reach: NO_REACH },
+    ]) {
+      const p = plan([dir], NOW, [doesNot, sees], { ...over, records: both });
+      expect(JSON.stringify(rowsOf(p, PRN.operator))).not.toContain(people);
+      expect(JSON.stringify(rowsOf(p, "home"))).not.toContain(people);
+      // The other item beside it is told as usual, in every one of these.
+      expect(JSON.stringify(rowsOf(p, PRN.operator))).toContain(plain);
+      expect(JSON.stringify(rowsOf(p, "home"))).toContain(plain);
+      const refs = p.notices
+        .filter((n) => n.member === PRN.maintainer && n.reason === "decision")
+        .map((n) => n.ref);
+      expect(new Set(refs)).toEqual(new Set([people, plain]));
+      const countFor = (member: string) =>
+        p.notices.find((n) => n.member === member && n.reason === "digest")?.digest;
+      expect([countFor(PRN.operator)?.waiting, countFor(PRN.maintainer)?.waiting]).toEqual([1, 2]);
+      expect(countFor(PRN.operator)?.oldest).toEqual({ decide: [plain] });
+      expect(countFor(PRN.maintainer)?.oldest).toEqual({ decide: [people, plain] });
+    }
+  });
+
+  test("is not counted as closed in a summary for someone who may not see it", async () => {
+    const dir = dirOf();
+    const id = await parkRequest(dir, { sensitivity: "people", at: NOW - HOUR });
+    await decideRequest(dir, id, NOW - 30 * MIN);
+    expect(itemsOf([dir], NOW).map((i) => [i.state, i.sensitivity])).toEqual([
+      ["resolved", "people"],
+    ]);
+    const input = inputOf([dir], NOW, [doesNot, sees], { records: both });
+    // Nothing waits and nothing they may know of closed, so no summary goes to one of them.
+    expect(digestPreview(input, PRN.operator)).toBeUndefined();
+    expect(digestPreview(input, PRN.maintainer)?.resolved).toBe(1);
+  });
+
+  test("is filtered per reader, whichever of two who read the same harness comes first", async () => {
+    const { dir, people } = await parked();
+    for (const order of [
+      [doesNot, sees],
+      [sees, doesNot],
+    ]) {
+      const p = plan([dir], NOW, order);
+      const told = p.notices.filter((n) => n.ref === people).map((n) => n.member);
+      expect(told).toEqual([PRN.maintainer]);
+    }
   });
 });

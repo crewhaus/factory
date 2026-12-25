@@ -7,7 +7,7 @@
  * The hook is registered by a composition root (Home's server, the CLI), never by importing
  * a library.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { lowerWithWarnings } from "@crewhaus/compiler";
 import { isStoredActor } from "@crewhaus/control-contract";
@@ -15,6 +15,11 @@ import { agreementRevisionsFileOf, appendAgreementRevision } from "@crewhaus/con
 import { policyRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
 import { type PostCommitEvent, registerPostCommitHook } from "@crewhaus/spec-patch/commit";
+import {
+  LOG_MAX_BYTES,
+  RECORD_MAX_BYTES,
+  readRegularText,
+} from "@crewhaus/tool-safety/regular-file";
 import type { AgreementRowId } from "./agreement";
 
 /**
@@ -73,7 +78,7 @@ export function agreementRowsOf(fields: readonly string[]): AgreementRowId[] {
 function specTextIn(dir: string): string | undefined {
   for (const name of ["crewhaus.yaml", "crewhaus.yml"]) {
     const path = join(dir, name);
-    if (existsSync(path)) return readFileSync(path, "utf8");
+    if (existsSync(path)) return readRegularText(path, RECORD_MAX_BYTES);
   }
   return undefined;
 }
@@ -90,7 +95,7 @@ export function policyRevisionOfText(text: string | undefined): string | null {
 
 function countRows(harnessDir: string): number {
   try {
-    return readFileSync(join(harnessDir, agreementRevisionsFileOf(harnessDir)), "utf8")
+    return readRegularText(join(harnessDir, agreementRevisionsFileOf(harnessDir)), LOG_MAX_BYTES)
       .split("\n")
       .filter((l) => l.trim() !== "").length;
   } catch {

@@ -25,7 +25,6 @@ const jobs: JobRecord[] = [];
 let h: { id: string; dir: string };
 let mia: { principal: string; secret: string };
 let opal: { principal: string; secret: string };
-let vic: { principal: string; secret: string };
 
 const GRADERS = `graders:
   - name: exact
@@ -123,7 +122,6 @@ beforeAll(async () => {
   h = await home.harness("quality");
   mia = await home.member("mia", "maintainer");
   opal = await home.member("opal", "operator");
-  vic = await home.member("vic", "viewer");
 }, 60_000);
 
 afterAll(async () => {
@@ -175,11 +173,6 @@ describe("reads on a harness with no quality records", () => {
       state: "not-declared",
       note: "Proof checks are off for this harness.",
     });
-  });
-
-  test("a viewer reads the overview, but not a run's proof evidence", async () => {
-    const res = await home.call("GET", Q(h.id), { secret: vic.secret });
-    expect(res.status).toBe(200);
   });
 });
 

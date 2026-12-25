@@ -9,7 +9,10 @@ import { runRegex, screenUserRegex } from "@crewhaus/tool-safety/regex";
 import { spawnBounded, readResponseBounded, decodeBody, fetchRaw, readFileBounded, openRegularFile } from "@crewhaus/tool-safety/streams";
 import { openForRead, joinRel, writeFileSafe, appendContained, walkContained, copyTreeSafe, checkRelocatedLinks } from "@crewhaus/tool-safety/fs";
 import { resolveCredentialEnv, checkEnvReveal, redactKnownSecrets, redactUrlCredentials } from "@crewhaus/tool-safety/env";
+import { readRegularFile, readRegularText, readRegularHead, readRegularTail, readLines, appendRegularFile, writeRegularFile, replaceFile } from "@crewhaus/tool-safety/regular-file";
 ```
+
+`./regular-file` is for a manager, not a tool: Home, the CLI and the packages they read a harness through use it for a harness's own records, spec and env files. It opens the path once, without waiting, and takes the kind, the size and the bytes from that descriptor, so a pipe, a socket or a device is refused at once and a file past the limit is never answered in part. A log of any size goes through `readLines(fd, name)`, which takes an open file, holds one line at a time and refuses a line past `LINE_MAX_BYTES` (64 MiB). Its writes go the same way: `appendRegularFile` and `writeRegularFile` write only into a regular file and leave anything else as it was, and `replaceFile` puts a whole new file in the path's place. A tool that reads or writes a path for a model uses `./fs` or `./streams`, which also contain the path.
 
 ## `./regex`: caller-supplied regular expressions
 
@@ -196,7 +199,10 @@ A leaf joined onto a contained directory is spelled with `joinRel(dir.rel, "pack
 
 **A directory swapped mid-read.** Node has no `openat`, so the open walks the path again, and a directory on it swapped for a link between the check and the open used to be followed. The review's two-process race read the outside file in 262 of 52 230 reads. Now the open descriptor is asked where it really is: `realpath` of `/dev/fd/<fd>` names the open file on macOS and, through `/proc/self/fd`, on Linux. Unless that is inside the root, nothing is read. The same race then leaked nothing in 142 503 reads on macOS and 171 775 on Linux. Where the descriptor cannot be asked (Windows, a Linux without `/proc`), the identity of every directory on the path and of the leaf is compared after the open instead. That narrows the window without closing it.
 
-`openForReadFd(root, path)` makes every one of these checks and hands over the descriptor, for a reader that streams (`ReadLines`, `TailFile`). The caller closes it.
+`openForReadFd(root, path, { maxBytes, followLeafSymlink?, hardLinks? })` makes every one of these checks and hands over the descriptor. The caller closes it. `maxBytes` says how the caller reads, and there is no default:
+
+- a number, for a file it reads whole: a larger file is refused as `too-large`;
+- `"in-parts"`, for a reader that streams (`ReadLines`, `TailFile`) and bounds each part itself.
 
 ### Writing: `writeFileSafe(root, path, data, { overwrite, createParents?, mode?, leafSymlink? })`
 
@@ -215,6 +221,7 @@ This appends in place: to a JSONL index that every run adds to, or to touch a fi
 
 - `leafSymlink: "follow-contained"` appends to where a link at the leaf leads, when that is inside the root, as `writeFileSafe` can.
 - `hardLinks: "refuse"` refuses an existing file with more than one name. An append in place changes the file under every name, and the others need not be inside the root; a temp-and-rename write replaces the name instead, so it has no such problem. The default is `"allow"`, which is 0.7.0's behaviour.
+- `appendRefusal(root, path, { leafSymlink?, hardLinks? })` says why such an append would be refused, or answers `undefined`. It writes nothing and makes nothing, so it can be asked before something that the append is to put on record. Of a file that is not there yet, the nearest directory that is there is asked whether it takes a new one.
 
 ### New files at exact names: `createExclusive(root, path, { mode?, createParents? })`
 
@@ -318,7 +325,7 @@ A secret in a URL's PATH, such as a Slack webhook's, is not recognisable by shap
 | security-5#7 (tool-notify) | `fetch(url)` + a capped reader | `fetchRaw(url, init)` (or `fetchRaw(request)` in `pinnedFetch`) + `readResponseBounded`, plus a local gzip-bomb test. `SseRead` and a large `DownloadFile` use `decodeBody`. |
 | security-9#4 (tool-fetch) | — | **Not adoptable here.** `tool-fetch` ships in the cf-worker targets, and `edge-targets.test.ts` refuses this package in its dependencies. Its fix must also work on workerd, which has no `decompress: false`. |
 | security-12#3, flag-truth-6#5 | `Buffer.allocUnsafe(size)` + read all | `readFileBounded` / `readFileBoundedSync`. |
-| security-11#8 | line reads with no byte budget | `openForReadFd` (or `openRegularFile` for a path already contained) for the checked descriptor, then the tool's own streaming read with a per-line byte cap. |
+| security-11#8 | line reads with no byte budget | `openForReadFd` with `"in-parts"` (or `openRegularFile` for a path already contained) for the checked descriptor, then the tool's own streaming read with a per-line byte cap. |
 | flag-truth-6#4, security-12#8 | a preview capped by lines only | The UTF-8-safe cut in `collectBounded` is the model; the preview fix itself lives in `tool-result-store`. |
 | flag-truth-6#3, security-11#7, security-6#12, security-7#8 | `statSync` / `openSync` + `readFileSync` of a caller-named path | `openForRead` (or `assertRegularFile` before handing the path on). |
 | security-9#2, security-7#1, security-7#12, security-5#2, flag-truth-3#6 | `readFileSync(join(dir.real, "package.json"))` after containing only `dir` | `openForRead(root, joinRel(dir.rel, "package.json"), { maxBytes })`, which also works when `dir` is the root. For a directory of leaves (AuditVerify), `walkContained` first, refusing any entry whose `kind` is not `file`. |

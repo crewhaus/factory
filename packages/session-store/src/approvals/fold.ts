@@ -26,7 +26,7 @@
  * A claim that cannot be read is reported as a fault and the file's record is left
  * as it is: a read never repairs. Repairs happen under the lock, in `decide.ts`.
  */
-import { closeSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, readdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   APPROVAL_ID_RE,
@@ -41,6 +41,7 @@ import {
 } from "@crewhaus/control-contract";
 import { type ClaimContent, readClaim } from "@crewhaus/control-records";
 import { openForReadFd, resolveContained } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import { fencePath } from "../fence";
 import type { ApprovalDecision, PendingApproval } from "../index";
 import { APPROVALS_CLAIMS_DIR, DEFAULT_APPROVALS_FILENAME, approvalsLedger } from "./log";
@@ -584,19 +585,32 @@ export type ApprovalsFileRead =
 /**
  * `approvals.jsonl` read whole and parsed line by line, never through a link at the
  * name. A line that does not parse is skipped (a torn final line is a write still
- * landing). Whole, because a write path folds through it: a capped read is a view.
+ * landing). Whole, because a write path folds through it: a file larger than
+ * {@link LOG_MAX_BYTES} is `unreadable`, never read in part.
  */
 export function readApprovalsFile(rootDir: string): ApprovalsFileRead {
   const abs = approvalsFilePath(rootDir);
-  const opened = openForReadFd(dirname(abs), basename(abs), { followLeafSymlink: false });
+  const tooLarge: ApprovalsFileRead = {
+    state: "unreadable",
+    path: abs,
+    reason: `${abs} is larger than the ${LOG_MAX_BYTES / (1024 * 1024)} MiB that are read of it`,
+    code: "too-large",
+  };
+  const opened = openForReadFd(dirname(abs), basename(abs), {
+    maxBytes: LOG_MAX_BYTES,
+    followLeafSymlink: false,
+  });
   if (!opened.ok) {
-    return opened.code === "not-found"
-      ? { state: "absent" }
-      : { state: "unreadable", path: abs, reason: opened.reason, code: opened.code };
+    if (opened.code === "not-found") return { state: "absent" };
+    if (opened.code === "too-large") return tooLarge;
+    return { state: "unreadable", path: abs, reason: opened.reason, code: opened.code };
   }
   let text: string;
   try {
-    text = readFileSync(opened.fd, "utf8");
+    const bytes = readFrom(opened.fd, 0, LOG_MAX_BYTES + 1, opened.stats.size);
+    // It grew while it was read: a part of it is never folded as the whole.
+    if (bytes.length > LOG_MAX_BYTES) return tooLarge;
+    text = bytes.toString("utf8");
   } catch (err) {
     const code = (err as { code?: unknown }).code;
     return {

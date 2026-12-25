@@ -12,6 +12,7 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@crewhaus/tool-safety": "workspace:*",
     "@crewhaus/watchme-store": "workspace:*"
   },
   "license": "Apache-2.0",

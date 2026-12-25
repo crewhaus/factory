@@ -10,7 +10,8 @@
     "./regex": "./src/regex/index.ts",
     "./streams": "./src/streams/index.ts",
     "./fs": "./src/fs/index.ts",
-    "./env": "./src/env/index.ts"
+    "./env": "./src/env/index.ts",
+    "./regular-file": "./src/streams/regular-file.ts"
   },
   "scripts": {
     "test": "bun test src"

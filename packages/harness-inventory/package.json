@@ -14,7 +14,8 @@
   "dependencies": {
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/feedback-distill": "workspace:*",
-    "@crewhaus/spec-registry": "workspace:*"
+    "@crewhaus/spec-registry": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*"
   },
   "devDependencies": {
     "@crewhaus/eval-report": "workspace:*"

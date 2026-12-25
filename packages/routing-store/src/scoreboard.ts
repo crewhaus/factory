@@ -47,8 +47,9 @@
  * load; `compact()` (an explicit single-writer maintenance op, e.g. from
  * `crewhaus route`) rewrites the file to aggregate lines.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { NO_LIMIT_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { RouteObservation } from "./reward.js";
 import { appendStoreFile, writeStoreFile } from "./store-io.js";
 
@@ -120,6 +121,11 @@ export type ScoreboardOptions = {
   readonly lineage?: Readonly<Record<string, string>>;
   /** `reward.reset_on_profile_change` — default `true`. */
   readonly resetOnProfileChange?: boolean;
+  /**
+   * The most the store may hold to be opened; past it, opening throws. A manager that opens
+   * a store it did not write sets one. Default: no limit, so a run always finds its history.
+   */
+  readonly maxBytes?: number;
 };
 
 /** The reader half handed to a `PolicyRouter` — a pure lookup, no I/O. */
@@ -336,7 +342,7 @@ export function openScoreboard(rootDir: string, opts: ScoreboardOptions = {}): S
   };
 
   if (existsSync(path)) {
-    const text = readFileSync(path, "utf8");
+    const text = readRegularText(path, opts.maxBytes ?? NO_LIMIT_BYTES);
     for (const line of text.split("\n")) applyLine(arms, line, lineageFilter);
   }
 

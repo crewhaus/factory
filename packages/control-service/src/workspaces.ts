@@ -371,9 +371,15 @@ export async function closeFinishedWorkspaces(
   let closed = 0;
   let problem: string | undefined;
   let engine: WorkspaceEngine | undefined;
+  const open = [...readWorkspaces(harnessDir).values()].filter((ws) => ws.state === "open");
+  if (open.length === 0) return { closed };
+  // The work log is read once for all of them, and an item is asked for again before its
+  // worktree is closed: the ones before it took time.
   const store = openWorkStore(harnessDir);
-  for (const ws of readWorkspaces(harnessDir).values()) {
-    if (ws.state !== "open") continue;
+  const fold = store.fold();
+  if (!fold.ok) return { closed };
+  for (const ws of open) {
+    if (fold.items.get(ws.id)?.state !== "closed") continue;
     const read = store.get(ws.id);
     if ("ok" in read || read.item.state !== "closed") continue;
     try {
