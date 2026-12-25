@@ -321,7 +321,7 @@ test("no write goes through a temp name derived from its target, unless listed w
     Object.values(EXEMPT).reduce((a, e) => a + e.sites, 0),
   );
   expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(18);
-});
+}, 20_000); // slow by construction: reads the whole repository
 
 test("no append goes through a link at its file, unless listed with its reason", () => {
   const { files, found, unlisted, stale } = checkAgainst(rawAppendSites, APPEND_EXEMPT);
@@ -329,4 +329,4 @@ test("no append goes through a link at its file, unless listed with its reason",
   expect(stale).toEqual([]);
   expect(files).toBeGreaterThan(1000);
   expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(20);
-});
+}, 20_000); // slow by construction: reads the whole repository

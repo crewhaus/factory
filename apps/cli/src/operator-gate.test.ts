@@ -495,7 +495,7 @@ describe("the crewhaus binary", () => {
     const linked = await cli(enabled, ["run", "link.yaml", "--prompt", "x"]);
     expect(linked.exitCode).toBe(38);
     expect(linked.stderr).toContain("is disabled by its operator");
-  }, 20_000); // six CLI subprocesses, each loading the whole entry file
+  }, 90_000); // six CLI subprocesses, each loading the whole entry file
 
   test("runs resume exits 38 when disabled, with or without --prompt; 39 when paused, and --ignore-pause gets past the gate", async () => {
     const session = "sess_0123456789abcdef";
@@ -522,7 +522,7 @@ describe("the crewhaus binary", () => {
     ]);
     expect(ignored.stderr).toContain("Running although new work is paused (--ignore-pause).");
     expect(ignored.exitCode).not.toBe(39);
-  }, 20_000); // four CLI subprocesses, each loading the whole entry file
+  }, 90_000); // four CLI subprocesses, each loading the whole entry file
 });
 
 describe("the run stamp records --ignore-pause", () => {

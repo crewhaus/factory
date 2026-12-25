@@ -3113,7 +3113,7 @@ describe("provability gate — where the turn streams, the gate answers for what
       ]);
       expect(graded(run.events).map((e) => e.verdict)).toEqual(["pass"]);
     }
-  });
+  }, 20_000); // slow by construction: a whole run for each wording
 
   test("a figure the reader handed the agent is theirs: narration that repeats it is no claim (I10)", async () => {
     const adapter = scriptedAdapter([
@@ -3213,7 +3213,7 @@ describe("provability gate — where the turn streams, the gate answers for what
         expect(run.caught.report.exitCode).toBe(EXIT_CODES.provability);
       }
     }
-  });
+  }, 20_000); // slow by construction: a whole run for each wording
 
   test("narration that goes on announcing, or ends on an afterthought, is still narration", async () => {
     for (const narration of [

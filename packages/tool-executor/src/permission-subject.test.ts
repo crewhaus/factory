@@ -1579,7 +1579,7 @@ describe("url, command and id values", () => {
     // Nor does one that is read from none give any back.
     const untold = Array.from({ length: 50 }, (_, i) => `shut/'a'/${i}*`);
     expect(anywhere([...untold, ...each])).toEqual([...untold, ...each.slice(68)]);
-  });
+  }, 20_000); // slow by construction: thousands of patterns, each read from up to sixteen directories
 
   test("a link as the last name leads anywhere once not each directory in front of it is told", () => {
     const nest = (depth: number) => {

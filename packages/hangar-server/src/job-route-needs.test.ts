@@ -810,7 +810,7 @@ describe("every job route carries what it checked into the job's start-time chec
         readModule(h.module, MODULES.get(h.module) as string).units.has(h.fn);
       expect(`${h.route}: ${found}`).toBe(`${h.route}: true`);
     }
-  });
+  }, 20_000); // slow by construction: reads and walks the server's own sources
 
   test("the routes that queue a job are found from their code, and all but the reviewed read-only checks are job rows", () => {
     expect(JOB_ROWS).toHaveLength(36);
@@ -992,7 +992,7 @@ describe("every job route carries what it checked into the job's start-time chec
     expect(reached.has("spec-edit.commitHomeEdits")).toBe(false);
     expect(reached.has("spec-edit.commitHomeChange")).toBe(false);
     expect(reached.has("spec-edit.homeCommitFailure")).toBe(false);
-  });
+  }, 20_000); // slow by construction: reads and walks the server's own sources
 });
 
 describe("the checker can fail", () => {

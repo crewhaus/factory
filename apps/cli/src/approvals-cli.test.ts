@@ -229,6 +229,8 @@ async function seedApproval(id: string, toolName = "Bash"): Promise<void> {
   });
 }
 
+// Each of these starts the command line, most of them several times:
+// the limit is only a guard against a hang.
 describe("crewhaus approvals (CLI)", () => {
   const ID = "appr_00000000deadbeef";
 
@@ -242,7 +244,7 @@ describe("crewhaus approvals (CLI)", () => {
     expect(listed.exitCode).toBe(0);
     expect(listed.stdout).toContain(ID);
     expect(listed.stdout).toContain("pending");
-  }, 20_000);
+  }, 90_000);
 
   test("show prints detail incl. the tool input; --json is machine-readable", async () => {
     await seedApproval(ID);
@@ -254,7 +256,7 @@ describe("crewhaus approvals (CLI)", () => {
     const parsed = JSON.parse(asJson.stdout) as PendingApproval;
     expect(parsed.id).toBe(ID);
     expect(parsed.toolName).toBe("Bash");
-  }, 20_000);
+  }, 90_000);
 
   test("grant records a one-shot decision surfaced on the next list", async () => {
     await seedApproval(ID);
@@ -269,7 +271,7 @@ describe("crewhaus approvals (CLI)", () => {
     const parsed = JSON.parse(shown.stdout) as PendingApproval;
     expect(parsed.decision).toBe("grant");
     expect(parsed.decidedBy).toBe("max");
-  }, 20_000);
+  }, 90_000);
 
   test("the first decision wins: a deny after a grant is refused and names the way to change it", async () => {
     await seedApproval(ID);
@@ -283,7 +285,7 @@ describe("crewhaus approvals (CLI)", () => {
     expect(parsed.decision).toBe("grant");
     expect(parsed.decidedBy).toBe("max");
     expect(parsed.decidedVia).toBe("cli");
-  }, 20_000);
+  }, 90_000);
 
   test("supersede replaces a decision with a fresh request, which is then decided", async () => {
     await seedApproval(ID);
@@ -312,7 +314,7 @@ describe("crewhaus approvals (CLI)", () => {
     const again = await runCli(["approvals", "supersede", ID, "--reason", "other"]);
     expect(again.exitCode).toBe(55);
     expect(again.stderr).toContain("cannot be replaced");
-  }, 20_000);
+  }, 90_000);
 
   test("a request withdrawn by its run's cancel: grant and supersede refuse it, and name no verb", async () => {
     await seedApproval(ID);
@@ -333,7 +335,7 @@ describe("crewhaus approvals (CLI)", () => {
     expect(replaced.exitCode).toBe(55);
     expect(replaced.stderr).toContain("withdrawn when its run was cancelled");
     expect(replaced.stderr).not.toContain(run);
-  }, 20_000);
+  }, 90_000);
 
   test("defer marks a waiting request, and refuses a time without an offset", async () => {
     await seedApproval(ID);
@@ -373,7 +375,7 @@ describe("crewhaus approvals (CLI)", () => {
     const shown = await runCli(["approvals", "show", ID]);
     expect(shown.stdout).toContain("until 2099-01-01T09:00:00.000Z");
     expect(shown.stdout).toContain("pending");
-  }, 20_000);
+  }, 90_000);
 
   test("list and show leave the approvals file byte-identical", async () => {
     await seedApproval(ID);
@@ -383,7 +385,7 @@ describe("crewhaus approvals (CLI)", () => {
     await runCli(["approvals", "list"]);
     await runCli(["approvals", "show", ID]);
     expect(readFileSync(file).equals(before)).toBe(true);
-  }, 20_000);
+  }, 90_000);
 
   test("deny records a deny decision", async () => {
     await seedApproval(ID);
@@ -392,7 +394,7 @@ describe("crewhaus approvals (CLI)", () => {
     expect(denied.stdout).toContain("denied");
     const shown = await runCli(["approvals", "show", ID, "--json"]);
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBe("deny");
-  }, 20_000);
+  }, 90_000);
 
   test("grant/deny/show of an unknown id fails cleanly", async () => {
     const unknown = "appr_0000000000000000";
@@ -401,19 +403,19 @@ describe("crewhaus approvals (CLI)", () => {
     expect(grant.stderr).toContain(`no approval "${unknown}"`);
     const show = await runCli(["approvals", "show", unknown]);
     expect(show.exitCode).toBe(1);
-  }, 20_000);
+  }, 90_000);
 
   test("a malformed id is rejected with the store's message", async () => {
     const { exitCode, stderr } = await runCli(["approvals", "grant", "not-an-id"]);
     expect(exitCode).toBe(55);
     expect(stderr).toContain("invalid approvalId");
-  }, 20_000);
+  }, 90_000);
 
   test("an unknown action is rejected", async () => {
     const { exitCode, stderr } = await runCli(["approvals", "bogus"]);
     expect(exitCode).toBe(1);
     expect(stderr).toContain("approvals action must be one of");
-  }, 20_000);
+  }, 90_000);
 
   test("bare and --help both print usage (exit 0)", async () => {
     for (const args of [["approvals"], ["approvals", "--help"]]) {
@@ -421,7 +423,7 @@ describe("crewhaus approvals (CLI)", () => {
       expect(exitCode).toBe(0);
       expect(stdout).toContain("usage: crewhaus approvals list|show|grant|deny|supersede|defer");
     }
-  }, 20_000);
+  }, 90_000);
 
   test("--dir points at another harness root", async () => {
     await seedApproval(ID);
@@ -440,7 +442,7 @@ describe("crewhaus approvals (CLI)", () => {
     } finally {
       rmSync(sibling, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 90_000);
 
   test("grant --always records the grant and the narrow standing rule for the call", async () => {
     await seedApproval(ID);
@@ -467,7 +469,7 @@ describe("crewhaus approvals (CLI)", () => {
     const rules = await runCli(["approvals", "rules"]);
     expect(rules.exitCode).toBe(0);
     expect(rules.stdout).toContain("Bash(ls -la)");
-  }, 20_000);
+  }, 90_000);
 
   test("a second grant --always for the same call shares its settings entry", async () => {
     await seedApproval(ID);
@@ -484,7 +486,7 @@ describe("crewhaus approvals (CLI)", () => {
       rules: unknown[];
     };
     expect(listed.rules).toHaveLength(2);
-  }, 20_000);
+  }, 90_000);
 
   test("--always keeps unrelated settings.json keys", async () => {
     mkdirSync(join(cwd, ".crewhaus"), { recursive: true });
@@ -501,7 +503,7 @@ describe("crewhaus approvals (CLI)", () => {
     };
     expect(settings.hooks).toEqual({ "pre-tool": [] });
     expect(settings.permissions.rules[0]?.pattern).toBe("Bash(ls -la)");
-  }, 20_000);
+  }, 90_000);
 
   test("--always on a call no rule can name decides nothing", async () => {
     await seedApproval(ID, "log_knowledge_gap");
@@ -511,7 +513,7 @@ describe("crewhaus approvals (CLI)", () => {
     const shown = await runCli(["approvals", "show", ID, "--json"]);
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBeUndefined();
     expect(existsSync(join(cwd, ".crewhaus", "settings.json"))).toBe(false);
-  }, 20_000);
+  }, 90_000);
 
   test("--days outside 1-365 is refused before anything is decided", async () => {
     await seedApproval(ID);
@@ -521,7 +523,7 @@ describe("crewhaus approvals (CLI)", () => {
     }
     const shown = await runCli(["approvals", "show", ID, "--json"]);
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBeUndefined();
-  }, 30_000);
+  }, 90_000);
 
   test("#383 — --always with a CREWHAUS_SESSION_DIR-located store fails closed (needs --dir)", async () => {
     // Seed the store in a RELOCATED root — the env var finds it, but the
@@ -559,7 +561,7 @@ describe("crewhaus approvals (CLI)", () => {
     } finally {
       rmSync(relocated, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 90_000);
 
   test("#383 — deny --always is rejected", async () => {
     await seedApproval(ID);
@@ -570,7 +572,7 @@ describe("crewhaus approvals (CLI)", () => {
     const shown = await runCli(["approvals", "show", ID, "--json"]);
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBeUndefined();
     expect(existsSync(join(cwd, ".crewhaus", "settings.json"))).toBe(false);
-  }, 20_000);
+  }, 90_000);
 
   test("a malformed settings.json refuses --always before anything is decided", async () => {
     mkdirSync(join(cwd, ".crewhaus"), { recursive: true });
@@ -583,7 +585,7 @@ describe("crewhaus approvals (CLI)", () => {
     const shown = await runCli(["approvals", "show", ID, "--json"]);
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBeUndefined();
     expect(readFileSync(join(cwd, ".crewhaus", "settings.json"), "utf8")).toBe("{broken");
-  }, 20_000);
+  }, 90_000);
 });
 
 describe("what an approval holds prints with its controls escaped", () => {

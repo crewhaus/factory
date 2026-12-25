@@ -208,7 +208,7 @@ describe("crewhaus eval CLI integration (T3)", () => {
       expect(result.exitCode).toBe(1);
     }
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000); // starts the command line several times
 
   // B13 — `--slice` is validated the same way: blank keys die loudly before
   // any dataset load or model spend, so these need no credentials.
@@ -219,7 +219,7 @@ describe("crewhaus eval CLI integration (T3)", () => {
       expect(result.exitCode).toBe(1);
     }
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000); // starts the command line several times
 
   // C30 / NEW-HUNT-3 — the gate-threshold and runtime-ceiling flags are
   // validated up front too: a typo dies before any dataset load or spend,
@@ -247,7 +247,7 @@ describe("crewhaus eval CLI integration (T3)", () => {
     for (const { flag, exitCode } of results) {
       expect(`${flag}:${exitCode}`).toBe(`${flag}:1`);
     }
-  }, 60_000);
+  }, 90_000); // starts the command line several times
 
   test("eval rejects the gate thresholds with --models and --sentinel (which skip the gate)", async () => {
     const base = ["eval", HELLO_SPEC, "--dataset", "d.jsonl", "--graders", "g.yaml"];

@@ -1057,7 +1057,7 @@ describe("GitBlame honours blame.ignoreRevsFile, contained (reviewer finding)", 
       if (savedTmp === undefined) Reflect.deleteProperty(process.env, "TMPDIR");
       else process.env["TMPDIR"] = savedTmp;
     }
-  });
+  }, 20_000); // slow by construction: starts git several times
 });
 
 describe("parseIgnoreRevs reads git's format", () => {

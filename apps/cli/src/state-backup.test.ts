@@ -505,6 +505,8 @@ async function makeBackup(harness: string, out: string): Promise<void> {
   expect(result.exitCode).toBe(0);
 }
 
+// Each of these starts the command line, most of them several times:
+// the limit is only a guard against a hang.
 describe("crewhaus state restore", () => {
   test("restores into an absent .crewhaus; the manifest is not restored as state", async () => {
     const harness = join(tmp, "src");
@@ -519,7 +521,7 @@ describe("crewhaus state restore", () => {
     expect(result.stdout).toContain("restored 1 file(s)");
     expect(existsSync(join(dest, ".crewhaus", "sessions", `${SESSION_ID}.jsonl`))).toBe(true);
     expect(existsSync(join(dest, ".crewhaus", MANIFEST_FILENAME))).toBe(false);
-  }, 20_000);
+  }, 90_000);
 
   test("refuses an existing non-empty .crewhaus and says how to proceed", async () => {
     const harness = join(tmp, "src");
@@ -540,7 +542,7 @@ describe("crewhaus state restore", () => {
     expect(readFileSync(join(dest, ".crewhaus", "memories", "precious.md"), "utf-8")).toBe(
       "mine\n",
     );
-  }, 20_000);
+  }, 90_000);
 
   test("--force moves the existing dir aside to .crewhaus.bak-<ts> (never deletes)", async () => {
     const harness = join(tmp, "src");
@@ -561,7 +563,7 @@ describe("crewhaus state restore", () => {
     const bak = readdirSync(dest).find((f) => f.startsWith(".crewhaus.bak-"));
     expect(bak).toBeDefined();
     expect(readFileSync(join(dest, bak as string, "marker.txt"), "utf-8")).toBe("old state\n");
-  }, 20_000);
+  }, 90_000);
 
   test("--merge and --force are mutually exclusive; --merge validates its value", async () => {
     const out = join(tmp, "b.tar.gz");
@@ -575,13 +577,13 @@ describe("crewhaus state restore", () => {
     const noFile = await runCli(["state", "restore"], tmp);
     expect(noFile.exitCode).toBe(1);
     expect(noFile.stderr).toContain("missing <file.tar.gz>");
-  }, 20_000);
+  }, 90_000);
 
   test("unknown state action dies with the allowed set", async () => {
     const result = await runCli(["state", "frobnicate"], tmp);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("state action must be one of backup, restore, clear, trash");
-  }, 20_000);
+  }, 90_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -589,6 +591,8 @@ describe("crewhaus state restore", () => {
 // / `feedback` append user_feedback events through the event log)
 // ---------------------------------------------------------------------------
 
+// Each of these starts the command line, most of them several times:
+// the limit is only a guard against a hang.
 describe("crewhaus state restore --merge feedback", () => {
   test("transports deployed-bot feedback; re-merge dedupes; distill consumes it", async () => {
     // "Deployed bot": rate + comment a turn through the real capture path.
@@ -641,7 +645,7 @@ describe("crewhaus state restore --merge feedback", () => {
     expect(sample.input).toBe("hello");
     expect(sample.metadata["user_rating"]).toBe(1);
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000);
 
   test("a local rating folds with archived feedback instead of being clobbered", async () => {
     // Deployed bot rated the turn (earlier ts) with a comment.
@@ -677,7 +681,7 @@ describe("crewhaus state restore --merge feedback", () => {
     expect(rec.rating.thumbs).toBe("down");
     expect(rec.comment).toBe("solid");
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000);
 
   test("dies cleanly when the archive carries no feedback at all", async () => {
     const harness = join(tmp, "src");
@@ -689,7 +693,7 @@ describe("crewhaus state restore --merge feedback", () => {
     const result = await runCli(["state", "restore", out, "--merge", "feedback"], dev);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("no feedback records");
-  }, 20_000);
+  }, 90_000);
 });
 
 // ---------------------------------------------------------------------------
