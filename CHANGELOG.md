@@ -1186,7 +1186,14 @@ these on: they reach every harness that uses what each one names.
 
 - **Failed runs with one cause are one notice.** While runs keep failing on one
   provider credential, its funding or a budget, they share one notice, and its
-  `ref` is the id of their item in Needs you (`att_…`).
+  `ref` is the id of their item in Needs you (`att_…`). It counts every failed
+  run in a harness's records, also one started in a terminal and a failed turn
+  of a daemon that keeps running. When another harness starts to fail for the
+  same cause, that is another notice.
+
+- **Incident and budget notices go when the number rises.** On Home's webhook,
+  open incidents and the tenth of a budget that is spent are told when they
+  rise; a fall sends nothing.
 
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block

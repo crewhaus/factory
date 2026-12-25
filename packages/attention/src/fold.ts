@@ -10,6 +10,7 @@
  *
  * Reads never mutate: nothing here writes, creates or compacts a file.
  */
+import { constants, accessSync } from "node:fs";
 import {
   ATTENTION_BANDS,
   type AttentionFreshness,
@@ -182,11 +183,17 @@ export function harnessAttention(
   };
 }
 
-/** Whether a resume stopped at its caps on some source. */
-function hitCaps(items: readonly ResumeItem[], maxLines: number): boolean {
-  const per = new Map<string, number>();
-  for (const item of items) per.set(item.source, (per.get(item.source) ?? 0) + 1);
-  return [...per.values()].some((n) => n >= maxLines);
+/**
+ * Whether a harness's folder can be listed and entered. One that cannot looks like a harness
+ * with no records, so a read of it says `stale`: nothing it does not show is over.
+ */
+export function folderReadable(harnessDir: string): boolean {
+  try {
+    accessSync(harnessDir, constants.R_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The model of one harness folded from the start, in memory, under the read caps. */
@@ -199,7 +206,11 @@ export function foldModel(
   let model = emptyModel();
   for (const item of answer.items) model = foldModelLine(model, item);
   model = refreshModel(model, harnessDir, facts, reader);
-  return { model, stale: hitCaps(answer.items, READ_CAPS.maxLines) };
+  return {
+    model,
+    // It stopped at a cap, or at a file or folder it could not open.
+    stale: answer.stopped || !folderReadable(harnessDir),
+  };
 }
 
 export type FoldHarnessOptions = {

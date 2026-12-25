@@ -53,6 +53,9 @@ const KIND_LABELS = {
   "credential-probe-failed": "a credential probe failed",
 };
 
+/** What a held notice is, when no rule has a word for it: never the slug it is kept under. */
+const HELD_WORDS = { digest: "your daily summary" };
+
 const SINKS = ["in-app", "os", "webhook"];
 
 /** Each sink in the words a person reads. */
@@ -141,14 +144,13 @@ export async function renderNotificationSettings(root) {
 }
 
 /**
- * Both notification cards from one poll payload: yours, then Home's. Exported for the
- * unit tests.
+ * Both notification cards from one poll payload: yours, then Home's. What is saved on
+ * Home's card reaches yours too, since your boxes show Home's rules where you set nothing.
+ * Exported for the unit tests.
  */
 export function notificationCards(state, groupsPayload, fleetPayload, reload) {
-  return [
-    yourNotificationsCard(state, fleetPayload, reload),
-    notificationCard(state, groupsPayload, reload),
-  ];
+  const yours = yourNotificationsCard(state, fleetPayload, reload);
+  return [yours.card, notificationCard(state, groupsPayload, yours.takeStored)];
 }
 
 /**
@@ -450,6 +452,9 @@ function notificationServiceLine(service) {
   ]);
 }
 
+/** Said when an answer moved a box nobody touched: its meaning changed with Home's rules. */
+const BOXES_MOVED = " Home's rules changed meanwhile, so some boxes above changed too.";
+
 /** This browser's time zone, the one a new summary or quiet window is set in. */
 function localZone() {
   try {
@@ -499,6 +504,8 @@ function storedChoices(answer) {
  * in has this card; what it saves is theirs alone. The address an email goes to is shown
  * only here, to the person it belongs to. Save sends `{mine}` on the same write the card
  * below uses; a preview and a test notice go through the versioned API by operation id.
+ * Answers the card, and `takeStored`, which hands it any other answer that says what Home
+ * has stored.
  */
 function yourNotificationsCard(state, fleetPayload, _reload) {
   const mine = state?.mine !== null && typeof state?.mine === "object" ? state.mine : {};
@@ -517,14 +524,29 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
   if (serviceLine !== null) card.appendChild(serviceLine);
   if (state === null) {
     card.appendChild(emptyState("Your notifications could not be read", "crewhaus notify status"));
-    return card;
+    return { card, takeStored: () => false };
   }
 
   // Tell me right away when…
   /** What Home has stored, as its last answer said it: a save is measured against this. */
   let stored = storedChoices(state);
-  const takeStored = (answer) => {
-    if (Array.isArray(answer?.rules)) stored = storedChoices(answer);
+  /**
+   * Take what Home has stored from any answer that says it, and show it in every box the
+   * person left alone: one that still has the value it was drawn with, or, for a save, the
+   * value that was `sent`. A box they changed since keeps their choice. Whether a box moved.
+   */
+  const takeStored = (answer, sent = null) => {
+    if (!Array.isArray(answer?.rules)) return false;
+    const before = stored;
+    stored = storedChoices(answer);
+    let moved = false;
+    for (const [box, valueIn] of storedBoxes()) {
+      const now = valueIn(stored);
+      if (box.checked !== (sent?.get(box) ?? valueIn(before)) || box.checked === now) continue;
+      box.checked = now;
+      moved = true;
+    }
+    return moved;
   };
   const kinds = [...stored.homeOn.keys()].filter((kind) => kind !== "");
   const ruleBoxes = new Map();
@@ -728,9 +750,9 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
                 mine: { emailCode: code.value.trim() },
               });
               notifications.accept(updated);
-              takeStored(updated);
+              const moved = takeStored(updated);
               showEmailState(updated?.mine);
-              emailStatus.textContent = "Your address is confirmed.";
+              emailStatus.textContent = `Your address is confirmed.${moved ? BOXES_MOVED : ""}`;
               emailField.focus();
             } catch (err) {
               emailStatus.textContent = err instanceof Error ? err.message : String(err);
@@ -841,10 +863,10 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
     };
   };
 
-  /** The boxes a save sends, each with what is stored for it now. */
-  const savedBoxes = () => [
-    ...kinds.map((kind) => [ruleBoxes.get(kind), stored.on.get(kind) === true]),
-    ...(osBox.disabled ? [] : [[osBox, stored.os]]),
+  /** The boxes that show a stored choice, each with where that is among what is stored. */
+  const storedBoxes = () => [
+    ...kinds.map((kind) => [ruleBoxes.get(kind), (from) => from.on.get(kind) === true]),
+    ...(osBox.disabled ? [] : [[osBox, (from) => from.os]]),
   ];
 
   const status = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
@@ -877,19 +899,20 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
           const button = event.currentTarget;
           button.disabled = true;
           try {
-            const sent = new Map(savedBoxes().map(([box]) => [box, box.checked]));
+            // A box changed while the save is on its way keeps the person's newer choice.
+            const sent = new Map(storedBoxes().map(([box]) => [box, box.checked]));
             const updated = await api.setNotifications({ mine: minePayload() });
             notifications.accept(updated);
-            takeStored(updated);
-            // A box changed while the save was on its way keeps the person's newer choice.
-            for (const [box, now] of savedBoxes()) {
-              if (box.checked === sent.get(box)) box.checked = now;
-            }
+            const moved = takeStored(updated, sent);
             showEmailState(updated?.mine);
             say(
-              updated?.mine?.emailConfirmed === false
-                ? "Your notifications are saved. Confirm your email address below before Home sends to it."
-                : "Your notifications are saved.",
+              [
+                "Your notifications are saved.",
+                moved ? BOXES_MOVED : "",
+                updated?.mine?.emailConfirmed === false
+                  ? " Confirm your email address above before Home sends to it."
+                  : "",
+              ].join(""),
             );
           } catch (err) {
             say(err instanceof Error ? err.message : String(err));
@@ -971,15 +994,16 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
   card.appendChild(clearStatus);
   // Your list is your own: its Clear is not one of Home's writes.
   card.appendChild(writeTwin("clearNotifications", {}, "Clear"));
-  return card;
+  return { card, takeStored };
 }
 
 /**
  * Home's notifications: the rules everyone gets unless they set their own, quiet hours,
  * muted groups and the webhook. Only whoever manages Home's settings changes them; anyone
- * else reads them here, with no control that would be refused.
+ * else reads them here, with no control that would be refused. `onStored` is handed each
+ * answer that says what Home has stored now, and says whether it moved a box elsewhere.
  */
-function notificationCard(state, groupsPayload, _reload) {
+function notificationCard(state, groupsPayload, onStored) {
   const rules = Array.isArray(state?.rules) ? state.rules : [];
   const manages = state?.you?.manage === true;
   /** Every control, so a reader who cannot change Home's rules sees them all disabled. */
@@ -1135,21 +1159,59 @@ function notificationCard(state, groupsPayload, _reload) {
     const row = rows.find((r) => r?.sink === "webhook");
     const reason =
       manages && row?.available !== true && typeof row?.reason === "string" ? row.reason : "";
-    webhookReason.textContent = reason === "" ? "" : `Webhook: ${reason}`;
-    webhookReason.hidden = reason === "";
+    // A URL is stored and not shown to someone who may see it: Home keeps it and does not use it.
+    const kept = reason !== "" && answer?.webhookSet === true && answer?.webhookUrl === null;
+    webhookReason.textContent = [
+      /webhook/i.test(reason) || reason === "" ? "" : "Webhook: ",
+      reason,
+      kept ? " Enter a new URL to replace it, or remove it." : "",
+    ].join("");
+    webhookReason.hidden = webhookReason.textContent === "";
+    removeWebhook.hidden = !kept;
   };
+  const saved = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
+  /** Take the answer of a write to Home's block, and say `done`. */
+  const showSaved = (updated, done) => {
+    showWebhookReason(updated);
+    // The PUT answers with the same view the GET does, deliveries included. Fold it into the
+    // shared poll so nothing it answered goes unseen, and so the badge follows the save.
+    notifications.accept(updated);
+    const moved = onStored(updated);
+    saved.textContent = `${done}${moved ? " Your own boxes above follow them where you set nothing else." : ""}`;
+  };
+  const removeWebhook = el("button", {
+    class: "btn btn-ghost",
+    type: "button",
+    text: "Remove the stored URL",
+    onClick: async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        showSaved(
+          await api.setNotifications({ webhookUrl: null }),
+          "The stored webhook URL is removed.",
+        );
+        // The button goes with the URL; what comes next is the field.
+        webhookField.focus();
+      } catch (err) {
+        saved.textContent = err instanceof Error ? err.message : String(err);
+      }
+      button.disabled = false;
+    },
+  });
   showWebhookReason(state);
   card.appendChild(
     el("div", { class: "add-form" }, [
       el("label", { class: "field-inline" }, [el("span", { text: "Mute groups " }), mutedField]),
       el("label", { class: "field-inline" }, [el("span", { text: "Webhook " }), webhookField]),
+      removeWebhook,
     ]),
   );
   card.appendChild(webhookReason);
   card.appendChild(
     el("p", {
       class: "muted note",
-      text: "A webhook URL must not embed credentials — the manager refuses one that does rather than storing it and masking it later.",
+      text: "Home refuses a webhook URL that carries a name or password.",
     }),
   );
   if (!manages) {
@@ -1159,7 +1221,6 @@ function notificationCard(state, groupsPayload, _reload) {
     }
     return card;
   }
-  const saved = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
   card.appendChild(
     el("div", { class: "add-form" }, [
       el("button", {
@@ -1185,12 +1246,7 @@ function notificationCard(state, groupsPayload, _reload) {
               ...(namesWebhook ? { webhookUrl: webhook === "" ? null : webhook } : {}),
             });
             if (webhookField.value.trim() === webhook) webhookEdited = false;
-            showWebhookReason(updated);
-            // The PUT answers with the same view the GET does, deliveries included. Fold
-            // it into the shared poll so nothing it answered goes unseen, and so the badge
-            // follows the save.
-            notifications.accept(updated);
-            saved.textContent = "Home's rules are saved.";
+            showSaved(updated, "Home's rules are saved.");
           } catch (err) {
             saved.textContent = err instanceof Error ? err.message : String(err);
             toast(saved.textContent, "error");
@@ -1296,7 +1352,7 @@ function heldList(state) {
       { class: "check-list" },
       held.map((h) =>
         el("li", null, [
-          dot("warn", KIND_LABELS[String(h?.kind ?? "")] ?? String(h?.kind ?? "a notice")),
+          dot("warn", KIND_LABELS[h?.kind] ?? HELD_WORDS[h?.kind] ?? "an item that needs you"),
           el("span", { class: "muted", text: ` — ${until(h?.nextAllowed)}` }),
         ]),
       ),

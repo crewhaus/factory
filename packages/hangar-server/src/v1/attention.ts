@@ -31,6 +31,7 @@ import {
   attentionProjection,
   authoritySnapshotRecord,
   authoritySnapshotRel,
+  folderReadable,
   gatherAuthority,
   harnessAttention,
   metricsOf,
@@ -107,6 +108,7 @@ export function harnessAttentionOf(
   viewer?: string,
 ): HarnessAttention {
   const read = readModel(hangarRoot, entry.id, dir, ATTENTION_PROJECTION, now);
+  const stale = read.stale || !folderReadable(dir);
   const advisor = readAdvisorSnapshot(hangarRoot, entry.id);
   return harnessAttention(
     read.state,
@@ -115,7 +117,7 @@ export function harnessAttentionOf(
       dir,
       now,
       content,
-      freshness: { asOf: iso(now), mode: read.freshness, ...(read.stale ? { stale: true } : {}) },
+      freshness: { asOf: iso(now), mode: read.freshness, ...(stale ? { stale: true } : {}) },
       ...(viewer !== undefined ? { viewer } : {}),
     },
     { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },

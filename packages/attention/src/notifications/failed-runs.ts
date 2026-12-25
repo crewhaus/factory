@@ -9,7 +9,7 @@
  * its group's cause: one credential can fail with either of two. Pure.
  */
 import type { AttentionItem } from "@crewhaus/control-contract";
-import { msOf } from "../items";
+import { msOf, timeOf } from "../items";
 import type { GroupRun, HarnessAttention } from "../types";
 import { FAILURE_KINDS, type NotificationEvent, type NotificationKind } from "./legacy";
 
@@ -19,55 +19,103 @@ import { FAILURE_KINDS, type NotificationEvent, type NotificationKind } from "./
  */
 export const EXIT_SETTLES_MS = 30_000;
 
+/**
+ * How many causes one harness is told of one by one, those with its newest failures. What
+ * else it fails for is one notice for the harness, so its own records cannot make any number.
+ */
+export const CAUSES_PER_HARNESS = 20;
+
 /** The rule kind a failed run falls under, for a class that has one. */
 const kindOf = (run: GroupRun): NotificationKind | undefined =>
   run.failureClass !== undefined && Object.hasOwn(FAILURE_KINDS, run.failureClass)
     ? FAILURE_KINDS[run.failureClass]
     : undefined;
 
-/**
- * Whether an exit's run is in a group of its harness, as the kind the exit is: in any group,
- * open or cleared, and whoever may hear of it. Such a run is told with its group or not at all.
- */
-export function groupedExits(
-  attention: readonly HarnessAttention[],
-): (event: NotificationEvent) => boolean {
+/** The open runs of one cause in one harness that a rule is about, by when they failed. */
+export type CauseRuns = {
+  /** The newest failure's time. */
+  readonly latest: number;
+  /** The newest that is not ahead of the clock, when there is one. */
+  readonly newest?: number;
+};
+
+/** The failed runs of some harnesses, looked through once. */
+export type FailedRuns = {
+  /**
+   * Whether an exit's run is in a group of its harness, as the kind the exit is: in any group,
+   * open or cleared, and whoever may hear of it. Such a run is told with its group or not at all.
+   */
+  covers(event: NotificationEvent): boolean;
+  /**
+   * The rule kinds of the open runs behind a group's item in these harnesses, the newest run's
+   * first; none for an item that is no such group. The item lists only some of its runs, so
+   * they are taken from the groups its harnesses drafted.
+   */
+  kinds(
+    item: Pick<AttentionItem, "source" | "cause">,
+    harnesses: readonly string[],
+  ): NotificationKind[];
+  /** The open runs behind a group's item in one harness, when a rule is about any. */
+  open(item: Pick<AttentionItem, "source" | "cause">, harness: string): CauseRuns | undefined;
+};
+
+export function failedRunsOf(attention: readonly HarnessAttention[], now: number): FailedRuns {
   const grouped = new Set<string>();
-  for (const { groups } of attention) {
-    for (const run of groups.flatMap((g) => [...g.runs, ...(g.earlier ?? [])])) {
-      const kind = kindOf(run);
-      if (kind === undefined) continue;
-      for (const id of [run.id, run.execution]) {
-        if (id !== undefined) grouped.add(`${kind}|${run.harness}|${id}`);
+  const open = new Map<string, CauseRuns & { readonly kinds: Map<NotificationKind, number> }>();
+  for (const { harness, groups } of attention) {
+    for (const group of groups) {
+      for (const run of [...group.runs, ...(group.earlier ?? [])]) {
+        const kind = kindOf(run);
+        if (kind === undefined) continue;
+        for (const id of [run.id, run.execution]) {
+          if (id !== undefined) grouped.add(`${kind}|${harness}|${id}`);
+        }
+      }
+      if (group.clearedAt !== undefined) continue;
+      const key = `${harness}|${group.cause.id}`;
+      const kinds = open.get(key)?.kinds ?? new Map<NotificationKind, number>();
+      let { latest, newest } = open.get(key) ?? { latest: Number.NEGATIVE_INFINITY };
+      for (const run of group.runs) {
+        const kind = kindOf(run);
+        if (kind === undefined) continue;
+        const at = msOf(run.at) ?? 0;
+        kinds.set(kind, Math.max(at, kinds.get(kind) ?? at));
+        latest = Math.max(latest, at);
+        if (at <= now) newest = Math.max(newest ?? at, at);
+      }
+      if (kinds.size > 0) {
+        open.set(key, { latest, ...(newest !== undefined ? { newest } : {}), kinds });
       }
     }
   }
-  return ({ exit, kind, harnessId }) =>
-    exit !== undefined && grouped.has(`${kind}|${harnessId}|${exit.runId}`);
+  const runsOf = (item: Pick<AttentionItem, "source" | "cause">, harness: string) =>
+    item.source.kind === "runs" && item.cause !== undefined
+      ? open.get(`${harness}|${item.cause.id}`)
+      : undefined;
+  return {
+    covers: ({ exit, kind, harnessId }) =>
+      exit !== undefined && grouped.has(`${kind}|${harnessId}|${exit.runId}`),
+    kinds: (item, harnesses) => {
+      const newest = new Map<NotificationKind, number>();
+      for (const harness of harnesses) {
+        for (const [kind, at] of runsOf(item, harness)?.kinds ?? []) {
+          newest.set(kind, Math.max(at, newest.get(kind) ?? at));
+        }
+      }
+      return [...newest].sort(([, a], [, b]) => b - a).map(([kind]) => kind);
+    },
+    open: (item, harness) => {
+      const runs = runsOf(item, harness);
+      if (runs === undefined) return undefined;
+      const { kinds: _kinds, ...times } = runs;
+      return times;
+    },
+  };
 }
 
 /** Whether an exit is so recent that its run's group may not hold it yet. */
 export function justEnded({ exit }: NotificationEvent, now: number): boolean {
-  const ended = msOf(exit?.endedAt ?? undefined);
+  // The harness writes this record, so what stands there is a time only when it reads as one.
+  const ended = msOf(timeOf(exit?.endedAt));
   return ended !== undefined && Math.abs(now - ended) <= EXIT_SETTLES_MS;
-}
-
-/**
- * The rule kinds of the open runs behind a group's item, the newest run's first; none for an
- * item that is no such group. The item lists only some of its runs, so they are taken from
- * the groups its harnesses drafted.
- */
-export function causeKinds(
-  item: Pick<AttentionItem, "source" | "cause">,
-  harnesses: readonly string[],
-  attention: ReadonlyMap<string, HarnessAttention>,
-): NotificationKind[] {
-  const cause = item.source.kind === "runs" ? item.cause?.id : undefined;
-  if (cause === undefined) return [];
-  const runs = harnesses
-    .flatMap((h) => attention.get(h)?.groups ?? [])
-    .filter((g) => g.cause.id === cause && g.clearedAt === undefined)
-    .flatMap((g) => g.runs)
-    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
-  return [...new Set(runs.flatMap((run) => kindOf(run) ?? []))];
 }

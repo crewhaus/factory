@@ -482,7 +482,7 @@ export type AttentionCause = {
 export type AttentionFreshness = {
   readonly asOf: string;
   readonly mode: "projection" | "direct-fold";
-  /** The read stopped at its caps: the answer is behind the records. */
+  /** The read stopped at its caps, or could not open the records: the answer is behind them. */
   readonly stale?: boolean;
   /** What this read could not do, in plain words (messages unreadable, say). */
   readonly note?: string;
@@ -963,7 +963,8 @@ export type NotificationSettings = {
   readonly webhookSigned: boolean;
   /**
    * Why Home's webhook posts nothing, or null: Home keeps its URL but does not use it, or its
-   * signing secret cannot be read. Never the URL.
+   * signing secret cannot be read. Never the URL, and only whoever manages Home's settings is
+   * told what is wrong with it.
    */
   readonly webhookProblem: string | null;
   readonly smtp: NotificationSmtp | null;

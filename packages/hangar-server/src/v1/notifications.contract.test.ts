@@ -247,6 +247,48 @@ describe("the notifications operations", () => {
     }
   });
 
+  test("a write with a wrong code beside Home's own fields leaves Home's block as it was", async () => {
+    const file = join(home.t.hangarRoot, "settings.json");
+    const address = ["owen", "example.test"].join("@");
+    const members = join(home.t.hangarRoot, "notifications", "members");
+    expect(
+      (
+        await home.call("PUT", "/api/notifications", {
+          body: { mine: { sinks: { email: address } } },
+        })
+      ).status,
+    ).toBe(200);
+    const name = readdirSync(members).find((f) =>
+      readFileSync(join(members, f), "utf8").includes(address),
+    ) as string;
+    const id = name.replace(/\.json$/, "");
+    const record = JSON.parse(readFileSync(join(members, name), "utf8"));
+    const kept = writeMemberRecord(
+      home.t.hangarRoot,
+      id,
+      withEmailCheck(record, id, address, "123456", Date.now()),
+    );
+    if (!kept.ok) throw new Error(kept.reason);
+    const read = () => (existsSync(file) ? readFileSync(file, "utf8") : null);
+    const before = read();
+    const homes = { mutedGroups: ["everything"], webhookUrl: "https://hooks.example.test/moved" };
+    const refused = await home.call("PUT", "/api/notifications", {
+      body: { ...homes, mine: { emailCode: "654321" } },
+    });
+    expect([refused.status, JSON.stringify(refused.body)]).toEqual([
+      400,
+      expect.stringContaining("That code does not match the last one Home sent."),
+    ]);
+    expect(read()).toBe(before);
+    // And the other way round: a refused field of Home's uses up no try and keeps nothing.
+    const mine = readFileSync(join(members, name), "utf8");
+    const local = await home.call("PUT", "/api/notifications", {
+      body: { ...homes, webhookUrl: "http://10.0.0.1/x", mine: { emailCode: "654321" } },
+    });
+    expect(local.status).toBe(400);
+    expect([read(), readFileSync(join(members, name), "utf8")]).toEqual([before, mine]);
+  });
+
   test("a test notice reaches the person who asked, in Home, under a receipt", async () => {
     const sent = await home.call("POST", "/api/v1/me/notifications/test", {
       secret: viewer.secret,
@@ -498,7 +540,7 @@ describe("a webhook URL Home keeps but does not use", () => {
           );
           expect(row).toMatchObject({
             available: false,
-            reason: `Home keeps a webhook URL it does not use: ${why}`,
+            reason: `Home does not use the webhook URL it has stored. ${why}`,
           });
         }
         expect(sentTo).toEqual([]);
@@ -510,6 +552,24 @@ describe("a webhook URL Home keeps but does not use", () => {
         for (const part of [...PARTS, "192.168.1.20", "hooks.example.test"]) {
           expect(`${part}: ${said.includes(part)}`).toBe(`${part}: false`);
         }
+
+        // Someone who does not manage Home's settings learns that it is not used, and no more.
+        const viewer = await held.member("Viv", "viewer");
+        const theirs = await Promise.all(
+          [
+            "/api/v1/notifications/settings",
+            "/api/notifications",
+            "/api/v1/notifications/status",
+            "/api/v1/me/notifications",
+          ].map((path) => held.call("GET", path, { secret: viewer.secret })),
+        );
+        expect(theirs.map((answer) => answer.status)).toEqual([200, 200, 200, 200]);
+        expect(theirs[0]?.body).toMatchObject({
+          webhookSet: true,
+          webhookUrl: null,
+          webhookProblem: "Home's webhook is not in use.",
+        });
+        for (const answer of theirs) expect(JSON.stringify(answer.body)).not.toContain(why);
 
         // Null clears it.
         const cleared = await held.call("PUT", "/api/v1/notifications/settings", {

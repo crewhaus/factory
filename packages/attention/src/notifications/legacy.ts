@@ -13,7 +13,7 @@
  * is no longer one of them: requests are inbox items, one notice per request.
  */
 import { createHash } from "node:crypto";
-import { classifyRunId } from "@crewhaus/control-contract";
+import { HARNESS_ID_RE, classifyRunId } from "@crewhaus/control-contract";
 
 /** The rule kinds, in the order the settings screen lists them. */
 export const NOTIFICATION_KINDS = [
@@ -46,6 +46,13 @@ export const KIND_LABELS: Readonly<Record<NotificationKind, string>> = {
   "budget-80": "spend passed 80% of this period's budget",
   "crash-looping": "a daemon is crash-looping",
   "credential-probe-failed": "a credential probe failed",
+};
+
+/** The words for what several runs fail for: they stand for every failure until it is over. */
+export const CAUSE_LABELS: Readonly<Partial<Record<NotificationKind, string>>> = {
+  "exit-30": "runs are failing: the provider rejected the credentials",
+  "exit-31": "runs are failing: the provider account needs funding",
+  "exit-33": "runs are failing: a budget ran out",
 };
 
 export type NotificationRule = {
@@ -196,6 +203,8 @@ export type HarnessSignal = {
   readonly budgetUsedRatio: number | null;
   /** True when a variable the spec names is not set. */
   readonly credentialProbeFailed: boolean;
+  /** The harness could not be asked this time: nothing here says that a condition is over. */
+  readonly unread?: true;
 };
 
 export type NotificationEvent = {
@@ -250,6 +259,12 @@ export const STATE_KEYED_KINDS: ReadonlySet<NotificationKind> = new Set([
   "crash-looping",
   "credential-probe-failed",
 ]);
+
+/** The harness whose condition a key names, when it names one: `<what>:<harness>[:<state>]`. */
+export function harnessOfCondition(key: string): string | undefined {
+  const [, harness] = key.split(":");
+  return harness !== undefined && HARNESS_ID_RE.test(harness) ? harness : undefined;
+}
 
 /** The run-id forms whose length is bounded: the ones a notice carries as they are. */
 const isBoundedRunId = (id: string): boolean => {

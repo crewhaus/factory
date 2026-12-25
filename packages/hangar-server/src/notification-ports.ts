@@ -831,7 +831,7 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
           ? {
               sink: "webhook",
               available: false,
-              reason: `Home keeps a webhook URL it does not use: ${current.webhookProblem}`,
+              reason: `Home does not use the webhook URL it has stored. ${current.webhookProblem}`,
             }
           : current.webhookUrl === null
             ? { sink: "webhook", available: false, reason: "no webhook URL is configured" }
@@ -902,7 +902,13 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
       kind: legacyKindOf(line.reason, line.kind),
       harnessId: harnesses[0] ?? "",
       specName: slug ?? "",
-      label: noticeLabel({ reason: line.reason, kind: line.kind, slug, member: line.member }),
+      label: noticeLabel({
+        reason: line.reason,
+        kind: line.kind,
+        slug,
+        ref: line.ref,
+        member: line.member,
+      }),
       ref: line.ref,
       sinks,
       at: line.at,

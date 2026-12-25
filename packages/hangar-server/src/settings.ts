@@ -117,37 +117,33 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
- * Validate a webhook target. Refuses anything that is not http(s), and
- * refuses userinfo (`https://user:token@host/…`) outright: a credential in
- * a URL would be echoed back by the settings route, written to the settings
- * file in the clear, and logged by whatever receives the hook. Naming the
- * refusal is more useful than masking it after the fact. A host that is this
- * computer or its network (`localhost`, a loopback, private or link-local
- * address) is refused too; a name that resolves to one is refused when the
- * request is made.
+ * Validate a webhook target, with why it is refused as a sentence that never quotes it.
+ * Refuses anything that is not http(s), and userinfo (`https://user:token@host/…`) outright:
+ * a credential in a URL would be echoed back by the settings route, written to the settings
+ * file in the clear, and logged by whatever receives the hook. A host that is this computer
+ * or its network (`localhost`, a loopback, private or link-local address) is refused too; a
+ * name that resolves to one is refused when the request is made.
  */
 export function normalizeWebhookUrl(value: unknown): { url: string | null; error?: string } {
   if (value === null || value === undefined || value === "") return { url: null };
-  if (typeof value !== "string") return { url: null, error: "webhookUrl must be a string or null" };
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return { url: null, error: "webhookUrl is not a valid URL" };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { url: null, error: "webhookUrl must be http: or https:" };
-  }
-  if (parsed.username !== "" || parsed.password !== "") {
-    return {
-      url: null,
-      error:
-        "webhookUrl must not embed credentials — put the secret in a header-bearing proxy or a signed path, not in the URL",
-    };
-  }
-  const problem = webhookUrlProblem(parsed.toString());
+  if (typeof value !== "string") return { url: null, error: "The webhook URL must be text." };
+  const problem = webhookUrlProblem(value);
   if (problem !== undefined) return { url: null, error: problem };
-  return { url: parsed.toString() };
+  return { url: new URL(value).toString() };
+}
+
+/**
+ * Why a write to Home's notification block would be refused, as a sentence, or `undefined`:
+ * for a caller that has more to write and must know before any of it.
+ */
+export function notificationsProblem(n: SettingsPatch["notifications"]): string | undefined {
+  if (n === undefined) return undefined;
+  if (Object.hasOwn(n, "webhookUrl")) {
+    const { error } = normalizeWebhookUrl(n.webhookUrl);
+    if (error !== undefined) return error;
+  }
+  const smtp = Object.hasOwn(n, "smtp") ? smtpSettingsOf(n.smtp ?? null) : null;
+  return smtp !== null && "problem" in smtp ? smtp.problem : undefined;
 }
 
 /** Home's mail server as stored: checked, or `null` when absent or not well formed. */
@@ -262,11 +258,11 @@ export function openSettingsStore(
     update: (patch) => {
       const current = read();
       const n = patch.notifications;
+      const problem = notificationsProblem(n);
+      if (problem !== undefined) throw new Error(problem);
       const webhook =
         n !== undefined && "webhookUrl" in n ? normalizeWebhookUrl(n.webhookUrl) : undefined;
-      if (webhook?.error !== undefined) throw new Error(webhook.error);
-      const smtp = n !== undefined && "smtp" in n ? smtpSettingsOf(n.smtp ?? null) : undefined;
-      if (smtp !== undefined && smtp !== null && "problem" in smtp) throw new Error(smtp.problem);
+      const smtp = n !== undefined && "smtp" in n ? storedSmtp(n.smtp) : undefined;
       // Named and accepted: what the file held is replaced, so there is nothing left to keep.
       if (webhook !== undefined) unused = undefined;
       const next: HangarSettings = {

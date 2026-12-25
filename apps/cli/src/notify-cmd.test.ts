@@ -213,7 +213,9 @@ describe("crewhaus notify", () => {
     const before = treeOf(base);
     const text = (await notify(["status"])).lines.join("\n");
     expect(text).toContain("  Webhook: set, but not used");
-    expect(text).toContain("no: Home keeps a webhook URL it does not use: ");
+    expect(text).toContain(
+      "no: Home does not use the webhook URL it has stored. The webhook URL must not carry",
+    );
     const json = (await notify(["status", "--json"])).lines.join("\n");
     const shown = JSON.parse(json) as {
       home: { webhookSet: boolean };

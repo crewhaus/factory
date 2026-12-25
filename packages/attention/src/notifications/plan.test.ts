@@ -27,12 +27,14 @@ import {
   record,
   ruleOn,
 } from "../__test__/notify";
-import { DEFAULT_RULES, type HarnessSignal } from "./legacy";
+import { CAUSES_PER_HARNESS } from "./failed-runs";
+import { DEFAULT_RULES, type HarnessSignal, KIND_LABELS } from "./legacy";
 import {
   type HeldSummary,
   type PlanInput,
   type PlanRecipient,
   digestPreview,
+  noticeLabel,
   planNotices,
 } from "./plan";
 import type { MemberRecord, NoticeReason } from "./records";
@@ -780,7 +782,7 @@ describe("failed runs that share a cause", () => {
     expect(p.conditions).toEqual([{ key: att }]);
     const [first] = p.notices;
     expect(first?.label).toBe(
-      "harness-a and 2 more: a run exited 30 (provider rejected the credentials)",
+      "harness-a and 2 more: runs are failing: the provider rejected the credentials",
     );
     // One more failure is the same notice: its runs are not in the key.
     fail(dirs[0] as string, "auth", NOW - 10_000);
@@ -818,15 +820,24 @@ describe("failed runs that share a cause", () => {
         expect(refsAt([ended(id, ago)], NOW + MIN)).toEqual([att, id]);
       }
     }
-    // A harness that could not be read has no group to tell with.
-    const unread = planNotices({
-      ...inputOf([dir], NOW, [owner], {
-        home: ruled(["exit-30"]),
-        signals: signalsOf([[grouped]]),
-      }),
-      attention: [],
-    });
-    expect(unread.notices.map((n) => n.ref)).toEqual([grouped.runId]);
+    // A harness that was not read, or not whole, may have a group for any of them: all wait.
+    const over = {
+      home: ruled(["exit-30"]),
+      signals: signalsOf([[grouped, ended(other, null), ended(none, 5 * MIN)]]),
+    };
+    const input = inputOf([dir], NOW, [owner], over);
+    for (const attention of [
+      [],
+      input.attention.map((a) => ({
+        ...a,
+        groups: [],
+        freshness: { ...a.freshness, stale: true },
+      })),
+    ]) {
+      const unread = planNotices({ ...input, attention });
+      expect([unread.notices, unread.suppressed, unread.unread]).toEqual([[], [], [H[0]]]);
+    }
+    expect(planNotices(input).notices).toHaveLength(3);
   });
 
   test("runs from before a success are held by their group too, and by nothing a reader sees", () => {
@@ -1022,8 +1033,88 @@ describe("failed runs that share a cause", () => {
         for (const row of told) {
           expect(row).toMatchObject({ key: att, peopleRef: groupOf(dirs).ref });
         }
+        // The same while the harness that has the mark could not be read, or not whole.
+        for (const part of [
+          attention.filter((a) => a.harness !== marked),
+          attention.map((a) =>
+            a.harness === marked
+              ? { ...a, groups: [], freshness: { ...a.freshness, stale: true } }
+              : a,
+          ),
+        ]) {
+          const q = planNotices({ ...input, attention: part, home: rules });
+          const rows = [...q.notices, ...q.held, ...q.suppressed];
+          expect(rows.filter((row) => row.harness === marked)).toEqual([]);
+        }
       }
     }
+  });
+
+  test("a time in an exit that is none is no time, whatever stands there", () => {
+    const [dir] = sharing(1) as [string];
+    const odd = [{ toString: 1 }, { valueOf: 1 }, 7, [], true, "soon", "10 Nov 2026 12:00 (x)"];
+    const exits = odd.map((endedAt) => ({
+      runId: execution(),
+      exitCode: 30,
+      endedAt: endedAt as unknown as string,
+    }));
+    const p = plan([dir], NOW, [owner], {
+      home: ruled(["exit-30"]),
+      signals: signalsOf([exits]),
+    });
+    expect(p.notices.map((n) => n.ref)).toEqual(exits.map((e) => e.runId));
+  });
+
+  test("the words are for one run only when it is told alone", () => {
+    const label = (kind: string, ref: string) =>
+      noticeLabel({ reason: "signal", kind, slug: "notes", ref });
+    const att = `att_${"0".repeat(26)}`;
+    for (const [kind, several] of [
+      ["exit-30", "runs are failing: the provider rejected the credentials"],
+      ["exit-31", "runs are failing: the provider account needs funding"],
+      ["exit-33", "runs are failing: a budget ran out"],
+    ] as const) {
+      expect(label(kind, att)).toBe(`notes: ${several}`);
+      expect(label(kind, execution())).toBe(`notes: ${KIND_LABELS[kind]}`);
+      expect(label(kind, H[0])).toBe(`notes: ${KIND_LABELS[kind]}`);
+    }
+    expect(label("crash-looping", H[0])).toBe("notes: a daemon is crash-looping");
+  });
+
+  test("past the causes a harness is told of one by one, the rest are one, without what a reader may not see", () => {
+    const [dir] = sharing(1) as [string];
+    const deployments = Array.from({ length: CAUSES_PER_HARNESS + 3 }, (_, i) =>
+      mintId("dep", { now: NOW - HOUR + i }),
+    );
+    for (const [i, deployment] of deployments.entries()) {
+      fail(dir, "crewhaus_budget", NOW - HOUR + i * 1000, { deployment });
+    }
+    const readers = [owner, person(PRN.maintainer, "maintainer", { seesPeople: true })];
+    const input = inputOf([dir], NOW, readers, { home: ruled(["exit-33"]), reach: ALL_REACH });
+    const of = (p: ReturnType<typeof planNotices>, member: string) =>
+      p.notices.filter((n) => n.member === member);
+    const p = planNotices(input);
+    for (const member of [PRN.owner, PRN.maintainer, "home"]) {
+      const mine = of(p, member);
+      expect(mine).toHaveLength(CAUSES_PER_HARNESS + 1);
+      expect(new Set(mine.map((n) => n.ref)).size).toBe(CAUSES_PER_HARNESS + 1);
+      expect(mine.at(-1)?.label).toBe("harness-a: runs are failing: a budget ran out");
+    }
+    expect(p.conditions).toHaveLength(CAUSES_PER_HARNESS + 1);
+    // The three oldest are about people: only who may see them hears that there are more.
+    const oldest = new Set(deployments.slice(0, 3).map((d) => `deployment:${d}`));
+    const attention = input.attention.map((a) => ({
+      ...a,
+      groups: a.groups.map((g) =>
+        oldest.has(g.cause.id) ? { ...g, sensitivity: "people" as const } : g,
+      ),
+    }));
+    const marked = planNotices({ ...input, attention });
+    expect([PRN.owner, PRN.maintainer, "home"].map((member) => of(marked, member).length)).toEqual([
+      CAUSES_PER_HARNESS,
+      CAUSES_PER_HARNESS + 1,
+      CAUSES_PER_HARNESS,
+    ]);
   });
 });
 

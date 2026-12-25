@@ -351,6 +351,7 @@ import {
 import {
   type SettingsStore,
   isReadOnlyRefused,
+  notificationsProblem,
   openSettingsStore,
   readOnlyExempt,
   readOnlyRefusal,
@@ -1551,45 +1552,69 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
    * the merged env does not hold), because a fleet-wide preflight on every
    * badge poll would be the most expensive thing this manager does.
    */
+  const signalOf = (entry: HangarHarnessEntry): HarnessSignal => {
+    const dir = entry.dir;
+    const yamlText = readYamlSafe(dir);
+    const view = specView(dir, env);
+    const cadence = cadenceToMs(declaredCadences(yamlText).dream ?? null);
+    const overdueDreams = dreamStates(dir)
+      .map((row) => ({
+        specName: row.specName,
+        ...dreamOverdue(
+          cadence,
+          (row.state ?? null) as { lastRunAt?: unknown; lastOutcome?: unknown } | null,
+          now(),
+        ),
+      }))
+      .filter((d) => d.neverRan || (d.windows !== null && d.windows > 2))
+      .map((d) => d.specName);
+    return {
+      harnessId: entry.id,
+      specName: view.specName,
+      groups: entry.groups,
+      // An unreadable count raises nothing: the signal's count is a number.
+      pendingApprovals: pendingApprovalsOf(dir) ?? 0,
+      procState: processes.peek(dir)?.snapshot().state ?? null,
+      evalHealthy: evalHealthyFlag(evalHealth(join(dir, ".crewhaus", "evals"), view.specName)),
+      openIncidents: countOpenIncidents(dir),
+      overdueDreams,
+      recentExits: runsView(dir, 20)
+        .runs.filter((r) => typeof r.exitCode === "number")
+        .map((r) => ({
+          runId: r.runId,
+          exitCode: r.exitCode as number,
+          // The harness writes its ledger, so a time there is one only when it is text.
+          endedAt: typeof r.endedAt === "string" ? r.endedAt : null,
+        })),
+      budgetUsedRatio: budgetUsedRatio(dir, yamlText, now()),
+      credentialProbeFailed: view.envRefs.some((r) => !r.set),
+    };
+  };
+  /** One harness that cannot be asked says so, and keeps no other's signals from anyone. */
   const fleetSignals = (): readonly HarnessSignal[] =>
     visibleEntries()
       .filter((e) => e.missingSince === null && existsSync(e.dir))
       .map((entry) => {
-        const dir = entry.dir;
-        const yamlText = readYamlSafe(dir);
-        const view = specView(dir, env);
-        const cadence = cadenceToMs(declaredCadences(yamlText).dream ?? null);
-        const overdueDreams = dreamStates(dir)
-          .map((row) => ({
-            specName: row.specName,
-            ...dreamOverdue(
-              cadence,
-              (row.state ?? null) as { lastRunAt?: unknown; lastOutcome?: unknown } | null,
-              now(),
-            ),
-          }))
-          .filter((d) => d.neverRan || (d.windows !== null && d.windows > 2))
-          .map((d) => d.specName);
-        return {
-          harnessId: entry.id,
-          specName: view.specName,
-          groups: entry.groups,
-          // An unreadable count raises nothing: the signal's count is a number.
-          pendingApprovals: pendingApprovalsOf(dir) ?? 0,
-          procState: processes.peek(dir)?.snapshot().state ?? null,
-          evalHealthy: evalHealthyFlag(evalHealth(join(dir, ".crewhaus", "evals"), view.specName)),
-          openIncidents: countOpenIncidents(dir),
-          overdueDreams,
-          recentExits: runsView(dir, 20)
-            .runs.filter((r) => typeof r.exitCode === "number")
-            .map((r) => ({
-              runId: r.runId,
-              exitCode: r.exitCode as number,
-              endedAt: r.endedAt ?? null,
-            })),
-          budgetUsedRatio: budgetUsedRatio(dir, yamlText, now()),
-          credentialProbeFailed: view.envRefs.some((r) => !r.set),
-        } satisfies HarnessSignal;
+        try {
+          return signalOf(entry);
+        } catch (err) {
+          onWarn(
+            `notifications: the state of ${entry.id} could not be read (${err instanceof Error ? err.message : String(err)})`,
+          );
+          return {
+            harnessId: entry.id,
+            specName: entry.specName,
+            groups: entry.groups,
+            procState: null,
+            evalHealthy: null,
+            openIncidents: 0,
+            overdueDreams: [],
+            recentExits: [],
+            budgetUsedRatio: null,
+            credentialProbeFailed: false,
+            unread: true,
+          };
+        }
       });
 
   /** Home's address, for the link a notice carries; known once Home listens. */
@@ -3358,25 +3383,22 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           requestAllows("home.settings.manage"),
         );
         const mine = body["mine"];
+        // Everything is checked, and what can still be refused is written first, so that a
+        // refused write changes nothing of Home's block.
+        const block = Object.fromEntries(homeFields.map((field) => [field, body[field]]));
+        const refusal = notificationsProblem(block);
+        if (refusal !== undefined) throw new HttpError(400, refusal);
         if (mine !== undefined) {
           const refused = notifications.personRefusal(requestCaller());
           if (refused !== undefined) throw new HttpError(refused.status, refused.message);
           const problem = notifications.mineProblem(person, mine);
           if (problem !== undefined) throw new HttpError(400, problem);
         }
-        if (homeFields.length > 0) {
-          try {
-            settings.update({
-              notifications: Object.fromEntries(homeFields.map((field) => [field, body[field]])),
-            });
-          } catch (err) {
-            throw new HttpError(400, err instanceof Error ? err.message : String(err));
-          }
-        }
         if (mine !== undefined) {
           const written = notifications.writeMine(person, mine as Record<string, unknown>);
           if (!written.ok) throw new HttpError(written.status ?? 500, written.reason);
         }
+        if (homeFields.length > 0) settings.update({ notifications: block });
         // A write to the rules: one notifications tick runs before the answer, so the
         // screen shows what the rules just saved deliver.
         await scheduler.runNow("notifications");

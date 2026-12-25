@@ -33,7 +33,6 @@
  * lines alone. A person sends at most one test notice a minute on each sink, and
  * {@link TESTS_PER_DAY} a day.
  */
-import { ATTENTION_ID_RE } from "@crewhaus/control-contract";
 import {
   append,
   expireClaim,
@@ -151,6 +150,8 @@ export type TickState = {
   turn: number;
   /** The last tick with a waiting notice that could not be checked again. */
   uncheckedAt?: number;
+  /** The harnesses a warning said could not be read whole, until each is. */
+  readonly unread: Set<string>;
   tally: Tally;
   expiryAt: number;
   expiryOffset: number;
@@ -165,6 +166,7 @@ export function createTickState(): TickState {
     sender: createNoticeSender(),
     turns: new Map(),
     turn: 0,
+    unread: new Set(),
     tally: noTally(),
     expiryAt: 0,
     expiryOffset: 0,
@@ -454,6 +456,10 @@ async function claimAndSend(
   if (!sent.ok && sent.code !== "exists") {
     ports.onWarn?.(`notifications: a sent claim was not kept (${sent.reason})`);
   }
+  // Told as its assignee, a person is told of the cause.
+  if (planned.covers !== undefined) {
+    publishClaim(ledger, sentClaimOf(planned.covers), { ...ids, notice: planned.covers });
+  }
   return { state: "sent", attempt: next.attempt };
 }
 
@@ -464,7 +470,7 @@ async function expireOld(ports: NotificationPorts, state: TickState, now: number
   const ledger = notificationsLedger(ports.hangarRoot);
   const names: string[] = [];
   // Conditions and counts are not here: those go when they are over, however old.
-  for (const kind of ["sent", "try", "quota", "held"]) {
+  for (const kind of ["sent", "try", "quota", "held", "told"]) {
     const listed = listClaims(ledger, kind, { cap: EXPIRY_LIST_CAP });
     if (!listed.ok) continue;
     if (listed.truncated) {
@@ -600,6 +606,36 @@ function jobFor(
   };
 }
 
+/** Whether a notice needs no send any more: it went, or its attempts are used up. */
+function isDone(ports: NotificationPorts, state: TickState, notice: string): boolean {
+  if (state.done.has(notice)) return true;
+  if (!("done" in nextAttempt(ports.hangarRoot, notice))) return false;
+  state.done.add(notice);
+  return true;
+}
+
+/**
+ * Say once, for as long as it lasts, that a harness's records could not be read whole: what
+ * failed there meanwhile is told once they are. One that was not read at all has its own
+ * warning.
+ */
+function warnUnread(
+  ports: NotificationPorts,
+  state: TickState,
+  input: TickInput,
+  unread: readonly string[],
+): void {
+  const now = new Set(unread);
+  for (const harness of state.unread) if (!now.has(harness)) state.unread.delete(harness);
+  for (const { harness } of input.attention) {
+    if (!now.has(harness) || state.unread.has(harness)) continue;
+    state.unread.add(harness);
+    ports.onWarn?.(
+      `notifications: the records of ${harness} could not be read whole, so what failed there waits`,
+    );
+  }
+}
+
 const isOutside = (
   planned: PlannedNotice,
 ): planned is PlannedNotice & { readonly sink: OutsideSink } => planned.sink !== "in-app";
@@ -670,11 +706,11 @@ export async function runNotificationsTick(
     }
   }
   await state.sender.offer(jobs, ports.budgetMs ?? SEND_BUDGET_MS);
-  // A cause is judged over every harness: while one could not be read, none has ended.
-  const read = new Set(input.attention.map((a) => a.harness));
-  const partial = input.harnesses.some((h) => !read.has(h.id));
-  await memory.keepSummaries(plan);
-  await memory.forget(plan, (key) => partial && ATTENTION_ID_RE.test(key));
+  // What quiet hours hold is what is still to be sent: one that went before they began is not.
+  const held = plan.held.filter(({ notice }) => !isDone(ports, state, notice));
+  warnUnread(ports, state, input, plan.unread);
+  await memory.keepSummaries(plan, held, (notice) => isDone(ports, state, notice));
+  await memory.forget(plan);
   await expireOld(ports, state, now);
   const { sent, failed, skipped } = state.tally;
   state.tally = noTally();
@@ -682,10 +718,10 @@ export async function runNotificationsTick(
     at: new Date(now).toISOString(),
     planned: plan.notices.length,
     sent,
-    held: plan.held.length,
+    held: held.length,
     failed,
     skipped,
-    heldRows: plan.held,
+    heldRows: held,
     suppressed: plan.suppressed,
   };
   state.last = report;

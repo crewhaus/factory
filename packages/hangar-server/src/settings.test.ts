@@ -212,9 +212,15 @@ describe("normalizeWebhookUrl", () => {
     expect(normalizeWebhookUrl("").url).toBeNull();
     expect(normalizeWebhookUrl(null).url).toBeNull();
     expect(normalizeWebhookUrl("file:///etc/passwd").error).toContain("http:");
-    expect(normalizeWebhookUrl("https://u:p@hooks.example.test/x").error).toContain("credentials");
-    expect(normalizeWebhookUrl("not a url").error).toContain("valid URL");
-    expect(normalizeWebhookUrl(42).error).toContain("string");
+    expect(normalizeWebhookUrl("https://u:p@hooks.example.test/x").error).toContain(
+      "must not carry a name or password",
+    );
+    expect(normalizeWebhookUrl("not a url").error).toContain("is not a URL");
+    expect(normalizeWebhookUrl(42).error).toContain("text");
+    // Each is a sentence for a person: no key of the settings file in it.
+    for (const refused of ["file:///etc/passwd", "https://u:p@hooks.example.test/x", "x", 42]) {
+      expect(normalizeWebhookUrl(refused).error).toMatch(/^The webhook URL .*\.$/);
+    }
   });
 
   test("refuses a host that is this computer or its network", () => {

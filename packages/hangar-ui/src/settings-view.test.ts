@@ -414,6 +414,10 @@ describe("Settings › Notifications, rendered", () => {
     });
     await card.save();
     expect([card.box.checked, crash.checked]).toEqual([true, true]);
+    // A box that moved by itself is said in the status line, not only shown.
+    expect(card.yours.textContent).toContain(
+      "Your notifications are saved. Home's rules changed meanwhile, so some boxes above changed too.",
+    );
     // Changed while the save was on its way, a box keeps the person's newer choice, and the
     // next save sends it.
     card.box.checked = false;
@@ -424,36 +428,114 @@ describe("Settings › Notifications, rendered", () => {
     await card.save();
     expect([card.osSent().at(-1), card.box.checked, crash.checked]).toEqual([false, true, false]);
     await card.save();
+    expect(card.yours.textContent).not.toContain("changed meanwhile");
     expect(card.osSent().at(-1)).toBe(true);
     expect(card.saves.at(-1)?.["rules"]).toEqual([{ kind: "crash-looping", enabled: false }]);
   });
 
-  test("confirming an address takes what is stored too, and leaves unsaved choices alone", async () => {
-    const card = ownersCard(false);
-    // Set from another window since this card was drawn; the confirming answer says so.
-    const fields = { ...card.mine, sinks: { email: ["sam", "example.test"].join("@") } };
-    const { yours } = render(
-      payload({
-        rules: card.rules,
-        you: { manage: true, owner: true },
-        mine: { ...fields, emailConfirmed: false },
-        sinkAvailability: [{ sink: "os", available: true, reason: null }],
-      }),
-    );
-    const box = osBoxOf(yours);
-    card.during.push(() => {
-      card.mine.sinks["os"] = true;
-    });
-    await button(yours, "Confirm address")?.fire("click");
-    expect(card.saves.at(-1)).toHaveProperty("emailCode");
-    // Unticked before and after: what is stored now is on, so this save says no.
-    expect(box.checked).toBe(false);
-    await button(yours, "Save my notifications")?.fire("click");
-    expect(card.osSent().at(-1)).toBe(false);
+  /** A rule's box on the person's own card, and on Home's card its box for a sink. */
+  const ruleBoxOf = (card: FakeNode, words: string) =>
+    withTag(card, "label")
+      .find((n) => n.textContent.includes(words))
+      ?.children.find((n) => n.tag === "input") as FakeNode;
+  const homeBoxOf = (card: FakeNode, label: string) =>
+    withTag(card, "input").find((n) => n.attrs["aria-label"] === label) as FakeNode;
+
+  test("confirming an address shows what is stored now, and leaves the person's choices alone", async () => {
+    for (const touched of [false, true]) {
+      const card = ownersCard(false);
+      // Set from another window since this card was drawn; the confirming answer says so.
+      const fields = { ...card.mine, sinks: { email: ["sam", "example.test"].join("@") } };
+      const { yours } = render(
+        payload({
+          rules: card.rules,
+          you: { manage: true, owner: true },
+          mine: { ...fields, emailConfirmed: false },
+          sinkAvailability: [{ sink: "os", available: true, reason: null }],
+        }),
+      );
+      const [box, crash] = [osBoxOf(yours), ruleBoxOf(yours, "a daemon is crash-looping")];
+      const approval = ruleBoxOf(yours, "an approval is parked");
+      if (touched) approval.checked = false;
+      card.during.push(() => {
+        card.mine.sinks["os"] = true;
+        (card.rules[1] as { enabled: boolean }).enabled = true;
+      });
+      await button(yours, "Confirm address")?.fire("click");
+      expect(card.saves.at(-1)).toHaveProperty("emailCode");
+      expect([box.checked, crash.checked, approval.checked]).toEqual([true, true, !touched]);
+      expect(yours.textContent).toContain("Your address is confirmed. Home's rules changed");
+      // Saved then, the boxes nobody touched say nothing.
+      await button(yours, "Save my notifications")?.fire("click");
+      expect(card.osSent().at(-1)).toBe("nothing");
+      expect(card.saves.at(-1)?.["rules"]).toEqual(
+        touched ? [{ kind: "approval-parked", enabled: false }] : [],
+      );
+      expect(yours.textContent).toContain("Your notifications are saved.");
+    }
+  });
+
+  test("Home's rules saved below reach your boxes at once, but not one you changed", async () => {
+    for (const on of [true, false]) {
+      // Home's rule for a crash loop, and this computer on it, turned the other way.
+      const state = {
+        rules: [
+          { kind: "approval-parked", enabled: false, sinks: ["in-app"], mutedGroups: [] },
+          {
+            kind: "crash-looping",
+            enabled: !on,
+            sinks: on ? ["in-app"] : ["in-app", "os"],
+            mutedGroups: [],
+          },
+        ],
+        mine: { sinks: {} as Record<string, unknown> },
+      };
+      const view = () =>
+        payload({
+          ...structuredClone(state),
+          you: { manage: true, owner: true },
+          sinkAvailability: [{ sink: "os", available: true, reason: null }],
+        });
+      const saves: Array<Record<string, unknown>> = [];
+      answer = ({ method, body }) => {
+        if (method !== "PUT") return undefined;
+        const { mine, ...home } = body as { mine?: { sinks: Record<string, unknown> } };
+        Object.assign(state, home);
+        if (mine !== undefined) {
+          saves.push(mine);
+          Object.assign(state.mine.sinks, mine.sinks);
+        }
+        return Promise.resolve(Response.json(view()));
+      };
+      const { yours, homes } = render(view());
+      const [box, crash] = [osBoxOf(yours), ruleBoxOf(yours, "a daemon is crash-looping")];
+      const approval = ruleBoxOf(yours, "an approval is parked");
+      expect([box.checked, crash.checked]).toEqual([!on, !on]);
+      approval.checked = true;
+      for (const label of ["enable crash-looping", "os for crash-looping"]) {
+        const control = homeBoxOf(homes, label);
+        control.checked = on;
+        await control.fire("change");
+      }
+      await button(homes, "Save rules")?.fire("click");
+      expect([on, box.checked, crash.checked, approval.checked]).toEqual([on, on, on, true]);
+      expect(homes.textContent).toContain("Home's rules are saved. Your own boxes above follow");
+      // What the person sees is what a save keeps: nothing said for what they left alone.
+      await button(yours, "Save my notifications")?.fire("click");
+      expect(Object.hasOwn(saves[0]?.["sinks"] as object, "os")).toBe(false);
+      expect(saves[0]?.["rules"]).toEqual([{ kind: "approval-parked", enabled: true }]);
+      expect([box.checked, crash.checked]).toEqual([on, on]);
+      // And a change from there is sent.
+      box.checked = !on;
+      await button(yours, "Save my notifications")?.fire("click");
+      expect((saves[1]?.["sinks"] as Record<string, unknown>)["os"]).toBe(!on);
+    }
   });
 
   test("Home's webhook URL is sent only when it was edited, and why it is not used is shown", async () => {
-    const reason = "Home keeps a webhook URL it does not use: it names a host on Home's network.";
+    // The server's own words for a URL on Home's network.
+    const reason =
+      "Home does not use the webhook URL it has stored. The webhook URL must name a host on the internet, not this computer or its network.";
     const rowOf = (over: Record<string, unknown>) => ({
       sinkAvailability: [{ sink: "webhook", available: false, reason, ...over }],
     });
@@ -462,7 +544,10 @@ describe("Settings › Notifications, rendered", () => {
       (n) => n.attrs["aria-label"] === "webhook URL",
     ) as FakeNode;
     const why = homes.all().find((n) => n.attrs["id"] === field.attrs["aria-describedby"]);
-    expect([why?.textContent, why?.hidden]).toEqual([`Webhook: ${reason}`, false]);
+    expect([why?.textContent, why?.hidden]).toEqual([
+      `${reason} Enter a new URL to replace it, or remove it.`,
+      false,
+    ]);
 
     const bodies: Array<Record<string, unknown>> = [];
     let next: Record<string, unknown> = rowOf({});
@@ -493,6 +578,59 @@ describe("Settings › Notifications, rendered", () => {
     expect(readers.textContent).not.toContain(reason);
   });
 
+  test("a stored URL Home does not use can be removed without editing the field", async () => {
+    const kept = {
+      you: { manage: true, owner: true },
+      sinkAvailability: [{ sink: "webhook", available: false, reason: "Home does not use it." }],
+    };
+    const { homes } = render(payload({ ...kept, webhookSet: true, webhookUrl: null }));
+    const field = homeBoxOf(homes, "webhook URL");
+    const remove = button(homes, "Remove the stored URL") as FakeNode;
+    expect(remove.hidden).toBe(false);
+    const bodies: unknown[] = [];
+    let failing = true;
+    answer = ({ method, body }) => {
+      if (method !== "PUT") return undefined;
+      bodies.push(body);
+      return Promise.resolve(
+        failing
+          ? Response.json({ error: "Home could not write it" }, { status: 500 })
+          : Response.json(
+              payload({
+                you: kept.you,
+                webhookSet: false,
+                sinkAvailability: [
+                  { sink: "webhook", available: false, reason: "no webhook URL is configured" },
+                ],
+              }),
+            ),
+      );
+    };
+    const status = () => homes.all().filter((n) => n.attrs["role"] === "status");
+    await remove.fire("click");
+    expect(status().map((n) => n.textContent)).toEqual([
+      expect.stringContaining("Home could not write it"),
+    ]);
+    expect([remove.hidden, remove.disabled]).toEqual([false, false]);
+    failing = false;
+    await remove.fire("click");
+    expect(bodies).toEqual([{ webhookUrl: null }, { webhookUrl: null }]);
+    expect(status().map((n) => n.textContent)).toEqual(["The stored webhook URL is removed."]);
+    expect(remove.hidden).toBe(true);
+    expect(focused).toBe(field);
+    expect(homes.textContent).toContain("no webhook URL is configured");
+    expect(homes.textContent).not.toContain("remove it.");
+    // Offered only while there is one Home does not use, and only to who may change it.
+    for (const over of [
+      { you: kept.you, webhookSet: false },
+      { you: kept.you, webhookSet: true, webhookUrl: "https://hooks.example.test/x" },
+      { you: { manage: false, owner: false }, webhookSet: true },
+    ]) {
+      const { homes: other } = render(payload(over));
+      expect(button(other, "Remove the stored URL")?.hidden ?? true).toBe(true);
+    }
+  });
+
   test("a test is reported in words, naming where it went", async () => {
     // Another file may have left an operations table read: this one reads the mock's.
     resetDiscovery();
@@ -519,6 +657,8 @@ describe("Settings › Notifications, rendered", () => {
             held: true,
             nextAllowed,
           },
+          { key: "2026-11-09", kind: "digest", harnessId: "", reason: "quiet-hours", held: true },
+          { key: "k3", kind: "run-failures", harnessId: "", reason: "quiet-hours", held: true },
           { key: "k2", kind: "crash-looping", harnessId: "", reason: "rule-off" },
         ],
       }),
@@ -530,6 +670,9 @@ describe("Settings › Notifications, rendered", () => {
     });
     expect(held?.textContent).toContain("Held for quiet hours");
     expect(held?.textContent).toContain(`held until ${time}, then sent`);
+    expect(held?.textContent).toContain("your daily summary — held until quiet hours end");
+    expect(held?.textContent).toContain("an item that needs you — held until quiet hours end");
+    for (const slug of ["digest", "run-failures"]) expect(held?.textContent).not.toContain(slug);
     const unsent = yours.all().find((n) => n.className === "notif-suppressed");
     expect(unsent?.textContent).toContain("rule-off");
     expect(unsent?.textContent).not.toContain("quiet-hours");

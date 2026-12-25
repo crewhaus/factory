@@ -578,6 +578,48 @@ describe("GET/PUT /api/notifications", () => {
     }
   }, 20_000);
 
+  test("one harness's own run ledger, whatever it holds, keeps no other harness's notice back", async () => {
+    const now = Date.now();
+    const at = (ago: number): string => new Date(now - ago).toISOString();
+    const t = bootTestServer({ now: () => now });
+    try {
+      const added: string[] = [];
+      for (const name of ["odd", "plain"]) {
+        const dir = join(t.harnessesRoot, name);
+        makeFixtureHarness(dir, { specName: name });
+        const execution = newRunId();
+        appendRunLedger(dir, {
+          runId: execution,
+          kind: "daemon",
+          argv: ["bun", "daemon.ts"],
+          startedAt: at(600_000),
+          logFile: `logs/${execution}.log`,
+        });
+        patchRunLedger(dir, { runId: execution, endedAt: at(300_000), exitCode: EXIT_CODES.auth });
+        // A time is text. This one is none, and cannot even be made into text.
+        const time = name === "odd" ? { toString: 1 } : at(300_000);
+        patchRunLedger(dir, { runId: execution, endedAt: time as unknown as string });
+        const answer = await t.api("/api/harnesses", {
+          method: "POST",
+          body: JSON.stringify({ dir }),
+        });
+        added.push((answer.body["entry"] as { id: string }).id);
+      }
+      const put = await t.api("/api/notifications", {
+        method: "PUT",
+        body: JSON.stringify({ rules: [{ kind: "exit-30", enabled: true, sinks: ["in-app"] }] }),
+      });
+      expect(put.status).toBe(200);
+      await t.server.scheduler.tick();
+      const inApp = (await t.api("/api/notifications")).body["inApp"] as Array<{
+        harnessId: string;
+      }>;
+      expect(inApp.map((d) => d.harnessId).sort()).toEqual(added.sort());
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
   test("a sink the manager cannot deliver on suppresses — and starts working the moment it can", async () => {
     const t = bootTestServer({ now: () => NOW });
     try {
@@ -682,7 +724,7 @@ describe("GET/PUT /api/notifications", () => {
         body: JSON.stringify({ webhookUrl: "https://user:pw@hooks.example.test/x" }),
       });
       expect(bad.status).toBe(400);
-      expect(String(bad.body["error"])).toContain("must not embed credentials");
+      expect(String(bad.body["error"])).toContain("must not carry a name or password");
       expect((await t.api("/api/notifications")).body["webhookUrl"]).toBeNull();
 
       const wrongScheme = await t.api("/api/notifications", {
