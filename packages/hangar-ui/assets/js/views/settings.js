@@ -472,6 +472,29 @@ function plainBox(checked, disabled = false) {
 }
 
 /**
+ * What Home has stored for a person, from any answer that carries `rules` and `mine`: which
+ * kinds Home's rules tell (`homeOn`), which tell this person (`on`: their own choice, else
+ * Home's), and whether this computer shows their notices (`os`: the same way).
+ */
+function storedChoices(answer) {
+  const rules = Array.isArray(answer?.rules) ? answer.rules : [];
+  const mine = answer?.mine ?? null;
+  const homeOn = new Map(rules.map((r) => [String(r?.kind ?? ""), r?.enabled === true]));
+  const on = new Map(homeOn);
+  for (const r of Array.isArray(mine?.rules) ? mine.rules : []) {
+    on.set(String(r?.kind ?? ""), r?.enabled === true);
+  }
+  const homeNamesOs = rules.some(
+    (r) => r?.enabled === true && Array.isArray(r?.sinks) && r.sinks.includes("os"),
+  );
+  return {
+    homeOn,
+    on,
+    os: typeof mine?.sinks?.os === "boolean" ? mine.sinks.os : homeNamesOs,
+  };
+}
+
+/**
  * Your notifications: what tells you, on top of Home's rules, and where. Everyone signed
  * in has this card; what it saves is theirs alone. The address an email goes to is shown
  * only here, to the person it belongs to. Save sends `{mine}` on the same write the card
@@ -479,7 +502,6 @@ function plainBox(checked, disabled = false) {
  */
 function yourNotificationsCard(state, fleetPayload, _reload) {
   const mine = state?.mine !== null && typeof state?.mine === "object" ? state.mine : {};
-  const homeRules = Array.isArray(state?.rules) ? state.rules : [];
   const sinkRows = Array.isArray(state?.sinkAvailability) ? state.sinkAvailability : [];
   const rowOf = (sink) => sinkRows.find((row) => row?.sink === sink) ?? null;
   const owner = state?.you?.owner === true;
@@ -499,18 +521,18 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
   }
 
   // Tell me right away when…
-  const homeOn = new Map(homeRules.map((r) => [String(r?.kind ?? ""), r?.enabled === true]));
-  const on = new Map(homeOn);
-  for (const r of Array.isArray(mine.rules) ? mine.rules : []) {
-    on.set(String(r?.kind ?? ""), r?.enabled === true);
-  }
-  const kinds = [...homeOn.keys()].filter((kind) => kind !== "");
+  /** What Home has stored, as its last answer said it: a save is measured against this. */
+  let stored = storedChoices(state);
+  const takeStored = (answer) => {
+    if (Array.isArray(answer?.rules)) stored = storedChoices(answer);
+  };
+  const kinds = [...stored.homeOn.keys()].filter((kind) => kind !== "");
   const ruleBoxes = new Map();
   const ruleSet = (legend, list) =>
     el("fieldset", { class: "notif-set" }, [
       el("legend", { text: legend }),
       ...list.map((kind) => {
-        const box = plainBox(on.get(kind) === true);
+        const box = plainBox(stored.on.get(kind) === true);
         ruleBoxes.set(kind, box);
         return labelled(box, KIND_LABELS[kind] ?? kind);
       }),
@@ -528,7 +550,7 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
       ),
       el("p", {
         class: "muted note",
-        text: "Work given to you, and anything that waits too long for someone of your role, always reaches you.",
+        text: "Work given to you, and anything that waits too long for someone of your role, reaches you from every harness you have not turned off.",
       }),
     ]),
   );
@@ -635,12 +657,7 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
       : null;
   };
   const osReason = reasonOf("os");
-  // What applies now: your own choice, else whether Home's rules send to this computer.
-  const homeNamesOs = homeRules.some(
-    (r) => r?.enabled === true && Array.isArray(r?.sinks) && r.sinks.includes("os"),
-  );
-  const osOwn = typeof mine.sinks?.os === "boolean" ? mine.sinks.os : null;
-  const osBox = plainBox((osOwn ?? homeNamesOs) && osReason === null, osReason !== null);
+  const osBox = plainBox(stored.os && osReason === null, osReason !== null);
   const slackReason = reasonOf("slack");
   const slackBox = plainBox(mine.sinks?.slack === true, slackReason !== null);
   const emailField = el("input", {
@@ -711,6 +728,7 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
                 mine: { emailCode: code.value.trim() },
               });
               notifications.accept(updated);
+              takeStored(updated);
               showEmailState(updated?.mine);
               emailStatus.textContent = "Your address is confirmed.";
               emailField.focus();
@@ -795,7 +813,7 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
     return {
       // Only where you differ from Home's rule, so Home's later changes still reach you.
       rules: kinds
-        .filter((kind) => ruleBoxes.get(kind).checked !== (homeOn.get(kind) === true))
+        .filter((kind) => ruleBoxes.get(kind).checked !== (stored.homeOn.get(kind) === true))
         .map((kind) => ({ kind, enabled: ruleBoxes.get(kind).checked })),
       mutedGroups: splitList(mutedField.value),
       harnesses,
@@ -814,15 +832,20 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
       letUrgentThrough: urgent.checked,
       digest: digestOn.checked ? { at: digestAt.value, timezone: digestZone.value.trim() } : null,
       sinks: {
-        // Saying nothing keeps Home's rules for this computer; a choice that differs is yours.
-        ...(owner && (osOwn !== null || osBox.checked !== homeNamesOs)
-          ? { os: osBox.checked }
-          : {}),
+        // Sent only when it differs from what is stored: saying nothing keeps that. A box
+        // that is off because this computer shows no notifications says nothing either.
+        ...(owner && !osBox.disabled && osBox.checked !== stored.os ? { os: osBox.checked } : {}),
         email: email === "" ? null : email,
         slack: slackBox.checked,
       },
     };
   };
+
+  /** The boxes a save sends, each with what is stored for it now. */
+  const savedBoxes = () => [
+    ...kinds.map((kind) => [ruleBoxes.get(kind), stored.on.get(kind) === true]),
+    ...(osBox.disabled ? [] : [[osBox, stored.os]]),
+  ];
 
   const status = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
   /** The raw reason a send failed, kept out of the sentence above it. */
@@ -854,8 +877,14 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
           const button = event.currentTarget;
           button.disabled = true;
           try {
+            const sent = new Map(savedBoxes().map(([box]) => [box, box.checked]));
             const updated = await api.setNotifications({ mine: minePayload() });
             notifications.accept(updated);
+            takeStored(updated);
+            // A box changed while the save was on its way keeps the person's newer choice.
+            for (const [box, now] of savedBoxes()) {
+              if (box.checked === sent.get(box)) box.checked = now;
+            }
             showEmailState(updated?.mine);
             say(
               updated?.mine?.emailConfirmed === false
@@ -913,16 +942,28 @@ function yourNotificationsCard(state, fleetPayload, _reload) {
         onClick: async (event) => {
           const button = event.currentTarget;
           button.disabled = true;
+          let cleared = false;
           try {
             await api.clearNotifications();
-            await notifications.refresh();
-            fillLists(notifications.snapshot() ?? { ...state, inApp: [], badge: 0 });
+            cleared = true;
+            // Empty here and on the badge at once, whatever a read on its way still says.
+            notifications.accept({
+              ...(notifications.snapshot() ?? state),
+              inApp: [],
+              badge: 0,
+              inAppTruncated: false,
+            });
+            fillLists(notifications.snapshot());
             clearStatus.textContent = "Your list is cleared.";
           } catch (err) {
             clearStatus.textContent = err instanceof Error ? err.message : String(err);
           }
           button.disabled = false;
           button.focus();
+          if (!cleared) return;
+          // Then one read from after the clear; when it fails, the empty list stands.
+          await notifications.refresh();
+          fillLists(notifications.snapshot());
         },
       }),
     ]),
@@ -1072,6 +1113,8 @@ function notificationCard(state, groupsPayload, _reload) {
       "aria-label": "muted groups",
     }),
   );
+  /** Whether the field was edited since it was drawn or last saved: only then is it sent. */
+  let webhookEdited = false;
   const webhookField = track(
     el("input", {
       class: "input mono grow",
@@ -1079,14 +1122,30 @@ function notificationCard(state, groupsPayload, _reload) {
       value: draft.webhookUrl,
       placeholder: "https://hooks.example.com/hangar",
       "aria-label": "webhook URL",
+      "aria-describedby": "home-webhook-reason",
+      onInput: () => {
+        webhookEdited = true;
+      },
     }),
   );
+  /** Why Home's webhook carries nothing now, in words, for whoever can change it. */
+  const webhookReason = el("p", { class: "muted note", id: "home-webhook-reason" });
+  const showWebhookReason = (answer) => {
+    const rows = Array.isArray(answer?.sinkAvailability) ? answer.sinkAvailability : [];
+    const row = rows.find((r) => r?.sink === "webhook");
+    const reason =
+      manages && row?.available !== true && typeof row?.reason === "string" ? row.reason : "";
+    webhookReason.textContent = reason === "" ? "" : `Webhook: ${reason}`;
+    webhookReason.hidden = reason === "";
+  };
+  showWebhookReason(state);
   card.appendChild(
     el("div", { class: "add-form" }, [
       el("label", { class: "field-inline" }, [el("span", { text: "Mute groups " }), mutedField]),
       el("label", { class: "field-inline" }, [el("span", { text: "Webhook " }), webhookField]),
     ]),
   );
+  card.appendChild(webhookReason);
   card.appendChild(
     el("p", {
       class: "muted note",
@@ -1110,6 +1169,8 @@ function notificationCard(state, groupsPayload, _reload) {
         onClick: async (event) => {
           const button = event.currentTarget;
           button.disabled = true;
+          const webhook = webhookField.value.trim();
+          const namesWebhook = webhookEdited;
           try {
             const updated = await api.setNotifications({
               rules: draft.rules,
@@ -1120,8 +1181,11 @@ function notificationCard(state, groupsPayload, _reload) {
                 utcOffsetMinutes: Number(offset.value),
               },
               mutedGroups: splitList(mutedField.value),
-              webhookUrl: webhookField.value.trim() === "" ? null : webhookField.value.trim(),
+              // Left alone, the stored URL stays as it is; edited to empty, it is removed.
+              ...(namesWebhook ? { webhookUrl: webhook === "" ? null : webhook } : {}),
             });
+            if (webhookField.value.trim() === webhook) webhookEdited = false;
+            showWebhookReason(updated);
             // The PUT answers with the same view the GET does, deliveries included. Fold
             // it into the shared poll so nothing it answered goes unseen, and so the badge
             // follows the save.
