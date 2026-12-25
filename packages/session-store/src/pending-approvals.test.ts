@@ -327,7 +327,7 @@ describe("an approvals file past the size that is read of it", () => {
   }
 
   test("nothing is answered or decided from it, and it is left as it is", async () => {
-    const { store, parked, file } = await grownTo(2 ** 40);
+    const { store, parked, file } = await grownTo(LOG_MAX_BYTES + 1);
     expect(foldReadOnly(root)).toMatchObject({
       state: "unreadable",
       records: [],
@@ -338,7 +338,7 @@ describe("an approvals file past the size that is read of it", () => {
     await expect(store.resolve(parked.id, "grant", "max")).rejects.toThrow(TOLD);
     await expect(store.persist(pending())).rejects.toThrow(TOLD);
     await expect(evictExpiredApprovals({ rootDir: root })).rejects.toThrow(TOLD);
-    expect(statSync(file).size).toBe(2 ** 40);
+    expect(statSync(file).size).toBe(LOG_MAX_BYTES + 1);
   });
 
   test("a file at the limit is read, and one byte more is not", async () => {

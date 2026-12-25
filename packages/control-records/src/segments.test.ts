@@ -60,7 +60,7 @@ describe("a segment past the size that is read of one", () => {
   });
 
   test("no reader goes through it: each says that it was not read", async () => {
-    const runs = grownTo(2 ** 40);
+    const runs = grownTo(LOG_MAX_BYTES + 1);
     const told = expect.stringContaining("is larger than the 256 MiB that are read of it");
     expect(foldStates(runs)).toMatchObject({ ok: false, code: "too-large", reason: told });
     expect(readPage(runs, { limit: 5 })).toMatchObject({

@@ -18,6 +18,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   unlinkSync,
@@ -25,6 +26,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LINE_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { AuditLogError, CHAIN_TAIL_FILENAME, listChainFiles, openAuditLog, verify } from "./index";
 import { _leafSeamsForTest } from "./leaf";
 
@@ -96,7 +98,8 @@ describe("verify refuses what the writer never makes", () => {
 
   test("a line far longer than any record is no verdict: verify and read() say it was not read", async () => {
     await seed();
-    truncateSync(join(tmp, `${DAY}.jsonl`), 1024 ** 4);
+    const file = join(tmp, `${DAY}.jsonl`);
+    truncateSync(file, statSync(file).size + LINE_MAX_BYTES + 1);
     const checked = await verify(tmp).catch((err: unknown) => err);
     expect(checked).toBeInstanceOf(AuditLogError);
     expect((checked as Error).message).toMatch(
@@ -109,7 +112,7 @@ describe("verify refuses what the writer never makes", () => {
     };
     await expect(drain()).rejects.toThrow(AuditLogError);
     expect(seen).toEqual([0, 1, 2]);
-  });
+  }, 20_000); // reads a line of the largest size, twice
 
   test.skipIf(process.platform === "win32")("no verdict leaves a file open", async () => {
     await seed();

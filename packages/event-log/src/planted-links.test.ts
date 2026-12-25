@@ -11,12 +11,14 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LINE_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { openEventLog } from "./index";
 
 const ROOTS: string[] = [];
@@ -86,7 +88,8 @@ describe("event-log appends (0.7.1)", () => {
     const { sessions } = layout();
     const log = await openEventLog(ID, { rootDir: sessions });
     await log.append({ kind: "user_message", payload: { text: "one" } });
-    truncateSync(join(sessions, `${ID}.jsonl`), 1024 ** 4);
+    const file = join(sessions, `${ID}.jsonl`);
+    truncateSync(file, statSync(file).size + LINE_MAX_BYTES + 1);
     const seen: unknown[] = [];
     const drain = async (): Promise<void> => {
       for await (const ev of log.read()) seen.push(ev.payload);
@@ -95,7 +98,7 @@ describe("event-log appends (0.7.1)", () => {
       /refusing to read .*a line of more than .*\(code EFBIG\)/,
     );
     expect(seen).toEqual([{ text: "one" }]);
-  });
+  }, 20_000); // reads a line of the largest size
 
   test("control: a plain log still appends and reads back", async () => {
     const { sessions } = layout();

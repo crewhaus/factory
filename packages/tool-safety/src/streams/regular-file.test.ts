@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  constants,
   appendFileSync,
   chmodSync,
   closeSync,
@@ -28,6 +29,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  LINE_MAX_BYTES,
   type RegularFileRead,
   type WriteRegularOptions,
   _setRegularFileHooksForTest,
@@ -247,11 +249,31 @@ describe("readLines", () => {
         });
       }
     }
-    // A line without an end takes no more of the file than the limit.
-    const endless = put("one\n");
-    truncateSync(endless, 1024 ** 4);
-    expect(await codeAfter(endless)).toMatchObject({ code: "EFBIG" });
-  });
+    // The limit without one of the caller's own.
+    const past = put("one\n");
+    truncateSync(past, "one\n".length + LINE_MAX_BYTES + 1);
+    expect(await codeAfter(past)).toMatchObject({ code: "EFBIG" });
+  }, 20_000); // reads a line of the largest size
+
+  test("a line past the limit takes no more of the file than the limit; a long one takes few pieces", async () => {
+    const path = put("one\n");
+    truncateSync(path, LINE_MAX_BYTES);
+    const piecesFor = async (limit: number): Promise<number> => {
+      let pieces = 0;
+      _setRegularFileHooksForTest({
+        beforeRead: () => {
+          pieces += 1;
+        },
+      });
+      await linesOf(path, limit).catch(() => undefined);
+      return pieces;
+    };
+    expect(await piecesFor(CHUNK)).toBeLessThanOrEqual(3);
+    // Each piece is one more wait for a turn: 64 of 1 MiB, and the smaller ones before them.
+    const whole = await piecesFor(LINE_MAX_BYTES);
+    expect(whole).toBeGreaterThanOrEqual(64);
+    expect(whole).toBeLessThanOrEqual(72);
+  }, 20_000); // reads a line of the largest size
 
   test("other work gets its turn, and the file is the caller's to close", async () => {
     const path = put(`${"a".repeat(99)}\n`.repeat(20_000));
@@ -311,11 +333,21 @@ describe.each(IN_PLACE)("%s", (_name, write, left) => {
 
   test("throws the filesystem's own error, or one that says why", () => {
     const path = put("old");
-    expect(codeOf(() => write(join(path, "below"), "new"))).toBe("ENOTDIR");
+    // Windows has one answer for a folder that is not there and a file in its place.
+    const below = process.platform === "win32" ? "ENOENT" : "ENOTDIR";
+    expect(codeOf(() => write(join(path, "below"), "new"))).toBe(below);
     expect(codeOf(() => write(join(`${path}-none`, "below"), "new"))).toBe("ENOENT");
-    if (process.platform !== "win32") {
-      expect(codeOf(() => write(tempDir(), "new"))).toBe("EISDIR");
+  });
+
+  test("a directory is called one, also where it opens for writing", () => {
+    const dir = tempDir();
+    // For reading only: a directory opens, as it does for writing on Windows.
+    for (const writeFlags of [undefined, constants.O_RDONLY]) {
+      _setRegularFileHooksForTest({ writeFlags });
+      expect(() => write(dir, "new")).toThrow(`${dir} is a directory`);
+      expect(codeOf(() => write(dir, "new"))).toBe("EISDIR");
     }
+    expect(readdirSync(dir)).toEqual([]);
   });
 
   test.skipIf(process.platform === "win32")(

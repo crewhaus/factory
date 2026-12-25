@@ -7,14 +7,15 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
-  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RECORD_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { harnessSpec } from "./harness-spec";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "harness-spec-")));
@@ -91,7 +92,11 @@ describe("where it is", () => {
     expect(harnessSpec(harness([]))).toEqual({ at: "nowhere" });
     expect(harnessSpec(harness("x"))).toEqual({ at: "nowhere" });
     const large = harness({ main: "main.js" });
-    truncateSync(join(large, PACKAGE, "package.json"), 1024 ** 4);
+    const manifest = join(large, PACKAGE, "package.json");
+    const text = readFileSync(manifest, "utf8");
+    writeFileSync(manifest, text.padEnd(RECORD_MAX_BYTES));
+    expect(harnessSpec(large)).toMatchObject({ at: "inside" });
+    writeFileSync(manifest, text.padEnd(RECORD_MAX_BYTES + 1));
     expect(harnessSpec(large)).toEqual({ at: "nowhere" });
   });
 

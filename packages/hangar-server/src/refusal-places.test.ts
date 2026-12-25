@@ -9,7 +9,7 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 /**
  * A file of a harness that Home can't use is named by its place in the harness: the answer
  * says which file it is, and never where on this computer the harness lies.
@@ -183,7 +183,7 @@ describe("a file Home can't use is named by its place in the harness", () => {
     let opens = 0;
     _setOpenHooksForTest({
       beforeOpen: (real) => {
-        if (!real.endsWith("/approvals.jsonl")) return;
+        if (basename(real) !== "approvals.jsonl") return;
         opens += 1;
         if (opens === 2) truncateSync(real, 2 ** 31);
       },

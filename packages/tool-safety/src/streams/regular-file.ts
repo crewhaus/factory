@@ -17,6 +17,7 @@
 import { randomBytes } from "node:crypto";
 import {
   constants,
+  type Stats,
   closeSync,
   fstatSync,
   ftruncateSync,
@@ -83,7 +84,9 @@ type Hooks = {
   beforeOpen?: (path: string) => void;
   /** The flag that makes an open refuse a link: 0 acts as a system that has none. */
   noFollowFlag?: number;
-  /** Runs after the size is known and before the first byte is read. */
+  /** How a write opens: for reading only acts as a system that opens a directory for writing. */
+  writeFlags?: number;
+  /** Runs after the size is known and before the first byte is read; for lines, before each piece. */
   beforeRead?: (fd: number) => void;
 };
 let hooks: Hooks = {};
@@ -122,6 +125,11 @@ function openFailure(path: string, error: unknown): AbsentFile | UnreadableFile 
   }
 }
 
+/** What was opened and is no regular file. */
+function noFile(stats: Stats): UnreadableFile {
+  return { kind: "unreadable", why: stats.isDirectory() ? "directory" : "not-regular" };
+}
+
 function tooLong(path: string): Error {
   return Object.assign(new Error(`ENAMETOOLONG: file name too long, open '${path}'`), {
     code: "ENAMETOOLONG",
@@ -151,7 +159,7 @@ export function openRegularFileNoWait(
     const stats = fstatSync(fd);
     if (stats.isFile()) return { kind: "open", fd, size: stats.size };
     closeSync(fd);
-    return { kind: "unreadable", why: stats.isDirectory() ? "directory" : "not-regular" };
+    return noFile(stats);
   } catch (error) {
     closeSync(fd);
     return { kind: "unreadable", why: "error", error };
@@ -286,8 +294,11 @@ export function readRegularTail(
 }
 
 const LINE_CHUNK_BYTES = 64 * 1024;
+/** What a chunk grows to while one line fills chunk after chunk. */
+const LINE_CHUNK_MAX_BYTES = 1024 * 1024;
 
 function readInto(fd: number, chunk: Buffer, position: number): Promise<number> {
+  hooks.beforeRead?.(fd);
   return new Promise((resolve, reject) => {
     read(fd, chunk, 0, chunk.length, position, (error, got) => {
       if (error) reject(error);
@@ -309,7 +320,7 @@ export async function* readLines(
   name: string,
   maxLineBytes: number = LINE_MAX_BYTES,
 ): AsyncGenerator<string, void, undefined> {
-  const chunk = Buffer.allocUnsafe(LINE_CHUNK_BYTES);
+  let chunk = Buffer.allocUnsafe(LINE_CHUNK_BYTES);
   // The pieces of a line that runs over several chunks, joined once it has ended.
   let pieces: Buffer[] = [];
   let held = 0;
@@ -335,6 +346,10 @@ export async function* readLines(
     held += got - start;
     if (held > maxLineBytes) throw lineTooLong(name, maxLineBytes);
     pieces.push(Buffer.from(filled.subarray(start)));
+    // No line ended in all of it: a long one is read in larger pieces, so in fewer turns.
+    if (start === 0 && chunk.length < LINE_CHUNK_MAX_BYTES) {
+      chunk = Buffer.allocUnsafe(chunk.length * 2);
+    }
   }
   if (held > 0) yield Buffer.concat(pieces).toString("utf8");
 }
@@ -400,16 +415,19 @@ function openForWriting(path: string, how: number, options: WriteRegularOptions)
   try {
     fd = openSync(
       path,
-      constants.O_WRONLY | constants.O_CREAT | NO_WAIT_FLAGS | how | refuseLinkFlag(path, options),
+      (hooks.writeFlags ?? constants.O_WRONLY | constants.O_CREAT | how) |
+        NO_WAIT_FLAGS |
+        refuseLinkFlag(path, options),
       options.mode ?? 0o666,
     );
   } catch (error) {
     throw regularFileError(path, openFailure(path, error));
   }
   try {
-    // A directory never opens for writing: what is no file here is a pipe or a device.
-    if (fstatSync(fd).isFile()) return fd;
-    throw regularFileError(path, { kind: "unreadable", why: "not-regular" });
+    // On Windows a directory opens for writing too.
+    const stats = fstatSync(fd);
+    if (stats.isFile()) return fd;
+    throw regularFileError(path, noFile(stats));
   } catch (error) {
     closeSync(fd);
     throw error;
