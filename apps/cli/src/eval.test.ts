@@ -8,7 +8,15 @@
  * + JSON shape rather than stdout strings.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -60,7 +68,7 @@ const HERMETIC_REGISTRY: Record<string, string> = {
 async function runCli(
   args: ReadonlyArray<string>,
   cwd: string = SPAWN_CWD,
-): Promise<{ exitCode: number }> {
+): Promise<{ exitCode: number; stderr: string }> {
   const proc = Bun.spawn([process.execPath, CLI_PATH, ...args], {
     cwd,
     env: {
@@ -83,8 +91,8 @@ async function runCli(
     stdout: "pipe",
     stderr: "pipe",
   });
-  const exitCode = await proc.exited;
-  return { exitCode };
+  const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  return { exitCode, stderr };
 }
 
 /**
@@ -225,7 +233,6 @@ describe("crewhaus eval CLI integration (T3)", () => {
   // validated up front too: a typo dies before any dataset load or spend,
   // so none of these need credentials.
   test("eval rejects malformed threshold/timeout/budget flag values", async () => {
-    const base = ["eval", HELLO_SPEC, "--dataset", "d.jsonl", "--graders", "g.yaml"];
     const bads: Array<[string, string]> = [
       ["--max-p95-latency-ms", "-1"],
       ["--max-p95-latency-ms", "abc"],
@@ -240,12 +247,23 @@ describe("crewhaus eval CLI integration (T3)", () => {
     ];
     // Spawned concurrently: each case is an arg-parse rejection that exits
     // before touching the registry, and ten sequential CLI boots overrun the
-    // default per-test timeout on a slow runner.
+    // default per-test timeout on a slow runner. Each gets a harness of its own: an eval
+    // holds its spec's folder to itself, and ten in one folder would wait for each other.
     const results = await Promise.all(
-      bads.map(async ([flag, value]) => ({ flag, ...(await runCli([...base, flag, value])) })),
+      bads.map(async ([flag, value]) => {
+        const dir = newTempRoot();
+        const spec = join(dir, "crewhaus.yaml");
+        copyFileSync(HELLO_SPEC, spec);
+        const args = ["eval", spec, "--dataset", "d.jsonl", "--graders", "g.yaml", flag, value];
+        return { flag, ...(await runCli(args, dir)) };
+      }),
     );
-    for (const { flag, exitCode } of results) {
-      expect(`${flag}:${exitCode}`).toBe(`${flag}:1`);
+    for (const { flag, exitCode, stderr } of results) {
+      expect({ flag, exitCode, stderr }).toEqual({
+        flag,
+        exitCode: 1,
+        stderr: expect.stringContaining(`invalid ${flag} `),
+      });
     }
   }, 90_000); // starts the command line several times
 

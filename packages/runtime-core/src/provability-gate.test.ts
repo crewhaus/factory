@@ -115,10 +115,14 @@ import {
 import { runtimeStateRoots } from "./state-roots";
 
 const SESSION_ROOT = mkdtempSync(join(tmpdir(), "crewhaus-runtime-core-provability-"));
+const ORIGINAL_CWD = process.cwd();
 beforeAll(() => {
   process.env["CREWHAUS_SESSION_DIR"] = SESSION_ROOT;
+  // A run loads the AGENTS.md of the folder it starts in: these start in an empty one.
+  process.chdir(mkdtempSync(join(SESSION_ROOT, "cwd-")));
 });
 afterAll(() => {
+  process.chdir(ORIGINAL_CWD);
   process.env["CREWHAUS_SESSION_DIR"] = undefined;
   rmSync(SESSION_ROOT, { recursive: true, force: true });
 });
