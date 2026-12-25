@@ -11,8 +11,9 @@
  *   a question or an address), and the claims, shared by all, that count its attempts and
  *   end them once one worked: `try/<notice>-<n>` before attempt `n`, `sent/<notice>` after a
  *   send that worked. Beside them, what Home remembers between ticks: `state/<key>` for a
- *   condition while it holds and `level/…` for how its count moved (`episodes.ts`), and
- *   `quota/…` for each test notice a person sends in a day.
+ *   condition while it holds, `level/…` for how its count moved and `held/…` for a daily
+ *   summary quiet hours hold (`episodes.ts`), and `quota/…` for each test notice a person
+ *   sends in a day.
  * - **An email address is used only once confirmed**: Home mails a code to a new address
  *   (as that person's test notice, so the test limits hold), keeps only the code's hash,
  *   and uses the address only after its person enters the code.

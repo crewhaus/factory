@@ -19,7 +19,8 @@
  * is done; a failed send leaves its `try` claim, so the next tick makes the next attempt
  * under the same id. A crash between the two counts as a failed attempt, so a retry can
  * arrive twice: a receiver drops the repeat by its `webhook-id`. A notice quiet hours hold,
- * and one no sink can carry now, claims nothing.
+ * and one no sink can carry now, claims nothing; that a daily summary was held is remembered,
+ * so it goes when they end, even past midnight.
  *
  * A condition (a failed eval gate, a crash loop, a missing variable) is told once for each
  * time it holds: before its first notice goes, an episode is opened on the ledger
@@ -462,7 +463,8 @@ async function expireOld(ports: NotificationPorts, state: TickState, now: number
   state.expiryAt = now;
   const ledger = notificationsLedger(ports.hangarRoot);
   const names: string[] = [];
-  for (const kind of ["sent", "try", "quota"]) {
+  // Conditions and counts are not here: those go when they are over, however old.
+  for (const kind of ["sent", "try", "quota", "held"]) {
     const listed = listClaims(ledger, kind, { cap: EXPIRY_LIST_CAP });
     if (!listed.ok) continue;
     if (listed.truncated) {
@@ -671,6 +673,7 @@ export async function runNotificationsTick(
   // A cause is judged over every harness: while one could not be read, none has ended.
   const read = new Set(input.attention.map((a) => a.harness));
   const partial = input.harnesses.some((h) => !read.has(h.id));
+  await memory.keepSummaries(plan);
   await memory.forget(plan, (key) => partial && ATTENTION_ID_RE.test(key));
   await expireOld(ports, state, now);
   const { sent, failed, skipped } = state.tally;

@@ -15,12 +15,15 @@
  *    producer's immediate item, to a person who may decide in that harness), `signal` (a
  *    rule kind, under its rule) and the daily `digest`. One notice per item per person: the
  *    strongest reason. Runs that fail for one cause are one `signal`, their group's
- *    (`failed-runs.ts`). `assigned`, `escalated` and `urgent` always go (in Home, and to the
- *    person's own sinks), whatever a rule or a group mute says.
+ *    (`failed-runs.ts`). `assigned`, `escalated` and `urgent` always go, whatever a rule or a
+ *    group mute says: in Home, to the person's own sinks, and to those of their
+ *    `approval-parked` rule while it is on.
  * 3. A closed item, one put off, and one the person hid from themselves until a later time,
  *    are not told.
  * 4. Quiet hours (Home's window, and the person's own) hold this computer, email and Slack,
- *    never Home's own list, unless the person lets urgent items through.
+ *    never Home's own list, unless the person lets urgent items through. A daily summary they
+ *    hold goes when they end, past midnight too, with what waits then; it is over when
+ *    nothing does, when the next day's falls due, or when the person wants none any more.
  * 5. Home's webhook is planned once, for member `home`, from Home's rules and Home's quiet
  *    hours and mutes alone.
  *
@@ -94,6 +97,13 @@ export type SinkReach = {
   readonly slack: boolean;
 };
 
+/** A daily summary quiet hours held on one of a person's sinks: the local date it was due. */
+export type HeldSummary = {
+  readonly member: string;
+  readonly sink: NoticeSink;
+  readonly date: string;
+};
+
 /** What Home remembers between ticks, as the planner reads it (`episodes.ts` keeps it). */
 export type Remembered = {
   /**
@@ -101,6 +111,8 @@ export type Remembered = {
    * last rise of its count that is told (`rise`; 1 for one with no count).
    */
   readonly episodes: ReadonlyMap<string, { readonly id: string; readonly rise: number }>;
+  /** The daily summaries quiet hours held, by person. */
+  readonly heldSummaries: ReadonlyMap<string, readonly HeldSummary[]>;
 };
 
 export type PlanInput = {
@@ -184,6 +196,8 @@ export type Plan = {
   readonly suppressed: readonly SuppressedNotice[];
   /** Every condition that holds this tick, whoever is told of it, with its count if it has one. */
   readonly conditions: readonly { readonly key: string; readonly count?: number }[];
+  /** The remembered summaries of the people planned for that need not be remembered any more. */
+  readonly overSummaries: readonly HeldSummary[];
 };
 
 const OPEN_STATES: ReadonlySet<string> = new Set(["open", "assigned", "deferred"]);
@@ -264,6 +278,11 @@ export function localDateTime(
   };
 }
 
+/** The calendar date before `date` (`YYYY-MM-DD`), however long that day was. */
+function dayBefore(date: string): string {
+  return new Date(Date.parse(`${date}T00:00:00.000Z`) - DAY_MS).toISOString().slice(0, 10);
+}
+
 type Quiet = { readonly quiet: boolean; readonly nextAllowed?: number };
 
 /** Whether a person's outside sinks are held now: Home's window, or their own. */
@@ -301,6 +320,17 @@ function personalSinks(r: PlanRecipient, record: MemberRecord | undefined): Noti
   if (confirmedEmailOf(record) !== undefined) out.push("email");
   if (record?.sinks?.slack === true) out.push("slack");
   return out;
+}
+
+/** Where what is always told goes: a rule turned off, or a group muted, never keeps it back. */
+function alwaysSinks(
+  home: HomeNotifications,
+  r: PlanRecipient,
+  record: MemberRecord | undefined,
+): NoticeSink[] {
+  const rule = effectiveRule(home, "approval-parked", r, record);
+  const own = ["in-app" as const, ...personalSinks(r, record)];
+  return [...new Set<NoticeSink>([...own, ...(rule.enabled ? rule.sinks : [])])];
 }
 
 /** Home's rule for a kind with the person's record on top. */
@@ -573,6 +603,47 @@ export function planNotices(input: PlanInput): Plan {
     suppress(r.id, causeCandidate(d, newest), enabled ? "group-muted" : "rule-off");
   };
 
+  const summaryCandidate = (content: DigestContent): Candidate => ({
+    reason: "digest",
+    key: content.date,
+    kind: "digest",
+    harnesses: [],
+    ref: content.date,
+    groups: [],
+    slug: null,
+    digest: content,
+  });
+
+  /**
+   * Tell `r` of the daily summary quiet hours held, on the sinks they held it on and `r` still
+   * has, once they end: under the key of the day it was due, with what waits now. While that
+   * day lasts it is that day's own summary. Answers the held ones that are over.
+   */
+  const tellHeldSummary = (
+    r: PlanRecipient,
+    record: MemberRecord | undefined,
+    drafted: readonly Drafted[],
+    quiet: Quiet,
+  ): readonly HeldSummary[] => {
+    const held = input.remembered?.heldSummaries.get(r.id) ?? [];
+    const digest = record?.digest;
+    if (held.length === 0 || digest === undefined || digest === null) return held;
+    const local = localDateTime(now, digest.timezone);
+    const itsDay = local.time >= digest.at;
+    const due = itsDay ? local.date : dayBefore(local.date);
+    const waits = held.filter((h) => h.date === due);
+    if (waits.length === 0) return held;
+    const content = digestFor(r, record, drafted, input, due, now, snoozedFor);
+    if (content.waiting === 0 && !quiet.quiet) return held;
+    if (content.waiting > 0 && !itsDay) {
+      const own = personalSinks(r, record).filter((s) => s !== "os");
+      const sinks = own.filter((s) => waits.some((h) => h.sink === s));
+      emit(r, summaryCandidate(content), sinks, quiet, false);
+    }
+    return held.filter((h) => h.date !== due);
+  };
+
+  const overSummaries: HeldSummary[] = [];
   const conditions = [
     ...events.flatMap(({ stateKey, count }) =>
       stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
@@ -631,7 +702,7 @@ export function planNotices(input: PlanInput): Plan {
       // A harness turned off is off for every reason; one kept for the summary still
       // tells what is always told.
       if (choice !== "off" && ALWAYS_TOLD.has(reason)) {
-        emit(r, candidate, ["in-app", ...personalSinks(r, record)], quiet, letUrgent);
+        emit(r, candidate, alwaysSinks(home, r, record), quiet, letUrgent);
         continue;
       }
       if (choice !== "all") {
@@ -675,19 +746,9 @@ export function planNotices(input: PlanInput): Plan {
       if (local.time >= digest.at) {
         const content = digestFor(r, record, drafted, input, local.date, now, snoozedFor);
         if (content.waiting > 0 || content.resolved > 0) {
-          const candidate: Candidate = {
-            reason: "digest",
-            key: local.date,
-            kind: "digest",
-            harnesses: [],
-            ref: local.date,
-            groups: [],
-            slug: null,
-            digest: content,
-          };
           emit(
             r,
-            candidate,
+            summaryCandidate(content),
             ["in-app", ...personalSinks(r, record).filter((s) => s !== "os")],
             quiet,
             false,
@@ -695,6 +756,7 @@ export function planNotices(input: PlanInput): Plan {
         }
       }
     }
+    overSummaries.push(...tellHeldSummary(r, record, drafted, quiet));
   }
 
   // ---- Home's webhook ----
@@ -735,7 +797,7 @@ export function planNotices(input: PlanInput): Plan {
     emit(homeMember, signalCandidate(e), ["webhook"], homeQuiet, false);
   }
 
-  return { notices, held, suppressed, conditions };
+  return { notices, held, suppressed, conditions, overSummaries };
 }
 
 /**

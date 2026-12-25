@@ -3,7 +3,8 @@
  * sent after, so a restart, a second tick and a second process find it done; a new evidence
  * revision is a new notice; a group is one notice per person, naming the harnesses they may
  * read, and so are the runs that fail for one cause; each time a condition holds is told under an id of its own, which a retry keeps, and
- * a counted one again only when its count rises; a sink that fails is tried three times and
+ * a counted one again only when its count rises; a daily summary quiet hours held goes when
+ * they end, a restart in between or not; a sink that fails is tried three times and
  * no more; a sink that cannot carry it claims nothing; a receiver that
  * never answers holds up its own lane and nothing else, and a busy harness only its own
  * notices; a waiting notice goes only as its member stands when its own send starts; and
@@ -31,6 +32,7 @@ import {
   PRN,
   act,
   allOff,
+  decideRequest,
   foldAll,
   harnessesOf,
   home,
@@ -509,6 +511,141 @@ describe("each time a condition holds", () => {
       await runNotificationsTick(ports, state, NOW + 2 * MIN);
       expect(kinds()).toEqual(new Set(["try", "sent"]));
     });
+  });
+});
+
+describe("a daily summary quiet hours hold past midnight", () => {
+  const mail = (name: string): string => [name, "example.test"].join("@");
+
+  /** One person with a summary at 23:00 and quiet hours from 22:00 to 07:00 in `timezone`. */
+  function held(timezone: string) {
+    const root = rootDir();
+    const hangar = hangarIn(root);
+    const dir = harnessDir(root, "a");
+    const told = { digest: true, recipients: true };
+    const { senders, recorded } = recordingSenders();
+    const ports = portsOf(
+      hangar,
+      (now) =>
+        tickInput({
+          home: home({ rules: allOff }),
+          recipients: told.recipients ? [person(PRN.operator, "operator")] : [],
+          records: new Map([
+            [
+              PRN.operator,
+              record({
+                sinks: { email: mail("op") },
+                quiet: { timezone, quietWindows: [{ start: "22:00", end: "07:00" }] },
+                digest: told.digest ? { at: "23:00", timezone } : null,
+              }),
+            ],
+          ]),
+          attention: foldAll([dir], now),
+          harnesses: harnessesOf(1),
+          smtp: {
+            settings: { host: "127.0.0.1", port: 2525, from: mail("home"), security: "none" },
+          },
+        }),
+      senders,
+    );
+    // 2026-11-10T00:00 in `timezone`, which keeps one offset through these days.
+    const midnight = Date.parse("2026-11-10T00:00:00.000Z") - offsetOf(timezone);
+    return {
+      hangar,
+      dir,
+      told,
+      /** A tick at `time` on day `day` of November; the report, and how many mails in all. */
+      at: async (day: number, time: string, state = createTickState()) => {
+        const [h, m] = time.split(":").map(Number) as [number, number];
+        const now = midnight + (day - 10) * DAY + h * HOUR + m * MIN;
+        const report = await runNotificationsTick(ports, state, now);
+        return { report, mails: recorded.email.length };
+      },
+      when: (day: number, h: number) => midnight + (day - 10) * DAY + h * HOUR,
+      subjects: () => recorded.email.map((m) => /^Subject: (.+)$/im.exec(m.message)?.[1]),
+      inApp: () => deliveredTo(hangar, PRN.operator).lines.map((l) => l.ref),
+      remembered: () => claimsOf(hangar).filter((c) => c.startsWith("held/")).length,
+    };
+  }
+  const offsetOf = (timezone: string): number => (timezone === "UTC" ? 0 : -10 * HOUR);
+
+  for (const timezone of ["UTC", "Pacific/Honolulu"]) {
+    for (const restart of [false, true]) {
+      const kept = restart ? "a restart between ticks" : "one process";
+      test(`goes once when they end, in ${timezone} with ${kept}`, async () => {
+        const home_ = held(timezone);
+        await parkRequest(home_.dir, { at: home_.when(10, 15) });
+        const one = createTickState();
+        const state = () => (restart ? createTickState() : one);
+        const heldRows = (report: { heldRows: readonly { ref: string; nextAllowed?: string }[] }) =>
+          report.heldRows.map((h) => [h.ref, h.nextAllowed]);
+        const seven = iso(home_.when(11, 7));
+
+        const late = await home_.at(10, "23:01", state());
+        expect([late.mails, heldRows(late.report)]).toEqual([0, [["2026-11-10", seven]]]);
+        expect(home_.inApp()).toEqual(["2026-11-10"]);
+        const night = await home_.at(11, "02:00", state());
+        expect([night.mails, heldRows(night.report)]).toEqual([0, [["2026-11-10", seven]]]);
+        expect([home_.inApp().length, home_.remembered()]).toEqual([1, 1]);
+
+        expect((await home_.at(11, "07:01", state())).mails).toBe(1);
+        expect((await home_.at(11, "07:02", state())).mails).toBe(1);
+        expect((await home_.at(11, "15:00")).mails).toBe(1);
+        expect(home_.subjects()).toEqual(["Your daily summary: 1 waiting"]);
+
+        // That day's own is another one.
+        await home_.at(11, "23:00", state());
+        expect(home_.inApp()).toEqual(["2026-11-11", "2026-11-10"]);
+        expect(home_.remembered()).toBe(1);
+        expect((await home_.at(12, "07:00", state())).mails).toBe(2);
+        expect(home_.inApp()).toHaveLength(2);
+      });
+    }
+  }
+
+  test("does not go when nothing waits as they end, and what comes later is the next one's", async () => {
+    const home_ = held("UTC");
+    const id = await parkRequest(home_.dir, { at: home_.when(10, 15) });
+    await home_.at(10, "23:01");
+    expect(home_.remembered()).toBe(1);
+    await decideRequest(home_.dir, id, home_.when(11, 1));
+    expect((await home_.at(11, "07:01")).mails).toBe(0);
+    expect(home_.remembered()).toBe(0);
+    await parkRequest(home_.dir, { tool: "Read", input: { path: "x" }, at: home_.when(11, 9) });
+    expect((await home_.at(11, "10:00")).mails).toBe(0);
+  });
+
+  test("turned off it is forgotten, also when it is turned on again before they end", async () => {
+    const home_ = held("UTC");
+    await parkRequest(home_.dir, { at: home_.when(10, 15) });
+    await home_.at(10, "23:01");
+    home_.told.digest = false;
+    await home_.at(11, "02:00");
+    expect(home_.remembered()).toBe(0);
+    home_.told.digest = true;
+    await home_.at(11, "06:00");
+    expect((await home_.at(11, "07:01")).mails).toBe(0);
+  });
+
+  test("first set in the morning, it sends nothing for the day before", async () => {
+    const home_ = held("UTC");
+    await parkRequest(home_.dir, { at: home_.when(10, 15) });
+    home_.told.digest = false;
+    await home_.at(10, "23:01");
+    home_.told.digest = true;
+    expect((await home_.at(11, "10:00")).mails).toBe(0);
+    expect(home_.remembered()).toBe(0);
+  });
+
+  test("a tick that finds no one to tell loses none", async () => {
+    const home_ = held("UTC");
+    await parkRequest(home_.dir, { at: home_.when(10, 15) });
+    await home_.at(10, "23:01");
+    home_.told.recipients = false;
+    await home_.at(11, "03:00");
+    expect(home_.remembered()).toBe(1);
+    home_.told.recipients = true;
+    expect((await home_.at(11, "07:01")).mails).toBe(1);
   });
 });
 

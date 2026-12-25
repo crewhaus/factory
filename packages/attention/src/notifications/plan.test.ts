@@ -28,8 +28,14 @@ import {
   ruleOn,
 } from "../__test__/notify";
 import { DEFAULT_RULES, type HarnessSignal } from "./legacy";
-import { type PlanInput, type PlanRecipient, digestPreview, planNotices } from "./plan";
-import type { MemberRecord } from "./records";
+import {
+  type HeldSummary,
+  type PlanInput,
+  type PlanRecipient,
+  digestPreview,
+  planNotices,
+} from "./plan";
+import type { MemberRecord, NoticeReason } from "./records";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -183,6 +189,100 @@ describe("an assignee is told, whatever the rules say", () => {
     expect(told(second)).toEqual([`${PRN.maintainer} assigned in-app`]);
     expect(second.notices[0]?.notice).not.toBe(first.notices[0]?.notice);
   });
+});
+
+describe("what is always told also uses the approval rule's sinks", () => {
+  const owner = person(PRN.owner, "owner");
+  const HOOK = "https://hooks.example.test/home";
+  const onHere = home({ rules: ruleOn("approval-parked", ["in-app", "os"]), webhookUrl: HOOK });
+  const inHomeOnly = home({ rules: ruleOn("approval-parked", ["in-app"]), webhookUrl: HOOK });
+  const mine = (over: Partial<MemberRecord>) => new Map([[PRN.owner, record(over)]]);
+
+  /** An item given to `to`, a request escalated by now, and one that needs someone now. */
+  const cases: ReadonlyArray<[NoticeReason, (to: string) => Promise<PlanInput>]> = [
+    [
+      "assigned",
+      async (to) => {
+        const dir = dirOf();
+        run(dir, { at: NOW - 5 * MIN, state: "failed", failureClass: "tool" });
+        await act(dir, failuresOf(dir, NOW), {
+          state: "assigned",
+          event: "assigned",
+          at: iso(NOW - MIN),
+          by: PRN.owner,
+          to,
+        });
+        return inputOf([dir], NOW, [], { reach: ALL_REACH });
+      },
+    ],
+    [
+      "escalated",
+      async () => {
+        const dir = dirOf();
+        await parkRequest(dir, {
+          requiredClass: "operator",
+          escalation: { at: iso(NOW - MIN), toClass: "maintainer" },
+        });
+        return inputOf([dir], NOW, [], { reach: ALL_REACH });
+      },
+    ],
+    [
+      "urgent",
+      async () => {
+        const dir = dirOf();
+        await parkRequest(dir);
+        const input = inputOf([dir], NOW, [], { reach: ALL_REACH });
+        return {
+          ...input,
+          attention: input.attention.map((a) => ({
+            ...a,
+            items: a.items.map((d) => ({ ...d, urgency: "immediate" as const })),
+          })),
+        };
+      },
+    ],
+  ];
+  for (const [reason, inputFor] of cases) {
+    test(`${reason}: in Home always, and there while the rule is on`, async () => {
+      const input = await inputFor(PRN.owner);
+      const sinks = (over: Partial<PlanInput>, who = owner) =>
+        planNotices({ ...input, recipients: [who], ...over })
+          .notices.filter((n) => n.member === who.id && n.reason === reason)
+          .map((n) => n.sink);
+      expect(sinks({ home: onHere })).toEqual(["in-app", "os"]);
+      // The owner's own no to this computer wins.
+      expect(sinks({ home: onHere, records: mine({ sinks: { os: false } }) })).toEqual(["in-app"]);
+      // With the rule off, for Home or for them, only what is their own.
+      const slack = { sinks: { slack: true } };
+      const off = { ...onHere, rules: allOff };
+      expect(sinks({ home: off })).toEqual(["in-app"]);
+      expect(sinks({ home: off, records: mine(slack) })).toEqual(["in-app", "slack"]);
+      const noRule = { ...slack, rules: [{ kind: "approval-parked" as const, enabled: false }] };
+      expect(sinks({ home: onHere, records: mine(noRule) })).toEqual(["in-app", "slack"]);
+      // Each sink once, and a muted group keeps none of it back.
+      const both = mine({ sinks: { os: true, slack: true }, mutedGroups: ["ops"] });
+      const harnesses = harnessesOf(1, ["ops"]);
+      expect(sinks({ home: onHere, records: both, harnesses })).toEqual(["in-app", "os", "slack"]);
+      // Someone who is not the owner never gets this computer.
+      const other = person(PRN.maintainer, "maintainer", { owner: false });
+      const theirs = await inputFor(PRN.maintainer);
+      expect(
+        planNotices({ ...theirs, recipients: [other], home: onHere })
+          .notices.filter((n) => n.member === other.id)
+          .map((n) => `${n.reason} ${n.sink}`),
+      ).toEqual([`${reason} in-app`]);
+    });
+
+    test(`${reason}: Home's webhook is told nothing new`, async () => {
+      const input = await inputFor(PRN.owner);
+      const posts = (rules: typeof onHere) =>
+        planNotices({ ...input, recipients: [owner], home: rules }).notices.filter(
+          (n) => n.member === "home",
+        );
+      expect(posts(onHere)).toEqual(posts(inHomeOnly));
+      expect(posts(onHere)).toEqual([]);
+    });
+  }
 });
 
 describe("a snooze and a deferral", () => {
@@ -362,6 +462,112 @@ describe("the daily summary", () => {
       [["email", "2026-11-10T15:00:00.000Z"]],
     );
     expect(digests(plan([dir], NINE, [op]))).toEqual([]);
+  });
+
+  describe("held by quiet hours past midnight", () => {
+    // 23:00 in New York on 2026-11-10 is 04:00Z the next day; quiet from 22:00 to 07:00.
+    const at = (time: string): number => Date.parse(`2026-11-${time}:00.000Z`);
+    const LATE = record({
+      digest: { at: "23:00", timezone: "America/New_York" },
+      quiet: {
+        timezone: "America/New_York",
+        quietWindows: [{ start: "22:00", end: "07:00" }],
+      },
+      sinks: { email: ["op", "example.test"].join("@"), slack: true },
+    });
+    const HELD: HeldSummary = { member: PRN.operator, sink: "email", date: "2026-11-10" };
+    const summaries = (
+      dirs: readonly string[],
+      now: number,
+      held: readonly HeldSummary[],
+      mine: MemberRecord | null = LATE,
+      recipients: readonly PlanRecipient[] = [op],
+    ) => {
+      const p = plan(dirs, now, recipients, {
+        records: new Map(mine === null ? [] : [[PRN.operator, mine]]),
+        reach: ALL_REACH,
+        remembered: { episodes: new Map(), heldSummaries: new Map([[PRN.operator, held]]) },
+      });
+      return {
+        told: digests(p),
+        held: p.held
+          .filter((h) => h.reason === "digest")
+          .map((h) => `${h.sink} ${h.key} ${h.nextAllowed}`),
+        over: p.overSummaries,
+        waiting: [...p.notices, ...p.held].find((n) => n.reason === "digest")?.digest?.waiting,
+      };
+    };
+
+    test("it stays held under its own day, and goes when they end with what waits then", async () => {
+      const dir = dirOf();
+      await parkRequest(dir, { at: at("10T20:00") });
+      const until = "2026-11-11T12:00:00.000Z";
+      // 23:01 the day it was due: held on both, as any summary is.
+      expect(summaries([dir], at("11T04:01"), [])).toMatchObject({
+        told: ["in-app 2026-11-10"],
+        held: [`email 2026-11-10 ${until}`, `slack 2026-11-10 ${until}`],
+      });
+      // 02:00: only the sink it was held on, and never the list in Home again.
+      expect(summaries([dir], at("11T07:00"), [HELD])).toEqual({
+        told: [],
+        held: [`email 2026-11-10 ${until}`],
+        over: [],
+        waiting: 1,
+      });
+      await parkRequest(dir, { tool: "Read", input: { path: "x" }, at: at("11T08:00") });
+      // 07:01, and still at 12:00 if it could not go before.
+      for (const time of ["11T12:01", "11T17:00"]) {
+        expect(summaries([dir], at(time), [HELD])).toEqual({
+          told: ["email 2026-11-10"],
+          held: [],
+          over: [],
+          waiting: 2,
+        });
+      }
+      // 23:00: the next day's own, held in its turn; the one before is over.
+      expect(summaries([dir], at("12T04:00"), [HELD])).toMatchObject({
+        told: ["in-app 2026-11-11"],
+        held: [
+          "email 2026-11-11 2026-11-12T12:00:00.000Z",
+          "slack 2026-11-11 2026-11-12T12:00:00.000Z",
+        ],
+        over: [HELD],
+      });
+    });
+
+    test("with none remembered, or none wanted, nothing goes for the day before", async () => {
+      const dir = dirOf();
+      await parkRequest(dir, { at: at("10T20:00") });
+      expect(summaries([dir], at("11T12:01"), [])).toMatchObject({ told: [], held: [], over: [] });
+      for (const mine of [null, { ...LATE, digest: null }]) {
+        expect(summaries([dir], at("11T07:00"), [HELD], mine)).toMatchObject({
+          told: [],
+          held: [],
+          over: [HELD],
+        });
+      }
+      // An address taken back is no way to send it, though it may be given again.
+      const { sinks: _none, ...noMail } = LATE;
+      expect(summaries([dir], at("11T12:01"), [HELD], noMail)).toMatchObject({
+        told: [],
+        over: [],
+      });
+      // Nobody planned for: nobody's is over.
+      expect(summaries([dir], at("11T12:01"), [HELD], undefined, []).over).toEqual([]);
+    });
+
+    test("when nothing waits as they end it is over; while they last it may still have something", async () => {
+      const dir = dirOf();
+      const id = await parkRequest(dir, { at: at("10T20:00") });
+      await decideRequest(dir, id, at("11T05:00"));
+      expect(summaries([dir], at("11T07:00"), [HELD])).toEqual({
+        told: [],
+        held: [],
+        over: [],
+        waiting: undefined,
+      });
+      expect(summaries([dir], at("11T12:01"), [HELD])).toMatchObject({ told: [], over: [HELD] });
+    });
   });
 
   test("a preview is the summary as it would go now, at any hour, and sends nothing", async () => {

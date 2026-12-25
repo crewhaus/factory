@@ -1,7 +1,8 @@
 /**
- * What Home remembers of a condition while it holds: one episode for each time it holds, and
- * within it how its count moved. Kept as claims on the delivery ledger, so a restart keeps
- * them and two processes share them, and read whole at the start of a tick.
+ * What Home remembers between ticks: of a condition while it holds, one episode for each time
+ * it holds and within it how its count moved; and which daily summaries quiet hours hold.
+ * Kept as claims on the delivery ledger, so a restart keeps them and two processes share
+ * them, and read whole at the start of a tick.
  *
  * - `state/<hash of the condition's key>`, published before the first notice of the episode is
  *   sent: `{id, key, count?}`. `id` is 16 random hex digits, not a time, because a condition
@@ -12,6 +13,9 @@
  *   `{id: <episode>, count, rise}`. `rise` is `n` when the count went up, else what it was
  *   before, so a notice goes when the count rises and a fall only moves what the next rise is
  *   measured from. The newest `n` holds and the older ones are removed.
+ * - `held/<notice>`, made when quiet hours hold a daily summary: `{member, sink, date}`, the
+ *   date it was due. It is what tells a summary that was held from one that was never due, so
+ *   it can still go after midnight. It goes once the planner finds it over.
  *
  * Every claim is made exclusively: whoever comes second reads the winner's and uses it.
  * Everything that reads or writes these claims is here; the tick only calls it.
@@ -25,12 +29,16 @@ import {
   publishClaim,
   readClaim,
 } from "@crewhaus/control-records";
-import type { Plan, PlannedNotice, Remembered } from "./plan";
-import { stateClaimOf } from "./records";
+import type { HeldSummary, Plan, PlannedNotice, Remembered } from "./plan";
+import { NOTICE_SINKS, noticeIdOf, stateClaimOf } from "./records";
 
 const EPISODE_RE = /^[0-9a-f]{16}$/;
 const LEVEL_RE = /^level\/([0-9a-f]{16})-([1-9][0-9]{0,8})$/;
 
+const DATE_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+
+const heldClaimOf = ({ member, sink, date }: HeldSummary): string =>
+  `held/${noticeIdOf("digest", date, member, sink)}`;
 const levelClaimOf = (episode: string, n: number): string => `level/${episode}-${n}`;
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
@@ -60,26 +68,29 @@ export type Memory = {
    * this tick could not judge, and every level that no longer counts.
    */
   forget(plan: Plan, kept: (key: string) => boolean): Promise<void>;
+  /** Remember each daily summary `plan` finds held, and forget those it finds over. */
+  keepSummaries(plan: Plan): Promise<void>;
 };
 
 /** Read what Home remembers. Writes nothing. */
 export function openMemory(ledger: Ledger, warn: (message: string) => void): Memory {
-  const list = (kind: string): { readonly names: readonly string[]; readonly whole: boolean } => {
+  const list = (
+    kind: string,
+    what: string,
+  ): { readonly names: readonly string[]; readonly whole: boolean } => {
     const listed = listClaims(ledger, kind);
     if (!listed.ok) return { names: [], whole: false };
-    if (listed.truncated) {
-      warn("notifications: Home remembers more conditions than one tick reads");
-    }
+    if (listed.truncated) warn(`notifications: Home keeps more ${what} than one tick reads`);
     return { names: listed.names, whole: !listed.truncated };
   };
 
   // Levels before states: a level is made only after its episode's state claim, so a level
   // listed here whose state claim is not listed after it belongs to an episode that ended.
-  const levels = list("level").names.flatMap((claim) => {
+  const levels = list("level", "changes of counts").names.flatMap((claim) => {
     const [, episode, n] = LEVEL_RE.exec(claim) ?? [];
     return episode === undefined ? [] : [{ claim, episode, n: Number(n) }];
   });
-  const states = list("state");
+  const states = list("state", "conditions");
   /** Whether every state claim was listed and read, so that what is missing has ended. */
   let whole = states.whole;
   const open = new Map<string, Episode>();
@@ -122,6 +133,17 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
     else if (read !== "gone") open.set(read.key, read.episode);
   }
 
+  const summaries = new Map<string, HeldSummary>();
+  for (const claim of list("held", "held summaries").names) {
+    const read = readClaim(ledger, claim);
+    if (!read.ok) continue;
+    const { member, sink: named, date } = read.content.record;
+    const sink = NOTICE_SINKS.find((s) => s === named);
+    if (typeof member !== "string" || sink === undefined) continue;
+    if (typeof date !== "string" || !DATE_RE.test(date)) continue;
+    summaries.set(claim, { member, sink, date });
+  }
+
   /** The episode of `key`, made now, or the one another process made first. */
   const begin = async (key: string, count: number | undefined): Promise<Episode | string> => {
     const claim = stateClaimOf(key);
@@ -155,9 +177,17 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
   };
 
   return {
-    remembered: () => ({
-      episodes: new Map([...open].map(([key, { id, rise }]) => [key, { id, rise }])),
-    }),
+    remembered: () => {
+      const heldSummaries = new Map<string, HeldSummary[]>();
+      for (const summary of summaries.values()) {
+        const theirs = heldSummaries.get(summary.member) ?? [];
+        heldSummaries.set(summary.member, [...theirs, summary]);
+      }
+      return {
+        episodes: new Map([...open].map(([key, { id, rise }]) => [key, { id, rise }])),
+        heldSummaries,
+      };
+    },
 
     advance: async (plan, carried) => {
       const counts = new Map(plan.conditions.map(({ key, count }) => [key, count]));
@@ -216,6 +246,21 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
         const level = newest.get(episode);
         const over = level === undefined ? whole : n < level;
         if (over) await expireClaimHeldBy(ledger, claim, episode);
+      }
+    },
+
+    keepSummaries: async (plan) => {
+      for (const { reason, member, sink, key: date } of plan.held) {
+        if (reason !== "digest") continue;
+        const claim = heldClaimOf({ member, sink, date });
+        if (summaries.has(claim)) continue;
+        const kept = publishClaim(ledger, claim, { member, sink, date });
+        if (!kept.ok && kept.code !== "exists") {
+          warn(`notifications: a held summary could not be remembered (${kept.reason})`);
+        }
+      }
+      for (const over of plan.overSummaries) {
+        await expireClaim(ledger, heldClaimOf(over), Number.MAX_SAFE_INTEGER);
       }
     },
   };
