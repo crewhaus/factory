@@ -1139,7 +1139,7 @@ export const compileBundle: RegisteredTool = buildTool({
     // out dir, the entry and the manifest, which is every name either child
     // replaces. A second check here would be a strict subset of it: a guard
     // that cannot fire reads as protection and is not any.
-    const { env, forwarded } = spawnEnv(input.forwardEnv ?? []);
+    const { env, forwarded } = spawnEnv(tool, input.forwardEnv ?? []);
     let outcome: Awaited<ReturnType<typeof compileIfStale>>;
     try {
       outcome = await compileIfStale({
@@ -1473,7 +1473,7 @@ export const cliVersionPin: RegisteredTool = buildTool({
           outcome = await runPrepareCommand({
             argv: [bin, "--version"],
             cwd: item.safe.real,
-            env: spawnEnv().env,
+            env: spawnEnv(tool).env,
             ops: createProcessOps(),
             timeoutMs: VERSION_PROBE_TIMEOUT_MS,
           });

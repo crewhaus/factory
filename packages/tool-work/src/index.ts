@@ -144,7 +144,7 @@ const DEFAULT_SESSION_ROOT = join(".crewhaus", "sessions");
 
 /**
  * The directory the runtime writes this run's session logs to, when the runtime's bridge
- * names it among the roots it keeps this run's tools from writing (`protectedRoots`): the
+ * names it among the roots it keeps this run's file tools from writing (`protectedRoots`): the
  * named session root, else the default one, resolved from the working directory as the
  * runtime resolves both. Anything else (no bridge, no protected roots, a root they do not
  * hold) answers `undefined`, and a cited message then counts nothing.
@@ -168,7 +168,7 @@ function sessionRootOf(ctx: ToolExecuteContext | undefined): string | undefined 
 /**
  * Who proposes, for the accept policy's evidence check: the top run (a sub-agent proposes
  * as the run it belongs to), the session the call ran in, the run it continues, and the
- * session directory the runtime keeps its tools from writing. Their whole family is never
+ * session directory the runtime keeps its file tools from writing. Their whole family is never
  * evidence; what counts is a person's message, quoted exactly, from a run a person started
  * outside it, read from that directory. A run with no canonical id proposes as nobody, so
  * nothing counts for it.
