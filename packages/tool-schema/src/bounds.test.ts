@@ -13,7 +13,7 @@
  * into its parent's. A 1.3 KB schema produced an 85 MB result, and an allOf
  * chain on a valid value took seconds to say `valid: true`.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { jsonSchemaValidate, validateRecords } from "./index";
 import {
   DEFAULT_MAX_WORK,
@@ -27,7 +27,7 @@ import {
   validateValue,
 } from "./lib/jsonschema";
 import { validateRecords as validateRecordsFn } from "./lib/records";
-import { withRegexAnswers } from "./lib/regex-answers";
+import { runPatternSync, withRegexAnswers } from "./lib/regex-answers";
 import { preview } from "./lib/value";
 
 // biome-ignore lint/suspicious/noExplicitAny: the tools read no context.
@@ -399,7 +399,15 @@ describe("enum candidates and patternProperties tests cost what they do", () => 
     expect(validateValue(small.value, small.schema, { budget }).valid).toBe(true);
     expect(budget.used).toBeGreaterThanOrEqual(200 * 200);
     const big = wide(8_000);
-    const out = validateValue(big.value, big.schema);
+    // A match that took as long as the engine's give-up is undetermined too, and on a busy
+    // computer one of millions can. With the clock still, the budget alone decides.
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    let out: ReturnType<typeof validateValue>;
+    try {
+      out = validateValue(big.value, big.schema);
+    } finally {
+      clock.mockRestore();
+    }
     expect(out.valid).toBe(false);
     expect(out.undetermined).toMatch(/patternProperties over many keys/);
     // One compile per map, not one per object checked.
@@ -419,6 +427,23 @@ describe("enum candidates and patternProperties tests cost what they do", () => 
     );
     expect(listed).toBeLessThanOrEqual(3);
   }, 180_000);
+
+  test("a no-match that took as long as the engine's give-up is undetermined", () => {
+    let ms = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => {
+      ms += 200;
+      return ms;
+    });
+    try {
+      expect(runPatternSync(/^z$/, "k")).toEqual({
+        undetermined: expect.stringContaining("gave up after 200 ms"),
+      });
+      // A match is one however long it took.
+      expect(runPatternSync(/^k$/, "k")).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   test("an object with no keys does no work per pattern", () => {
     // The compiled list was copied into a fresh array for every object, so
