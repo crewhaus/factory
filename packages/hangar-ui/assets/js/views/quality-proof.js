@@ -2,8 +2,9 @@
  * Quality › Proof evidence for one run: per claim, the claim, its rung word ("Cited",
  * "Grounded", "Checked", "Proven"), the evidence, the assumptions and the fixed line
  * that says what that rung does not show. A harness whose proof checks are off, not
- * wired for its type, not available for it, or kept outside its folder says so. DOM by
- * `createElement` and `textContent` only.
+ * wired for its type, not available for it, or kept outside its folder says so, and one
+ * whose build can't tell yet names the command that finds out. DOM by `createElement` and
+ * `textContent` only.
  */
 
 import { el, emptyState, statusBadge } from "../dom.js";
@@ -13,6 +14,11 @@ import { claimModel } from "./quality-models.js";
 
 /** A run Home records (`run_` and 26 characters): the only kind that carries proof evidence. */
 const RECORDED_RUN = /^run_[0-9a-hjkmnp-tv-z]{26}$/;
+
+/** The command that finds out whether proof checks run, as one line. */
+export function findOutLine(verb) {
+  return el("p", { class: "muted" }, ["Run ", el("code", { text: verb }), " to find out."]);
+}
 
 /** With no run chosen: this harness's recent runs, each linking to its proof evidence. */
 async function runPicker(section, ctx) {
@@ -67,7 +73,12 @@ export async function renderProof(root, ctx) {
   }
   const claims = Array.isArray(read.body?.claims) ? read.body.claims : [];
   if (claims.length === 0) {
-    section.appendChild(emptyState(String(read.body?.note ?? ""), read.body?.verb ?? null));
+    const note = String(read.body?.note ?? "");
+    const verb = read.body?.verb ?? null;
+    // Not known yet whether proof checks run: the command finds out, it creates nothing.
+    const undecided = read.body?.proof?.state === "unknown";
+    section.appendChild(emptyState(note, undecided ? null : verb));
+    if (undecided && verb !== null) section.appendChild(findOutLine(verb));
     return;
   }
   section.appendChild(

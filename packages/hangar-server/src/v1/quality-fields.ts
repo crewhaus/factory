@@ -225,3 +225,39 @@ export function holdoutUseOf(line: unknown, version: string): QualityHoldoutUse 
     ...field("change", typeof change === "string" && isId("chg", change) ? change : undefined),
   };
 }
+
+/**
+ * How many cases of a run an observing criterion measured, and how many of them it would
+ * have failed had it been enforced, from the run's parsed results; `undefined` when they
+ * hold no cases to read. A case counts once, whichever of the criterion's graders recorded
+ * it, and only the counts leave here. A canary is a planted case with no right answer, so
+ * it never counts. A grade that abstained is measured, and never a failure: enforced, it
+ * asks for a person.
+ */
+export function observedCountsOf(
+  results: unknown,
+  graders: readonly string[],
+): { readonly graded: number; readonly wouldFail: number } | undefined {
+  const samples = fieldsOf(results)?.["samples"];
+  if (!Array.isArray(samples)) return undefined;
+  const graded = new Set<string>();
+  const wouldFail = new Set<string>();
+  for (const sample of samples) {
+    const fields = fieldsOf(sample);
+    const id = fields?.["sampleId"];
+    if (typeof id !== "string") continue;
+    if (fieldsOf(fields?.["metadata"])?.["source"] === "canary") continue;
+    const grades = fieldsOf(fields?.["grades"])?.["perGrader"];
+    if (!Array.isArray(grades)) continue;
+    for (const recorded of grades) {
+      const grade = fieldsOf(recorded);
+      const name = grade?.["name"];
+      const passed = grade?.["passed"];
+      if (grade?.["status"] !== "observing" || typeof passed !== "boolean") continue;
+      if (typeof name !== "string" || !graders.includes(name)) continue;
+      graded.add(id);
+      if (!passed && grade["abstained"] !== true) wouldFail.add(id);
+    }
+  }
+  return { graded: graded.size, wouldFail: wouldFail.size };
+}

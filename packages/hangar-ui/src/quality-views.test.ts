@@ -4,15 +4,24 @@
  * its run, a holdout verdict says what was checked, a refused loosening says who may make
  * it and with which paths, a confirmable one asks for the typed name, a proof claim
  * carries its rung's limitation, and a trend has a table with its breaks and hollow runs.
- * The models are pure, so these tests read them with no DOM.
+ * The models are pure, so these tests read them with no DOM; what a view draws from them,
+ * and where it puts focus, is read from just enough of one.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { criterionEditor, draftEdits } from "../assets/js/views/quality-criteria.js";
+import { resetDiscovery } from "../assets/js/v1.js";
+import {
+  criterionEditor,
+  draftEdits,
+  renderCriteria,
+  // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+} from "../assets/js/views/quality-criteria.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { agreementWords } from "../assets/js/views/quality-graders.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { renderQualityIndex } from "../assets/js/views/quality-index.js";
 import {
   CHANGE_WORDS,
   HEALTH_WORDS,
@@ -30,6 +39,8 @@ import {
   trendRows,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/quality-models.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { renderProof } from "../assets/js/views/quality-proof.js";
 
 const VIEWS = join(import.meta.dir, "..", "assets", "js", "views");
 const CHG = "chg_01m76e6f05hp514w9j4v3qymka";
@@ -117,12 +128,19 @@ describe("the Quality header", () => {
     ).toBe(QUALITY_COPY.stale);
   });
 
-  test("the badge shows only where proof checks run", () => {
+  test("proof checks it can't tell of yet name the command that finds out, when there is one", () => {
+    const proof = { state: "unknown", note: "It can't be told yet.", verb: "crewhaus compile" };
+    const m = overviewModel({ ...OVERVIEW, proof });
+    expect([m.proof, m.proofVerb, m.badge]).toEqual([proof.note, "crewhaus compile", null]);
+    expect(overviewModel(OVERVIEW).proofVerb).toBeNull();
+  });
+
+  test("the badge shows only where proof checks are known to run", () => {
     expect(badgeModel({ state: "measured", note: "" })).toEqual({
       tone: "info",
       word: "Proof checks on",
     });
-    for (const state of ["not-declared", "unwired", "rejected", "unreadable", "none"]) {
+    for (const state of ["not-declared", "unwired", "rejected", "unreadable", "unknown", "none"]) {
       expect(badgeModel({ state, note: "" })).toBeNull();
     }
   });
@@ -494,6 +512,242 @@ describe("proof evidence and trends", () => {
     expect(agreementWords({ report: null, note: "No agreement measured yet." })).toBe(
       "No agreement measured yet.",
     );
+  });
+});
+
+describe("an observing criterion says what it would have failed", () => {
+  const words = (observed: unknown): string | null =>
+    criterionModel({ id: "cites-source", source: "criteria", mode: "observe", observed }).observed;
+
+  test("as a count of cases, in the singular too, and never as a bare zero", () => {
+    expect(words({ run: RUN, graded: 2, wouldFail: 2, note: "" })).toBe(
+      "Recorded, not enforced. Would have failed 2 of 2 cases.",
+    );
+    expect(words({ run: RUN, graded: 1, wouldFail: 1, note: "" })).toBe(
+      "Recorded, not enforced. Would have failed 1 of 1 case.",
+    );
+    expect(words({ run: RUN, graded: 3, wouldFail: 0, note: "" })).toBe(
+      "Recorded, not enforced. Would have failed 0 of 3 cases.",
+    );
+    expect(words({ run: RUN, graded: 0, wouldFail: 0, note: "" })).toBe(
+      "Recorded, not enforced. The newest run measured no case with it.",
+    );
+  });
+
+  test("or why that can't be told", () => {
+    const note = "No run has measured it with the current checks yet.";
+    expect(words({ run: null, note })).toBe(`Recorded, not enforced. ${note}`);
+    expect(words({ run: null, note: "" })).toBeNull();
+    expect(words(undefined)).toBeNull();
+    expect(words(null)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The views, rendered against just enough DOM to read their words and follow focus
+// ---------------------------------------------------------------------------
+
+describe("the Quality views, rendered", () => {
+  class Drawn {
+    readonly children: Drawn[] = [];
+    readonly attrs: Record<string, string> = {};
+    readonly dataset: Record<string, string> = {};
+    readonly style: Record<string, string> = {};
+    className = "";
+    ownText = "";
+    hidden = false;
+    value = "";
+    parentNode: Drawn | null = null;
+    constructor(readonly tag: string) {}
+    get textContent(): string {
+      return this.ownText + this.children.map((c) => c.textContent).join("");
+    }
+    set textContent(value: string) {
+      this.children.length = 0;
+      this.ownText = value;
+    }
+    get firstChild(): Drawn | null {
+      return this.children[0] ?? null;
+    }
+    setAttribute(name: string, value: string): void {
+      this.attrs[name] = value;
+      if (name === "value") this.value = value;
+    }
+    addEventListener(): void {}
+    appendChild(child: Drawn): Drawn {
+      child.parentNode = this;
+      this.children.push(child);
+      if (this.tag === "select" && this.children.length === 1) this.value = child.value;
+      return child;
+    }
+    append(...nodes: Drawn[]): void {
+      for (const node of nodes) this.appendChild(node);
+    }
+    removeChild(child: Drawn): void {
+      this.children.splice(this.children.indexOf(child), 1);
+    }
+    /** As in a browser, only what is on the page can hold focus. */
+    focus(): void {
+      let at: Drawn | null = this;
+      while (at !== null && at !== page) at = at.parentNode;
+      if (at === page) focused = this;
+    }
+    all(tag: string): Drawn[] {
+      return this.children.flatMap((c) => [...(c.tag === tag ? [c] : []), ...c.all(tag)]);
+    }
+  }
+  let page = new Drawn("main");
+  let focused: Drawn | null = null;
+  /** What each operation answers, by its id. */
+  let answers: Record<string, unknown> = {};
+
+  const g = globalThis as Record<string, unknown>;
+  const saved = { document: g["document"], Node: g["Node"], fetch: g["fetch"] };
+  beforeAll(() => {
+    g["Node"] = Drawn;
+    g["document"] = {
+      createElement: (tag: string) => new Drawn(tag),
+      createTextNode: (value: string) => Object.assign(new Drawn("#text"), { ownText: value }),
+    };
+    g["fetch"] = async (url: string) => {
+      if (url === "/api/v1") {
+        return Response.json({
+          protocol: "crewhaus.hangar.v1",
+          operations: Object.keys(answers).map((id) => ({
+            id,
+            method: "GET",
+            path: `/api/v1/${id}`,
+          })),
+        });
+      }
+      return Response.json(answers[(url.split("?")[0] ?? "").slice("/api/v1/".length)]);
+    };
+  });
+  afterAll(() => {
+    g["document"] = saved.document;
+    g["Node"] = saved.Node;
+    g["fetch"] = saved.fetch;
+  });
+  beforeEach(() => {
+    resetDiscovery();
+    page = new Drawn("main");
+    focused = null;
+  });
+
+  const HARNESS = "hrn_0123456789abcdef";
+  const UNTOLD = {
+    state: "unknown",
+    note: "It can't be told yet whether proof checks run. This harness has no build yet.",
+    verb: "crewhaus compile",
+  };
+  const codes = (root: Drawn): string[] => root.all("code").map((c) => c.textContent);
+
+  test("the header draws the command that tells whether proof checks run, and no badge", async () => {
+    const draw = async (proof: unknown): Promise<Drawn> => {
+      page = new Drawn("main");
+      answers = {
+        "quality.overview.get": { ...OVERVIEW, proof },
+        "quality.trends.get": { series: [], moves: [] },
+        "quality.changes.list": { changes: [], note: "" },
+      };
+      await renderQualityIndex(page, { id: HARNESS });
+      return page.children[0] as Drawn;
+    };
+    const untold = await draw(UNTOLD);
+    expect(untold.textContent).toContain(UNTOLD.note);
+    expect(untold.textContent).toContain("Run crewhaus compile to find out.");
+    expect(codes(untold)).toEqual(["crewhaus compile"]);
+    expect(untold.textContent).not.toContain("Proof checks on");
+    const { verb: _, ...noVerb } = UNTOLD;
+    const silent = await draw(noVerb);
+    expect(silent.textContent).toContain(UNTOLD.note);
+    expect(silent.textContent).not.toContain("to find out");
+    const on = await draw({
+      state: "measured",
+      note: "Proof checks run on this harness's answers.",
+    });
+    expect(on.textContent).toContain("Proof checks on");
+    expect(on.textContent).not.toContain("to find out");
+  });
+
+  test("a run's proof names the same command when it has nothing to show, and none for a run with no session", async () => {
+    const draw = async (read: Record<string, unknown>): Promise<Drawn> => {
+      page = new Drawn("main");
+      answers = { "quality.proof.get": { claims: [], ...read } };
+      await renderProof(page, { id: HARNESS, route: { runId: `run_${"0".repeat(26)}` } });
+      return page;
+    };
+    const untold = await draw({ note: UNTOLD.note, verb: UNTOLD.verb, proof: UNTOLD });
+    expect(untold.textContent).toContain(UNTOLD.note);
+    expect(untold.textContent).toContain("Run crewhaus compile to find out.");
+    expect(untold.textContent).not.toContain("to create it");
+    const waiting = "This run has no session yet, so it has no proof evidence yet.";
+    const sessionless = await draw({ note: waiting, verb: null, proof: UNTOLD });
+    expect(sessionless.textContent).toContain(waiting);
+    expect(codes(sessionless)).toEqual([]);
+    // Known to run them: the command shows what the session recorded.
+    const known = await draw({
+      note: "No proof records for this run's session.",
+      verb: "crewhaus provability show --session s --json",
+      proof: { state: "measured", note: "" },
+    });
+    expect(known.textContent).toContain("to create it");
+  });
+
+  const ROWS = [
+    { id: "answers-exact", source: "criteria", title: "Answers match", mode: "enforce" },
+    {
+      id: "cites-source",
+      source: "criteria",
+      title: "Answers cite a source",
+      mode: "observe",
+      observed: { run: RUN, graded: 2, wouldFail: 2, note: "" },
+    },
+    {
+      id: "spec:provability",
+      source: "in-loop",
+      title: "Checked during every run",
+      mode: "enforce",
+    },
+  ];
+  const drawCriteria = async (query: Record<string, string> | undefined) => {
+    page = new Drawn("main");
+    focused = null;
+    answers = { "quality.criteria.list": { criteria: ROWS, revision: null } };
+    await renderCriteria(page, { id: HARNESS, ...(query ? { route: { query } } : {}) });
+    const [way, criterion] = page.all("select");
+    return { way, criterion, rows: page.all("tr").map((tr) => tr.textContent) };
+  };
+
+  test("the list says beside an observing criterion what it would have failed", async () => {
+    const { rows } = await drawCriteria(undefined);
+    const observing = rows.find((row) => row.includes("cites-source"));
+    expect(observing).toContain("Observing");
+    expect(observing).toContain("Recorded, not enforced. Would have failed 2 of 2 cases.");
+    expect(rows.find((row) => row.includes("answers-exact"))).not.toContain("not enforced");
+  });
+
+  test("an address that names a listed criterion opens with it picked and focused", async () => {
+    const { criterion } = await drawCriteria({ criterion: "cites-source" });
+    expect(criterion?.value).toBe("cites-source");
+    expect(focused).not.toBeNull();
+    expect(focused).toBe(criterion ?? null);
+  });
+
+  test("any other address leaves the editor and the focus alone", async () => {
+    for (const query of [
+      undefined,
+      {},
+      { criterion: "" },
+      { criterion: "no-such-criterion" },
+      // The editor can't change what the spec sets.
+      { criterion: "spec:provability" },
+    ] as const) {
+      const { criterion } = await drawCriteria(query as Record<string, string> | undefined);
+      expect(criterion?.value).toBe("answers-exact");
+      expect(focused).toBeNull();
+      expect(page.textContent).not.toContain("no-such-criterion");
+    }
   });
 });
 

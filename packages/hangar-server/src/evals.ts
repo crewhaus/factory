@@ -8,6 +8,7 @@
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { criterionByGrader, gradersConfigHash } from "@crewhaus/eval-grader";
 import {
   BASELINES_FILENAME,
   type BaselinesFile,
@@ -25,6 +26,7 @@ import {
   runStatsOf,
   sampleRowsOf,
 } from "@crewhaus/eval-report";
+import { parseGraders, readGradersText } from "./checks-file";
 import { MAX_JSONL_LINES, OPT_RUN_ID_RE, RUN_ID_RE, SAFE_SEGMENT_RE } from "./constants";
 import { MAX_TEXT_BYTES } from "./constants";
 import { readEvalIndexLatest, readPinnedBaselines } from "./eval-files";
@@ -161,6 +163,27 @@ export function evalRunView(harnessDir: string, runId: string): EvalRunView | un
   };
 }
 
+/**
+ * The criterion each of a case's checks measures, told from the checks file as it is now,
+ * and only when it still measures what the run measured with. It is the criterion a check
+ * measures today: a title, a description or a plain enforced criterion can have changed
+ * since the run, and none of these is part of what a run records.
+ */
+export type SampleCriteria = {
+  /** `current`: the bindings hold. Any other state says why none can be told, in `note`. */
+  readonly state: "current" | "changed" | "unrecorded" | "unreadable";
+  /** Empty when `current`. */
+  readonly note: string;
+  /** Whether the caller may change a criterion here; `false` unless `current`. */
+  readonly mayEdit: boolean;
+  /** One entry for each recorded check a criterion measures with. A check with none has none. */
+  readonly bindings: ReadonlyArray<{
+    readonly grader: string;
+    readonly id: string;
+    readonly title: string;
+  }>;
+};
+
 export type EvalSampleView = {
   readonly runId: string;
   readonly sampleId: string;
@@ -170,6 +193,7 @@ export type EvalSampleView = {
   /** Why, in the run's own words. An errored sample's error lands here. */
   readonly note: string;
   readonly grades: unknown;
+  readonly criteria: SampleCriteria;
   readonly meta: unknown;
   /** Transcript lines, capped + torn-tolerant. */
   readonly transcript: readonly unknown[];
@@ -179,13 +203,72 @@ export type EvalSampleView = {
   readonly eventsTruncated: boolean;
 };
 
+const plainField = (record: unknown, key: string): unknown =>
+  typeof record === "object" && record !== null
+    ? (record as Record<string, unknown>)[key]
+    : undefined;
+
 const textField = (record: unknown, key: string): string | undefined => {
-  const value =
-    typeof record === "object" && record !== null
-      ? (record as Record<string, unknown>)[key]
-      : undefined;
+  const value = plainField(record, key);
   return typeof value === "string" ? value : undefined;
 };
+
+/** The names of the checks a sample's `grades.json` records, each once. */
+function gradedBy(grades: unknown): readonly string[] {
+  const rows = plainField(grades, "perGrader");
+  if (!Array.isArray(rows)) return [];
+  return [
+    ...new Set(
+      rows.flatMap((row) => {
+        const name = textField(row, "name");
+        return name === undefined ? [] : [name];
+      }),
+    ),
+  ];
+}
+
+/** {@link SampleCriteria} for one sample, from its run's parsed results and its grades. */
+function sampleCriteriaOf(
+  harnessDir: string,
+  summary: unknown,
+  grades: unknown,
+  mayEdit: boolean,
+): SampleCriteria {
+  const none = (state: SampleCriteria["state"], note: string): SampleCriteria => ({
+    state,
+    note,
+    mayEdit: false,
+    bindings: [],
+  });
+  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
+    return none("unreadable", "Couldn't read this run's results, so its criteria can't be told.");
+  }
+  const recorded = textField(plainField(summary, "config"), "gradersHash");
+  if (recorded === undefined) {
+    return none("unrecorded", "This run recorded no checks, so its criteria can't be told.");
+  }
+  const checks = readGradersText(harnessDir);
+  const config = checks.state === "present" ? parseGraders(checks.value) : undefined;
+  if (config === undefined) {
+    return none("unreadable", "Couldn't read the checks, so this run's criteria can't be told.");
+  }
+  if (gradersConfigHash(config) !== recorded) {
+    return none("changed", "The checks changed since this run, so its criteria can't be told.");
+  }
+  const bound = criterionByGrader(config);
+  return {
+    state: "current",
+    note: "",
+    mayEdit,
+    // A list, never an object keyed by the check's name: a name is free text.
+    bindings: gradedBy(grades).flatMap((grader) => {
+      const criterion = bound.get(grader);
+      return criterion === undefined
+        ? []
+        : [{ grader, id: criterion.id, title: criterion.title ?? criterion.id }];
+    }),
+  };
+}
 
 /**
  * This directory's row from the run's own join. A sample its run has no word on
@@ -193,29 +276,29 @@ const textField = (record: unknown, key: string): string | undefined => {
  * `meta.json` recorded, so a crash never reads as a graded failure.
  */
 function sampleVerdictOf(
-  runDir: string,
+  summary: unknown,
   sampleId: string,
   grades: unknown,
   meta: unknown,
 ): Pick<EvalSampleView, "verdict" | "note"> {
-  const row = sampleRowsOf(readRunSummary(runDir), [sampleId]).find((r) => r.dir === sampleId);
+  const row = sampleRowsOf(summary, [sampleId]).find((r) => r.dir === sampleId);
   if (row !== undefined && row.verdict !== "unknown") {
     return { verdict: row.verdict, note: row.note };
   }
   const failure = textField(meta, "error") ?? textField(meta, "graderError");
   if (failure !== undefined) return { verdict: "error", note: failure };
-  const overall =
-    typeof grades === "object" && grades !== null
-      ? (grades as Record<string, unknown>)["overall"]
-      : undefined;
-  return { verdict: null, note: textField(overall, "rationale") ?? "" };
+  return { verdict: null, note: textField(plainField(grades, "overall"), "rationale") ?? "" };
 }
 
-/** Per-sample artifacts: grades.json, meta.json, capped transcript lines. */
+/**
+ * Per-sample artifacts (grades.json, meta.json, capped transcript lines), and the criterion
+ * each of its checks measures. `mayEditCriteria` is whether the caller may change one.
+ */
 export function evalSampleView(
   harnessDir: string,
   runId: string,
   sampleId: string,
+  opts: { readonly mayEditCriteria?: boolean } = {},
 ): EvalSampleView | undefined {
   if (!isRunId(runId) || !SAFE_SEGMENT_RE.test(sampleId)) return undefined;
   const runDir = resolveInside(harnessDir, [".crewhaus", "evals", runId]);
@@ -244,11 +327,13 @@ export function evalSampleView(
       : readJsonlCapped(eventsPath, MAX_JSONL_LINES);
   const grades = readJson("grades.json");
   const meta = readJson("meta.json");
+  const summary = readRunSummary(runDir);
   return {
     runId,
     sampleId,
-    ...sampleVerdictOf(runDir, sampleId, grades, meta),
+    ...sampleVerdictOf(summary, sampleId, grades, meta),
     grades,
+    criteria: sampleCriteriaOf(harnessDir, summary, grades, opts.mayEditCriteria === true),
     meta,
     transcript: transcript.objects,
     transcriptTruncated: transcript.truncated,

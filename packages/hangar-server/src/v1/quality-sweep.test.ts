@@ -6,11 +6,12 @@
  * move gets its receipt on a harness with no change records.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { withMutatingLease } from "@crewhaus/control-records";
 import { appendBaselineMove } from "@crewhaus/eval-report";
+import { SUPPORT_MANIFEST } from "@crewhaus/ir/support";
 import {
   type ChangeRow,
   type CheckRunners,
@@ -246,6 +247,60 @@ describe("the work a quality read does", () => {
     const again = QUALITY_PROJECTION.refresh?.(QUALITY_PROJECTION.empty(), dir, NOW);
     expect(again?.summary).toEqual(first.summary);
     expect(QUALITY_PROJECTION.served?.(first, dir, NOW)).toEqual(first.summary);
+  });
+
+  test.each(["dist", "build", "."])(
+    "a build in %s is the one thing that moved, and the fleet card's proof state follows it",
+    async (at) => {
+      const dir = await harness();
+      const spec = `${SPEC.replace("target: cli", "target: crew")}provability:\n  level: cited\n`;
+      writeFileSync(join(dir, "crewhaus.yaml"), spec);
+      const refresh = (state: Parameters<NonNullable<typeof QUALITY_PROJECTION.refresh>>[0]) => {
+        const next = QUALITY_PROJECTION.refresh?.(state, dir, NOW);
+        if (next === undefined) throw new Error("no refresh");
+        return next;
+      };
+      const unbuilt = refresh(QUALITY_PROJECTION.empty());
+      expect([unbuilt.shape, unbuilt.summary?.proof]).toEqual(["crew", "unknown"]);
+      expect(refresh(unbuilt)).toBe(unbuilt);
+      const manifest = join(dir, at, "package.json");
+      const stamp = (compiledWith: string, saved: number) => {
+        mkdirSync(join(dir, at), { recursive: true });
+        writeFileSync(join(dir, at, "daemon.ts"), "// stand-in\n");
+        writeFileSync(
+          manifest,
+          JSON.stringify({
+            name: "crewhaus-compiled-bundle",
+            crewhaus: { specHash: "h", compiledWith },
+          }),
+        );
+        // Dated by hand: the two stamps below have one length, and may share a clock tick.
+        utimesSync(manifest, new Date(saved), new Date(saved));
+      };
+      stamp("0.8.3", NOW);
+      const older = refresh(unbuilt);
+      expect(older.summary?.proof).toBe("unknown");
+      expect(refresh(older)).toBe(older);
+      stamp("0.9.0", NOW + 5_000);
+      const built = refresh(older);
+      expect(built.summary?.proof).toBe("unwired");
+      expect(refresh(built)).toBe(built);
+    },
+  );
+
+  test("a kept state with no shape, or one another release of Home built, is rebuilt", async () => {
+    const dir = await harness();
+    const first = QUALITY_PROJECTION.refresh?.(QUALITY_PROJECTION.empty(), dir, NOW);
+    if (first === undefined) throw new Error("no refresh");
+    const { shape: _, ...shapeless } = first;
+    for (const kept of [
+      shapeless as typeof first,
+      { ...first, stamp: first.stamp.replace(SUPPORT_MANIFEST.generatedBy, "0.0.1") },
+    ]) {
+      const rebuilt = QUALITY_PROJECTION.refresh?.(kept, dir, NOW);
+      expect(rebuilt).not.toBe(kept);
+      expect(rebuilt).toEqual(first);
+    }
   });
 
   test("the overview opens the index tail and the checks file once each, and nothing else through its reader", async () => {

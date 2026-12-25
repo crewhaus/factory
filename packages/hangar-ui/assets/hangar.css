@@ -1065,6 +1065,10 @@ button.tab {
   margin-left: 14px;
   font-size: 0.75rem;
 }
+/* A link inside a line of words: underlined, so it is told apart by more than its colour. */
+.check-list .reason a {
+  text-decoration: underline;
+}
 
 .big-stat {
   display: flex;

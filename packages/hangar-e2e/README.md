@@ -57,11 +57,17 @@ reflow rule, so the 320 px pass also measures every route and fails on one that 
 
 Three more journeys hold the screens beyond their first paint. `axe-states` sweeps their other
 states — every dialog, the command menu, the header's lists, a section's sub-view list, the tooltip,
-an inbox verdict to confirm, a filtered digest, every memory and Thredz panel, and each Readability choice —
+an inbox verdict to confirm, a filtered digest, every memory and Thredz panel, each Readability choice,
+and every Quality view empty, populated and refused —
 with the same verdict, into its own artifact (`axe-states-report.json`). `keyboard-tour` drives the
-toured screens (`TOURED_TEMPLATES`) and the shell by keyboard alone (including a badge update while
+toured screens (`touredScreens`: `TOURED_TEMPLATES`, and a run's proof evidence) and the shell by
+keyboard alone (including a badge update while
 a header list is open, and the buttons inside the lists), and `a11y-floor` checks reflow at
 320 px, text spacing, the accessibility tree of the shell and reduced motion.
+
+A journey that works by keyboard alone goes through `src/journeys/by-keyboard.ts`: Tab to a control, see
+its focus, press its key. `quality-find-problem` and `quality-observe-enforce` do, and a unit test keeps
+clicks, fills and `focus()` out of them.
 
 **How a new route joins the gate:** it already has. A screen is a row in the router's tables
 (`destinations.js` or `sections/*.js` in hangar-ui), so its template is in `ROUTE_TEMPLATES` the day it

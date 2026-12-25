@@ -508,6 +508,162 @@ describe("the sample view", () => {
     expect(views.gradeRowsOf({ pass: true, grader: "x" })).toEqual([]);
     expect(views.gradeRowsOf(null)).toEqual([]);
   });
+
+  describe("the criterion behind a failed check", () => {
+    const CRITERIA = {
+      state: "current",
+      note: "",
+      mayEdit: true,
+      bindings: [
+        { grader: "exact", id: "answers exact/1", title: "Answers match" },
+        { grader: "cites", id: "cites-source", title: "Answers cite a source" },
+      ],
+    };
+    const grade = (name: string, passed: boolean, more: Record<string, unknown> = {}) => ({
+      name,
+      passed,
+      score: passed ? 1 : 0,
+      rationale: `${name} says why`,
+      ...more,
+    });
+    const page = (
+      perGrader: readonly unknown[],
+      criteria: unknown = CRITERIA,
+      more: Record<string, unknown> = {},
+    ): FakeNode =>
+      draw({
+        verdict: "fail",
+        note: "",
+        grades: { overall: { passed: false, score: 0, rationale: "" }, perGrader },
+        transcript: [],
+        transcriptTruncated: false,
+        ...(criteria === null ? {} : { criteria }),
+        ...more,
+      });
+    /** Every link of the page but the one back to the run. */
+    const links = (root: FakeNode): FakeNode[] => root.all("a").slice(1);
+    const items = (root: FakeNode): string[] => root.all("li").map((li) => li.textContent);
+
+    test("is named beside it, with one link that opens it in the editor", () => {
+      const root = page([grade("exact", false), grade("style", true)]);
+      expect(items(root)[0]).toContain("Measures: Answers match");
+      const [link, ...rest] = links(root);
+      expect(rest).toEqual([]);
+      expect(link?.textContent).toBe("Change this criterion");
+      expect(link?.attrs["href"]).toBe(
+        `#/h/${CTX.id}/quality/criteria?criterion=answers%20exact%2F1`,
+      );
+      // Its accessible name starts with the words it shows.
+      expect(link?.attrs["aria-label"]).toBe("Change this criterion: Answers match");
+    });
+
+    test("is offered to see, not to change, to someone who may not change it", () => {
+      const [link] = links(page([grade("exact", false)], { ...CRITERIA, mayEdit: false }));
+      expect(link?.textContent).toBe("See this criterion");
+      expect(link?.attrs["aria-label"]).toBe("See this criterion: Answers match");
+      // An answer that doesn't say is not a yes.
+      const { mayEdit: _, ...unsaid } = CRITERIA;
+      expect(links(page([grade("exact", false)], unsaid))[0]?.textContent).toBe(
+        "See this criterion",
+      );
+    });
+
+    test("with no criterion for the check, says so and links nowhere", () => {
+      const root = page([grade("style", false)]);
+      expect(items(root)[0]).toContain("No criterion yet.");
+      expect(links(root)).toEqual([]);
+    });
+
+    test("that can't be told says why once, and offers no change", () => {
+      for (const state of ["changed", "unrecorded", "unreadable"]) {
+        const note = `why it is ${state}`;
+        const root = page([grade("exact", false), grade("cites", false)], {
+          state,
+          note,
+          mayEdit: false,
+          bindings: [],
+        });
+        expect(root.textContent.split(note)).toHaveLength(2);
+        expect(links(root)).toEqual([]);
+        expect(root.textContent).not.toContain("criterion");
+        // Every check passed: nothing asks which criterion it was.
+        expect(
+          page([grade("exact", true)], { state, note, bindings: [] }).textContent,
+        ).not.toContain(note);
+      }
+    });
+
+    test("is not named for a passed check, nor on a case whose checks don't count", () => {
+      const passed = page([grade("exact", true)]);
+      expect(links(passed)).toEqual([]);
+      expect(passed.textContent).not.toContain("Answers match");
+      for (const verdict of ["error", "canary"]) {
+        const root = page(
+          [grade("exact", false), grade("cites", false, { status: "observing" })],
+          CRITERIA,
+          {
+            verdict,
+          },
+        );
+        expect(links(root)).toEqual([]);
+        expect(root.textContent).not.toContain("Measures:");
+        expect(root.textContent).not.toContain("Would have failed.");
+      }
+    });
+
+    test("an answer from before criteria were told draws none of it", () => {
+      const root = page([grade("exact", false)], null);
+      expect(items(root)[0]).toContain("exact says why");
+      expect(root.textContent).not.toContain("criterion");
+      expect(links(root)).toEqual([]);
+      expect(links(page([grade("exact", false)], { state: "current" }))).toEqual([]);
+    });
+
+    test("an observing check says it is not enforced, and what it would have done only when it did not pass", () => {
+      const failing = page([grade("cites", false, { status: "observing" })], CRITERIA, {
+        verdict: "observing",
+      });
+      const [item] = items(failing);
+      expect(item).toContain("observing");
+      expect(item).toContain("Recorded, not enforced. Would have failed.");
+      expect(item).toContain("0.00");
+      expect(item).toContain("Measures: Answers cite a source");
+      expect(links(failing)).toHaveLength(1);
+      expect(failing.textContent).not.toMatch(/\bfail\b/);
+      for (const more of [{ passed: true }, { abstained: true }]) {
+        const root = page([grade("cites", false, { status: "observing", ...more })], CRITERIA, {
+          verdict: "observing",
+        });
+        expect(items(root)[0]).toContain("Recorded, not enforced.");
+        expect(root.textContent).not.toContain("Would have failed.");
+        expect(links(root)).toEqual([]);
+      }
+    });
+
+    test("a skipped and a not measured check read by their own word, with no score", () => {
+      for (const [status, word] of [
+        ["skipped", "skipped"],
+        ["not_measured", "not measured"],
+      ] as const) {
+        const root = page([grade("exact", false, { status })], CRITERIA, { verdict: status });
+        expect(items(root)[0]).toContain(word);
+        expect(root.textContent).not.toContain("0.00");
+        expect(root.textContent).not.toMatch(/\bfail\b/);
+        expect(root.textContent).not.toContain("not enforced");
+        expect(links(root)).toEqual([]);
+      }
+    });
+
+    test("with no word from its run, a case reads by its own recorded state", () => {
+      for (const status of ["observing", "skipped", "not_measured"]) {
+        const overall = { passed: false, score: 0, status };
+        expect(views.sampleVerdict({ verdict: null, grades: { overall } })).toBe(status);
+      }
+      // A status no runner writes is no verdict of its own.
+      const odd = { passed: false, score: 0, status: "constructor" };
+      expect(views.sampleVerdict({ verdict: null, grades: { overall: odd } })).toBe("fail");
+    });
+  });
 });
 
 describe("the lab's cards draw a control only where its job can start", () => {

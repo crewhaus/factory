@@ -13,7 +13,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { lower } from "@crewhaus/compiler";
 import type { Sample } from "@crewhaus/eval-dataset";
-import { type CompiledGrader, parseGradersConfig } from "@crewhaus/eval-grader";
+import { type CompiledGrader, gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
 import { type RunIndexEntry, recordEvalRun } from "@crewhaus/eval-report";
 import {
   type AgentInvoker,
@@ -111,6 +111,8 @@ export type CorpusRunOptions = {
   readonly opts?: Partial<RunEvalOptions>;
   /** Samples to add as contamination canaries: a verdict about nothing. */
   readonly canaries?: Readonly<Record<string, CorpusBehavior>>;
+  /** A checks file's text to grade with instead, its hash recorded as `crewhaus eval` does. */
+  readonly graders?: string;
 };
 
 export type CorpusRun = {
@@ -128,6 +130,7 @@ export async function runCorpusEval(
   const specName = options.specName ?? SPEC_NAME;
   const evalsDir = join(harnessDir, ".crewhaus", "evals");
   const outDir = join(evalsDir, options.runId);
+  const checks = options.graders !== undefined ? parseGradersConfig(options.graders) : undefined;
   const summary = await runEval({
     ir: specIr(specName),
     dataset: {
@@ -137,13 +140,14 @@ export async function runCorpusEval(
         ...samplesFrom(options.canaries ?? {}, { source: "canary" }),
       ]),
     },
-    compiledGraders: corpusGraders(),
+    compiledGraders: checks?.compiled ?? corpusGraders(),
     opts: {
       runId: options.runId,
       outDir,
       invoker: corpusInvoker(),
       concurrency: 1,
       retryErrors: false,
+      ...(checks !== undefined ? { gradersHash: gradersConfigHash(checks.config) } : {}),
       ...(options.repeats !== undefined ? { repeats: options.repeats } : {}),
       ...options.opts,
     },

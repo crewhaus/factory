@@ -16,7 +16,6 @@ import { join } from "node:path";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import type { JSHandle, Page } from "playwright";
 import type { A11yFinding } from "../a11y/finding";
-import { TOURED_TEMPLATES } from "../a11y/gate";
 import { dialogContainmentFinding, escapeFinding, focusTour } from "../a11y/keyboard";
 import { HARNESSES_ROUTE, HOME_ROUTE, type RouteHarness, routeFor } from "../console-routes";
 import type { HomeAddress, Session } from "../session";
@@ -32,6 +31,8 @@ import {
   resetOverlays,
   setPrefs,
   showSignInScreen,
+  touredReady,
+  touredScreens,
   waitFor,
 } from "./a11y-states";
 import type { Journey, JourneyScope } from "./journey";
@@ -162,16 +163,20 @@ async function skipLink(session: Session): Promise<void> {
 
 async function tourEveryScreen(
   session: Session,
-  harness: RouteHarness,
+  harness: Parameters<typeof touredScreens>[0],
   theme: string,
 ): Promise<void> {
   const findings: string[] = [];
-  for (const template of TOURED_TEMPLATES) {
-    await freshVisit(session, routeFor(template, harness));
+  for (const screen of touredScreens(harness)) {
+    await freshVisit(session, screen.route);
+    await touredReady(session.page, screen);
+    // An information message leaves by itself after a few seconds. Its close button would be
+    // counted, and gone before Tab came to it. An error stays, and is walked like the rest.
+    await session.page.locator(".toast-info").first().waitFor({ state: "detached" });
     const tour = await focusTour(session.page);
-    if (tour.reached === 0) findings.push(`${template} ${theme}: Tab reached nothing`);
+    if (tour.reached === 0) findings.push(`${screen.name} ${theme}: Tab reached nothing`);
     for (const finding of tour.findings) {
-      findings.push(`${template} ${theme}: ${finding.rule}: ${finding.detail}`);
+      findings.push(`${screen.name} ${theme}: ${finding.rule}: ${finding.detail}`);
     }
   }
   if (findings.length > 0) fail(`the focus tour found:\n  ${findings.join("\n  ")}`);

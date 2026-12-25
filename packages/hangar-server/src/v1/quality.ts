@@ -1,10 +1,10 @@
 /**
  * The quality area in Home's versioned API (#519): how a harness knows its answers are
- * good. Reads fold what the harness folder already holds (the eval index's tail, the
- * pinned baselines and an agent's recorded moves of them, the graders file and its
- * history, the spec, the change records and their check evidence, the held-out use
- * logs, the agreement reports and the proof bundles), every file contained to the
- * harness and read only when it is a regular file, without waiting, and answer
+ * good. Reads fold what the harness folder already holds (the eval index's tail, one
+ * run's results, the pinned baselines and an agent's recorded moves of them, the graders
+ * file and its history, the spec, the change records and their check evidence, the
+ * held-out use logs, the agreement reports and the proof bundles), every file contained
+ * to the harness and read only when it is a regular file, without waiting, and answer
  * `{present, note, verb}` with a reason when they found nothing. No read writes.
  *
  * Writes are harness commands: one receipt each. A refusal Home decides before acting
@@ -37,6 +37,7 @@ import {
   type QualityBaselineMove,
   type QualityChangeLine,
   type QualityCheckCost,
+  type QualityCriterionLine,
   type QualityHealth,
   type QualityHoldoutUse,
   type QualityHoldoutVerdict,
@@ -59,8 +60,8 @@ import {
   GradersRuleError,
   applyGradersEdits,
   criteriaChanged,
+  gradersConfigHash,
   kindOfGraderSpec,
-  parseGradersConfig,
 } from "@crewhaus/eval-grader";
 import {
   type RunIndexEntry,
@@ -75,11 +76,17 @@ import {
 } from "@crewhaus/eval-report";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import {
+  BUNDLE_DIR_CANDIDATES,
+  entryFileFor,
+  readBundleStamp,
+  resolveBundle,
+} from "@crewhaus/harness-supervisor";
+import {
   QUALITY_CHANGE_JOB_KIND,
   type QualityChangeJob,
   qualityChangeArgv,
 } from "@crewhaus/harness-supervisor/job-kinds";
-import { featureSupport } from "@crewhaus/ir/support";
+import { SUPPORT_MANIFEST, featureSupport } from "@crewhaus/ir/support";
 import {
   CRITERIA_APPLY_CMD,
   type ChangeRow,
@@ -116,9 +123,18 @@ import {
 import { pinBaseline } from "../actions";
 import { mayMoveBars } from "../bars";
 import { criteriaLoosenings, newlyMaskedSpan } from "../builders";
+import {
+  GRADERS,
+  GRADERS_NOT_PARSED,
+  type Read,
+  isRegular,
+  parseGraders,
+  readGradersText,
+} from "../checks-file";
 import { MAX_TEXT_BYTES } from "../constants";
 import { readEvalIndex, readPinnedBaselines } from "../eval-files";
 import { evalArgv, launchOffers } from "../eval-inputs";
+import { isRunId } from "../evals";
 import { HttpError } from "../http";
 import { readJsonCapped, readTextCapped, readTextTail } from "../jsonl";
 import { MAX_PROOF_BYTES, type ProofHarness, proofTenants, proofView } from "../proofs";
@@ -137,7 +153,13 @@ import { readCompiledWith } from "./compiler";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { type QualityDecideClass, requireDecider } from "./quality-decide";
-import { agreementReportOf, holdoutUseOf, isRunEntry, useVersionOf } from "./quality-fields";
+import {
+  agreementReportOf,
+  holdoutUseOf,
+  isRunEntry,
+  observedCountsOf,
+  useVersionOf,
+} from "./quality-fields";
 import { harnessOf, liveDirOr409 } from "./resolve";
 import { runOf } from "./runs";
 import { acceptedAnswer, submitCommand } from "./submit";
@@ -147,7 +169,6 @@ import { acceptedAnswer, submitCommand } from "./submit";
 // ---------------------------------------------------------------------------
 
 const EVALS = [".crewhaus", "evals"] as const;
-const GRADERS = ["eval", "graders.yaml"] as const;
 /** The most of the eval index's tail a read folds. */
 export const QUALITY_INDEX_TAIL_BYTES = 2 * 1024 * 1024;
 /** The most runs a list answers. */
@@ -166,19 +187,6 @@ export type QualityReader = {
 
 /** The reader Home uses: regular files only, never waiting. */
 export const QUALITY_FILES: QualityReader = { text: readTextCapped, tail: readTextTail };
-
-type Read<T> =
-  | { readonly state: "present"; readonly value: T; readonly truncated: boolean }
-  | { readonly state: "absent" }
-  | { readonly state: "unreadable"; readonly reason: string };
-
-function isRegular(path: string): boolean | undefined {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * The runs of the eval index's newest lines, contained to the harness and read only as a
@@ -200,35 +208,6 @@ export function readIndexTail(
     return { state: "present", value: parseRunIndex(text).filter(isRunEntry), truncated };
   } catch (err) {
     return { state: "unreadable", reason: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-/** The graders file's text, whole, or why there is none. */
-function readGradersText(dir: string, files: QualityReader = QUALITY_FILES): Read<string> {
-  const path = resolveInside(dir, [...GRADERS]);
-  if (path === undefined)
-    return { state: "unreadable", reason: "eval/graders.yaml is outside the harness" };
-  const regular = isRegular(path);
-  if (regular === undefined) return { state: "absent" };
-  if (!regular) return { state: "unreadable", reason: "eval/graders.yaml is not a regular file" };
-  const { text, truncated } = files.text(path, MAX_TEXT_BYTES);
-  if (truncated) {
-    return {
-      state: "unreadable",
-      reason: `eval/graders.yaml is larger than Home reads (${MAX_TEXT_BYTES} bytes)`,
-    };
-  }
-  return { state: "present", value: text, truncated: false };
-}
-
-/** What a graders file that is no graders config is told by, in a read and in a refusal. */
-const GRADERS_NOT_PARSED = "Couldn't read the checks: eval/graders.yaml does not parse.";
-
-function parseGraders(text: string): GradersConfig | undefined {
-  try {
-    return parseGradersConfig(text).config;
-  } catch {
-    return undefined;
   }
 }
 
@@ -414,10 +393,22 @@ export async function changesView(dir: string, now: number): Promise<ChangesView
 // Proof evidence
 // ---------------------------------------------------------------------------
 
+/** What a proof summary says while the harness's build can't tell whether proof checks run. */
+const PROOF_UNKNOWN = "It can't be told yet whether proof checks run.";
+
+/** Whether a spec's `provability` value turns proof checks off: absent, `off`, or level `off`. */
+function provabilityOff(value: unknown): boolean {
+  if (value === undefined || value === "off") return true;
+  return (
+    typeof value === "object" && value !== null && (value as { level?: unknown }).level === "off"
+  );
+}
+
 /**
- * Whether this harness's answers can carry proof evidence, and why not: proof checks not
- * declared, accepted but not wired for its shape, rejected by its shape, or kept outside
- * the harness's folder.
+ * Whether this harness's answers can carry proof evidence, and why not: proof checks off,
+ * accepted but not wired for its shape, rejected by its shape, kept outside the harness's
+ * folder, or not known yet from its build, with the command that finds out when there is
+ * one. `measured` only when the build is known to run them.
  */
 export function proofSummaryOf(
   dir: string,
@@ -428,7 +419,7 @@ export function proofSummaryOf(
   if (doc === undefined) {
     return { state: "unreadable", note: "Couldn't read the spec, so proof checks can't be told." };
   }
-  if (doc["provability"] === undefined) {
+  if (provabilityOff(doc["provability"])) {
     return { state: "not-declared", note: "Proof checks are off for this harness." };
   }
   const target = typeof doc["target"] === "string" ? doc["target"] : shape;
@@ -437,7 +428,8 @@ export function proofSummaryOf(
     declared: [{ feature: "provability", path: "provability" }],
     ...(compiledWith !== undefined ? { compiledWith } : {}),
   });
-  const status = support.features.find((f) => f.feature === "provability")?.status;
+  const answer = support.features.find((f) => f.feature === "provability");
+  const status = answer?.status;
   if (status === "unwired") {
     return { state: "unwired", note: `Proof checks aren't wired for ${target} harnesses yet.` };
   }
@@ -451,7 +443,14 @@ export function proofSummaryOf(
       note: "Proof records are kept outside this harness's folder, so Home can't read them. Set CREWHAUS_TENANTS_ROOT=.crewhaus/tenants.",
     };
   }
-  return { state: "measured", note: "Proof checks run on this harness's answers." };
+  if (status === "wired" || status === "degraded") {
+    return { state: "measured", note: "Proof checks run on this harness's answers." };
+  }
+  return {
+    state: "unknown",
+    note: answer?.reason !== undefined ? `${PROOF_UNKNOWN} ${answer.reason}` : PROOF_UNKNOWN,
+    ...(answer?.verb !== undefined ? { verb: answer.verb } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -552,6 +551,53 @@ const overview: V1Handler = async (ctx) => {
   return read200(await qualityOverviewOf(entry, dir, ctx.deps.now()), dir);
 };
 
+type Observed = NonNullable<QualityCriterionLine["observed"]>;
+
+/**
+ * What an observing criterion would have failed, for each one the checks hold, by its id:
+ * from the newest counted run measured with the checks as they are now. A regrade, a
+ * preview and a run that stopped early are not counted runs. The run is found and read once
+ * for all of them, and only when a criterion observes.
+ */
+function observedByCriterion(dir: string, config: GradersConfig): ReadonlyMap<string, Observed> {
+  const observing = (config.criteria ?? []).filter((c) => c.mode === "observe");
+  if (observing.length === 0) return new Map();
+  const each = (answer: (measuredBy: readonly string[]) => Observed) =>
+    new Map(observing.map((c) => [c.id, answer(c.measured_by)]));
+  const index = readIndexTail(dir);
+  if (index.state === "unreadable") {
+    return each(() => ({ run: null, note: "Couldn't read the eval history." }));
+  }
+  const hash = gradersConfigHash(config);
+  const counted =
+    index.state === "present"
+      ? latestRunIndexEntries(index.value).filter(
+          (e) => e.purpose === undefined && e.partial !== true && e.gradersHash === hash,
+        )
+      : [];
+  const newest = counted.reduce<RunIndexEntry | undefined>(
+    (best, e) => (best === undefined || Date.parse(e.ts) >= Date.parse(best.ts) ? e : best),
+    undefined,
+  );
+  if (newest === undefined) {
+    const note =
+      index.state === "present" && index.truncated
+        ? "No recent run has measured it with the current checks."
+        : "No run has measured it with the current checks yet.";
+    return each(() => ({ run: null, note }));
+  }
+  const path = isRunId(newest.runId)
+    ? resolveInside(dir, [...EVALS, newest.runId, "results.json"])
+    : undefined;
+  const results = path === undefined ? undefined : readJsonCapped(path);
+  return each((measuredBy) => {
+    const counts = observedCountsOf(results, measuredBy);
+    return counts === undefined
+      ? { run: newest.runId, note: "Couldn't read the newest run's results." }
+      : { run: newest.runId, ...counts, note: "" };
+  });
+}
+
 const criteriaList: V1Handler = async (ctx) => {
   const { dir } = harnessDir(ctx);
   const graders = readGradersText(dir);
@@ -584,6 +630,11 @@ const criteriaList: V1Handler = async (ctx) => {
     );
   }
   const rows = criteriaRowsOf(config, specDocOf(dir), readCriteriaHistory(dir));
+  const observed = observedByCriterion(dir, config);
+  const observedOf = (row: (typeof rows)[number]) => {
+    const answer = row.source === "graders" ? observed.get(row.id) : undefined;
+    return answer === undefined ? {} : { observed: answer };
+  };
   const criteria = rows.map((row) => ({
     id: row.id,
     source:
@@ -599,6 +650,7 @@ const criteriaList: V1Handler = async (ctx) => {
     protected: row.protected,
     kinds: row.kinds,
     revision: row.revision,
+    ...observedOf(row),
   }));
   return read200(
     {
@@ -1008,7 +1060,9 @@ const proofGet: V1Handler = async (ctx) => {
       found.dir,
     );
   }
-  if (proof.state !== "measured") {
+  // A build that can't be read says nothing about the runs before it: what they recorded
+  // is still shown.
+  if (proof.state !== "measured" && proof.state !== "unknown") {
     return read200(
       {
         present: false,
@@ -1031,11 +1085,19 @@ const proofGet: V1Handler = async (ctx) => {
   };
   const view = proofView([harness], session);
   const claims = claimsOf(view.bundles.filter((b) => b.standing));
+  const undecided = claims.length === 0 && proof.state === "unknown";
   return read200(
     {
       present: claims.length > 0,
-      note: claims.length > 0 ? "" : "No proof records for this run's session.",
-      verb: `crewhaus provability show --session ${session} --json`,
+      note:
+        claims.length > 0
+          ? ""
+          : undecided
+            ? proof.note
+            : "No proof records for this run's session.",
+      verb: undecided
+        ? (proof.verb ?? null)
+        : `crewhaus provability show --session ${session} --json`,
       run: found.runId,
       session,
       claims,
@@ -2020,17 +2082,32 @@ export const QUALITY_CHANGES_SWEEP: Sweep<HomePorts> = {
 // ---------------------------------------------------------------------------
 
 type QualityModel = {
-  /** The sizes and times of the files the summary was built from. */
+  /** What the summary was built from: this release, and the sizes and times of its files. */
   stamp: string;
+  /** The spec's shape when it was built, which names the build's entry file. */
+  shape: string | null;
   summary: FleetQualitySummary | null;
 };
 
-function stampOf(dir: string): string {
+/** The shape a harness's spec declares; `cli` when it can't be read or names none. */
+function specShapeOf(dir: string): string {
+  const target = specDocOf(dir)?.["target"];
+  return typeof target === "string" ? target : "cli";
+}
+
+/**
+ * What a fleet summary is built from, by size and time alone: no file is opened. It covers
+ * every place a build can be, since a compile changes what is known about proof checks, and
+ * starts with this release, which decides what a build made by another one says.
+ */
+function stampOf(dir: string, shape: string): string {
+  const entry = entryFileFor(shape);
   const parts = [
     resolveInside(dir, [...EVALS, "index.jsonl"]),
     resolveInside(dir, [".crewhaus", "run", "control", "changes.jsonl"]),
     resolveInside(dir, [...GRADERS]),
     resolveContained(dir, "crewhaus.yaml"),
+    ...BUNDLE_DIR_CANDIDATES.flatMap((at) => [join(dir, at, "package.json"), join(dir, at, entry)]),
   ].map((path) => {
     if (path === undefined) return "-";
     try {
@@ -2040,7 +2117,7 @@ function stampOf(dir: string): string {
       return "-";
     }
   });
-  return parts.join("|");
+  return [SUPPORT_MANIFEST.generatedBy, ...parts].join("|");
 }
 
 /** The fleet card's line for a harness, from the same folds the overview reads. */
@@ -2060,8 +2137,10 @@ export function fleetSummaryOf(dir: string, now: number): FleetQualitySummary {
   const openDecisions = rows.filter(
     (r) => r.state === "awaiting-decision" || r.state === "regressed",
   ).length;
-  const doc = specDocOf(dir);
-  const shape = typeof doc?.["target"] === "string" ? (doc["target"] as string) : "cli";
+  const shape = specShapeOf(dir);
+  const bundle = resolveBundle(dir, shape);
+  const compiledWith =
+    bundle === undefined ? undefined : readBundleStamp(bundle.bundleDir)?.compiledWith;
   void now;
   return {
     health: healthOf(newest, regressed),
@@ -2069,25 +2148,33 @@ export function fleetSummaryOf(dir: string, now: number): FleetQualitySummary {
     ...(newest?.failed !== undefined ? { failed: newest.failed } : {}),
     ...(newest?.notMeasured !== undefined ? { notMeasured: newest.notMeasured } : {}),
     openDecisions,
-    proof: proofSummaryOf(dir, shape, undefined).state,
+    proof: proofSummaryOf(dir, shape, compiledWith).state,
   };
 }
 
 /**
  * `quality`: the fleet card's line for each harness. It follows no cursor source (no
- * eval or change event is on the stream); it re-reads the index tail and the change
- * records only when one of their files moved, so a card with nothing new opens nothing.
+ * eval or change event is on the stream); it re-reads the index tail, the change records
+ * and the build only when one of their files moved, so a card with nothing new opens nothing.
  */
 export const QUALITY_PROJECTION: Projection<QualityModel> = {
   name: "quality",
   overview: true,
-  empty: () => ({ stamp: "", summary: null }),
+  empty: () => ({ stamp: "", shape: null, summary: null }),
   sources: () => ({}),
   fold: (state) => state,
   refresh(state, dir, now) {
-    const stamp = stampOf(dir);
-    if (stamp === state.stamp && state.summary !== null) return state;
-    return { stamp, summary: fleetSummaryOf(dir, now) };
+    if (
+      typeof state.shape === "string" &&
+      state.summary !== null &&
+      stampOf(dir, state.shape) === state.stamp
+    ) {
+      return state;
+    }
+    const shape = specShapeOf(dir);
+    // Before the reads, so a file saved during them counts as moved the next time.
+    const stamp = stampOf(dir, shape);
+    return { stamp, shape, summary: fleetSummaryOf(dir, now) };
   },
   served: (state) => state.summary,
 };

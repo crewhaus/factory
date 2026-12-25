@@ -16,6 +16,7 @@ import type {
 } from "@crewhaus/control-contract";
 import type { Page, Route } from "playwright";
 import { type FakeThredz, fakeThredz } from "service-fakes";
+import { TOURED_TEMPLATES } from "../a11y/gate";
 import type { Home } from "../boot";
 import { HARNESSES_ROUTE, HOME_ROUTE, type RouteHarness, routeFor } from "../console-routes";
 import type { Fleet, SeededHarness } from "../seed/fleet";
@@ -104,15 +105,55 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     home,
     harness,
     thredz,
-    expectedStatuses: [
-      { pathname: startPath(harness.id), status: 409 },
-      { pathname: specPatchPath(harness.id), status: 412 },
-      // The sign-in screen first asks whether Home answers this tab with no
-      // credential at all (a trusted proxy, or --no-auth); this one does not.
-      { pathname: "/api/version", status: 401 },
-      ...qualityExpectedStatuses(harness),
-    ],
+    expectedStatuses: fleetExpectedStatuses(harness.id),
   };
+}
+
+/**
+ * The failures every session over the accessibility fleet may meet: the two mocked
+ * refusals, and the sign-in screen's own question. A journey that mocks more adds its own
+ * to its session, so no other one excuses them.
+ */
+export function fleetExpectedStatuses(harnessId: string): readonly ExpectedStatus[] {
+  return [
+    { pathname: startPath(harnessId), status: 409 },
+    { pathname: specPatchPath(harnessId), status: 412 },
+    // The sign-in screen first asks whether Home answers this tab with no
+    // credential at all (a trusted proxy, or --no-auth); this one does not.
+    { pathname: "/api/version", status: 401 },
+  ];
+}
+
+/** One screen the accessibility floor and the keyboard tour walk. */
+export type TouredScreen = {
+  readonly name: string;
+  readonly route: string;
+  /** What must be on it first, where an empty screen would pass every check. */
+  readonly ready?: string;
+};
+
+/**
+ * Every toured screen for one harness: the toured templates, and the seeded eval run's
+ * proof evidence, whose template alone is only the list of runs to choose from.
+ */
+export function touredScreens(
+  harness: RouteHarness & { readonly inspect?: InspectSeed },
+): readonly TouredScreen[] {
+  const run = harness.inspect?.eval;
+  if (run === undefined) throw new Error("the toured screens need a harness with an eval run");
+  return [
+    ...TOURED_TEMPLATES.map((template) => ({ name: template, route: routeFor(template, harness) })),
+    {
+      name: "#/h/:id/quality/proof with a run's claims",
+      route: `${routeFor("#/h/:id/quality/proof", harness)}/${run}`,
+      ready: "ol.proof-claims > li",
+    },
+  ];
+}
+
+/** Wait for what a toured screen must show; again after every reload. */
+export async function touredReady(page: Page, screen: TouredScreen): Promise<void> {
+  if (screen.ready !== undefined) await waitFor(page, screen.ready, screen.name);
 }
 
 const startPath = (id: string): string => `/api/h/${encodeURIComponent(id)}/proc/start`;
@@ -832,7 +873,7 @@ const refusedV1 = {
 const refusedLegacy = { error: "forbidden" };
 const absent = (note: string) => ({ present: false, note, verb: null });
 
-/** Every path a Quality state answers with a failure, for `openSession`. */
+/** Every path a Quality state answers with a failure, for the session that mocks them. */
 export function qualityExpectedStatuses(
   harness: RouteHarness & { readonly inspect?: InspectSeed },
 ): ExpectedStatus[] {
@@ -986,6 +1027,22 @@ export function qualityStates(
         await page.locator("table.fleet tbody a.name-link").first().click();
         await settle(page, "a run's page");
         await waitFor(page, ".filter-bar", "the newest run's cases");
+      },
+    }),
+    row(RESULTS, "populated: a failing case", {
+      // The newest run's failing case, whose failed check names its criterion.
+      open: async (page) => {
+        await waitFor(page, "table.fleet tbody a.name-link", "a run in the history");
+        await page.locator("table.fleet tbody a.name-link").first().click();
+        await settle(page, "a run's page");
+        const failing = page
+          .locator('[role="region"][aria-label="Samples"] table tbody tr', {
+            has: page.locator("td", { hasText: /^\s*fail\s*$/ }),
+          })
+          .locator("a");
+        await failing.first().click();
+        await settle(page, "a case's page");
+        await waitFor(page, '.check-list a[href*="?criterion="]', "the failed check's criterion");
       },
     }),
     row(

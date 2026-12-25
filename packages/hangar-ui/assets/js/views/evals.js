@@ -17,6 +17,7 @@ import {
   passRateWord,
 } from "../util.js";
 import { actionTwin } from "./control.js";
+import { QUALITY_COPY } from "./quality-models.js";
 
 export async function renderEvals(root, ctx) {
   if (ctx.route.runId !== undefined && ctx.route.sampleId !== undefined) {
@@ -351,6 +352,7 @@ export function gradeRowsOf(grades) {
       name: String(g.name ?? "grader"),
       passed: g.passed,
       abstained: g.abstained === true,
+      status: typeof g.status === "string" ? g.status : null,
       score: g.score,
       rationale: typeof g.rationale === "string" ? g.rationale : "",
     }));
@@ -372,7 +374,73 @@ export function sampleVerdict(data) {
   if (typeof data?.verdict === "string") return data.verdict;
   const overall = data?.grades?.overall;
   if (!overall || typeof overall !== "object") return null;
-  return gradeVerdict(overall.passed, overall.abstained === true);
+  return gradeVerdict(overall.passed, overall.abstained === true, overall.status);
+}
+
+/** Whether a recorded grade is one its check would have failed, had it been enforced. */
+function wouldHaveFailed(grade) {
+  return grade.status === "observing" && grade.passed === false && !grade.abstained;
+}
+
+/** Whether a recorded grade says its check found something wrong, enforced or not. */
+function foundWrong(grade) {
+  return (
+    wouldHaveFailed(grade) || gradeVerdict(grade.passed, grade.abstained, grade.status) === "fail"
+  );
+}
+
+/**
+ * The criterion a check that found something wrong measures, as the line drawn beside it:
+ * its title and the one way on, to change it where the caller can and to see it otherwise.
+ * `null` when the answer can't tell (its note says why, once, for the whole case).
+ */
+function criterionLine(ctx, grade, criteria) {
+  if (criteria?.state !== "current") return null;
+  const bindings = Array.isArray(criteria.bindings) ? criteria.bindings : [];
+  const bound = bindings.find((b) => b?.grader === grade.name);
+  if (bound === undefined) return el("div", { class: "muted reason", text: "No criterion yet." });
+  const title = String(bound.title ?? bound.id);
+  const words = criteria.mayEdit === true ? "Change this criterion" : "See this criterion";
+  const query = `?criterion=${encodeURIComponent(String(bound.id))}`;
+  return el("div", { class: "reason" }, [
+    `Measures: ${title} `,
+    el("a", {
+      href: `${hrefHarness(ctx.id, "quality", "criteria")}${query}`,
+      "aria-label": `${words}: ${title}`,
+      text: words,
+    }),
+  ]);
+}
+
+/** One check's record on a case. `counts` is false on a case whose checks don't count. */
+function gradeItem(ctx, grade, criteria, counts) {
+  const verdict = gradeVerdict(grade.passed, grade.abstained, grade.status);
+  // What a check that did not run recorded as its score is only a placeholder.
+  const scored = verdict !== "skipped" && verdict !== "not_measured";
+  return el("li", null, [
+    counts ? verdictDot(verdict) : null,
+    el("span", { text: ` ${grade.name}` }),
+    counts && scored ? el("span", { class: "num muted", text: ` ${fmtScore(grade.score)}` }) : null,
+    counts && verdict === "observing"
+      ? el("div", {
+          class: "reason",
+          text: wouldHaveFailed(grade)
+            ? `${QUALITY_COPY.observed} ${QUALITY_COPY.wouldHaveFailed}`
+            : QUALITY_COPY.observed,
+        })
+      : null,
+    grade.rationale ? el("div", { class: "muted reason", text: grade.rationale }) : null,
+    counts && foundWrong(grade) ? criterionLine(ctx, grade, criteria) : null,
+  ]);
+}
+
+/** Why no criterion can be told for a case whose checks found something wrong, or `null`. */
+function criteriaNote(grades, criteria) {
+  if (criteria === null || typeof criteria !== "object" || criteria.state === "current")
+    return null;
+  return typeof criteria.note === "string" && criteria.note !== "" && grades.some(foundWrong)
+    ? el("p", { class: "muted", text: criteria.note })
+    : null;
 }
 
 /** One sample, drawn from its `evalSample` payload. */
@@ -410,17 +478,9 @@ export function drawSample(root, ctx, runId, sampleId, data) {
       : el(
           "ul",
           { class: "check-list" },
-          grades.map((g) =>
-            el("li", null, [
-              doesNotCount === null ? passFailDot(g.passed, g.abstained) : null,
-              el("span", { text: ` ${g.name}` }),
-              doesNotCount === null
-                ? el("span", { class: "num muted", text: ` ${fmtScore(g.score)}` })
-                : null,
-              g.rationale ? el("div", { class: "muted reason", text: g.rationale }) : null,
-            ]),
-          ),
+          grades.map((g) => gradeItem(ctx, g, data.criteria, doesNotCount === null)),
         ),
+    doesNotCount === null ? criteriaNote(grades, data.criteria ?? null) : null,
   ]);
   root.appendChild(gradeCard);
 
@@ -496,14 +556,14 @@ function verdictDot(verdict) {
   return dot(face.state, face.word);
 }
 
-/** One grader's verdict as `grades.json` records it. */
-export function gradeVerdict(passed, abstained) {
+/** What a grade records in place of a verdict: its check observes, did not apply or did not run. */
+const GRADE_STATUSES = ["observing", "skipped", "not_measured"];
+
+/** One grader's verdict as `grades.json` records it: its status when it has one of its own. */
+export function gradeVerdict(passed, abstained, status) {
+  if (GRADE_STATUSES.includes(status)) return status;
   if (abstained === true) return "abstained";
   if (passed === true) return "pass";
   if (passed === false) return "fail";
   return "unknown";
-}
-
-function passFailDot(passed, abstained) {
-  return verdictDot(gradeVerdict(passed, abstained));
 }

@@ -43,6 +43,8 @@ export const TOURED_TEMPLATES: readonly string[] = [
   "#/settings/access",
   "#/h/:id/setup/access",
   "#/connections/hosts",
+  "#/h/:id/quality",
+  "#/h/:id/quality/criteria",
 ];
 
 /**

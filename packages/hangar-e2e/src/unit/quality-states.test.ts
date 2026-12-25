@@ -5,8 +5,18 @@
  * it expects from these rows, so it could not notice one missing.
  */
 import { describe, expect, test } from "bun:test";
-import { loadConsoleGrammar } from "../console-routes";
-import { SIGN_IN_TEMPLATE, qualityExpectedStatuses, screenStates } from "../journeys/a11y-states";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { TOURED_TEMPLATES } from "../a11y/gate";
+import { loadConsoleGrammar, routeFor } from "../console-routes";
+import {
+  SIGN_IN_TEMPLATE,
+  fleetExpectedStatuses,
+  qualityExpectedStatuses,
+  screenStates,
+  touredScreens,
+} from "../journeys/a11y-states";
+import { axeStates } from "../journeys/axe-states.journey";
 import type { InspectSeed } from "../seed/inspect";
 
 const EVAL_RUN = "run_01KXQ0000000000000000000AB";
@@ -25,7 +35,7 @@ const harness = { ...base, inspect: { eval: EVAL_RUN } as unknown as InspectSeed
 /** The rows each Quality view must have. */
 const EXPECTED: Readonly<Record<string, readonly string[]>> = {
   "#/h/:id/quality": ["empty", "populated", "error", "not comparable"],
-  "#/h/:id/quality/results": ["empty", "populated", "error"],
+  "#/h/:id/quality/results": ["empty", "populated", "populated: a failing case", "error"],
   "#/h/:id/quality/datasets": ["empty", "populated", "error"],
   "#/h/:id/quality/feedback": ["empty", "populated", "error"],
   "#/h/:id/quality/criteria": ["empty", "populated", "error"],
@@ -89,9 +99,48 @@ describe("the Quality rows of the states sweep", () => {
     expect(expected).toHaveLength(13);
   });
 
+  test("the sweep's own words claim no more than its rows: only the index is ever not comparable", () => {
+    const comparable = Object.entries(EXPECTED).filter(([, rows]) =>
+      rows.includes("not comparable"),
+    );
+    expect(comparable.map(([template]) => template)).toEqual(["#/h/:id/quality"]);
+    expect(axeStates.proves).not.toContain("refused and not comparable");
+    expect(axeStates.proves).toContain("and the Quality index not comparable");
+  });
+
+  test("only the sweep that mocks the refusals excuses them: the fleet's own statuses hold no 403", () => {
+    const own = fleetExpectedStatuses(harness.id);
+    expect(own.map((e) => e.status)).toEqual([409, 412, 401]);
+    // The fleet answers exactly those: adding the mocked refusals back to it, for every
+    // journey over it, would excuse a real one.
+    const source = readFileSync(join(import.meta.dir, "..", "journeys", "a11y-states.ts"), "utf8");
+    const from = source.indexOf("export async function a11yFleet(");
+    expect(from).toBeGreaterThan(-1);
+    const body = source.slice(from, source.indexOf("\n}\n", from));
+    expect(body).toContain("expectedStatuses: fleetExpectedStatuses(harness.id)");
+    expect(body).not.toContain("qualityExpectedStatuses");
+  });
+
   test("the sign-in rows are still last", () => {
     const states = screenStates(harness);
     expect(states.slice(-2).map((s) => s.template)).toEqual([SIGN_IN_TEMPLATE, SIGN_IN_TEMPLATE]);
     expect(states.filter((s) => s.template === SIGN_IN_TEMPLATE)).toHaveLength(2);
+  });
+});
+
+describe("the toured screens", () => {
+  test("are the toured templates and the eval run's proof, which waits for its claims", () => {
+    const screens = touredScreens(harness);
+    expect(screens.slice(0, -1).map((s) => [s.name, s.route])).toEqual(
+      TOURED_TEMPLATES.map((template) => [template, routeFor(template, harness)]),
+    );
+    expect(screens.at(-1)).toMatchObject({
+      route: `#/h/${harness.id}/quality/proof/${EVAL_RUN}`,
+      ready: "ol.proof-claims > li",
+    });
+  });
+
+  test("a harness with no eval run is refused, never toured without its proof", () => {
+    expect(() => touredScreens(base)).toThrow("eval run");
   });
 });

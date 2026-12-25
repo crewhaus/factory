@@ -8,7 +8,8 @@
  * A loosening a caller may not make answers 403: "Only someone with the security edit
  * permission can loosen this.", with the paths it touches. One the caller may make
  * answers 409: the typed confirmation opens, with the harness's name and the warning.
- * After a save, focus moves to the result and the list is drawn again. DOM by
+ * After a save, focus moves to the result and the list is drawn again. An address that
+ * names a listed criterion (`?criterion=<id>`) opens with it picked and focus on it. DOM by
  * `createElement` and `textContent` only.
  */
 
@@ -58,13 +59,12 @@ function criteriaTable(rows) {
         const m = criterionModel(row);
         return el("tr", null, [
           el("td", null, [el("strong", { text: m.title }), " ", el("code", { text: m.id })]),
-          el(
-            "td",
-            null,
-            m.chips.length === 0
+          el("td", null, [
+            ...(m.chips.length === 0
               ? [statusBadge("ok", "Enforced")]
-              : m.chips.map(([tone, word]) => statusBadge(tone, word)),
-          ),
+              : m.chips.map(([tone, word]) => statusBadge(tone, word))),
+            m.observed !== null ? el("p", { class: "muted", text: m.observed }) : null,
+          ]),
           el("td", { text: m.revision ?? "—" }),
         ]);
       }),
@@ -273,4 +273,16 @@ export async function renderCriteria(root, ctx) {
       ]),
     ]),
   );
+  openCriterion(editor, criteria, ctx.route?.query?.criterion);
+}
+
+/**
+ * Pick the criterion an address names and move focus to it. Only a listed criterion of the
+ * checks file is one the editor changes; any other value is ignored.
+ */
+function openCriterion(editor, criteria, id) {
+  if (typeof id !== "string") return;
+  if (!criteria.some((row) => row?.source === "criteria" && row.id === id)) return;
+  editor.controls.criterion.value = id;
+  editor.controls.criterion.focus();
 }
