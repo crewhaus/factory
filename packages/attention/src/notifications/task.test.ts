@@ -1,9 +1,10 @@
 /**
  * The tick over a real delivery ledger: a notice is claimed before it is sent and kept as
- * sent after, so a restart, a second tick and a second process send it no second time; a new
- * evidence revision is a new notice; a group is one notice per person, naming the harnesses
- * they may read; a condition that clears and holds again is told again; a sink that fails is
- * tried three times and no more; a sink that cannot carry it claims nothing; a receiver that
+ * sent after, so a restart, a second tick and a second process find it done; a new evidence
+ * revision is a new notice; a group is one notice per person, naming the harnesses they may
+ * read; each time a condition holds is told under an id of its own, which a retry keeps, and
+ * a counted one again only when its count rises; a sink that fails is tried three times and
+ * no more; a sink that cannot carry it claims nothing; a receiver that
  * never answers holds up its own lane and nothing else, and a busy harness only its own
  * notices; a waiting notice goes only as its member stands when its own send starts; and
  * nothing a person wrote leaves Home on any sink.
@@ -17,6 +18,7 @@ import {
   readdirSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -95,7 +97,7 @@ function portsOf(
 /** Every claim on the delivery ledger, by name. */
 function claimsOf(hangar: string): string[] {
   const ledger = notificationsLedger(hangar);
-  return ["try", "sent", "state"].flatMap((kind) => {
+  return ["try", "sent", "state", "level", "held"].flatMap((kind) => {
     const listed = listClaims(ledger, kind);
     if (!listed.ok) throw new Error(listed.reason);
     return listed.names;
@@ -254,7 +256,7 @@ describe("deduplicated by the ledger's claims", () => {
     expect(line?.reason).toBe("assigned");
   });
 
-  test("a condition that clears and holds again is told again", async () => {
+  test("a condition that clears and holds again is another notice", async () => {
     const root = rootDir();
     const hangar = hangarIn(root);
     let failing = true;
@@ -277,15 +279,236 @@ describe("deduplicated by the ledger's claims", () => {
     expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toHaveLength(1);
     failing = false;
     expect((await runNotificationsTick(ports, state, NOW + 2 * MIN)).planned).toBe(0);
-    expect(claimsOf(hangar)).toEqual([]);
+    // Its episode is over; what the first notice claimed stays until it is old.
+    expect(claimsOf(hangar).map((c) => c.split("/")[0])).toEqual(["try", "sent"]);
     failing = true;
     expect((await runNotificationsTick(ports, state, NOW + 3 * MIN)).sent).toBe(1);
     // A restart while it holds sends nothing more.
     expect((await runNotificationsTick(ports, createTickState(), NOW + 4 * MIN)).sent).toBe(0);
-    expect(deliveredTo(hangar, PRN.owner).lines.map((l) => l.kind)).toEqual([
+    const lines = deliveredTo(hangar, PRN.owner).lines;
+    expect(lines.map((l) => l.kind)).toEqual([
       "credential-probe-failed",
       "credential-probe-failed",
     ]);
+    expect(new Set(lines.map((l) => l.notice)).size).toBe(2);
+  });
+});
+
+describe("each time a condition holds", () => {
+  const HOOK = "https://hooks.example.test/home";
+  const mail = (name: string): string => [name, "example.test"].join("@");
+  const SMTP = {
+    settings: { host: "127.0.0.1", port: 2525, from: mail("home"), security: "none" as const },
+  };
+  type Told = {
+    crashing?: boolean;
+    incidents?: number;
+    budget?: number;
+    quiet?: boolean;
+  };
+
+  /** Home over one harness whose signals `now` names, telling its webhook and an owner's email. */
+  function telling(now: Told) {
+    const hangar = hangarIn(rootDir());
+    const warnings: string[] = [];
+    let answer: SendAnswer = { ok: true };
+    const { senders, recorded } = recordingSenders(() => answer);
+    const rules = (["crash-looping", "incident-opened", "budget-80"] as const).reduce(
+      (all, kind) => ruleOn(kind, ["webhook"], all),
+      allOff,
+    );
+    const ports = portsOf(
+      hangar,
+      () =>
+        tickInput({
+          home: home({
+            rules,
+            webhookUrl: HOOK,
+            ...(now.quiet === true
+              ? { quietHours: { enabled: true, startHour: 0, endHour: 23, utcOffsetMinutes: 0 } }
+              : {}),
+          }),
+          recipients: [person(PRN.owner, "owner")],
+          records: new Map([[PRN.owner, record({ sinks: { email: mail("sam") } })]]),
+          attention: [],
+          harnesses: harnessesOf(1),
+          signals: [
+            signal({
+              procState: now.crashing === true ? "crash-looping" : null,
+              openIncidents: now.incidents ?? 0,
+              budgetUsedRatio: now.budget ?? null,
+            }),
+          ],
+          webhook: { url: HOOK },
+          smtp: SMTP,
+        }),
+      senders,
+      warnings,
+    );
+    return {
+      hangar,
+      ports,
+      warnings,
+      failNext: (failing: boolean) => {
+        answer = failing ? { ok: false, error: "the receiver said no" } : { ok: true };
+      },
+      posts: () => recorded.webhook.map((r) => r.headers["webhook-id"] as string),
+      mails: () => recorded.email.map((m) => /^Message-ID: (.+)$/im.exec(m.message)?.[1]),
+      kinds: () => new Set(claimsOf(hangar).map((c) => c.split("/")[0])),
+    };
+  }
+
+  test("has a webhook-id and a Message-ID of its own", async () => {
+    const now: Told = { crashing: true };
+    const { hangar, ports, posts, mails } = telling(now);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    now.crashing = false;
+    await runNotificationsTick(ports, state, NOW + MIN);
+    now.crashing = true;
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    await runNotificationsTick(ports, state, NOW + 3 * MIN);
+    expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
+    expect([mails().length, new Set(mails()).size]).toEqual([2, 2]);
+    expect(mails()).not.toContain(undefined);
+    expect(linesOf(hangar).every((l) => l["outcome"] === "sent")).toBe(true);
+  });
+
+  test("a send that failed keeps its id on the next tick, with a restart between or without", async () => {
+    for (const restart of [false, true]) {
+      const { ports, posts, mails, failNext } = telling({ crashing: true });
+      const state = createTickState();
+      failNext(true);
+      expect((await runNotificationsTick(ports, state, NOW)).failed).toBe(2);
+      failNext(false);
+      const next = restart ? createTickState() : state;
+      expect((await runNotificationsTick(ports, next, NOW + MIN)).sent).toBe(2);
+      expect([posts().length, new Set(posts()).size]).toEqual([2, 1]);
+      expect([mails().length, new Set(mails()).size]).toEqual([2, 1]);
+    }
+  });
+
+  test("a restart, and a second process beside the first, tell nothing more of it", async () => {
+    const { hangar, ports, posts, mails } = telling({ crashing: true, incidents: 2 });
+    const [first, second] = [createTickState(), createTickState()];
+    await runNotificationsTick(ports, first, NOW);
+    const claims = claimsOf(hangar);
+    expect(claims.filter((c) => c.startsWith("state/"))).toHaveLength(2);
+    for (const [i, state] of [second, first, createTickState(), second].entries()) {
+      await runNotificationsTick(ports, state, NOW + (i + 1) * MIN);
+    }
+    expect([posts().length, mails().length]).toEqual([2, 2]);
+    expect(claimsOf(hangar)).toEqual(claims);
+  });
+
+  test("two processes that both see it first tell of it under the same ids", async () => {
+    const { hangar, ports, posts, mails } = telling({ crashing: true, incidents: 2 });
+    const states = [createTickState(), createTickState()];
+    await Promise.all(states.map((state) => runNotificationsTick(ports, state, NOW)));
+    expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toHaveLength(2);
+    // Each may have made an attempt; a receiver sees one id for each condition.
+    expect([new Set(posts()).size, new Set(mails()).size]).toEqual([2, 2]);
+    const made = posts().length + mails().length;
+    for (const state of states) await runNotificationsTick(ports, state, NOW + MIN);
+    expect(posts().length + mails().length).toBe(made);
+  });
+
+  test("with no way to remember it, it waits with one warning, and goes once there is one", async () => {
+    const { hangar, ports, posts, warnings } = telling({ crashing: true, incidents: 1 });
+    const claims = join(hangar, "notifications", "claims");
+    mkdirSync(claims, { recursive: true });
+    writeFileSync(join(claims, "state"), "not a folder");
+    const state = createTickState();
+    expect(await runNotificationsTick(ports, state, NOW)).toMatchObject({ sent: 0, failed: 0 });
+    expect(posts()).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("could not be remembered");
+    expect(readdirSync(claims)).toEqual(["state"]);
+    unlinkSync(join(claims, "state"));
+    await runNotificationsTick(ports, state, NOW + MIN);
+    expect(posts()).toHaveLength(2);
+    expect(warnings).toHaveLength(1);
+  });
+
+  describe("a count is told when it rises", () => {
+    for (const [what, counts, told, of] of [
+      ["incidents 1, 2, 1", [1, 2, 1], 2, (n: number): Told => ({ incidents: n })],
+      ["incidents 1, 2, 1, 2", [1, 2, 1, 2], 3, (n: number): Told => ({ incidents: n })],
+      ["incidents 1, 0, 1", [1, 0, 1], 2, (n: number): Told => ({ incidents: n })],
+      ["incidents 3, 1, 2, 2", [3, 1, 2, 2], 2, (n: number): Told => ({ incidents: n })],
+      ["tenths of a budget 8, 9, 8", [8, 9, 8], 2, (n: number): Told => ({ budget: n / 10 })],
+      ["tenths of a budget 8, 7, 8", [8, 7, 8], 2, (n: number): Told => ({ budget: n / 10 })],
+    ] as const) {
+      for (const restart of [false, true]) {
+        test(`${what}: ${told} notices${restart ? ", restarted between ticks" : ""}`, async () => {
+          const now: Told = {};
+          const { hangar, ports, posts, mails } = telling(now);
+          let state = createTickState();
+          for (const [i, n] of counts.entries()) {
+            Object.assign(now, of(n));
+            // Two ticks at each count: the second finds nothing new.
+            for (const again of [0, 1]) {
+              if (restart) state = createTickState();
+              await runNotificationsTick(ports, state, NOW + (2 * i + again) * MIN);
+              const levels = claimsOf(hangar).filter((c) => c.startsWith("level/"));
+              expect(levels.length).toBeLessThanOrEqual(1);
+            }
+          }
+          expect([posts().length, new Set(posts()).size]).toEqual([told, told]);
+          expect([mails().length, new Set(mails()).size]).toEqual([told, told]);
+        });
+      }
+    }
+
+    test("a fall and a rise quiet hours hid are one more notice when they end", async () => {
+      const now: Told = { incidents: 2 };
+      const { ports, posts } = telling(now);
+      const state = createTickState();
+      await runNotificationsTick(ports, state, NOW);
+      expect(posts()).toHaveLength(1);
+      now.quiet = true;
+      for (const [i, n] of [1, 2].entries()) {
+        now.incidents = n;
+        const report = await runNotificationsTick(ports, state, NOW + (i + 1) * MIN);
+        expect([report.sent, report.held, posts().length]).toEqual([0, 2, 1]);
+      }
+      now.quiet = false;
+      await runNotificationsTick(ports, state, NOW + 3 * MIN);
+      await runNotificationsTick(ports, state, NOW + 4 * MIN);
+      expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
+    });
+
+    test("quiet hours, and a sink that cannot carry it, remember nothing yet", async () => {
+      const now: Told = { incidents: 2, quiet: true };
+      const { hangar, ports, posts } = telling(now);
+      const noMail = {
+        ...ports,
+        gather: async (at: number) => {
+          const { smtp: _none, ...input } = await ports.gather(at);
+          return { ...input, records: new Map() };
+        },
+      };
+      await runNotificationsTick(noMail, createTickState(), NOW);
+      await runNotificationsTick({ ...noMail, senders: {} }, createTickState(), NOW + MIN);
+      now.quiet = false;
+      await runNotificationsTick({ ...noMail, senders: {} }, createTickState(), NOW + 2 * MIN);
+      expect([claimsOf(hangar), posts()]).toEqual([[], []]);
+    });
+
+    test("once it clears, nothing it was remembered by is left", async () => {
+      const now: Told = { incidents: 1, budget: 0.8 };
+      const { ports, kinds } = telling(now);
+      const state = createTickState();
+      await runNotificationsTick(ports, state, NOW);
+      now.incidents = 2;
+      now.budget = 0.95;
+      await runNotificationsTick(ports, state, NOW + MIN);
+      expect(kinds()).toEqual(new Set(["try", "sent", "state", "level"]));
+      now.incidents = 0;
+      now.budget = 0.1;
+      await runNotificationsTick(ports, state, NOW + 2 * MIN);
+      expect(kinds()).toEqual(new Set(["try", "sent"]));
+    });
   });
 });
 
@@ -692,6 +915,7 @@ describe("sends that take their time", () => {
       const answers: Array<(answer: SendAnswer) => void> = [];
       let phase: "before" | "after" = "before";
       const people = [person(PRN.maintainer, "maintainer"), person(PRN.operator, "operator")];
+      const sentTo = (member: string) => deliveredTo(hangar, member, { sinks: ["slack"] }).lines;
       const ports: NotificationPorts = {
         hangarRoot: hangar,
         budgetMs: 0,
@@ -725,14 +949,14 @@ describe("sends that take their time", () => {
       if (next === "gather fails") await expect(second).rejects.toThrow("not readable now");
       else await second;
       answers[0]?.({ ok: true });
-      while (state.sender.sendingStates().length > 0) {
+      while (sentTo(PRN.maintainer).length === 0) {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
       expect(asked).toEqual([PRN.maintainer]);
       const operators = claimsOf(hangar).filter((c) => c.startsWith("try/"));
       // Two in-app lines and the one Slack message: nothing was claimed for the other.
       expect(operators).toHaveLength(3);
-      expect(deliveredTo(hangar, PRN.operator, { sinks: ["slack"] }).lines).toEqual([]);
+      expect(sentTo(PRN.operator)).toEqual([]);
     }
   });
 
@@ -1078,28 +1302,36 @@ describe("sends that take their time", () => {
     });
   });
 
-  test("a condition that clears while its notice is on its way out is forgotten after it", async () => {
+  test("a condition that clears and returns while its first notice is on its way out is another", async () => {
     const hangar = hangarIn(rootDir());
     const hook = heldWebhook();
     let looping: readonly string[] = [H[0]];
     const ports = crashPorts(hangar, { webhook: hook.webhook }, () => looping);
     const state = createTickState();
+    const episodes = () => claimsOf(hangar).filter((c) => c.startsWith("state/")).length;
     await runNotificationsTick(ports, state, NOW);
-    const claims = claimsOf(hangar);
-    expect(claims.filter((c) => c.startsWith("state/"))).toHaveLength(1);
+    expect(episodes()).toBe(1);
     looping = [];
     await runNotificationsTick(ports, state, NOW + MIN);
-    expect(claimsOf(hangar)).toEqual(claims);
-    hook.answer(0);
-    await settled(state, hook.asked[0] as string);
-    await runNotificationsTick(ports, state, NOW + 2 * MIN);
-    expect(claimsOf(hangar)).toEqual([]);
+    expect(episodes()).toBe(0);
     looping = [H[0]];
+    await runNotificationsTick(ports, state, NOW + 2 * MIN);
+    // The lane is still the first one's; the second waits its turn behind it.
+    expect([episodes(), hook.asked.length]).toEqual([1, 1]);
+    hook.answer(0);
+    await hook.until(2);
+    hook.answer(1);
+    const [first, second] = hook.asked as [string, string];
+    await settled(state, second);
+    expect(second).not.toBe(first);
+    expect(homeLines(hangar).map((l) => [l["notice"], l["outcome"], l["attempt"]])).toEqual(
+      expect.arrayContaining([
+        [first, "sent", 1],
+        [second, "sent", 1],
+      ]),
+    );
     await runNotificationsTick(ports, state, NOW + 3 * MIN);
     expect(hook.asked).toHaveLength(2);
-    hook.answer(1);
-    await settled(state, hook.asked[1] as string);
-    expect(homeLines(hangar).map((l) => l["outcome"])).toEqual(["sent", "sent"]);
   });
 
   test("past its cap a send has failed, its lane goes on, and a late answer adds nothing", async () => {

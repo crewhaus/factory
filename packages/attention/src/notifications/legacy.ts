@@ -205,6 +205,10 @@ export type NotificationEvent = {
   readonly groups: readonly string[];
   /** Stable per-occurrence key: the dedupe unit. */
   readonly key: string;
+  /** For a kind keyed on a condition: the condition, whatever its count is now. */
+  readonly stateKey?: string;
+  /** How much of it there is now, for a condition that is told again when that rises. */
+  readonly count?: number;
   readonly label: string;
   /**
    * What it points at: a run id of a form Home mints, or the harness id. `null` leaves it to
@@ -222,8 +226,9 @@ const NOTIFIED_EXITS: Readonly<Record<number, NotificationKind>> = {
 
 /**
  * The kinds keyed on a condition rather than on one occurrence: while the condition
- * holds its notices are deduplicated, and after it clears, the next time it holds is told
- * again.
+ * holds its notices are deduplicated, and each time it holds again is told anew. Within one
+ * such time, open incidents and the tenth of a budget that is spent are told again when they
+ * rise.
  */
 export const STATE_KEYED_KINDS: ReadonlySet<NotificationKind> = new Set([
   "eval-gate-failed",
@@ -257,13 +262,20 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
     keySuffix: string,
     label: string,
     ref: string | null,
+    counted?: { readonly state: string; readonly count: number },
   ): void => {
+    const key = `${kind}:${s.harnessId}:${keySuffix}`;
     events.push({
       kind,
       harnessId: s.harnessId,
       specName: s.specName,
       groups: s.groups,
-      key: `${kind}:${s.harnessId}:${keySuffix}`,
+      key,
+      ...(counted !== undefined
+        ? { stateKey: `${kind}:${s.harnessId}:${counted.state}`, count: counted.count }
+        : STATE_KEYED_KINDS.has(kind)
+          ? { stateKey: key }
+          : {}),
       label,
       ref,
     });
@@ -292,6 +304,7 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
         String(s.openIncidents),
         `${s.specName}: ${s.openIncidents} open incident${s.openIncidents === 1 ? "" : "s"}`,
         null,
+        { state: "open", count: s.openIncidents },
       );
     }
     for (const lane of s.overdueDreams) {
@@ -300,12 +313,14 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
     if (s.budgetUsedRatio !== null && s.budgetUsedRatio >= 0.8) {
       const pct = Math.round(s.budgetUsedRatio * 100);
       // Keyed by decile, so creeping from 81% to 89% does not re-notify, but 90% does.
+      const decile = Math.floor(pct / 10);
       push(
         s,
         "budget-80",
-        `d${Math.floor(pct / 10)}`,
+        `d${decile}`,
         `${s.specName}: ${pct}% of this period's budget used`,
         null,
+        { state: "period", count: decile },
       );
     }
     if (s.procState === "crash-looping") {

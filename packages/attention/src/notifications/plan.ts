@@ -38,8 +38,8 @@ import type { Drafted, HarnessAttention } from "../types";
 import {
   type HarnessSignal,
   KIND_LABELS,
+  type NotificationEvent,
   type NotificationKind,
-  STATE_KEYED_KINDS,
   deriveEvents,
   inQuietHours,
   isNotificationKind,
@@ -92,6 +92,15 @@ export type SinkReach = {
   readonly slack: boolean;
 };
 
+/** What Home remembers between ticks, as the planner reads it (`episodes.ts` keeps it). */
+export type Remembered = {
+  /**
+   * The conditions being told, by their key: which time it is that each holds (`id`), and the
+   * last rise of its count that is told (`rise`; 1 for one with no count).
+   */
+  readonly episodes: ReadonlyMap<string, { readonly id: string; readonly rise: number }>;
+};
+
 export type PlanInput = {
   readonly now: number;
   readonly home: HomeNotifications;
@@ -103,6 +112,8 @@ export type PlanInput = {
   readonly attention: readonly HarnessAttention[];
   readonly signals: readonly HarnessSignal[];
   readonly reach: SinkReach;
+  /** Absent plans as if nothing was told before. */
+  readonly remembered?: Remembered;
 };
 
 /** The daily summary's content: counts, refs and words, no item text. */
@@ -134,8 +145,10 @@ export type PlannedNotice = {
   readonly slug: string | null;
   /** The closed words: kind, harness name and counts. */
   readonly label: string;
-  /** A condition deduplicated while it holds: its key. */
+  /** The key of the condition it tells of. One notice for each time that condition holds. */
   readonly stateKey?: string;
+  /** Which time that is. Absent until Home remembers one: such a notice is not sent yet. */
+  readonly episode?: string;
   /** The whole ref of the item it tells of, when that is marked as about people. */
   readonly peopleRef?: string;
   readonly digest?: DigestContent;
@@ -167,8 +180,8 @@ export type Plan = {
   readonly notices: readonly PlannedNotice[];
   readonly held: readonly HeldNotice[];
   readonly suppressed: readonly SuppressedNotice[];
-  /** The keys of every condition that holds this tick. */
-  readonly stateKeys: readonly string[];
+  /** Every condition that holds this tick, whoever is told of it, with its count if it has one. */
+  readonly conditions: readonly { readonly key: string; readonly count?: number }[];
 };
 
 const OPEN_STATES: ReadonlySet<string> = new Set(["open", "assigned", "deferred"]);
@@ -342,6 +355,7 @@ type Candidate = {
   readonly groups: readonly string[];
   readonly slug: string | null;
   readonly stateKey?: string;
+  readonly episode?: string;
   readonly peopleRef?: string;
   /** The rule it is under, for a reason a rule governs. */
   readonly rule?: NotificationKind;
@@ -450,6 +464,7 @@ export function planNotices(input: PlanInput): Plan {
           ...(candidate.digest !== undefined ? { waiting: candidate.digest.waiting } : {}),
         }),
         ...(candidate.stateKey !== undefined ? { stateKey: candidate.stateKey } : {}),
+        ...(candidate.episode !== undefined ? { episode: candidate.episode } : {}),
         ...(candidate.peopleRef !== undefined ? { peopleRef: candidate.peopleRef } : {}),
         ...(candidate.digest !== undefined ? { digest: candidate.digest } : {}),
       };
@@ -485,8 +500,29 @@ export function planNotices(input: PlanInput): Plan {
     };
   };
 
+  /** The key of a condition's notices: the condition, which time it holds, and which rise. */
+  const keyOfState = (stateKey: string): Pick<Candidate, "key" | "stateKey" | "episode"> => {
+    const episode = input.remembered?.episodes.get(stateKey);
+    return episode === undefined
+      ? { key: stateKey, stateKey }
+      : { key: `${stateKey}|${episode.id}|${episode.rise}`, stateKey, episode: episode.id };
+  };
+  const signalCandidate = (e: NotificationEvent): Candidate => ({
+    reason: "signal",
+    key: e.key,
+    ...(e.stateKey !== undefined ? keyOfState(e.stateKey) : {}),
+    kind: e.kind,
+    harnesses: [e.harnessId],
+    ref: e.ref ?? e.harnessId,
+    groups: e.groups,
+    slug: slugOf([e.harnessId]),
+    rule: e.kind,
+  });
+
   const events = deriveEvents(input.signals);
-  const stateKeys = events.filter((e) => STATE_KEYED_KINDS.has(e.kind)).map((e) => e.key);
+  const conditions = events.flatMap(({ stateKey, count }) =>
+    stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
+  );
 
   // ---- each person ----
   for (const r of input.recipients) {
@@ -557,17 +593,7 @@ export function planNotices(input: PlanInput): Plan {
 
     for (const e of events) {
       if (!r.may("h.read", e.harnessId)) continue;
-      const candidate: Candidate = {
-        reason: "signal",
-        key: e.key,
-        kind: e.kind,
-        harnesses: [e.harnessId],
-        ref: e.ref ?? e.harnessId,
-        groups: e.groups,
-        slug: slugOf([e.harnessId]),
-        ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
-        rule: e.kind,
-      };
+      const candidate = signalCandidate(e);
       if (choiceFor(record, [e.harnessId]) !== "all") {
         suppress(r.id, candidate, "harness-off");
         continue;
@@ -638,25 +664,10 @@ export function planNotices(input: PlanInput): Plan {
   }
   for (const e of events) {
     if (!webhookOn(e.kind) || homeMuted(e.kind, e.groups)) continue;
-    emit(
-      homeMember,
-      {
-        reason: "signal",
-        key: e.key,
-        kind: e.kind,
-        harnesses: [e.harnessId],
-        ref: e.ref ?? e.harnessId,
-        groups: e.groups,
-        slug: slugOf([e.harnessId]),
-        ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
-      },
-      ["webhook"],
-      homeQuiet,
-      false,
-    );
+    emit(homeMember, signalCandidate(e), ["webhook"], homeQuiet, false);
   }
 
-  return { notices, held, suppressed, stateKeys };
+  return { notices, held, suppressed, conditions };
 }
 
 /**
