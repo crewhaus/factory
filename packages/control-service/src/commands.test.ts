@@ -356,11 +356,15 @@ describe("what a receipt holds", () => {
       ([path]) => !path.endsWith("digest.key"),
     );
     expect(bytes.length).toBeGreaterThanOrEqual(3);
+    // The person as an actor would carry them: an id or this computer's name can spell "sam".
+    const actor = localActorOf(IDENTITY);
+    expect(actor).toContain("sam@");
     for (const [, text] of bytes) {
       expect(text).not.toContain(CANARY);
       expect(text).not.toContain(secret);
       expect(text).not.toContain("k-1");
-      expect(text).not.toContain("sam");
+      expect(text).not.toContain(actor);
+      expect(text).not.toContain("sam@");
     }
   });
 

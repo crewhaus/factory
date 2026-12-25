@@ -154,7 +154,9 @@ describe("attention.* events", () => {
     // Every event an act may be is driven here.
     expect(seen.sort()).toEqual([...ATTENTION_ACTION_EVENTS].sort());
     const all = JSON.stringify(events());
-    for (const text of [PLANT, "jane", "refund", "Bash", "sam", "laptop", m.operator]) {
+    // Names as an event would carry them: a random id can spell "jane" or "sam".
+    const names = ['"jane"', "local:sam@laptop", "sam@"];
+    for (const text of [PLANT, "refund", "Bash", "laptop", m.operator, ...names]) {
       expect(`${text}: ${all.includes(text)}`).toBe(`${text}: false`);
     }
     for (const event of events()) {

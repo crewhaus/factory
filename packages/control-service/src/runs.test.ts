@@ -315,7 +315,8 @@ describe("starting a run", () => {
     const [queued] = runRows(r.harness, runId);
     expect(queued).toMatchObject({ state: "queued", trigger: API, cmd: done.receipt?.id });
     expect(queued?.["by"]).toBe(done.receipt?.actor);
-    expect(JSON.stringify(runRows(r.harness, runId))).not.toContain("ada");
+    // The whole subject: `by` holds a digest, whose digits can spell a short name.
+    expect(JSON.stringify(runRows(r.harness, runId))).not.toContain("app:home:ada");
     expect(s.starts).toEqual([{ runId, inputFile: file }]);
     expect(
       reconcileRunCreate(done.receipt as CommandReceipt, {
