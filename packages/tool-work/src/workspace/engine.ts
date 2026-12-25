@@ -26,7 +26,10 @@ import {
   openSync,
   readSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
+  rmSync,
+  statSync,
 } from "node:fs";
 import { join } from "node:path";
 import { type TrustOrigin, classifyBoundary } from "@crewhaus/boundary-classifier";
@@ -105,6 +108,7 @@ import {
   networkFailure,
   parseAddedLines,
   parseNumstat,
+  strangeCloneConfig,
   strangeConfigKeys,
 } from "./git";
 import { type MergeOps, createMergeOps } from "./merge";
@@ -457,6 +461,70 @@ function readSmallFile(path: string, max = 4096): string | undefined {
   }
 }
 
+/** The clone's own attributes file: git reads it in every merge and checkout, above every other. */
+const CLONE_ATTRIBUTES = "info/attributes";
+
+/** What git takes a folder for a bare repository by. */
+const CLONE_PARTS = ["HEAD", "config", "objects", "refs"] as const;
+
+/** Whether a name is there, whatever it is; one that cannot be asked about counts as there. */
+function nameExists(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+/** Whether a `HEAD` is one git reads: it names a ref, or a commit. */
+function headReads(path: string): boolean {
+  try {
+    if (lstatSync(path).isSymbolicLink()) return readlinkSync(path).startsWith("refs/");
+  } catch {
+    return false;
+  }
+  return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/.test(readSmallFile(path, 255) ?? "");
+}
+
+function isFolder(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The parts of a managed clone git cannot work without that are missing, or are not what git
+ * reads there: `git init` makes each again. What a config file that is there says is not
+ * read here. A clone that is not made yet, with none of the parts, has none broken.
+ */
+function brokenParts(repoDir: string): string[] {
+  const at = (part: string): string => join(repoDir, part);
+  if (!CLONE_PARTS.some((part) => nameExists(at(part)))) return [];
+  return CLONE_PARTS.filter((part) =>
+    part === "HEAD"
+      ? !headReads(at(part))
+      : part === "config"
+        ? !nameExists(at(part))
+        : !isFolder(at(part)),
+  );
+}
+
+/**
+ * Whether a clone's own attributes file says anything. Absent, and a regular file with
+ * nothing in it, say nothing; content, a link, a directory and a path that cannot be read
+ * count.
+ */
+function attributesSay(repoDir: string): boolean {
+  try {
+    const st = lstatSync(join(repoDir, "info", "attributes"), { throwIfNoEntry: false });
+    return st !== undefined && !(st.isFile() && st.size === 0);
+  } catch {
+    return true;
+  }
+}
+
 export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   const { harnessDir } = deps;
   const now = deps.now ?? Date.now;
@@ -525,8 +593,12 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       ...call,
     });
     if (call.network === undefined || call.repoDir === undefined) return done;
-    const strange = await strangeSettings(call.repoDir);
-    if (strange.length === 0) return done;
+    if (
+      brokenParts(call.repoDir).length === 0 &&
+      (await strangeSettings(call.repoDir)).length === 0
+    ) {
+      return done;
+    }
     return {
       ...done,
       code: done.code === 0 ? 1 : done.code,
@@ -792,24 +864,38 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   function steeredRefusal(binding: Pick<RepositoryBinding, "name" | "repo">): WorkspaceRefusal {
     return refuse(
       "unsupported_host",
-      `The managed clone of ${binding.repo} gained git settings this harness did not make while it reached the code host, so nothing from that step counts. A person removes them from ${join(bindingDirOf(binding.name), "repo", "config")}.`,
+      `The managed clone of ${binding.repo} gained git settings this harness did not make while it reached the code host, so nothing from that step counts. A person puts them right in ${steeringFiles(binding, ["config", CLONE_ATTRIBUTES])}.`,
       { why: "clone-settings" },
     );
   }
 
+  /** The files of a binding's managed clone a person puts right, from the harness's root. */
+  function steeringFiles(
+    binding: Pick<RepositoryBinding, "name">,
+    files: readonly string[],
+  ): string {
+    return files.map((file) => join(bindingDirOf(binding.name), "repo", file)).join(" and ");
+  }
+
   /**
-   * The settings of a managed clone that git did not write when it made it: in its own
-   * config file, and in each linked worktree's `config.worktree`, and a worktree whose
-   * `commondir` is not git's own `../..`. Read with no include followed and nothing run. A
-   * clone that is not made yet has none.
+   * The settings of a managed clone that git did not write when it made it: a key in its own
+   * config file that is not one of git's, or a `core.bare` that is not `true`; anything in
+   * its `info/attributes`; anything in a linked worktree's `config.worktree`; and a worktree
+   * whose `commondir` is not git's own `../..`. Read with no include followed and nothing
+   * run. The config file is read only where every part of the clone is there
+   * ({@link brokenParts}): git takes any other folder for no repository, and lists nothing.
    */
   async function strangeSettings(repoDir: string): Promise<string[]> {
-    if (!existsSync(join(repoDir, "config"))) return [];
-    const local = await git(gitContext(), {
-      repoDir,
-      args: ["config", "--local", "--no-includes", "--null", "--name-only", "--list"],
-    });
-    const strange = new Set(local.code === 0 ? strangeConfigKeys(local.stdout) : ["unreadable"]);
+    const strange = new Set<string>();
+    if (nameExists(join(repoDir, "config")) && brokenParts(repoDir).length === 0) {
+      const local = await git(gitContext(), {
+        repoDir,
+        args: ["config", "--local", "--no-includes", "--null", "--list"],
+      });
+      const read = local.code === 0 && !local.truncated;
+      for (const key of read ? strangeCloneConfig(local.stdout) : ["unreadable"]) strange.add(key);
+    }
+    if (attributesSay(repoDir)) strange.add(CLONE_ATTRIBUTES);
     for (const admin of worktreeAdmins(repoDir)) {
       const commondir = readSmallFile(join(admin, "commondir"));
       if (commondir !== undefined && commondir.trim() !== "../..")
@@ -846,20 +932,34 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   }
 
   /**
-   * Whether the managed clone's own configuration still holds only what git writes when it
-   * makes one. Anything else could send a network call somewhere else or through something
-   * else, so no credential is handed to it.
+   * Refuses a managed clone whose configuration holds a key that is not one git writes when
+   * it makes a clone, or does not say it is bare; whose attributes file says anything; or
+   * that lacks a part git needs. No credential is handed to such a clone, and nothing is
+   * made in it. The refusal says what puts it right: the next sync for a part, and a person
+   * for a setting.
    */
   async function cloneSteered(
     paths: Pick<Paths, "repoDir">,
     binding: Pick<RepositoryBinding, "name" | "repo">,
   ): Promise<WorkspaceRefusal | undefined> {
+    const more = { why: "clone-settings" } as const;
+    const broken = brokenParts(paths.repoDir);
+    if (broken.length > 0) {
+      return refuse(
+        "unsupported_host",
+        `The managed clone of ${binding.repo} is missing a part git needs, or holds one git does not read, so nothing is done in it. The next sync makes ${steeringFiles(binding, broken)} again.`,
+        more,
+      );
+    }
     const strange = await strangeSettings(paths.repoDir);
     if (strange.length === 0) return undefined;
+    const attributes = strange.filter((name) => name === CLONE_ATTRIBUTES);
+    const keys = strange.filter((name) => name !== CLONE_ATTRIBUTES);
+    const files = [...(keys.length > 0 ? ["config"] : []), ...attributes];
     return refuse(
       "unsupported_host",
-      `The managed clone of ${binding.repo} has git settings this harness did not make (${strange.slice(0, 5).join(", ")}), so it talks to no code host. A person removes them from ${join(bindingDirOf(binding.name), "repo", "config")}.`,
-      { why: "clone-settings" },
+      `The managed clone of ${binding.repo} has git settings this harness did not make (${[...attributes, ...keys].slice(0, 5).join(", ")}), so it talks to no code host. A person puts them right in ${steeringFiles(binding, files)}.`,
+      more,
     );
   }
 
@@ -880,7 +980,11 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     );
   }
 
-  /** Make the bare clone once, and refuse one whose settings this harness did not make. */
+  /**
+   * Make the bare clone once, and refuse one whose settings this harness did not make. A part
+   * of it that is missing, or that git does not read, is made again; every other part, and
+   * so every commit and branch the clone still holds, stays as it is.
+   */
   async function initClone(
     binding: Pick<RepositoryBinding, "name" | "repo">,
     paths: Pick<Paths, "repoDir">,
@@ -888,7 +992,22 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   ): Promise<WorkspaceRefusal | undefined> {
     const foreign = foreignClone(paths, binding);
     if (foreign !== undefined) return foreign;
-    if (!existsSync(join(paths.repoDir, "HEAD"))) {
+    const broken = brokenParts(paths.repoDir);
+    if (broken.length > 0 || !nameExists(join(paths.repoDir, "HEAD"))) {
+      // Where a HEAD is, git writes only some of a new config: without one it writes all of it.
+      // A folder with no objects may be another call's clone in the making: its HEAD stays.
+      const whole = broken.includes("config") && !broken.includes("objects");
+      const again = whole ? ["HEAD", ...broken] : broken;
+      for (const part of again) {
+        try {
+          rmSync(join(paths.repoDir, part), { force: true });
+        } catch {
+          // A folder is never removed with what is in it.
+          throw new WorkspaceError(
+            `The managed clone of ${binding.repo} could not be put right. A person removes ${steeringFiles(binding, [part])}, and the next sync makes it again.`,
+          );
+        }
+      }
       await must(
         {
           cwd: join(paths.repoDir, ".."),
