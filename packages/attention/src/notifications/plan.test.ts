@@ -1001,25 +1001,28 @@ describe("failed runs that share a cause", () => {
       reach: ALL_REACH,
     });
     // Nothing writes the mark on a group yet: it is planted on one harness's part of it.
-    const [first, ...rest] = input.attention;
-    if (first === undefined) throw new Error("no harness");
-    const attention = [
-      { ...first, groups: first.groups.map((g) => ({ ...g, sensitivity: "people" as const })) },
-      ...rest,
-    ];
-    expect(attention[0]?.groups).toHaveLength(1);
-    for (const rules of [
-      ruled(["exit-30"]),
-      { ...ruled(["exit-30"]), quietHours: quiet },
-      ruled([]),
-    ]) {
-      const p = planNotices({ ...input, attention, home: rules });
-      const of = (member: string) =>
-        [...p.notices, ...p.held, ...p.suppressed].filter((row) => row.member === member);
-      expect([of(PRN.operator), of("home")]).toEqual([[], []]);
-      const told = of(PRN.maintainer);
-      expect(told.length).toBeGreaterThan(0);
-      for (const row of told) expect(row).toMatchObject({ key: att, peopleRef: groupOf(dirs).ref });
+    for (const marked of [H[0], H[1]]) {
+      const attention = input.attention.map((a) =>
+        a.harness === marked
+          ? { ...a, groups: a.groups.map((g) => ({ ...g, sensitivity: "people" as const })) }
+          : a,
+      );
+      expect(attention.map((a) => a.groups.length)).toEqual([1, 1]);
+      for (const rules of [
+        ruled(["exit-30"]),
+        { ...ruled(["exit-30"]), quietHours: quiet },
+        ruled([]),
+      ]) {
+        const p = planNotices({ ...input, attention, home: rules });
+        const of = (member: string) =>
+          [...p.notices, ...p.held, ...p.suppressed].filter((row) => row.member === member);
+        expect([of(PRN.operator), of("home")]).toEqual([[], []]);
+        const told = of(PRN.maintainer);
+        expect(told.length).toBeGreaterThan(0);
+        for (const row of told) {
+          expect(row).toMatchObject({ key: att, peopleRef: groupOf(dirs).ref });
+        }
+      }
     }
   });
 });
