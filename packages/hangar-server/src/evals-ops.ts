@@ -82,6 +82,7 @@ import { resolveContained } from "./safety";
 import { WORKFLOWS_DIR_SEGMENTS, isScaffoldedWorkflow } from "./scaffolded-workflows";
 import { reachableSessionRoot } from "./sessions";
 import { twinWord } from "./twin-word";
+import { isoInstantOf } from "./v1/quality-fields";
 
 // ---------------------------------------------------------------------------
 // The read envelope + the tolerant filesystem probes this area shares
@@ -842,37 +843,54 @@ export const evalPlan: M3Handler = (ctx) => {
 // Judge calibration + grader quality
 // ---------------------------------------------------------------------------
 
+/** The longest spec name or judge model a calibration row serves; a longer one is never cut. */
+const CALIBRATION_NAME_MAX = 200;
+
+/**
+ * Every calibrated cut in a `judge-calibration.json`, by spec: the cut, the judge model, when
+ * it was measured and over how many pairs. Read from `calibrations`, as `crewhaus judge
+ * calibrate --apply` writes it, or from a file keyed by spec at its top level. An entry with
+ * no cut is no calibration, and no other field of the file is served.
+ */
+function calibratedCuts(file: Record<string, unknown>) {
+  return Object.entries(asObject(file["calibrations"]) ?? file).flatMap(([spec, value]) => {
+    const entry = asObject(value);
+    const cut = num(entry?.["minScore"]) ?? num(entry?.["cut"]);
+    if (entry === undefined || cut === undefined || spec.length > CALIBRATION_NAME_MAX) return [];
+    const model = str(entry["model"]) ?? str(entry["judgeModel"]);
+    return [
+      {
+        spec,
+        cut,
+        judgeModel: model !== undefined && model.length <= CALIBRATION_NAME_MAX ? model : null,
+        calibratedAt:
+          isoInstantOf(entry["updatedAt"]) ??
+          isoInstantOf(entry["calibratedAt"]) ??
+          isoInstantOf(entry["ts"]) ??
+          null,
+        pairs: num(entry["pairCount"]) ?? num(entry["pairs"]) ?? null,
+      },
+    ];
+  });
+}
+
 /** `GET /api/h/:id/evals/judge` — judge calibration state. */
 export const judgeCalibration: M3Handler = (ctx) => {
   const file = asObject(readJson(ctx, [".crewhaus", "judge-calibration.json"]));
-  if (file === undefined) {
+  // The file is keyed by spec (a harness may hold several), so the panel
+  // renders every cut it carries rather than guessing which one applies.
+  const specs = file === undefined ? [] : calibratedCuts(file);
+  if (specs.length === 0) {
     return {
       ...absent(
         "no judge calibration recorded — llm_judge graders run at their built-in cut",
         "crewhaus judge calibrate --apply",
       ),
-      calibration: null,
-      specs: [],
+      specs,
     };
   }
-  // The file is keyed by spec (a harness may hold several), so the panel
-  // renders every cut it carries rather than guessing which one applies.
-  const specs = Object.entries(file)
-    .map(([key, value]) => ({ key, entry: asObject(value) }))
-    .filter(
-      (row): row is { key: string; entry: Record<string, unknown> } => row.entry !== undefined,
-    )
-    .map((row) => ({
-      spec: row.key,
-      cut: num(row.entry["minScore"]) ?? num(row.entry["cut"]) ?? null,
-      judgeModel: str(row.entry["judgeModel"]) ?? null,
-      calibratedAt: str(row.entry["calibratedAt"]) ?? str(row.entry["ts"]) ?? null,
-      pairs: num(row.entry["pairs"]) ?? null,
-      roc: asObject(row.entry["roc"]) ?? null,
-    }));
   return {
     ...found(null, "crewhaus judge calibrate --apply"),
-    calibration: file,
     specs,
     appliesTo: specNameOf(ctx),
   };

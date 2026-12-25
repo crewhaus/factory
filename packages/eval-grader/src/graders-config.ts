@@ -95,6 +95,7 @@ import {
   weighted,
 } from "./graders";
 import type { Grader } from "./types";
+import { yamlParseReason } from "./yaml-reason";
 
 /** Positive per-grader weight for `combine: weighted` (default 1). */
 const WeightField = z.number().positive().optional();
@@ -520,7 +521,7 @@ export function parseGradersConfig(yamlText: string): {
   try {
     parsed = parseYaml(yamlText);
   } catch (err) {
-    throw new GraderError(`malformed YAML: ${(err as Error).message}`);
+    throw new GraderError(`malformed YAML: ${yamlParseReason(err)}`);
   }
   const result = GradersConfigSchema.safeParse(parsed);
   if (!result.success) {
