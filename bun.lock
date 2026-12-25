@@ -270,6 +270,7 @@
       "dependencies": {
         "@anthropic-ai/sdk": "^0.96.0",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/token-budget": "workspace:*",
       },
       "devDependencies": {
@@ -300,6 +301,7 @@
       "dependencies": {
         "@crewhaus/adapter-anthropic": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/token-budget": "workspace:*",
         "@crewhaus/tool-schema-sanitizer": "workspace:*",
         "@google/genai": "^1.6.0",
@@ -1847,6 +1849,7 @@
         "@crewhaus/harness-lifecycle": "workspace:*",
         "@crewhaus/knowledge-index": "workspace:*",
         "@crewhaus/people": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",

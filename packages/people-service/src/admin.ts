@@ -70,6 +70,13 @@ import {
   type VaultStatus,
   sha256Hex,
 } from "@crewhaus/people/vault";
+import {
+  CERTIFICATE_VARIABLES,
+  type FenceEndpoint,
+  type LocalityFence,
+  fenceRefusal,
+  isLoopbackHost,
+} from "@crewhaus/run-context/hosts";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { type PersonErasurePorts, finishFromMark, planPersonErasure, reachOf } from "./erasure";
@@ -277,28 +284,40 @@ export type PeopleAdminOptions = {
   readonly supersedeForGrant?: (hrn: string, pgr: string) => Promise<number>;
 };
 
-/** One place a harness sends text, as a grant is checked against it. */
-export type HarnessDataPathEntry = {
-  /** Where in the spec it comes from, as the refusal names it. */
-  readonly label: string;
-  /** True only when its host is known to be this computer. */
-  readonly local: boolean;
-  readonly provider?: string;
-  readonly host?: string;
-  /** The provider's own endpoint, with no URL from the spec or the environment. */
-  readonly fixed?: boolean;
-};
+/**
+ * One place a harness sends text, as a grant is checked against it: where its requests go,
+ * with the proxies they may go through, and where in the spec it comes from, as the refusal
+ * names it.
+ */
+export type HarnessDataPathEntry = FenceEndpoint & { readonly label: string };
 
-/** Whether a `listed` grant allows `entry`: its host is listed, or it is a listed provider's own endpoint. */
-function listedAllows(
-  entry: HarnessDataPathEntry,
-  providers: readonly string[],
-  hosts: readonly string[],
-): boolean {
-  if (entry.local) return true;
-  const host = entry.host?.toLowerCase();
-  if (host !== undefined && hosts.some((h) => h.toLowerCase() === host)) return true;
-  return entry.fixed === true && entry.provider !== undefined && providers.includes(entry.provider);
+/** Why a grant under `fence` does not fit a harness that sends text to `entry`, in plain words. */
+function outsideMessage(fence: LocalityFence, entry: HarnessDataPathEntry): string {
+  const { via, ...direct } = entry;
+  if (via !== undefined && fenceRefusal(fence, direct) === undefined) {
+    const hop = via.find((one) => fenceRefusal(fence, { ...direct, via: [one] }) !== undefined);
+    const proxy =
+      hop?.host !== undefined ? `the proxy at ${hop.host}` : "a proxy whose address can't be read";
+    const { host, origin } = entry;
+    const said = [
+      `This harness's requests to ${entry.label} may go through ${proxy}, so these notes can't be given to it.`,
+    ];
+    // An https request to another computer has a proxy to judge for one reason only.
+    if (origin === undefined || (origin.startsWith("https:") && !isLoopbackHost(host ?? ""))) {
+      said.push(
+        `The proxy counts because the harness's environment turns certificate checks off or adds a certificate authority (${CERTIFICATE_VARIABLES.join(", ")}, or a runtime option such as --use-system-ca).`,
+      );
+    }
+    said.push(
+      host !== undefined
+        ? `To send them directly, add ${host} to NO_PROXY, and to no_proxy if that is set.`
+        : "Take that setting, or the proxy, out of its environment.",
+    );
+    return said.join(" ");
+  }
+  return fence.mode === "listed"
+    ? `This harness sends text to ${entry.label}, which is not one of the services listed, so these notes can't be given to it.`
+    : `This harness sends text to ${entry.label}, which is not on this computer, so notes kept on this computer can't be given to it.`;
 }
 
 /** One harness's grants, as `crewhaus people manifest` shows them: ids and closed values. */
@@ -1842,33 +1861,28 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           "Where this harness sends text can't be read, so its notes can't be given to it. Check its spec with `crewhaus models audit` in its folder.",
         );
       }
-      if (processing.mode === "listed") {
-        const providers = processing.providers ?? [];
-        const hosts = processing.hosts ?? [];
-        if (providers.length === 0 && hosts.length === 0) {
-          return refused(
-            "invalid",
-            "processing",
-            "Name at least one model service or host the notes may be sent to.",
-          );
-        }
-        const outside = dataPath.find((entry) => !listedAllows(entry, providers, hosts));
-        if (outside !== undefined) {
-          return refused(
-            "precondition_failed",
-            "unlisted-slot",
-            `This harness sends text to ${outside.label}, which is not one of the services listed, so these notes can't be given to it.`,
-          );
-        }
-      } else {
-        const remote = dataPath.find((entry) => !entry.local);
-        if (remote !== undefined) {
-          return refused(
-            "precondition_failed",
-            "remote-slot",
-            `This harness sends text to ${remote.label}, which is not on this computer, so notes kept on this computer can't be given to it.`,
-          );
-        }
+      const fence: LocalityFence =
+        processing.mode === "listed"
+          ? {
+              mode: "listed",
+              providers: processing.providers ?? [],
+              hosts: processing.hosts ?? [],
+            }
+          : { mode: "this-computer" };
+      if (fence.mode === "listed" && fence.providers.length === 0 && fence.hosts.length === 0) {
+        return refused(
+          "invalid",
+          "processing",
+          "Name at least one model service or host the notes may be sent to.",
+        );
+      }
+      const outside = dataPath.find((entry) => fenceRefusal(fence, entry) !== undefined);
+      if (outside !== undefined) {
+        return refused(
+          "precondition_failed",
+          fence.mode === "listed" ? "unlisted-slot" : "remote-slot",
+          outsideMessage(fence, outside),
+        );
       }
       let expiresAt: string | undefined;
       if (input.until !== undefined) {

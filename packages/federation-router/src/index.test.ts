@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 
 import { clearBoundaryCache } from "@crewhaus/boundary-classifier";
 import { type Discovery, createDiscovery } from "@crewhaus/federation-discovery";
@@ -8,6 +9,7 @@ import {
   type FederationTransport,
 } from "@crewhaus/federation-protocol";
 import { createRunContext, runWithScope } from "@crewhaus/run-context";
+import { withoutProxyVariables } from "@crewhaus/run-context/testing";
 import {
   type FixtureCertSet,
   makeFixtureCertSet,
@@ -53,6 +55,13 @@ function fakeDiscovery(args: {
 }
 
 describe("federationRouter.call inside a locality fence", () => {
+  // A peer is judged by its proxies too: keep the shell's own out of these tests.
+  let putBack = (): void => {};
+  beforeAll(() => {
+    putBack = withoutProxyVariables();
+  });
+  afterAll(() => putBack());
+
   const routerTo = (endpoint: string, sent: string[]) =>
     createFederationRouter({
       fromDeployment: "deployment-a",
@@ -98,6 +107,56 @@ describe("federationRouter.call inside a locality fence", () => {
     expect((refused as Error).name).toBe("LocalityRefusedError");
     expect(sent).toEqual([]);
   });
+
+  test("a peer on this computer is refused while a proxy elsewhere may carry the call", async () => {
+    const CHILD = `
+      const { createFederationRouter } = await import(process.env.ROUTER);
+      const { FEDERATION_VERSION } = await import("@crewhaus/federation-protocol");
+      const { runWithScope } = await import("@crewhaus/run-context");
+      const credentials = JSON.parse(process.env.CERTS);
+      let sent = 0;
+      const router = createFederationRouter({
+        fromDeployment: "a",
+        credentials,
+        discovery: { discover: async () => ({
+          deployment: "b", endpoint: "https://localhost:8443", version: FEDERATION_VERSION,
+          publicKeyFingerprint: credentials.pinnedFingerprint,
+        }) },
+        transport: async () => {
+          sent += 1;
+          return { status: 200, body: '{"reply":"ok"}' };
+        },
+      });
+      const out = await runWithScope({ locality: { mode: "this-computer" } }, () =>
+        router.call({ fromRole: "r", to: { deployment: "b", role: "h" }, payload: "a note" }),
+      ).then((r) => r.reply, (err) => err.name + ": " + err.message);
+      console.log(JSON.stringify({ out, sent }));
+    `;
+    const { caCertPem, clientCertPem, clientKeyPem, pinnedFingerprint } = certs;
+    // A child for each, because a proxy once set stays in effect for its process.
+    const callWith = async (env: Record<string, string>) => {
+      const child = Bun.spawn([process.execPath, "-e", CHILD], {
+        cwd: join(import.meta.dir, ".."),
+        env: {
+          ROUTER: join(import.meta.dir, "index.ts"),
+          CERTS: JSON.stringify({ caCertPem, clientCertPem, clientKeyPem, pinnedFingerprint }),
+          HTTPS_PROXY: "http://proxy.example:3128",
+          ...env,
+        },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const said = JSON.parse(await new Response(child.stdout).text());
+      await child.exited;
+      return said as { out: string; sent: number };
+    };
+    const refused = await callWith({});
+    expect(refused.out).toContain("LocalityRefusedError");
+    expect(refused.out).toContain("proxy.example");
+    expect(refused.sent).toBe(0);
+    expect(await callWith({ NO_PROXY: "localhost" })).toEqual({ out: "ok", sent: 1 });
+    // A child loads the package, which takes seconds on a slow runner.
+  }, 20_000);
 
   test("a discovered endpoint on a listed host is called", async () => {
     const sent: string[] = [];
