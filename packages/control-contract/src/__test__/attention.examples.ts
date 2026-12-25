@@ -148,9 +148,11 @@ export const EXAMPLES = {
     webhookUrl: null,
     webhookSet: false,
     webhookSigned: false,
+    webhookProblem: null,
     smtp: null,
     smtpSet: false,
     smtpLogin: false,
+    smtpProblem: null,
   },
   notificationSettingsPut: { mutedGroups: ["staging"] },
 };

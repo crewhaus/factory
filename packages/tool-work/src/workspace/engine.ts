@@ -253,6 +253,8 @@ export type EngineDeps = {
    * that is missing or cannot be read included, means the sandbox only.
    */
   readonly localChecks?: () => boolean | undefined;
+  /** The agent's tool this engine works for, named to a check on this computer; absent in Home. */
+  readonly agentTool?: string;
 };
 
 /** A binding a sync can take: the build's, or one a connection declares, its base optional. */
@@ -1105,7 +1107,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   const runner = (): CheckRunner | undefined =>
     deps.checkRunner === null
       ? undefined
-      : (deps.checkRunner ?? checkRunnerFor(env, localChecks()));
+      : (deps.checkRunner ?? checkRunnerFor(env, localChecks(), deps.agentTool));
 
   function writeLogs(
     wi: string,

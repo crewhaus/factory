@@ -12,6 +12,8 @@
  * Signals are derived from what Home already knows about each harness. A waiting request
  * is no longer one of them: requests are inbox items, one notice per request.
  */
+import { createHash } from "node:crypto";
+import { classifyRunId } from "@crewhaus/control-contract";
 
 /** The rule kinds, in the order the settings screen lists them. */
 export const NOTIFICATION_KINDS = [
@@ -204,7 +206,10 @@ export type NotificationEvent = {
   /** Stable per-occurrence key: the dedupe unit. */
   readonly key: string;
   readonly label: string;
-  /** Pointer for the deep link (`run_...`, a dream spec name). */
+  /**
+   * What it points at: a run id of a form Home mints, or the harness id. `null` leaves it to
+   * the reader, which uses the harness id.
+   */
   readonly ref: string | null;
 };
 
@@ -229,7 +234,21 @@ export const STATE_KEYED_KINDS: ReadonlySet<NotificationKind> = new Set([
   "credential-probe-failed",
 ]);
 
-/** Turn a fleet snapshot into events. Pure; order is stable. */
+/** The run-id forms whose length is bounded: the ones a notice carries as they are. */
+const isBoundedRunId = (id: string): boolean => {
+  const { family } = classifyRunId(id);
+  return family !== "unknown" && family !== "federation";
+};
+
+/** A short digest that tells two of a harness's own names apart without carrying either. */
+const digestOf = (text: string): string =>
+  createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+
+/**
+ * Turn a fleet snapshot into events. Pure; order is stable. A key and a ref hold only Home's
+ * own words, ids of a known form, and digests: a run id that is not one, and a dream's name,
+ * appear only as a digest in the key, with the harness id as the ref.
+ */
 export function deriveEvents(signals: readonly HarnessSignal[]): readonly NotificationEvent[] {
   const events: NotificationEvent[] = [];
   const push = (
@@ -254,7 +273,14 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
     for (const exit of s.recentExits) {
       const kind = NOTIFIED_EXITS[exit.exitCode];
       if (kind === undefined) continue;
-      push(s, kind, exit.runId, `${s.specName}: run exited ${exit.exitCode}`, exit.runId);
+      const known = isBoundedRunId(exit.runId);
+      push(
+        s,
+        kind,
+        known ? exit.runId : digestOf(exit.runId),
+        `${s.specName}: run exited ${exit.exitCode}`,
+        known ? exit.runId : s.harnessId,
+      );
     }
     if (s.evalHealthy === false) {
       push(s, "eval-gate-failed", "latest", `${s.specName}: eval gate failed`, null);
@@ -268,8 +294,8 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
         null,
       );
     }
-    for (const specName of s.overdueDreams) {
-      push(s, "dream-overdue", specName, `${s.specName}: dream "${specName}" is overdue`, specName);
+    for (const lane of s.overdueDreams) {
+      push(s, "dream-overdue", digestOf(lane), `${s.specName}: a dream is overdue`, s.harnessId);
     }
     if (s.budgetUsedRatio !== null && s.budgetUsedRatio >= 0.8) {
       const pct = Math.round(s.budgetUsedRatio * 100);

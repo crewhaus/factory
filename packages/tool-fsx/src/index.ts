@@ -2109,6 +2109,7 @@ export const archiveCreate: RegisteredTool = buildTool({
           ? ["tar", "-c", "-z", "-f", output.abs, "-C", parent, "--", name]
           : ["tar", "-c", "-f", output.abs, "-C", parent, "--", name];
     const result = await runProcess(argv, {
+      agentTool: "ArchiveCreate",
       cwd: format === "zip" ? parent : workspaceRoot(),
       timeoutMs: input.timeout ?? DEFAULT_PROCESS_TIMEOUT_MS,
       ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
@@ -2367,6 +2368,7 @@ export const archiveExtract: RegisteredTool = buildTool({
     let result: Awaited<ReturnType<typeof runProcess>>;
     try {
       result = await runProcess(command, {
+        agentTool: "ArchiveExtract",
         cwd: workspaceRoot(),
         timeoutMs: input.timeout ?? DEFAULT_PROCESS_TIMEOUT_MS,
         signal,

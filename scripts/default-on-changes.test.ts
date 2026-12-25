@@ -244,8 +244,10 @@ import {
   type ToolShape,
   resolveBuiltinTools,
 } from "../packages/tool-categories/src/index";
+import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
+import { gitCommit } from "../packages/tool-git/src/index";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { routeControl } from "../packages/tool-routing/src/index";
@@ -3764,6 +3766,29 @@ describe("the release notes name what the decision service changes for every har
       envSet: { CREWHAUS_AGENT_TOOL: "" },
     });
     expect(String(program)).toContain("CREWHAUS_AGENT_TOOL=RunCommand");
+    // A command a code tool runs and a hook git runs, in a repository of their own.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-marked-")));
+    const cwd = process.cwd();
+    try {
+      const show = 'echo "[$CREWHAUS_AGENT_TOOL][${CREWHAUS_SERVER-unset}]" > "$1"';
+      const git = (...args: string[]) =>
+        Bun.spawnSync(["git", ...args], { cwd: dir, env: { ...process.env } }).exitCode;
+      expect(git("init", "-q")).toBe(0);
+      expect(git("config", "user.name", "A U Thor")).toBe(0);
+      expect(git("config", "user.email", "author@example.com")).toBe(0);
+      expect(git("config", "commit.gpgsign", "false")).toBe(0);
+      const hook = join(dir, ".git", "hooks", "pre-commit");
+      writeFileSync(hook, `#!/bin/sh\nset -- hook.txt\n${show}\n`, { mode: 0o755 });
+      process.chdir(dir);
+      await runBuild.execute({ command: ["sh", "-c", show, "sh", "build.txt"] });
+      expect(readFileSync(join(dir, "build.txt"), "utf8")).toBe("[RunBuild][]\n");
+      expect(git("add", "build.txt")).toBe(0);
+      await gitCommit.execute({ message: "a change" });
+      expect(readFileSync(join(dir, "hook.txt"), "utf8")).toBe("[GitCommit][]\n");
+    } finally {
+      process.chdir(cwd);
+      rmSync(dir, { recursive: true, force: true });
+    }
     let said = "";
     const code = await runApprovalsCommand(
       { positional: ["appr_0123456789abcdef"], flags: {} },
@@ -3787,9 +3812,32 @@ describe("the release notes name what the decision service changes for every har
     expect(code).toBe(51);
     expect(said).toContain("a person decides approvals");
     const bullet = bulletFor("children carry `CREWHAUS_AGENT_TOOL`").replace(/\s+/g, " ");
-    for (const name of ["`Bash`", "`RunCommand`", "`RunPipeline`", "`Retry`", "`ProcessStart`"]) {
-      expect(bullet).toContain(name);
+    for (const name of [
+      "Bash",
+      "RunCommand",
+      "RunPipeline",
+      "Retry",
+      "ProcessStart",
+      "RunTests",
+      "RunBuild",
+      "Typecheck",
+      "Lint",
+      "Format",
+      "FormatCheck",
+      "Diagnostics",
+      "DiffLint",
+      "WorkspaceCheck",
+      "WorkspacePublish",
+      "ArchiveCreate",
+      "ArchiveExtract",
+      "MediaProbe",
+      "CompileBundle",
+      "CliVersionPin",
+    ]) {
+      expect(bullet).toContain(`\`${name}\``);
     }
+    expect(bullet).toContain("the Git tools, hooks included");
+    expect(bullet).toContain("an empty `CREWHAUS_SERVER`");
     expect(bullet).toContain("exit 51");
     expect(bullet).toContain("it is not a boundary");
   }, 20_000);
@@ -8451,5 +8499,56 @@ describe("the release notes name which env and spec files are read", () => {
     expect(bullet).not.toBe("");
     expect(bullet).toContain("has to pass `maxBytes`");
     expect(bullet).toContain('`"in-parts"`');
+  });
+});
+
+describe("the release notes name what a webhook notice about an overdue dream points at", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("its ref is the harness id, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, planNotices } = await import(
+      "../packages/attention/src/notifications/index"
+    );
+    const harness = "hrn_00000000000000a1";
+    const plan = planNotices({
+      now: Date.parse("2026-11-10T12:00:00.000Z"),
+      home: {
+        rules: DEFAULT_RULES.map((rule) =>
+          rule.kind === "dream-overdue" ? { ...rule, enabled: true, sinks: ["webhook"] } : rule,
+        ),
+        quietHours: DEFAULT_QUIET_HOURS,
+        mutedGroups: [],
+        webhookUrl: "https://hooks.example.test/home",
+      },
+      recipients: [],
+      records: new Map(),
+      harnesses: [{ id: harness, slug: "notes", groups: [] }],
+      attention: [],
+      signals: [
+        {
+          harnessId: harness,
+          specName: "notes",
+          groups: [],
+          procState: null,
+          evalHealthy: null,
+          openIncidents: 0,
+          overdueDreams: ["nightly"],
+          recentExits: [],
+          budgetUsedRatio: null,
+          credentialProbeFailed: false,
+        },
+      ],
+      reach: { os: false, webhook: true, email: false, slack: false },
+    });
+    expect(plan.notices.map((n) => [n.sink, n.kind, n.ref])).toEqual([
+      ["webhook", "dream-overdue", harness],
+    ]);
+    const bullet = bulletFor("An overdue dream's webhook notice names its harness");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`ref` on an overdue dream's notice is the harness id");
   });
 });
