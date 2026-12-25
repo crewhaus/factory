@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 import type { TraceEventBus } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
 import { withoutTrailingNewlines } from "./trailing";
@@ -194,19 +195,14 @@ const bashSchema = z.object({
 /**
  * The environment a command `Bash` runs gets: this process's environment as it is
  * now, with `CREWHAUS_AGENT_TOOL` set to `Bash`, so a program can tell it was started
- * by an agent's tool (`crewhaus approvals` refuses to decide under it), and without
- * `CREWHAUS_SERVER`, so a `crewhaus` command an agent runs acts on this computer, never
- * on a remote Home a person named for their own shell. It is a marker, not a boundary.
- * Passed explicitly, because a spawn given no `env` gets the environment the process
- * started with.
+ * by an agent's tool (`crewhaus approvals` refuses to decide under it), and with
+ * `CREWHAUS_SERVER` empty, so a `crewhaus` command in it acts on this computer unless it
+ * names a Home itself. Empty, not left out: Bun fills a missing name from the `.env` of
+ * the folder a program starts in. It is a marker, not a boundary. Passed explicitly,
+ * because a spawn given no `env` gets the environment the process started with.
  */
 function agentToolEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env, CREWHAUS_AGENT_TOOL: "Bash" };
-  for (const name of Object.keys(env)) {
-    // One name in any letter case on Windows.
-    if (name.toUpperCase() === "CREWHAUS_SERVER") Reflect.deleteProperty(env, name);
-  }
-  return env;
+  return agentChildEnv(process.env, "Bash");
 }
 
 function startBackground(command: string): string {

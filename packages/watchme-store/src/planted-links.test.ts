@@ -19,10 +19,12 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LOG_MAX_BYTES, RECORD_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { openHarnessRegistry } from "./registry";
 import { WatchmeStoreError, openWatchmeStore } from "./store";
 import type { WatchmeJudgment, WatchmeObservation } from "./types";
@@ -115,6 +117,17 @@ describe("watch-me store writes (0.7.1)", () => {
     expect(readFileSync(victim, "utf8")).toBe(VICTIM_TEXT);
   });
 
+  test("a log or a state file past the limit is refused, not read in part", () => {
+    const { crewhaus, watchme } = layout();
+    const store = openWatchmeStore(crewhaus, { specName: "s" });
+    store.appendObservation(OBS);
+    expect(store.readObservations()).toHaveLength(1);
+    truncateSync(join(watchme, "observations.jsonl"), LOG_MAX_BYTES + 1);
+    expect(() => store.readObservations()).toThrow(
+      /observations\.jsonl.* is larger than the 256 MiB that are read of it \(code too-large\)/,
+    );
+  });
+
   test("a directory link planted at .crewhaus/watchme is refused: nothing lands outside", () => {
     const { crewhaus, outside } = layout();
     rmSync(join(crewhaus, "watchme"), { recursive: true });
@@ -152,5 +165,13 @@ describe("the harness registry (0.7.1)", () => {
       registry.register({ dir: outside, specName: "s", target: "cli" } as never),
     ).toThrow(/\(code is-symlink\)/);
     expect(readFileSync(victim, "utf8")).toBe(VICTIM_TEXT);
+  });
+
+  test("a registry past the limit is refused", () => {
+    const { crewhaus } = layout();
+    writeFileSync(join(crewhaus, "harnesses.json"), "");
+    truncateSync(join(crewhaus, "harnesses.json"), RECORD_MAX_BYTES + 1);
+    const registry = openHarnessRegistry(crewhaus, { onWarn: () => {} });
+    expect(() => registry.list()).toThrow(/\(code too-large\)/);
   });
 });

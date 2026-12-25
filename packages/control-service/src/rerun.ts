@@ -142,6 +142,12 @@ export type PlannedRerun =
 /** The run ledger lines a rerun reads for one run's rows, newest first. */
 export const RERUN_LEDGER_LINES = 4096;
 
+/** The run ledger's newest lines, newest first: the ones {@link runRowsOf} looks among. */
+export function newestRunLines(harnessDir: string): LedgerRecord[] {
+  const page = readPage(runsLedger(harnessDir), { limit: RERUN_LEDGER_LINES });
+  return page.items.map((item) => item.record);
+}
+
 /** A run's rows among the run ledger's newest lines, newest first. A read. */
 export function runRowsOf(harnessDir: string, runId: string): LedgerRecord[] {
   return runRowsWindow(harnessDir, runId).rows;

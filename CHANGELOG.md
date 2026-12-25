@@ -401,13 +401,20 @@ these on: they reach every harness that uses what each one names.
   exits 34 (time limit), 35 (evaluation), 37 (provability) or 38 (disabled),
   and the exit-code table gains 38 and 39. Recompile a daemon to pick this up.
 
-- **`Bash` and `RunCommand` children carry `CREWHAUS_AGENT_TOOL`.** Every command
-  `Bash` runs and every program `RunCommand`, `RunPipeline`, `Retry` and
-  `ProcessStart` start has `CREWHAUS_AGENT_TOOL` set to the tool's name, whatever
-  the call's `envSet` says, and `crewhaus approvals` refuses to decide, supersede,
-  defer or revoke under it (exit 51). It marks a tool's child; it is not a
-  boundary. `Bash` hands its command the environment as it is when the command
-  starts, so a variable the run set after it started reaches it too.
+- **An agent's tools' children carry `CREWHAUS_AGENT_TOOL`.** The programs these
+  tools start have it set to the tool's name, whatever the call's `envSet` or
+  `forwardEnv` says: `Bash`; `RunCommand`, `RunPipeline`, `Retry` and
+  `ProcessStart`; `RunTests`, `RunBuild`, `Typecheck`, `Lint`, `Format`,
+  `FormatCheck` and `Diagnostics`; the Git tools, hooks included, and `DiffLint`;
+  `WorkspaceCheck` and `WorkspacePublish`, for checks that run on this computer;
+  `ArchiveCreate`, `ArchiveExtract` and `MediaProbe`; `CompileBundle` and
+  `CliVersionPin`. `crewhaus approvals` refuses to decide, supersede, defer or
+  revoke under it (exit 51). The same programs get an empty `CREWHAUS_SERVER`, so
+  a `crewhaus` command in them acts on this computer unless it names a Home with
+  `--server`. It marks a tool's child; it is not a boundary. A test suite that
+  runs `crewhaus approvals` itself passes that command an environment of its own.
+  `Bash` hands its command the environment as it is when the command starts, so a
+  variable the run set after it started reaches it too.
 
 - **A standing allow covers the call it came from, expires, and stops when
   revoked.** `crewhaus approvals grant <id> --always` writes `Tool(<the call's
@@ -1174,6 +1181,9 @@ these on: they reach every harness that uses what each one names.
   merge result of their own. A held-out check run by a program Home does not
   know needs the files that define it listed in `protected_paths`.
 
+- **An overdue dream's webhook notice names its harness.** On Home's webhook,
+  `ref` on an overdue dream's notice is the harness id.
+
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block
   names for the names of its articles and records, so search can find them. It
@@ -1203,6 +1213,43 @@ these on: they reach every harness that uses what each one names.
   Thredz here over http. No redirect is followed, so `thredz.base_url` has to be
   the final address, and so does `CREWHAUS_THREDZ_BASE`. An answer is read up to
   8 MiB.
+
+- **An env file is read only when it is a regular file of at most 1 MiB.** This
+  covers the shared files `manager.envFiles` names and a harness's own `.env`
+  files, links followed. Anything else, such as a named pipe a secrets tool
+  serves, a directory or a larger file, supplies no values to a start: preflight,
+  Home's credentials view, `crewhaus harness show` and `crewhaus daemon status`
+  say it was not read, and Home refuses to write to it. Of `manager.envFiles`, a
+  start reads the first 32 entries, holding at most 4 MiB together. Use regular
+  files, or export the values before you start the manager.
+
+- **While an env file can't be read, a start leaves out every loader setting
+  except `PATH`.** When one of the env files Bun loads is there, in the harness
+  or in the directory the manager was started in, and is not a readable regular
+  file of at most 1 MiB, a supervised start takes no loader or interpreter
+  setting (such as `NODE_OPTIONS` or `LD_PRELOAD`) from the manager's
+  environment. A directory named `.env`, such as a Python virtualenv, counts.
+  Replace or rename it to pass those settings on.
+
+- **Preflight reads `crewhaus.yaml` only when it is a regular file of at most
+  16 MiB**, in Home and in the CLI. Otherwise its blocking `spec.missing` item
+  says whether the file is not found, not a regular file, unreadable or too
+  large, and nothing in the file is parsed.
+
+- **Home reads and writes a harness's records only when they are regular files,
+  reads each within a limit, and never waits for one.** A record it can't read,
+  such as a named pipe or a file past its limit, counts as not there or is named
+  as unreadable. An audit log and a session's events are read a line at a time,
+  each line up to 64 MiB. Home shows the newest 64 MiB of a run's events, and
+  says when older ones were left out, and a routing scoreboard of up to 32 MiB.
+  What Home can't note in the harness's own log, such as a spec save, a review
+  verdict or the start of its daemon, is refused and not carried out. In a run
+  too, an approvals file or a file of run records past 256 MiB is not read, and
+  nothing is decided from it.
+
+- **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
+  has to pass `maxBytes`.** Give the size up to which it reads a file whole, and
+  a larger file is refused. Give `"in-parts"` when it reads a part at a time.
 
 ## [0.8.3] - 2026-11-15
 

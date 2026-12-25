@@ -18,7 +18,8 @@
     "@crewhaus/dataset-registry": "workspace:*",
     "@crewhaus/eval-dataset": "workspace:*",
     "@crewhaus/event-log": "workspace:*",
-    "@crewhaus/pii-redactor": "workspace:*"
+    "@crewhaus/pii-redactor": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*"
   },
   "license": "Apache-2.0",
   "author": {

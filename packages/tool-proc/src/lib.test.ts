@@ -249,6 +249,23 @@ describe("buildSpawnEnv", () => {
     expect(JSON.stringify(a.env)).toBe(JSON.stringify(b.env));
   });
 
+  test("a tool's name marks the child and empties its remote Home, after what was forwarded and set", () => {
+    const home = { ...parent, CREWHAUS_SERVER: "https://home.example", CREWHAUS_AGENT_TOOL: "x" };
+    const built = buildSpawnEnv(home, {
+      forward: ["CREWHAUS_SERVER", "CREWHAUS_AGENT_TOOL"],
+      set: { CREWHAUS_SERVER: "https://set.example", Crewhaus_Server: "https://set.example" },
+      agentTool: "Retry",
+    });
+    expect(built.env["CREWHAUS_AGENT_TOOL"]).toBe("Retry");
+    expect(built.env["CREWHAUS_SERVER"]).toBe("");
+    expect(built.env["Crewhaus_Server"]).toBe("");
+    expect(Object.keys(built.env)).toEqual([...Object.keys(built.env)].sort());
+    // No tool named: neither name is added.
+    const plain = buildSpawnEnv(home);
+    expect(Object.hasOwn(plain.env, "CREWHAUS_SERVER")).toBe(false);
+    expect(Object.hasOwn(plain.env, "CREWHAUS_AGENT_TOOL")).toBe(false);
+  });
+
   test("a parent with no PATH still gets a usable one", () => {
     expect(buildSpawnEnv({}).env["PATH"]).toBe(FALLBACK_PATH);
   });

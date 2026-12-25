@@ -2,12 +2,21 @@
  * `crewhaus logout [--server <url>]`: end this computer's sign-in to a Home elsewhere.
  * The token is revoked in Home, as its own (a token may always end itself), then deleted
  * here. Offline, it is deleted here and stays valid until it is revoked in Home or ends.
+ * The dotenv files of the folder it starts in choose neither which kept sign-ins it reads
+ * nor the way a token takes: it stops with what to change, and nothing is sent or deleted.
  */
 import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
 import { createClient } from "@crewhaus/control-contract/http";
-import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { type SecretsStore, originOf, remoteStore } from "./remote-homes";
+import {
+  type CommandFolder,
+  type SecretsStore,
+  originOf,
+  plainHttpRefusalOf,
+  remoteFetch,
+  remoteStore,
+  signInRootOf,
+} from "./remote-homes";
 import type { CliFamily } from "./verbs";
 
 export const CLI_FAMILY = {
@@ -17,7 +26,7 @@ export const CLI_FAMILY = {
   sub: { revoke: { flags: { server: "value" } } },
 } as const satisfies CliFamily;
 
-export type LogoutDeps = {
+export type LogoutDeps = CommandFolder & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof fetch;
   readonly secrets?: SecretsStore;
@@ -41,7 +50,17 @@ export async function runLogoutCommand(
   }
   const args = parseArgs("logout", words, CLI_FAMILY.sub.revoke.flags);
   const server = args.values.get("server")?.[0];
-  const store = remoteStore(resolveHangarRoot(deps.env ?? process.env), deps.secrets);
+  const folder: CommandFolder = {
+    ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
+    ...(deps.readFile !== undefined ? { readFile: deps.readFile } : {}),
+  };
+  const root = signInRootOf({
+    env: deps.env ?? process.env,
+    command: "crewhaus logout",
+    ...folder,
+  });
+  if ("line" in root) return { lines: [root.line], exitCode: root.exitCode };
+  const store = remoteStore(root.hangarRoot, deps.secrets);
   let origin: string;
   if (server !== undefined) {
     const parsed = originOf(server);
@@ -70,10 +89,14 @@ export async function runLogoutCommand(
   let revoked = false;
   let offline = false;
   if (kept.credentialRef !== undefined) {
+    const proxied = plainHttpRefusalOf(origin, folder);
+    if (proxied !== undefined) {
+      return { lines: [`logout: ${proxied.line}`], exitCode: proxied.exitCode };
+    }
     const client = createClient({
       baseUrl: origin,
       token: kept.token,
-      fetch: deps.fetch ?? fetch,
+      fetch: remoteFetch(deps.fetch),
       operations: OPERATIONS,
     });
     const answer = await client.call("access.tokens.revoke", {

@@ -20,10 +20,12 @@
  * edit gated against the same measurement — so the run being pinned supplies
  * both, and a run that is not in this harness's index cannot be pinned.
  */
-import { lstatSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { loadRetentionConfig } from "@crewhaus/data-retention-engine";
 import { type BaselineEntry, ReportError, pinRun } from "@crewhaus/eval-report";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
+import { replaceFile } from "@crewhaus/tool-safety/regular-file";
 import { SESSION_ID_RE } from "./constants";
 import { readEvalIndex, readPinnedBaselines } from "./eval-files";
 import { readTextCapped } from "./jsonl";
@@ -80,9 +82,10 @@ export async function pinSession(args: {
   } catch (err) {
     return {
       outcome: "rejected",
-      reason: `.crewhaus/retention.json is malformed — fix it before pinning (${
-        err instanceof Error ? err.message : String(err)
-      })`,
+      reason: `.crewhaus/retention.json is malformed — fix it before pinning (${namedFromInside(
+        args.harnessDir,
+        err instanceof Error ? err.message : String(err),
+      )})`,
     };
   }
 
@@ -115,9 +118,7 @@ export async function pinSession(args: {
 
   // Unknown keys ride through untouched — this file is shared.
   const next = { version: 1, ...existing, pins };
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
+  replaceFile(path, `${JSON.stringify(next, null, 2)}\n`);
   return { outcome: "ok", pinned: args.pinned, pins, changed };
 }
 

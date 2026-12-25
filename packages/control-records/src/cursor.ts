@@ -7,11 +7,11 @@
 import { closeSync } from "node:fs";
 import type { CursorPosition, CursorSource, CursorSources } from "@crewhaus/control-contract";
 import { lineDigestOf } from "./event-id";
-import { openRecordFd, requireCap } from "./io";
+import { requireCap } from "./io";
 import { classifyLine, offsetFits, scanForward, tailAt } from "./lines";
 import type { RecordSource } from "./paths";
 import { endPositions, firstPosition, isPositionList } from "./positions";
-import { isSingleFile, retainedSegments, segmentRel, segmentSize } from "./segments";
+import { isSingleFile, openSegment, retainedSegments, segmentSize } from "./segments";
 
 /** The sources a call reads, keyed by their cursor name. A ledger is a source. */
 export type ResumeSources = Readonly<Partial<Record<CursorSource, RecordSource>>>;
@@ -133,7 +133,7 @@ function readSegment(
   items: ResumeItem[],
 ): SegmentRead {
   const { seg, off, tail } = position;
-  const opened = openRecordFd(source.root, segmentRel(source.records, seg));
+  const opened = openSegment(source, seg);
   if (!opened.ok) {
     return opened.code === "not-found"
       ? { outcome: "absent" }
@@ -454,7 +454,7 @@ export function positionsAtEndChecked(sources: ResumeSources, vector: CursorSour
     if (source === undefined) continue;
     for (const position of vector[name] ?? []) {
       if (position.off === 0) continue;
-      const opened = openRecordFd(source.root, segmentRel(source.records, position.seg));
+      const opened = openSegment(source, position.seg);
       if (!opened.ok) return false;
       try {
         if (!offsetFits(opened.fd, opened.stats.size, position.off, position.tail)) return false;

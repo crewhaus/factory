@@ -19,15 +19,7 @@
  * built from the binding: no model text and no request body.
  */
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  lstatSync,
-  openSync,
-  readSync,
-  readdirSync,
-  realpathSync,
-} from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { type TrustOrigin, classifyBoundary } from "@crewhaus/boundary-classifier";
 import type {
@@ -57,6 +49,7 @@ import {
 } from "@crewhaus/tool-codehost/pulls";
 import { type GitRun, runGit } from "@crewhaus/tool-git/run";
 import { ensureDirContained } from "@crewhaus/tool-safety/fs";
+import { readRegularHead } from "@crewhaus/tool-safety/regular-file";
 import {
   type FoldedAttempt,
   type FoldedWorkItem,
@@ -260,6 +253,8 @@ export type EngineDeps = {
    * that is missing or cannot be read included, means the sandbox only.
    */
   readonly localChecks?: () => boolean | undefined;
+  /** The agent's tool this engine works for, named to a check on this computer; absent in Home. */
+  readonly agentTool?: string;
 };
 
 /** A binding a sync can take: the build's, or one a connection declares, its base optional. */
@@ -442,19 +437,7 @@ function worktreeAdmins(repoDir: string): string[] {
 
 /** A small file's text, never through a link; `undefined` when it is not one. */
 function readSmallFile(path: string, max = 4096): string | undefined {
-  try {
-    if (!lstatSync(path).isFile()) return undefined;
-    const fd = openSync(path, "r");
-    try {
-      const buf = Buffer.alloc(max);
-      const n = readSync(fd, buf, 0, max, 0);
-      return buf.subarray(0, n).toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return undefined;
-  }
+  return readRegularHead(path, max, { followLinks: false })?.text;
 }
 
 export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
@@ -1124,7 +1107,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   const runner = (): CheckRunner | undefined =>
     deps.checkRunner === null
       ? undefined
-      : (deps.checkRunner ?? checkRunnerFor(env, localChecks()));
+      : (deps.checkRunner ?? checkRunnerFor(env, localChecks(), deps.agentTool));
 
   function writeLogs(
     wi: string,

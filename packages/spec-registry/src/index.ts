@@ -25,11 +25,16 @@
  *   pinForTenant(tenantId, name, env, version)
  *   aliasForTenant(tenantId, name, env)
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import { withFileLock } from "@crewhaus/infra-utils";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
+import {
+  RECORD_MAX_BYTES,
+  readRegularText,
+  writeRegularFile,
+} from "@crewhaus/tool-safety/regular-file";
 
 export class SpecRegistryError extends CrewhausError {
   override readonly name = "SpecRegistryError";
@@ -135,12 +140,12 @@ export function createFileBackedRegistry(opts: FileBackedRegistryOptions): Regis
   function loadManifest(name: string): Manifest {
     const p = manifestPath(name);
     if (!existsSync(p)) return { versions: [], pins: {} };
-    return JSON.parse(readFileSync(p, "utf8")) as Manifest;
+    return JSON.parse(readRegularText(p, RECORD_MAX_BYTES)) as Manifest;
   }
   function saveManifest(name: string, m: Manifest): void {
     const p = manifestPath(name);
     mkdirSync(specDir(name), { recursive: true });
-    writeFileSync(p, JSON.stringify(m, null, 2), { mode: 0o600 });
+    writeRegularFile(p, JSON.stringify(m, null, 2), { mode: 0o600 });
   }
   /** Read, change and save one spec's manifest under its lock, so concurrent writers never lose each other's change. */
   async function updateManifest<T>(name: string, change: (m: Manifest) => T): Promise<T> {
@@ -162,7 +167,7 @@ export function createFileBackedRegistry(opts: FileBackedRegistryOptions): Regis
     async put(name, version, yaml): Promise<void> {
       mkdirSync(specDir(name), { recursive: true });
       const p = specVersionPath(name, version);
-      writeFileSync(p, yaml, { mode: 0o600 });
+      writeRegularFile(p, yaml, { mode: 0o600 });
       await updateManifest(name, (m) => {
         if (!m.versions.includes(version)) m.versions.push(version);
       });
@@ -194,7 +199,7 @@ export function createFileBackedRegistry(opts: FileBackedRegistryOptions): Regis
       if (!existsSync(p)) {
         throw new SpecRegistryError(`spec "${name}" version "${version}" not found at ${p}`);
       }
-      return readFileSync(p, "utf8");
+      return readRegularText(p, RECORD_MAX_BYTES);
     },
     async list(name): Promise<ReadonlyArray<string>> {
       const m = loadManifest(name);
@@ -250,16 +255,19 @@ export function createFileBackedRegistry(opts: FileBackedRegistryOptions): Regis
       mkdirSync(tenantDir(tenantId), { recursive: true });
       const path = tenantPinPath(tenantId, name);
       let overlay: Record<string, string> = {};
-      if (existsSync(path)) overlay = JSON.parse(readFileSync(path, "utf8"));
+      if (existsSync(path)) overlay = JSON.parse(readRegularText(path, RECORD_MAX_BYTES));
       overlay[environment] = version;
-      writeFileSync(path, JSON.stringify(overlay, null, 2), { mode: 0o600 });
+      writeRegularFile(path, JSON.stringify(overlay, null, 2), { mode: 0o600 });
     },
     async aliasForTenant(tenantId, name, environment): Promise<string | undefined> {
       ensureSafeTenant(tenantId);
       ensureSafeEnv(environment);
       const path = tenantPinPath(tenantId, name);
       if (existsSync(path)) {
-        const overlay = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
+        const overlay = JSON.parse(readRegularText(path, RECORD_MAX_BYTES)) as Record<
+          string,
+          string
+        >;
         if (overlay[environment]) return overlay[environment];
       }
       // Fall through to global pin.

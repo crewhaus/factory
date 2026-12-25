@@ -122,6 +122,9 @@ export const NO_ROOT_ANSWER = "This daemon cannot check who may decide; use `cre
 export const UNREADABLE_ANSWER =
   "This harness's list of who may approve cannot be read; rewrite it with `crewhaus access sync`.";
 
+/** What the clicker is told when the decision could not be made from here. */
+export const NOT_DECIDED_HERE = "This request could not be decided here; use `crewhaus approvals`.";
+
 /** Where a decision was made, by the door it came through. */
 export function whereDecided(via: string | undefined): string {
   if (via === "home") return "in Home";
@@ -399,11 +402,7 @@ export function createApprovalActions<
         }
       } catch (err) {
         report("decision", err);
-        answer(
-          adapter,
-          interaction,
-          "This request could not be decided here; use `crewhaus approvals`.",
-        );
+        answer(adapter, interaction, NOT_DECIDED_HERE);
         return OK();
       } finally {
         deciding.delete(id);
@@ -488,6 +487,10 @@ export function createApprovalActions<
         return;
       case "not-found":
         answer(adapter, interaction, "unknown approval");
+        return;
+      case "unavailable":
+        report("decision", new Error(outcome.reason ?? "it could not be written"));
+        answer(adapter, interaction, NOT_DECIDED_HERE);
         return;
     }
   }

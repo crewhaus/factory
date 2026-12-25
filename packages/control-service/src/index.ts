@@ -26,10 +26,12 @@ export {
 export {
   type MergeCeiling,
   type MergeItem,
+  type MergeRecords,
   activeMergeCeiling,
   createMergeAction,
   homeMergeEngine,
   mergeItemOf,
+  mergeRecordsOf,
   mergeRevisionOf,
   mergeViewOf,
   type WorkMergeFacts,

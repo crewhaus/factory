@@ -946,6 +946,35 @@ describe("a runs read model vouches for each run it has held from its first row"
     expect(executionPeopleOf(readOf(state))(execution)).toEqual([]);
   }, 20_000); // twenty thousand runs folded
 
+  test("a run past the limit lists none of the runs that are kept", () => {
+    // Each run with a mark and an execution of its own.
+    const person = people();
+    const rows = Array.from({ length: RUN_MODEL_MAX + 3_000 }, (_, i) => ({
+      id: mintRunId({ now: T0 + i * 10 }),
+      state: "succeeded",
+      at: AT,
+      execution: `run_${i.toString(16).padStart(16, "0")}`,
+      peopleProjection: person,
+    }));
+    const list = Object.keys;
+    let listed = 0;
+    Object.keys = (of: object) => {
+      const ids = list(of);
+      // The model's own maps, not a row's fields.
+      if (ids.length > 1_000) listed += ids.length;
+      return ids;
+    };
+    let state: ReturnType<typeof foldRecords>;
+    try {
+      state = foldRecords(rows);
+    } finally {
+      Object.keys = list;
+    }
+    expect(Object.keys(state.runs)).toEqual(rows.slice(-RUN_MODEL_MAX).map(({ id }) => id));
+    // Each of its few maps is listed once or twice for all of them.
+    expect(listed).toBeLessThan(10 * RUN_MODEL_MAX);
+  }, 60_000);
+
   test("a mark row for a run pushed out raises every execution it named", () => {
     const [named, other] = ["run_00000000000000d2", "run_00000000000000d3"];
     const first = mintRunId({ now: T0 });

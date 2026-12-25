@@ -382,7 +382,10 @@ function scanLog(
   needle: string,
   visit: (event: { readonly kind?: unknown; readonly payload?: unknown }) => void,
 ): { readonly unread: number; readonly truncated: boolean } {
-  const opened = openForReadFd(sessionRoot, rel, { followLeafSymlink: false });
+  const opened = openForReadFd(sessionRoot, rel, {
+    maxBytes: "in-parts",
+    followLeafSymlink: false,
+  });
   if (!opened.ok) {
     return { unread: opened.code === "not-found" ? 0 : 1, truncated: false };
   }
@@ -402,25 +405,28 @@ function scanLog(
   try {
     scanChunk ??= Buffer.alloc(LOG_CHUNK_BYTES);
     const chunk = scanChunk;
-    let carry = Buffer.alloc(0);
+    // The pieces of a line that runs over several chunks, joined once it has ended.
+    let pieces: Buffer[] = [];
     let position = 0;
     for (;;) {
       if (position >= TOUCHED_LOG_MAX_BYTES) return { unread, truncated: true };
       const got = readSync(opened.fd, chunk, 0, LOG_CHUNK_BYTES, position);
       if (got === 0) break;
       position += got;
-      let data = Buffer.concat([carry, chunk.subarray(0, got)]);
-      let at = data.indexOf(0x0a);
-      while (at >= 0) {
-        take(data.subarray(0, at).toString("utf8"));
-        data = data.subarray(at + 1);
-        at = data.indexOf(0x0a);
+      const data = chunk.subarray(0, got);
+      let from = 0;
+      for (let at = data.indexOf(0x0a); at >= 0; at = data.indexOf(0x0a, from)) {
+        const last = data.subarray(from, at);
+        take((pieces.length > 0 ? Buffer.concat([...pieces, last]) : last).toString("utf8"));
+        pieces = [];
+        from = at + 1;
       }
-      carry = Buffer.from(data);
+      // The next read goes into the same chunk, so what is kept of it is a copy.
+      if (from < got) pieces.push(Buffer.from(data.subarray(from)));
     }
     // A final line still being written is not a line yet; a whole one without its newline is.
-    if (carry.length > 0) {
-      const text = carry.toString("utf8");
+    if (pieces.length > 0) {
+      const text = Buffer.concat(pieces).toString("utf8");
       try {
         JSON.parse(text);
         take(text);
