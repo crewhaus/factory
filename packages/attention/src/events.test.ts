@@ -154,10 +154,16 @@ describe("attention.* events", () => {
     // Every event an act may be is driven here.
     expect(seen.sort()).toEqual([...ATTENTION_ACTION_EVENTS].sort());
     const all = JSON.stringify(events());
-    // Names as an event would carry them: a random id can spell "jane" or "sam".
-    const names = ['"jane"', "local:sam@laptop", "sam@"];
-    for (const text of [PLANT, "refund", "Bash", "laptop", m.operator, ...names]) {
+    for (const text of [PLANT, "refund", "Bash", "laptop", m.operator]) {
       expect(`${text}: ${all.includes(text)}`).toBe(`${text}: false`);
+    }
+    // A name as a word of its own, alone in a field or inside a longer text: a random id can
+    // hold its letters, but never apart.
+    for (const [name, word] of [
+      ["jane", /\bjane\b/],
+      ["sam", /\bsam\b/],
+    ] as const) {
+      expect(`${name}: ${word.test(all)}`).toBe(`${name}: false`);
     }
     for (const event of events()) {
       const envelope = {

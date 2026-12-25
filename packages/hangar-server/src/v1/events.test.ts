@@ -133,10 +133,14 @@ async function open(
   let ended = false;
   if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) {
     const body = await res.text();
+    // Not an empty stream: a test that reads frames from a refusal fails with its reason.
+    const noStream = (): never => {
+      throw new Error(`answered ${res.status}, not a stream: ${body}`);
+    };
     return {
       status: res.status,
-      frames: () => [],
-      until: async () => false,
+      frames: noStream,
+      until: async () => noStream(),
       ended: () => true,
       close: async () => undefined,
       body: () => JSON.parse(body) as Record<string, unknown>,

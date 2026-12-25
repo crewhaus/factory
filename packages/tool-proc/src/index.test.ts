@@ -2282,33 +2282,24 @@ describe("WaitForFile", () => {
   });
 
   /**
-   * The escape the up-front check cannot see. A symlink to a path that does
-   * not exist YET resolves to nothing, so containment is decided on its
-   * parent and the link is admitted — and then the tool polls it for as long
-   * as the deadline allows. Create the target outside meanwhile and, before
-   * the fix, the wait reported `satisfied` with the outside file's size:
-   * a working existence-and-size oracle for any path the workspace does not
-   * contain. Containment is therefore re-checked on every poll.
+   * A link whose target does not exist yet leads outside all the same: it is refused before the
+   * wait, and the answer is one fixed sentence, so it can't tell when the target appears or how
+   * large it is. The recheck on every poll is for a link made during the wait (the next test).
    */
   test("a DANGLING symlink whose target appears outside later is refused, not reported on", async () => {
     const target = join(outside, "appears-later.txt");
     expect(existsSync(target)).toBe(false);
     symlinkSync(target, join(tmp, "dangling"));
-    const appear = setTimeout(() => writeFileSync(target, "22-bytes-of-secrets!!!"), 100);
-    try {
-      const out = await call(waitForFile, {
-        path: "dangling",
-        timeoutMs: 2_000,
-        intervalMs: 20,
-      });
-      expect(typeof out).toBe("string");
-      expect(out).toContain("refused path");
-      // Neither what the outside file holds nor that it is there, with a size.
-      expect(out).not.toContain("22-bytes-of-secrets");
-      expect(out).not.toContain("satisfied");
-    } finally {
-      clearTimeout(appear);
-    }
+    const out = await waitForFileBetweenPolls(
+      { path: "dangling", timeoutMs: 2_000, intervalMs: 20 },
+      (sleep) => {
+        if (sleep === 1) writeFileSync(target, "22-bytes-of-secrets!!!");
+      },
+    );
+    // The whole answer: nothing the outside file holds, and no size of it.
+    expect(out).toBe(
+      '[WaitForFile error] refused path "dangling": a symlink on it leads outside the workspace root. Paths must stay inside the workspace root.',
+    );
   });
 
   test("a symlink swapped in mid-wait cannot escape either", async () => {

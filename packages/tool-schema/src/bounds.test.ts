@@ -395,15 +395,15 @@ describe("enum candidates and patternProperties tests cost what they do", () => 
       },
     });
     const small = wide(200);
-    const budget = { used: 0, limit: 10_000_000 };
-    expect(validateValue(small.value, small.schema, { budget }).valid).toBe(true);
-    expect(budget.used).toBeGreaterThanOrEqual(200 * 200);
     const big = wide(8_000);
+    const budget = { used: 0, limit: 10_000_000 };
     // A match that took as long as the engine's give-up is undetermined too, and on a busy
     // computer one of millions can. With the clock still, the budget alone decides.
     const clock = spyOn(performance, "now").mockReturnValue(0);
     let out: ReturnType<typeof validateValue>;
     try {
+      expect(validateValue(small.value, small.schema, { budget }).valid).toBe(true);
+      expect(budget.used).toBeGreaterThanOrEqual(200 * 200);
       out = validateValue(big.value, big.schema);
     } finally {
       clock.mockRestore();

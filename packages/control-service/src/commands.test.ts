@@ -17,6 +17,7 @@ import { isCredentialKey } from "@crewhaus/spec-patch";
 import { IDEMPOTENCY_TTL_MS } from "./idempotency";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import {
+  HOST,
   IDENTITY,
   NOW,
   deferred,
@@ -336,6 +337,7 @@ describe("idempotency", () => {
 
 describe("what a receipt holds", () => {
   const CANARY = "canary-7f3a1c";
+  const RETRY = "idem-canary-5d2e9b";
 
   test("no argument, input or secret reaches the ledger or its claims", async () => {
     const { service, harness } = rig();
@@ -348,7 +350,7 @@ describe("what a receipt holds", () => {
         via: "home",
         body: { key: "API", value: secret, note: CANARY },
         secretFields: ["value"],
-        idempotency: "k-1",
+        idempotency: RETRY,
       },
       async () => ({ settle: { state: "succeeded" }, value: undefined }),
     );
@@ -356,15 +358,17 @@ describe("what a receipt holds", () => {
       ([path]) => !path.endsWith("digest.key"),
     );
     expect(bytes.length).toBeGreaterThanOrEqual(3);
-    // The person as an actor would carry them: an id or this computer's name can spell "sam".
-    const actor = localActorOf(IDENTITY);
-    expect(actor).toContain("sam@");
-    for (const [, text] of bytes) {
+    // The person's name as a word of its own, alone in a field or inside a longer text: an id
+    // can hold its letters, but never apart. This computer's name, which a receipt does hold,
+    // may be the same word, so it is taken out first.
+    const person = /\bsam\b/;
+    expect(localActorOf(IDENTITY)).toMatch(person);
+    for (const [, raw] of bytes) {
+      const text = raw.replaceAll(`"host":${JSON.stringify(HOST)}`, "");
       expect(text).not.toContain(CANARY);
       expect(text).not.toContain(secret);
-      expect(text).not.toContain("k-1");
-      expect(text).not.toContain(actor);
-      expect(text).not.toContain("sam@");
+      expect(text).not.toContain(RETRY);
+      expect(text).not.toMatch(person);
     }
   });
 
