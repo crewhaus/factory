@@ -2303,7 +2303,9 @@ describe("WaitForFile", () => {
       });
       expect(typeof out).toBe("string");
       expect(out).toContain("refused path");
-      expect(out).not.toContain("22");
+      // Neither what the outside file holds nor that it is there, with a size.
+      expect(out).not.toContain("22-bytes-of-secrets");
+      expect(out).not.toContain("satisfied");
     } finally {
       clearTimeout(appear);
     }
