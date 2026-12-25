@@ -110,6 +110,100 @@ describe("openSettingsStore", () => {
   });
 });
 
+describe("a webhook URL the file holds that Home does not accept", () => {
+  const LOCAL = "http://192.168.1.20/hook";
+  const stored = (dir: string) =>
+    JSON.parse(readFileSync(join(dir, SETTINGS_FILENAME), "utf8")) as {
+      notifications: Record<string, unknown>;
+    };
+  const holding = (dir: string, webhookUrl: unknown): void =>
+    writeFileSync(
+      join(dir, SETTINGS_FILENAME),
+      JSON.stringify({ version: 1, notifications: { webhookUrl } }),
+    );
+  const within = (run: (dir: string) => void): void => {
+    const dir = root();
+    try {
+      run(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test("stays in the file through other writes and a restart, and is never answered", () =>
+    within((dir) => {
+      holding(dir, LOCAL);
+      const warnings: string[] = [];
+      const store = openSettingsStore(dir, { onWarn: (m) => warnings.push(m) });
+      const shown = store.get().notifications;
+      expect(shown.webhookUrl).toBeNull();
+      expect(shown.webhookProblem).toContain("not this computer or its network");
+      store.get();
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("kept but not used");
+
+      const updated = store.update({ readOnly: true });
+      const muted = store.update({ notifications: { mutedGroups: ["ops"] } });
+      for (const settings of [updated, muted, store.get()]) {
+        expect(settings.notifications.webhookProblem).toBe(shown.webhookProblem as string);
+        expect(JSON.stringify(settings)).not.toContain("192.168.1.20");
+      }
+      expect(stored(dir).notifications).toMatchObject({ webhookUrl: LOCAL, mutedGroups: ["ops"] });
+
+      const reopened = openSettingsStore(dir);
+      expect(reopened.get().notifications.webhookProblem).toBe(shown.webhookProblem as string);
+      reopened.update({ readOnly: false });
+      expect(stored(dir).notifications["webhookUrl"]).toBe(LOCAL);
+      expect(stored(dir).notifications).not.toHaveProperty("webhookProblem");
+    }));
+
+  test("a write that names webhookUrl replaces it: null, or another URL", () => {
+    for (const [given, kept] of [
+      [null, null],
+      ["https://hooks.example.test/x", "https://hooks.example.test/x"],
+    ] as const) {
+      within((dir) => {
+        holding(dir, LOCAL);
+        const store = openSettingsStore(dir);
+        const after = store.update({ notifications: { webhookUrl: given } }).notifications;
+        expect(after.webhookUrl).toBe(kept);
+        expect(after).not.toHaveProperty("webhookProblem");
+        // A later write does not bring the replaced one back.
+        store.update({ readOnly: true });
+        expect(stored(dir).notifications["webhookUrl"]).toBe(kept);
+      });
+    }
+  });
+
+  test("a write that is refused keeps it, and no reason or warning quotes it", () =>
+    within((dir) => {
+      const parts = ["hookuser", "hookpass"];
+      const withUser = `https://${parts.join(":")}@hooks.example.test/in`;
+      for (const held of [
+        withUser,
+        `ftp://${parts.join(":")}@files.example.test`,
+        parts.join(":"),
+      ]) {
+        holding(dir, held);
+        const said: string[] = [];
+        const store = openSettingsStore(dir, { onWarn: (m) => said.push(m) });
+        said.push(store.get().notifications.webhookProblem ?? "");
+        try {
+          store.update({ notifications: { webhookUrl: `https://${parts.join(":")}@10.0.0.1/` } });
+          said.push("not refused");
+        } catch (err) {
+          said.push((err as Error).message);
+        }
+        expect(said).toHaveLength(3);
+        expect(said).not.toContain("not refused");
+        expect(said).not.toContain("");
+        for (const part of parts) expect(said.join("\n")).not.toContain(part);
+        store.update({ readOnly: true });
+        expect(stored(dir).notifications["webhookUrl"]).toBe(held);
+      }
+    }));
+});
+
 describe("normalizeWebhookUrl", () => {
   test("accepts http(s), clears on empty, and refuses schemes and embedded credentials", () => {
     expect(normalizeWebhookUrl("https://hooks.example.test/x").url).toBe(

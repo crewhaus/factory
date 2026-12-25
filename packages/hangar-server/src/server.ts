@@ -263,7 +263,7 @@ import {
   wikiArticle,
   wikiView,
 } from "./memory";
-import { createHomeNotifications, mineOf } from "./notification-ports";
+import { createHomeNotifications, holdsWebhook, mineOf } from "./notification-ports";
 import { type HarnessSignal, type NotificationSinks, sendersFromSinks } from "./notifications";
 import { type OmniIndex, createOmniIndex, harnessOwnerLookup, searchHome } from "./omnibox";
 import {
@@ -1682,7 +1682,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       mutedGroups: current.mutedGroups,
       /** Only whoever manages Home's settings sees where the webhook posts. */
       webhookUrl: manages ? current.webhookUrl : null,
-      webhookSet: current.webhookUrl !== null,
+      webhookSet: holdsWebhook(current),
       /** Where a notice can reach this caller now, and why not. */
       sinkAvailability: notifications.sinkRows(person),
       /** What reached the caller in the last minute, newest first: the toast list. */

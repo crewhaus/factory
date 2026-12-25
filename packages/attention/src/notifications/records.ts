@@ -125,6 +125,11 @@ export type HomeNotifications = {
   readonly quietHours: QuietHours;
   readonly mutedGroups: readonly string[];
   readonly webhookUrl: string | null;
+  /**
+   * Why the webhook URL Home's settings file holds is not used, as a sentence that never
+   * quotes it. `webhookUrl` is then null, so nothing is sent there.
+   */
+  readonly webhookProblem?: string;
   readonly smtp?: SmtpSettings | null;
 };
 

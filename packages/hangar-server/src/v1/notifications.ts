@@ -34,6 +34,7 @@ import {
   OS_OWNER_ONLY,
   SMTP_PASSWORD_SECRET,
   WEBHOOK_SIGNING_SECRET,
+  holdsWebhook,
   lastDay,
   mineOf,
   signingSecretProblem,
@@ -272,10 +273,11 @@ export function settingsView(
     quietHours: current.quietHours,
     mutedGroups: current.mutedGroups,
     webhookUrl: managesSettings ? current.webhookUrl : null,
-    webhookSet: current.webhookUrl !== null,
+    webhookSet: holdsWebhook(current),
     webhookSigned: signing.state === "set",
-    /** Why nothing is posted while a signing secret cannot be read. */
-    webhookProblem: signing.state === "unreadable" ? signing.reason : null,
+    /** Why nothing is posted: the URL is one Home does not use, or its secret cannot be read. */
+    webhookProblem:
+      current.webhookProblem ?? (signing.state === "unreadable" ? signing.reason : null),
     smtp: managesSettings ? smtp : null,
     smtpSet: smtp !== null,
     smtpLogin: login.state === "set",

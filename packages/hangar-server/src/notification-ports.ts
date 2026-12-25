@@ -393,7 +393,7 @@ export type HomeNotificationsService = {
   mineProblem(person: NotifiedPerson, raw: unknown): string | undefined;
   /**
    * Write a person's own preferences: the fields given replace, `null` clears. An
-   * `emailCode` confirms their address; a wrong one is refused, and counted.
+   * `emailCode` confirms their address; a wrong one refuses the whole write, and is counted.
    */
   writeMine(
     person: NotifiedPerson,
@@ -437,6 +437,11 @@ export type HomeNotificationsService = {
    */
   stopSending(): Promise<void>;
 };
+
+/** Whether Home holds a webhook URL, one it does not use included. Pure. */
+export function holdsWebhook(current: HomeNotifications): boolean {
+  return current.webhookUrl !== null || current.webhookProblem !== undefined;
+}
 
 const ALWAYS_SHOWN = new Set(["assigned", "escalated", "urgent", "digest", "test"]);
 
@@ -822,20 +827,26 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
             available: false,
             reason: "this manager was built with no webhook sink",
           }
-        : current.webhookUrl === null
-          ? { sink: "webhook", available: false, reason: "no webhook URL is configured" }
-          : signing.state === "unreadable"
-            ? { sink: "webhook", available: false, reason: signing.reason }
-            : {
-                sink: "webhook",
-                available: true,
-                reason: null,
-                ...(signing.state === "set"
-                  ? {}
-                  : {
-                      note: "unsigned: set a signing secret so a receiver can check each request",
-                    }),
-              };
+        : current.webhookProblem !== undefined
+          ? {
+              sink: "webhook",
+              available: false,
+              reason: `Home keeps a webhook URL it does not use: ${current.webhookProblem}`,
+            }
+          : current.webhookUrl === null
+            ? { sink: "webhook", available: false, reason: "no webhook URL is configured" }
+            : signing.state === "unreadable"
+              ? { sink: "webhook", available: false, reason: signing.reason }
+              : {
+                  sink: "webhook",
+                  available: true,
+                  reason: null,
+                  ...(signing.state === "set"
+                    ? {}
+                    : {
+                        note: "unsigned: set a signing secret so a receiver can check each request",
+                      }),
+                };
     const email: SinkRow =
       deps.senders.email === undefined
         ? { sink: "email", available: false, reason: "this manager was built with no mail sender" }
@@ -1023,13 +1034,16 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     if (!keptFor(person)) return { ok: false, reason: NOT_A_PERSON, status: 403 };
     const now = deps.now();
     const { emailCode, ...fields } = raw;
-    let next = patchedRecord(recordOf(person), fields as Parameters<typeof patchedRecord>[1], now);
+    const stored = recordOf(person);
+    let next = patchedRecord(stored, fields as Parameters<typeof patchedRecord>[1], now);
     if (typeof emailCode === "string") {
       const confirmed = confirmEmail(next, person.member, emailCode, now);
       if (!confirmed.ok) {
-        // A wrong code is counted, so guessing ends; the rest of the write is not kept.
-        if (confirmed.record !== undefined) {
-          writeMemberRecord(deps.hangarRoot, person.member, confirmed.record);
+        // A wrong code is counted on the record as it is stored, so guessing ends; nothing of
+        // this write is kept beside the count.
+        const counted = confirmed.record?.emailCheck;
+        if (stored !== undefined && counted !== undefined) {
+          writeMemberRecord(deps.hangarRoot, person.member, { ...stored, emailCheck: counted });
         }
         return { ok: false, reason: confirmed.reason, status: 400 };
       }

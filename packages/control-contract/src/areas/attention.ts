@@ -961,7 +961,10 @@ export type NotificationSettings = {
   readonly webhookUrl: string | null;
   readonly webhookSet: boolean;
   readonly webhookSigned: boolean;
-  /** Why Home's webhook posts nothing while its signing secret cannot be read, or null. */
+  /**
+   * Why Home's webhook posts nothing, or null: Home keeps its URL but does not use it, or its
+   * signing secret cannot be read. Never the URL.
+   */
   readonly webhookProblem: string | null;
   readonly smtp: NotificationSmtp | null;
   readonly smtpSet: boolean;
