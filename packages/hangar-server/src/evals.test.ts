@@ -368,6 +368,7 @@ criteria:
   }
   const criteriaOf = (dir: string) =>
     evalSampleView(dir, RUN, "s1", { mayEditCriteria: true })?.criteria;
+  const NOT_TOLD = "so Home can't say which criterion each one measured.";
   /** No binding, nothing to change, and a reason that names no path and quotes no parser. */
   const untold = (state: string, note: string) => ({ state, note, mayEdit: false, bindings: [] });
 
@@ -392,23 +393,26 @@ criteria:
     const dir = await graded();
     writeFileSync(checksFile(dir), CHECKS.replace("    mode: observe\n", ""));
     expect(criteriaOf(dir)).toEqual(
-      untold("changed", "The checks changed since this run, so its criteria can't be told."),
+      untold(
+        "changed",
+        `The checks changed since this run, ${NOT_TOLD} Run the checks again to see.`,
+      ),
     );
   }, 20_000); // loads the whole eval runner
 
-  test("is not told for a run that recorded no checks", async () => {
+  test("is not told for a run that did not record which checks it used", async () => {
     const dir = await graded({ recorded: false });
     expect(criteriaOf(dir)).toEqual(
-      untold("unrecorded", "This run recorded no checks, so its criteria can't be told."),
+      untold(
+        "unrecorded",
+        `This run didn't record which version of the checks it used, ${NOT_TOLD}`,
+      ),
     );
   }, 20_000); // loads the whole eval runner
 
   test("is not told when the checks can't be read: gone, not parsing, or no regular file", async () => {
     const dir = await graded();
-    const unreadable = untold(
-      "unreadable",
-      "Couldn't read the checks, so this run's criteria can't be told.",
-    );
+    const unreadable = untold("unreadable", `Couldn't read the checks, ${NOT_TOLD}`);
     writeFileSync(checksFile(dir), "graders: [");
     expect(criteriaOf(dir)).toEqual(unreadable);
     rmSync(checksFile(dir));
@@ -425,7 +429,7 @@ criteria:
     const dir = await graded();
     writeFileSync(join(evalsDirOf(dir), RUN, "results.json"), "{ torn");
     expect(criteriaOf(dir)).toEqual(
-      untold("unreadable", "Couldn't read this run's results, so its criteria can't be told."),
+      untold("unreadable", `Couldn't read this run's results, ${NOT_TOLD}`),
     );
   }, 20_000); // loads the whole eval runner
 });

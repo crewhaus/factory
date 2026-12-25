@@ -87,9 +87,15 @@ export const PLANTED_CRITERIA = {
   protected: "keeps-format",
 } as const;
 
+/**
+ * One long word, as a person's own text may hold: it has to wrap at any width. No hyphen or
+ * slash in it, which would offer a place to break, and no run the masker takes for a secret.
+ */
+const LONG_WORD = "max_rows_per_export_in_the_current_release_and_every_one_after_it";
+
 /** The planted criteria's titles, as every screen that names a criterion shows them. */
 export const PLANTED_TITLES = {
-  enforced: "Answers match the expected answer",
+  enforced: `Answers match ${LONG_WORD}`,
   observing: "Answers cite a source",
   protected: "Answers are plain text",
 } as const satisfies Readonly<Record<keyof typeof PLANTED_CRITERIA, string>>;
@@ -98,7 +104,7 @@ export const PLANTED_TITLES = {
 export const PLANTED_OBSERVING_CASES = 2;
 
 /** The failing case's rationale, on its grade and on its overall grade. */
-export const PLANTED_FAILURE_RATIONALE = "expected 10000 rows, answered 1000 rows";
+export const PLANTED_FAILURE_RATIONALE = `expected 10000 rows by ${LONG_WORD}, answered 1000 rows`;
 
 /**
  * What the Quality header reads for the planted harness, in the fixed copy of

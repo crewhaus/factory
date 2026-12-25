@@ -5,8 +5,16 @@
  * Home cannot show to be interrupted is left alone, and an agent's recorded baseline
  * move gets its receipt on a harness with no change records.
  */
-import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { withMutatingLease } from "@crewhaus/control-records";
@@ -30,11 +38,13 @@ import {
 } from "../../../quality-service/src/test-helpers";
 import { createSchedulerHost } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
+import { readCompiledWith } from "./compiler";
 import {
   QUALITY_CHANGES_SWEEP,
   QUALITY_FILES,
   QUALITY_PROJECTION,
   type QualityReader,
+  fleetSummaryOf,
   qualityOverviewOf,
 } from "./quality";
 
@@ -285,8 +295,94 @@ describe("the work a quality read does", () => {
       const built = refresh(older);
       expect(built.summary?.proof).toBe("unwired");
       expect(refresh(built)).toBe(built);
+      // Its entry file alone gone, there is no build again.
+      rmSync(join(dir, at, "daemon.ts"));
+      const gone = refresh(built);
+      expect(gone.summary?.proof).toBe("unknown");
+      expect(refresh(gone)).toBe(gone);
     },
   );
+
+  test("a file saved while a summary is being read counts as moved the next time", async () => {
+    const dir = await harness({ cases: 9 });
+    const { lineage, ids } = await watched(dir);
+    laterRun(dir, lineage, ids, 8);
+    const index = join(dir, ".crewhaus", "evals", "index.jsonl");
+    const read = QUALITY_FILES.tail;
+    const tail = spyOn(QUALITY_FILES, "tail").mockImplementation((path, max) => {
+      const answer = read(path, max);
+      if (path === index) appendFileSync(index, "\n");
+      return answer;
+    });
+    let first: ReturnType<NonNullable<typeof QUALITY_PROJECTION.refresh>>;
+    try {
+      first = QUALITY_PROJECTION.refresh?.(QUALITY_PROJECTION.empty(), dir, NOW) as typeof first;
+      expect(tail).toHaveBeenCalledTimes(1);
+    } finally {
+      tail.mockRestore();
+    }
+    const next = QUALITY_PROJECTION.refresh?.(first, dir, NOW);
+    expect(next).not.toBe(first);
+    expect(QUALITY_PROJECTION.refresh?.(next as typeof first, dir, NOW)).toBe(next as typeof first);
+  });
+
+  test("a build that a link leads out of the harness to is none, in the row and the header alike", async () => {
+    const outside = join(await harness(), "elsewhere");
+    mkdirSync(outside);
+    const manifest = join(outside, "package.json");
+    const built = JSON.stringify({
+      name: "crewhaus-compiled-bundle",
+      crewhaus: { specHash: "h", compiledWith: "0.9.0" },
+    });
+    writeFileSync(manifest, built);
+    writeFileSync(join(outside, "agent.ts"), "// stand-in\n");
+    const proofs = async (link: (dist: string) => void) => {
+      const dir = await harness();
+      writeFileSync(join(dir, "crewhaus.yaml"), `${SPEC}provability:\n  level: cited\n`);
+      link(join(dir, "dist"));
+      const entry = { id: "h", dir, target: "cli", specName: "shop", missingSince: null } as never;
+      return {
+        dir,
+        said: [
+          fleetSummaryOf(dir, NOW).proof,
+          (await qualityOverviewOf(entry, dir, NOW)).proof.state,
+          readCompiledWith(entry),
+        ],
+      };
+    };
+    const own = (dist: string, names: readonly string[]) => {
+      mkdirSync(dist);
+      for (const name of names) {
+        writeFileSync(join(dist, name), name === "package.json" ? built : "// stand-in\n");
+      }
+    };
+    expect((await proofs((dist) => own(dist, ["package.json", "agent.ts"]))).said).toEqual([
+      "measured",
+      "measured",
+      "0.9.0",
+    ]);
+    const none = ["unknown", "unknown", undefined];
+    const linked = await proofs((dist) => symlinkSync(outside, dist, "junction"));
+    expect(linked.said).toEqual(none);
+    // Nor does the card's stamp follow what is out there.
+    const first = QUALITY_PROJECTION.refresh?.(QUALITY_PROJECTION.empty(), linked.dir, NOW);
+    if (first === undefined) throw new Error("no refresh");
+    writeFileSync(manifest, `${built}\n`);
+    expect(QUALITY_PROJECTION.refresh?.(first, linked.dir, NOW)).toBe(first);
+    if (process.platform !== "win32") {
+      // One file of the build a link out, whichever it is.
+      for (const [kept, away] of [
+        ["agent.ts", "package.json"],
+        ["package.json", "agent.ts"],
+      ] as const) {
+        const { said } = await proofs((dist) => {
+          own(dist, [kept]);
+          symlinkSync(join(outside, away), join(dist, away));
+        });
+        expect(said).toEqual(none);
+      }
+    }
+  });
 
   test("a kept state with no shape, or one another release of Home built, is rebuilt", async () => {
     const dir = await harness();

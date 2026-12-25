@@ -129,18 +129,22 @@ describe("the Quality rows of the states sweep", () => {
 });
 
 describe("the toured screens", () => {
-  test("are the toured templates and the eval run's proof, which waits for its claims", () => {
-    const screens = touredScreens(harness);
-    expect(screens.slice(0, -1).map((s) => [s.name, s.route])).toEqual(
+  const planted = { newerRun: "run_00000000000000a1", failingCase: "case-1" };
+  test("are the toured templates, the eval run's proof and a failing case, each waiting for its content", () => {
+    const screens = touredScreens({ harness, planted });
+    expect(screens.slice(0, -2).map((s) => [s.name, s.route])).toEqual(
       TOURED_TEMPLATES.map((template) => [template, routeFor(template, harness)]),
     );
-    expect(screens.at(-1)).toMatchObject({
-      route: `#/h/${harness.id}/quality/proof/${EVAL_RUN}`,
-      ready: "ol.proof-claims > li",
-    });
+    expect(screens.slice(-2)).toMatchObject([
+      { route: `#/h/${harness.id}/quality/proof/${EVAL_RUN}`, ready: "ol.proof-claims > li" },
+      {
+        route: `#/h/${harness.id}/quality/results/${planted.newerRun}/case-1`,
+        ready: '.check-list a[href*="?criterion="]',
+      },
+    ]);
   });
 
   test("a harness with no eval run is refused, never toured without its proof", () => {
-    expect(() => touredScreens(base)).toThrow("eval run");
+    expect(() => touredScreens({ harness: base, planted })).toThrow("eval run");
   });
 });

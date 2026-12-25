@@ -227,6 +227,9 @@ function gradedBy(grades: unknown): readonly string[] {
   ];
 }
 
+/** How each reason no criterion can be told ends. */
+const NOT_TOLD = "so Home can't say which criterion each one measured.";
+
 /** {@link SampleCriteria} for one sample, from its run's parsed results and its grades. */
 function sampleCriteriaOf(
   harnessDir: string,
@@ -241,19 +244,25 @@ function sampleCriteriaOf(
     bindings: [],
   });
   if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
-    return none("unreadable", "Couldn't read this run's results, so its criteria can't be told.");
+    return none("unreadable", `Couldn't read this run's results, ${NOT_TOLD}`);
   }
   const recorded = textField(plainField(summary, "config"), "gradersHash");
   if (recorded === undefined) {
-    return none("unrecorded", "This run recorded no checks, so its criteria can't be told.");
+    return none(
+      "unrecorded",
+      `This run didn't record which version of the checks it used, ${NOT_TOLD}`,
+    );
   }
   const checks = readGradersText(harnessDir);
   const config = checks.state === "present" ? parseGraders(checks.value) : undefined;
   if (config === undefined) {
-    return none("unreadable", "Couldn't read the checks, so this run's criteria can't be told.");
+    return none("unreadable", `Couldn't read the checks, ${NOT_TOLD}`);
   }
   if (gradersConfigHash(config) !== recorded) {
-    return none("changed", "The checks changed since this run, so its criteria can't be told.");
+    return none(
+      "changed",
+      `The checks changed since this run, ${NOT_TOLD} Run the checks again to see.`,
+    );
   }
   const bound = criterionByGrader(config);
   return {

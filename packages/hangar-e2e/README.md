@@ -60,14 +60,14 @@ states — every dialog, the command menu, the header's lists, a section's sub-v
 an inbox verdict to confirm, a filtered digest, every memory and Thredz panel, each Readability choice,
 and every Quality view empty, populated and refused —
 with the same verdict, into its own artifact (`axe-states-report.json`). `keyboard-tour` drives the
-toured screens (`touredScreens`: `TOURED_TEMPLATES`, and a run's proof evidence) and the shell by
+toured screens (`touredScreens`: `TOURED_TEMPLATES`, a run's proof evidence and a failing case) and the shell by
 keyboard alone (including a badge update while
 a header list is open, and the buttons inside the lists), and `a11y-floor` checks reflow at
 320 px, text spacing, the accessibility tree of the shell and reduced motion.
 
 A journey that works by keyboard alone goes through `src/journeys/by-keyboard.ts`: Tab to a control, see
-its focus, press its key. `quality-find-problem` and `quality-observe-enforce` do, and a unit test keeps
-clicks, fills and `focus()` out of them.
+its focus, press its key. `quality-find-problem` and `quality-observe-enforce` do. Each asks for `keysOnly`,
+and the page then reports any step no key makes, whichever call made it, which fails the journey.
 
 **How a new route joins the gate:** it already has. A screen is a row in the router's tables
 (`destinations.js` or `sections/*.js` in hangar-ui), so its template is in `ROUTE_TEMPLATES` the day it

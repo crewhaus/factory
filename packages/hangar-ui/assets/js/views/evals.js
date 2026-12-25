@@ -400,8 +400,10 @@ function criterionLine(ctx, grade, criteria) {
   const bound = bindings.find((b) => b?.grader === grade.name);
   if (bound === undefined) return el("div", { class: "muted reason", text: "No criterion yet." });
   const title = String(bound.title ?? bound.id);
-  const words = criteria.mayEdit === true ? "Change this criterion" : "See this criterion";
-  const query = `?criterion=${encodeURIComponent(String(bound.id))}`;
+  const mayEdit = criteria.mayEdit === true;
+  const words = mayEdit ? "Change this criterion" : "See this criterion";
+  // To change it, the editor; to see it, its own row in the list.
+  const query = `?criterion=${encodeURIComponent(String(bound.id))}${mayEdit ? "" : "&view=1"}`;
   return el("div", { class: "reason" }, [
     `Measures: ${title} `,
     el("a", {
@@ -462,7 +464,7 @@ export function drawSample(root, ctx, runId, sampleId, data) {
     verdict !== null && Object.hasOwn(GRADES_DO_NOT_COUNT, verdict)
       ? GRADES_DO_NOT_COUNT[verdict]
       : null;
-  const gradeCard = el("div", { class: "card" }, [
+  const gradeCard = el("div", { class: "card case-grades" }, [
     el("h3", { class: "card-title" }, [
       el("span", { text: "Grades" }),
       verdict === null ? null : verdictDot(verdict),

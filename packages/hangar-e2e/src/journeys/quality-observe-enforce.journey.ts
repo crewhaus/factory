@@ -13,7 +13,7 @@ import type { Page } from "playwright";
 import { routeFor } from "../console-routes";
 import { settle } from "../settle";
 import { freshVisit, waitFor } from "./a11y-states";
-import { focusSeen, pickByTyping, pressEnterOn, tabTo } from "./by-keyboard";
+import { focusSeen, keysOnly, pickByTyping, pressEnterOn, tabTo } from "./by-keyboard";
 import type { Journey } from "./journey";
 import {
   PLANTED_CRITERIA,
@@ -24,7 +24,8 @@ import {
 } from "./planted-evals";
 
 const WOULD_HAVE_FAILED = "Recorded, not enforced. Would have failed.";
-const CHECKS_CHANGED = "The checks changed since this run, so its criteria can't be told.";
+const CHECKS_CHANGED =
+  "The checks changed since this run, so Home can't say which criterion each one measured. Run the checks again to see.";
 
 /** A run page's cases: its Samples table, not the lab's tables drawn below it. */
 const SAMPLE_ROWS = '[role="region"][aria-label="Samples"] table tbody tr';
@@ -70,6 +71,7 @@ export const qualityObserveEnforce: Journey = {
     const planted = await plantQuality(harness, { seed });
     const session = await scope.session(scope.home(fleet));
     const { page } = session;
+    const keys = await keysOnly(page);
     const out: string[] = [];
     const id = PLANTED_CRITERIA.observing;
     const criteria = routeFor("#/h/:id/quality/criteria", harness);
@@ -174,6 +176,7 @@ export const qualityObserveEnforce: Journey = {
     const saved = config.criteria?.find((c) => c.id === id);
     if (saved === undefined) out.push(`the checks file lost ${id}`);
 
+    await keys.assertKeysOnly();
     session.assertClean();
     if (out.length > 0) throw new Error(`quality, observe to enforce:\n  ${out.join("\n  ")}`);
   },

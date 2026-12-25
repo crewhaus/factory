@@ -14,6 +14,7 @@ import type {
   QualityTrends,
   RunList,
 } from "@crewhaus/control-contract";
+import { sampleArtifactDirName } from "@crewhaus/eval-runner";
 import type { Page, Route } from "playwright";
 import { type FakeThredz, fakeThredz } from "service-fakes";
 import { TOURED_TEMPLATES } from "../a11y/gate";
@@ -24,7 +25,7 @@ import type { InspectSeed } from "../seed/inspect";
 import type { ExpectedStatus, Session } from "../session";
 import { settle } from "../settle";
 import type { JourneyScope } from "./journey";
-import { plantQuality } from "./planted-evals";
+import { type PlantedQuality, plantQuality } from "./planted-evals";
 
 /** Every list a Thredz panel reads, answered empty, so each panel renders. */
 const THREDZ_PANEL_ROUTES = {
@@ -51,6 +52,7 @@ export type A11yFleet = {
   readonly home: Home;
   readonly harness: SeededHarness;
   readonly thredz: FakeThredz;
+  readonly planted: PlantedQuality;
   /** The statuses the mocks below answer, for `openSession`. */
   readonly expectedStatuses: readonly ExpectedStatus[];
 };
@@ -83,7 +85,7 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
   if (harness === undefined) throw new Error("the accessibility fleet has no harness");
   // Criteria, runs with a break between them, and a proof bundle, so the Quality views
   // draw everything they can.
-  await plantQuality(harness, {
+  const planted = await plantQuality(harness, {
     seed,
     ...(harness.inspect !== undefined ? { proof: { sessionId: harness.inspect.evalSession } } : {}),
   });
@@ -105,6 +107,7 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     home,
     harness,
     thredz,
+    planted,
     expectedStatuses: fleetExpectedStatuses(harness.id),
   };
 }
@@ -133,12 +136,15 @@ export type TouredScreen = {
 };
 
 /**
- * Every toured screen for one harness: the toured templates, and the seeded eval run's
- * proof evidence, whose template alone is only the list of runs to choose from.
+ * Every toured screen for one harness: the toured templates, and two pages whose template
+ * alone is only the list to choose from: the seeded eval run's proof evidence, and the
+ * planted run's failing case with the criterion behind it.
  */
-export function touredScreens(
-  harness: RouteHarness & { readonly inspect?: InspectSeed },
-): readonly TouredScreen[] {
+export function touredScreens(world: {
+  readonly harness: RouteHarness & { readonly inspect?: InspectSeed };
+  readonly planted: Pick<PlantedQuality, "newerRun" | "failingCase">;
+}): readonly TouredScreen[] {
+  const { harness, planted } = world;
   const run = harness.inspect?.eval;
   if (run === undefined) throw new Error("the toured screens need a harness with an eval run");
   return [
@@ -147,6 +153,11 @@ export function touredScreens(
       name: "#/h/:id/quality/proof with a run's claims",
       route: `${routeFor("#/h/:id/quality/proof", harness)}/${run}`,
       ready: "ol.proof-claims > li",
+    },
+    {
+      name: "#/h/:id/quality/results with a failing case",
+      route: `${routeFor("#/h/:id/quality/results", harness)}/${planted.newerRun}/${sampleArtifactDirName(planted.failingCase)}`,
+      ready: '.check-list a[href*="?criterion="]',
     },
   ];
 }

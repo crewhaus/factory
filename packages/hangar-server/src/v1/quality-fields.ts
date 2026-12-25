@@ -226,27 +226,38 @@ export function holdoutUseOf(line: unknown, version: string): QualityHoldoutUse 
   };
 }
 
+/** What an observing criterion measured in a run, and would have failed had it been enforced. */
+export type ObservedCounts = { readonly graded: number; readonly wouldFail: number };
+
 /**
- * How many cases of a run an observing criterion measured, and how many of them it would
- * have failed had it been enforced, from the run's parsed results; `undefined` when they
- * hold no cases to read. A case counts once, whichever of the criterion's graders recorded
- * it, and only the counts leave here. A canary is a planted case with no right answer, so
- * it never counts. A grade that abstained is measured, and never a failure: enforced, it
- * asks for a person.
+ * For each criterion that `criterionOf` names (a grader's name to its criterion's id), how
+ * many cases of a run it measured and how many it would have failed had it been enforced;
+ * `undefined` when the parsed results hold no cases to read. The cases are walked once,
+ * however many criteria ask. A case counts once for a criterion, whichever of its graders
+ * recorded it, and only the counts leave here.
+ *
+ * Left out, as on the case's own page: a case that errored, which was graded on no real
+ * answer, and a canary, a planted case with no right answer. A grade that abstained is
+ * measured, and never a failure: enforced, it asks for a person.
  */
 export function observedCountsOf(
   results: unknown,
-  graders: readonly string[],
-): { readonly graded: number; readonly wouldFail: number } | undefined {
+  criterionOf: ReadonlyMap<string, string>,
+): ReadonlyMap<string, ObservedCounts> | undefined {
   const samples = fieldsOf(results)?.["samples"];
   if (!Array.isArray(samples)) return undefined;
-  const graded = new Set<string>();
-  const wouldFail = new Set<string>();
+  const cases = new Map(
+    [...criterionOf.values()].map((id) => [
+      id,
+      { graded: new Set<string>(), wouldFail: new Set<string>() },
+    ]),
+  );
   for (const sample of samples) {
     const fields = fieldsOf(sample);
-    const id = fields?.["sampleId"];
-    if (typeof id !== "string") continue;
+    const sampleId = fields?.["sampleId"];
+    if (typeof sampleId !== "string") continue;
     if (fieldsOf(fields?.["metadata"])?.["source"] === "canary") continue;
+    if (fields?.["error"] !== undefined || fields?.["graderError"] !== undefined) continue;
     const grades = fieldsOf(fields?.["grades"])?.["perGrader"];
     if (!Array.isArray(grades)) continue;
     for (const recorded of grades) {
@@ -254,10 +265,16 @@ export function observedCountsOf(
       const name = grade?.["name"];
       const passed = grade?.["passed"];
       if (grade?.["status"] !== "observing" || typeof passed !== "boolean") continue;
-      if (typeof name !== "string" || !graders.includes(name)) continue;
-      graded.add(id);
-      if (!passed && grade["abstained"] !== true) wouldFail.add(id);
+      const seen = typeof name === "string" ? cases.get(criterionOf.get(name) ?? "") : undefined;
+      if (seen === undefined) continue;
+      seen.graded.add(sampleId);
+      if (!passed && grade["abstained"] !== true) seen.wouldFail.add(sampleId);
     }
   }
-  return { graded: graded.size, wouldFail: wouldFail.size };
+  return new Map(
+    [...cases].map(([id, seen]) => [
+      id,
+      { graded: seen.graded.size, wouldFail: seen.wouldFail.size },
+    ]),
+  );
 }

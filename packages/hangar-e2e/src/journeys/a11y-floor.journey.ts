@@ -311,7 +311,7 @@ export const a11yFloor: Journey = {
       label: "a11y-floor-reflow",
       viewport: { width: 320, height: 800 },
     });
-    const toured = touredScreens(world.harness);
+    const toured = touredScreens(world);
     for (const screen of toured) {
       await freshVisit(narrow, screen.route);
       await touredReady(narrow.page, screen);

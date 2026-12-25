@@ -163,11 +163,11 @@ async function skipLink(session: Session): Promise<void> {
 
 async function tourEveryScreen(
   session: Session,
-  harness: Parameters<typeof touredScreens>[0],
+  world: Parameters<typeof touredScreens>[0],
   theme: string,
 ): Promise<void> {
   const findings: string[] = [];
-  for (const screen of touredScreens(harness)) {
+  for (const screen of touredScreens(world)) {
     await freshVisit(session, screen.route);
     await touredReady(session.page, screen);
     // An information message leaves by itself after a few seconds. Its close button would be
@@ -986,7 +986,7 @@ export const keyboardTour: Journey = {
         }
       });
       await skipLink(session);
-      await tourEveryScreen(session, world.harness, theme);
+      await tourEveryScreen(session, world, theme);
       if (theme === "dark") {
         await shellByKeyboard(session, world.harness);
         await overlays(session, world.harness);

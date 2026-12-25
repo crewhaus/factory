@@ -1,6 +1,9 @@
 /**
- * The journeys that work by keyboard alone say so in their source: a call that clicks,
- * fills or focuses for the person would pass where Tab and Enter do not.
+ * The journeys that work by keyboard alone: a call that clicks, fills or focuses for the
+ * person would pass where Tab and Enter do not. The page itself reports such a step while
+ * a journey runs (`keysOnly`, held to its plants by `a11y-self-test`); here each journey is
+ * held to asking for that, and its source is read for the usual calls, a quick first look
+ * with no browser.
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -36,7 +39,23 @@ describe("the journeys that work by keyboard alone", () => {
     expect(helpers?.source).toContain('page.keyboard.press("Tab")');
   });
 
-  test("the guard catches each way round", () => {
+  test("have the page report any other step, from the first one to the end", () => {
+    for (const file of BY_KEYBOARD.slice(1)) {
+      const source = readFileSync(join(JOURNEYS, file), "utf8");
+      const [opened, watched, visited, asserted] = [
+        "await scope.session(",
+        "const keys = await keysOnly(page);",
+        "await session.visit(",
+        "await keys.assertKeysOnly();",
+      ].map((call) => source.indexOf(call));
+      expect(opened).toBeGreaterThan(-1);
+      expect(watched).toBeGreaterThan(opened ?? 0);
+      expect(visited).toBeGreaterThan(watched ?? 0);
+      expect(asserted).toBeGreaterThan(source.lastIndexOf("pressEnterOn("));
+    }
+  });
+
+  test("the first look catches each usual call", () => {
     for (const call of [
       "await link.click();",
       'await page.locator("a").press("Enter");',

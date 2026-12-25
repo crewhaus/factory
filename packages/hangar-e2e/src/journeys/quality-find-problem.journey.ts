@@ -8,7 +8,7 @@
 import { sampleArtifactDirName } from "@crewhaus/eval-runner";
 import { routeFor } from "../console-routes";
 import { waitFor } from "./a11y-states";
-import { focusSeen, pressEnterOn } from "./by-keyboard";
+import { focusSeen, keysOnly, pressEnterOn } from "./by-keyboard";
 import { countedNav } from "./counted-nav";
 import type { Journey } from "./journey";
 import { PLANTED_HEADER, PLANTED_TITLES, plantQuality } from "./planted-evals";
@@ -20,7 +20,7 @@ export const qualityFindProblem: Journey = {
   id: "quality-find-problem",
   shard: "smoke",
   proves:
-    "From a harness's overview, a person reaches its newest run's failing case, with the reason it failed, in three navigations or fewer, and the Quality header on the way says that run had one failure; the case's page names the criterion its failed check measures, and one link opens that criterion in the editor, picked and focused; and every step works by keyboard alone, with a focus that can be seen.",
+    "From a harness's overview, a person reaches its newest run's failing case, with the reason it failed, in three navigations or fewer, and the Quality header on the way says that run had one failure; the case's page names the criterion its failed check measures, and one link opens that criterion in the editor, picked and focused, or on its own row when it is asked for to read; and every step works by keyboard alone, with a focus that can be seen.",
   run: async (scope) => {
     const seed = "quality-find-problem";
     const fleet = await scope.fleet({ seed, shapes: ["cli"], rich: true });
@@ -29,6 +29,7 @@ export const qualityFindProblem: Journey = {
     const planted = await plantQuality(harness, { seed });
     const session = await scope.session(scope.home(fleet));
     const { page } = session;
+    const keys = await keysOnly(page);
     const out: string[] = [];
 
     await session.visit(routeFor("#/h/:id", harness));
@@ -95,6 +96,13 @@ export const qualityFindProblem: Journey = {
       out.push(`the editor opened on ${picked}, not ${planted.criteria.enforced}`);
     }
 
+    // Asked for to read, as the link does for someone who may not change it: focus is on it
+    // in the list, where its state and revision are.
+    await session.visit(`${criterion}&view=1`);
+    const listed = page.locator(".criterion-title", { hasText: PLANTED_TITLES.enforced });
+    await focusSeen(page, listed, "the criterion in the list");
+
+    await keys.assertKeysOnly();
     session.assertClean();
     if (out.length > 0) throw new Error(`quality, find the problem:\n  ${out.join("\n  ")}`);
   },

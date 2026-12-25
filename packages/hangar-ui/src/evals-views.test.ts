@@ -561,6 +561,10 @@ describe("the sample view", () => {
       const [link] = links(page([grade("exact", false)], { ...CRITERIA, mayEdit: false }));
       expect(link?.textContent).toBe("See this criterion");
       expect(link?.attrs["aria-label"]).toBe("See this criterion: Answers match");
+      // To its row in the list, not to an editor whose save is refused.
+      expect(link?.attrs["href"]).toBe(
+        `#/h/${CTX.id}/quality/criteria?criterion=answers%20exact%2F1&view=1`,
+      );
       // An answer that doesn't say is not a yes.
       const { mayEdit: _, ...unsaid } = CRITERIA;
       expect(links(page([grade("exact", false)], unsaid))[0]?.textContent).toBe(

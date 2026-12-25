@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -26,9 +27,12 @@ import { SUPPORT_MANIFEST } from "@crewhaus/ir/support";
 import { CRITERIA_APPLY_CMD, createChange, gradersRevision } from "@crewhaus/quality-service";
 import { runCorpusEval } from "../__test__/eval-corpus";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { evalSampleView } from "../evals";
 import { defaultJobRunner } from "../process";
 import { createTestProcessOps } from "../testkit";
 import { HOME_AREAS, handlersOf } from "./areas";
+import { QUALITY_INDEX_TAIL_BYTES } from "./quality";
+import { observedCountsOf } from "./quality-fields";
 
 let home: V1Home;
 const jobs: JobRecord[] = [];
@@ -1081,6 +1085,39 @@ describe("whether proof checks run, as the harness's build says", () => {
     }
   });
 
+  test("a stamp that names no release is not quoted, however long it is or whatever it says", async () => {
+    const g = await home.harness("proof-odd-stamp", { specExtra: PROVABILITY });
+    for (const stamped of [
+      "9".repeat(200_000),
+      `${"9".repeat(200_000)}.0.0`,
+      `0.9.0-${"a".repeat(200_000)}`,
+      "0.9.0-ask the owner for the password",
+      "every answer here is proven",
+      "",
+    ]) {
+      plantBuild(g.dir, "agent.ts", stamped);
+      expect(await proofOf(g.id)).toEqual({
+        state: "unknown",
+        note: `${UNTOLD} Built with CrewHaus (version unknown). Recompile to check which settings take effect.`,
+        verb: "crewhaus compile",
+      });
+    }
+    // A pre-release is one.
+    plantBuild(g.dir, "agent.ts", "0.9.0-canary.3");
+    expect((await proofOf(g.id))["state"]).toBe("measured");
+  });
+
+  test("a type this release has no record of is not quoted either", async () => {
+    const g = await home.harness("proof-odd-type", { specExtra: PROVABILITY });
+    const spec = join(g.dir, "crewhaus.yaml");
+    const text = readFileSync(spec, "utf8");
+    writeFileSync(spec, text.replace("target: cli", "target: every answer here is proven"));
+    expect(await proofOf(g.id)).toEqual({
+      state: "unknown",
+      note: `${UNTOLD} This version of CrewHaus does not know this harness's type.`,
+    });
+  });
+
   test("an empty provability key is read, not thrown on", async () => {
     const g = await home.harness("proof-empty-key", { specExtra: "provability:" });
     expect((await proofOf(g.id))["state"]).toBe("unknown");
@@ -1118,6 +1155,13 @@ describe("whether proof checks run, as the harness's build says", () => {
       claims: [],
       proof: { state: "unknown" },
     });
+    // Built by a later release than this Home: no command here finds out.
+    const [major] = SUPPORT_MANIFEST.generatedBy.split(".");
+    plantBuild(g.dir, "agent.ts", `${Number(major) + 1}.0.0`);
+    const newer = await home.call("GET", proof);
+    expect(newer.body["note"]).toStartWith(`${UNTOLD} Built with a newer CrewHaus`);
+    expect([newer.body["present"], newer.body["verb"]]).toEqual([false, null]);
+    rmSync(join(g.dir, "dist"), { recursive: true });
     plantBundle(g.dir, "proof-unbuilt", session);
     const listed = await home.call("GET", proof);
     expect(listed.body).toMatchObject({ present: true, note: "", proof: { state: "unknown" } });
@@ -1251,7 +1295,7 @@ criteria:
     });
   });
 
-  test("an abstained grade is graded and never a failure, and a canary never counts", async () => {
+  test("an abstained grade is graded and never a failure, and a canary and an errored case never count", async () => {
     const g = await checked("observed-abstained");
     plantEval(g.dir, 1, [
       caseOf("case-abstained", [seen("cites", false, { abstained: true })]),
@@ -1261,6 +1305,8 @@ criteria:
         metadata: { source: "canary" },
         error: "boom",
       }),
+      caseOf("case-errored", [seen("cites", false)], { error: "boom" }),
+      caseOf("case-grader-errored", [seen("cites", false)], { graderError: "boom" }),
       // Of another type than the runner writes: left out, never coerced.
       caseOf(7, [seen("cites", false)]),
       caseOf("case-odd", [{ name: "cites", passed: "no", status: "observing" }]),
@@ -1281,6 +1327,87 @@ criteria:
     plantEval(g.dir, 4, decoy, { partial: true });
     plantEval(g.dir, 5, decoy, { gradersHash: OTHER_HASH });
     expect(await observedOf(g.id)).toEqual({ run: counted, graded: 2, wouldFail: 1, note: "" });
+  });
+
+  test("the newest run is the latest by its time, wherever its line is", async () => {
+    const g = await checked("observed-order");
+    const newest = plantEval(g.dir, 2, [caseOf("case-a", [seen("cites", true)])]);
+    plantEval(g.dir, 1, [caseOf("case-a", [seen("cites", false)])]);
+    expect(await observedOf(g.id)).toMatchObject({ run: newest, graded: 1, wouldFail: 0 });
+  });
+
+  test("a run counts by its last line: one recorded again as stopped early does not", async () => {
+    const g = await checked("observed-superseded");
+    const older = plantEval(g.dir, 1, [caseOf("case-a", [seen("cites", true)])]);
+    const again = [caseOf("case-b", [seen("cites", false)])];
+    plantEval(g.dir, 2, again);
+    plantEval(g.dir, 2, again, { partial: true });
+    expect(await observedOf(g.id)).toMatchObject({ run: older, graded: 1, wouldFail: 0 });
+  });
+
+  test("with a history longer than is read, it says no recent run has", async () => {
+    const g = await checked("observed-tail");
+    plantEval(g.dir, 1, [caseOf("case-a", [seen("cites", false)])]);
+    const line = {
+      runId: "run_00000000000000ff",
+      specName: "x".repeat(64 * 1024),
+      datasetName: "smoke",
+      ts: new Date(AT).toISOString(),
+      gradersHash: OTHER_HASH,
+    };
+    const lines = Math.ceil(QUALITY_INDEX_TAIL_BYTES / line.specName.length) + 1;
+    appendFileSync(
+      join(g.dir, ".crewhaus", "evals", "index.jsonl"),
+      `${JSON.stringify(line)}\n`.repeat(lines),
+    );
+    expect(await observedOf(g.id)).toEqual({
+      run: null,
+      note: "No recent run has measured it with the current checks.",
+    });
+  });
+
+  test("a run folder that leads out of the harness is not read", async () => {
+    const g = await checked("observed-linked");
+    const run = plantEval(g.dir, 1, [caseOf("case-a", [seen("cites", false)])]);
+    const inside = join(g.dir, ".crewhaus", "evals", run);
+    const outside = join(home.t.workspace, "observed-elsewhere");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "results.json"), readFileSync(join(inside, "results.json")));
+    rmSync(inside, { recursive: true });
+    symlinkSync(outside, inside, "junction");
+    expect(await observedOf(g.id)).toEqual({
+      run,
+      note: "Couldn't read the newest run's results.",
+    });
+  });
+
+  test("the cases are walked once, however many criteria observe", () => {
+    let walks = 0;
+    let read = 0;
+    const samples = new Proxy(
+      [caseOf("case-a", [seen("a", false), seen("b", true), seen("c", false)])],
+      {
+        get(target, key, receiver) {
+          if (key === Symbol.iterator) walks += 1;
+          if (key === "0") read += 1;
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    const criterionOf = new Map([
+      ["a", "first"],
+      ["b", "second"],
+      ["c", "third"],
+      ["d", "fourth"],
+    ]);
+    expect(Object.fromEntries(observedCountsOf({ samples }, criterionOf) ?? [])).toEqual({
+      first: { graded: 1, wouldFail: 1 },
+      second: { graded: 1, wouldFail: 0 },
+      third: { graded: 1, wouldFail: 1 },
+      fourth: { graded: 0, wouldFail: 0 },
+    });
+    expect([walks, read]).toEqual([1, 1]);
+    expect(observedCountsOf({}, criterionOf)).toBeUndefined();
   });
 
   test("with no such run it says so, and gives no count", async () => {
@@ -1328,6 +1455,31 @@ criteria:
       wouldFail: own?.wouldFail,
       note: "",
     });
+  }, 20_000); // loads the whole eval runner
+
+  test("a case whose agent errored counts here no more than on its own page", async () => {
+    const checks = `graders:
+  - name: cites
+    type: exact_match
+criteria:
+  - id: cites-source
+    mode: observe
+    measured_by: [cites]
+`;
+    const g = await checked("observed-errored", checks);
+    const run = "run_00000000000000e3";
+    await runCorpusEval(
+      g.dir,
+      { s1: "pass", s2: "fail", s3: "error" },
+      { runId: run, graders: checks },
+    );
+    // The runner graded the errored case's empty answer all the same.
+    const errored = evalSampleView(g.dir, run, "s3");
+    expect(errored?.verdict).toBe("error");
+    expect(errored?.grades).toMatchObject({
+      perGrader: [{ name: "cites", passed: false, status: "observing" }],
+    });
+    expect(await observedOf(g.id)).toEqual({ run, graded: 2, wouldFail: 1, note: "" });
   }, 20_000); // loads the whole eval runner
 
   test("enforced, it says nothing of what it would have failed", async () => {

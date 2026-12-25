@@ -75,12 +75,7 @@ import {
   readBaselineMoves,
 } from "@crewhaus/eval-report";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
-import {
-  BUNDLE_DIR_CANDIDATES,
-  entryFileFor,
-  readBundleStamp,
-  resolveBundle,
-} from "@crewhaus/harness-supervisor";
+import { BUNDLE_DIR_CANDIDATES, entryFileFor } from "@crewhaus/harness-supervisor";
 import {
   QUALITY_CHANGE_JOB_KIND,
   type QualityChangeJob,
@@ -147,6 +142,7 @@ import {
   securityNeedOf,
 } from "../spec-edit";
 import { readSpecFile } from "../spec-read";
+import { bundleCompiledWith } from "../spec-view";
 import { type HomePorts, step } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
@@ -395,6 +391,8 @@ export async function changesView(dir: string, now: number): Promise<ChangesView
 
 /** What a proof summary says while the harness's build can't tell whether proof checks run. */
 const PROOF_UNKNOWN = "It can't be told yet whether proof checks run.";
+/** Why, for a spec whose type this release has no record of. The type's own text is not quoted. */
+const TYPE_UNKNOWN = "This version of CrewHaus does not know this harness's type.";
 
 /** Whether a spec's `provability` value turns proof checks off: absent, `off`, or level `off`. */
 function provabilityOff(value: unknown): boolean {
@@ -445,6 +443,9 @@ export function proofSummaryOf(
   }
   if (status === "wired" || status === "degraded") {
     return { state: "measured", note: "Proof checks run on this harness's answers." };
+  }
+  if (!SUPPORT_MANIFEST.shapes.includes(target)) {
+    return { state: "unknown", note: `${PROOF_UNKNOWN} ${TYPE_UNKNOWN}` };
   }
   return {
     state: "unknown",
@@ -562,8 +563,8 @@ type Observed = NonNullable<QualityCriterionLine["observed"]>;
 function observedByCriterion(dir: string, config: GradersConfig): ReadonlyMap<string, Observed> {
   const observing = (config.criteria ?? []).filter((c) => c.mode === "observe");
   if (observing.length === 0) return new Map();
-  const each = (answer: (measuredBy: readonly string[]) => Observed) =>
-    new Map(observing.map((c) => [c.id, answer(c.measured_by)]));
+  const each = (answer: (id: string) => Observed) =>
+    new Map(observing.map((c) => [c.id, answer(c.id)]));
   const index = readIndexTail(dir);
   if (index.state === "unreadable") {
     return each(() => ({ run: null, note: "Couldn't read the eval history." }));
@@ -590,12 +591,18 @@ function observedByCriterion(dir: string, config: GradersConfig): ReadonlyMap<st
     ? resolveInside(dir, [...EVALS, newest.runId, "results.json"])
     : undefined;
   const results = path === undefined ? undefined : readJsonCapped(path);
-  return each((measuredBy) => {
-    const counts = observedCountsOf(results, measuredBy);
-    return counts === undefined
-      ? { run: newest.runId, note: "Couldn't read the newest run's results." }
-      : { run: newest.runId, ...counts, note: "" };
-  });
+  // A grader measures one criterion at most: the checks file does not parse otherwise.
+  const criterionOf = new Map(observing.flatMap((c) => c.measured_by.map((name) => [name, c.id])));
+  const counts = observedCountsOf(results, criterionOf);
+  if (counts === undefined) {
+    const note = "Couldn't read the newest run's results.";
+    return each(() => ({ run: newest.runId, note }));
+  }
+  return each((id) => ({
+    run: newest.runId,
+    ...(counts.get(id) ?? { graded: 0, wouldFail: 0 }),
+    note: "",
+  }));
 }
 
 const criteriaList: V1Handler = async (ctx) => {
@@ -2096,9 +2103,10 @@ function specShapeOf(dir: string): string {
 }
 
 /**
- * What a fleet summary is built from, by size and time alone: no file is opened. It covers
- * every place a build can be, since a compile changes what is known about proof checks, and
- * starts with this release, which decides what a build made by another one says.
+ * What a fleet summary is built from, by size and time alone: no file is opened, and one a
+ * link leads out of the harness to counts as none. It covers every place a build can be,
+ * since a compile changes what is known about proof checks, and starts with this release,
+ * which decides what a build made by another one says.
  */
 function stampOf(dir: string, shape: string): string {
   const entry = entryFileFor(shape);
@@ -2107,7 +2115,10 @@ function stampOf(dir: string, shape: string): string {
     resolveInside(dir, [".crewhaus", "run", "control", "changes.jsonl"]),
     resolveInside(dir, [...GRADERS]),
     resolveContained(dir, "crewhaus.yaml"),
-    ...BUNDLE_DIR_CANDIDATES.flatMap((at) => [join(dir, at, "package.json"), join(dir, at, entry)]),
+    ...BUNDLE_DIR_CANDIDATES.flatMap((at) => [
+      resolveContained(dir, join(at, "package.json")),
+      resolveContained(dir, join(at, entry)),
+    ]),
   ].map((path) => {
     if (path === undefined) return "-";
     try {
@@ -2138,9 +2149,6 @@ export function fleetSummaryOf(dir: string, now: number): FleetQualitySummary {
     (r) => r.state === "awaiting-decision" || r.state === "regressed",
   ).length;
   const shape = specShapeOf(dir);
-  const bundle = resolveBundle(dir, shape);
-  const compiledWith =
-    bundle === undefined ? undefined : readBundleStamp(bundle.bundleDir)?.compiledWith;
   void now;
   return {
     health: healthOf(newest, regressed),
@@ -2148,7 +2156,7 @@ export function fleetSummaryOf(dir: string, now: number): FleetQualitySummary {
     ...(newest?.failed !== undefined ? { failed: newest.failed } : {}),
     ...(newest?.notMeasured !== undefined ? { notMeasured: newest.notMeasured } : {}),
     openDecisions,
-    proof: proofSummaryOf(dir, shape, compiledWith).state,
+    proof: proofSummaryOf(dir, shape, bundleCompiledWith(dir, shape)).state,
   };
 }
 

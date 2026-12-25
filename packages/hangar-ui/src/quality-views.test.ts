@@ -703,6 +703,8 @@ describe("the Quality views, rendered", () => {
       mode: "observe",
       observed: { run: RUN, graded: 2, wouldFail: 2, note: "" },
     },
+    // A check no criterion binds, whose name is a criterion's id.
+    { id: "cites-source", source: "grader", title: "No description yet", mode: "enforce" },
     {
       id: "spec:provability",
       source: "in-loop",
@@ -734,12 +736,25 @@ describe("the Quality views, rendered", () => {
     expect(focused).toBe(criterion ?? null);
   });
 
+  test("an address that asks to see one puts focus on it in the list, not in the editor", async () => {
+    const { criterion } = await drawCriteria({ criterion: "cites-source", view: "1" });
+    const title = page.all("strong").find((node) => node.textContent === "Answers cite a source");
+    expect(focused).not.toBeNull();
+    expect(focused).toBe(title ?? null);
+    // Focus can be put there, and Tab never stops there.
+    expect(title?.attrs["tabindex"]).toBe("-1");
+    expect(page.all("strong").filter((node) => "tabindex" in node.attrs)).toHaveLength(1);
+    expect(criterion?.value).toBe("cites-source");
+  });
+
   test("any other address leaves the editor and the focus alone", async () => {
     for (const query of [
       undefined,
       {},
       { criterion: "" },
       { criterion: "no-such-criterion" },
+      { criterion: "no-such-criterion", view: "1" },
+      { view: "1" },
       // The editor can't change what the spec sets.
       { criterion: "spec:provability" },
     ] as const) {
