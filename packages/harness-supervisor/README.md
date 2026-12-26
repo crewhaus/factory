@@ -171,7 +171,8 @@ one release.
 |---|---|
 | `@crewhaus/harness-supervisor/run-detail` | `runsView` (the run ledger, newest first), `runDetail` (one run: its ledger row, its events and the scrubbed tail of its log), `runLogFile`, `isSupervisorRunId` |
 | `@crewhaus/harness-supervisor/job-kinds` | the closed job vocabulary: `JOB_KINDS`, `isJobKind`, and `jobArgv`, which builds a job's `crewhaus` argv and throws `JobArgumentError` for an argument that is not a plain name or harness-relative path |
-| `@crewhaus/harness-supervisor/unseen` | the invisible characters a masker looks past, taken out by `withoutUnseen` and looked for by `holdsUnseen`, beside the set a terminal printer uses (`UNSEEN_SOURCE`) |
+| `@crewhaus/harness-supervisor/unseen` | the invisible characters a masker looks past, taken out by `withoutUnseen` and looked for by `holdsUnseen`, beside the set a terminal printer uses (`UNSEEN_SOURCE`); `isSecretField` and `isSecretFlag` ask about a name read without them. The same module as `@crewhaus/infra-utils/unseen` |
+| `@crewhaus/harness-supervisor/masked-keys` | `maskedKeys`, which names the keys of an object whose strings are masked: a field's name stays unless a secret is in it, and no two keys become one; `defineOwn` sets a key such as `__proto__` as a plain field |
 | `@crewhaus/harness-supervisor` | `mergedSpawnEnv` and `readHarnessEnvFiles` (the env a spawn would get, and the chain it comes from), the scrubbers `harnessScrubber` and `spawnEnvScrubber`, the path checks `resolveInside`, `resolveContained` and `isSafePathSegment`, and the `.env` writer |
 
 `runDetail` replaces the values it knows (the merged spawn env) by default. A

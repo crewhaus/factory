@@ -1,3 +1,4 @@
+import type { ChangeSurface } from "@crewhaus/control-contract";
 /**
  * What a change touches, read off the difference between the file before and after:
  * the change surfaces (prompts, tools, retrieval, routing, budgets, criteria, cases),
@@ -10,7 +11,7 @@
  * protected bar). A change that touches a protected bar, the intent or a security
  * surface needs the owner to adopt it; any other needs a maintainer.
  */
-import type { ChangeSurface } from "@crewhaus/control-contract";
+import { yamlFaultWords } from "@crewhaus/errors";
 import {
   type GradersConfig,
   boundSpecsOf,
@@ -119,13 +120,16 @@ export function changedPaths(before: unknown, after: unknown): string[][] {
 }
 
 function parseOrThrow(text: string, which: string): unknown {
+  let tree: unknown;
   try {
-    const tree: unknown = parseYaml(text);
-    if (!isBoundedTree(tree)) throw new Error(UNBOUNDED_SPEC);
-    return tree;
+    tree = parseYaml(text);
   } catch (err) {
-    throw new Error(`the ${which} spec does not parse: ${(err as Error).message}`);
+    throw new Error(`the ${which} spec does not parse: ${yamlFaultWords(err)}`);
   }
+  if (!isBoundedTree(tree)) {
+    throw new Error(`the ${which} spec does not parse: ${UNBOUNDED_SPEC}`);
+  }
+  return tree;
 }
 
 /** What a spec change touches, from the spec's text before and after. */

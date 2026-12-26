@@ -2528,6 +2528,34 @@ describe("maskedPlaceholderPaths", () => {
     expect(maskedPlaceholderPaths("a: [unclosed\n", `a: "${R}"\n`)).toEqual([["a"]]);
   });
 
+  test("a comment that holds a placeholder the file's comments do not is refused, at the root", () => {
+    const hidden = `# ${R}`;
+    for (const [before, after] of [
+      ["# apiKey: x\nn: 1\n", `# apiKey: "${R}"\nn: 2\n`],
+      ["n: 1 # apiKey: x\n", `n: 1 # apiKey: "${R}"\n`],
+      ["n: 1\n", "n: 1 # was «HELPER_TOKEN»\n"],
+      // As many as before, and another one of them.
+      [`${hidden}\n# apiKey: x\nn: 1\n`, `# apiKey: "${R}"\nn: 1\n`],
+      [`${hidden}\nn: 1\n`, `${hidden}\n${hidden}\nn: 1\n`],
+      // The file has it in a value.
+      [`a: "${R}"\n`, `a: "${R}" ${hidden}\n`],
+      // Comments that can't be told from the values.
+      ["n: 1 # apiKey: x\n", `n: 1 ${" ".repeat(300)}# apiKey: "${R}"\n`],
+    ] as const) {
+      expect([after, maskedPlaceholderPaths(before, after)]).toEqual([after, [[]]]);
+    }
+    expect(maskedPlaceholderPaths(undefined, `n: 1 ${hidden}\n`)).toEqual([[]]);
+    const kept = `${hidden}\nn: 1 # see «HELPER_TOKEN» here\n`;
+    for (const [before, after] of [
+      [kept, kept.replace("n: 1", "m:\n  n: 2")],
+      [kept, "n: 1\n"],
+      [`a: [unclosed ${hidden}\n`, `a: [] ${hidden}\n`],
+      ["n: 1\n", "n: 1 # ***bold***\n"],
+    ] as const) {
+      expect([after, maskedPlaceholderPaths(before, after)]).toEqual([after, []]);
+    }
+  });
+
   test("*** is never a placeholder, and text that is not YAML answers nothing", () => {
     expect(maskedPlaceholderPaths("a: x\n", 'a: "***bold*** and ***"\n')).toEqual([]);
     expect(maskedPlaceholderPaths("a: x\n", `a: [unclosed ${R}\n`)).toEqual([]);

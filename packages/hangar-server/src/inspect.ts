@@ -71,11 +71,10 @@ import { randomBytes } from "node:crypto";
  *     credential this manager holds the value of becomes its NAME whatever it
  *     looks like. It sat on the prose branch alone once, which made the two
  *     branches disagree about the same credential;
- *   - and then through {@link maskRawText}: KEY-AWARE line masking (the key
- *     read off the line, so text gets the redaction a tree gets), value-shape
- *     masking, plus a PEM private-key block redactor, because a key block
- *     carries no key-ish context word and the generic shape masker walks
- *     straight past it.
+ *   - and then through {@link maskRawText}: KEY-AWARE masking (the names
+ *     read off the text's own structure, so text gets the redaction a tree
+ *     gets), value-shape masking, plus a PEM private-key block redactor
+ *     that knows a key block by its own marks, without a context word.
  *
  * A harness's identity file never rides any of those paths verbatim, by whatever
  * path, link or view reaches it: it is projected to the fingerprint plus PRESENCE
@@ -106,6 +105,7 @@ import {
   SESSION_ID_PATTERN,
 } from "@crewhaus/control-contract";
 import { SECURITY_SETTINGS_PATHS } from "@crewhaus/control-service";
+import { REDACTED_VALUE } from "@crewhaus/spec-patch";
 import { currentRequestAccess } from "./access";
 import { MAX_TEXT_BYTES } from "./constants";
 import { realOr, realThroughLinks } from "./harness-paths";
@@ -113,7 +113,7 @@ import { HttpError } from "./http";
 import { replacePrivateKeyBlocks } from "./linear-mask";
 import type { M3Context, M3Handler } from "./m3";
 import { requirePermission, requireTypedConfirm } from "./m3";
-import { type TextScrubber, maskDeep, maskKeyedText } from "./mask";
+import { type TextScrubber, isYamlFile, maskDeep, maskKeyedText, maskProse } from "./mask";
 import { executionShown, runShownOf, sessionWithheld } from "./people-marks";
 import { spawnEnvScrubber } from "./runs";
 import {
@@ -488,17 +488,18 @@ export function isExcludedPath(segments: readonly string[]): boolean {
 /**
  * Mask one raw document served as TEXT.
  *
- * KEY-AWARE, not merely shape-aware. `maskKeyedText` reads the key off the
- * LINE, so a document that never became a tree still gets the key-based
- * redaction `maskDeep` gives a parsed one — which is what makes the raw
- * browser and the spec view agree about `signingSecret: <inline literal>`
- * instead of one redacting it and the other serving it verbatim. The PEM
- * redactor runs before it, on whole blocks: a private-key block carries no
- * key-ish context word, and the line masker sees only one line of it.
+ * KEY-AWARE, not merely shape-aware. `maskKeyedText` reads the names off the
+ * text's STRUCTURE, so a document that never became a tree still gets the
+ * key-based redaction `maskDeep` gives a parsed one, and the raw browser and
+ * the spec view hide `signingSecret: <inline literal>` alike. The PEM redactor
+ * runs before it, on whole blocks, which it knows by their own marks.
+ *
+ * `name` is the file's, and says how a text that YAML can't read is taken: as a
+ * damaged file when it is meant to be YAML or JSON, and as prose otherwise.
  */
-export function maskRawText(text: string): string {
-  // Whole blocks first: the keyed masker sees a block's lines one at a time.
-  return maskKeyedText(replacePrivateKeyBlocks(text, "[redacted private key block]"));
+export function maskRawText(text: string, name = ""): string {
+  const shown = replacePrivateKeyBlocks(text, "[redacted private key block]");
+  return isYamlFile(name) ? maskKeyedText(shown) : maskProse(shown);
 }
 
 /**
@@ -651,12 +652,11 @@ const JSON_PARSE_ERROR = "not valid JSON";
 /**
  * Answer one already-contained file's bytes, already read.
  *
- * STRUCTURE FIRST, TEXT AS THE FALLBACK. `maskDeep` is key-based, so a
- * document served as a parsed tree gets credential-NAMED values redacted
- * wholesale; the same document served as text gets only shape masking, which
- * cannot see `"privateKey": "<base64>"`. So JSON parses, JSONL parses
- * line-by-line (torn lines skipped, never fatal), and only what is genuinely
- * prose falls through to `maskRawText`.
+ * STRUCTURE FIRST, TEXT AS THE FALLBACK. JSON parses, JSONL parses
+ * line-by-line (torn lines skipped, never fatal), and `maskDeep` redacts the
+ * credential-NAMED values of the tree wholesale. Whatever does not parse is
+ * served through `maskRawText`, which masks it by the names in its structure
+ * and by shape.
  *
  * `scrub` RIDES BOTH BRANCHES. It was on the text fallback alone once, which
  * made the two branches disagree about the same credential: an opaque value
@@ -681,7 +681,7 @@ function readBody(
   }
   const asText = (parseError: string | null): InspectFileBody => ({
     document: null,
-    text: maskRawText(scrub(text)),
+    text: maskRawText(scrub(text), path),
     parseError,
     bytes,
     truncated,
@@ -1761,20 +1761,31 @@ export function validateSettings(value: unknown): SettingsIssue[] {
   return issues;
 }
 
+/**
+ * The lines of a settings document, and each as it is shown. The document is masked whole, since
+ * the name of a value may stand on a line above it. JSON keeps its lines then; of a text that does
+ * not, a line is shown when the masked text still has it.
+ */
+function settingsLines(text: string): { readonly lines: string[]; readonly shown: string[] } {
+  const lines = text.split("\n");
+  const shown = maskRawText(text, "settings.json").split("\n");
+  if (shown.length === lines.length) return { lines, shown };
+  const kept = new Set(shown);
+  return { lines, shown: lines.map((line) => (kept.has(line) ? line : REDACTED_VALUE)) };
+}
+
 /** A line-level diff of two documents, credential-masked. Small on purpose:
  *  a settings file is tens of lines, and the interstitial only has to show
  *  what moved. */
 export function settingsDiff(before: string, after: string): string[] {
-  const beforeLines = before.split("\n");
-  const afterLines = after.split("\n");
+  const a = settingsLines(before);
+  const b = settingsLines(after);
   const out: string[] = [];
-  const max = Math.max(beforeLines.length, afterLines.length);
+  const max = Math.max(a.lines.length, b.lines.length);
   for (let i = 0; i < max; i += 1) {
-    const a = beforeLines[i];
-    const b = afterLines[i];
-    if (a === b) continue;
-    if (a !== undefined) out.push(`- ${maskRawText(a)}`);
-    if (b !== undefined) out.push(`+ ${maskRawText(b)}`);
+    if (a.lines[i] === b.lines[i]) continue;
+    if (a.shown[i] !== undefined) out.push(`- ${a.shown[i]}`);
+    if (b.shown[i] !== undefined) out.push(`+ ${b.shown[i]}`);
   }
   return out;
 }

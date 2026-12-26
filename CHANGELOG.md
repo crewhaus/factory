@@ -1157,7 +1157,26 @@ these on: they reach every harness that uses what each one names.
   shown as `«NAME»`; the characters of any other line are left alone by this.
   Where a tool call's input or an event that Home or `crewhaus runs inspect`
   shows as a record has a list of arguments as one of its fields, the string
-  after a credential flag such as `--api-key` is hidden.
+  after a credential flag such as `--api-key` is hidden. `crewhaus approvals`
+  and `crewhaus inbox` hide it in a request too, and a credential in a JSON text
+  inside one. A harness's own secret is found too where JSON writes it with
+  escapes, and one of several lines whatever its line ends are. In a record, and
+  in the events a run stores, it is also hidden where it is a field's name,
+  which then reads as the variable's name. A field keeps its name where a
+  variable such as `DB_NAME` or `LOG_LEVEL` holds that word.
+
+- **Home hides a credential in a file it shows as text wherever the file's
+  structure names it.** That is under a credential's name or after its flag, in
+  a list, a block of text or the lines below, and in a comment from the first
+  one that names a credential on. The spec and its versions, the export, the
+  graders, a proposed spec and the raw files show `"[redacted]"` there and keep
+  their layout, and the name of a variable (`$NAME`) stays. A file that can't be
+  read hides more: what follows a credential's name stays hidden up to the next
+  top-level entry. In a note or a log, the rest of the name's line is hidden. A
+  change to a spec is refused when a comment in it holds `[redacted]` or `«NAME»`
+  in place of what the file has. In the differences between two specs, in Home,
+  the terminal and a harness's `CHANGELOG.md`, the value after a credential flag
+  reads `[redacted]` too.
 
 - **A harness's Thredz pages in Home use the key in that harness's own `.env`
   file, and send it only over https or to this computer.** The same holds for

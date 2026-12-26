@@ -82,7 +82,7 @@ import { readJsonCapped, readJsonlCapped, readJsonlWhole, readTextCapped } from 
 import { checkboxParts } from "./line-parts";
 import type { M3Context, M3Handler } from "./m3";
 import { isDryRun, requireBoolean, requireString, requireTypedConfirm } from "./m3";
-import { maskDeep, maskText } from "./mask";
+import { maskDeep, maskFileText, maskText } from "./mask";
 import { resolveInside } from "./safety";
 import { SCAFFOLDED_WORKFLOWS, scaffoldedWorkflowPath } from "./scaffolded-workflows";
 import { readSpecYaml } from "./schedulers";
@@ -181,7 +181,7 @@ export function readJsonSafe(path: string | undefined): unknown {
 export function readProse(path: string | undefined): { text: string; truncated: boolean } | null {
   if (path === undefined || !existsSync(path)) return null;
   const { text, truncated } = readTextCapped(path, MAX_TEXT_BYTES);
-  return { text: maskText(text), truncated };
+  return { text: maskFileText(path, text), truncated };
 }
 
 /** A store refusal, masked — the message can quote the document it refused. */

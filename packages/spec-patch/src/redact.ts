@@ -141,12 +141,13 @@ const BOT_ID_MIN = 6;
 /**
  * A terminal's colour or erase code, its escape character as it is or as JSON writes it, or a
  * colour code whose escape character was taken out. It ends in a letter, and the text it colours
- * begins right behind it.
+ * begins right behind it. The longest a program writes sets a style, a 24-bit foreground and a
+ * 24-bit background at once.
  */
-const COLOUR_CODE = String.raw`(?:(?:\u001b|\\{1,7}u001[Bb])\[[0-9;:?]{0,24}[A-Za-z]|\[[0-9;:]{1,24}m(?:\[K)?)`;
+const COLOUR_CODE = String.raw`(?:(?:\u001b|\\{1,7}u001[Bb])\[[0-9;:?]{0,48}[A-Za-z]|\[[0-9;:]{1,48}m(?:\[K)?)`;
 const COLOUR_CODE_BEFORE_RE = new RegExp(`${COLOUR_CODE}$`);
 /** The longest such code. */
-const COLOUR_CODE_MAX = 40;
+const COLOUR_CODE_MAX = 64;
 
 /** `Bearer <token>`: the scheme word is kept, the token is masked. */
 const BEARER_RE = /bearer/gi;
@@ -429,17 +430,17 @@ const HEADER_IN_TEXT = /(?:^|[\s"'])([A-Za-z][A-Za-z0-9-]*)\s*:\s*[^\s/"']/g;
 /**
  * A header line attached to a short option that ends in `H` (`-HName:value`, `-sSHName:"value"`):
  * group 1 is the name. Only a header can stand there, so its value may begin with any character
- * but a `$`, a variable the shell expands, unless a single quote opens it.
+ * but a `$`, a variable the shell expands, unless a single quote opens it (`'$…'`, `$'…'`).
  */
 const ATTACHED_HEADER_IN_TEXT =
-  /(?:^|[\s"'])-[A-GI-Za-z0-9#]*H["']?([A-Za-z][A-Za-z0-9-]*)["']?\s*:\s*(?:"?[^\s"'$]|'[^\s"'])/g;
+  /(?:^|[\s"'])-[A-GI-Za-z0-9#]*H["']?([A-Za-z][A-Za-z0-9-]*)["']?\s*:\s*(?:"?[^\s"'$]|\$?'[^\s"'])/g;
 /**
  * A name behind `bearer` and the first character of its value: group 1 is a flag's dashes, group 2
  * the name, group 3 what stands between. A value that is one variable the shell expands, bare or in
- * double quotes, is none.
+ * double quotes, is none, and neither is a quote that only closes the text (`"bearer token: "`).
  */
 const NAME_BEHIND_BEARER =
-  /\bbearer\s+(-{0,2})([A-Za-z_][A-Za-z0-9_-]*)["']?(\s*[:=]\s*|\s+)(?![:=]|"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?(?:["\s]|$))\S/gi;
+  /\bbearer\s+(-{0,2})([A-Za-z_][A-Za-z0-9_-]*)["']?(\s*[:=]\s*|\s+)(?![:=]|["']{1,2}\)?(?:\s|$)|"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?(?:["\s]|$))\S/gi;
 
 /**
  * The form a credential takes in a value, as {@link credentialFormIn} names it:
@@ -528,6 +529,18 @@ function looksLikePath(value: string): boolean {
 
 /** A flag's value from its first character: up to the next space or quote. */
 const FLAG_VALUE_AT = /[^\s"']*/y;
+
+/**
+ * Whether the flag `--name` holds something else than a credential when its value begins at `at`:
+ * it turns one off (`--no-…`), takes a variable or a header, or names the file a key is kept in.
+ */
+function holdsNoCredential(name: string, value: string, at: number): boolean {
+  const folded = name.toLowerCase();
+  if (folded.startsWith("no-") || FLAG_CONTAINER_NAMES.has(folded)) return true;
+  if (!FLAG_FILE_NAMES.has(folded)) return false;
+  FLAG_VALUE_AT.lastIndex = at;
+  return looksLikePath(FLAG_VALUE_AT.exec(value)?.[0] ?? "");
+}
 
 /** `--header=Name: value` (one dash too, `headers` too): group 1 is the header's name. */
 const HEADER_FLAG_ASSIGNED =
@@ -785,7 +798,12 @@ export function credentialFormIn(value: string): CredentialForm | undefined {
   for (const match of value.matchAll(NAME_BEHIND_BEARER)) {
     const [, dashes, name = "", between = ""] = match;
     if (!isCredentialKey(name)) continue;
-    if (dashes !== "") return "flag";
+    if (dashes !== "") {
+      const last = match.index + match[0].length - 1;
+      if (holdsNoCredential(name, value, /["']/.test(value.charAt(last)) ? last + 1 : last))
+        continue;
+      return "flag";
+    }
     if (between.includes("=")) return "assignment";
     if (between.includes(":")) return "header";
   }
@@ -802,13 +820,8 @@ export function credentialFormIn(value: string): CredentialForm | undefined {
   }
   for (const match of value.matchAll(FLAG_IN_TEXT)) {
     const name = match[2] as string;
-    const folded = name.toLowerCase();
-    if (folded.startsWith("no-") || FLAG_CONTAINER_NAMES.has(folded)) continue;
-    if (folded !== "cookie" && !isCredentialKey(name)) continue;
-    if (FLAG_FILE_NAMES.has(folded)) {
-      FLAG_VALUE_AT.lastIndex = (match.index ?? 0) + match[0].length - 1;
-      if (looksLikePath(FLAG_VALUE_AT.exec(value)?.[0] ?? "")) continue;
-    }
+    if (name.toLowerCase() !== "cookie" && !isCredentialKey(name)) continue;
+    if (holdsNoCredential(name, value, match.index + match[0].length - 1)) continue;
     return "flag";
   }
   return commandFormOf(value, 0);

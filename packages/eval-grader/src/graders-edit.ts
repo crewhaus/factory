@@ -8,6 +8,7 @@
  * is returned, so an edit that would leave an invalid file throws and
  * returns nothing for a caller to write.
  */
+import { yamlFaultWords } from "@crewhaus/errors";
 import { type Document, isMap, isSeq, parseDocument } from "yaml";
 import { z } from "zod";
 import {
@@ -134,7 +135,7 @@ export function applyGradersEdits(
   const before = parseGradersConfig(yamlText).config;
   const doc = parseDocument(yamlText);
   if (doc.errors.length > 0) {
-    throw new GraderError(`malformed YAML: ${doc.errors[0]?.message ?? "parse error"}`);
+    throw new GraderError(`malformed YAML: ${yamlFaultWords(doc.errors[0])}`);
   }
   edits.forEach((raw, i) => {
     const parsed = GradersEditSchema.safeParse(raw);
@@ -143,7 +144,12 @@ export function applyGradersEdits(
     }
     applyOne(doc, parsed.data, `edit #${i} (${parsed.data.op})`);
   });
-  const yaml = doc.toString();
+  let yaml: string;
+  try {
+    yaml = doc.toString();
+  } catch (err) {
+    throw new GraderError(`the edited YAML can't be written: ${yamlFaultWords(err)}`);
+  }
   const { config } = parseGradersConfig(yaml);
   return {
     yaml,

@@ -307,6 +307,19 @@ describe("applyMigrationEdits — the CST applier", () => {
     expect(applyMigrationEdits(src, [])).toBe(src);
   });
 
+  test("what stops the edited text from being written is said in fixed words", () => {
+    const name = ["plain", "Zq7w"].join("-");
+    let said = "";
+    try {
+      applyMigrationEdits(`name: a\nnote: *${name}\n`, [{ path: ["version"], value: 1 }]);
+    } catch (err) {
+      expect(err).toBeInstanceOf(MigrationRunnerError);
+      said = (err as Error).message;
+    }
+    expect(said).toContain("names an anchor that is not there");
+    expect(said).not.toContain(name);
+  });
+
   test("a sequence index past the end is refused (the CST would null-pad)", () => {
     expect(() =>
       applyMigrationEdits("steps:\n  - a\n", [{ path: ["steps", 3, "x"], value: 1 }]),

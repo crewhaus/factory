@@ -71,6 +71,7 @@
  * resolves it via `@crewhaus/eval-judge` and substitutes a real grader. This split
  * keeps the grader package free of an Anthropic SDK dep.
  */
+import { yamlFaultWords } from "@crewhaus/errors";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import {
@@ -520,7 +521,7 @@ export function parseGradersConfig(yamlText: string): {
   try {
     parsed = parseYaml(yamlText);
   } catch (err) {
-    throw new GraderError(`malformed YAML: ${(err as Error).message}`);
+    throw new GraderError(`malformed YAML: ${yamlFaultWords(err)}`);
   }
   const result = GradersConfigSchema.safeParse(parsed);
   if (!result.success) {

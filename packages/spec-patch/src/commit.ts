@@ -1,3 +1,18 @@
+import { randomBytes } from "node:crypto";
+import {
+  constants,
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 /**
  * `@crewhaus/spec-patch/commit` — the one way a spec file is written.
  *
@@ -33,21 +48,7 @@
  * path lies inside the spec's real directory; when one is not, nothing is
  * written there or read from there, and the commit answers `unwritable`.
  */
-import { randomBytes } from "node:crypto";
-import {
-  constants,
-  closeSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-  unlinkSync,
-  writeSync,
-} from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { yamlFaultWords } from "@crewhaus/errors";
 import { withFileLock } from "@crewhaus/infra-utils";
 import { specRevision } from "@crewhaus/ir/policy";
 import { type Spec, parseSpec } from "@crewhaus/spec";
@@ -243,9 +244,13 @@ export function specFileRev(specPath: string): string {
 export function parseYamlOnly(yamlText: string): Spec {
   const doc = parseDocument(yamlText);
   if (doc.errors.length > 0) {
-    throw new Error(`the YAML does not parse: ${doc.errors[0]?.message ?? "unknown error"}`);
+    throw new Error(`the YAML does not parse: ${yamlFaultWords(doc.errors[0])}`);
   }
-  return doc.toJS() as Spec;
+  try {
+    return doc.toJS() as Spec;
+  } catch (err) {
+    throw new Error(`the YAML does not parse: ${yamlFaultWords(err)}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
