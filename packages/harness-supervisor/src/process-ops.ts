@@ -16,14 +16,14 @@
  * Both adapters take an injected {@link CommandRunner} so the OUTPUT PARSERS
  * are unit-tested against captured strings rather than against whatever
  * processes happen to exist on the test machine. The default runner passes
- * an argv ARRAY to `spawnSync` — no shell, so no interpolation surface.
+ * an argv ARRAY to `runToEnd` — no shell, so no interpolation surface.
  *
  * Daemons are spawned with stdio redirected to a log FILE DESCRIPTOR, never
  * to pipes: pipes die with the manager, and a daemon that outlives the
  * manager must keep writing its log. Interactive runs use pipes (stdin is
  * required for submit/approve prompts) and the caller tees them to the log.
  */
-import { type SpawnSyncOptions, spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, readFileSync } from "node:fs";
 import { parseProcBtime, parseProcStartTime, parsePsLstart } from "@crewhaus/control-records";
@@ -32,6 +32,7 @@ import {
   openRegularForAppend,
   regularFileError,
 } from "@crewhaus/tool-safety/regular-file";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 
 /** A handle on a spawned child. Deliberately narrower than Node's
  *  `ChildProcess`: the supervisor only ever needs these few things. */
@@ -127,14 +128,8 @@ const WINDOWS_PROBE_TIMEOUT_MS = 20_000;
 
 function commandRunner(timeoutMs: number): CommandRunner {
   return (cmd, args) => {
-    const opts: SpawnSyncOptions = { encoding: "utf8", timeout: timeoutMs, windowsHide: true };
-    try {
-      const res = spawnSync(cmd, [...args], opts);
-      if (res.status !== 0 || typeof res.stdout !== "string") return undefined;
-      return res.stdout;
-    } catch {
-      return undefined;
-    }
+    const ran = runToEnd({ cmd: [cmd, ...args], timeoutMs, maxOutputBytes: 1024 * 1024 });
+    return ran.exitCode === 0 && !ran.truncated ? ran.stdout : undefined;
   };
 }
 

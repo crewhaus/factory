@@ -130,6 +130,11 @@ import { emitTraceEvent, incidentBundle } from "../packages/tool-obs/src/index";
 import { createPlanTools } from "../packages/tool-plan/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { experimentLedger, routeControl } from "../packages/tool-routing/src/index";
+import {
+  type RunToEndOptions,
+  type RunToEndResult,
+  runToEnd,
+} from "../packages/tool-safety/src/streams/run-to-end";
 import { envFileUpsert, secretRotate } from "../packages/tool-secrets/src/index";
 import { doctorFix } from "../packages/tool-specops/src/index";
 import {
@@ -151,6 +156,26 @@ import type { TraceEvent } from "../packages/trace-event-bus/src/index";
 import { createWikiStore } from "../packages/wiki-store/src/index";
 
 const ROOT = dirname(import.meta.dir);
+
+/** A program run to its end. One that never started, or whose output was cut, is an error. */
+function runWhole(
+  options: Pick<RunToEndOptions, "cmd" | "cwd" | "env" | "stdin">,
+  maxOutputBytes = 16 * 1024 * 1024,
+): RunToEndResult {
+  const ran = runToEnd({ ...options, timeoutMs: Number.POSITIVE_INFINITY, maxOutputBytes });
+  if (ran.spawnError !== undefined || ran.truncated) {
+    throw new Error(`${options.cmd.join(" ")}: ${ran.spawnError ?? "its output is too long"}`);
+  }
+  return ran;
+}
+
+/** What a program that has to succeed printed. */
+function printedBy(...how: Parameters<typeof runWhole>): string {
+  const ran = runWhole(...how);
+  if (ran.exitCode !== 0) throw new Error(`${how[0].cmd.join(" ")}: ${ran.stderr}`);
+  return ran.stdout;
+}
+
 /** What the floor's reason adds, in both of its forms. */
 const FLOOR =
   "or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory) — no rule can allow that";
@@ -840,14 +865,7 @@ describe("the tools that check their own writes refuse these roots in every mode
         GIT_COMMITTER_EMAIL: "author@example.com",
       };
       const git = (...args: string[]): string => {
-        const ran = Bun.spawnSync(["git", ...args], {
-          cwd: ws,
-          env: identity,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr.toString()}`);
-        return ran.stdout.toString();
+        return printedBy({ cmd: ["git", ...args], cwd: ws, env: identity });
       };
       git("init", "-q", "-b", "main");
       git("add", "-A");
@@ -1270,9 +1288,7 @@ describe("end to end: a repository's git directory, under a tool-wide allow", ()
     "GitCommit",
   );
   const git = (...args: string[]): string => {
-    const r = Bun.spawnSync(["git", ...args], { cwd: ws, stdout: "pipe", stderr: "pipe" });
-    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
-    return r.stdout.toString();
+    return printedBy({ cmd: ["git", ...args], cwd: ws });
   };
   const denied = async (name: string, input: Record<string, unknown>) => {
     const r = await turn({ name, input }, TOOLS, RULES, "auto");
@@ -2844,13 +2860,27 @@ describe("the settings file a run loads is its working directory's", () => {
     // runtime-core loads `<settingsDir ?? process.cwd()>/.crewhaus/settings.json`,
     // and the floor protects the working directory's. A caller that ever
     // passes a directory must extend the floor with it.
-    const out = Bun.spawnSync(
-      ["git", "grep", "-n", "--untracked", "-F", "-e", "settingsDir", "--", "packages", "apps"],
-      { cwd: ROOT },
+    const found = printedBy(
+      {
+        cmd: [
+          "git",
+          "grep",
+          "-n",
+          "--untracked",
+          "-F",
+          "-e",
+          "settingsDir",
+          "--",
+          "packages",
+          "apps",
+        ],
+        cwd: ROOT,
+      },
+      64 * 1024 * 1024,
     );
     const RUNTIME = "packages/runtime-core/src/index.ts";
     const uses: Array<{ readonly file: string; readonly line: string; readonly use: string }> = [];
-    for (const row of out.stdout.toString().split("\n")) {
+    for (const row of found.split("\n")) {
       const m = /^([^:]+):(\d+):(.*)$/.exec(row);
       if (m === null) continue;
       const [, file = "", line = "", source = ""] = m;
@@ -3135,13 +3165,8 @@ describe("what a harness's next start runs, in its own directory", () => {
       processEnv: { PATH: process.env["PATH"], HOME: process.env["HOME"] },
       crewhausBin: undefined,
     });
-    const ran = Bun.spawnSync([...plan.argv], {
-      cwd: plan.cwd,
-      env: plan.env as Record<string, string>,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    return `${ran.stdout.toString()}${ran.stderr.toString()}`.trim();
+    const ran = runWhole({ cmd: plan.argv, cwd: plan.cwd, env: plan.env });
+    return `${ran.stdout}${ran.stderr}`.trim();
   }
 
   test("the name a run looks for is the one compile stamps and the supervisor reads", () => {
@@ -3558,13 +3583,12 @@ describe("what a harness's next start runs, in its own directory", () => {
   describe("a start from inside a bundle whose entry imports a module by its `.js` name", () => {
     /** What `bun daemon.ts` prints from the working directory. */
     const startHere = (): string => {
-      const ran = Bun.spawnSync(["bun", "daemon.ts"], {
+      const ran = runWhole({
+        cmd: ["bun", "daemon.ts"],
         cwd: ws,
         env: { PATH: process.env["PATH"], HOME: process.env["HOME"] },
-        stdout: "pipe",
-        stderr: "pipe",
       });
-      return `${ran.stdout.toString()}${ran.stderr.toString()}`.trim();
+      return `${ran.stdout}${ran.stderr}`.trim();
     };
     const seedLayout = (spec: string | null): void => {
       base = tempDir("crewhaus-floor-imports-");
@@ -3837,10 +3861,10 @@ describe("what a harness's next start runs, in its own directory", () => {
     ].join("\n");
     /** The roots a process reports for itself, started as `bun <entry>` from `cwd`. */
     const reported = (cwd: string, entry: string): string[] => {
-      const ran = Bun.spawnSync(["bun", entry], { cwd, stdout: "pipe", stderr: "pipe" });
-      expect(ran.stderr.toString()).toBe("");
+      const ran = runWhole({ cmd: ["bun", entry], cwd });
+      expect(ran.stderr).toBe("");
       expect(ran.exitCode).toBe(0);
-      return JSON.parse(ran.stdout.toString()) as string[];
+      return JSON.parse(ran.stdout) as string[];
     };
 
     test("a supervised daemon holds its spec and its manifest", () => {
@@ -4180,25 +4204,21 @@ describe("a tool that moves the working tree refuses a change that lands on the 
   });
 
   const git = (args: readonly string[], opts: { cwd?: string; stdin?: string } = {}): string => {
-    const ran = Bun.spawnSync(["git", ...args], {
+    return printedBy({
+      cmd: ["git", ...args],
       cwd: opts.cwd ?? ws,
       env: process.env,
-      stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
-      stdout: "pipe",
-      stderr: "pipe",
+      ...(opts.stdin === undefined ? {} : { stdin: opts.stdin }),
     });
-    if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr.toString()}`);
-    return ran.stdout.toString();
   };
   /** What HEAD is now, with an unborn one answered as such. */
   const head = (): string => {
-    const at = Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", "HEAD"], {
+    const at = runWhole({
+      cmd: ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
       cwd: ws,
       env: process.env,
-      stdout: "pipe",
-      stderr: "ignore",
     });
-    return at.exitCode === 0 ? at.stdout.toString().trim() : "(unborn)";
+    return at.exitCode === 0 ? at.stdout.trim() : "(unborn)";
   };
   const commitAll = (message: string): void => {
     git(["add", "-A"]);

@@ -262,6 +262,7 @@ import {
   LOG_MAX_BYTES,
   RECORD_MAX_BYTES,
 } from "../packages/tool-safety/src/streams/regular-file";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -417,12 +418,17 @@ function rootsDiffer(
 
 /** Workspace source files (tracked or new, never dist or a test) that contain `needle`. */
 function sourcesContaining(needle: string): string[] {
-  const out = Bun.spawnSync(
-    ["git", "grep", "-l", "-z", "--untracked", "-F", "-e", needle, "--", "packages", "apps"],
-    { cwd: ROOT },
-  );
+  const out = runToEnd({
+    cmd: ["git", "grep", "-l", "-z", "--untracked", "-F", "-e", needle, "--", "packages", "apps"],
+    cwd: ROOT,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
+  });
+  // 1 is "found nowhere". Any other failure is no answer.
+  if ((out.exitCode !== 0 && out.exitCode !== 1) || out.truncated) {
+    throw new Error(`git grep: ${out.spawnError ?? out.stderr}`);
+  }
   return out.stdout
-    .toString()
     .split("\0")
     .filter((f) => /\/src\/.+\.ts$/.test(f) && !/\.test\.ts$/.test(f) && !f.includes("/dist/"));
 }

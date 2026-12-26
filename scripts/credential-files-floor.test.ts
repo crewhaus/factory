@@ -81,6 +81,7 @@ import { exifStrip } from "../packages/tool-media/src/index";
 import { createMemoryTools } from "../packages/tool-memory/src/index";
 import { emailCompose, emailSend } from "../packages/tool-notify/src/index";
 import { waitForFile } from "../packages/tool-proc/src/index";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 import { envFileUpsert, secretLookup, secretRotate } from "../packages/tool-secrets/src/index";
 import { redactForExport } from "../packages/tool-secure/src/index";
 import { importCsv } from "../packages/tool-sql/src/index";
@@ -250,12 +251,16 @@ function lastToolResult(seen: Seen): string | undefined {
 
 /** Runs git in the workspace with a fixed identity, for a fixture a tool then reads. */
 function repository(args: readonly string[]): string {
-  const ran = Bun.spawnSync(
-    ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", ...args],
-    { cwd: ws, env: { ...process.env }, stdout: "pipe", stderr: "pipe" },
-  );
-  if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr.toString()}`);
-  return ran.stdout.toString();
+  const ran = runToEnd({
+    cmd: ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", ...args],
+    cwd: ws,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 16 * 1024 * 1024,
+  });
+  if (ran.exitCode !== 0 || ran.truncated) {
+    throw new Error(`git ${args.join(" ")}: ${ran.spawnError ?? ran.stderr}`);
+  }
+  return ran.stdout;
 }
 
 /** A rule that allows each named tool, so a denial here is no rule's doing. */

@@ -30,8 +30,15 @@ import {
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { type RecordedRequest, recordRequest } from "./record";
 import { type FakeService, assertLoopbackUrl, jsonResponse, serveLoopback } from "./serve";
+
+/** Git takes as long as it takes here; its answers are small. */
+const GIT_LIMITS = {
+  timeoutMs: Number.POSITIVE_INFINITY,
+  maxOutputBytes: 16 * 1024 * 1024,
+} as const;
 
 export type FakeGitHubOptions = {
   /** Repositories that exist from the start, as `owner/name`. */
@@ -288,7 +295,8 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     env: Record<string, string> = {},
   ): string | undefined => {
     ensureBare(repo);
-    const result = Bun.spawnSync(["git", "--git-dir", bareDir(repo), ...args], {
+    const result = runToEnd({
+      cmd: ["git", "--git-dir", bareDir(repo), ...args],
       env: {
         ...gitEnv(),
         GIT_AUTHOR_NAME: "Maintainer",
@@ -297,9 +305,9 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
         GIT_COMMITTER_EMAIL: "maintainer@example.invalid",
         ...env,
       },
-      stderr: "pipe",
+      ...GIT_LIMITS,
     });
-    return result.exitCode === 0 ? result.stdout.toString().trim() : undefined;
+    return result.exitCode === 0 && !result.truncated ? result.stdout.trim() : undefined;
   };
 
   const shaOf = (repo: Repo, branch: string): string | undefined => {
@@ -465,11 +473,13 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       else bareGit(repo, ["read-tree", "--empty"], env);
       for (const [path, content] of Object.entries(files)) {
         ensureBare(repo);
-        const blob = Bun.spawnSync(
-          ["git", "--git-dir", bareDir(repo), "hash-object", "-w", "--stdin"],
-          { env: gitEnv(), stdin: Buffer.from(content), stderr: "pipe" },
-        );
-        const id = blob.stdout.toString().trim();
+        const blob = runToEnd({
+          cmd: ["git", "--git-dir", bareDir(repo), "hash-object", "-w", "--stdin"],
+          env: gitEnv(),
+          stdin: content,
+          ...GIT_LIMITS,
+        });
+        const id = blob.stdout.trim();
         if (blob.exitCode !== 0 || id === "") throw new Error(`${path} could not be written`);
         bareGit(repo, ["update-index", "--add", "--cacheinfo", `100644,${id},${path}`], env);
       }
@@ -533,9 +543,10 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       ["git", "init", "--quiet", "--bare", "--initial-branch=main", dir],
       ["git", "-C", dir, "config", "http.receivepack", "true"],
     ]) {
-      const result = Bun.spawnSync(argv, { env: gitEnv(), stderr: "pipe" });
+      const result = runToEnd({ cmd: argv, env: gitEnv(), ...GIT_LIMITS });
       if (result.exitCode !== 0) {
-        throw new Error(`${argv.slice(0, 2).join(" ")} failed: ${result.stderr.toString()}`);
+        const why = result.spawnError ?? result.stderr;
+        throw new Error(`${argv.slice(0, 2).join(" ")} failed: ${why}`);
       }
     }
     repo.bareReady = true;

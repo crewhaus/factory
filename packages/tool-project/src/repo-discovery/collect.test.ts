@@ -33,6 +33,7 @@ import {
 } from "@crewhaus/tool-document-ingest";
 import { runGit } from "@crewhaus/tool-git/run";
 import { _setOpenHooksForTest } from "@crewhaus/tool-safety/fs";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import type { CloneReader } from "@crewhaus/tool-work/workspace";
 import { samplePdf, textPageContent } from "../../../tool-docs/src/fixtures";
 import { writeDocx } from "../../../tool-docs/src/lib/docx";
@@ -1062,7 +1063,8 @@ describe("a folder is read where it was added, and nowhere else", () => {
 
 describe("a folder's history is its own", () => {
   const git = (cwd: string, ...args: string[]): string => {
-    const done = Bun.spawnSync(["git", ...args], {
+    const done = runToEnd({
+      cmd: ["git", ...args],
       cwd,
       env: {
         PATH: process.env["PATH"] ?? "",
@@ -1074,9 +1076,11 @@ describe("a folder's history is its own", () => {
         GIT_COMMITTER_NAME: "t",
         GIT_COMMITTER_EMAIL: "t@example.invalid",
       },
+      timeoutMs: Number.POSITIVE_INFINITY,
+      maxOutputBytes: 16 * 1024 * 1024,
     });
-    if (done.exitCode !== 0) throw new Error(done.stderr.toString());
-    return done.stdout.toString().trim();
+    if (done.exitCode !== 0 || done.truncated) throw new Error(done.spawnError ?? done.stderr);
+    return done.stdout.trim();
   };
   function repository(...subjects: string[]): string {
     const root = folder();

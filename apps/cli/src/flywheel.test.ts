@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EvalRunSummary, SampleResult } from "@crewhaus/eval-runner";
+import type { RunToEndResult } from "@crewhaus/tool-safety/run-to-end";
 import {
   CONVENTIONAL_DATASET,
   CONVENTIONAL_GRADERS,
@@ -27,6 +28,7 @@ import {
   formatGateSplitLine,
   formatRatingsShadowWarning,
   gateSplitRefusal,
+  gitSpecStatus,
   normalizeHarnessDir,
   parseGateSplit,
   resolveFlywheelData,
@@ -426,6 +428,77 @@ describe("specIsDirty", () => {
 });
 
 // -------- acceptance gate --------
+
+describe("gitSpecStatus", () => {
+  const ENDED: RunToEndResult = {
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    stdout: "",
+    stderr: "",
+    truncated: false,
+  };
+  const INSIDE = { stdout: "true\n" };
+  const NO_FILE = "no file for the program's output could be made: no space left on device";
+  const UNKNOWN = { inRepo: true, dirty: true };
+
+  /** The status by a git that gives these answers in turn, and what git was asked. */
+  function statusBy(...answers: ReadonlyArray<Partial<RunToEndResult>>) {
+    const asked: string[] = [];
+    const status = gitSpecStatus(join("/h", "crewhaus.yaml"), ({ cmd }) => {
+      asked.push(cmd.join(" "));
+      const answer = answers[asked.length - 1];
+      if (answer === undefined) throw new Error("git was asked once too often");
+      return { ...ENDED, ...answer };
+    });
+    return { status, asked };
+  }
+
+  test("clean and dirty are what git says of this one file", () => {
+    const spec = join("/h", "crewhaus.yaml");
+    const clean = statusBy(INSIDE, {});
+    expect(clean.status).toEqual({ inRepo: true, dirty: false });
+    expect(clean.asked).toEqual([
+      "git -C /h rev-parse --is-inside-work-tree",
+      `git -C /h status --porcelain -- ${spec}`,
+    ]);
+    expect(statusBy(INSIDE, { stdout: " M crewhaus.yaml\n" }).status).toEqual(UNKNOWN);
+  });
+
+  test("outside a repository, and without git, there is nothing to tangle with", () => {
+    const outside = { inRepo: false, dirty: false };
+    expect(statusBy({ exitCode: 128, stderr: "fatal: not a git repository" }).status).toEqual(
+      outside,
+    );
+    expect(statusBy({ stdout: "false\n" }).status).toEqual(outside);
+    const missing = { exitCode: null, spawnError: "not found: git", spawnErrorCode: "ENOENT" };
+    expect(statusBy(missing).status).toEqual(outside);
+  });
+
+  test("where git gives no answer the spec is not taken for clean, and the reason is kept", () => {
+    const unread = (...answers: ReadonlyArray<Partial<RunToEndResult>>) =>
+      statusBy(...answers).status;
+    const noFile = { exitCode: null, spawnError: NO_FILE };
+    expect(unread(noFile)).toEqual({ ...UNKNOWN, unread: NO_FILE });
+    expect(unread(INSIDE, noFile)).toEqual({ ...UNKNOWN, unread: NO_FILE });
+    expect(unread({ exitCode: null, signal: "SIGKILL" })).toEqual({
+      ...UNKNOWN,
+      unread: "git ended by SIGKILL",
+    });
+    expect(unread(INSIDE, { exitCode: null, signal: "SIGKILL" })).toEqual({
+      ...UNKNOWN,
+      unread: "git ended by SIGKILL",
+    });
+    expect(unread(INSIDE, { exitCode: 128, stderr: "fatal: bad index\nhint: x\n" })).toEqual({
+      ...UNKNOWN,
+      unread: "git exit 128: fatal: bad index",
+    });
+    expect(unread(INSIDE, { truncated: true })).toEqual({
+      ...UNKNOWN,
+      unread: "git's answer was too long",
+    });
+  });
+});
 
 describe("evaluateFlywheelAcceptance", () => {
   test("accepts a strict improvement with zero regressions", () => {
@@ -896,6 +969,39 @@ describe("crewhaus flywheel (CLI surface)", () => {
     expect(allowed.exitCode).toBe(1);
     expect(allowed.stderr).toContain("no dataset");
   }, 20_000);
+
+  test.if(process.platform !== "win32")(
+    "flywheel run stops when git cannot say whether the spec has changes",
+    async () => {
+      const root = newTempRoot();
+      const bin = join(root, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "git"),
+        '#!/bin/sh\ncase "$*" in *rev-parse*) echo true ;; *) echo "fatal: bad index" >&2; exit 128 ;; esac\n',
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(root, "crewhaus.yaml"),
+        "name: hello\ntarget: cli\nagent:\n  model: m\n  instructions: hi\n",
+      );
+      const env = { PATH: `${bin}:${process.env["PATH"] ?? ""}` };
+      const why =
+        "git could not say whether crewhaus.yaml has uncommitted changes (git exit 128: fatal: bad index)";
+
+      const refused = await runCli(["flywheel", "run"], root, env);
+      expect(refused.exitCode).toBe(1);
+      expect(refused.stderr).toContain(why);
+      expect(refused.stderr).toContain("--allow-dirty");
+      expect(refused.stderr).not.toContain("refuses to run over a dirty spec");
+
+      // It then stops for want of a dataset: the warning did not end the run.
+      const allowed = await runCli(["flywheel", "run", "--allow-dirty"], root, env);
+      expect(allowed.stderr).toContain(`${why}; running anyway (--allow-dirty)`);
+      expect(allowed.stderr).toContain("no dataset");
+    },
+    20_000, // slow by construction: the command line is started twice
+  );
 
   // D42 — the flag is parsed before any spend, and per-split gating is a
   // registry-only concept.

@@ -13,9 +13,10 @@
  *
  * Windows has no probe here. Nothing is read from the computer's name.
  */
-import { spawnSync } from "node:child_process";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 
 export const HOST_PROBE_TIMEOUT_MS = 2_000;
+const HOST_PROBE_MAX_BYTES = 1024 * 1024;
 
 /** One probe's answer: its exit code and what it printed, or `undefined` when it did not run. */
 export type HostProbeAnswer = { readonly code: number; readonly stdout: string } | undefined;
@@ -44,20 +45,10 @@ export function lingerArgv(user: string): readonly string[] | undefined {
 }
 
 export const defaultHostProbeExec: HostProbeExec = (argv, timeoutMs) => {
-  const [program, ...rest] = argv;
-  if (program === undefined) return undefined;
-  try {
-    const ran = spawnSync(program, rest, {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (ran.error !== undefined || ran.status === null) return undefined;
-    return { code: ran.status, stdout: typeof ran.stdout === "string" ? ran.stdout : "" };
-  } catch {
-    return undefined;
-  }
+  if (argv.length === 0) return undefined;
+  const ran = runToEnd({ cmd: argv, timeoutMs, maxOutputBytes: HOST_PROBE_MAX_BYTES });
+  if (ran.exitCode === null || ran.timedOut || ran.truncated) return undefined;
+  return { code: ran.exitCode, stdout: ran.stdout };
 };
 
 /** Read this computer's facts through `exec`. A probe that does not answer leaves its fact out. */

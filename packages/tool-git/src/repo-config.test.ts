@@ -29,6 +29,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { type RunToEndResult, runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { parseIgnoreRevs } from "./blame-ignore";
 import { GLOBAL_ARGS, runGit } from "./git-run";
 import {
@@ -63,15 +64,31 @@ let marker: string;
 let originalCwd: string;
 const saved: Record<string, string | undefined> = {};
 
-function git(args: string[], cwd: string, input?: string): { code: number; out: string } {
-  const r = Bun.spawnSync(["git", ...args], {
+/** Git as it answers, with what it printed on both streams. */
+function plainGit(
+  args: string[],
+  cwd: string,
+  more: { env?: Record<string, string>; stdin?: string } = {},
+): RunToEndResult & { exitCode: number } {
+  const ran = runToEnd({
+    cmd: ["git", ...args],
     cwd,
-    env: { ...process.env, GIT_AUTHOR_DATE: DATE, GIT_COMMITTER_DATE: DATE },
-    stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
-    stdout: "pipe",
-    stderr: "pipe",
+    env: { ...process.env, ...more.env },
+    ...(more.stdin === undefined ? {} : { stdin: more.stdin }),
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 16 * 1024 * 1024,
   });
-  return { code: r.exitCode, out: r.stdout.toString() };
+  const { exitCode } = ran;
+  if (exitCode === null || ran.truncated) {
+    throw new Error(`git ${args.join(" ")}: ${ran.spawnError ?? ran.signal ?? "too long"}`);
+  }
+  return { ...ran, exitCode };
+}
+
+function git(args: string[], cwd: string, stdin?: string): { code: number; out: string } {
+  const env = { GIT_AUTHOR_DATE: DATE, GIT_COMMITTER_DATE: DATE };
+  const ran = plainGit(args, cwd, { env, ...(stdin === undefined ? {} : { stdin }) });
+  return { code: ran.exitCode, out: ran.stdout };
 }
 
 /** A script that appends `label args` to the marker, then behaves as `body`. */
@@ -493,12 +510,8 @@ describe("a read does not open a file the repository's config names outside it",
       git(["config", "--unset", "filter.pwn.smudge"], repo);
       // Live: plain git echoes the first file's line and maps through the second.
       git(["config", "blame.ignoreRevsFile", secret], repo);
-      const plain = Bun.spawnSync(["git", "blame", "--line-porcelain", "a.txt"], {
-        cwd: repo,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(plain.stderr.toString()).toContain("hunter2-SECRET");
+      const plain = plainGit(["blame", "--line-porcelain", "a.txt"], repo);
+      expect(plain.stderr).toContain("hunter2-SECRET");
 
       const refused = String(await gitBlame.execute({ cwd: "repo", path: "a.txt" }));
       expect(refused).not.toContain("hunter2");
@@ -506,12 +519,8 @@ describe("a read does not open a file the repository's config names outside it",
 
       git(["config", "--unset", "blame.ignoreRevsFile"], repo);
       git(["config", "mailmap.file", mailmap], repo);
-      const mapped = Bun.spawnSync(["git", "blame", "--line-porcelain", "a.txt"], {
-        cwd: repo,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(mapped.stdout.toString()).toContain("Leaked Mailmap Line");
+      const mapped = plainGit(["blame", "--line-porcelain", "a.txt"], repo);
+      expect(mapped.stdout).toContain("Leaked Mailmap Line");
       const blamed = String(await gitBlame.execute({ cwd: "repo", path: "a.txt" }));
       expect(blamed).not.toContain("Leaked Mailmap Line");
       expect(blamed).toContain("A U Thor");

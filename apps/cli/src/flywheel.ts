@@ -38,6 +38,11 @@ import {
   SCAFFOLDED_WORKFLOWS,
   WORKFLOWS_DIR_SEGMENTS,
 } from "@crewhaus/hangar-server/scaffolded-workflows";
+import {
+  type RunToEndOptions,
+  type RunToEndResult,
+  runToEnd,
+} from "@crewhaus/tool-safety/run-to-end";
 
 /** Thrown on invalid knobs/defaults and scaffold refusals. The CLI entry
  *  file catches it and routes the message through `die()`; tests assert on
@@ -338,6 +343,53 @@ export function formatRatingsShadowWarning(opts: {
 /** True when `git status --porcelain -- <spec>` reported any change. */
 export function specIsDirty(porcelain: string): boolean {
   return porcelain.trim() !== "";
+}
+
+export type GitSpecStatus = {
+  readonly inRepo: boolean;
+  readonly dirty: boolean;
+  /** Why git could not say whether the spec has changes. `dirty` is then true: nobody knows. */
+  readonly unread?: string;
+};
+
+/** What went wrong with a git that gave no answer. */
+function whyUnread(ran: RunToEndResult): string {
+  if (ran.spawnError !== undefined) return ran.spawnError;
+  if (ran.truncated) return "git's answer was too long";
+  const how = ran.signal !== null ? `git ended by ${ran.signal}` : `git exit ${ran.exitCode}`;
+  const said = ran.stderr.trim().split("\n")[0] ?? "";
+  return said === "" ? how : `${how}: ${said}`;
+}
+
+/**
+ * Invariant guard: the flywheel must never run over uncommitted spec
+ * changes — after an accepted write-back, `git diff` on the spec must mean
+ * "the flywheel improved this", not "the flywheel's change is tangled with
+ * the user's half-finished edit". Outside a git work tree, or without git, the
+ * check is moot (nothing to tangle with) and the run proceeds. Where git gives
+ * no answer, the spec is not taken for clean: `unread` says why.
+ */
+export function gitSpecStatus(
+  absSpec: string,
+  run: (options: RunToEndOptions) => RunToEndResult = runToEnd,
+): GitSpecStatus {
+  const git = (...args: string[]): RunToEndResult =>
+    run({
+      cmd: ["git", "-C", dirname(absSpec), ...args],
+      timeoutMs: Number.POSITIVE_INFINITY,
+      maxOutputBytes: 1024 * 1024,
+    });
+  const inside = git("rev-parse", "--is-inside-work-tree");
+  if (inside.spawnErrorCode === "ENOENT") return { inRepo: false, dirty: false };
+  if (inside.exitCode === null) return { inRepo: true, dirty: true, unread: whyUnread(inside) };
+  if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
+    return { inRepo: false, dirty: false };
+  }
+  const status = git("status", "--porcelain", "--", absSpec);
+  if (status.exitCode !== 0 || status.truncated) {
+    return { inRepo: true, dirty: true, unread: whyUnread(status) };
+  }
+  return { inRepo: true, dirty: specIsDirty(status.stdout) };
 }
 
 // -------- acceptance gate --------
