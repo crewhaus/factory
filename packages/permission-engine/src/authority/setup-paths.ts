@@ -86,6 +86,30 @@ export const HARNESS_SETUP_ROOT_PATHS: readonly string[] = Object.freeze([
  */
 export const WORK_ITEM_CHECKOUTS = ".crewhaus/workspaces/*/wt/**";
 
+/**
+ * What a run or an eval loads from `.crewhaus/` as part of the harness: its project skills,
+ * slash commands and sub-agent definitions, the graders an eval runs as code, and the datasets
+ * it measures with, as permission globs. Every agreement asks for them
+ * ({@link HARNESS_SETUP_PATHS} covers `.crewhaus/` whole); the compiler reads the names here
+ * to carry where each lands, and where each link kept inside it leads. The other directories
+ * there hold what CrewHaus itself records.
+ */
+export const HARNESS_LOADED_DIRS: readonly string[] = Object.freeze([
+  ".crewhaus/skills/**",
+  ".crewhaus/commands/**",
+  ".crewhaus/sub-agents/**",
+  ".crewhaus/graders/**",
+  ".crewhaus/datasets/**",
+]);
+
+/**
+ * A carried entry that covers every path in the spec's directory. The compiler carries it
+ * when the harness's own setup holds more links than it follows, or a name it cannot read:
+ * every tool that names the path it writes asks then, in a work item's checkout too, and a
+ * command line asks where it names the setup or a file carried by name.
+ */
+export const WHOLE_DIRECTORY = "**";
+
 /** What a protected-setup ask says it does, for a person reading the rules. */
 export const HARNESS_SETUP_ASK = "The owner decides changes to the harness's own setup";
 
@@ -114,19 +138,31 @@ export const COMMAND_SETUP_PATTERNS: readonly string[] = Object.freeze(
   ].map((name) => `**${escapeGlobLiteral(name)}**`),
 );
 
+/** The command-line pattern for a carried entry that names one file: a directory names none. */
+function commandPatternOf(entry: string): string | undefined {
+  return entry === WHOLE_DIRECTORY || entry.endsWith("/**") ? undefined : `**${entry}**`;
+}
+
 /**
  * The command-line patterns for the setup and for each file a spec names for itself
  * (`setupFiles`, as permission globs): {@link COMMAND_SETUP_PATTERNS}, then `**<file>**` for
- * each carried entry that names one file (a directory's `<dir>/**` names none).
+ * each carried entry that names one file (a directory's `<dir>/**`, and
+ * {@link WHOLE_DIRECTORY}, name none).
  */
 export function commandSetupPatterns(carried: readonly string[] = []): string[] {
-  const out = [...COMMAND_SETUP_PATTERNS];
+  const out = new Set(COMMAND_SETUP_PATTERNS);
   for (const entry of carried) {
-    if (entry.endsWith("/**")) continue;
-    const pattern = `**${entry}**`;
-    if (!out.includes(pattern)) out.push(pattern);
+    const pattern = commandPatternOf(entry);
+    if (pattern !== undefined) out.add(pattern);
   }
-  return out;
+  return [...out];
+}
+
+/** Whether `pattern` is one of {@link commandSetupPatterns}, without building them all. */
+export function isCommandSetupPattern(pattern: string, carried: readonly string[] = []): boolean {
+  if (COMMAND_SETUP_PATTERNS.includes(pattern)) return true;
+  const entry = pattern.slice(2, -2);
+  return commandPatternOf(entry) === pattern && carried.includes(entry);
 }
 
 /** Whether `value` alone meets one of `globs` as an ask on `toolName` reads it. */
@@ -163,7 +199,8 @@ function meets(
  * that stands for every path in a directory, against {@link HARNESS_SETUP_PATHS}. Each
  * is read with the files the spec names for itself (`carried`, the decision policy's
  * `setupFiles`), and a path in a work item's checkout
- * ({@link WORK_ITEM_CHECKOUTS}) is not the setup. A call with no such value names none.
+ * ({@link WORK_ITEM_CHECKOUTS}) is not the setup, unless a carried entry names it. A call
+ * with no such value names none.
  *
  * A call that runs a command line on this computer names the setup when one of its
  * command values meets {@link commandSetupPatterns} as an ask reads it, whether or not
@@ -192,7 +229,8 @@ export function touchesHarnessSetup(
       value.beneath !== undefined && value.standsForAny === undefined
         ? HARNESS_SETUP_ROOT_PATHS
         : HARNESS_SETUP_PATHS;
-    if (!meets([...globs, ...carried], call, value, "restrict")) continue;
+    if (meets(carried, call, value, "restrict")) return true;
+    if (!meets(globs, call, value, "restrict")) continue;
     if (meets([WORK_ITEM_CHECKOUTS], call, value, "allow")) continue;
     return true;
   }

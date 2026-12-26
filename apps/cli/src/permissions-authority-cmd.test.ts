@@ -8,8 +8,10 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,7 +60,10 @@ permissions:
     if_unanswered: continue-independent
 `;
 
-async function harness(active: boolean): Promise<{ dir: string; env: Record<string, string> }> {
+async function harness(
+  active: boolean,
+  ask: readonly string[] = ["Bash"],
+): Promise<{ dir: string; env: Record<string, string> }> {
   const dir = temp("permissions-authority-");
   writeFileSync(join(dir, "crewhaus.yaml"), SPEC);
   if (active) {
@@ -80,7 +85,7 @@ async function harness(active: boolean): Promise<{ dir: string; env: Record<stri
           govern: "owner",
         },
         allow: ["Bash(bun test)", "Bash(bun test *)"],
-        ask: ["Bash"],
+        ask,
         limits: { commands: ["bun test"] },
         deadlineMs: 86_400_000,
         ifUnanswered: "continue-independent",
@@ -139,6 +144,66 @@ describe("crewhaus permissions classes", () => {
   });
 });
 
+describe("crewhaus permissions classes: conflicts by path", () => {
+  test("a settings allow that covers a file the active agreement asks about is one", async () => {
+    const { dir, env } = await harness(true, ["Write(exam/graders.yaml)", "Write(exam/**)"]);
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({
+        permissions: {
+          rules: ["Write(exam/*.yaml)", "Write(src/**)"].map((pattern) => ({
+            type: "alwaysAllow",
+            pattern,
+          })),
+        },
+      }),
+    );
+    const json = JSON.parse(
+      permissionsClasses(["--harness", dir, "--json"], { env }).lines[0] ?? "",
+    );
+    expect(
+      json.conflicts.map((c: { setting: string; agreement: string }) => [c.setting, c.agreement]),
+    ).toEqual([["alwaysAllow Write(exam/*.yaml)", "alwaysAsk Write(exam/graders.yaml)"]]);
+  });
+
+  test("an absolute settings allow is a conflict where the harness is, by whatever path it is opened", async () => {
+    const { dir, env } = await harness(true, ["Write(exam/graders.yaml)"]);
+    const real = realpathSync(dir);
+    const alias = join(temp("permissions-authority-alias-"), "steward");
+    symlinkSync(real, alias);
+    writeFileSync(
+      join(dir, "crewhaus.yaml"),
+      SPEC.replace("tools: [read,", "tools: [write, read,"),
+    );
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    const settings = (pattern: string) =>
+      writeFileSync(
+        join(dir, ".crewhaus", "settings.json"),
+        JSON.stringify({ permissions: { rules: [{ type: "alwaysAllow", pattern }] } }),
+      );
+    for (const at of [real, alias]) {
+      for (const [pattern, count] of [
+        [`Write(${real}/exam/**)`, 1],
+        [`Write(${real}-other/**)`, 0],
+      ] as const) {
+        settings(pattern);
+        const classes = permissionsClasses(["--harness", at, "--json"], { env });
+        expect(JSON.parse(classes.lines[0] ?? "").conflicts).toHaveLength(count);
+      }
+      for (const [pattern, count] of [
+        [`Write(${real}/eval/**)`, 1],
+        [`Write(${real}-other/**)`, 0],
+      ] as const) {
+        settings(pattern);
+        const preview = permissionsPreview(["--harness", at], { env });
+        const said = preview.lines.filter((l) => l.startsWith("Conflict: the setting "));
+        expect([at, pattern, said.length]).toEqual([at, pattern, count]);
+      }
+    }
+  });
+});
+
 describe("crewhaus permissions preview", () => {
   test("lists every rule the saved agreement creates, and writes nothing", async () => {
     const { dir, env } = await harness(false);
@@ -177,6 +242,31 @@ describe("crewhaus permissions preview", () => {
     expect(line).toContain("\\u{e0100}");
     expect(text).not.toContain("\u3164");
     expect(text).not.toContain("\u{E0100}");
+  });
+
+  test("a linked setup file is listed where it lands, and a setting that covers it is a conflict", async () => {
+    const { dir, env } = await harness(false);
+    writeFileSync(
+      join(dir, "crewhaus.yaml"),
+      SPEC.replace("tools: [read,", "tools: [write, read,"),
+    );
+    mkdirSync(join(dir, "data", "eval"), { recursive: true });
+    symlinkSync(join("data", "eval"), join(dir, "eval"));
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({
+        permissions: { rules: [{ type: "alwaysAllow", pattern: "Write(data/**)" }] },
+      }),
+    );
+    const out = permissionsPreview(["--harness", dir], { env });
+    expect(out.exitCode).toBe(0);
+    const text = out.lines.join("\n");
+    expect(text).toContain("alwaysAsk Write(eval/graders.yaml)");
+    expect(text).toContain("alwaysAsk Write(data/eval/graders.yaml)");
+    expect(out.lines.filter((l) => l.startsWith("Conflict: the setting "))).toEqual([
+      expect.stringContaining("Write(data/**)"),
+    ]);
   });
 
   test("a preset outside the three is refused with exit 2", async () => {

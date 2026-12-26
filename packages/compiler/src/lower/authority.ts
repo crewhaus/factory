@@ -7,11 +7,18 @@ import type {
 } from "@crewhaus/ir";
 import {
   type AuthorityBlock,
+  type CarriedTools,
+  HARNESS_LOADED_DIRS,
+  HARNESS_SETUP_ROOT_PATHS,
+  WHOLE_DIRECTORY,
+  WORK_ITEM_CHECKOUTS,
   expandAuthority,
   mcpServerFiles,
+  mcpServerPaths,
   setupFilePath,
 } from "@crewhaus/permission-engine/authority";
 import { escapeGlobLiteral } from "@crewhaus/tool-permission-matcher";
+import { type Landings, type Linked, landingIn } from "./landing";
 import { parseDurationToMs } from "./schedule";
 
 /** `permissions.decisions` as the spec holds it. */
@@ -82,47 +89,264 @@ function carriedKeys(sites: ReadonlyArray<{ readonly tools: readonly string[] }>
   return out;
 }
 
-/** The files the IR's stdio MCP servers start from (`mcpServerFiles`), every server's. */
-function stdioServerFiles(mcp: Readonly<Record<string, unknown>> | undefined): string[] {
-  const out = new Set<string>();
-  for (const server of Object.values(mcp ?? {})) {
+/** The directory a path names a file in, as written: `.` for a bare name. */
+function directoryOf(file: string): string {
+  const separates = (at: number): boolean => file[at] === "/" || file[at] === "\\";
+  let at = file.length - 1;
+  while (at >= 0 && separates(at)) at -= 1;
+  while (at >= 0 && !separates(at)) at -= 1;
+  return at < 0 ? "." : at === 0 ? "/" : file.slice(0, at);
+}
+
+/** The stdio MCP servers' command lines, as words. */
+function stdioServers(
+  mcp: Readonly<Record<string, unknown>> | undefined,
+): Array<{ readonly command: string; readonly args: readonly string[] }> {
+  return Object.values(mcp ?? {}).flatMap((server) => {
     const s = server as { readonly transport?: string; command?: unknown; args?: unknown };
-    if (s.transport !== "stdio" || typeof s.command !== "string") continue;
+    if (s.transport !== "stdio" || typeof s.command !== "string") return [];
     const args = Array.isArray(s.args)
       ? s.args.filter((a): a is string => typeof a === "string")
       : [];
-    for (const file of mcpServerFiles(s.command, args)) out.add(file);
-  }
-  return [...out].sort();
+    return [{ command: s.command, args }];
+  });
 }
 
 /** The spec file names the setup globs already name. */
 const DEFAULT_SPEC_NAMES: ReadonlySet<string> = new Set(["crewhaus.yaml", "crewhaus.yml"]);
 
 /**
- * The other files the spec names for itself, as permission globs relative to the spec's
- * directory, sorted: the IR's `learning.exam` dataset and graders, and the spec's own file
- * when its basename is not `crewhaus.yaml` or `crewhaus.yml`. A path that leaves the spec's
- * directory carries nothing: every ask already fires outside the workspace.
+ * The files the spec names for itself, as it writes them: the IR's `learning.exam` dataset
+ * and graders, and the spec's own file when its basename is not `crewhaus.yaml` or
+ * `crewhaus.yml`. A path outside the workspace satisfies every ask, and a path written above
+ * the spec's directory is carried where it lands when that is inside ({@link landingsOf}).
  */
-function specSetupFiles(ir: IrNode, specFile: string | undefined): string[] {
-  const out = new Set<string>();
-  const add = (path: unknown): void => {
-    if (typeof path !== "string") return;
-    const file = setupFilePath(path);
-    if (file !== undefined) out.add(escapeGlobLiteral(file));
-  };
+function namedFiles(ir: IrNode, specFile: string | undefined): string[] {
+  const out: unknown[] = [];
   const exam = (ir as { readonly learning?: { readonly exam?: Record<string, unknown> } }).learning
     ?.exam;
   if (exam !== undefined && exam !== null && typeof exam === "object") {
-    add(exam["dataset"]);
-    add(exam["graders"]);
+    out.push(exam["dataset"], exam["graders"]);
   }
   if (specFile !== undefined) {
     const base = specFile.replace(/\\/g, "/").split("/").pop() ?? "";
-    if (base !== "" && !DEFAULT_SPEC_NAMES.has(base)) add(base);
+    if (base !== "" && !DEFAULT_SPEC_NAMES.has(base)) out.push(base);
   }
-  return [...out].sort();
+  return out.filter((path): path is string => typeof path === "string");
+}
+
+/** A directory's entry in one of the setup lists, without its `/**`. */
+const directoryNamed = (glob: string): string | undefined =>
+  glob.endsWith("/**") ? glob.slice(0, -3) : undefined;
+
+/** The setup at the spec's directory, which every agreement asks for: files and directories. */
+const SETUP_FILES: ReadonlySet<string> = new Set(
+  HARNESS_SETUP_ROOT_PATHS.filter((name) => directoryNamed(name) === undefined),
+);
+const SETUP_DIRECTORIES: ReadonlySet<string> = new Set(
+  HARNESS_SETUP_ROOT_PATHS.flatMap((name) => directoryNamed(name) ?? []),
+);
+
+/**
+ * The setup directory that is not carried whole where it lands: the work items' checkouts
+ * live under it ({@link WORK_ITEM_CHECKOUTS}), and they are not the setup, since an agent
+ * edits an item's files in its checkout. What the runtime loads from it
+ * ({@link HARNESS_LOADED_DIRS}) is carried, and so is each other link kept directly in it.
+ */
+const [STATE_DIRECTORY = "", CHECKOUTS = ""] = WORK_ITEM_CHECKOUTS.split("/");
+
+/** The item's checkout that holds `place`, when it is in one. */
+function checkoutOf(place: string): string | undefined {
+  const parts = place.split("/");
+  if (parts[0] !== STATE_DIRECTORY || parts[1] !== CHECKOUTS) return undefined;
+  return parts.slice(0, WORK_ITEM_CHECKOUTS.split("/").length).join("/");
+}
+
+/**
+ * Whether one of `directories` holds `place`, or is it, each a path as {@link Landings} gives
+ * it: names with one `/` between them. {@link STATE_DIRECTORY} does not hold
+ * what is in a work item's checkout, which a tool may change on its own.
+ */
+function heldBy(directories: ReadonlySet<string>, place: string): boolean {
+  const inCheckout = checkoutOf(place) !== undefined;
+  let end = place.length;
+  while (end > 0) {
+    const at = place.slice(0, end);
+    if (directories.has(at) && !(inCheckout && at === STATE_DIRECTORY)) return true;
+    end = place.lastIndexOf("/", end - 1);
+  }
+  return false;
+}
+
+/**
+ * The most places the links kept inside the setup's directories are asked about one by one,
+ * and the most files of them that are named for a command line.
+ */
+const NAMED_LANDINGS = 64;
+const NAMED_FILES = 1_000;
+
+/**
+ * Where the harness's setup and the files the spec names lead inside the spec's directory,
+ * as permission globs: each place a link is followed to or through, an absolute path as the
+ * relative one it is, and, for an MCP server's file, the directory it lands in, since a
+ * program loads what sits beside its script. Some programs collapse a `..` before they open a
+ * path and some leave it to the OS, so an MCP path with one is read both ways. The links kept
+ * inside `skills/`, an MCP server's directory and the other directories of the setup are
+ * followed the same way. {@link WHOLE_DIRECTORY} is among them when there is more than a
+ * compile follows, or something it cannot read, beside the places found so far.
+ */
+function landingsOf(
+  land: Landings,
+  files: readonly string[],
+  servers: ReturnType<typeof stdioServers>,
+): string[] {
+  const places = { files: new Set<string>(), directories: new Set<string>() };
+  // The directories an ask already covers whole, as written, and the real ones to look into.
+  const written = new Set(SETUP_DIRECTORIES);
+  const real = new Set<string>();
+  const directory = (dir: string, options: { readonly opened?: boolean } = {}): void => {
+    const led = land.of(dir, options);
+    for (const place of [...led.through, ...led.at]) places.directories.add(place);
+    for (const place of led.crossed) places.files.add(place);
+    const own = setupFilePath(dir);
+    const relative = own !== undefined && !own.startsWith("/");
+    if (relative) written.add(own);
+    if (relative || led.at.length > 0) for (const place of led.real) real.add(place);
+  };
+  const file = (
+    path: string,
+    options: { readonly opened?: boolean; readonly siblings?: boolean } = {},
+  ): void => {
+    const led = land.of(path, options);
+    for (const place of [...led.through, ...led.crossed, ...led.at]) places.files.add(place);
+    if (options.siblings !== true) return;
+    for (const place of led.at) {
+      const dir = directoryOf(place);
+      if (dir === ".") continue;
+      places.directories.add(dir);
+      directory(dir);
+    }
+  };
+  for (const path of files) file(path);
+  for (const { command, args } of servers) {
+    const paths = mcpServerPaths(command, args);
+    for (const path of paths.files) {
+      file(path, { opened: true, siblings: true });
+      directory(directoryOf(path), { opened: true });
+    }
+    for (const mod of paths.modules) {
+      file(`${mod}.py`, { siblings: true });
+      directory(mod);
+    }
+  }
+  for (const name of SETUP_FILES) file(name);
+  for (const name of SETUP_DIRECTORIES) if (name !== STATE_DIRECTORY) directory(name);
+  for (const name of HARNESS_LOADED_DIRS) directory(directoryNamed(name) ?? name);
+  const state = land.linkedIn(STATE_DIRECTORY, CHECKOUTS);
+  for (const place of state.files) places.files.add(place);
+  for (const place of state.directories) places.directories.add(place);
+
+  const kept = linkedPlaces(land.linkedBelow(real), new Set([...written, ...places.directories]));
+  const out = new Set<string>(land.incomplete() || kept.whole ? [WHOLE_DIRECTORY] : []);
+  for (const place of [...places.files, ...kept.files]) {
+    if (!SETUP_FILES.has(place) && !heldBy(SETUP_DIRECTORIES, place)) {
+      out.add(escapeGlobLiteral(place));
+    }
+  }
+  for (const place of [...places.directories, ...kept.directories]) {
+    if (!heldBy(SETUP_DIRECTORIES, place)) out.add(`${escapeGlobLiteral(place)}/**`);
+  }
+  return [...out];
+}
+
+/**
+ * The places the links kept inside the setup's directories lead to, without those a directory
+ * of `carried` or of their own already holds. Past {@link NAMED_LANDINGS} the directory at the
+ * top of each stands for it too, a file still named since a command line is read for a file's
+ * name; `whole` when those directories, or the files, are too many as well. The top of a place
+ * in a work item's checkout is that checkout.
+ */
+function linkedPlaces(
+  linked: Linked,
+  carried: ReadonlySet<string>,
+): Linked & { readonly whole: boolean } {
+  const uncovered = (place: string): boolean => !heldBy(carried, place);
+  const directories = new Set([...linked.directories].filter(uncovered));
+  for (const place of [...directories]) {
+    if (heldBy(directories, directoryOf(place))) directories.delete(place);
+  }
+  const files = new Set(
+    [...linked.files].filter((place) => uncovered(place) && !heldBy(directories, place)),
+  );
+  if (files.size + directories.size <= NAMED_LANDINGS) return { files, directories, whole: false };
+  const tops = new Set<string>();
+  for (const place of [...directories, ...files]) {
+    const top = checkoutOf(place) ?? place.split("/")[0] ?? place;
+    if (top !== place || directories.has(place)) tops.add(top);
+  }
+  const alone = [...files].filter((place) => directoryOf(place) === ".").length;
+  const whole = tops.size + alone > NAMED_LANDINGS || files.size > NAMED_FILES;
+  return {
+    files: new Set([...files].sort().slice(0, NAMED_FILES)),
+    // Asking about every write covers them.
+    directories: whole ? new Set() : tops,
+    whole,
+  };
+}
+
+/**
+ * What {@link carriedToolsOf} answered for an IR that has its agreement, so that whoever shows
+ * the agreement's rules shows the ones they were written from, and no link is read twice.
+ */
+const answered = new WeakMap<
+  IrNode,
+  { readonly specFile: string | undefined; readonly carried: CarriedTools }
+>();
+
+/**
+ * What the lowered IR carries that an agreement writes rules for: the tools of `sites` (the
+ * IR's tool sites, `toolSitesOf`), its MCP servers with the files they start from, its
+ * repositories, and the files the spec names for itself. The one place this is worked out:
+ * the compiled rules, the decision policy and the preview all read it from here. With an
+ * absolute `specFile`, each file is also carried where its links lead inside the spec's
+ * directory; with a bare name or none, no file is read.
+ */
+export function carriedToolsOf(
+  ir: IrNode,
+  sites: ReadonlyArray<{ readonly tools: readonly string[] }>,
+  specFile?: string,
+): CarriedTools {
+  const known = answered.get(ir);
+  if (known !== undefined && known.specFile === specFile) return known.carried;
+  const repositories =
+    "repositories" in ir
+      ? ((
+          ir as { readonly repositories?: ReadonlyArray<{ repo: string; server: { api: string } }> }
+        ).repositories ?? [])
+      : [];
+  const mcp = (ir as { readonly mcp_servers?: Readonly<Record<string, unknown>> }).mcp_servers;
+  const servers = stdioServers(mcp);
+  const named = namedFiles(ir, specFile);
+  const land = landingIn(specFile);
+  const setupFiles = new Set(
+    named.flatMap((path) => {
+      const file = setupFilePath(path);
+      return file === undefined ? [] : [escapeGlobLiteral(file)];
+    }),
+  );
+  if (land !== undefined) for (const glob of landingsOf(land, named, servers)) setupFiles.add(glob);
+  return {
+    tools: carriedKeys(sites),
+    mcpServers: Object.keys(mcp ?? {}),
+    mcpServerFiles: [
+      ...new Set(servers.flatMap(({ command, args }) => mcpServerFiles(command, args))),
+    ].sort(),
+    ...(setupFiles.size > 0 ? { setupFiles: [...setupFiles].sort() } : {}),
+    githubRepositories: repositories
+      .filter((r) => r.server.api === "https://api.github.com")
+      .map((r) => r.repo),
+    otherHostRepositories: repositories.some((r) => r.server.api !== "https://api.github.com"),
+  };
 }
 
 type SpecPermissions = {
@@ -147,29 +371,11 @@ export function withAuthority(
   if (p?.authority === undefined && p?.decisions === undefined) return ir;
   if (!("permissions" in ir)) return ir;
   const permissions = (ir as { readonly permissions: IrPermissions }).permissions;
-  const repositories =
-    "repositories" in ir
-      ? ((
-          ir as { readonly repositories?: ReadonlyArray<{ repo: string; server: { api: string } }> }
-        ).repositories ?? [])
-      : [];
-  const mcp = (ir as { readonly mcp_servers?: Readonly<Record<string, unknown>> }).mcp_servers;
-  const setupFiles = specSetupFiles(ir, specFile);
+  const carried = p.authority === undefined ? undefined : carriedToolsOf(ir, sites, specFile);
   const expanded =
-    p.authority === undefined
+    p.authority === undefined || carried === undefined
       ? undefined
-      : expandAuthority(p.authority, {
-          tools: carriedKeys(sites),
-          mcpServers: Object.keys(mcp ?? {}),
-          mcpServerFiles: stdioServerFiles(mcp),
-          ...(setupFiles.length > 0 ? { setupFiles } : {}),
-          githubRepositories: repositories
-            .filter((r) => r.server.api === "https://api.github.com")
-            .map((r) => r.repo),
-          otherHostRepositories: repositories.some(
-            (r) => r.server.api !== "https://api.github.com",
-          ),
-        });
+      : expandAuthority(p.authority, carried);
   const decisionPolicy: IrDecisionPolicy = {
     ...(expanded?.policy.preset !== undefined ? { preset: expanded.policy.preset } : {}),
     classOf: expanded?.policy.classOf ?? {},
@@ -184,7 +390,7 @@ export function withAuthority(
       ? { setupFiles: expanded.policy.setupFiles }
       : {}),
   };
-  return {
+  const agreed = {
     ...ir,
     permissions: {
       ...permissions,
@@ -195,4 +401,6 @@ export function withAuthority(
       decisionPolicy,
     },
   } as IrNode;
+  if (carried !== undefined) answered.set(agreed, { specFile, carried });
+  return agreed;
 }

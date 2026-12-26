@@ -798,6 +798,8 @@ describe("no source keeps a walk of its own", () => {
 
   /** A loop or function of this shape that answers another question, and which. */
   const OTHER: Readonly<Record<string, string>> = {
+    "packages/compiler/src/lower/landing.ts":
+      "every place a path the spec names goes through on its way, not only where it lands",
     "packages/continuity-store/src/trash.ts":
       "whether each folder above a file is a folder, no link",
     "packages/control-service/src/decisions.ts": "which harness a session root belongs to",

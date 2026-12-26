@@ -1086,9 +1086,17 @@ these on: they reach every harness that uses what each one names.
   changes `eval/graders.yaml`, `graders.yaml`, `eval/dataset.jsonl`,
   `eval/sentinel.jsonl`, `eval/sentinel-baseline/`, the files `learning.exam`
   names, a spec compiled under a name other than `crewhaus.yaml`, or a file a
-  stdio MCP server starts from. Such a request, and a command line that names
-  the harness's own setup, waits for the owner. Recompile a daemon to pick this
-  up.
+  stdio MCP server starts from. When the spec, a memory file, `skills/` or one
+  of these files is a link, or sits under one, the file it leads to inside the
+  harness's directory asks too, and so does what a link kept in `skills/` or in
+  an MCP server's directory leads to. Such a request, and a command line that
+  names the harness's own setup, waits for the owner. Recompile a daemon to pick
+  this up.
+
+- **The message about a refused spec stays short.** It names the first 50
+  problems, each with a short path, and says how many more there are. The
+  `issues` a hosted compile answers with do the same. An editor still marks
+  every problem.
 
 - **An agreement's listed commands are checked for programs that run another
   command.** `permissions.authority.classes.draft.commands` refuses runners
