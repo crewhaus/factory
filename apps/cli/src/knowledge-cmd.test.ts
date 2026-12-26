@@ -1001,7 +1001,7 @@ describe("the entry file", () => {
         'knowledge action must be one of: sync, status, list, show, why, usage, search, reindex, erase (got "wish")',
       ) as unknown as string,
     ]);
-  }, 60_000);
+  }, 90_000); // starts the command line for each verb
 });
 
 describe("a confirmed erase is bound to its dry run", () => {

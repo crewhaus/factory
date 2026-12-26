@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -17,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   credentialRootsOf,
   foldedName,
@@ -26,6 +27,7 @@ import {
   heldInTree,
   isCredentialFileName,
   isHeldFile,
+  keptPlaces,
   landsInGitDirectory,
   namesGitDirectory,
   protectedRootBeneath,
@@ -35,7 +37,9 @@ import {
   protectedRootsOf,
   protectedWriteRefusal,
   rootsBesideStore,
+  unplacedRefusal,
 } from "./protected";
+import { _setPathOpsForTest } from "./resolve";
 
 let ws: string;
 beforeEach(() => {
@@ -470,6 +474,21 @@ describe("landsInGitDirectory", () => {
     }
   });
 
+  test("a link to nothing yet is read where it leads, and a loop may lead there", () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-safety-git-")));
+    try {
+      mkdirSync(join(ws, ".git", "hooks"), { recursive: true });
+      symlinkSync(join(".git", "hooks", "post-checkout"), join(ws, "hook"));
+      symlinkSync("made-later", join(ws, "plain"));
+      symlinkSync("round", join(ws, "round"));
+      expect(landsInGitDirectory("hook", ws)).toBe(true);
+      expect(landsInGitDirectory("round", ws)).toBe(true);
+      expect(landsInGitDirectory("plain", ws)).toBe(false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   test("a workspace that itself sits under such a name is not inside one", () => {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-safety-git-")));
     try {
@@ -507,6 +526,142 @@ describe("credential files", () => {
     }
     for (const path of ["notes.md", ".env.example", "kept2"]) {
       expect([path, isHeldFile(path, held, cwd)]).toEqual([path, false]);
+    }
+  });
+
+  test("a place is read where the one walk finds it, and one it cannot find is held", () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tool-safety-placed-")));
+    try {
+      mkdirSync(join(cwd, "kept"));
+      mkdirSync(join(cwd, "own"));
+      symlinkSync(".env.local", join(cwd, "envl"));
+      symlinkSync("round", join(cwd, "round"));
+      symlinkSync("kept", join(cwd, "lk"));
+      const long = "L".repeat(250);
+      symlinkSync(".", join(cwd, long));
+      const many = `${long}/`.repeat(20);
+      expect(isHeldFile("envl", [], cwd)).toBe(true);
+      expect(isHeldFile("round", [], cwd)).toBe(true);
+      expect(isHeldFile("own/x", [], cwd)).toBe(false);
+      for (const path of [`${many}kept/x`, `lk/${"a/".repeat(300)}x`, "round/x"]) {
+        expect(protectedRootHolding(path, ["kept"], cwd)).toBe("kept");
+      }
+      expect(protectedRootHolding(`${many}own/x`, ["kept"], cwd)).toBeUndefined();
+      expect(protectedRootBeneath(many, ["kept"], cwd)).toBe("kept");
+      expect(protectedRootBeneath("round", ["kept"], cwd)).toBe("kept");
+      expect(protectedRootBeneath(`${many}own`, ["kept"], cwd)).toBeUndefined();
+      expect(protectedRootsBeneath(many, ["kept"], cwd)).toEqual([{ root: "kept", rel: "kept" }]);
+      expect(protectedRootsBeneath("round", ["kept"], cwd)).toEqual([{ root: "kept", rel: "" }]);
+      expect(protectedRootLinkedInto("own/x", join(cwd, "round"), ["kept"], cwd)).toBe("kept");
+      // A root nothing can look up is known by its name, and holds nothing else.
+      expect(protectedRootHolding("own/x", ["round"], cwd)).toBeUndefined();
+      expect(rootsBesideStore("round/store", ["round/store", "kept"], cwd)).toEqual(["kept"]);
+      // No root holds nothing, whatever can be looked up.
+      expect(protectedRootHolding("round", [], cwd)).toBeUndefined();
+      expect(protectedRootBeneath("round", [], cwd)).toBeUndefined();
+      expect(protectedRootsBeneath("round", [], cwd)).toEqual([]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("a place is known by the system's own name for it too", () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tool-safety-named-")));
+    try {
+      mkdirSync(join(cwd, "kept"));
+      mkdirSync(join(cwd, "own"));
+      // macOS has a second way to a directory of the data volume, with no link in it.
+      const second = join("/System/Volumes/Data", cwd);
+      if (!existsSync(second) || realpathSync(second) !== cwd) return;
+      expect(protectedRootHolding(join(second, "kept", "x"), ["kept"], cwd)).toBe("kept");
+      expect(protectedRootHolding(join(second, "own", "x"), ["kept"], cwd)).toBeUndefined();
+      expect(protectedRootBeneath(second, ["kept"], cwd)).toBe("kept");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("keptPlaces answers as each question by itself does, and looks each root up once", () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tool-safety-once-")));
+    try {
+      mkdirSync(join(cwd, "a", "kept"), { recursive: true });
+      mkdirSync(join(cwd, ".git"));
+      symlinkSync(join("a", "kept"), join(cwd, "lk"));
+      symlinkSync("round", join(cwd, "round"));
+      const roots = ["a/kept", join(cwd, "a", "kept"), "round/x", "a/none"];
+      const kept = keptPlaces(roots, cwd);
+      const paths = ["a", "a/kept/x", "lk/y", "round", ".git/config", "a/.env", "A/KEPT", "b", "."];
+      for (const path of paths) {
+        const at = kept.placed(path);
+        for (const asked of [path, at]) {
+          expect({
+            path,
+            holding: kept.holding(asked),
+            beneath: kept.beneath(asked),
+            all: kept.allBeneath(asked),
+            into: kept.linkedInto(path, asked),
+            file: kept.holdsFile(asked),
+            git: kept.inGitDirectory(asked),
+          }).toEqual({
+            path,
+            holding: protectedRootHolding(path, roots, cwd),
+            beneath: protectedRootBeneath(path, roots, cwd),
+            all: protectedRootsBeneath(path, roots, cwd),
+            into: protectedRootLinkedInto(path, join(cwd, path), roots, cwd),
+            file: isHeldFile(path, roots, cwd),
+            git: landsInGitDirectory(path, cwd),
+          });
+        }
+        expect(at.known).toBe(path !== "round");
+      }
+
+      // Counted: the names the walk puts together for one path, and for a hundred.
+      const joins = (names: number, held: number): number => {
+        let made = 0;
+        _setPathOpsForTest({
+          dirname,
+          join: (...parts) => {
+            made++;
+            return join(...parts);
+          },
+        });
+        try {
+          const list = Array.from({ length: held }, (_, i) => `a/kept${i}`);
+          const places = keptPlaces(list, cwd);
+          for (let i = 0; i < names; i++) {
+            expect(places.holding(`b/n${i}`)).toBeUndefined();
+            expect(places.beneath(`b/n${i}`)).toBeUndefined();
+            expect(places.linkedInto(`b/n${i}`, `b/n${i}`)).toBeUndefined();
+          }
+          return made;
+        } finally {
+          _setPathOpsForTest(undefined);
+        }
+      };
+      const roots40 = joins(1, 40) - joins(1, 10);
+      expect(roots40).toBeGreaterThan(0);
+      expect(joins(100, 40) - joins(100, 10)).toBe(roots40);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("a refusal for a place that cannot be looked up says why, and names no place outside", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "tool-safety-lost-")));
+    try {
+      const cwd = join(base, "ws");
+      mkdirSync(cwd);
+      symlinkSync("round", join(cwd, "round"));
+      symlinkSync("round", join(base, "round"));
+      symlinkSync(base, join(cwd, "up"));
+      const said = unplacedRefusal("T", "the name", "round/x", cwd);
+      expect(said).toStartWith("T: refused — the name: its links loop");
+      expect(said).toEndWith("Nothing was written.");
+      expect(unplacedRefusal("T", "the name", "up/round", cwd)).toBe(
+        "T: refused — the name: it leads outside the workspace. Nothing was written.",
+      );
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 

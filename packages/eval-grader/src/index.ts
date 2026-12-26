@@ -24,7 +24,6 @@ export type {
   ToolCall,
 } from "./types";
 export { GraderError, GradersRuleError } from "./errors";
-export { yamlParseReason } from "./yaml-reason";
 
 export {
   exactMatch,

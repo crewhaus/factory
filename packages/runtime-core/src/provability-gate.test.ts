@@ -115,10 +115,14 @@ import {
 import { runtimeStateRoots } from "./state-roots";
 
 const SESSION_ROOT = mkdtempSync(join(tmpdir(), "crewhaus-runtime-core-provability-"));
+const ORIGINAL_CWD = process.cwd();
 beforeAll(() => {
   process.env["CREWHAUS_SESSION_DIR"] = SESSION_ROOT;
+  // A run loads the AGENTS.md of the folder it starts in: these start in an empty one.
+  process.chdir(mkdtempSync(join(SESSION_ROOT, "cwd-")));
 });
 afterAll(() => {
+  process.chdir(ORIGINAL_CWD);
   process.env["CREWHAUS_SESSION_DIR"] = undefined;
   rmSync(SESSION_ROOT, { recursive: true, force: true });
 });
@@ -3113,7 +3117,7 @@ describe("provability gate — where the turn streams, the gate answers for what
       ]);
       expect(graded(run.events).map((e) => e.verdict)).toEqual(["pass"]);
     }
-  });
+  }, 20_000); // slow by construction: a whole run for each wording
 
   test("a figure the reader handed the agent is theirs: narration that repeats it is no claim (I10)", async () => {
     const adapter = scriptedAdapter([
@@ -3213,7 +3217,7 @@ describe("provability gate — where the turn streams, the gate answers for what
         expect(run.caught.report.exitCode).toBe(EXIT_CODES.provability);
       }
     }
-  });
+  }, 20_000); // slow by construction: a whole run for each wording
 
   test("narration that goes on announcing, or ends on an afterthought, is still narration", async () => {
     for (const narration of [

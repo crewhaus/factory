@@ -1,4 +1,4 @@
-import { SpecParseError } from "@crewhaus/errors";
+import { SpecParseError, yamlFaultWords } from "@crewhaus/errors";
 import {
   expandToolSelectors,
   parseSelector,
@@ -4312,6 +4312,138 @@ export type SpecIssue = {
   code: string;
 };
 
+/** The most problems a message about a refused spec names. */
+const NAMED_PROBLEMS = 50;
+/**
+ * The most characters of one path segment, and of one problem's own message: the longest the
+ * spec writes itself, on what a listed command may hold, takes about 500 beside the command.
+ */
+const SEGMENT_CHARS = 80;
+const MESSAGE_CHARS = 1_000;
+/** The most segments of one path. No key of the spec's own grammar sits this deep. */
+const PATH_SEGMENTS = 32;
+/**
+ * The limits of a message that is already text: more lines than a list of the most problems
+ * takes with its count and what is said around it, and lines longer than any the compiler
+ * writes about names of ordinary length.
+ */
+const TEXT_LINES = 60;
+const LINE_CHARS = 4_000;
+const TEXT_CHARS = 50_000;
+/** The most characters of a list of problems: a text of that many has room for what is said around it. */
+const LIST_CHARS = 40_000;
+
+/** Whether `text` splits a character written as two code units at `index`. */
+const splitsPair = (text: string, index: number): boolean => {
+  const before = text.charCodeAt(index - 1);
+  return before >= 0xd800 && before <= 0xdbff;
+};
+
+/** `text` in at most `max` characters: a longer one is cut and ends in `…`. */
+function cutTo(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, splitsPair(text, max - 1) ? max - 2 : max - 1)}…`;
+}
+
+/**
+ * `text` in at most `max` characters: a longer one keeps its two ends, with `…` between. The
+ * second end starts at the start of a word, so nothing reads as a word that is half of one.
+ */
+function cutMiddle(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const half = Math.floor((max - 1) / 2);
+  const start = text.slice(0, splitsPair(text, half) ? half - 1 : half);
+  return `${start}…${text.slice(text.length - half).replace(/^[^\s"'`(),;:]+/, "")}`;
+}
+
+function shortPath(
+  path: ReadonlyArray<string | number>,
+  clean: (text: string) => string,
+): (string | number)[] {
+  const long = path.length > PATH_SEGMENTS;
+  const kept = path
+    .slice(0, long ? PATH_SEGMENTS - 1 : PATH_SEGMENTS)
+    .map((segment) =>
+      typeof segment === "string" ? cutTo(clean(segment), SEGMENT_CHARS) : segment,
+    );
+  return long ? [...kept, "…"] : kept;
+}
+
+const moreOf = (count: number, what: string): string =>
+  `and ${count} more ${what}${count === 1 ? "" : "s"}`;
+
+/**
+ * The first problems of a refused spec, each with a short path and message, for text that is
+ * sent to someone: the first 50, a path segment over 80 characters and a message over 1,000
+ * cut to end in `…`, then one entry (`code: "more_problems"`) saying how many more there are.
+ * `clean` is applied to each message and path segment that is kept, before it is cut. A list
+ * within the limits comes back equal. An editor that marks every problem at its exact path
+ * reads {@link parseSpecIssues} itself.
+ */
+export function shortSpecIssues(
+  issues: ReadonlyArray<SpecIssue>,
+  clean: (text: string) => string = (text) => text,
+): SpecIssue[] {
+  const out: SpecIssue[] = issues.slice(0, NAMED_PROBLEMS).map((issue) => ({
+    path: shortPath(issue.path, clean),
+    message: cutTo(clean(issue.message), MESSAGE_CHARS),
+    code: issue.code,
+  }));
+  const more = issues.length - out.length;
+  if (more > 0) {
+    out.push({ path: [], message: moreOf(more, "problem"), code: "more_problems" });
+  }
+  return out;
+}
+
+/** A path written with dots (`roles.lead.tools`), within the limits of {@link shortSpecIssues}. */
+export function shortSpecPath(path: string): string {
+  return shortPath(path.split("."), (text) => text).join(".");
+}
+
+/**
+ * The compiler's problems with a spec that parsed, as lines: `<path>: <message>` for the first
+ * 50, each path short, then how many more there are. The message is the compiler's own, so it
+ * is kept whole up to the limit of one line, past which it keeps its two ends. A list of very
+ * long lines names fewer, so that {@link shortSpecMessage} leaves the list and its count whole.
+ */
+export function shortProblemLines(
+  problems: ReadonlyArray<{ readonly path: string; readonly message: string }>,
+): string[] {
+  const out: string[] = [];
+  let chars = 0;
+  for (const one of problems.slice(0, NAMED_PROBLEMS)) {
+    const line = cutMiddle(`${shortSpecPath(one.path)}: ${one.message}`, LINE_CHARS);
+    chars += line.length + 1;
+    if (chars > LIST_CHARS) break;
+    out.push(line);
+  }
+  const more = problems.length - out.length;
+  if (more > 0) out.push(moreOf(more, "problem"));
+  return out;
+}
+
+/**
+ * A message about a spec that did not compile, bounded for text that is sent to someone: a
+ * line over 4,000 characters keeps its two ends, so what it says at the end is still read,
+ * and a message of more than 60 lines, or 50,000 characters, keeps its first ones and says how
+ * many more there are.
+ */
+export function shortSpecMessage(message: string): string {
+  const lines = message.split("\n");
+  const kept: string[] = [];
+  let chars = 0;
+  for (const line of lines) {
+    const short = cutMiddle(line, LINE_CHARS);
+    chars += short.length + 1;
+    if (kept.length === TEXT_LINES || chars > TEXT_CHARS) break;
+    kept.push(short);
+  }
+  const more = lines.length - kept.length;
+  if (more > 0) kept.push(moreOf(more, "line"));
+  return kept.join("\n");
+}
+
 /**
  * Friendly early-rejection for `permissions.mode: bypass` so the error
  * names the actual security policy rather than a Zod enum mismatch. The
@@ -5461,7 +5593,7 @@ export function parseSpec(yamlText: string): Spec {
   try {
     raw = parseYaml(yamlText);
   } catch (err) {
-    throw new SpecParseError("invalid YAML", err);
+    throw new SpecParseError(`invalid YAML: ${yamlFaultWords(err)}`);
   }
 
   const bypass = bypassModeIssue(raw);
@@ -5471,33 +5603,20 @@ export function parseSpec(yamlText: string): Spec {
 
   const result = Spec.safeParse(raw);
   if (!result.success) {
-    throw new SpecParseError(
-      `spec validation failed:\n${result.error.issues
-        .map((i) => `  ${i.path.join(".") || "<root>"}: ${i.message}`)
-        .join("\n")}`,
-      result.error,
+    // The first problems, each with a short path, and how many more there are.
+    const problems = shortSpecIssues(result.error.issues).map((i) =>
+      i.code === "more_problems"
+        ? `  ${i.message}`
+        : `  ${i.path.join(".") || "<root>"}: ${i.message}`,
     );
+    throw new SpecParseError(`spec validation failed:\n${problems.join("\n")}`, result.error);
   }
   const issues = crossFieldIssues(result.data);
   const firstIssue = issues[0];
   if (firstIssue !== undefined) {
-    throw new SpecParseError(firstIssue.message);
+    throw new SpecParseError(cutTo(firstIssue.message, MESSAGE_CHARS));
   }
   return result.data;
-}
-
-/** yaml's parse errors carry 1-indexed line/column in `linePos`. */
-function yamlSyntaxIssue(err: unknown): SpecIssue {
-  const linePos = (err as { linePos?: ReadonlyArray<{ line: number; col: number }> }).linePos;
-  const pos = Array.isArray(linePos) && linePos[0] !== undefined ? linePos[0] : undefined;
-  const raw = err instanceof Error ? err.message : String(err);
-  // yaml's message embeds a multi-line code frame; keep the first line and
-  // move its trailing position marker into a uniform suffix.
-  const firstLine = (raw.split("\n")[0] ?? raw).trim();
-  const cleaned =
-    pos !== undefined ? firstLine.replace(/ at line \d+, column \d+:?$/, "") : firstLine;
-  const where = pos !== undefined ? ` (line ${pos.line}, column ${pos.col})` : "";
-  return { path: [], code: "yaml_syntax", message: `invalid YAML: ${cleaned}${where}` };
 }
 
 /**
@@ -5595,7 +5714,7 @@ export function parseSpecIssues(yamlText: string): SpecIssue[] {
   try {
     raw = parseYaml(yamlText);
   } catch (err) {
-    return [yamlSyntaxIssue(err)];
+    return [{ path: [], code: "yaml_syntax", message: `invalid YAML: ${yamlFaultWords(err)}` }];
   }
   const bypass = bypassModeIssue(raw);
   if (bypass !== undefined) return [bypass];

@@ -439,10 +439,24 @@ describe("what work merge and work revert say", () => {
     expect(of("merge", "failed", "precondition_failed")).toContain(
       "the code host would not merge it",
     );
-    expect(of("revert", "failed", "conflict")).toContain("conflicts with newer work on the base");
     for (const state of ["unknown", "accepted", "running"]) {
       expect(of("merge", state)).toContain("has not confirmed it yet");
     }
+  });
+
+  test("a revert that conflicts and a pull request that is not merged are told apart", () => {
+    const of = (effects: readonly unknown[]) =>
+      mergeOutcomeLine("revert", wi, {
+        state: "failed",
+        outcome: { code: "conflict", message: "refused" },
+        effects,
+      } as never);
+    expect(of([{ kind: "work.revert", ref: `x/work/${wi}`, status: "failed" }])).toBe(
+      "work revert: not reverted: it can't be undone cleanly from here; a person finishes it on the code host",
+    );
+    expect(of([])).toBe(
+      "work revert: not reverted: the code host doesn't show this pull request merged into its base",
+    );
   });
 });
 

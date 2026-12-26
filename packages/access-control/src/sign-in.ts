@@ -211,7 +211,8 @@ export type SignInHandle = {
   /**
    * End a browser's device key, and with it every session issued to it. `owner` says
    * whose it must be, unless `undefined` (the Home's owner may end anyone's). `by` is the
-   * stored actor recorded. Never moves the access revision: a device is a sign-in.
+   * stored actor recorded. Moves the access revision, as signing out does: what the
+   * device's sessions queued ends with it, and Home's catch-up sweeps past that revision.
    */
   revokeDevice(
     device: string,
@@ -450,8 +451,7 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
   const write = (
     rows: ReadonlyArray<{ readonly kind: "devices" | "sessions"; readonly row: object }>,
     moveRevision: boolean,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> =>
-    appendSignInRows(hangarRoot, rows, { moveRevision, now });
+  ): Promise<SignInWritten> => appendSignInRows(hangarRoot, rows, { moveRevision, now });
 
   /**
    * Issue a session to `device`, sealed for `op`. Its rows go through `writeRows`: by
@@ -946,8 +946,11 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
       }
       const at = new Date(now()).toISOString();
       const ended: DeviceRow = { ...row, state: "revoked", revokedAt: at, at, by: input.by };
-      const written = await write([{ kind: "devices", row: ended }], false);
-      if (!written.ok) {
+      // The revision moves with it: whatever its sessions queued is settled by a sweep, and
+      // the catch-up comes back, after a restart too, to what that sweep left. A device
+      // whose row landed is signed out, whether or not the revision could be moved.
+      const written = await write([{ kind: "devices", row: ended }], true);
+      if (!written.ok && written.landed !== true) {
         return refused("unavailable", "The device could not be signed out.", 503);
       }
       return { ok: true, device: ended };

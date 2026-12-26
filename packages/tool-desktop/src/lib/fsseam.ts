@@ -14,7 +14,7 @@
  */
 import { type Stats, chmodSync, lstatSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import { openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { diskName, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
 
 /** What this package needs to know about a path, and nothing else. */
 export type PathFacts = {
@@ -35,6 +35,8 @@ export type PathFacts = {
  */
 export type HostFs = {
   stat(absolutePath: string): PathFacts | undefined;
+  /** The disk's own name for what is there, or undefined when it cannot be read. */
+  diskName(absolutePath: string): string | undefined;
   /** The file's text, or undefined when there is no file. */
   readText(absolutePath: string): string | undefined;
   /** Write via a temporary file and a rename, so a crash cannot leave half a
@@ -121,6 +123,7 @@ const nodeFs: HostFs = {
       sizeBytes: stats.size,
     };
   },
+  diskName,
   readText(absolutePath) {
     const dir = dirname(absolutePath);
     if (checkPrivateDir(dir, false) === "absent") return undefined;

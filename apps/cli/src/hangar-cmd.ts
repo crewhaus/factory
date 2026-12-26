@@ -17,7 +17,9 @@
  * Single-instance lock: `<hangarRoot>/hangar.lock` (JSON: pid/startedAt/
  * port/url) written atomically at boot. A live pid refuses the second boot;
  * a stale lock (dead pid, or unparseable file) is replaced with a note; a
- * clean shutdown unlinks it. The hangar root is `CREWHAUS_HANGAR_ROOT`,
+ * clean shutdown unlinks it. On Linux it also records this boot's id and the
+ * process's start tick, so the Home that wrote it is known again whatever the
+ * clock says. The hangar root is `CREWHAUS_HANGAR_ROOT`,
  * else `<registryRoot>/hangar` (so a temp `CREWHAUS_REGISTRY_ROOT` keeps
  * tests and CI hermetic), which matches the server's own
  * `~/.crewhaus/hangar` default under the default registry root.
@@ -104,9 +106,11 @@ import {
   resolveHangarRoot,
 } from "@crewhaus/harness-registry";
 import {
+  type ProcessMark,
   type ShutdownSupervisor,
   createProcessOps,
   homeCrewhausArgv,
+  processMark,
   runManagerShutdown,
   shutdownReportLines,
 } from "@crewhaus/harness-supervisor";
@@ -213,6 +217,8 @@ export type HangarCommandOptions = {
   readonly processStartMs?: (pid: number) => number | undefined;
   /** When this computer booted (epoch ms). */
   readonly bootTimeMs?: () => number;
+  /** A process's boot and start tick, or `undefined` when they cannot be told. */
+  readonly processMark?: (pid: number) => ProcessMark | undefined;
 };
 
 /** How often `serve --resident` looks again at an open Home window's lock. */
@@ -292,6 +298,10 @@ export type HangarLock = {
   readonly mode?: "foreground" | "resident";
   /** The `crewhaus` version that holds it, when it said. */
   readonly version?: string;
+  /** The boot its process runs in, and the tick it started at ({@link ProcessMark}): on
+   *  Linux, both or neither. */
+  readonly bootId?: string;
+  readonly startTicks?: number;
 };
 
 /** What a lock says it is: one written before the service existed is a window's. */
@@ -316,6 +326,17 @@ export function defaultIsPidAlive(pid: number): boolean {
   }
 }
 
+/** The mark a lock holds, when both halves are there. */
+function markOf(lock: {
+  readonly bootId?: unknown;
+  readonly startTicks?: unknown;
+}): ProcessMark | undefined {
+  const { bootId, startTicks } = lock;
+  return typeof bootId === "string" && typeof startTicks === "number"
+    ? { bootId, startTicks }
+    : undefined;
+}
+
 /** Read the lock file. Absent, unparseable, or pid-less files all read as
  *  "no lock" — a corrupt lock must never wedge the console shut. */
 export function readHangarLock(hangarRoot: string): HangarLock | undefined {
@@ -335,6 +356,7 @@ export function readHangarLock(hangarRoot: string): HangarLock | undefined {
       url: typeof raw["url"] === "string" ? raw["url"] : "",
       ...(mode === "resident" || mode === "foreground" ? { mode } : {}),
       ...(typeof version === "string" ? { version } : {}),
+      ...markOf(raw),
     };
   } catch {
     return undefined;
@@ -364,6 +386,8 @@ export type RunningLockOptions = {
    * loopback TCP, a lock whose process start cannot be told is not taken as running.
    */
   readonly platform?: NodeJS.Platform;
+  /** A process's mark, or `undefined` when it cannot be told. Default: {@link processMark}. */
+  readonly processMark?: (pid: number) => ProcessMark | undefined;
 };
 
 function defaultBootTimeMs(): number {
@@ -379,32 +403,84 @@ export function defaultProcessStartMs(pid: number): number | undefined {
   return withOwnStartTime(createProcessOps()).startTimeMs(pid);
 }
 
+/** The mark of the process that has a pid now, or `undefined` when it cannot be told. */
+function markNow(pid: number, opts: RunningLockOptions): ProcessMark | undefined {
+  return opts.processMark !== undefined
+    ? opts.processMark(pid)
+    : processMark(pid, { platform: opts.platform ?? process.platform });
+}
+
 /**
- * Home's lock, when the Home that wrote it is running now: its pid is alive, it names an
- * address, its `startedAt` is a time from this boot, and the process that holds its pid
- * did not start after it (a process that did holds a recycled pid). On Windows the
- * process's start must also be known; elsewhere a start that cannot be told is taken as
- * not later. `undefined` otherwise. A Home writes its lock after its process starts, so
- * the one that wrote it passes.
+ * Whether the live process that holds a lock's pid is the Home that wrote the lock. A lock
+ * with no address is never confirmed. When the lock holds a mark ({@link ProcessMark}) and
+ * the process's own can be read, the two decide alone, and no clock is asked. Otherwise the
+ * lock's `startedAt` has to be a time from this boot, and the process must not have started
+ * after it (a process that did holds a recycled pid). On Windows the process's start must
+ * also be known; elsewhere a start that cannot be told is taken as not later. A Home writes
+ * its lock after its process starts, so the one that wrote it passes.
  */
+function lockConfirmed(lock: HangarLock, opts: RunningLockOptions): boolean {
+  if (lock.url === "") return false;
+  const written = markOf(lock);
+  const now = written !== undefined ? markNow(lock.pid, opts) : undefined;
+  if (written !== undefined && now !== undefined) {
+    return written.bootId === now.bootId && written.startTicks === now.startTicks;
+  }
+  const startedAt = Date.parse(lock.startedAt);
+  if (!Number.isFinite(startedAt)) return false;
+  if (startedAt < (opts.bootTimeMs ?? defaultBootTimeMs)() - LOCK_START_TOLERANCE_MS) return false;
+  const processStart = (opts.processStartMs ?? defaultProcessStartMs)(lock.pid);
+  if (processStart === undefined) return (opts.platform ?? process.platform) !== "win32";
+  return processStart <= startedAt + LOCK_START_TOLERANCE_MS;
+}
+
+/** What Home's lock says of the Home that wrote it. */
+export type LockState =
+  /** There is no lock, or its process is gone. */
+  | { readonly state: "none" }
+  /** Its Home is running ({@link lockConfirmed}). */
+  | { readonly state: "running"; readonly lock: HangarLock }
+  /** A process with its pid is running, and could not be confirmed as that Home. */
+  | { readonly state: "unconfirmed"; readonly lock: HangarLock };
+
+function stateOf(lock: HangarLock | undefined, opts: RunningLockOptions): LockState {
+  if (lock === undefined || !(opts.isPidAlive ?? defaultIsPidAlive)(lock.pid)) {
+    return { state: "none" };
+  }
+  return { state: lockConfirmed(lock, opts) ? "running" : "unconfirmed", lock };
+}
+
+/** Home's lock as it is now, and whether the Home that wrote it is running. */
+export function lockState(hangarRoot: string, opts: RunningLockOptions = {}): LockState {
+  return stateOf(readHangarLock(hangarRoot), opts);
+}
+
+/** Home's lock, when the Home that wrote it is running now ({@link lockState}). */
 export function runningLock(
   hangarRoot: string,
   opts: RunningLockOptions = {},
 ): HangarLock | undefined {
-  const lock = readHangarLock(hangarRoot);
-  if (lock === undefined || lock.url === "") return undefined;
-  if (!(opts.isPidAlive ?? defaultIsPidAlive)(lock.pid)) return undefined;
-  const startedAt = Date.parse(lock.startedAt);
-  if (!Number.isFinite(startedAt)) return undefined;
-  if (startedAt < (opts.bootTimeMs ?? defaultBootTimeMs)() - LOCK_START_TOLERANCE_MS) {
-    return undefined;
-  }
-  const processStart = (opts.processStartMs ?? defaultProcessStartMs)(lock.pid);
-  if (processStart === undefined) {
-    return (opts.platform ?? process.platform) === "win32" ? undefined : lock;
-  }
-  if (processStart > startedAt + LOCK_START_TOLERANCE_MS) return undefined;
-  return lock;
+  const found = lockState(hangarRoot, opts);
+  return found.state === "running" ? found.lock : undefined;
+}
+
+/** What `crewhaus hangar`, `open` and `status` all say of a lock that is `unconfirmed`. */
+function unconfirmedLine(hangarRoot: string, lock: HangarLock): string {
+  return `Process ${lock.pid} is running, but could not be confirmed as the Home that wrote ${join(hangarRoot, HANGAR_LOCK_FILENAME)}. If Home is running here, restart it; if not, delete that file and run \`crewhaus hangar\`.`;
+}
+
+/** The same options, asking when a process started once per pid: on Windows each question
+ *  starts PowerShell. An answer that could not be told is remembered too. */
+function askingOnce(opts: HangarCommandOptions): HangarCommandOptions {
+  const ask = opts.processStartMs ?? defaultProcessStartMs;
+  const answers = new Map<number, number | undefined>();
+  return {
+    ...opts,
+    processStartMs: (pid) => {
+      if (!answers.has(pid)) answers.set(pid, ask(pid));
+      return answers.get(pid);
+    },
+  };
 }
 
 /** Write the lock atomically (tmp + rename in the same directory). */
@@ -673,6 +749,7 @@ async function mintBootPath(
     ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
     ...(opts.processStartMs !== undefined ? { processStartMs: opts.processStartMs } : {}),
     ...(opts.bootTimeMs !== undefined ? { bootTimeMs: opts.bootTimeMs } : {}),
+    ...(opts.processMark !== undefined ? { processMark: opts.processMark } : {}),
   });
   if ("reason" in transport || transport.token === undefined || transport.token === "") {
     return unavailable;
@@ -1217,31 +1294,42 @@ async function hangarServe(
     if (refusal !== undefined) throw new Error(`hangar serve: ${refusal}`);
   }
 
-  const alreadyRunning = (existing: HangarLock): Error =>
+  /** Why a live process's lock stops this boot. */
+  const heldBy = (existing: HangarLock, confirmed: boolean): Error =>
     new Error(
-      `hangar is already running at ${existing.url !== "" ? existing.url : "an unknown url"} (pid ${existing.pid}) — use \`crewhaus hangar open\`, or stop that instance first`,
+      !confirmed
+        ? unconfirmedLine(hangarRoot, existing)
+        : `hangar is already running at ${existing.url !== "" ? existing.url : "an unknown url"} (pid ${existing.pid}) — use \`crewhaus hangar open\`, or stop that instance first`,
     );
 
   // Fail fast BEFORE booting anything when a live instance holds the lock. The installed
   // service is the Home a window would show: `crewhaus hangar` opens it.
   let existing = readHangarLock(hangarRoot);
   if (existing !== undefined && existing.pid !== pid && isPidAlive(existing.pid)) {
-    if (lockMode(existing) === "resident" && !flags.resident && !flags.smoke) {
-      const opened = await hangarOpen([], opts);
+    const asked = askingOnce(opts);
+    const confirmed = lockConfirmed(existing, asked);
+    if (confirmed && lockMode(existing) === "resident" && !flags.resident && !flags.smoke) {
+      const opened = await hangarOpen([], asked);
       return {
         lines: [`Home is running as a service at ${existing.url}`, ...opened.lines],
         exitCode: opened.exitCode,
       };
     }
     if (!(flags.resident && !flags.smoke && lockMode(existing) === "foreground")) {
-      throw alreadyRunning(existing);
+      throw heldBy(existing, confirmed);
     }
     // The service waits for an open Home window to close, then takes over through the
     // same lock claim as any boot. Another resident that holds the lock still refuses.
-    write(`Home is open in a window (pid ${existing.pid}); the service takes over when it closes.`);
+    write(
+      confirmed
+        ? `Home is open in a window (pid ${existing.pid}); the service takes over when it closes.`
+        : unconfirmedLine(hangarRoot, existing),
+    );
     const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
     while (existing !== undefined && existing.pid !== pid && isPidAlive(existing.pid)) {
-      if (lockMode(existing) === "resident") throw alreadyRunning(existing);
+      if (lockMode(existing) === "resident") {
+        throw heldBy(existing, lockConfirmed(existing, opts));
+      }
       await sleep(RESIDENT_TAKEOVER_POLL_MS);
       existing = readHangarLock(hangarRoot);
     }
@@ -1297,12 +1385,13 @@ async function hangarServe(
       url: server.url,
       mode: flags.resident ? "resident" : "foreground",
       ...(version !== undefined ? { version } : {}),
+      ...markNow(pid, opts),
     },
     isPidAlive,
   );
   if (!acquired.ok) {
     await server.stop();
-    throw alreadyRunning(acquired.existing);
+    throw heldBy(acquired.existing, lockConfirmed(acquired.existing, opts));
   }
   if (acquired.staleNote !== undefined) write(`note: ${acquired.staleNote}`);
 
@@ -1534,11 +1623,13 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
   const args = parseVerbArgs("status", argv, CLI_FAMILY.sub.status.flags);
   refuseDotenvRoots(opts);
   const env = opts.env ?? process.env;
-  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
   const hangarRoot = resolveHangarRoot(env);
   const lock = readHangarLock(hangarRoot);
-  const running = lock !== undefined && isPidAlive(lock.pid);
+  const { state } = stateOf(lock, opts);
+  const running = state === "running";
   const staleLock = lock !== undefined && !running;
+  const note =
+    state === "unconfirmed" && lock !== undefined ? unconfirmedLine(hangarRoot, lock) : undefined;
   const registry = openRegistrySafe(opts);
   const harnessCount = registry !== undefined ? registry.list().length : undefined;
   const tokenPath = join(hangarRoot, TOKEN_FILENAME);
@@ -1556,6 +1647,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
           ? { pid: lock.pid, port: lock.port, url: lock.url, startedAt: lock.startedAt }
           : {}),
         staleLock,
+        ...(note !== undefined ? { note } : {}),
         hangarRoot,
         lockPath: join(hangarRoot, HANGAR_LOCK_FILENAME),
         registryPath: registry?.path ?? null,
@@ -1598,6 +1690,8 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
     if (host !== undefined && !isLoopbackHost(host)) {
       lines.push("  scan it from a phone with `crewhaus hangar qr`");
     }
+  } else if (note !== undefined) {
+    lines.push(note);
   } else {
     lines.push("hangar: not running — start it with `crewhaus hangar`");
     if (staleLock && lock !== undefined) {
@@ -1621,7 +1715,10 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
       `resident: running (pid ${lock.pid}, port ${lock.port}${lock.version !== undefined ? `, version ${lock.version}` : ""})`,
     );
   } else if (resident === "installed") {
-    lines.push(`resident: installed, not running (${unit.unitPath ?? "unit file"})`);
+    // Beside a process that could not be confirmed as Home, whether it runs is not known.
+    lines.push(
+      `resident: installed${note === undefined ? ", not running" : ""} (${unit.unitPath ?? "unit file"})`,
+    );
   } else {
     lines.push(
       "resident: absent — `crewhaus hangar install` keeps Home running with no window open",
@@ -1647,18 +1744,24 @@ async function hangarOpen(
   refuseDotenvRoots(opts);
   const env = opts.env ?? process.env;
   const hangarRoot = resolveHangarRoot(env);
-  const lock = runningLock(hangarRoot, opts);
-  if (lock === undefined) {
+  const asked = askingOnce(opts);
+  const found = lockState(hangarRoot, asked);
+  if (found.state !== "running") {
     return {
-      lines: ["hangar is not running — start it with `crewhaus hangar`"],
+      lines: [
+        found.state === "unconfirmed"
+          ? unconfirmedLine(hangarRoot, found.lock)
+          : "hangar is not running — start it with `crewhaus hangar`",
+      ],
       exitCode: 1,
     };
   }
+  const { lock } = found;
   // A browser on this computer opens loopback, whatever else Home is bound to.
   const base = loopbackBase(lock.url, lock.port);
   // Trade Home's own key (which this OS user can read from disk) for a
   // single-use link, so the browser's command line carries nothing secret.
-  const answer = await mintBootPath(hangarRoot, opts);
+  const answer = await mintBootPath(hangarRoot, asked);
   if (answer.kind === "key-refused") {
     return {
       lines: [

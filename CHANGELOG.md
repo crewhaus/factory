@@ -48,7 +48,9 @@ these on: they reach every harness that uses what each one names.
   `crewhaus approvals grant`, `deny`, `supersede` and `revoke`, and every
   change made in Home, first write a receipt under the harness's
   `.crewhaus/run/control/` (ids and states, never arguments or secrets). A
-  verb whose receipt cannot be written does nothing and exits 52. `crewhaus
+  verb whose receipt cannot be written does nothing and exits 52. A job Home
+  queued runs only once its receipt says `running`: when that cannot be
+  written, the job is cancelled. `crewhaus
   eval --rebaseline`, `crewhaus eval --regrade-baseline` and `crewhaus
   eval-report baseline set` write a receipt before they move a baseline,
   creating the harness's `harness.json` when it has none; when the receipt
@@ -208,8 +210,9 @@ these on: they reach every harness that uses what each one names.
   there with these roots, and on a `channel` or `managed` run with the credential
   files the run keeps. Rules and approvals read that place too: an allow covers
   the call only when it covers that place. Where a path leads cannot always be told:
-  it runs into a loop of links, is far longer than the system takes, or, on macOS,
-  goes through a dotted name at the root such as `/.vol/…`. Such a path may lie
+  it runs into a loop of links, or, on macOS, goes through a dotted name at the
+  root such as `/.vol/…`, or it is far longer than the system takes and reads as
+  inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
   covers the call, so write the file's ordinary path. Read from a tool that
   declares no paths, a relative path that leads out of the working directory is
@@ -1083,9 +1086,17 @@ these on: they reach every harness that uses what each one names.
   changes `eval/graders.yaml`, `graders.yaml`, `eval/dataset.jsonl`,
   `eval/sentinel.jsonl`, `eval/sentinel-baseline/`, the files `learning.exam`
   names, a spec compiled under a name other than `crewhaus.yaml`, or a file a
-  stdio MCP server starts from. Such a request, and a command line that names
-  the harness's own setup, waits for the owner. Recompile a daemon to pick this
-  up.
+  stdio MCP server starts from. When the spec, a memory file, `skills/` or one
+  of these files is a link, or sits under one, the file it leads to inside the
+  harness's directory asks too, and so does what a link kept in `skills/` or in
+  an MCP server's directory leads to. Such a request, and a command line that
+  names the harness's own setup, waits for the owner. Recompile a daemon to pick
+  this up.
+
+- **The message about a refused spec stays short.** It names the first 50
+  problems, each with a short path, and says how many more there are. The
+  `issues` a hosted compile answers with do the same. An editor still marks
+  every problem.
 
 - **An agreement's listed commands are checked for programs that run another
   command.** `permissions.authority.classes.draft.commands` refuses runners
@@ -1208,7 +1219,26 @@ these on: they reach every harness that uses what each one names.
   shown as `«NAME»`; the characters of any other line are left alone by this.
   Where a tool call's input or an event that Home or `crewhaus runs inspect`
   shows as a record has a list of arguments as one of its fields, the string
-  after a credential flag such as `--api-key` is hidden.
+  after a credential flag such as `--api-key` is hidden. `crewhaus approvals`
+  and `crewhaus inbox` hide it in a request too, and a credential in a JSON text
+  inside one. A harness's own secret is found too where JSON writes it with
+  escapes, and one of several lines whatever its line ends are. In a record, and
+  in the events a run stores, it is also hidden where it is a field's name,
+  which then reads as the variable's name. A field keeps its name where a
+  variable such as `DB_NAME` or `LOG_LEVEL` holds that word.
+
+- **Home hides a credential in a file it shows as text wherever the file's
+  structure names it.** That is under a credential's name or after its flag, in
+  a list, a block of text or the lines below, and in a comment from the first
+  one that names a credential on. The spec and its versions, the export, the
+  graders, a proposed spec and the raw files show `"[redacted]"` there and keep
+  their layout, and the name of a variable (`$NAME`) stays. A file that can't be
+  read hides more: what follows a credential's name stays hidden up to the next
+  top-level entry. In a note or a log, the rest of the name's line is hidden. A
+  change to a spec is refused when a comment in it holds `[redacted]` or `«NAME»`
+  in place of what the file has. In the differences between two specs, in Home,
+  the terminal and a harness's `CHANGELOG.md`, the value after a credential flag
+  reads `[redacted]` too.
 
 - **A harness's Thredz pages in Home use the key in that harness's own `.env`
   file, and send it only over https or to this computer.** The same holds for
@@ -1223,6 +1253,12 @@ these on: they reach every harness that uses what each one names.
   Thredz here over http. No redirect is followed, so `thredz.base_url` has to be
   the final address, and so does `CREWHAUS_THREDZ_BASE`. An answer is read up to
   8 MiB.
+
+- **Every tool that takes a path works out where it lands with one shared walk.**
+  It reads the path the way the system does, link by link. A path that cannot be
+  looked up (too long, a loop of links, a directory that may not be searched, a
+  link whose text is not UTF-8) is refused, and the message says why. A tool's own
+  checks that keep it out of the run's own files read a path with the same walk.
 
 - **An env file is read only when it is a regular file of at most 1 MiB.** This
   covers the shared files `manager.envFiles` names and a harness's own `.env`

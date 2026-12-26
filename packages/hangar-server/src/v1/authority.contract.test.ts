@@ -4,8 +4,15 @@
  * rules and writes nothing. Home's two sweeps beside them: the agreement's fallbacks applied
  * at the deadline, and the agreement facts the inbox reads gathered off the request path.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { readAuthoritySnapshot } from "@crewhaus/attention";
 import { ATTENTION_MODULE, OPERATIONS, mintId } from "@crewhaus/control-contract";
@@ -18,6 +25,7 @@ import {
   foldReadOnly,
   generateApprovalId,
 } from "@crewhaus/session-store";
+import { landingFs } from "../../../compiler/src/lower/landing";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import type { HomePorts } from "../sweeps";
 import { authoritySnapshotSweep } from "./attention";
@@ -170,6 +178,22 @@ describe("authority.preview", () => {
       `crewhaus permissions preview --harness ${a.id} --preset observe`,
     );
     expect(tree(a.dir)).toEqual(before);
+  });
+
+  test("the rules are worked out for the spec where it is", async () => {
+    // A link may be refused on Windows, so this asks which directory was looked at; the
+    // landings themselves are compile-service's tests.
+    const realpath = spyOn(landingFs, "realpath");
+    try {
+      const res = await home.call("POST", `/api/v1/harnesses/${a.id}/authority/preview`, {
+        body: {},
+      });
+      expect(res.status).toBe(200);
+      const asked = realpath.mock.calls.map(([at]) => realpathSync(at));
+      expect(asked).toContain(realpathSync(a.dir));
+    } finally {
+      realpath.mockRestore();
+    }
   });
 
   test("a preset outside the three is refused", async () => {

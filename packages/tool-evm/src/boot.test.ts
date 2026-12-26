@@ -33,4 +33,4 @@ test("bound from the spec's chains block, a read tool reaches the declared chain
   await expect(evmBlockNumber.execute({ chainId: "10" })).rejects.toThrow(
     'no chain adapter registered for chainId "10". Declare it in spec.chains[]',
   );
-});
+}, 20_000); // the file's first request, which also pays for the client's start

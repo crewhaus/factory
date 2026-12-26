@@ -9,17 +9,22 @@
  *   credential helper runs.
  * - **Nothing inherited.** Every inherited `GIT_*` variable is left out, and so is the
  *   variable that holds the token and everything credential-shaped. The machine's own git
- *   configuration is not read: what a run does depends on the arguments here alone.
+ *   configuration and attributes are not read: what a run does depends on the arguments
+ *   here alone.
  * - **No program the repository supplies.** Hooks are off on every call, no transport is
  *   allowed but https (http for an admitted loopback host), redirects are refused, and
  *   submodules and external diff drivers are off.
- * - **The clone's own configuration is git's.** At every entry of the engine, before any
- *   git call, the managed clone's config file and each worktree's own are read: a key `git
- *   init` did not write refuses the call, so no filter or merge driver the repository names
- *   runs on a local write. A call that carries the token reads them again afterwards.
+ * - **The clone's own files are git's.** At every entry of the engine, before any git call,
+ *   the managed clone's config file and each worktree's own are read: a key `git init` did
+ *   not write refuses the call, so no filter or merge driver the repository names runs on a
+ *   local write. So does a clone that is not marked bare, one whose `info/attributes` says
+ *   anything, and one that lacks a part git needs. A call that carries the token reads them again afterwards. A
+ *   `merge-tree` takes its attributes from the empty tree.
  * - **The token goes where the binding says.** A call that carries it pins, for the host's
  *   origin and the repository's URL, TLS verification on, no proxy and no hand-made name
  *   resolution, on its own command line, ahead of anything a configuration file says.
+ * - **A commit is what it says.** Its parents and its tree are read from the commit itself:
+ *   no replace ref, graft, shallow boundary or commit-graph file answers for it.
  * - **The repository is named.** The bare clone by `--git-dir`, a worktree by its own
  *   administrative directory and `--work-tree`, so a `.git` file inside a worktree is never
  *   what git reads.
@@ -88,7 +93,15 @@ const BASE_CONFIG: readonly string[] = [
   "protocol.allow=never",
   // A commit is what it names: no replace ref stands in for an object.
   "core.useReplaceRefs=false",
+  // Its parents and its tree are read from the commit itself, never from a commit-graph file.
+  "core.commitGraph=false",
 ];
+
+/**
+ * The tree a `merge-tree` reads attributes from: the empty one, so no `.gitattributes` in a
+ * commit or a folder decides how two sides are merged.
+ */
+export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 export type NetworkGit = {
   readonly origin: string;
@@ -146,6 +159,7 @@ export function git(ctx: GitContext, call: GitCall): Promise<GitRun> {
       ...networkPins(call.network.origin, call.network.url),
     );
   }
+  if (call.args[0] === "merge-tree") config.push(`attr.tree=${EMPTY_TREE}`);
   const env = ctx.env ?? process.env;
   const dropNames = [
     ...Object.keys(env).filter((name) => name.startsWith("GIT_")),
@@ -168,10 +182,13 @@ export function git(ctx: GitContext, call: GitCall): Promise<GitRun> {
     isolatedEnv: { dropNames },
     env: {
       GIT_CONFIG_NOSYSTEM: "1",
+      GIT_ATTR_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
       // Set after the drop: no replace object and no graft changes what a commit holds.
       GIT_NO_REPLACE_OBJECTS: "1",
       GIT_GRAFT_FILE: "/dev/null",
+      // Empty, so git takes no commit for the first of its history.
+      GIT_SHALLOW_FILE: "",
       GIT_AUTHOR_NAME: name,
       GIT_AUTHOR_EMAIL: `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@crewhaus.invalid`,
       GIT_COMMITTER_NAME: name,
@@ -233,6 +250,27 @@ export function strangeConfigKeys(out: string): string[] {
   return [...keys].sort();
 }
 
+/**
+ * What a managed clone's `git config --null --list` holds that git did not write when it
+ * made it: every key {@link strangeConfigKeys} names, and `core.bare` unless each of its
+ * values is `true` and there is at least one.
+ */
+export function strangeCloneConfig(out: string): string[] {
+  const names: string[] = [];
+  const bare: (string | undefined)[] = [];
+  for (const entry of out.split("\0")) {
+    if (entry === "") continue;
+    // `key\nvalue`, or a bare `key`: a value may hold line breaks, a key never does.
+    const at = entry.indexOf("\n");
+    const name = at === -1 ? entry : entry.slice(0, at);
+    names.push(name);
+    if (name.toLowerCase() === "core.bare") bare.push(at === -1 ? undefined : entry.slice(at + 1));
+  }
+  const strange = new Set(strangeConfigKeys(names.join("\0")));
+  if (bare.length === 0 || bare.some((value) => value !== "true")) strange.add("core.bare");
+  return [...strange].sort();
+}
+
 /** Why a network step failed, read from git's own words: the token, the host, or neither. */
 export function networkFailure(
   run: GitRun,
@@ -283,6 +321,36 @@ export function parseNumstat(out: string): DiffStat {
     }
   }
   return { files, lines };
+}
+
+/**
+ * A `git diff --full-index` in a form two changes share only when they do the same to the
+ * same files: every byte of what is added, removed and around it, and every mode. Where a
+ * change sits in its file is left out, and so are the names of a file's two versions, so
+ * other work in the same file does not matter. A file that is not plain UTF-8 text is held
+ * to its exact two versions.
+ */
+export function exactPatch(diff: string): string {
+  const out: string[] = [];
+  let index: string | undefined;
+  let opaque = false;
+  const endFile = (): void => {
+    if (index !== undefined && opaque) out.push(index);
+    index = undefined;
+    opaque = false;
+  };
+  // A line of a file starts with a space, `+`, `-` or `\`, so these heads are git's own.
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) endFile();
+    if (line.startsWith("index ")) {
+      index = line;
+      continue;
+    }
+    if (line.startsWith("Binary files ") || line.includes("\uFFFD")) opaque = true;
+    out.push(line.startsWith("@@ ") ? "@@" : line);
+  }
+  endFile();
+  return out.join("\n");
 }
 
 /**

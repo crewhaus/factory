@@ -1,3 +1,4 @@
+import { yamlFaultWords } from "@crewhaus/errors";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { JudgeError } from "./errors";
@@ -113,7 +114,7 @@ function parseYamlOrEcho(yamlOrObject: string | unknown): unknown {
   try {
     return parseYaml(yamlOrObject);
   } catch (err) {
-    throw new JudgeError(`malformed rubric YAML: ${(err as Error).message}`);
+    throw new JudgeError(`malformed rubric YAML: ${yamlFaultWords(err)}`);
   }
 }
 

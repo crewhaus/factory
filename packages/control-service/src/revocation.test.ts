@@ -4,15 +4,15 @@
  * real access records and real run ledgers, with the authority check Home itself passes.
  */
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
-  type AccessChange,
-  type AccessHandle,
-  ensureAccessSetUp,
-  localActorOf,
-  openAccess,
-} from "@crewhaus/access-control";
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { type CommandReceipt, mintId, mintRunId } from "@crewhaus/control-contract";
 import * as records from "@crewhaus/control-records";
 import { append, publishClaim, runsLedger } from "@crewhaus/control-records";
@@ -26,10 +26,38 @@ import {
 } from "@crewhaus/session-store";
 import { isCredentialKey } from "@crewhaus/spec-patch";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
-import { homeAuthorizeActor } from "./queued-authority";
+import { expireQueuedRuns } from "./recovery";
 import { AUTHORITY_REVOKED } from "./refusal";
-import { type RevocationHarness, SWEPT_FILE, settledCounts } from "./revocation";
-import { IDENTITY, NOW, plantReceipt, removeTempDirs, rig, rowsOf, tempDir } from "./test-helpers";
+import {
+  NOT_STOPPED_FAILED,
+  NOT_STOPPED_NO_RECEIPT,
+  NOT_STOPPED_OFFLINE,
+  SWEEP_NOT_MADE,
+  SWEPT_FILE,
+  harnessesAway,
+  harnessesToSweep,
+  runsNotChecked,
+  runsNotStopped,
+  settledCounts,
+  sweepWasMade,
+} from "./revocation";
+import type { RunHome } from "./runs";
+import {
+  BOOTED,
+  HOST,
+  ACCESS_HRN as HRN,
+  type AccessHome as Home,
+  NOW,
+  accessHome as home,
+  addMember as member,
+  ok,
+  plantReceipt,
+  removeTempDirs,
+  removeMember as removed,
+  rowsOf,
+  signIn,
+  tempDir,
+} from "./test-helpers";
 
 afterAll(removeTempDirs);
 const spies: { mockRestore(): void }[] = [];
@@ -37,65 +65,7 @@ afterEach(() => {
   for (const spy of spies.splice(0)) spy.mockRestore();
 });
 
-const HRN = "hrn_0123456789abcdef";
 const at = (ms: number) => new Date(ms).toISOString();
-
-type Home = {
-  readonly r: ReturnType<typeof rig>;
-  readonly access: AccessHandle;
-  readonly owner: string;
-  readonly harnesses: RevocationHarness[];
-  readonly harness: RevocationHarness;
-};
-
-/** A Home with access records, one registered harness and the authority check Home passes. */
-async function home(options: { readonly extra?: number; readonly target?: string } = {}) {
-  const hangarRoot = tempDir("revocation-home-");
-  const harnesses: RevocationHarness[] = [];
-  const setUp = await ensureAccessSetUp(hangarRoot, {
-    localActor: localActorOf(IDENTITY),
-    now: () => NOW,
-  });
-  if (!setUp.ok) throw new Error(setUp.reason);
-  const access = openAccess(hangarRoot, {
-    now: () => NOW,
-    harnesses: () => harnesses.map((h) => ({ id: h.id, dir: h.dir, groups: h.groups })),
-  });
-  const authorizeActor = homeAuthorizeActor({
-    hangarRoot,
-    groupsOf: (hrn) => harnesses.find((h) => h.id === hrn)?.groups ?? [],
-    now: () => NOW,
-  });
-  const r = rig({
-    hangarRoot,
-    mode: "server",
-    authorizeActor,
-    registeredHarnesses: () => harnesses,
-  });
-  const harness: RevocationHarness = {
-    id: HRN,
-    dir: r.harness,
-    groups: [],
-    target: options.target ?? "cli",
-  };
-  harnesses.push(harness);
-  for (let i = 0; i < (options.extra ?? 0); i++) {
-    const dir = tempDir("revocation-extra-");
-    harnesses.push({ id: `hrn_${(i + 1).toString(16).padStart(16, "0")}`, dir, groups: [] });
-  }
-  return { r, access, owner: setUp.result.owner, harnesses, harness } satisfies Home;
-}
-
-function ok<T>(answer: { ok: true; result: T } | { ok: false; reason: string }): T {
-  if (!answer.ok) throw new Error(answer.reason);
-  return answer.result;
-}
-
-async function member(h: Home, name: string, role = "operator", scope = `harness:${HRN}`) {
-  return ok(
-    await h.access.grant({ principal: h.owner }, { member: name, create: true, role, scope }),
-  );
-}
 
 /** A run row on the harness's run ledger, as a queue or a start writes it. */
 function runRow(dir: string, row: Record<string, unknown>): string {
@@ -130,12 +100,6 @@ function revokingReceipt(h: Home): CommandReceipt {
     effects: [],
     retry: { retryable: true, safety: "idempotent" },
   };
-}
-
-async function removed(h: Home, who: string): Promise<readonly AccessChange[]> {
-  const done = await h.access.removeMember({ principal: h.owner }, who);
-  if (!done.ok) throw new Error(done.reason);
-  return done.changes;
 }
 
 describe("the sweep", () => {
@@ -257,6 +221,29 @@ describe("the sweep", () => {
     expect(h.r.service.commands.get(ledger, "cmd_01jc00000000000000000000f2")?.state).toBe(
       "accepted",
     );
+    expect(settledCounts(answer.effects).acceptedCommands).toBe(1);
+  });
+
+  test("a queued job's accepted receipt is refused while the process that queued it is alive", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const ledger = commandsLedgerOf(h.r.harness);
+    const id = "cmd_01jc00000000000000000000f5";
+    plantReceipt(ledger, {
+      id,
+      kind: "controls.stop",
+      actor: ana.principal,
+      acceptedAt: at(NOW - 60_000),
+      // This Home's own stamp, as a submit writes it.
+      executor: { pid: 1000, startedAt: at(BOOTED + 1000), host: HOST, head: "server" },
+      effects: [{ kind: "job", status: "unknown" }],
+    });
+    const answer = await h.r.service.revocations.sweep(
+      { changes: await removed(h, ana.principal) },
+      { actor: h.owner, receipt: revokingReceipt(h) },
+    );
+    const refused = h.r.service.commands.get(ledger, id);
+    expect([refused?.state, refused?.outcome]).toEqual(["rejected", AUTHORITY_REVOKED]);
     expect(settledCounts(answer.effects).acceptedCommands).toBe(1);
   });
 
@@ -473,6 +460,322 @@ describe("the sweep", () => {
   });
 });
 
+/** Who asked for a run, as its `queued` row names them. */
+type By = { readonly by: string; readonly byCredential?: string; readonly bySession?: string };
+
+/** A run that is going, as the product writes one: only its `queued` row names who asked. */
+function going(dir: string, by: By, state: "preparing" | "running" = "running"): string {
+  const id = runRow(dir, { state: "queued", ...by });
+  const execution = "run_00000000000000aa";
+  runRow(dir, { id, state: "preparing", execution });
+  if (state === "running") runRow(dir, { id, state: "running", execution });
+  return id;
+}
+
+/** A head that stops what it is asked to, and says what it was asked. */
+function stopper(answer: (runId: string) => boolean = () => true) {
+  const asked: string[] = [];
+  const runHome: RunHome = {
+    stopRunJob: async (_dir, runId) => {
+      asked.push(runId);
+      return answer(runId);
+    },
+  };
+  return { asked, runHomeOf: () => runHome };
+}
+
+/** Sweep these changes with `stopRunning`, as the revoke commands do. */
+function stopping(h: Home, changes: Parameters<typeof sweepOf>[1], head = stopper()) {
+  return sweepOf(h, changes, {
+    receipt: revokingReceipt(h),
+    stopRunning: true,
+    runHomeOf: head.runHomeOf,
+  });
+}
+
+function sweepOf(
+  h: Home,
+  changes: Awaited<ReturnType<typeof removed>>,
+  options: Record<string, unknown>,
+) {
+  return h.r.service.revocations.sweep({ changes }, { actor: h.owner, ...options });
+}
+
+const refOf = (run: string) => `${HRN}/run/${run}`;
+
+describe("the runs a revocation stops are the ones the revoked access started", () => {
+  test("one of a service's two tokens: its run stops, the other token's goes on and is not listed", async () => {
+    const h = await home();
+    const mint = async () =>
+      ok(
+        await h.access.mintServiceToken(
+          { principal: h.owner },
+          { service: "portal", permissions: ["h.run.submit"], harnesses: [HRN] },
+        ),
+      );
+    const [first, second] = [await mint(), await mint()];
+    expect(second.principal).toBe(first.principal);
+    const dir = h.r.harness;
+    const theirs = going(dir, { by: first.principal, byCredential: first.token.id });
+    const starting = going(dir, { by: first.principal, byCredential: first.token.id }, "preparing");
+    going(dir, { by: second.principal, byCredential: second.token.id });
+
+    // The preview lists exactly what a stop would stop.
+    const preview = await h.r.service.revocations.preview(first.token.id, h.owner);
+    if ("refused" in preview) throw new Error(preview.refused);
+    expect([...preview.runningRuns].map((row) => row.run).sort()).toEqual(
+      [theirs, starting].sort(),
+    );
+
+    const done = await h.access.revoke({ principal: h.owner }, first.token.id);
+    if (!done.ok) throw new Error(done.reason);
+    const listed = await sweepOf(h, done.changes, { receipt: revokingReceipt(h) });
+    expect(listed.effects.map((effect) => [effect.ref, effect.note]).sort()).toEqual(
+      [
+        [refOf(theirs), "still-running"],
+        [refOf(starting), "still-running"],
+      ].sort(),
+    );
+
+    const head = stopper();
+    const answer = await stopping(h, done.changes, head);
+    expect([...head.asked].sort()).toEqual([theirs, starting].sort());
+    expect(settledCounts(answer.effects)).toMatchObject({ stoppedRuns: 2, runningRuns: 0 });
+  });
+
+  test("a removed member: every run of theirs stops, whatever token or session began it", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const bob = await member(h, "Bob");
+    const dir = h.r.harness;
+    const theirs = [
+      going(dir, { by: ana.principal }),
+      going(dir, { by: ana.principal, byCredential: mintId("crd") }),
+      going(dir, { by: ana.principal, bySession: mintId("crd") }, "preparing"),
+    ];
+    going(dir, { by: bob.principal });
+    // A run nobody asked for: a daemon's own, which names no one on any row.
+    runRow(dir, { state: "running" });
+    const head = stopper();
+    const answer = await stopping(h, await removed(h, ana.principal), head);
+    expect([...head.asked].sort()).toEqual([...theirs].sort());
+    expect(settledCounts(answer.effects).stoppedRuns).toBe(3);
+  });
+
+  test("a grant lowered on one harness stops a run only when they may no longer run there", async () => {
+    for (const [role, stops] of [
+      ["operator", 0],
+      ["viewer", 1],
+    ] as const) {
+      const h = await home();
+      const ana = await member(h, "Ana", role);
+      going(h.r.harness, { by: ana.principal });
+      const head = stopper();
+      const answer = await stopping(
+        h,
+        [
+          {
+            kind: "grant.lowered",
+            grant: ana.grant.id,
+            principal: ana.principal,
+            role,
+            from: "maintainer",
+            scope: `harness:${HRN}`,
+          },
+        ],
+        head,
+      );
+      expect([role, head.asked.length]).toEqual([role, stops]);
+      expect(settledCounts(answer.effects)).toMatchObject({ stoppedRuns: stops, runningRuns: 0 });
+    }
+  });
+
+  test("a check that cannot be decided stops a run that names a session, and is said of one that names neither", async () => {
+    const h = await home({ authorize: () => () => undefined });
+    const ana = await member(h, "Ana");
+    const named = going(h.r.harness, { by: ana.principal, bySession: mintId("crd") });
+    going(h.r.harness, { by: ana.principal });
+    const head = stopper();
+    const answer = await stopping(h, await removed(h, ana.principal), head);
+    expect(head.asked).toEqual([named]);
+    const unknown = answer.effects.filter((effect) => effect.status === "unknown");
+    expect(unknown).toEqual([
+      { kind: "harness", ref: HRN, status: "unknown", note: "running-runs" },
+    ]);
+    expect(runsNotChecked(answer.effects)).toEqual([HRN]);
+  });
+
+  test("a run whose row does not say readably what it came through is never taken for one that names nothing", async () => {
+    for (const damaged of [{ byCredential: 7 }, { bySession: "dev_x" }] as never[]) {
+      // Asked without what it came through, the answer would be yes.
+      const h = await home({ authorize: () => () => true });
+      const ana = await member(h, "Ana");
+      const queued = runRow(h.r.harness, {
+        state: "queued",
+        by: ana.principal,
+        ...(damaged as object),
+      });
+      const running = going(h.r.harness, { by: ana.principal, ...(damaged as object) });
+      const head = stopper();
+      const answer = await stopping(h, await removed(h, ana.principal), head);
+      expect(head.asked).toEqual([running]);
+      expect(runState(h.r.harness, queued)?.["state"]).toBe("queued");
+      expect(answer.effects).toContainEqual({ kind: "harness", ref: HRN, status: "unknown" });
+      expect(runsNotChecked(answer.effects)).toEqual([]);
+    }
+  });
+
+  test("a resumed run is judged by whoever asked for it and by whoever last resumed it", async () => {
+    const resumed = (h: Home, run: string, actor: string, ago: number, state = "succeeded") =>
+      plantReceipt(commandsLedgerOf(h.r.harness), {
+        id: mintId("cmd"),
+        kind: "runs.resume",
+        target: refOf(run),
+        actor,
+        acceptedAt: at(NOW - ago),
+        state,
+      } as never);
+    for (const [who, stops] of [
+      ["Ana", true],
+      ["Bob", true],
+      ["Cem", false],
+      ["Dia", false],
+    ] as const) {
+      const h = await home();
+      const people = new Map<string, string>();
+      for (const name of ["Ana", "Bob", "Cem", "Dia"]) {
+        people.set(name, (await member(h, name)).principal);
+      }
+      const of = (name: string) => people.get(name) as string;
+      const run = going(h.r.harness, { by: of("Ana") });
+      // Cem resumed it first; it parked again, and Bob resumed it. Dia's resume was refused.
+      resumed(h, run, of("Bob"), 1_000);
+      resumed(h, run, of("Cem"), 60_000);
+      resumed(h, run, of("Dia"), 500, "rejected");
+      const head = stopper();
+      await stopping(h, await removed(h, of(who)), head);
+      expect([who, head.asked]).toEqual([who, stops ? [run] : []]);
+    }
+  });
+
+  test("while the receipts cannot be read, who resumed a running run cannot be told, and that is said", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const bob = await member(h, "Bob");
+    going(h.r.harness, { by: ana.principal });
+    const changes = await removed(h, bob.principal);
+    const real = records.foldStates;
+    const commands = commandsLedgerOf(h.r.harness);
+    spies.push(
+      spyOn(records, "foldStates").mockImplementation(((ledger: records.Ledger) =>
+        JSON.stringify(ledger.records) === JSON.stringify(commands.records) &&
+        ledger.root === h.r.harness
+          ? { ok: false, code: "io-error", path: "", reason: "gone" }
+          : real(ledger)) as never),
+    );
+    const head = stopper();
+    const answer = await stopping(h, changes, head);
+    expect(head.asked).toEqual([]);
+    expect(runsNotChecked(answer.effects)).toEqual([HRN]);
+  });
+
+  test("a queued run claimed as the sweep reaches it is stopped, when asked to", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const run = runRow(h.r.harness, { state: "queued", by: ana.principal });
+    // Its start wins the claim, and writes its row, right before the sweep asks for it.
+    const real = records.publishClaim;
+    let started = 0;
+    spies.push(
+      spyOn(records, "publishClaim").mockImplementation((...args) => {
+        if (args[1] === `run/${run}` && started === 0) {
+          started += 1;
+          expect(real(args[0], args[1], { pid: 1, host: "x" }).ok).toBe(true);
+          runRow(h.r.harness, { id: run, state: "running" });
+        }
+        return real(...args);
+      }),
+    );
+    const head = stopper();
+    const answer = await stopping(h, await removed(h, ana.principal), head);
+    expect(started).toBe(1);
+    expect(head.asked).toEqual([run]);
+    expect(answer.effects).toContainEqual({
+      kind: "run",
+      ref: refOf(run),
+      status: "done",
+      observed: "stopped",
+    });
+  });
+
+  test("a part of the run ledger that cannot be read is said once, and the runs that can be told are still stopped", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const run = going(h.r.harness, { by: ana.principal });
+    const dir = join(h.r.harness, ".crewhaus", "run", "control", "runs");
+    const segment = readdirSync(dir)
+      .filter((name) => name.endsWith(".jsonl"))
+      .sort()
+      .at(-1) as string;
+    appendFileSync(join(dir, segment), "not a row\n");
+    const head = stopper();
+    const answer = await stopping(h, await removed(h, ana.principal), head);
+    expect(head.asked).toEqual([run]);
+    expect(answer.effects.filter((effect) => effect.status === "unknown")).toHaveLength(1);
+  });
+});
+
+describe("a run that was to be stopped and was not says why", () => {
+  /** A removed member's running run, and the sweep that is asked to stop it. */
+  async function asked(options: (run: string, dir: string) => Record<string, unknown>) {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const run = going(h.r.harness, { by: ana.principal });
+    const answer = await sweepOf(h, await removed(h, ana.principal), {
+      receipt: revokingReceipt(h),
+      stopRunning: true,
+      ...options(run, h.r.harness),
+    });
+    return { run, effects: answer.effects.filter((effect) => effect.kind === "run") };
+  }
+
+  const cases: readonly (readonly [string, string, Record<string, unknown>])[] = [
+    ["no receipt", NOT_STOPPED_NO_RECEIPT, { ...stopper(), receipt: undefined }],
+    ["no way to the harness's runs", NOT_STOPPED_OFFLINE, {}],
+    ["a head that holds no jobs", NOT_STOPPED_OFFLINE, { runHomeOf: () => ({}) }],
+    ["a stop that answers no", NOT_STOPPED_FAILED, stopper(() => false)],
+    [
+      "a stop that throws",
+      NOT_STOPPED_FAILED,
+      stopper(() => {
+        throw new Error("gone");
+      }),
+    ],
+  ];
+  for (const [name, why, options] of cases) {
+    test(`${name}: ${why}`, async () => {
+      const { run, effects } = await asked(() => options);
+      expect(effects).toEqual([
+        { kind: "run", ref: refOf(run), status: "failed", note: "not-stopped", observed: why },
+      ]);
+      expect(runsNotStopped(effects)).toEqual([{ harness: HRN, run, why }] as never);
+      expect(settledCounts(effects)).toMatchObject({ stoppedRuns: 0, runningRuns: 1 });
+    });
+  }
+
+  test("one that ended meanwhile is neither stopped nor left running", async () => {
+    const { run, effects } = await asked((id, dir) =>
+      stopper(() => {
+        runRow(dir, { id, state: "succeeded" });
+        return false;
+      }),
+    );
+    expect(effects).toEqual([{ kind: "run", ref: refOf(run), status: "skipped", note: "ended" }]);
+    expect(runsNotStopped(effects)).toEqual([]);
+    expect(settledCounts(effects)).toMatchObject({ stoppedRuns: 0, runningRuns: 0 });
+  });
+});
+
 describe("the preview", () => {
   test("counts what removing a member would settle, against the records it would leave, and writes nothing", async () => {
     const h = await home();
@@ -555,4 +858,345 @@ describe("the catch-up", () => {
     expect(JSON.stringify(rowsOf(runsLedger(h.r.harness)))).toBe(before);
     expect(JSON.stringify(rowsOf(commandsLedgerOf(h.r.harness)))).toBe(receipts);
   });
+
+  const markOf = (h: Home): unknown =>
+    JSON.parse(readFileSync(join(h.r.hangarRoot, SWEPT_FILE), "utf8")).accessRev;
+  const revOf = (h: Home): number => {
+    const read = h.access.load();
+    return read.state === "present" ? read.snapshot.epoch : -1;
+  };
+
+  /** A Home whose catch-up is current, with two members; and what each pass answers. */
+  async function current(options: Parameters<typeof home>[0] = {}) {
+    const h = await home(options);
+    const ana = await member(h, "Ana");
+    const bob = await member(h, "Bob");
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(markOf(h)).toBe(revOf(h));
+    return { h, ana, bob };
+  }
+
+  test("a queued run whose claim cannot be taken holds its place: the next pass cancels it, whatever changed since", async () => {
+    const { h, ana, bob } = await current();
+    const run = runRow(h.r.harness, { state: "queued", by: ana.principal });
+    // A file where the run claims' folder goes.
+    const claims = join(h.r.harness, ".crewhaus", "run", "control", "claims", "run");
+    mkdirSync(dirname(claims), { recursive: true });
+    writeFileSync(claims, "not a folder\n");
+    await removed(h, ana.principal);
+    const held = markOf(h);
+    const first = await h.r.service.revocations.catchUp();
+    expect(first.swept && first.effects).toEqual([
+      { kind: "run", ref: refOf(run), status: "failed" },
+    ]);
+    expect(markOf(h)).toBe(held);
+    expect(runState(h.r.harness, run)?.["state"]).toBe("queued");
+
+    rmSync(claims);
+    // Another change, which names someone else.
+    await removed(h, bob.principal);
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(runState(h.r.harness, run)).toMatchObject({
+      state: "cancelled",
+      reason: "authority-revoked",
+    });
+    expect(markOf(h)).toBe(revOf(h));
+  });
+
+  /** A Home whose catch-up is current, with a run Ana queued from a device's session. */
+  async function onDevice() {
+    const { h, ana } = await current();
+    const { session, revoke } = signIn(h, ana.principal);
+    const run = runRow(h.r.harness, { state: "queued", by: ana.principal, bySession: session });
+    expect(await h.r.service.revocations.catchUp()).toEqual({ swept: false });
+    return { h, run, revoke };
+  }
+  const cancelledFor = { state: "cancelled", reason: "authority-revoked" };
+
+  test("a device signed out with the revision still at the mark is swept", async () => {
+    const { h, run, revoke } = await onDevice();
+    revoke();
+    const held = markOf(h);
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(runState(h.r.harness, run)).toMatchObject(cancelledFor);
+    expect(markOf(h)).toBe(held);
+    expect(await h.r.service.revocations.catchUp()).toEqual({ swept: false });
+  });
+
+  test("one whose run could not be cancelled is swept again, with the revision still at the mark", async () => {
+    const { h, run, revoke } = await onDevice();
+    const claims = join(h.r.harness, ".crewhaus", "run", "control", "claims", "run");
+    mkdirSync(dirname(claims), { recursive: true });
+    writeFileSync(claims, "not a folder\n");
+    revoke();
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(runState(h.r.harness, run)?.["state"]).toBe("queued");
+    rmSync(claims);
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(runState(h.r.harness, run)).toMatchObject(cancelledFor);
+    expect(await h.r.service.revocations.catchUp()).toEqual({ swept: false });
+  });
+
+  test("a mark ahead of the records comes back to where they stand", async () => {
+    const { h, run, revoke } = await onDevice();
+    const ahead = { v: 1, accessRev: revOf(h) + 50, at: at(NOW) };
+    writeFileSync(join(h.r.hangarRoot, SWEPT_FILE), `${JSON.stringify(ahead)}\n`);
+    revoke();
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(runState(h.r.harness, run)).toMatchObject(cancelledFor);
+    expect(markOf(h)).toBe(revOf(h));
+  });
+
+  test("a list of harnesses that cannot be read is no empty one: the pass fails and holds its place", async () => {
+    let listed = true;
+    const { h, ana } = await current({ listed: () => listed });
+    const run = runRow(h.r.harness, { state: "queued", by: ana.principal });
+    const changes = await removed(h, ana.principal);
+    const held = markOf(h);
+    listed = false;
+    await expect(sweepOf(h, changes, {})).rejects.toThrow("the list cannot be read");
+    for (const _ of [1, 2]) {
+      await expect(h.r.service.revocations.catchUp()).rejects.toThrow("the list cannot be read");
+    }
+    expect(markOf(h)).toBe(held);
+    expect(await h.r.service.revocations.preview(h.owner, h.owner)).toMatchObject({
+      refused: expect.stringContaining("list of harnesses"),
+    });
+    listed = true;
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(runState(h.r.harness, run)).toMatchObject(cancelledFor);
+    expect(markOf(h)).toBe(revOf(h));
+  });
+
+  test("what waits for somebody these records never held is another Home's to settle, and holds nothing back", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const other = mintId("prn");
+    const [theirs, anas] = [other, ana.principal].map((by) =>
+      runRow(h.r.harness, { state: "queued", by, bySession: mintId("crd"), cmd: mintId("cmd") }),
+    ) as [string, string];
+    const command = (actor: string, ledger = commandsLedgerOf(h.r.harness)) => {
+      const id = mintId("cmd");
+      plantReceipt(ledger, { id, actor, acceptedAt: at(NOW) });
+      return () => h.r.service.commands.get(ledger, id)?.state;
+    };
+    const waiting = command(other);
+    const own = [
+      command(ana.principal),
+      // Home's own ledger is written by this Home alone.
+      command(other, workspaceCommandsLedger(h.r.hangarRoot)),
+    ];
+    await removed(h, ana.principal);
+    // With no mark yet, the pass covers everything.
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect([runState(h.r.harness, theirs)?.["state"], waiting()]).toEqual(["queued", "accepted"]);
+    expect(runState(h.r.harness, anas)).toMatchObject(cancelledFor);
+    expect(own.map((state) => state())).toEqual(["rejected", "rejected"]);
+    expect(markOf(h)).toBe(revOf(h));
+  });
+
+  test("what rests on a group nobody can name now stays queued, through every pass, until it can be told", async () => {
+    let grouped = true;
+    const h = await home({ groups: ["team"], grouped: () => grouped });
+    const ana = await member(h, "Ana", "operator", "group:team");
+    const bob = await member(h, "Bob");
+    const { session } = signIn(h, ana.principal);
+    const run = (row: Record<string, unknown>) =>
+      runRow(h.r.harness, { state: "queued", cmd: mintId("cmd"), ...row });
+    const waits = [run({ by: ana.principal }), run({ by: ana.principal, bySession: session })];
+    const { revocations } = h.r.service;
+    const minute = () =>
+      expireQueuedRuns(h.r.harness, NOW, { mayStart: (asker) => revocations.mayStart(HRN, asker) });
+    const states = () => waits.map((id) => runState(h.r.harness, id)?.["state"]);
+    grouped = false;
+    const bobs = run({ by: bob.principal });
+    expect(await revocations.preview(bob.principal, h.owner)).toMatchObject({ queuedRuns: 1 });
+    await sweepOf(h, await removed(h, bob.principal), {});
+    expect(runState(h.r.harness, bobs)).toMatchObject(cancelledFor);
+    const caught = await revocations.catchUp();
+    expect(caught.swept && caught.effects).toEqual([
+      { kind: "harness", ref: HRN, status: "unknown" },
+    ]);
+    expect(await minute()).toEqual([]);
+    expect(states()).toEqual(["queued", "queued"]);
+    grouped = true;
+    expect((await revocations.catchUp()).swept).toBe(true);
+    expect(await minute()).toEqual([]);
+    expect(states()).toEqual(["queued", "queued"]);
+    // Out of the group, it is a no.
+    h.harnesses[0] = { ...h.harness, groups: [] };
+    expect((await minute()).sort()).toEqual([...waits].sort());
+  });
+
+  test("a harness whose folder is not there is named as not looked at, and holds nothing back", async () => {
+    const { h, ana } = await current();
+    const run = runRow(h.r.harness, { state: "queued", by: ana.principal });
+    const gone = "hrn_00000000000000aa";
+    h.harnesses.push({ id: gone, dir: join(h.r.hangarRoot, "gone"), groups: [], away: true });
+    const preview = await h.r.service.revocations.preview(ana.principal, h.owner);
+    expect(preview).toMatchObject({ queuedRuns: 1, unknown: [gone] });
+    const changes = await removed(h, ana.principal);
+    const answer = await sweepOf(h, changes, { stopRunning: true, receipt: revokingReceipt(h) });
+    expect(harnessesAway(answer.effects)).toEqual([gone]);
+    // Apart from one whose runs could not be read, which a next pass can settle.
+    expect(runsNotChecked(answer.effects)).toEqual([]);
+    expect(sweepWasMade(answer.effects)).toBe(true);
+    expect(runState(h.r.harness, run)?.["state"]).toBe("cancelled");
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(markOf(h)).toBe(revOf(h));
+    expect(await h.r.service.revocations.catchUp()).toEqual({ swept: false });
+  });
+
+  test("a command whose move cannot be written holds it too", async () => {
+    const { h, ana, bob } = await current();
+    const ledger = commandsLedgerOf(h.r.harness);
+    const id = "cmd_01jc00000000000000000000f6";
+    plantReceipt(ledger, { id, actor: ana.principal, acceptedAt: at(NOW - 60_000) });
+    const full = spyOn(records, "casAppend").mockImplementation(async () => {
+      throw new Error("no space left");
+    });
+    spies.push(full);
+    await removed(h, ana.principal);
+    const held = markOf(h);
+    const first = await h.r.service.revocations.catchUp();
+    expect(first.swept && first.effects).toEqual([{ kind: "command", ref: id, status: "failed" }]);
+    expect(markOf(h)).toBe(held);
+    full.mockRestore();
+    await removed(h, bob.principal);
+    expect((await h.r.service.revocations.catchUp()).swept).toBe(true);
+    expect(h.r.service.commands.get(ledger, id)?.state).toBe("rejected");
+    expect(markOf(h)).toBe(revOf(h));
+  });
+
+  test("a pass that throws is swept whole again on the next", async () => {
+    const { h, ana, bob } = await current();
+    const run = runRow(h.r.harness, { state: "queued", by: ana.principal });
+    const real = records.foldStates;
+    const broken = spyOn(records, "foldStates").mockImplementation(((ledger: records.Ledger) => {
+      if (ledger.root === h.r.harness) throw new Error("gone");
+      return real(ledger);
+    }) as never);
+    spies.push(broken);
+    await removed(h, ana.principal);
+    const held = markOf(h);
+    await expect(h.r.service.revocations.catchUp()).rejects.toThrow("gone");
+    expect(markOf(h)).toBe(held);
+    broken.mockRestore();
+    await removed(h, bob.principal);
+    await h.r.service.revocations.catchUp();
+    expect(runState(h.r.harness, run)?.["state"]).toBe("cancelled");
+    expect(markOf(h)).toBe(revOf(h));
+  });
+
+  test("a queued run whose session cannot be checked holds it; one that names nothing does not", async () => {
+    let answers = false;
+    const { h, ana } = await current({
+      authorize:
+        (real) =>
+        (...args) =>
+          args[4] !== undefined && !answers ? undefined : real(...args),
+    });
+    const [one, two] = [1, 2].map(() =>
+      runRow(h.r.harness, { state: "queued", by: ana.principal, bySession: mintId("crd") }),
+    ) as [string, string];
+    await removed(h, ana.principal);
+    const held = markOf(h);
+    const first = await h.r.service.revocations.catchUp();
+    // Said once for the harness, and nothing was cancelled on a guess.
+    expect(first.swept && first.effects).toEqual([
+      { kind: "harness", ref: HRN, status: "unknown" },
+    ]);
+    expect(markOf(h)).toBe(held);
+    for (const run of [one, two]) expect(runState(h.r.harness, run)?.["state"]).toBe("queued");
+    answers = true;
+    await h.r.service.revocations.catchUp();
+    for (const run of [one, two]) expect(runState(h.r.harness, run)?.["state"]).toBe("cancelled");
+    expect(markOf(h)).toBe(revOf(h));
+  });
+});
+
+describe("whether whoever asked for a waiting run may still start it", () => {
+  test("ends with the device they queued it from, and not with their own sign-out", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const [left, taken] = [signIn(h, ana.principal), signIn(h, ana.principal)];
+    const all = () =>
+      [left, taken].map(({ session }) =>
+        h.r.service.revocations.mayStart(HRN, { by: ana.principal, bySession: session }),
+      );
+    expect(all()).toEqual([true, true]);
+    left.signOut();
+    expect(all()).toEqual([true, true]);
+    taken.revoke();
+    expect(all()).toEqual([true, false]);
+  });
+
+  test("is asked through exactly what they came through; no answer is given where none can be", async () => {
+    let decides = true;
+    let listed = true;
+    const h = await home({
+      listed: () => listed,
+      authorize:
+        (real) =>
+        (...args) =>
+          decides ? real(...args) : undefined,
+    });
+    h.harnesses[0] = { ...h.harness, groups: ["team"] };
+    const minted = [1, 2].map(async () =>
+      ok(
+        await h.access.mintServiceToken(
+          { principal: h.owner },
+          { service: "portal", permissions: ["h.run.submit"], harnesses: [HRN] },
+        ),
+      ),
+    );
+    const one = await (minted[0] as (typeof minted)[number]);
+    const two = await (minted[1] as (typeof minted)[number]);
+    const ana = await member(h, "Ana", "operator", "group:team");
+    const { mayStart } = h.r.service.revocations;
+    const by = one.principal;
+    const all = () => [
+      mayStart(HRN, { by, byCredential: one.token.id }),
+      mayStart(HRN, { by, byCredential: two.token.id }),
+      mayStart(HRN, { by: ana.principal }),
+      mayStart(HRN, { by: h.owner }),
+    ];
+    expect(all()).toEqual([true, true, true, true]);
+    ok(await h.access.revoke({ principal: h.owner }, one.token.id));
+    expect(all()).toEqual([false, true, true, true]);
+    // Which groups the harness is in is not known now.
+    listed = false;
+    expect(all()).toEqual([false, true, undefined, true]);
+    listed = true;
+    h.harnesses[0] = h.harness;
+    expect(all()).toEqual([false, true, false, true]);
+    // Somebody another Home let in, and a row that does not say what they came through.
+    expect(mayStart(HRN, { by: mintId("prn") })).toBeUndefined();
+    expect(mayStart(HRN, { by: ana.principal, unreadable: true })).toBeUndefined();
+    decides = false;
+    expect(all()).toEqual([undefined, undefined, undefined, true]);
+  });
+});
+
+test("a sweep visits every harness on the list, and says which folders are not there", () => {
+  const here = tempDir("control-service-here-");
+  const row = { groups: ["team"], target: "cli", missingSince: null };
+  const away = join(here, "gone");
+  expect(
+    harnessesToSweep([
+      { ...row, id: "hrn_a", dir: here },
+      { ...row, id: "hrn_b", dir: away },
+      { ...row, id: "hrn_c", dir: here, missingSince: at(NOW) },
+      { ...row, id: "hrn_d", dir: here, archived: {} },
+      { ...row, id: "hrn_e", dir: away, archived: {} },
+      { ...row, id: "hrn_f", dir: away, kind: "remote" },
+    ]).map(({ id, away }) => [id, away === true]),
+  ).toEqual([
+    ["hrn_a", false],
+    ["hrn_b", true],
+    ["hrn_c", true],
+    ["hrn_d", false],
+  ]);
+  expect(sweepWasMade(SWEEP_NOT_MADE)).toBe(false);
+  expect(settledCounts(SWEEP_NOT_MADE).unknown).toBe(1);
 });

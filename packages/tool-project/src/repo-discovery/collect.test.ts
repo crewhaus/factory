@@ -2,18 +2,21 @@
  * The collector: what it reads, what it leaves out and why, the caps, and that every
  * chunk meets the classifier at `source` before anything is stored.
  */
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   appendFileSync,
   chmodSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -695,6 +698,82 @@ describe("one cap and one signal bound a whole folder", () => {
       },
     );
     expect(got).toMatchObject(LATE);
+  });
+
+  // On one processor (a container with `--cpuset-cpus 0`) a file lookup may take no turn of the
+  // event loop. Here none ever does, so only the turns the reading takes itself let anything run.
+  describe("when no file lookup lets anything else run", () => {
+    let lookups = 0;
+    const during = async <T>(run: () => Promise<T>): Promise<T> => {
+      lookups = 0;
+      const spied = spyOn(fsPromises, "lstat").mockImplementation((async (path: string) => {
+        lookups += 1;
+        return lstatSync(path);
+      }) as unknown as typeof fsPromises.lstat);
+      try {
+        return await run();
+      } finally {
+        spied.mockRestore();
+      }
+    };
+
+    test("a walk of many directories ends at the next one", async () => {
+      const root = folder();
+      for (let i = 0; i < 100; i += 1) mkdirSync(join(root, `d${i}`));
+      const ended = new AbortController();
+      const listed: string[] = [];
+      const readDir = async (path: string) => {
+        listed.push(path);
+        // Asked for in the first directory under the root, so between two of them.
+        if (listed.length === 2) setImmediate(() => ended.abort());
+        return readdirSync(path);
+      };
+      const got = await during(() =>
+        collectRepository({ kind: "folder", root }, { signal: ended.signal, readDir }),
+      );
+      expect(got).toMatchObject(LATE);
+      expect(listed).toHaveLength(2);
+    });
+
+    test("one wide directory ends at the next round of lookups", async () => {
+      const root = folder();
+      const files = Array.from({ length: 640 }, (_, i) => [`f${i}.txt`, "x"] as const);
+      write(root, Object.fromEntries(files));
+      const ended = new AbortController();
+      const readDir = async (path: string) => {
+        setImmediate(() => ended.abort());
+        return readdirSync(path);
+      };
+      const got = await during(() =>
+        collectRepository({ kind: "folder", root }, { signal: ended.signal, readDir }),
+      );
+      expect(got).toMatchObject(LATE);
+      expect(lookups).toBeGreaterThan(0);
+      expect(lookups).toBeLessThan(100);
+    }, 20_000); // writes 640 files
+
+    test("the reading ends at the next file", async () => {
+      const root = folder();
+      const docs = Array.from({ length: 20 }, (_, i) => [`docs/${i}.md`, `Page ${i}.\n`] as const);
+      write(root, Object.fromEntries(docs));
+      const ended = new AbortController();
+      const { calls, classify } = spy();
+      const got = await during(() =>
+        collectRepository(
+          { kind: "folder", root },
+          {
+            signal: ended.signal,
+            readDir: async (path) => readdirSync(path),
+            classify: (text, opts) => {
+              if (calls.length === 0) setImmediate(() => ended.abort());
+              return classify(text, opts);
+            },
+          },
+        ),
+      );
+      expect(got.timedOut).toBe(true);
+      expect(got.included).toHaveLength(1);
+    });
   });
 
   test("a deadline's own timer fires between two files, and between two commits", async () => {

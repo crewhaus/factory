@@ -468,14 +468,14 @@ function loopbackLiteralBase(url: string): string | undefined {
 
 /**
  * This computer's Home, or why nothing was sent. With no running Home (see
- * `runningLock`: no lock, its process gone, no address in it, a lock from before this
- * boot, or a pid held by a process that started after the lock was written) nothing is
- * sent. On macOS and Linux, Home's own key travels only over Home's own socket (`0600`,
- * inside Home's `0700` directory), and only when what is at that path is a socket, not a
- * link, owned by this user; otherwise nothing is sent. On Windows, where Home has no
- * socket, the key goes over loopback only to a lock whose process start Windows reports
- * as no later than the lock, at an address that is a loopback IP: the address Home binds
- * first, and holds for as long as it runs.
+ * `runningLock`: no lock, its process gone, no address in it, or a process with its pid
+ * that could not be confirmed as the Home that wrote it) nothing is sent. On macOS and
+ * Linux, Home's own key travels only over Home's own socket (`0600`, inside Home's `0700`
+ * directory), and only when what is at that path is a socket, not a link, owned by this
+ * user; otherwise nothing is sent. On Windows, where Home has no socket, the key goes over
+ * loopback only to a lock whose process start Windows reports as no later than the lock,
+ * at an address that is a loopback IP: the address Home binds first, and holds for as long
+ * as it runs.
  */
 export function localTransport(
   hangarRoot: string,

@@ -5,7 +5,14 @@
 import { describe, expect, test } from "bun:test";
 import { parseSpec } from "@crewhaus/spec";
 import { BUILTIN_TOOLS, checkBuiltinTool } from "@crewhaus/tool-categories";
-import { assertCfWorkerToolsEdgeSafe, checkShapeTools, compile, lower, toolSitesOf } from "./index";
+import {
+  assertCfWorkerSafetyEnforced,
+  assertCfWorkerToolsEdgeSafe,
+  checkShapeTools,
+  compile,
+  lower,
+  toolSitesOf,
+} from "./index";
 
 const builtinKeys = Object.keys(BUILTIN_TOOLS);
 
@@ -354,4 +361,61 @@ describe("the edge flavour of a shape refuses what that shape refuses, in the sa
     );
     expect(refused).toBeGreaterThan(3 + 3);
   }, 60_000);
+});
+
+describe("the message about tools a spec's shape cannot run", () => {
+  const messageOf = (run: () => unknown): string => {
+    try {
+      run();
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("nothing was thrown");
+  };
+  const unknown = (count: number) => Array.from({ length: count }, (_, i) => `noSuch${i}`);
+
+  test("names each tool with its path, the first 50, then how many more there are", () => {
+    const few = messageOf(() => compile(cli(`[${unknown(50).join(", ")}]`))).split("\n");
+    expect(few).toHaveLength(50);
+    expect(few[49]).toStartWith("tools: ");
+    expect(few[49]).toContain("noSuch49");
+    const lines = messageOf(() => compile(cli(`[${unknown(60).join(", ")}]`))).split("\n");
+    expect(lines.slice(0, 50)).toEqual(few);
+    expect(lines.slice(50)).toEqual(["and 10 more problems"]);
+  });
+
+  test("a long name in a path is cut, and the tool is still named", () => {
+    const role = `lead-${"r".repeat(200)}`;
+    const crew = (tools: readonly string[]) =>
+      JSON.stringify({
+        name: "c",
+        target: "crew",
+        model: "claude-sonnet-4-6",
+        entry: role,
+        roles: { [role]: { instructions: "i", tools } },
+      });
+    const [line, ...rest] = messageOf(() => compile(crew(["noSuch"]))).split("\n");
+    expect(rest).toEqual([]);
+    expect(line).toStartWith(`roles.lead-${"r".repeat(74)}\u2026.tools: `);
+    expect(line).toContain("noSuch");
+  });
+
+  test("an edge build's refusals name their places the same way", () => {
+    const node = "n".repeat(100);
+    const spec = parseSpec(graph("[sendMessage]").replaceAll("plan", node));
+    const message = messageOf(() => assertCfWorkerToolsEdgeSafe(lower(spec)));
+    expect(message).toStartWith(`nodes.${"n".repeat(79)}\u2026.tools: tool "sendMessage" `);
+    const pool =
+      "{ policy: static, candidates: [{ model: claude-haiku-4-5 }, { model: claude-sonnet-4-6 }] }";
+    const asked = graph("[read]").replace("  write:\n", `  write:\n    model_pool: ${pool}\n`);
+    const gated = parseSpec(asked.replaceAll("write", node));
+    const refused = messageOf(() => assertCfWorkerSafetyEnforced(gated, lower(gated)));
+    expect(refused).toContain(`\n  nodes.${"n".repeat(79)}\u2026.model_pool`);
+    const config = "    tool_config: { fetch: { allowed_origins: [not an origin] } }";
+    const set = graph("[fetch]").replace("    tools: [fetch]", `    tools: [fetch]\n${config}`);
+    const setting = messageOf(() =>
+      assertCfWorkerToolsEdgeSafe(lower(parseSpec(set.replaceAll("plan", node)))),
+    );
+    expect(setting).toStartWith(`nodes.${"n".repeat(79)}\u2026.tool_config`);
+  });
 });

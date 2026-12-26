@@ -31,8 +31,27 @@ export function maskText(text: string): string {
 /** Where `maskText` finds a credential, in no order; some may overlap. */
 export function credentialStretches(text: string): Stretch[] {
   const { plain, at } = readEscapes(text);
-  const found = [...namedStretches(plain), ...urlStretches(plain), ...flagStretches(plain)];
-  return [...tokenStretches(text), ...found.map(([start, end]): Stretch => [at(start), at(end)])];
+  const tokens = tokenStretches(text);
+  const inToken = insideOne(tokens);
+  const found = [
+    ...namedStretches(plain),
+    ...urlStretches(plain),
+    ...flagStretches(plain, (index) => inToken(at(index))),
+  ];
+  return [...tokens, ...found.map(([start, end]): Stretch => [at(start), at(end)])];
+}
+
+/** Whether a place stands in one of the stretches. Asked in order, it goes through them once. */
+function insideOne(stretches: ReadonlyArray<Stretch>): (at: number) => boolean {
+  const inOrder = [...stretches].sort((a, b) => a[0] - b[0]);
+  let next = 0;
+  let end = 0;
+  return (at) => {
+    for (; next < inOrder.length && (inOrder[next] as Stretch)[0] <= at; next += 1) {
+      end = Math.max(end, (inOrder[next] as Stretch)[1]);
+    }
+    return at < end;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -124,12 +143,13 @@ function namedStretches(text: string): Stretch[] {
  * browser, a spec view, a diff), and there the pair is just characters.
  *
  * The flag NAMES the value a credential, so its shape is irrelevant: an 8-character key is still
- * a key. The match ends where the value begins. The search is for the word that ends the flag's
- * name, and {@link FLAG_START_RE} then looks in front of it, so a long run of dashes is read once.
+ * a key. The match ends where the value begins, behind its quote (`'…'`, `$'…'`). The search is for
+ * the word that ends the flag's name, and {@link FLAG_START_RE} then looks in front of it, so a long
+ * run of dashes is read once.
  */
 const QUOTE = String.raw`(?:\\{0,7}["']|\\{1,7}u002[27])?`;
 const FLAG_WORD_RE = new RegExp(
-  String.raw`(?:${CREDENTIAL_WORDS}|auth)${QUOTE}(?:[,:=\s]|\\{1,7}[nrt]){1,4}${QUOTE}`,
+  String.raw`(?:${CREDENTIAL_WORDS}|auth)${QUOTE}(?:[,:=\s]|\\{1,7}[nrt]){1,4}(?:\$(?='))?${QUOTE}`,
   "gi",
 );
 const FLAG_VALUE_RE = /[A-Za-z0-9+/_.-]{8,}/y;
@@ -139,15 +159,24 @@ const FLAG_START_RE = /-\w*$/;
 const FLAG_START_MAX = 33;
 
 /**
+ * A word that begins with a letter or a digit, up to its last dash and beyond: how a token goes on
+ * (`sk-proj-…`), where a flag begins with a dash. The letter of an escape (`\n`) and the end of a
+ * colour code are no part of it.
+ */
+const TOKEN_BEFORE_RE = /(?:^|[^\w\\[;-]|\\(?:[bfnrt]|u[0-9A-Fa-f]{4}))\w[\w-]*$/;
+
+/**
  * The value after each credential flag. What stands after one may be the next flag or name of the
  * line (`--no-auth --api-key=<value>`), with a value of its own, so the text is read on from where
- * the value begins.
+ * the value begins. The end of a token (`sk-…-key`) names a value only with a `:` or `=` behind it:
+ * the word on the next line is no value of it.
  */
-function flagStretches(text: string): Stretch[] {
+function flagStretches(text: string, inToken: (at: number) => boolean): Stretch[] {
   const found: Stretch[] = [];
   for (const match of text.matchAll(FLAG_WORD_RE)) {
     const before = text.slice(Math.max(0, match.index - FLAG_START_MAX), match.index);
     if (!FLAG_START_RE.test(before)) continue;
+    if (inToken(match.index) && TOKEN_BEFORE_RE.test(before) && !/[:=]/.test(match[0])) continue;
     const at = match.index + match[0].length;
     FLAG_VALUE_RE.lastIndex = at;
     if (FLAG_VALUE_RE.test(text)) found.push([at, FLAG_VALUE_RE.lastIndex]);
@@ -166,14 +195,18 @@ const URL_CHARS_RE = new RegExp(`[^${ENDS}${BRACKETS}]+`, "y");
 
 /**
  * `user:password@`, up to the last `@` in front of a URL's path, query and fragment. A bracket or a
- * comma ends a URL in a text, but a password may hold one: not right behind what may be a port.
+ * comma ends a URL in a text, but a password may hold one: not right behind what may be a port. A
+ * user name holds none, unless it is the name of a variable.
  */
+const VARIABLE = String.raw`\$\{[A-Za-z_][A-Za-z0-9_.]*\}`;
 const USERINFO_RE = new RegExp(
-  String.raw`[^${ENDS}${BRACKETS}/?#:]*:(?!\d{0,5}[${BRACKETS}])[^${ENDS}/?#]*@`,
+  String.raw`(?:${VARIABLE}|[^${ENDS}${BRACKETS}/?#:]*):(?!\d{0,5}[${BRACKETS}])[^${ENDS}/?#]*@`,
   "y",
 );
 /** A user name with no password. */
-const USER_ONLY_RE = new RegExp(`[^${ENDS}${BRACKETS}/?#@]*@`, "y");
+const USER_ONLY_RE = new RegExp(`(?:${VARIABLE}|[^${ENDS}${BRACKETS}/?#@]*)@`, "y");
+/** The name of a variable (`${GH_TOKEN}`), which is no credential and is shown. */
+const IS_VARIABLE_RE = new RegExp(`^${VARIABLE}$`);
 
 /**
  * The credentials of each URL: userinfo, path segments shaped like opaque credentials
@@ -214,9 +247,13 @@ function readUserinfo(text: string, start: number, found: Stretch[]): number {
   // `user:password@`: the user identifies, the password never does. A user name that no password
   // follows is a name (`ssh://git@…`) until it is long enough to be a token instead.
   const colon = info.indexOf(":");
-  if (colon !== -1) found.push([start + colon + 1, end]);
+  if (colon !== -1 && !IS_VARIABLE_RE.test(info.slice(colon + 1))) {
+    found.push([start + colon + 1, end]);
+  }
   const user = info.split("@", 1)[0] as string;
-  if (!user.includes(":") && user.length >= 16) found.push([start, start + user.length]);
+  if (!user.includes(":") && user.length >= 16 && !IS_VARIABLE_RE.test(user)) {
+    found.push([start, start + user.length]);
+  }
   return end + 1;
 }
 

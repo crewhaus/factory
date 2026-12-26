@@ -1,3 +1,16 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  ensureDigestKey,
+  readHarnessIdentity,
+  writeHarnessIdentity,
+} from "@crewhaus/control-records";
+import {
+  currentLocalIdentity,
+  ensureHarnessIdentity,
+  storedActorFor,
+} from "@crewhaus/control-service";
 /**
  * Hangar M1 — the `crewhaus harness` verb family: the CLI twin of the
  * machine-wide harness registry.
@@ -22,19 +35,7 @@
  * + an exit code instead of writing to stdout. Bad arguments throw plain
  * `Error`s; the entry file routes them through `die()` like `route` does.
  */
-import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
-import {
-  ensureDigestKey,
-  readHarnessIdentity,
-  writeHarnessIdentity,
-} from "@crewhaus/control-records";
-import {
-  currentLocalIdentity,
-  ensureHarnessIdentity,
-  storedActorFor,
-} from "@crewhaus/control-service";
+import { yamlFaultWords } from "@crewhaus/errors";
 import {
   baselineKeyFor,
   lineageOfEntry,
@@ -1066,9 +1067,7 @@ function harnessCapabilities(reg: HangarRegistry, argv: readonly string[]): Harn
   try {
     spec = parseYaml(readFileSync(specPath, "utf8"));
   } catch (err) {
-    throw new Error(
-      `harness capabilities: ${specPath} is not valid YAML (${err instanceof Error ? err.message : String(err)})`,
-    );
+    throw new Error(`harness capabilities: ${specPath} is not valid YAML (${yamlFaultWords(err)})`);
   }
   const record = (spec ?? {}) as { readonly name?: unknown; readonly target?: unknown };
   const target = typeof record.target === "string" ? record.target : (entry?.target ?? "unknown");

@@ -5,7 +5,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OPERATIONS } from "@crewhaus/control-contract";
+import {
+  OPERATIONS,
+  type OperationRow,
+  PROTOCOL_HEADER,
+  PROTOCOL_ID,
+} from "@crewhaus/control-contract";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { SIGN_IN_ROUTES } from "../sign-in-routes";
 import {
@@ -134,6 +139,33 @@ describe("every operation is served exactly one way", () => {
     ).toEqual(['handler for unknown operation "nope.op" (area "core")']);
   });
 });
+
+/** A client tells a Home from any other server that answers 200 by this header. */
+test("every read under /api/v1 names the protocol, and so does a refused sign-in", async () => {
+  const home = await v1Home();
+  try {
+    const h = await home.harness("alpha");
+    let answered = 0;
+    for (const op of OPERATIONS as readonly OperationRow[]) {
+      if (op.method !== "GET" || op.stream !== undefined) continue;
+      const path = op.path.replace("{h}", h.id);
+      if (path.includes("{")) continue;
+      const res = await home.call("GET", path);
+      if (res.status === 200) answered++;
+      expect([op.id, res.headers.get(PROTOCOL_HEADER)]).toEqual([op.id, PROTOCOL_ID]);
+    }
+    expect(answered).toBeGreaterThan(50);
+    const events = await home.t.fetchRaw("/api/v1/events", {
+      headers: { authorization: `Bearer ${home.session}`, accept: "text/event-stream" },
+    });
+    expect([events.status, events.headers.get(PROTOCOL_HEADER)]).toEqual([200, PROTOCOL_ID]);
+    await events.body?.cancel();
+    const refused = await home.call("GET", "/api/v1/me", { secret: "chp_no-such-token" });
+    expect([refused.status, refused.headers.get(PROTOCOL_HEADER)]).toEqual([401, PROTOCOL_ID]);
+  } finally {
+    await home.t.stop();
+  }
+}, 60_000); // a Home of its own, asked every read
 
 describe("a not-served operation answers 501", () => {
   let home: V1Home;
