@@ -61,6 +61,7 @@ import {
   workSeed,
 } from "@crewhaus/tool-work/work-items";
 import { readBindings } from "@crewhaus/tool-work/workspace";
+import type { SubmitterCheck } from "./commands";
 import type { Settlement } from "./executor";
 import { outcomeOf } from "./refusal";
 import { type RunHome, runAdapterFor, runRefOf } from "./runs";
@@ -111,6 +112,7 @@ export type WorkPlan =
       readonly ok: true;
       readonly effect: (
         receipt: CommandReceipt,
+        check: SubmitterCheck,
       ) => Promise<{ readonly settle: Settlement; readonly value: WorkCommandValue }>;
     };
 
@@ -543,7 +545,7 @@ export function workCommands(ports: WorkSourcePorts = {}) {
       );
       return {
         ok: true,
-        effect: async (receipt) => {
+        effect: async (receipt, check) => {
           const written = await storeOf(head).transition(
             wi,
             "closed",
@@ -558,7 +560,7 @@ export function workCommands(ports: WorkSourcePorts = {}) {
               warnings.push(`run ${run} was not cancelled: ${plan.refusal.message}`);
               continue;
             }
-            const done = await plan.effect(receipt);
+            const done = await plan.effect(receipt, check);
             if (done.settle.state === "succeeded") {
               effects.push({ kind: "run", ref: runRefOf(head.harness, run), status: "done" });
             } else {
@@ -656,8 +658,8 @@ export function workCommands(ports: WorkSourcePorts = {}) {
       }
       return {
         ok: true,
-        effect: async (receipt) => {
-          const started = await plan.effect(receipt);
+        effect: async (receipt, check) => {
+          const started = await plan.effect(receipt, check);
           const after = storeOf(head).get(wi);
           return {
             settle: started.settle,

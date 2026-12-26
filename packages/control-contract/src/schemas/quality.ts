@@ -1,6 +1,7 @@
 /**
  * The quality area's zod schemas. Requests are strict; responses pass unknown fields
- * through. `quality.type-checks.ts` holds the requests to their types.
+ * through. A held-out use and an agreement report are strict rows: each names every field
+ * it may hold. `quality.type-checks.ts` holds the requests to their types.
  */
 import { z } from "zod";
 import {
@@ -11,6 +12,7 @@ import {
   QUALITY_FILE_RE,
   QUALITY_HEALTH,
   QUALITY_HOLDOUT_VERDICTS,
+  QUALITY_PROPOSAL_RE,
   REBASELINE_REASONS,
 } from "../areas/quality.js";
 
@@ -78,11 +80,7 @@ export const qualityChangeCreate = z
   .object({
     source: oneOf(CHANGE_SOURCES),
     // An optimizer run's id, or a proposal file inside the harness folder.
-    from: z
-      .string()
-      .regex(
-        /^(?:opt_[A-Za-z0-9_-]{1,64}|(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9_][A-Za-z0-9_./-]{0,255})$/,
-      ),
+    from: z.string().regex(QUALITY_PROPOSAL_RE),
   })
   .strict();
 
@@ -223,19 +221,62 @@ export const qualityCases = z
   .object({ ...readBase, datasets: z.array(z.object({ name: z.string() }).passthrough()) })
   .passthrough();
 
+/** One read of the held-out cases. Strict: an answer names no other field of its record. */
+const holdoutUse = z
+  .object({
+    version: z.string().max(128),
+    at: z.string().max(40).optional(),
+    split: oneOf(["test", "holdout"]).optional(),
+    purpose: z.string().max(64).optional(),
+    via: z.string().max(64).optional(),
+    runId: z.string().max(64).optional(),
+    change: z.string().max(64).optional(),
+  })
+  .strict();
+
 export const qualityHoldoutUses = z
-  .object({ ...readBase, dataset: z.string(), uses: z.array(z.object({}).passthrough()) })
+  .object({ ...readBase, dataset: z.string(), uses: z.array(holdoutUse) })
   .passthrough();
 
 export const qualityChanges = z.object({ ...readBase, changes: z.array(changeLine) }).passthrough();
 
 export const qualityChange = z.object({ ...readBase, change: changeLine.nullable() }).passthrough();
 
+const agreementCount = z
+  .object({ count, exemplars: z.array(z.string().max(200)).max(5).optional() })
+  .strict();
+
+const share = z.number().min(0).max(1);
+
+/** A grader's agreement figures. Strict: an answer names no other field of its report. */
+const agreementReport = z
+  .object({
+    name: z.string().optional(),
+    kind: oneOf(["deterministic", "llm_judge", "registry"]).optional(),
+    total: count.optional(),
+    graded: count.optional(),
+    agreements: count.optional(),
+    agreementRate: share.optional(),
+    agreementInterval: z.object({ lower: share, upper: share }).strict().optional(),
+    kappa: z.number().min(-1).max(1).optional(),
+    scoreMae: z
+      .object({ mae: z.number().min(0), count })
+      .strict()
+      .optional(),
+    falsePositives: agreementCount.optional(),
+    falseNegatives: agreementCount.optional(),
+    abstained: agreementCount.optional(),
+    errors: agreementCount.optional(),
+    at: z.string().nullable().optional(),
+    note: z.string().optional(),
+  })
+  .strict();
+
 export const qualityAgreement = z
   .object({
     ...readBase,
     grader: z.string(),
-    report: z.object({}).passthrough().nullable(),
+    report: agreementReport.nullable(),
   })
   .passthrough();
 

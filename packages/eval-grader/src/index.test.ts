@@ -365,7 +365,9 @@ graders:
   });
 
   test("rejects malformed YAML", () => {
-    expect(() => parseGradersConfig("nope: [unclosed")).toThrow();
+    expect(() => parseGradersConfig("nope: [unclosed")).toThrow(
+      /^eval-grader: malformed YAML: .+$/,
+    );
   });
 
   test("rejects unknown grader type", () => {

@@ -96,10 +96,12 @@ import type { Sample } from "@crewhaus/eval-dataset";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
+  keptPlaces,
   protectedRootHolding,
   protectedRootsOf,
   protectedWriteRefusal,
   rootsBesideStore,
+  unplacedRefusal,
 } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import {
@@ -459,15 +461,18 @@ export const datasetPut: RegisteredTool = buildTool({
     // The version lands in `<registry>/<name>`, wherever that resolves. The
     // default registry is this tool's own store, which it adds to in its own
     // format; every other root holds.
-    const dataset = join(root.safe.abs, input.name);
+    const datasets = [root.safe.real, root.safe.abs].map((dir) => join(dir, input.name));
     const cwd = workspaceRoot();
     const roots = protectedRootsOf(ctx);
     const others =
       protectedRootHolding(root.safe.abs, [DEFAULT_REGISTRY_REL], cwd) !== undefined
         ? rootsBesideStore(DEFAULT_REGISTRY_REL, roots, cwd)
         : roots;
-    if (protectedRootHolding(dataset, others, cwd) !== undefined) {
-      return protectedWriteRefusal(toolName, `dataset "${renderGiven(input.name)}"`);
+    const kept = keptPlaces(others, cwd);
+    for (const at of others.length > 0 ? datasets.map(kept.placed) : []) {
+      const what = `dataset "${renderGiven(input.name)}"`;
+      if (!at.known) return unplacedRefusal(toolName, what, at.abs, cwd);
+      if (kept.holding(at) !== undefined) return protectedWriteRefusal(toolName, what);
     }
 
     const versions = await listVersions(registry, input.name);

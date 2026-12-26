@@ -769,6 +769,31 @@ describe("the actor is the caller, and is checked again before a command runs", 
     expect(r.supervisor.calls).toEqual([]);
   });
 
+  for (const through of ["credentialRef", "sessionRef"] as const) {
+    test(`a recovered receipt whose ${through} is allowed when first asked and undecided at its dispatch is left accepted, and nothing runs`, async () => {
+      let asked = 0;
+      const r = rig({
+        authorizeActor: () => {
+          asked += 1;
+          return asked === 1 ? true : undefined;
+        },
+      });
+      const ledger = commandsLedgerOf(r.harness);
+      const id = "cmd_01jc00000000000000000000b3";
+      plantReceipt(ledger, {
+        id,
+        actor: "prn_01jc000000000000000000000d",
+        [through]: "crd_01jc000000000000000000000d",
+      });
+      const before = rowsOf(ledger).length;
+      await r.service.commands.recover({ harness: r.harness });
+      expect(asked).toBe(2);
+      expect(rowsOf(ledger)).toHaveLength(before);
+      expect(r.service.commands.get(ledger, id)?.state).toBe("accepted");
+      expect(r.supervisor.calls).toEqual([]);
+    });
+  }
+
   test("two principals with one idempotency key get two receipts", async () => {
     const { service, harness } = rig({ authorizeActor: () => true });
     const ask = (actor: string) =>

@@ -11,11 +11,13 @@
  * reaches the very next call.
  *
  * The block is sent only inside a locality fence at least as narrow as the
- * projection's own grant. Recording comes first, in this order: the `touched.jsonl`
- * row and the `people_projected` line when the set of notes changes (a failed write
- * of either withholds the block for that call, never sends it), the content-free
- * `people_context` bus event, and once per run the run ledger's sensitivity mark
- * (a failure is logged and tried again on the next call).
+ * projection's own grant, and only once its use is recorded, in this order: the
+ * `touched.jsonl` row, the block built, the run ledger's sensitivity mark (once per
+ * run and person), the `people_projected` line when the set of notes changes, and the
+ * content-free `people_context` bus event. A row, mark or line that could not be
+ * written withholds the block for that call, as does a loop with no run a mark can go
+ * on; the next call tries again. So the line and the event name only notes that are
+ * sent, and a run that was sent notes carries its mark.
  */
 import { classifyBoundary } from "@crewhaus/boundary-classifier";
 import { recordRunSensitivity } from "@crewhaus/control-records";
@@ -27,6 +29,7 @@ import {
   fenceCovers,
   tagPeopleContent,
 } from "@crewhaus/run-context";
+import type { RunMarkPlace } from "./run-ledger";
 import { redactSplitInjections } from "./split-injections";
 
 /** One note the grant allows, rendered as the line the model reads. */
@@ -37,6 +40,12 @@ export type PeopleItem = {
   readonly text: string;
   /** The heading the line sits under (an area, or a persona heading). */
   readonly group?: string;
+  /**
+   * The heading is one of the product's own area names, not a person's words, so it is
+   * not tagged into the people lineage. Only a reader that compared the heading with that
+   * closed list sets it; absent, the heading is tagged.
+   */
+  readonly fixedGroup?: true;
 };
 
 /** What `project()` answers: the notes for this call, and the grant they came under. */
@@ -113,8 +122,10 @@ export type PeopleBlock = {
 /**
  * Build the block from a projection: each note classified at TrustOrigin `people`
  * with the local layers only, then the admitted notes joined (an injection split
- * across two of them), the closing tag escaped, and the notes still admitted tagged
- * into the run's people lineage right before the block is built.
+ * across two of them), the closing tag escaped, and the notes still admitted, then the
+ * headings they are sent under, tagged into the run's people lineage right before the
+ * block is built. A heading every admitted note under it marks as the product's own
+ * ({@link PeopleItem.fixedGroup}) is not tagged.
  */
 export async function buildPeopleBlock(
   projection: PeopleProjection,
@@ -195,10 +206,11 @@ export async function buildPeopleBlock(
     }
     lines.push(`- ${escapeClose(item.text)}`);
   }
-  tagPeopleContent(
-    rc,
-    admitted.map((item) => item.text),
-  );
+  const ownWords = admitted.filter((item) => item.fixedGroup !== true);
+  tagPeopleContent(rc, [
+    ...admitted.map((item) => item.text),
+    ...new Set(ownWords.flatMap((item) => (item.group !== undefined ? [item.group] : []))),
+  ]);
   const text = `<people_context>\n${lines.join("\n")}\n</people_context>`;
   return {
     text,
@@ -213,8 +225,8 @@ export type PeopleCallPorts = {
   readonly rc: RunContext;
   readonly sessionId: string;
   readonly runId?: string;
-  /** The harness directory, for the run ledger's sensitivity mark. */
-  readonly harnessDir?: string;
+  /** Where the run ledger's sensitivity mark goes, or why it has no place. */
+  readonly markPlace: RunMarkPlace;
   /** Sessions above this one in the same harness (a sub-agent's ancestors). */
   readonly ancestors?: readonly string[];
   readonly logEvent: (
@@ -230,15 +242,64 @@ export type PeopleCallPorts = {
   }) => void;
 };
 
+/** Why a run has no place for its mark, in plain words. */
+const NO_PLACE = {
+  "ledger-off": "the run ledger is turned off (CREWHAUS_RUN_LEDGER=0)",
+  "no-ledger": "this loop keeps no run ledger",
+  "not-persisted": "this conversation is not saved",
+} as const;
+
+/** Mark `place`'s run as having used `person`'s notes: `undefined` once written, else the cause. */
+async function markRun(
+  place: Extract<RunMarkPlace, { readonly ok: true }>,
+  person: string,
+): Promise<string | undefined> {
+  try {
+    const answer = await recordRunSensitivity(place.harnessDir, place.runId, {
+      peopleProjection: [`home/person/${person}`],
+    });
+    if (answer.ok) return undefined;
+    return `the run ledger did not take the mark (${"refused" in answer ? answer.refused : answer.code})`;
+  } catch (err) {
+    const code = (err as { readonly code?: unknown } | null)?.code;
+    return `the run ledger did not take the mark (${typeof code === "string" ? code : "unknown"})`;
+  }
+}
+
 /**
  * Per-loop state: which projection was last logged, which grant revisions have their
- * touched row, and which runs carry their sensitivity mark.
+ * touched row, which runs carry their sensitivity mark for which person, and which causes
+ * a withheld block was already warned about.
  */
 export function createPeopleTurns(seam: PeopleSeam) {
   let lastProjection: string | undefined;
   let lastSlot: string | undefined;
   const recorded = new Set<string>();
   const marked = new Set<string>();
+  const warned = new Set<string>();
+
+  /** Withhold the block for this call: its use could not be recorded. */
+  const recordFailed = async (ports: PeopleCallPorts, slot: string): Promise<[]> => {
+    const payload: PeopleWithheldPayload = { slot, reason: "record-failed" };
+    await ports.logEvent("people_withheld", payload).catch(() => undefined);
+    return [];
+  };
+  /** The same, for a run that has no mark, warning once per run, person and cause. */
+  const unmarked = (
+    ports: PeopleCallPorts,
+    projection: PeopleProjection,
+    cause: string,
+  ): Promise<[]> => {
+    const key = `${ports.runId ?? ""}\u0000${projection.person}\u0000${cause}`;
+    if (!warned.has(key)) {
+      warned.add(key);
+      ports.rc.logger.warn(
+        "people: profile notes are withheld, since this run can't be marked as using them",
+        { cause },
+      );
+    }
+    return recordFailed(ports, projection.slot);
+  };
 
   /** The block for one model call, `[]` for none. */
   return async function peopleBlocks(
@@ -263,6 +324,8 @@ export function createPeopleTurns(seam: PeopleSeam) {
       await ports.logEvent("people_withheld", payload).catch(() => undefined);
       return [];
     }
+    const place = ports.markPlace;
+    if (!place.ok) return unmarked(ports, projection, NO_PLACE[place.why]);
     const key = `${projection.grant}\u0000${projection.rev}\u0000${ports.runId ?? ""}`;
     if (!recorded.has(key)) {
       const ok = await seam
@@ -272,14 +335,16 @@ export function createPeopleTurns(seam: PeopleSeam) {
           projection,
         })
         .catch(() => false);
-      if (!ok) {
-        const payload: PeopleWithheldPayload = { slot: projection.slot, reason: "record-failed" };
-        await ports.logEvent("people_withheld", payload).catch(() => undefined);
-        return [];
-      }
+      if (!ok) return recordFailed(ports, projection.slot);
       recorded.add(key);
     }
     const block = await buildPeopleBlock(projection, ports.rc);
+    const mark = `${place.runId}\u0000${projection.person}`;
+    if (block.text !== undefined && !marked.has(mark)) {
+      const cause = await markRun(place, projection.person);
+      if (cause !== undefined) return unmarked(ports, projection, cause);
+      marked.add(mark);
+    }
     if (projection.projectionId !== lastProjection) {
       const payload: PeopleProjectedPayload = {
         projectionId: projection.projectionId,
@@ -310,28 +375,6 @@ export function createPeopleTurns(seam: PeopleSeam) {
       items: block.admitted.length,
       withheld: block.withheld,
     });
-    if (
-      block.text !== undefined &&
-      ports.runId !== undefined &&
-      ports.harnessDir !== undefined &&
-      !marked.has(ports.runId)
-    ) {
-      const answer = await recordRunSensitivity(ports.harnessDir, ports.runId, {
-        peopleProjection: [`home/person/${projection.person}`],
-      }).catch(() => ({ ok: false as const, code: "threw" }));
-      if (answer.ok) marked.add(ports.runId);
-      else if ("refused" in answer) {
-        // A run with no ledger row yet is marked on a later call; any other refusal is logged.
-        if (answer.refused !== "unknown-run") marked.add(ports.runId);
-        ports.rc.logger.warn("people: run sensitivity mark refused", { refused: answer.refused });
-      } else {
-        // A write that failed is tried again on the next call, and logged each time.
-        const code = (answer as { readonly code?: unknown }).code;
-        ports.rc.logger.warn("people: run sensitivity mark not written", {
-          code: typeof code === "string" ? code : "unknown",
-        });
-      }
-    }
     return block.text !== undefined ? [{ type: "text", text: block.text }] : [];
   };
 }

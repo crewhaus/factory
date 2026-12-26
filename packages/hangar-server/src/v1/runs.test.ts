@@ -6,7 +6,7 @@
  * runs a service credential started answering to that credential alone, cancelling and
  * resuming, the operator prep every start runs, and how many API runs Home holds at once.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import {
   appendFileSync,
   chmodSync,
@@ -1119,6 +1119,103 @@ describe("retrying a run", () => {
   });
 });
 
+describe("a start its own check refuses", () => {
+  /**
+   * What the route decided stands; the member's grant is taken away before the command's
+   * effect runs, as a revocation that lands in between does.
+   */
+  async function refusedStart(name: string, act: "create" | "retry") {
+    const own = await v1Home();
+    try {
+      const h = await own.harness(name, { target: "managed" });
+      stamp(h.dir, "daemon.ts", "0.9.0");
+      const ana = await own.member("Ana", "operator");
+      let path = `/api/v1/harnesses/${h.id}/runs`;
+      let body: Record<string, unknown> = { input: "x", admission: "queue" };
+      if (act === "retry") {
+        const id = mintRunId();
+        const at = new Date().toISOString();
+        for (const row of [
+          { state: "queued", tenant: "home", by: ana.principal },
+          { state: "running", tenant: "home" },
+          { state: "interrupted", tenant: "home" },
+        ]) {
+          append(runsLedger(h.dir), { id, at, trigger: { kind: "api" }, ...row });
+        }
+        const inputs = join(h.dir, controlPaths(h.dir).inputsDir);
+        mkdirSync(inputs, { recursive: true });
+        writeFileSync(
+          join(inputs, `${id}.json`),
+          `${JSON.stringify({ v: 1, run: id, input: "Brief." })}\n`,
+        );
+        path = `/api/v1/runs/${id}/retry?harness=${h.id}`;
+        body = {};
+      }
+      const commands = own.t.server.controlService.commands;
+      const real = commands.submit;
+      let submits = 0;
+      const between = spyOn(commands, "submit").mockImplementation((async (
+        ...args: Parameters<typeof real>
+      ) => {
+        submits += 1;
+        if (submits === 1) {
+          const done = await openAccess(own.t.hangarRoot).revoke(
+            { principal: own.owner },
+            ana.grant,
+          );
+          if (!done.ok) throw new Error(done.reason);
+        }
+        return real(...args);
+      }) as never);
+      const ask = () =>
+        own.call("POST", path, {
+          body,
+          secret: ana.secret,
+          headers: { "Idempotency-Key": "once" },
+        });
+      const first = await ask();
+      expect(submits).toBe(1);
+      // Given back, the repeat reaches the handler; it is answered with what was decided.
+      const again = await openAccess(own.t.hangarRoot).grant(
+        { principal: own.owner },
+        { member: ana.principal, role: "operator", scope: "home" },
+      );
+      if (!again.ok) throw new Error(again.reason);
+      const repeat = await ask();
+      between.mockRestore();
+      return { first, repeat, submits, dir: h.dir };
+    } finally {
+      await own.t.stop();
+    }
+  }
+
+  for (const act of ["create", "retry"] as const) {
+    test(`runs.${act}: 403 naming the permission and the receipt, and its repeat is answered the same`, async () => {
+      const { first, repeat, submits, dir } = await refusedStart(`refused-${act}`, act);
+      expect(first.status).toBe(403);
+      const error = errorOf(first.body);
+      expect(error).toMatchObject({
+        code: "forbidden",
+        reason: "permission",
+        needs: "h.run.submit",
+      });
+      expect(String(error["message"])).not.toContain("already retried");
+      const receipt = (error["details"] as Record<string, unknown>)["receipt"];
+      expect(receipt).toMatch(/^cmd_/);
+      expect(repeat.status).toBe(403);
+      expect(errorOf(repeat.body)["details"]).toMatchObject({ receipt });
+      expect(submits).toBe(1);
+      // Nothing it queued is left waiting, and nothing it saved is left behind.
+      const asked = rowsOf(dir).filter((row) => row["cmd"] === receipt);
+      expect(asked.some((row) => row["state"] === "succeeded")).toBe(false);
+      for (const id of new Set(asked.map((row) => String(row["id"])))) {
+        expect(newestState(dir, id)).toBe("cancelled");
+        expect(inputsIn(dir)).not.toContain(`${id}.json`);
+      }
+    }, 30_000); // boots a Home of its own
+  }
+});
+
 describe("a run as it is served", () => {
   function plant(dir: string, row: Record<string, unknown>): void {
     const written = append(runsLedger(dir), {
@@ -1245,6 +1342,7 @@ describe("a run as it is served", () => {
       resumeScope: "session",
       note: "a free-text field no schema declares",
       byCredential: mintId("crd"),
+      bySession: mintId("crd"),
       claim: "c",
       peopleProjection: [person()],
       trigger,
@@ -1266,6 +1364,7 @@ describe("a run as it is served", () => {
           "restrictedEvidence",
           "note",
           "byCredential",
+          "bySession",
           "claim",
           "session",
           "resumeScope",

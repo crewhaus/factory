@@ -235,6 +235,35 @@ export function parkingRunIdOf(ctx: RunContext): string {
 }
 
 /**
+ * Where the mark of what a loop read goes: the run it is recorded on, in the harness
+ * directory whose ledger holds that run's rows, or why it has no such place.
+ */
+export type RunMarkPlace =
+  | { readonly ok: true; readonly harnessDir: string; readonly runId: string }
+  | { readonly ok: false; readonly why: "ledger-off" | "no-ledger" | "not-persisted" };
+
+/**
+ * The {@link RunMarkPlace} of the loop on `ctx`: the open top run it is or descends from, in
+ * that run's own ledger; else its own run, which its ledger refuses when it holds no such
+ * run (a sub-run with no open top run, a `running` row that was not written, a loop in a
+ * tenant context).
+ */
+export function runMarkPlaceOf(
+  ctx: RunContext,
+  opts: RunRowsLoopOptions,
+  harnessRoot: string | null | undefined,
+  persistSession: boolean,
+): RunMarkPlace {
+  if (process.env["CREWHAUS_RUN_LEDGER"] === "0") return { ok: false, why: "ledger-off" };
+  if (opts.runLedgerDir === null) return { ok: false, why: "no-ledger" };
+  if (!persistSession) return { ok: false, why: "not-persisted" };
+  const open = openRunOf(ctx.runId);
+  return open !== undefined
+    ? { ok: true, harnessDir: open.ledger.root, runId: open.runId }
+    : { ok: true, harnessDir: ledgerRoot(opts, harnessRoot), runId: ctx.runId };
+}
+
+/**
  * The parked run `ctx`'s top run continues. A child context never inherits
  * `continues`, so a call inside a sub-agent of a resumed run reads it from the top.
  */

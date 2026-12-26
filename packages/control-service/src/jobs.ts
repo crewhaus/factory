@@ -6,11 +6,11 @@
  *
  * | Job | Receipt |
  * |---|---|
- * | `running` | `accepted → running`, stamped with this process, while the submitter may still do it (every permission, and the class the job carries); otherwise `rejected` (`forbidden`) and the job ends `cancelled` without running |
+ * | `running` | `accepted → running`, stamped with this process, while the submitter may still do it (every permission, and the class the job carries), and the job starts once that is written; otherwise `rejected` (`forbidden`) and the job ends `cancelled` without running |
  * | `done` | `succeeded` |
  * | `failed` | `failed` |
- * | `cancelled` while pending | `cancelled` |
- * | `cancelled` while running | `failed`, outcome `cancelled` (a running command is never cancelled) |
+ * | `cancelled` while its receipt is still `accepted` | `cancelled` |
+ * | `cancelled` once its receipt is `running`, whether or not the runner was called by then | `failed`, outcome `cancelled` (a running command is never cancelled) |
  * | `interrupted` | `unknown`, needs a decision; a read-only job's is `failed`, outcome `interrupted` |
  *
  * Only a job's first, `pending` row carries `commandId`: every later append is a patch of
@@ -18,26 +18,34 @@
  * from the store's fold, before the patch is forwarded. Moves are asynchronous and chained
  * per command; `idle()` resolves when every move has landed.
  *
- * A job that carries a command starts only after its receipt is checked again
- * (`actorVerdict`), whatever state the receipt is in: for its kind's permission and for
- * every permission the command's submit needed (the job's `needs`). A job that carries a
- * class (`decider`: the `maintainer` or `owner` class its submit required of the person
- * who asked) starts only while the receipt's actor still holds that class, decided by
- * {@link mayDecideAtClass} over Home's approver reader as it answers now. A receipt that
- * names a credential or a session starts its job only when every check answers yes.
- * Whoever wraps the store and the runner of one queue gets that check when a job is
- * submitted and when the queue's restore puts it back after a restart. A refused job never
- * reaches the inner runner, even when its receipt's move does not land; its receipt's
- * `forbidden` outcome names the permission the actor no longer holds, when it is the kind's
- * own or a `needs` entry, or the class the actor does not hold at the start. A job that
- * names a command neither ledger holds does not run either: it ends `cancelled`, with one
- * warning naming it, and so does a job that carries a class but names no command.
+ * A job that carries a command starts only once its receipt is `running` under this process:
+ * it waits for that move, reads the receipt again, and runs when the receipt says so and
+ * nobody cancelled the job meanwhile. A revocation's sweep, a submit that settled its own
+ * receipt and this start all move the same `accepted` receipt, so exactly one of them wins;
+ * a receipt another one settled, or a move that could not be written, ends the job
+ * `cancelled` without running.
+ *
+ * Before that move the receipt is checked again (`actorVerdict`), whatever state it is in:
+ * for its kind's permission and for every permission the command's submit needed (the
+ * job's `needs`). A job that carries a class (`decider`: the `maintainer` or `owner` class
+ * its submit required of the person who asked) starts only while the receipt's actor still
+ * holds that class, decided by {@link mayDecideAtClass} over Home's approver reader as it
+ * answers now. A receipt that names a credential or a session starts its job only when
+ * every check answers yes. Whoever wraps the store and the runner of one queue gets that
+ * check when a job is submitted and when the queue's restore puts it back after a restart.
+ * A refused job never reaches the inner runner, even when its receipt's move does not
+ * land; its receipt's `forbidden` outcome names the permission the actor no longer holds,
+ * when it is the kind's own or a `needs` entry, or the class the actor does not hold at
+ * the start. A job that names a command neither ledger holds does not run either: it ends
+ * `cancelled`, with one warning naming it. A job that carries a class but names no command
+ * ends `cancelled`, with no warning.
  */
 import { loadAccessSnapshot } from "@crewhaus/access-control";
 import { COMMAND_KINDS, type CommandReceipt, type ReceiptEffect } from "@crewhaus/control-contract";
 import type { Ledger } from "@crewhaus/control-records";
 import {
   type JobRecord,
+  type JobRunContext,
   type JobRunner,
   type JobStore,
   isReadOnlyJob,
@@ -46,7 +54,7 @@ import { type CommandsInternals, settledRow } from "./commands";
 import type { ControlCore } from "./context";
 import { homeRootOf, isChangeDecideClass, mayDecideAtClass } from "./decide-class";
 import { principalOfActor } from "./decisions";
-import type { Settlement } from "./executor";
+import { type Settlement, sameExecutor } from "./executor";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { CANCELLED, JOB_INTERRUPTED, NEEDS_DECISION, outcomeOf } from "./refusal";
 import { type ActorVerdict, isCredentialed } from "./verdict";
@@ -55,8 +63,10 @@ export type JobAdapter = {
   wrapStore(store: JobStore): JobStore;
   /**
    * The runner a queue starts its jobs through: a job that carries a command runs only
-   * while its receipt's submitter may still do it. A refused job never calls `run`, its
-   * receipt moves `accepted → rejected` (`forbidden`), and the queue records it `cancelled`.
+   * while its receipt's submitter may still do it, and only once its receipt is `running`
+   * under this process. A refused job never calls `run`, its receipt moves
+   * `accepted → rejected` (`forbidden`), and the queue records it `cancelled`; so does one
+   * whose receipt did not become `running` here.
    */
   wrapRun(run: JobRunner): JobRunner;
   /** Resolves when every receipt move a job append started has landed. */
@@ -206,6 +216,27 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
     }
   };
 
+  /**
+   * Chain one more move of a command's receipt behind those already asked for: `idle()`
+   * waits for it, and what goes wrong in it is said, never thrown.
+   */
+  const enqueue = (commandId: string, move: () => Promise<unknown>): Promise<void> => {
+    const prior = chains.get(commandId) ?? Promise.resolve();
+    const chained = prior.then(move).then(
+      () => undefined,
+      (err: unknown) => {
+        core.warn(
+          `control-service: a job's receipt did not move: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      },
+    );
+    chains.set(commandId, chained);
+    void chained.then(() => {
+      if (chains.get(commandId) === chained) chains.delete(commandId);
+    });
+    return chained;
+  };
+
   const nextFor = (
     receipt: CommandReceipt,
     job: JobRecord,
@@ -232,10 +263,14 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
         return settle({ state: "succeeded", effects: effect("done") });
       case "failed":
         return settle({ state: "failed", effects: effect("failed") });
-      case "cancelled":
-        return previous === "running" || receipt.state === "running"
-          ? settle({ state: "failed", effects: effect("failed"), outcome: CANCELLED })
-          : settle({ state: "cancelled", effects: effect("skipped"), outcome: CANCELLED });
+      case "cancelled": {
+        // A wrapped runner starts a job on a `running` receipt only: with one still
+        // `accepted`, the job never ran, however far the queue took it.
+        const neverRan = receipt.state === "accepted" && (previous !== "running" || runners > 0);
+        return neverRan
+          ? settle({ state: "cancelled", effects: effect("skipped"), outcome: CANCELLED })
+          : settle({ state: "failed", effects: effect("failed"), outcome: CANCELLED });
+      }
       case "interrupted":
         return isReadOnlyJob(job.kind)
           ? settle({ state: "failed", effects: effect("unknown"), outcome: JOB_INTERRUPTED })
@@ -300,25 +335,26 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
           store.append(record);
           if (before === undefined || before.commandId === undefined) return;
           const job: JobRecord = { ...before, ...record } as JobRecord;
-          const key = before.commandId;
-          const prior = chains.get(key) ?? Promise.resolve();
-          const chained = prior
-            .then(() => moveFor(job, record, before.state))
-            .catch((err: unknown) => {
-              core.warn(
-                `control-service: a job's receipt did not move: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            });
-          chains.set(key, chained);
-          void chained.then(() => {
-            if (chains.get(key) === chained) chains.delete(key);
-          });
+          void enqueue(before.commandId, () => moveFor(job, record, before.state));
         },
         read: () => store.read(),
       };
     },
     wrapRun(run) {
       runners += 1;
+      /** Run the job once its receipt, read again after `moved`, is `running` under this process. */
+      const startOnce = async (
+        job: JobRecord,
+        ctx: JobRunContext,
+        commandId: string,
+        moved: Promise<void> | undefined,
+      ): ReturnType<JobRunner> => {
+        await moved;
+        const receipt = receiptFor(job, commandId)?.receipt;
+        const mine =
+          receipt?.state === "running" && sameExecutor(receipt.executor, core.selfExecutor());
+        return mine && !ctx.isCancelled() ? run(job, ctx) : { cancelled: true };
+      };
       return (job, ctx) => {
         const commandId = job.commandId;
         const cancelled = { cancelled: true } as const;
@@ -327,7 +363,11 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
           return job.decider !== undefined ? Promise.resolve(cancelled) : run(job, ctx);
         }
         const known = verdicts.get(job.jobId);
-        if (known !== undefined) return known !== null ? Promise.resolve(cancelled) : run(job, ctx);
+        if (known !== undefined) {
+          return known !== null
+            ? Promise.resolve(cancelled)
+            : startOnce(job, ctx, commandId, chains.get(commandId));
+        }
         const found = receiptFor(job, commandId);
         if (found === undefined) {
           // A job whose command no ledger holds is checked against nothing: it does not run.
@@ -339,11 +379,29 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
         if (settledForbidden(receipt)) return Promise.resolve(cancelled);
         // A store this adapter wrapped chained the receipt's move when the queue appended the
         // job's `running` row; it moves a refused receipt itself. Otherwise the move is here.
-        if (chains.has(commandId)) {
-          return verdictFor(job, receipt) !== null ? Promise.resolve(cancelled) : run(job, ctx);
+        const moving = chains.get(commandId);
+        if (moving !== undefined) {
+          return verdictFor(job, receipt) !== null
+            ? Promise.resolve(cancelled)
+            : startOnce(job, ctx, commandId, moving);
         }
         const refused = refusedNow(job, receipt);
-        if (refused === null) return run(job, ctx);
+        if (refused === null) {
+          const start: Patch = {
+            jobId: job.jobId,
+            state: "running",
+            ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
+          };
+          const next = nextFor(receipt, job, start, "pending");
+          return startOnce(
+            job,
+            ctx,
+            commandId,
+            next === undefined
+              ? undefined
+              : enqueue(commandId, () => commands.move(ledger, receipt.state, next)),
+          );
+        }
         // Whatever state its receipt is in, a refused job does not run; only a receipt that
         // has not settled moves.
         if (receipt.state !== "accepted" && receipt.state !== "running") {

@@ -551,6 +551,17 @@ describe("DocsSymbolCheck", () => {
     }
   });
 
+  test("a link whose place cannot be looked up is counted apart from one that leads out", async () => {
+    project("export function renderReport() {}\n", "`renderReport` lives here.\n");
+    symlinkSync("round.ts", join(workspace, "src/round.ts"));
+    symlinkSync("round.md", join(workspace, "docs/round.md"));
+    const result = await call<DocsResponse>(docsSymbolCheck, { docs: ["docs"], source: "src" });
+    const said = JSON.stringify(result);
+    expect(said).toContain("1 document symlink(s) lead where cannot be looked up");
+    expect(said).toContain("1 source symlink(s) lead where cannot be looked up");
+    expect(said).not.toContain("outside the workspace");
+  });
+
   test("a symlink inside the SOURCE tree is not pulled into the symbol index", async () => {
     const outside = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-outside-src-")));
     try {

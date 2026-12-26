@@ -2551,21 +2551,11 @@ describe("EnvInspect", () => {
 // ---------------------------------------------------------------------------
 
 /**
- * Regression — the DANGLING-symlink hole in `resolveSafe` itself.
- *
- * The containment walk used to probe for the deepest existing ancestor with
- * `existsSync`, which FOLLOWS symlinks: a link whose target is missing
- * answers false, so the walk strode past it, treated it as a plain missing
- * leaf, and re-appended the name to the realpath'd parent. Containment was
- * then decided on a path that pointed back into the workspace while the link
- * pointed anywhere at all. Nothing in this package writes through a resolved
- * path today — `WaitForFile` only polls for a size — so the hole was latent
- * rather than live here, and `recheckContainment` caught the escape at the
- * moment the outside target appeared. But "the tool that uses it is
- * read-only" is not a property of the resolver, and the next tool to be
- * handed a resolved path would inherit the hole. `resolveSafe` now refuses
- * an outward dangling link UP FRONT; `recheckContainment` stays as the
- * at-use guard for links planted or swapped after the check.
+ * A link that leads to nothing yet is followed as any other link is: where it
+ * leads has to lie inside the workspace, and one that leads out is refused up
+ * front. `recheckContainment` is asked again at every poll, for a link that is
+ * planted or swapped after that. The table in `scripts/one-path-walk.test.ts`
+ * holds `resolveSafe` to the same answers as every other package's.
  */
 describe("dangling-symlink containment in resolveSafe", () => {
   test("an outward dangling symlink is refused up front, as a containment failure", async () => {
@@ -2577,13 +2567,10 @@ describe("dangling-symlink containment in resolveSafe", () => {
       call(waitForFile, { path: "dangling.bin", timeoutMs: 2_000, intervalMs: 20 }),
     );
 
-    // The specific refusal matters. Before the fix the path was admitted and
-    // the tool polled it to the deadline (returning `satisfied: false`), and
-    // the only thing standing between a caller and an outside oracle was the
-    // per-poll recheck, whose wording is different ("it NOW resolves
-    // outside…"). This asserts the up-front check did the refusing, and no
-    // poll slept before it, so it came before the polling, not at the
-    // deadline.
+    // The specific refusal matters: the per-poll recheck words its own another
+    // way ("it NOW resolves outside…"). This asserts the up-front check did
+    // the refusing, and no poll slept before it, so it came before the
+    // polling, not at the deadline.
     expect(typeof out).toBe("string");
     expect(out).toMatch(/a symlink on it leads outside the workspace root/);
     expect(timers).toBe(0);

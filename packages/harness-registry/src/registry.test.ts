@@ -2,16 +2,19 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openHangarRegistry, registerHarnessHook } from "./registry";
+import { openHarnessRegistry as openWatchmeRegistry } from "@crewhaus/watchme-store";
+import { RegistryUnreadableError, openHangarRegistry, registerHarnessHook } from "./registry";
 import type { OpenHangarRegistryOptions } from "./registry";
 
 /**
@@ -360,6 +363,74 @@ describe("migrate-on-read (v1 lift)", () => {
     reg.upsert({ dir: harness, specName: "healer", target: "cli" });
     expect(readRaw(root)["v"]).toBe(2);
     expect(reg.list().length).toBe(1);
+  });
+
+  test("only an upsert replaces a list that cannot be read; every other write leaves the file as it is", () => {
+    for (const text of [
+      "{ not json",
+      "[]",
+      "{}",
+      '{"v":2,"harnesses":{"kept":1},"groups":[{"name":"team","order":1,"color":""}]}',
+    ]) {
+      const root = newRoot();
+      const legacy = openWatchmeRegistry(join(root, "watchme-global"), { onWarn: () => {} });
+      legacy.register({ dir: newHarnessDir(root, "old"), specName: "old", target: "cli" });
+      mkdirSync(join(root, "registry"), { recursive: true });
+      writeFileSync(regFile(root), text);
+      const warnings: string[] = [];
+      const reg = openReg(root, { onWarn: (line) => warnings.push(line) });
+      expect(() => reg.addGroup({ name: "prod" })).toThrow(RegistryUnreadableError);
+      expect(() => reg.addScanRoot({ dir: root })).toThrow(RegistryUnreadableError);
+      if (text.includes("team")) {
+        expect(() => reg.updateGroup("team", { color: "#4f9" })).toThrow(RegistryUnreadableError);
+        expect(() => reg.removeGroup("team")).toThrow(RegistryUnreadableError);
+        expect(() => reg.reorderGroups(["team"])).toThrow(RegistryUnreadableError);
+      }
+      // Nobody asked for these two.
+      reg.noteHome(join(root, "elsewhere"));
+      expect(reg.seedFromWatchme()).toEqual({ imported: 0 });
+      expect(warnings.filter((line) => line.includes("left as it is"))).toHaveLength(2);
+      expect(readFileSync(regFile(root), "utf8")).toBe(text);
+      reg.upsert({ dir: newHarnessDir(root, "new"), specName: "new", target: "cli" });
+      expect(reg.list({ unreadable: "throw" })).toHaveLength(1);
+      expect(reg.addGroup({ name: "prod" }).name).toBe("prod");
+      expect(reg.seedFromWatchme()).toEqual({ imported: 1 });
+    }
+  });
+
+  test("a list that is there and cannot be read is told apart from an empty one, for a reader that asks", () => {
+    const throwing = { unreadable: "throw" } as const;
+    const put: Record<string, (file: string) => void> = {
+      garbage: (file) => writeFileSync(file, "{ not json"),
+      "an empty file": (file) => writeFileSync(file, ""),
+      "an array": (file) => writeFileSync(file, "[]"),
+      "no list in it": (file) => writeFileSync(file, '{"v":2,"harnesses":null}'),
+      "an older one with no list in it": (file) => writeFileSync(file, "{}"),
+      "a folder": (file) => mkdirSync(file),
+      "a link that leads nowhere": (file) => symlinkSync(`${file}.away`, file),
+    };
+    for (const [name, make] of Object.entries(put)) {
+      const root = newRoot();
+      mkdirSync(join(root, "registry"), { recursive: true });
+      make(regFile(root));
+      const before = lstatSync(regFile(root)).isFile() ? readFileSync(regFile(root), "utf8") : "";
+      const reg = openReg(root);
+      expect([name, reg.list(), reg.get("hrn_0000000000000001")]).toEqual([name, [], undefined]);
+      expect(() => reg.list(throwing)).toThrow(RegistryUnreadableError);
+      expect(() => reg.get("hrn_0000000000000001", throwing)).toThrow(RegistryUnreadableError);
+      // Neither read wrote over it.
+      if (before !== "") expect(readFileSync(regFile(root), "utf8")).toBe(before);
+    }
+    const linked = newRoot();
+    symlinkSync(join(linked, "away"), join(linked, "registry"));
+    expect(() => openReg(linked).list(throwing)).toThrow(RegistryUnreadableError);
+    // No list at all, and one that holds nothing, are empty.
+    const root = newRoot();
+    expect(openReg(root).list(throwing)).toEqual([]);
+    mkdirSync(join(root, "registry"), { recursive: true });
+    writeFileSync(regFile(root), '{"v":2,"harnesses":[]}');
+    expect(openReg(root).list(throwing)).toEqual([]);
+    expect(openReg(root).get("hrn_0000000000000001", throwing)).toBeUndefined();
   });
 
   test.if(canTestUnwritable)(

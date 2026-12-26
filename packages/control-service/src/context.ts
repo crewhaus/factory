@@ -43,6 +43,11 @@ export type ControlCore = {
    * `allowed`. `needed` asks about that permission in place of the kind's.
    */
   actorVerdict(receipt: CommandReceipt, needed?: string): ActorVerdict;
+  /**
+   * When (epoch milliseconds) `actorVerdict` stops allowing a receipt's command by a date
+   * its access already carries; `undefined` when no date ends it. See `verdictEnds`.
+   */
+  actorUntil(receipt: CommandReceipt, needed?: string): number | undefined;
   /** This process, as a receipt's executor. Stamped once. */
   selfExecutor(): ExecutorStamp;
   /**

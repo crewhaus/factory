@@ -353,10 +353,94 @@ export function previewLines(preview) {
   return lines;
 }
 
+/** The most runs, and the most harnesses, a removal names. */
+const NAMED = 3;
+
+/** A run a removal was asked to stop and did not: their access is gone all the same. */
+const notStopped = (effect) => effect?.kind === "run" && effect?.note === "not-stopped";
+
+/** At most a few of these, joined, and how many more there are. */
+function someOf(items, separator) {
+  const more = items.length - NAMED;
+  return `${items.slice(0, NAMED).join(separator)}${more > 0 ? `${separator}and ${more} more` : ""}`;
+}
+
 /**
- * What [Remove] says when it is done, worded from the remove answer's one receipt alone:
- * "signed out everywhere" only when the receipt succeeded and shows nothing of theirs that
- * could not be ended. Otherwise the command that removes them. Pure.
+ * How many runs could not be stopped: for each that something else holds, the command that
+ * asks Home to stop it; the ones Home has just asked for are named without it. Pure.
+ */
+function notStoppedSentence(effects) {
+  const left = effects.filter(notStopped).map((effect) => {
+    const [harness, , run] = String(effect.ref ?? "").split("/");
+    return {
+      run: run ?? "<run>",
+      harness: harness || "<harness>",
+      asked: effect.observed === "failed",
+    };
+  });
+  if (left.length === 0) return null;
+  const parts = [
+    `${left.length} running ${left.length === 1 ? "run" : "runs"} couldn't be stopped.`,
+  ];
+  const asked = left.filter((each) => each.asked);
+  const others = left.filter((each) => !each.asked);
+  if (asked.length > 0) {
+    const names = asked.map(({ run, harness }) => `${run} on ${harness}`);
+    parts.push(`Home asked, and still running: ${someOf(names, ", ")}.`);
+  }
+  if (others.length > 0) {
+    const commands = others.map(
+      ({ run, harness }) => `crewhaus runs cancel ${run} --harness ${harness} --server <home>`,
+    );
+    parts.push(
+      `To ask Home to stop ${others.length === 1 ? "it" : "them"}, in a terminal: ${someOf(commands, "; ")}`,
+    );
+  }
+  return parts.join(" ");
+}
+
+/** What Home could not look at or settle yet, in words, from a removal's effects. Pure. */
+function unsettledSentences(effects) {
+  const open = effects.filter(
+    (e) => (e?.status === "failed" || e?.status === "unknown") && !notStopped(e),
+  );
+  const away = open.filter((e) => e.kind === "harness" && e.note === "folder-away");
+  const unread = open.filter((e) => e.kind === "harness" && e.note === "running-runs");
+  const approvals = open.filter((e) => e.kind === "decision").length;
+  const said = [];
+  // Home comes back to every harness, run and command it could not settle, by itself.
+  const settling = open.some(
+    (e) => !away.includes(e) && ["harness", "run", "command"].includes(e.kind),
+  );
+  if (settling) said.push("Home is still settling what they left.");
+  if (unread.length > 0) {
+    const names = unread.filter((e) => typeof e.ref === "string").map((e) => e.ref);
+    said.push(
+      `Couldn't check which of their runs are still running${names.length > 0 ? ` on ${someOf(names, ", ")}` : ""}.`,
+    );
+  }
+  if (away.length > 0) {
+    said.push(
+      `Couldn't look at ${away.length === 1 ? "a harness whose folder is" : `${away.length} harnesses whose folders are`} not there: ${someOf(
+        away.map((e) => String(e.ref ?? "")),
+        ", ",
+      )}.`,
+    );
+  }
+  if (approvals > 0) {
+    said.push(
+      `${approvals} ${approvals === 1 ? "approval" : "approvals"} they gave couldn't be asked again.`,
+    );
+  }
+  return said;
+}
+
+/**
+ * What [Remove] says when it is done, worded from the remove answer's one receipt alone.
+ * A receipt that succeeded means they are gone: "signed out everywhere" when it shows no
+ * sign-in that could not be ended, then what was settled, what Home still settles by itself,
+ * and what it could not stop or look at. The command that removes them is given only for a
+ * removal that did not go through. Pure.
  */
 export function removalSummary(row, answer) {
   const twin = memberTwin(row);
@@ -366,10 +450,12 @@ export function removalSummary(row, answer) {
   }
   const receipt = answer.body?.receipt;
   const effects = Array.isArray(receipt?.effects) ? receipt.effects : [];
-  const unfinished = effects.some((e) => e?.status === "failed" || e?.status === "unknown");
-  if (receipt?.state !== "succeeded" || unfinished) {
+  if (receipt?.state !== "succeeded") {
     return `Couldn't confirm that ${row.name} holds nothing more. In a terminal: ${twin}`;
   }
+  const signInsLeft = effects.some(
+    (e) => e?.kind === "access" && (e.status === "failed" || e.status === "unknown"),
+  );
   const settled = answer.body?.settled ?? {};
   const after = [];
   if (settled.queuedRuns > 0) {
@@ -377,12 +463,17 @@ export function removalSummary(row, answer) {
       `${settled.queuedRuns} queued ${settled.queuedRuns === 1 ? "run" : "runs"} cancelled.`,
     );
   }
-  if (settled.runningRuns > 0) {
-    after.push(
-      `${settled.runningRuns} ${settled.runningRuns === 1 ? "run is" : "runs are"} still running.`,
-    );
-  }
-  return [`${row.name} is signed out everywhere and has no access now.`, ...after].join(" ");
+  // The count holds both the runs left as they are and those that could not be stopped.
+  const running = (settled.runningRuns ?? 0) - effects.filter(notStopped).length;
+  if (running > 0) after.push(`${running} ${running === 1 ? "run is" : "runs are"} still running.`);
+  after.push(...unsettledSentences(effects));
+  // Last: it may end in a command.
+  const left = notStoppedSentence(effects);
+  if (left !== null) after.push(left);
+  const gone = signInsLeft
+    ? `${row.name} has no access now. Their sign-ins couldn't be recorded as ended; they are refused all the same.`
+    : `${row.name} is signed out everywhere and has no access now.`;
+  return [gone, ...after].join(" ");
 }
 
 /**
