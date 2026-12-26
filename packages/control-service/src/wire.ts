@@ -404,7 +404,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     harnesses: deps.registeredHarnesses ?? (() => []),
     ...(deps.authorizeActor !== undefined ? { authorizeActor: deps.authorizeActor } : {}),
     ...(deps.permissionOf !== undefined ? { permissionOf: deps.permissionOf } : {}),
-    approvers,
+    approvers: effectApprovers,
     commands,
     executorLive: (executor) => !executorDead(executor, core.probe, core.host, core.hostBootedAt()),
     rules,

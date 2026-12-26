@@ -27,15 +27,15 @@
  *
  * Each item is one effect on the revoking command's receipt, ids only. A harness whose
  * records cannot be read, or with a queued run whose check cannot be decided, is one
- * `unknown` effect, and the catch-up comes back to it. Claims and compare-and-set moves make
- * a repeat change nothing.
+ * `unknown` effect, and an approval that could not be asked again a `failed` one: the catch-up
+ * comes back to both. Claims and compare-and-set moves make a repeat change nothing.
  *
  * The preview selects the same way against the records the revocation would leave, and
  * writes nothing. The catch-up keeps `<hangarRoot>/control/swept.json` at the access
  * revision it last finished at, and sweeps again whenever the revision is past it, a device's
  * included: changes another process made (the CLI with Home stopped), and a sweep that could
  * not settle everything or that Home stopped before. A pass that left a harness, a
- * run or a command unsettled does not move that revision, and the next pass sweeps
+ * run, a command or an approval unsettled does not move that revision, and the next pass sweeps
  * everything, whatever changed since. A list of harnesses that cannot be read is not an
  * empty one: the pass throws, and holds its place the same way.
  *
@@ -77,6 +77,7 @@ import { readHarnessEnvFiles, removeApiRunInput } from "@crewhaus/harness-superv
 import {
   type PendingApproval,
   allowSingleOwner,
+  closedSessionRoot,
   containedSessionRoot,
   createPendingApprovalStore,
   foldReadOnly,
@@ -431,7 +432,10 @@ function receiptsOf(ledger: Ledger): CommandReceipt[] | { readonly reason: strin
 function unusedGrantsOf(dir: string): PendingApproval[] | { readonly reason: string } {
   let root: string | undefined;
   try {
-    root = containedSessionRoot(dir, readHarnessEnvFiles(dir).vars);
+    const { vars } = readHarnessEnvFiles(dir);
+    const closed = closedSessionRoot(dir, vars);
+    if (closed !== undefined) return { reason: closed };
+    root = containedSessionRoot(dir, vars);
   } catch (err) {
     return { reason: err instanceof Error ? err.message : String(err) };
   }
@@ -499,6 +503,8 @@ function targetOf(raw: string): RevocationTarget | undefined {
  */
 export function createRevocations(deps: RevocationsDeps): Revocations {
   const iso = (ms: number): string => new Date(ms).toISOString();
+  /** Why an approval could not be asked again, as it was last said. */
+  const saidOpen = new Map<string, string>();
   const ownerOf = (read: AccessSnapshotRead) => () =>
     read.state === "present" ? read.snapshot.owner : undefined;
   const verdictDeps = (
@@ -768,9 +774,12 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
             });
           }
         } catch (err) {
-          deps.warn(
-            `control-service: an approval could not be asked again: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          const why = err instanceof Error ? err.message : String(err);
+          // The catch-up comes back every few seconds: said again only for another reason.
+          if (saidOpen.get(record.id) !== why) {
+            saidOpen.set(record.id, why);
+            deps.warn(`control-service: an approval could not be asked again: ${why}`);
+          }
           effects.push({ kind: "decision", ref: record.id, status: "failed" });
         }
       },
@@ -940,12 +949,14 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
     // Until this pass has written its watermark, whatever stops it.
     unfinished = true;
     const answer = await sweep(selection, { actor: RECONCILE_ACTOR });
-    // A harness that could not be read, and a run or a command that could not be settled,
-    // are swept again on the next pass. One whose folder is not there may be gone for good.
+    // A harness that could not be read, a run or a command that could not be settled, and an
+    // approval that could not be asked again are swept again on the next pass. One whose
+    // folder is not there may be gone for good.
     const left = answer.effects.some(
       (effect) =>
         (effect.status === "unknown" && !isAway(effect)) ||
-        (effect.status === "failed" && (effect.kind === "run" || effect.kind === "command")),
+        (effect.status === "failed" &&
+          (effect.kind === "run" || effect.kind === "command" || effect.kind === "decision")),
     );
     if (!left) {
       unfinished = !writeWatermark(deps.hangarRoot, accessRev, iso(deps.now()));

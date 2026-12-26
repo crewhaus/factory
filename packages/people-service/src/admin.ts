@@ -77,6 +77,7 @@ import {
   fenceRefusal,
   isLoopbackHost,
 } from "@crewhaus/run-context/hosts";
+import { RequestsNotEndedError } from "@crewhaus/session-store";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { type PersonErasurePorts, finishFromMark, planPersonErasure, reachOf } from "./erasure";
@@ -279,9 +280,19 @@ export type PeopleAdminOptions = {
   readonly harnessDataPath?: (hrn: string) => readonly HarnessDataPathEntry[] | undefined;
   /**
    * Withdraw the open requests in the conversations a grant touched, superseded
-   * `people-grant-revoked`. Answers how many it withdrew.
+   * `people-grant-revoked`. Answers how many it withdrew, none when nothing is left to
+   * withdraw; it throws when one could not be, which keeps no other one open.
    */
   readonly supersedeForGrant?: (hrn: string, pgr: string) => Promise<number>;
+};
+
+/** What revoking a grant did. */
+export type GrantRevoked = {
+  readonly grant: string;
+  /** How many open requests of its conversations were withdrawn. */
+  readonly withdrawn: number;
+  /** Which requests could not be withdrawn or looked at, and why. Revoke it again for those. */
+  readonly problem?: string;
 };
 
 /**
@@ -1950,11 +1961,10 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
 
   /**
    * End a grant: its pack is deleted, the harness index rebuilt without it, and the open
-   * requests in conversations it touched withdrawn.
+   * requests in conversations it touched withdrawn. The grant is revoked whether or not each
+   * of them can be: `problem` says what is left, and revoking it again withdraws that.
    */
-  const revokeGrant = (
-    pgr: string,
-  ): Promise<Answer<{ readonly grant: string; readonly withdrawn: number }>> =>
+  const revokeGrant = (pgr: string): Promise<Answer<GrantRevoked>> =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -1963,27 +1973,51 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       if (record === undefined) return NOT_FOUND;
       const row = rowFor(record.person, "people.grant.manage");
       if ("ok" in row) return row;
-      if (record.state === "revoked") {
-        return refused("conflict", "revoked", "This grant was already revoked.");
-      }
-      return command(
+      const revoked = record.state === "revoked";
+      const already = refused("conflict", "revoked", "This grant was already revoked.");
+      const { supersedeForGrant } = options;
+      if (revoked && supersedeForGrant === undefined) return already;
+      return command<GrantRevoked>(
         { kind: "people.grants.revoke", target: target(record.person), body: { grant: pgr } },
         async () => {
-          await vault.write(async (w) => {
-            w.writeGrant({
-              ...record,
-              rev: record.rev + 1,
-              state: "revoked",
-              revokedAt: iso(now()),
+          const vaultEffect = {
+            kind: "vault",
+            ref: `home/pgrant/${pgr}`,
+            status: "done",
+            observed: "revoked",
+          } as const;
+          if (!revoked)
+            await vault.write(async (w) => {
+              w.writeGrant({
+                ...record,
+                rev: record.rev + 1,
+                state: "revoked",
+                revokedAt: iso(now()),
+              });
+              w.removePack(record.harness, pgr);
+              await rebuildHarness(vault, w, record.harness, rebuildInputs());
             });
-            w.removePack(record.harness, pgr);
-            await rebuildHarness(vault, w, record.harness, rebuildInputs());
-          });
-          const withdrawn = (await options.supersedeForGrant?.(record.harness, pgr)) ?? 0;
+          let withdrawn = 0;
+          let problem: string | undefined;
+          try {
+            withdrawn = (await supersedeForGrant?.(record.harness, pgr)) ?? 0;
+          } catch (err) {
+            const why = err instanceof Error ? err.message : String(err);
+            const some = err instanceof RequestsNotEndedError ? err : undefined;
+            withdrawn = some?.superseded.length ?? 0;
+            problem =
+              some === undefined || some.open.length === 0
+                ? why
+                : `${some.open.join(", ")}: ${why}`;
+          }
+          if (revoked && withdrawn === 0 && problem === undefined) return already;
           return {
-            value: { grant: pgr, withdrawn },
+            value: { grant: pgr, withdrawn, ...(problem !== undefined ? { problem } : {}) },
             effects: [
-              { kind: "vault", ref: `home/pgrant/${pgr}`, status: "done", observed: "revoked" },
+              vaultEffect,
+              ...(problem !== undefined
+                ? [{ kind: "decisions", status: "failed", observed: "some still open" } as const]
+                : []),
             ],
           };
         },

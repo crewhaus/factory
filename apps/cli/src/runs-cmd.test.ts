@@ -183,6 +183,31 @@ describe("crewhaus runs cancel, of a parked run with no daemon", () => {
   });
 });
 
+describe("crewhaus runs cancel, when a request can't be withdrawn", () => {
+  test("says which one is still open, and a second cancel withdraws it", async () => {
+    const { runId, approval } = await parked();
+    const control = directControl({ env, cwd: dir });
+    const cancel = () =>
+      runRunsCommand(["cancel", runId, "--harness", dir], {
+        env,
+        cwd: dir,
+        control: () => control,
+      });
+    const blocked = join(sessionRoot(), "approvals.d", "claims", "supersede", `${approval}.json`);
+    mkdirSync(blocked, { recursive: true });
+    const first = await cancel();
+    expect(first.exitCode).toBe(0);
+    expect(first.lines[0]).toBe(`run ${runId} cancelled`);
+    expect(first.lines[1]).toStartWith(`  note: ${approval} could not be withdrawn`);
+    rmSync(blocked, { recursive: true });
+    const second = await cancel();
+    expect(second.lines).toHaveLength(2);
+    const record = foldReadOnly(sessionRoot()).records.find((r) => r.id === approval);
+    expect(record?.supersededBy).toBe(runId);
+    expect((await cancel()).exitCode).toBe(53);
+  });
+});
+
 describe("crewhaus runs cancel, of a running job with no Home here", () => {
   test("is refused unavailable, and names the twin that cancels it through Home", async () => {
     const runId = mintRunId();

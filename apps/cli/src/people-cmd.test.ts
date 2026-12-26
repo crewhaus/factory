@@ -14,13 +14,16 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { appendTouchedRow } from "@crewhaus/control-records";
 import { SAVED_KEY_ROTATION } from "@crewhaus/people-service";
 import type { SecretsPort } from "@crewhaus/people/vault";
+import { createPendingApprovalStore, foldReadOnly } from "@crewhaus/session-store";
 import { type PeopleCommandResult, isRegularFileFd, runPeopleCommand } from "./people-cmd";
 
 let base: string;
@@ -553,6 +556,64 @@ describe("grants", () => {
     expect((await run(["grants", psn])).lines[0]).toContain("· revoked ·");
     await expect(run(["revoke", "psn_x"])).rejects.toThrow("is not a grant");
   });
+
+  test("a revoke that leaves a request open says which and why, and exits 1 until it is withdrawn", async () => {
+    await setUp();
+    const psn = await addMe();
+    const hrn = "hrn_00000000000000e4";
+    registerHarness(hrn, "claude-sonnet-4-5");
+    const dir = registered[0]?.dir as string;
+    const slot = ["--slot", "asker", "--purpose", "communication"];
+    const to = ["--processing", "listed", "--service", "anthropic"];
+    const granted = await run(["grant", psn, "--harness", hrn, ...slot, ...to]);
+    const pgr = /pgr_[0-9a-z]{26}/.exec(granted.lines[0] ?? "")?.[0] as string;
+    const session = "sess_00000000000000e4";
+    const at = new Date(clock).toISOString();
+    const row = { grant: pgr, rev: 1, slot: "asker", purpose: "communication", domains: [] };
+    expect(await appendTouchedRow(dir, { at, session, ...row })).toBe(true);
+    const root = join(dir, ".crewhaus", "sessions");
+    const store = createPendingApprovalStore({ rootDir: root, now: () => new Date(clock) });
+    const [stuck, other] = ["appr_00000000000000f1", "appr_00000000000000f2"];
+    for (const id of [stuck, other]) {
+      const call = { toolName: "Bash", inputHash: "h", runId: "run_x", surface: "single-turn" };
+      await store.persist({ id, ...call, sessionId: session, createdAt: at });
+    }
+    const blocked = join(root, "approvals.d", "claims", "supersede", `${stuck}.json`);
+    mkdirSync(blocked, { recursive: true });
+    const first = await run(["revoke", pgr]);
+    expect(first).toEqual({
+      lines: [
+        "Revoked. The harness can't read these notes any more.",
+        "1 waiting request(s) from those conversations were withdrawn.",
+        expect.stringMatching(
+          new RegExp(`^Not every waiting request could be withdrawn: ${stuck}: `),
+        ),
+        "Run the same command again once that is fixed.",
+      ],
+      exitCode: 1,
+    });
+    // The harness's folder away: its requests can't be looked at.
+    renameSync(dir, `${dir}-moved`);
+    const away = await run(["revoke", pgr]);
+    expect(away.exitCode).toBe(1);
+    expect(away.lines.join("\n")).toContain("is not there");
+    renameSync(`${dir}-moved`, dir);
+    rmSync(blocked, { recursive: true });
+    // Taken off the list, its folder is there still, and so is what waits in it.
+    const listed = registered.splice(0);
+    const off = await run(["revoke", pgr]);
+    expect(off.exitCode).toBe(1);
+    expect(off.lines).toContainEqual(
+      expect.stringContaining(`the harness ${hrn} is not registered here`),
+    );
+    expect(off.lines.join("\n")).toContain("crewhaus harness add <dir>");
+    registered.push(...listed);
+    expect((await run(["revoke", pgr])).exitCode).toBe(0);
+    expect(foldReadOnly(root).records.map((r) => r.supersededReason)).toEqual([
+      "people-grant-revoked",
+      "people-grant-revoked",
+    ]);
+  }, 20_000);
 
   test("a grant must fit where the harness sends text, and one that can't be read gets none", async () => {
     await setUp();

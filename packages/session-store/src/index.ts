@@ -60,6 +60,7 @@ import {
 import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import {
   type ApprovalDecisions,
+  type EndsAnswer,
   allowSingleOwner,
   createApprovalWriter,
   sweepApprovals,
@@ -996,7 +997,12 @@ export type ConsumeRequest = {
 };
 
 export type ConsumeAnswer =
-  | { readonly outcome: "consumed"; readonly record: PendingApproval }
+  | {
+      readonly outcome: "consumed";
+      readonly record: PendingApproval;
+      /** Why a line of the spend is still to be written, when one is. The grant is spent. */
+      readonly owed?: string;
+    }
   | {
       readonly outcome: "refused";
       readonly reason: VerifyReason;
@@ -1074,12 +1080,10 @@ export interface PendingApprovalStore {
    * Withdraw what the runs named were waiting on, when they are cancelled: every
    * request bound to one of them that is pending, or granted and unspent, is
    * superseded `run-cancelled`, naming the first canonical run id. Nothing is
-   * asked in its place. Optional, like `consume`.
+   * asked in its place. One that can't be ended keeps no other one open: the call
+   * throws `RequestsNotEndedError` at the end. Optional, like `consume`.
    */
-  supersedeRun?(
-    runIds: readonly string[],
-    request: SupersedeRunRequest,
-  ): Promise<{ readonly superseded: string[] }>;
+  supersedeRun?(runIds: readonly string[], request: SupersedeRunRequest): Promise<EndsAnswer>;
 }
 
 export { DEFAULT_APPROVALS_FILENAME } from "./approvals/log";
@@ -1269,8 +1273,11 @@ export {
   type DeferAnswer,
   type DeferRequest,
   DEFER_REASONS,
+  type EndsAnswer,
   type FallbackAnswer,
   type FallbackRequest,
+  RequestClaimError,
+  RequestsNotEndedError,
   SUPERSEDE_REASONS,
   type SupersedeAnswer,
   type SupersedeRequest,
@@ -1279,8 +1286,10 @@ export {
   expireOpenApprovals,
   generateApprovalId,
   openApprovalsIn,
+  openApprovalsOf,
   parseDeferUntil,
   supersedeErasedApprovals,
+  writeOwedLines,
 } from "./approvals/decide";
 export {
   type ApprovalFold,
@@ -1320,6 +1329,7 @@ export {
 export {
   type HarnessSessionRoot,
   SESSION_DIR_ENV,
+  closedSessionRoot,
   containedSessionRoot,
   resolveHarnessSessionRoot,
 } from "./approvals/root";

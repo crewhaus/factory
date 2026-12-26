@@ -1,6 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
@@ -423,6 +431,16 @@ describe("a standing rule is made only while the approval it comes from stands",
     );
     expect(yes.outcome).toBe("decided");
     expect(approvalStillStands(root, granted.id)).toBeUndefined();
+    // A claim of it that is there and can't be read may have ended it.
+    for (const kind of ["supersede", "fallback"]) {
+      const claims = join(root, "approvals.d", "claims", kind);
+      mkdirSync(claims, { recursive: true });
+      const claim = join(claims, `${granted.id}.json`);
+      writeFileSync(claim, "{");
+      expect(approvalStillStands(root, granted.id)).toBe(APPROVAL_GONE);
+      rmSync(claim);
+      expect(approvalStillStands(root, granted.id)).toBeUndefined();
+    }
     await supersede(r.harness, granted.id);
     expect(approvalStillStands(root, granted.id)).toBe(APPROVAL_GONE);
   });

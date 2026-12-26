@@ -2,9 +2,17 @@
  * The agreement's fallbacks (#517): applied at the deadline, once, as the agreement's, from
  * the harness's own records alone. Every clock here is given: nothing reads the wall clock.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { attIdFromDigest, attentionKey, mintId } from "@crewhaus/control-contract";
 import {
@@ -14,12 +22,14 @@ import {
   foldStates,
   openActionDecision,
   readActionDecisions,
+  segmentRel,
 } from "@crewhaus/control-records";
 import {
   allowSingleOwner,
   createPendingApprovalStore,
   foldReadOnly,
 } from "@crewhaus/session-store";
+import * as sessionStore from "@crewhaus/session-store";
 import type { DecisionActor } from "./decisions";
 import { applyDueBeforeAct, applyDueFallbacks, hasDueFallback } from "./fallbacks";
 import { NOW, park, plantProjection, removeTempDirs, rig, tempDir } from "./test-helpers";
@@ -257,6 +267,268 @@ describe("a tool approval past its deadline", () => {
       ),
     ).rejects.toThrow("is not a reason to defer");
   });
+});
+
+// Root writes a file whatever its mode says, and a folder's mode stops no one on Windows.
+const root = process.getuid?.() === 0;
+const noFolders = root || process.platform === "win32";
+const controlOf = (harness: string, ...under: string[]) =>
+  join(harness, ".crewhaus", "run", "control", ...under);
+
+/** `act` while `path` takes nothing. */
+async function closed<T>(path: string, act: () => Promise<T>): Promise<T> {
+  const was = statSync(path);
+  chmodSync(path, was.isDirectory() ? 0o500 : 0o400);
+  try {
+    return await act();
+  } finally {
+    chmodSync(path, was.mode);
+  }
+}
+
+describe("what can't be written or read holds back nothing else", () => {
+  test.skipIf(root)("while the approvals take no line, all that is due is settled", async () => {
+    const { harness } = rig();
+    // A deferral is its line: it is named, and made once the line can be written.
+    const later = await parkDue(harness, "defer");
+    const denied = [await parkDue(harness, "deny"), await parkDue(harness, "continue-independent")];
+    const paused = await parkDue(harness, "pause-lane");
+    const merge = await openDec(harness, "deny");
+    const file = join(SESSIONS(harness), "approvals.jsonl");
+    const first = await closed(file, () => pass(harness, NOW + DAY + 1));
+    expect(first.pause).toBe(true);
+    expect(first.problems).toHaveLength(1);
+    expect(first.problems[0]).toStartWith(`no fallback could be applied to ${later.id}: `);
+    expect(first.applied.map(({ ref }) => ref)).toEqual([
+      ...denied.map(({ id }) => id),
+      merge.id,
+      paused.id,
+    ]);
+    for (const { id } of denied) {
+      expect(recordOf(harness, id)).toMatchObject({ decision: "deny", resolvedBy: "policy" });
+    }
+    // Nothing else is left to settle, and the lines are added.
+    expect(await pass(harness, NOW + DAY + 2)).toMatchObject({
+      applied: [{ ref: later.id, outcome: "defer" }],
+      problems: [],
+    });
+    await parkDue(harness, "deny");
+    expect(logLines(harness).filter((l) => l["event"] === "decide")).toHaveLength(2);
+  });
+
+  test.skipIf(noFolders)(
+    "approvals that can't be locked are said once, and the merges are settled",
+    async () => {
+      const { harness } = rig();
+      const due = [await parkDue(harness, "deny"), await parkDue(harness, "deny")];
+      const folder = join(SESSIONS(harness), "approvals.d");
+      // Whoever applies it is asked for with each request that is tried: here with none.
+      let tried = 0;
+      const options = {
+        now: NOW + DAY + 1,
+        get appliedBy() {
+          tried += 1;
+          return "sys:scheduler";
+        },
+      };
+      await closed(folder, () => applyDueFallbacks(harness, options));
+      expect(tried).toBe(0);
+      const merge = await openDec(harness, "deny");
+      const first = await closed(folder, () => pass(harness, NOW + DAY + 1));
+      expect(first.applied).toEqual([{ ref: merge.id, outcome: "deny" }]);
+      expect(first.problems).toEqual([
+        expect.stringContaining(
+          `no fallback could be applied to ${due.map(({ id }) => id).join(", ")}: `,
+        ),
+      ]);
+      const second = await pass(harness, NOW + DAY + 2);
+      expect(second.applied.map(({ ref }) => ref)).toEqual(due.map(({ id }) => id));
+    },
+  );
+
+  test.skipIf(noFolders)(
+    "while the decisions take no line, or can't be locked, the approvals are settled and the pass says why",
+    async () => {
+      // Without the lock no other one is tried.
+      for (const [named, ...place] of [[2, "decisions", "000001.jsonl"], [1]] as const) {
+        const { harness } = rig();
+        const denied = await parkDue(harness, "deny");
+        const merges = [await openDec(harness, "deny"), await openDec(harness, "deny")];
+        const first = await closed(controlOf(harness, ...place), () =>
+          pass(harness, NOW + DAY + 1),
+        );
+        expect(first.applied).toEqual([{ ref: denied.id, outcome: "deny" }]);
+        expect(first.problems).toEqual([
+          expect.stringMatching(/^no fallback could be applied to dec_/),
+        ]);
+        expect(first.problems[0]?.match(/dec_/g)).toHaveLength(named);
+        await pass(harness, NOW + DAY + 2);
+        for (const { id } of merges) expect(decRow(harness, id)?.state).toBe("denied");
+      }
+    },
+  );
+
+  test("one whose record or claim is damaged is named, and what is due behind it is settled", async () => {
+    const { harness } = rig();
+    const [odd, unread] = [await parkDue(harness, "defer"), await parkDue(harness, "deny")];
+    const file = join(SESSIONS(harness), "approvals.jsonl");
+    const lines = readFileSync(file, "utf8").replace(
+      `"id":"${odd.id}"`,
+      `"id":"${odd.id}","places":[1e999]`,
+    );
+    writeFileSync(file, lines);
+    const claims = join(SESSIONS(harness), "approvals.d", "claims", "supersede");
+    mkdirSync(claims, { recursive: true });
+    writeFileSync(join(claims, `${unread.id}.json`), "{");
+    const sound = await parkDue(harness, "deny");
+    const first = await pass(harness, NOW + DAY + 1);
+    expect(first.applied).toEqual([{ ref: sound.id, outcome: "deny" }]);
+    expect(first.problems).toEqual([expect.stringContaining(`${odd.id}, ${unread.id}: `)]);
+    expect(recordOf(harness, unread.id)?.decision).toBeUndefined();
+  });
+
+  test("approvals that can't be read are said, never taken for none", async () => {
+    const { harness } = rig();
+    await parkDue(harness, "deny");
+    const merge = await openDec(harness, "deny");
+    const file = join(SESSIONS(harness), "approvals.jsonl");
+    rmSync(file);
+    mkdirSync(file);
+    const first = await pass(harness, NOW + DAY + 1);
+    expect(first.applied).toEqual([{ ref: merge.id, outcome: "deny" }]);
+    expect(first.problems).toEqual([expect.stringContaining("the approvals cannot be read: ")]);
+  });
+
+  test("requests whose claim can't be made are named, the first few by id, and the others are settled", async () => {
+    const { harness } = rig();
+    const damaged = [];
+    for (let i = 0; i < 7; i += 1) damaged.push(await parkDue(harness, "deny"));
+    const sound = await parkDue(harness, "deny");
+    const claims = join(SESSIONS(harness), "approvals.d", "claims", "decision");
+    for (const { id } of damaged) mkdirSync(join(claims, `${id}.json`), { recursive: true });
+    const first = await pass(harness, NOW + DAY + 1);
+    expect(first.applied).toEqual([{ ref: sound.id, outcome: "deny" }]);
+    const named = damaged.slice(0, 5).map(({ id }) => id);
+    expect(first.problems).toEqual([
+      expect.stringContaining(`no fallback could be applied to ${named.join(", ")} and 2 more: `),
+    ]);
+  });
+
+  test("a merge whose claim is damaged is named, and the others are settled", async () => {
+    const { harness } = rig();
+    const [damaged, ...others] = [
+      await openDec(harness, "deny"),
+      await openDec(harness, "deny"),
+      await openDec(harness, "deny"),
+    ];
+    writeFileSync(controlOf(harness, "claims", "gen", damaged?.id ?? "", "2.json"), "{");
+    const first = await pass(harness, NOW + DAY + 1);
+    expect(first.problems).toEqual([expect.stringContaining(damaged?.id ?? "?")]);
+    expect(first.applied.map(({ ref }) => ref).sort()).toEqual(others.map(({ id }) => id).sort());
+  });
+
+  test("records that can't be read are something to do, and the pass names them", async () => {
+    const approvals = rig().harness;
+    expect(hasDueFallback(approvals, { now: NOW })).toBe(false);
+    // A folder in the place of the file: nothing reads it.
+    mkdirSync(join(SESSIONS(approvals), "approvals.jsonl"), { recursive: true });
+    expect(hasDueFallback(approvals, { now: NOW })).toBe(true);
+    expect((await pass(approvals, NOW)).problems).toEqual([
+      expect.stringContaining("the approvals cannot be read"),
+    ]);
+
+    const merges = rig().harness;
+    await openDec(merges, "deny");
+    expect(hasDueFallback(merges, { now: NOW })).toBe(false);
+    const segment = join(merges, segmentRel(decisionsLedger(merges).records, 1));
+    rmSync(segment);
+    mkdirSync(segment);
+    expect(hasDueFallback(merges, { now: NOW })).toBe(true);
+    expect((await pass(merges, NOW)).problems).toEqual([
+      expect.stringContaining("the decisions cannot be read"),
+    ]);
+  });
+
+  test.skipIf(noFolders)(
+    "sessions that can't be opened are something to do, and the pass names them and settles the rest",
+    async () => {
+      const { harness } = rig();
+      const denied = await parkDue(harness, "deny");
+      const merge = await openDec(harness, "deny");
+      const late = NOW + DAY + 1;
+      chmodSync(SESSIONS(harness), 0);
+      try {
+        expect(hasDueFallback(harness, { now: NOW })).toBe(true);
+        const first = await pass(harness, late);
+        expect(first.applied).toEqual([{ ref: merge.id, outcome: "deny" }]);
+        expect(first.problems).toEqual([expect.stringContaining("the approvals cannot be read: ")]);
+      } finally {
+        chmodSync(SESSIONS(harness), 0o700);
+      }
+      expect((await pass(harness, late)).applied).toEqual([{ ref: denied.id, outcome: "deny" }]);
+      expect(hasDueFallback(harness, { now: late })).toBe(false);
+    },
+  );
+
+  test("approvals whose reader fails are something to do, and the pass names why", async () => {
+    const { harness } = rig();
+    expect(hasDueFallback(harness, { now: NOW })).toBe(false);
+    const reader = spyOn(sessionStore, "foldReadOnly").mockImplementation(() => {
+      throw new Error("no such place");
+    });
+    try {
+      expect(hasDueFallback(harness, { now: NOW })).toBe(true);
+      expect((await pass(harness, NOW)).problems).toEqual([
+        "the approvals cannot be read: no such place",
+      ]);
+    } finally {
+      reader.mockRestore();
+    }
+  });
+
+  test("a merge whose one deferral can't be read, or holds no time, is named, and nobody decides it", async () => {
+    for (const damage of [
+      () => "{",
+      (claim: string) => claim.replace(/"until":"[^"]+"/, '"until":"soon"'),
+      (claim: string) => claim.replace(/"until":"[^"]+"/, '"until":"2"'),
+    ]) {
+      const { harness } = rig();
+      const merge = await openDec(harness, "defer");
+      await pass(harness, NOW + DAY + 1);
+      const claim = controlOf(harness, "claims", "fallback", `${merge.id}.json`);
+      const was = readFileSync(claim, "utf8");
+      expect(damage(was)).not.toBe(was);
+      writeFileSync(claim, damage(was));
+      const late = NOW + 5 * DAY;
+      expect(hasDueFallback(harness, { now: late })).toBe(true);
+      expect(await pass(harness, late)).toMatchObject({
+        applied: [],
+        problems: [expect.stringContaining(merge.id)],
+      });
+      const act = applyDueBeforeAct(merge.id, { harnessDir: harness }, late);
+      await expect(act).rejects.toThrow();
+      expect(decRow(harness, merge.id)?.state).toBe("pending");
+      // Once it is there again, the deferral has run out.
+      writeFileSync(claim, was);
+      expect((await pass(harness, late + 1)).applied).toEqual([
+        { ref: merge.id, outcome: "expired" },
+      ]);
+    }
+  });
+
+  test.skipIf(noFolders)(
+    "a merge whose deferral or pause can't be claimed is named, and both are made in the next pass",
+    async () => {
+      const { harness } = rig();
+      const merges = [await openDec(harness, "defer"), await openDec(harness, "pause-lane")];
+      const first = await closed(controlOf(harness, "claims"), () => pass(harness, NOW + DAY + 1));
+      expect(first).toMatchObject({ applied: [], pause: false });
+      expect(first.problems).toHaveLength(1);
+      for (const { id } of merges) expect(first.problems[0]).toContain(id);
+      const second = await pass(harness, NOW + DAY + 2);
+      expect(second.applied.map(({ outcome }) => outcome)).toEqual(["defer", "pause-lane"]);
+    },
+  );
 });
 
 describe("a decision (dec_) past its deadline", () => {

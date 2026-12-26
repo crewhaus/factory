@@ -696,7 +696,15 @@ async function ledgerCommand(
         done.receipt.state === "rejected" ? EXIT_FOR_ERROR.conflict : EXIT_FOR_ERROR.unavailable,
     };
   }
-  return { lines: [`run ${runId} cancelled`, `  receipt ${done.receipt.id}`], exitCode: 0 };
+  const problem = done.value?.problem;
+  return {
+    lines: [
+      `run ${runId} cancelled`,
+      ...(problem !== undefined ? [`  note: ${problem}`] : []),
+      `  receipt ${done.receipt.id}`,
+    ],
+    exitCode: 0,
+  };
 }
 
 /**

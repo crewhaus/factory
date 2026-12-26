@@ -25,7 +25,7 @@ import {
   standingRulesLedger,
 } from "@crewhaus/control-records";
 import { emptyRuleSet, evaluate, loadSettingsRules } from "@crewhaus/permission-engine";
-import { foldReadOnly, generateApprovalId } from "@crewhaus/session-store";
+import { RequestClaimError, foldReadOnly, generateApprovalId } from "@crewhaus/session-store";
 import { CREDENTIAL_FORM_WORDS, type CredentialForm } from "@crewhaus/spec-patch";
 import { _setOpenHooksForTest } from "@crewhaus/tool-safety/fs";
 import type { DecisionActor } from "./decisions";
@@ -142,6 +142,40 @@ describe("decisions.resolve by class", () => {
       via: "home",
     });
     expect(service.outcome).toBe("forbidden");
+  });
+
+  test("a request past its deadline whose decision can't be read is asked again, and is not decided", async () => {
+    for (const ifUnanswered of ["deny", "continue-independent", "defer"] as const) {
+      const r = governed();
+      const due = {
+        expiresAt: new Date(NOW - 1).toISOString(),
+        ifUnanswered,
+        agreementRevision: "sha256:agreement",
+        actionClass: "draft",
+      } as const;
+      const p = await park(r.harness, "Write", { path: "a.md" }, due);
+      const root = join(r.harness, ".crewhaus", "sessions");
+      const claims = join(root, "approvals.d", "claims");
+      const plantClaim = (kind: string, id: string) => {
+        mkdirSync(join(claims, kind), { recursive: true });
+        writeFileSync(join(claims, kind, `${id}.json`), "{");
+      };
+      const on = { harnessDir: r.harness, actor: as(r.maintainer), via: "cli" } as const;
+      const supersede = (ref: string) =>
+        r.service.decisions.supersede({ ...on, ref, reason: "decided-in-error" });
+      plantClaim("decision", p.id);
+      const decide = r.service.decisions.resolve({ ...on, ref: p.id, choice: "grant" });
+      await expect(decide).rejects.toBeInstanceOf(RequestClaimError);
+      const answer = await supersede(p.id);
+      expect(answer.outcome).toBe("superseded");
+      const record = foldReadOnly(root).records.find((each) => each.id === p.id);
+      expect(record?.supersededBy).toBe(answer.fresh?.id as string);
+
+      // One whose own supersede can't be read is refused until it can be.
+      const q = await park(r.harness, "Write", { path: "b.md" }, due);
+      plantClaim("supersede", q.id);
+      await expect(supersede(q.id)).rejects.toBeInstanceOf(RequestClaimError);
+    }
   });
 
   test("a local user decides as the member their link names, and an unlinked one is refused", async () => {
