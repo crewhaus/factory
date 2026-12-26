@@ -84,7 +84,7 @@ import {
 } from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { jobArg, requireString } from "./m3";
-import { maskText } from "./mask";
+import { maskFileText, maskText } from "./mask";
 import { resolveContained } from "./safety";
 import { WORKFLOWS_DIR_SEGMENTS, isScaffoldedWorkflow } from "./scaffolded-workflows";
 import { reachableSessionRoot } from "./sessions";
@@ -230,7 +230,7 @@ export function readProse(
   const path = safeContain(ctx, segments);
   if (path === undefined || !isFileAt(path)) return undefined;
   const { text, truncated } = readTextCapped(path, MAX_TEXT_BYTES);
-  return { text: maskText(text), truncated };
+  return { text: maskFileText(path, text), truncated };
 }
 
 /** Wilson 95% interval on a success rate. Pure; `undefined` when n = 0. */

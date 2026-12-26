@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { yamlFaultWords } from "@crewhaus/errors";
 import { parse as parseYaml } from "yaml";
 import { DatasetLoadError } from "../errors";
 import { DatasetSchema, type LoadedDataset, type Sample, SampleSchema } from "../index";
@@ -13,7 +14,7 @@ export async function loadYaml(path: string): Promise<LoadedDataset> {
   try {
     parsed = parseYaml(text);
   } catch (err) {
-    throw new DatasetLoadError(`malformed YAML in ${path}`, err);
+    throw new DatasetLoadError(`malformed YAML in ${path}: ${yamlFaultWords(err)}`);
   }
 
   // Two accepted shapes:

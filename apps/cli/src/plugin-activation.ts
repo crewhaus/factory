@@ -9,6 +9,7 @@
  * disk registry); the entry file `index.ts` wires the real `activatePlugins`
  * (for `run`, in-process) and the compile-time spec override (for `dev`).
  */
+import { yamlFaultWords } from "@crewhaus/errors";
 import type { IrPluginEntry } from "@crewhaus/ir";
 import { parseDocument } from "yaml";
 
@@ -94,12 +95,17 @@ export function resolvePluginNames(
  * the launched child, through the same rule as `run` and `serve`
  * ({@link pluginEntriesFor} over the spec's own list), so a name the spec lists
  * as `{name, tools}` compiles as that entry, never as a bare name that would
- * let the plugin drive every host tool its manifest asks for. Throws what the
- * YAML parser throws.
+ * let the plugin drive every host tool its manifest asks for. Of a text that is
+ * no YAML it says why in fixed words.
  */
 export function withPluginsOverride(yamlText: string, names: readonly string[]): string {
   const doc = parseDocument(yamlText);
-  const specPlugins = (doc.toJS() as { plugins?: unknown } | null)?.plugins;
-  doc.set("plugins", pluginEntriesFor(Array.isArray(specPlugins) ? specPlugins : undefined, names));
-  return doc.toString();
+  try {
+    const specPlugins = (doc.toJS() as { plugins?: unknown } | null)?.plugins;
+    const listed = Array.isArray(specPlugins) ? specPlugins : undefined;
+    doc.set("plugins", pluginEntriesFor(listed, names));
+    return doc.toString();
+  } catch (err) {
+    throw new Error(`the YAML can't be read: ${yamlFaultWords(doc.errors[0] ?? err)}`);
+  }
 }

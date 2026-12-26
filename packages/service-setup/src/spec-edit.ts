@@ -23,6 +23,7 @@
  */
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { yamlFaultWords } from "@crewhaus/errors";
 import { commitSpec, parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
 import { type Document, type YAMLMap, isMap, parseDocument } from "yaml";
 import { ServiceSetupError } from "./types";
@@ -60,9 +61,18 @@ export async function setThredzSpace(specPath: string, slug: string): Promise<Sp
   }
 
   verdict.block.set("space", slug);
+  let edited: string;
+  try {
+    edited = doc.toString();
+  } catch (err) {
+    const fault = yamlFaultWords(doc.errors[0] ?? err);
+    throw new ServiceSetupError("harness", `${file} was not written: ${fault}`, {
+      fix: `repair ${file}, then re-run setup`,
+    });
+  }
   const committed = await commitSpec(
     { specPath },
-    { kind: "text", text: String(doc) },
+    { kind: "text", text: edited },
     {
       expectedRev: specRev(text),
       writer: "service-setup",

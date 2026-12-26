@@ -1,4 +1,4 @@
-import { SpecParseError } from "@crewhaus/errors";
+import { SpecParseError, yamlFaultWords } from "@crewhaus/errors";
 import {
   expandToolSelectors,
   parseSelector,
@@ -5461,7 +5461,7 @@ export function parseSpec(yamlText: string): Spec {
   try {
     raw = parseYaml(yamlText);
   } catch (err) {
-    throw new SpecParseError("invalid YAML", err);
+    throw new SpecParseError(`invalid YAML: ${yamlFaultWords(err)}`);
   }
 
   const bypass = bypassModeIssue(raw);
@@ -5484,20 +5484,6 @@ export function parseSpec(yamlText: string): Spec {
     throw new SpecParseError(firstIssue.message);
   }
   return result.data;
-}
-
-/** yaml's parse errors carry 1-indexed line/column in `linePos`. */
-function yamlSyntaxIssue(err: unknown): SpecIssue {
-  const linePos = (err as { linePos?: ReadonlyArray<{ line: number; col: number }> }).linePos;
-  const pos = Array.isArray(linePos) && linePos[0] !== undefined ? linePos[0] : undefined;
-  const raw = err instanceof Error ? err.message : String(err);
-  // yaml's message embeds a multi-line code frame; keep the first line and
-  // move its trailing position marker into a uniform suffix.
-  const firstLine = (raw.split("\n")[0] ?? raw).trim();
-  const cleaned =
-    pos !== undefined ? firstLine.replace(/ at line \d+, column \d+:?$/, "") : firstLine;
-  const where = pos !== undefined ? ` (line ${pos.line}, column ${pos.col})` : "";
-  return { path: [], code: "yaml_syntax", message: `invalid YAML: ${cleaned}${where}` };
 }
 
 /**
@@ -5595,7 +5581,7 @@ export function parseSpecIssues(yamlText: string): SpecIssue[] {
   try {
     raw = parseYaml(yamlText);
   } catch (err) {
-    return [yamlSyntaxIssue(err)];
+    return [{ path: [], code: "yaml_syntax", message: `invalid YAML: ${yamlFaultWords(err)}` }];
   }
   const bypass = bypassModeIssue(raw);
   if (bypass !== undefined) return [bypass];

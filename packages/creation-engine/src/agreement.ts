@@ -14,6 +14,7 @@
  * project's checks (when it has any) and the acceptance check pass. Merging
  * and deploying always ask; it delegates nothing.
  */
+import { yamlFaultWords } from "@crewhaus/errors";
 import {
   CLASS_ROWS,
   LOCAL_CHECKS_LINE,
@@ -88,7 +89,12 @@ const isObject = (v: unknown): v is Doc => v !== null && typeof v === "object" &
 
 function docOf(spec: string | Doc): Doc {
   if (typeof spec !== "string") return spec;
-  const parsed = parseYaml(spec) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(spec);
+  } catch (err) {
+    throw new Error(`invalid YAML: ${yamlFaultWords(err)}`);
+  }
   return isObject(parsed) ? parsed : {};
 }
 

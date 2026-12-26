@@ -33,6 +33,7 @@
     "@crewhaus/creation-engine": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
+    "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",
     "@crewhaus/eval-report": "workspace:*",
     "@crewhaus/event-log": "workspace:*",

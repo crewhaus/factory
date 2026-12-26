@@ -17,6 +17,7 @@ import {
   sandboxOnlyProvabilityCheckers,
   thredzToolNamesOf,
 } from "@crewhaus/compiler";
+import { yamlFaultWords } from "@crewhaus/errors";
 import { wantsProofCheckTools } from "@crewhaus/evaluation-service";
 import type { IrPermissions, IrProvability } from "@crewhaus/ir";
 import { DEFAULT_PIPELINE, type IrPass } from "@crewhaus/ir-passes";
@@ -1145,12 +1146,11 @@ export function applyLintFixes(
   const suggested: string[] = [];
   const doc = parseDocument(yamlText);
   if (doc.errors.length > 0) {
-    const first = (doc.errors[0]?.message ?? "").split("\n")[0] ?? "";
     return {
       text: yamlText,
       applied,
       suggested,
-      skipped: `the file is not valid YAML${first !== "" ? ` (${first})` : ""}`,
+      skipped: `the file is not valid YAML (${yamlFaultWords(doc.errors[0])})`,
     };
   }
 
