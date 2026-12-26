@@ -8,10 +8,16 @@
  * and creates nothing.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isId, mintId, parseRef } from "@crewhaus/control-contract";
-import { type ResumeItem, append, attentionActionsLedger, resume } from "@crewhaus/control-records";
+import {
+  type ResumeItem,
+  append,
+  attentionActionsLedger,
+  controlPaths,
+  resume,
+} from "@crewhaus/control-records";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
 import {
   HOUR,
@@ -343,6 +349,53 @@ describe("ids and revisions", () => {
       ]),
     );
   });
+});
+
+describe("a direct fold says what it could not read", () => {
+  const HRN = "hrn_00000000000000a1";
+  const fold = (dir: string) => {
+    const read = foldHarness(dir, testFacts(), NOW, { harness: HRN });
+    return [read.freshness.stale === true, read.runsBehind === true];
+  };
+
+  test("which ledger it is of, for one whose folder cannot be listed", () => {
+    const t = tempRoot();
+    cleanups.push(t.cleanup);
+    const dir = harnessDir(t.root, "a");
+    run(dir, { at: NOW - MIN, state: "failed", failureClass: "auth" });
+    expect(fold(dir)).toEqual([false, false]);
+    const paths = controlPaths(dir);
+    for (const [rel, runsBehind] of [
+      [paths.decisionsDir, false],
+      [paths.attentionDir, false],
+      [paths.runsDir, true],
+    ] as const) {
+      // A file in its place cannot be listed by anyone, whoever runs this.
+      const at = join(dir, rel);
+      const there = existsSync(at);
+      if (there) renameSync(at, `${at}.kept`);
+      writeFileSync(at, "");
+      expect([rel, ...fold(dir)]).toEqual([rel, true, runsBehind]);
+      rmSync(at);
+      if (there) renameSync(`${at}.kept`, at);
+      expect(fold(dir)).toEqual([false, false]);
+    }
+  });
+
+  test.if(process.platform !== "win32" && process.getuid?.() !== 0)(
+    "a harness folder that cannot be opened is all of them",
+    () => {
+      const t = tempRoot();
+      cleanups.push(t.cleanup);
+      const dir = harnessDir(t.root, "a");
+      chmodSync(dir, 0o000);
+      try {
+        expect(fold(dir)).toEqual([true, true]);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    },
+  );
 });
 
 describe("reads never mutate", () => {

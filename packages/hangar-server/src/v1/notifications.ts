@@ -24,7 +24,6 @@ import {
   NOTICE_SINKS,
   type NoticeSink,
   runNotificationsTick,
-  smtpSettingsOf,
 } from "@crewhaus/attention/notifications";
 import type { HomeNotifications } from "@crewhaus/attention/notifications";
 import { outcomeOf } from "@crewhaus/control-service";
@@ -34,12 +33,13 @@ import {
   OS_OWNER_ONLY,
   SMTP_PASSWORD_SECRET,
   WEBHOOK_SIGNING_SECRET,
+  holdsWebhook,
   lastDay,
   mineOf,
   signingSecretProblem,
 } from "../notification-ports";
 import type { Sweep } from "../scheduler-host";
-import { normalizeWebhookUrl } from "../settings";
+import { notificationsProblem } from "../settings";
 import type { HomePorts } from "../sweeps";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -258,6 +258,9 @@ const digest: V1Handler = async (ctx) => {
   };
 };
 
+/** What someone who does not manage Home's settings is told of a URL Home does not use. */
+const WEBHOOK_UNUSED = "Home's webhook is not in use.";
+
 /** Home's shared block, as `notifications.settings.get` answers it to this caller. */
 export function settingsView(
   service: HomeNotificationsService,
@@ -272,10 +275,20 @@ export function settingsView(
     quietHours: current.quietHours,
     mutedGroups: current.mutedGroups,
     webhookUrl: managesSettings ? current.webhookUrl : null,
-    webhookSet: current.webhookUrl !== null,
+    webhookSet: holdsWebhook(current),
     webhookSigned: signing.state === "set",
-    /** Why nothing is posted while a signing secret cannot be read. */
-    webhookProblem: signing.state === "unreadable" ? signing.reason : null,
+    /**
+     * Why nothing is posted: the URL is one Home does not use, or its secret cannot be read.
+     * What is wrong with the URL says something of it, so only its managers are told that.
+     */
+    webhookProblem:
+      current.webhookProblem !== undefined
+        ? managesSettings
+          ? current.webhookProblem
+          : WEBHOOK_UNUSED
+        : signing.state === "unreadable"
+          ? signing.reason
+          : null,
     smtp: managesSettings ? smtp : null,
     smtpSet: smtp !== null,
     smtpLogin: login.state === "set",
@@ -295,14 +308,8 @@ const settingsPut: V1Handler = async (ctx) => {
   if (replay !== undefined) return acceptedAnswer(replay);
   const body = ctx.body;
   // Everything is checked before anything is written.
-  if (Object.hasOwn(body, "webhookUrl")) {
-    const checked = normalizeWebhookUrl(body["webhookUrl"]);
-    if (checked.error !== undefined) throw invalid(checked.error);
-  }
-  if (Object.hasOwn(body, "smtp")) {
-    const checked = smtpSettingsOf(body["smtp"] ?? null);
-    if (checked !== null && "problem" in checked) throw invalid(checked.problem);
-  }
+  const refused = notificationsProblem(body);
+  if (refused !== undefined) throw invalid(refused);
   const signing = body["webhookSigningSecret"];
   if (typeof signing === "string") {
     const problem = signingSecretProblem(signing);

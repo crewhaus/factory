@@ -30,8 +30,6 @@ export const STOP_WAIT_MS = 3_000;
 export type SendJob = {
   readonly sink: OutsideSink;
   readonly notice: string;
-  /** The condition it tells of, for a notice deduplicated while that holds. */
-  readonly stateKey?: string;
   /** `left` aborts when a stopping Home stops waiting: nothing is written after it. */
   run(left: AbortSignal): Promise<void>;
 };
@@ -51,8 +49,6 @@ export type NoticeSender = {
   track<T>(run: (left: AbortSignal) => Promise<T>): Promise<T> | undefined;
   /** Whether this notice is on its way out now. */
   sending(notice: string): boolean;
-  /** The conditions a notice on its way out tells of. */
-  sendingStates(): readonly string[];
   /**
    * Start nothing from now on. Resolves once every send on its way out has ended, or after
    * `waitMs`, whichever comes first.
@@ -144,8 +140,6 @@ export function createNoticeSender(): NoticeSender {
       return sent;
     },
     sending: (notice) => openJobs().some((job) => job.notice === notice),
-    sendingStates: () =>
-      openJobs().flatMap((job) => (job.stateKey !== undefined ? [job.stateKey] : [])),
     stop: (waitMs) => {
       if (stopping === undefined) {
         dropWaiting();

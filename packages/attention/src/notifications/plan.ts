@@ -14,12 +14,19 @@
  *    escalation time, to a person who holds the class it escalates to), `urgent` (a
  *    producer's immediate item, to a person who may decide in that harness), `signal` (a
  *    rule kind, under its rule) and the daily `digest`. One notice per item per person: the
- *    strongest reason. `assigned`, `escalated` and `urgent` always go (in Home, and to the
- *    person's own sinks), whatever a rule or a group mute says.
+ *    strongest reason. Runs that fail for one cause are one `signal`, their group's
+ *    (`failed-runs.ts`), and another one when another harness starts to fail for it; its
+ *    assignee is told as often. While a harness's run ledger cannot be read to its end, what
+ *    was told of its runs stands and what is new waits; when that lasts, its readers are told
+ *    that alone. `assigned`, `escalated` and `urgent` always go, whatever a rule or a group
+ *    mute says: in Home, to the person's own sinks, and to those of their `approval-parked`
+ *    rule while it is on; a cause's assignee also hears of it where the rule of its kind goes.
  * 3. A closed item, one put off, and one the person hid from themselves until a later time,
  *    are not told.
  * 4. Quiet hours (Home's window, and the person's own) hold this computer, email and Slack,
- *    never Home's own list, unless the person lets urgent items through.
+ *    never Home's own list, unless the person lets urgent items through. A daily summary they
+ *    hold goes when they end, past midnight too, with what waits then; it is over when
+ *    nothing does, when the next day's falls due, or when the person wants none any more.
  * 5. Home's webhook is planned once, for member `home`, from Home's rules and Home's quiet
  *    hours and mutes alone.
  *
@@ -28,7 +35,11 @@
  * and a reason. Never a spec's or a dream's free-text name, an item's title, a tool's input, a
  * question, a thread, a person's name or an address.
  */
-import type { AttentionItem, DecisionClass } from "@crewhaus/control-contract";
+import {
+  ATTENTION_ID_RE,
+  type AttentionItem,
+  type DecisionClass,
+} from "@crewhaus/control-contract";
 import { buildDigest, digestToText } from "@crewhaus/tool-notify/digest";
 import { quietDecision } from "@crewhaus/tool-notify/quiet";
 import { groupAcross } from "../groups";
@@ -36,10 +47,23 @@ import { msOf } from "../items";
 import { currentFor, hiddenNow, idOfItem, overlaidGroup } from "../overlays";
 import type { Drafted, HarnessAttention } from "../types";
 import {
+  CAUSES_PER_HARNESS,
+  type CauseRuns,
+  type FailedRuns,
+  failedRunsOf,
+  justEnded,
+  together,
+} from "./failed-runs";
+import {
+  CAUSE_LABELS,
+  FAILED_RUN_KINDS,
   type HarnessSignal,
   KIND_LABELS,
+  type NotificationEvent,
   type NotificationKind,
-  STATE_KEYED_KINDS,
+  RUNS_UNREADABLE,
+  RUNS_UNREADABLE_LABEL,
+  conditionOf,
   deriveEvents,
   inQuietHours,
   isNotificationKind,
@@ -92,6 +116,50 @@ export type SinkReach = {
   readonly slack: boolean;
 };
 
+/** A daily summary quiet hours held on one of a person's sinks: the local date it was due. */
+export type HeldSummary = {
+  readonly member: string;
+  readonly sink: NoticeSink;
+  readonly date: string;
+};
+
+/** One harness of a cause that is being told. */
+export type HarnessTold = {
+  /** Whether it still fails for the cause, as Home last read it whole. */
+  readonly open: boolean;
+  /** Which rise it came with: a later one is another notice to whoever may read it. */
+  readonly rise: number;
+  /** The key its failures were told under, by this cause or by one that stood for them before. */
+  readonly key: string;
+  /** Its newest failure when it came: failures that are all later are another time it fails. */
+  readonly at: number;
+};
+
+/** A condition being told: which time it is that it holds, and what of it was told. */
+export type EpisodeSeen = {
+  readonly id: string;
+  /** The last rise that is told: of its count, or of the harnesses it is about. */
+  readonly rise: number;
+  /** For the cause of failed runs: its harnesses, those that recovered since included. */
+  readonly harnesses?: ReadonlyMap<string, HarnessTold>;
+};
+
+/** What Home remembers between ticks, as the planner reads it (`episodes.ts` keeps it). */
+export type Remembered = {
+  /** The conditions being told, by their key. */
+  readonly episodes: ReadonlyMap<string, EpisodeSeen>;
+  /** The daily summaries quiet hours held, by person. */
+  readonly heldSummaries: ReadonlyMap<string, readonly HeldSummary[]>;
+  /** Since when each harness's run ledger could not be read to its end, as this Home saw it. */
+  readonly unreadSince?: ReadonlyMap<string, number>;
+};
+
+/**
+ * How long a harness's run ledger stays unreadable before its readers are told so: a file
+ * that is away for a moment, or a ledger longer than one read, is read well before that.
+ */
+export const RUNS_UNREAD_TOLD_MS = 10 * 60_000;
+
 export type PlanInput = {
   readonly now: number;
   readonly home: HomeNotifications;
@@ -103,6 +171,8 @@ export type PlanInput = {
   readonly attention: readonly HarnessAttention[];
   readonly signals: readonly HarnessSignal[];
   readonly reach: SinkReach;
+  /** Absent plans as if nothing was told before. */
+  readonly remembered?: Remembered;
 };
 
 /** The daily summary's content: counts, refs and words, no item text. */
@@ -134,8 +204,14 @@ export type PlannedNotice = {
   readonly slug: string | null;
   /** The closed words: kind, harness name and counts. */
   readonly label: string;
-  /** A condition deduplicated while it holds: its key. */
+  /** The key of the condition it tells of. One notice for each time that condition holds. */
   readonly stateKey?: string;
+  /** Which time that is. Absent until Home remembers one: such a notice is not sent yet. */
+  readonly episode?: string;
+  /** The notices this one stands for: once this is sent, those are told too. */
+  readonly covers?: readonly string[];
+  /** The notices that stand for this one: it goes only when none of them is still to go. */
+  readonly after?: readonly string[];
   /** The whole ref of the item it tells of, when that is marked as about people. */
   readonly peopleRef?: string;
   readonly digest?: DigestContent;
@@ -167,8 +243,22 @@ export type Plan = {
   readonly notices: readonly PlannedNotice[];
   readonly held: readonly HeldNotice[];
   readonly suppressed: readonly SuppressedNotice[];
-  /** The keys of every condition that holds this tick. */
-  readonly stateKeys: readonly string[];
+  /** Every condition that holds this tick, whoever is told of it, with its count if it has one. */
+  readonly conditions: readonly { readonly key: string; readonly count?: number }[];
+  /** The causes of failed runs that hold, each with the harnesses that fail for it now. */
+  readonly causes: readonly OpenCause[];
+  /** The harnesses whose run ledger was not read to its end: what they fail for is as it was. */
+  readonly unread: readonly string[];
+  /** The remembered summaries of the people planned for that need not be remembered any more. */
+  readonly overSummaries: readonly HeldSummary[];
+};
+
+/** A cause of failed runs that holds, by its item's id. */
+export type OpenCause = {
+  readonly key: string;
+  /** `credential`, `budget`, `deployment`: what kind of cause it is; `more` for several. */
+  readonly kind: string;
+  readonly harnesses: ReadonlyArray<CauseRuns & { readonly harness: string }>;
 };
 
 const OPEN_STATES: ReadonlySet<string> = new Set(["open", "assigned", "deferred"]);
@@ -194,6 +284,8 @@ export function noticeLabel(input: {
   readonly reason: NoticeReason;
   readonly kind: string;
   readonly slug: string | null;
+  /** What it points at: an item's id says a `signal` is about a cause, not about one run. */
+  readonly ref?: string;
   readonly member?: string;
   readonly waiting?: number;
 }): string {
@@ -209,8 +301,12 @@ export function noticeLabel(input: {
       return `${on}a waiting decision was escalated to you`;
     case "urgent":
       return `${on}an item needs you now`;
-    case "signal":
-      return `${on}${isNotificationKind(input.kind) ? KIND_LABELS[input.kind] : "something changed"}`;
+    case "signal": {
+      if (input.kind === RUNS_UNREADABLE) return `${on}${RUNS_UNREADABLE_LABEL}`;
+      if (!isNotificationKind(input.kind)) return `${on}something changed`;
+      const cause = ATTENTION_ID_RE.test(input.ref ?? "") ? CAUSE_LABELS[input.kind] : undefined;
+      return `${on}${cause ?? KIND_LABELS[input.kind]}`;
+    }
     case "digest":
       return input.waiting === undefined
         ? "Your daily summary"
@@ -247,6 +343,11 @@ export function localDateTime(
     date: `${parts["year"]}-${parts["month"]}-${parts["day"]}`,
     time: `${parts["hour"]}:${parts["minute"]}`,
   };
+}
+
+/** The calendar date before `date` (`YYYY-MM-DD`), however long that day was. */
+function dayBefore(date: string): string {
+  return new Date(Date.parse(`${date}T00:00:00.000Z`) - DAY_MS).toISOString().slice(0, 10);
 }
 
 type Quiet = { readonly quiet: boolean; readonly nextAllowed?: number };
@@ -286,6 +387,17 @@ function personalSinks(r: PlanRecipient, record: MemberRecord | undefined): Noti
   if (confirmedEmailOf(record) !== undefined) out.push("email");
   if (record?.sinks?.slack === true) out.push("slack");
   return out;
+}
+
+/** Where what is always told goes: a rule turned off, or a group muted, never keeps it back. */
+function alwaysSinks(
+  home: HomeNotifications,
+  r: PlanRecipient,
+  record: MemberRecord | undefined,
+): NoticeSink[] {
+  const rule = effectiveRule(home, "approval-parked", r, record);
+  const own = ["in-app" as const, ...personalSinks(r, record)];
+  return [...new Set<NoticeSink>([...own, ...(rule.enabled ? rule.sinks : [])])];
 }
 
 /** Home's rule for a kind with the person's record on top. */
@@ -342,6 +454,11 @@ type Candidate = {
   readonly groups: readonly string[];
   readonly slug: string | null;
   readonly stateKey?: string;
+  readonly episode?: string;
+  /** The keys of the `signal`s it stands for, when it tells of a cause. */
+  readonly covers?: readonly string[];
+  /** The keys of the `signal`s that stand for it. */
+  readonly after?: readonly string[];
   readonly peopleRef?: string;
   /** The rule it is under, for a reason a rule governs. */
   readonly rule?: NotificationKind;
@@ -414,6 +531,8 @@ export function planNotices(input: PlanInput): Plan {
     });
   };
 
+  /** Two causes can stand for failures told under one key: that is one notice. */
+  const planned = new Set<string>();
   const emit = (
     r: { readonly id: string },
     candidate: Candidate,
@@ -424,11 +543,15 @@ export function planNotices(input: PlanInput): Plan {
     for (const sink of sinks) {
       const reachable = sink === "in-app" || input.reach[sink];
       if (!reachable) {
-        suppress(r.id, candidate, "sink-unavailable");
+        // Said once for a cause, whatever number of keys it is told under.
+        if ((candidate.after ?? []).length === 0) suppress(r.id, candidate, "sink-unavailable");
         continue;
       }
+      const id = noticeIdOf(candidate.reason, candidate.key, r.id, sink);
+      if (planned.has(id)) continue;
+      planned.add(id);
       const notice: PlannedNotice = {
-        notice: noticeIdOf(candidate.reason, candidate.key, r.id, sink),
+        notice: id,
         reason: candidate.reason,
         key: candidate.key,
         member: r.id,
@@ -446,10 +569,18 @@ export function planNotices(input: PlanInput): Plan {
           reason: candidate.reason,
           kind: candidate.kind,
           slug: candidate.slug,
+          ref: candidate.ref,
           member: r.id,
           ...(candidate.digest !== undefined ? { waiting: candidate.digest.waiting } : {}),
         }),
         ...(candidate.stateKey !== undefined ? { stateKey: candidate.stateKey } : {}),
+        ...(candidate.episode !== undefined ? { episode: candidate.episode } : {}),
+        ...(candidate.covers !== undefined && candidate.covers.length > 0
+          ? { covers: candidate.covers.map((key) => noticeIdOf("signal", key, r.id, sink)) }
+          : {}),
+        ...(candidate.after !== undefined && candidate.after.length > 0
+          ? { after: candidate.after.map((key) => noticeIdOf("signal", key, r.id, sink)) }
+          : {}),
         ...(candidate.peopleRef !== undefined ? { peopleRef: candidate.peopleRef } : {}),
         ...(candidate.digest !== undefined ? { digest: candidate.digest } : {}),
       };
@@ -485,8 +616,299 @@ export function planNotices(input: PlanInput): Plan {
     };
   };
 
-  const events = deriveEvents(input.signals);
-  const stateKeys = events.filter((e) => STATE_KEYED_KINDS.has(e.kind)).map((e) => e.key);
+  /** The key of a condition's notices: the condition, which time it holds, and which rise. */
+  const keyOfState = (stateKey: string): Pick<Candidate, "key" | "stateKey" | "episode"> => {
+    const episode = input.remembered?.episodes.get(stateKey);
+    return episode === undefined
+      ? { key: stateKey, stateKey }
+      : { key: `${stateKey}|${episode.id}|${episode.rise}`, stateKey, episode: episode.id };
+  };
+  const signalCandidate = (e: NotificationEvent): Candidate => ({
+    reason: "signal",
+    key: e.key,
+    ...(e.stateKey !== undefined ? keyOfState(e.stateKey) : {}),
+    kind: e.kind,
+    harnesses: [e.harnessId],
+    ref: e.ref ?? e.harnessId,
+    groups: e.groups,
+    slug: slugOf([e.harnessId]),
+    rule: e.kind,
+  });
+
+  // Only a harness whose run ledger was read to its end says what it fails for, or that it
+  // recovered. For any other, what was told stays told, and what is new waits for a tick that
+  // reads it: a group of it may be about people. Its other ledgers have no part in that.
+  const whole = new Set(input.attention.filter((a) => a.runsBehind !== true).map((a) => a.harness));
+  const everyHarness = input.attention.map((a) => a.harness);
+  /** The kinds each harness could not be asked about this time. */
+  const unasked = new Map(
+    input.signals.flatMap((s) => (s.unread === undefined ? [] : [[s.harnessId, s.unread]])),
+  );
+  const unread = new Set(
+    [...input.harnesses.map((h) => h.id), ...everyHarness, ...unasked.keys()].filter(
+      (h) => !whole.has(h),
+    ),
+  );
+
+  // A run some group holds is told with the group, or not at all. One that ended just now may
+  // still find its group, and so may one of a harness that was not read: a later tick decides.
+  const failed = failedRunsOf(input.attention, now);
+  const events = deriveEvents(input.signals).filter(
+    (e) =>
+      e.exit === undefined || !(unread.has(e.harnessId) || failed.covers(e) || justEnded(e, now)),
+  );
+
+  const kindsOf = (item: AttentionItem) => failed.kinds(item, harnessesOfItem(item));
+  /** The rule kinds of several items, the newest failure's first. */
+  const kindsAmong = (items: readonly Drafted[]): NotificationKind[] => [
+    ...new Set([...items].sort((a, b) => b.latestAt - a.latestAt).flatMap((d) => kindsOf(d.item))),
+  ];
+  const episodes = input.remembered?.episodes ?? new Map<string, EpisodeSeen>();
+  const { causes, more } = openCausesOf(
+    draftedOver(everyHarness.filter((h) => whole.has(h))),
+    failed,
+    episodes,
+  );
+  for (const [key, { harnesses }] of episodes) {
+    if (causes.has(key) || harnesses === undefined) continue;
+    const kept = [...harnesses].some(([h, { open }]) => open && unread.has(h));
+    if (kept) causes.set(key, { key, kind: "", harnesses: [] });
+  }
+  const failing = new Set(
+    [...causes.values()].flatMap((c) => c.harnesses.map((h) => `${c.key}|${h.harness}`)),
+  );
+  /** Whether a cause is told for this harness: it fails for it now, or did when last read. */
+  const toldIn = (key: string, harness: string): boolean =>
+    unread.has(harness)
+      ? episodes.get(key)?.harnesses?.get(harness)?.open === true
+      : failing.has(`${key}|${harness}`);
+
+  /**
+   * How a cause's item stands: `told` as a notice of its own, one of the `more` its harness is
+   * told of at once, `waits` for a harness to be read, or `over` for Home, whatever a reader of
+   * some of its harnesses still sees.
+   */
+  const standingOf = (item: AttentionItem): "told" | "more" | "waits" | "over" => {
+    const id = idOfItem(item);
+    const harnesses = harnessesOfItem(item);
+    if (harnesses.some((h) => toldIn(id, h))) return "told";
+    if (harnesses.some((h) => more.get(h)?.has(id))) return "more";
+    return harnesses.some((h) => unread.has(h)) ? "waits" : "over";
+  };
+
+  type Heard = (harness: string) => boolean;
+  type KeysOfCause = Pick<Candidate, "stateKey" | "episode"> & {
+    readonly keys: readonly [string, ...string[]];
+  };
+  /**
+   * The keys of a cause's notices to someone who hears of `heard`, the newest first. Of what
+   * was told as one cause the newest rise stands for the others: another harness's part in it
+   * neither tells them again nor shows. Harnesses that were told of as two causes before they
+   * came to share this one keep a key each, so that what one of them still has to tell goes.
+   */
+  const keysOfCause = (id: string, heard: Heard): KeysOfCause => {
+    const episode = episodes.get(id);
+    const newest = new Map<string, HarnessTold>();
+    for (const [harness, told] of episode?.harnesses ?? []) {
+      if (!heard(harness)) continue;
+      const toldAs = told.key.slice(0, told.key.lastIndexOf("|"));
+      const held = newest.get(toldAs);
+      if (held === undefined || told.rise > held.rise) newest.set(toldAs, told);
+    }
+    const [first, ...others] = [...newest.values()]
+      .sort((a, b) => b.rise - a.rise || (a.key < b.key ? 1 : -1))
+      .map(({ key }) => key);
+    return episode === undefined || first === undefined
+      ? { keys: [id], stateKey: id }
+      : { keys: [first, ...others], stateKey: id, episode: episode.id };
+  };
+
+  /**
+   * A cause's notices: one, unless it stands for what was told as two. The first of them then
+   * stands for the others, and each of those goes only when none before it is still to go.
+   */
+  const causeCandidates = (d: Drafted, kind: NotificationKind, heard: Heard): Candidate[] => {
+    // Its runs are not in the key, so one more failure is no other notice.
+    const { evidenceRev: _runs, ...candidate } = itemCandidate(d, "signal");
+    const { keys, ...state } = keysOfCause(candidate.ref, heard);
+    return keys.map((key, i) => ({
+      ...candidate,
+      ...state,
+      key,
+      kind,
+      rule: kind,
+      covers: keys.slice(i + 1),
+      after: keys.slice(0, i),
+    }));
+  };
+  /** The one notice for what `harness` fails for beside the causes it is told of one by one. */
+  const moreCandidates =
+    (harness: string, items: readonly Drafted[]) =>
+    (kind: NotificationKind): Candidate[] => {
+      const {
+        keys: [key],
+        ...state
+      } = keysOfCause(moreKeyOf(harness), () => true);
+      const newest = items.reduce((a, b) => (b.latestAt > a.latestAt ? b : a));
+      const { evidenceRev: _runs, ...candidate } = itemCandidate(newest, "signal");
+      const of = { harnesses: [harness], groups: groupsOf([harness]), slug: slugOf([harness]) };
+      return [{ ...candidate, ...state, ...of, key, kind, rule: kind }];
+    };
+  /** The one notice that a harness's run records cannot be read. It says nothing they hold. */
+  const unreadableCandidates =
+    (harness: string) =>
+    (kind: NotificationKind): Candidate[] => [
+      {
+        reason: "signal",
+        ...keyOfState(unreadableKeyOf(harness)),
+        kind: RUNS_UNREADABLE,
+        harnesses: [harness],
+        ref: harness,
+        groups: groupsOf([harness]),
+        slug: slugOf([harness]),
+        rule: kind,
+      },
+    ];
+  /** The harnesses whose run records have stayed unreadable. */
+  const unreadable = input.harnesses
+    .map((h) => h.id)
+    .filter((h) => {
+      const since = input.remembered?.unreadSince?.get(h);
+      return unread.has(h) && since !== undefined && now - since >= RUNS_UNREAD_TOLD_MS;
+    });
+
+  /**
+   * How an assignee is told of an item. Of a cause, once for each time it is told of at all:
+   * one more failure is no other notice. `undefined` while its harnesses could not be read.
+   */
+  const assignedCandidate = (d: Drafted, heard: Heard): Candidate | undefined => {
+    const candidate = itemCandidate(d, "assigned");
+    if (kindsOf(d.item).length === 0) return candidate;
+    const { evidenceRev: _runs, ...rest } = candidate;
+    const standing = standingOf(d.item);
+    if (standing === "waits") return undefined;
+    if (standing !== "told") return { ...rest, key: `${rest.ref}|${d.item.since}` };
+    const { keys, ...state } = keysOfCause(rest.ref, heard);
+    return {
+      ...rest,
+      ...state,
+      key: `${keys[0]}|${rest.ref}`,
+      ...(state.episode !== undefined ? { covers: keys } : {}),
+    };
+  };
+
+  const mutedIn = (harness: string, muted: ReadonlySet<string>): boolean =>
+    groupsOf([harness]).some((g) => muted.has(g));
+
+  /**
+   * The first of these kinds whose rule is on for `r` and does not mute these harnesses for
+   * them. A cause is muted where every harness it names is: any other one is still told of.
+   */
+  const ruleFor = (
+    r: PlanRecipient,
+    record: MemberRecord | undefined,
+    harnesses: readonly string[],
+    kinds: readonly NotificationKind[],
+  ): (Effective & { readonly kind: NotificationKind }) | undefined => {
+    for (const kind of kinds) {
+      const rule = effectiveRule(home, kind, r, record);
+      if (rule.enabled && !harnesses.every((h) => mutedIn(h, rule.muted))) return { ...rule, kind };
+    }
+    return undefined;
+  };
+
+  /** Tell `r` of what these harnesses fail for, under the rule {@link ruleFor} finds. */
+  const tellCause = (
+    r: PlanRecipient,
+    record: MemberRecord | undefined,
+    harnesses: readonly string[],
+    kinds: readonly NotificationKind[],
+    candidatesOf: (kind: NotificationKind, heard: Heard) => readonly Candidate[],
+    quiet: Quiet,
+  ): void => {
+    const newest = kinds[0];
+    if (newest === undefined) return;
+    const reads: Heard = (h) => r.may("h.read", h);
+    const suppressAll = (reason: SuppressedReason): void => {
+      const [first] = candidatesOf(newest, reads);
+      if (first !== undefined) suppress(r.id, first, reason);
+    };
+    if (choiceFor(record, harnesses) !== "all") {
+      suppressAll("harness-off");
+      return;
+    }
+    const rule = ruleFor(r, record, harnesses, kinds);
+    if (rule === undefined) {
+      suppressAll(effectiveRule(home, newest, r, record).enabled ? "group-muted" : "rule-off");
+      return;
+    }
+    const heard: Heard = (h) =>
+      reads(h) && choiceFor(record, [h]) === "all" && !mutedIn(h, rule.muted);
+    for (const candidate of candidatesOf(rule.kind, heard)) {
+      emit(r, candidate, rule.sinks, quiet, false);
+    }
+  };
+
+  const summaryCandidate = (content: DigestContent): Candidate => ({
+    reason: "digest",
+    key: content.date,
+    kind: "digest",
+    harnesses: [],
+    ref: content.date,
+    groups: [],
+    slug: null,
+    digest: content,
+  });
+
+  /**
+   * Tell `r` of the daily summary quiet hours held, on the sinks they held it on and `r` still
+   * has, once they end: under the key of the day it was due, with what waits now. While that
+   * day lasts it is that day's own summary. Answers the held ones that are over.
+   */
+  const tellHeldSummary = (
+    r: PlanRecipient,
+    record: MemberRecord | undefined,
+    drafted: readonly Drafted[],
+    quiet: Quiet,
+  ): readonly HeldSummary[] => {
+    const held = input.remembered?.heldSummaries.get(r.id) ?? [];
+    const digest = record?.digest;
+    if (held.length === 0 || digest === undefined || digest === null) return held;
+    const local = localDateTime(now, digest.timezone);
+    const itsDay = local.time >= digest.at;
+    const due = itsDay ? local.date : dayBefore(local.date);
+    const waits = held.filter((h) => h.date === due);
+    if (waits.length === 0) return held;
+    const content = digestFor(r, record, drafted, input, due, now, snoozedFor);
+    if (content.waiting === 0 && !quiet.quiet) return held;
+    if (content.waiting > 0 && !itsDay) {
+      const own = personalSinks(r, record).filter((s) => s !== "os");
+      const sinks = own.filter((s) => waits.some((h) => h.sink === s));
+      emit(r, summaryCandidate(content), sinks, quiet, false);
+    }
+    return held.filter((h) => h.date !== due);
+  };
+
+  const overSummaries: HeldSummary[] = [];
+  const conditions: Array<Plan["conditions"][number]> = [
+    ...events.flatMap(({ stateKey, count }) =>
+      stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
+    ),
+    ...[...causes.keys()].map((key) => ({ key })),
+    ...unreadable.map((harness) => ({ key: unreadableKeyOf(harness) })),
+  ];
+  // A condition of a harness that could not be asked about it this time is as it was.
+  const holding = new Set(conditions.map(({ key }) => key));
+  for (const key of episodes.keys()) {
+    const condition = conditionOf(key);
+    if (condition === undefined || holding.has(key)) continue;
+    const { what, harness } = condition;
+    const stands =
+      what === RUNS_UNREADABLE
+        ? unread.has(harness)
+        : unasked.get(harness)?.some((kind) => kind === what) === true;
+    if (stands) conditions.push({ key });
+  }
 
   // ---- each person ----
   for (const r of input.recipients) {
@@ -497,6 +919,8 @@ export function planNotices(input: PlanInput): Plan {
       input.attention.map((a) => a.harness).filter((h) => r.may("h.read", h)),
     ).filter(without((itemRef) => r.seesPeople(itemRef)));
 
+    /** What each harness fails for beside the causes it is told of one by one. */
+    const rest = new Map<string, Drafted[]>();
     for (const d of openOf(drafted)) {
       const { item } = d;
       const harnesses = harnessesOfItem(item);
@@ -530,13 +954,32 @@ export function planNotices(input: PlanInput): Plan {
         reasons.push("decision");
       }
       const reason = reasons.sort((a, b) => (REASON_RANK[a] ?? 9) - (REASON_RANK[b] ?? 9))[0];
-      if (reason === undefined) continue;
-      const candidate = itemCandidate(d, reason);
+      if (reason === undefined) {
+        const standing = standingOf(item);
+        if (standing === "told") {
+          const candidatesOf = (kind: NotificationKind, heard: Heard) =>
+            causeCandidates(d, kind, heard);
+          tellCause(r, record, harnesses, kindsOf(item), candidatesOf, quiet);
+        } else if (standing === "more") {
+          for (const h of harnesses) {
+            if (more.get(h)?.has(idOfItem(item))) rest.set(h, [...(rest.get(h) ?? []), d]);
+          }
+        }
+        continue;
+      }
+      const candidate =
+        reason === "assigned"
+          ? assignedCandidate(d, (h) => r.may("h.read", h) && choiceFor(record, [h]) !== "off")
+          : itemCandidate(d, reason);
+      if (candidate === undefined) continue;
       const choice = choiceFor(record, harnesses);
       // A harness turned off is off for every reason; one kept for the summary still
       // tells what is always told.
       if (choice !== "off" && ALWAYS_TOLD.has(reason)) {
-        emit(r, candidate, ["in-app", ...personalSinks(r, record)], quiet, letUrgent);
+        // It stands for the cause's own notice, so it goes wherever that one would.
+        const own = choice === "all" ? ruleFor(r, record, harnesses, kindsOf(item)) : undefined;
+        const sinks = new Set([...alwaysSinks(home, r, record), ...(own?.sinks ?? [])]);
+        emit(r, candidate, [...sinks], quiet, letUrgent);
         continue;
       }
       if (choice !== "all") {
@@ -554,20 +997,18 @@ export function planNotices(input: PlanInput): Plan {
       }
       emit(r, candidate, rule.sinks, quiet, letUrgent && URGENT_REASONS.has(reason));
     }
+    for (const [harness, items] of rest) {
+      const kinds = kindsAmong(items);
+      tellCause(r, record, [harness], kinds, moreCandidates(harness, items), quiet);
+    }
+    for (const h of unreadable) {
+      if (!r.may("h.read", h)) continue;
+      tellCause(r, record, [h], FAILED_RUN_KINDS, unreadableCandidates(h), quiet);
+    }
 
     for (const e of events) {
       if (!r.may("h.read", e.harnessId)) continue;
-      const candidate: Candidate = {
-        reason: "signal",
-        key: e.key,
-        kind: e.kind,
-        harnesses: [e.harnessId],
-        ref: e.ref ?? e.harnessId,
-        groups: e.groups,
-        slug: slugOf([e.harnessId]),
-        ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
-        rule: e.kind,
-      };
+      const candidate = signalCandidate(e);
       if (choiceFor(record, [e.harnessId]) !== "all") {
         suppress(r.id, candidate, "harness-off");
         continue;
@@ -590,19 +1031,9 @@ export function planNotices(input: PlanInput): Plan {
       if (local.time >= digest.at) {
         const content = digestFor(r, record, drafted, input, local.date, now, snoozedFor);
         if (content.waiting > 0 || content.resolved > 0) {
-          const candidate: Candidate = {
-            reason: "digest",
-            key: local.date,
-            kind: "digest",
-            harnesses: [],
-            ref: local.date,
-            groups: [],
-            slug: null,
-            digest: content,
-          };
           emit(
             r,
-            candidate,
+            summaryCandidate(content),
             ["in-app", ...personalSinks(r, record).filter((s) => s !== "os")],
             quiet,
             false,
@@ -610,6 +1041,7 @@ export function planNotices(input: PlanInput): Plan {
         }
       }
     }
+    overSummaries.push(...tellHeldSummary(r, record, drafted, quiet));
   }
 
   // ---- Home's webhook ----
@@ -627,36 +1059,121 @@ export function planNotices(input: PlanInput): Plan {
   const webhookOn = (kind: NotificationKind) =>
     homeRule(kind)?.enabled === true && (homeRule(kind)?.sinks ?? []).includes("webhook");
   const homeMember = { id: HOME_MEMBER };
+  const homes = openOf(draftedOver(everyHarness).filter(without(() => false)));
   if (webhookOn("approval-parked")) {
-    const drafted = draftedOver(input.attention.map((a) => a.harness)).filter(without(() => false));
-    for (const d of openOf(drafted)) {
+    for (const d of homes) {
       if (d.item.band !== "decide") continue;
       const candidate = itemCandidate(d, "decision");
       if (homeMuted("approval-parked", candidate.groups)) continue;
       emit(homeMember, candidate, ["webhook"], homeQuiet, false);
     }
   }
+  /** The first of these kinds the webhook is told of for one of these harnesses at least. */
+  const webhookKind = (kinds: readonly NotificationKind[], harnesses: readonly string[]) =>
+    kinds.find((k) => webhookOn(k) && !harnesses.every((h) => homeMuted(k, groupsOf([h]))));
+  const homeRest = new Map<string, Drafted[]>();
+  for (const d of homes) {
+    const harnesses = harnessesOfItem(d.item);
+    const kinds = kindsOf(d.item);
+    if (kinds.length === 0) continue;
+    const standing = standingOf(d.item);
+    if (standing === "more") {
+      for (const h of harnesses) {
+        if (more.get(h)?.has(idOfItem(d.item))) homeRest.set(h, [...(homeRest.get(h) ?? []), d]);
+      }
+    }
+    const kind = webhookKind(kinds, harnesses);
+    if (standing !== "told" || kind === undefined) continue;
+    for (const candidate of causeCandidates(d, kind, (h) => !homeMuted(kind, groupsOf([h])))) {
+      emit(homeMember, candidate, ["webhook"], homeQuiet, false);
+    }
+  }
+  for (const [harness, items] of homeRest) {
+    const kind = webhookKind(kindsAmong(items), [harness]);
+    if (kind === undefined) continue;
+    for (const candidate of moreCandidates(harness, items)(kind)) {
+      emit(homeMember, candidate, ["webhook"], homeQuiet, false);
+    }
+  }
+  for (const harness of unreadable) {
+    const kind = webhookKind(FAILED_RUN_KINDS, [harness]);
+    if (kind === undefined) continue;
+    for (const candidate of unreadableCandidates(harness)(kind)) {
+      emit(homeMember, candidate, ["webhook"], homeQuiet, false);
+    }
+  }
   for (const e of events) {
     if (!webhookOn(e.kind) || homeMuted(e.kind, e.groups)) continue;
-    emit(
-      homeMember,
-      {
-        reason: "signal",
-        key: e.key,
-        kind: e.kind,
-        harnesses: [e.harnessId],
-        ref: e.ref ?? e.harnessId,
-        groups: e.groups,
-        slug: slugOf([e.harnessId]),
-        ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
-      },
-      ["webhook"],
-      homeQuiet,
-      false,
-    );
+    emit(homeMember, signalCandidate(e), ["webhook"], homeQuiet, false);
   }
 
-  return { notices, held, suppressed, stateKeys };
+  return {
+    notices,
+    held,
+    suppressed,
+    conditions,
+    causes: [...causes.values()],
+    unread: [...unread],
+    overSummaries,
+  };
+}
+
+/** The condition that a harness fails for more causes than it is told of one by one. */
+const moreKeyOf = (harness: string): string => `more-causes:${harness}`;
+/** The condition that a harness's run ledger has stayed unreadable. */
+const unreadableKeyOf = (harness: string): string => `${RUNS_UNREADABLE}:${harness}`;
+
+/**
+ * The causes that open items stand for, by the item's id, with the harnesses that fail for
+ * each; and by harness, what is left once {@link CAUSES_PER_HARNESS} are taken: those it is
+ * told of already, then those with its newest failures. What is left is one more cause, under
+ * {@link moreKeyOf}, so it is told again as any other is.
+ */
+function openCausesOf(
+  drafted: readonly Drafted[],
+  failed: FailedRuns,
+  episodes: Remembered["episodes"],
+): {
+  readonly causes: Map<string, OpenCause>;
+  readonly more: ReadonlyMap<string, ReadonlySet<string>>;
+} {
+  type Failing = OpenCause["harnesses"][number];
+  type Found = Failing & { readonly key: string; readonly kind: string };
+  const byHarness = new Map<string, Found[]>();
+  for (const { item } of drafted) {
+    if (!OPEN_STATES.has(item.state)) continue;
+    for (const harness of harnessesOfItem(item)) {
+      const runs = failed.open(item, harness);
+      if (runs === undefined) continue;
+      const found = byHarness.get(harness) ?? [];
+      found.push({ ...runs, harness, key: idOfItem(item), kind: item.cause?.kind ?? "" });
+      byHarness.set(harness, found);
+    }
+  }
+  const causes = new Map<string, OpenCause & { readonly harnesses: Failing[] }>();
+  const more = new Map<string, Set<string>>();
+  for (const [harness, found] of byHarness) {
+    const told = new Set(
+      found.map(({ key }) => key).filter((k) => episodes.get(k)?.harnesses?.get(harness)?.open),
+    );
+    found.sort(
+      (a, b) =>
+        Number(told.has(b.key)) - Number(told.has(a.key)) ||
+        b.latest - a.latest ||
+        (a.key < b.key ? -1 : 1),
+    );
+    for (const { key, kind, ...runs } of found.slice(0, CAUSES_PER_HARNESS)) {
+      const cause = causes.get(key) ?? { key, kind, harnesses: [] };
+      cause.harnesses.push(runs);
+      causes.set(key, cause);
+    }
+    const left = found.slice(CAUSES_PER_HARNESS);
+    if (left.length === 0) continue;
+    more.set(harness, new Set(left.map(({ key }) => key)));
+    const key = moreKeyOf(harness);
+    causes.set(key, { key, kind: "more", harnesses: [{ ...together(left), harness }] });
+  }
+  return { causes, more };
 }
 
 /**

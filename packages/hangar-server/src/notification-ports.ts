@@ -37,6 +37,7 @@ import type { HarnessAttention } from "@crewhaus/attention";
 import {
   type DeliveryLine,
   type DigestContent,
+  FAILED_RUN_KINDS,
   HOME_MEMBER,
   type HarnessSignal,
   type HomeNotifications,
@@ -51,6 +52,7 @@ import {
   OWNER_MEMBER,
   type PlanHarness,
   type PlanRecipient,
+  RUNS_UNREADABLE,
   STOP_WAIT_MS,
   type SendOutcome,
   type TickInput,
@@ -393,7 +395,7 @@ export type HomeNotificationsService = {
   mineProblem(person: NotifiedPerson, raw: unknown): string | undefined;
   /**
    * Write a person's own preferences: the fields given replace, `null` clears. An
-   * `emailCode` confirms their address; a wrong one is refused, and counted.
+   * `emailCode` confirms their address; a wrong one refuses the whole write, and is counted.
    */
   writeMine(
     person: NotifiedPerson,
@@ -437,6 +439,11 @@ export type HomeNotificationsService = {
    */
   stopSending(): Promise<void>;
 };
+
+/** Whether Home holds a webhook URL, one it does not use included. Pure. */
+export function holdsWebhook(current: HomeNotifications): boolean {
+  return current.webhookUrl !== null || current.webhookProblem !== undefined;
+}
 
 const ALWAYS_SHOWN = new Set(["assigned", "escalated", "urgent", "digest", "test"]);
 
@@ -822,20 +829,26 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
             available: false,
             reason: "this manager was built with no webhook sink",
           }
-        : current.webhookUrl === null
-          ? { sink: "webhook", available: false, reason: "no webhook URL is configured" }
-          : signing.state === "unreadable"
-            ? { sink: "webhook", available: false, reason: signing.reason }
-            : {
-                sink: "webhook",
-                available: true,
-                reason: null,
-                ...(signing.state === "set"
-                  ? {}
-                  : {
-                      note: "unsigned: set a signing secret so a receiver can check each request",
-                    }),
-              };
+        : current.webhookProblem !== undefined
+          ? {
+              sink: "webhook",
+              available: false,
+              reason: `Home does not use the webhook URL it has stored. ${current.webhookProblem}`,
+            }
+          : current.webhookUrl === null
+            ? { sink: "webhook", available: false, reason: "no webhook URL is configured" }
+            : signing.state === "unreadable"
+              ? { sink: "webhook", available: false, reason: signing.reason }
+              : {
+                  sink: "webhook",
+                  available: true,
+                  reason: null,
+                  ...(signing.state === "set"
+                    ? {}
+                    : {
+                        note: "unsigned: set a signing secret so a receiver can check each request",
+                      }),
+                };
     const email: SinkRow =
       deps.senders.email === undefined
         ? { sink: "email", available: false, reason: "this manager was built with no mail sender" }
@@ -891,7 +904,13 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
       kind: legacyKindOf(line.reason, line.kind),
       harnessId: harnesses[0] ?? "",
       specName: slug ?? "",
-      label: noticeLabel({ reason: line.reason, kind: line.kind, slug, member: line.member }),
+      label: noticeLabel({
+        reason: line.reason,
+        kind: line.kind,
+        slug,
+        ref: line.ref,
+        member: line.member,
+      }),
       ref: line.ref,
       sinks,
       at: line.at,
@@ -914,17 +933,25 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     if (choices.length > 0 && choices.every((c) => c === "off")) return false;
     if (ALWAYS_SHOWN.has(line.reason)) return true;
     if (choices.length > 0 && !choices.includes("all")) return false;
-    const kind = line.reason === "decision" ? "approval-parked" : line.kind;
-    if (!isNotificationKind(kind)) return true;
-    const rule = current.rules.find((r) => r.kind === kind);
-    const enabled = record?.rules?.find((r) => r.kind === kind)?.enabled ?? rule?.enabled ?? false;
-    if (!enabled) return false;
-    const muted = new Set([
-      ...current.mutedGroups,
-      ...(rule?.mutedGroups ?? []),
-      ...(record?.mutedGroups ?? []),
-    ]);
-    return !groupsOf(harnesses).some((g) => muted.has(g));
+    const under = (kind: string): boolean => {
+      if (!isNotificationKind(kind)) return true;
+      const rule = current.rules.find((r) => r.kind === kind);
+      const own = record?.rules?.find((r) => r.kind === kind)?.enabled;
+      if (!(own ?? rule?.enabled ?? false)) return false;
+      const muted = new Set([
+        ...current.mutedGroups,
+        ...(rule?.mutedGroups ?? []),
+        ...(record?.mutedGroups ?? []),
+      ]);
+      const mutedIn = (ids: readonly string[]) => groupsOf(ids).some((g) => muted.has(g));
+      // As it was planned: a condition of several harnesses goes unless each of them is muted.
+      return line.reason === "signal" && harnesses.length > 0
+        ? !harnesses.every((h) => mutedIn([h]))
+        : !mutedIn(harnesses);
+    };
+    // That a harness's run records cannot be read goes under any rule for failed runs.
+    if (line.kind === RUNS_UNREADABLE) return FAILED_RUN_KINDS.some(under);
+    return under(line.reason === "decision" ? "approval-parked" : line.kind);
   };
 
   const inApp = (person: NotifiedPerson, reader: NoticeReader): ShownList => {
@@ -1023,13 +1050,16 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     if (!keptFor(person)) return { ok: false, reason: NOT_A_PERSON, status: 403 };
     const now = deps.now();
     const { emailCode, ...fields } = raw;
-    let next = patchedRecord(recordOf(person), fields as Parameters<typeof patchedRecord>[1], now);
+    const stored = recordOf(person);
+    let next = patchedRecord(stored, fields as Parameters<typeof patchedRecord>[1], now);
     if (typeof emailCode === "string") {
       const confirmed = confirmEmail(next, person.member, emailCode, now);
       if (!confirmed.ok) {
-        // A wrong code is counted, so guessing ends; the rest of the write is not kept.
-        if (confirmed.record !== undefined) {
-          writeMemberRecord(deps.hangarRoot, person.member, confirmed.record);
+        // A wrong code is counted on the record as it is stored, so guessing ends; nothing of
+        // this write is kept beside the count.
+        const counted = confirmed.record?.emailCheck;
+        if (stored !== undefined && counted !== undefined) {
+          writeMemberRecord(deps.hangarRoot, person.member, { ...stored, emailCheck: counted });
         }
         return { ok: false, reason: confirmed.reason, status: 400 };
       }

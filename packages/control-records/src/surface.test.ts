@@ -207,6 +207,7 @@ describe("what the package exports", () => {
         "eventIdOf",
         "lineDigestOf",
         "sourcePathOf",
+        "sourcesBehind",
         "positionsAtEndChecked",
         "settleUnstartedRun",
         "assertRunnable",

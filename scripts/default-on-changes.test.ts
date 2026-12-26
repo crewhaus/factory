@@ -8973,3 +8973,196 @@ describe("the release notes name what a webhook notice about an overdue dream po
     expect(bullet).toContain("`ref` on an overdue dream's notice is the harness id");
   });
 });
+
+describe("the release notes say failed runs with one cause are one notice", () => {
+  test("two runs of one group are one webhook notice whose ref is their item, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, planNotices } = await import(
+      "../packages/attention/src/notifications/index"
+    );
+    const harness = "hrn_00000000000000a1";
+    const now = Date.parse("2026-11-10T12:00:00.000Z");
+    const at = (minutes: number): string => new Date(now - minutes * 60_000).toISOString();
+    const runs = [5, 9].map((minutes, i) => ({
+      id: `run_${String(i).padStart(26, "0")}`,
+      at: at(minutes),
+      harness,
+      failureClass: "auth",
+      execution: `run_${String(i).padStart(16, "0")}`,
+    }));
+    const input = {
+      now,
+      home: {
+        rules: DEFAULT_RULES.map((rule) =>
+          rule.kind === "exit-30" ? { ...rule, enabled: true, sinks: ["webhook"] } : rule,
+        ),
+        quietHours: DEFAULT_QUIET_HOURS,
+        mutedGroups: [],
+        webhookUrl: "https://hooks.example.test/home",
+      },
+      recipients: [],
+      records: new Map(),
+      harnesses: [{ id: harness, slug: "notes", groups: [] }],
+      attention: [
+        {
+          harness,
+          items: [],
+          groups: [
+            {
+              kind: "credential",
+              cause: {
+                id: `credential:anthropic:ANTHROPIC_API_KEY@${harness}`,
+                kind: "credential",
+                label: "anthropic ANTHROPIC_API_KEY",
+              },
+              params: { provider: "anthropic", envName: "ANTHROPIC_API_KEY" },
+              titleTemplate: "credential.failing",
+              runs,
+            },
+          ],
+          decisions: [],
+          freshness: { asOf: at(0), mode: "projection" },
+          overlays: {},
+        },
+      ],
+      signals: [
+        {
+          harnessId: harness,
+          specName: "notes",
+          groups: [],
+          procState: null,
+          evalHealthy: null,
+          openIncidents: 0,
+          overdueDreams: [],
+          recentExits: runs.map((run) => ({
+            runId: run.execution,
+            exitCode: 30,
+            endedAt: run.at,
+          })),
+          budgetUsedRatio: null,
+          credentialProbeFailed: false,
+        },
+      ],
+      reach: { os: false, webhook: true, email: false, slack: false },
+    } satisfies Parameters<typeof planNotices>[0];
+    // The same with no exit recorded by a supervisor of Home's: a run started in a terminal.
+    for (const signals of [input.signals, []]) {
+      const plan = planNotices({ ...input, signals });
+      expect(plan.notices.map((n) => [n.sink, n.kind, n.harness])).toEqual([
+        ["webhook", "exit-30", harness],
+      ]);
+      expect(plan.notices[0]?.ref).toMatch(/^att_[0-9a-z]{26}$/);
+    }
+    // With its run ledger unread for ten minutes, one notice says that and names no run.
+    const unread = planNotices({
+      ...input,
+      attention: input.attention.map((a) => ({ ...a, groups: [], runsBehind: true as const })),
+      remembered: {
+        episodes: new Map(),
+        heldSummaries: new Map(),
+        unreadSince: new Map([[harness, now - 10 * 60_000]]),
+      },
+    });
+    expect(unread.notices.map((n) => [n.sink, n.kind, n.ref])).toEqual([
+      ["webhook", "runs-unreadable", harness],
+    ]);
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Failed runs with one cause are one notice"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "one provider credential, its funding or a budget",
+      "they share one notice",
+      "its `ref` is the id of their item in Needs you (`att_…`)",
+      "also one started in a terminal and a failed turn of a daemon that keeps running",
+      "When another harness starts to fail for the same cause, that is another notice",
+      "after ten minutes one notice of the kind `runs-unreadable` says so",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("the release notes say incident and budget notices go when the number rises", () => {
+  test("3, 2, 3 open incidents, and tenths of a budget, are the first and the last, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, createTickState, runNotificationsTick } =
+      await import("../packages/attention/src/notifications/index");
+    const harness = "hrn_00000000000000a1";
+    const now = Date.parse("2026-11-10T12:00:00.000Z");
+    for (const [kind, of] of [
+      ["incident-opened", (n: number) => ({ openIncidents: n })],
+      ["budget-80", (n: number) => ({ budgetUsedRatio: 0.6 + n / 10 })],
+    ] as const) {
+      const hangarRoot = mkdtempSync(join(tmpdir(), "default-on-rises-"));
+      try {
+        const posted: number[] = [];
+        const state = createTickState();
+        for (const [tick, count] of [3, 2, 3].entries()) {
+          const input = {
+            home: {
+              rules: DEFAULT_RULES.map((rule) =>
+                rule.kind === kind ? { ...rule, enabled: true, sinks: ["webhook" as const] } : rule,
+              ),
+              quietHours: DEFAULT_QUIET_HOURS,
+              mutedGroups: [],
+              webhookUrl: "https://hooks.example.test/home",
+            },
+            recipients: [],
+            records: new Map(),
+            harnesses: [{ id: harness, slug: "notes", groups: [] }],
+            attention: [],
+            signals: [
+              {
+                harnessId: harness,
+                specName: "notes",
+                groups: [],
+                procState: null,
+                evalHealthy: null,
+                openIncidents: 0,
+                overdueDreams: [],
+                recentExits: [],
+                budgetUsedRatio: null,
+                credentialProbeFailed: false,
+                ...of(count),
+              },
+            ],
+            reach: { os: false, webhook: true, email: false, slack: false },
+            link: "https://home.example.test/",
+            webhook: { url: "https://hooks.example.test/home" },
+          };
+          const at = now + tick * 60_000;
+          await runNotificationsTick(
+            {
+              hangarRoot,
+              gather: async () => input,
+              refresh: async () => ({ ...input, now: at }),
+              senders: {
+                webhook: async () => {
+                  posted.push(tick);
+                  return { ok: true };
+                },
+              },
+            },
+            state,
+            at,
+          );
+        }
+        expect([kind, posted]).toEqual([kind, [0, 2]]);
+      } finally {
+        rmSync(hangarRoot, { recursive: true, force: true });
+      }
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Incident and budget notices go when the number rises"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "open incidents and the tenth of a budget that is spent are told when they rise",
+      "a fall sends nothing",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});

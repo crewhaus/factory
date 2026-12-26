@@ -779,8 +779,7 @@ describe("handlers that escalate by what is asked", () => {
     expect(
       probesIn((await call(h, memberB.headers, "GET", "/api/notifications")).body, both),
     ).toEqual([]);
-    // Each person's list is their own now, so B's member's clear leaves the owner's whole:
-    // both entries stay, where a shared queue once kept only what B's member could not read.
+    // Each person's list is their own: clearing B's member's list leaves the owner's entries.
     expect(probesIn((await call(h, h.owner, "GET", "/api/notifications")).body, both)).toEqual(
       both,
     );

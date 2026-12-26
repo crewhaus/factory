@@ -31,6 +31,7 @@ import {
   attentionProjection,
   authoritySnapshotRecord,
   authoritySnapshotRel,
+  folderReadable,
   gatherAuthority,
   harnessAttention,
   metricsOf,
@@ -84,7 +85,7 @@ function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
   const records = mergeRecordsOf(dir);
   return {
     envVars: (d) => HOME_FACTS.envVars(d),
-    envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
+    envNameFile: (d, name) => HOME_FACTS.envNameFile(d, name),
     authoritySnapshot: (d) => (d === dir ? readAuthoritySnapshot(hangarRoot, hrn) : undefined),
     // What it knows that disagrees, which the `knowledge-conflicts` sweep keeps the same way.
     knowledgeConflicts: (d) => (d === dir ? readConflictSnapshot(hangarRoot, hrn) : undefined),
@@ -107,6 +108,8 @@ export function harnessAttentionOf(
   viewer?: string,
 ): HarnessAttention {
   const read = readModel(hangarRoot, entry.id, dir, ATTENTION_PROJECTION, now);
+  const shut = !folderReadable(dir);
+  const stale = read.stale || shut;
   const advisor = readAdvisorSnapshot(hangarRoot, entry.id);
   return harnessAttention(
     read.state,
@@ -115,7 +118,8 @@ export function harnessAttentionOf(
       dir,
       now,
       content,
-      freshness: { asOf: iso(now), mode: read.freshness, ...(read.stale ? { stale: true } : {}) },
+      freshness: { asOf: iso(now), mode: read.freshness, ...(stale ? { stale: true } : {}) },
+      runsBehind: shut || read.behind?.includes("runs") === true,
       ...(viewer !== undefined ? { viewer } : {}),
     },
     { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },

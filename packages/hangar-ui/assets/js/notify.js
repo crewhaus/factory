@@ -17,6 +17,10 @@
  * GET does) is folded back in through {@link NotificationPoll.accept}. Each poll is a
  * fleet-wide read on the server, so screens share one.
  *
+ * An accepted payload is newer than any read that started before it: the answer of such a
+ * read is dropped, so what a person just saved or cleared is never replaced by the state
+ * from before it. What Home delivered meanwhile comes with the next read.
+ *
  * The factory is exported, with its loader and its timer injectable, so the
  * loop can be driven to completion in a unit test with no browser and no
  * clock.
@@ -86,8 +90,11 @@ function newerThan(delivered, shown) {
  *   - `current()`   — the state a view should render, awaiting the poll in
  *                     flight or reusing the snapshot before it will start
  *                     one;
- *   - `refresh()`   — force one read now, coalesced;
- *   - `accept(payload)` — fold in a payload a mutating route returned.
+ *   - `refresh()`   — one read that starts after the last accepted payload,
+ *                     coalesced; resolves to the snapshot when a payload was
+ *                     accepted before it was answered, `null` when it failed;
+ *   - `accept(payload)` — fold in a payload a mutating route returned; a read
+ *                     already on its way no longer changes anything.
  */
 export function createNotificationPoll(options = {}) {
   const load = typeof options.load === "function" ? options.load : () => api.notifications();
@@ -104,9 +111,15 @@ export function createNotificationPoll(options = {}) {
   let snapshot = null;
   /** The newest delivery `at` handed to listeners: each delivery is announced once. */
   let shownUpTo = readShownUpTo(storage);
+  /** The newest read on its way, with how many payloads were accepted when it started. */
   let inFlight = null;
+  let accepted = 0;
   let timer = null;
   let running = false;
+
+  /** The read on its way, unless a payload was accepted since it started. */
+  const fresh = () =>
+    inFlight !== null && inFlight.accepted === accepted ? inFlight.request : null;
 
   const emit = (payload, delivered) => {
     for (const listener of [...listeners]) {
@@ -123,28 +136,35 @@ export function createNotificationPoll(options = {}) {
   const fold = (payload) => {
     if (payload === null || typeof payload !== "object") return null;
     snapshot = payload;
-    const fresh = newerThan(deliveredOf(payload), shownUpTo);
-    const newest = fresh[fresh.length - 1];
+    const unseen = newerThan(deliveredOf(payload), shownUpTo);
+    const newest = unseen[unseen.length - 1];
     if (newest !== undefined) {
       shownUpTo = newest.at;
       writeShownUpTo(storage, newest.at);
     }
-    emit(payload, fresh);
+    emit(payload, unseen);
     return payload;
   };
 
   const poll = () => {
     // Coalesce: two callers asking at once share one GET, the fleet-wide read.
-    if (inFlight !== null) return inFlight;
-    const request = Promise.resolve()
+    const underway = fresh();
+    if (underway !== null) return underway;
+    const read = { accepted, request: null };
+    read.request = Promise.resolve()
       .then(load)
-      .then(fold, () => null) // a failed poll is not a reason to stop polling
+      // A failed poll is not a reason to stop polling.
+      .then(
+        (payload) => (read.accepted === accepted ? fold(payload) : snapshot),
+        () => null,
+      )
       .then((result) => {
-        inFlight = null;
+        // An older read that ends leaves the newer one's place alone.
+        if (inFlight === read) inFlight = null;
         return result;
       });
-    inFlight = request;
-    return request;
+    inFlight = read;
+    return read.request;
   };
 
   const tick = () => {
@@ -173,12 +193,16 @@ export function createNotificationPoll(options = {}) {
     },
     snapshot: () => snapshot,
     current() {
-      if (inFlight !== null) return inFlight;
+      const underway = fresh();
+      if (underway !== null) return underway;
       if (snapshot !== null) return Promise.resolve(snapshot);
       return poll();
     },
     refresh: () => poll(),
-    accept: (payload) => fold(payload),
+    accept(payload) {
+      if (payload !== null && typeof payload === "object") accepted += 1;
+      return fold(payload);
+    },
   };
 }
 

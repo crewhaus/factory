@@ -52,8 +52,13 @@ export type NotificationSettings = {
   readonly quietHours: QuietHours;
   /** Groups muted across every rule (per-rule muting lives on the rule). */
   readonly mutedGroups: readonly string[];
-  /** Webhook sink target, or null. Validated on write. */
+  /** Webhook sink target, or null. Checked on write, and again when the file is read. */
   readonly webhookUrl: string | null;
+  /**
+   * Why the URL the file holds is not used, as a sentence that never quotes it; absent when
+   * there is none, or it is used. The file keeps that URL until a write names `webhookUrl`.
+   */
+  readonly webhookProblem?: string;
   /** Home's mail server, without its password (a secret, kept apart), or null. */
   readonly smtp: SmtpSettings | null;
 };
@@ -112,37 +117,33 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
- * Validate a webhook target. Refuses anything that is not http(s), and
- * refuses userinfo (`https://user:token@host/…`) outright: a credential in
- * a URL would be echoed back by the settings route, written to the settings
- * file in the clear, and logged by whatever receives the hook. Naming the
- * refusal is more useful than masking it after the fact. A host that is this
- * computer or its network (`localhost`, a loopback, private or link-local
- * address) is refused too; a name that resolves to one is refused when the
- * request is made.
+ * Validate a webhook target, with why it is refused as a sentence that never quotes it.
+ * Refuses anything that is not http(s), and userinfo (`https://user:token@host/…`) outright:
+ * a credential in a URL would be echoed back by the settings route, written to the settings
+ * file in the clear, and logged by whatever receives the hook. A host that is this computer
+ * or its network (`localhost`, a loopback, private or link-local address) is refused too; a
+ * name that resolves to one is refused when the request is made.
  */
 export function normalizeWebhookUrl(value: unknown): { url: string | null; error?: string } {
   if (value === null || value === undefined || value === "") return { url: null };
-  if (typeof value !== "string") return { url: null, error: "webhookUrl must be a string or null" };
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return { url: null, error: "webhookUrl is not a valid URL" };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { url: null, error: "webhookUrl must be http: or https:" };
-  }
-  if (parsed.username !== "" || parsed.password !== "") {
-    return {
-      url: null,
-      error:
-        "webhookUrl must not embed credentials — put the secret in a header-bearing proxy or a signed path, not in the URL",
-    };
-  }
-  const problem = webhookUrlProblem(parsed.toString());
+  if (typeof value !== "string") return { url: null, error: "The webhook URL must be text." };
+  const problem = webhookUrlProblem(value);
   if (problem !== undefined) return { url: null, error: problem };
-  return { url: parsed.toString() };
+  return { url: new URL(value).toString() };
+}
+
+/**
+ * Why a write to Home's notification block would be refused, as a sentence, or `undefined`:
+ * for a caller that has more to write and must know before any of it.
+ */
+export function notificationsProblem(n: SettingsPatch["notifications"]): string | undefined {
+  if (n === undefined) return undefined;
+  if (Object.hasOwn(n, "webhookUrl")) {
+    const { error } = normalizeWebhookUrl(n.webhookUrl);
+    if (error !== undefined) return error;
+  }
+  const smtp = Object.hasOwn(n, "smtp") ? smtpSettingsOf(n.smtp ?? null) : null;
+  return smtp !== null && "problem" in smtp ? smtp.problem : undefined;
 }
 
 /** Home's mail server as stored: checked, or `null` when absent or not well formed. */
@@ -165,6 +166,7 @@ function coerce(raw: unknown): HangarSettings {
     ? notifications["mutedGroups"].filter((g): g is string => typeof g === "string")
     : [];
   const completedAt = onboarding["completedAt"];
+  const webhook = normalizeWebhookUrl(notifications["webhookUrl"]);
   return {
     version: SETTINGS_VERSION,
     readOnly: raw["readOnly"] === true,
@@ -172,7 +174,8 @@ function coerce(raw: unknown): HangarSettings {
       rules: normalizeRules(notifications["rules"]),
       quietHours: normalizeQuietHours(notifications["quietHours"]),
       mutedGroups,
-      webhookUrl: normalizeWebhookUrl(notifications["webhookUrl"]).url,
+      webhookUrl: webhook.url,
+      ...(webhook.error !== undefined ? { webhookProblem: webhook.error } : {}),
       smtp: storedSmtp(notifications["smtp"]),
     },
     onboarding: { completedAt: typeof completedAt === "string" ? completedAt : null },
@@ -185,6 +188,11 @@ function coerce(raw: unknown): HangarSettings {
  * reported through `onWarn` and replaced by the defaults IN MEMORY — never
  * deleted, because a file this manager cannot parse may still be one the
  * operator can fix by hand.
+ *
+ * A webhook URL the file holds that {@link normalizeWebhookUrl} does not accept
+ * is kept here, apart from the settings: `get()` answers `webhookUrl: null` and
+ * why, never the URL itself, and every write puts it back into the file as it
+ * was, until a write names `webhookUrl` (null included).
  */
 export function openSettingsStore(
   hangarRoot: string,
@@ -193,6 +201,8 @@ export function openSettingsStore(
   const path = join(hangarRoot, SETTINGS_FILENAME);
   const onWarn = opts.onWarn ?? (() => {});
   let cached: HangarSettings | undefined;
+  /** The file's webhook URL while it is not used, as the file holds it. Answered to no one. */
+  let unused: { readonly webhookUrl: unknown } | undefined;
 
   const read = (): HangarSettings => {
     if (cached !== undefined) return cached;
@@ -201,7 +211,13 @@ export function openSettingsStore(
       return cached;
     }
     try {
-      cached = coerce(JSON.parse(readFileSync(path, "utf8")));
+      const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+      cached = coerce(raw);
+      const problem = cached.notifications.webhookProblem;
+      if (problem !== undefined && isRecord(raw) && isRecord(raw["notifications"])) {
+        unused = { webhookUrl: raw["notifications"]["webhookUrl"] };
+        onWarn(`hangar-server: the webhook URL in ${path} is kept but not used: ${problem}`);
+      }
     } catch (err) {
       onWarn(
         `hangar-server: ${path} is unreadable (${err instanceof Error ? err.message : String(err)}) — using defaults; the file is left in place`,
@@ -209,6 +225,12 @@ export function openSettingsStore(
       cached = DEFAULT_SETTINGS;
     }
     return cached;
+  };
+
+  /** The settings as the file holds them: a URL that is not used, never why. */
+  const filed = (next: HangarSettings): Record<string, unknown> => {
+    const { webhookProblem: _why, ...notifications } = next.notifications;
+    return { ...next, notifications: { ...notifications, ...unused } };
   };
 
   const write = (next: HangarSettings): HangarSettings => {
@@ -219,7 +241,7 @@ export function openSettingsStore(
       // as it is NOW and written back untouched, whatever this process read at boot.
       writeFileSync(
         path,
-        `${JSON.stringify({ ...next, ...ownerBlocksOf(path) }, null, 2)}\n`,
+        `${JSON.stringify({ ...filed(next), ...ownerBlocksOf(path) }, null, 2)}\n`,
         "utf8",
       );
     } catch (err) {
@@ -236,11 +258,13 @@ export function openSettingsStore(
     update: (patch) => {
       const current = read();
       const n = patch.notifications;
+      const problem = notificationsProblem(n);
+      if (problem !== undefined) throw new Error(problem);
       const webhook =
         n !== undefined && "webhookUrl" in n ? normalizeWebhookUrl(n.webhookUrl) : undefined;
-      if (webhook?.error !== undefined) throw new Error(webhook.error);
-      const smtp = n !== undefined && "smtp" in n ? smtpSettingsOf(n.smtp ?? null) : undefined;
-      if (smtp !== undefined && smtp !== null && "problem" in smtp) throw new Error(smtp.problem);
+      const smtp = n !== undefined && "smtp" in n ? storedSmtp(n.smtp) : undefined;
+      // Named and accepted: what the file held is replaced, so there is nothing left to keep.
+      if (webhook !== undefined) unused = undefined;
       const next: HangarSettings = {
         version: SETTINGS_VERSION,
         readOnly: patch.readOnly === undefined ? current.readOnly : patch.readOnly === true,
@@ -257,6 +281,9 @@ export function openSettingsStore(
                 ? n.mutedGroups.filter((g): g is string => typeof g === "string")
                 : [],
           webhookUrl: webhook === undefined ? current.notifications.webhookUrl : webhook.url,
+          ...(webhook === undefined && current.notifications.webhookProblem !== undefined
+            ? { webhookProblem: current.notifications.webhookProblem }
+            : {}),
           smtp: smtp === undefined ? current.notifications.smtp : smtp,
         },
         onboarding: {
