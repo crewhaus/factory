@@ -27,6 +27,7 @@ import {
   SESSION_ID_RE,
 } from "@crewhaus/control-contract";
 import {
+  APPROVALS_CLAIMS_DIR,
   DEFAULT_APPROVALS_FILENAME,
   DEFAULT_TTL_DAYS,
   type PendingApproval,
@@ -157,8 +158,12 @@ export function closedApprovalFact(fact: ApprovalFact): ApprovalFact | undefined
   return isApprovalRecord(record) ? approvalFactOf(record) : undefined;
 }
 
+/** The kinds of claim that settle a request or put it off, each a folder of its own. */
+const CLAIM_KINDS = ["decision", "supersede", "consume", "fallback"] as const;
+
 /**
- * The approvals section, re-read only when the session root or its file changed. Answers
+ * The approvals section, re-read only when the session root, its file or a claim changed: a
+ * claim settles a request from then on, whether or not its line is in the file. Answers
  * `prev` itself when nothing did.
  */
 export function readApprovalsSection(
@@ -173,7 +178,11 @@ export function readApprovalsSection(
     return { stamp: "unreachable", facts: [], unreachable: true };
   }
   const relocated = root !== join(dir, ".crewhaus", "sessions");
-  const stamp = `${digestPrefix(root, 16)}|${reader.stamp(root, DEFAULT_APPROVALS_FILENAME)}`;
+  const stamp = [
+    digestPrefix(root, 16),
+    reader.stamp(root, DEFAULT_APPROVALS_FILENAME),
+    ...CLAIM_KINDS.map((kind) => reader.stamp(root, join(APPROVALS_CLAIMS_DIR, kind))),
+  ].join("|");
   if (prev !== undefined && prev.stamp === stamp) return prev;
   const read = reader.tail(root, DEFAULT_APPROVALS_FILENAME, READ_CAPS);
   const base = { stamp, ...(relocated ? { relocated: true as const } : {}) };

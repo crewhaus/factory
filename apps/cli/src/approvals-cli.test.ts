@@ -314,6 +314,7 @@ describe("crewhaus approvals (CLI)", () => {
     const again = await runCli(["approvals", "supersede", ID, "--reason", "other"]);
     expect(again.exitCode).toBe(55);
     expect(again.stderr).toContain("cannot be replaced");
+    // Six starts of the CLI, one after another.
   }, 90_000);
 
   test("a request withdrawn by its run's cancel: grant and supersede refuse it, and name no verb", async () => {

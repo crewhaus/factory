@@ -563,6 +563,8 @@ export function workCommands(ports: WorkSourcePorts = {}) {
             const done = await plan.effect(receipt, check);
             if (done.settle.state === "succeeded") {
               effects.push({ kind: "run", ref: runRefOf(head.harness, run), status: "done" });
+              const { problem } = done.value;
+              if (problem !== undefined) warnings.push(`run ${run} was cancelled: ${problem}`);
             } else {
               warnings.push(
                 `run ${run} was not cancelled${done.value.problem !== undefined ? `: ${done.value.problem}` : ""}`,

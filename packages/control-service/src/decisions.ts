@@ -1050,11 +1050,16 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       const { who } = on;
       const root = rootOf(request.harnessDir, request.rootDir);
       if (root === undefined) return { outcome: "not-found", record: null, reason: UNREACHABLE };
-      await applyDueBeforeAct(
-        request.ref,
-        { harnessDir: request.harnessDir, rootDir: root },
-        deps.now(),
-      );
+      try {
+        await applyDueBeforeAct(
+          request.ref,
+          { harnessDir: request.harnessDir, rootDir: root },
+          deps.now(),
+        );
+      } catch {
+        // A fallback that can't be applied keeps nobody from ending its request: the store
+        // refuses by itself what can't be ended.
+      }
       const store = storeFor(root);
       const answer = await store.supersede(
         request.ref,
