@@ -28,11 +28,19 @@ import {
   ruleOn,
 } from "../__test__/notify";
 import { CAUSES_PER_HARNESS } from "./failed-runs";
-import { DEFAULT_RULES, type HarnessSignal, KIND_LABELS } from "./legacy";
+import {
+  DEFAULT_RULES,
+  FAILED_RUN_KINDS,
+  type HarnessSignal,
+  KIND_LABELS,
+  RUNS_UNREADABLE,
+} from "./legacy";
 import {
   type HeldSummary,
   type PlanInput,
   type PlanRecipient,
+  RUNS_UNREAD_TOLD_MS,
+  type Remembered,
   digestPreview,
   noticeLabel,
   planNotices,
@@ -831,7 +839,7 @@ describe("failed runs that share a cause", () => {
       input.attention.map((a) => ({
         ...a,
         groups: [],
-        freshness: { ...a.freshness, stale: true },
+        runsBehind: true as const,
       })),
     ]) {
       const unread = planNotices({ ...input, attention });
@@ -1037,9 +1045,7 @@ describe("failed runs that share a cause", () => {
         for (const part of [
           attention.filter((a) => a.harness !== marked),
           attention.map((a) =>
-            a.harness === marked
-              ? { ...a, groups: [], freshness: { ...a.freshness, stale: true } }
-              : a,
+            a.harness === marked ? { ...a, groups: [], runsBehind: true as const } : a,
           ),
         ]) {
           const q = planNotices({ ...input, attention: part, home: rules });
@@ -1048,6 +1054,69 @@ describe("failed runs that share a cause", () => {
         }
       }
     }
+  });
+
+  test("two causes that stand for what was told under one key are one notice", () => {
+    const [dir] = sharing(1) as [string];
+    for (const n of [5, 4]) {
+      const deployment = mintId("dep", { now: NOW - n * HOUR });
+      fail(dir, "crewhaus_budget", NOW - n * MIN, { deployment });
+    }
+    const causes = itemsOf([dir], NOW).filter((i) => i.source.kind === "runs");
+    expect(causes).toHaveLength(2);
+    const over = { home: ruled(["exit-33"]), reach: ALL_REACH };
+    const told = { open: true, rise: 1, key: `told-as|${"0".repeat(16)}|1`, at: NOW - 4 * MIN };
+    const episode = (n: number) => ({
+      id: String(n).padStart(16, "0"),
+      rise: 1,
+      harnesses: new Map([[H[0], told]]),
+    });
+    const remembered: Remembered = {
+      episodes: new Map(causes.map((item, n) => [idOf(item), episode(n)])),
+      heldSummaries: new Map(),
+    };
+    expect(rows(plan([dir], NOW, [owner], over), PRN.owner)).toHaveLength(2);
+    const p = plan([dir], NOW, [owner], { ...over, remembered });
+    expect([rows(p, PRN.owner).length, rows(p, "home").length]).toEqual([1, 1]);
+    expect(p.notices.every((n) => n.key === told.key)).toBe(true);
+  });
+
+  test("that a run ledger stays unreadable goes under any rule for failed runs, and names no run", () => {
+    const [dir] = sharing(1) as [string];
+    const exits = [fail(dir, "auth", NOW - 5 * MIN)];
+    const remembered: Remembered = {
+      episodes: new Map(),
+      heldSummaries: new Map(),
+      unreadSince: new Map([[H[0], NOW - RUNS_UNREAD_TOLD_MS]]),
+    };
+    const at = (kinds: Parameters<typeof ruled>[0], over: Partial<PlanInput> = {}) => {
+      const readers = [owner, person(PRN.viewer, "viewer", { harnesses: [H[1]] })];
+      const input = inputOf([dir], NOW, readers, {
+        home: ruled(kinds),
+        signals: signalsOf([exits]),
+        reach: ALL_REACH,
+        remembered,
+      });
+      return planNotices({ ...input, attention: [], ...over });
+    };
+    for (const kind of FAILED_RUN_KINDS as ReadonlyArray<"exit-30" | "exit-31" | "exit-33">) {
+      const p = at([kind]);
+      const row = (sink: string) => ["signal", RUNS_UNREADABLE, sink, H[0], H[0]];
+      expect(rows(p, PRN.owner)).toEqual([row("in-app")]);
+      expect(rows(p, "home")).toEqual([row("webhook")]);
+      expect(rows(p, PRN.viewer)).toEqual([]);
+      expect(p.notices[0]?.label).toBe(
+        "harness-a: its run records cannot be read, so failed runs there are not told",
+      );
+      expect(JSON.stringify(p)).not.toContain(exits[0]?.runId as string);
+    }
+    expect(at([]).notices).toEqual([]);
+    expect(at(["exit-30"], { now: NOW - 1000 }).notices).toEqual([]);
+    // A harness that is read says it has recovered from this too.
+    const whole = planNotices({
+      ...inputOf([dir], NOW, [owner], { home: ruled(["exit-30"]), remembered }),
+    });
+    expect(whole.notices.map((n) => n.kind)).toEqual(["exit-30"]);
   });
 
   test("a time in an exit that is none is no time, whatever stands there", () => {

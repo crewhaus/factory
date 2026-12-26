@@ -55,6 +55,18 @@ export const CAUSE_LABELS: Readonly<Partial<Record<NotificationKind, string>>> =
   "exit-33": "runs are failing: a budget ran out",
 };
 
+/**
+ * What a notice says of a harness whose run ledger has stayed unreadable: its failed runs
+ * cannot be told, so this is. It is no rule kind of its own: it goes under the rules of
+ * failed runs, and names no run and no cause.
+ */
+export const RUNS_UNREADABLE = "runs-unreadable";
+export const RUNS_UNREADABLE_LABEL =
+  "its run records cannot be read, so failed runs there are not told";
+
+/** The rule kinds a failed run can fall under. */
+export const FAILED_RUN_KINDS: readonly NotificationKind[] = ["exit-30", "exit-31", "exit-33"];
+
 export type NotificationRule = {
   readonly kind: NotificationKind;
   readonly enabled: boolean;
@@ -203,8 +215,11 @@ export type HarnessSignal = {
   readonly budgetUsedRatio: number | null;
   /** True when a variable the spec names is not set. */
   readonly credentialProbeFailed: boolean;
-  /** The harness could not be asked this time: nothing here says that a condition is over. */
-  readonly unread?: true;
+  /**
+   * The kinds this harness could not be asked about this time: that none is named here does
+   * not say that such a condition is over.
+   */
+  readonly unread?: readonly NotificationKind[];
 };
 
 export type NotificationEvent = {
@@ -260,10 +275,14 @@ export const STATE_KEYED_KINDS: ReadonlySet<NotificationKind> = new Set([
   "credential-probe-failed",
 ]);
 
-/** The harness whose condition a key names, when it names one: `<what>:<harness>[:<state>]`. */
-export function harnessOfCondition(key: string): string | undefined {
-  const [, harness] = key.split(":");
-  return harness !== undefined && HARNESS_ID_RE.test(harness) ? harness : undefined;
+/** What a condition's key names: `<what>:<harness>[:<state>]`; `undefined` for any other key. */
+export function conditionOf(
+  key: string,
+): { readonly what: string; readonly harness: string } | undefined {
+  const [what, harness] = key.split(":");
+  return what !== undefined && harness !== undefined && HARNESS_ID_RE.test(harness)
+    ? { what, harness }
+    : undefined;
 }
 
 /** The run-id forms whose length is bounded: the ones a notice carries as they are. */

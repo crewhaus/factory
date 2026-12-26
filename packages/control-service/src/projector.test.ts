@@ -50,6 +50,7 @@ import {
   OVERVIEW_PROJECTION,
   type OverviewState,
   PROJECTION_FILE_V,
+  type Projection,
   RUNS_PROJECTION,
   RUN_CLOCK_AHEAD_MS,
   RUN_GAP_SKEW_MS,
@@ -1966,6 +1967,31 @@ describe("a run ledger line that could not be read", () => {
     if (again.state !== "present") throw new Error(again.state);
     expect(again.file.state.gapThrough).toBeDefined();
     expect(runMarksOf(readOf(again.file.state))(last)).toBe("people");
+  });
+
+  test("a read model says which of its sources it is behind, saved or folded on the spot", async () => {
+    const { h } = plantedLedger();
+    const both: Projection<{ lines: number }> = {
+      name: "both",
+      empty: () => ({ lines: 0 }),
+      fold: (state) => ({ lines: state.lines + 1 }),
+      sources: (dir) => ({ runs: runsLedger(dir), decisions: decisionsLedger(dir) }),
+    };
+    const root = tempDir();
+    const read = (caps?: typeof CAPS) => {
+      const { freshness, stale, behind } = readModel(root, h.id, h.dir, both, NOW, caps);
+      return [freshness, stale, behind];
+    };
+    const decisions = join(h.dir, controlPaths(h.dir).decisionsDir);
+    for (const freshness of ["direct-fold", "projection"]) {
+      expect(read()).toEqual([freshness, false, undefined]);
+      writeFileSync(decisions, "");
+      expect(read()).toEqual([freshness, true, ["decisions"]]);
+      rmSync(decisions);
+      await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW, projections: [both] });
+    }
+    rmSync(join(root, CACHE_INDEX_DIR), { recursive: true });
+    expect(read({ ...CAPS, maxLines: 1 })).toEqual(["direct-fold", true, ["runs"]]);
   });
 
   test("a whole read folds every segment, ends at a torn last line, and says when it could not", () => {

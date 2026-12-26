@@ -20,8 +20,9 @@ import { FAILURE_KINDS, type NotificationEvent, type NotificationKind } from "./
 export const EXIT_SETTLES_MS = 30_000;
 
 /**
- * How many causes one harness is told of one by one, those with its newest failures. What
- * else it fails for is one notice for the harness, so its own records cannot make any number.
+ * How many causes one harness is told of one by one: those it is told of already, then those
+ * with its newest failures. What else it fails for is one notice for the harness, so while it
+ * keeps failing its own records cannot make any number, however many ticks that lasts.
  */
 export const CAUSES_PER_HARNESS = 20;
 
@@ -35,9 +36,21 @@ const kindOf = (run: GroupRun): NotificationKind | undefined =>
 export type CauseRuns = {
   /** The newest failure's time. */
   readonly latest: number;
+  /** The oldest one's: when it is later than a failure that was told, that one is over. */
+  readonly since: number;
   /** The newest that is not ahead of the clock, when there is one. */
   readonly newest?: number;
 };
+
+/** The runs of several causes in one harness, as those of one. */
+export function together(all: readonly CauseRuns[]): CauseRuns {
+  const newest = all.flatMap((runs) => (runs.newest === undefined ? [] : [runs.newest]));
+  return {
+    latest: Math.max(...all.map((runs) => runs.latest)),
+    since: Math.min(...all.map((runs) => runs.since)),
+    ...(newest.length > 0 ? { newest: Math.max(...newest) } : {}),
+  };
+}
 
 /** The failed runs of some harnesses, looked through once. */
 export type FailedRuns = {
@@ -74,17 +87,21 @@ export function failedRunsOf(attention: readonly HarnessAttention[], now: number
       if (group.clearedAt !== undefined) continue;
       const key = `${harness}|${group.cause.id}`;
       const kinds = open.get(key)?.kinds ?? new Map<NotificationKind, number>();
-      let { latest, newest } = open.get(key) ?? { latest: Number.NEGATIVE_INFINITY };
+      let { latest, since, newest } = open.get(key) ?? {
+        latest: Number.NEGATIVE_INFINITY,
+        since: Number.POSITIVE_INFINITY,
+      };
       for (const run of group.runs) {
         const kind = kindOf(run);
         if (kind === undefined) continue;
         const at = msOf(run.at) ?? 0;
         kinds.set(kind, Math.max(at, kinds.get(kind) ?? at));
         latest = Math.max(latest, at);
+        since = Math.min(since, at);
         if (at <= now) newest = Math.max(newest ?? at, at);
       }
       if (kinds.size > 0) {
-        open.set(key, { latest, ...(newest !== undefined ? { newest } : {}), kinds });
+        open.set(key, { latest, since, ...(newest !== undefined ? { newest } : {}), kinds });
       }
     }
   }

@@ -37,6 +37,7 @@ import type { HarnessAttention } from "@crewhaus/attention";
 import {
   type DeliveryLine,
   type DigestContent,
+  FAILED_RUN_KINDS,
   HOME_MEMBER,
   type HarnessSignal,
   type HomeNotifications,
@@ -51,6 +52,7 @@ import {
   OWNER_MEMBER,
   type PlanHarness,
   type PlanRecipient,
+  RUNS_UNREADABLE,
   STOP_WAIT_MS,
   type SendOutcome,
   type TickInput,
@@ -931,21 +933,25 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     if (choices.length > 0 && choices.every((c) => c === "off")) return false;
     if (ALWAYS_SHOWN.has(line.reason)) return true;
     if (choices.length > 0 && !choices.includes("all")) return false;
-    const kind = line.reason === "decision" ? "approval-parked" : line.kind;
-    if (!isNotificationKind(kind)) return true;
-    const rule = current.rules.find((r) => r.kind === kind);
-    const enabled = record?.rules?.find((r) => r.kind === kind)?.enabled ?? rule?.enabled ?? false;
-    if (!enabled) return false;
-    const muted = new Set([
-      ...current.mutedGroups,
-      ...(rule?.mutedGroups ?? []),
-      ...(record?.mutedGroups ?? []),
-    ]);
-    const mutedIn = (ids: readonly string[]) => groupsOf(ids).some((g) => muted.has(g));
-    // As it was planned: a condition of several harnesses goes unless each of them is muted.
-    return line.reason === "signal" && harnesses.length > 0
-      ? !harnesses.every((h) => mutedIn([h]))
-      : !mutedIn(harnesses);
+    const under = (kind: string): boolean => {
+      if (!isNotificationKind(kind)) return true;
+      const rule = current.rules.find((r) => r.kind === kind);
+      const own = record?.rules?.find((r) => r.kind === kind)?.enabled;
+      if (!(own ?? rule?.enabled ?? false)) return false;
+      const muted = new Set([
+        ...current.mutedGroups,
+        ...(rule?.mutedGroups ?? []),
+        ...(record?.mutedGroups ?? []),
+      ]);
+      const mutedIn = (ids: readonly string[]) => groupsOf(ids).some((g) => muted.has(g));
+      // As it was planned: a condition of several harnesses goes unless each of them is muted.
+      return line.reason === "signal" && harnesses.length > 0
+        ? !harnesses.every((h) => mutedIn([h]))
+        : !mutedIn(harnesses);
+    };
+    // That a harness's run records cannot be read goes under any rule for failed runs.
+    if (line.kind === RUNS_UNREADABLE) return FAILED_RUN_KINDS.some(under);
+    return under(line.reason === "decision" ? "approval-parked" : line.kind);
   };
 
   const inApp = (person: NotifiedPerson, reader: NoticeReader): ShownList => {

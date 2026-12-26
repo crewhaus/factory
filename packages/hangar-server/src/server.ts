@@ -185,7 +185,6 @@ import {
   resolveApproval,
 } from "./approvals";
 import { mayMoveBars } from "./bars";
-import { budgetUsedRatio } from "./budget";
 import { bundleFreshness } from "./bundle-freshness";
 import { connectionEventsProjection } from "./connection-events";
 import {
@@ -228,6 +227,7 @@ import {
   runGroup,
 } from "./group-ops";
 import { harnessPathOf, isWithin, realOr } from "./harness-paths";
+import { createHarnessSignals } from "./harness-signals";
 import {
   type HealthPreflightItem,
   type HealthResult,
@@ -266,7 +266,7 @@ import {
   wikiView,
 } from "./memory";
 import { createHomeNotifications, holdsWebhook, mineOf } from "./notification-ports";
-import { type HarnessSignal, type NotificationSinks, sendersFromSinks } from "./notifications";
+import { type NotificationSinks, sendersFromSinks } from "./notifications";
 import { type OmniIndex, createOmniIndex, harnessOwnerLookup, searchHome } from "./omnibox";
 import {
   DEMOS_DIR_ENV,
@@ -1544,78 +1544,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     });
   };
 
-  /**
-   * The notification snapshot (HM-183). Cheap by construction — the same
-   * folds the Library row already does, plus the run ledger's recent
-   * terminal exits. No transcript is opened and no preflight is run here:
-   * the credential-probe signal comes from the CHEAP half (a spec `$VAR`
-   * the merged env does not hold), because a fleet-wide preflight on every
-   * badge poll would be the most expensive thing this manager does.
-   */
-  const signalOf = (entry: HangarHarnessEntry): HarnessSignal => {
-    const dir = entry.dir;
-    const yamlText = readYamlSafe(dir);
-    const view = specView(dir, env);
-    const cadence = cadenceToMs(declaredCadences(yamlText).dream ?? null);
-    const overdueDreams = dreamStates(dir)
-      .map((row) => ({
-        specName: row.specName,
-        ...dreamOverdue(
-          cadence,
-          (row.state ?? null) as { lastRunAt?: unknown; lastOutcome?: unknown } | null,
-          now(),
-        ),
-      }))
-      .filter((d) => d.neverRan || (d.windows !== null && d.windows > 2))
-      .map((d) => d.specName);
-    return {
-      harnessId: entry.id,
-      specName: view.specName,
-      groups: entry.groups,
-      // An unreadable count raises nothing: the signal's count is a number.
-      pendingApprovals: pendingApprovalsOf(dir) ?? 0,
-      procState: processes.peek(dir)?.snapshot().state ?? null,
-      evalHealthy: evalHealthyFlag(evalHealth(join(dir, ".crewhaus", "evals"), view.specName)),
-      openIncidents: countOpenIncidents(dir),
-      overdueDreams,
-      recentExits: runsView(dir, 20)
-        .runs.filter((r) => typeof r.exitCode === "number")
-        .map((r) => ({
-          runId: r.runId,
-          exitCode: r.exitCode as number,
-          // The harness writes its ledger, so a time there is one only when it is text.
-          endedAt: typeof r.endedAt === "string" ? r.endedAt : null,
-        })),
-      budgetUsedRatio: budgetUsedRatio(dir, yamlText, now()),
-      credentialProbeFailed: view.envRefs.some((r) => !r.set),
-    };
-  };
-  /** One harness that cannot be asked says so, and keeps no other's signals from anyone. */
-  const fleetSignals = (): readonly HarnessSignal[] =>
-    visibleEntries()
-      .filter((e) => e.missingSince === null && existsSync(e.dir))
-      .map((entry) => {
-        try {
-          return signalOf(entry);
-        } catch (err) {
-          onWarn(
-            `notifications: the state of ${entry.id} could not be read (${err instanceof Error ? err.message : String(err)})`,
-          );
-          return {
-            harnessId: entry.id,
-            specName: entry.specName,
-            groups: entry.groups,
-            procState: null,
-            evalHealthy: null,
-            openIncidents: 0,
-            overdueDreams: [],
-            recentExits: [],
-            budgetUsedRatio: null,
-            credentialProbeFailed: false,
-            unread: true,
-          };
-        }
-      });
+  /** The fleet's conditions for a notifications tick, one harness that cannot be read included. */
+  const signalsOf = createHarnessSignals({
+    env,
+    now,
+    procStateOf: (dir) => processes.peek(dir)?.snapshot().state ?? null,
+    onWarn,
+  });
 
   /** Home's address, for the link a notice carries; known once Home listens. */
   let notifyOrigin = "http://127.0.0.1";
@@ -1637,7 +1572,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         return { ...h, groups: h.groups ?? [], ...(slug !== undefined ? { slug } : {}) };
       });
     },
-    signals: () => fleetSignals(),
+    signals: () => signalsOf(visibleEntries()),
     attentionOf: (harness, at) => harnessAttentionOf(hangarRoot, harness, harness.dir, at, false),
     access: () => signIn.snapshot(),
     domains: homeAccess.domains,

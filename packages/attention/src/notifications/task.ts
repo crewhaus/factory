@@ -150,8 +150,8 @@ export type TickState = {
   turn: number;
   /** The last tick with a waiting notice that could not be checked again. */
   uncheckedAt?: number;
-  /** The harnesses a warning said could not be read whole, until each is. */
-  readonly unread: Set<string>;
+  /** The harnesses whose run ledger cannot be read to its end, and since when, until each is. */
+  readonly unread: Map<string, number>;
   tally: Tally;
   expiryAt: number;
   expiryOffset: number;
@@ -166,7 +166,7 @@ export function createTickState(): TickState {
     sender: createNoticeSender(),
     turns: new Map(),
     turn: 0,
-    unread: new Set(),
+    unread: new Map(),
     tally: noTally(),
     expiryAt: 0,
     expiryOffset: 0,
@@ -456,9 +456,9 @@ async function claimAndSend(
   if (!sent.ok && sent.code !== "exists") {
     ports.onWarn?.(`notifications: a sent claim was not kept (${sent.reason})`);
   }
-  // Told as its assignee, a person is told of the cause.
-  if (planned.covers !== undefined) {
-    publishClaim(ledger, sentClaimOf(planned.covers), { ...ids, notice: planned.covers });
+  // What it stands for is told too: its cause, or that cause under another key.
+  for (const notice of planned.covers ?? []) {
+    publishClaim(ledger, sentClaimOf(notice), { ...ids, notice });
   }
   return { state: "sent", attempt: next.attempt };
 }
@@ -615,23 +615,38 @@ function isDone(ports: NotificationPorts, state: TickState, notice: string): boo
 }
 
 /**
- * Say once, for as long as it lasts, that a harness's records could not be read whole: what
- * failed there meanwhile is told once they are. One that was not read at all has its own
- * warning.
+ * Whether a notice that stands for `planned` is still to go, or on its way: once that one is
+ * sent this one is told too, and only when it was sent before, or given up, does this one go.
  */
-function warnUnread(
+const waitsForAnother = (
+  ports: NotificationPorts,
+  state: TickState,
+  planned: PlannedNotice,
+): boolean => planned.after?.some((notice) => !isDone(ports, state, notice)) === true;
+
+/**
+ * Remember since when a harness's run ledger could not be read to its end, for as long as that
+ * lasts, and say it once: what failed there meanwhile is told once it is read. One that was
+ * not read at all has its own warning.
+ */
+function noteUnread(
   ports: NotificationPorts,
   state: TickState,
   input: TickInput,
   unread: readonly string[],
+  now: number,
 ): void {
-  const now = new Set(unread);
-  for (const harness of state.unread) if (!now.has(harness)) state.unread.delete(harness);
-  for (const { harness } of input.attention) {
-    if (!now.has(harness) || state.unread.has(harness)) continue;
-    state.unread.add(harness);
+  // One whose folder is away is not here at all: that is another matter than its records.
+  const here = new Set(input.harnesses.map((h) => h.id));
+  const still = new Set(unread.filter((h) => here.has(h)));
+  for (const harness of state.unread.keys()) if (!still.has(harness)) state.unread.delete(harness);
+  const read = new Set(input.attention.map((a) => a.harness));
+  for (const harness of still) {
+    if (state.unread.has(harness)) continue;
+    state.unread.set(harness, now);
+    if (!read.has(harness)) continue;
     ports.onWarn?.(
-      `notifications: the records of ${harness} could not be read whole, so what failed there waits`,
+      `notifications: the run records of ${harness} could not be read whole, so what failed there waits`,
     );
   }
 }
@@ -656,14 +671,17 @@ export async function runNotificationsTick(
   state.sender.dropWaiting();
   const input = await ports.gather(now);
   const memory = openMemory(notificationsLedger(ports.hangarRoot), (m) => ports.onWarn?.(m));
-  const planNow = () => planNotices({ ...input, now, remembered: memory.remembered() });
+  const unreadSince = new Map(state.unread);
+  const recall = (): Remembered => ({ ...memory.remembered(), unreadSince });
+  const planNow = () => planNotices({ ...input, now, remembered: recall() });
   const carried = (n: PlannedNotice): boolean => unavailable(ports, input, n) === undefined;
   let plan = planNow();
   if (await memory.advance(plan, carried)) plan = planNow();
-  const remembered = memory.remembered();
+  const remembered = recall();
   const due = plan.notices.filter((planned) => {
     // Its attempt is claimed already: planned again it would take the next one.
     if (state.sender.sending(planned.notice)) return false;
+    if (waitsForAnother(ports, state, planned)) return false;
     // Its condition could not be remembered, so its id would not be this time's own.
     if (planned.stateKey !== undefined && planned.episode === undefined && carried(planned)) {
       return false;
@@ -707,8 +725,10 @@ export async function runNotificationsTick(
   }
   await state.sender.offer(jobs, ports.budgetMs ?? SEND_BUDGET_MS);
   // What quiet hours hold is what is still to be sent: one that went before they began is not.
-  const held = plan.held.filter(({ notice }) => !isDone(ports, state, notice));
-  warnUnread(ports, state, input, plan.unread);
+  const held = plan.held.filter(
+    (planned) => !isDone(ports, state, planned.notice) && !waitsForAnother(ports, state, planned),
+  );
+  noteUnread(ports, state, input, plan.unread, now);
   await memory.keepSummaries(plan, held, (notice) => isDone(ports, state, notice));
   await memory.forget(plan);
   await expireOld(ports, state, now);

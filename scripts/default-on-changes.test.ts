@@ -8757,6 +8757,19 @@ describe("the release notes say failed runs with one cause are one notice", () =
       ]);
       expect(plan.notices[0]?.ref).toMatch(/^att_[0-9a-z]{26}$/);
     }
+    // With its run ledger unread for ten minutes, one notice says that and names no run.
+    const unread = planNotices({
+      ...input,
+      attention: input.attention.map((a) => ({ ...a, groups: [], runsBehind: true as const })),
+      remembered: {
+        episodes: new Map(),
+        heldSummaries: new Map(),
+        unreadSince: new Map([[harness, now - 10 * 60_000]]),
+      },
+    });
+    expect(unread.notices.map((n) => [n.sink, n.kind, n.ref])).toEqual([
+      ["webhook", "runs-unreadable", harness],
+    ]);
     const bullet = (
       defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
         b.includes("Failed runs with one cause are one notice"),
@@ -8769,6 +8782,7 @@ describe("the release notes say failed runs with one cause are one notice", () =
       "its `ref` is the id of their item in Needs you (`att_…`)",
       "also one started in a terminal and a failed turn of a daemon that keeps running",
       "When another harness starts to fail for the same cause, that is another notice",
+      "after ten minutes one notice of the kind `runs-unreadable` says so",
     ]) {
       expect(bullet).toContain(named);
     }

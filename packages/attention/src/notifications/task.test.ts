@@ -50,7 +50,8 @@ import {
 } from "../__test__/notify";
 import { addMessage } from "../act/threads";
 import { CAUSES_PER_HARNESS } from "./failed-runs";
-import type { HarnessSignal } from "./legacy";
+import { type HarnessSignal, STATE_KEYED_KINDS } from "./legacy";
+import { RUNS_UNREAD_TOLD_MS } from "./plan";
 import { type MemberRecord, closedSlug, notificationsLedger } from "./records";
 import { type NotificationSenders, type SendAnswer, sendOutgoingMail } from "./sinks";
 import {
@@ -346,7 +347,12 @@ describe("each time a condition holds", () => {
               openIncidents: now.incidents ?? 0,
               budgetUsedRatio: now.budget ?? null,
               ...(now.unread === true
-                ? { procState: null, openIncidents: 0, budgetUsedRatio: null, unread: true }
+                ? {
+                    procState: null,
+                    openIncidents: 0,
+                    budgetUsedRatio: null,
+                    unread: [...STATE_KEYED_KINDS],
+                  }
                 : {}),
             }),
           ],
@@ -423,6 +429,31 @@ describe("each time a condition holds", () => {
     now.unread = false;
     await runNotificationsTick(ports, state, NOW + 2 * MIN);
     expect([posts().length, claimsOf(hangar)]).toEqual([2, claims]);
+  });
+
+  test("only what it could not be asked about stands: the rest is over when it is", async () => {
+    const now: Told = { crashing: true, incidents: 2 };
+    const { hangar, ports, posts } = telling(now);
+    const state = createTickState();
+    await runNotificationsTick(ports, state, NOW);
+    const partly = {
+      ...ports,
+      gather: async (at: number) => {
+        const input = await ports.gather(at);
+        const signals = input.signals.map((s) => ({
+          ...s,
+          openIncidents: 0,
+          unread: ["incident-opened" as const],
+        }));
+        return { ...input, signals };
+      },
+    };
+    now.crashing = false;
+    await runNotificationsTick(partly, state, NOW + MIN);
+    expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toHaveLength(1);
+    now.crashing = true;
+    for (const n of [2, 3]) await runNotificationsTick(ports, state, NOW + n * MIN);
+    expect([posts().length, new Set(posts()).size]).toEqual([3, 3]);
   });
 
   test("two processes that both see it first tell of it under the same ids", async () => {
@@ -729,7 +760,7 @@ describe("runs that fail for one cause", () => {
           attention: foldAll(dirs, now).flatMap((a, i) => {
             if (dirs[i] !== unread) return [a];
             // Cut short, a read has the oldest lines and none of the newest failures.
-            const cut = { ...a, groups: [], freshness: { ...a.freshness, stale: true } };
+            const cut = { ...a, groups: [], runsBehind: true as const };
             return how === "missing" ? [] : [cut];
           }),
           harnesses: harnessesOf(dirs.length),
@@ -742,6 +773,7 @@ describe("runs that fail for one cause", () => {
       warnings,
     );
     return {
+      root,
       hangar,
       dirs,
       ports,
@@ -761,6 +793,7 @@ describe("runs that fail for one cause", () => {
         answer = failing ? { ok: false, error: "the receiver said no" } : { ok: true };
       },
       posts: () => recorded.webhook.map((r) => r.headers["webhook-id"] as string),
+      kinds: () => recorded.webhook.map((r) => JSON.parse(r.body).kind as string),
       refs: () => deliveredTo(hangar, PRN.owner).lines.map((l) => l.ref),
       /** Why each entry of a person's list is there, oldest first. */
       reasons: (id: string) =>
@@ -851,7 +884,7 @@ describe("runs that fail for one cause", () => {
 
       test(`${how} for good, it holds back no other harness's next outage`, async () => {
         for (const env of ["own", "shared"] as const) {
-          const { dirs, ports, fail, unreadable, posts } = failing(["a", "b"], env);
+          const { dirs, ports, fail, unreadable, posts, kinds } = failing(["a", "b"], env);
           const [a, b] = dirs as [string, string];
           const state = createTickState();
           // Part of the cause when it was last read, where the two share one.
@@ -867,10 +900,97 @@ describe("runs that fail for one cause", () => {
           fail(b, NOW + HOUR);
           await runNotificationsTick(ports, state, NOW + HOUR + MIN);
           await runNotificationsTick(ports, createTickState(), NOW + HOUR + 2 * MIN);
-          expect([env, posts().length - before]).toEqual([env, 1]);
+          // Beside the outage, only that `a` has not been read for so long.
+          const later = kinds().slice(before).sort();
+          expect([env, later]).toEqual([env, ["exit-30", "runs-unreadable"]]);
         }
       });
     }
+
+    for (const how of ["missing", "stale"] as const) {
+      test(`${how} while it recovered and failed again, it is told once it is read`, async () => {
+        const { dirs, ports, fail, unreadable, posts, refs } = failing(["a"]);
+        const [a] = dirs as [string];
+        const state = createTickState();
+        fail(a, NOW - MIN);
+        await runNotificationsTick(ports, state, NOW);
+        unreadable(a, how);
+        await runNotificationsTick(ports, state, NOW + MIN);
+        run(a, { at: NOW + 2 * MIN, state: "succeeded" });
+        fail(a, NOW + 3 * MIN);
+        await runNotificationsTick(ports, state, NOW + 4 * MIN);
+        expect(posts()).toHaveLength(1);
+        unreadable(undefined);
+        for (const s of [state, createTickState()]) {
+          await runNotificationsTick(ports, s, NOW + 5 * MIN);
+        }
+        expect([posts().length, new Set(posts()).size, refs().length]).toEqual([2, 2, 2]);
+      });
+    }
+
+    test("for a while, its readers are told that alone, once for each time it lasts", async () => {
+      for (const how of ["missing", "stale"] as const) {
+        const { hangar, dirs, ports, fail, unreadable, posts, refs } = failing(["a", "b"]);
+        const [a, b] = dirs as [string, string];
+        const labels = () => deliveredTo(hangar, PRN.owner).lines.map((l) => [l.kind, l.ref]);
+        const state = createTickState();
+        unreadable(a, how);
+        fail(a, NOW - 5 * MIN);
+        await runNotificationsTick(ports, state, NOW);
+        await runNotificationsTick(ports, state, NOW + RUNS_UNREAD_TOLD_MS - 1000);
+        expect(posts()).toEqual([]);
+        let at = NOW + RUNS_UNREAD_TOLD_MS;
+        await runNotificationsTick(ports, state, at);
+        expect([posts().length, labels()]).toEqual([1, [["runs-unreadable", H[0]]]]);
+        // Neither a restart nor another harness's failure tells it again.
+        fail(b, at);
+        for (const s of [state, createTickState(), state]) {
+          at += MIN;
+          await runNotificationsTick(ports, s, at);
+        }
+        expect(posts()).toHaveLength(2);
+        // Read again, what failed there meanwhile is told, and the next time it lasts is another.
+        unreadable(undefined);
+        await runNotificationsTick(ports, state, at + MIN);
+        expect([posts().length, refs()[0]]).toEqual([3, expect.stringMatching(/^att_/)]);
+        unreadable(a, how);
+        for (const later of [2 * MIN, 2 * MIN + RUNS_UNREAD_TOLD_MS, HOUR]) {
+          await runNotificationsTick(ports, state, at + later);
+        }
+        expect([posts().length, new Set(posts()).size]).toEqual([4, 4]);
+      }
+    });
+
+    test("nor did one whose folder is away, and that is not said of its records", async () => {
+      const { hangar, dirs, ports, fail, posts, kinds, unreadable } = failing(["a", "b"]);
+      const [a] = dirs as [string, string];
+      const state = createTickState();
+      fail(a, NOW - MIN);
+      await runNotificationsTick(ports, state, NOW);
+      const claims = claimsOf(hangar);
+      const away = {
+        ...ports,
+        gather: async (now: number) => {
+          const input = await ports.gather(now);
+          return {
+            ...input,
+            harnesses: input.harnesses.filter((h) => h.id !== H[0]),
+            attention: input.attention.filter((x) => x.harness !== H[0]),
+            signals: input.signals.map((s) =>
+              s.harnessId === H[0] ? { ...s, recentExits: [], unread: [...STATE_KEYED_KINDS] } : s,
+            ),
+          };
+        },
+      };
+      for (const n of [1, 30, 60]) await runNotificationsTick(away, state, NOW + n * MIN);
+      expect([posts().length, claimsOf(hangar)]).toEqual([1, claims]);
+      // Back, its records have ten minutes of their own.
+      unreadable(a, "stale");
+      for (const n of [61, 70]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(kinds()).toEqual(["exit-30"]);
+      await runNotificationsTick(ports, state, NOW + 71 * MIN);
+      expect(kinds()).toEqual(["exit-30", "runs-unreadable"]);
+    });
 
     test("its new failure waits, and is told with its group once it is read", async () => {
       const { dirs, ports, fail, unreadable, posts, refs } = failing(["a"]);
@@ -883,6 +1003,83 @@ describe("runs that fail for one cause", () => {
       await runNotificationsTick(ports, state, NOW + MIN);
       expect(posts()).toHaveLength(1);
       expect(refs()).toEqual([expect.stringMatching(/^att_/)]);
+    });
+  });
+
+  describe("a recovery no tick saw", () => {
+    test("is one all the same: what fails after it is told, with a restart between or without", async () => {
+      for (const restart of [false, true]) {
+        const { dirs, ports, fail, posts, refs } = failing(["a"]);
+        const [a] = dirs as [string];
+        let state = createTickState();
+        const tick = async (at: number) => {
+          if (restart) state = createTickState();
+          await runNotificationsTick(ports, state, at);
+        };
+        for (const n of [3, 2, 1]) fail(a, NOW - n * MIN);
+        await tick(NOW);
+        fail(a, NOW + MIN);
+        await tick(NOW + 2 * MIN);
+        expect(posts()).toHaveLength(1);
+        for (const round of [1, 2]) {
+          const then = NOW + round * HOUR;
+          run(a, { at: then, state: "succeeded" });
+          fail(a, then + MIN);
+          fail(a, then + 2 * MIN);
+          await tick(then + 3 * MIN);
+          await tick(then + 4 * MIN);
+          fail(a, then + 5 * MIN);
+          await tick(then + 6 * MIN);
+          expect([posts().length, new Set(posts()).size]).toEqual([round + 1, round + 1]);
+          expect(refs()).toHaveLength(round + 1);
+        }
+      }
+    });
+
+    test("is one harness's alone, where another still fails for the cause", async () => {
+      const { dirs, ports, fail, people, posts, reasons } = failing(["a", "b"], "shared");
+      const [, b] = dirs as [string, string];
+      people.list = [
+        person(PRN.owner, "owner"),
+        person(PRN.viewer, "viewer", { harnesses: [H[0]] }),
+      ];
+      for (const dir of dirs) fail(dir, NOW - MIN);
+      const state = createTickState();
+      await runNotificationsTick(ports, state, NOW);
+      run(b, { at: NOW + MIN, state: "succeeded" });
+      fail(b, NOW + 2 * MIN);
+      for (const n of [3, 4]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect([posts().length, reasons(PRN.owner).length, reasons(PRN.viewer).length]).toEqual([
+        2, 2, 1,
+      ]);
+    });
+
+    test("a failure stamped ahead of the clock is told once, however many ticks come before it", async () => {
+      const { dirs, ports, fail, posts } = failing(["a"]);
+      const [a] = dirs as [string];
+      const state = createTickState();
+      fail(a, NOW - MIN);
+      await runNotificationsTick(ports, state, NOW);
+      run(a, { at: NOW + MIN, state: "succeeded" });
+      fail(a, NOW + 30 * MIN);
+      for (const n of [2, 3, 4, 40, 41]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
+    });
+
+    test("is one where what was told cannot be written down any more", async () => {
+      const { hangar, dirs, ports, fail, posts } = failing(["a"]);
+      const [a] = dirs as [string];
+      const state = createTickState();
+      fail(a, NOW - MIN);
+      await runNotificationsTick(ports, state, NOW);
+      // A file where the folder of these claims should be: nobody can write there.
+      const claims = join(hangar, "notifications", "claims", "told");
+      renameSync(claims, `${claims}.away`);
+      writeFileSync(claims, "");
+      run(a, { at: NOW + MIN, state: "succeeded" });
+      fail(a, NOW + 2 * MIN);
+      for (const n of [3, 4, 5]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(posts()).toHaveLength(2);
     });
   });
 
@@ -960,6 +1157,71 @@ describe("runs that fail for one cause", () => {
       const state = createTickState();
       for (const n of [1, 2]) await runNotificationsTick(ports, state, NOW + n * MIN);
       expect([posts().length, new Set(posts()).size]).toEqual([2, 1]);
+    });
+
+    test("two harnesses that come to share it: what one of them still has to tell goes", async () => {
+      for (const failed of [0, 1]) {
+        const { dirs, ports, fail, failNext, posts, root } = failing(["a", "b"], "none");
+        const [first, second] = failed === 0 ? [1, 0] : [0, 1];
+        const state = createTickState();
+        fail(dirs[first as number] as string, NOW - MIN);
+        await runNotificationsTick(ports, state, NOW);
+        fail(dirs[second as number] as string, NOW + MIN);
+        failNext(true);
+        await runNotificationsTick(ports, state, NOW + 2 * MIN);
+        expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
+        const [, waiting] = posts();
+        failNext(false);
+        for (const dir of dirs) symlinkSync(join(root, "shared.env"), join(dir, ".env"));
+        expect(itemsOf(dirs, NOW).filter((i) => i.kind === "credential")).toHaveLength(1);
+        for (const n of [3, 4]) await runNotificationsTick(ports, state, NOW + n * MIN);
+        expect(posts().slice(2)).toEqual([waiting as string]);
+      }
+    });
+
+    test("two harnesses that come to share it before either was told are one notice", async () => {
+      const { dirs, ports, fail, failNext, posts, root } = failing(["a", "b"], "none");
+      const state = createTickState();
+      for (const dir of dirs) fail(dir, NOW - MIN);
+      failNext(true);
+      await runNotificationsTick(ports, state, NOW);
+      expect(posts()).toHaveLength(2);
+      for (const dir of dirs) symlinkSync(join(root, "shared.env"), join(dir, ".env"));
+      // One attempt at the one that stands for both, not one at each.
+      await runNotificationsTick(ports, state, NOW + MIN);
+      expect(posts()).toHaveLength(3);
+      failNext(false);
+      const states = [state, state, createTickState()];
+      for (const [n, s] of states.entries()) {
+        await runNotificationsTick(ports, s, NOW + (n + 2) * MIN);
+      }
+      expect(posts()).toHaveLength(4);
+    });
+
+    test("an assignee hears of it where its rule goes, and not once more there after the repair", async () => {
+      const { hangar, dirs, ports, fail } = failing(["a"], "none");
+      const [dir] = dirs as [string];
+      const rules = ruleOn("exit-30", ["in-app", "os"], allOff);
+      const onOs = {
+        ...ports,
+        gather: async (now: number) => {
+          const input = await ports.gather(now);
+          return { ...input, home: { ...input.home, rules } };
+        },
+        refresh: unchanged,
+      };
+      const sinks = () =>
+        linesOf(hangar)
+          .map((l) => `${l["reason"]} ${l["sink"]}`)
+          .sort();
+      fail(dir, NOW - 5 * MIN);
+      await assign(dirs, NOW - 4 * MIN, PRN.owner);
+      const state = createTickState();
+      await runNotificationsTick(onOs, state, NOW);
+      expect(sinks()).toEqual(["assigned in-app", "assigned os"]);
+      setKey(dir);
+      for (const n of [1, 2]) await runNotificationsTick(onOs, state, NOW + n * MIN);
+      expect(sinks()).toEqual(["assigned in-app", "assigned os"]);
     });
 
     test("whoever was told as its assignee is not told once more as anyone else", async () => {
@@ -1083,19 +1345,9 @@ describe("runs that fail for one cause", () => {
       const at = NOW - HOUR + n;
       run(dir, { at, state: "failed", failureClass: "crewhaus_budget", deployment });
     }
-    const rules = ruleOn("exit-33", ["webhook"], allOff);
-    const budget = {
-      ...ports,
-      gather: async (now: number) => {
-        const input = await ports.gather(now);
-        return { ...input, home: { ...input.home, rules } };
-      },
-      refresh: unchanged,
-      budgetMs: 3_600_000,
-    };
+    const budget = underBudgetRule(ports);
     const state = createTickState();
     // The newest one by one, and one notice for the rest.
-    const most = CAUSES_PER_HARNESS + 1;
     for (const n of [0, 1]) {
       await runNotificationsTick(budget, state, NOW + n * MIN);
       expect(posts()).toHaveLength(most);
@@ -1103,6 +1355,76 @@ describe("runs that fail for one cause", () => {
       expect(toldClaims(hangar)).toHaveLength(1);
     }
   }, 20_000); // a thousand rows, and each notice its own claims on disk
+
+  /** The same Home with the rule for a budget that ran out, on its webhook alone. */
+  const underBudgetRule = (ports: NotificationPorts): NotificationPorts => ({
+    ...ports,
+    gather: async (now: number) => {
+      const input = await ports.gather(now);
+      const rules = ruleOn("exit-33", ["webhook"], allOff);
+      return { ...input, home: { ...input.home, rules } };
+    },
+    refresh: unchanged,
+    budgetMs: 3_600_000,
+  });
+  const most = CAUSES_PER_HARNESS + 1;
+
+  test("the number stays bounded over any number of ticks, for new causes and for old ones in turn", async () => {
+    for (const story of ["new ones on each tick", "the same ones in turn"]) {
+      const { hangar, dirs, ports, posts } = failing(["a"]);
+      const [dir] = dirs as [string];
+      const deployments = Array.from({ length: CAUSES_PER_HARNESS + 5 }, (_, n) =>
+        mintId("dep", { now: NOW - HOUR + n }),
+      );
+      const failFor = (deployment: string, at: number) =>
+        run(dir, { at, state: "failed", failureClass: "crewhaus_budget", deployment });
+      for (const [n, deployment] of deployments.entries()) failFor(deployment, NOW - HOUR + n);
+      const state = createTickState();
+      const budget = underBudgetRule(ports);
+      await runNotificationsTick(budget, state, NOW);
+      expect(posts()).toHaveLength(most);
+      for (let n = 1; n <= 8; n++) {
+        const at = NOW + n * MIN;
+        for (let i = 0; i < 3; i++) {
+          const again = deployments[(3 * n + i) % deployments.length] as string;
+          failFor(story === "the same ones in turn" ? again : mintId("dep", { now: at + i }), at);
+        }
+        await runNotificationsTick(budget, n % 3 === 0 ? createTickState() : state, at + 1000);
+        expect([story, n, posts().length]).toEqual([story, n, most]);
+      }
+      // A recovery no tick saw begins them all again, what is told as one of them included.
+      run(dir, { at: NOW + HOUR, state: "succeeded" });
+      for (const [n, deployment] of deployments.entries()) {
+        failFor(deployment, NOW + HOUR + MIN + n);
+      }
+      for (const n of [2, 3]) await runNotificationsTick(budget, state, NOW + HOUR + n * MIN);
+      expect([posts().length, new Set(posts()).size]).toEqual([2 * most, 2 * most]);
+      expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toHaveLength(most);
+    }
+  }, 30_000); // forty notices for each story, each with its own claims on disk
+
+  test("what is told as one for many causes stands while the harness is not read", async () => {
+    const { hangar, dirs, ports, posts, unreadable } = failing(["a"]);
+    const [dir] = dirs as [string];
+    for (let n = 0; n < CAUSES_PER_HARNESS + 3; n++) {
+      const deployment = mintId("dep", { now: NOW - HOUR + n });
+      const at = NOW - HOUR + n;
+      run(dir, { at, state: "failed", failureClass: "crewhaus_budget", deployment });
+    }
+    const budget = underBudgetRule(ports);
+    const state = createTickState();
+    await runNotificationsTick(budget, state, NOW);
+    const states = claimsOf(hangar).filter((c) => c.startsWith("state/"));
+    expect([posts().length, states.length]).toEqual([most, most]);
+    for (const [n, how] of (["missing", "stale"] as const).entries()) {
+      unreadable(dir, how);
+      await runNotificationsTick(budget, state, NOW + (2 * n + 1) * MIN);
+      expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toEqual(states);
+      unreadable(undefined);
+      await runNotificationsTick(budget, state, NOW + (2 * n + 2) * MIN);
+      expect(posts()).toHaveLength(most);
+    }
+  }, 20_000); // twenty notices, each with its own claims on disk
 
   test("an exit just now waits for its group, and goes alone a minute later when none came", async () => {
     const { dirs, ports, exits, posts, refs } = failing(["a"]);

@@ -15,7 +15,9 @@
  *   was before, so a notice goes when the count rises and a fall only moves what the next
  *   rise is measured from. Of a cause: `{id: <episode>, rise, harnesses}`, where a harness that
  *   starts to fail for it takes the next rise, and one that recovers keeps its own until it
- *   fails again. The newest `n` holds and the older ones are removed.
+ *   fails again. One whose open failures are all newer than those that were told has recovered
+ *   in between, whether a tick saw it or not. The newest `n` holds and the older ones are
+ *   removed.
  * - `told/<harness>-<n>`, what a harness's failures were told as: `{id: <harness>, told}`, for
  *   each kind of cause the time of the newest failure a notice stood for and that notice's
  *   key. A cause gets another id when a person repairs what it names, with the same failures
@@ -126,9 +128,10 @@ function harnessesIn(raw: unknown): ReadonlyMap<string, HarnessTold> | undefined
   const out = new Map<string, HarnessTold>();
   for (const [harness, told] of Object.entries(raw)) {
     if (!HARNESS_ID_RE.test(harness) || !isObject(told)) return undefined;
-    const { open, rise, key } = told;
+    const { open, rise, key, at } = told;
     if (typeof open !== "boolean" || !isCount(rise) || typeof key !== "string") return undefined;
-    out.set(harness, { open, rise, key });
+    if (!isCount(at)) return undefined;
+    out.set(harness, { open, rise, key, at });
   }
   return out;
 }
@@ -137,7 +140,9 @@ function harnessesIn(raw: unknown): ReadonlyMap<string, HarnessTold> | undefined
  * Where a cause's episode stands once `cause` is what fails for it now. A harness that starts
  * to fail takes the next rise, all that start in one tick the same, unless its failures were
  * told before (`before`): it then keeps the key they were told under, until it fails again.
- * One that recovered stays as it was told. One of `unread` keeps what is known of it. Pure.
+ * It starts again once none of the failures that were told is open any more, also when it was
+ * never seen to recover: Home was closed, or could not read it. One that recovered stays as it
+ * was told. One of `unread` keeps what is known of it. Pure.
  */
 function joined(
   episode: Pick<Episode, "id" | "rise" | "harnesses">,
@@ -155,24 +160,27 @@ function joined(
     next.set(harness, { ...told, open });
   }
   let rise = episode.rise;
-  const starting: string[] = [];
-  for (const { harness, latest } of cause.harnesses) {
+  const starting = new Map<string, number>();
+  for (const { harness, latest, since } of cause.harnesses) {
     const was = next.get(harness);
     const told = before(harness);
     const fresh = told === undefined || latest > told.at;
-    const own = was?.key.startsWith(`${cause.key}|${episode.id}|`) === true;
-    if (was?.open === true && (own || !fresh)) continue;
+    if (was?.open === true) {
+      const own = was.key.startsWith(`${cause.key}|${episode.id}|`);
+      const same = own ? since <= Math.max(was.at, told?.at ?? was.at) : !fresh;
+      if (same) continue;
+    }
     changed = true;
     if (fresh) {
-      starting.push(harness);
+      starting.set(harness, latest);
       continue;
     }
-    next.set(harness, { open: true, rise: told.rise, key: told.key });
+    next.set(harness, { open: true, rise: told.rise, key: told.key, at: told.at });
     rise = Math.max(rise, told.rise);
   }
-  if (starting.length > 0) rise += 1;
-  for (const harness of starting) {
-    next.set(harness, { open: true, rise, key: `${cause.key}|${episode.id}|${rise}` });
+  if (starting.size > 0) rise += 1;
+  for (const [harness, at] of starting) {
+    next.set(harness, { open: true, rise, key: `${cause.key}|${episode.id}|${rise}`, at });
   }
   return { rise, harnesses: next, changed };
 }

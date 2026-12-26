@@ -310,6 +310,11 @@ export type HarnessAttention = {
   readonly advisorUnchecked?: true;
   readonly decisions: readonly MetricDecision[];
   readonly freshness: AttentionFreshness;
+  /**
+   * Its run ledger was not read to its end: a run that failed, or one that succeeded since,
+   * may be missing here. `freshness.stale` says as much of any of its ledgers.
+   */
+  readonly runsBehind?: true;
   /** What people did about its items, for the groups several harnesses share. */
   readonly overlays: Readonly<Record<string, ItemOverlay>>;
   /** The member reading, whose own snoozes hide an item. */
@@ -324,6 +329,11 @@ export type ItemContext = {
   /** Bodies (tool input, review excerpts) only for a caller who may read the content. */
   readonly content: boolean;
   readonly freshness: AttentionFreshness;
+  /**
+   * Whether the read of its run ledger ended before the ledger did; a caller that does not
+   * know leaves it out, and a read that is stale then counts as one.
+   */
+  readonly runsBehind?: boolean;
   /** The member reading, as a stored actor: their own snoozes hide an item from them. */
   readonly viewer?: string;
 };

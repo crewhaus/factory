@@ -11,7 +11,7 @@ import { listClaims, publishClaim, readClaim } from "@crewhaus/control-records";
 import { NOW, tempRoot } from "../__test__/fleet";
 import { ALL_REACH, H, allOff, harnessesOf, home, ruleOn } from "../__test__/notify";
 import { openMemory } from "./episodes";
-import { type Plan, type Remembered, planNotices } from "./plan";
+import { type Plan, type PlannedNotice, type Remembered, planNotices } from "./plan";
 import { notificationsLedger, stateClaimOf } from "./records";
 
 const cleanups: Array<() => void> = [];
@@ -62,6 +62,36 @@ function fixture() {
   return { ledger, warnings, planOf, open, claims, fileOf };
 }
 const always = () => true;
+
+describe("a harness that goes on failing for a cause", () => {
+  test("starts again only when every failure that was told is over", async () => {
+    const { planOf, open } = fixture();
+    const key = `att_${"0".repeat(26)}`;
+    /** A plan that finds the harness's open failures between these times. */
+    const failing = (since: number, latest: number): Plan => ({
+      ...planOf(0),
+      notices: [{ stateKey: key } as PlannedNotice],
+      conditions: [{ key }],
+      causes: [
+        { key, kind: "credential", harnesses: [{ harness: H[0], since, latest, newest: latest }] },
+      ],
+    });
+    const rises: Array<number | undefined> = [];
+    for (const [since, latest] of [
+      [1, 1],
+      [1, 5],
+      // The oldest runs a harness's records keep go first: the others were told all the same.
+      [3, 7],
+      [8, 9],
+      [8, 9],
+    ] as const) {
+      const memory = open();
+      await memory.advance(failing(since, latest), always);
+      rises.push(open().remembered().episodes.get(key)?.rise);
+    }
+    expect(rises).toEqual([1, 1, 1, 2, 2]);
+  });
+});
 
 describe("two processes that see a condition at once", () => {
   test("use one episode, the first one's, and one level for each change of its count", async () => {

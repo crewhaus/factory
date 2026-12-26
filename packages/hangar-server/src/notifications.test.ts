@@ -12,7 +12,7 @@
  * so the server cases further down pin that on purpose.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintRunId } from "@crewhaus/control-contract";
@@ -615,6 +615,80 @@ describe("GET/PUT /api/notifications", () => {
         harnessId: string;
       }>;
       expect(inApp.map((d) => d.harnessId).sort()).toEqual(added.sort());
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("what one tick could not read of a harness is not over, and keeps no other harness's back", async () => {
+    let clock = Date.now();
+    const t = bootTestServer({ now: () => clock });
+    try {
+      const dirs: string[] = [];
+      const ids: string[] = [];
+      const openIncident = (dir: string, n: number): void => {
+        mkdirSync(join(dir, ".crewhaus", "incidents"), { recursive: true });
+        writeFileSync(join(dir, ".crewhaus", "incidents", `inc_${n}.json`), "{}\n");
+      };
+      for (const name of ["odd", "plain"]) {
+        const dir = join(t.harnessesRoot, name);
+        // A variable its spec names and nothing sets: its credential probe fails.
+        makeFixtureHarness(dir, { specName: name, specExtra: "# needs $NOTIFY_TEST_UNSET_NAME\n" });
+        openIncident(dir, 1);
+        const answer = await t.api("/api/harnesses", {
+          method: "POST",
+          body: JSON.stringify({ dir }),
+        });
+        dirs.push(dir);
+        ids.push((answer.body["entry"] as { id: string }).id);
+      }
+      const [odd, plain] = dirs as [string, string];
+      const put = await t.api("/api/notifications", {
+        method: "PUT",
+        body: JSON.stringify({
+          rules: ["incident-opened", "credential-probe-failed"].map((kind) => ({
+            kind,
+            enabled: true,
+            sinks: ["in-app"],
+          })),
+        }),
+      });
+      expect(put.status).toBe(200);
+      const tick = async (): Promise<Record<string, number>> => {
+        clock += 10_000;
+        await t.server.scheduler.tick();
+        const inApp = (await t.api("/api/notifications")).body["inApp"] as Array<{
+          harnessId: string;
+        }>;
+        const of = (id: string | undefined) => inApp.filter((d) => d.harnessId === id).length;
+        return { odd: of(ids[0]), plain: of(ids[1]) };
+      };
+      expect(await tick()).toEqual({ odd: 2, plain: 2 });
+      let told = 2;
+      const move = (from: string, put?: string) => {
+        renameSync(from, `${from}.kept`);
+        if (put !== undefined) writeFileSync(from, put);
+        return () => {
+          rmSync(from, { force: true });
+          renameSync(`${from}.kept`, from);
+        };
+      };
+      for (const away of [
+        () => move(odd),
+        () => move(join(odd, "crewhaus.yaml"), ""),
+        () => move(join(odd, ".crewhaus", "incidents"), ""),
+      ]) {
+        const back = away();
+        openIncident(plain, told);
+        told += 1;
+        expect(await tick()).toEqual({ odd: 2, plain: told });
+        back();
+        expect(await tick()).toEqual({ odd: 2, plain: told });
+      }
+      // Each time was said once, by the harness's id.
+      const said = t.warnings.filter((w) => w.includes("not everything about"));
+      expect(said).toHaveLength(3);
+      expect(said.every((w) => w.includes(ids[0] as string))).toBe(true);
     } finally {
       await t.stop();
     }

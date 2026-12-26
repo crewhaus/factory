@@ -659,6 +659,7 @@ describe("Settings › Notifications, rendered", () => {
           },
           { key: "2026-11-09", kind: "digest", harnessId: "", reason: "quiet-hours", held: true },
           { key: "k3", kind: "run-failures", harnessId: "", reason: "quiet-hours", held: true },
+          { key: "k4", kind: "runs-unreadable", harnessId: "", reason: "quiet-hours", held: true },
           { key: "k2", kind: "crash-looping", harnessId: "", reason: "rule-off" },
         ],
       }),
@@ -672,7 +673,9 @@ describe("Settings › Notifications, rendered", () => {
     expect(held?.textContent).toContain(`held until ${time}, then sent`);
     expect(held?.textContent).toContain("your daily summary — held until quiet hours end");
     expect(held?.textContent).toContain("an item that needs you — held until quiet hours end");
-    for (const slug of ["digest", "run-failures"]) expect(held?.textContent).not.toContain(slug);
+    expect(held?.textContent).toContain("a harness's run records cannot be read — held until");
+    for (const slug of ["digest", "run-failures", "runs-unreadable"])
+      expect(held?.textContent).not.toContain(slug);
     const unsent = yours.all().find((n) => n.className === "notif-suppressed");
     expect(unsent?.textContent).toContain("rule-off");
     expect(unsent?.textContent).not.toContain("quiet-hours");

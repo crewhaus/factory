@@ -25,6 +25,7 @@ import {
   readHarnessIdentity,
   resume,
   runsLedger,
+  sourcesBehind,
 } from "@crewhaus/control-records";
 import { advisorItems } from "./adapters/advisor";
 import { approvalBodies, approvalItems, readApprovalsSection } from "./adapters/approvals";
@@ -178,6 +179,7 @@ export function harnessAttention(
     ...(options.advisor === undefined ? { advisorUnchecked: true as const } : {}),
     decisions,
     freshness: ctx.freshness,
+    ...((ctx.runsBehind ?? ctx.freshness.stale === true) ? { runsBehind: true as const } : {}),
     overlays: model.overlays,
     ...(ctx.viewer !== undefined ? { viewer: ctx.viewer } : {}),
   };
@@ -201,15 +203,18 @@ export function foldModel(
   harnessDir: string,
   facts: HarnessFacts,
   reader: AttentionReader = DEFAULT_READER,
-): { readonly model: AttentionModel; readonly stale: boolean } {
-  const answer = resume(modelSources(harnessDir), undefined, READ_CAPS);
+): { readonly model: AttentionModel; readonly stale: boolean; readonly runsBehind: boolean } {
+  const sources = modelSources(harnessDir);
+  const answer = resume(sources, undefined, READ_CAPS);
   let model = emptyModel();
   for (const item of answer.items) model = foldModelLine(model, item);
   model = refreshModel(model, harnessDir, facts, reader);
+  const shut = !folderReadable(harnessDir);
   return {
     model,
     // It stopped at a cap, or at a file or folder it could not open.
-    stale: answer.stopped || !folderReadable(harnessDir),
+    stale: answer.stopped || shut,
+    runsBehind: shut || sourcesBehind(sources, answer).includes("runs"),
   };
 }
 
@@ -233,7 +238,7 @@ export function foldHarness(
   options: FoldHarnessOptions,
 ): HarnessAttention {
   const reader = options.reader ?? DEFAULT_READER;
-  const { model, stale } = foldModel(harnessDir, facts, reader);
+  const { model, stale, runsBehind } = foldModel(harnessDir, facts, reader);
   const freshness: AttentionFreshness = {
     asOf: new Date(now).toISOString(),
     mode: "direct-fold",
@@ -248,6 +253,7 @@ export function foldHarness(
       now,
       content: options.content ?? false,
       freshness,
+      runsBehind,
       ...(options.viewer !== undefined ? { viewer: options.viewer } : {}),
     },
     { facts, reader, ...(advisor !== undefined ? { advisor } : {}) },

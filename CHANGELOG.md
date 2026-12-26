@@ -1189,7 +1189,9 @@ these on: they reach every harness that uses what each one names.
   `ref` is the id of their item in Needs you (`att_…`). It counts every failed
   run in a harness's records, also one started in a terminal and a failed turn
   of a daemon that keeps running. When another harness starts to fail for the
-  same cause, that is another notice.
+  same cause, that is another notice. While a harness's run records cannot be
+  read, its failed runs wait; after ten minutes one notice of the kind
+  `runs-unreadable` says so.
 
 - **Incident and budget notices go when the number rises.** On Home's webhook,
   open incidents and the tenth of a budget that is spent are told when they

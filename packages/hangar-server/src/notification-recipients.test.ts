@@ -50,6 +50,7 @@ import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   append,
   appendAllLocked,
+  controlPaths,
   listClaims,
   readPage,
   runsLedger,
@@ -578,16 +579,109 @@ describe("a run ledger longer than one read", () => {
     expect(JSON.parse(posts[0]?.body as string).ref).toMatch(/^att_/);
   }, 20_000); // five thousand rows, folded twice
 
+  test("is what counts: with another ledger of the harness shut for good, its failures are told", async () => {
+    const root = scratch();
+    const dir = makeFixtureHarness(join(scratch(), "partly"), { specName: "partly" });
+    const id = mintRunId({ now: NOW - 5 * MIN });
+    const execution = `run_${"0".repeat(15)}1`;
+    const at = new Date(NOW - 5 * MIN).toISOString();
+    for (const row of [
+      { state: "running", at: new Date(NOW - 6 * MIN).toISOString(), execution },
+      { state: "failed", at, failureClass: "auth" },
+    ]) {
+      const written = append(runsLedger(dir), { id, trigger: { kind: "api" }, ...row });
+      if (!written.ok) throw new Error(written.reason);
+    }
+    const harness = { id: HRN, dir, specName: "partly", slug: "partly", groups: [] };
+    const paths = controlPaths(dir);
+    const project = () =>
+      projectOnce({
+        hangarRoot: root,
+        harnesses: [harness],
+        projections: [ATTENTION_PROJECTION],
+        now: NOW,
+      });
+    // Read from the ledgers on the spot, and from the model Home's projector keeps.
+    for (const saved of [false, true]) {
+      if (saved) await project();
+      for (const rel of [paths.decisionsDir, paths.attentionDir]) {
+        writeFileSync(join(dir, rel), "");
+        const read = harnessAttentionOf(root, harness, dir, NOW, false);
+        expect([saved, rel, read.freshness.stale, read.runsBehind]).toEqual([
+          saved,
+          rel,
+          true,
+          undefined,
+        ]);
+        rmSync(join(dir, rel));
+      }
+    }
+    writeFileSync(join(dir, paths.decisionsDir), "");
+    const { svc, posts } = serviceOver(root, {
+      harnesses: () => [harness],
+      signals: () => [
+        {
+          ...CRASHING,
+          procState: null,
+          recentExits: [{ runId: execution, exitCode: 30, endedAt: at }],
+        },
+      ],
+      attentionOf: (h, now) => harnessAttentionOf(root, h, h.dir, now, false),
+      settings: () => ({
+        ...HOME,
+        rules: DEFAULT_RULES.map((r) =>
+          r.kind === "exit-30" ? { ...r, enabled: true, sinks: ["in-app", "webhook"] } : r,
+        ),
+      }),
+    });
+    for (const n of [0, 1]) await runNotificationsTick(svc.ports, svc.state, NOW + n * MIN);
+    expect(posts.map((p) => JSON.parse(p.body as string).ref)).toEqual([
+      expect.stringMatching(/^att_/),
+    ]);
+    // Its run ledger shut, it is a harness nobody knows the runs of.
+    renameSync(join(dir, paths.runsDir), join(dir, `${paths.runsDir}.kept`));
+    writeFileSync(join(dir, paths.runsDir), "");
+    expect(harnessAttentionOf(root, harness, dir, NOW, false).runsBehind).toBe(true);
+  });
+
+  test("that cannot be read is told under any rule for failed runs, and shown while one is on", async () => {
+    const root = scratch();
+    let rules = DEFAULT_RULES.map((r) =>
+      r.kind === "exit-31" ? { ...r, enabled: true, sinks: ["in-app" as const] } : r,
+    );
+    const { svc } = serviceOver(root, {
+      harnesses: () => [{ id: HRN, dir: root, specName: "shut", slug: "shut", groups: ["g"] }],
+      signals: () => [],
+      settings: () => ({ ...HOME, rules }),
+    });
+    for (const n of [0, 5, 11, 12]) {
+      await runNotificationsTick(svc.ports, svc.state, NOW + n * MIN);
+    }
+    const owner: NotifiedPerson = { member: "owner", owner: true, manages: true };
+    const labels = () =>
+      svc.inApp(owner, { canRead: () => true, seesPeople: () => true }).entries.map((d) => d.label);
+    expect(labels()).toEqual([
+      "shut: its run records cannot be read, so failed runs there are not told",
+    ]);
+    rules = rules.map((r) => (r.kind === "exit-31" ? { ...r, mutedGroups: ["g"] } : r));
+    expect(labels()).toEqual([]);
+    rules = rules.map((r) => (r.kind === "exit-33" ? { ...r, enabled: true } : r));
+    expect(labels()).toHaveLength(1);
+  });
+
   test.if(modesHold)(
     "and a folder that cannot be opened look like no harness that recovered",
     () => {
       const root = scratch();
       const dir = makeFixtureHarness(join(scratch(), "shut"), { specName: "shut" });
-      const read = () => harnessAttentionOf(root, { id: HRN }, dir, NOW, false).freshness.stale;
-      expect(read()).toBeUndefined();
+      const read = () => {
+        const answer = harnessAttentionOf(root, { id: HRN }, dir, NOW, false);
+        return [answer.freshness.stale, answer.runsBehind];
+      };
+      expect(read()).toEqual([undefined, undefined]);
       chmodSync(dir, 0o000);
       try {
-        expect(read()).toBe(true);
+        expect(read()).toEqual([true, true]);
       } finally {
         chmodSync(dir, 0o700);
       }

@@ -108,7 +108,8 @@ export function harnessAttentionOf(
   viewer?: string,
 ): HarnessAttention {
   const read = readModel(hangarRoot, entry.id, dir, ATTENTION_PROJECTION, now);
-  const stale = read.stale || !folderReadable(dir);
+  const shut = !folderReadable(dir);
+  const stale = read.stale || shut;
   const advisor = readAdvisorSnapshot(hangarRoot, entry.id);
   return harnessAttention(
     read.state,
@@ -118,6 +119,7 @@ export function harnessAttentionOf(
       now,
       content,
       freshness: { asOf: iso(now), mode: read.freshness, ...(stale ? { stale: true } : {}) },
+      runsBehind: shut || read.behind?.includes("runs") === true,
       ...(viewer !== undefined ? { viewer } : {}),
     },
     { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },
