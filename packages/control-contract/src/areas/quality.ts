@@ -221,10 +221,22 @@ export type QualityChangeLine = {
   readonly next: readonly string[];
 };
 
-/** The proof evidence a harness's recent answers carry, by rung. */
+/**
+ * The proof evidence a harness's recent answers carry, by rung. `unknown` says it can't be
+ * told from the harness's build whether proof checks run; `verb` is then the command that
+ * finds out, absent when there is none.
+ */
 export type QualityProofSummary = {
-  readonly state: "measured" | "not-declared" | "unwired" | "rejected" | "unreadable" | "none";
+  readonly state:
+    | "measured"
+    | "not-declared"
+    | "unwired"
+    | "rejected"
+    | "unreadable"
+    | "unknown"
+    | "none";
   readonly note: string;
+  readonly verb?: string;
   readonly runs?: number;
   readonly grounded?: number;
 };
@@ -325,6 +337,18 @@ export type QualityCriterionLine = {
   readonly title: string;
   readonly mode: string;
   readonly protected: boolean;
+  /**
+   * What it would have failed, only on a criterion of the checks file that observes: from
+   * `run`, the newest counted run measured with the current checks (`null` when there is
+   * none). Counts of cases, each case once, and never which ones; absent, with a `note`
+   * that says why, when they can't be told.
+   */
+  readonly observed?: {
+    readonly run: string | null;
+    readonly graded?: number;
+    readonly wouldFail?: number;
+    readonly note: string;
+  };
 };
 
 export type QualityCriteria = QualityReadBase & {

@@ -8,8 +8,10 @@
  * A loosening a caller may not make answers 403: "Only someone with the security edit
  * permission can loosen this.", with the paths it touches. One the caller may make
  * answers 409: the typed confirmation opens, with the harness's name and the warning.
- * After a save, focus moves to the result and the list is drawn again. DOM by
- * `createElement` and `textContent` only.
+ * After a save, focus moves to the result and the list is drawn again. An address that
+ * names a listed criterion (`?criterion=<id>`) opens with it picked and focus on it; with
+ * `&view=1`, to read it, focus is on its title in the list instead. DOM by `createElement`
+ * and `textContent` only.
  */
 
 import { clear, el, emptyState, scrollRegion, statusBadge } from "../dom.js";
@@ -41,7 +43,8 @@ export function draftEdits(form) {
   return { edits: [{ op: "setText", id, field: "description", value: prose }] };
 }
 
-function criteriaTable(rows) {
+/** The list as a table. `titles` takes the title element of each of its own criteria, by id. */
+function criteriaTable(rows, titles) {
   const table = el("table", { class: "table" }, [
     el("caption", { text: "Criteria" }),
     el("thead", null, [
@@ -56,15 +59,17 @@ function criteriaTable(rows) {
       null,
       rows.map((row) => {
         const m = criterionModel(row);
+        const title = el("strong", { class: "criterion-title", text: m.title });
+        // A check may carry a criterion's id as its name: only the criterion's own row is it.
+        if (row?.source === "criteria") titles.set(m.id, title);
         return el("tr", null, [
-          el("td", null, [el("strong", { text: m.title }), " ", el("code", { text: m.id })]),
-          el(
-            "td",
-            null,
-            m.chips.length === 0
+          el("td", null, [title, " ", el("code", { text: m.id })]),
+          el("td", null, [
+            ...(m.chips.length === 0
               ? [statusBadge("ok", "Enforced")]
-              : m.chips.map(([tone, word]) => statusBadge(tone, word)),
-          ),
+              : m.chips.map(([tone, word]) => statusBadge(tone, word))),
+            m.observed !== null ? el("p", { class: "muted", text: m.observed }) : null,
+          ]),
           el("td", { text: m.revision ?? "—" }),
         ]);
       }),
@@ -160,6 +165,7 @@ export async function renderCriteria(root, ctx) {
   const listHost = el("div");
   let revision = null;
   let criteria = [];
+  const titles = new Map();
   const load = async () => {
     const read = await call("quality.criteria.list", { params });
     clear(listHost);
@@ -172,7 +178,7 @@ export async function renderCriteria(root, ctx) {
     listHost.appendChild(
       criteria.length === 0
         ? emptyState(read.body?.note ?? QUALITY_COPY.noCriteria, read.body?.verb ?? null)
-        : criteriaTable(criteria),
+        : criteriaTable(criteria, titles),
     );
   };
   await load();
@@ -273,4 +279,21 @@ export async function renderCriteria(root, ctx) {
       ]),
     ]),
   );
+  openCriterion(editor, criteria, titles, ctx.route?.query);
+}
+
+/**
+ * Open the criterion an address names: picked in the editor with focus there, to change it,
+ * or with focus on its title in the list, to read its state and revision. Only a listed
+ * criterion of the checks file is one the editor changes; any other value is ignored.
+ */
+function openCriterion(editor, criteria, titles, query) {
+  const id = query?.criterion;
+  if (typeof id !== "string") return;
+  if (!criteria.some((row) => row?.source === "criteria" && row.id === id)) return;
+  editor.controls.criterion.value = id;
+  if (query.view !== "1") return editor.controls.criterion.focus();
+  const title = titles.get(id);
+  title.setAttribute("tabindex", "-1");
+  title.focus();
 }

@@ -1,24 +1,23 @@
 /**
  * Proof evidence, claim by claim: a run's Why opens its proof, where each claim shows its
  * rung's word and the fixed line saying what that rung does not show, and an assumed
- * claim says what it assumes. A built crew harness says proof checks aren't wired for it,
- * on its Quality header and on a run's proof alike; a managed harness whose tenants root
- * lies outside its folder says Home can't read its proof records.
- *
- * Not covered here: a crew harness with no build yet. Home cannot tell what its shape runs
- * without a stamped build, and today it reads "Proof checks run on this harness's answers."
- * for it. That copy is a product fix of its own; this journey gains an unbuilt-crew leg
- * once it lands.
+ * claim says what it assumes, on a harness with no build too. A crew harness with no build
+ * says it can't be told yet whether proof checks run, and which command finds out; once
+ * built, it says proof checks aren't wired for it, on its Quality header and on a run's
+ * proof alike. A managed harness whose tenants root lies outside its folder says Home can't
+ * read its proof records, built or not.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright";
 import { routeFor } from "../console-routes";
-import { waitFor } from "./a11y-states";
+import { freshVisit, waitFor } from "./a11y-states";
 import { openInspector } from "./inspect-shared";
 import type { Journey } from "./journey";
 import { RUNG_LIMITATIONS, plantQuality } from "./planted-evals";
 
+const UNTOLD_NOTE = "It can't be told yet whether proof checks run.";
+const FIND_OUT = "Run crewhaus compile to find out.";
 const CREW_NOTE = "Proof checks aren't wired for crew harnesses yet.";
 const OUTSIDE_NOTE =
   "Proof records are kept outside this harness's folder, so Home can't read them.";
@@ -33,7 +32,7 @@ export const qualityProofEvidence: Journey = {
   id: "quality-proof-evidence",
   shard: "smoke",
   proves:
-    "Open proof on a run's Why lands on that run's proof evidence, where every claim shows its text, its rung's word and what that rung does not show, and an assumed claim says what it assumes; a built crew harness says proof checks aren't wired, on its header and its run's proof; a managed harness whose proof records are kept outside its folder says so.",
+    "Open proof on a run's Why lands on that run's proof evidence, where every claim shows its text, its rung's word and what that rung does not show, and an assumed claim says what it assumes; a crew harness with no build says it can't be told yet whether proof checks run and names the command that finds out, and once built says proof checks aren't wired, on its header and its run's proof; a managed harness whose proof records are kept outside its folder says so.",
   run: async (scope) => {
     const seed = "quality-proof-evidence";
     const fleet = await scope.fleet({
@@ -52,18 +51,6 @@ export const qualityProofEvidence: Journey = {
     const cli = byTarget("cli");
     const crew = byTarget("crew");
     const managed = byTarget("managed");
-    // A crew build, stamped as compile stamps one, so Home can tell what its shape runs.
-    // A stand-in that never runs; 0.9.0 is the first release whose builds say so.
-    const crewDist = join(crew.harness.dir, "dist");
-    mkdirSync(crewDist, { recursive: true });
-    writeFileSync(join(crewDist, "daemon.ts"), "// stand-in\n");
-    writeFileSync(
-      join(crewDist, "package.json"),
-      `${JSON.stringify({
-        name: "crewhaus-compiled-bundle",
-        crewhaus: { specHash: "h", compiledWith: "0.9.0" },
-      })}\n`,
-    );
     const planted = await plantQuality(cli.harness, {
       seed,
       proof: { sessionId: cli.inspect.evalSession },
@@ -117,8 +104,33 @@ export const qualityProofEvidence: Journey = {
     const assumed = items.filter((text) => text.includes("Assumes: ")).length;
     if (assumed !== 1) out.push(`${assumed} claims say what they assume, not 1`);
 
-    // crew: not wired, on the header and on a run's proof.
-    await session.visit(routeFor("#/h/:id/quality", crew.harness));
+    // crew, with no build yet: nobody can tell, and the command that finds out is named.
+    const crewQuality = routeFor("#/h/:id/quality", crew.harness);
+    await session.visit(crewQuality);
+    const unbuilt = await headerText(page);
+    for (const words of [UNTOLD_NOTE, FIND_OUT]) {
+      if (!unbuilt.includes(words)) {
+        out.push(`the unbuilt crew harness's header does not say "${words}": ${unbuilt}`);
+      }
+    }
+    for (const words of ["Proof checks on", "Proof checks run"]) {
+      if (unbuilt.includes(words)) out.push(`the unbuilt crew harness's header says "${words}"`);
+    }
+
+    // A crew build, stamped as compile stamps one, so Home can tell what its shape runs.
+    // A stand-in that never runs; 0.9.0 is the first release whose builds say so.
+    const crewDist = join(crew.harness.dir, "dist");
+    mkdirSync(crewDist, { recursive: true });
+    writeFileSync(join(crewDist, "daemon.ts"), "// stand-in\n");
+    writeFileSync(
+      join(crewDist, "package.json"),
+      `${JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "h", compiledWith: "0.9.0" },
+      })}\n`,
+    );
+    // Built: not wired, on the header and on a run's proof.
+    await freshVisit(session, crewQuality);
     if (!(await headerText(page)).includes(CREW_NOTE)) {
       out.push("the crew harness's header does not say proof checks aren't wired");
     }

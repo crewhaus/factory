@@ -5,11 +5,20 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseGradersConfig } from "@crewhaus/eval-grader";
+import { gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
 import { readRunIndexLatest } from "@crewhaus/eval-report";
+import { sampleArtifactDirName } from "@crewhaus/eval-runner";
 import { bundleHash, createBundleStore, proofsRoot } from "@crewhaus/provability";
 import {
   PLANTED_CRITERIA,
@@ -52,7 +61,10 @@ describe("plantQuality", () => {
     expect(newer?.sampleCount).toBe(PLANTED_OBSERVING_CASES + 2);
     expect(newer?.measuredCount).toBe(2);
     expect(newer?.observingCount).toBe(PLANTED_OBSERVING_CASES);
-    expect(newer?.gradersHash).toMatch(/^sha256:/);
+    // What `crewhaus eval` records for the checks file as it is planted.
+    const checks = readFileSync(join(h.dir, "eval", "graders.yaml"), "utf8");
+    expect(newer?.gradersHash).toBe(gradersConfigHash(parseGradersConfig(checks).config));
+    expect(newer?.passRate).toBe(0.5);
     expect(newer?.gradersHash).not.toBe(older?.gradersHash);
     expect(newer?.datasetHash).toBe(older?.datasetHash);
     // The header's "1 failed": passed is round(passRate × measured).
@@ -75,6 +87,27 @@ describe("plantQuality", () => {
     const failing = newer.samples.find((s) => s.sampleId === planted.failingCase);
     expect(failing?.grades.overall.rationale).toBe(PLANTED_FAILURE_RATIONALE);
     expect(results(h.dir, planted.olderRun).samples).toHaveLength(2);
+  });
+
+  test("each case of the newer run has its own folder, as the runner writes one; the older run's have none", async () => {
+    const h = harness();
+    const planted = await plantQuality(h, { seed: "q", now: NOW });
+    const runDir = (run: string): string => join(h.dir, ".crewhaus", "evals", run);
+    const newer = results(h.dir, planted.newerRun);
+    for (const sample of newer.samples) {
+      const dir = join(runDir(planted.newerRun), sampleArtifactDirName(sample.sampleId));
+      expect(readdirSync(dir).sort()).toEqual(["grades.json", "meta.json", "transcript.jsonl"]);
+      const read = (file: string): string => readFileSync(join(dir, file), "utf8");
+      expect(JSON.parse(read("grades.json"))).toEqual(sample.grades);
+      expect(JSON.parse(read("meta.json"))).toMatchObject({ sampleId: sample.sampleId, turns: 1 });
+      const lines = read("transcript.jsonl").trimEnd().split("\n");
+      expect(lines.map((line) => (JSON.parse(line) as { kind: string }).kind)).toEqual([
+        "user_message",
+        "assistant_message",
+      ]);
+    }
+    expect(readdirSync(runDir(planted.newerRun))).toHaveLength(newer.samples.length + 1);
+    expect(readdirSync(runDir(planted.olderRun))).toEqual(["results.json"]);
   });
 
   test("the checks file parses with exactly one observing and one protected criterion", async () => {

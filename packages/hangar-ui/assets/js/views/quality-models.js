@@ -27,6 +27,8 @@ export const QUALITY_COPY = Object.freeze({
   partial: "Stopped early. Not used as a baseline.",
   stoppedEarly: "Stopped early: not counted",
   measuredNothing: "Measured nothing: not counted",
+  observed: "Recorded, not enforced.",
+  wouldHaveFailed: "Would have failed.",
 });
 
 /** A health word and its tone: never colour alone. */
@@ -197,18 +199,34 @@ export function overviewModel(body, error) {
     note: typeof body.note === "string" && body.note !== "" ? body.note : null,
     verb: typeof body.verb === "string" ? body.verb : null,
     proof: typeof body.proof?.note === "string" ? body.proof.note : null,
+    proofVerb: typeof body.proof?.verb === "string" ? body.proof.verb : null,
     badge: badgeModel(body.proof),
     changes: (Array.isArray(body.changes) ? body.changes : []).map(changeRowModel),
   };
 }
 
-/** The provability badge: shown only where proof checks run on this harness's answers. */
+/** The provability badge: only where proof checks are known to run on this harness's answers. */
 export function badgeModel(proof) {
   if (proof?.state !== "measured") return null;
   return { tone: "info", word: "Proof checks on" };
 }
 
-/** One criterion row's chips, each a word. */
+/**
+ * What an observing criterion would have failed, in one sentence: how many of the cases it
+ * measured, or why that can't be told; `null` for a criterion that does not observe.
+ */
+export function observedWords(observed) {
+  if (observed === null || typeof observed !== "object") return null;
+  const { graded, wouldFail, note } = observed;
+  if (typeof graded === "number" && typeof wouldFail === "number") {
+    return graded === 0
+      ? `${QUALITY_COPY.observed} The newest run measured no case with it.`
+      : `${QUALITY_COPY.observed} Would have failed ${wouldFail} of ${graded} ${graded === 1 ? "case" : "cases"}.`;
+  }
+  return typeof note === "string" && note !== "" ? `${QUALITY_COPY.observed} ${note}` : null;
+}
+
+/** One criterion row: its chips, each a word, and what it would have failed when it observes. */
 export function criterionModel(row) {
   const chips = [];
   if (row?.protected === true) chips.push(["warn", "Protected"]);
@@ -220,6 +238,7 @@ export function criterionModel(row) {
     title: String(row?.title ?? row?.id ?? ""),
     chips,
     revision: typeof row?.revision === "string" ? row.revision : null,
+    observed: observedWords(row?.observed),
   };
 }
 
