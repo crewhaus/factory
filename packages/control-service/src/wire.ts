@@ -59,6 +59,7 @@ import {
   type Reconciliation,
   type Settlement,
   executorDead,
+  sameExecutor,
 } from "./executor";
 import { type JobAdapter, createJobAdapter } from "./jobs";
 import { type LedgerChoice, commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
@@ -68,9 +69,28 @@ import { type ReconcileCounts, createReconcile } from "./reconcile";
 import { type RecoverCounts, type RecoverScope, createRecover } from "./recover";
 import { type RevocationHarness, type Revocations, createRevocations } from "./revocation";
 import { type Rules, createRules } from "./rules";
-import { type ActorVerdict, isCredentialed, receiptVerdict } from "./verdict";
+import {
+  type ActorVerdict,
+  type VerdictDeps,
+  isCredentialed,
+  receiptVerdict,
+  verdictEnds,
+} from "./verdict";
 
 export { type ActorVerdict, type VerdictDeps, isCredentialed, receiptVerdict } from "./verdict";
+
+/** How an `authorizeActor` question is meant, when it is not simply "may they now". */
+export type AuthorizeHow = {
+  /** As the records would answer at this time (epoch milliseconds) instead of now. */
+  readonly at?: number;
+  /**
+   * What answers someone whose yes would rest on a group, while nothing can tell which groups
+   * the harness is in: `"none"`, the default, counts it in none, so whatever starts something
+   * is refused; `"undecided"` answers `undefined`, for a reader that starts nothing and can
+   * leave what it asks about for later (the pass over waiting runs, a sweep, its preview).
+   */
+  readonly unknownGroups?: "none" | "undecided";
+};
 
 export type ControlDeps = {
   /** Home's root: its own command ledger and the access records. */
@@ -103,7 +123,8 @@ export type ControlDeps = {
    * `false`, or `undefined` when it could not be determined. Home passes one over a fresh
    * access snapshot. A receipt that names a credential or a session runs only on a `true`:
    * without this function, or on an answer that could not be determined, it does not run,
-   * and recovery leaves it for a head that can decide.
+   * and recovery leaves it for a head that can decide. `how` says when the question is
+   * another one ({@link AuthorizeHow}); left out, it is the one a start asks.
    */
   readonly authorizeActor?: (
     actor: string,
@@ -111,10 +132,12 @@ export type ControlDeps = {
     target: string,
     credentialRef?: string,
     sessionRef?: string,
+    how?: AuthorizeHow,
   ) => boolean | undefined;
   /**
-   * Every registered harness with its groups and shape, for the revocation sweep. Without
-   * it, a sweep reads Home's own ledger only.
+   * Every registered harness with its groups and shape, for the revocation sweep
+   * (`harnessesToSweep`). It throws while the list of harnesses cannot be read: an empty
+   * answer says that nothing is registered. Without it, a sweep reads Home's own ledger only.
    */
   readonly registeredHarnesses?: () => readonly RevocationHarness[];
   /** The checkers of the permission domains this head registers, for the revocation preview. */
@@ -185,18 +208,6 @@ export type ControlService = {
   };
 };
 
-/** Whether two executor stamps name the same head, field by field. */
-function sameExecutor(a: unknown, b: ExecutorStamp): boolean {
-  if (typeof a !== "object" || a === null) return false;
-  const stamp = a as Partial<ExecutorStamp>;
-  return (
-    stamp.pid === b.pid &&
-    stamp.startedAt === b.startedAt &&
-    stamp.host === b.host &&
-    stamp.head === b.head
-  );
-}
-
 export type WireOptions = {
   readonly mode: ControlMode;
   readonly areas?: readonly AreaRuntime[];
@@ -235,15 +246,16 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
    * An answer that could not be determined for a receipt that names no credential and no
    * session runs the command, with one warning.
    */
+  const verdictDeps: VerdictDeps = {
+    ...(deps.authorizeActor !== undefined ? { authorizeActor: deps.authorizeActor } : {}),
+    ...(deps.permissionOf !== undefined ? { permissionOf: deps.permissionOf } : {}),
+    ownerOf: () => {
+      const read = loadAccessSnapshot(deps.hangarRoot);
+      return read.state === "present" ? read.snapshot.owner : undefined;
+    },
+  };
   const actorVerdict = (receipt: CommandReceipt, needed?: string): ActorVerdict => {
-    const verdict = receiptVerdict(receipt, needed, {
-      ...(deps.authorizeActor !== undefined ? { authorizeActor: deps.authorizeActor } : {}),
-      ...(deps.permissionOf !== undefined ? { permissionOf: deps.permissionOf } : {}),
-      ownerOf: () => {
-        const read = loadAccessSnapshot(deps.hangarRoot);
-        return read.state === "present" ? read.snapshot.owner : undefined;
-      },
-    });
+    const verdict = receiptVerdict(receipt, needed, verdictDeps);
     if (verdict === "undecided" && !isCredentialed(receipt) && !warnedUndetermined) {
       warnedUndetermined = true;
       warn(
@@ -251,6 +263,12 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
       );
     }
     return verdict;
+  };
+  const actorUntil = (receipt: CommandReceipt, needed?: string): number | undefined => {
+    const read = loadAccessSnapshot(deps.hangarRoot);
+    return read.state === "present"
+      ? verdictEnds(receipt, needed, read.snapshot, now(), verdictDeps)
+      : undefined;
   };
   const pid = deps.pid ?? process.pid;
   const host = deps.host ?? hostname();
@@ -284,6 +302,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     warn,
     checksActors: deps.authorizeActor !== undefined,
     actorVerdict,
+    actorUntil,
     approvers: effectApprovers,
     audit,
     ...(deps.observeExternal !== undefined ? { observeExternal: deps.observeExternal } : {}),

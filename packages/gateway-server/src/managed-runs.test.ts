@@ -33,6 +33,7 @@ import {
   controlPaths,
   foldStates,
   publishClaim,
+  readClaim,
   refreshOperatorRecord,
   runsLedger,
   subjectRefOf,
@@ -57,6 +58,7 @@ import {
   type ManagedTurn,
   type ManagedTurnArgs,
   ORPHAN_INPUT_GRACE_MS,
+  admitManagedRun,
   checkTenantsRoot,
   createManagedRuns,
   queueManagedRun,
@@ -1342,6 +1344,7 @@ describe("queued runs", () => {
       queueManagedRun({ ...base, tenant: "../escape" }),
       queueManagedRun({ ...base, env: { CREWHAUS_RUN_LEDGER: "0" } }),
       queueManagedRun({ ...base, byCredential: "prn_x" }),
+      queueManagedRun({ ...base, bySession: "prn_x" }),
     ];
     for (const answer of refused) expect(answer.ok).toBe(false);
     expect(refused[0]).toMatchObject({ reason: expect.stringContaining("stored actor") });
@@ -1349,15 +1352,118 @@ describe("queued runs", () => {
       ok: false,
       reason: "byCredential must be a credential id (crd_…)",
     });
+    expect(refused[5]).toEqual({
+      ok: false,
+      reason: "bySession must be a sign-in session id (crd_…)",
+    });
     expect(rowsAt(harnessDir)).toEqual([]);
     expect(existsSync(join(harnessDir, ".crewhaus/run/control/inputs"))).toBe(false);
-    // A credential id is written on the queued row beside who queued it.
+    // The credential and the sign-in session are written on the queued row beside who queued it.
     const credential = mintId("crd");
-    const written = queueManagedRun({ ...base, by: mintId("prn"), byCredential: credential });
+    const session = mintId("crd");
+    const written = queueManagedRun({
+      ...base,
+      by: mintId("prn"),
+      byCredential: credential,
+      bySession: session,
+    });
     expect(written.ok).toBe(true);
     expect(rowsAt(harnessDir)).toEqual([
-      expect.objectContaining({ state: "queued", byCredential: credential }),
+      expect.objectContaining({ state: "queued", byCredential: credential, bySession: session }),
     ]);
+  });
+
+  describe("a run a command queued for Home's tenant waits for Home to admit it", () => {
+    const homes = (harnessDir: string, extra: Record<string, unknown> = {}) => {
+      const cmd = mintId("cmd");
+      return { cmd, id: queue(harnessDir, { tenant: HOME_RUN_TENANT, cmd, ...extra }) };
+    };
+
+    test("not admitted, it stays queued over every pass with its input kept; admitted, it runs once", async () => {
+      const s = setup();
+      const { id, cmd } = homes(s.harnessDir);
+      for (let pass = 0; pass < 2; pass += 1) {
+        await s.runs.claimQueued();
+        expect(statesOf(s.harnessDir, id)).toEqual(["queued"]);
+      }
+      expect(s.calls).toHaveLength(0);
+      expect(inputsOf(s.harnessDir)).toEqual([`${id}.json`]);
+      expect(readClaim(runsLedger(s.harnessDir), `run/${id}`).ok).toBe(false);
+
+      expect(admitManagedRun({ harnessDir: s.harnessDir, runId: id, cmd })).toEqual({ ok: true });
+      await s.runs.claimQueued();
+      await s.runs.claimQueued();
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "succeeded"]);
+      expect(s.calls).toHaveLength(1);
+      expect(s.calls[0]?.input).toBe(CLEAN);
+      // The admission names the run and the command, and nothing else.
+      const admission = readClaim(runsLedger(s.harnessDir), `admit/${id}`);
+      expect(admission.ok && admission.content.record).toEqual({ run: id, cmd });
+    });
+
+    test("an admission that names another command, or another run, admits nothing", async () => {
+      const s = setup();
+      const { id, cmd } = homes(s.harnessDir);
+      const other = homes(s.harnessDir);
+      const ledger = runsLedger(s.harnessDir);
+      expect(publishClaim(ledger, `admit/${id}`, { run: id, cmd: other.cmd }).ok).toBe(true);
+      expect(publishClaim(ledger, `admit/${other.id}`, { run: id, cmd: other.cmd }).ok).toBe(true);
+      await s.runs.claimQueued();
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued"]);
+      expect(statesOf(s.harnessDir, other.id)).toEqual(["queued"]);
+      expect(s.calls).toHaveLength(0);
+      for (const run of [
+        { id, cmd },
+        { id: other.id, cmd: other.cmd },
+      ]) {
+        const again = admitManagedRun({
+          harnessDir: s.harnessDir,
+          runId: run.id,
+          cmd: run.cmd,
+        });
+        expect(again).toMatchObject({ ok: false });
+      }
+    });
+
+    test("admitting twice for one command is one admission; a malformed run or command is refused", () => {
+      const harnessDir = tempDir();
+      const { id, cmd } = homes(harnessDir);
+      expect(admitManagedRun({ harnessDir, runId: id, cmd })).toEqual({ ok: true });
+      expect(admitManagedRun({ harnessDir, runId: id, cmd })).toEqual({ ok: true });
+      expect(admitManagedRun({ harnessDir, runId: "run_short", cmd })).toEqual({
+        ok: false,
+        reason: "an admission names a crewhaus run id: run_ and 26 characters",
+      });
+      expect(admitManagedRun({ harnessDir, runId: id, cmd: "nope" })).toEqual({
+        ok: false,
+        reason: "an admission names a command receipt id (cmd_…)",
+      });
+    });
+
+    test("one never admitted still ends at its queue limit", async () => {
+      const s = setup();
+      const { id } = homes(s.harnessDir, {
+        queuedUntil: new Date(Date.now() - 1_000).toISOString(),
+      });
+      await s.runs.claimQueued();
+      expect(rowsOf(s.harnessDir, id).at(-1)).toMatchObject({
+        state: "cancelled",
+        reason: "queue_expired",
+      });
+      expect(s.calls).toHaveLength(0);
+      expect(inputsOf(s.harnessDir)).toEqual([]);
+    });
+
+    test("another tenant's run, and one no command queued, need no admission", async () => {
+      const s = setup();
+      const theirs = queue(s.harnessDir, { cmd: mintId("cmd") });
+      const plain = queue(s.harnessDir, { tenant: HOME_RUN_TENANT });
+      await s.runs.claimQueued();
+      for (const id of [theirs, plain]) {
+        expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "succeeded"]);
+      }
+      expect(s.calls).toHaveLength(2);
+    });
   });
 
   test("a run Home queued is out of reach of every token the gateway accepts: no cancel while queued or running, and no stream", async () => {

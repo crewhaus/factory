@@ -1,15 +1,22 @@
 /**
  * Home's recovery sweeps: an interrupted run that asked for one automatic retry is retried
  * once, as the person who queued it, and only while they may still submit runs; a queued
- * run past its queue limit is cancelled. Home's tick is driven by the test, on its clock.
+ * run past its queue limit is cancelled, and so is one whose asker may no longer start it,
+ * whatever Home saw of the change that took it away. Home's tick is driven by the test, on
+ * its clock.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
 import { mintRunId } from "@crewhaus/control-contract";
 import { append, controlPaths, readClaim, readPage, runsLedger } from "@crewhaus/control-records";
+import { SWEPT_FILE, commandsLedgerOf } from "@crewhaus/control-service";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { acceptInvite } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import type { HomePorts } from "../sweeps";
+import { QUEUE_EXPIRY_SWEEP } from "./recovery";
 
 let home: V1Home;
 let clock = Date.now();
@@ -100,6 +107,55 @@ describe("an interrupted run that asked to be retried once", () => {
   });
 });
 
+describe("an interrupted run queued from a browser session", () => {
+  /** A member signed in from a browser, and the session their commands name. */
+  async function browsing(h: { id: string; dir: string }, name: string) {
+    const invited = await openAccess(home.t.hangarRoot).createInvite(
+      { principal: home.owner },
+      { role: "operator", scope: "home" },
+    );
+    if (!invited.ok) throw new Error(invited.reason);
+    const browser = await acceptInvite(home.t.fetchRaw, invited.result.code, name);
+    const queued = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: "x", admission: "queue" },
+      secret: browser.session,
+    });
+    expect(queued.status).toBe(202);
+    const id = (queued.body["run"] as { id: string }).id;
+    const row = rowsOf(h.dir).find((each) => each["id"] === id);
+    const session = String(row?.["bySession"]);
+    expect(session).toMatch(/^crd_/);
+    return { principal: String(browser.answer["principal"]), device: browser.device, session };
+  }
+
+  test("is retried under that session while its device stands, and never once the device is revoked", async () => {
+    const h = await managed("retry-once-session");
+    const ana = await browsing(h, "Ana");
+    const by = { bySession: ana.session };
+    const first = interrupted(h.dir, ana.principal, by);
+    clock += 61_000;
+    await tick();
+    const attempts = rowsOf(h.dir).filter((row) => row["attemptOf"] === first);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ state: "queued", by: ana.principal, ...by });
+    const receipt = readPage(commandsLedgerOf(h.dir), { limit: 1000 }).items.find(
+      (item) => item.record["id"] === attempts[0]?.["cmd"],
+    );
+    expect(receipt?.record["sessionRef"]).toBe(ana.session);
+
+    const revoked = await home.call("POST", `/api/v1/access/devices/${ana.device}/revoke`, {
+      body: {},
+    });
+    expect(revoked.status).toBe(200);
+    const second = interrupted(h.dir, ana.principal, by);
+    clock += 61_000;
+    await tick();
+    expect(rowsOf(h.dir).some((row) => row["attemptOf"] === second)).toBe(false);
+    const claim = readClaim(runsLedger(h.dir), `retry/${second}`);
+    expect(claim.ok && claim.content.record["skipped"]).toBe("permission");
+  });
+});
+
 describe("a queued run past its queue limit", () => {
   test("is cancelled queue_expired by Home's sweep; reads leave it queued until then", async () => {
     const h = await managed("queue-expiry");
@@ -129,4 +185,223 @@ describe("a queued run past its queue limit", () => {
       reason: "queue_expired",
     });
   });
+});
+
+describe("a run that waits for a daemon, once its asker may no longer start it", () => {
+  // A Home of its own: the owner's session ended by the clock the tests above moved.
+  beforeAll(async () => {
+    await home.t.stop();
+    home = await v1Home({ now: () => clock });
+  }, 60_000);
+  const registry = () =>
+    openHangarRegistry({
+      root: home.t.registryRoot,
+      env: { CREWHAUS_WATCHME_ROOT: join(home.t.workspace, "watchme") },
+    });
+  /** Queued through Home by this caller, and admitted by it. */
+  async function admitted(h: { id: string; dir: string }, secret?: string): Promise<string> {
+    const queued = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: "x", admission: "queue" },
+      ...(secret !== undefined ? { secret } : {}),
+    });
+    expect(queued.status).toBe(202);
+    const id = (queued.body["run"] as { id: string }).id;
+    expect(readClaim(runsLedger(h.dir), `admit/${id}`).ok).toBe(true);
+    return id;
+  }
+  const last = (dir: string, id: string) =>
+    rowsOf(dir)
+      .filter((row) => row["id"] === id)
+      .at(-1);
+  const remove = (principal: string, body: Record<string, unknown> = {}) =>
+    home.call("POST", `/api/v1/access/members/${principal}/remove`, { body });
+  const nextPass = async () => {
+    clock += 61_000;
+    await tick();
+  };
+  const taken = { state: "cancelled", reason: "authority-revoked", by: "sys:reconcile" };
+  const effectsOf = (answer: { body: Record<string, unknown> }) =>
+    (answer.body["receipt"] as { state: string; effects: Record<string, unknown>[] }).effects;
+
+  test("the harness's folder was not there: the removal names it, and the run ends once it is back", async () => {
+    const h = await managed("wait-away");
+    const other = await managed("wait-there");
+    const ana = await home.member("Ana-away", "operator");
+    const waits = await admitted(h, ana.secret);
+    const seen = await admitted(other, ana.secret);
+    const owners = await admitted(h);
+    await nextPass();
+    expect(last(h.dir, waits)?.["state"]).toBe("queued");
+    renameSync(h.dir, `${h.dir}-unplugged`);
+    const gone = await remove(ana.principal);
+    expect(gone.status).toBe(200);
+    expect(effectsOf(gone)).toContainEqual({
+      kind: "harness",
+      ref: h.id,
+      status: "unknown",
+      note: "folder-away",
+    });
+    expect(last(other.dir, seen)?.["reason"]).toBe("authority-revoked");
+    // It may be gone for good, so nothing waits for it.
+    await nextPass();
+    const mark = () =>
+      JSON.parse(readFileSync(join(home.t.hangarRoot, SWEPT_FILE), "utf8")).accessRev;
+    const at = mark();
+    const { revocations } = home.t.server.controlService;
+    expect(await revocations.catchUp()).toEqual({ swept: false });
+    renameSync(`${h.dir}-unplugged`, h.dir);
+    expect(last(h.dir, waits)?.["state"]).toBe("queued");
+    await nextPass();
+    expect(last(h.dir, waits)).toMatchObject(taken);
+    expect(last(h.dir, owners)?.["state"]).toBe("queued");
+    expect(mark()).toBe(at);
+  }, 20_000);
+
+  test("the list of harnesses could not be read: the removal stands and says so, and the run ends once it is back", async () => {
+    const h = await managed("wait-unlisted");
+    const ana = await home.member("Ana-unlisted", "operator");
+    const waits = await admitted(h, ana.secret);
+    await nextPass();
+    const file = join(home.t.registryRoot, "harnesses.json");
+    const whole = readFileSync(file, "utf8");
+    writeFileSync(file, "{ not json");
+    const gone = await remove(ana.principal, { stopRunning: true });
+    expect(gone.status).toBe(200);
+    expect(effectsOf(gone)).toContainEqual({
+      kind: "harness",
+      status: "unknown",
+      note: "running-runs",
+    });
+    const mark = () => readFileSync(join(home.t.hangarRoot, SWEPT_FILE), "utf8");
+    const held = mark();
+    await nextPass();
+    expect(mark()).toBe(held);
+    writeFileSync(file, whole);
+    expect(last(h.dir, waits)?.["state"]).toBe("queued");
+    await nextPass();
+    expect(last(h.dir, waits)).toMatchObject(taken);
+    expect(mark()).not.toBe(held);
+  }, 20_000);
+
+  test("the harness left the group their role is on: the run ends there, and goes on where they still hold it", async () => {
+    const h = await managed("wait-left-group");
+    const kept = await managed("wait-in-group");
+    registry().addGroup({ name: "team" });
+    for (const { id } of [h, kept]) registry().setGroups(id, ["team"]);
+    const ana = await home.member("Ana-group", "operator", { scope: "group:team" });
+    const waits = await admitted(h, ana.secret);
+    const goesOn = await admitted(kept, ana.secret);
+    await nextPass();
+    expect(last(h.dir, waits)?.["state"]).toBe("queued");
+    registry().setGroups(h.id, []);
+    await nextPass();
+    expect(last(h.dir, waits)).toMatchObject(taken);
+    expect(last(kept.dir, goesOn)?.["state"]).toBe("queued");
+  }, 20_000);
+
+  test("sign-in records that cannot be read decide nothing, and a run no command queued is not asked about", async () => {
+    const h = await managed("wait-undecided");
+    const ana = await home.member("Ana-undecided", "operator");
+    const waits = await admitted(h, ana.secret);
+    const terminals = mintRunId();
+    append(runsLedger(h.dir), {
+      id: terminals,
+      state: "queued",
+      at: new Date(clock).toISOString(),
+      trigger: { kind: "cli" },
+      by: ana.principal,
+    });
+    const file = join(home.t.hangarRoot, "access", "grants.jsonl");
+    renameSync(file, `${file}.away`);
+    mkdirSync(file);
+    const { revocations } = home.t.server.controlService;
+    const asker = { by: ana.principal, byCredential: ana.credential };
+    expect(revocations.mayStart(h.id, asker)).toBeUndefined();
+    const only = QUEUE_EXPIRY_SWEEP.run({
+      home: {
+        liveHarnesses: () => [h],
+        mayStart: (harness, who) => revocations.mayStart(harness.id, who),
+      } as Partial<HomePorts> as HomePorts,
+      now: clock,
+      warn: () => undefined,
+    } as Parameters<typeof QUEUE_EXPIRY_SWEEP.run>[0]);
+    await only;
+    expect(last(h.dir, waits)?.["state"]).toBe("queued");
+    rmdirSync(file);
+    renameSync(`${file}.away`, file);
+    const revoked = await openAccess(home.t.hangarRoot).revoke(
+      { principal: home.owner },
+      ana.grant,
+    );
+    expect(revoked.ok).toBe(true);
+    expect(revocations.mayStart(h.id, asker)).toBe(false);
+    const asked: unknown[] = [];
+    await QUEUE_EXPIRY_SWEEP.run({
+      home: {
+        liveHarnesses: () => [h],
+        mayStart: (harness, who) => {
+          asked.push(who);
+          return revocations.mayStart(harness.id, who);
+        },
+      } as Partial<HomePorts> as HomePorts,
+      now: clock,
+      warn: () => undefined,
+    } as Parameters<typeof QUEUE_EXPIRY_SWEEP.run>[0]);
+    expect(asked).toEqual([asker]);
+    expect(last(h.dir, waits)).toMatchObject(taken);
+    expect(last(h.dir, terminals)?.["state"]).toBe("queued");
+  }, 20_000);
+
+  test("while the list of harnesses cannot be read, a role on a group starts nothing, and what waits on one is left for later", async () => {
+    const h = await managed("group-unlisted");
+    registry().addGroup({ name: "crew" });
+    registry().setGroups(h.id, ["crew"]);
+    const ana = await home.member("Ana-crew", "operator", { scope: "group:crew" });
+    const bob = await home.member("Bob-crew", "operator");
+    const { commands, revocations } = home.t.server.controlService;
+    /** What the check says to something that starts as this person now. */
+    const starts = async (actor: string) => {
+      const answer = await commands.submit(
+        {
+          kind: "runs.create",
+          target: `home/harness/${h.id}`,
+          ledger: { harness: h.dir },
+          via: "home",
+          actor,
+        },
+        async (_receipt, check) => ({
+          settle: { state: "succeeded" as const },
+          value: check("h.run.submit"),
+        }),
+      );
+      return answer.ok && !answer.replayed ? answer.value : answer;
+    };
+    const all = async () => [
+      await starts(ana.principal),
+      revocations.mayStart(h.id, { by: ana.principal }),
+      revocations.mayStart(h.id, { by: ana.principal, byCredential: ana.credential }),
+      await starts(bob.principal),
+      revocations.mayStart(h.id, { by: bob.principal }),
+    ];
+    expect(await all()).toEqual([true, true, true, true, true]);
+    const file = join(home.t.registryRoot, "harnesses.json");
+    const whole = readFileSync(file, "utf8");
+    writeFileSync(file, "{ not json");
+    try {
+      expect(await all()).toEqual([false, undefined, undefined, true, true]);
+      // Nor does a new group take the place of the list.
+      const added = await home.t.api("/api/registry/groups", {
+        method: "POST",
+        body: JSON.stringify({ name: "other" }),
+      });
+      expect(added.status).toBe(409);
+      const said = JSON.stringify(added);
+      expect(said).toContain("cannot be read");
+      expect(said).not.toContain(home.t.registryRoot);
+      expect(readFileSync(file, "utf8")).toBe("{ not json");
+    } finally {
+      writeFileSync(file, whole);
+    }
+    expect(await all()).toEqual([true, true, true, true, true]);
+  }, 20_000);
 });

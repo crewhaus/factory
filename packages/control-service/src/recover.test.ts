@@ -1,8 +1,14 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CommandReceipt } from "@crewhaus/control-contract";
-import { publishClaim, readOperatorRecord, writeOperatorRecord } from "@crewhaus/control-records";
+import * as records from "@crewhaus/control-records";
+import {
+  publishClaim,
+  readClaim,
+  readOperatorRecord,
+  writeOperatorRecord,
+} from "@crewhaus/control-records";
 import { createMemoryJobStore } from "@crewhaus/harness-supervisor";
 import { CORE_RUNTIME, reconcileDaemonStart } from "./core-runtime";
 import { type AreaRuntime, type Reconciliation, executorDead, withOwnStartTime } from "./executor";
@@ -268,6 +274,72 @@ describe("running and safe to repeat", () => {
     expect(await r.service.commands.recover({ harness: r.harness })).toMatchObject({ unknown: 1 });
     expect(r.supervisor.calls).toEqual([]);
     expect(stateOf(r.harness)).toBe("unknown");
+  });
+
+  test("a claim another recovery gave up meanwhile, or that cannot be read now, settles nothing", async () => {
+    for (const damaged of [false, true]) {
+      const r = rig({ pid: 1000 });
+      const ledger = commandsLedgerOf(r.harness);
+      plantReceipt(ledger, { id: CMD, state: "running" });
+      if (damaged) {
+        expect(publishClaim(ledger, `recover/${CMD}`, { id: CMD }).ok).toBe(true);
+        const at = join(r.harness, ".crewhaus/run/control/claims/recover", `${CMD}.json`);
+        writeFileSync(at, "not a claim\n");
+      }
+      const real = records.publishClaim;
+      const taken = spyOn(records, "publishClaim").mockImplementation((...args) =>
+        args[1] === `recover/${CMD}`
+          ? { ok: false, code: "exists", path: args[1], reason: "it is taken" }
+          : real(...args),
+      );
+      try {
+        const before = rowsOf(ledger).length;
+        expect(await r.service.commands.recover({ harness: r.harness })).toMatchObject({
+          unknown: 0,
+          redispatched: 0,
+        });
+        expect(taken.mock.calls.filter((args) => args[1] === `recover/${CMD}`)).toHaveLength(1);
+        expect(rowsOf(ledger)).toHaveLength(before);
+        expect(stateOf(r.harness)).toBe("running");
+        expect(r.supervisor.calls).toEqual([]);
+      } finally {
+        taken.mockRestore();
+      }
+      if (damaged) continue;
+      // The next recovery claims it again, and runs it once.
+      await r.service.commands.recover({ harness: r.harness });
+      expect(stateOf(r.harness)).toBe("succeeded");
+    }
+  });
+
+  test("a check that cannot be decided once it is claimed leaves it running and unclaimed; a recovery that can decide runs it once", async () => {
+    // Asked before the claim, and again after it.
+    const answers: (boolean | undefined)[] = [true, undefined];
+    const r = rig({ pid: 1000, authorizeActor: () => answers.shift() });
+    const ledger = commandsLedgerOf(r.harness);
+    plantReceipt(ledger, {
+      id: CMD,
+      state: "running",
+      actor: "prn_01jc000000000000000000000e",
+      credentialRef: "crd_01jc000000000000000000000e",
+    });
+    const before = rowsOf(ledger).length;
+    expect(await r.service.commands.recover({ harness: r.harness })).toMatchObject({
+      redispatched: 0,
+      unknown: 0,
+    });
+    expect(answers).toEqual([]);
+    expect(r.supervisor.calls).toEqual([]);
+    expect(rowsOf(ledger)).toHaveLength(before);
+    expect(stateOf(r.harness)).toBe("running");
+    expect(readClaim(ledger, `recover/${CMD}`)).toMatchObject({ ok: false, code: "not-found" });
+
+    answers.push(true, true);
+    expect(await r.service.commands.recover({ harness: r.harness })).toMatchObject({
+      redispatched: 1,
+    });
+    expect(r.supervisor.calls.filter((call) => call === "stop")).toHaveLength(1);
+    expect(stateOf(r.harness)).toBe("succeeded");
   });
 });
 
