@@ -59,7 +59,9 @@ export { DISPLAY_CONTROL_SOURCE } from "./display-controls";
 export {
   COMMAND_WRAPPER_PROGRAMS,
   SHIP_COMMAND_FAMILIES,
+  SHIP_PROGRAM_NAMES,
   commandWrapperOf,
+  holdsRunWord,
   shipCommandFamilyOf,
 } from "./ship-commands";
 export {

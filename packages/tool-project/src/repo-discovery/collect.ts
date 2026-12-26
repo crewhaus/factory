@@ -407,6 +407,8 @@ async function walkFolder(
     }
   };
   const walk = async (rel: string): Promise<void> => {
+    // A turn for the deadline's timer: a file lookup may be answered without one.
+    await turn();
     if (full || ended()) return;
     const at = join(root, rel);
     let names: string[];
@@ -438,6 +440,8 @@ async function walkFolder(
     visited += names.length;
     let refused = 0;
     for (let i = 0; i < names.length; i += LOOKS) {
+      // One wide directory takes many rounds of lookups.
+      await turn();
       if (ended()) return;
       const paths = names.slice(i, i + LOOKS).map((name) => (rel === "" ? name : `${rel}/${name}`));
       const looked = await Promise.all(paths.map(look));
@@ -803,7 +807,9 @@ export async function collectRepository(
   for (const [i, { entry, rule }] of candidates.entries()) {
     const at = where(entry.path);
     if (root !== undefined) {
-      // A turn for the deadline's timer, and for a disk that no longer answers.
+      // A turn for the deadline's timer: a file lookup may be answered without one. Then
+      // a lookup, for a disk that no longer answers.
+      await turn();
       const path = join(root, entry.path);
       await withinSignal(
         signal,

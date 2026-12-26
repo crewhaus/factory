@@ -213,6 +213,13 @@ describe("WatchPath: containment and input", () => {
     expect(result).toContain("refused path");
   });
 
+  test("a path that cannot be looked up is refused with why", async () => {
+    symlinkSync("round", join(workspace, "round"));
+    const result = await call(watchPath, { path: "round", timeoutMs: 50 });
+    expect(result).toContain("its links loop");
+    expect(result).not.toContain("outside the workspace root");
+  });
+
   test("a dangling link's target is walked as the kernel walks it (C068)", async () => {
     // `a/y -> ..` is the workspace root, so `a/y/..` is the workspace's
     // parent. Folded as text, `a/y/../nowhere` read as the in-root

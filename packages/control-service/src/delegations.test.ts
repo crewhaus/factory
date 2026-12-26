@@ -1131,23 +1131,31 @@ describe("a pass sees what it just did", () => {
 });
 
 /**
- * Hold every effect until either pass settles, and for 200 ms at most: a second effect
- * that starts while the first is held shows as a count, never as a timeout.
+ * Hold every effect until either pass settles or a second effect starts: one that starts
+ * while the first is held shows as a count, never as a timeout.
  */
 function holdEffects(t: Awaited<ReturnType<typeof setup>>): () => void {
   const held = deferred();
-  const timer = setTimeout(held.open, 200);
-  t.s.duringEffect = () => held.promise;
-  return () => {
-    clearTimeout(timer);
-    held.open();
+  let started = 0;
+  t.s.duringEffect = () => {
+    started += 1;
+    if (started >= 2) held.open();
+    return held.promise;
   };
+  return held.open;
 }
 
-/** Two passes at once, each releasing the held effects when it settles. */
-async function racedPasses(t: Awaited<ReturnType<typeof setup>>): Promise<void> {
+/** Two passes at once, each releasing the held effects, and `also`, when it settles. */
+async function racedPasses(
+  t: Awaited<ReturnType<typeof setup>>,
+  also: () => void = () => {},
+): Promise<void> {
   const release = holdEffects(t);
-  await Promise.all([apply(t).finally(release), apply(t).finally(release)]);
+  const settled = () => {
+    also();
+    release();
+  };
+  await Promise.all([apply(t).finally(settled), apply(t).finally(settled)]);
 }
 
 /** A decision a person decides again: superseded, with a pending one in its place. */
@@ -1253,22 +1261,19 @@ describe("a use is counted when it is claimed", () => {
   });
 
   /**
-   * Hold every executor where it reads the subject's revision until two have arrived (or
-   * 200 ms passed), so both have read everything outside the lock before either claims.
+   * Hold every executor where it reads the subject's revision until two have arrived, so
+   * both have read everything outside the lock before either claims. `open` lets one go
+   * that waits for a pass which settled without arriving.
    */
-  function meetBeforeClaim(t: Awaited<ReturnType<typeof setup>>): () => number {
+  function meetBeforeClaim(t: Awaited<ReturnType<typeof setup>>) {
     const met = deferred();
-    const timer = setTimeout(met.open, 200);
     let arrived = 0;
     t.s.duringRevision = async () => {
       arrived += 1;
-      if (arrived >= 2) {
-        clearTimeout(timer);
-        met.open();
-      }
+      if (arrived >= 2) met.open();
       await met.promise;
     };
-    return () => arrived;
+    return { arrived: () => arrived, open: met.open };
   }
 
   test("two executors that both read before either claims act once, under a cap or one at a time", async () => {
@@ -1278,9 +1283,9 @@ describe("a use is counted when it is claimed", () => {
       if (rule === "one at a time") t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
       await decision(t.r.harness);
       await decision(t.r.harness);
-      const arrived = meetBeforeClaim(t);
-      await racedPasses(t);
-      expect([rule, arrived()]).toEqual([rule, 2]);
+      const met = meetBeforeClaim(t);
+      await racedPasses(t, met.open);
+      expect([rule, met.arrived()]).toEqual([rule, 2]);
       expect([rule, t.s.effects]).toEqual([rule, 1]);
       const lines = linesOf(t.r.harness);
       expect([rule, lines.filter((l) => l.event === "acted").length]).toEqual([rule, 1]);

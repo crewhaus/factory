@@ -1,14 +1,24 @@
 /**
  * Capped, torn-line-tolerant JSONL reading — the only way this package
- * touches an append-only log. Absolutely no store-library `list()` calls
+ * reads an append-only log. Absolutely no store-library `list()` calls
  * here: raw reads have no eviction or compaction side-effects, which is the
  * non-eviction guarantee the sessions browser is built on.
  *
  * Most readers want the head window (`readJsonlCapped`). A reader whose answer
  * depends on every line (`readJsonlWhole`) gets all of the file or none of it.
  */
-import { constants, closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, statSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import {
+  READ_NO_WAIT_FLAGS,
+  RegularFileError,
+  appendRegularFile,
+  openRegularForAppend,
+  readRegularHead,
+  readRegularTail,
+} from "@crewhaus/tool-safety/regular-file";
 import { MAX_JSONL_BYTES, MAX_JSONL_LINES } from "./constants";
+import { HttpError } from "./http";
 
 export type JsonlRead = {
   /** Parsed objects, in file order, unparseable lines skipped. */
@@ -31,79 +41,30 @@ const EMPTY: JsonlRead = {
   tornCount: 0,
 };
 
-/** Open for reading without waiting: a named pipe with no writer opens at once. */
-const READ_NONBLOCK = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+/**
+ * Open for reading without waiting: a named pipe with no writer opens at once, and a
+ * terminal never becomes this process's controlling terminal.
+ */
+export const READ_FLAGS = READ_NO_WAIT_FLAGS;
 
-/** Read at most `maxBytes` from the head of a file. Missing/unreadable
- *  files read as empty — absence is not an error anywhere in this server.
- *  Only a regular file is read: the open never waits, and a named pipe, a
- *  socket, a device or a directory reads as empty. The size is the open
- *  descriptor's own. */
+/**
+ * At most `maxBytes` from the head of a regular file, or `undefined` when there is none to
+ * read: missing, unreadable, or a named pipe, a socket, a device or a directory.
+ */
+export { readRegularHead };
+
+/** {@link readRegularHead}, with anything that can't be read as empty: absence is not an
+ *  error anywhere in this server. */
 export function readTextCapped(
   path: string,
   maxBytes: number,
 ): { text: string; truncated: boolean } {
-  let fd: number;
-  try {
-    fd = openSync(path, READ_NONBLOCK);
-  } catch {
-    return { text: "", truncated: false };
-  }
-  try {
-    const stats = fstatSync(fd);
-    if (!stats.isFile()) return { text: "", truncated: false };
-    const size = stats.size;
-    const take = Math.min(size, maxBytes);
-    const buf = Buffer.alloc(take);
-    let read = 0;
-    while (read < take) {
-      const got = readSync(fd, buf, read, take - read, read);
-      if (got === 0) break;
-      read += got;
-    }
-    return { text: buf.subarray(0, read).toString("utf8"), truncated: size > maxBytes };
-  } catch {
-    return { text: "", truncated: false };
-  } finally {
-    closeSync(fd);
-  }
+  return readRegularHead(path, maxBytes) ?? { text: "", truncated: false };
 }
 
-/**
- * Read at most `maxBytes` from the END of a file, as {@link readTextCapped} reads its
- * head: only a regular file, an open that never waits, the descriptor's own size. A cut
- * read drops its first, partial line, so every line it answers is whole. `truncated`
- * says older lines were left out.
- */
+/** {@link readRegularTail}, with anything that can't be read as empty. */
 export function readTextTail(path: string, maxBytes: number): { text: string; truncated: boolean } {
-  let fd: number;
-  try {
-    fd = openSync(path, READ_NONBLOCK);
-  } catch {
-    return { text: "", truncated: false };
-  }
-  try {
-    const stats = fstatSync(fd);
-    if (!stats.isFile()) return { text: "", truncated: false };
-    const size = stats.size;
-    const take = Math.min(size, maxBytes);
-    const start = size - take;
-    const buf = Buffer.alloc(take);
-    let read = 0;
-    while (read < take) {
-      const got = readSync(fd, buf, read, take - read, start + read);
-      if (got === 0) break;
-      read += got;
-    }
-    const text = buf.subarray(0, read).toString("utf8");
-    if (start === 0) return { text, truncated: false };
-    const firstBreak = text.indexOf("\n");
-    return { text: firstBreak < 0 ? "" : text.slice(firstBreak + 1), truncated: true };
-  } catch {
-    return { text: "", truncated: false };
-  } finally {
-    closeSync(fd);
-  }
+  return readRegularTail(path, maxBytes) ?? { text: "", truncated: false };
 }
 
 /**
@@ -156,6 +117,55 @@ export function readJsonlCapped(
     }
   }
   return { objects, rawLines, truncated: byteTruncated || lineTruncated, lineCount, tornCount };
+}
+
+/** A harness's log is `0600` when Home creates it. */
+const LOG_OPEN = { mode: 0o600 } as const;
+
+/**
+ * Add one record to a harness's log, `0600` when this creates it. A name that is not a
+ * regular file, or one that can't be opened for writing, is refused at once, by a 409 that
+ * says so.
+ */
+export function appendJsonLine(path: string, record: unknown): void {
+  refusingAppend(path, () => appendRegularFile(path, `${JSON.stringify(record)}\n`, LOG_OPEN));
+}
+
+/**
+ * Refuse now what {@link appendJsonLine} would refuse later: asked first by a request that
+ * does something else before it adds its line, so that nothing is done and then not on
+ * record. The log is created when there is none.
+ */
+export function requireAppendable(path: string): void {
+  refusingAppend(path, () => closeSync(openRegularForAppend(path, LOG_OPEN)));
+}
+
+/** Make the folder a harness's log goes in, or refuse as {@link appendJsonLine} refuses. */
+export function makeLogFolder(path: string, mode?: number): void {
+  const options = { recursive: true, ...(mode !== undefined ? { mode } : {}) } as const;
+  refusingAppend(path, () => void mkdirSync(dirname(path), options));
+}
+
+function refusingAppend(path: string, append: () => void): void {
+  try {
+    append();
+  } catch (err) {
+    const why = openRefusal(err);
+    if (why === undefined) throw err;
+    throw new HttpError(409, `${basename(path)} ${why}, so nothing was added to it`);
+  }
+}
+
+/**
+ * What the open of a log says when it is refused, or the folder it goes in when it can't be made, and
+ * `undefined` for any other error: a write that fails has perhaps added a part of the line.
+ */
+export function openRefusal(err: unknown): string | undefined {
+  if (err instanceof RegularFileError) return "is not a regular file";
+  const { code, syscall } = err as { code?: unknown; syscall?: unknown };
+  if (typeof code !== "string") return undefined;
+  if (syscall === "mkdir") return `has no folder, and none can be made (${code})`;
+  return syscall === "open" ? `can't be opened for writing (${code})` : undefined;
 }
 
 export type JsonlWholeRead = {

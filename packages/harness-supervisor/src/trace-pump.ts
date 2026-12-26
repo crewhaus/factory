@@ -29,26 +29,30 @@ import { randomBytes } from "node:crypto";
 import {
   constants,
   closeSync,
-  fstatSync,
   ftruncateSync,
   lstatSync,
   lutimesSync,
   mkdirSync,
   openSync,
-  readFileSync,
-  readSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
-import { appendFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, relative } from "node:path";
 import { CANONICAL_RUN_ID_RE } from "@crewhaus/control-contract";
 import { appendRecord, openRecordFd, readAt } from "@crewhaus/control-records";
 import { isDeletePending, waitOutDelete } from "@crewhaus/infra-utils";
+import {
+  NO_WAIT_FLAGS,
+  appendRegularFile,
+  openRegularFileNoWait,
+  readFrom,
+  readRegularFile,
+  readRegularTail,
+  regularFileError,
+  replaceFile,
+} from "@crewhaus/tool-safety/regular-file";
 import { machineId } from "./machine-id";
 import { startTimesMatch } from "./process-ops";
 import { type Scrubber, noopScrubber, scrubDeep } from "./scrub";
@@ -236,9 +240,7 @@ export function readCursor(path: string): PumpCursor | undefined {
 
 export function writeCursor(path: string, cursor: PumpCursor): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(cursor)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
+  replaceFile(path, `${JSON.stringify(cursor)}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,11 +406,6 @@ export function pumpLockPathFor(cursorFile: string): string {
 /** A lease or cursor is a few hundred bytes; anything past this is not one. */
 const SMALL_RECORD_MAX_BYTES = 64 * 1024;
 
-const READ_SMALL_FLAGS =
-  constants.O_RDONLY |
-  ((constants as Record<string, number | undefined>)["O_NOFOLLOW"] ?? 0) |
-  ((constants as Record<string, number | undefined>)["O_NONBLOCK"] ?? 0);
-
 /**
  * A small record file's text: opened without following a link at its name and without
  * waiting on a FIFO, read only when it is a regular file of at most `maxBytes`.
@@ -427,21 +424,10 @@ export function readSmallRecord(
 
 /** {@link readSmallRecord}, but a file that cannot be opened or read throws the system's error. */
 function smallRecordText(path: string, maxBytes: number): string | undefined {
-  const fd = openSync(path, READ_SMALL_FLAGS);
-  try {
-    const stats = fstatSync(fd);
-    if (!stats.isFile() || stats.size > maxBytes) return undefined;
-    const buf = Buffer.alloc(stats.size);
-    let done = 0;
-    while (done < buf.length) {
-      const got = readSync(fd, buf, done, buf.length - done, done);
-      if (got === 0) break;
-      done += got;
-    }
-    return buf.subarray(0, done).toString("utf8");
-  } finally {
-    closeSync(fd);
-  }
+  const record = readRegularFile(path, maxBytes, { followLinks: false });
+  if (record.kind === "read") return record.text;
+  if (record.kind === "absent" || record.why === "error") throw record.error;
+  return undefined;
 }
 
 /** Read a pump lease. Absent or not a lease reads as `undefined`. */
@@ -843,11 +829,10 @@ function indexPlace(runIndexFile: string, root: string | undefined): IndexPlace 
 function indexedRuns(place: IndexPlace | undefined, eventsBytes: number): Set<string> {
   const out = new Set<string>();
   if (place === undefined) return out;
-  const opened = openRecordFd(place.root, place.rel);
+  const opened = openRecordFd(place.root, place.rel, RUN_INDEX_MAX_BYTES);
   if (!opened.ok) return out;
   let text: string;
   try {
-    if (opened.stats.size > RUN_INDEX_MAX_BYTES) return out;
     const buf = Buffer.alloc(opened.stats.size);
     const got = readAt(opened.fd, buf, buf.length, 0);
     text = buf.subarray(0, got).toString("utf8");
@@ -1013,7 +998,7 @@ export function createLogPump(options: LogPumpOptions): LogPump {
       return;
     }
     if (size > cursor.eventsBytes) {
-      const fd = openSync(options.eventsFile, "r+");
+      const fd = openSync(options.eventsFile, constants.O_RDWR | NO_WAIT_FLAGS);
       try {
         ftruncateSync(fd, cursor.eventsBytes);
       } finally {
@@ -1046,7 +1031,7 @@ export function createLogPump(options: LogPumpOptions): LogPump {
       lines.push(line);
       off += Buffer.byteLength(line, "utf8");
     }
-    appendFileSync(options.eventsFile, lines.join(""), { mode: 0o600 });
+    appendRegularFile(options.eventsFile, lines.join(""), { mode: 0o600 });
     // Written only as a file proven inside the root; when it is refused, a reader without
     // an index entry scans the events file instead.
     if (firsts.length > 0 && indexAt !== undefined) {
@@ -1070,13 +1055,12 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const readRange = (from: number, to: number): Uint8Array => {
     const take = to - from;
     if (take <= 0) return new Uint8Array(0);
-    const fd = openSync(options.logFile, "r");
+    const log = openRegularFileNoWait(options.logFile);
+    if (log.kind !== "open") throw regularFileError(options.logFile, log);
     try {
-      const buf = Buffer.alloc(take);
-      const read = readSync(fd, buf, 0, take, from);
-      return buf.subarray(0, read);
+      return readFrom(log.fd, from, take, take);
     } finally {
-      closeSync(fd);
+      closeSync(log.fd);
     }
   };
 
@@ -1172,15 +1156,24 @@ export function createLogPump(options: LogPumpOptions): LogPump {
 // Durable replay + forensics
 // ---------------------------------------------------------------------------
 
-/** Read a run's persisted events (already scrubbed at pump time). Torn
- *  lines are skipped — a manager killed mid-append must not break replay. */
+/** The most of a run's events file a replay reads: its newest lines. */
+export const RUN_EVENTS_REPLAY_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Read a run's persisted events (already scrubbed at pump time), the newest
+ *  {@link RUN_EVENTS_REPLAY_MAX_BYTES} of them. Torn lines are skipped — a
+ *  manager killed mid-append must not break replay. */
 export function replayRunEvents(eventsFile: string): Array<Record<string, unknown>> {
-  let text: string;
-  try {
-    text = readFileSync(eventsFile, "utf8");
-  } catch {
-    return [];
-  }
+  return replayNewestRunEvents(eventsFile).events;
+}
+
+/** {@link replayRunEvents}, and whether older events were left out. */
+export function replayNewestRunEvents(
+  eventsFile: string,
+  maxBytes: number = RUN_EVENTS_REPLAY_MAX_BYTES,
+): { readonly events: Array<Record<string, unknown>>; readonly truncated: boolean } {
+  const tail = readRegularTail(eventsFile, maxBytes);
+  if (tail === undefined) return { events: [], truncated: false };
+  const { text, truncated } = tail;
   const out: Array<Record<string, unknown>> = [];
   for (const line of text.split("\n")) {
     if (line.trim() === "") continue;
@@ -1192,7 +1185,7 @@ export function replayRunEvents(eventsFile: string): Array<Record<string, unknow
       // torn line — skip
     }
   }
-  return out;
+  return { events: out, truncated };
 }
 
 /** How many trailing log lines ride along on a crash record. */
@@ -1246,19 +1239,12 @@ export function readLogTail(
   const maxBytes = (typeof sizing === "number" ? sizing : sizing.maxBytes) ?? 64 * 1024;
   const keepLines =
     lines ?? (typeof sizing === "number" ? undefined : sizing.lines) ?? LOG_TAIL_LINES;
-  let size: number;
-  try {
-    size = statSync(logFile).size;
-  } catch {
-    return [];
-  }
-  const from = Math.max(0, size - maxBytes);
+  const log = openRegularFileNoWait(logFile);
+  if (log.kind !== "open") return [];
+  const from = Math.max(0, log.size - maxBytes);
   let text: string;
-  const fd = openSync(logFile, "r");
   try {
-    const buf = Buffer.alloc(size - from);
-    const read = readSync(fd, buf, 0, size - from, from);
-    const slice = buf.subarray(0, read);
+    const slice = readFrom(log.fd, from, log.size - from, log.size - from);
     // A window taken from the END can start mid-character; drop the leading
     // continuation bytes rather than emit replacement characters.
     let start = 0;
@@ -1267,7 +1253,7 @@ export function readLogTail(
     }
     text = new TextDecoder("utf-8").decode(slice.subarray(start));
   } finally {
-    closeSync(fd);
+    closeSync(log.fd);
   }
   return tailLines(scrub(text), keepLines);
 }

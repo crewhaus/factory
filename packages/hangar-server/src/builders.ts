@@ -42,7 +42,7 @@
  * renders the spec it would write and touches nothing.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   catalog,
@@ -61,14 +61,15 @@ import {
 } from "@crewhaus/eval-grader";
 import { isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
+import { writeRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { currentRequestAccess } from "./access";
 import { barsRefusal, mayMoveBars } from "./bars";
 import { currentCommand } from "./command-context";
 import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { HttpError } from "./http";
-import { readTextCapped } from "./jsonl";
+import { readRegularHead, readTextCapped } from "./jsonl";
 import { type M3Context, type M3Handler, requireTypedConfirm } from "./m3";
-import { maskSpecYaml, maskText } from "./mask";
+import { maskDiagnostic, maskSpecYaml, maskText } from "./mask";
 import {
   SPEC_SECURITY_PERMISSION,
   commitSpecEdits,
@@ -140,10 +141,9 @@ export const wizardTemplates: M3Handler = () => ({
       path: path.join("."),
     })),
     // Served verbatim, and deliberately so: a seed is a literal in the creation
-    // catalog (never data off a disk), and `maskSpecYaml` is a line scanner
-    // that redacts by key name — it turns `sessionKey: thread` into
-    // `[redacted]`, which YAML then reads as a one-item list. A corrupted
-    // preview would be a worse answer than an unmasked constant. The seeds
+    // catalog (never data off a disk), and `maskSpecYaml` redacts by key
+    // name: an example under `env` or `headers` would read `[redacted]`. A
+    // corrupted preview would be a worse answer than an unmasked constant. The seeds
     // are asserted credential-free by this module's own test.
     preview: t.seed,
   })),
@@ -203,7 +203,7 @@ export const wizardCreate: M3Handler = async (ctx) => {
   try {
     yaml = specFromTemplate(template, null, answers).yaml;
   } catch (err) {
-    return refusal("invalid_answers", maskText(err instanceof Error ? err.message : String(err)), {
+    return refusal("invalid_answers", maskDiagnostic(err), {
       template: template.id,
       target: template.target,
     });
@@ -272,7 +272,7 @@ export const wizardCreate: M3Handler = async (ctx) => {
       ...cmd,
     });
   } catch (err) {
-    return refusal("not_writable", maskText(err instanceof Error ? err.message : String(err)), {
+    return refusal("not_writable", maskDiagnostic(err), {
       dir,
     });
   }
@@ -347,6 +347,9 @@ const GRADERS_VERB = "crewhaus graders suggest -o eval/graders.yaml";
  */
 export const CRITERIA_APPLY_VERB = "crewhaus criteria apply <edits-file> --expect <revision>";
 
+/** Said of a graders file that is there and that Home could not read. */
+const GRADERS_UNREAD = `${GRADERS_PATH.join("/")} is there and was not read: it has to be a regular, readable file`;
+
 /**
  * `GET /api/h/:id/builders/graders` — this harness's `eval/graders.yaml`,
  * rendered with the hash a run's `gradersHash` is compared against, so an
@@ -355,9 +358,15 @@ export const CRITERIA_APPLY_VERB = "crewhaus criteria apply <edits-file> --expec
 export const graderCatalog: M3Handler = (ctx) => {
   const path = ctx.contain([...GRADERS_PATH]);
   const present = existsSync(path);
-  const read = present ? readTextCapped(path, MAX_TEXT_BYTES) : { text: "", truncated: false };
+  const found = present ? readRegularHead(path, MAX_TEXT_BYTES) : undefined;
+  const read = found ?? { text: "", truncated: false };
+  const note = !present
+    ? "this harness has no eval/graders.yaml yet"
+    : found === undefined
+      ? GRADERS_UNREAD
+      : null;
   return {
-    ...base(present, present ? null : "this harness has no eval/graders.yaml yet", GRADERS_VERB),
+    ...base(present, note, GRADERS_VERB),
     path: GRADERS_PATH.join("/"),
     graders: present ? scanGraders(read.text) : [],
     /** MASKED, and capped — a VIEW of the file. {@link graderWrite} refuses
@@ -476,7 +485,8 @@ export const graderWrite: M3Handler = (ctx) => {
     );
   }
   const present = existsSync(path);
-  const stored = present ? readTextCapped(path, MAX_TEXT_BYTES) : { text: "", truncated: false };
+  const stored = present ? readRegularHead(path, MAX_TEXT_BYTES) : { text: "", truncated: false };
+  if (stored === undefined) throw new HttpError(409, `${GRADERS_UNREAD}, so it is not replaced`);
   if (stored.truncated) {
     throw new HttpError(
       409,
@@ -515,7 +525,7 @@ export const graderWrite: M3Handler = (ctx) => {
     try {
       next = applyGradersEdits(stored.text, edits.data).yaml;
     } catch (err) {
-      throw new HttpError(400, `the edits do not apply: ${maskText(errMessage(err))}`);
+      throw new HttpError(400, `the edits do not apply: ${maskDiagnostic(err)}`);
     }
   }
   const mark = newlyMaskedSpan(stored.text, next);
@@ -529,7 +539,7 @@ export const graderWrite: M3Handler = (ctx) => {
   try {
     after = parseGradersConfig(next).config;
   } catch (err) {
-    throw new HttpError(400, `the graders file would not parse: ${maskText(errMessage(err))}`);
+    throw new HttpError(400, `the graders file would not parse: ${maskDiagnostic(err)}`);
   }
   const file = readSpecFile(ctx);
   const { owed, paths: loosenedPaths } = criteriaLoosenings(
@@ -567,7 +577,7 @@ export const graderWrite: M3Handler = (ctx) => {
   // In PLACE, not tmp+rename: `mode` applies only when the file is created,
   // so an existing graders.yaml keeps the permissions its author gave it.
   // (A rename would replace the inode and impose this mode.)
-  writeFileSync(path, next, { mode: 0o644 });
+  writeRegularFile(path, next, { mode: 0o644 });
   // Re-read: the answer is what is on disk, not what was sent.
   const onDisk = readTextCapped(path, MAX_TEXT_BYTES).text;
   return {
@@ -642,10 +652,6 @@ function protectedInUnparsed(text: string): { path: string; why: string }[] {
     );
   }
   return out;
-}
-
-function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 // ---------------------------------------------------------------------------

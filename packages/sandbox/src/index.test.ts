@@ -1713,7 +1713,8 @@ describe.if(posix)("output is capped as it arrives", () => {
     // character, so a count taken from the text alone came out negative.
     const result = await createSandbox({ backend: "noop" }).exec({
       image: "alpine:3.19",
-      argv: ["sh", "-c", "head -c 100000 /dev/zero | tr '\\0' '\\377'"],
+      // In a UTF-8 locale `tr` writes two bytes for \377.
+      argv: ["sh", "-c", "head -c 100000 /dev/zero | LC_ALL=C tr '\\0' '\\377'"],
       maxOutputBytes: 1_000,
     });
     expect(result.stdoutBytes).toBe(100_000);
@@ -1802,16 +1803,26 @@ describe.if(dockerReady())("docker backend against a real daemon", () => {
   test("a busy loop is stopped at the timeout and no container is left", async () => {
     // The loop never ends: the call returning at all, with the deadline's
     // tag, is what says it was stopped. No clock.
-    const result = await createSandbox({ backend: "docker" }).exec({
-      image: "alpine:3.19",
-      argv: ["sh", "-c", "echo started; while :; do :; done"],
-      timeoutMs: 2_000,
-    });
-    expect(result.timedOut).toBe(true);
-    expect(result.stdout).toBe("started\n");
-    expect(names).toHaveLength(1);
-    expect(left(names[0] as string)).toBe("");
-  }, 30_000);
+    // The timeout also covers making and starting the container, so a run that was
+    // stopped before its loop began is tried again with a longer one.
+    const sandbox = createSandbox({ backend: "docker" });
+    let runs = 0;
+    let stdout = "";
+    for (const timeoutMs of [2_000, 8_000, 20_000]) {
+      const result = await sandbox.exec({
+        image: "alpine:3.19",
+        argv: ["sh", "-c", "echo started; while :; do :; done"],
+        timeoutMs,
+      });
+      runs += 1;
+      stdout = result.stdout;
+      expect(result.timedOut).toBe(true);
+      if (stdout === "started\n") break;
+    }
+    expect(stdout).toBe("started\n");
+    expect(names).toHaveLength(runs);
+    for (const name of names) expect(left(name)).toBe("");
+  }, 60_000); // up to three runs, each to its timeout
 
   test("an abort stops the container and no container is left", async () => {
     const controller = new AbortController();
@@ -1944,14 +1955,16 @@ describe.if(dockerReady())("docker backend against a real daemon", () => {
     const token = `sigkill-${randomUUID()}`;
     const forking =
       'while :; do sh -c "i=0; while [ \\$i -lt 200000 ]; do i=\\$((i+1)); done"; done';
-    const { h, running } = busyHost("wait", token, 2_000, forking);
+    const { h, running } = busyHost("wait", token, 10_000, forking);
     let name = "";
     try {
       name = await running;
       h.kill("SIGKILL");
       await h.exited;
       expect(withToken(token)).toEqual([name]);
-      // Timeout 2 s → the watchdog fires 12 s after the run began, runs
+      // Timeout 10 s, which also covers making and starting the container, so
+      // the host is killed before it stops the run itself. The watchdog
+      // fires 20 s after the run began, runs
       // `docker kill` and `docker rm -f`, and exits. Waited for as long as
       // that takes here, up to just under the test's budget; then nothing
       // is left.

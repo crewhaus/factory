@@ -4,7 +4,13 @@
  * that a run of what begins one of them is read a bounded number of times.
  */
 import { describe, expect, test } from "bun:test";
-import { HIDDEN, TEXT_READINGS, inTurn } from "./__test__/by-expression";
+import {
+  HIDDEN,
+  TEXT_READINGS,
+  TOKEN_READINGS,
+  URL_READINGS,
+  inTurn,
+} from "./__test__/by-expression";
 import { charactersRead } from "./__test__/read-count";
 import { scanWork } from "./__test__/scan-work";
 import {
@@ -69,10 +75,93 @@ describe("maskText", () => {
       ["postgres://u@name:hunter2@h/db", "postgres://u@name:***@h/db"],
       ["postgres://u:pa(ss),[w]{o}rd1@h/db", "postgres://u:***@h/db"],
       ["http://localhost:3000](mailto:bob@x.test)", "http://localhost:3000](mailto:bob@x.test)"],
+      ["postgres://u:pa(ss)${x}w@h/db", "postgres://u:***@h/db"],
+      ["postgres://u:$hunter2@h/db", "postgres://u:***@h/db"],
       [`https://x.test/v2/${opaque}&next=1/a`, "https://x.test/v2/***/a"],
       [`1://x.test/v2/${opaque}`, `1://x.test/v2/${opaque}`],
     ] as const) {
       expect(maskText(`see ${url} now`)).toBe(`see ${wanted} now`);
+    }
+  });
+
+  test("a variable's name in a URL is shown, and so is a digest that is a file's name", () => {
+    const digest = "a1".repeat(20);
+    for (const text of [
+      "git clone https://x-access-token:${GH_TOKEN}@x.test/acme/app.git",
+      "git clone https://${GH_TOKEN}@x.test/acme/app.git",
+      "`https://bot:${process.env.GH_TOKEN}@x.test/`",
+      `https://x.test/a/${digest}.tar.gz`,
+      `https://x.test/a?file=${digest}.tar.gz&n=1`,
+    ]) {
+      for (let depth = 0; depth <= 3; depth += 1) {
+        const written = writtenBy(JSON.stringify, text, depth);
+        expect(maskText(written)).toBe(written);
+      }
+    }
+  });
+
+  test("a URL whose user or password is a variable's name is read to its end", () => {
+    for (const user of [
+      "bot:${GH_TOKEN}",
+      "${GH_TOKEN}",
+      "${THE_LONGER_USER_NAME}",
+      "${THE_LONGER_USER_NAME}:${GH_TOKEN}",
+    ]) {
+      for (const [rest, wanted] of [
+        [`x.test/v2/${opaque}/mcp`, "x.test/v2/***/mcp"],
+        ["x.test/a?b=c&api_key=short&d=e", "x.test/a?b=c&api_key=***&d=e"],
+        [`x.test/a?b=${opaque}`, "x.test/a?b=***"],
+        ["x.test/?next=https://u:hunter2@y.test/", "x.test/?next=https://u:***@y.test/"],
+      ] as const) {
+        expect(maskText(`see https://${user}@${rest} now`)).toBe(
+          `see https://${user}@${wanted} now`,
+        );
+      }
+    }
+    expect(maskText("https://${USER}:hunter2@x.test/a")).toBe("https://${USER}:***@x.test/a");
+  });
+
+  test("the end of a token is no flag, unless a value is assigned to it", () => {
+    const token = ["s", "k-proj-example-token"].join("");
+    const slack = ["xo", "xb-0123456789-secret"].join("");
+    for (const [text, wanted] of [
+      [`OPENAI=${token}\nSHARED_ONLY=yes`, "OPENAI=***\nSHARED_ONLY=yes"],
+      [
+        `  A: "${slack}",\n  SLACK_CHANNEL: "general-talk"`,
+        '  A: "***",\n  SLACK_CHANNEL: "general-talk"',
+      ],
+      [`${token} plainvalue1`, "*** plainvalue1"],
+      [`${token} ${slack} --api-key plainvalue1`, "*** *** --api-key ***"],
+      [
+        "Authorization: Bearer your-api-token\nContent-Type: x",
+        "Authorization: Bearer ***\nContent-Type: x",
+      ],
+      ["bearer\n--basic-auth plainvalue1", "bearer *** ***"],
+      ["Bearer \u001b[1m--basic-auth plainvalue1", "Bearer *** ***"],
+      // Any of these may be a name with its value.
+      [`${token}: plainvalue1`, "***: ***"],
+      [`${token}=plainvalue1`, "***=***"],
+      [`--${token} plainvalue1`, "--*** ***"],
+    ] as const) {
+      for (let depth = 0; depth <= 3; depth += 1) {
+        const shown = maskText(writtenBy(JSON.stringify, text, depth));
+        expect(readBack(shown, depth)).toBe(wanted);
+      }
+    }
+  });
+
+  test("a value behind a name and a colour code is hidden", () => {
+    for (const colour of ["\u001b[1m", "\u001b[32m", "\u001b[38;2;248;248;242;48;2;39;40;34m"]) {
+      for (const [text, wanted] of [
+        [`API key: ${colour}${opaque}\u001b[0m`, `API key: ${colour}***\u001b[0m`],
+        [`token=${colour}${opaque}`, `token=${colour}***`],
+        [`botToken: ${colour}${opaque}`, `botToken: ${colour}***`],
+      ] as const) {
+        for (let depth = 0; depth <= 3; depth += 1) {
+          const shown = maskText(writtenBy(JSON.stringify, text, depth));
+          expect(readBack(shown, depth)).toBe(wanted);
+        }
+      }
     }
   });
 
@@ -113,6 +202,9 @@ describe("maskText", () => {
   test("a flag's value is found behind up to four separators and a quote", () => {
     const list = (shown: string): string => `[\n "--api-key",\n  "${shown}"\n]`;
     expect(maskText(list("plainvalue1"))).toBe(list("***"));
+    expect(maskText("run --api-key $'plainvalue1' -v")).toBe("run --api-key $'***' -v");
+    expect(maskText("run --password=$'plainvalue1'")).toBe("run --password=$'***'");
+    expect(maskText("run --api-key $PLAIN_VALUE")).toBe("run --api-key $PLAIN_VALUE");
     expect(maskText(JSON.stringify(list("plainvalue1")))).toBe(JSON.stringify(list("***")));
   });
 
@@ -265,7 +357,7 @@ describe("maskText", () => {
     expect(wrong.slice(0, 3)).toEqual([]);
   }, 60_000);
 
-  test("what any of its readings hides as one expression, it hides, in plain text and in JSON", () => {
+  test("it hides what its readings hide as one expression each, and in plain text nothing else", () => {
     const seed = 98_098;
     const { below, chars: made } = seeded(seed);
     const pick = <T>(from: readonly T[]): T => from[below(from.length)] as T;
@@ -292,6 +384,23 @@ describe("maskText", () => {
     ];
     const lengths = [3, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 35, 40, 43, 44];
     const alphabets = [UPPER, ALNUM, URL_SAFE, BASE64];
+    /**
+     * Is the value that the reference hides at `at` one of a flag whose name is the end of a token
+     * that is hidden, with no `:` or `=` between? The reference knows no colour code, so it may not
+     * have seen that token.
+     */
+    const behindToken = (
+      text: string,
+      reference: string,
+      hidden: Uint8Array,
+      at: number,
+    ): boolean => {
+      if (inTurn(text, TEXT_READINGS.slice(0, -1))[at] === HIDDEN) return false;
+      let from = at;
+      while (reference[from - 1] === HIDDEN) from -= 1;
+      const gap = /(?:[\s,"']|\\+(?:[nrt"']|u002[27])?)+$/.exec(text.slice(0, from))?.[0] ?? "";
+      return gap !== "" && hidden[from - gap.length - 1] === 1;
+    };
     /** Where `reference` hides a character and `stretches` do not, or -1. */
     const shownAt = (text: string, reference: string): number => {
       const hidden = new Uint8Array(text.length);
@@ -301,12 +410,36 @@ describe("maskText", () => {
       for (let at = 0; at < text.length; at += 1) {
         if (reference[at] !== HIDDEN) name = true;
         else if (hidden[at] === 1) name = false;
-        else if (!name || !/[-sS]/.test(text.charAt(at))) return at;
+        else if (name && /[-sS]/.test(text.charAt(at))) continue;
+        else if (!behindToken(text, reference, hidden, at)) return at;
+      }
+      return -1;
+    };
+    const readings = [...TEXT_READINGS, ...TOKEN_READINGS, ...URL_READINGS];
+    /** Whether a reading hides it, begun at the text's start or at a word inside another's match. */
+    const isHidden = (text: string, at: number): boolean => {
+      for (let from = 0; from <= at; from += 1) {
+        if (/\w/.test(text.charAt(from - 1))) continue;
+        const rest = text.slice(from);
+        if (readings.some((reading) => reading(rest)[at - from] === HIDDEN)) return true;
+      }
+      return false;
+    };
+    /** Where the stretches hide a character that no reading hides, or -1. */
+    const hiddenAt = (text: string): number => {
+      const whole = readings.map((reading) => reading(text));
+      for (const [start, end] of credentialStretches(text)) {
+        for (let at = start; at < end; at += 1) {
+          // The gap behind `bearer` goes with its token.
+          if (/\s/.test(text.charAt(at)) || whole.some((read) => read[at] === HIDDEN)) continue;
+          if (!isHidden(text, at)) return at;
+        }
       }
       return -1;
     };
     const wrong: unknown[] = [];
     let masked = 0;
+    let both = 0;
     for (let i = 0; i < 60_000; i += 1) {
       let text = "";
       for (let k = 1 + below(6); k > 0; k -= 1) {
@@ -316,14 +449,21 @@ describe("maskText", () => {
       }
       // A `/` in a password ends the host, unless another reading hid it first.
       if (/:\/\/[^@\s"]*\/[^@\s"]*@/.test(text)) continue;
-      const written = writtenBy(pick(WRITERS)[1], text, below(4));
+      const depth = below(4);
+      const written = writtenBy(pick(WRITERS)[1], text, depth);
       const reference = inTurn(written, TEXT_READINGS);
       if (reference !== written) masked += 1;
       const at = shownAt(written, reference);
       if (at !== -1) wrong.push({ seed, written, reference, at });
+      // The expressions read no escape and no colour code, so the other direction needs neither.
+      if (depth > 0 || text.includes("\u001b")) continue;
+      if (reference !== written) both += 1;
+      const more = hiddenAt(text);
+      if (more !== -1) wrong.push({ seed, text, hidden: more });
     }
     expect(wrong.slice(0, 3)).toEqual([]);
     expect(masked).toBeGreaterThan(10_000);
+    expect(both).toBeGreaterThan(2_000);
   }, 120_000);
 
   test("a value of any length is masked whole, however its characters are written", () => {
@@ -376,15 +516,37 @@ describe("maskText reads a run a bounded number of times", () => {
     });
   }
 
-  test("a long run of backslashes, whatever ends it", () => {
-    // A count does not see a pattern that starts over inside one search, so this one has a bound on
-    // processor time, far above what one reading of the run takes.
+  test("a search for a run of backslashes takes the run, whatever stands behind it", () => {
+    // A count sees what a pattern passes over, and not one that starts over inside a single search
+    // because what it wants behind the run is not there. So no pattern may want anything.
+    const patterns = new Map<string, RegExp>();
+    const real = RegExp.prototype.exec;
+    RegExp.prototype.exec = function (this: RegExp, input: string) {
+      patterns.set(String(this), this);
+      return real.call(this, input);
+    };
+    try {
+      maskText(`token: "${"\\".repeat(9)}" https://x.test/ --api-key bearer x`);
+    } finally {
+      RegExp.prototype.exec = real;
+    }
+    const run = "\\".repeat(100);
+    const searches = [...patterns.values()].filter(
+      ({ source, sticky }) => !sticky && /^(?:\((?:\?:)?)*\\\\(?:[+*]|\{\d+,\})/.test(source),
+    );
+    expect(searches.length).toBeGreaterThan(0);
+    for (const { source, flags } of searches) {
+      for (const behind of ["", "u00", " u0026", '"', "x"]) {
+        const [taken] = new RegExp(source, flags.replace("g", "")).exec(run + behind) ?? [""];
+        expect([source, behind, taken.startsWith(run)]).toEqual([source, behind, true]);
+      }
+    }
+  });
+
+  test("a long run of backslashes stays as it is, whatever ends it", () => {
     const run = "\\".repeat(200_000);
     for (const text of [run, `${run}u00`, `${run} u0026`, `x${run}"`]) {
-      const from = process.cpuUsage();
       expect(maskText(text)).toBe(text);
-      const { user, system } = process.cpuUsage(from);
-      expect((user + system) / 1000).toBeLessThan(2_000);
     }
     // A run that ends in a slash is that slash, and a value may begin with one.
     expect(maskText(`botToken:${run}/${"a1".repeat(20)}`)).toBe("botToken:***");

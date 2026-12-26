@@ -17,6 +17,7 @@ import {
   confirmEmail,
   confirmedEmailOf,
   effectiveMemberRecord,
+  harnessNameOf,
   memberPatchProblem,
   noticeIdOf,
   patchedRecord,
@@ -154,6 +155,12 @@ describe("a harness's name in a notice", () => {
     );
     expect(closedSlug("x".repeat(200))).toHaveLength(64);
     expect(closedSlug("!!!")).toBe("harness");
+    // A harness goes by its registry slug, and by its id when that is no text to go by.
+    const id = "hrn_00000000000000a1";
+    expect(harnessNameOf(id, "My Agent")).toBe("my-agent");
+    for (const slug of [undefined, null, 7, {}, [], true, "", "  ", "!!!"]) {
+      expect(harnessNameOf(id, slug)).toBe(id);
+    }
   });
 });
 

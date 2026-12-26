@@ -24,7 +24,7 @@ import { readBundleStamp, resolveBundle } from "@crewhaus/harness-supervisor";
 import { type SupportStatus, featureSupport } from "@crewhaus/ir/support";
 import { parseSpecIssues } from "@crewhaus/spec";
 import { mergedSpawnEnv } from "./env-file";
-import { maskSpecYaml } from "./mask";
+import { maskDiagnostic, maskSpecYaml, maskText } from "./mask";
 import { resolveContained } from "./safety";
 import { withoutTrailingComment } from "./spec-lines";
 import { readSpecFile } from "./spec-read";
@@ -227,9 +227,12 @@ export function specView(
   let issues: SpecIssue[] = [];
   if (yamlText !== undefined) {
     try {
-      issues = parseSpecIssues(yamlText).map((i) => ({ path: i.path, message: i.message }));
+      issues = parseSpecIssues(yamlText).map((i) => ({
+        path: i.path,
+        message: maskText(i.message),
+      }));
     } catch (err) {
-      issues = [{ path: [], message: err instanceof Error ? err.message : String(err) }];
+      issues = [{ path: [], message: maskDiagnostic(err) }];
     }
   }
   const { env } = mergedSpawnEnv(baseEnv, harnessDir);

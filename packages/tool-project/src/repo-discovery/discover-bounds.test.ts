@@ -135,7 +135,7 @@ describe("one deadline bounds a whole discovery", () => {
     });
     const seen = { inFlight: 0, calls: 0 };
     const run: GitPort = async (args, opts) => {
-      if (!args.includes("--version") && !args.includes("--name-only")) signals.push(opts.signal);
+      if (!args.includes("--version") && !args.includes("config")) signals.push(opts.signal);
       seen.calls += 1;
       seen.inFlight += 1;
       try {

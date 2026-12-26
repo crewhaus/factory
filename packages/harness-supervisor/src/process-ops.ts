@@ -26,8 +26,13 @@
  */
 import { type SpawnSyncOptions, spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, readFileSync } from "node:fs";
 import { parseProcBtime, parseProcStartTime, parsePsLstart } from "@crewhaus/control-records";
+import {
+  openRegularFileNoWait,
+  openRegularForAppend,
+  regularFileError,
+} from "@crewhaus/tool-safety/regular-file";
 
 /** A handle on a spawned child. Deliberately narrower than Node's
  *  `ChildProcess`: the supervisor only ever needs these few things. */
@@ -211,14 +216,18 @@ function nodeSpawnAdapter(req: SpawnRequest, windowsHide: boolean): SpawnedProce
   // The child reads this one; opened read-only and handed over the same way
   // the log fd is, so a detached run keeps its input after we exit.
   let inFd: number | undefined;
-  if (req.stdinFile !== undefined) inFd = openSync(req.stdinFile, "r");
+  if (req.stdinFile !== undefined) {
+    const input = openRegularFileNoWait(req.stdinFile);
+    if (input.kind !== "open") throw regularFileError(req.stdinFile, input);
+    inFd = input.fd;
+  }
   let stdio: Array<"pipe" | "ignore" | number>;
   if (req.stdio.mode === "pipe") {
     stdio = [inFd ?? "pipe", "pipe", "pipe"];
   } else {
     // Append + create, 0600: two runs never truncate each other's log, and
     // the fd survives the manager because the CHILD holds it.
-    fd = openSync(req.stdio.path, "a", 0o600);
+    fd = openRegularForAppend(req.stdio.path, { mode: 0o600 });
     stdio = [inFd ?? "ignore", fd, fd];
   }
   const child = nodeSpawn(cmd, args, {

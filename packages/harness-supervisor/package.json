@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./run-detail": "./src/run-detail.ts",
     "./job-kinds": "./src/job-kinds.ts",
+    "./masked-keys": "./src/masked-keys.ts",
     "./unseen": "./src/unseen.ts"
   },
   "scripts": {
@@ -21,7 +22,8 @@
     "@crewhaus/harness-inventory": "workspace:*",
     "@crewhaus/infra-utils": "workspace:*",
     "@crewhaus/ir": "workspace:*",
-    "@crewhaus/preflight": "workspace:*"
+    "@crewhaus/preflight": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*"
   },
   "devDependencies": {
     "@crewhaus/durable-state": "workspace:*"

@@ -24,7 +24,7 @@
  *     reachable: the engine's `MigrationIrreversibleError` lands on the plan
  *     as a `validate-fail` item instead of a silent skip.
  */
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, yamlFaultWords } from "@crewhaus/errors";
 import type { MigrationEdit, MigrationEngine, SpecObject } from "@crewhaus/migration-engine";
 import { type RegistryAdapter, compareVersions } from "@crewhaus/spec-registry";
 import { isSeq, parseDocument, parse as parseYaml, stringify as stringifyYaml } from "yaml";
@@ -109,6 +109,14 @@ export type MigratedSpecYaml = {
   readonly commentsPreserved: boolean;
 };
 
+function parseSpecYaml(yamlText: string): unknown {
+  try {
+    return parseYaml(yamlText);
+  } catch (err) {
+    throw new MigrationRunnerError(`spec YAML is not parseable: ${yamlFaultWords(err)}`);
+  }
+}
+
 /**
  * Apply `MigrationEdit`s to YAML text on the document CST so comments, key
  * order and blank lines survive: `value` present → `setIn` (upsert, creating
@@ -121,9 +129,7 @@ export function applyMigrationEdits(yamlText: string, edits: ReadonlyArray<Migra
   if (edits.length === 0) return yamlText;
   const doc = parseDocument(yamlText);
   if (doc.errors.length > 0) {
-    throw new MigrationRunnerError(
-      `spec YAML is not parseable: ${doc.errors[0]?.message ?? "unknown error"}`,
-    );
+    throw new MigrationRunnerError(`spec YAML is not parseable: ${yamlFaultWords(doc.errors[0])}`);
   }
   edits.forEach((edit, i) => {
     const path = [...edit.path];
@@ -152,7 +158,11 @@ export function applyMigrationEdits(yamlText: string, edits: ReadonlyArray<Migra
       );
     }
   });
-  return doc.toString();
+  try {
+    return doc.toString();
+  } catch (err) {
+    throw new MigrationRunnerError(`the edited YAML can't be written: ${yamlFaultWords(err)}`);
+  }
 }
 
 /** Order-insensitive structural equality (JSON-comparable values only). */
@@ -194,7 +204,7 @@ export function migrateSpecYaml(
   engine: MigrationEngine,
   toVersion: number,
 ): MigratedSpecYaml {
-  const parsed = parseYaml(yamlText) as SpecObject;
+  const parsed = parseSpecYaml(yamlText) as SpecObject;
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new MigrationRunnerError("spec YAML must be a mapping at the root");
   }
@@ -216,7 +226,7 @@ export function migrateSpecYaml(
       continue;
     }
     yaml = applyMigrationEdits(yaml, step.edits);
-    const reparsed = parseYaml(yaml) as unknown;
+    const reparsed = parseSpecYaml(yaml);
     if (!structurallyEqual(reparsed, step.spec)) {
       throw new MigrationRunnerError(
         `migration ${step.from} → ${step.to}: its edits() and up() disagree — the CST-edited text does not parse to the object up() returns`,
@@ -253,7 +263,7 @@ export async function migrateAll(opts: MigrateAllOptions): Promise<MigrateAllRes
         name,
         latestVersion: latest,
         action: "validate-fail",
-        error: `parse error: ${(err as Error).message}`,
+        error: `parse error: ${yamlFaultWords(err)}`,
       });
       continue;
     }

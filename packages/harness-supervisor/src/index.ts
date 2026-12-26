@@ -173,12 +173,14 @@ export {
   parseRunIndex,
   pumpLeaseUnproven,
   pumpLockPathFor,
+  RUN_EVENTS_REPLAY_MAX_BYTES,
   RUN_INDEX_MAX_BYTES,
   runIndexPathFor,
   readCursor,
   readPumpLease,
   readLogTail,
   readLogTailLines,
+  replayNewestRunEvents,
   replayRunEvents,
   RUNIDLESS_EVENT_KINDS,
   scanBalanced,
@@ -243,6 +245,7 @@ export {
   compileActiveRevision,
   compileIfStale,
   SAVED_NOT_ACTIVE_NOTE,
+  SPEC_UNREAD_NOTE,
   compileOutDir,
   createPrepareRunner,
   forecastCompile,
@@ -265,6 +268,8 @@ export {
   loaderKeysInEnvFiles,
   LOADER_ENV_KEYS,
   LOADER_ENV_PREFIXES,
+  SHARED_ENV_BYTES_MAX,
+  SHARED_ENV_FILES_MAX,
   rootBundleCompiled,
   buildSpawnEnv,
   buildSpawnPlan,
@@ -435,6 +440,13 @@ export {
 // on the HTTP server (hangar-server re-exports them for one release). Run
 // detail and the job vocabulary are the `./run-detail` and `./job-kinds`
 // subpaths.
+export type { RegularFileRead } from "./env-read";
+export {
+  ENV_FILE_MAX_BYTES,
+  readEnvFileText,
+  readRegularFile,
+  readSpecText,
+} from "./env-read";
 export type { HarnessEnvFiles } from "./env-file";
 export {
   envNameSource,
@@ -452,5 +464,10 @@ export {
   upsertEnvVar,
 } from "./env-writer";
 export { harnessScrubber, spawnEnvScrubber } from "./harness-scrub";
-export { isSafePathSegment, resolveContained, resolveInside } from "./containment";
+export {
+  isSafePathSegment,
+  namedFromInside,
+  resolveContained,
+  resolveInside,
+} from "./containment";
 export { type ApiRootHolder, openApiRoot, removeApiRunInput } from "./run-rows";

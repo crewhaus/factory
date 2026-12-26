@@ -182,7 +182,7 @@ export async function acceptInbound(
   }
   const settle = async (threw: boolean): Promise<void> => {
     if (!recorded) return;
-    const at = new Date(now()).toISOString();
+    const at = () => new Date(now()).toISOString();
     try {
       const settled = await settleUnstartedRun(
         ledger,

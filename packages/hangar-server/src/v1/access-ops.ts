@@ -32,7 +32,12 @@ import {
   parseRef,
 } from "@crewhaus/control-contract";
 import { foldStates, runsLedger } from "@crewhaus/control-records";
-import { type RevocationHarness, outcomeOf, settledCounts } from "@crewhaus/control-service";
+import {
+  type RevocationHarness,
+  SWEEP_NOT_MADE,
+  outcomeOf,
+  settledCounts,
+} from "@crewhaus/control-service";
 import { PERSONAL_SELF_MESSAGE } from "../access";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -441,7 +446,8 @@ const stopRunningOf = (ctx: V1Context): boolean => ctx.body["stopRunning"] === t
 
 /**
  * Settle what one access change left, under the receipt that made it: the change's own
- * effects, then the sweep's.
+ * effects, then the sweep's. The change stands whatever becomes of the sweep: one that
+ * threw is said on the receipt, and Home's catch-up makes it again.
  */
 async function sweepAfter(
   ctx: V1Context,
@@ -449,16 +455,21 @@ async function sweepAfter(
   changes: readonly AccessChange[],
 ): Promise<readonly ReceiptEffect[]> {
   if (changes.length === 0) return [];
-  const answer = await ctx.deps.control.revocations.sweep(
-    { changes },
-    {
-      actor: actorOf(ctx).principal,
-      receipt,
-      stopRunning: stopRunningOf(ctx),
-      runHomeOf: runHomeOf(ctx),
-    },
-  );
-  return answer.effects;
+  try {
+    const answer = await ctx.deps.control.revocations.sweep(
+      { changes },
+      {
+        actor: actorOf(ctx).principal,
+        receipt,
+        stopRunning: stopRunningOf(ctx),
+        runHomeOf: runHomeOf(ctx),
+      },
+    );
+    return answer.effects;
+  } catch (err) {
+    ctx.deps.onWarn(`what a revocation left was not settled: ${(err as Error).message}`);
+    return SWEEP_NOT_MADE;
+  }
 }
 
 /** A revocation as one workspace command: the change, then the sweep, under one receipt. */

@@ -7,11 +7,11 @@
 import { closeSync } from "node:fs";
 import type { CursorPosition, CursorSource, CursorSources } from "@crewhaus/control-contract";
 import { lineDigestOf } from "./event-id";
-import { openRecordFd, requireCap } from "./io";
+import { requireCap } from "./io";
 import { classifyLine, offsetFits, scanForward, tailAt } from "./lines";
 import type { RecordSource } from "./paths";
 import { endPositions, firstPosition, isPositionList } from "./positions";
-import { isSingleFile, retainedSegments, segmentRel, segmentSize } from "./segments";
+import { isSingleFile, openSegment, retainedSegments, segmentSize } from "./segments";
 
 /** The sources a call reads, keyed by their cursor name. A ledger is a source. */
 export type ResumeSources = Readonly<Partial<Record<CursorSource, RecordSource>>>;
@@ -58,12 +58,31 @@ export type ResumeItem =
 
 export type ResumeCaps = { readonly maxLines: number; readonly maxBytes: number };
 
+/** The bytes a segment ends with past its last newline. */
+export type TornEnd = {
+  readonly source: CursorSource;
+  readonly seg: number;
+  /** Where the bytes begin, and where the segment ended when it was read. */
+  readonly off: number;
+  readonly end: number;
+};
+
 export type ResumeAnswer = {
   readonly items: readonly ResumeItem[];
   /** Pass it to the next call. It always passes `encodeCursor` when a source was given. */
   readonly next: CursorSources;
   /** A torn final line is still landing, or a source's file does not exist yet. */
   readonly waiting: boolean;
+  /**
+   * The segments read that end in a line with no newline: one still landing, or one a crash
+   * cut short, which stays so until a later append closes it.
+   */
+  readonly torn: readonly TornEnd[];
+  /**
+   * A cap, or a file or folder that could not be opened, ended a source's read. Without it,
+   * every line there was when its files were opened is among `items`.
+   */
+  readonly stopped: boolean;
 };
 
 /**
@@ -86,6 +105,8 @@ type SourceAnswer = {
   readonly items: readonly ResumeItem[];
   readonly next: readonly CursorPosition[];
   readonly waiting: boolean;
+  readonly torn: readonly TornEnd[];
+  readonly stopped: boolean;
 };
 
 type Budget = { lines: number; bytes: number };
@@ -97,7 +118,8 @@ type SegmentRead =
   | {
       readonly outcome: "read";
       readonly at: CursorPosition;
-      readonly torn: boolean;
+      /** The segment's length, when it ends in a line with no newline. */
+      readonly tornEnd?: number;
       readonly capped: boolean;
     };
 
@@ -111,7 +133,7 @@ function readSegment(
   items: ResumeItem[],
 ): SegmentRead {
   const { seg, off, tail } = position;
-  const opened = openRecordFd(source.root, segmentRel(source.records, seg));
+  const opened = openSegment(source, seg);
   if (!opened.ok) {
     return opened.code === "not-found"
       ? { outcome: "absent" }
@@ -176,7 +198,7 @@ function readSegment(
       off: scan.next,
       tail: scan.next === off ? tail : tailAt(opened.fd, scan.next),
     };
-    return { outcome: "read", at, torn: scan.torn, capped };
+    return { outcome: "read", at, ...(scan.torn ? { tornEnd: size } : {}), capped };
   } catch (err) {
     const code = (err as { code?: unknown }).code;
     return {
@@ -214,6 +236,8 @@ function resumeSource(
       ],
       next: keep,
       waiting: false,
+      torn: [],
+      stopped: true,
     };
   }
   const { segs, watermark } = retained;
@@ -223,6 +247,8 @@ function resumeSource(
     items: [{ kind: "reset", source: name, reason: "diverged", earliest }],
     next: [earliest],
     waiting: false,
+    torn: [],
+    stopped: false,
   });
 
   const items: ResumeItem[] = [];
@@ -259,6 +285,7 @@ function resumeSource(
 
   const budget: Budget = { lines: caps.maxLines, bytes: 0 };
   const reached: CursorPosition[] = [];
+  const torn: TornEnd[] = [];
   let waiting = false;
   let stopped = false;
   for (const [index, position] of plan.entries()) {
@@ -291,12 +318,15 @@ function resumeSource(
         break;
       case "read":
         reached.push(read.at);
-        waiting ||= read.torn;
+        if (read.tornEnd !== undefined) {
+          waiting = true;
+          torn.push({ source: name, seg: read.at.seg, off: read.at.off, end: read.tornEnd });
+        }
         stopped = read.capped;
         break;
     }
   }
-  return { items, next: reached.slice(-2), waiting };
+  return { items, next: reached.slice(-2), waiting, torn, stopped };
 }
 
 /**
@@ -328,21 +358,25 @@ export function resume(
     vector === undefined ? undefined : given === undefined ? null : given[name];
   const items: ResumeItem[] = [];
   const next: Partial<Record<CursorSource, readonly CursorPosition[]>> = {};
+  const torn: TornEnd[] = [];
   let waiting = false;
+  let stopped = false;
   for (const name of Object.keys(sources) as CursorSource[]) {
     const source = sources[name];
     if (source === undefined) continue;
     const answer = resumeSource(name, source, entryOf(name), caps);
     for (const item of answer.items) items.push(item);
+    for (const each of answer.torn) torn.push(each);
     next[name] = answer.next;
     waiting ||= answer.waiting;
+    stopped ||= answer.stopped;
   }
   for (const name of Object.keys(given ?? {})) {
     if (sources[name as CursorSource] === undefined) {
       items.push({ kind: "reset", source: name as CursorSource, reason: "diverged" });
     }
   }
-  return { items, next, waiting };
+  return { items, next, waiting, torn, stopped };
 }
 
 /**
@@ -420,7 +454,7 @@ export function positionsAtEndChecked(sources: ResumeSources, vector: CursorSour
     if (source === undefined) continue;
     for (const position of vector[name] ?? []) {
       if (position.off === 0) continue;
-      const opened = openRecordFd(source.root, segmentRel(source.records, position.seg));
+      const opened = openSegment(source, position.seg);
       if (!opened.ok) return false;
       try {
         if (!offsetFits(opened.fd, opened.stats.size, position.off, position.tail)) return false;

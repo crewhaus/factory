@@ -88,9 +88,11 @@ import {
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
-  protectedRootBeneath,
+  keptPlaces,
   protectedRootsOf,
   protectedWriteRefusal,
+  samePlace,
+  unplacedRefusal,
 } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import {
@@ -338,7 +340,13 @@ export const harnessRetire: RegisteredTool = buildTool({
     const stateDir = path.join(harness.value.real, STATE_RELDIR);
     // Retiring moves the state directory away, so a run cannot retire the harness
     // it runs in. Refused for a preview too: it says what a real run would do.
-    if (protectedRootBeneath(stateDir, protectedRootsOf(ctx)) !== undefined) {
+    const roots = protectedRootsOf(ctx);
+    const kept = keptPlaces(roots);
+    const live = kept.placed(stateDir);
+    if (roots.length > 0 && !live.known) {
+      return refusal(tool, "refused", unplacedRefusal(tool, `retiring ${dirRel}`, stateDir));
+    }
+    if (kept.beneath(live) !== undefined) {
       return protectedWriteRefusal(tool, `retiring ${dirRel}`);
     }
     if (overlaps(archive.value.real, stateDir)) {
@@ -645,6 +653,17 @@ export const storeMigrate: RegisteredTool = buildTool({
     if (!harness.ok) return refusal(tool, harness.code, harness.reason);
     const dest = contain(tool, input.to);
     if (!dest.ok) return refusal(tool, dest.code, dest.reason);
+    // Asked of the disk, so the live store is known under any spelling that
+    // opens it.
+    for (const store of ["sessions", "audit"]) {
+      if (overlaps(dest.value.real, path.join(harness.value.real, STATE_RELDIR, store))) {
+        return refusal(
+          tool,
+          "refused",
+          `the destination overlaps the live store ${STATE_RELDIR}/${store} — refusing to write the copy onto the store being copied`,
+        );
+      }
+    }
 
     // Parse first, then act on the PARSED value: the library gets the epoch
     // ms, and the result echoes back the timestamp that was actually used,
@@ -759,7 +778,10 @@ export const storeMigrate: RegisteredTool = buildTool({
     const destState = inspectDestination(dest.value.real, written);
     if (!destState.ok) return refusal(tool, destState.code, destState.reason);
     const previousReceipt = destState.value.receipt;
-    if (previousReceipt !== undefined && previousReceipt.sourceRoot !== harness.value.real) {
+    if (
+      previousReceipt !== undefined &&
+      !samePlace(previousReceipt.sourceRoot, harness.value.real)
+    ) {
       return refusal(
         tool,
         "refused",

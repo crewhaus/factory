@@ -37,6 +37,7 @@ import {
   readClaim,
 } from "@crewhaus/control-records";
 import {
+  type PendingApproval,
   approvalsLedger,
   containedSessionRoot,
   createPendingApprovalStore,
@@ -298,16 +299,21 @@ export async function applyDueFallbacks(
  * Before a person's act on one request (a decision, a deferral, a supersede): its due
  * fallback, applied first as `sys:runtime`, so a late act answers already decided by the
  * agreement. A due `pause-lane` is left to the next pass that can pause the harness.
+ * `where.record` is a tool approval the caller has just read, so it is not read again.
  */
 export async function applyDueBeforeAct(
   ref: string,
-  where: { readonly harnessDir?: string; readonly rootDir?: string },
+  where: {
+    readonly harnessDir?: string;
+    readonly rootDir?: string;
+    readonly record?: PendingApproval;
+  },
   now: number,
 ): Promise<void> {
   if (ref.startsWith("appr_") && where.rootDir !== undefined) {
-    let record: ReturnType<typeof foldReadOnly>["records"][number] | undefined;
+    let { record } = where;
     try {
-      record = foldReadOnly(where.rootDir).records.find((r) => r.id === ref);
+      record ??= foldReadOnly(where.rootDir).records.find((r) => r.id === ref);
     } catch {
       return;
     }

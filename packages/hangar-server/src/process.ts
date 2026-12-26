@@ -46,6 +46,7 @@ import { readModelConnection } from "@crewhaus/access-control";
 import { type LeaseHolder, type LeaseOptions, withMutatingLease } from "@crewhaus/control-records";
 import {
   API_RUN_BUSY_MESSAGES,
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type ApiRunCapacity,
   admitExplicitStart,
   recordDesired,
@@ -365,9 +366,15 @@ export type ProcessLayer = {
   readonly ops: ProcessOps;
   /**
    * Start one job for a run the control API queued, on a supervisor of its own whose plan
-   * passes `apiRun`: the run's id and its input file. Optional, for a layer a test builds.
+   * passes `apiRun`: the run's id and its input file. `mayStart` is asked at the start's
+   * turn, before its preparation, and again once that is done, right before the spawn: on
+   * `false` nothing is spawned. Optional, for a layer a test builds.
    */
-  startApiRun?(entry: HangarHarnessEntry, apiRun: ApiRunInput): Promise<StartResult>;
+  startApiRun?(
+    entry: HangarHarnessEntry,
+    apiRun: ApiRunInput,
+    mayStart: () => boolean,
+  ): Promise<StartResult>;
   /** Stop the job a run started here is running; `false` when this layer holds none for it. */
   stopApiRun?(entry: HangarHarnessEntry, runId: string): Promise<boolean>;
   /** Whether one more API run fits under this layer's caps on a harness, right now. */
@@ -819,17 +826,20 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
     return { ok: true };
   };
 
+  /** A start refused before anything was spawned for it. */
+  const refusedStart = (message: string): StartResult => ({
+    ok: false,
+    reason: "plan-failed",
+    stage: "spawn",
+    error: new Error(message),
+  });
+
   const startApiRun = async (
     entry: HangarHarnessEntry,
     apiRun: ApiRunInput,
+    mayStart: () => boolean,
   ): Promise<StartResult> => {
     const harnessDir = entry.dir;
-    const refusedStart = (message: string): StartResult => ({
-      ok: false,
-      reason: "plan-failed",
-      stage: "spawn",
-      error: new Error(message),
-    });
     // Reserved before the first await, so two starts in one tick count each other.
     const key = apiRunKey(harnessDir, apiRun.runId);
     if (apiRuns.has(key)) return refusedStart(API_RUN_HELD_MESSAGE);
@@ -852,7 +862,9 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
       if (held.withdrawn === true || !startableAtTurn(harnessDir, apiRun.runId)) {
         return refusedStart(API_RUN_NOT_STARTABLE_MESSAGE);
       }
-      return await startHeldApiRun(entry, apiRun, held);
+      // So is who asked for it: access taken away while it waited starts nothing.
+      if (!mayStart()) return refusedStart(API_RUN_NOT_ALLOWED_MESSAGE);
+      return await startHeldApiRun(entry, apiRun, held, mayStart);
     } finally {
       // Every way out without a live job frees its place.
       if (apiRuns.get(key) === held && held.supervisor === undefined) apiRuns.delete(key);
@@ -861,13 +873,18 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
     }
   };
 
-  /** One admitted API start, its turn on the harness come: prepare, then spawn. */
+  /**
+   * One admitted API start, its turn on the harness come: prepare, then spawn. Its hooks may
+   * take minutes, so the supervisor asks `mayStart` again once they are done.
+   */
   const startHeldApiRun = async (
     entry: HangarHarnessEntry,
     apiRun: ApiRunInput,
     held: HeldApiRun,
+    mayStart: () => boolean,
   ): Promise<StartResult> => {
     const harnessDir = entry.dir;
+    let allowed = true;
     const target = liveTarget(harnessDir) ?? entry.target;
     const supervisor = createApiSupervisor({
       harnessDir,
@@ -885,6 +902,10 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
           apiRun,
         }),
       admit: homeAdmit(entry),
+      mayStart: () => {
+        allowed = mayStart();
+        return allowed;
+      },
       prepare: prepareFor(harnessDir, target),
       ...(options.noPreflight === true
         ? {}
@@ -927,7 +948,7 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
       off();
       release();
       supervisor.close();
-      return started;
+      return allowed ? started : refusedStart(API_RUN_NOT_ALLOWED_MESSAGE);
     }
     if (!released) held.supervisor = supervisor;
     return started;

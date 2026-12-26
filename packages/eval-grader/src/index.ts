@@ -23,7 +23,7 @@ export type {
   StatusReason,
   ToolCall,
 } from "./types";
-export { GraderError } from "./errors";
+export { GraderError, GradersRuleError } from "./errors";
 
 export {
   exactMatch,

@@ -30,7 +30,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { parseArticle } from "@crewhaus/wiki-store";
 import { MAX_TAIL_LINES, MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { readJsonCapped, readJsonlCapped, readTextCapped } from "./jsonl";
-import { maskDeep, maskText } from "./mask";
+import { maskDeep, maskFileText, maskText } from "./mask";
 import { foldFacts } from "./memory-ops";
 import { resolveInside } from "./safety";
 import {
@@ -234,7 +234,7 @@ export type StateView = {
 function readContainedText(harnessDir: string, segments: readonly string[]): string | null {
   const path = resolveInside(harnessDir, segments);
   if (path === undefined || !existsSync(path)) return null;
-  return maskText(readTextCapped(path, MAX_TEXT_BYTES).text);
+  return maskFileText(path, readTextCapped(path, MAX_TEXT_BYTES).text);
 }
 
 export function stateView(harnessDir: string): StateView {

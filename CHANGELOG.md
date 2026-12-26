@@ -48,7 +48,9 @@ these on: they reach every harness that uses what each one names.
   `crewhaus approvals grant`, `deny`, `supersede` and `revoke`, and every
   change made in Home, first write a receipt under the harness's
   `.crewhaus/run/control/` (ids and states, never arguments or secrets). A
-  verb whose receipt cannot be written does nothing and exits 52. `crewhaus
+  verb whose receipt cannot be written does nothing and exits 52. A job Home
+  queued runs only once its receipt says `running`: when that cannot be
+  written, the job is cancelled. `crewhaus
   eval --rebaseline`, `crewhaus eval --regrade-baseline` and `crewhaus
   eval-report baseline set` write a receipt before they move a baseline,
   creating the harness's `harness.json` when it has none; when the receipt
@@ -208,8 +210,9 @@ these on: they reach every harness that uses what each one names.
   there with these roots, and on a `channel` or `managed` run with the credential
   files the run keeps. Rules and approvals read that place too: an allow covers
   the call only when it covers that place. Where a path leads cannot always be told:
-  it runs into a loop of links, is far longer than the system takes, or, on macOS,
-  goes through a dotted name at the root such as `/.vol/…`. Such a path may lie
+  it runs into a loop of links, or, on macOS, goes through a dotted name at the
+  root such as `/.vol/…`, or it is far longer than the system takes and reads as
+  inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
   covers the call, so write the file's ordinary path. Read from a tool that
   declares no paths, a relative path that leads out of the working directory is
@@ -1087,6 +1090,16 @@ these on: they reach every harness that uses what each one names.
   the harness's own setup, waits for the owner. Recompile a daemon to pick this
   up.
 
+- **An agreement's listed commands are checked for programs that run another
+  command.** `permissions.authority.classes.draft.commands` refuses runners
+  such as `corepack`, `mise exec`, `direnv exec` and `pipenv run` without the
+  program they run, a command with nothing after its `run`, `exec` or `x`
+  (`npm run`) or with such a runner there (`bundle exec bash`, `npm run watch`),
+  one that holds `--`, and one that holds `git push`, `gh pr merge`,
+  `npm publish` or another of the commands that always ask. List the command
+  itself, such as `npx tsc`. Suggestions made from what people approve leave
+  these out too.
+
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
   is read in its declared `timezone`, in UTC when none is declared, and a wake
@@ -1115,16 +1128,33 @@ these on: they reach every harness that uses what each one names.
   what such a run wrote, unless the people domain releases it to the caller; the
   sessions list leaves out such a session's summary. A sub-agent's conversation
   goes by the run that started it. A run Home's run index cannot vouch for is
-  treated the same way: one the index is still catching up on, and those the
-  last bullet below names. With no people domain configured, that refusal
-  reaches every caller, the owner included. The same check decides the `api/v1`
-  reads.
+  withheld from every caller: one the index is still catching up on, and those
+  the bullets below on 20,000 runs and on an unreadable line name. With no
+  people domain configured, the refusal of a marked run reaches every caller
+  too, the owner included. The same check decides the `api/v1` reads.
+
+- **A run started from a people-marked run, or started by one, is shown only to
+  a caller the marked run is released to.** A run takes its class from its own
+  records and from every run it came from, over any number of steps: the ones
+  its records name as `parent`, `attemptOf` or `continues`. A job's root and its
+  loop, which is a run of its own, share a mark. A mark written later counts
+  too, and a run takes none from an attempt or a continuation that came after
+  it. A supervisor execution reads as the runs its log belongs to.
 
 - **Run again and retry of a run that read a person's records need its
   release, and the new run carries its marks.** `runs.create` with `from` and
   `runs.retry` refuse such a run with `people_withheld` to a caller the people
   domain does not release it to. The run a released caller, or Home's automatic
   retry, starts is marked as its source was from its first row on.
+
+- **`crewhaus runs create --from` and `crewhaus runs retry` carry the source
+  run's people mark to the new run.** Its first row holds the refs the source's
+  records carry, or the source run's own ref when the class comes from another
+  run or its records cannot be read. A paused graph resumed with `crewhaus runs
+  resume`, or from Home, does the same: the new run names the run that paused as
+  the one it `continues`. When the pause names no run the ledger knows, the new
+  run is treated as people-marked on a harness that uses profiles or has a
+  marked run.
 
 - **On a harness past 20,000 runs, a run reads as people-marked only when its
   records mark it or Home's run index has let go of a mark that may be its.**
@@ -1136,7 +1166,21 @@ these on: they reach every harness that uses what each one names.
   go of more than 20,000 marked executions; and every execution, once a mark
   lands on a run whose executions it has let go of. Once the index has let go of
   a mark, or a mark lands on a run it has pushed out, the saved summary of a
-  session with no transcript left is withheld too.
+  session with no transcript left is withheld too. On a harness that has a
+  marked run, an older run is also treated as people-marked, and such a summary
+  withheld, once the index has let go of the links of more than 20,000
+  pushed-out runs that came from another.
+
+- **On a harness that uses profiles, runs recorded up to an unreadable
+  run-ledger line are withheld.** The line may have been a run's people mark, so
+  every run started before the next readable row, or within half a minute of it,
+  is withheld from every caller, and so is each run that came from one. While
+  the ledger ends in such a line, that is every run. A run whose own first row
+  cannot be found after the line is withheld too, and a line that marks or links
+  a run without naming it counts as unreadable. This covers a supervisor
+  execution such a run names, or that no readable row names, and the saved
+  summary of a session with no transcript left. Runs started later are
+  unaffected, and so is a harness with no people records and no marked run.
 
 - **A delegated merge never changes what judges it.** With
   `permissions.delegation.merge` set, a pull request waits for a person when it
@@ -1149,6 +1193,9 @@ these on: they reach every harness that uses what each one names.
   case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
   merge result of their own. A held-out check run by a program Home does not
   know needs the files that define it listed in `protected_paths`.
+
+- **An overdue dream's webhook notice names its harness.** On Home's webhook,
+  `ref` on an overdue dream's notice is the harness id.
 
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block
@@ -1164,7 +1211,26 @@ these on: they reach every harness that uses what each one names.
   shown as `«NAME»`; the characters of any other line are left alone by this.
   Where a tool call's input or an event that Home or `crewhaus runs inspect`
   shows as a record has a list of arguments as one of its fields, the string
-  after a credential flag such as `--api-key` is hidden.
+  after a credential flag such as `--api-key` is hidden. `crewhaus approvals`
+  and `crewhaus inbox` hide it in a request too, and a credential in a JSON text
+  inside one. A harness's own secret is found too where JSON writes it with
+  escapes, and one of several lines whatever its line ends are. In a record, and
+  in the events a run stores, it is also hidden where it is a field's name,
+  which then reads as the variable's name. A field keeps its name where a
+  variable such as `DB_NAME` or `LOG_LEVEL` holds that word.
+
+- **Home hides a credential in a file it shows as text wherever the file's
+  structure names it.** That is under a credential's name or after its flag, in
+  a list, a block of text or the lines below, and in a comment from the first
+  one that names a credential on. The spec and its versions, the export, the
+  graders, a proposed spec and the raw files show `"[redacted]"` there and keep
+  their layout, and the name of a variable (`$NAME`) stays. A file that can't be
+  read hides more: what follows a credential's name stays hidden up to the next
+  top-level entry. In a note or a log, the rest of the name's line is hidden. A
+  change to a spec is refused when a comment in it holds `[redacted]` or `«NAME»`
+  in place of what the file has. In the differences between two specs, in Home,
+  the terminal and a harness's `CHANGELOG.md`, the value after a credential flag
+  reads `[redacted]` too.
 
 - **A harness's Thredz pages in Home use the key in that harness's own `.env`
   file, and send it only over https or to this computer.** The same holds for
@@ -1179,6 +1245,49 @@ these on: they reach every harness that uses what each one names.
   Thredz here over http. No redirect is followed, so `thredz.base_url` has to be
   the final address, and so does `CREWHAUS_THREDZ_BASE`. An answer is read up to
   8 MiB.
+
+- **Every tool that takes a path works out where it lands with one shared walk.**
+  It reads the path the way the system does, link by link. A path that cannot be
+  looked up (too long, a loop of links, a directory that may not be searched, a
+  link whose text is not UTF-8) is refused, and the message says why. A tool's own
+  checks that keep it out of the run's own files read a path with the same walk.
+
+- **An env file is read only when it is a regular file of at most 1 MiB.** This
+  covers the shared files `manager.envFiles` names and a harness's own `.env`
+  files, links followed. Anything else, such as a named pipe a secrets tool
+  serves, a directory or a larger file, supplies no values to a start: preflight,
+  Home's credentials view, `crewhaus harness show` and `crewhaus daemon status`
+  say it was not read, and Home refuses to write to it. Of `manager.envFiles`, a
+  start reads the first 32 entries, holding at most 4 MiB together. Use regular
+  files, or export the values before you start the manager.
+
+- **While an env file can't be read, a start leaves out every loader setting
+  except `PATH`.** When one of the env files Bun loads is there, in the harness
+  or in the directory the manager was started in, and is not a readable regular
+  file of at most 1 MiB, a supervised start takes no loader or interpreter
+  setting (such as `NODE_OPTIONS` or `LD_PRELOAD`) from the manager's
+  environment. A directory named `.env`, such as a Python virtualenv, counts.
+  Replace or rename it to pass those settings on.
+
+- **Preflight reads `crewhaus.yaml` only when it is a regular file of at most
+  16 MiB**, in Home and in the CLI. Otherwise its blocking `spec.missing` item
+  says whether the file is not found, not a regular file, unreadable or too
+  large, and nothing in the file is parsed.
+
+- **Home reads and writes a harness's records only when they are regular files,
+  reads each within a limit, and never waits for one.** A record it can't read,
+  such as a named pipe or a file past its limit, counts as not there or is named
+  as unreadable. An audit log and a session's events are read a line at a time,
+  each line up to 64 MiB. Home shows the newest 64 MiB of a run's events, and
+  says when older ones were left out, and a routing scoreboard of up to 32 MiB.
+  What Home can't note in the harness's own log, such as a spec save, a review
+  verdict or the start of its daemon, is refused and not carried out. In a run
+  too, an approvals file or a file of run records past 256 MiB is not read, and
+  nothing is decided from it.
+
+- **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
+  has to pass `maxBytes`.** Give the size up to which it reads a file whole, and
+  a larger file is refused. Give `"in-parts"` when it reads a part at a time.
 
 ## [0.8.3] - 2026-11-15
 

@@ -25,15 +25,17 @@ import {
   isAdopted,
   openHangarRegistry,
 } from "@crewhaus/harness-registry";
-import { SECURITY_SURFACES as SPEC_PATCH_SURFACES } from "@crewhaus/spec-patch";
+import { SECURITY_SURFACES as SPEC_PATCH_SURFACES, yamlFault } from "@crewhaus/spec-patch";
 import { specRev } from "@crewhaus/spec-patch/commit";
 import { specSchemaIdentity } from "@crewhaus/spec/identity";
+import { parsesDuring } from "../../spec-patch/src/__test__/read-yaml";
 import { makeFixtureHarness } from "./fixture";
 import { maskText } from "./mask";
 import { jobCrewhausBin } from "./process";
 import {
   SECURITY_SURFACES,
   type SchemaCheck,
+  checkSpec,
   notAdoptedNote,
   readOnlyOf,
   setSchemaCheckDeps,
@@ -217,6 +219,71 @@ describe("a harness's schema never runs in Home's process", () => {
     expectHomeSchema((await t.api(`/api/h/${id}/spec/schema`)).body, id, MANY_ISSUES);
     expect(existsSync(marker)).toBe(false);
   });
+
+  test("what a harness's own schema says of a spec that is no YAML is put in fixed words", async () => {
+    const t = boot();
+    const word = ["plain", "Zq7w"].join("-");
+    const { dir } = harness(t, "own-words", `name: x\nnote: "${word}\n`);
+    writeFileSync(
+      join(dir, "node_modules", "@crewhaus", "spec", "index.js"),
+      [
+        "export function parseSpecIssues(yaml) {",
+        "  const said = `invalid YAML: Missing closing quote at ${yaml}`;",
+        "  return [{ path: [], code: 'yaml_syntax', message: said }, { path: [], message: said }];",
+        "}",
+        "export function parseSpec() { throw new Error('no'); }",
+        "export function specJsonSchema() { return { definitions: {} }; }",
+        "",
+      ].join("\n"),
+    );
+    const id = await register(t, dir);
+    adopt(t, id);
+    const { body } = await t.api(`/api/h/${id}/spec/schema`);
+    expect(body["schemaSource"]).toBe("harness");
+    const message = `invalid YAML: ${yamlFault(`name: x\nnote: "${word}\n`)}`;
+    expect(message).toContain("line 3");
+    expect((body["issues"] as Array<{ message: string }>).map((i) => i.message)).toEqual([
+      message,
+      message,
+    ]);
+    expect(JSON.stringify(body)).not.toContain(word);
+  });
+
+  test("the text is asked for its fault once for many rows, and not again for this Home's own", async () => {
+    const word = ["plain", "Zq7w"].join("-");
+    const text = `name: x\nnote: "${word}\n`;
+    const t = boot();
+    const { dir } = harness(t, "many-rows", text);
+    const id = await register(t, dir);
+    adopt(t, id);
+    const entry = openHangarRegistry({ root: t.registryRoot, env: {} }).get(id);
+    const parsesFor = async (rows: number): Promise<number> => {
+      writeFileSync(
+        join(dir, "node_modules", "@crewhaus", "spec", "index.js"),
+        `export const parseSpecIssues = (yaml) => Array.from({ length: ${rows} }, () => ({ path: [], code: "yaml_syntax", message: yaml }));\n`,
+      );
+      setSchemaCheckDeps({});
+      let found = 0;
+      const count = await parsesDuring(async () => {
+        const check = await checkSpec({ harnessDir: dir, adopted: true, entry }, text, "issues");
+        expect(check.source).toBe("harness");
+        found = check.issues.length;
+        expect(JSON.stringify(check.issues)).not.toContain(word);
+      });
+      expect(found).toBe(rows);
+      return count;
+    };
+    const once = await parsesFor(1);
+    expect(once).toBeGreaterThan(0);
+    expect(await parsesFor(200)).toBe(once);
+    const own = await parsesDuring(async () => {
+      const check = await checkSpec({ harnessDir: dir, adopted: false, entry }, text, "issues");
+      expect(check.source).toBe("manager");
+    });
+    const service = await parsesDuring(async () => serviceCheckSpec(text));
+    // Home asks first whether the settings end.
+    expect(own).toBe(service + 1);
+  }, 30_000); // starts real child processes
 
   test("an adopted harness is checked with its own schema, in another process", async () => {
     const t = boot();

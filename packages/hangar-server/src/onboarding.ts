@@ -25,17 +25,9 @@
  * destination), and the copy is capped by file count and byte total so a
  * mis-aimed source cannot walk a whole home directory into a new harness.
  */
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-} from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type MadeHarness, digestOf, recordMadeHarness } from "@crewhaus/creation-engine/session";
+import { type MadeHarness, fileDigest, recordMadeHarness } from "@crewhaus/creation-engine/session";
 import { permissionMessage } from "./access";
 import { SAFE_SEGMENT_RE } from "./constants";
 import { resolveContained, resolveInside } from "./safety";
@@ -217,6 +209,9 @@ export function recordStarter(
       const path = join(dir, row.name);
       if (row.isDirectory()) walk(path);
       if (!row.isFile()) continue;
+      const sha256 = fileDigest(path);
+      // Not a file that can be read: the session has nothing of it to undo.
+      if (sha256 === undefined) continue;
       const rel = relative(install.dir, path).split(sep).join("/");
       files.push({
         kind:
@@ -226,7 +221,7 @@ export function recordStarter(
               ? "eval-file"
               : "knowledge-file",
         path,
-        sha256: digestOf(readFileSync(path)),
+        sha256,
       });
     }
   };

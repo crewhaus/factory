@@ -60,7 +60,7 @@ import { HttpError } from "./http";
 import { readJsonlCapped, readTextCapped } from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { isDryRun, requireBoolean, requireTypedConfirm } from "./m3";
-import { maskDeep, maskText } from "./mask";
+import { maskDeep, maskSpecYaml, maskText } from "./mask";
 import {
   containedPath,
   describeFailure,
@@ -613,7 +613,7 @@ async function applyOrPropose(
       applied: false,
       code: "spec_unreadable",
       diff: [],
-      note: describeFailure(err),
+      note: describeFailure(ctx, err),
     };
   }
   // Checked with the schema this harness is built against before any edit is
@@ -736,7 +736,10 @@ export const watchmeToggle: M3Handler = async (ctx) => {
 type Proposal = {
   stamp: string;
   path: string;
+  /** What its edits are read from, masked by the shape of what it holds. */
   yaml: string;
+  /** The whole of it as a view shows it. */
+  shown: string;
 };
 
 function readProposal(ctx: M3Context, stamp: string): Proposal | null {
@@ -744,9 +747,13 @@ function readProposal(ctx: M3Context, stamp: string): Proposal | null {
   for (const name of [`${stamp}.yaml`, `${stamp}.yml`]) {
     const path = containedPath(ctx, [".crewhaus", "watchme", "synthesized", name]);
     if (path === undefined || !existsSync(path)) continue;
-    const doc = readProse(path);
-    if (doc === null) continue;
-    return { stamp, path: join(".crewhaus", "watchme", "synthesized", name), yaml: doc.text };
+    const { text } = readTextCapped(path, MAX_TEXT_BYTES);
+    return {
+      stamp,
+      path: join(".crewhaus", "watchme", "synthesized", name),
+      yaml: maskText(text),
+      shown: maskSpecYaml(text),
+    };
   }
   return null;
 }
@@ -767,7 +774,7 @@ function proposalEdits(
   try {
     diff = diffSpecYaml(liveText, proposalYaml);
   } catch (err) {
-    return { edits: [], error: describeFailure(err) };
+    return { edits: [], error: describeFailure(ctx, err) };
   }
   return {
     edits: diff.map((entry) => {
@@ -816,7 +823,7 @@ export const watchmeSynthesized: M3Handler = (ctx) => {
       autoTunable: edits.filter((e) => e["tier"] === "auto-tunable").length,
       humanOwned: edits.filter((e) => e["tier"] === "human-owned").length,
       // The proposal is a whole spec; showing it is not applying it.
-      yaml: proposal.yaml,
+      yaml: proposal.shown,
     });
   }
   // ONE note, chosen — not `readBase(…)` spread and then overwritten by a
@@ -903,7 +910,7 @@ export const watchmeApply: M3Handler = async (ctx) => {
       applied: false,
       edits: [],
       skipped: wanted,
-      note: `the proposal does not validate against this manager's schema — apply it with the CLI instead (${describeFailure(err)})`,
+      note: `the proposal does not validate against this manager's schema — apply it with the CLI instead (${describeFailure(ctx, err)})`,
     };
   }
 

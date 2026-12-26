@@ -16,12 +16,14 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isRunFailedError } from "@crewhaus/errors";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { z } from "zod";
 import {
   TOOL_RECORDING_FILENAME,
@@ -610,5 +612,13 @@ describe("the cassette never goes through a link planted at tools.jsonl (0.7.1)"
     );
     symlinkSync(other, join(dir, TOOL_RECORDING_FILENAME));
     expect(() => loadToolRecording(dir)).toThrow(/refusing to read .*\(code is-symlink\)/);
+  });
+
+  test("a replay refuses a cassette past the limit, so a part of it never serves as the whole", () => {
+    const dir = join(newTempRoot(), "rec");
+    mkdirSync(dir);
+    writeFileSync(join(dir, TOOL_RECORDING_FILENAME), "");
+    truncateSync(join(dir, TOOL_RECORDING_FILENAME), LOG_MAX_BYTES + 1);
+    expect(() => loadToolRecording(dir)).toThrow(/refusing to read .*\(code too-large\)/);
   });
 });

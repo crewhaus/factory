@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, runsLedger } from "@crewhaus/control-records";
+import { append, controlPaths, foldStates, runsLedger } from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
 import { makeFixtureHarness } from "./fixture";
 import { type ProcessLayer, createProcessLayer } from "./process";
@@ -89,6 +89,9 @@ function queued(entry: HangarHarnessEntry): { readonly runId: string; readonly i
   return { runId, inputFile };
 }
 
+/** Whoever asked for the run may still start it. */
+const MAY = () => true;
+
 const isHook = (child: Child) => child.request.argv[0] === "/usr/bin/false";
 const isJob = (child: Child) => child.request.argv[1] === "run";
 
@@ -105,7 +108,7 @@ describe("API runs on the process layer", () => {
     const [a, b] = [queued(entry), queued(entry)];
     const start = layer().startApiRun;
     if (start === undefined) throw new Error("no startApiRun");
-    const [first, second] = await Promise.all([start(entry, a), start(entry, b)]);
+    const [first, second] = await Promise.all([start(entry, a, MAY), start(entry, b, MAY)]);
     expect(first.ok).toBe(true);
     expect(second).toMatchObject({ ok: false, reason: "plan-failed", stage: "spawn" });
     expect("error" in second ? second.error.message : "").toBe(
@@ -121,8 +124,8 @@ describe("API runs on the process layer", () => {
     const start = layer().startApiRun;
     if (start === undefined) throw new Error("no startApiRun");
     const hooks = () => (t.ops?.children ?? []).filter(isHook);
-    const first = start(entry, queued(entry));
-    const second = start(entry, queued(entry));
+    const first = start(entry, queued(entry), MAY);
+    const second = start(entry, queued(entry), MAY);
     await until(() => hooks().length, 1);
     // A bounded number of ticks more: the second start is still waiting its turn.
     for (let tick = 0; tick < 50; tick += 1) await Bun.sleep(0);
@@ -144,12 +147,12 @@ describe("API runs on the process layer", () => {
     if (start === undefined) throw new Error("no startApiRun");
     const run = queued(entry);
     const hooks = () => (t.ops?.children ?? []).filter(isHook);
-    const first = start(entry, run);
+    const first = start(entry, run, MAY);
     await until(() => hooks().length, 1);
     hooks()[0]?.exit(0);
     expect((await first).ok).toBe(true);
     const spawned = t.ops?.children.length ?? 0;
-    const asked = start(entry, run);
+    const asked = start(entry, run, MAY);
     // A bounded number of ticks: long enough for a hook to be spawned, were one run.
     for (let tick = 0; tick < 50; tick += 1) await Bun.sleep(0);
     expect(t.ops?.children.length).toBe(spawned);
@@ -167,9 +170,9 @@ describe("API runs on the process layer", () => {
     const start = layer().startApiRun;
     if (start === undefined) throw new Error("no startApiRun");
     const hooks = () => (t.ops?.children ?? []).filter(isHook);
-    const first = start(entry, queued(entry));
+    const first = start(entry, queued(entry), MAY);
     const later = queued(entry);
-    const second = start(entry, later);
+    const second = start(entry, later, MAY);
     await until(() => hooks().length, 1);
     append(runsLedger(entry.dir), {
       id: later.runId,
@@ -189,6 +192,76 @@ describe("API runs on the process layer", () => {
     expect(layer().apiRunCapacity?.(entry)).toEqual({ ok: true });
   });
 
+  test("a run whose asker may no longer start it when its turn comes runs no hook and starts no job, and frees its place", async () => {
+    const { t, layer } = layered({ perHarness: 2 });
+    const entry = await harness(t, "access-wait", ["/usr/bin/false"]);
+    const start = layer().startApiRun;
+    if (start === undefined) throw new Error("no startApiRun");
+    const hooks = () => (t.ops?.children ?? []).filter(isHook);
+    let may = true;
+    let asked = 0;
+    const first = start(entry, queued(entry), MAY);
+    const second = start(entry, queued(entry), () => {
+      asked += 1;
+      return may;
+    });
+    await until(() => hooks().length, 1);
+    // It is asked at its turn, not while it waits for it.
+    expect(asked).toBe(0);
+    may = false;
+    hooks()[0]?.exit(1);
+    expect(await first).toMatchObject({ ok: false, reason: "prepare-refused" });
+    const refused = await second;
+    expect(refused).toMatchObject({ ok: false, reason: "plan-failed", stage: "spawn" });
+    expect("error" in refused ? refused.error.message : "").toBe(
+      "Whoever asked for this run may not start it now, or that could not be checked.",
+    );
+    expect(asked).toBe(1);
+    expect(hooks()).toHaveLength(1);
+    expect((t.ops?.children ?? []).filter(isJob)).toEqual([]);
+    expect(layer().apiRunCapacity?.(entry)).toEqual({ ok: true });
+  });
+
+  test("a run whose asker may no longer start it once its hook has run starts no job, whether it was queued or is resumed", async () => {
+    for (const parked of [false, true]) {
+      const { t, layer } = layered({ perHarness: 2 });
+      const entry = await harness(t, `access-hook-${parked}`, ["/usr/bin/false"]);
+      const start = layer().startApiRun;
+      if (start === undefined) throw new Error("no startApiRun");
+      const run = queued(entry);
+      if (parked) {
+        for (const state of ["running", "waiting-for-approval"]) {
+          append(runsLedger(entry.dir), {
+            id: run.runId,
+            state,
+            at: new Date().toISOString(),
+            trigger: { kind: "api" },
+          });
+        }
+      }
+      const newest = () => {
+        const fold = foldStates(runsLedger(entry.dir));
+        return fold.ok ? fold.objects.get(run.runId)?.state : fold.code;
+      };
+      const was = newest();
+      expect(was).toBe(parked ? "waiting-for-approval" : "queued");
+      let may = true;
+      const started = start(entry, run, () => may);
+      const hooks = () => (t.ops?.children ?? []).filter(isHook);
+      await until(() => hooks().length, 1);
+      may = false;
+      hooks()[0]?.exit(0);
+      const refused = await started;
+      expect(refused).toMatchObject({ ok: false, reason: "plan-failed", stage: "spawn" });
+      expect("error" in refused ? refused.error.message : "").toBe(
+        "Whoever asked for this run may not start it now, or that could not be checked.",
+      );
+      expect((t.ops?.children ?? []).filter(isJob)).toEqual([]);
+      expect(newest()).toBe(was);
+      expect(layer().apiRunCapacity?.(entry)).toEqual({ ok: true });
+    }
+  });
+
   test("a start withdrawn while it waits frees its place at once; one whose preparation runs keeps it", async () => {
     const { t, layer } = layered({ perHarness: 2 });
     const entry = await harness(t, "withdraw", ["/usr/bin/false"]);
@@ -198,15 +271,15 @@ describe("API runs on the process layer", () => {
     const hooks = () => (t.ops?.children ?? []).filter(isHook);
     const runA = queued(entry);
     const runB = queued(entry);
-    const first = start(entry, runA);
-    const second = start(entry, runB);
+    const first = start(entry, runA, MAY);
+    const second = start(entry, runB, MAY);
     await until(() => hooks().length, 1);
     expect(l.apiRunCapacity?.(entry)).toMatchObject({ ok: false, scope: "harness" });
     expect(await stop(entry, runB.runId)).toBe(true);
     expect(l.apiRunCapacity?.(entry)).toEqual({ ok: true });
     // The first start's preparation is under way: it keeps its place.
     expect(await stop(entry, runA.runId)).toBe(false);
-    const again = await start(entry, runA);
+    const again = await start(entry, runA, MAY);
     expect("error" in again ? again.error.message : "").toBe(
       "This run is already starting or running.",
     );
@@ -225,9 +298,9 @@ describe("API runs on the process layer", () => {
     const { startApiRun: start, stopApiRun: stop } = l;
     if (start === undefined || stop === undefined) throw new Error("no API runs");
     const hooks = () => (t.ops?.children ?? []).filter(isHook);
-    const first = start(y, queued(y));
+    const first = start(y, queued(y), MAY);
     const waiting = queued(y);
-    const second = start(y, waiting);
+    const second = start(y, waiting, MAY);
     await until(() => hooks().length, 1);
     const before = l.apiRunCapacity?.(y);
     expect(before).toMatchObject({ ok: false, scope: "harness" });
@@ -270,9 +343,9 @@ describe("API runs on the process layer", () => {
       const start = failing.startApiRun;
       if (start === undefined) throw new Error("no startApiRun");
       const run = queued(entry);
-      await expect(start(entry, run)).rejects.toThrow("boom");
+      await expect(start(entry, run, MAY)).rejects.toThrow("boom");
       expect(failing.apiRunCapacity?.(entry)).toEqual({ ok: true });
-      await expect(start(entry, run)).rejects.toThrow("boom");
+      await expect(start(entry, run, MAY)).rejects.toThrow("boom");
       expect(failing.apiRunCapacity?.(entry)).toEqual({ ok: true });
     } finally {
       failing.close();

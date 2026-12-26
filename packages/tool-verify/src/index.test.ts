@@ -34,6 +34,17 @@ import { MAX_PATH_CHARS } from "./paths";
 const originalCwd = process.cwd();
 let workspace: string;
 
+/** Whether the disk under the temp directory opens one entry under another letter case. */
+const FOLDS_CASE = ((): boolean => {
+  const dir = mkdtempSync(join(tmpdir(), "crewhaus-case-"));
+  try {
+    writeFileSync(join(dir, "a"), "");
+    return existsSync(join(dir, "A"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 // biome-ignore lint/suspicious/noExplicitAny: the executor supplies this context, and none of these tools read it.
 const ctx = {} as any;
 
@@ -971,6 +982,31 @@ describe("MarkdownLinkCheck", () => {
     expect(one.broken).toEqual([]);
   });
 
+  test.skipIf(!FOLDS_CASE)(
+    "a target written in another letter case is one of the documents read (skipped where the disk tells case apart)",
+    async () => {
+      writeFileSync(join(workspace, "docs/d.md"), "[b](./B.MD#b) [b](./B.md#nope)\n");
+      const result = await call<{
+        broken: Array<{ href: string }>;
+        anchorsUnchecked?: unknown;
+      }>(markdownLinkCheck, { path: "docs", checkAnchors: true });
+      expect(result.anchorsUnchecked).toBeUndefined();
+      expect(result.broken.map((b) => b.href)).toContain("./B.md#nope");
+      expect(result.broken.map((b) => b.href)).not.toContain("./B.MD#b");
+    },
+  );
+
+  test("a target that cannot be looked up is reported with why", async () => {
+    symlinkSync("loop.md", join(workspace, "docs/loop.md"));
+    writeFileSync(join(workspace, "docs/d.md"), "[loop](./loop.md)\n");
+    const result = await call<{ broken: Array<{ href: string; reason: string }> }>(
+      markdownLinkCheck,
+      { path: "docs/d.md" },
+    );
+    expect(result.broken).toMatchObject([{ href: "./loop.md" }]);
+    expect(result.broken[0]?.reason).toContain("cannot be looked up");
+  });
+
   test("a link that leaves the workspace through a symlink is reported, not opened", async () => {
     // `resolve` does not follow symlinks and `statSync` does, so a lexical
     // containment check calls this link fine and then opens the file it
@@ -1824,6 +1860,18 @@ ${over.body ?? PROSE}
     expect(result.errors.filter((e) => e.check === "duplicate.nearMatch")).toEqual([]);
     expect(result.corpus).toEqual({ path: "published", comparedWith: 1 });
   });
+
+  test.skipIf(!FOLDS_CASE)(
+    "nor under another letter case (skipped where the disk tells case apart)",
+    async () => {
+      mkdirSync(join(workspace, "published"));
+      writeFileSync(join(workspace, "published/grinders.html"), goodPage());
+      writeFileSync(join(workspace, "published/other.html"), "<p>Bicycle chains.</p>");
+      const result = await lint({ file: "Published/GRINDERS.html", corpus: "published" });
+      expect(result.errors.filter((e) => e.check === "duplicate.nearMatch")).toEqual([]);
+      expect(result.corpus).toEqual({ path: "published", comparedWith: 1 });
+    },
+  );
 
   test("a corpus holding only the page itself is NOT CHECKED, not a pass", async () => {
     mkdirSync(join(workspace, "solo"));

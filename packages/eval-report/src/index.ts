@@ -261,5 +261,6 @@ export {
   type Walk,
   breakBoundaries,
   segmentRuns,
+  runsById,
   segmentSeries,
 } from "./segments";

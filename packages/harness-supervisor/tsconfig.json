@@ -12,7 +12,8 @@
     { "path": "../harness-inventory" },
     { "path": "../infra-utils" },
     { "path": "../ir" },
-    { "path": "../preflight" }
+    { "path": "../preflight" },
+    { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]
 }

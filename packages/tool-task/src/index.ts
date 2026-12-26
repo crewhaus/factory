@@ -52,7 +52,7 @@ import {
   projectParentHandle,
   subAgentProfileAllowlist,
 } from "@crewhaus/agent-context-isolation";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, yamlFaultWords } from "@crewhaus/errors";
 import {
   type ChildPermissions,
   resolveChildPermissions,
@@ -263,7 +263,7 @@ export function parseSubAgentFile(content: string, fallbackName?: string): SubAg
     parsedYaml = parseYaml(fmRaw);
   } catch (err) {
     throw new SubAgentResolutionError(
-      `sub-agent frontmatter is not valid YAML: ${(err as Error).message}`,
+      `sub-agent frontmatter is not valid YAML: ${yamlFaultWords(err)}`,
     );
   }
   const parsed = FRONTMATTER_SCHEMA.safeParse(parsedYaml);
