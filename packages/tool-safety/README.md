@@ -161,6 +161,7 @@ Use `spawnBounded` for whatever can be awaited. Use `runToEnd` where nothing can
 - At `timeoutMs` the program is killed with SIGKILL. `Infinity` means no limit.
 - `maxOutputBytes` bounds what is read into memory of each stream, not what the program writes to the disk.
 - It returns when the program itself has ended. A background process it left is neither waited for nor killed.
+- On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what it had printed there before. What it prints from then on is in the answer.
 - When no file for the output can be made, the program is not started. `spawnError` says why, and `spawnErrorCode` stays absent, so a missing temp folder never reads as a missing program.
 - Left out, `env` is `process.env` as it is at the call.
 

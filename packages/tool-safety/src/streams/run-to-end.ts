@@ -51,7 +51,7 @@ export type RunToEndResult = {
   readonly signal: string | null;
   /** It was killed at `timeoutMs`. */
   readonly timedOut: boolean;
-  /** As UTF-8. When cut, an incomplete character at the end is dropped. */
+  /** As UTF-8, a byte order mark included. When cut, an incomplete character at the end is dropped. */
   readonly stdout: string;
   readonly stderr: string;
   /**
@@ -86,10 +86,14 @@ function notStarted(spawnError: string, code?: unknown): RunToEndResult {
   };
 }
 
-/** An open file that no longer has a name. It is in `opened` as soon as it is open. */
-function namelessFile(opened: number[]): number {
+/**
+ * An open file that no longer has a name. It is in `opened` as soon as it is open. One for
+ * output is opened for appending: a program may open its own output again and write from
+ * the start, and what comes after must not land on top of that.
+ */
+function namelessFile(opened: number[], flags: "wx+" | "ax+"): number {
   const path = join(tmpdir(), `crewhaus-run-${randomBytes(16).toString("hex")}`);
-  const fd = openSync(path, "wx+", 0o600);
+  const fd = openSync(path, flags, 0o600);
   opened.push(fd);
   unlinkSync(path);
   return fd;
@@ -116,7 +120,7 @@ function readBack(fd: number, maxBytes: number): Kept {
       // `filled` is short, and that is the answer.
     }
     const cut = size > filled;
-    return { text: decodeHead(bytes.subarray(0, filled), !cut), cut };
+    return { text: decodeHead(bytes.subarray(0, filled), !cut, true), cut };
   } catch {
     return { text: "", cut: true };
   }
@@ -124,7 +128,7 @@ function readBack(fd: number, maxBytes: number): Kept {
 
 function cutTo(bytes: Uint8Array, maxBytes: number): Kept {
   const cut = bytes.length > maxBytes;
-  return { text: decodeHead(cut ? bytes.subarray(0, maxBytes) : bytes, !cut), cut };
+  return { text: decodeHead(cut ? bytes.subarray(0, maxBytes) : bytes, !cut, true), cut };
 }
 
 /**
@@ -134,6 +138,8 @@ function cutTo(bytes: Uint8Array, maxBytes: number): Kept {
  * - It returns when the program itself has ended. A process the program left running in
  *   the background is not waited for and not killed, and what it prints later is not in
  *   the answer.
+ * - On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what
+ *   it had printed there before. What it prints from then on is in the answer.
  * - When no file for the output can be made (no such temp folder, a full disk), the
  *   program is not started, and `spawnError` says why.
  * - It throws only for a bad limit (`RangeError`), before anything is started. Whatever
@@ -147,7 +153,7 @@ export function runToEnd(options: RunToEndOptions): RunToEndResult {
     typeof options.stdin === "string" ? new TextEncoder().encode(options.stdin) : options.stdin;
   const common = {
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-    // Always given: without it, Bun hands on the environment this process started with.
+    // Always given, so that the program gets this process's environment as it is now.
     env: { ...(options.env ?? process.env) },
     ...(deadline === undefined ? {} : { timeout: Math.ceil(deadline) }),
     // A program may ignore SIGTERM, run on past the limit and then report exit code 0.
@@ -177,10 +183,10 @@ export function runToEnd(options: RunToEndOptions): RunToEndResult {
     let stdout: number;
     let stderr: number;
     try {
-      stdout = namelessFile(opened);
-      stderr = namelessFile(opened);
+      stdout = namelessFile(opened, "ax+");
+      stderr = namelessFile(opened, "ax+");
       if (input !== undefined) {
-        stdin = namelessFile(opened);
+        stdin = namelessFile(opened, "wx+");
         writeWhole(stdin, input);
       }
     } catch (err) {

@@ -43,9 +43,8 @@ import { type RunContext, createRunContext } from "@crewhaus/run-context";
 import { runChatLoop } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
-import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { DREAM_WORKFLOW_RELPATH, buildDreamWorkflowYaml } from "./ci-scaffold";
-import { scaffoldWorkflowFile } from "./flywheel";
+import { gitToplevel, scaffoldWorkflowFile } from "./flywheel";
 import { holdCliMutatingLease } from "./mutating-lease";
 import { runSpecDirOf } from "./surface-disclosure";
 
@@ -468,13 +467,9 @@ function workflowRootFor(
   root: string;
   harnessDir: string;
 } {
-  const top = runToEnd({
-    cmd: ["git", "-C", harnessAbsDir, "rev-parse", "--show-toplevel"],
-    timeoutMs: Number.POSITIVE_INFINITY,
-    maxOutputBytes: 1024 * 1024,
-  });
-  const toplevel = top.exitCode === 0 && !top.truncated ? top.stdout.trim() : "";
-  const root = toplevel !== "" ? toplevel : realpathSync(fallbackRoot);
+  const root =
+    gitToplevel(harnessAbsDir, (message) => new DreamCliError(`crewhaus dream init: ${message}`)) ??
+    realpathSync(fallbackRoot);
   const rel = relative(root, realpathSync(harnessAbsDir));
   if (rel === "" || rel === ".") return { root, harnessDir: "" };
   if (rel.startsWith("..") || isAbsolute(rel)) return { root: harnessAbsDir, harnessDir: "" };

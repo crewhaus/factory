@@ -1055,6 +1055,7 @@ import {
   formatRatingsShadowWarning,
   gateSplitRefusal,
   gitSpecStatus,
+  gitToplevel,
   parseGateSplit,
   resolveFlywheelData,
   resolveFlywheelKnobs,
@@ -2817,7 +2818,8 @@ async function runStrictScopeGate(yamlText: string): Promise<void> {
  * REPO ROOT; a scaffold written inside a nested harness dir never runs.
  * Resolve where a scaffolded workflow must land: the git toplevel of
  * `harnessAbsDir` when it is inside a work tree, else `fallbackRoot` (the
- * cwd — no repo exists yet, so the user's `git init` will land there).
+ * cwd — no repo exists yet, so the user's `git init` will land there). A git
+ * that could not be run ends the command.
  * `harnessDir` is the harness's root-relative POSIX path ("" = the harness
  * IS the root) for the workflow's `defaults.run.working-directory`.
  */
@@ -2825,15 +2827,9 @@ function resolveWorkflowRoot(
   harnessAbsDir: string,
   fallbackRoot: string,
 ): { root: string; harnessDir: string } {
-  const top = runToEnd({
-    cmd: ["git", "-C", harnessAbsDir, "rev-parse", "--show-toplevel"],
-    timeoutMs: Number.POSITIVE_INFINITY,
-    maxOutputBytes: 1024 * 1024,
-  });
-  const toplevel = top.exitCode === 0 && !top.truncated ? top.stdout.trim() : "";
   // realpath both sides so symlinked paths (macOS /tmp → /private/tmp) do
   // not derail the relative() computation against git's resolved toplevel.
-  const root = toplevel !== "" ? toplevel : realpathSync(fallbackRoot);
+  const root = gitToplevel(harnessAbsDir, die) ?? realpathSync(fallbackRoot);
   const rel = relative(root, realpathSync(harnessAbsDir));
   if (rel === "" || rel === ".") return { root, harnessDir: "" };
   // A harness outside the resolved root (odd, but possible with an absolute

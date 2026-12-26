@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -121,6 +122,36 @@ describe("what a program printed", () => {
     const onStderr = run(["sh", "-c", "echo out; echo longer >&2"], { maxOutputBytes: 4 });
     expect(onStderr).toMatchObject({ stdout: "out\n", stderr: "long", truncated: true });
   });
+
+  test("a byte order mark at the start is part of it", () => {
+    const ran = evaluate("process.stdout.write(Buffer.from([0xef, 0xbb, 0xbf, 0x61, 0x62, 0x63]))");
+    expect(ran).toMatchObject(CLEAN_END);
+    expect(ran.stdout).toBe("\uFEFFabc");
+  }, 20_000); // slow by construction: a Bun is started
+
+  test.if(posix)("a stream the program opens again keeps what it prints from then on", () => {
+    // On Linux the second open empties the file. On macOS it is the same open file.
+    const ran = run([
+      "sh",
+      "-c",
+      "echo first; echo second > /dev/stdout; echo third; echo 1 >&2; echo 2 > /dev/stderr; echo 3 >&2",
+    ]);
+    expect(ran).toMatchObject(CLEAN_END);
+    expect(ran.stdout).toEndWith("second\nthird\n");
+    expect(ran.stderr).toEndWith("2\n3\n");
+  });
+
+  test.if(posix)(
+    "what is printed after the output was emptied starts at its start",
+    () => {
+      const ran = evaluate(
+        `const { ftruncateSync, writeSync } = require("node:fs");
+         for (const fd of [1, 2]) { writeSync(fd, "before"); ftruncateSync(fd, 0); writeSync(fd, "after"); }`,
+      );
+      expect(ran).toMatchObject({ ...CLEAN_END, stdout: "after", stderr: "after" });
+    },
+    20_000, // slow by construction: a Bun is started
+  );
 });
 
 describe("how a program ends", () => {
@@ -186,6 +217,36 @@ describe("how a program ends", () => {
     expect(run(["touch", marker]).exitCode).toBe(0);
     expect(existsSync(marker)).toBe(true);
   });
+});
+
+describe("how often it is started", () => {
+  test.if(posix)(
+    "once, whatever comes of it: nothing printed, a failure, or the time limit",
+    () => {
+      const lines = join(scratch, "starts");
+      const starts = (script: string, timeoutMs = NONE) => {
+        writeFileSync(lines, "");
+        const ran = run(["sh", "-c", script, "sh", lines], { timeoutMs });
+        return { ran, lines: readFileSync(lines, "utf8") };
+      };
+      const silent = starts('echo x >> "$1"');
+      expect(silent.ran).toMatchObject({ ...CLEAN_END, stdout: "", stderr: "" });
+      expect(silent.lines).toBe("x\n");
+
+      const failed = starts('echo x >> "$1"; exit 3');
+      expect(failed.ran.exitCode).toBe(3);
+      expect(failed.lines).toBe("x\n");
+
+      const signalled = starts('echo x >> "$1"; kill -TERM $$');
+      expect(signalled.ran.signal).toBe("SIGTERM");
+      expect(signalled.lines).toBe("x\n");
+
+      const late = starts('echo x >> "$1"; exec sleep 10', 2_000);
+      expect(late.ran.timedOut).toBe(true);
+      expect(late.lines).toBe("x\n");
+    },
+    20_000, // it waits for the limit
+  );
 });
 
 describe("what it is given", () => {

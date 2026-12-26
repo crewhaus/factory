@@ -4,13 +4,17 @@
  * On macOS, Bun 1.3.14 can lose all of that output while the machine is busy, and still
  * answer with exit code 0. `runToEnd` (`@crewhaus/tool-safety/run-to-end`) sends it to
  * files instead. So this reads every shipped source with the TypeScript parser and finds
- * each use of `spawnSync`, `execFileSync` and `execSync` from `node:child_process`, and of
- * `Bun.spawnSync`. The only one allowed is a direct call whose options, written out, leave
- * nothing to read: both output streams ignored or inherited. An option left out counts as
- * read, since a pipe is the default.
+ * each place that writes out one of the names `spawnSync`, `execFileSync` and `execSync`:
+ * as an identifier, or as a whole string. It judges by the name alone, never by where the
+ * name came from, since a file can get hold of the module in more ways than a list holds.
+ * A text that holds a call of one is found too: it may be code that `compile` prints.
  *
- * Not seen: a name built at run time (`Bun["spawn" + "Sync"]`), and a module handed on as
- * a value (`import("node:child_process").then((m) => ...)`).
+ * Allowed is only a direct call whose options, written out, leave nothing to read (both
+ * output streams ignored or inherited), with the import that brings its name in. An option
+ * left out counts as read, since a pipe is the default.
+ *
+ * Not seen: a name the source does not write out, because it is built at run time
+ * (`Bun["spawn" + "Sync"]`) or spelt with escapes.
  */
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -20,7 +24,6 @@ import { isTestOnly } from "./test-only";
 
 const ROOT = dirname(import.meta.dir);
 const NAMES: ReadonlySet<string> = new Set(["spawnSync", "execFileSync", "execSync"]);
-const MODULES: ReadonlySet<string> = new Set(["child_process", "node:child_process", "bun"]);
 const HELPER = "packages/tool-safety/src/streams/run-to-end.ts";
 /** The one file that reads it itself: once to files, and once through pipes, on Windows. */
 const EXEMPT: Readonly<Record<string, number>> = { [HELPER]: 2 };
@@ -48,21 +51,21 @@ function bare(node: ts.Expression): ts.Expression {
   return at;
 }
 
-/** The name of a property, of an import or of a pattern's key, when it is written out. */
-function written(name: ts.Node | undefined): string | undefined {
-  if (name === undefined) return undefined;
-  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
-  return ts.isComputedPropertyName(name) ? written(bare(name.expression)) : undefined;
-}
-
-/** What the options give for `name`. Nothing when a spread among them may say otherwise. */
+/**
+ * What the options give for `name`. Nothing when it is not plain what they give: for a
+ * spread or a computed key among them, a method, or the same name twice.
+ */
 function option(options: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined {
-  if (!options.properties.every((p) => !ts.isSpreadAssignment(p))) return undefined;
-  const given = options.properties.filter((p) => written(p.name) === name);
-  const [only] = given;
-  return given.length === 1 && only !== undefined && ts.isPropertyAssignment(only)
-    ? bare(only.initializer)
-    : undefined;
+  const given: ts.Expression[] = [];
+  for (const property of options.properties) {
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) {
+      return undefined;
+    }
+    if (ts.isComputedPropertyName(property.name)) return undefined;
+    if (property.name.text !== name) continue;
+    given.push(ts.isPropertyAssignment(property) ? bare(property.initializer) : property.name);
+  }
+  return given.length === 1 ? given[0] : undefined;
 }
 
 const unread = (value: ts.Expression | undefined): boolean =>
@@ -72,157 +75,73 @@ const unread = (value: ts.Expression | undefined): boolean =>
 
 /** Whether a call's written-out options leave none of the output to read. */
 function readsNothing(call: ts.CallExpression, fromBun: boolean): boolean {
-  const last = call.arguments.at(-1);
+  // Behind a spread, nobody can say which argument is the options.
+  if (call.arguments.some((argument) => ts.isSpreadElement(argument))) return false;
+  // Bun takes `(options)` or `(cmd, options)`, and reads nothing behind the options.
+  const [first, second] = call.arguments;
+  const only = first !== undefined && ts.isObjectLiteralExpression(bare(first));
+  const last = fromBun ? (only ? first : second) : call.arguments.at(-1);
   const options = last === undefined ? undefined : bare(last);
   if (options === undefined || !ts.isObjectLiteralExpression(options)) return false;
-  const stdio = option(options, "stdio");
-  if (stdio !== undefined) {
-    if (!ts.isArrayLiteralExpression(stdio)) return unread(stdio);
+  const names = options.properties.map(({ name }) =>
+    name === undefined || ts.isComputedPropertyName(name) ? undefined : name.text,
+  );
+  if (names.includes("stdio")) {
+    const stdio = option(options, "stdio");
+    if (stdio === undefined || !ts.isArrayLiteralExpression(stdio)) return unread(stdio);
     const [, out, err] = stdio.elements;
     return [out, err].every((stream) => stream !== undefined && unread(bare(stream)));
   }
   return fromBun && unread(option(options, "stdout")) && unread(option(options, "stderr"));
 }
 
-/** Every use of a synchronous start in `text`, and every string that holds a call of one. */
+/** Every place in `text` that names a synchronous start, and every string that holds a call of one. */
 function usesIn(file: string, text: string): Found[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const found: Found[] = [];
-  /** The names this file has for a start, and for a module that holds them; true for Bun's. */
-  const starts = new Map<string, boolean>();
-  const holders = new Map<string, boolean>([["Bun", true]]);
+  const imported: ts.Identifier[] = [];
 
   const add = (node: ts.Node, use: string, allowed = false): void => {
     const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
     found.push({ line: line + 1, use, allowed });
   };
 
-  /** Whether an expression is such a module (true for Bun's), or undefined when it is not. */
-  const holderOf = (expression: ts.Expression): boolean | undefined => {
-    let at = bare(expression);
-    if (ts.isAwaitExpression(at)) at = bare(at.expression);
-    if (ts.isIdentifier(at)) return holders.get(at.text);
-    if (ts.isPropertyAccessExpression(at) || ts.isElementAccessExpression(at)) {
-      const key = ts.isPropertyAccessExpression(at)
-        ? at.name.text
-        : written(bare(at.argumentExpression));
-      const on = bare(at.expression);
-      if (key === "Bun" && ts.isIdentifier(on) && on.text === "globalThis") return true;
-      return key === "default" ? holderOf(at.expression) : undefined;
-    }
-    if (!ts.isCallExpression(at)) return undefined;
-    const loads =
-      at.expression.kind === ts.SyntaxKind.ImportKeyword ||
-      (ts.isIdentifier(at.expression) && at.expression.text === "require");
-    const [from] = at.arguments;
-    const name = loads && from !== undefined ? written(bare(from)) : undefined;
-    return name !== undefined && MODULES.has(name) ? name === "bun" : undefined;
-  };
-
-  /** Notes what `name` binds when it is given such a module. */
-  const bind = (name: ts.BindingName, fromBun: boolean): void => {
-    if (ts.isIdentifier(name)) {
-      holders.set(name.text, fromBun);
+  /** A name written out: allowed when it is called there and then with nothing left to read. */
+  const named = (name: ts.Node): void => {
+    const { parent } = name;
+    if (ts.isIdentifier(name) && ts.isImportSpecifier(parent) && !parent.propertyName) {
+      imported.push(name);
       return;
     }
-    if (!ts.isObjectBindingPattern(name)) return;
-    for (const element of name.elements) {
-      const key = written(element.propertyName ?? element.name);
-      if (key === "Bun" || key === "default") bind(element.name, fromBun);
-      else if (key !== undefined && NAMES.has(key) && ts.isIdentifier(element.name)) {
-        starts.set(element.name.text, fromBun);
-      }
-    }
-  };
-
-  const declarations = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      const from = node.moduleSpecifier.text;
-      const clause = node.importClause;
-      if (MODULES.has(from) && clause !== undefined && !clause.isTypeOnly) {
-        const fromBun = from === "bun";
-        if (clause.name !== undefined) holders.set(clause.name.text, fromBun);
-        const named = clause.namedBindings;
-        if (named !== undefined && ts.isNamespaceImport(named)) {
-          holders.set(named.name.text, fromBun);
-        } else if (named !== undefined) {
-          for (const { propertyName, name } of named.elements) {
-            const key = (propertyName ?? name).text;
-            if (NAMES.has(key)) starts.set(name.text, fromBun);
-            if (key === "default" || key === "Bun") holders.set(name.text, fromBun);
-          }
-        }
-      }
-    }
-    if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
-      const from = written(node.moduleReference.expression);
-      if (from !== undefined && MODULES.has(from)) holders.set(node.name.text, from === "bun");
-    }
-    if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
-      const fromBun = holderOf(node.initializer);
-      if (fromBun !== undefined) bind(node.name, fromBun);
-    }
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      ts.isIdentifier(node.left)
-    ) {
-      const fromBun = holderOf(node.right);
-      if (fromBun !== undefined) holders.set(node.left.text, fromBun);
-    }
-    ts.forEachChild(node, declarations);
-  };
-
-  /** A use: allowed when it is called there and then with nothing left to read. */
-  const use = (node: ts.Expression, fromBun: boolean): void => {
-    let at: ts.Node = node;
+    const member = ts.isPropertyAccessExpression(parent) && parent.name === name;
+    let at: ts.Node = member ? parent : name;
+    const use = at.getText(source);
     while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) {
       at = at.parent;
     }
     const call = at.parent;
-    const called = ts.isCallExpression(call) && call.expression === at;
-    add(node, node.getText(source), called && readsNothing(call, fromBun));
+    const called = ts.isIdentifier(name) && ts.isCallExpression(call) && call.expression === at;
+    const on = member ? parent.expression : undefined;
+    const fromBun = on !== undefined && ts.isIdentifier(on) && on.text === "Bun";
+    add(name, use, called && readsNothing(call, fromBun));
   };
 
-  const uses = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) || ts.isTypeNode(node)) return;
-    if (ts.isExportDeclaration(node)) {
-      const from = node.moduleSpecifier === undefined ? undefined : written(node.moduleSpecifier);
-      if (node.isTypeOnly) return;
-      const clause = node.exportClause;
-      if (from !== undefined && !MODULES.has(from)) return;
-      if (clause === undefined || ts.isNamespaceExport(clause)) add(node, node.getText(source));
-      else {
-        for (const { propertyName, name } of clause.elements) {
-          const key = (propertyName ?? name).text;
-          if (from === undefined ? starts.has(key) : NAMES.has(key)) add(node, key);
-        }
-      }
-      return;
-    }
-    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+  const visit = (node: ts.Node): void => {
+    const isText = ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node);
+    if ((isText || ts.isIdentifier(node)) && NAMES.has(node.text)) named(node);
+    else if (isText) {
       const held = /\b(?:spawnSync|execFileSync|execSync)\(/.exec(node.text)?.[0];
       if (held !== undefined) add(node, `a text with ${held}`);
-    } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      const key = ts.isPropertyAccessExpression(node)
-        ? node.name.text
-        : written(bare(node.argumentExpression));
-      const fromBun = key !== undefined && NAMES.has(key) ? holderOf(node.expression) : undefined;
-      if (fromBun !== undefined) use(node, fromBun);
-    } else if (ts.isIdentifier(node) && starts.has(node.text)) {
-      const { parent } = node;
-      const isName =
-        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
-        (ts.isPropertyAssignment(parent) && parent.name === node) ||
-        ts.isBindingElement(parent);
-      if (!isName) use(node, starts.get(node.text) === true);
     }
-    ts.forEachChild(node, uses);
+    ts.forEachChild(node, visit);
   };
+  visit(source);
 
-  declarations(source);
-  uses(source);
-  return found;
+  // An import is part of the allowed call it serves. Without one it is a finding of its own.
+  for (const name of imported) {
+    if (!found.some(({ use, allowed }) => allowed && use === name.text)) add(name, name.text);
+  }
+  return found.sort((a, b) => a.line - b.line);
 }
 
 const NAMED = /spawnSync|execFileSync|execSync/;
@@ -255,7 +174,7 @@ test("no shipped source reads the output of a synchronous start itself", () => {
       counts[file] = (counts[file] ?? 0) + 1;
       if (ok || Object.hasOwn(EXEMPT, file)) continue;
       problems.push(
-        `${file}:${line} takes the output of a synchronous start itself (${use}). On macOS, Bun can lose all of it and still say exit code 0. Use \`runToEnd\` of @crewhaus/tool-safety/run-to-end, or \`spawnBounded\` of @crewhaus/tool-safety/streams where the caller can wait.`,
+        `${file}:${line} names a synchronous start whose output could be read (${use}). On macOS, Bun can lose all of it and still say exit code 0. Use \`runToEnd\` of @crewhaus/tool-safety/run-to-end, or \`spawnBounded\` of @crewhaus/tool-safety/streams where the caller can wait.`,
       );
     }
   }
@@ -265,82 +184,110 @@ test("no shipped source reads the output of a synchronous start itself", () => {
   expect(read).toEqual({ ...EXEMPT });
 }, 20_000); // slow by construction: every shipped source is read
 
+const READ = ["read"];
+/** The import, or whatever else took it from the module, and the call. */
+const TWICE = ["read", "read"];
+const NODE = 'from "node:child_process"';
+
 /** What the scan says of each planted source: `read`, `allowed`, or nothing found. */
 const PLANTED: ReadonlyArray<readonly [source: string, answer: readonly string[]]> = [
   // Each way to get at one.
-  ['import { spawnSync } from "node:child_process";\nspawnSync("a", []);', ["read"]],
-  ['import { execSync } from "child_process";\nexecSync("a");', ["read"]],
-  ['import { execFileSync as go } from "node:child_process";\ngo("a", ["b"]);', ["read"]],
-  ['import * as cp from "node:child_process";\ncp.spawnSync("a");', ["read"]],
-  ['import cp from "node:child_process";\ncp["execSync"]("a");', ["read"]],
-  ['import cp = require("child_process");\ncp.spawnSync("a");', ["read"]],
-  ['const cp = require("node:child_process");\ncp.execSync("a");', ["read"]],
-  ['const { spawnSync: go } = require("node:child_process");\ngo("a");', ["read"]],
-  ['const cp = await import("node:child_process");\ncp.execFileSync("a");', ["read"]],
-  ['(await import("node:child_process")).execFileSync("a");', ["read"]],
-  ['require("child_process").execSync("a");', ["read"]],
-  ['Bun.spawnSync(["a"]);', ["read"]],
-  ['Bun["spawnSync"](["a"]);', ["read"]],
-  ['globalThis.Bun.spawnSync(["a"]);', ["read"]],
-  ["(Bun as { spawnSync: Go }).spawnSync(argv);", ["read"]],
-  ['import { spawnSync } from "bun";\nspawnSync(["a"]);', ["read"]],
-  ['import bun from "bun";\nbun.spawnSync(["a"]);', ["read"]],
-  ["const { spawnSync: go } = Bun;\ngo(argv);", ["read"]],
-  ["const b = Bun;\nb.spawnSync(argv);", ["read"]],
-  ['let cp;\ncp = require("child_process");\ncp.execSync("a");', ["read"]],
+  [`import { spawnSync } ${NODE};\nspawnSync("a", []);`, TWICE],
+  ['import { execSync } from "child_process";\nexecSync("a");', TWICE],
+  [`import { execFileSync as go } ${NODE};\ngo("a", ["b"]);`, READ],
+  [`import { execFileSync as go } ${NODE};\ngo("a", ["b"], { stdio: "ignore" });`, READ],
+  [`import * as cp ${NODE};\ncp.spawnSync("a");`, READ],
+  [`import cp ${NODE};\ncp["execSync"]("a");`, READ],
+  ['import cp = require("child_process");\ncp.spawnSync("a");', READ],
+  ['const cp = require("node:child_process");\ncp.execSync("a");', READ],
+  ['const { spawnSync: go } = require("node:child_process");\ngo("a");', READ],
+  ['const { "spawnSync": go } = require("node:child_process");\ngo("a");', READ],
+  ['const { ["spawnSync"]: go } = require("node:child_process");\ngo("a");', READ],
+  ['const { ...cp } = require("child_process");\ncp.execSync("a");', READ],
+  ['const cp = where ? require("child_process") : undefined;\ncp?.execSync("a");', READ],
+  ['const cp = await import("node:child_process");\ncp.execFileSync("a");', READ],
+  ['(await import("node:child_process")).execFileSync("a");', READ],
+  ['const [cp] = await Promise.all([import("node:child_process")]);\ncp.execSync("a");', READ],
+  ['const load = () => import("node:child_process");\n(await load()).execSync("a");', READ],
+  ['import("node:child_process").then((cp) => cp.execSync("a"));', READ],
+  ['require("child_process").execSync("a");', READ],
+  ['const cp = process.getBuiltinModule("node:child_process");\ncp.execSync("a");', READ],
+  ['const req = createRequire(import.meta.url);\nreq("node:child_process").execSync("a");', READ],
+  ['let cp;\ncp = require("child_process");\ncp.execSync("a");', READ],
+  ['let cp;\ncp ??= require("child_process");\ncp.execSync("a");', READ],
+  ['let execSync;\n({ execSync } = require("child_process"));', TWICE],
+  ['class A {\n  cp = require("child_process");\n  b = () => this.cp.execSync("a");\n}', READ],
+  ['Bun.spawnSync(["a"]);', READ],
+  ['Bun["spawnSync"](["a"]);', READ],
+  ['Bun[`spawnSync`](["a"]);', READ],
+  ['globalThis.Bun.spawnSync(["a"]);', READ],
+  ["(Bun as { spawnSync: Go }).spawnSync(argv);", TWICE],
+  ['import { spawnSync } from "bun";\nspawnSync(["a"]);', TWICE],
+  ['import bun from "bun";\nbun.spawnSync(["a"]);', READ],
+  ["const { spawnSync: go } = Bun;\ngo(argv);", READ],
+  ["const b = Bun;\nb.spawnSync(argv);", READ],
+  ["const { Bun: b } = globalThis;\nb.spawnSync(argv);", READ],
+  ["function f(b = Bun) {\n  return b.spawnSync(argv);\n}", READ],
+  ['Reflect.get(Bun, "spawnSync")(argv);', READ],
   // Handed on, it is read by somebody else.
-  [
-    'import { spawnSync } from "node:child_process";\nconst f = (go = spawnSync) => go("a");',
-    ["read"],
-  ],
-  ["const go = Bun.spawnSync;\ngo(argv);", ["read"]],
-  ['import { spawnSync } from "node:child_process";\nconst deps = { spawnSync };', ["read"]],
-  ['export { spawnSync } from "node:child_process";', ["read"]],
-  ['import { spawnSync } from "node:child_process";\nexport { spawnSync };', ["read"]],
-  ['export * from "node:child_process";', ["read"]],
+  [`import { spawnSync } ${NODE};\nconst f = (go = spawnSync) => go("a");`, TWICE],
+  ["const go = Bun.spawnSync;\ngo(argv);", READ],
+  ['Bun.spawnSync.call(Bun, argv, { stdout: "ignore", stderr: "ignore" });', READ],
+  [`import { spawnSync } ${NODE};\nconst deps = { spawnSync };`, TWICE],
+  [`export { spawnSync } ${NODE};`, READ],
+  [`import { spawnSync } ${NODE};\nexport { spawnSync };`, TWICE],
+  [`import { spawnSync } ${NODE};`, READ],
+  // Whoever takes it from there has to name it.
+  [`export * ${NODE};`, []],
   // The options.
   ['Bun.spawnSync(argv, { stdout: "ignore", stderr: "inherit" });', ["allowed"]],
   ['Bun.spawnSync({ cmd: argv, stdout: "ignore", stderr: "ignore" });', ["allowed"]],
   ['Bun.spawnSync(argv, { stdio: ["ignore", "inherit", "ignore"] });', ["allowed"]],
-  ['Bun.spawnSync(argv, { stdout: "ignore" });', ["read"]],
-  ['Bun.spawnSync(argv, { stdout: "pipe", stderr: "ignore" });', ["read"]],
-  ['Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", ...more });', ["read"]],
-  ["Bun.spawnSync(argv, options);", ["read"]],
+  ['Bun.spawnSync(argv, { cwd, stdout: "ignore", stderr: "ignore" });', ["allowed"]],
+  ['Bun.spawnSync(argv, { stdout: "ignore" });', READ],
+  ['Bun.spawnSync(argv, { stdout: "pipe", stderr: "ignore" });', READ],
+  ['Bun.spawnSync(argv, { stdout, stderr: "ignore" });', READ],
+  ['Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", ...more });', READ],
+  ['Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", [key]: "pipe" });', READ],
+  ['Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", stdio });', READ],
   [
-    'import { spawnSync } from "node:child_process";\nspawnSync("a", [], { stdio: "ignore" });',
-    ["allowed"],
+    'Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore", "stdio": ["ignore", "pipe", "pipe"] });',
+    READ,
   ],
+  ['Bun.spawnSync(...argvs, { stdout: "ignore", stderr: "ignore" });', READ],
+  // Bun reads the first options only.
+  ['Bun.spawnSync({ cmd: argv }, { stdout: "ignore", stderr: "ignore" });', READ],
+  ["Bun.spawnSync(argv, options);", READ],
+  [`import { spawnSync } ${NODE};\nspawnSync("a", [], { stdio: "ignore" });`, ["allowed"]],
+  [`import { execSync } ${NODE};\nexecSync("a", { stdio: "inherit" });`, ["allowed"]],
+  [`import * as cp ${NODE};\ncp.execSync("a", { stdio: "inherit" });`, ["allowed"]],
+  // One allowed call does not cover the next.
   [
-    'import { execSync } from "node:child_process";\nexecSync("a", { stdio: "inherit" });',
-    ["allowed"],
+    `import { spawnSync } ${NODE};\nspawnSync("a", [], { stdio: "ignore" });\nspawnSync("a");`,
+    ["allowed", "read"],
   ],
+  [`import { spawnSync } ${NODE};\nspawnSync("a", [], { stdio: "pipe" });`, TWICE],
   [
-    'import { spawnSync } from "node:child_process";\nspawnSync("a", [], { stdio: "pipe" });',
-    ["read"],
+    `import { spawnSync } ${NODE};\nspawnSync("a", [], { stdio: ["ignore", "pipe", "ignore"] });`,
+    TWICE,
   ],
-  [
-    'import { spawnSync } from "node:child_process";\nspawnSync("a", [], { stdio: ["ignore", "pipe", "ignore"] });',
-    ["read"],
-  ],
-  [
-    'import { spawnSync } from "node:child_process";\nspawnSync("a", [], { stdio: ["ignore", "ignore"] });',
-    ["read"],
-  ],
+  [`import { spawnSync } ${NODE};\nspawnSync("a", [], { stdio: ["ignore", "ignore"] });`, TWICE],
   // node's form knows no `stdout`.
   [
-    'import { spawnSync } from "node:child_process";\nspawnSync("a", [], { stdout: "ignore", stderr: "ignore" });',
-    ["read"],
+    `import { spawnSync } ${NODE};\nspawnSync("a", [], { stdout: "ignore", stderr: "ignore" });`,
+    TWICE,
   ],
   // Code that `compile` would print.
-  ["const text = 'spawnSync(\"a\")';", ["read"]],
-  ["const text = `const ran = Bun.spawnSync(${argv});`;", ["read"]],
-  ["const text = `${argv} execSync(x)`;", ["read"]],
+  ["const text = 'spawnSync(\"a\")';", READ],
+  ["const text = `const ran = Bun.spawnSync(${argv});`;", READ],
+  ["const text = `${argv} execSync(x)`;", READ],
+  // The name decides, wherever it comes from.
+  ['import { spawnSync } from "./mine";\nspawnSync("a");', TWICE],
+  ["const mine = { spawnSync: 1 };\nmine.spawnSync;", TWICE],
+  ["type Go = typeof Bun.spawnSync;", READ],
   // No use at all.
   ["// Bun.spawnSync(argv)\n/** spawnSync(argv) */\nconst a = 1;", []],
-  ['import { spawn } from "node:child_process";\nspawn("a");', []],
-  ['import { spawnSync } from "./mine";\nspawnSync("a");', []],
-  ["const mine = { spawnSync: 1 };\nmine.spawnSync;", []],
-  ["type Go = typeof Bun.spawnSync;", []],
+  [`import { spawn } ${NODE};\nspawn("a");`, []],
   ['const text = "a spawnSync of its own";', []],
   ["Bun.spawn(argv);", []],
 ];

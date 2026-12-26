@@ -365,9 +365,10 @@ function whyUnread(ran: RunToEndResult): string {
  * Invariant guard: the flywheel must never run over uncommitted spec
  * changes — after an accepted write-back, `git diff` on the spec must mean
  * "the flywheel improved this", not "the flywheel's change is tangled with
- * the user's half-finished edit". Outside a git work tree, or without git, the
- * check is moot (nothing to tangle with) and the run proceeds. Where git gives
- * no answer, the spec is not taken for clean: `unread` says why.
+ * the user's half-finished edit". Without git, or where git does not take the
+ * folder for a work tree, whatever its reason, the check is moot and the run
+ * proceeds. Where git can't be run, or `git status` fails, the spec is not taken
+ * for clean: `unread` says why.
  */
 export function gitSpecStatus(
   absSpec: string,
@@ -390,6 +391,32 @@ export function gitSpecStatus(
     return { inRepo: true, dirty: true, unread: whyUnread(status) };
   }
   return { inRepo: true, dirty: specIsDirty(status.stdout) };
+}
+
+/**
+ * The top folder of the work tree that holds `dir`, where a scaffolded workflow
+ * has to land. Undefined without git, or where git does not take `dir` for a work
+ * tree. A git that could not be run has not said so: that throws `refuse`'s error,
+ * since GitHub never reads a workflow written anywhere else.
+ */
+export function gitToplevel(
+  dir: string,
+  refuse: (message: string) => Error,
+  run: (options: RunToEndOptions) => RunToEndResult = runToEnd,
+): string | undefined {
+  const top = run({
+    cmd: ["git", "-C", dir, "rev-parse", "--show-toplevel"],
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 1024 * 1024,
+  });
+  if (top.spawnErrorCode === "ENOENT") return undefined;
+  if (top.exitCode === null || top.truncated) {
+    throw refuse(
+      `git could not say where the repository starts (${whyUnread(top)}); no workflow was written`,
+    );
+  }
+  const toplevel = top.exitCode === 0 ? top.stdout.trim() : "";
+  return toplevel === "" ? undefined : toplevel;
 }
 
 // -------- acceptance gate --------

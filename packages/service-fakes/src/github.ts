@@ -288,7 +288,10 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
 
   const bareDir = (repo: Repo): string => join(gitRoot, repo.owner, `${repo.name}.git`);
 
-  /** Run git in a repository's bare directory; its trimmed stdout, or `undefined` on failure. */
+  /**
+   * Run git in a repository's bare directory; its trimmed stdout, or `undefined` when git
+   * refuses. Throws when git gave no answer: that is not "no such branch".
+   */
   const bareGit = (
     repo: Repo,
     args: readonly string[],
@@ -307,7 +310,11 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       },
       ...GIT_LIMITS,
     });
-    return result.exitCode === 0 && !result.truncated ? result.stdout.trim() : undefined;
+    if (result.exitCode === null || result.truncated) {
+      const why = result.spawnError ?? result.signal ?? "its answer was too long";
+      throw new Error(`git ${args[0]} gave no answer: ${why}`);
+    }
+    return result.exitCode === 0 ? result.stdout.trim() : undefined;
   };
 
   const shaOf = (repo: Repo, branch: string): string | undefined => {
