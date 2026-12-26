@@ -16,11 +16,13 @@
  * - that line, read from `<session root>/<id>.jsonl` (contained, a regular file, never
  *   through a link, within {@link EVIDENCE_LOG_MAX_BYTES}), is a person's message: a
  *   `user_message` the runtime wrote, at the top level of the conversation (outside every
- *   sub-agent and crew turn), with text content only, no synthetic or toolset mark, and the
- *   `source` the runtime writes only on the message a person sent through a door (`api` or
- *   `channel`). A line with no `source`, or any other, never counts, and neither does text
- *   that starts as the boundary classifier's redaction notice does. Every line before it is a
- *   log line, so nothing is skipped to reach it;
+ *   sub-agent and crew turn), with text content only, no synthetic or toolset mark, and a
+ *   `source` of `api` or `channel`. The runtime writes those on a job's input, on every
+ *   managed turn's message and on every channel turn's message the classifier did not
+ *   replace, a heartbeat's and an MCP caller's included, so the source alone never shows
+ *   that a person sent it: the run's rows, below, do. A line with no `source`, or any other,
+ *   never counts, and neither does text that starts as the boundary classifier's redaction
+ *   notice does. Every line before it is a log line, so nothing is skipped to reach it;
  * - the line names its run, and that run is in the ledger with a row naming this session;
  * - a person started that run through a door that knows who they are: one of its rows came
  *   through Home or Slack (a linked member, `prn_…`), none came through any other door, and
@@ -28,6 +30,8 @@
  * - when that run starts an earlier run again (`attemptOf`), the earlier run passes the same
  *   test, all the way back, and is in the ledger: a run started again carries the earlier
  *   run's input, so it counts only when a person wrote that input;
+ * - a run that resumes a reply after an approval never counts: it repeats the parked run's
+ *   message, and the parked run's own line, with its own rows, is the one to quote;
  * - the run and the session are outside the proposer's family (below);
  * - the quote is found, character for character, in the message's text.
  *
@@ -83,9 +87,10 @@ const CHUNK = 64 * 1024;
 /** The payload keys a person's message carries; any other key means the runtime wrote it. */
 const PERSON_PAYLOAD_KEYS: ReadonlySet<string> = new Set(["content", "source", "directive"]);
 /**
- * The `source` the runtime writes on the message a person sent through a door: `api` (a Home
- * run's input, as the runtime took it) or `channel` (a channel message the classifier did not
- * replace). A message with no `source` is a loop's own seed or a direct chat, and never counts.
+ * The `source` a person's message carries: `api` (a job's input or a managed turn's message)
+ * or `channel` (a channel turn's message the classifier did not replace). It is needed and
+ * never enough: the run's rows say whether a person sent it. A message with no `source` (a
+ * later loop's seed, a direct chat, the classifier's notice) never counts.
  */
 const PERSON_SOURCES: ReadonlySet<unknown> = new Set(["api", "channel"]);
 /**
@@ -106,7 +111,10 @@ type RunFacts = {
   readonly attempts: Set<string>;
   /** A row came through a door that knows the person (Home, Slack). */
   person: boolean;
-  /** A row came through any other door, or carried a trigger that cannot be read. */
+  /**
+   * A row came through any other door, resumed a reply after an approval, or carried a
+   * trigger that cannot be read.
+   */
   otherDoor: boolean;
   /** A channel row with no linked member as its sender. */
   unlinkedChannel: boolean;
@@ -192,6 +200,8 @@ function foldRow(facts: RunFacts, record: Readonly<Record<string, unknown>>): vo
   // harness's user can reach the CLI's, so it proves no person here.
   if (starterOf(via) === "person" && via !== "cli") facts.person = true;
   else if (via !== undefined) facts.otherDoor = true;
+  // A resumed reply repeats the parked run's message: only the parked run's rows say who wrote it.
+  if (trigger["kind"] === "approval-resume") facts.otherDoor = true;
   if (trigger["kind"] === "channel") {
     const source = trigger["source"];
     if (!isRecord(source) || !isId("prn", source["senderRef"])) facts.unlinkedChannel = true;
@@ -285,7 +295,10 @@ function readLogLine(
   n: number,
   budget: Budget,
 ): Readonly<Record<string, unknown>> | undefined {
-  const opened = openForReadFd(sessionRoot, `${sid}.jsonl`, { followLeafSymlink: false });
+  const opened = openForReadFd(sessionRoot, `${sid}.jsonl`, {
+    maxBytes: "in-parts",
+    followLeafSymlink: false,
+  });
   if (!opened.ok) return undefined;
   try {
     const buf = Buffer.allocUnsafe(CHUNK);

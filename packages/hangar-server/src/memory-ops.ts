@@ -69,6 +69,7 @@ import {
   restoreFromTrash,
 } from "@crewhaus/continuity-store";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { currentCommand } from "./command-context";
 import {
@@ -184,9 +185,13 @@ export function readProse(path: string | undefined): { text: string; truncated: 
   return { text: maskFileText(path, text), truncated };
 }
 
-/** A store refusal, masked — the message can quote the document it refused. */
-export function describeFailure(err: unknown): string {
-  return maskText(err instanceof Error ? err.message : String(err));
+/**
+ * A store refusal: masked, since the message can quote the document it refused, and with
+ * each file of the harness named by its place in it.
+ */
+export function describeFailure(ctx: M3Context, err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return maskText(namedFromInside(harnessDirOf(ctx), message));
 }
 
 /**
@@ -742,7 +747,7 @@ export const memoryForget: M3Handler = async (ctx) => {
       text: maskText(e.text),
     }));
   } catch (err) {
-    return { ok: false, code: "forget_refused", message: describeFailure(err), forgotten: [] };
+    return { ok: false, code: "forget_refused", message: describeFailure(ctx, err), forgotten: [] };
   }
   return {
     ok: true,
@@ -814,7 +819,13 @@ export const memorySweep: M3Handler = async (ctx) => {
       note: "expired facts were tombstoned; every original line is still on disk",
     };
   } catch (err) {
-    return { ok: false, code: "sweep_refused", message: describeFailure(err), plan, planTotal };
+    return {
+      ok: false,
+      code: "sweep_refused",
+      message: describeFailure(ctx, err),
+      plan,
+      planTotal,
+    };
   }
 };
 
@@ -868,7 +879,7 @@ export const memoryRecall: M3Handler = async (ctx) => {
       note: "BM25 ranking — a spec with memory.embedder set fuses embeddings on top, so the agent's own recall can order these differently",
     };
   } catch (err) {
-    return { ok: false, code: "recall_refused", message: describeFailure(err), results: [] };
+    return { ok: false, code: "recall_refused", message: describeFailure(ctx, err), results: [] };
   }
 };
 
@@ -1134,7 +1145,7 @@ export const continuity: M3Handler = async (ctx) => {
         proofs: (g.proofs ?? []).map(proofRow),
       }));
     } catch (err) {
-      degraded = describeFailure(err);
+      degraded = describeFailure(ctx, err);
     }
   }
 
@@ -1210,7 +1221,7 @@ export const continuityTrash: M3Handler = async (ctx) => {
     listed = await listTrash(crewhaus);
   } catch (err) {
     return {
-      ...readBase(false, describeFailure(err), TRASH_VERB),
+      ...readBase(false, describeFailure(ctx, err), TRASH_VERB),
       snapshots: [],
       purgeAfterDays: 7,
     };
@@ -1292,7 +1303,13 @@ export const continuityRestore: M3Handler = async (ctx) => {
       note: `${result.restored.length} file(s) moved back out of the trash`,
     };
   } catch (err) {
-    return { ok: false, code: "restore_refused", stamp, restored: [], note: describeFailure(err) };
+    return {
+      ok: false,
+      code: "restore_refused",
+      stamp,
+      restored: [],
+      note: describeFailure(ctx, err),
+    };
   }
 };
 
@@ -1366,10 +1383,11 @@ function gapArticles(ctx: M3Context, specName: string): Array<{ slug: string; ti
       out.push({ slug, title: maskText(title) });
     }
   }
+  const listed = new Set(out.map((a) => a.slug));
   for (const name of listDirSafe(join(resolved.dir, "articles"))) {
     if (!name.startsWith("gap-") || !name.endsWith(".md")) continue;
     const slug = name.slice(0, -".md".length);
-    if (out.some((a) => a.slug === slug)) continue;
+    if (listed.has(slug)) continue;
     out.push({ slug, title: slug });
   }
   return out.sort((a, b) => a.slug.localeCompare(b.slug));

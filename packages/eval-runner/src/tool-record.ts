@@ -38,7 +38,7 @@
  * version is the caller's.
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { EXIT_CODES, RunFailedError } from "@crewhaus/errors";
 import {
@@ -47,6 +47,7 @@ import {
   legacyMcpToolName,
 } from "@crewhaus/tool-catalog";
 import { appendContained, openForReadFd } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import { RunnerError } from "./errors";
 
 /** The single JSONL file a recording directory holds. */
@@ -245,7 +246,10 @@ export type LoadedToolRecording = {
  */
 function readRecording(dir: string, path: string): string | undefined {
   if (!existsSync(dir)) return undefined;
-  const opened = openForReadFd(dir, TOOL_RECORDING_FILENAME, { followLeafSymlink: false });
+  const opened = openForReadFd(dir, TOOL_RECORDING_FILENAME, {
+    maxBytes: LOG_MAX_BYTES,
+    followLeafSymlink: false,
+  });
   if (!opened.ok) {
     if (opened.code === "not-found") return undefined;
     throw new RunnerError(
@@ -253,7 +257,9 @@ function readRecording(dir: string, path: string): string | undefined {
     );
   }
   try {
-    return readFileSync(opened.fd, "utf-8");
+    // As it was at the open: what is added meanwhile is never read in part.
+    const { size } = opened.stats;
+    return readFrom(opened.fd, 0, size, size).toString("utf8");
   } finally {
     closeSync(opened.fd);
   }

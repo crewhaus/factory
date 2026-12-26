@@ -19,7 +19,7 @@ import {
   boundSpecsOf,
   criterionDigest,
 } from "./criteria";
-import { GraderError } from "./errors";
+import { GraderError, GradersRuleError } from "./errors";
 import { type GradersConfig, parseGradersConfig } from "./graders-config";
 import { gradersConfigHash } from "./graders-hash";
 
@@ -126,7 +126,8 @@ export type GradersEditResult = {
 /**
  * Apply `edits` to a graders file, in order. Throws {@link GraderError} when
  * the file does not parse, an edit names something the file does not have,
- * or the edited file is not a valid graders config.
+ * or the edited file is not a valid graders config; {@link GradersRuleError}
+ * when the refusal is one of the edit's own or a rule of the criteria block.
  */
 export function applyGradersEdits(
   yamlText: string,
@@ -183,7 +184,7 @@ function criterionIndex(doc: Document, id: string, label: string): number {
     const i = seq.items.findIndex((item) => isMap(item) && item.get("id") === id);
     if (i >= 0) return i;
   }
-  throw new GraderError(`${label}: no criterion "${id}" in this file`);
+  throw new GradersRuleError(`${label}: no criterion "${id}" in this file`);
 }
 
 function graderIndex(doc: Document, name: string, label: string): number {
@@ -192,7 +193,7 @@ function graderIndex(doc: Document, name: string, label: string): number {
     const i = seq.items.findIndex((item) => isMap(item) && item.get("name") === name);
     if (i >= 0) return i;
   }
-  throw new GraderError(`${label}: no grader "${name}" in this file`);
+  throw new GradersRuleError(`${label}: no grader "${name}" in this file`);
 }
 
 /** Set a leaf, or delete it for `null`. */
@@ -220,7 +221,7 @@ function applyOne(doc: Document, edit: GradersEdit, label: string): void {
       const seq = doc.get("criteria");
       if (isSeq(seq)) {
         if (seq.items.some((item) => isMap(item) && item.get("id") === edit.criterion.id)) {
-          throw new GraderError(`${label}: criterion "${edit.criterion.id}" already exists`);
+          throw new GradersRuleError(`${label}: criterion "${edit.criterion.id}" already exists`);
         }
         seq.add(doc.createNode(edit.criterion as CriterionSpec));
       } else {
@@ -250,7 +251,7 @@ function applyOne(doc: Document, edit: GradersEdit, label: string): void {
       const path = ["criteria", i, "examples", edit.kind];
       const list = doc.getIn(path, true);
       if (!isSeq(list) || edit.index >= list.items.length) {
-        throw new GraderError(
+        throw new GradersRuleError(
           `${label}: criterion "${edit.id}" has no ${edit.kind} example #${edit.index}`,
         );
       }
@@ -287,7 +288,7 @@ function applyOne(doc: Document, edit: GradersEdit, label: string): void {
       const list = doc.getIn(["criteria", i, "measured_by"], true);
       if (isSeq(list)) {
         if (list.items.some((item) => scalarOf(item) === edit.grader)) {
-          throw new GraderError(`${label}: "${edit.grader}" already measures "${edit.id}"`);
+          throw new GradersRuleError(`${label}: "${edit.grader}" already measures "${edit.id}"`);
         }
         list.add(edit.grader);
       } else {
@@ -300,7 +301,7 @@ function applyOne(doc: Document, edit: GradersEdit, label: string): void {
       const list = doc.getIn(["criteria", i, "measured_by"], true);
       const at = isSeq(list) ? list.items.findIndex((item) => scalarOf(item) === edit.grader) : -1;
       if (at < 0) {
-        throw new GraderError(`${label}: "${edit.grader}" does not measure "${edit.id}"`);
+        throw new GradersRuleError(`${label}: "${edit.grader}" does not measure "${edit.id}"`);
       }
       doc.deleteIn(["criteria", i, "measured_by", at]);
       return;
@@ -308,14 +309,14 @@ function applyOne(doc: Document, edit: GradersEdit, label: string): void {
     case "editRubricCriterion": {
       const g = graderIndex(doc, edit.grader, label);
       if (doc.getIn(["graders", g, "type"]) !== "llm_judge") {
-        throw new GraderError(`${label}: grader "${edit.grader}" is not an llm_judge`);
+        throw new GradersRuleError(`${label}: grader "${edit.grader}" is not an llm_judge`);
       }
       const list = doc.getIn(["graders", g, "rubric", "criteria"], true);
       const at = isSeq(list)
         ? list.items.findIndex((item) => isMap(item) && item.get("name") === edit.criterion)
         : -1;
       if (at < 0) {
-        throw new GraderError(
+        throw new GradersRuleError(
           `${label}: judge "${edit.grader}" has no rubric criterion "${edit.criterion}"`,
         );
       }
@@ -327,10 +328,10 @@ function applyOne(doc: Document, edit: GradersEdit, label: string): void {
     case "setPassingScore": {
       const g = graderIndex(doc, edit.grader, label);
       if (doc.getIn(["graders", g, "type"]) !== "llm_judge") {
-        throw new GraderError(`${label}: grader "${edit.grader}" is not an llm_judge`);
+        throw new GradersRuleError(`${label}: grader "${edit.grader}" is not an llm_judge`);
       }
       if (doc.getIn(["graders", g, "rubric", "kind"]) === "categorical") {
-        throw new GraderError(
+        throw new GradersRuleError(
           `${label}: judge "${edit.grader}" has a categorical rubric, which passes by label, not by score`,
         );
       }

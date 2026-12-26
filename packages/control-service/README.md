@@ -65,7 +65,8 @@ receipt, folded by id through the `command` machine of `@crewhaus/control-contra
    idempotency key or target, an unreadable digest key, a ledger that refuses the write.
 2. The `accepted` receipt is written, stamped with the process that owns it (`executor`).
 3. With an inline `effect`, it runs now and the receipt moves straight to its final state. It never
-   writes `running`, so a refused start stays `rejected`.
+   writes `running`, so a refused start stays `rejected`. It is handed the check of whoever submitted
+   the command, so an effect that starts work asks again right where the work starts.
 4. Without one, the kind's registered executor runs it: `accepted → running → final`, through a
    compare-and-set, so two executors never both run one command.
 
@@ -90,9 +91,13 @@ the next touch. A claim whose receipt never landed is completed from the claim o
 | a daemon start accepted before the machine booted | `unknown`: not started, the machine restarted |
 | `accepted`, safe to repeat | run again |
 | `accepted`, not safe to repeat | reconcile: done → `succeeded`, not done → run again, else `unknown` |
-| `running`, safe to repeat | the first recoverer to claim `recover/<cmd>` runs it again |
+| `running`, safe to repeat | the first recoverer to claim `recover/<cmd>` runs it again, or settles it `failed` (forbidden) when its submitter may no longer do it |
 | `running`, not safe to repeat | reconcile: done → `succeeded`, not done → `failed`, else `unknown` |
 | a legacy kind, or no executor | `unknown`: interrupted, needs a decision |
+
+A receipt that names a credential or a sign-in session runs again only when the check of it answers
+yes. When that cannot be decided now, the receipt is left as it is and nothing runs; a recovery that
+had already claimed it gives the claim up, so a later one that can decide acts on it.
 
 A control runs again only while it is the latest of its family on the harness: once an operator has
 started, stopped or drained the daemon since, re-running an older daemon command would undo theirs.
@@ -185,6 +190,10 @@ refused job never calls the runner: it ends `cancelled`, and a receipt that has 
 `accepted → rejected`, outcome `forbidden`. A legacy route's kind is checked against its route's
 permission (`permissionOf`).
 
+The job starts once its receipt is `running` under this process: the runner waits for that move, reads
+the receipt again, and runs only when it says so. A receipt that a revocation or its own submit
+settled first, or a move that cannot be written, ends the job `cancelled` without running it.
+
 ## Runs
 
 `runAdapterFor(target)` names the adapter that carries out a harness's runs, from one table
@@ -197,11 +206,32 @@ permission (`permissionOf`).
 | managed | managed | queued for the daemon's follower under the tenant `home`, and the daemon woken |
 | every other shape | daemon | not started this way: the answer names the shape's own intake |
 
-Each operation is planned first (`createRun`, `cancelRun`, `resumeRun`): a refusal (the
-operator record, a build older than 0.9.0, a daemon that is not running, a run that ended)
-is answered before the command is accepted, so it writes nothing. The plan's effect runs
-once the receipt is written. A job's environment names its run (`CREWHAUS_RUN_ID`) and the
-origin of its input (`CREWHAUS_INPUT_ORIGIN=api`); its argv is a closed vocabulary.
+Each operation is planned first (`createRun`, `cancelRun`, `resumeRun`): a refusal (the operator record,
+a build older than 0.9.0, a daemon that is not running, a run that ended) is answered before the command
+is accepted, so it writes nothing. The plan's effect runs once the receipt is written. Every start asks
+again whether whoever asked for the run may still start it (`h.run.submit`, through exactly the
+credential and the sign-in session they came through), once its row is on the run ledger. A job is asked
+about again when its turn comes, and once its hooks have run, right before it is spawned. A run refused
+there is cancelled (`authority-revoked`) and its receipt is `rejected`, `forbidden`; so is one whose
+check cannot be decided, when its receipt names a credential or a session. While the list of harnesses
+cannot be read, a start counts the harness in no group, so one that rests on a role on a group is
+refused. A managed run's daemon cannot ask, so it starts a run Home queued only once Home has admitted
+it (`admitManagedRun`), which Home does when the check has passed. It waits no longer than the token it
+was queued with lasts. While runs wait, a revocation cancels them, and Home asks again once a minute
+about whoever a command names on each (`expireQueuedRuns`, with `revocations.mayStart`): on a no the run
+is cancelled (`authority-revoked`), and one that cannot be decided, also because the list of harnesses
+cannot be read, is asked about on the next pass. So a run also ends when a role ends with no access
+change (its harness left a group), and, within about a minute, when Home sees its harness again after a
+while without its folder.
+
+A revocation reads the list of harnesses (`registeredHarnesses`). A list that cannot be read is not an
+empty one: the sweep throws, the receipt says nothing was looked at, and the catch-up holds its place. A
+harness whose folder is not there is named (`harnessesAway`), and holds nothing back. The catch-up's
+full pass and the question asked once a minute leave what waits for somebody this Home's access records
+never held: another Home over the same harness let them in, and settles its own.
+
+A job's environment names its run (`CREWHAUS_RUN_ID`) and the origin of its input
+(`CREWHAUS_INPUT_ORIGIN=api`); its argv is a closed vocabulary.
 
 A cancel goes by the run's folded state: a queued run is cancelled once its claim is won
 (a run that already started is answered `running`); a running one is stopped by whoever

@@ -487,9 +487,11 @@ export const notificationSettings = z
     webhookUrl: z.string().nullable(),
     webhookSet: z.boolean(),
     webhookSigned: z.boolean(),
+    webhookProblem: z.string().nullable(),
     smtp: smtp.passthrough().nullable(),
     smtpSet: z.boolean(),
     smtpLogin: z.boolean(),
+    smtpProblem: z.string().nullable(),
   })
   .passthrough();
 
@@ -499,9 +501,9 @@ export const notificationSettingsPut = z
     quietHours: homeQuiet.optional(),
     mutedGroups: z.array(groupName).max(200).optional(),
     webhookUrl: z.string().max(2048).nullable().optional(),
-    webhookSigning: z.string().min(1).max(512).nullable().optional(),
+    webhookSigningSecret: z.string().min(1).max(512).nullable().optional(),
     smtp: smtp.nullable().optional(),
-    smtpPass: z.string().min(1).max(512).nullable().optional(),
+    smtpPassword: z.string().min(1).max(512).nullable().optional(),
   })
   .strict();
 

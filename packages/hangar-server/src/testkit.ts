@@ -323,8 +323,16 @@ export function bootTestServer(opts: BootOptions = {}): TestServer {
   }
   const token = server.token ?? "";
 
-  const fetchRaw = (path: string, init: RequestInit = {}): Promise<Response> =>
-    fetch(`${server.url}${path}`, { ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const fetchRaw = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    const res = await fetch(`${server.url}${path}`, {
+      ...init,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    // A job starts once its command's record says `running`, which may be after the answer:
+    // a test that looks at the jobs its request started finds each one handed to the runner.
+    await server.controlService.jobs.idle();
+    return res;
+  };
 
   const authed = (path: string, init: RequestInit = {}): Promise<Response> =>
     fetchRaw(path, {

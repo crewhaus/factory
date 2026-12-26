@@ -263,11 +263,15 @@ export function adoptRunning(harnessDir: string, options: AdoptOptions): Adoptio
     const tail = existsSync(logFile) ? readLogTail(logFile, scrub) : [];
     if (options.clearStale !== false) {
       clearRunfile(harnessDir);
-      patchRunLedger(harnessDir, {
-        runId: runfile.runId,
-        endedAt: new Date((options.now ?? Date.now)()).toISOString(),
-        failureClass: "interrupted",
-      });
+      try {
+        patchRunLedger(harnessDir, {
+          runId: runfile.runId,
+          endedAt: new Date((options.now ?? Date.now)()).toISOString(),
+          failureClass: "interrupted",
+        });
+      } catch {
+        // A ledger that can't be written costs the record of its end: the run is over all the same.
+      }
     }
     return { status: "lost", runfile, reason, tail, logFile };
   }

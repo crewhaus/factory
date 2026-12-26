@@ -67,6 +67,14 @@ files Bun reads, in Bun's order for the mode `NODE_ENV` gives (`.env`,
 `--no-env-file`, so that chain is all it takes from the harness's files. A
 loader setting that any of Bun's env files in the harness or the manager's own
 directory assigns is left out of `process.env` too, by name, whatever its value.
+Each of those files is read only when it is a regular file of at most 1 MiB
+(`ENV_FILE_MAX_BYTES`), links followed, and the read never waits; anything else
+supplies nothing and is a ref with `present: false`, and while one is there in
+either directory every loader setting except `PATH` is left out. The shared files
+`manager.envFiles` names are bounded together too: the first 32 entries
+(`SHARED_ENV_FILES_MAX`) and 4 MiB in all (`SHARED_ENV_BYTES_MAX`), each file read
+and counted once however often it is listed. An entry past either limit is a ref
+with `present: false` and `pastLimit: true`.
 `CREWHAUS_TRACE=json` and `CREWHAUS_COST_TRACKING=1` are stamped, the relocation variables
 (`CREWHAUS_SESSION_DIR`, `CREWHAUS_DATASETS_DIR`, `CREWHAUS_WATCHME_ROOT`,
 `CREWHAUS_SHARED_DIR`) are honoured and reported as overrides, and the
@@ -173,7 +181,7 @@ one release.
 | `@crewhaus/harness-supervisor/job-kinds` | the closed job vocabulary: `JOB_KINDS`, `isJobKind`, and `jobArgv`, which builds a job's `crewhaus` argv and throws `JobArgumentError` for an argument that is not a plain name or harness-relative path |
 | `@crewhaus/harness-supervisor/unseen` | the invisible characters a masker looks past, taken out by `withoutUnseen` and looked for by `holdsUnseen`, beside the set a terminal printer uses (`UNSEEN_SOURCE`); `isSecretField` and `isSecretFlag` ask about a name read without them. The same module as `@crewhaus/infra-utils/unseen` |
 | `@crewhaus/harness-supervisor/masked-keys` | `maskedKeys`, which names the keys of an object whose strings are masked: a field's name stays unless a secret is in it, and no two keys become one; `defineOwn` sets a key such as `__proto__` as a plain field |
-| `@crewhaus/harness-supervisor` | `mergedSpawnEnv` and `readHarnessEnvFiles` (the env a spawn would get, and the chain it comes from), the scrubbers `harnessScrubber` and `spawnEnvScrubber`, the path checks `resolveInside`, `resolveContained` and `isSafePathSegment`, and the `.env` writer |
+| `@crewhaus/harness-supervisor` | `mergedSpawnEnv` and `readHarnessEnvFiles` (the env a spawn would get, and the chain it comes from), the scrubbers `harnessScrubber` and `spawnEnvScrubber`, the path checks `resolveInside`, `resolveContained` and `isSafePathSegment`, the readers `readEnvFileText`, `readSpecText` and `readRegularFile` (a regular file within a size cap, never waiting), and the `.env` writer |
 
 `runDetail` replaces the values it knows (the merged spawn env) by default. A
 server that also masks credential *shapes* passes its own `makeScrubber` and
@@ -190,8 +198,10 @@ not a variable name, or a value with a newline or a NUL, is refused with an
 `EnvWriteError` that names the variable and never the value. So is a name
 CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES` in `./job-kinds`),
 in any letter case: those come only from the process that starts the command,
-and `unsetEnvVar` can still comment such a line out. Any other failure is thrown
-as it came.
+and `unsetEnvVar` can still comment such a line out. Both functions also refuse,
+with the same error and without changing the file, an env file that is not a
+regular file, and one that is, or would become, larger than the 1 MiB a spawn
+reads. Any other failure is thrown as it came, with nothing written.
 
 ## Testing
 

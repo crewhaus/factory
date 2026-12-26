@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   type Dirent,
   appendFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -18,6 +19,7 @@ import {
   patchRunLedger,
   readRunLedger,
   readRunfile,
+  runDir,
   runEventsPath,
   runLogPath,
   writeRunfile,
@@ -308,6 +310,19 @@ describe("adoptRunning", () => {
     // The ghost runfile must not block the next start.
     expect(readRunfile(dir)).toBeUndefined();
     expect(readRunLedger(dir)[0]?.failureClass).toBe("interrupted");
+  });
+
+  test("a stale runfile is cleared where the run ledger can't be written", () => {
+    const dir = tempHarness();
+    const runfile = seedRunning(dir);
+    const ledger = join(runDir(dir), "runs.jsonl");
+    rmSync(ledger);
+    mkdirSync(ledger);
+    expect(adoptRunning(dir, { ops: createFakeProcessOps() })).toMatchObject({
+      status: "lost",
+      runfile: { runId: runfile.runId },
+    });
+    expect(readRunfile(dir)).toBeUndefined();
   });
 
   test("the lost tail is scrubbed", () => {

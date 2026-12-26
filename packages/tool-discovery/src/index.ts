@@ -228,7 +228,7 @@ async function signatureOf(
       unknowns.add(
         field,
         probe,
-        pastPathLimit(leaf)
+        contained.code === "unreadable" || pastPathLimit(leaf)
           ? `the manifest file was not read: ${contained.reason}`
           : `the manifest file resolves outside the workspace root, so it was not read: ${contained.reason}`,
       );

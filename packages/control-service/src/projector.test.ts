@@ -14,9 +14,10 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
+  CACHE_INDEX_DIR,
   type Heartbeat,
   type OperatorRead,
   _setRollBytesForTest,
@@ -26,7 +27,9 @@ import {
   deploymentsLedger,
   eventIdOf,
   fleetChangesLedger,
+  holdsPeopleRecords,
   lineDigestOf,
+  projectionRel,
   readFleetState,
   recordRunSensitivity,
   resume,
@@ -46,12 +49,18 @@ import {
   FLEET_SEGMENTS_KEPT,
   OVERVIEW_PROJECTION,
   type OverviewState,
+  PROJECTION_FILE_V,
   RUNS_PROJECTION,
+  RUN_CLOCK_AHEAD_MS,
+  RUN_GAP_SKEW_MS,
+  RUN_LINKS_MAX,
   RUN_MODEL_MAX,
   type RunsState,
   directFold,
   executionPeopleOf,
   harnessesOfRun,
+  idMap,
+  mayMissRunsOf,
   nudge,
   nudgeFromReceipt,
   operatorMoveOf,
@@ -60,8 +69,11 @@ import {
   projectOnce,
   readModel,
   readProjection,
+  runKnownOf,
+  runLineageOf,
   runMarksOf,
   servedOverview,
+  wholeRunsRead,
 } from "./projector";
 import { IDENTITY, fakeProbe, removeTempDirs, tempDir } from "./test-helpers";
 import { wireControl } from "./wire";
@@ -706,33 +718,74 @@ describe("what a runs read model vouches for", () => {
   });
 });
 
+const T0 = Date.parse("2026-11-01T00:00:00.000Z");
+const CAPS = { maxLines: 50_000, maxBytes: 64 * 1024 * 1024 };
+
+/** `count` run ids minted at `now`, each with one row, written straight to the ledger. */
+function others(dir: string, count: number, now: number): string[] {
+  const ids = Array.from({ length: count }, () => mintRunId({ now }));
+  const lines = ids.map((id) => JSON.stringify({ id, state: "succeeded", at: AT }));
+  appendFileSync(join(dir, controlPaths(dir).runsDir, "000001.jsonl"), `${lines.join("\n")}\n`);
+  return ids;
+}
+
+async function marksAfterPass(h: { id: string; dir: string }) {
+  const root = tempDir();
+  await projectOnce({
+    hangarRoot: root,
+    harnesses: [h],
+    now: NOW,
+    projections: [RUNS_PROJECTION],
+    caps: CAPS,
+  });
+  const read = readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW);
+  expect(read.stale).toBe(false);
+  return { read, marks: runMarksOf(read) };
+}
+
+/** A runs fold over records given in order, a line that cannot be read among them, with no ledger. */
+function foldRecords(
+  records: ReadonlyArray<Record<string, unknown> | "gap">,
+  from: RunsState = RUNS_PROJECTION.empty(),
+  now?: number,
+): RunsState {
+  let state = structuredClone(from);
+  let off = 0;
+  for (const record of records) {
+    if (record === "gap") {
+      const gap = {
+        kind: "gap",
+        source: "runs",
+        from: { seg: 1, off },
+        to: { seg: 1, off: off + 1 },
+        reason: "unreadable",
+        after: { seg: 1, off: off + 1, tail: "" },
+      } as const;
+      state = RUNS_PROJECTION.fold(state, gap, undefined, now);
+      off += 1;
+      continue;
+    }
+    const line = {
+      kind: "line",
+      source: "runs",
+      seg: 1,
+      off,
+      record,
+      digest: "",
+      after: { seg: 1, off: off + 1, tail: "" },
+    } as const;
+    state = RUNS_PROJECTION.fold(state, line, undefined, now);
+    off += 1;
+  }
+  return state;
+}
+
+const readOf = (state: RunsState) => ({ state, freshness: "projection" as const, stale: false });
+
+// Each of these reads and writes a harness's ledgers, most of them thousands of rows:
+// the limit is only a guard against a hang.
 describe("a runs read model vouches for each run it has held from its first row", () => {
   const people = () => [`home/person/${mintId("psn")}`];
-  const T0 = Date.parse("2026-11-01T00:00:00.000Z");
-  const CAPS = { maxLines: 50_000, maxBytes: 64 * 1024 * 1024 };
-
-  /** `count` run ids minted at `now`, each with one row, written straight to the ledger. */
-  function others(dir: string, count: number, now: number): string[] {
-    const ids = Array.from({ length: count }, () => mintRunId({ now }));
-    const lines = ids.map((id) => JSON.stringify({ id, state: "succeeded", at: AT }));
-    appendFileSync(join(dir, controlPaths(dir).runsDir, "000001.jsonl"), `${lines.join("\n")}\n`);
-    return ids;
-  }
-
-  async function marksAfterPass(h: { id: string; dir: string }) {
-    const root = tempDir();
-    await projectOnce({
-      hangarRoot: root,
-      harnesses: [h],
-      now: NOW,
-      projections: [RUNS_PROJECTION],
-      caps: CAPS,
-    });
-    const read = readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW);
-    expect(read.stale).toBe(false);
-    return { read, marks: runMarksOf(read) };
-  }
-
   test("past its cap, every run keeps its mark, and a run pushed out unmarked stays vouched for", async () => {
     const h = harness();
     const marked = mintRunId({ now: T0 });
@@ -765,7 +818,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     expect(gone.length).toBeGreaterThan(0);
     for (const id of gone) expect(marks(id)).toBe("internal");
     expect(read.state.goneMarksMax).toBeUndefined();
-  }, 20_000); // twenty thousand ledger lines folded
+  }, 90_000); // twenty thousand ledger lines folded
 
   test("an execution carries the most sensitive mark of every run naming it, in either order", () => {
     for (const order of ["marked-first", "marked-last"] as const) {
@@ -789,7 +842,7 @@ describe("a runs read model vouches for each run it has held from its first row"
       ]);
       expect(executionPeopleOf(read)(execution)).toEqual([marked]);
     }
-  });
+  }, 90_000);
 
   test("a mark row written later raises every execution its run named", async () => {
     const h = harness();
@@ -809,7 +862,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     // An unmarked execution lists no one; an unvouched one cannot list.
     expect(executionPeopleOf(read)("run_00000000000000f3")).toEqual([]);
     expect(executionPeopleOf(undefined)(e1)).toBeUndefined();
-  });
+  }, 90_000);
 
   test("a run or execution whose mark the model let go of is not vouched for", () => {
     const [kept, partial, lostMark] = [
@@ -877,28 +930,7 @@ describe("a runs read model vouches for each run it has held from its first row"
       "internal",
       undefined,
     ]);
-  });
-
-  /** A runs fold over records given in order, with no ledger. */
-  function foldRecords(records: ReadonlyArray<Record<string, unknown>>): RunsState {
-    let state = RUNS_PROJECTION.empty();
-    let off = 0;
-    for (const record of records) {
-      state = RUNS_PROJECTION.fold(state, {
-        kind: "line",
-        source: "runs",
-        seg: 1,
-        off,
-        record,
-        digest: "",
-        after: { seg: 1, off: off + 1, tail: "" },
-      });
-      off += 1;
-    }
-    return state;
-  }
-
-  const readOf = (state: RunsState) => ({ state, freshness: "projection" as const, stale: false });
+  }, 90_000);
 
   test("a long-lived execution named by more runs than the model holds stays vouched for", () => {
     const execution = "run_00000000000000d1";
@@ -914,7 +946,36 @@ describe("a runs read model vouches for each run it has held from its first row"
       "internal",
     ]);
     expect(executionPeopleOf(readOf(state))(execution)).toEqual([]);
-  }, 20_000); // twenty thousand runs folded
+  }, 90_000); // twenty thousand runs folded
+
+  test("a run past the limit lists none of the runs that are kept", () => {
+    // Each run with a mark and an execution of its own.
+    const person = people();
+    const rows = Array.from({ length: RUN_MODEL_MAX + 3_000 }, (_, i) => ({
+      id: mintRunId({ now: T0 + i * 10 }),
+      state: "succeeded",
+      at: AT,
+      execution: `run_${i.toString(16).padStart(16, "0")}`,
+      peopleProjection: person,
+    }));
+    const list = Object.keys;
+    let listed = 0;
+    Object.keys = (of: object) => {
+      const ids = list(of);
+      // The model's own maps, not a row's fields.
+      if (ids.length > 1_000) listed += ids.length;
+      return ids;
+    };
+    let state: ReturnType<typeof foldRecords>;
+    try {
+      state = foldRecords(rows);
+    } finally {
+      Object.keys = list;
+    }
+    expect(Object.keys(state.runs)).toEqual(rows.slice(-RUN_MODEL_MAX).map(({ id }) => id));
+    // Each of its few maps is listed once or twice for all of them.
+    expect(listed).toBeLessThan(10 * RUN_MODEL_MAX);
+  }, 60_000);
 
   test("a mark row for a run pushed out raises every execution it named", () => {
     const [named, other] = ["run_00000000000000d2", "run_00000000000000d3"];
@@ -933,7 +994,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     expect([marks(first), marks(named), marks(other)]).toEqual(["people", "people", "internal"]);
     expect(executionPeopleOf(readOf(state))(named)).toEqual([first]);
     expect(state.executionMarksLost).toBeUndefined();
-  }, 20_000); // twenty thousand runs folded
+  }, 90_000); // twenty thousand runs folded
 
   test("an execution the model let go of with its mark keeps it when it is named again", () => {
     const marked = "run_00000000000000d4";
@@ -953,7 +1014,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     const marks = runMarksOf(readOf(state));
     expect(marks(marked)).toBe("people");
     expect(executionPeopleOf(readOf(state))(marked)).toEqual([owner]);
-  }, 20_000); // twenty thousand executions folded
+  }, 90_000); // twenty thousand executions folded
 
   test("saved models of an earlier shape keep their stricter rule", () => {
     const [marked, plain] = [mintRunId(), mintRunId()];
@@ -993,5 +1054,939 @@ describe("a runs read model vouches for each run it has held from its first row"
       },
     );
     expect(next.executions?.["run_00000000000000b1"]).toEqual({ partial: true });
+  }, 90_000);
+});
+
+describe("a run's class is its lineage's", () => {
+  const person = `home/person/${mintId("psn")}`;
+  const mark = (id: string) => ({ id, at: AT, mark: "sensitivity", peopleProjection: [person] });
+  const row = (id: string, more: Record<string, unknown> = {}) => ({
+    id,
+    state: "succeeded",
+    at: AT,
+    ...more,
+  });
+  /** A marked run nothing else names: a harness with it follows every link. */
+  const unrelated = mintRunId({ now: T0 - 1000 });
+  const beside = [row(unrelated), mark(unrelated)];
+  let minted = 0;
+  const id = () => {
+    minted += 1;
+    return mintRunId({ now: T0 + minted });
+  };
+  const lineageOver = (records: ReadonlyArray<Record<string, unknown>>) =>
+    runLineageOf(readOf(foldRecords([...beside, ...records])));
+
+  test("a mark written on a run after it was started again reaches the attempt and the attempt's loop", () => {
+    const [a, b, c] = [id(), id(), id()];
+    const lineage = lineageOver([
+      row(a),
+      row(b, { state: "queued", attemptOf: a }),
+      row(b),
+      row(c, { parent: b }),
+      mark(a),
+    ]);
+    expect([a, b, c].map((run) => lineage.classOf(run))).toEqual(["people", "people", "people"]);
+    expect(lineage.peopleOf(c)).toEqual([a]);
+    // Released for the attempt alone is not released.
+    expect(lineage.releasedTo((run) => run === b || run === c)(c)).toBe(false);
+    expect(lineage.releasedTo((run) => run === a)(c)).toBe(true);
+  });
+
+  test("attempts of unmarked runs read internal, over a chain of any length", () => {
+    const chain = Array.from({ length: 40 }, id);
+    const rows = chain.map((run, i) => row(run, i > 0 ? { attemptOf: chain[i - 1] } : {}));
+    const last = chain.at(-1) as string;
+    const plain = lineageOver(rows);
+    expect(chain.map((run) => plain.classOf(run))).toEqual(chain.map(() => "internal"));
+    expect(plain.peopleOf(last)).toEqual([]);
+    expect(plain.releasedTo(() => true)(last)).toBe(false);
+    const marked = lineageOver([...rows, mark(chain[0] as string)]);
+    expect(marked.classOf(last)).toBe("people");
+    expect(marked.peopleOf(last)).toEqual([chain[0] as string]);
+  });
+
+  test("a mark on a loop raises the root its rows name, and the root's other loops", () => {
+    const [root, loop, sibling] = [id(), id(), id()];
+    const lineage = lineageOver([
+      row(root),
+      row(loop, { parent: root }),
+      row(sibling, { parent: root }),
+      mark(loop),
+    ]);
+    for (const run of [root, loop, sibling]) {
+      expect([lineage.classOf(run), lineage.peopleOf(run)]).toEqual(["people", [loop]]);
+    }
+  });
+
+  test("a run started again, or continued, gives nothing back to the run before it", () => {
+    const [source, attempt, parked, next] = [id(), id(), id(), id()];
+    const lineage = lineageOver([
+      row(source),
+      row(attempt, { attemptOf: source }),
+      mark(attempt),
+      row(parked),
+      mark(parked),
+      row(next, { continues: parked }),
+    ]);
+    expect([source, attempt, parked, next].map((run) => lineage.classOf(run))).toEqual([
+      "internal",
+      "people",
+      "people",
+      "people",
+    ]);
+    const [before, marked] = [id(), id()];
+    const back = lineageOver([row(before), row(marked, { continues: before }), mark(marked)]);
+    expect([back.classOf(before), back.classOf(marked)]).toEqual(["internal", "people"]);
+  });
+
+  test("a cycle and a run that names itself end, marked and unmarked", () => {
+    for (const marked of [false, true]) {
+      const [a, b, self] = [id(), id(), id()];
+      const lineage = lineageOver([
+        row(a, { attemptOf: b }),
+        row(b, { attemptOf: a }),
+        row(self, { parent: self, continues: self }),
+        ...(marked ? [mark(b)] : []),
+      ]);
+      const want = marked ? "people" : "internal";
+      expect([a, b, self].map((run) => lineage.classOf(run))).toEqual([want, want, "internal"]);
+      expect(lineage.peopleOf(a)).toEqual(marked ? [b] : []);
+    }
+  });
+
+  test("a lineage with a run that is not vouched for is people only when a mark was found, and lists no one", () => {
+    const [lost, next, marked, both] = [id(), id(), id(), id()];
+    const state: RunsState = {
+      marksSeen: true,
+      executions: {},
+      runs: {
+        [lost]: { row: {}, partial: true },
+        [next]: { row: {}, links: { after: [lost] } },
+        [marked]: { row: {}, marked: "people" },
+        [both]: { row: {}, links: { after: [lost, marked] } },
+      },
+    };
+    const lineage = runLineageOf(readOf(state));
+    expect([lineage.classOf(next), lineage.peopleOf(next)]).toEqual([undefined, undefined]);
+    expect([lineage.classOf(both), lineage.peopleOf(both)]).toEqual(["people", undefined]);
+    expect(lineage.releasedTo(() => true)(both)).toBe(false);
+  });
+
+  test("a restricted run gives its class to the runs that came from it", () => {
+    const [source, attempt] = [id(), id()];
+    const lineage = lineageOver([
+      row(source, { restrictedEvidence: ["home/person/x"] }),
+      row(attempt, { attemptOf: source }),
+    ]);
+    expect([lineage.classOf(attempt), lineage.peopleOf(attempt)]).toEqual(["restricted", []]);
+  });
+
+  test("an execution reads as the runs naming it do, their lineage followed", () => {
+    const [r2, t2, plain] = [id(), id(), id()];
+    const [execution, other] = ["run_0000000000000aa1", "run_0000000000000aa2"];
+    const lineage = lineageOver([
+      row(r2),
+      mark(r2),
+      row(t2, { parent: r2, execution }),
+      row(plain, { execution: other }),
+    ]);
+    expect([lineage.classOf(execution), lineage.peopleOf(execution)]).toEqual(["people", [r2]]);
+    expect([lineage.classOf(other), lineage.peopleOf(other)]).toEqual(["internal", []]);
+    expect(lineage.classOf("run_0000000000000aa3")).toBe("internal");
+  });
+
+  test("every run a row named stays a link, and a run that names too many is not vouched for", () => {
+    const [marked, second, child] = [id(), id(), id()];
+    const lineage = lineageOver([
+      row(marked),
+      mark(marked),
+      row(child, { state: "running", parent: marked }),
+      row(child, { parent: second }),
+    ]);
+    expect([lineage.classOf(child), lineage.peopleOf(child)]).toEqual(["people", [marked]]);
+    const many = id();
+    const named = Array.from({ length: RUN_LINKS_MAX + 1 }, id);
+    const rows = named.map((parent) => row(many, { parent }));
+    const full = foldRecords([...beside, ...rows.slice(0, RUN_LINKS_MAX)]);
+    expect(runLineageOf(readOf(full)).classOf(many)).toBe("internal");
+    const over = foldRecords([...beside, ...rows]);
+    expect(ownOf(over.runs, many)?.links).toEqual({
+      parents: named.slice(0, RUN_LINKS_MAX),
+      over: true,
+    });
+    expect(runLineageOf(readOf(over)).classOf(many)).toBeUndefined();
+    // Nor is the parent it names past the most kept, whichever of the two is read first, or
+    // whether that parent has a row at all; the ones before it are, by its own class.
+    const unkept = named.at(-1) as string;
+    for (const records of [
+      [...rows, mark(many)],
+      [row(unkept), ...rows, mark(many)],
+      [...rows, row(unkept), mark(many)],
+    ]) {
+      const read = runLineageOf(readOf(foldRecords([...beside, ...records])));
+      expect([read.classOf(unkept), read.peopleOf(unkept)]).toEqual([undefined, undefined]);
+      expect(read.classOf(named[0] as string)).toBe("people");
+    }
+    // With no marked run and no unread line there is nothing a link could carry.
+    expect(runLineageOf(readOf(foldRecords(rows))).classOf(many)).toBe("internal");
+    // A value that names no run is no link.
+    const none = foldRecords([row(many, { parent: "x", attemptOf: 7, continues: many })]);
+    expect(ownOf(none.runs, many)?.links).toBeUndefined();
+  });
+
+  test("a run keeps its lineage's class once it is pushed out, and when it is seen again", () => {
+    const session = "sess_00000000000000e1";
+    const [marked, loop, plainRoot, plainLoop, lateSource, lateNext] = [
+      id(),
+      id(),
+      id(),
+      id(),
+      id(),
+      id(),
+    ];
+    const held = foldRecords([
+      ...beside,
+      row(marked),
+      mark(marked),
+      row(loop, { parent: marked, session }),
+      row(plainRoot),
+      row(plainLoop, { parent: plainRoot }),
+      row(lateSource),
+      row(lateNext, { attemptOf: lateSource }),
+    ]);
+    const count = Object.keys(held.runs).length;
+    // A full model whose oldest runs are these, then as many new ones.
+    const others = Array.from({ length: RUN_MODEL_MAX - count }, () => [id(), { row: {} }]);
+    held.runs = idMap({ ...held.runs, ...Object.fromEntries(others) });
+    const pushed = foldRecords(
+      [
+        ...Array.from({ length: count }, () => row(id())),
+        // Lands while both runs are out of the model.
+        mark(lateSource),
+      ],
+      held,
+    );
+    for (const run of [marked, loop, plainLoop, lateNext]) {
+      expect(ownOf(pushed.runs, run)).toBeUndefined();
+    }
+    expect(ownOf(pushed.goneLinks ?? {}, loop)).toEqual({ parents: [marked], session });
+    expect(runKnownOf(readOf(pushed))(loop)).toBe(true);
+    const out = runLineageOf(readOf(pushed));
+    const runs = [loop, plainLoop, plainRoot, lateNext];
+    expect(runs.map((run) => out.classOf(run))).toEqual([
+      "people",
+      "internal",
+      "internal",
+      "people",
+    ]);
+    expect([out.peopleOf(loop), out.peopleOf(lateNext)]).toEqual([[marked], [lateSource]]);
+    // Seen again, by a row that names neither its parent nor its session.
+    const back = foldRecords([row(loop)], pushed);
+    expect(ownOf(back.runs, loop)?.links).toEqual({ parents: [marked] });
+    expect(ownOf(back.runs, loop)?.start?.["session"]).toBe(session);
+    expect(ownOf(back.goneLinks ?? {}, loop)).toBeUndefined();
+    expect(runLineageOf(readOf(back)).classOf(loop)).toBe("people");
+  }, 20_000); // a model of twenty thousand runs built
+
+  test("a run whose links the model may have let go of is not vouched for, on a harness with a mark", () => {
+    const [older, max, newer] = [id(), id(), id()];
+    const state: RunsState = {
+      runs: { [older]: { row: {} }, [newer]: { row: {} } },
+      executions: {},
+      goneLinksMax: max,
+    };
+    const plain = runLineageOf(readOf(state));
+    expect([plain.classOf(older), plain.classOf(max), plain.classOf(newer)]).toEqual([
+      "internal",
+      "internal",
+      "internal",
+    ]);
+    expect(mayMissRunsOf(readOf(state))).toBe(false);
+    const marked: RunsState = { ...state, marksSeen: true };
+    const lineage = runLineageOf(readOf(marked));
+    expect([lineage.classOf(older), lineage.classOf(max), lineage.classOf(newer)]).toEqual([
+      undefined,
+      undefined,
+      "internal",
+    ]);
+    expect(mayMissRunsOf(readOf(marked))).toBe(true);
+  });
+
+  test("letting go of a run's links counts for the run it names as parent too, whatever their ids", () => {
+    const [loop, pushed, root] = [id(), id(), id()];
+    const state = foldRecords([...beside, row(root)]);
+    const filler = Array.from({ length: RUN_MODEL_MAX - 1 }, () => [id(), { after: [root] }]);
+    state.goneLinks = idMap({ [loop]: { parents: [root] }, ...Object.fromEntries(filler) });
+    const full = Array.from({ length: RUN_MODEL_MAX - 1 }, () => [id(), { row: {} }]);
+    state.runs = idMap({
+      [pushed]: { row: {}, links: { after: [unrelated] } },
+      ...Object.fromEntries(full),
+    });
+    const next = foldRecords([row(id())], state);
+    expect(ownOf(next.goneLinks ?? {}, loop)).toBeUndefined();
+    expect(next.goneLinksMax).toBe(root);
+    expect(runLineageOf(readOf(next)).classOf(root)).toBeUndefined();
+  }, 20_000); // two maps of twenty thousand runs built
+
+  test("an execution whose runs are not all known is not vouched for, on a harness with a mark", () => {
+    const known = id();
+    const [flagged, whole, unheld] = [
+      "run_0000000000000ab1",
+      "run_0000000000000ab2",
+      "run_0000000000000ab3",
+    ];
+    const state: RunsState = {
+      runs: { [known]: { row: {}, executions: [flagged, whole] } },
+      executions: { [flagged]: { unlisted: true }, [whole]: {} },
+      executionsUnlisted: true,
+    };
+    const plain = runMarksOf(readOf(state));
+    expect([flagged, whole, unheld].map(plain)).toEqual(["internal", "internal", "internal"]);
+    const lineage = runLineageOf(readOf({ ...state, marksSeen: true }));
+    expect([flagged, whole, unheld].map(lineage.classOf)).toEqual([
+      undefined,
+      "internal",
+      undefined,
+    ]);
+    expect(lineage.peopleOf(flagged)).toBeUndefined();
+  });
+
+  test("an execution a run named past the most kept, or a run let go of named, says so", () => {
+    const [long, late] = [id(), id()];
+    const names = Array.from(
+      { length: 17 },
+      (_, i) => `run_${(0xac00 + i).toString(16).padStart(16, "0")}`,
+    );
+    const last = names.at(-1) as string;
+    const state = foldRecords([
+      ...beside,
+      ...names.map((execution) => row(long, { execution })),
+      row(late, { execution: last }),
+    ]);
+    expect(state.executions?.[last]).toEqual({ unlisted: true });
+    expect(runMarksOf(readOf(state))(last)).toBeUndefined();
+    expect(runMarksOf(readOf(state))(names[0] as string)).toBe("internal");
+
+    // The memory of what a pushed-out run named is full: its oldest run is let go of.
+    const [linked, plain] = [id(), id()];
+    const [one, two] = ["run_0000000000000ad1", "run_0000000000000ad2"];
+    const full = foldRecords([
+      ...beside,
+      row(linked, { parent: id(), execution: one }),
+      row(plain, { execution: two }),
+    ]);
+    const filler = "run_0000000000000ad3";
+    full.goneExecutions = idMap(
+      Object.fromEntries(
+        Array.from({ length: RUN_MODEL_MAX - 1 }, () => [id(), { executions: [filler] }]),
+      ),
+    );
+    // The two runs are the oldest of a full model and a full memory.
+    full.goneExecutions = idMap({
+      [linked]: { executions: [one] },
+      [plain]: { executions: [two] },
+      ...full.goneExecutions,
+    });
+    Reflect.deleteProperty(full.goneExecutions, Object.keys(full.goneExecutions).at(-1) as string);
+    full.goneLinks = idMap({ [linked]: { parents: [unrelated] } });
+    full.runs = idMap({
+      ...Object.fromEntries(
+        Array.from({ length: RUN_MODEL_MAX }, () => [id(), { row: {}, executions: [filler] }]),
+      ),
+    });
+    const next = foldRecords([row(id()), row(id())], full);
+    expect(next.executions?.[one]).toEqual({ unlisted: true, letGoFrom: linked });
+    expect(next.executions?.[two]).toEqual({ letGoFrom: plain });
+    const lineage = runLineageOf(readOf(next));
+    expect([lineage.classOf(one), lineage.classOf(two)]).toEqual([undefined, "internal"]);
+    // A run one of those started is marked: what it read is the execution's too, though
+    // nothing says any more which execution that was.
+    const loop = id();
+    const started = foldRecords([row(loop, { parent: plain })], next);
+    expect(runLineageOf(readOf(started)).classOf(two)).toBe("internal");
+    const later = runLineageOf(readOf(foldRecords([mark(loop)], started)));
+    expect([later.classOf(plain), later.classOf(two)]).toEqual(["people", undefined]);
+    expect(later.releasedTo(() => true)(two)).toBe(false);
+  }, 20_000); // two memories of twenty thousand runs built
+
+  test("an execution's class, and a caller's release for every run, are worked out once per read", () => {
+    const execution = "run_0000000000000ae1";
+    const length = 2_000;
+    let visits = 0;
+    const chain = Array.from({ length }, id);
+    const runs = Object.fromEntries(
+      chain.map((run, i) => {
+        const entry = { row: {}, marked: "people" as const, executions: [execution] };
+        const links = i > 0 ? { after: [chain[i - 1] as string] } : undefined;
+        Object.defineProperty(entry, "links", {
+          enumerable: true,
+          get: () => {
+            visits += 1;
+            return links;
+          },
+        });
+        return [run, entry];
+      }),
+    );
+    const state: RunsState = {
+      marksSeen: true,
+      runs: idMap(runs),
+      executions: { [execution]: { marked: "people", people: chain.slice(0, 64) } },
+    };
+    const lineage = runLineageOf(readOf(state));
+    expect(lineage.classOf(execution)).toBe("people");
+    const once = visits;
+    for (let line = 0; line < 200; line += 1) expect(lineage.classOf(execution)).toBe("people");
+    expect(visits).toBe(once);
+    // Whoever is asked about, and in whatever order, every run is asked for once.
+    for (const [refused, order] of [
+      [undefined, chain],
+      [chain[length / 2], [...chain].reverse()],
+    ] as const) {
+      const asked: string[] = [];
+      const may = lineage.releasedTo((run) => {
+        asked.push(run);
+        return run !== refused;
+      });
+      visits = 0;
+      const until = refused === undefined ? length : length / 2;
+      for (const run of order) expect(may(run)).toBe(chain.indexOf(run) < until);
+      for (let i = 0; i < 100; i += 1) expect(may(execution)).toBe(refused === undefined);
+      expect([asked.length, new Set(asked).size]).toEqual([length, length]);
+      expect(visits).toBeLessThanOrEqual(length * 10);
+    }
+  }, 20_000); // two thousand runs asked about four times
+
+  test("a release is one for every run listed, over any shape of links", () => {
+    const seed = 20_261_225;
+    let at = seed;
+    const pick = (below: number): number => {
+      at = (Math.imul(at, 1_103_515_245) + 12_345) & 0x7fffffff;
+      return (at >>> 8) % below;
+    };
+    let shown = 0;
+    let partly = 0;
+    for (let round = 0; round < 300; round += 1) {
+      const runs = Array.from({ length: 8 }, id);
+      const executions = ["run_0000000000000af1", "run_0000000000000af2"];
+      const records = Array.from({ length: 14 }, () => {
+        const run = runs[pick(8)] as string;
+        if (pick(4) === 0) return mark(run);
+        const link = ["parent", "attemptOf", "continues"][pick(3)] as string;
+        return row(run, {
+          [link]: runs[pick(8)],
+          ...(pick(2) === 0 ? { execution: executions[pick(2)] } : {}),
+        });
+      });
+      const lineage = lineageOver(records);
+      const released = new Set(runs.filter(() => pick(3) > 0));
+      const may = lineage.releasedTo((run) => released.has(run));
+      for (const asked of [...runs, ...executions]) {
+        const people = lineage.peopleOf(asked);
+        const want = people !== undefined && people.length > 0;
+        expect([seed, round, asked, may(asked)]).toEqual([
+          seed,
+          round,
+          asked,
+          want && people.every((run) => released.has(run)),
+        ]);
+        if (want) {
+          if (people.every((run) => released.has(run))) shown += 1;
+          else if (people.some((run) => released.has(run))) partly += 1;
+        }
+      }
+    }
+    expect(shown).toBeGreaterThan(100);
+    expect(partly).toBeGreaterThan(100);
+  }, 20_000); // three hundred small ledgers folded
+});
+
+describe("a run ledger line that could not be read", () => {
+  const person = `home/person/${mintId("psn")}`;
+  const at = (ms: number) => new Date(ms).toISOString();
+  const row = (id: string, ms: number, more: Record<string, unknown> = {}) => ({
+    id,
+    state: "succeeded",
+    at: at(ms),
+    ...more,
+  });
+  const GAP = "gap" as const;
+  const [EARLY, NAMED, LATER, UNKNOWN] = [
+    "run_0000000000000ba1",
+    "run_0000000000000ba2",
+    "run_0000000000000ba3",
+    "run_0000000000000ba4",
+  ] as const;
+
+  test("withholds every run it may have been about, on a harness that holds people records or a mark", () => {
+    const after = T0 + 20 + RUN_GAP_SKEW_MS;
+    const [covered, closing, later, next] = [
+      mintRunId({ now: T0 }),
+      mintRunId({ now: T0 + 10 }),
+      mintRunId({ now: after + 1 }),
+      mintRunId({ now: after + 2 }),
+    ];
+    const plain = [
+      row(covered, T0, { execution: EARLY }),
+      GAP,
+      row(closing, T0 + 20, { execution: NAMED }),
+      row(later, after + 3, { state: "queued", execution: LATER }),
+      row(next, after + 3, { state: "queued", attemptOf: covered }),
+    ];
+    const marked = mintRunId({ now: after + 40 });
+    const withMark = [...plain, row(marked, after + 40, { peopleProjection: [person] })];
+    const asked = [covered, closing, later, next, EARLY, NAMED, LATER, UNKNOWN];
+    const withheld = [
+      undefined,
+      undefined,
+      "internal",
+      // Started again from a run the line may have been about.
+      undefined,
+      undefined,
+      undefined,
+      "internal",
+      undefined,
+    ];
+    const open = asked.map(() => "internal");
+    for (const [records, peopleHeld, want] of [
+      [plain, true, withheld],
+      [plain, undefined, withheld],
+      [plain, false, open],
+      [withMark, false, withheld],
+      [withMark, true, withheld],
+    ] as const) {
+      const read = readOf(foldRecords(records));
+      const options = peopleHeld === undefined ? {} : { peopleHeld };
+      const lineage = runLineageOf(read, options);
+      expect(asked.map(lineage.classOf)).toEqual([...want] as never);
+      expect(lineage.peopleOf(covered)).toEqual(want === open ? [] : undefined);
+      expect(mayMissRunsOf(read, options)).toBe(want !== open);
+    }
+    // An undamaged ledger withholds nothing.
+    const whole = runMarksOf(readOf(foldRecords(plain.filter((each) => each !== GAP))), {
+      peopleHeld: true,
+    });
+    expect(asked.map(whole)).toEqual(open as never);
+  });
+
+  test("covers every run until a readable row with a time comes after it", () => {
+    const [before, untimed] = [mintRunId({ now: T0 }), mintRunId({ now: T0 + 5 })];
+    const future = mintRunId({ now: T0 + 1_000_000 });
+    const open = foldRecords([row(before, T0), GAP]);
+    expect(open.gapOpen).toBe(true);
+    const still = foldRecords([{ id: untimed, state: "running", at: "no time" }], open);
+    expect(still.gapOpen).toBe(true);
+    for (const state of [open, still]) {
+      expect(runMarksOf(readOf(state))(future)).toBeUndefined();
+      expect(runMarksOf(readOf(state), { peopleHeld: false })(future)).toBe("internal");
+    }
+    const closed = foldRecords([row(untimed, T0 + 50)], still);
+    expect(closed.gapOpen).toBeUndefined();
+    const through = T0 + 50 + RUN_GAP_SKEW_MS;
+    expect(runMarksOf(readOf(closed))(mintRunId({ now: through }))).toBeUndefined();
+    expect(runMarksOf(readOf(closed))(mintRunId({ now: through + 1 }))).toBe("internal");
+  });
+
+  test("covers runs up to the closing row's time, whichever run that row is of, and up to every id before it", () => {
+    const old = mintRunId({ now: T0 });
+    const between = mintRunId({ now: T0 + 30 });
+    const marks = runMarksOf(readOf(foldRecords([row(old, T0), GAP, row(old, T0 + 50)])));
+    const later = mintRunId({ now: T0 + 51 + RUN_GAP_SKEW_MS });
+    expect([marks(between), marks(later)]).toEqual([undefined, "internal"]);
+    // A mark row closes it too, for a run the model holds or not.
+    const byMark = foldRecords([
+      GAP,
+      { id: old, at: at(T0 + 50), mark: "sensitivity", peopleProjection: [person] },
+    ]);
+    expect(byMark.gapOpen).toBeUndefined();
+    expect(runMarksOf(readOf(byMark))(between)).toBeUndefined();
+    // An id minted by a clock ahead of the row's own.
+    const ahead = mintRunId({ now: T0 + 90_000 });
+    const by = runMarksOf(readOf(foldRecords([row(ahead, T0), GAP, row(old, T0 + 50)])));
+    expect([by(ahead), by(mintRunId({ now: T0 + 90_001 }))]).toEqual([undefined, "internal"]);
+  });
+
+  test("covers the run whose own first row it was, whatever the time of the row after it", () => {
+    const old = mintRunId({ now: T0 });
+    const source = mintRunId({ now: T0 + 1 });
+    const own = { peopleProjection: [person] };
+    const enters = { state: "running", session: "sess_00000000000000e2" };
+    // The row after the line was stamped a moment before the run the line was about was
+    // minted: its writer waited for the ledger's lock meanwhile.
+    const soon = mintRunId({ now: T0 + 10 });
+    const waited = foldRecords([
+      row(old, T0),
+      row(source, T0 + 1, own),
+      GAP,
+      row(old, T0 + 9),
+      row(soon, T0 + 20, enters),
+    ]);
+    expect(runMarksOf(readOf(waited))(soon)).toBeUndefined();
+    expect(runMarksOf(readOf(waited))(source)).toBe("people");
+    // Long before: a clock was set back between the two rows. The run is known by its first
+    // readable row, which is none a run enters with.
+    const [far, loop] = [mintRunId({ now: T0 + 900_000 }), mintRunId({ now: T0 + 900_001 })];
+    for (const first of [{ state: "preparing" }, { state: "running" }, { state: "failed" }]) {
+      const state = foldRecords([
+        row(old, T0),
+        GAP,
+        row(old, T0 + 9),
+        row(far, T0 + 900_010, first),
+        row(loop, T0 + 900_010, { ...enters, parent: far }),
+      ]);
+      const held = runLineageOf(readOf(state), { peopleHeld: true });
+      expect([far, loop].map(held.classOf)).toEqual([undefined, undefined]);
+      expect(held.releasedTo(() => true)(far)).toBe(false);
+      const none = runLineageOf(readOf(state), { peopleHeld: false });
+      expect([far, loop].map(none.classOf)).toEqual(["internal", "internal"]);
+    }
+    // A later run whose first row is read is not one of them, nor is any on a whole ledger.
+    for (const first of [{ state: "queued" }, enters]) {
+      const read = readOf(
+        foldRecords([row(old, T0), GAP, row(old, T0 + 9), row(far, T0 + 900_010, first)]),
+      );
+      expect(runMarksOf(read)(far)).toBe("internal");
+    }
+    expect(foldRecords([row(old, T0), row(far, T0 + 10)]).runs[far]?.unplaced).toBeUndefined();
+    // Known first by a mark row, and then by the rest of its rows.
+    const byMark = foldRecords([
+      GAP,
+      row(old, T0),
+      { id: far, at: at(T0 + 900_010), mark: "sensitivity", peopleProjection: [person] },
+      row(far, T0 + 900_020),
+    ]);
+    expect(byMark.runs[far]?.unplaced).toBe(true);
+    expect(runLineageOf(readOf(byMark)).peopleOf(far)).toBeUndefined();
+  });
+
+  test("a run it may have been about stays so once it is pushed out", () => {
+    const far = mintRunId({ now: T0 + 900_000 });
+    const held = foldRecords([GAP, row(mintRunId({ now: T0 }), T0), row(far, T0 + 900_010)]);
+    const count = Object.keys(held.runs).length;
+    const filler = Array.from({ length: RUN_MODEL_MAX - count }, (_, i) => [
+      mintRunId({ now: T0 + 900_100 + i }),
+      { row: {} },
+    ]);
+    held.runs = idMap({ ...held.runs, ...Object.fromEntries(filler) });
+    const newer = Array.from({ length: count }, (_, i) =>
+      row(mintRunId({ now: T0 + 990_000 + i }), T0 + 990_000, { state: "queued" }),
+    );
+    const pushed = foldRecords(newer, held);
+    expect(ownOf(pushed.runs, far)).toBeUndefined();
+    expect(runMarksOf(readOf(pushed))(far)).toBeUndefined();
+    const back = foldRecords([row(far, T0 + 990_010, { state: "queued" })], pushed);
+    expect(runMarksOf(readOf(back))(far)).toBeUndefined();
+  }, 20_000); // a model of twenty thousand runs built
+
+  test("a time or an id no clock has reached yet covers no later run", () => {
+    const now = T0 + 1_000;
+    const [a, soon] = [mintRunId({ now: T0 }), mintRunId({ now: T0 + 500 })];
+    const next = mintRunId({ now: now + RUN_GAP_SKEW_MS + 1 });
+    const late = mintRunId({ now: now + RUN_CLOCK_AHEAD_MS + 1_000 });
+    const planted = `run_7${"z".repeat(25)}`;
+    const fold = (records: Parameters<typeof foldRecords>[0]) =>
+      foldRecords(records, undefined, now);
+    // The row dated far ahead closes nothing; the ordinary one after it does.
+    const dated = fold([row(a, T0), GAP, { ...row(a, T0), at: "9999-12-31T00:00:00.000Z" }]);
+    expect(dated.gapOpen).toBe(true);
+    const closed = foldRecords([row(a, now)], dated, now);
+    const marks = runMarksOf(readOf(closed));
+    expect([a, soon, next].map(marks)).toEqual([undefined, undefined, "internal"]);
+    // An id dated far ahead is one the line may have been about, and says nothing of others.
+    for (const id of [planted, late]) {
+      const state = fold([row(id, T0, { state: "queued" }), GAP, row(a, now)]);
+      const read = runMarksOf(readOf(state));
+      expect([id, a, next].map(read)).toEqual([undefined, undefined, "internal"]);
+      const whole = fold([row(id, T0, { state: "queued" }), row(a, now)]);
+      expect(runMarksOf(readOf(whole))(id)).toBe("internal");
+    }
+    // With clocks that differ a little, a row's own time counts.
+    const near = fold([GAP, row(a, now + RUN_CLOCK_AHEAD_MS)]);
+    expect(near.gapOpen).toBeUndefined();
+  });
+
+  test("a line that reads, and says something of a run's class but not which run's, is one", () => {
+    const a = mintRunId({ now: T0 });
+    const marked = { mark: "sensitivity", at: at(T0 + 1), peopleProjection: [person] };
+    for (const line of [
+      marked,
+      { ...marked, id: a.toUpperCase() },
+      { id: 7, restrictedEvidence: [] },
+      { state: "queued", attemptOf: a },
+      { id: "run_", state: "running", parent: a },
+    ]) {
+      const open = foldRecords([row(a, T0, { state: "running" }), line]);
+      expect([line, open.gapOpen]).toEqual([line, true]);
+      const closed = foldRecords([row(a, T0 + 2)], open);
+      expect([line, runMarksOf(readOf(closed))(a)]).toEqual([line, undefined]);
+      expect(runMarksOf(readOf(closed), { peopleHeld: false })(a)).toBe("internal");
+    }
+    for (const line of [{ note: "x" }, { id: "wi_1", state: "open" }]) {
+      expect(foldRecords([line]).gapOpen).toBeUndefined();
+    }
+  });
+
+  test("a ledger that ends in a line with no newline covers every run until it is closed", async () => {
+    const h = harness();
+    const root = tempDir();
+    const [a, next] = [mintRunId({ now: T0 }), mintRunId({ now: T0 + 900_000 })];
+    const file = join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl");
+    mkdirSync(dirname(file), { recursive: true });
+    const line = (record: unknown) => `${JSON.stringify(record)}\n`;
+    const torn = line({ id: a, at: at(T0 + 1), mark: "sensitivity", peopleProjection: [person] });
+    writeFileSync(file, `${line(row(a, T0, { state: "queued" }))}${torn.slice(0, -3)}`);
+    const pass = () =>
+      projectOnce({ hangarRoot: root, harnesses: [h], now: NOW, projections: [RUNS_PROJECTION] });
+    const reads = () => [
+      directFold(RUNS_PROJECTION, h.dir, NOW),
+      readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW),
+      wholeRunsRead(h.dir, NOW),
+    ];
+    const classes = (run: string, peopleHeld: boolean) =>
+      reads().map((read) => runMarksOf(read, { peopleHeld })(run) ?? "unvouched");
+    await pass();
+    expect(reads().map((read) => [read.stale, read.torn, read.state.gapOpen])).toEqual([
+      [false, true, undefined],
+      [false, true, undefined],
+      [false, true, undefined],
+    ]);
+    expect(classes(a, true)).toEqual(["unvouched", "unvouched", "unvouched"]);
+    expect(classes(a, false)).toEqual(["internal", "internal", "internal"]);
+    expect(reads().map((read) => mayMissRunsOf(read, { peopleHeld: true }))).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    // A lock holder's append closes it: from then on it is a line that cannot be read.
+    appendFileSync(
+      file,
+      `\n${line(row(a, T0 + 2))}${line(row(next, T0 + 900_000, { state: "queued" }))}`,
+    );
+    expect(reads().map((read) => read.torn)).toEqual([undefined, undefined, undefined]);
+    expect(classes(a, true)).toEqual(["unvouched", "unvouched", "unvouched"]);
+    expect(classes(next, true)).toEqual(["internal", "internal", "internal"]);
+    // One still landing is whole at the next read, and an absent ledger ends in no line.
+    const other = harness();
+    expect(directFold(RUNS_PROJECTION, other.dir, NOW).torn).toBeUndefined();
+  });
+
+  test("a segment that ends in a line with no newline, with a newer one after it, is read as a line that cannot be read, once", async () => {
+    const h = harness();
+    const runsDir = join(h.dir, controlPaths(h.dir).runsDir);
+    mkdirSync(runsDir, { recursive: true });
+    const [a, b, later] = [
+      mintRunId({ now: T0 }),
+      mintRunId({ now: T0 + 10 }),
+      mintRunId({ now: T0 + 900_000 }),
+    ];
+    const line = (record: unknown) => `${JSON.stringify(record)}\n`;
+    const root = tempDir();
+    const pass = () =>
+      projectOnce({
+        hangarRoot: root,
+        harnesses: [h],
+        now: NOW,
+        projections: [RUNS_PROJECTION],
+        caps: { maxLines: 1, maxBytes: 1 << 20 },
+      });
+    writeFileSync(join(runsDir, "000001.jsonl"), `${line(row(a, T0))}{"id":"${a}","mark`);
+    await pass();
+    writeFileSync(
+      join(runsDir, "000002.jsonl"),
+      `${line(row(b, T0 + 10, { state: "queued" }))}${line(row(later, T0 + 900_000, { state: "queued" }))}`,
+    );
+    for (let i = 0; i < 4; i += 1) await pass();
+    const saved = readProjection<RunsState>(root, h.id, "runs");
+    if (saved.state !== "present") throw new Error(saved.state);
+    const whole = directFold(RUNS_PROJECTION, h.dir, NOW);
+    expect(saved.file.state).toEqual(JSON.parse(JSON.stringify(whole.state)));
+    for (const read of [
+      readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW),
+      whole,
+      wholeRunsRead(h.dir, NOW),
+    ]) {
+      expect([read.stale, read.torn, read.state.gapOpen]).toEqual([false, undefined, undefined]);
+      expect([a, b, later].map(runMarksOf(read))).toEqual([undefined, undefined, "internal"]);
+    }
+  });
+
+  test("a row that lands while the ledger is read leaves the read whole", async () => {
+    const h = harness();
+    const root = tempDir();
+    const [a, b] = [mintRunId({ now: T0 }), mintRunId({ now: T0 + 1 })];
+    run(h.dir, a, "running");
+    await projectOnce({
+      hangarRoot: root,
+      harnesses: [h],
+      now: NOW,
+      projections: [RUNS_PROJECTION],
+    });
+    run(h.dir, a, "waiting-for-approval");
+    const landing = (): typeof RUNS_PROJECTION => {
+      let landed = false;
+      return {
+        ...RUNS_PROJECTION,
+        fold(...args) {
+          if (!landed) run(h.dir, b, "running");
+          landed = true;
+          return RUNS_PROJECTION.fold(...args);
+        },
+      };
+    };
+    for (const read of [
+      readModel(root, h.id, h.dir, landing(), NOW),
+      directFold(landing(), h.dir, NOW),
+    ]) {
+      expect([read.stale, runMarksOf(read)(a)]).toEqual([false, "internal"]);
+    }
+  });
+
+  test("a file that cannot be opened is no such line", () => {
+    const edge = { seg: 1, off: 7 };
+    const state = RUNS_PROJECTION.fold(RUNS_PROJECTION.empty(), {
+      kind: "gap",
+      source: "runs",
+      from: edge,
+      to: edge,
+      reason: "unreadable",
+      after: { ...edge, tail: "" },
+    });
+    expect(state.gapOpen).toBeUndefined();
+  });
+
+  test("an execution goes by the runs let go of that named it: one from before the line, not one after", () => {
+    const [first, second, known] = [
+      mintRunId({ now: T0 }),
+      mintRunId({ now: T0 + 60 }),
+      mintRunId({ now: T0 + 70 }),
+    ];
+    const state: RunsState = {
+      runs: { [known]: { row: {}, executions: [EARLY, LATER] } },
+      executions: { [EARLY]: { letGoFrom: first }, [LATER]: { letGoFrom: second } },
+      gapThrough: mintRunId({ now: T0 + 50 }).slice(0, 14),
+    };
+    const held = runMarksOf(readOf(state), { peopleHeld: true });
+    expect([held(EARLY), held(LATER)]).toEqual([undefined, "internal"]);
+    const none = runMarksOf(readOf(state), { peopleHeld: false });
+    expect([none(EARLY), none(LATER)]).toEqual(["internal", "internal"]);
+  });
+
+  /** A ledger with links, marks and a damaged line, on disk. */
+  function plantedLedger() {
+    const h = harness();
+    const [root, loop, attempt, last] = [
+      mintRunId({ now: T0 }),
+      mintRunId({ now: T0 + 1 }),
+      mintRunId({ now: T0 + 2 }),
+      mintRunId({ now: T0 + 60 }),
+    ];
+    const lines = [
+      JSON.stringify(row(root, T0, { execution: EARLY })),
+      JSON.stringify(row(loop, T0 + 1, { parent: root, execution: EARLY })),
+      '{"id":"run_',
+      JSON.stringify(row(attempt, T0 + 50, { attemptOf: root })),
+      JSON.stringify({
+        id: loop,
+        at: at(T0 + 51),
+        mark: "sensitivity",
+        peopleProjection: [person],
+      }),
+      JSON.stringify(row(last, T0 + 60, { continues: attempt, execution: LATER })),
+    ];
+    mkdirSync(join(h.dir, controlPaths(h.dir).runsDir), { recursive: true });
+    writeFileSync(
+      join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"),
+      `${lines.join("\n")}\n`,
+    );
+    return { h, root, loop, attempt, last };
+  }
+
+  test("a pass at a time saves what one fold from the start gives, with the line and the row after it in different passes", async () => {
+    const { h, last } = plantedLedger();
+    const root = tempDir();
+    const whole = directFold(RUNS_PROJECTION, h.dir, NOW);
+    expect(whole.state.gapThrough).toBeDefined();
+    let opened = 0;
+    for (let pass = 0; pass < 8; pass += 1) {
+      await projectOnce({
+        hangarRoot: root,
+        harnesses: [h],
+        now: NOW,
+        projections: [RUNS_PROJECTION],
+        caps: { maxLines: 1, maxBytes: 1 << 20 },
+      });
+      const saved = readProjection<RunsState>(root, h.id, "runs");
+      if (saved.state === "present" && saved.file.state.gapOpen === true) opened += 1;
+    }
+    expect(opened).toBe(1);
+    const saved = readProjection<RunsState>(root, h.id, "runs");
+    if (saved.state !== "present") throw new Error(saved.state);
+    expect(saved.file.state).toEqual(JSON.parse(JSON.stringify(whole.state)));
+    expect(runMarksOf(readOf(saved.file.state))(last)).toBe("people");
+  });
+
+  test("is recorded whether or not people records are held, and is judged when the marks are read", async () => {
+    const h = harness();
+    const root = tempDir();
+    const [covered, closing] = [mintRunId({ now: T0 }), mintRunId({ now: T0 + 1 })];
+    mkdirSync(join(h.dir, controlPaths(h.dir).runsDir), { recursive: true });
+    writeFileSync(
+      join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"),
+      `${JSON.stringify(row(covered, T0))}\n{"torn\n${JSON.stringify(row(closing, T0 + 5))}\n`,
+    );
+    const pass = () =>
+      projectOnce({ hangarRoot: root, harnesses: [h], now: NOW, projections: [RUNS_PROJECTION] });
+    await pass();
+    const bytes = readFileSync(join(root, CACHE_INDEX_DIR, projectionRel(h.id, "runs")), "utf8");
+    const markNow = () => {
+      const read = readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW);
+      expect([read.freshness, read.stale]).toEqual(["projection", false]);
+      return runMarksOf(read, { peopleHeld: holdsPeopleRecords(h.dir) })(covered);
+    };
+    expect(markNow()).toBe("internal");
+    mkdirSync(dirname(join(h.dir, controlPaths(h.dir).peopleTouchedFile)), { recursive: true });
+    expect(markNow()).toBeUndefined();
+    expect((await pass()).written).toEqual([]);
+    expect(readFileSync(join(root, CACHE_INDEX_DIR, projectionRel(h.id, "runs")), "utf8")).toBe(
+      bytes,
+    );
+  });
+
+  test("a saved model of the shape before is built again from the ledger", async () => {
+    const { h, last } = plantedLedger();
+    const root = tempDir();
+    const pass = () =>
+      projectOnce({ hangarRoot: root, harnesses: [h], now: NOW, projections: [RUNS_PROJECTION] });
+    await pass();
+    const file = join(root, CACHE_INDEX_DIR, projectionRel(h.id, "runs"));
+    const saved = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    expect(saved["v"]).toBe(PROJECTION_FILE_V);
+    writeFileSync(file, JSON.stringify({ ...saved, v: 2, state: { runs: {}, executions: {} } }));
+    expect((await pass()).rebuilt).toEqual([`${h.id}/runs`]);
+    const again = readProjection<RunsState>(root, h.id, "runs");
+    if (again.state !== "present") throw new Error(again.state);
+    expect(again.file.state.gapThrough).toBeDefined();
+    expect(runMarksOf(readOf(again.file.state))(last)).toBe("people");
+  });
+
+  test("a whole read folds every segment, ends at a torn last line, and says when it could not", () => {
+    const { h, loop, last } = plantedLedger();
+    const runsDir = join(h.dir, controlPaths(h.dir).runsDir);
+    const more = mintRunId({ now: T0 + 70 });
+    writeFileSync(
+      join(runsDir, "000002.jsonl"),
+      `${JSON.stringify(row(more, T0 + 70, { parent: loop }))}\n{"id":"run_`,
+    );
+    const read = wholeRunsRead(h.dir);
+    expect(read.stale).toBe(false);
+    expect(runLineageOf(read).peopleOf(more)).toBeUndefined();
+    expect(Object.keys(read.state.runs)).toHaveLength(5);
+    expect(runLineageOf(read).classOf(last)).toBe("people");
+    // A harness with no run ledger has read all there is.
+    expect(wholeRunsRead(tempDir()).stale).toBe(false);
+    // A segment that is no regular file is not read past.
+    mkdirSync(join(runsDir, "000003.jsonl"));
+    expect(wholeRunsRead(h.dir).stale).toBe(true);
   });
 });

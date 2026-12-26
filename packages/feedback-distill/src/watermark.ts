@@ -27,8 +27,9 @@
  * that matched zero turns advances it (those records are unmatchable — their
  * sessions are gone — so retrying is noise).
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { FeedbackRecord } from "./feedback";
 
 /** Default "≥ N unprocessed ratings" trigger (the spec's `autoDistill` is a
@@ -83,7 +84,7 @@ export function parseDistillState(text: string): DistillState | undefined {
 export function readDistillState(path: string): DistillState | undefined {
   if (!existsSync(path)) return undefined;
   try {
-    return parseDistillState(readFileSync(path, "utf-8"));
+    return parseDistillState(readRegularText(path, RECORD_MAX_BYTES));
   } catch {
     return undefined;
   }

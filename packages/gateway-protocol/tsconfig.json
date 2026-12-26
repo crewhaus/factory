@@ -12,7 +12,8 @@
     { "path": "../event-log" },
     { "path": "../provability" },
     { "path": "../run-context" },
-    { "path": "../session-store" }
+    { "path": "../session-store" },
+    { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]
 }

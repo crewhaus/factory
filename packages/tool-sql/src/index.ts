@@ -57,6 +57,7 @@ import {
 import * as path from "node:path";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { samePlace } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import {
   type BoundArgs,
@@ -1649,8 +1650,9 @@ export const databaseBackup: RegisteredTool = buildTool({
     const from = safePath("DatabaseBackup", input.database);
     if (isRefusal(from)) return from.message;
     // Checked before the overwrite check, so backing a database up over
-    // itself is named for what it is rather than reported as a clash.
-    if (from.real === at.real) {
+    // itself is named for what it is rather than reported as a clash. Asked
+    // of the disk, which may open one file under more than one spelling.
+    if (samePlace(from.real, at.real)) {
       return "DatabaseBackup refused: the destination is the database itself.";
     }
     if (existsSync(at.real) && input.overwrite !== true) {

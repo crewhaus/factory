@@ -4,6 +4,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,10 +19,20 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EXIT_CODES } from "@crewhaus/errors";
 import { specRevision } from "@crewhaus/ir/policy";
-import { type PreflightItem, buildReport, workspaceItems } from "@crewhaus/preflight";
+import {
+  PREFLIGHT_SPEC_MAX_BYTES,
+  type PreflightItem,
+  buildReport,
+  workspaceItems,
+} from "@crewhaus/preflight";
 import { SPEC_NOT_ACTIVE_MESSAGE, buildLinkMessage, verifyActiveBuild } from "./active-build";
 import { type GateDecision, type GateOptions, evaluateGate } from "./gate";
-import { compileActiveRevision, createPrepareRunner, forecastCompile } from "./prepare";
+import {
+  SPEC_UNREAD_NOTE,
+  compileActiveRevision,
+  createPrepareRunner,
+  forecastCompile,
+} from "./prepare";
 import { buildSpawnPlan } from "./spawn-contracts";
 import { automaticSpecRefusal } from "./start-decision";
 import { type AdmitAnswer, type SupervisorOptions, createHarnessSupervisor } from "./supervisor";
@@ -184,6 +195,31 @@ describe("a restart that would be refused leaves the daemon running", () => {
     expect(admitted).toBe(0);
     expect(h.stops()).toBe(0);
     expect(h.ops.last()?.alive).toBe(true);
+  });
+
+  test("a run that could not be written down", async () => {
+    const dir = harness();
+    activateBuildForTest(dir, "dist/daemon.ts");
+    const h = supervise(dir);
+    expect(await h.supervisor.start()).toMatchObject({ ok: true });
+    const ledger = join(dir, ".crewhaus", "run", "runs.jsonl");
+    const kept = readFileSync(ledger, "utf8");
+    rmSync(ledger);
+    mkdirSync(ledger);
+    const result = await restart(h);
+    expect(result).toMatchObject({ ok: false, reason: "plan-failed", stage: "plan", kept: true });
+    if (result.ok || result.reason !== "plan-failed") throw new Error("unreachable");
+    expect(result.error.message).toContain("runs.jsonl");
+    expect(h.stops()).toBe(0);
+    expect(h.ops.children).toHaveLength(1);
+    expect(h.ops.last()?.alive).toBe(true);
+    expect(h.supervisor.snapshot().state).toBe("running");
+    // With the list a file again, it goes ahead.
+    rmSync(ledger, { recursive: true });
+    writeFileSync(ledger, kept);
+    expect(await restart(h)).toMatchObject({ ok: true });
+    expect(h.stops()).toBe(1);
+    expect(h.ops.children).toHaveLength(2);
   });
 
   test("the head's admission, asked to decide only, refuses", async () => {
@@ -419,6 +455,66 @@ describe("forecastCompile decides what the compile step would, without compiling
     put(dir, "dist/daemon.ts", "// changed\n");
     expect(forecastCompile(deps(dir), "auto")).toEqual({ compileMayRun: true, activeOnly: true });
   });
+
+  // Root makes a file whatever a folder's mode says.
+  test("a run whose start could not be locked", async () => {
+    const dir = harness();
+    activateBuildForTest(dir, "dist/daemon.ts");
+    const h = supervise(dir);
+    expect(await h.supervisor.start()).toMatchObject({ ok: true });
+    const lock = join(dir, ".crewhaus", "run", "daemon.lock");
+    rmSync(lock, { force: true });
+    mkdirSync(lock);
+    expect(await restart(h)).toMatchObject({ ok: false, reason: "plan-failed", kept: true });
+    rmSync(lock, { recursive: true });
+    expect(h.stops()).toBe(0);
+    expect(h.supervisor.snapshot().state).toBe("running");
+    expect(await restart(h)).toMatchObject({ ok: true });
+  });
+
+  // A folder's mode stops no one on Windows, and root nowhere.
+  const modesHold = process.platform !== "win32" && process.getuid?.() !== 0;
+  test.skipIf(!modesHold)("a run whose files could not be made", async () => {
+    const dir = harness();
+    activateBuildForTest(dir, "dist/daemon.ts");
+    const h = supervise(dir);
+    expect(await h.supervisor.start()).toMatchObject({ ok: true });
+    const run = join(dir, ".crewhaus", "run");
+    for (const folder of [run, join(run, "logs")]) {
+      chmodSync(folder, 0o500);
+      try {
+        expect(await restart(h)).toMatchObject({
+          ok: false,
+          reason: "plan-failed",
+          stage: "plan",
+          kept: true,
+        });
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+    }
+    expect(h.stops()).toBe(0);
+    expect(h.supervisor.snapshot().state).toBe("running");
+    expect(await restart(h)).toMatchObject({ ok: true });
+  });
+
+  test("autoCompile with a saved spec that can't be read whole: no compile, active-only, and it says why", async () => {
+    const dir = harness();
+    activateBuildForTest(dir, "dist/daemon.ts", { specHash: specRevision(SPEC) });
+    put(dir, "dist/daemon.ts", "// changed\n");
+    put(dir, "crewhaus.yaml", `${SPEC}# ${"x".repeat(PREFLIGHT_SPEC_MAX_BYTES)}\n`);
+    expect(forecastCompile(deps(dir), "auto")).toEqual({ compileMayRun: false, activeOnly: true });
+    const outcome = await compileActiveRevision(deps(dir));
+    expect(outcome).toEqual({
+      ok: true,
+      replan: false,
+      notes: [SPEC_UNREAD_NOTE],
+      activeOnly: true,
+    });
+    rmSync(join(dir, "crewhaus.yaml"));
+    mkdirSync(join(dir, "crewhaus.yaml"));
+    expect(forecastCompile(deps(dir), "auto")).toEqual({ compileMayRun: false, activeOnly: true });
+  }, 20_000); // writes a 16 MiB file
 
   test("an explicit compile of a bundle stamped from another spec may compile", () => {
     const dir = harness();

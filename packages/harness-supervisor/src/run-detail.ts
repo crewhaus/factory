@@ -28,7 +28,12 @@ import { resolveInside } from "./containment";
 import { spawnEnvScrubber } from "./harness-scrub";
 import { RUN_ID_RE, readPrunedRuns, readRunLedger, readRunLedgerView } from "./runfiles";
 import { type Scrubber, scrubDeep } from "./scrub";
-import { RUN_INDEX_MAX_BYTES, parseRunIndex, readLogTail, replayRunEvents } from "./trace-pump";
+import {
+  RUN_INDEX_MAX_BYTES,
+  parseRunIndex,
+  readLogTail,
+  replayNewestRunEvents,
+} from "./trace-pump";
 import { LOGS_DIR_NAME, RUN_DIR_SEGMENTS, type RunLedgerEntry } from "./types";
 
 /** Events kept per run when the caller names no cap — the same figure as the
@@ -107,7 +112,9 @@ export function runDetail(
   // A run with no ledger row AND no captured artifacts never existed here.
   if (entry === null && (eventsFile === undefined || !existsSync(eventsFile))) return undefined;
   const maxEvents = opts.maxEvents ?? DEFAULT_MAX_EVENTS;
-  const all = eventsFile === undefined ? [] : replayRunEvents(eventsFile);
+  const replay =
+    eventsFile === undefined ? { events: [], truncated: false } : replayNewestRunEvents(eventsFile);
+  const all = replay.events;
   const events = all.slice(Math.max(0, all.length - maxEvents));
   // ONE scrubber for BOTH halves of this payload. It sat on `proseTail` alone
   // once, so the same response contradicted itself: an opaque credential this
@@ -126,7 +133,7 @@ export function runDetail(
     entry,
     live: opts.live === true,
     events: events.map((e) => mapEvent(e, scrub)),
-    eventsTruncated: all.length > events.length,
+    eventsTruncated: replay.truncated || all.length > events.length,
     proseTail: logFile === undefined ? [] : readLogTail(logFile, scrub).map(String),
   };
 }
@@ -169,7 +176,7 @@ const READ_CHUNK = 256 * 1024;
  */
 function indexedOffset(harnessDir: string, exec: string, run: string, size: number) {
   const rel = join(...RUN_DIR_SEGMENTS, LOGS_DIR_NAME, `${exec}.runs.jsonl`);
-  const opened = openRecordFd(harnessDir, rel);
+  const opened = openRecordFd(harnessDir, rel, "in-parts");
   if (!opened.ok) return undefined;
   try {
     const length = Math.min(opened.stats.size, RUN_INDEX_MAX_BYTES);
@@ -219,7 +226,7 @@ export function runEventsAt(
   });
   if (!isSupervisorRunId(exec)) return none();
   const rel = join(...RUN_DIR_SEGMENTS, LOGS_DIR_NAME, `${exec}.events.jsonl`);
-  const opened = openRecordFd(harnessDir, rel);
+  const opened = openRecordFd(harnessDir, rel, "in-parts");
   if (!opened.ok) {
     if (opened.code === "not-found") return none({ pruned: readPrunedRuns(harnessDir).has(exec) });
     return none({ refused: opened.reason });

@@ -1,6 +1,7 @@
 import {
   BUILTIN_TOOLS,
   DISPLAY_CONTROL_SOURCE,
+  SHIP_PROGRAM_NAMES,
   commandWrapperOf,
   shipCommandFamilyOf,
 } from "@crewhaus/tool-categories";
@@ -29,6 +30,9 @@ import { REPOSITORY_NAME_RE } from "./repositories";
  * and only the owner changes them. The optimizer refuses them on every shape and the spec
  * editor treats them as a security surface (`packages/spec-patch/src/owner-keys.ts`).
  */
+
+/** What a refused draft command is told besides the example: the rules past its first word. */
+const LISTED_COMMAND_RULE = `Past its first word, a listed command holds no --, no run, exec or x followed by nothing, by an option or by a program that runs others (sh, env, watch), and no ${SHIP_PROGRAM_NAMES.slice(0, -1).join(", ")} or ${SHIP_PROGRAM_NAMES.at(-1)} command that merges, pushes, releases or publishes. One of those names alone, or as the last part of a path, counts too.`;
 
 /** The five classes, from reading to deciding how a harness is run. */
 export const AUTHORITY_CLASSES = ["research", "draft", "publish", "ship", "govern"] as const;
@@ -331,7 +335,7 @@ export function authorityIssues(data: Spec, custom: SpecAddIssue): void {
     if (wrapper !== undefined) {
       custom(
         [...at, "classes", "draft", "commands", i],
-        `${classPath("draft")}.commands[${i}] starts with ${wrapper}, which runs another command: list the command it runs, such as "npx tsc"`,
+        `${classPath("draft")}.commands[${i}] starts with ${wrapper} and is read as a line which can run another command: list the command it runs, such as "npx tsc". ${LISTED_COMMAND_RULE}`,
       );
     }
   });

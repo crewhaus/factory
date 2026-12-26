@@ -119,23 +119,41 @@ export function changedPaths(before: unknown, after: unknown): string[][] {
   });
 }
 
-function parseOrThrow(text: string, which: string): unknown {
-  let tree: unknown;
+/** Which of a change's two files, in words: `the proposed spec`, `the current graders file`. */
+type Which = "current" | "proposed";
+
+/** A file's YAML, or a refusal in one line that says why and where, and quotes none of it. */
+function yamlOrThrow(text: string, what: string): unknown {
   try {
-    tree = parseYaml(text);
+    return parseYaml(text);
   } catch (err) {
-    throw new Error(`the ${which} spec does not parse: ${yamlFaultWords(err)}`);
+    throw new Error(`${what} does not parse: ${yamlFaultWords(err)}`);
   }
+}
+
+function specOrThrow(text: string, which: Which): unknown {
+  const tree = yamlOrThrow(text, `the ${which} spec`);
   if (!isBoundedTree(tree)) {
     throw new Error(`the ${which} spec does not parse: ${UNBOUNDED_SPEC}`);
   }
   return tree;
 }
 
+/** A graders file's config, or a refusal in fixed words that name which of the two files it is. */
+function gradersOrThrow(text: string, which: Which): GradersConfig {
+  const what = `the ${which} graders file`;
+  yamlOrThrow(text, what);
+  try {
+    return parseGradersConfig(text).config;
+  } catch {
+    throw new Error(`${what} is not a valid graders config`);
+  }
+}
+
 /** What a spec change touches, from the spec's text before and after. */
 export function touchesOf(beforeYaml: string, afterYaml: string): ChangeTouches {
-  const before = parseOrThrow(beforeYaml, "current");
-  const after = parseOrThrow(afterYaml, "proposed");
+  const before = specOrThrow(beforeYaml, "current");
+  const after = specOrThrow(afterYaml, "proposed");
   const paths = changedPaths(before, after);
   const surfaces = new Set<ChangeSurface>();
   for (const path of paths) {
@@ -162,8 +180,8 @@ function protectedDigests(config: GradersConfig): Map<string, string> {
 
 /** What a graders change touches: the criteria, and whether a protected one moves. */
 export function touchesOfGraders(beforeYaml: string, afterYaml: string): ChangeTouches {
-  const before = parseGradersConfig(beforeYaml).config;
-  const after = parseGradersConfig(afterYaml).config;
+  const before = gradersOrThrow(beforeYaml, "current");
+  const after = gradersOrThrow(afterYaml, "proposed");
   const was = protectedDigests(before);
   const now = protectedDigests(after);
   const moved =

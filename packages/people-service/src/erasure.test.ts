@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
@@ -44,6 +45,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { isCredentialKey } from "@crewhaus/spec-patch";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { createPeopleAdmin } from "./admin";
 import { type ErasureHarnessRow, RunNotCancelledError } from "./erasure";
@@ -560,6 +562,42 @@ describe("an erasure that cannot reach a harness", () => {
     );
     expect(s.vault.row(s.sam)?.state).toBe("active");
     expect(existsSync(join(s.vaultRoot, "grants", `${s.grant}.json`))).toBe(true);
+  }, 30_000);
+
+  test("records of who was where that can't be read stop the run, on the first try and on a later one", async () => {
+    let stop = false;
+    const s = await fleet((step) => {
+      if (stop && step === "grants") {
+        stop = false;
+        throw new Error("stopped after grants");
+      }
+    });
+    const touched = join(s.crewhaus, "run", "control", "people", "touched.jsonl");
+    const size = statSync(touched).size;
+    // Past the limit: a regular file that is not read, and that may name the person.
+    truncateSync(touched, LOG_MAX_BYTES + 1);
+    const plan = ok(await s.admin.planErasure(s.sam));
+    expect(plan.residue).toContainEqual({ code: "unread-harness", hrn: s.A });
+    expect(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).toEqual(
+      expect.objectContaining({ ok: false, reason: "unreadable" }),
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("active");
+    truncateSync(touched, size);
+    const readable = ok(await s.admin.planErasure(s.sam));
+    stop = true;
+    await expect(
+      s.admin.runErasure(s.sam, { nonce: readable.nonce, confirm: "Sam" }),
+    ).rejects.toThrow("stopped after grants");
+    // A later try goes by the mark, and stops where it would have to read this file.
+    truncateSync(touched, LOG_MAX_BYTES + 1);
+    expect(ok(await s.admin.planErasure(s.sam)).resuming).toBe(true);
+    await expect(s.admin.runErasure(s.sam, { nonce: "", confirm: "" })).rejects.toThrow(
+      /part of what the harness \S+ keeps could not be read, so it was not erased/,
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("erasing");
+    truncateSync(touched, size);
+    ok(await s.admin.runErasure(s.sam, { nonce: "", confirm: "" }));
+    await expectErased(s);
   }, 30_000);
 
   test("a session root linked out of the harness is never acted through", async () => {

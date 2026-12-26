@@ -43,11 +43,12 @@ const READERS: Readonly<Record<string, readonly [number, string]>> = {
   "eval-files.ts": [2, "parsed as JSON"],
   "evals-ops.ts": [2, "parsed as JSON; readProse: maskFileText, evals/optimize"],
   "evals.ts": [1, "parsed as JSON"],
-  "jsonl.ts": [5, "the reader itself, and its JSON readers"],
+  "jsonl.ts": [6, "the reader itself, and its JSON readers"],
   "knowledge-backends.ts": [1, "markers, never shown"],
   "memory-ops.ts": [1, "readProse: maskFileText"],
   "memory.ts": [2, "a wiki page: maskText; memory/state: maskFileText"],
   "models.ts": [1, "compared, never shown"],
+  "plugin-grants.ts": [1, "read for its plugins, never shown"],
   "proofs.ts": [2, "parsed as JSON"],
   "spec-edit.ts": [5, "maskSpecYaml: spec, versions, drafts; the change log: maskText"],
   "spec-read.ts": [1, "the spec, for whoever asks"],
@@ -164,7 +165,7 @@ describe("each view that answers a file as text", () => {
         if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue;
         const at = folder === "" ? name : `${folder}/${name}`;
         const code = readFileSync(join(src, at), "utf8").replace(/^\s*(?:\*|\/\/).*$/gm, "");
-        const count = code.match(/\bread(?:TextCapped|TextTail)\(/g)?.length ?? 0;
+        const count = code.match(/\bread(?:TextCapped|TextTail|RegularHead)\(/g)?.length ?? 0;
         if (count > 0) found[at] = count;
       }
     }
@@ -261,8 +262,8 @@ describe("what Home says of a file that is no YAML", () => {
         const answer = JSON.stringify(res.body);
         expect([path, text, WORDS.test(answer)]).toEqual([path, text, false]);
         if (method === "POST") {
-          expect([path, text, res.status]).toEqual([path, text, 400]);
-          expect(answer).toContain("malformed YAML: ");
+          expect([path, text, res.status]).toEqual([path, text, 409]);
+          expect(answer).toContain("eval/graders.yaml does not parse");
         }
       }
     }

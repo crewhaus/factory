@@ -188,7 +188,7 @@ export function readBootstrapToken(root: string): TokenRead {
  * A missing file needs nothing. Under the access lock only.
  */
 export function sealTornLine(root: string, rel: string): WriteAnswer {
-  const opened = openForReadFd(root, rel, { followLeafSymlink: false });
+  const opened = openForReadFd(root, rel, { maxBytes: "in-parts", followLeafSymlink: false });
   if (!opened.ok)
     return opened.code === "not-found" ? { ok: true } : { ok: false, reason: opened.reason };
   let torn = false;

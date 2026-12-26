@@ -48,11 +48,11 @@
  * builder, gate, scrubber, id minter — so the whole machine is exercised in
  * unit tests without spawning a harness.
  */
-import { appendFileSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { mintRunId as mintCanonicalRunId } from "@crewhaus/control-contract";
 import { clearWorkspaceBindings, readDeployments } from "@crewhaus/control-records";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
+import { appendRegularFile } from "@crewhaus/tool-safety/regular-file";
 import {
   type ActiveDeployment,
   BUILD_NOT_ACTIVE_MESSAGE,
@@ -62,6 +62,8 @@ import {
   verifyActiveBuild,
 } from "./active-build";
 import { adoptRunning, verifyRunfile } from "./adoption";
+import { namedFromInside } from "./containment";
+import { readSpecText } from "./env-read";
 import type { GateDecision, GateOptions } from "./gate";
 import {
   BACKOFF_BASE_MS,
@@ -78,6 +80,7 @@ import { type PortLedger, runfilePortClaims } from "./ports";
 import type { PrepareRefusal, PrepareRunner } from "./prepare";
 import { type ProcessOps, type SpawnedProcess, argvFingerprint } from "./process-ops";
 import {
+  API_START_NOT_ALLOWED,
   type RootEnding,
   closeExecution,
   openApiRoot,
@@ -98,6 +101,8 @@ import {
   readRunfile,
   readSupervisionRecord,
   recentRuns,
+  requireRunLedger,
+  requireRunLog,
   runCursorPath,
   runEventsPath,
   runLogPath,
@@ -120,6 +125,7 @@ import {
 import {
   type LogPump,
   PUMP_HELD_REPORT_MS,
+  type PumpResult,
   createLogPump,
   parseAnnouncedControlPort,
   readLogTail,
@@ -131,6 +137,7 @@ import {
   RUNFILE_VERSION,
   type RetentionPolicy,
   type RunKind,
+  type RunLedgerPatch,
   type StartLock,
   type SupervisionState,
   systemClock,
@@ -347,6 +354,13 @@ export type SupervisorOptions = {
     readonly decideOnly: boolean;
   }) => Promise<AdmitAnswer>;
   /**
+   * Whether whoever asked for this start may still make it, for a run the control API
+   * started (`plan.apiRun`). Asked once more after the last hook, before anything is
+   * activated, and again with the run's root about to be held, right before the spawn: on
+   * `false` nothing is activated or spawned, and the run's rows stay as they are.
+   */
+  readonly mayStart?: () => boolean;
+  /**
    * Records whether the harness should be running, in its operator record, for the
    * recovery that runs after a reboot. Awaited with `"running"` after a person's start
    * of a daemon spawns it, and with `"stopped"` at an operator's stop or drain before
@@ -449,13 +463,10 @@ function deploymentOfSpec(
 ): ActiveDeployment | undefined {
   const active = activeDeployment(harnessDir);
   if (active?.specHash === undefined || specPath === undefined) return undefined;
-  try {
-    return sameRevision(specRevision(readFileSync(specPath, "utf8")), active.specHash)
-      ? active
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const text = readSpecText(specPath);
+  return text !== undefined && sameRevision(specRevision(text), active.specHash)
+    ? active
+    : undefined;
 }
 
 export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupervisor {
@@ -641,6 +652,15 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     }
   };
 
+  /** Add to a run's ledger row. A ledger that can't be written costs the record, never the run. */
+  const patchLedger = (patch: RunLedgerPatch, what: string): void => {
+    try {
+      patchRunLedger(options.harnessDir, patch);
+    } catch (err) {
+      warn(`${what} not recorded: ${toError(err).message}`);
+    }
+  };
+
   /**
    * Note whether this pump holds the run's lease. Held by another process for longer than
    * {@link PUMP_HELD_REPORT_MS}: warned once, and the execution's ledger row says
@@ -651,11 +671,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       heldElsewhereSince = undefined;
       if (!heldReported) return;
       heldReported = false;
-      try {
-        patchRunLedger(options.harnessDir, { runId: id, traceCapture: "captured" });
-      } catch (err) {
-        warn(`trace capture for ${id} not recorded: ${toError(err).message}`);
-      }
+      patchLedger({ runId: id, traceCapture: "captured" }, `trace capture for ${id}`);
       return;
     }
     const now = clock.now();
@@ -665,15 +681,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     warn(
       `trace capture for ${id}: another process holds its pump lease, so this manager is not recording its events`,
     );
-    try {
-      patchRunLedger(options.harnessDir, {
+    patchLedger(
+      {
         runId: id,
         traceCapture: "held-elsewhere",
         traceCaptureSince: new Date(heldElsewhereSince).toISOString(),
-      });
-    } catch (err) {
-      warn(`trace capture for ${id} not recorded: ${toError(err).message}`);
-    }
+      },
+      `trace capture for ${id}`,
+    );
   };
 
   const drainPump = (): void => {
@@ -687,11 +702,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       const sid = event["sessionId"];
       if (sessionId === undefined && typeof sid === "string" && sid !== "") {
         sessionId = sid;
-        try {
-          patchRunLedger(options.harnessDir, { runId, sessionId: sid });
-        } catch (err) {
-          warn(`the session of ${runId} not recorded: ${toError(err).message}`);
-        }
+        patchLedger({ runId, sessionId: sid }, `the session of ${runId}`);
       }
       if (kind === "run_failed") lastRunFailed = event;
     }
@@ -753,10 +764,15 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     // Final flush: release any held-back partial as prose so the last line
     // of a crashing run is never swallowed.
     if (pump !== undefined && endedRunId !== undefined) {
-      const tailResult = pump.flush();
+      let tailResult: PumpResult | undefined;
+      try {
+        tailResult = pump.flush();
+      } catch (err) {
+        warn(`the last output of ${endedRunId} not recorded: ${toError(err).message}`);
+      }
       // Pumping this run ends here: its lease goes with it.
       pump.close();
-      if (tailResult.prose !== "" || tailResult.events.length > 0) {
+      if (tailResult !== undefined && (tailResult.prose !== "" || tailResult.events.length > 0)) {
         for (const event of tailResult.events) {
           if (event["kind"] === "run_failed") lastRunFailed = event;
         }
@@ -776,15 +792,18 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         ...(classification.exitCode !== undefined ? { exitCode: classification.exitCode } : {}),
         ...(classification.signal !== undefined ? { signal: classification.signal } : {}),
       };
-      patchRunLedger(options.harnessDir, {
-        runId: endedRunId,
-        endedAt: new Date(clock.now()).toISOString(),
-        ...(classification.exitCode !== undefined ? { exitCode: classification.exitCode } : {}),
-        ...(classification.failureClass !== undefined
-          ? { failureClass: classification.failureClass }
-          : {}),
-        ...(forced ? { forced: true } : {}),
-      });
+      patchLedger(
+        {
+          runId: endedRunId,
+          endedAt: new Date(clock.now()).toISOString(),
+          ...(classification.exitCode !== undefined ? { exitCode: classification.exitCode } : {}),
+          ...(classification.failureClass !== undefined
+            ? { failureClass: classification.failureClass }
+            : {}),
+          ...(forced ? { forced: true } : {}),
+        },
+        `the end of ${endedRunId}`,
+      );
       emit({ type: "exit", runId: endedRunId, classification });
     }
     // Cleanup is gated on the run KIND, not on `currentPlan`: an adopted run
@@ -1019,6 +1038,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         execution,
         at: new Date(clock.now()).toISOString(),
         holder: { pid: process.pid, host: hostname() },
+        ...(options.mayStart !== undefined ? { mayStart: options.mayStart } : {}),
       });
       if (!held.ok) return { refused: held.reason };
       currentRoot = plan.apiRun.runId;
@@ -1160,11 +1180,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     if (currentKind === "daemon") clearRunfile(options.harnessDir);
     if (options.ports !== undefined) options.ports.releaseRun(id);
     if (ledgerOpened) {
-      patchRunLedger(options.harnessDir, {
-        runId: id,
-        endedAt: new Date(clock.now()).toISOString(),
-        failureClass: "interrupted",
-      });
+      patchLedger(
+        {
+          runId: id,
+          endedAt: new Date(clock.now()).toISOString(),
+          failureClass: "interrupted",
+        },
+        `the end of ${id}`,
+      );
     }
     closeRows(id, { state: "failed", failureClass: "spawn" });
     runId = undefined;
@@ -1172,7 +1195,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     controlPort = undefined;
     lastExit = {
       disposition: "crash",
-      title: `could not launch: ${error.message}`,
+      title: `could not launch: ${namedFromInside(options.harnessDir, error.message)}`,
       restartable: false,
       unexpectedClean: false,
     };
@@ -1380,6 +1403,15 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // And once more after the last hook, before anything is activated or spawned.
       const disabledNow = operatorRefusal(options.harnessDir);
       if (disabledNow !== undefined) return refuseDisabled(disabledNow);
+      if (plan.apiRun !== undefined && options.mayStart?.() === false) {
+        setState("stopped");
+        return {
+          ok: false,
+          reason: "plan-failed",
+          stage: "plan",
+          error: new Error(`the run was not started: ${API_START_NOT_ALLOWED}`),
+        };
+      }
 
       // The build check, after every step that may write the bundle and before the run
       // id is minted, for a launch that runs a compiled bundle. An automatic start, and a
@@ -1444,13 +1476,15 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       let ledgerOpened = false;
       try {
         ensureRunDir(options.harnessDir);
+        // A run that could not be written down is not started, and nothing is touched for it.
+        requireRunLedger(options.harnessDir);
         // Home publishes and merges only through the running build's repository bindings:
         // the build writes them again as it boots, and a build without the block leaves none.
         clearWorkspaceBindings(options.harnessDir);
         const logFile = runLogPath(options.harnessDir, id);
         // Touch the log so the pump has a file to stat from the first tick,
         // and so an fd-redirected child appends rather than creates.
-        appendFileSync(logFile, "", { mode: 0o600 });
+        appendRegularFile(logFile, "", { mode: 0o600 });
 
         const stampedRun = await stampRunIds(plan, id, deployment);
         if ("refused" in stampedRun) {
@@ -1845,6 +1879,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
           ...(options.admit !== undefined ? { admit: options.admit } : {}),
         });
         if (refused !== undefined) return { ...refused, kept: true };
+        // So is whether its run can be written down, and what it prints.
+        try {
+          requireRunLedger(options.harnessDir);
+          requireRunLog(options.harnessDir);
+        } catch (err) {
+          const error = toError(err);
+          return { ok: false, reason: "plan-failed", stage: "plan", error, kept: true };
+        }
       }
       await stopRun({}, { record: false });
       return start(gateOptions);
@@ -1953,7 +1995,7 @@ async function teePipe(
   if (stream === undefined) return;
   try {
     for await (const chunk of stream) {
-      appendFileSync(logFile, chunk);
+      appendRegularFile(logFile, chunk);
     }
   } catch {
     // The pipe closed with the child — nothing left to tee.

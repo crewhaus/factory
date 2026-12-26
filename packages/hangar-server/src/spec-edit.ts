@@ -66,7 +66,7 @@
  * the draft kept for them (`specDraft` serves it). Every commit records a
  * version in the harness's registry.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { type Spec, parseSpec, specJsonSchema } from "@crewhaus/spec";
@@ -106,9 +106,11 @@ import {
 } from "@crewhaus/spec-patch/commit";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { specSchemaIdentity } from "@crewhaus/spec/identity";
+import { writeRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
+import { harnessSpec } from "./harness-spec";
 import { HttpError } from "./http";
-import { readTextCapped } from "./jsonl";
+import { readJsonCapped, readTextCapped } from "./jsonl";
 import {
   type M3Context,
   type M3Handler,
@@ -282,20 +284,6 @@ export function setSchemaCheckDeps(deps: SchemaCheckDeps): void {
 const schemaChecks = new Map<string, SchemaCheck>();
 const MAX_SCHEMA_CHECKS = 64;
 
-function harnessPackageVersion(harnessDir: string): string | null {
-  const pkg = resolveContained(
-    harnessDir,
-    join("node_modules", "@crewhaus", "spec", "package.json"),
-  );
-  if (pkg === undefined || !existsSync(pkg)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(pkg, "utf8")) as { version?: unknown };
-    return typeof parsed.version === "string" ? parsed.version : null;
-  } catch {
-    return null;
-  }
-}
-
 function rowsOf(
   issues: ReadonlyArray<{
     path: ReadonlyArray<string | number>;
@@ -403,25 +391,22 @@ export async function checkSpec(
     return managerCheck(yamlText, op, notAdoptedNote(ctx.entry?.id));
   }
   if (unfoldsWithoutEnd(yamlText)) return managerCheck(yamlText, op, null);
-  let resolved: string;
-  try {
-    resolved = Bun.resolveSync("@crewhaus/spec", dir);
-  } catch {
+  const own = harnessSpec(dir);
+  if (own.at === "nowhere") {
     return managerCheck(
       yamlText,
       op,
       "this harness has no installed @crewhaus/spec — checked with this CrewHaus's schema",
     );
   }
-  const entry = resolveContained(dir, resolved);
-  if (entry === undefined) {
+  if (own.at === "outside") {
     return managerCheck(
       yamlText,
       op,
       "this harness resolves @crewhaus/spec outside its own directory — checked with this CrewHaus's schema",
     );
   }
-  const version = harnessPackageVersion(dir);
+  const { entry, version } = own;
   const key = [dir, entry, version ?? "", op, specRev(yamlText)].join("\u0000");
   const cached = schemaChecks.get(key);
   if (cached !== undefined) return cached;
@@ -2648,7 +2633,7 @@ export const specPropose: M3Handler = async (ctx) => {
   const dir = ctx.contain([STATE_DIR, PROPOSAL_SUBDIR, `hangar-${stamp}`]);
   mkdirSync(dir, { recursive: true });
   const target = ctx.contain([STATE_DIR, PROPOSAL_SUBDIR, `hangar-${stamp}`, PROPOSAL_FILE]);
-  writeFileSync(target, proposed, { mode: 0o644 });
+  writeRegularFile(target, proposed, { mode: 0o644 });
   const dryRun = ctx.body["dryRun"] !== false;
   const title = ctx.body["title"];
   return {

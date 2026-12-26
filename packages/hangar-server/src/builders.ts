@@ -42,7 +42,7 @@
  * renders the spec it would write and touches nothing.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   catalog,
@@ -61,12 +61,13 @@ import {
 } from "@crewhaus/eval-grader";
 import { isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
+import { writeRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { currentRequestAccess } from "./access";
 import { barsRefusal, mayMoveBars } from "./bars";
 import { currentCommand } from "./command-context";
 import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { HttpError } from "./http";
-import { readTextCapped } from "./jsonl";
+import { readRegularHead, readTextCapped } from "./jsonl";
 import { type M3Context, type M3Handler, requireTypedConfirm } from "./m3";
 import { maskDiagnostic, maskSpecYaml, maskText } from "./mask";
 import {
@@ -346,6 +347,9 @@ const GRADERS_VERB = "crewhaus graders suggest -o eval/graders.yaml";
  */
 export const CRITERIA_APPLY_VERB = "crewhaus criteria apply <edits-file> --expect <revision>";
 
+/** Said of a graders file that is there and that Home could not read. */
+const GRADERS_UNREAD = `${GRADERS_PATH.join("/")} is there and was not read: it has to be a regular, readable file`;
+
 /**
  * `GET /api/h/:id/builders/graders` — this harness's `eval/graders.yaml`,
  * rendered with the hash a run's `gradersHash` is compared against, so an
@@ -354,9 +358,15 @@ export const CRITERIA_APPLY_VERB = "crewhaus criteria apply <edits-file> --expec
 export const graderCatalog: M3Handler = (ctx) => {
   const path = ctx.contain([...GRADERS_PATH]);
   const present = existsSync(path);
-  const read = present ? readTextCapped(path, MAX_TEXT_BYTES) : { text: "", truncated: false };
+  const found = present ? readRegularHead(path, MAX_TEXT_BYTES) : undefined;
+  const read = found ?? { text: "", truncated: false };
+  const note = !present
+    ? "this harness has no eval/graders.yaml yet"
+    : found === undefined
+      ? GRADERS_UNREAD
+      : null;
   return {
-    ...base(present, present ? null : "this harness has no eval/graders.yaml yet", GRADERS_VERB),
+    ...base(present, note, GRADERS_VERB),
     path: GRADERS_PATH.join("/"),
     graders: present ? scanGraders(read.text) : [],
     /** MASKED, and capped — a VIEW of the file. {@link graderWrite} refuses
@@ -475,7 +485,8 @@ export const graderWrite: M3Handler = (ctx) => {
     );
   }
   const present = existsSync(path);
-  const stored = present ? readTextCapped(path, MAX_TEXT_BYTES) : { text: "", truncated: false };
+  const stored = present ? readRegularHead(path, MAX_TEXT_BYTES) : { text: "", truncated: false };
+  if (stored === undefined) throw new HttpError(409, `${GRADERS_UNREAD}, so it is not replaced`);
   if (stored.truncated) {
     throw new HttpError(
       409,
@@ -566,7 +577,7 @@ export const graderWrite: M3Handler = (ctx) => {
   // In PLACE, not tmp+rename: `mode` applies only when the file is created,
   // so an existing graders.yaml keeps the permissions its author gave it.
   // (A rename would replace the inode and impose this mode.)
-  writeFileSync(path, next, { mode: 0o644 });
+  writeRegularFile(path, next, { mode: 0o644 });
   // Re-read: the answer is what is on disk, not what was sent.
   const onDisk = readTextCapped(path, MAX_TEXT_BYTES).text;
   return {

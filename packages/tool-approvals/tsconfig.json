@@ -28,6 +28,9 @@
     },
     {
       "path": "../tool-registry-manifest"
+    },
+    {
+      "path": "../tool-safety"
     }
   ],
   "include": ["src/**/*"]

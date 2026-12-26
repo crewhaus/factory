@@ -53,7 +53,7 @@ describe("bindEvmTxChains — the three resolvers from the chain blocks", () => 
     bind();
     const out = JSON.parse(await evmSimulate.execute({ walletId: "ops", to: TO, data: "0x" }));
     expect(out).toMatchObject({ success: true, gasUsed: "0x5208", returnData: "0x2a" });
-  });
+  }, 20_000); // the file's first request, which also pays for the client's start
 
   test("a wallet the spec does not declare is refused by name, with the block to write", async () => {
     bind();

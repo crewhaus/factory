@@ -78,7 +78,7 @@ import {
 import { preflightHarness } from "@crewhaus/preflight";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { parse as parseYaml } from "yaml";
-import { envChainLines } from "./env-chain-view";
+import { droppedEnvLine, envChainLines } from "./env-chain-view";
 import type { CliFamily } from "./verbs";
 
 /** What a verb returns: lines for stdout + the process exit code. */
@@ -488,9 +488,9 @@ async function harnessShow(
   // something you should have to open settings.json to discover.
   const hooks = alive ? harnessHookDisclosures(entry.dir) : [];
   // Loader settings the env files name, which a supervised start leaves out: names only.
-  const droppedEnv = alive
-    ? buildSpawnEnv({ harnessRoot: entry.dir, processEnv: process.env }).dropped
-    : [];
+  const { dropped: droppedEnv, loaderFileUnread } = alive
+    ? buildSpawnEnv({ harnessRoot: entry.dir, processEnv: process.env })
+    : { dropped: [], loaderFileUnread: false };
   if (boolFlag(args, "json")) {
     return {
       lines: jsonLines({
@@ -499,6 +499,7 @@ async function harnessShow(
         health: health ?? null,
         envFiles,
         droppedEnv,
+        loaderFileUnread,
         hooks,
       }),
       exitCode: 0,
@@ -509,9 +510,7 @@ async function harnessShow(
   if (health !== undefined) lines.push(...healthLines(health));
   lines.push(...envChainLines(envFiles, "    "));
   if (droppedEnv.length > 0) {
-    lines.push(
-      `    left out of a supervised start (taken only from the manager's own environment): ${droppedEnv.join(", ")}`,
-    );
+    lines.push(`    ${droppedEnvLine(droppedEnv, loaderFileUnread)}`);
   }
   for (const hook of hooks) {
     const last =
@@ -933,13 +932,12 @@ async function harnessPreflight(
   });
   const exitCode: 0 | 1 = report.ok ? 0 : 1;
   if (boolFlag(args, "json")) {
-    return { lines: jsonLines({ ...report, droppedEnv: spawnEnv.dropped }), exitCode };
+    const { dropped: droppedEnv, loaderFileUnread } = spawnEnv;
+    return { lines: jsonLines({ ...report, droppedEnv, loaderFileUnread }), exitCode };
   }
   const lines: string[] = [`preflight ${label} (${dir}):`, ""];
   if (spawnEnv.dropped.length > 0) {
-    lines.push(
-      `ⓘ left out of a supervised start (taken only from the manager's own environment): ${spawnEnv.dropped.join(", ")}`,
-    );
+    lines.push(`ⓘ ${droppedEnvLine(spawnEnv.dropped, spawnEnv.loaderFileUnread)}`);
   }
   for (const item of report.items) {
     const mark = item.level === "blocking" ? "✗" : item.level === "warn" ? "⚠" : "✓";

@@ -34,8 +34,9 @@
  * file); setting `core.worktree` in that repository's config is the way to
  * make such a checkout usable.
  */
-import { type Dirent, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, realpathSync } from "node:fs";
 import * as path from "node:path";
+import { readRegularFile } from "@crewhaus/tool-safety/regular-file";
 
 /** True when `p` (already real) is `root` or below it. */
 export function isInside(root: string, p: string): boolean {
@@ -263,13 +264,8 @@ const MAX_BOOKKEEPING_BYTES = 64 * 1024;
 
 /** A small regular file's text, or undefined (missing, a link, a FIFO, too big). */
 function readSmallRegularFile(abs: string): string | undefined {
-  try {
-    const st = lstatSync(abs);
-    if (!st.isFile() || st.size > MAX_BOOKKEEPING_BYTES) return undefined;
-    return readFileSync(abs, "utf8");
-  } catch {
-    return undefined;
-  }
+  const file = readRegularFile(abs, MAX_BOOKKEEPING_BYTES, { followLinks: false });
+  return file.kind === "read" ? file.text : undefined;
 }
 
 /**

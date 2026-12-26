@@ -8,6 +8,7 @@
     { "path": "../adapter-anthropic" },
     { "path": "../errors" },
     { "path": "../recovery-engine" },
+    { "path": "../run-context" },
     { "path": "../token-budget" },
     { "path": "../tool-schema-sanitizer" }
   ],

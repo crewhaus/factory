@@ -1,18 +1,3 @@
-import { randomBytes } from "node:crypto";
-import {
-  constants,
-  closeSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-  unlinkSync,
-  writeSync,
-} from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 /**
  * `@crewhaus/spec-patch/commit` — the one way a spec file is written.
  *
@@ -21,7 +6,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
  * {@link commitSpec} together with the revision of the text it computed the
  * change from. The helper:
  *
- *   1. reads the spec whole (never past {@link MAX_SPEC_BYTES}) and computes
+ *   1. reads the spec whole (only a regular file, never waiting, never past
+ *      {@link MAX_SPEC_BYTES}) and computes
  *      the change from it — edits through `applySpecEdits` with the
  *      minimal-diff renderer, or text the writer rendered itself — and runs
  *      the writer's own validation, and nothing more;
@@ -48,11 +34,20 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
  * path lies inside the spec's real directory; when one is not, nothing is
  * written there or read from there, and the commit answers `unwritable`.
  */
+import { randomBytes } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { yamlFaultWords } from "@crewhaus/errors";
 import { withFileLock } from "@crewhaus/infra-utils";
 import { specRevision } from "@crewhaus/ir/policy";
 import { type Spec, parseSpec } from "@crewhaus/spec";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
+import {
+  appendRegularFile,
+  openRegularForAppend,
+  readRegularFile,
+  readRegularText,
+} from "@crewhaus/tool-safety/regular-file";
 import { parseDocument } from "yaml";
 import { type SpecDiffEntry, type SpecEdit, applySpecEdits, diffSpecYaml } from "./index";
 import { type SpecEscalation, escalationFor } from "./surfaces";
@@ -233,6 +228,7 @@ export function specFileRev(specPath: string): string {
   if (read.kind === "absent") return "absent";
   if (read.kind === "too-large")
     throw new Error(`${specPath} is larger than ${MAX_SPEC_BYTES} bytes`);
+  if (read.kind === "not-regular") throw new Error(`${specPath} is not a regular file`);
   return specRev(read.text);
 }
 
@@ -372,9 +368,9 @@ export function readSpecDraft(specPath: string, id: string): SpecDraft | undefin
   if (!drafts.ok) return undefined;
   const path = join(drafts.dir, `${id}.json`);
   try {
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.size > MAX_SPEC_BYTES * 2) return undefined;
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const parsed = JSON.parse(
+      readRegularText(path, MAX_SPEC_BYTES * 2, { followLinks: false }),
+    ) as unknown;
     if (typeof parsed !== "object" || parsed === null) return undefined;
     return parsed as SpecDraft;
   } catch {
@@ -436,8 +432,14 @@ export function createSpecFile(path: string, text: string): CreateSpecFileResult
 type WholeRead =
   | { readonly kind: "absent" }
   | { readonly kind: "too-large"; readonly bytes: number }
+  /** Something is there and it is not a file: a directory, a pipe, a socket, a device. */
+  | { readonly kind: "not-regular" }
   | { readonly kind: "present"; readonly text: string; readonly real: string };
 
+/**
+ * The spec's whole text. The file is opened once without waiting, and its kind, its size and
+ * its bytes all come from that descriptor. A filesystem error is thrown as it came.
+ */
 function readWhole(given: string): WholeRead {
   let real: string;
   try {
@@ -453,9 +455,13 @@ function readWhole(given: string): WholeRead {
     }
     throw err;
   }
-  const size = statSync(real).size;
-  if (size > MAX_SPEC_BYTES) return { kind: "too-large", bytes: size };
-  return { kind: "present", text: readFileSync(real, "utf8"), real };
+  const read = readRegularFile(real, MAX_SPEC_BYTES);
+  if (read.kind === "read") return { kind: "present", text: read.text, real };
+  if (read.kind === "unreadable") {
+    if (read.why === "too-large") return { kind: "too-large", bytes: read.size ?? 0 };
+    if (read.why !== "error") return { kind: "not-regular" };
+  }
+  throw read.error;
 }
 
 function revOf(read: WholeRead): string {
@@ -544,17 +550,17 @@ function cleanActor(actor: ActorRef): ActorRef {
     : { kind: actor.kind };
 }
 
-/** Append one line, `0600` when created, never through a link. */
-function appendLine(path: string, line: string): void {
-  const fd = openSync(
-    path,
-    constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
+/** How the list of changes is opened: `0600` when this creates it, never through a link. */
+const COMMITS_OPEN = { mode: 0o600, followLinks: false } as const;
+
+/** Why the list of changes can't be added to, or `undefined`. It is created when it is absent. */
+function whyNotNoted(commits: string): string | undefined {
   try {
-    writeSync(fd, `${line}\n`);
-  } finally {
-    closeSync(fd);
+    closeSync(openRegularForAppend(commits, COMMITS_OPEN));
+    return undefined;
+  } catch (err) {
+    // A page shows it: the file by its name, not by where it is on this computer.
+    return (err as Error).message.replaceAll(commits, () => basename(commits));
   }
 }
 
@@ -722,6 +728,13 @@ function tooLarge(bytes: number): CommitFailure {
   };
 }
 
+/** What is at the spec's path is not a file, so there is no text to change and no draft to keep. */
+const NOT_REGULAR: CommitFailure = Object.freeze({
+  ok: false,
+  code: "unwritable",
+  reason: "the spec is not a regular file; nothing was written",
+});
+
 /**
  * Commit one change to the spec at `target.specPath`, guarded by
  * `opts.expectedRev`. See the module docblock for the order of events.
@@ -739,6 +752,7 @@ export async function commitSpec(
   // lock, from the text the caller's revision should name.
   const first = readWhole(given);
   if (first.kind === "too-large") return tooLarge(first.bytes);
+  if (first.kind === "not-regular") return NOT_REGULAR;
   const firstText = first.kind === "present" ? first.text : undefined;
   let computed: Computed | undefined;
   if (revOf(first) === opts.expectedRev) {
@@ -760,6 +774,7 @@ export async function commitSpec(
       // The comparison and the write happen in this one lock hold.
       const current = readWhole(given);
       if (current.kind === "too-large") return { result: tooLarge(current.bytes) };
+      if (current.kind === "not-regular") return { result: NOT_REGULAR };
       const currentRev = revOf(current);
       if (currentRev !== opts.expectedRev) {
         return { result: conflict(stateDir, change, opts, now, currentRev) };
@@ -786,6 +801,13 @@ export async function commitSpec(
         };
       }
 
+      // Asked before the write: a change that could not be noted is not made.
+      const commits = join(stateDir, "commits.jsonl");
+      const why = whyNotNoted(commits);
+      if (why !== undefined) {
+        const reason = `nothing was written, because the list of changes can't be added to: ${why}`;
+        return { result: { ok: false, code: "unwritable", reason } };
+      }
       const real = current.kind === "present" ? current.real : given;
       const written = writeFileSafe(dirname(real), basename(real), ready.yaml, {
         overwrite: current.kind === "present",
@@ -815,20 +837,18 @@ export async function commitSpec(
       }
       const paths = touchedTopLevel(currentText, ready.yaml);
       const actor = cleanActor(opts.actor);
-      appendLine(
-        join(stateDir, "commits.jsonl"),
-        JSON.stringify({
-          v: 1,
-          at: now.toISOString(),
-          fromRev: currentRev,
-          toRev,
-          writer: opts.writer,
-          actor,
-          paths,
-          ...(registered !== undefined ? { registered } : {}),
-          formatting: ready.formatting,
-        }),
-      );
+      const line = JSON.stringify({
+        v: 1,
+        at: now.toISOString(),
+        fromRev: currentRev,
+        toRev,
+        writer: opts.writer,
+        actor,
+        paths,
+        ...(registered !== undefined ? { registered } : {}),
+        formatting: ready.formatting,
+      });
+      appendRegularFile(commits, `${line}\n`, COMMITS_OPEN);
       let entries: ReadonlyArray<SpecDiffEntry> = [];
       try {
         entries = diffSpecYaml(currentText ?? "", ready.yaml);

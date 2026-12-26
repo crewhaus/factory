@@ -30,10 +30,12 @@ import {
   type EventType,
   HARNESS_ID_RE,
   MACHINES,
+  RUN_SENSITIVITY_FIELDS,
   RUN_START_FIELDS,
   canTransition,
   encodeCursor,
   isId,
+  mintRunId,
   parseRef,
   runSensitivityOf,
 } from "@crewhaus/control-contract";
@@ -46,6 +48,7 @@ import {
   type ResumeCaps,
   type ResumeItem,
   type ResumeSources,
+  type TornEnd,
   appendFleetChanges,
   createOperatorReader,
   decisionsLedger,
@@ -53,6 +56,7 @@ import {
   eventIdOf,
   homeProjectionRel,
   keepFleetSegments,
+  keepNewest,
   positionsAtEnd,
   positionsAtEndChecked,
   projectionRel,
@@ -62,6 +66,7 @@ import {
   runsLedger,
   sourcePathOf,
   takeNudgeMarkers,
+  takeOut,
   writeIndexRecord,
   writeNudgeMarker,
 } from "@crewhaus/control-records";
@@ -142,9 +147,10 @@ export type Projection<S = unknown> = {
   empty(): S;
   /**
    * `eid` is the line's event id, given by the projector's pass (a read folding in memory
-   * passes none): a fold that keeps it keeps it as it is.
+   * passes none): a fold that keeps it keeps it as it is. `now` is the reader's clock, for
+   * a fold that has to tell a time no clock gave.
    */
-  fold(state: S, item: ResumeItem, eid?: string): S;
+  fold(state: S, item: ResumeItem, eid?: string, now?: number): S;
   sources(harnessDir: string): ResumeSources;
   refresh?(state: S, harnessDir: string, now: number): S;
   /**
@@ -198,6 +204,19 @@ export function isRunLedgerId(id: unknown): id is string {
   return typeof id === "string" && (CANONICAL_RUN_ID_RE.test(id) || EXECUTION_RUN_ID_RE.test(id));
 }
 
+/** The runs a run's rows name as where it came from, each once and never the run itself. */
+export type RunLinks = {
+  /** Named as `parent`: the run that started it. */
+  parents?: string[];
+  /** Named as `attemptOf` or `continues`: the run it starts again, or goes on from. */
+  after?: string[];
+  /**
+   * Its lineage is not all known: its rows named more than {@link RUN_LINKS_MAX}, or those
+   * of a run that did named it as `parent`.
+   */
+  over?: true;
+};
+
 /** One run as the runs read model keeps it. */
 export type RunEntry = {
   /** The newest row with a state, the ledger's own fields left out. */
@@ -215,6 +234,14 @@ export type RunEntry = {
   executions?: string[];
   /** This run's rows named more executions than {@link RUN_EXECUTIONS_MAX}. */
   executionsOver?: true;
+  /** The runs any of its rows named as where it came from; absent: none. */
+  links?: RunLinks;
+  /**
+   * A ledger line that could not be read may have been about it, whatever its id's time
+   * says: the first row read of it after such a line was not one a run enters with, or its
+   * id is ahead of the clock it was read by.
+   */
+  unplaced?: true;
 };
 
 /** One supervisor execution as the runs read model keeps it. */
@@ -228,6 +255,13 @@ export type ExecutionEntry = {
    * of a class other than `people` is not vouched for.
    */
   partial?: true;
+  /**
+   * A run naming it is known to the model no more, or not as one naming it, and that run's
+   * class may come from another run: read only where a lineage is.
+   */
+  unlisted?: true;
+  /** The least id of the runs naming it that {@link RunsState.goneExecutions} let go of. */
+  letGoFrom?: string;
 };
 
 /** What the model remembers of a run it pushed out: its mark. */
@@ -244,6 +278,14 @@ export type GoneExecutions = {
   executions: string[];
   /** Its rows named more than it kept. */
   over?: true;
+};
+
+/** What the model remembers of a run it pushed out: where it came from. */
+export type GoneLinks = RunLinks & {
+  /** The session its rows named. */
+  session?: string;
+  /** {@link RunEntry.unplaced}, as it was when it was pushed out. */
+  unplaced?: true;
 };
 
 export type RunsState = {
@@ -290,13 +332,52 @@ export type RunsState = {
    * vouches only for a `people` mark it holds. Never written by this fold.
    */
   truncated?: true;
+  /** Some row carries a mark: a class may then come from another run ({@link runLineageOf}). */
+  marksSeen?: true;
+  /**
+   * For each canonical run the model does not hold whose lineage it knows something of (the
+   * runs its rows named, or that some are not known): that, oldest first, at most
+   * {@link RUN_MODEL_MAX} runs.
+   */
+  goneLinks?: Record<string, GoneLinks>;
+  /** The greatest run id {@link RunsState.goneLinks} let go of. */
+  goneLinksMax?: string;
+  /**
+   * A run {@link RunsState.goneExecutions} let go of may take its class from another run,
+   * and named an execution the model holds no entry for.
+   */
+  executionsUnlisted?: true;
+  /** The greatest canonical id a row was written under, of those no clock is behind. */
+  latestRun?: string;
+  /** A line of the ledger could not be read, and no readable row came after it yet. */
+  gapOpen?: true;
+  /**
+   * A line of the ledger could not be read: it may have been about any run minted up to
+   * here, the time part of a run id, and about each {@link RunEntry.unplaced} one. Whether
+   * that withholds is a read's to say ({@link runLineageOf}).
+   */
+  gapThrough?: string;
 };
+
+/**
+ * How much later than a row's own time a run may have been minted whose line lies before
+ * that row: a writer may stamp its row, then wait for the ledger's lock (two seconds at
+ * most) and fold the ledger before it writes, and a sweep stamps its rows with the time it
+ * began.
+ */
+export const RUN_GAP_SKEW_MS = 30_000;
+
+/** How far ahead of the reader's clock another writer's may be. A later time is no time. */
+export const RUN_CLOCK_AHEAD_MS = 5 * 60_000;
 
 /** At most this many executions are kept per run. */
 export const RUN_EXECUTIONS_MAX = 16;
 
 /** At most this many `people`-marked runs are kept per execution. */
 export const EXECUTION_PEOPLE_MAX = 64;
+
+/** At most this many runs are kept per run as where it came from. */
+export const RUN_LINKS_MAX = 16;
 
 /** A map entry set in place, as an own property, keeping its place when it is held. */
 function setOwn<T>(map: Record<string, T>, id: string, value: T): void {
@@ -317,17 +398,7 @@ function capped<T>(
   id: string,
   value: T,
 ): { readonly id: string; readonly value: T } | undefined {
-  let dropped: { id: string; value: T } | undefined;
-  if (!Object.hasOwn(map, id)) {
-    const keys = Object.keys(map);
-    if (keys.length >= RUN_MODEL_MAX) {
-      const oldest = keys[0] as string;
-      dropped = { id: oldest, value: map[oldest] as T };
-      delete map[oldest];
-    }
-  }
-  setOwn(map, id, value);
-  return dropped;
+  return keepNewest(map, id, value, RUN_MODEL_MAX);
 }
 
 /** A mark's class, sticky: the more sensitive of what was kept and what the row marks. */
@@ -346,9 +417,112 @@ function moreMarked(a: RunEntry["marked"], b: RunEntry["marked"]): RunEntry["mar
   return undefined;
 }
 
-/** The greater of two canonical run ids. */
+/** The greater of two canonical run ids, or of two of their time parts. */
 function laterId(held: string | undefined, id: string): string {
   return held === undefined || id > held ? id : held;
+}
+
+const RUN_TIME_LENGTH = "run_".length + 10;
+
+/** The time part of a canonical run id: ids sort by it, a millisecond apart at least. */
+function runTimeOf(id: string): string {
+  return id.slice(0, RUN_TIME_LENGTH);
+}
+
+/** The time part of a run id minted at `ms`; `undefined` when it is no time an id can hold. */
+function runTimeAt(ms: number): string | undefined {
+  if (!(ms >= 0 && ms < 2 ** 48)) return undefined;
+  return runTimeOf(mintRunId({ now: ms, random: () => undefined }));
+}
+
+/** Whether a canonical run id was minted later than any clock can be; never with no clock. */
+function aheadOfClock(id: string, now: number | undefined): boolean {
+  if (now === undefined) return false;
+  const latest = runTimeAt(now + RUN_CLOCK_AHEAD_MS);
+  return latest !== undefined && runTimeOf(id) > latest;
+}
+
+/** The fields of a row that name where its run came from, and the list each is kept in. */
+const LINK_FIELDS = [
+  ["parent", "parents"],
+  ["attemptOf", "after"],
+  ["continues", "after"],
+] as const;
+
+/** A run's links with what one of its rows names: the ones held when it names no other. */
+function linksWith<T extends RunLinks>(
+  held: T | undefined,
+  id: string,
+  record: Readonly<Record<string, unknown>>,
+  /** Takes each `parent` that is not kept. */
+  dropped: string[],
+): T | undefined {
+  if (!CANONICAL_RUN_ID_RE.test(id)) return held;
+  let out: RunLinks | undefined = held;
+  for (const [field, list] of LINK_FIELDS) {
+    const named = record[field];
+    if (typeof named !== "string" || !CANONICAL_RUN_ID_RE.test(named) || named === id) continue;
+    const kept = out?.[list] ?? [];
+    if (kept.includes(named)) continue;
+    const count = (out?.parents?.length ?? 0) + (out?.after?.length ?? 0);
+    if (count < RUN_LINKS_MAX) out = { ...out, [list]: [...kept, named] };
+    else {
+      if (out?.over !== true) out = { ...out, over: true };
+      if (list === "parents") dropped.push(named);
+    }
+  }
+  return out as T | undefined;
+}
+
+/** A run some run names as `parent` past the most kept: its lineage is not all known. */
+function missesChild(state: RunsState, parent: string): void {
+  const kept = ownOf(state.runs, parent);
+  if (kept !== undefined) {
+    if (kept.links?.over === true) return;
+    setOwn(state.runs, parent, { ...kept, links: { ...kept.links, over: true } });
+    return;
+  }
+  const gone = state.goneLinks === undefined ? undefined : ownOf(state.goneLinks, parent);
+  if (gone?.over !== true) rememberLinks(state, parent, { ...gone, over: true });
+}
+
+/** A pushed-out run's links, remembered. */
+function rememberLinks(state: RunsState, id: string, gone: GoneLinks): void {
+  const map = ownMap(state.goneLinks);
+  state.goneLinks = map;
+  const dropped = capped(map, id, gone);
+  if (dropped === undefined) return;
+  // The run it names as `parent` has lost the link to it too.
+  for (const each of [dropped.id, ...(dropped.value.parents ?? [])]) {
+    state.goneLinksMax = laterId(state.goneLinksMax, each);
+  }
+}
+
+/**
+ * Whether {@link RunsState.goneLinks} may have let go of a link of `id`'s: its own, or the
+ * one a run it started named it by.
+ */
+function goneLinksLost(state: RunsState, id: string): boolean {
+  return (
+    state.goneLinksMax !== undefined && CANONICAL_RUN_ID_RE.test(id) && id <= state.goneLinksMax
+  );
+}
+
+/** Set on the entry of an execution, held or remembered, what `more` says; `false`: no entry. */
+function noteExecution(
+  state: RunsState,
+  execution: string,
+  more: (entry: ExecutionEntry) => ExecutionEntry,
+): boolean {
+  for (const name of ["executions", "executionsGone"] as const) {
+    const held = state[name];
+    const entry = held === undefined ? undefined : ownOf(held, execution);
+    if (held === undefined || entry === undefined) continue;
+    // One of an earlier shape is not vouched for as it is.
+    if (typeof entry !== "string") setOwn(held, execution, more(entry));
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -379,15 +553,38 @@ function rememberExecutions(state: RunsState, id: string, gone: GoneExecutions):
   const map = ownMap(state.goneExecutions);
   state.goneExecutions = map;
   const dropped = capped(map, id, gone);
-  if (dropped !== undefined) {
-    state.goneExecutionsMax = laterId(state.goneExecutionsMax, dropped.id);
+  if (dropped === undefined) return;
+  const run = dropped.id;
+  state.goneExecutionsMax = laterId(state.goneExecutionsMax, run);
+  // Its class may come from another run: from one it names, or, when it moved between
+  // executions, from one it started under another of them.
+  const { executions, over } = dropped.value;
+  const linked =
+    over === true ||
+    executions.length > 1 ||
+    goneLinksLost(state, run) ||
+    (state.goneLinks !== undefined && ownOf(state.goneLinks, run) !== undefined);
+  for (const execution of executions) {
+    const known = noteExecution(state, execution, (entry) => ({
+      ...entry,
+      ...(linked ? { unlisted: true as const } : {}),
+      letGoFrom: entry.letGoFrom !== undefined && entry.letGoFrom < run ? entry.letGoFrom : run,
+    }));
+    if (!known && linked) state.executionsUnlisted = true;
   }
 }
 
 /** A run pushed out of `runs`: what it marks, and what it named, is remembered. */
 function letGoRun(state: RunsState, id: string, entry: RunEntry): void {
+  const session = entry.start?.["session"];
+  if (entry.links !== undefined || entry.unplaced === true) {
+    rememberLinks(state, id, {
+      ...entry.links,
+      ...(entry.unplaced === true ? { unplaced: true as const } : {}),
+      ...(typeof session === "string" ? { session } : {}),
+    });
+  }
   if (entry.marked !== undefined || entry.partial === true) {
-    const session = entry.start?.["session"];
     rememberMark(state, id, {
       ...(entry.marked !== undefined ? { marked: entry.marked } : {}),
       ...(entry.partial === true ? { lost: true as const } : {}),
@@ -406,19 +603,37 @@ function letGoRun(state: RunsState, id: string, entry: RunEntry): void {
 function takeBack(
   state: RunsState,
   id: string,
-): Pick<RunEntry, "marked" | "partial" | "executions" | "executionsOver"> {
+): Pick<
+  RunEntry,
+  "marked" | "partial" | "executions" | "executionsOver" | "links" | "unplaced" | "start"
+> {
+  let links: RunLinks | undefined;
+  let unplaced: true | undefined;
+  let session: string | undefined;
+  if (state.goneLinks !== undefined) {
+    state.goneLinks = ownMap(state.goneLinks);
+    const held = ownOf(state.goneLinks, id);
+    if (held !== undefined) {
+      const { session: named, unplaced: flagged, ...rest } = held;
+      if (Object.keys(rest).length > 0) links = rest;
+      unplaced = flagged;
+      session = named;
+      delete state.goneLinks[id];
+    }
+  }
   let gone: GoneRun | undefined;
   if (state.goneMarks !== undefined) {
     state.goneMarks = ownMap(state.goneMarks);
     gone = ownOf(state.goneMarks, id);
-    if (gone !== undefined) delete state.goneMarks[id];
+    if (gone !== undefined) takeOut(state.goneMarks, id);
   }
   const partial = gone !== undefined ? gone.lost === true : goneMarkLost(state, id);
+  session ??= gone?.session;
   let named: GoneExecutions | undefined;
   if (state.goneExecutions !== undefined) {
     state.goneExecutions = ownMap(state.goneExecutions);
     named = ownOf(state.goneExecutions, id);
-    if (named !== undefined) delete state.goneExecutions[id];
+    if (named !== undefined) takeOut(state.goneExecutions, id);
   }
   const over =
     named !== undefined
@@ -433,6 +648,9 @@ function takeBack(
       ? { executions: [...named.executions] }
       : {}),
     ...(over ? { executionsOver: true as const } : {}),
+    ...(links !== undefined ? { links } : {}),
+    ...(unplaced === true ? { unplaced } : {}),
+    ...(session !== undefined ? { start: { session } } : {}),
   };
 }
 
@@ -471,10 +689,20 @@ function executionsOf(state: RunsState): Record<string, ExecutionEntry | string>
   return state.executions;
 }
 
-/** An execution pushed out of `executions`: one with a mark, or unvouched, is remembered. */
+/**
+ * An execution pushed out of `executions`: one with a mark, one that is unvouched, or one
+ * whose runs are not all known, is remembered.
+ */
 function letGoExecution(state: RunsState, id: string, held: ExecutionEntry | string): void {
   const entry: ExecutionEntry = typeof held === "string" ? { partial: true } : held;
-  if (entry.marked === undefined && entry.partial !== true) return;
+  if (
+    entry.marked === undefined &&
+    entry.partial !== true &&
+    entry.unlisted !== true &&
+    entry.letGoFrom === undefined
+  ) {
+    return;
+  }
   const map = ownMap(state.executionsGone);
   state.executionsGone = map;
   if (capped(map, id, entry) !== undefined) state.executionsGoneOver = true;
@@ -496,7 +724,7 @@ function raiseExecution(
     if (state.executionsGone !== undefined) {
       state.executionsGone = ownMap(state.executionsGone);
       gone = ownOf(state.executionsGone, execution);
-      if (gone !== undefined) delete state.executionsGone[execution];
+      if (gone !== undefined) takeOut(state.executionsGone, execution);
     }
     kept = gone ?? (state.executionsGoneOver === true ? { partial: true } : {});
   } else kept = typeof held === "string" ? { partial: true } : held;
@@ -511,6 +739,8 @@ function raiseExecution(
     ...(raised !== undefined ? { marked: raised } : {}),
     ...(people !== undefined ? { people } : {}),
     ...(partial ? { partial: true as const } : {}),
+    ...(kept.unlisted === true ? { unlisted: true as const } : {}),
+    ...(kept.letGoFrom !== undefined ? { letGoFrom: kept.letGoFrom } : {}),
   };
   if (held !== undefined) {
     setOwn(map, execution, next);
@@ -521,16 +751,108 @@ function raiseExecution(
 }
 
 /**
+ * What a readable row says of the ledger as a whole: that it holds a mark, the greatest id
+ * so far, and, for the first one after a line that could not be read, which runs that line
+ * may have been about: every one minted up to this row's time, {@link RUN_GAP_SKEW_MS} past
+ * it, its id and every id before it. A row with no time, or one ahead of every clock,
+ * leaves that open: its own run may be an old one.
+ */
+function noteRow(
+  state: RunsState,
+  id: string,
+  record: Readonly<Record<string, unknown>>,
+  now: number | undefined,
+): void {
+  if (CANONICAL_RUN_ID_RE.test(id) && !aheadOfClock(id, now)) {
+    state.latestRun = laterId(state.latestRun, id);
+  }
+  if (runSensitivityOf([record]) !== "internal") state.marksSeen = true;
+  if (state.gapOpen !== true) return;
+  const at = typeof record["at"] === "string" ? Date.parse(record["at"]) : Number.NaN;
+  if (now !== undefined && at > now + RUN_CLOCK_AHEAD_MS) return;
+  const through = runTimeAt(at) === undefined ? undefined : runTimeAt(at + RUN_GAP_SKEW_MS);
+  if (through === undefined) return;
+  Reflect.deleteProperty(state, "gapOpen");
+  state.gapThrough = laterId(state.gapThrough, through);
+  if (state.latestRun !== undefined) {
+    state.gapThrough = laterId(state.gapThrough, runTimeOf(state.latestRun));
+  }
+}
+
+/**
+ * Whether a row is one a run enters its ledger with: `queued`, or the `running` row of a
+ * loop, which names its session. A job's root enters `queued`, and its `running` row names
+ * none.
+ */
+function entersWith(record: Readonly<Record<string, unknown>>): boolean {
+  const state = record["state"];
+  return state === "queued" || (state === "running" && typeof record["session"] === "string");
+}
+
+/**
+ * Whether a run met now, for the first time, is {@link RunEntry.unplaced}: a line before
+ * this row could not be read, and may have been the one the run entered with.
+ */
+function metUnplaced(
+  state: RunsState,
+  id: string,
+  record: Readonly<Record<string, unknown>>,
+  now: number | undefined,
+): boolean {
+  if (!CANONICAL_RUN_ID_RE.test(id)) return false;
+  if (aheadOfClock(id, now)) return true;
+  return (state.gapOpen === true || state.gapThrough !== undefined) && !entersWith(record);
+}
+
+/** The fields of a run row, beside its marks, that say whose class it shares. */
+const LINEAGE_FIELDS = ["mark", "parent", "attemptOf", "continues", "execution"] as const;
+
+/**
+ * Whether a line of the run ledger reads as a record but says something of a run's marks or
+ * lineage without naming the run: for a reader of marks it is a line that could not be read.
+ *
+ * First consumers: the runs fold, and the two reads of a run's newest rows
+ * ({@link planRerun}'s, and hangar-server's run lookup).
+ */
+export function namesNoRun(record: Readonly<Record<string, unknown>>): boolean {
+  if (isRunLedgerId(record["id"])) return false;
+  return (
+    Object.keys(RUN_SENSITIVITY_FIELDS).some((field) => record[field] !== undefined) ||
+    LINEAGE_FIELDS.some((field) => record[field] !== undefined)
+  );
+}
+
+/**
+ * Whether an item says a line was read past unread. A file or folder that cannot be opened
+ * keeps its place, and is read again later.
+ */
+function skipsLine(item: ResumeItem): boolean {
+  return (
+    item.kind === "gap" &&
+    item.reason === "unreadable" &&
+    item.from.seg === item.to.seg &&
+    item.from.off < item.to.off
+  );
+}
+
+/**
  * `runs`: per run, its newest stateful row (as `runs.get` serves it), the fields its start
- * set, and the sensitivity its rows mark it with; per supervisor execution, the most
- * sensitive mark of every canonical run naming it. A stateless mark row moves no run. A
- * retry's link (`attemptOf`), written on its queued row only, is carried onto every later
- * row of that run.
+ * set, the sensitivity its rows mark it with, and the runs any of them names as where it
+ * came from; per supervisor execution, the most sensitive mark of every canonical run
+ * naming it. A stateless mark row moves no run. A retry's link (`attemptOf`), written on
+ * its queued row only, is carried onto every later row of that run. What a class owes to
+ * another run is no part of the fold: a read follows the links ({@link runLineageOf}).
+ *
+ * A line that cannot be read is recorded: which runs it may have been about, by their ids'
+ * time and by their place, since a clock may be set back between two rows. So is one that
+ * reads but names no run ({@link namesNoRun}). Whether that withholds anything is the read's
+ * to say.
  *
  * Past {@link RUN_MODEL_MAX} runs the oldest-seen one is pushed out. The model remembers
  * the mark of each run it pushed out that carries one, every mark row written for a run it
- * does not hold, and the executions each pushed-out run named, so a run seen again, and an
- * execution a later mark raises, keep their marks. Each memory holds
+ * does not hold, and the executions and the runs each pushed-out run named, so a run seen
+ * again, a run that came from it, and an execution a later mark raises, keep their marks.
+ * Each memory holds
  * {@link RUN_MODEL_MAX} ids; what one lets go of is unvouched from then on. The run ledger
  * keeps every segment, so pushing an entry out is the only way the model loses a run's rows.
  */
@@ -538,10 +860,17 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
   name: "runs",
   empty: () => ({ runs: idMap(), executions: idMap() }),
   sources: (dir) => ({ runs: runsLedger(dir) }),
-  fold(state, item) {
-    if (item.kind !== "line") return state;
+  fold(state, item, _eid, now) {
+    if (item.kind !== "line") {
+      if (skipsLine(item)) state.gapOpen = true;
+      return state;
+    }
     const id = item.record["id"];
-    if (!isRunLedgerId(id)) return state;
+    if (!isRunLedgerId(id)) {
+      if (namesNoRun(item.record)) state.gapOpen = true;
+      return state;
+    }
+    noteRow(state, id, item.record, now);
     if (!(Object.getPrototypeOf(state.runs) === null)) state.runs = idMap(state.runs);
     const named = item.record["execution"];
     const execution =
@@ -549,30 +878,51 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
         ? named
         : undefined;
     const kept = ownOf(state.runs, id);
+    const dropped: string[] = [];
     let entry: RunEntry;
     let before: RunEntry["marked"];
     if (typeof item.record["state"] !== "string") {
       // A mark row: it changes the run's sensitivity, never its row.
       if (kept === undefined) {
+        const held = state.goneLinks === undefined ? undefined : ownOf(state.goneLinks, id);
+        const known = held !== undefined || ownOf(state.goneMarks ?? {}, id) !== undefined;
         markGone(state, id, item.record);
+        let links = linksWith(held, id, item.record, dropped);
+        if (!known && metUnplaced(state, id, item.record, now)) {
+          links = { ...links, unplaced: true };
+        }
+        if (links !== undefined && links !== held) rememberLinks(state, id, links);
+        for (const parent of dropped) missesChild(state, parent);
         return state;
       }
       before = kept.marked;
       entry = kept;
       const marked = stickyMark(kept.marked, item.record);
-      if (marked !== kept.marked) {
-        entry = { ...kept, ...(marked !== undefined ? { marked } : {}) };
+      const links = linksWith(kept.links, id, item.record, dropped);
+      if (marked !== kept.marked || links !== kept.links) {
+        entry = {
+          ...kept,
+          ...(marked !== undefined ? { marked } : {}),
+          ...(links !== undefined ? { links } : {}),
+        };
         setOwn(state.runs, id, entry);
       }
     } else {
+      const known =
+        kept !== undefined ||
+        ownOf(state.goneLinks ?? {}, id) !== undefined ||
+        ownOf(state.goneMarks ?? {}, id) !== undefined;
       const back = kept === undefined ? takeBack(state, id) : kept;
+      const unplaced =
+        back.unplaced === true || (!known && metUnplaced(state, id, item.record, now));
       before = back.marked;
       const marked = stickyMark(back.marked, item.record);
-      const start: Record<string, unknown> = { ...(kept?.start ?? {}) };
+      const start: Record<string, unknown> = { ...(back.start ?? {}) };
       for (const field of RUN_START_FIELDS) {
         if (item.record[field] !== undefined) start[field] = item.record[field];
       }
       const row = servedRunRow(item.record);
+      const links = linksWith(back.links, id, item.record, dropped);
       const link = kept?.row["attemptOf"];
       if (typeof link === "string" && row["attemptOf"] === undefined) row["attemptOf"] = link;
       entry = {
@@ -582,13 +932,16 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
         ...(back.partial === true ? { partial: true as const } : {}),
         ...(back.executions !== undefined ? { executions: back.executions } : {}),
         ...(back.executionsOver === true ? { executionsOver: true as const } : {}),
+        ...(links !== undefined ? { links } : {}),
+        ...(unplaced ? { unplaced: true as const } : {}),
       };
       if (kept !== undefined) setOwn(state.runs, id, entry);
       else {
-        const dropped = capped(state.runs, id, entry);
-        if (dropped !== undefined) letGoRun(state, dropped.id, dropped.value);
+        const pushed = capped(state.runs, id, entry);
+        if (pushed !== undefined) letGoRun(state, pushed.id, pushed.value);
       }
     }
+    for (const parent of dropped) missesChild(state, parent);
     // A mark that rose on a run whose executions are not all known may be missing from one.
     if (entry.marked !== before && entry.executionsOver === true) state.executionMarksLost = true;
     if (execution !== undefined && !(entry.executions ?? []).includes(execution)) {
@@ -610,6 +963,10 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
         raiseExecution(state, each, id, entry.marked, entry.partial === true);
       }
     }
+    // One it names past the most kept is not listed as an execution of this run's.
+    if (execution !== undefined && !(entry.executions ?? []).includes(execution)) {
+      noteExecution(state, execution, (held) => ({ ...held, unlisted: true }));
+    }
     return state;
   },
 };
@@ -630,95 +987,493 @@ function executionEntryOf(
   return state.executionsGone === undefined ? undefined : ownOf(state.executionsGone, execution);
 }
 
+/** What a reader of the runs read model knows beside it. */
+export type RunMarksOptions = {
+  /**
+   * Whether the harness holds people records (control-records `holdsPeopleRecords`). A line
+   * of the run ledger that could not be read withholds runs only then, or when the harness
+   * holds a marked run. Left out: it holds them.
+   */
+  readonly peopleHeld?: boolean;
+};
+
+/** What one read of the runs model says of each run and execution, its lineage followed. */
+export type RunLineage = {
+  /** The class it reads as; `undefined` when the model cannot vouch for it. */
+  classOf(id: string): EventSensitivity | undefined;
+  /**
+   * The runs marked `people` themselves that it owes its class to, the ones a reader must be
+   * released for: `[]` when none is, `undefined` when the model cannot list them all.
+   */
+  peopleOf(id: string): readonly string[] | undefined;
+  /**
+   * Whether a caller may read what a run or an execution that reads `people` wrote: they are
+   * released (`released`, asked once per run) for every run {@link RunLineage.peopleOf}
+   * lists. A list that is not whole, or that is empty, releases no one. However many runs
+   * and executions are asked about, each run of the model is visited once.
+   */
+  releasedTo(released: (run: string) => boolean): (id: string) => boolean;
+};
+
+/** What decides a class: the marks found, and whether the model vouches for the rest. */
+type MarkFacts = {
+  readonly people: boolean;
+  readonly restricted: boolean;
+  readonly vouched: boolean;
+};
+
+const factsFrom = (marked: RunEntry["marked"], vouched: boolean): MarkFacts => ({
+  people: marked === "people",
+  restricted: marked === "restricted",
+  vouched,
+});
+
+/** The class facts decide: what is found `people` is, whatever else is not vouched for. */
+function classFrom(facts: MarkFacts): EventSensitivity | undefined {
+  if (facts.people) return "people";
+  if (!facts.vouched) return undefined;
+  return facts.restricted ? "restricted" : "internal";
+}
+
+/** A run's facts from its own rows alone, held or remembered. */
+function ownRunFacts(state: RunsState, vouches: boolean, id: string): MarkFacts {
+  const kept = state.runs === undefined ? undefined : ownOf(state.runs, id);
+  if (kept !== undefined) return factsFrom(kept.marked, vouches && kept.partial !== true);
+  const gone = state.goneMarks === undefined ? undefined : ownOf(state.goneMarks, id);
+  if (gone !== undefined) return factsFrom(gone.marked, vouches && gone.lost !== true);
+  return factsFrom(undefined, vouches && !goneMarkLost(state, id));
+}
+
+/** The links a run's rows named, held or remembered. */
+function linksOf(state: RunsState, id: string): RunLinks | undefined {
+  const kept = state.runs === undefined ? undefined : ownOf(state.runs, id);
+  if (kept !== undefined) return kept.links;
+  return state.goneLinks === undefined ? undefined : ownOf(state.goneLinks, id);
+}
+
 /**
- * What a runs read model can say of a run's sensitivity marks: the class its rows mark it
- * with, or `undefined` when the model cannot vouch for every one of its rows. A model that
- * stopped at its caps vouches only for a `people` mark it holds. Otherwise it vouches for
- * every run it holds, and for every run it pushed out past {@link RUN_MODEL_MAX} by the
- * mark it remembers; it cannot for a run whose mark it let go of (its memory is
- * {@link RUN_MODEL_MAX} marked runs). A run it never held has no row, and so no mark. A
- * supervisor execution reads as the most sensitive mark of every canonical run whose rows
- * name it, and `undefined` when one of those may have lost a mark. Callers treat
- * `undefined` as `people`: what cannot be read is never released.
+ * Whether no readable row comes after a line that could not be read: one the fold read past,
+ * or one the ledger ends in, which no later append has closed yet.
+ */
+function gapIsOpen(read: ModelRead<RunsState>): boolean {
+  return read.state.gapOpen === true || read.torn === true;
+}
+
+/** Whether a line that could not be read may have been about this run. */
+function gapCovers(read: ModelRead<RunsState>, id: string): boolean {
+  if (gapIsOpen(read)) return true;
+  const { state } = read;
+  if (state.gapThrough === undefined) return false;
+  if (!CANONICAL_RUN_ID_RE.test(id) || runTimeOf(id) <= state.gapThrough) return true;
+  const held = ownOf(state.runs ?? {}, id) ?? ownOf(state.goneLinks ?? {}, id);
+  return held?.unplaced === true;
+}
+
+/** Whether a line that could not be read withholds anything on this harness. */
+function gapWithholds(read: ModelRead<RunsState>, options: RunMarksOptions): boolean {
+  if (!gapIsOpen(read) && read.state.gapThrough === undefined) return false;
+  return options.peopleHeld !== false || read.state.marksSeen === true;
+}
+
+/** Every link the model knows, from the run it names to the runs whose rows name it. */
+type LinksIn = {
+  /** By a run named as `parent`: the runs it started. */
+  readonly started: ReadonlyMap<string, readonly string[]>;
+  /** By a run named as `attemptOf` or `continues`: the runs that came after it. */
+  readonly followed: ReadonlyMap<string, readonly string[]>;
+};
+
+function linksIn(state: RunsState): LinksIn {
+  const started = new Map<string, string[]>();
+  const followed = new Map<string, string[]>();
+  const add = (map: Map<string, string[]>, named: string, by: string): void => {
+    const held = map.get(named);
+    if (held === undefined) map.set(named, [by]);
+    else held.push(by);
+  };
+  const read = (id: string, links: RunLinks | undefined): void => {
+    for (const parent of links?.parents ?? []) add(started, parent, id);
+    for (const source of links?.after ?? []) add(followed, source, id);
+  };
+  for (const [id, entry] of Object.entries(state.runs ?? {})) read(id, entry.links);
+  for (const [id, links] of Object.entries(state.goneLinks ?? {})) read(id, links);
+  return { started, followed };
+}
+
+/** Every run reached from `from` by `next`, `from` included, each `goes` one visited once. */
+function reachedFrom(
+  from: Iterable<string>,
+  next: (id: string) => Iterable<readonly string[] | undefined>,
+  goes: (id: string) => boolean = () => true,
+): Set<string> {
+  const seen = new Set<string>(from);
+  const left = [...seen];
+  for (let id = left.pop(); id !== undefined; id = left.pop()) {
+    for (const list of next(id)) {
+      for (const each of list ?? []) {
+        if (seen.has(each) || !goes(each)) continue;
+        seen.add(each);
+        left.push(each);
+      }
+    }
+  }
+  return seen;
+}
+
+/**
+ * The one rule of what a run's people mark reaches, for one read of the runs model.
  *
- * First consumers: hangar-server's run reads and its run, harness and Home streams.
+ * **A run's lineage** is the run itself and everything reached from it, over any number of
+ * steps: each run its rows name as `parent`, `attemptOf` or `continues`, and each run whose
+ * rows name it as `parent`. So a job's root and its loop, which is a run of its own, share a
+ * class; a run started again, or continued, takes the class of the one before it, also when
+ * the mark is written later; and a run never takes one from a run that came after it.
+ *
+ * **A run's class** is `people` when a run of its lineage is marked so itself; else
+ * `undefined` when the model cannot vouch for one of them; else `restricted` when one is
+ * marked so; else `internal`. The model vouches for a run it holds, and for one it pushed
+ * out past {@link RUN_MODEL_MAX} by what it remembers. It does not for a run whose mark or
+ * links it let go of, for one that names more than {@link RUN_LINKS_MAX} or that such a run
+ * names as `parent`, for one a line it could not read may have been about
+ * ({@link RunMarksOptions.peopleHeld}; any run, while the ledger ends in such a line), or,
+ * when it stopped at its caps, for any. A run it never held has no row, and so no mark.
+ *
+ * **A supervisor execution** reads as the most sensitive class of every canonical run whose
+ * rows name it, and `undefined` when one of those is not known or not vouched for.
+ *
+ * **Release** goes by `peopleOf`: a caller released for every run it lists may read what the
+ * run or execution wrote (`releasedTo`). The list is `undefined` when the model cannot
+ * vouch for the whole lineage: the record it misses may name a person the caller is not
+ * released for, so that is withheld from every caller.
+ *
+ * Callers treat `undefined` as `people`: what cannot be read is never released. On a harness
+ * with no marked run and no such unread line, links count for nothing and none is followed.
+ * The links are read once, on the first question, and each run and execution is decided once.
+ *
+ * First consumers: hangar-server's run reads, its run, harness and Home streams and its
+ * people checks, and {@link inheritedMarksOf}.
+ */
+export function runLineageOf(
+  read: ModelRead<RunsState> | undefined,
+  options: RunMarksOptions = {},
+): RunLineage {
+  if (read === undefined) {
+    return {
+      classOf: () => undefined,
+      peopleOf: () => undefined,
+      releasedTo: () => () => false,
+    };
+  }
+  const { state } = read;
+  const vouches = modelVouches(read);
+  const gap = gapWithholds(read, options);
+  const follows = state.marksSeen === true || gap;
+
+  const ownFacts = (id: string): MarkFacts => {
+    const own = ownRunFacts(state, vouches, id);
+    if (!follows || !own.vouched) return own;
+    const lost =
+      linksOf(state, id)?.over === true || goneLinksLost(state, id) || (gap && gapCovers(read, id));
+    return lost ? { ...own, vouched: false } : own;
+  };
+
+  let named: LinksIn | undefined;
+  const linksTo = (): LinksIn => {
+    named ??= linksIn(state);
+    return named;
+  };
+  /** The runs a run's class is read from, one step away. */
+  const cameFrom = (id: string) => {
+    const links = linksOf(state, id);
+    return [links?.parents, links?.after, linksTo().started.get(id)];
+  };
+  /** The runs a run's class reaches, one step away: the same steps, turned round. */
+  const reaches = (id: string) => [
+    linksOf(state, id)?.parents,
+    linksTo().started.get(id),
+    linksTo().followed.get(id),
+  ];
+
+  type Spread = Record<"people" | "restricted" | "unvouched", ReadonlySet<string>>;
+  let spread: Spread | undefined;
+  const spreadOf = (): Spread => {
+    if (spread !== undefined) return spread;
+    const { started, followed } = linksTo();
+    // Every run with a link, in or out: another's class is its own.
+    const linked = new Set<string>([...started.keys(), ...followed.keys()]);
+    for (const lists of [...started.values(), ...followed.values()]) {
+      for (const id of lists) linked.add(id);
+    }
+    const from = { people: [] as string[], restricted: [] as string[], unvouched: [] as string[] };
+    for (const id of linked) {
+      const own = ownFacts(id);
+      if (own.people) from.people.push(id);
+      if (own.restricted) from.restricted.push(id);
+      if (!own.vouched) from.unvouched.push(id);
+    }
+    spread = {
+      people: reachedFrom(from.people, reaches),
+      restricted: reachedFrom(from.restricted, reaches),
+      unvouched: reachedFrom(from.unvouched, reaches),
+    };
+    return spread;
+  };
+
+  const runFacts = (id: string): MarkFacts => {
+    const own = ownFacts(id);
+    if (!follows) return own;
+    const { people, restricted, unvouched } = spreadOf();
+    return {
+      people: own.people || people.has(id),
+      restricted: own.restricted || restricted.has(id),
+      vouched: own.vouched && !unvouched.has(id),
+    };
+  };
+
+  let byExecution: Map<string, string[]> | undefined;
+  /** The runs the model knows whose rows name an execution. */
+  const runsNaming = (execution: string): readonly string[] => {
+    if (byExecution === undefined) {
+      const index = new Map<string, string[]>();
+      const add = (run: string, executions: readonly string[] | undefined): void => {
+        if (!CANONICAL_RUN_ID_RE.test(run)) return;
+        for (const each of executions ?? []) {
+          const held = index.get(each);
+          if (held === undefined) index.set(each, [run]);
+          else held.push(run);
+        }
+      };
+      for (const [run, entry] of Object.entries(state.runs ?? {})) add(run, entry.executions);
+      for (const [run, gone] of Object.entries(state.goneExecutions ?? {})) {
+        add(run, gone.executions);
+      }
+      byExecution = index;
+    }
+    return byExecution.get(execution) ?? [];
+  };
+
+  /** An execution's facts from its own entry: the marks of the runs naming it. */
+  const entryFacts = (id: string, entry: ExecutionEntry | string | undefined): MarkFacts => {
+    if (state.executions === undefined || typeof entry === "string") {
+      return factsFrom(undefined, false);
+    }
+    const lost = state.executionMarksLost === true;
+    if (entry !== undefined) {
+      return factsFrom(entry.marked, vouches && entry.partial !== true && !lost);
+    }
+    // One no run names now may be one whose mark was let go of, or never raised.
+    if (state.executionsGoneOver === true || lost) return factsFrom(undefined, false);
+    return ownRunFacts(state, vouches, id);
+  };
+
+  let startedUnheld: string | undefined;
+  let startedAsked = false;
+  /**
+   * The greatest id of a run whose executions the model let go of, that a run it knows names
+   * as `parent`, and that does not read `internal`. That run may have named any execution it
+   * let go of a run of: what its loop read is that execution's too.
+   */
+  const startedNotInternal = (): string | undefined => {
+    if (startedAsked) return startedUnheld;
+    startedAsked = true;
+    const { goneExecutionsMax } = state;
+    if (goneExecutionsMax === undefined) return undefined;
+    for (const parent of linksTo().started.keys()) {
+      if (parent > goneExecutionsMax) continue;
+      if (startedUnheld !== undefined && parent <= startedUnheld) continue;
+      if (ownOf(state.runs ?? {}, parent) !== undefined) continue;
+      if (ownOf(state.goneExecutions ?? {}, parent) !== undefined) continue;
+      if (classFrom(runFacts(parent)) !== "internal") startedUnheld = parent;
+    }
+    return startedUnheld;
+  };
+
+  const readExecution = (id: string): MarkFacts => {
+    const entry = executionEntryOf(state, id);
+    const own = entryFacts(id, entry);
+    if (!follows) return own;
+    let { people, restricted, vouched } = own;
+    if (entry === undefined) {
+      vouched &&= state.executionsUnlisted !== true;
+      // The line that could not be read may have been the one that named it.
+      if (gap && runsNaming(id).length === 0) vouched = false;
+    } else if (typeof entry !== "string") {
+      vouched &&= entry.unlisted !== true;
+      const { letGoFrom } = entry;
+      if (letGoFrom !== undefined) {
+        vouched &&= !goneLinksLost(state, letGoFrom) && !(gap && gapCovers(read, letGoFrom));
+        vouched &&= letGoFrom > (startedNotInternal() ?? "");
+      }
+    }
+    for (const run of runsNaming(id)) {
+      const facts = runFacts(run);
+      people ||= facts.people;
+      restricted ||= facts.restricted;
+      vouched &&= facts.vouched;
+    }
+    return { people, restricted, vouched };
+  };
+
+  const executionsRead = new Map<string, MarkFacts>();
+  /** An execution's facts, worked out once: a stream asks for them at every line it sends. */
+  const executionFacts = (id: string): MarkFacts => {
+    const known = executionsRead.get(id);
+    if (known !== undefined) return known;
+    const facts = readExecution(id);
+    executionsRead.set(id, facts);
+    return facts;
+  };
+
+  const lists = new Map<string, readonly string[] | undefined>();
+  const listOf = (id: string): readonly string[] | undefined => {
+    const execution = EXECUTION_RUN_ID_RE.test(id);
+    const facts = execution ? executionFacts(id) : runFacts(id);
+    const entry = execution ? executionEntryOf(state, id) : undefined;
+    const kept = typeof entry === "object" ? entry : undefined;
+    if (!follows && kept !== undefined && facts.people) {
+      return kept.partial === true ? undefined : kept.people;
+    }
+    if (!facts.vouched) return undefined;
+    if (!facts.people) return [];
+    if (!follows) return [id];
+    // Only a run a mark reaches can lead back to one that holds it.
+    const { people } = spreadOf();
+    const lineage = reachedFrom(execution ? runsNaming(id) : [id], cameFrom, (run) =>
+      people.has(run),
+    );
+    const marked = [...lineage].filter((run) => ownFacts(run).people);
+    return [...new Set([...(kept?.people ?? []), ...marked])];
+  };
+
+  const peopleOf = (id: string): readonly string[] | undefined => {
+    if (!lists.has(id)) lists.set(id, listOf(id));
+    return lists.get(id);
+  };
+
+  const releasedTo = (released: (run: string) => boolean): ((id: string) => boolean) => {
+    const answers = new Map<string, boolean>();
+    const may = (run: string): boolean => {
+      let answer = answers.get(run);
+      if (answer === undefined) {
+        answer = released(run);
+        answers.set(run, answer);
+      }
+      return answer;
+    };
+    // Each run asked about, or one a run asked about came from: whether a marked run of its
+    // lineage is not released.
+    const clear = new Set<string>();
+    const kept = new Set<string>();
+    const decided = (run: string): boolean => clear.has(run) || kept.has(run);
+    const decide = (runs: readonly string[]): void => {
+      const lineage = reachedFrom(
+        runs.filter((run) => !decided(run)),
+        cameFrom,
+        (run) => !decided(run),
+      );
+      const refused = [...lineage].filter((run) => ownFacts(run).people && !may(run));
+      for (const run of reachedFrom(refused, reaches, (each) => !kept.has(each))) kept.add(run);
+      for (const run of lineage) if (!kept.has(run)) clear.add(run);
+    };
+    const executions = new Map<string, boolean>();
+    const executionReleased = (id: string): boolean => {
+      const entry = executionEntryOf(state, id);
+      const named = typeof entry === "object" ? (entry.people ?? []) : [];
+      const runs = runsNaming(id);
+      decide(runs);
+      return named.every(may) && runs.every((run) => clear.has(run));
+    };
+    return (id) => {
+      const execution = EXECUTION_RUN_ID_RE.test(id);
+      const facts = execution ? executionFacts(id) : runFacts(id);
+      if (!facts.people || !facts.vouched) return false;
+      if (!follows) {
+        const people = peopleOf(id);
+        return people !== undefined && people.length > 0 && people.every(may);
+      }
+      if (!execution) {
+        decide([id]);
+        return clear.has(id);
+      }
+      let answer = executions.get(id);
+      if (answer === undefined) {
+        answer = executionReleased(id);
+        executions.set(id, answer);
+      }
+      return answer;
+    };
+  };
+
+  return {
+    classOf: (id) => classFrom(EXECUTION_RUN_ID_RE.test(id) ? executionFacts(id) : runFacts(id)),
+    peopleOf,
+    releasedTo,
+  };
+}
+
+/**
+ * What a runs read model can say of a run's or an execution's sensitivity:
+ * {@link runLineageOf}'s class, `undefined` when it cannot vouch for it.
+ *
+ * First consumers: hangar-server's harness and Home streams.
  */
 export function runMarksOf(
   read: ModelRead<RunsState> | undefined,
+  options?: RunMarksOptions,
 ): (id: string) => EventSensitivity | undefined {
-  if (read === undefined) return () => undefined;
-  const state = read.state;
-  const { runs, executions } = state;
-  const vouches = modelVouches(read);
-  const markOf = (id: string): EventSensitivity | undefined => {
-    const kept = runs === undefined ? undefined : ownOf(runs, id);
-    if (kept !== undefined) {
-      if (kept.marked === "people") return "people";
-      if (!vouches || kept.partial === true) return undefined;
-      return kept.marked ?? "internal";
-    }
-    const gone = state.goneMarks === undefined ? undefined : ownOf(state.goneMarks, id);
-    if (gone?.marked === "people") return "people";
-    if (!vouches) return undefined;
-    if (gone !== undefined) return gone.lost === true ? undefined : (gone.marked ?? "internal");
-    return goneMarkLost(state, id) ? undefined : "internal";
-  };
-  return (id) => {
-    if (EXECUTION_RUN_ID_RE.test(id)) {
-      if (executions === undefined) return undefined;
-      const held = executionEntryOf(state, id);
-      if (typeof held === "string") return undefined;
-      if (held !== undefined) {
-        if (held.marked === "people") return "people";
-        if (!vouches || held.partial === true || state.executionMarksLost === true) {
-          return undefined;
-        }
-        return held.marked ?? "internal";
-      }
-      // One no run names now may be one whose mark was let go of, or never raised.
-      if (state.executionsGoneOver === true || state.executionMarksLost === true) {
-        return undefined;
-      }
-    }
-    return markOf(id);
-  };
+  return runLineageOf(read, options).classOf;
 }
 
 /**
- * The `people`-marked runs a runs read model says name a supervisor execution: `[]` when
- * it vouches that none does, `undefined` when it cannot list them all. A reader released
+ * The `people`-marked runs a supervisor execution owes its class to: `[]` when the model
+ * vouches that there is none, `undefined` when it cannot list them all. A reader released
  * for every run listed may read what the execution itself wrote.
- *
- * First consumer: hangar-server's run detail and its live feed.
  */
 export function executionPeopleOf(
   read: ModelRead<RunsState> | undefined,
+  options?: RunMarksOptions,
 ): (execution: string) => readonly string[] | undefined {
-  if (read === undefined) return () => undefined;
-  const marks = runMarksOf(read);
-  return (execution) => {
-    const mark = marks(execution);
-    if (mark === undefined) return undefined;
-    if (mark !== "people") return [];
-    const held = executionEntryOf(read.state, execution);
-    if (held === undefined || typeof held === "string" || held.partial === true) return undefined;
-    return held.people;
-  };
+  return runLineageOf(read, options).peopleOf;
 }
 
 /**
- * Whether a runs read model holds a run, or remembers its mark after pushing it out: its
- * mark is then that run's own, not one inherited from a run that started it.
+ * Whether a runs read model may not know of a run, or of the session a run named: it cannot
+ * be read, it is behind, it let go of a mark (or knows a mark row's run but not its
+ * session), it let go of a run's links on a harness with a marked run, or a line that could
+ * not be read may have been the one that named it.
+ *
+ * First consumer: hangar-server's people checks on a session with no transcript left.
+ */
+export function mayMissRunsOf(
+  read: ModelRead<RunsState> | undefined,
+  options: RunMarksOptions = {},
+): boolean {
+  if (read === undefined || read.stale) return true;
+  const { state } = read;
+  return (
+    state.truncated === true ||
+    state.goneMarksMax !== undefined ||
+    state.goneMarksOver === true ||
+    state.goneMarksSessionless === true ||
+    (state.marksSeen === true && state.goneLinksMax !== undefined) ||
+    gapWithholds(read, options)
+  );
+}
+
+/**
+ * Whether a runs read model holds a run, or remembers its mark or where it came from after
+ * pushing it out: its class is then read from that run's own records.
  *
  * First consumer: hangar-server's people checks, which decide a run with no rows (a
  * sub-agent's) by the run that started it.
  */
 export function runKnownOf(read: ModelRead<RunsState> | undefined): (run: string) => boolean {
   if (read === undefined) return () => false;
-  const { runs, goneMarks } = read.state;
+  const { runs, goneMarks, goneLinks } = read.state;
   return (run) =>
     (runs !== undefined && ownOf(runs, run) !== undefined) ||
-    (goneMarks !== undefined && ownOf(goneMarks, run) !== undefined);
+    (goneMarks !== undefined && ownOf(goneMarks, run) !== undefined) ||
+    (goneLinks !== undefined && ownOf(goneLinks, run) !== undefined);
 }
 
 /**
@@ -944,9 +1699,10 @@ export function servedOverview(state: OverviewState): Record<string, unknown> {
 
 /**
  * The shape of a saved projection. A file of another shape (an older one, whose runs hold
- * no event id or people mark) is not read as this one: the next pass rebuilds it.
+ * no event id, people mark or link to the run they came from) is not read as this one: the
+ * next pass rebuilds it.
  */
-export const PROJECTION_FILE_V = 2;
+export const PROJECTION_FILE_V = 3;
 
 export type ProjectionFile<S = unknown> = {
   readonly v: typeof PROJECTION_FILE_V;
@@ -1019,6 +1775,11 @@ export type ModelRead<S> = {
   readonly freshness: "projection" | "direct-fold";
   /** The fold stopped at its caps: the answer is behind the records. */
   readonly stale: boolean;
+  /**
+   * A source ends in a line with no newline. It is part of no state: the next read finds it
+   * whole, or, once a later append has closed it, a line that cannot be read.
+   */
+  readonly torn?: true;
 };
 
 /** What a read folds in memory past a projection's cursor, or from the start without one. */
@@ -1031,25 +1792,65 @@ function needsRebuild(answer: ResumeAnswer): boolean {
 }
 
 /**
- * Whether a resume stopped at its caps: some source read as many lines as it may, or, with
- * no line still landing, the answer does not reach the end of its sources (a byte cap).
+ * Whether a resume stopped at its caps: some source read as many lines as it may, or its
+ * read ended before its source did (a byte cap, or a file that could not be opened). A row
+ * that lands while the others are read is a later one: the answer has every row there was.
  */
-function hitCaps(answer: ResumeAnswer, caps: ResumeCaps, sources?: ResumeSources): boolean {
+function hitCaps(answer: ResumeAnswer, caps: ResumeCaps, sources: ResumeSources): boolean {
   const per = new Map<string, number>();
   for (const item of answer.items) per.set(item.source, (per.get(item.source) ?? 0) + 1);
   if ([...per.values()].some((count) => count >= caps.maxLines)) return true;
-  return sources !== undefined && !answer.waiting && !positionsAtEnd(sources, answer.next);
+  return answer.stopped && !positionsAtEnd(sources, answer.next);
+}
+
+/** Whether a vector has read into a segment past `end`'s. */
+function readPast(vector: CursorSources | undefined, end: TornEnd): boolean {
+  return (vector?.[end.source] ?? []).some((at) => at.seg > end.seg && at.off > 0);
+}
+
+/** Whether a source ends in a line with no newline: no line was read after it. */
+function endsTorn(answer: ResumeAnswer): boolean {
+  return answer.torn.some((end) => !readPast(answer.next, end));
+}
+
+/**
+ * What a resume read past `from`, for a fold. A segment that ends in a line with no newline,
+ * with a newer one after it, stays so: writers append to the newest. That line is given as
+ * one that cannot be read, once, before the first line of the newer segment.
+ */
+function itemsOf(answer: ResumeAnswer, from: CursorSources | undefined): readonly ResumeItem[] {
+  const closed = answer.torn.filter((end) => readPast(answer.next, end) && !readPast(from, end));
+  if (closed.length === 0) return answer.items;
+  const out: ResumeItem[] = [...answer.items];
+  for (const { source, seg, off, end } of closed) {
+    const next = out.findIndex(
+      (item) =>
+        item.source === source &&
+        item.kind !== "reset" &&
+        (item.kind === "line" ? item.seg : item.from.seg) > seg,
+    );
+    out.splice(next === -1 ? out.length : next, 0, {
+      kind: "gap",
+      source,
+      from: { seg, off },
+      to: { seg, off: end },
+      reason: "unreadable",
+      after: { seg, off, tail: "" },
+    });
+  }
+  return out;
 }
 
 function foldAll<S>(
   projection: Pick<Projection<S>, "fold">,
   state: S,
   items: readonly ResumeItem[],
+  now: number,
   eidOf?: (item: ResumeItem & { kind: "line" }) => string,
 ): S {
   let out = state;
   for (const item of items) {
-    out = projection.fold(out, item, item.kind === "line" ? eidOf?.(item) : undefined);
+    out = projection.fold(out, item, item.kind === "line" ? eidOf?.(item) : undefined, now);
   }
   return out;
 }
@@ -1063,9 +1864,48 @@ export function directFold<S>(
 ): ModelRead<S> {
   const sources = projection.sources(harnessDir);
   const answer = resume(sources, undefined, caps);
-  let state = foldAll(projection, projection.empty(), answer.items);
+  let state = foldAll(projection, projection.empty(), itemsOf(answer, undefined), now);
   if (projection.refresh !== undefined) state = projection.refresh(state, harnessDir, now);
-  return { state, freshness: "direct-fold", stale: hitCaps(answer, caps, sources) };
+  return {
+    state,
+    freshness: "direct-fold",
+    stale: hitCaps(answer, caps, sources),
+    ...(endsTorn(answer) ? { torn: true as const } : {}),
+  };
+}
+
+/**
+ * A harness's runs read model folded from the whole run ledger, one {@link PASS_CAPS} batch
+ * at a time, however long it is: what a head reads before it writes from a recorded run. A
+ * final line with no newline is an end, as every read has it, and is said. `stale` when a
+ * file or folder could not be opened, or the ledger changed under the read twice. Never
+ * writes.
+ *
+ * First consumer: {@link planRerun}, for a head that has no read of the model.
+ */
+export function wholeRunsRead(harnessDir: string, now: number = Date.now()): ModelRead<RunsState> {
+  const sources = RUNS_PROJECTION.sources(harnessDir);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let state = RUNS_PROJECTION.empty();
+    let cursor: CursorSources | undefined;
+    for (;;) {
+      const answer = resume(sources, cursor, PASS_CAPS);
+      if (needsRebuild(answer)) break;
+      state = foldAll(RUNS_PROJECTION, state, itemsOf(answer, cursor), now);
+      const shut = answer.items.some((item) => item.kind === "gap" && !skipsLine(item));
+      const ended = answer.items.length === 0 && sameJson(answer.next, cursor);
+      if (shut || ended) {
+        return {
+          state,
+          freshness: "direct-fold",
+          stale: shut,
+          ...(endsTorn(answer) ? { torn: true as const } : {}),
+        };
+      }
+      cursor = answer.next;
+    }
+  }
+  return { state: RUNS_PROJECTION.empty(), freshness: "direct-fold", stale: true };
 }
 
 /**
@@ -1106,14 +1946,16 @@ export function caughtUpModel<S>(
   const sources = projection.sources(harnessDir);
   let state = structuredClone(saved.file.state);
   let stale = false;
+  let torn = false;
   if (!positionsAtEnd(sources, saved.file.cursor)) {
     const answer = resume(sources, saved.file.cursor, caps);
     if (needsRebuild(answer)) return undefined;
-    state = foldAll(projection, state, answer.items);
+    state = foldAll(projection, state, itemsOf(answer, saved.file.cursor), now);
     stale = hitCaps(answer, caps, sources);
+    torn = endsTorn(answer);
   }
   if (projection.refresh !== undefined) state = projection.refresh(state, harnessDir, now);
-  return { state, freshness: "projection", stale };
+  return { state, freshness: "projection", stale, ...(torn ? { torn: true as const } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,7 +2026,7 @@ export type FleetChange = Record<string, unknown>;
 export type HomeProjection<S = unknown> = {
   readonly name: string;
   empty(): S;
-  fold(state: S, item: ResumeItem, eid?: string): S;
+  fold(state: S, item: ResumeItem, eid?: string, now?: number): S;
   sources(hangarRoot: string): ResumeSources;
   refresh?(state: S, hangarRoot: string, now: number): S;
   changes(before: S, after: S, at: string): FleetChange[];
@@ -1326,6 +2168,7 @@ function passOne<S>(
   saved: ProjectionRead<S>,
   sources: ResumeSources,
   caps: ResumeCaps,
+  now: number,
   eidOf: (item: ResumeItem & { kind: "line" }) => string,
 ): PassAnswer<S> {
   const present = saved.state === "present";
@@ -1335,13 +2178,15 @@ function passOne<S>(
   // A saved file of another shape, or one that cannot be read, is built again from the start.
   let rebuilt = saved.state === "unreadable";
   if (!present || !positionsAtEndChecked(sources, cursor)) {
-    let answer = resume(sources, present ? cursor : undefined, caps);
+    let from = present ? cursor : undefined;
+    let answer = resume(sources, from, caps);
     if (needsRebuild(answer)) {
       rebuilt = true;
       state = projection.empty();
-      answer = resume(sources, undefined, caps);
+      from = undefined;
+      answer = resume(sources, from, caps);
     }
-    state = foldAll(projection, state, answer.items, eidOf);
+    state = foldAll(projection, state, itemsOf(answer, from), now, eidOf);
     moved ||= answer.items.length > 0 || !sameJson(answer.next, cursor);
     cursor = answer.next;
   }
@@ -1406,6 +2251,7 @@ export async function projectOnce(options: ProjectOptions): Promise<ProjectRepor
           saved,
           sources,
           caps,
+          now,
           eidsFor(harness.id, harness.dir, sources),
         );
         if (pass.rebuilt) rebuilt.push(key);
@@ -1453,7 +2299,8 @@ export async function projectOnce(options: ProjectOptions): Promise<ProjectRepor
     try {
       const saved = readHomeProjection(hangarRoot, projection.name);
       const sources = projection.sources(hangarRoot);
-      const pass = passOne(projection, saved, sources, caps, eidsFor("home", hangarRoot, sources));
+      const eids = eidsFor("home", hangarRoot, sources);
+      const pass = passOne(projection, saved, sources, caps, now, eids);
       if (pass.rebuilt) rebuilt.push(key);
       let { state, moved } = pass;
       if (projection.refresh !== undefined) {

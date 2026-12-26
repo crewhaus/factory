@@ -20,7 +20,10 @@
  *
  * A head that cannot check a receipt's credential or session (one wired with no
  * `authorizeActor`) leaves a receipt that names one as it is, for a head that can, and so
- * does a head whose check of it cannot be decided now.
+ * does a head whose check of it cannot be decided now. A `running` one whose check cannot be
+ * decided once this recovery has claimed it is left too, and the claim given up, so a later
+ * recovery that can decide runs it again or settles it. A recovery that finds the claim
+ * taken settles a receipt `unknown` only once it has read who took it and that one is gone.
  * A command is run again only while the credential or session that submitted it, or for a
  * receipt with neither its actor, may still do it: an `accepted` one that may not settles
  * `rejected` (forbidden), a `running` one `failed` (forbidden).
@@ -57,6 +60,7 @@ import type { CommandReceipt } from "@crewhaus/control-contract";
 import {
   type FoldedObject,
   type Ledger,
+  expireClaimHeldBy,
   foldStates,
   publishClaim,
   readClaim,
@@ -210,6 +214,20 @@ export function createRecover(
       );
     };
 
+    /** Give up the claim this recovery won on a receipt it leaves as it is. */
+    const giveUp = async (ledger: Ledger, claim: string, id: string): Promise<void> => {
+      let problem: string | undefined;
+      try {
+        const given = await expireClaimHeldBy(ledger, claim, id);
+        if (!given.ok) problem = given.reason;
+      } catch (err) {
+        problem = err instanceof Error ? err.message : String(err);
+      }
+      if (problem !== undefined) {
+        core.warn(`control-service: recovery could not give up its claim on ${id}: ${problem}`);
+      }
+    };
+
     for (const { ledger, dir } of targets) {
       const fold = foldStates(ledger);
       if (!fold.ok) {
@@ -318,9 +336,14 @@ export function createRecover(
           });
           if (won.ok) {
             // Run again only while its submitter may still do it.
-            if (core.actorVerdict(receipt) === "refused") {
+            const verdict = core.actorVerdict(receipt);
+            if (verdict === "refused") {
               await settle(ledger, receipt, "failed", outcomeOf("forbidden"));
               counts.redispatched += 1;
+              continue;
+            }
+            if (verdict === "undecided" && isCredentialed(receipt)) {
+              await giveUp(ledger, claim, receipt.id);
               continue;
             }
             await commands.dispatch(ledger, receipt, harnessDir, { at: "recovery" });
@@ -332,7 +355,17 @@ export function createRecover(
             continue;
           }
           const holder = readClaim(ledger, claim);
-          const recorded = holder.ok ? holder.content.record["executor"] : undefined;
+          if (!holder.ok) {
+            // Given up meanwhile by a recoverer that could not decide, or not readable now:
+            // nothing shows that whoever took it is gone, so the next recovery looks again.
+            if (holder.code !== "not-found") {
+              core.warn(
+                `control-service: recovery could not read the claim on ${receipt.id}: ${holder.reason}`,
+              );
+            }
+            continue;
+          }
+          const recorded = holder.content.record["executor"];
           if (executorDead(recorded, core.probe, core.host, hostBootedAt)) {
             // A recoverer that died too: a second crash must not strand the receipt.
             await settle(ledger, receipt, "unknown", NEEDS_DECISION);

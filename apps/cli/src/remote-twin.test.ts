@@ -46,6 +46,7 @@ import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runGithubCommand } from "./github-cmd";
+import { DOTENV_FILES } from "./hangar-env";
 import { type SecretsStore, remoteStore } from "./remote-homes";
 import {
   ON_HOMES_COMPUTER,
@@ -553,6 +554,112 @@ describe("what is refused before anything is sent", () => {
     expect(fake.seen.at(-1)?.url).toStartWith("https://other.example/");
   });
 
+  test("a folder's dotenv file never names the Home: exit 55 naming the file, and nothing is sent", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const dir = mkdtempSync(join(tmpdir(), "crewhaus-remote-dotenv-"));
+    scratch.push(dir);
+    const deps = { ...home, cwd: dir, fetch: fake.fetch };
+    const commands = [
+      ["daemon", "pause", HRN],
+      ["runs", "show", mintRunId(), "--harness", HRN],
+    ];
+    for (const file of DOTENV_FILES) {
+      for (const line of [`CREWHAUS_SERVER=${FAKE}`, `export CREWHAUS_SERVER=${FAKE}`]) {
+        writeFileSync(join(dir, file), `# local\n${line}\n`);
+        // The value the file holds, and another the shell exports: the rule is about the file.
+        for (const value of [FAKE, "https://other.example"]) {
+          for (const argv of commands) {
+            const out = await runRemoteTwin(argv, {
+              ...deps,
+              env: { ...home.env, CREWHAUS_SERVER: value },
+            });
+            expect(out).toEqual({
+              lines: [
+                `CREWHAUS_SERVER is set in ./${file}. A file in this folder never names a remote Home: remove it from ./${file} and run \`export CREWHAUS_SERVER=<url>\`, or pass --server <url>.`,
+              ],
+              exitCode: 55,
+            });
+          }
+        }
+        rmSync(join(dir, file));
+      }
+    }
+    expect(fake.seen).toEqual([]);
+
+    // The line gone and the name exported: sent, and it says which Home.
+    const env = { ...home.env, CREWHAUS_SERVER: FAKE };
+    for (const argv of commands) {
+      const sent = await runRemoteTwin(argv, { ...deps, env });
+      expect(sent).toMatchObject({ exitCode: 0, note: `using Home at ${FAKE} (CREWHAUS_SERVER)` });
+    }
+    expect(fake.seen).toHaveLength(2);
+    // An explicit --server is sent in both folders.
+    for (const text of ["", `CREWHAUS_SERVER=${FAKE}\n`]) {
+      writeFileSync(join(dir, ".env"), text);
+      for (const argv of commands) {
+        const sent = await runRemoteTwin([...argv, "--server", FAKE], { ...deps, env });
+        expect(sent?.exitCode).toBe(0);
+        expect(sent?.note).toBeUndefined();
+      }
+    }
+    expect(fake.seen).toHaveLength(6);
+    // In the refused folder: an empty name, a command that is no twin and a Home job run here.
+    for (const [argv, more] of [
+      [commands[0], { CREWHAUS_SERVER: "" }],
+      [["compile", "x.yaml"], {}],
+      [["hangar", "open"], {}],
+      [commands[0], { [HOME_JOB_ENV]: "1" }],
+    ] as const) {
+      expect(
+        await runRemoteTwin(argv as string[], { ...deps, env: { ...env, ...more } }),
+      ).toBeUndefined();
+    }
+    expect(fake.seen).toHaveLength(6);
+  });
+
+  test("the crewhaus command itself refuses a Home its folder's .env names, and sends nothing", async () => {
+    let requests = 0;
+    const listener = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => {
+        requests++;
+        return Response.json({});
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), "crewhaus-remote-entry-"));
+    scratch.push(dir);
+    try {
+      writeFileSync(join(dir, ".env"), `CREWHAUS_SERVER=http://127.0.0.1:${listener.port}\n`);
+      const proc = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "index.ts"), "daemon", "stop", HRN],
+        {
+          cwd: dir,
+          env: {
+            PATH: process.env["PATH"] ?? "",
+            HOME: dir,
+            CREWHAUS_HANGAR_ROOT: join(dir, "home"),
+          },
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(stderr).toContain("CREWHAUS_SERVER is set in ./.env.");
+      expect(exitCode).toBe(55);
+      expect(requests).toBe(0);
+    } finally {
+      await listener.stop(true);
+    }
+    // The real entry point in a child; CI starts one far slower than a laptop.
+  }, 30_000);
+
   test("a command Home runs as a job stays on this computer, whatever CREWHAUS_SERVER names", async () => {
     const home = await signedIn(FAKE, TOKEN);
     const fake = fakeHome(() => Response.json(receiptBody()));
@@ -574,6 +681,36 @@ describe("what is refused before anything is sent", () => {
       const owner = { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "1" };
       expect(await runRemoteTwin(argv, { ...home, env: owner, fetch: fake.fetch })).toBeUndefined();
     }
+    // `crewhaus api` as well: in a job it asks this computer's Home, and none is set up here.
+    const far = fakeHome((req) =>
+      Response.json(
+        req.url === `${FAKE}/api/v1`
+          ? { protocol: PROTOCOL_ID, signIn: { methods: ["device"] }, operations: OPERATIONS }
+          : {},
+      ),
+    );
+    const api = ["home.status"];
+    const inJob = { ...env, [HOME_JOB_ENV]: "1" };
+    const here = await runApiCommand(api, { ...home, env: inJob, fetch: far.fetch });
+    expect(here.exitCode).toBe(52);
+    expect(here.lines.join("\n")).toContain("on this computer. Start it with `crewhaus hangar`");
+    expect(far.seen).toEqual([]);
+    // An explicit --server is sent, from a job too.
+    const named = await runApiCommand([...api, "--server", FAKE], {
+      ...home,
+      env: inJob,
+      fetch: far.fetch,
+    });
+    expect(named.exitCode).toBe(0);
+    expect(far.seen.map((r) => r.url).at(-1)).toBe(`${FAKE}/api/v1/home/status`);
+    const show = ["runs", "show", mintRunId(), "--harness", HRN, "--server", FAKE];
+    const twin = await runRemoteTwin(show, {
+      ...home,
+      env: inJob,
+      fetch: far.fetch,
+    });
+    expect(twin?.exitCode).toBe(0);
+    expect(far.seen.at(-1)?.url).toContain("/api/v1/runs/");
   });
 
   test("a write an agent's tool started is refused before anything is sent; a read is not", async () => {
