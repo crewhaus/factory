@@ -1,13 +1,24 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { append } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
 import {
+  appendTouchedChildren,
   appendTouchedRow,
   holdsPeopleRecords,
+  readTouchedConversation,
   readTouchedSessions,
+  subAgentsStartedBy,
   touchedUndetermined,
 } from "./people";
 import { removeTempDirs, snapshotTree, tempDir } from "./test-helpers";
@@ -303,5 +314,245 @@ describe("one touched rule", () => {
         claims: 0,
       }),
     ).toBe(false);
+  });
+});
+
+/** One conversation's log under a harness's own session root. */
+function log(root: string, session: string, events: readonly unknown[]): string {
+  const sessions = join(root, ".crewhaus", "sessions");
+  mkdirSync(sessions, { recursive: true });
+  const file = join(sessions, `${session}.jsonl`);
+  writeFileSync(file, events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+  return file;
+}
+const projected = (grant: string, over: Record<string, unknown> = {}) => ({
+  kind: "people_projected",
+  payload: { projectionId: "prj", grant, rev: 2, slot: "asker", purpose: "mail", ...over },
+});
+const started = (session: string, run?: string) => ({
+  kind: "sub_agent_start",
+  payload: {
+    name: "helper",
+    childSessionId: session,
+    ...(run !== undefined ? { childRunId: run } : {}),
+  },
+});
+const NOT_TOUCHED = { touched: false, undetermined: false, uses: [], notes: new Map() };
+
+describe("readTouchedConversation", () => {
+  test("its rows and its own log's lines, the newest of each grant", () => {
+    const root = tempDir();
+    touched(root, [
+      row(S1, { slot: "asker", purpose: "mail", domains: ["communication"] }),
+      row(S2, { grant: OTHER_GRANT }),
+      row(S1, { rev: 3, claims: 4 }),
+    ]);
+    log(root, S1, [projected(GRANT), projected(OTHER_GRANT)]);
+    expect(readTouchedConversation(root, S1)).toEqual({
+      touched: true,
+      undetermined: false,
+      uses: [
+        { grant: GRANT, rev: 3 },
+        { grant: OTHER_GRANT, rev: 2, slot: "asker", purpose: "mail" },
+      ],
+      notes: expect.any(Map),
+    });
+    expect(readTouchedConversation(root, S2).uses).toEqual([{ grant: OTHER_GRANT, rev: 1 }]);
+  });
+
+  test("every note its lines name, by grant; none for a grant with no line, or with one that doesn't say", () => {
+    const root = tempDir();
+    const line = (grant: string, claimRefs: unknown) => ({
+      kind: "people_projected",
+      payload: { grant, claimRefs },
+    });
+    const third = mintId("pgr");
+    touched(root, [row(S1), row(S1, { grant: OTHER_GRANT }), row(S1, { grant: third })]);
+    log(root, S1, [
+      line(GRANT, ["pcl_a", "pcl_b"]),
+      line(GRANT, ["pcl_b", "pcl_c"]),
+      line(OTHER_GRANT, ["pcl_d"]),
+      line(OTHER_GRANT, "pcl_e"),
+      line(OTHER_GRANT, ["pcl_f"]),
+    ]);
+    const { uses, notes } = readTouchedConversation(root, S1);
+    expect(uses.map((use) => use.grant)).toEqual([GRANT, OTHER_GRANT, third]);
+    expect(notes).toEqual(new Map([[GRANT, new Set(["pcl_a", "pcl_b", "pcl_c"])]]));
+    log(root, S2, [line(GRANT, [])]);
+    expect(readTouchedConversation(root, S2).notes).toEqual(new Map([[GRANT, new Set()]]));
+  });
+
+  test("a conversation neither names is not touched, a reply that says the word included", () => {
+    const root = tempDir();
+    touched(root, [row(S1)]);
+    log(root, UNTOUCHED, [{ kind: "user_message", payload: { content: "people_projected" } }]);
+    expect(readTouchedConversation(root, UNTOUCHED)).toEqual(NOT_TOUCHED);
+    expect(readTouchedConversation(root, CHILD)).toEqual(NOT_TOUCHED);
+    expect(readTouchedConversation(root, "../../etc/passwd")).toEqual(NOT_TOUCHED);
+  });
+
+  test("a row or a line that names no grant is a use of one that can't be told", () => {
+    const root = tempDir();
+    touched(root, [row(S1, { grant: undefined }), row(S2)]);
+    expect(readTouchedConversation(root, S1)).toMatchObject({ touched: true, uses: [{ rev: 1 }] });
+    log(root, S2, [projected("pgr_not-an-id")]);
+    const uses = readTouchedConversation(root, S2).uses;
+    expect(uses.map((use) => use.grant)).toEqual([GRANT, undefined]);
+  });
+
+  test("what can't be read whole counts as touched", () => {
+    const undetermined = { touched: true, undetermined: true, uses: [], notes: new Map() };
+    const file = (root: string) => join(root, controlPaths(root).peopleTouchedFile);
+    const badLine = tempDir();
+    touched(badLine, ["not a row"]);
+    const linked = tempDir();
+    touched(linked, []);
+    rmSync(file(linked));
+    symlinkSync(join(tempDir(), "elsewhere.jsonl"), file(linked));
+    const folder = tempDir();
+    mkdirSync(file(folder), { recursive: true });
+    const ownLog = tempDir();
+    touched(ownLog, [row(S2)]);
+    writeFileSync(log(ownLog, S1, []), '{"kind":"people_projected",\n{}\n');
+    for (const root of [badLine, linked, folder, ownLog]) {
+      expect(readTouchedConversation(root, S1)).toEqual(undetermined);
+    }
+  });
+
+  test("a harness that holds no people records has its logs left alone, a linked state folder's too", () => {
+    const plain = tempDir();
+    log(plain, S1, [projected(GRANT)]);
+    const before = snapshotTree(plain);
+    expect(readTouchedConversation(plain, S1)).toEqual(NOT_TOUCHED);
+    expect(snapshotTree(plain)).toEqual(before);
+    // `.crewhaus` on another disk.
+    const outside = tempDir();
+    log(outside, S1, [projected(GRANT)]);
+    const linked = tempDir();
+    symlinkSync(join(outside, ".crewhaus"), join(linked, ".crewhaus"));
+    expect(readTouchedConversation(linked, S1)).toEqual(NOT_TOUCHED);
+    // With people records in it, they can't be read through the link.
+    touched(outside, [row(S2)]);
+    const read = readTouchedConversation(linked, UNTOUCHED);
+    expect([read.touched, read.undetermined]).toEqual([true, true]);
+  });
+
+  test("the session root is the harness's own when it moved", () => {
+    const root = tempDir();
+    touched(root, [row(S2)]);
+    const moved = tempDir();
+    writeFileSync(join(moved, `${S1}.jsonl`), `${JSON.stringify(projected(GRANT))}\n`);
+    expect(readTouchedConversation(root, S1).touched).toBe(false);
+    expect(readTouchedConversation(root, S1, { sessionRoot: moved }).touched).toBe(true);
+  });
+});
+
+describe("subAgentsStartedBy", () => {
+  test("each sub-agent below a conversation with the run its log names, and none that ran elsewhere", () => {
+    const root = tempDir();
+    const [run, grandchildRun] = [mintRunId(), mintRunId()];
+    log(root, S1, [
+      started(CHILD, run),
+      started("fedsess_0011", "fedrun_0011"),
+      started(S2, "../../x"),
+    ]);
+    log(root, CHILD, [started(GRANDCHILD, grandchildRun)]);
+    const sessions = join(root, ".crewhaus", "sessions");
+    expect(subAgentsStartedBy(sessions, S1)).toEqual({
+      started: [
+        { session: CHILD, run },
+        { session: S2 },
+        { session: GRANDCHILD, run: grandchildRun },
+      ],
+      unread: 0,
+      truncated: false,
+    });
+    writeFileSync(join(sessions, `${CHILD}.jsonl`), '{"kind":"sub_agent_start",\n{}\n');
+    expect(subAgentsStartedBy(sessions, S1).unread).toBe(1);
+    expect(subAgentsStartedBy(join(root, "nowhere"), S1).started).toEqual([]);
+  });
+});
+
+describe("appendTouchedChildren", () => {
+  const rowsIn = (root: string) =>
+    readFileSync(join(root, controlPaths(root).peopleTouchedFile), "utf8")
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const use = { grant: GRANT, rev: 2, slot: "asker", purpose: "mail", domains: ["communication"] };
+
+  test("one row for each sub-agent under each use, and the readers count each as touched", async () => {
+    const root = tempDir();
+    const run = mintRunId();
+    const uses = [use, { grant: OTHER_GRANT }];
+    const children = [{ session: CHILD, run }, { session: GRANDCHILD }];
+    expect(await appendTouchedChildren(root, uses, children)).toBe(true);
+    const at = expect.any(String);
+    expect(rowsIn(root)).toEqual([
+      { v: 1, at, session: CHILD, run, ...use, claims: 0 },
+      { v: 1, at, session: GRANDCHILD, ...use, claims: 0 },
+      { v: 1, at, session: CHILD, run, grant: OTHER_GRANT, claims: 0 },
+      { v: 1, at, session: GRANDCHILD, grant: OTHER_GRANT, claims: 0 },
+    ]);
+    const read = readTouchedSessions(root, { grants: [OTHER_GRANT] });
+    expect([read.sessions, read.runs]).toEqual([[CHILD, GRANDCHILD].sort(), [run]]);
+    expect(touchedUndetermined(read)).toBe(false);
+  });
+
+  test("a sub-agent the file names under the grant gets no second row", async () => {
+    const root = tempDir();
+    const run = mintRunId();
+    const bytes = () => readFileSync(join(root, controlPaths(root).peopleTouchedFile), "utf8");
+    expect(await appendTouchedChildren(root, [use], [{ session: CHILD, run }])).toBe(true);
+    const once = bytes();
+    // Named twice in one call, and again under a later revision.
+    const again = [
+      { session: CHILD, run },
+      { session: CHILD, run },
+    ];
+    expect(await appendTouchedChildren(root, [{ ...use, rev: 9 }], again)).toBe(true);
+    expect(bytes()).toBe(once);
+    // Another grant, and a run the file does not name, are rows of their own.
+    expect(await appendTouchedChildren(root, [{ grant: OTHER_GRANT }], again)).toBe(true);
+    expect(await appendTouchedChildren(root, [use], [{ session: CHILD, run: mintRunId() }])).toBe(
+      true,
+    );
+    expect(rowsIn(root)).toHaveLength(3);
+  });
+
+  test("with no use known, the row names no grant and is still read", async () => {
+    const root = tempDir();
+    expect(await appendTouchedChildren(root, [], [{ session: CHILD }])).toBe(true);
+    expect(rowsIn(root)).toEqual([{ v: 1, at: expect.any(String), session: CHILD, claims: 0 }]);
+    expect(readTouchedSessions(root).sessions).toEqual([CHILD]);
+  });
+
+  test("no sub-agent writes nothing", async () => {
+    const root = tempDir();
+    expect(await appendTouchedChildren(root, [use], [])).toBe(true);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  test("an id of the wrong shape, a link at the file and a lock that can't be taken each answer false", async () => {
+    const root = tempDir();
+    const child = { session: CHILD, run: mintRunId() };
+    expect(await appendTouchedChildren(root, [use], [child, { session: "fedsess_1" }])).toBe(false);
+    expect(await appendTouchedChildren(root, [use], [{ ...child, run: "../x" }])).toBe(false);
+    expect(await appendTouchedChildren(root, [{ grant: "pgr_x" }], [child])).toBe(false);
+    expect(readdirSync(root)).toEqual([]);
+
+    const linked = tempDir();
+    const outside = join(tempDir(), "touched.jsonl");
+    writeFileSync(outside, "");
+    touched(linked, []);
+    rmSync(join(linked, controlPaths(linked).peopleTouchedFile));
+    symlinkSync(outside, join(linked, controlPaths(linked).peopleTouchedFile));
+    expect(await appendTouchedChildren(linked, [use], [child])).toBe(false);
+    expect(readFileSync(outside, "utf8")).toBe("");
+
+    const held = tempDir();
+    mkdirSync(join(held, controlPaths(held).lockFile), { recursive: true });
+    expect(await appendTouchedChildren(held, [use], [child])).toBe(false);
+    expect(existsSync(join(held, controlPaths(held).peopleTouchedFile))).toBe(false);
   });
 });

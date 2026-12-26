@@ -50,12 +50,18 @@ export {
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
+  type PeopleUse,
+  type StartedSubAgent,
+  type TouchedConversation,
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
+  appendTouchedChildren,
   appendTouchedRow,
   holdsPeopleRecords,
+  readTouchedConversation,
   readTouchedSessions,
+  subAgentsStartedBy,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
