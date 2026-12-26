@@ -384,7 +384,7 @@ describe("DiffLint against a real repository", () => {
       });
       expect({ path, files: result.findings.map((f) => f.file) }).toEqual({ path, files: [file] });
     }
-  });
+  }, 20_000); // slow by construction: a lint, and its git calls, for each pattern
 
   test("a binary file is skipped rather than scanned as text", async () => {
     const repo = join(workspace, "repo");

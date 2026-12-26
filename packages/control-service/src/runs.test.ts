@@ -329,7 +329,10 @@ describe("starting a run", () => {
     const [queued] = runRows(r.harness, runId);
     expect(queued).toMatchObject({ state: "queued", trigger: API, cmd: done.receipt?.id });
     expect(queued?.["by"]).toBe(done.receipt?.actor);
-    expect(JSON.stringify(runRows(r.harness, runId))).not.toContain("ada");
+    // The name as a word of its own, alone or inside the subject: the digits of the digest in
+    // `by` can hold its letters, but never apart.
+    expect("app:home:ada").toMatch(/\bada\b/);
+    expect(JSON.stringify(runRows(r.harness, runId))).not.toMatch(/\bada\b/);
     expect(s.starts).toEqual([{ runId, inputFile: file }]);
     expect(
       reconcileRunCreate(done.receipt as CommandReceipt, {

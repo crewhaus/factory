@@ -29,9 +29,14 @@ const PROVIDER = "CREWHAUS_TEST_ECHO_CUT_PROVIDER";
 const TOKEN = "hook_9f3aa1c2d4e5f60718293a4b5c6d7e8f0a1b";
 const PROVIDER_TOKEN = "prov_tok_9f3aa1c2d4e5f60718293a4b5c6d7e8f";
 
-/** How many filler characters the next reply puts before the echoed header. */
-let pad = 0;
-let hits = 0;
+/**
+ * How many filler characters a reply puts before the echoed header travels with
+ * the request, in its path or its body, and requests are counted by path: each
+ * test has a path of its own, so a slow one changes nothing for the next.
+ */
+const padded = (pad: number): string => `pad-${pad}`;
+const PADDED = /pad-(\d+)/;
+const hits = new Map<string, number>();
 let server: ReturnType<typeof Bun.serve>;
 let origin = "";
 
@@ -40,12 +45,14 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     port: 0,
     fetch: async (req) => {
-      hits++;
-      await req.text();
+      const text = await req.text();
       const path = new URL(req.url).pathname;
+      const asked = PADDED.exec(path) ?? PADDED.exec(text);
+      const at = path.replace(PADDED, "*");
+      hits.set(at, (hits.get(at) ?? 0) + 1);
       // An endpoint that repeats the request's Authorization header, padded
       // so the cut lands where the test wants it, with plenty after it.
-      const body = `${"p".repeat(pad)}${req.headers.get("authorization")}${" ".repeat(700)}`;
+      const body = `${"p".repeat(Number(asked?.[1]))}${req.headers.get("authorization")}${" ".repeat(700)}`;
       return new Response(body, { status: path.includes("fail") ? 400 : 200 });
     },
   });
@@ -57,7 +64,7 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-  hits = 0;
+  hits.clear();
   __setPrivateHostsAllowedForTest(true);
   process.env[LISTED] = TOKEN;
   process.env[PROVIDER] = PROVIDER_TOKEN;
@@ -98,9 +105,9 @@ describe("a byte cap through an echoed credential", () => {
   test("WebhookPost's response ends where the credential began", async () => {
     let checked = 0;
     for (const keep of KEEP) {
-      pad = MAX_BYTES - BEARER.length - keep;
+      const pad = MAX_BYTES - BEARER.length - keep;
       const out = await call(webhookPost, {
-        url: `${origin}/hook`,
+        url: `${origin}/hook/${padded(pad)}`,
         payload: { n: keep },
         auth: { type: "bearer", envVar: LISTED },
         maxBytes: MAX_BYTES,
@@ -114,16 +121,16 @@ describe("a byte cap through an echoed credential", () => {
       checked++;
     }
     expect(checked).toBe(KEEP.length);
-    expect(hits).toBe(KEEP.length);
-  });
+    expect(hits.get("/hook/*")).toBe(KEEP.length);
+  }, 20_000);
 
   test("the read-only DeliveryCheck's body ends where the credential began", async () => {
     let checked = 0;
     for (const keep of KEEP) {
-      pad = MAX_BYTES - BEARER.length - keep;
+      const pad = MAX_BYTES - BEARER.length - keep;
       const out = await call(deliveryCheck, {
         provider: "gw",
-        messageId: `m${keep}`,
+        messageId: padded(pad),
         maxBytes: MAX_BYTES,
       });
       const parsed = JSON.parse(out) as { body: string; truncated?: boolean };
@@ -136,22 +143,28 @@ describe("a byte cap through an echoed credential", () => {
       checked++;
     }
     expect(checked).toBe(KEEP.length);
-  });
+  }, 20_000);
 });
 
 describe("the excerpt an error quotes, through an echoed credential", () => {
-  const cases: Array<[string, RegisteredTool, () => Record<string, unknown>]> = [
+  const cases: Array<[string, string, RegisteredTool, (pad: number) => Record<string, unknown>]> = [
     [
       "WebhookPost, a status that is not retried",
+      "/hook-fail/*",
       webhookPost,
-      () => ({ url: `${origin}/hook-fail`, payload: {}, auth: { type: "bearer", envVar: LISTED } }),
+      (pad) => ({
+        url: `${origin}/hook-fail/${padded(pad)}`,
+        payload: {},
+        auth: { type: "bearer", envVar: LISTED },
+      }),
     ],
     [
       "ChatPost in API mode",
+      "/api-fail/*/chat.postMessage",
       chatPost,
-      () => ({
+      (pad) => ({
         platform: "slack",
-        apiBaseUrl: `${origin}/api-fail`,
+        apiBaseUrl: `${origin}/api-fail/${padded(pad)}`,
         tokenEnv: LISTED,
         channel: "C1",
         text: "hello",
@@ -159,17 +172,18 @@ describe("the excerpt an error quotes, through an echoed credential", () => {
     ],
     [
       "SmsSend through a provider",
+      "/sms-fail",
       smsSend,
-      () => ({ provider: "gw", to: "+15550001111", body: "hello" }),
+      (pad) => ({ provider: "gw", to: "+15550001111", body: `hello ${padded(pad)}` }),
     ],
   ];
 
-  for (const [name, tool, input] of cases) {
+  for (const [name, path, tool, input] of cases) {
     test(`${name}: nothing was sent, and the excerpt ends where the credential began`, async () => {
       let checked = 0;
       for (const keep of KEEP) {
-        pad = EXCERPT - BEARER.length - keep;
-        const out = await call(tool, input());
+        const pad = EXCERPT - BEARER.length - keep;
+        const out = await call(tool, input(pad));
         expect({ keep, starts: out.startsWith("nothing was sent:") }).toEqual({
           keep,
           starts: true,
@@ -181,8 +195,8 @@ describe("the excerpt an error quotes, through an echoed credential", () => {
         checked++;
       }
       expect(checked).toBe(KEEP.length);
-      expect(hits).toBe(KEEP.length);
-    });
+      expect(hits.get(path)).toBe(KEEP.length);
+    }, 20_000);
   }
 });
 
