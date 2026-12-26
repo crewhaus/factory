@@ -1076,6 +1076,7 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   justification: m3Read(
     ["config", "object|null"],
     ["records", "array"],
+    ["sealedRecords", "number"],
     ["byTool", "array"],
     ["linkNote", "string"],
   ),

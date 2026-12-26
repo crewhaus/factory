@@ -8,8 +8,10 @@ import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { createLogger } from "@crewhaus/logging";
 import {
   type InboundContent,
+  type PeopleRule,
   adoptInbound,
   createRunContext,
+  currentPeopleRule,
   currentRedrive,
   currentSubject,
   lineageOf,
@@ -475,5 +477,74 @@ describe("runWithScope's run id", () => {
         fields: { field: "runId" },
       },
     ]);
+  });
+});
+
+describe("the people rule", () => {
+  type Answer = ReturnType<PeopleRule["externalTool"]>;
+  const rule = (
+    touched: boolean,
+    answer: Answer,
+    asked: string[] = [],
+    records = true,
+  ): PeopleRule => ({
+    touched: () => touched,
+    externalTool: () => answer,
+    childStarts: async ({ session, run }) => {
+      asked.push(`${session} ${run}`);
+      return records;
+    },
+  });
+  /** What the rule in effect inside both scopes answers. */
+  const nested = async (outer: PeopleRule, inner: PeopleRule) =>
+    runWithScope({ peopleRule: outer }, () =>
+      runWithScope({ trigger: { kind: "cli" } }, () =>
+        runWithScope({ peopleRule: inner }, async () => {
+          await hop();
+          return currentPeopleRule();
+        }),
+      ),
+    );
+
+  test("with none there is no rule, and a scope that names none keeps the one around it", async () => {
+    expect(currentPeopleRule()).toBeUndefined();
+    expect(runWithScope({ trigger: { kind: "cli" } }, () => currentPeopleRule())).toBeUndefined();
+    const armed = rule(true, "refuse");
+    await runWithScope({ peopleRule: armed }, async () => {
+      expect(runWithScope({ subject: "sam" }, () => currentPeopleRule())).toBe(armed);
+    });
+    expect(currentPeopleRule()).toBeUndefined();
+  });
+
+  test("a nested rule and the one around it both hold: touched when either is, the stricter answer", async () => {
+    for (const [a, b, touched] of [
+      [true, false, true],
+      [false, true, true],
+      [false, false, false],
+    ] as const) {
+      const both = await nested(rule(a, undefined), rule(b, undefined));
+      expect(both?.touched()).toBe(touched);
+    }
+    const strictness: Answer[] = [undefined, "warn", "block", "refuse"];
+    for (const [i, a] of strictness.entries()) {
+      for (const [j, b] of strictness.entries()) {
+        const both = await nested(rule(true, a), rule(true, b));
+        expect(both?.externalTool("Bash")).toBe(strictness[Math.max(i, j)] as Answer);
+      }
+    }
+  });
+
+  test("a sub-agent is recorded by both, and needs both", async () => {
+    const child = { session: "sess_00000000000000c1", run: mintRunId() };
+    for (const [a, b] of [
+      [true, true],
+      [true, false],
+      [false, true],
+    ] as const) {
+      const asked: string[] = [];
+      const both = await nested(rule(true, "refuse", asked, a), rule(true, "refuse", asked, b));
+      expect(await both?.childStarts(child)).toBe(a && b);
+      expect(asked).toEqual(Array(2).fill(`${child.session} ${child.run}`));
+    }
   });
 });

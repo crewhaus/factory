@@ -1,13 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { DEFAULT_PRICING } from "@crewhaus/cost-tracker";
 import { createSpendMeter } from "@crewhaus/cost-tracker/spend";
 import { type EventLog, openEventLog } from "@crewhaus/event-log";
 import { type RuleSet, emptyRuleSet } from "@crewhaus/permission-engine";
-import { createRunContext, tagPeopleContent } from "@crewhaus/run-context";
+import {
+  type PeopleRule,
+  createRunContext,
+  runWithScope,
+  tagPeopleContent,
+} from "@crewhaus/run-context";
 import { createStore } from "@crewhaus/state-store";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { Glob } from "bun";
@@ -325,6 +330,86 @@ describe("createIsolatedContext", () => {
 // 0.6.0 PR 11 — the ONE bridge → handle projection, the profile allowlist and
 // the IR → runtime definition mapping (plan §7.7, §10.2).
 // ---------------------------------------------------------------------------
+
+describe("a sub-agent of a conversation that used profile notes", () => {
+  type Child = Parameters<PeopleRule["childStarts"]>[0];
+  const ruleWith = (childStarts: PeopleRule["childStarts"]): PeopleRule => ({
+    touched: () => true,
+    externalTool: () => "refuse",
+    childStarts,
+  });
+  const opts = { name: "helper", instructions: "i", tools: [] };
+
+  test("is recorded, by its conversation and its run, before anything of it is on disk", async () => {
+    const root = newTempRoot();
+    try {
+      const { parent, parentLog } = await makeParent(root);
+      const before = readdirSync(root);
+      const seen: { child: Child; files: string[] }[] = [];
+      const child = await runWithScope(
+        {
+          peopleRule: ruleWith(async (started) => {
+            await Promise.resolve();
+            seen.push({ child: started, files: readdirSync(root) });
+            return true;
+          }),
+        },
+        () => createIsolatedContext(parent, opts),
+      );
+      expect(seen).toEqual([
+        { child: { session: child.sessionId, run: child.runContext.runId }, files: before },
+      ]);
+      await child.eventLog.append({ kind: "user_message", payload: { content: "x" } });
+      expect(readdirSync(root)).toContain(`${child.sessionId}.jsonl`);
+      await child.close();
+      await parentLog.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("that can't be recorded is not started: a plain sentence, no file and no listener left", async () => {
+    const root = newTempRoot();
+    try {
+      const { parent, parentLog } = await makeParent(root);
+      const signal = parent.runContext.abortSignal;
+      if (signal === undefined) throw new Error("the parent has no signal");
+      const before = [readdirSync(root), getEventListeners(signal, "abort").length];
+      for (const childStarts of [
+        async () => false,
+        async () => {
+          throw new Error("disk full");
+        },
+      ]) {
+        const started = runWithScope({ peopleRule: ruleWith(childStarts) }, () =>
+          createIsolatedContext(parent, opts),
+        );
+        await expect(started).rejects.toThrow(
+          "The sub-agent was not started: this conversation uses private profile notes, and the sub-agent could not be recorded as part of it.",
+        );
+        expect([readdirSync(root), getEventListeners(signal, "abort").length]).toEqual(before);
+      }
+      await parentLog.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("is handed no people field: neither the bridge nor the handle has one", async () => {
+    const root = newTempRoot();
+    try {
+      const { parent, parentLog } = await makeParent(root);
+      const none: "people" extends keyof ParentRunHandle | keyof RuntimeBridge ? never : true =
+        true;
+      expect(none).toBe(true);
+      const bridge = { ...parent, hooks: [], people: { project: async () => [] } };
+      expect("people" in projectParentHandle(bridge as unknown as RuntimeBridge)).toBe(false);
+      await parentLog.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("projectParentHandle (0.6.0 §10.2)", () => {
   test("copies every ParentRunHandle field — routing included — and none of the tool-only bridge fields", async () => {

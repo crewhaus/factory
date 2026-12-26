@@ -25,7 +25,7 @@ import { randomBytes } from "node:crypto";
 import { type AbortTree, createAbortTree } from "@crewhaus/abort-controller";
 import type { PricingTable } from "@crewhaus/cost-tracker";
 import type { SpendMeter } from "@crewhaus/cost-tracker/spend";
-import type { FailureReport } from "@crewhaus/errors";
+import { type FailureReport, RuntimeError } from "@crewhaus/errors";
 import {
   type EventLog,
   type RecalledItemRef,
@@ -43,7 +43,13 @@ import type {
 } from "@crewhaus/ir";
 import type { JustificationJudge, PermissionMode, RuleSet } from "@crewhaus/permission-engine";
 import type { NamedFailureClass } from "@crewhaus/recovery-engine";
-import { type RunContext, createRunContext, lineageOf, mintRunId } from "@crewhaus/run-context";
+import {
+  type RunContext,
+  createRunContext,
+  currentPeopleRule,
+  lineageOf,
+  mintRunId,
+} from "@crewhaus/run-context";
 import type { PendingApproval, PendingApprovalStore } from "@crewhaus/session-store";
 import type { SkillRef } from "@crewhaus/skills-registry";
 import { type Store, createStore } from "@crewhaus/state-store";
@@ -692,6 +698,19 @@ export type CreateIsolatedContextOptions = {
   readonly parentSpanId?: string;
 };
 
+/** Why a sub-agent of a conversation that used profile notes was not started. */
+export const SUB_AGENT_NOT_RECORDED =
+  "The sub-agent was not started: this conversation uses private profile notes, and the sub-agent could not be recorded as part of it.";
+
+/** Whether the ambient people rule recorded the child; true with no rule, false on a throw. */
+async function recordedByPeopleRule(session: string, run: string): Promise<boolean> {
+  try {
+    return (await currentPeopleRule()?.childStarts({ session, run })) ?? true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build an `IsolatedContext` rooted under the parent's abort signal.
  *
@@ -701,6 +720,9 @@ export type CreateIsolatedContextOptions = {
  *     parent's run as its `parent` (`lineageOf`).
  *   - The child's `EventLog` is opened against the same `sessionRootDir`
  *     as the parent so logs collocate, but writes to a different file.
+ *   - In a conversation that used profile notes (run-context's `PeopleRule`) the
+ *     child is recorded as part of it first; one that could not be is not started.
+ *     The child gets no people field: the rule it is held to is the ambient one.
  *   - The state container starts empty — no parent state bleeds in.
  *
  * Cancellation:
@@ -757,6 +779,11 @@ export async function createIsolatedContext(
   // listeners on its signal.
   let eventLog: EventLog;
   try {
+    // A conversation that used profile notes records a sub-agent as part of it before
+    // anything of the child is on disk, so what the child leaves is found with the rest.
+    if (!(await recordedByPeopleRule(childSessionId, childRunId))) {
+      throw new RuntimeError(SUB_AGENT_NOT_RECORDED);
+    }
     eventLog = await openEventLog(
       runContext.sessionId,
       sessionRootDir !== undefined ? { rootDir: sessionRootDir } : {},

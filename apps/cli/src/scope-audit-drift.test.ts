@@ -279,6 +279,41 @@ describe("detectBoundaryDrift", () => {
     expect(detectBoundaryDrift(root)).toEqual([]);
   });
 
+  test("a package that builds the profile-notes block is reported until it classifies", () => {
+    const block = '`<people_context>\\n${lines.join("\\n")}\\n</people_context>`';
+    writePackage("my-notes", {
+      "index.ts": `export const blockOf = (lines: string[]) => ${block};\n`,
+    });
+    // One that names the tag in a doc comment only.
+    writePackage("my-events", {
+      "types.ts": "/** Published with a `<people_context>` block. */\nexport type E = object;\n",
+    });
+    const findings = detectBoundaryDrift(root);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({
+      file: "packages/my-notes/src",
+      symbol: "people-context-ingress",
+      pass: true,
+      warn: true,
+    });
+    expect(findings[0]?.reason).toContain("(origin: people)");
+    writePackage("my-notes", {
+      "screen.ts": 'import { classifyBoundary } from "@crewhaus/boundary-classifier";\n',
+    });
+    expect(detectBoundaryDrift(root)).toEqual([]);
+  });
+
+  test("this tree raises no profile-notes signal, and its own site holds the literal both look for", () => {
+    const repoRoot = join(import.meta.dir, "..", "..", "..");
+    const symbols = detectBoundaryDrift(repoRoot).map((f) => f.symbol);
+    expect(symbols).not.toContain("people-context-ingress");
+    const site = BOUNDARY_SITES.find((s) => s.name === "runtime-core-people-context");
+    if (site?.anchor === undefined) throw new Error("the site has no anchor");
+    const source = readFileSync(join(repoRoot, site.path), "utf8");
+    expect(source.split(site.anchor)).toHaveLength(2);
+    expect(auditBoundarySite(site, source).map((f) => f.pass)).toEqual([true, true]);
+  });
+
   test("returns [] outside a factory-shaped repo (no packages/)", () => {
     expect(detectBoundaryDrift(join(root, "nonexistent"))).toEqual([]);
   });
