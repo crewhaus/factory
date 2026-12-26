@@ -19,9 +19,10 @@
  * forwarding or proxy header, and only on a Home started with that door.
  *
  * Bodies are checked with control-contract's schemas, and a refusal never echoes what was
- * sent (the exchange `code` above all). Every answer passes the dispatch masker and is
- * never cached. A session secret leaves only sealed to the key the request carried, so a
- * proxy that logs bodies logs ciphertext. Nothing here logs a request body.
+ * sent (the exchange `code` above all). Every answer passes the dispatch masker, names the
+ * protocol in its headers and is never cached. A session secret leaves only sealed to the
+ * key the request carried, so a proxy that logs bodies logs ciphertext. Nothing here logs a
+ * request body.
  */
 import {
   type DeviceRequests,
@@ -46,6 +47,7 @@ import { readRequestBodyCapped } from "@crewhaus/gateway-protocol/body-limit";
 import { type HomeAccess, checkAccess, refusalOf, refusalResponse } from "./access";
 import { json } from "./http";
 import { maskDeep } from "./mask";
+import { protocolHeaders } from "./v1/errors";
 
 /**
  * The sign-in routes, for the built-in index and for Home's off-map route list.
@@ -139,6 +141,11 @@ function deviceRefusal(
   });
 }
 
+/** The one way a success leaves here: masked, never cached, with the protocol's header. */
+function answered(body: unknown): Response {
+  return json(maskDeep(body), 200, protocolHeaders());
+}
+
 function issuedAnswer(
   answer: {
     readonly issued: unknown;
@@ -148,15 +155,13 @@ function issuedAnswer(
   },
   receipt?: CommandReceipt,
 ): Response {
-  return json(
-    maskDeep({
-      issued: answer.issued,
-      expiresAt: answer.expiresAt,
-      principal: answer.principal,
-      device: answer.device,
-      ...(receipt !== undefined ? { receipt } : {}),
-    }),
-  );
+  return answered({
+    issued: answer.issued,
+    expiresAt: answer.expiresAt,
+    principal: answer.principal,
+    device: answer.device,
+    ...(receipt !== undefined ? { receipt } : {}),
+  });
 }
 
 /**
@@ -186,7 +191,7 @@ export async function serveSignIn(
     );
   const signIn = home.signIn;
 
-  if (pathname === "/api/v1/auth/challenge") return json(maskDeep(signIn.challenge()));
+  if (pathname === "/api/v1/auth/challenge") return answered(signIn.challenge());
 
   if (pathname === "/api/v1/auth/device" || pathname === "/api/v1/auth/device/poll") {
     const devices = extras.devices;
@@ -202,17 +207,13 @@ export async function serveSignIn(
       });
       if (!started.ok) return deviceRefusal(pathname, started);
       const origin = extras.baseUrl ?? new URL(req.url).origin;
-      return json(
-        maskDeep({
-          issued: await sealSecret(input.seal, started.pollRef, "auth.device.start"),
-          userCode: started.userCode,
-          verificationUrl: `${origin.replace(/\/+$/, "")}/#/device`,
-          intervalMs: started.intervalMs,
-          expiresAt: started.expiresAt,
-        }),
-        200,
-        { "cache-control": "no-store" },
-      );
+      return answered({
+        issued: await sealSecret(input.seal, started.pollRef, "auth.device.start"),
+        userCode: started.userCode,
+        verificationUrl: `${origin.replace(/\/+$/, "")}/#/device`,
+        intervalMs: started.intervalMs,
+        expiresAt: started.expiresAt,
+      });
     }
     const body = await bodyOf(req, devicePollRequest);
     if ("refused" in body) return badBody();
@@ -220,18 +221,14 @@ export async function serveSignIn(
     const polled = await devices.poll(input.pollRef);
     if (!polled.ok) return deviceRefusal(pathname, polled);
     if (polled.state !== "allowed") {
-      return json(maskDeep({ state: polled.state }), 200, { "cache-control": "no-store" });
+      return answered({ state: polled.state });
     }
-    return json(
-      maskDeep({
-        issued: await sealSecret(input.seal, polled.secret, "auth.device.poll"),
-        credentialRef: polled.token.id,
-        ...(polled.token.prefixHint !== undefined ? { prefixHint: polled.token.prefixHint } : {}),
-        ...(polled.token.expiresAt !== undefined ? { expiresAt: polled.token.expiresAt } : {}),
-      }),
-      200,
-      { "cache-control": "no-store" },
-    );
+    return answered({
+      issued: await sealSecret(input.seal, polled.secret, "auth.device.poll"),
+      credentialRef: polled.token.id,
+      ...(polled.token.prefixHint !== undefined ? { prefixHint: polled.token.prefixHint } : {}),
+      ...(polled.token.expiresAt !== undefined ? { expiresAt: polled.token.expiresAt } : {}),
+    });
   }
 
   if (pathname === "/api/v1/auth/exchange") {
@@ -277,15 +274,13 @@ export async function serveSignIn(
         return refuse(pathname, answer.status, answer.code, answer.reason, answer.message);
       }
       const receipt = await noteAccepted(extras, answer.principal);
-      return json(
-        maskDeep({
-          ok: true,
-          tabOnly: true,
-          expiresAt: answer.expiresAt,
-          principal: answer.principal,
-          ...(receipt !== undefined ? { receipt } : {}),
-        }),
-      );
+      return answered({
+        ok: true,
+        tabOnly: true,
+        expiresAt: answer.expiresAt,
+        principal: answer.principal,
+        ...(receipt !== undefined ? { receipt } : {}),
+      });
     }
     const answer = await signIn.acceptInvite(
       body.value as Parameters<typeof signIn.acceptInvite>[0],
@@ -333,7 +328,7 @@ export async function serveSignIn(
   if ("refused" in body) return badBody();
   const out = await signIn.signOut(who.sessionRef);
   if ("ok" in out) return refuse(pathname, out.status, out.code, out.reason, out.message);
-  return json(maskDeep(out));
+  return answered(out);
 }
 
 /** Put a spent invite on record, as its new member; never a reason to refuse the join. */

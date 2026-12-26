@@ -10,8 +10,9 @@
  */
 import { hostname } from "node:os";
 import { EXIT_FOR_ERROR, OPERATIONS, PROTOCOL_ID } from "@crewhaus/control-contract";
-import { createClient, makeSeal } from "@crewhaus/control-contract/http";
+import { type CallOptions, createClient, makeSeal } from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { notHomesAnswer } from "./home-answer";
 import {
   type CommandFolder,
   type SecretsStore,
@@ -114,8 +115,18 @@ export async function runLoginCommand(
       EXIT_FOR_ERROR.unsupported,
     );
   }
+  /** One call, whose success is Home's or an error that says it is not. */
+  const ask = async (id: "auth.device.start" | "auth.device.poll", options: CallOptions) => {
+    const answer = await client.call(id, options);
+    const row = OPERATIONS.find((op) => op.id === id);
+    if (!answer.ok || row === undefined) return answer;
+    const refusal = notHomesAnswer(row, answer, { origin });
+    return refusal === undefined
+      ? answer
+      : { ok: false as const, status: answer.status, error: { ...refusal, retryable: false } };
+  };
   const startSeal = await makeSeal();
-  const started = await client.call("auth.device.start", {
+  const started = await ask("auth.device.start", {
     body: {
       seal: startSeal.seal,
       clientName: clientName(),
@@ -151,7 +162,7 @@ export async function runLoginCommand(
     await sleep(interval);
     waited += interval;
     const seal = await makeSeal();
-    const polled = await client.call("auth.device.poll", { body: { pollRef, seal: seal.seal } });
+    const polled = await ask("auth.device.poll", { body: { pollRef, seal: seal.seal } });
     if (!polled.ok) {
       if (polled.error.code === "rate_limited") {
         interval = Math.max(interval, polled.error.retryAfterMs ?? interval + 5_000);

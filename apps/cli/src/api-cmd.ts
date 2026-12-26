@@ -9,8 +9,9 @@
  * uses the personal token `crewhaus login` kept for that Home; plain http to another computer
  * needs `--allow-http`. Paths are built from the operation table Home publishes, so the CLI keeps
  * no route map. It prints the answer as Home sent it (a masked field stays masked), with
- * every display control escaped (`./printable`), and exits 0 on success, or with the
- * control band's code for the error Home named.
+ * every display control escaped (`./printable`), and exits 0 on success, with the receipt's
+ * own exit when Home did not carry the command out, 54 when what answered is not a Home
+ * (`./home-answer`), or with the control band's code for the error Home named.
  *
  * An operation that writes (any method but GET) is refused before anything is sent, on
  * either way to Home, when an agent's tool started the command (`CREWHAUS_AGENT_TOOL`) or
@@ -20,9 +21,21 @@
  */
 import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
-import { createClient } from "@crewhaus/control-contract/http";
+import {
+  EXIT_FOR_ERROR,
+  OPERATIONS,
+  type OperationRow,
+  PROTOCOL_ID,
+} from "@crewhaus/control-contract";
+import { type CallAnswer, createClient } from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import {
+  type NotHomesAnswer,
+  isReceiptState,
+  notAHome,
+  notHomesAnswer,
+  receiptExit,
+} from "./home-answer";
 import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
 import {
   type CommandFolder,
@@ -168,7 +181,7 @@ export async function runApiCommand(
       exitCode: EXIT_FOR_ERROR.invalid,
     };
   }
-  const op = OPERATIONS.find((row) => row.id === parsed.operation);
+  const op: OperationRow | undefined = OPERATIONS.find((row) => row.id === parsed.operation);
   if (op === undefined) {
     // Every operation id holds a dot: a word without one is a sub-verb this family lacks.
     if (!parsed.operation.includes(".")) {
@@ -242,6 +255,8 @@ export async function runApiCommand(
     token?: string;
     fetch: (input: string, init?: RequestInit) => Promise<Response>;
   };
+  /** The Home elsewhere that is asked, when it is not this computer's. */
+  let origin: string | undefined;
   const server = parsed.server ?? envServerOf(env);
   if (server !== undefined) {
     const remote = await remoteHomeOf({
@@ -258,8 +273,9 @@ export async function runApiCommand(
     if (remote.note !== undefined) {
       (deps.note ?? ((line) => process.stderr.write(`${line}\n`)))(printable(remote.note));
     }
+    origin = remote.origin;
     transport = {
-      baseUrl: remote.origin,
+      baseUrl: origin,
       token: remote.token,
       fetch: remoteFetch(fetchImpl),
     };
@@ -287,18 +303,36 @@ export async function runApiCommand(
     ...(transport.token !== undefined ? { token: transport.token } : {}),
     fetch: transport.fetch,
   });
-  const answer = await client.call(op.id, {
-    params: parsed.params,
-    query: parsed.query,
-    ...(body !== undefined ? { body } : {}),
-    ...(file !== undefined ? { file } : {}),
+  const notHomes = (refusal: NotHomesAnswer): ApiResult => ({
+    lines: parsed.json
+      ? [jsonSafe(JSON.stringify({ error: refusal }))]
+      : exitLines([refusal.message], false),
+    exitCode: EXIT_FOR_ERROR[refusal.code],
   });
+  // The table is read first. What answers it without Home's protocol gets no request.
+  const table = await client.discover();
+  if (table.ok && table.protocol !== PROTOCOL_ID) return notHomes(notAHome(origin));
+  const answer: CallAnswer = table.ok
+    ? await client.call(op.id, {
+        params: parsed.params,
+        query: parsed.query,
+        ...(body !== undefined ? { body } : {}),
+        ...(file !== undefined ? { file } : {}),
+      })
+    : table;
   // What Home sent is printed with its display controls escaped: as indented JSON, or one
   // compact line under --json; a refusal's words line by line.
   if (answer.ok) {
+    const refusal = notHomesAnswer(op, answer, {
+      ...(origin !== undefined ? { origin } : {}),
+      params: parsed.params,
+      query: parsed.query,
+    });
+    if (refusal !== undefined) return notHomes(refusal);
+    const receipt = (answer.body as { readonly receipt?: unknown }).receipt;
     return {
       lines: [parsed.json ? jsonSafe(JSON.stringify(answer.body)) : jsonOut(answer.body)],
-      exitCode: 0,
+      exitCode: op.receipt !== "none" && isReceiptState(receipt) ? receiptExit(receipt) : 0,
     };
   }
   const error = answer.error;
