@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FILENAME } from "@crewhaus/access-control";
-import { OPERATIONS, PROTOCOL_ID } from "@crewhaus/control-contract";
+import { OPERATIONS, PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureCertSet } from "../../../packages/federation-protocol/src/test-helpers";
 import { runApiCommand } from "./api-cmd";
@@ -88,6 +88,7 @@ async function signedIn(server: string) {
       String(input).endsWith("/api/v1")
         ? { protocol: PROTOCOL_ID, signIn: { methods: ["none"] }, operations: OPERATIONS }
         : {},
+      { headers: { [PROTOCOL_HEADER]: PROTOCOL_ID } },
     );
   }) as unknown as typeof fetch;
   const cwd = newDir("sign-in-folder");

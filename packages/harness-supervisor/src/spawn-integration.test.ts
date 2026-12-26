@@ -362,18 +362,22 @@ describe.skipIf(process.platform === "win32")("manager shutdown", () => {
       const manager = Bun.spawn({
         cmd: [BUN, join(FIXTURES, "mini-manager.ts"), daemonDir, attachedDir, statusFile],
         stdout: "ignore",
-        stderr: "pipe",
+        stderr: "inherit",
       });
 
       let daemonPid = 0;
       let attachedPid = 0;
       try {
+        const booted = () =>
+          statusLines(statusFile).find((line) => /^(?:up|failed:) /.test(line)) ??
+          (manager.exitCode !== null ? `failed: it exited ${manager.exitCode}` : undefined);
         await waitFor(
-          () => statusLines(statusFile).some((line) => line.startsWith("up ")),
+          () => booted() !== undefined,
           20_000,
           "the mini-manager to boot both children",
         );
-        const up = statusLines(statusFile).find((line) => line.startsWith("up ")) as string;
+        const up = booted() as string;
+        if (up.startsWith("failed: ")) throw new Error(`the mini-manager ${up}`);
         const [, daemonRaw, attachedRaw] = up.split(" ");
         daemonPid = Number(daemonRaw);
         attachedPid = Number(attachedRaw);

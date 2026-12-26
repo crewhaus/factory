@@ -223,6 +223,27 @@ describe("inspect — pure helpers", () => {
     const diff = settingsDiff('{\n  "a": 1\n}\n', '{\n  "a": 2\n}\n');
     expect(diff).toEqual(['-   "a": 1', '+   "a": 2']);
   });
+
+  test("a changed line is masked by the names above it", () => {
+    const say = (one: string, two: string): string =>
+      `${JSON.stringify({ hooks: [{ args: ["--api-key", one] }], env: { MODE: two } }, null, 2)}\n`;
+    const diff = settingsDiff(say("hunter2", "plain-1"), say("hunter3", "plain-2"));
+    expect(diff).toEqual([
+      '-         "[redacted]"',
+      '+         "[redacted]"',
+      '-     "MODE": "[redacted]"',
+      '+     "MODE": "[redacted]"',
+    ]);
+    // What was there before may be no JSON.
+    expect(
+      JSON.stringify(settingsDiff("env: |\n  hunter2\n  more", say("hunter3", "x"))),
+    ).not.toContain("hunter");
+    // Nor one that YAML reads in its own way, for its comment.
+    const noted = (value: string): string => `{\n  // the crm hook\n  "apiKey": "${value}"\n}`;
+    const changed = settingsDiff(noted("hunter2x"), noted("hunter3x"));
+    const shown = `  "apiKey": "[redacted]" # This file can't be read as YAML or JSON, so more than usual is hidden.`;
+    expect(changed).toEqual([`- ${shown}`, `+ ${shown}`]);
+  });
 });
 
 describe("inspect — the store index", () => {

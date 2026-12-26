@@ -49,7 +49,7 @@ import {
   streamSourcesOf,
 } from "./areas";
 import type { DaemonState, V1Context, V1Deps } from "./context";
-import { V1Error, v1ErrorBody, v1ErrorHeaders } from "./errors";
+import { V1Error, protocolHeaders, v1ErrorBody, v1ErrorHeaders } from "./errors";
 import { OPERATION_BY_ID, matchOperation } from "./match";
 import { commandLedgerOf, entryOf } from "./resolve";
 import { findExecution, findRun, startedRunIn } from "./runs";
@@ -125,10 +125,6 @@ export function daemonStateOf(state: string): DaemonState {
     default:
       return "unknown";
   }
-}
-
-function protocolHeaders(): Record<string, string> {
-  return { [PROTOCOL_HEADER]: PROTOCOL_ID };
 }
 
 function unknownFieldsOf(error: unknown): string[] {

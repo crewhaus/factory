@@ -39,7 +39,7 @@
  * a later list. A new kind of default-on change adds a check here and a bullet
  * in the `## [Unreleased]` list.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -98,6 +98,7 @@ import {
   mintId,
   mintRunId,
 } from "../packages/control-contract/src/index";
+import * as controlRecords from "../packages/control-records/src/index";
 import {
   casAppend,
   foldStates,
@@ -168,6 +169,8 @@ import {
   buildSpawnEnv,
   buildSpawnPlan,
   createHarnessSupervisor,
+  createJobQueue,
+  createMemoryJobStore,
   evaluateGate,
   loadEnvChain,
   resolveBundle,
@@ -4060,6 +4063,74 @@ describe("the release notes name what the decision service changes for every har
     );
     expect(standing).toContain("`--always` is refused with exit 55 and nothing is decided");
   }, 20_000); // two CLI decisions through the real command ledger
+
+  test("a job a command queued runs only once its receipt says running", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-jobs-")));
+    try {
+      const harness = join(root, "harness");
+      mkdirSync(harness, { recursive: true });
+      const env = {
+        CREWHAUS_HANGAR_ROOT: join(root, "hangar"),
+        CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+      };
+      const service = directControl({ env, identity: { username: "owner", hostname: "laptop" } });
+      const ran: string[] = [];
+      const queue = createJobQueue({
+        store: service.jobs.wrapStore(createMemoryJobStore()),
+        run: service.jobs.wrapRun(async (job) => {
+          ran.push(job.jobId);
+          return { exitCode: 0 };
+        }),
+      });
+      const queued = async () => {
+        const answer = await service.commands.submit({
+          kind: "legacy.submitJob",
+          target: "home/harness/hrn_0123456789abcdef",
+          ledger: { harness },
+          via: "home",
+          queued: true,
+        });
+        if (!answer.ok) throw new Error(answer.refusal.message);
+        const commandId = answer.receipt.id;
+        const job = queue.submit({
+          harnessDir: harness,
+          kind: "eval",
+          argv: ["eval"],
+          commandId,
+        });
+        await queue.idle();
+        await service.jobs.idle();
+        return {
+          job: job.jobId,
+          ended: queue.recent().find((row) => row.jobId === job.jobId)?.state,
+          command: service.commands.get({ harness }, commandId)?.state,
+        };
+      };
+      const runs = await queued();
+      expect([runs.ended, runs.command]).toEqual(["done", "succeeded"]);
+      // The ledger takes no move while the next job starts.
+      const full = spyOn(controlRecords, "casAppend").mockImplementation(async () => {
+        throw new Error("no space left");
+      });
+      try {
+        const held = await queued();
+        expect([held.ended, held.command]).toEqual(["cancelled", "accepted"]);
+        expect(full).toHaveBeenCalled();
+      } finally {
+        full.mockRestore();
+      }
+      expect(ran).toEqual([runs.job]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const receipts = bulletFor("Daemon verbs and Home's changes leave a receipt").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(receipts).toContain(
+      "A job Home queued runs only once its receipt says `running`: when that cannot be written, the job is cancelled.",
+    );
+  }, 20_000); // two commands through the real command ledger
 
   test("the floor holds the files a hook names and a spec record kept elsewhere", () => {
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-hooks-")));
@@ -8517,6 +8588,84 @@ describe("the release notes name what a reader of logs and arguments sees in a s
     expect(bullet).toContain("shows as a record has a list of arguments as one of its fields");
     expect(bullet).toContain("the string after a credential flag such as `--api-key` is hidden");
     expect(bullet).toContain("`crewhaus runs inspect`");
+  });
+
+  test("a value JSON writes with escapes, with other line ends or as a field's name is hidden, and a bullet says so", async () => {
+    const { createEnvScrubber, scrubDeep } = await import(
+      "../packages/harness-supervisor/src/scrub"
+    );
+    const value = ['de"fault', "on\nfixture", "2c9d"].join("-");
+    const scrub = createEnvScrubber({ SERVICE_PASSWORD: value, DB_NAME: "database" });
+    expect(scrub(JSON.stringify({ a: value }))).toBe('{"a":"«SERVICE_PASSWORD»"}');
+    expect(scrub(value.replace("\n", "\r\n"))).toBe("«SERVICE_PASSWORD»");
+    expect(scrubDeep({ [value]: 1, database: 2 }, scrub)).toEqual({
+      "«SERVICE_PASSWORD»": 1,
+      database: 2,
+    });
+    const word = ["default", "on", "word"].join("");
+    expect(scrubDeep({ [word]: 1 }, createEnvScrubber({ SERVICE_PASSWORD: word }))).toEqual({
+      "\u00abSERVICE_PASSWORD\u00bb": 1,
+    });
+    expect(bullet).toContain("found too where JSON writes it with escapes");
+    expect(bullet).toContain("one of several lines whatever its line ends are");
+    expect(bullet).toContain("In a record, and in the events a run stores, it is also hidden");
+    expect(bullet).toContain("where it is a field's name, which then reads as the variable's name");
+    expect(scrubDeep({ [word]: 1 }, createEnvScrubber({ LOG_LEVEL: word }))).toEqual({ [word]: 1 });
+    expect(bullet).toContain(
+      "A field keeps its name where a variable such as `DB_NAME` or `LOG_LEVEL`",
+    );
+  });
+
+  test("a request that waits for a person hides the value after a flag and in a JSON text, and a bullet says so", async () => {
+    const { masked } = await import("../apps/cli/src/approvals-cmd");
+    const value = ["plain", "Zq7w"].join("-");
+    expect(
+      masked({ args: ["--api-key", value], text: JSON.stringify({ apiKey: value, page: 1 }) }),
+    ).toEqual({
+      args: ["--api-key", "[redacted]"],
+      text: JSON.stringify({ apiKey: "[redacted]", page: 1 }),
+    });
+    expect(bullet).toContain("`crewhaus approvals` and `crewhaus inbox` hide it in a request too");
+    expect(bullet).toContain("a credential in a JSON text inside one");
+  });
+
+  test("a file shown as text hides what its structure names, a spec's differences too, and a bullet says so", async () => {
+    const { maskProse, maskSpecYaml } = await import("../packages/hangar-server/src/mask");
+    const { maskedPlaceholderPaths } = await import("../packages/hangar-server/src/spec-edit");
+    const { diffSpecYaml } = await import("../packages/spec-patch/src/index");
+    const value = ["plain", "Zq7w"].join("-");
+    const spec = `args:\n  - --api-key\n  - ${value}\nenv:\n  A: |\n    ${value}\n  B: $B\n`;
+    const shown = 'args:\n  - --api-key\n  - "[redacted]"\nenv:\n  A: "[redacted]"\n  B: $B\n';
+    expect(maskSpecYaml(spec)).toBe(shown);
+    expect(maskSpecYaml(`# apiKey: ${value}\nn: x\n`)).toBe('# apiKey: "[redacted]"\nn: x\n');
+    const unread = maskSpecYaml(`${spec}n: x\nm:\n  o: "\n`);
+    expect(unread).not.toContain(value);
+    expect(unread).toContain("\nn: x\nm:\n");
+    expect(maskProse(`a: b: c\napiKey: ${value}\nd\n`)).toBe('a: b: c\napiKey: "[redacted]"\nd\n');
+    for (const mark of ["[redacted]", "«NAME»"]) {
+      expect(maskedPlaceholderPaths("n: x\n", `n: x # ${mark}\n`)).toEqual([[]]);
+    }
+    expect(diffSpecYaml("args: [--api-key, a]", `args: [--api-key, ${value}]`)).toEqual([
+      { kind: "changed", path: "args[1]", before: "[redacted]", after: "[redacted]" },
+    ]);
+    const note = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Home hides a credential in a file it shows as text"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(note).not.toBe("");
+    for (const named of [
+      "under a credential's name or after its flag",
+      "in a comment from the first one that names a credential on",
+      "The spec and its versions, the export, the graders, a proposed spec and the raw files",
+      "the name of a variable (`$NAME`) stays",
+      "A file that can't be read hides more: what follows a credential's name stays hidden up to the next top-level entry",
+      "In a note or a log, the rest of the name's line is hidden",
+      "A change to a spec is refused when a comment in it holds `[redacted]` or `«NAME»` in place of",
+      "a harness's `CHANGELOG.md`",
+    ]) {
+      expect(note).toContain(named);
+    }
   });
 });
 

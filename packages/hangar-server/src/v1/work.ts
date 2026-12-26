@@ -447,7 +447,7 @@ async function receipted(
   const effect = planned.effect;
   const submitted = await submitCommand<WorkCommandValue>(ctx, {
     ...command,
-    effect: async (receipt) => effect(receipt),
+    effect: async (receipt, check) => effect(receipt, check),
   });
   const value = submitted.value;
   const wi = value?.item?.id ?? spec.wi;

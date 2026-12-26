@@ -84,6 +84,46 @@ describe("homeAuthorizeActor answers from the access records as they are", () =>
     expect(await recoverStop(h, h.member)).toMatchObject({ outcome: "forbidden", stops: 0 });
   });
 
+  test("a command that rests on a group is not run again while nothing can tell the harness's groups", async () => {
+    const h = await home();
+    const authorizeActor = homeAuthorizeActor({
+      hangarRoot: h.hangarRoot,
+      groupsOf: () => undefined,
+      now: Date.now,
+    });
+    expect(await recoverStop({ ...h, authorizeActor }, h.member)).toMatchObject({
+      outcome: "forbidden",
+      stops: 0,
+    });
+    expect(await recoverStop({ ...h, authorizeActor }, h.owner)).toMatchObject({ stops: 1 });
+  });
+
+  test("while nothing can tell a harness's groups, what rests on one is a no, or undecided for who asks to be told", async () => {
+    const h = await home();
+    const access = openAccess(h.hangarRoot);
+    const direct = await access.grant(
+      { principal: h.owner },
+      { member: "Kim", create: true, role: "operator", scope: `harness:${HARNESS}` },
+    );
+    if (!direct.ok) throw new Error(direct.reason);
+    const ask = homeAuthorizeActor({
+      hangarRoot: h.hangarRoot,
+      groupsOf: () => undefined,
+      now: Date.now,
+    });
+    const start = (actor: string) => ask(actor, "h.run.submit", TARGET);
+    const may = (actor: string) =>
+      ask(actor, "h.run.submit", TARGET, undefined, undefined, { unknownGroups: "undecided" });
+    for (const each of [start, may]) {
+      expect([each(h.owner), each(direct.result.principal)]).toEqual([true, true]);
+    }
+    expect([start(h.member), may(h.member)]).toEqual([false, undefined]);
+    // A no that no group could turn into a yes is a no.
+    const revoked = await access.revoke({ principal: h.owner }, h.grant);
+    if (!revoked.ok) throw new Error(revoked.reason);
+    expect(may(h.member)).toBe(false);
+  });
+
   test("the owner's recovered command runs", async () => {
     const h = await home();
     expect(await recoverStop(h, h.owner)).toMatchObject({

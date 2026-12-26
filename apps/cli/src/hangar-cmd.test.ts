@@ -34,7 +34,12 @@ import {
   openHangarRegistry,
   resolveHangarRoot as registryHangarRoot,
 } from "@crewhaus/harness-registry";
-import type { JobRecord, SupervisedChild } from "@crewhaus/harness-supervisor";
+import {
+  type JobRecord,
+  type SupervisedChild,
+  createPosixProcessOps,
+  processMark,
+} from "@crewhaus/harness-supervisor";
 import { encodeQr, renderQrLines } from "@crewhaus/qr-code";
 import { SIGNED_TEMPLATE, templateRegistry } from "./__fixtures__/template-registry";
 import {
@@ -49,6 +54,7 @@ import {
   heldSupervisors,
   lanInviteUrl,
   lockMode,
+  lockState,
   qrBlockLines,
   readHangarLock,
   releaseHangarLock,
@@ -101,6 +107,10 @@ const BOOTED_BEFORE_LOCK = {
   bootTimeMs: () => Date.parse("2026-08-02T00:00:00.000Z"),
   processStartMs: () => Date.parse("2026-08-02T23:59:59.000Z"),
 };
+
+/** The one sentence for a lock whose live process could not be confirmed as its Home. */
+const unconfirmed = (ws: Workspace, pid = LOCK.pid): string =>
+  `Process ${pid} is running, but could not be confirmed as the Home that wrote ${join(ws.hangarRoot, HANGAR_LOCK_FILENAME)}. If Home is running here, restart it; if not, delete that file and run \`crewhaus hangar\`.`;
 
 // ---------------------------------------------------------------------------
 // Lock helpers
@@ -677,7 +687,12 @@ describe("hangar serve argument validation", () => {
     const ws = newWorkspace();
     writeHangarLock(ws.hangarRoot, LOCK);
     expect(
-      runHangarCommand(["serve"], { env: ws.env, pid: 5555, isPidAlive: () => true }),
+      runHangarCommand(["serve"], {
+        env: ws.env,
+        pid: 5555,
+        isPidAlive: () => true,
+        ...BOOTED_BEFORE_LOCK,
+      }),
     ).rejects.toThrow(/already running at http:\/\/127\.0\.0\.1:4200 \(pid 4242\).*hangar open/);
   });
 
@@ -748,7 +763,7 @@ describe("hangar status / open", () => {
     try {
       writeHangarLock(ws.hangarRoot, {
         pid: process.pid,
-        startedAt: "2026-08-03T00:00:00.000Z",
+        startedAt: new Date().toISOString(),
         port: server.port,
         url: server.url,
       });
@@ -1467,6 +1482,335 @@ describe("lock contention (exclusive create)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Whether a lock's Home is the one running
+// ---------------------------------------------------------------------------
+
+describe("a lock is known by its process's boot and start tick on Linux, whatever the clock says", () => {
+  const PID = 4242;
+  const BOOT_ID = "0f8c3c1e-5b7a-4a9e-9c55-2b7d1e6f0a13";
+  const OTHER_BOOT = "7d1f0b52-3f0e-4d0c-8a3e-94b1c6de2f77";
+  const BOOTED_S = Date.parse("2026-12-01T09:00:00.000Z") / 1000;
+  const MARK = { bootId: BOOT_ID, startTicks: 3000 };
+
+  /** A Linux computer as its files read: process 4242 started `ticks` after a boot that the
+   *  clock, `stepS` seconds ahead of the one the lock was written by, puts at `btime`. */
+  const linux = (
+    over: { stepS?: number; ticks?: number; bootId?: string; mark?: boolean } = {},
+  ) => {
+    const { stepS = 0, ticks = 3000, bootId = BOOT_ID, mark = true } = over;
+    const files: Record<string, string> = {
+      "/proc/stat": `cpu  1 2 3\nbtime ${BOOTED_S + stepS}\nprocesses 9\n`,
+      [`/proc/${PID}/stat`]: `${PID} (bun (home) x) S ${"0 ".repeat(18)}${ticks} 0 0\n`,
+      "/proc/sys/kernel/random/boot_id": `${bootId}\n`,
+    };
+    const readText = (path: string) => files[path];
+    const ops = createPosixProcessOps({ platform: "linux", readText, run: () => undefined });
+    return {
+      isPidAlive: () => true,
+      platform: "linux" as const,
+      bootTimeMs: () => (BOOTED_S + stepS) * 1000,
+      processStartMs: (pid: number) => ops.startTimeMs(pid),
+      processMark: (pid: number) =>
+        mark ? processMark(pid, { platform: "linux", readText }) : undefined,
+    };
+  };
+
+  /** Written 30.5 s after boot, by a process that started at 30.0 s. */
+  const written: HangarLock = {
+    ...LOCK,
+    pid: PID,
+    startedAt: new Date((BOOTED_S + 30.5) * 1000).toISOString(),
+  };
+  const stateWith = (lock: HangarLock, probes: ReturnType<typeof linux>): string => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, lock);
+    return lockState(ws.hangarRoot, probes).state;
+  };
+
+  test("a clock moved by 10 or 3600 seconds after the lock was written: still running", () => {
+    for (const stepS of [0, 10, 3600, -10, -3600]) {
+      const now = linux({ stepS });
+      expect([stepS, stateWith({ ...written, ...MARK }, now)]).toEqual([stepS, "running"]);
+    }
+    // A lock without the mark goes by the times.
+    expect(stateWith(written, linux())).toBe("running");
+    expect(stateWith(written, linux({ stepS: 10 }))).toBe("unconfirmed");
+  });
+
+  test("another boot, or another start tick for the same pid, is not that Home, with every clock agreeing", () => {
+    const lock = { ...written, ...MARK };
+    expect(stateWith(lock, linux())).toBe("running");
+    expect(stateWith(lock, linux({ bootId: OTHER_BOOT }))).toBe("unconfirmed");
+    expect(stateWith(lock, linux({ ticks: 3001 }))).toBe("unconfirmed");
+    expect(stateWith(lock, { ...linux(), isPidAlive: () => false })).toBe("none");
+    // The times decide only when the process's own mark cannot be read.
+    expect(stateWith(lock, linux({ mark: false }))).toBe("running");
+    expect(stateWith(lock, linux({ mark: false, stepS: 3600 }))).toBe("unconfirmed");
+  });
+
+  test("a lock with no address is never confirmed", () => {
+    expect(stateWith({ ...written, ...MARK, url: "" }, linux())).toBe("unconfirmed");
+  });
+
+  test("half a mark, or one of the wrong types, is no mark, and the lock still reads", () => {
+    for (const mark of [
+      { bootId: BOOT_ID },
+      { startTicks: 3000 },
+      { bootId: 7, startTicks: 3000 },
+      { bootId: BOOT_ID, startTicks: "3000" },
+    ]) {
+      const ws = newWorkspace();
+      mkdirSync(ws.hangarRoot, { recursive: true });
+      writeFileSync(
+        join(ws.hangarRoot, HANGAR_LOCK_FILENAME),
+        JSON.stringify({ ...written, ...mark }),
+      );
+      expect(readHangarLock(ws.hangarRoot)).toEqual(written);
+    }
+  });
+
+  test("serve writes its own process's mark in the lock", async () => {
+    const ws = newWorkspace();
+    const asked: number[] = [];
+    const baseline = process.listenerCount("SIGTERM");
+    const run = runHangarCommand(["serve", "--no-open"], {
+      env: ws.env,
+      pid: PID,
+      isPidAlive: () => false,
+      processMark: (pid) => {
+        asked.push(pid);
+        return MARK;
+      },
+      write: () => {},
+      startServer: () => fakeServer({ handles: new Map(), runningJobs: [] }, []),
+      exit: () => {},
+    });
+    await awaitSignalWait(baseline);
+    const lock = readHangarLock(ws.hangarRoot);
+    process.emit("SIGTERM");
+    await run;
+    expect(lock).toMatchObject({ pid: PID, ...MARK });
+    expect(asked).toEqual([PID]);
+  });
+
+  // Nothing stands in for the reader, nor for the pid: the lock holds what /proc says.
+  test.if(process.platform === "linux")("serve records its own mark from /proc", async () => {
+    const ws = newWorkspace();
+    const baseline = process.listenerCount("SIGTERM");
+    const run = runHangarCommand(["serve", "--no-open"], {
+      env: ws.env,
+      write: () => {},
+      startServer: () => fakeServer({ handles: new Map(), runningJobs: [] }, []),
+      exit: () => {},
+    });
+    await awaitSignalWait(baseline);
+    const lock = readHangarLock(ws.hangarRoot);
+    process.emit("SIGTERM");
+    await run;
+    const mark = processMark(process.pid);
+    expect(mark).toBeDefined();
+    expect(lock).toMatchObject({ pid: process.pid, ...mark });
+  });
+
+  // Home's socket is where its key goes, and Windows has none.
+  test.skipIf(process.platform === "win32")(
+    "hangar open signs in to a running Home after the clock moved",
+    async () => {
+      // A short directory: a unix socket's path is capped near 104 bytes on macOS.
+      const root = mkdtempSync(join(tmpdir(), "cho-"));
+      TMP_ROOTS.push(root);
+      const key = ["hk", "_", "w".repeat(40)].join("");
+      const minted = `/boot/${"ab".repeat(32)}`;
+      writeFileSync(join(root, "token"), `${key}\n`, { mode: 0o600 });
+      const listener = Bun.listen({
+        unix: join(root, "home.sock"),
+        socket: { open: (socket) => void socket.end(), data: () => {} },
+      });
+      try {
+        for (const [mark, stepS, exit] of [
+          [MARK, 3600, 0],
+          [MARK, -3600, 0],
+          // Without the mark the times decide, and they no longer agree.
+          [{}, 3600, 1],
+        ] as const) {
+          writeHangarLock(root, { ...written, ...mark });
+          const opened: string[] = [];
+          const out = await runHangarCommand(["open"], {
+            env: { ...newWorkspace().env, CREWHAUS_HANGAR_ROOT: root },
+            ...linux({ stepS }),
+            fetch: (async () => Response.json({ bootPath: minted })) as unknown as typeof fetch,
+            openBrowser: (url) => opened.push(url),
+          });
+          expect([stepS, out.exitCode]).toEqual([stepS, exit]);
+          expect(opened).toEqual(exit === 0 ? [`${written.url}${minted}`] : []);
+        }
+      } finally {
+        listener.stop(true);
+      }
+    },
+  );
+
+  test("a lock with this process's own pid and another start tick does not stop a boot", async () => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, { ...written, ...MARK });
+    let booted = 0;
+    const baseline = process.listenerCount("SIGTERM");
+    const run = runHangarCommand([], {
+      env: ws.env,
+      pid: PID,
+      ...linux({ ticks: 9000 }),
+      write: () => {},
+      openBrowser: () => undefined,
+      startServer: () => {
+        booted++;
+        return fakeServer({ handles: new Map(), runningJobs: [] }, []);
+      },
+      exit: () => {},
+    });
+    await awaitSignalWait(baseline);
+    process.emit("SIGTERM");
+    await run;
+    expect(booted).toBe(1);
+  });
+});
+
+describe("a live process that could not be confirmed as Home", () => {
+  /** A computer that booted after {@link LOCK} was written. */
+  const REBOOTED = {
+    isPidAlive: () => true,
+    bootTimeMs: () => Date.parse("2026-08-04T00:00:00.000Z"),
+    processStartMs: () => Date.parse("2026-08-04T00:00:09.000Z"),
+  };
+
+  test("crewhaus hangar, open and status say the same, naming the process and the lock file", async () => {
+    for (const mode of ["resident", "foreground"] as const) {
+      const ws = newWorkspace();
+      writeHangarLock(ws.hangarRoot, { ...LOCK, mode });
+      const opts = {
+        env: ws.env,
+        ...REBOOTED,
+        service: { platform: "darwin" as const, homedir: ws.root },
+        openBrowser: () => {
+          throw new Error("nothing is opened");
+        },
+        startServer: () => {
+          throw new Error("no second Home");
+        },
+      };
+      await expect(runHangarCommand([], opts)).rejects.toThrow(new Error(unconfirmed(ws)));
+      expect(await runHangarCommand(["open"], opts)).toEqual({
+        lines: [unconfirmed(ws)],
+        exitCode: 1,
+      });
+      const status = await runHangarCommand(["status"], opts);
+      expect(status.lines[0]).toBe(unconfirmed(ws));
+      const text = status.lines.join("\n");
+      for (const claim of [
+        "running as a service",
+        "already running",
+        "not running",
+        "running at",
+      ]) {
+        expect(text).not.toContain(claim);
+      }
+      const json = JSON.parse(
+        (await runHangarCommand(["status", "--json"], opts)).lines.join("\n"),
+      );
+      expect(json).toMatchObject({ running: false, staleLock: true, note: unconfirmed(ws) });
+      expect(json).not.toHaveProperty("pid");
+      expect(json.resident.state).toBe("absent");
+      expect(readHangarLock(ws.hangarRoot)?.pid).toBe(LOCK.pid);
+    }
+  });
+
+  test("status --json has no note for a Home that runs, one that is gone, or none", async () => {
+    const ws = newWorkspace();
+    const status = async (alive: boolean) =>
+      JSON.parse(
+        (
+          await runHangarCommand(["status", "--json"], {
+            env: ws.env,
+            isPidAlive: () => alive,
+            ...BOOTED_BEFORE_LOCK,
+          })
+        ).lines.join("\n"),
+      );
+    expect(await status(true)).not.toHaveProperty("note");
+    writeHangarLock(ws.hangarRoot, LOCK);
+    expect(await status(true)).toMatchObject({ running: true, staleLock: false });
+    expect(await status(true)).not.toHaveProperty("note");
+    expect(await status(false)).toMatchObject({ running: false, staleLock: true });
+    expect(await status(false)).not.toHaveProperty("note");
+  });
+
+  test("an installed service is not said to be stopped beside it", async () => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, { ...LOCK, mode: "resident" });
+    const agents = join(ws.root, "Library", "LaunchAgents");
+    mkdirSync(agents, { recursive: true });
+    const unit = join(agents, "ai.crewhaus.hangar.plist");
+    writeFileSync(
+      unit,
+      '<?xml version="1.0" encoding="UTF-8"?>\n<!-- written by crewhaus hangar install -->\n<plist/>\n',
+    );
+    const out = await runHangarCommand(["status"], {
+      env: ws.env,
+      ...REBOOTED,
+      service: { platform: "darwin", homedir: ws.root },
+    });
+    expect(out.lines).toContain(`resident: installed (${unit})`);
+  });
+
+  test("the service waits for it to end, saying so, and asks when it started once", async () => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, { ...LOCK, pid: 777 });
+    const lines: string[] = [];
+    let polls = 0;
+    let asked = 0;
+    const baseline = process.listenerCount("SIGTERM");
+    const run = runHangarCommand(["serve", "--resident"], {
+      env: ws.env,
+      pid: 4242,
+      ...REBOOTED,
+      isPidAlive: (pid) => pid === 777 && polls < 3,
+      bootTimeMs: BOOTED_BEFORE_LOCK.bootTimeMs,
+      processStartMs: () => {
+        asked++;
+        return REBOOTED.processStartMs();
+      },
+      sleep: async () => {
+        polls++;
+      },
+      write: (line) => lines.push(line),
+      startServer: () => fakeServer({ handles: new Map(), runningJobs: [] }, []),
+      exit: () => {},
+    });
+    await awaitSignalWait(baseline);
+    process.emit("SIGTERM");
+    await run;
+    expect(lines[0]).toBe(unconfirmed(ws, 777));
+    expect(lines.join("\n")).not.toContain("Home is open in a window");
+    expect([polls, asked]).toEqual([3, 1]);
+  });
+
+  test("a lock taken by one while this Home was starting stops it with the same sentence", async () => {
+    const ws = newWorkspace();
+    await expect(
+      runHangarCommand(["serve"], {
+        env: ws.env,
+        pid: 5555,
+        ...REBOOTED,
+        write: () => {},
+        startServer: () => {
+          writeHangarLock(ws.hangarRoot, LOCK);
+          return fakeServer({ handles: new Map(), runningJobs: [] }, []);
+        },
+      }),
+    ).rejects.toThrow(new Error(unconfirmed(ws)));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // The installed service
 // ---------------------------------------------------------------------------
 
@@ -1477,16 +1821,14 @@ describe("hangar and the installed service", () => {
   test("status says absent, installed and running, in text and in --json", async () => {
     const ws = newWorkspace();
     const statusOf = async (alive: boolean) => {
-      const text = await runHangarCommand(["status"], {
+      const probes = {
         env: ws.env,
         isPidAlive: () => alive,
+        ...BOOTED_BEFORE_LOCK,
         service: service(ws),
-      });
-      const json = await runHangarCommand(["status", "--json"], {
-        env: ws.env,
-        isPidAlive: () => alive,
-        service: service(ws),
-      });
+      };
+      const text = await runHangarCommand(["status"], probes);
+      const json = await runHangarCommand(["status", "--json"], probes);
       return {
         text: text.lines.join("\n"),
         resident: (JSON.parse(json.lines.join("\n")) as { resident: Record<string, unknown> })
@@ -1611,7 +1953,12 @@ describe("hangar and the installed service", () => {
     // A window's live lock is still refused.
     writeHangarLock(ws.hangarRoot, LOCK);
     await expect(
-      runHangarCommand([], { env: ws.env, isPidAlive: () => true, openBrowser: () => undefined }),
+      runHangarCommand([], {
+        env: ws.env,
+        isPidAlive: () => true,
+        ...BOOTED_BEFORE_LOCK,
+        openBrowser: () => undefined,
+      }),
     ).rejects.toThrow("hangar is already running");
   });
 
@@ -1645,6 +1992,7 @@ describe("hangar and the installed service", () => {
       env: ws.env,
       pid: 4242,
       isPidAlive: (pid) => pid === 777 && sleeps.length < 3,
+      ...BOOTED_BEFORE_LOCK,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -1681,6 +2029,7 @@ describe("hangar and the installed service", () => {
         env: ws.env,
         pid: 4242,
         isPidAlive: () => true,
+        ...BOOTED_BEFORE_LOCK,
         sleep: async (ms) => {
           sleeps.push(ms);
         },
@@ -1703,6 +2052,7 @@ describe("hangar and the installed service", () => {
         env: ws.env,
         pid: 4242,
         isPidAlive: () => true,
+        ...BOOTED_BEFORE_LOCK,
         write: () => {},
         sleep: async () => {
           writeHangarLock(ws.hangarRoot, { ...LOCK, pid: 888, mode: "resident" });
@@ -1799,8 +2149,8 @@ describe("hangar open: where Home's key goes to mint a sign-in link", () => {
   };
   const MINTED = `/boot/${"ab".repeat(32)}`;
 
-  /** A listener on loopback that counts every request carrying the key: where a fetch
-   *  that ignores the injected one would land. */
+  /** A listener on loopback at the lock's port that counts every request carrying the
+   *  key. */
   const recorder = () => {
     let keyed = 0;
     const server = Bun.serve({
@@ -1901,7 +2251,7 @@ describe("hangar open: where Home's key goes to mint a sign-in link", () => {
     }
   });
 
-  test("a lock from before this boot, from a later process, or with no start time is not running", async () => {
+  test("a lock from before this boot, from a later process, or with no start time is not taken as Home's", async () => {
     const rec = recorder();
     try {
       const base = `http://127.0.0.1:${rec.port}`;
@@ -1924,13 +2274,43 @@ describe("hangar open: where Home's key goes to mint a sign-in link", () => {
           openBrowser: (url) => opened.push(url),
         });
         expect(out.exitCode).toBe(1);
-        expect(out.lines[0]).toContain("not running");
+        expect(out.lines).toEqual([unconfirmed(ws)]);
         expect(wire.seen).toEqual([]);
         expect(opened).toEqual([]);
       }
       expect(rec.keyed()).toBe(0);
     } finally {
       rec.stop();
+    }
+  });
+
+  test("one command asks once when the process started, told or not", async () => {
+    for (const platform of ["win32", "linux"] as const) {
+      for (const started of [CURRENT.processStartMs(), undefined]) {
+        for (const argv of [["open"], []]) {
+          const ws = homeAt("http://127.0.0.1:4200", 4200);
+          const lock = readHangarLock(ws.hangarRoot) as HangarLock;
+          writeHangarLock(ws.hangarRoot, { ...lock, mode: "resident" });
+          let asked = 0;
+          const out = await runHangarCommand(argv, {
+            env: ws.env,
+            ...CURRENT,
+            processStartMs: () => {
+              asked++;
+              return started;
+            },
+            platform,
+            fetch: injected().fetch,
+            openBrowser: () => undefined,
+          }).catch((err: Error) => ({ lines: [err.message], exitCode: 1 }));
+          const row = [platform, argv, started];
+          expect([...row, asked]).toEqual([...row, 1]);
+          // Only on Windows does a start that cannot be told leave the lock unconfirmed.
+          const unsure = platform === "win32" && started === undefined;
+          expect([...row, out.exitCode]).toEqual([...row, unsure ? 1 : 0]);
+          if (unsure) expect(out.lines).toEqual([unconfirmed(ws)]);
+        }
+      }
     }
   });
 

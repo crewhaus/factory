@@ -5,12 +5,12 @@
  * recovery capability keys answer from the shape's table and the harness itself.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { statSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { type V1Home, v1Home } from "../__test__/v1-home";
-import { HOST_FILE } from "./host";
+import { HOST_FILE, HOST_HOME } from "./host";
 
 type Schema = { safeParse(value: unknown): { success: boolean } };
 const schemaOf = (id: string) => (SCHEMAS as unknown as Readonly<Record<string, Schema>>)[id];
@@ -19,8 +19,18 @@ let home: V1Home;
 let clock = Date.now();
 let probes = 0;
 let spawned = 0;
+const elsewhere = mkdtempSync(join(tmpdir(), "hangar-host-elsewhere-"));
 
 beforeAll(async () => {
+  // The sweep that notices a sleep keeps its last tick once for the process, as a Home has
+  // a process to itself. Here another file's Home may have ticked before: such a tick, ten
+  // minutes ago, and then one now, so that the first tick below is late for nobody. Both
+  // are of a Home with no record, so they write nothing.
+  const sweep = HOST_HOME.sweeps.find((s) => s.name === "host-resume");
+  if (sweep === undefined) throw new Error("no host-resume sweep");
+  for (const now of [clock - 10 * 60_000, clock]) {
+    await sweep.run({ home: { hangarRoot: elsewhere }, now } as Parameters<typeof sweep.run>[0]);
+  }
   home = await v1Home({
     now: () => clock,
     hostFacts: () => {
@@ -33,6 +43,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await home?.t.stop();
+  rmSync(elsewhere, { recursive: true, force: true });
 });
 
 const tick = async () => {

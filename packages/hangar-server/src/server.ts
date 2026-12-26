@@ -90,6 +90,7 @@ import {
   applyOperatorControl,
   claimRetry,
   currentLocalIdentity,
+  harnessesToSweep,
   homeAuthorizeActor,
   isServiceActor,
   planRetry,
@@ -112,6 +113,7 @@ import {
   type HangarHarnessEntry,
   type HangarRegistry,
   HarnessHeldError,
+  RegistryUnreadableError,
   openHangarRegistry,
   runsOwnCode,
 } from "@crewhaus/harness-registry";
@@ -796,7 +798,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   // receipt, and the runs it retries on someone's behalf.
   const authorizeActor = homeAuthorizeActor({
     hangarRoot,
-    groupsOf: (hrn) => registry.get(hrn)?.groups ?? [],
+    groupsOf: (hrn) => {
+      try {
+        return registry.get(hrn, { unreadable: "throw" })?.groups ?? [];
+      } catch {
+        return undefined;
+      }
+    },
     now,
     domains: homeAccess.domains,
   });
@@ -881,12 +889,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       authorizeActor,
       // A job's command is checked against its route's permission before the job starts.
       permissionOf: legacyKindPermission,
-      // What a revocation sweeps: every live registered harness, with its groups and shape.
-      registeredHarnesses: () =>
-        registry
-          .list()
-          .filter((e) => e.missingSince === null && existsSync(e.dir))
-          .map((e) => ({ id: e.id, dir: e.dir, groups: e.groups, target: e.target })),
+      // What a revocation sweeps: every registered harness, with its groups and shape.
+      registeredHarnesses: () => harnessesToSweep(registry.list({ unreadable: "throw" })),
       domains: homeAccess.domains,
       // An owner's approval of a creator's settings is one commit to the harness's spec.
       agreements: agreementCommitPort({
@@ -3099,7 +3103,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           if (group === undefined) throw new HttpError(404, "no such group");
           return json({ group });
         } catch (err) {
-          if (err instanceof HttpError) throw err;
+          if (err instanceof HttpError || err instanceof RegistryUnreadableError) throw err;
           throw new HttpError(409, err instanceof Error ? err.message : String(err));
         }
       }
@@ -4081,7 +4085,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const access = requestAccessFor(caller, view);
       return await withRequestAccess(access, async () => {
         try {
-          const answered = await withReceipt(req, segs, () => api(req, url, segs.slice(1)));
+          const answered = await withReceipt(req, segs, () => handled(req, url, segs.slice(1)));
           const response = withSuccessor(answered, matched.row, matched.params);
           return matched.row.qualifiers.includes("filtered")
             ? await peopleExit(response, access)
@@ -4103,6 +4107,21 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     return serveStatic(req, pathname);
   };
 
+  /** A route's answer. A change that would replace an unreadable list of harnesses is a 409. */
+  async function handled(req: Request, url: URL, segs: string[]): Promise<Response> {
+    try {
+      return await api(req, url, segs);
+    } catch (err) {
+      if (!(err instanceof RegistryUnreadableError)) throw err;
+      // Its message names the file, which only this computer's console is told.
+      onWarn(`hangar-server: ${err.message}`);
+      throw new HttpError(
+        409,
+        "Home's list of harnesses cannot be read, so it was left as it is. Someone who manages this Home can repair it.",
+      );
+    }
+  }
+
   // ---- Home's tick: the composed sweeps, while Home runs --------------------
   /** What Home lends a run it starts on its own (a retry): the same parts a request's run gets. */
   const recoveryRunHome = async (entry: HangarHarnessEntry): Promise<RunHome> => {
@@ -4110,8 +4129,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     return {
       ...(processes.startApiRun !== undefined
         ? {
-            startRunJob: (_dir: string, apiRun: ApiRunInput) =>
-              (processes.startApiRun as NonNullable<typeof processes.startApiRun>)(entry, apiRun),
+            startRunJob: (_dir: string, apiRun: ApiRunInput, mayStart: () => boolean) =>
+              (processes.startApiRun as NonNullable<typeof processes.startApiRun>)(
+                entry,
+                apiRun,
+                mayStart,
+              ),
           }
         : {}),
       ...(processes.stopApiRun !== undefined
@@ -4153,6 +4176,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       submit: (request, effect) => controlService.commands.submit(request, effect),
     },
     revocations: { catchUp: () => controlService.revocations.catchUp() },
+    mayStart: (harness, asker) => controlService.revocations.mayStart(harness.id, asker),
     notifications: { ports: notifications.ports, state: notifications.state },
     delegations: controlService.delegations,
     submitMerge: (request, effect) => controlService.commands.submit(request, effect),
@@ -4188,7 +4212,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           run.by,
           "h.run.submit",
           `home/harness/${harness.id}`,
-          ...(run.credential !== undefined ? [run.credential] : []),
+          run.credential,
+          run.session,
         );
         if (allowed === undefined) return "skipped";
         if (allowed === false) {
@@ -4222,6 +4247,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           via: "home",
           actor: run.by,
           ...(run.credential !== undefined ? { credentialRef: run.credential } : {}),
+          ...(run.session !== undefined ? { sessionRef: run.session } : {}),
         },
         plan.effect,
       );

@@ -1461,6 +1461,7 @@
         "@crewhaus/creation-engine": "workspace:*",
         "@crewhaus/data-retention-engine": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-report": "workspace:*",
         "@crewhaus/event-log": "workspace:*",
@@ -2045,6 +2046,7 @@
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/dataset-ops": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-dataset": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-ops": "workspace:*",
@@ -2408,6 +2410,7 @@
       "name": "@crewhaus/spec-changelog",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/ir": "workspace:*",
         "@crewhaus/migration-engine": "workspace:*",
         "@crewhaus/migration-runner": "workspace:*",

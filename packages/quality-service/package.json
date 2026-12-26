@@ -19,6 +19,7 @@
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/dataset-ops": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
+    "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-dataset": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",
     "@crewhaus/eval-ops": "workspace:*",

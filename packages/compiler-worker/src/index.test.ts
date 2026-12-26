@@ -918,10 +918,12 @@ agent:
     };
     const file = body.bundle.files.find((f) => f.path === "worker.js");
     expect(file).toBeDefined();
-    expect(file?.content).toContain("https://app.example.com");
-    expect(file?.content).toContain("https://other.example.com");
-    // The non-string entry never reaches the emitted allowlist.
-    expect(file?.content).not.toContain("42");
+    // The emitted allowlist is the two strings, and never the non-string entry.
+    const list = /^\s*allowedOrigins: (\[.*\]),$/m.exec(file?.content ?? "")?.[1];
+    expect(JSON.parse(list ?? "null")).toEqual([
+      "https://app.example.com",
+      "https://other.example.com",
+    ]);
   });
 });
 
