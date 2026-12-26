@@ -103,7 +103,10 @@ export function createHarnessSignals(
           ["incident-opened", shut(join(records, "incidents"))],
           [
             "eval-gate-failed",
-            [INDEX_FILENAME, BASELINES_FILENAME].some((name) => shut(join(evals, name))),
+            // The folder first: Windows calls a file below one it cannot open missing.
+            [evals, join(evals, INDEX_FILENAME), join(evals, BASELINES_FILENAME)].some((at) =>
+              shut(at),
+            ),
           ],
           ["dream-overdue", shut(join(records, "dream"), 2)],
           ["budget-80", shut(join(dir, controlPaths(dir).budgetDir), 2)],
