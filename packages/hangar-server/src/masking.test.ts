@@ -2,10 +2,19 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { yamlFault } from "@crewhaus/spec-patch";
+import { readYaml } from "../../spec-patch/src/__test__/read-yaml";
 import { feedbackRecord, logLine, makeFixtureHarness } from "./fixture";
 import { inspectStore, maskRawText } from "./inspect";
 import type { M3Context } from "./m3";
-import { maskDeep, maskKeyedText, maskSpecYaml, maskText, readyForMask } from "./mask";
+import {
+  maskDeep,
+  maskDiagnostic,
+  maskKeyedText,
+  maskSpecYaml,
+  maskText,
+  readyForMask,
+} from "./mask";
 import { runDetail, safeSpawnEnvScrubber, specCredentialValues } from "./runs";
 import { type TestServer, bootTestServer } from "./testkit";
 
@@ -341,6 +350,12 @@ describe("credential hygiene (unit)", () => {
     expect(maskDeep({ ["pass\u200bword"]: PLAIN, ["no\u200bte"]: "kept" })).toEqual({
       ["pass\u200bword"]: "[redacted]",
       ["no\u200bte"]: "kept",
+    });
+    // A token that is a key is hidden, whole or split.
+    const token = ["sk", "Zq7wK4mB2xT9"].join("-");
+    expect(maskDeep({ [token]: 1, [`${token.slice(0, 6)}\u200b${token.slice(6)}`]: 2 })).toEqual({
+      "***": 1,
+      "*** 2": 2,
     });
     // Two lone surrogate halves around a control, in either reading of the payload.
     const row = { ["pass\udb40\u0007\udc41word"]: PLAIN };
@@ -832,7 +847,7 @@ describe("credential hygiene (end-to-end)", () => {
       deployments: { deployments: [{ env: "prod", note: `deployed with ${PLANTED}` }] },
       // The compiled bundle is where `lowerCredential` bakes an inline spec
       // credential in as a literal, and the raw browser serves it as TEXT.
-      bundle: { entry: "daemon.ts", body: `const helperToken = "${PLANTED}";\n` },
+      bundle: { entry: "daemon.ts", body: `const helper = "${PLANTED}";\n` },
     });
 
     // The stores the fixture does not model, written where their readers look.
@@ -1213,5 +1228,76 @@ describe("credentials the manager can identify from the SPEC, not just .env", ()
     }
     expect(differ).toEqual([]);
     expect(masked).toBeGreaterThan(1_000);
+  });
+});
+
+describe("what is said of a harness's file that is no YAML", () => {
+  // At each place a value may stand that the parser would name, and what it calls the fault.
+  const v = ["plain", "Zq7w"].join("-");
+  const FAULTS: ReadonlyArray<readonly [string, string]> = [
+    ["ALIAS_PROPS", `a: &x 1\nb: !${v} *x\n`],
+    ["BAD_ALIAS", `a: * ${v}\n`],
+    ["BAD_DIRECTIVE", `%YAML 1.2 ${v}\n---\na: 1\n`],
+    ["BAD_DQ_ESCAPE", `a: "\\${"q"}${v}"\n`],
+    ["BAD_INDENT", `a: [\n${v}\n]\n`],
+    ["BAD_PROP_ORDER", `!${v} ? a\n: b\n`],
+    ["BAD_SCALAR_START", `a: @${v}\n`],
+    ["BLOCK_AS_IMPLICIT_KEY", `a: ${v}: c\n`],
+    ["BLOCK_IN_FLOW", `a: [\n  - ${v}\n ]\n`],
+    ["DUPLICATE_KEY", `${v}: 1\n${v}: 2\n`],
+    ["KEY_OVER_1024_CHARS", `${v}${"x".repeat(1_100)}: 1\n`],
+    ["MISSING_CHAR", `a: "${v}\n`],
+    ["MULTILINE_IMPLICIT_KEY", `a\n${v}: 1\n`],
+    ["MULTIPLE_ANCHORS", `a: &${v} &x 1\n`],
+    ["MULTIPLE_DOCS", `a: 1\n---\n${v}: 2\n`],
+    ["MULTIPLE_TAGS", `a: !${v} !x 1\n`],
+    ["TAB_AS_INDENT", `a:\n\t${v}: 1\n`],
+    ["TAG_RESOLVE_FAILED", `a: !x!${v} 1\n`],
+    ["UNEXPECTED_TOKEN", `a: |${v}\n  b\n`],
+    ["UNRESOLVED_ALIAS", `a: *${v}\n`],
+  ];
+  // The parser has three more: two it finds only when it is asked in another way, and `IMPOSSIBLE`.
+  for (const [code, text] of FAULTS) {
+    test(`${code}: fixed words and the place, never a word of the file`, () => {
+      let said: unknown;
+      try {
+        readYaml(text);
+      } catch (err) {
+        said = err;
+      }
+      expect(said).toBeInstanceOf(Error);
+      if (code !== "UNRESOLVED_ALIAS") expect((said as { code?: unknown }).code).toBe(code);
+      const shown = maskDiagnostic(said);
+      expect(shown).toStartWith("invalid YAML: ");
+      expect([shown.includes(v), shown.includes("can't be read")]).toEqual([false, false]);
+      if (code !== "UNRESOLVED_ALIAS") expect(shown).toMatch(/ \(line \d+, column \d+\)$/);
+      // What the text is asked for says the same.
+      expect(`invalid YAML: ${yamlFault(text)}`).toBe(shown);
+    });
+  }
+
+  test("what the parser says of an alias or a tag is put in fixed words, whoever hands it on", () => {
+    const own = `Unresolved alias (the anchor must be set before the alias): ${v}`;
+    for (const said of [
+      new Error(own),
+      own,
+      new Error(`the edit does not apply: ${own}`),
+      new ReferenceError(own),
+    ]) {
+      expect(maskDiagnostic(said)).toBe(`invalid YAML: ${yamlFault(`a: *${v}\n`)}`);
+    }
+    const many = new Error(`Excessive alias count of ${v}`);
+    expect(maskDiagnostic(many)).toBe("invalid YAML: its aliases stand for too many values");
+    const tag = `Unresolved tag: !${v}`;
+    for (const said of [new Error(tag), tag, new Error(`could not read: ${tag}`)]) {
+      expect(maskDiagnostic(said)).toBe(
+        "invalid YAML: a tag does not fit its value, or is none YAML knows",
+      );
+    }
+  });
+
+  test("what is said of a file that is YAML is masked by its shape", () => {
+    expect(maskDiagnostic(new Error("tools: unknown tool: x"))).toBe("tools: unknown tool: x");
+    expect(maskDiagnostic(`no model ${FAKE_KEY}`)).not.toContain(FAKE_KEY);
   });
 });

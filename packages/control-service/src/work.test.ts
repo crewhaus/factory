@@ -28,7 +28,16 @@ import { _resetRunLedgerForTest } from "../../runtime-core/src/run-ledger";
 import { AREA_RUNTIMES, compositionProblems } from "./areas";
 import { RUNTIME_RUNTIME, WORK_RECONCILERS, WORK_UNSUPERVISED } from "./areas/runtime";
 import { type RunHome, runAdapterFor } from "./runs";
-import { NOW, type Rig, removeTempDirs, rig, rowsOf } from "./test-helpers";
+import {
+  NOW,
+  type Rig,
+  accessHome,
+  addMember,
+  removeTempDirs,
+  rig,
+  rowsOf,
+  signIn,
+} from "./test-helpers";
 import { type WorkCaller, type WorkHead, type WorkPlan, workCommands, workRefOf } from "./work";
 
 const HRN = "hrn_0123456789abcdef";
@@ -667,6 +676,62 @@ describe("a run for a work item", () => {
       goal: "api",
     });
     expect(runRows(r.harness, runId)[0]?.["workItem"]).toBe(item?.id);
+  });
+
+  test("work.start by someone who may not start runs there starts nothing, says why, and leaves the item open", async () => {
+    const r = rig({ authorizeActor: () => false });
+    const wi = await opened(r);
+    const s = starter();
+    const runId = mintRunId();
+    const plan = await workCommands().start(headOf(r), PERSON, wi, s.home, runId);
+    if (!plan.ok) throw new Error(plan.refusal.message);
+    const answer = await r.service.commands.submit(
+      {
+        kind: "work.start",
+        target: `${HRN}/work/${wi}`,
+        ledger: { harness: r.harness },
+        via: "home",
+        actor: "prn_01jc0000000000000000000001",
+      },
+      plan.effect,
+    );
+    if (!answer.ok || answer.replayed) throw new Error("not submitted");
+    expect([answer.receipt.state, answer.receipt.outcome?.code]).toEqual(["rejected", "forbidden"]);
+    expect(answer.value?.problem).toContain("may not start");
+    expect(answer.value?.run).toBeUndefined();
+    expect(answer.value?.item).toMatchObject({ id: wi, state: "open" });
+    expect(s.starts).toEqual([]);
+    expect(runRows(r.harness, runId).map((row) => row["state"])).toEqual(["queued", "cancelled"]);
+  });
+
+  test("work.start by a role on a group starts nothing while the list of harnesses cannot be read", async () => {
+    let listed = true;
+    const h = await accessHome({ groups: ["team"], listed: () => listed });
+    const ana = await addMember(h, "Ana", "operator", "group:team");
+    const s = starter();
+    const start = async (who: { readonly actor: string; readonly sessionRef?: string }) => {
+      const wi = await opened(h.r);
+      const plan = await workCommands().start(headOf(h.r), PERSON, wi, s.home, mintRunId());
+      if (!plan.ok) throw new Error(plan.refusal.message);
+      const answer = await h.r.service.commands.submit(
+        {
+          kind: "work.start",
+          target: `${HRN}/work/${wi}`,
+          ledger: { harness: h.r.harness },
+          via: "home",
+          ...who,
+        },
+        plan.effect,
+      );
+      return answer.ok ? answer.receipt.state : answer.refusal.code;
+    };
+    const actor = ana.principal;
+    expect(await start({ actor })).toBe("succeeded");
+    listed = false;
+    expect(await start({ actor })).toBe("rejected");
+    expect(await start({ actor, sessionRef: signIn(h, actor).session })).toBe("rejected");
+    expect(s.starts).toHaveLength(1);
+    expect(await start({ actor: h.owner })).toBe("succeeded");
   });
 
   test("work.start: the seed copies only what a person wrote, and names the item for the rest", async () => {

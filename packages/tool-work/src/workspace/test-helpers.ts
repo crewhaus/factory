@@ -24,6 +24,7 @@ import {
 } from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
 import { type CodehostLease, leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import { runGit } from "@crewhaus/tool-git/run";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import { type WorkActor, type WorkInput, openWorkStore } from "../work-items/index";
 import type { AcceptanceJudge } from "./acceptance";
@@ -35,6 +36,7 @@ import {
   type WorkspaceEngine,
   createWorkspaceEngine,
 } from "./engine";
+import type { GitPort } from "./git";
 import type { PublishText } from "./pr-body";
 
 export const REPO = "acme/app";
@@ -116,6 +118,13 @@ async function remoteGit(cwd: string, args: readonly string[]): Promise<void> {
 
 function authHeader(token: string): string {
   return `http.extraheader=AUTHORIZATION: basic ${Buffer.from(`x:${token}`).toString("base64")}`;
+}
+
+/** A git runner a test acts around: it answers a call itself, or runs it and acts beside it. */
+export function aroundGit(
+  act: (args: readonly string[], run: () => ReturnType<GitPort>) => ReturnType<GitPort>,
+): GitPort {
+  return (args, opts) => act(args, () => runGit(args, opts));
 }
 
 /**

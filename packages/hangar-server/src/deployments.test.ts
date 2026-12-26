@@ -28,6 +28,16 @@ describe("deploymentsView", () => {
     expect(view.verb).toBe("crewhaus deploy activate");
   });
 
+  test("a legacy file that is no JSON is said to be none, without a word of it", () => {
+    const dir = harness();
+    const value = ["plain", "Zq7w"].join("");
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    writeFileSync(join(dir, ".crewhaus", "deployments.json"), `[{"token": ${value}}]`);
+    const said = JSON.stringify(deploymentsView(dir));
+    expect(said).toContain("not valid JSON");
+    expect(said).not.toContain(value);
+  });
+
   test("kept records newest first and verified; legacy rows after them, unverified", async () => {
     const dir = harness();
     for (const id of [DEP_A, DEP_B]) {

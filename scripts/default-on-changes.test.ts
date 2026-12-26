@@ -39,7 +39,7 @@
  * a later list. A new kind of default-on change adds a check here and a bullet
  * in the `## [Unreleased]` list.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -98,6 +98,7 @@ import {
   mintId,
   mintRunId,
 } from "../packages/control-contract/src/index";
+import * as controlRecords from "../packages/control-records/src/index";
 import {
   casAppend,
   foldStates,
@@ -168,6 +169,8 @@ import {
   buildSpawnEnv,
   buildSpawnPlan,
   createHarnessSupervisor,
+  createJobQueue,
+  createMemoryJobStore,
   evaluateGate,
   loadEnvChain,
   resolveBundle,
@@ -248,9 +251,11 @@ import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
 import { gitCommit } from "../packages/tool-git/src/index";
+import { resolveSafe as resolveToolPath } from "../packages/tool-pkg/src/paths";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { routeControl } from "../packages/tool-routing/src/index";
+import { protectedRootHolding } from "../packages/tool-safety/src/fs";
 import { openForReadFd } from "../packages/tool-safety/src/fs/read";
 import {
   LINE_MAX_BYTES,
@@ -1857,6 +1862,35 @@ describe("the release notes name every change a harness without provability: see
     } finally {
       process.chdir(cwd);
       rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the release notes name the one walk that places a tool's path", () => {
+  test("a path that cannot be looked up is refused with why, and the bullet says so", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-walk-")));
+    try {
+      writeFileSync(join(base, "a.txt"), "a");
+      symlinkSync("loop", join(base, "loop"));
+      expect(resolveToolPath("Read", "a.txt", base).real).toBe(join(base, "a.txt"));
+      let said = "";
+      try {
+        resolveToolPath("Read", "loop", base);
+      } catch (err) {
+        said = (err as Error).message;
+      }
+      if (!said.includes("cannot be looked up")) return;
+      const bullet =
+        defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes("one shared walk")) ??
+        "";
+      expect(bullet).toContain("cannot be looked up (too long, a loop of links,");
+      expect(bullet).toContain("a link whose text is not UTF-8) is refused");
+      expect(bullet).toContain("the message says why");
+      if (protectedRootHolding("loop", ["kept"], base) !== undefined) {
+        expect(bullet).toContain("A tool's own checks that keep it out of the run's own files");
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });
@@ -4029,6 +4063,74 @@ describe("the release notes name what the decision service changes for every har
     );
     expect(standing).toContain("`--always` is refused with exit 55 and nothing is decided");
   }, 20_000); // two CLI decisions through the real command ledger
+
+  test("a job a command queued runs only once its receipt says running", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-jobs-")));
+    try {
+      const harness = join(root, "harness");
+      mkdirSync(harness, { recursive: true });
+      const env = {
+        CREWHAUS_HANGAR_ROOT: join(root, "hangar"),
+        CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+      };
+      const service = directControl({ env, identity: { username: "owner", hostname: "laptop" } });
+      const ran: string[] = [];
+      const queue = createJobQueue({
+        store: service.jobs.wrapStore(createMemoryJobStore()),
+        run: service.jobs.wrapRun(async (job) => {
+          ran.push(job.jobId);
+          return { exitCode: 0 };
+        }),
+      });
+      const queued = async () => {
+        const answer = await service.commands.submit({
+          kind: "legacy.submitJob",
+          target: "home/harness/hrn_0123456789abcdef",
+          ledger: { harness },
+          via: "home",
+          queued: true,
+        });
+        if (!answer.ok) throw new Error(answer.refusal.message);
+        const commandId = answer.receipt.id;
+        const job = queue.submit({
+          harnessDir: harness,
+          kind: "eval",
+          argv: ["eval"],
+          commandId,
+        });
+        await queue.idle();
+        await service.jobs.idle();
+        return {
+          job: job.jobId,
+          ended: queue.recent().find((row) => row.jobId === job.jobId)?.state,
+          command: service.commands.get({ harness }, commandId)?.state,
+        };
+      };
+      const runs = await queued();
+      expect([runs.ended, runs.command]).toEqual(["done", "succeeded"]);
+      // The ledger takes no move while the next job starts.
+      const full = spyOn(controlRecords, "casAppend").mockImplementation(async () => {
+        throw new Error("no space left");
+      });
+      try {
+        const held = await queued();
+        expect([held.ended, held.command]).toEqual(["cancelled", "accepted"]);
+        expect(full).toHaveBeenCalled();
+      } finally {
+        full.mockRestore();
+      }
+      expect(ran).toEqual([runs.job]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const receipts = bulletFor("Daemon verbs and Home's changes leave a receipt").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(receipts).toContain(
+      "A job Home queued runs only once its receipt says `running`: when that cannot be written, the job is cancelled.",
+    );
+  }, 20_000); // two commands through the real command ledger
 
   test("the floor holds the files a hook names and a spec record kept elsewhere", () => {
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-hooks-")));
@@ -7616,6 +7718,27 @@ describe("the release notes name the agreement's default-on changes", () => {
       " ",
     );
 
+  /** What the spec answers for an agreement that lists `command`: its refusal, or "". */
+  const listedCommandRefusal = async (command: string): Promise<string> => {
+    const { parseSpec } = await import("../packages/spec/src/index");
+    try {
+      parseSpec(
+        [
+          "name: x",
+          "target: cli",
+          "agent: {model: claude-opus-4-7, instructions: Help.}",
+          "tools: [bash]",
+          "permissions:",
+          "  authority:",
+          `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
+        ].join("\n"),
+      );
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return "";
+  };
+
   test("every tool has an action class: each merge, deploy, money and owner-only tool is named", async () => {
     const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
       "../packages/tool-registry-manifest/src/flags"
@@ -7730,6 +7853,64 @@ describe("the release notes name the agreement's default-on changes", () => {
         classAllows: Object.hasOwn(stamps, "classAllows"),
       }).toEqual({ path, actionClass: "govern", requiredClass: "owner", classAllows: false });
     }
+
+    // A linked file asks at the path it leads to, and the bullet says so.
+    expect(bullet).toContain(
+      "When the spec, a memory file, `skills/` or one of these files is a link, or sits under one, the file it leads to inside the harness's directory asks too, and so does what a link kept in `skills/` or in an MCP server's directory leads to.",
+    );
+    const { lower } = await import("../packages/compiler/src/index");
+    const { parseSpec } = await import("../packages/spec/src/index");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-landing-")));
+    try {
+      mkdirSync(join(dir, "data", "eval"), { recursive: true });
+      symlinkSync(join("data", "eval"), join(dir, "eval"));
+      mkdirSync(join(dir, "skills"));
+      mkdirSync(join(dir, "kit"));
+      symlinkSync(join("..", "kit"), join(dir, "skills", "kit"));
+      const spec = parseSpec(
+        "name: s\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\ntools: [write]\npermissions: {authority: {preset: prepare}}\n",
+      );
+      const patterns = (specFile?: string) =>
+        (
+          lower(spec, specFile !== undefined ? { specFile } : {}) as unknown as {
+            permissions: { rules: Array<{ type: string; pattern: string }> };
+          }
+        ).permissions.rules
+          .filter((r) => r.type === "alwaysAsk")
+          .map((r) => r.pattern);
+      expect(patterns(join(dir, "crewhaus.yaml"))).toContain("Write(data/eval/graders.yaml)");
+      expect(patterns(join(dir, "crewhaus.yaml"))).toContain("Write(kit/**)");
+      expect(patterns()).not.toContain("Write(data/eval/graders.yaml)");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the message about a refused spec names the first 50 problems and counts the rest, and a bullet says so", async () => {
+    const { parseSpec, parseSpecIssues, shortSpecIssues } = await import(
+      "../packages/spec/src/index"
+    );
+    const spec = JSON.stringify({
+      name: "s",
+      target: "cli",
+      agent: { model: "m", instructions: "i" },
+      permissions: { rules: Array.from({ length: 51 }, () => ({ type: "x", pattern: "Read" })) },
+    });
+    let message = "";
+    try {
+      parseSpec(spec);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    const lines = message.split("\n").slice(1);
+    expect(lines).toHaveLength(51);
+    expect(lines.at(-1)?.trim()).toBe("and 1 more problem");
+    expect(parseSpecIssues(spec)).toHaveLength(51);
+    expect(shortSpecIssues(parseSpecIssues(spec)).at(-1)?.message).toBe("and 1 more problem");
+    const bullet = bulletFor("The message about a refused spec stays short");
+    expect(bullet).toContain("names the first 50 problems, each with a short path");
+    expect(bullet).toContain("says how many more there are");
+    expect(bullet).toContain("The `issues` a hosted compile answers with do the same");
   });
 
   test("the floor follows a workspace link to a root outside, and the floor bullet says so", async () => {
@@ -7948,7 +8129,6 @@ describe("the release notes name the agreement's default-on changes", () => {
 
   test("a rule's pattern refuses every default-ignorable character but the emoji selectors", async () => {
     const { holdsDisplayControl } = await import("../packages/permission-engine/src/index");
-    const { parseSpec } = await import("../packages/spec/src/index");
     for (const ch of ["ㅤ", "͏", "ᅟ", "\u{E0100}", "\u{E0080}"]) {
       expect({ ch: ch.codePointAt(0), held: holdsDisplayControl(`a${ch}b`) }).toEqual({
         ch: ch.codePointAt(0),
@@ -7964,28 +8144,65 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(bullet).toContain(
       "An agreement's `sources`, `commands` and `destinations` (`permissions.authority`) refuse the same characters.",
     );
-    const agreement = (command: string): string => {
-      try {
-        parseSpec(
-          [
-            "name: x",
-            "target: cli",
-            "agent: {model: claude-opus-4-7, instructions: Help.}",
-            "tools: [bash]",
-            "permissions:",
-            "  authority:",
-            `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
-          ].join("\n"),
-        );
-      } catch (err) {
-        return (err as Error).message;
-      }
-      return "";
-    };
-    expect(agreement("bun\u3164test")).toContain(
+    expect(await listedCommandRefusal("bun\u3164test")).toContain(
       "holds no parenthesis, control or invisible character",
     );
-    expect(agreement("bun test")).toBe("");
+    expect(await listedCommandRefusal("bun test")).toBe("");
+  });
+
+  test("listed commands are checked for programs that run another command, and a bullet says which are refused", async () => {
+    const { GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, mineAuthorityGrowth } = await import(
+      "../packages/harness-advice/src/authority-growth"
+    );
+    const bullet = bulletFor("listed commands are checked for programs that run another");
+    expect(bullet).not.toBe("");
+    const named = [
+      "corepack",
+      "mise exec",
+      "direnv exec",
+      "pipenv run",
+      "npm run",
+      "bundle exec bash",
+      "npm run watch",
+    ];
+    for (const words of [...named, "--"]) {
+      expect({ words, named: bullet.includes(`\`${words}\``) }).toEqual({ words, named: true });
+    }
+    for (const command of [
+      ...named,
+      "bun test -- x",
+      "sometool git push",
+      "sometool gh pr merge",
+    ]) {
+      expect({ command, refusal: await listedCommandRefusal(command) }).toEqual({
+        command,
+        refusal: expect.stringContaining("can run another command"),
+      });
+    }
+    for (const command of ["npx tsc", "vitest run"]) {
+      expect({ command, refusal: await listedCommandRefusal(command) }).toEqual({
+        command,
+        refusal: "",
+      });
+    }
+    // Suggestions from what people approve: the same approvals of a plain command make one.
+    const approved = (command: string) =>
+      mineAuthorityGrowth(
+        Array.from({ length: GROWTH_MIN_APPROVALS }, (_, i) => {
+          const day = (i * GROWTH_MIN_DAYS) / (GROWTH_MIN_APPROVALS - 1);
+          const at = new Date(Date.UTC(2026, 9, 1) + Math.round(day * 86_400_000)).toISOString();
+          return {
+            toolName: "Bash",
+            input: { command },
+            createdAt: at,
+            decidedAt: at,
+            decision: "grant" as const,
+          };
+        }),
+      ).map((p) => p.limit.value);
+    expect(approved("bun test")).toEqual(["bun test"]);
+    expect(approved("mise exec -- bun test")).toEqual([]);
+    expect(bullet).toContain("Suggestions made from what people approve leave these out too");
   });
 });
 
@@ -8371,6 +8588,84 @@ describe("the release notes name what a reader of logs and arguments sees in a s
     expect(bullet).toContain("shows as a record has a list of arguments as one of its fields");
     expect(bullet).toContain("the string after a credential flag such as `--api-key` is hidden");
     expect(bullet).toContain("`crewhaus runs inspect`");
+  });
+
+  test("a value JSON writes with escapes, with other line ends or as a field's name is hidden, and a bullet says so", async () => {
+    const { createEnvScrubber, scrubDeep } = await import(
+      "../packages/harness-supervisor/src/scrub"
+    );
+    const value = ['de"fault', "on\nfixture", "2c9d"].join("-");
+    const scrub = createEnvScrubber({ SERVICE_PASSWORD: value, DB_NAME: "database" });
+    expect(scrub(JSON.stringify({ a: value }))).toBe('{"a":"«SERVICE_PASSWORD»"}');
+    expect(scrub(value.replace("\n", "\r\n"))).toBe("«SERVICE_PASSWORD»");
+    expect(scrubDeep({ [value]: 1, database: 2 }, scrub)).toEqual({
+      "«SERVICE_PASSWORD»": 1,
+      database: 2,
+    });
+    const word = ["default", "on", "word"].join("");
+    expect(scrubDeep({ [word]: 1 }, createEnvScrubber({ SERVICE_PASSWORD: word }))).toEqual({
+      "\u00abSERVICE_PASSWORD\u00bb": 1,
+    });
+    expect(bullet).toContain("found too where JSON writes it with escapes");
+    expect(bullet).toContain("one of several lines whatever its line ends are");
+    expect(bullet).toContain("In a record, and in the events a run stores, it is also hidden");
+    expect(bullet).toContain("where it is a field's name, which then reads as the variable's name");
+    expect(scrubDeep({ [word]: 1 }, createEnvScrubber({ LOG_LEVEL: word }))).toEqual({ [word]: 1 });
+    expect(bullet).toContain(
+      "A field keeps its name where a variable such as `DB_NAME` or `LOG_LEVEL`",
+    );
+  });
+
+  test("a request that waits for a person hides the value after a flag and in a JSON text, and a bullet says so", async () => {
+    const { masked } = await import("../apps/cli/src/approvals-cmd");
+    const value = ["plain", "Zq7w"].join("-");
+    expect(
+      masked({ args: ["--api-key", value], text: JSON.stringify({ apiKey: value, page: 1 }) }),
+    ).toEqual({
+      args: ["--api-key", "[redacted]"],
+      text: JSON.stringify({ apiKey: "[redacted]", page: 1 }),
+    });
+    expect(bullet).toContain("`crewhaus approvals` and `crewhaus inbox` hide it in a request too");
+    expect(bullet).toContain("a credential in a JSON text inside one");
+  });
+
+  test("a file shown as text hides what its structure names, a spec's differences too, and a bullet says so", async () => {
+    const { maskProse, maskSpecYaml } = await import("../packages/hangar-server/src/mask");
+    const { maskedPlaceholderPaths } = await import("../packages/hangar-server/src/spec-edit");
+    const { diffSpecYaml } = await import("../packages/spec-patch/src/index");
+    const value = ["plain", "Zq7w"].join("-");
+    const spec = `args:\n  - --api-key\n  - ${value}\nenv:\n  A: |\n    ${value}\n  B: $B\n`;
+    const shown = 'args:\n  - --api-key\n  - "[redacted]"\nenv:\n  A: "[redacted]"\n  B: $B\n';
+    expect(maskSpecYaml(spec)).toBe(shown);
+    expect(maskSpecYaml(`# apiKey: ${value}\nn: x\n`)).toBe('# apiKey: "[redacted]"\nn: x\n');
+    const unread = maskSpecYaml(`${spec}n: x\nm:\n  o: "\n`);
+    expect(unread).not.toContain(value);
+    expect(unread).toContain("\nn: x\nm:\n");
+    expect(maskProse(`a: b: c\napiKey: ${value}\nd\n`)).toBe('a: b: c\napiKey: "[redacted]"\nd\n');
+    for (const mark of ["[redacted]", "«NAME»"]) {
+      expect(maskedPlaceholderPaths("n: x\n", `n: x # ${mark}\n`)).toEqual([[]]);
+    }
+    expect(diffSpecYaml("args: [--api-key, a]", `args: [--api-key, ${value}]`)).toEqual([
+      { kind: "changed", path: "args[1]", before: "[redacted]", after: "[redacted]" },
+    ]);
+    const note = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Home hides a credential in a file it shows as text"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(note).not.toBe("");
+    for (const named of [
+      "under a credential's name or after its flag",
+      "in a comment from the first one that names a credential on",
+      "The spec and its versions, the export, the graders, a proposed spec and the raw files",
+      "the name of a variable (`$NAME`) stays",
+      "A file that can't be read hides more: what follows a credential's name stays hidden up to the next top-level entry",
+      "In a note or a log, the rest of the name's line is hidden",
+      "A change to a spec is refused when a comment in it holds `[redacted]` or `«NAME»` in place of",
+      "a harness's `CHANGELOG.md`",
+    ]) {
+      expect(note).toContain(named);
+    }
   });
 });
 

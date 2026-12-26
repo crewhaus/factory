@@ -82,7 +82,7 @@ import {
 import { type EventLog, type SpanStatus, openEventLog } from "@crewhaus/event-log";
 import { type FederationRouter, classifyRouterError } from "@crewhaus/federation-router";
 import { buildFailureReport, classify } from "@crewhaus/recovery-engine";
-import { currentLocality, fenceRefusal, hostOfUrl, tagContent } from "@crewhaus/run-context";
+import { endpointOfUrl, requestRefusal, tagContent } from "@crewhaus/run-context";
 import { type RunChatLoopOptions, runChatLoop } from "@crewhaus/runtime-core";
 import type {
   CostAccrualEvent,
@@ -879,15 +879,12 @@ async function spawnFederatedSubAgent(
   // A conversation whose locality fence does not list the peer's host sends
   // the peer nothing: the call is refused before it is made. The router checks
   // the endpoint discovery names again, right before it calls it.
-  const fence = currentLocality();
-  const fenced =
-    fence === undefined
-      ? undefined
-      : fenceRefusal(fence, { provider: "federation", host: hostOfUrl(federation.url) });
+  const peer = { provider: "federation", ...endpointOfUrl(federation.url) };
+  const fenced = requestRefusal(peer);
   if (fenced !== undefined) {
     isError = true;
     const report = toFailureReport(
-      new LocalityRefusedError(`federation:${hostOfUrl(federation.url) ?? "unknown"}`, fenced),
+      new LocalityRefusedError(`federation:${peer.host ?? "unknown"}`, fenced),
     );
     childFailure = { failureClass: "locality_refused", report };
     errorMessage = report.detail;

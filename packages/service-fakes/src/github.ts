@@ -10,9 +10,10 @@
  * With `requireToken`, every REST request and every git request needs that token
  * (`Authorization: Bearer <token>` or `token <token>` on REST, HTTP basic with the
  * token as the password on git) and gets a 401 without it. A pull request's head SHA
- * is read from the bare repository; a second create for an open head is a 422; a
- * read of one pull request carries an ETag and answers 304 to a matching
- * `If-None-Match`. `interruptNextCreate` makes the next create land and then fail
+ * is read from the bare repository, which serves it as `refs/pull/<n>/head` too; a
+ * second create for an open head is a 422; a read of one pull request says how many
+ * commits it holds, carries an ETag and answers 304 to a matching
+ * `If-None-Match`; a commit's pull requests are the one that brought it to `main`. `interruptNextCreate` makes the next create land and then fail
  * its answer, by an error in the body or by never finishing it. `mergePull`,
  * `closePull`, `reopenPull` and `commitOnBranch` move the repository the way a
  * maintainer would.
@@ -191,6 +192,8 @@ type Repo = {
   readonly statuses: Map<string, Json[]>;
   /** The rules a branch is under, as `GET …/rules/branches/<branch>` lists them. */
   readonly rules: Map<string, Json[]>;
+  /** The pull request that brought a commit to its base, by the commit's SHA. */
+  readonly landed: Map<string, number>;
   nextNumber: number;
   bareReady: boolean;
 };
@@ -259,6 +262,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       reviews: new Map(),
       statuses: new Map(),
       rules: new Map(),
+      landed: new Map(),
       nextNumber: 1,
       bareReady: false,
     };
@@ -331,6 +335,93 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     if (pull["merged"] === true || typeof head["sha"] === "string") return pull;
     const sha = shaOf(repo, String(head["ref"]));
     return sha === undefined ? pull : { ...pull, head: { ...head, sha } };
+  };
+
+  /** How many commits `head` holds past `base`; `undefined` when either is not a commit there. */
+  const commitsBetween = (
+    repo: Repo,
+    base: string | undefined,
+    head: string | undefined,
+  ): number | undefined => {
+    if (base === undefined || head === undefined || head === "") return undefined;
+    const out = bareGit(repo, ["rev-list", "--count", `${base}..${head}`]);
+    return out === undefined || out === "" ? undefined : Number(out);
+  };
+
+  /**
+   * How many commits a pull request holds: as recorded when it merged or as a test set it,
+   * else now. A test that sets `null` has the host say no count.
+   */
+  const commitsOf = (repo: Repo, pull: Json): number | undefined => {
+    if (typeof pull["commits"] === "number") return pull["commits"];
+    if (pull["merged"] === true || pull["commits"] === null) return undefined;
+    const head = (pullView(repo, pull)["head"] as Json)["sha"];
+    const base = shaOf(repo, String((pull["base"] as Json)["ref"]));
+    return commitsBetween(repo, base, typeof head === "string" ? head : undefined);
+  };
+
+  /** Record how many commits a pull request held when it merged, unless a test set it. */
+  const keepCommits = (
+    repo: Repo,
+    pull: Json,
+    base: string | undefined,
+    head: string | undefined,
+  ): void => {
+    const held = commitsBetween(repo, base, head);
+    if (held !== undefined && pull["commits"] === undefined) pull["commits"] = held;
+  };
+
+  /** Record which commits a pull request brought to its base: everything after `base` up to `tip`. */
+  const keepLanded = (repo: Repo, number: number, base: string | undefined, tip: string): void => {
+    const range = base === undefined ? tip : `${base}..${tip}`;
+    for (const sha of (bareGit(repo, ["rev-list", range]) ?? "").split("\n")) {
+      if (sha !== "") repo.landed.set(sha, number);
+    }
+  };
+
+  /**
+   * Put `refs/pull/<n>/head` at each pull request's head, as GitHub keeps it: where its
+   * branch is while it is open, and where it was once it merged. Git refuses a head that is
+   * no object there, so one a test made up leaves the ref as it was.
+   */
+  const refreshPullRefs = (repo: Repo): void => {
+    for (const [number, pull] of repo.pulls) {
+      const sha = (pullView(repo, pull)["head"] as Json)["sha"];
+      if (typeof sha === "string" && sha !== "") {
+        bareGit(repo, ["update-ref", `refs/pull/${number}/head`, sha]);
+      }
+    }
+  };
+
+  /**
+   * A pull request's commits put on `base` one by one, oldest first, as a rebase merge does:
+   * each with its author, date and message, one parent and a committer of its own. One
+   * whose change the base already holds is left out. Answers the last one, or `undefined`
+   * when one conflicts or there is none.
+   */
+  const rebaseOnto = (repo: Repo, base: string, head: string): string | undefined => {
+    const listed = bareGit(repo, ["rev-list", "--reverse", "--no-merges", `${base}..${head}`]);
+    let tip: string | undefined;
+    for (const commit of (listed ?? "").split("\n").filter((line) => line !== "")) {
+      const on = tip ?? base;
+      const ours = bareGit(repo, ["commit-tree", `${on}^{tree}`, "-p", `${commit}^`, "-m", "On"]);
+      if (ours === undefined) return undefined;
+      const tree = bareGit(repo, ["merge-tree", "--write-tree", ours, commit])?.split("\n")[0];
+      const message = bareGit(repo, ["log", "-1", "--format=%B", commit]);
+      const author = bareGit(repo, ["log", "-1", "--format=%an%n%ae%n%at", commit])?.split("\n");
+      if (tree === undefined || message === undefined || author === undefined) return undefined;
+      const treeOf = (sha: string) => bareGit(repo, ["rev-parse", `${sha}^{tree}`]);
+      if (tree === treeOf(on) && treeOf(commit) !== treeOf(`${commit}^`)) continue;
+      tip = bareGit(repo, ["commit-tree", tree, "-p", on, "-m", message], {
+        GIT_AUTHOR_NAME: author[0] ?? "",
+        GIT_AUTHOR_EMAIL: author[1] ?? "",
+        GIT_AUTHOR_DATE: `@${author[2] ?? "0"} +0000`,
+        GIT_COMMITTER_NAME: "GitHub",
+        GIT_COMMITTER_EMAIL: "noreply@example.invalid",
+      });
+      if (tip === undefined) return undefined;
+    }
+    return tip;
   };
 
   /** The files a pull request changes, from its merge base to its head, as the API lists them. */
@@ -452,6 +543,8 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
 
   const smartHttp = async (req: Request, url: URL, repo: Repo, tail: string): Promise<Response> => {
     ensureBare(repo);
+    // Every git exchange starts by asking which refs there are.
+    if (tail === "/info/refs") refreshPullRefs(repo);
     let input = new Uint8Array(await req.arrayBuffer());
     // Git gzips a large request body. The backend is handed the plain bytes,
     // with the matching length, so there is one code path behind this line.
@@ -527,7 +620,10 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
           });
           return jsonResponse(
             200,
-            rows.map((pull) => pullView(repo, pull)),
+            rows.map((pull) => {
+              const { commits: _commits, ...row } = pullView(repo, pull);
+              return row;
+            }),
           );
         }
         if (method === "POST") {
@@ -594,8 +690,10 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       const pull = repo.pulls.get(Number(second));
       if (pull === undefined) return notFound();
       if (third === undefined && method === "GET") {
+        const commits = commitsOf(repo, pull);
         const view = {
           ...pullView(repo, pull),
+          ...(commits !== undefined ? { commits } : {}),
           ...(pull["state"] === "open" && pull["mergeable_state"] === undefined
             ? { mergeable_state: pull["draft"] === true ? "draft" : "clean" }
             : {}),
@@ -661,19 +759,26 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
         const methodName =
           typeof body["merge_method"] === "string" ? body["merge_method"] : "merge";
         const parents = methodName === "merge" ? [baseSha, headSha] : [baseSha];
-        const sha = bareGit(repo, [
-          "commit-tree",
-          tree,
-          ...parents.flatMap((p) => ["-p", p]),
-          "-m",
-          methodName === "merge" ? `Merge pull request #${second}` : String(pull["title"] ?? ""),
-        ]);
+        const sha =
+          methodName === "rebase"
+            ? rebaseOnto(repo, baseSha, headSha)
+            : bareGit(repo, [
+                "commit-tree",
+                tree,
+                ...parents.flatMap((p) => ["-p", p]),
+                "-m",
+                methodName === "merge"
+                  ? `Merge pull request #${second}`
+                  : String(pull["title"] ?? ""),
+              ]);
         if (
           sha === undefined ||
           bareGit(repo, ["update-ref", `refs/heads/${baseRef}`, sha, baseSha]) === undefined
         ) {
           return jsonResponse(409, { message: "Base branch was modified." });
         }
+        keepCommits(repo, pull, baseSha, headSha);
+        keepLanded(repo, Number(second), baseSha, sha);
         pull["head"] = { ...(pull["head"] as Json), sha: headSha };
         pull["merged"] = true;
         pull["state"] = "closed";
@@ -758,6 +863,13 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
           return { sha, commit: { message: (message ?? "").trim(), committer: { date } } };
         });
       return jsonResponse(200, rows);
+    }
+    if (head === "commits" && second !== undefined && third === "pulls" && method === "GET") {
+      // GitHub names the pull request that brought a commit to the default branch.
+      const pull = repo.pulls.get(repo.landed.get(second) ?? 0);
+      const onMain =
+        bareGit(repo, ["merge-base", "--is-ancestor", second, "refs/heads/main"]) !== undefined;
+      return jsonResponse(200, pull !== undefined && onMain ? [pullView(repo, pull)] : []);
     }
     if (head === "commits" && second !== undefined && third === "status" && method === "GET") {
       const contexts = repo.statuses.get(second) ?? [];
@@ -876,12 +988,14 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       }
       const headSha = shaOf(repo, headRef) ?? "";
       const baseSha = shaOf(repo, baseRef);
+      keepCommits(repo, pull, baseSha, headSha);
       const mergeSha = commitOn(
         repo,
         baseRef,
         `Merge pull request #${number}`,
         baseSha === undefined ? [headSha] : [baseSha, headSha],
       );
+      keepLanded(repo, number, baseSha, mergeSha);
       pull["head"] = { ...head, sha: headSha };
       pull["merged"] = true;
       pull["state"] = "closed";

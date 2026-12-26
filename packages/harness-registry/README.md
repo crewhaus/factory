@@ -55,6 +55,13 @@ explicit `remove()` deletes a row. `list()`'s stamp/lift persists are
 best-effort — on an unwritable registry root it warns and returns the
 computed view un-persisted rather than failing the read.
 
+A list that is there and cannot be read answers as an empty one, and only the
+next `upsert` replaces it. Any other write that would (`addGroup`,
+`addScanRoot`, …) throws `RegistryUnreadableError`; `noteHome` and
+`seedFromWatchme` leave the file as it is, with a warning. A reader that must tell the two apart passes
+`{ unreadable: "throw" }` to `list` or `get`, which then throw
+`RegistryUnreadableError`. No file at all is an empty list.
+
 ## API
 
 `openHangarRegistry({ root?, watchmeRoot?, now?, env?, onWarn? })` returns

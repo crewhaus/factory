@@ -66,6 +66,7 @@ const PLAIN_FILE: PathFacts = {
 function memoryFs(): HostFs {
   return {
     stat: () => PLAIN_FILE,
+    diskName: (p) => p,
     readText: (p) => files.get(p),
     writeTextAtomic: (p, text) => {
       files.set(p, text);

@@ -440,7 +440,7 @@ describe("what a change is proposed from", () => {
     const graders = await propose(g.id, "next/graders.yaml");
     expect(graders.status).toBe(409);
     expect(errorOf(graders)["message"]).toBe(
-      "the proposed graders file does not parse: Implicit keys need to be on a single line at line 1, column 1",
+      "the proposed graders file does not parse: a name goes on over several lines (line 1, column 1)",
     );
     const rejected = receipts(g.dir, "quality.changes.create");
     expect(rejected.map((row) => row["state"])).toEqual(["rejected"]);

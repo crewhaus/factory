@@ -4,9 +4,9 @@
  * places them in.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   BUILTIN_DEFAULT_RULES,
   type DecisionPolicyLiteral,
@@ -19,11 +19,15 @@ import {
 import {
   type AuthorityBlock,
   type CarriedTools,
+  HARNESS_LOADED_DIRS,
   expandAuthority,
   flagsOf,
   mcpServerFiles,
 } from "@crewhaus/permission-engine/authority";
+import { SKILLS_RELATIVE } from "@crewhaus/skills-registry";
 import { operativeValuesOf } from "@crewhaus/tool-executor";
+import { lower } from "../../compiler/src/index";
+import { parseSpec } from "../../spec/src/index";
 import { classOfTool, parkStamps, requiredClassOf, writtenArgsOf } from "./decision-policy";
 import { canonicalWorkspacePath } from "./path-canonical";
 import { CANONICAL_MEMORY_FILES } from "./project-memory";
@@ -703,5 +707,275 @@ describe("an allow that covers a setup write never stamps the park as the class'
       AT,
     );
     expect(src.classAllows).toBe(true);
+  });
+});
+
+describe("a linked setup file or directory asks, and parks for the owner, where it lands", () => {
+  /** The rules and the park's literal of the agreement `lower()` writes for a spec in `cwd`. */
+  function agreementAt(cwd: string, preset: string, block: string, classes = "") {
+    const yaml = `name: steward\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\ntools: [write, removePath, movePath, bash]\n${block}permissions:\n  authority:\n    preset: ${preset}\n${classes}`;
+    const { permissions } = lower(parseSpec(yaml), {
+      specFile: join(cwd, "crewhaus.yaml"),
+    }) as unknown as {
+      permissions: {
+        rules: ReadonlyArray<{ type: "alwaysAllow" | "alwaysAsk"; pattern: string }>;
+        decisionPolicy: Omit<DecisionPolicyLiteral, "revision">;
+      };
+    };
+    return {
+      rules: {
+        ...emptyRuleSet,
+        yaml: permissions.rules.map((r) => ({ ...r, source: "yaml" as const })),
+        builtin: [...BUILTIN_DEFAULT_RULES],
+      },
+      lit: { ...permissions.decisionPolicy, revision: "sha256:0" } as DecisionPolicyLiteral,
+    };
+  }
+  const EXAM = (dataset: string) =>
+    `memory: {wiki: {enabled: true}}\nlearning:\n  domain: coffee\n  exam: {dataset: ${dataset}, graders: link/exam/graders.yaml}\n`;
+  const MCP = "mcp_servers:\n  x: {transport: stdio, command: node, args: [mcp/server.js]}\n";
+
+  test("under Prepare and Operate, a write at each landing asks; a write in src runs on its own", () => {
+    for (const preset of ["prepare", "operate"]) {
+      const cwd = tempDir("decision-policy-landing-");
+      for (const dir of ["real/exam", "srv", "data/eval", "docs", "kit/skills", "src", "build"]) {
+        mkdirSync(join(cwd, dir), { recursive: true });
+      }
+      for (const [name, text] of [
+        ["link", "real"],
+        ["mcp", "srv"],
+        ["crewhaus.yaml", "agent-v2.yaml"],
+        ["eval", "data/eval"],
+        ["AGENTS.md", "docs/MEM.md"],
+        ["skills", "kit/skills"],
+      ] as const) {
+        symlinkSync(text, join(cwd, name));
+      }
+      const { rules, lit } = agreementAt(
+        cwd,
+        preset,
+        `${EXAM(`../${basename(cwd)}/exam/x.jsonl`)}${MCP}`,
+      );
+      for (const path of [
+        "real/exam/graders.yaml",
+        "exam/x.jsonl",
+        "srv/server.js",
+        "agent-v2.yaml",
+        "data/eval/graders.yaml",
+        "docs/MEM.md",
+        "kit/skills/a.md",
+        // Through the links, the same files.
+        "link/exam/graders.yaml",
+        "skills/a.md",
+      ]) {
+        const call = realCall(cwd, "Write", { path, content: "x" });
+        const stamps = parkStamps(toolOf("Write"), call, lit, AT);
+        expect({
+          preset,
+          path,
+          decision: evaluate(call, "default", rules),
+          ...pick(stamps),
+          classAllows: Object.hasOwn(stamps, "classAllows"),
+        }).toEqual({
+          preset,
+          path,
+          decision: "ask",
+          actionClass: "govern",
+          requiredClass: "owner",
+          classAllows: false,
+        });
+      }
+      const src = realCall(cwd, "Write", { path: "src/x.ts", content: "x" });
+      expect(evaluate(src, "default", rules)).toBe("allow");
+      expect(pick(parkStamps(toolOf("Write"), src, lit, AT))).toEqual({
+        actionClass: "draft",
+        requiredClass: "maintainer",
+      });
+      // A walk of the directory a landing is in reaches it; a walk of any other does not.
+      const walk = (path: string) =>
+        evaluate(realCall(cwd, "RemovePath", { path }), "default", rules);
+      expect([walk("data"), walk("build")]).toEqual(["ask", "allow"]);
+    }
+  });
+
+  /** What the gate answers, and who decides the call when it waits. */
+  type Asked = readonly [tool: string, input: Readonly<Record<string, unknown>>];
+  function answers(cwd: string, block: string, calls: readonly Asked[], classes = "") {
+    const { rules, lit } = agreementAt(cwd, "prepare", block, classes);
+    return calls.map(([name, input]) => {
+      const call = realCall(cwd, name, input);
+      const { requiredClass } = parkStamps(toolOf(name), call, lit, AT);
+      return [name, input, evaluate(call, "default", rules), requiredClass];
+    });
+  }
+  const owners = (calls: readonly Asked[]) => calls.map(([n, input]) => [n, input, "ask", "owner"]);
+  const write = (path: string): Asked => ["Write", { path, content: "x" }];
+  const onItsOwn = [["Write", write("src/x.ts")[1], "allow", "maintainer"]];
+  /** A directory of `files` (one ending in `/` is a directory) and `links`. */
+  function layout(links: Readonly<Record<string, string>>, files: readonly string[] = []): string {
+    const cwd = tempDir("decision-policy-layout-");
+    for (const file of ["src/", ...files]) {
+      mkdirSync(join(cwd, file.endsWith("/") ? file : dirname(file)), { recursive: true });
+      if (!file.endsWith("/")) writeFileSync(join(cwd, file), "x\n");
+    }
+    for (const [name, text] of Object.entries(links)) {
+      mkdirSync(dirname(join(cwd, name)), { recursive: true });
+      symlinkSync(text, join(cwd, name));
+    }
+    return cwd;
+  }
+  const serverAt = (script: string) =>
+    `mcp_servers:\n  x: {transport: stdio, command: node, args: [${JSON.stringify(script)}]}\n`;
+
+  test("a file named by an absolute path inside the directory asks as the relative one does", () => {
+    const cwd = layout({}, ["mcp/server.js", "mcp/helper.js", "exam/x.jsonl", "exam/g.yaml"]);
+    const mcp = [write("mcp/helper.js"), write("mcp/server.js"), write(join(cwd, "mcp/new.js"))];
+    for (const script of ["mcp/server.js", join(cwd, "mcp", "server.js")]) {
+      expect(answers(cwd, serverAt(script), mcp)).toEqual(owners(mcp));
+      expect(answers(cwd, serverAt(script), [write("src/x.ts")])).toEqual(onItsOwn);
+    }
+    const exam = (dir: string) =>
+      `memory: {wiki: {enabled: true}}\nlearning:\n  domain: coffee\n  exam: {dataset: ${JSON.stringify(join(dir, "x.jsonl"))}, graders: ${JSON.stringify(join(dir, "g.yaml"))}}\n`;
+    const checks =
+      "    classes:\n      draft: {policy: auto, commands: [cp], checks_on: this-computer}\n";
+    const lines: Asked[] = [["Bash", { command: "cp /tmp/a exam/x.jsonl" }], write("exam/g.yaml")];
+    for (const dir of ["exam", join(cwd, "exam")]) {
+      expect(answers(cwd, exam(dir), lines, checks)).toEqual(owners(lines));
+    }
+  });
+
+  test("each place a link passes through asks, up to the last one", () => {
+    const calls: Asked[] = [
+      ["RemovePath", { path: "links", recursive: true }],
+      ["RemovePath", { path: "links/cur" }],
+      ["MovePath", { source: "links", destination: "old" }],
+      write("links/cur/graders.yaml"),
+      write("store/v2/graders.yaml"),
+    ];
+    const cwd = layout({ eval: "links/cur", "links/cur": "../store/v2" }, ["store/v2/"]);
+    expect(answers(cwd, "", calls)).toEqual(owners(calls));
+    expect(answers(cwd, "", [write("src/x.ts")])).toEqual(onItsOwn);
+    // The spec behind a linked directory, the skills behind two, and an end that is outside.
+    const away = tempDir("decision-policy-away-");
+    writeFileSync(join(away, "g.yaml"), "x\n");
+    for (const [links, files, asked] of [
+      [
+        { "crewhaus.yaml": "a/cfg/agent.yaml", "a/cfg": "../config-v2" },
+        ["config-v2/agent.yaml"],
+        ["RemovePath", { path: "a", recursive: true }],
+      ],
+      [
+        { skills: "skd/s", "skd/s": "../kit/skills" },
+        ["kit/skills/"],
+        ["RemovePath", { path: "skd", recursive: true }],
+      ],
+      [
+        { "eval/graders.yaml": "../shared/graders.yaml", "shared/graders.yaml": `${away}/g.yaml` },
+        [],
+        ["RemovePath", { path: "shared", recursive: true }],
+      ],
+    ] as ReadonlyArray<readonly [Record<string, string>, string[], Asked]>) {
+      expect(answers(layout(links, files), "", [asked])).toEqual(owners([asked]));
+    }
+  });
+
+  test("a link kept inside a directory of the setup asks where it leads", () => {
+    const cwd = layout(
+      {
+        "skills/a": "../elsewhere/a",
+        "skills/one/deep.md": "../../notes/deep.md",
+        // What a linked directory holds is read through it as well.
+        "elsewhere/a/lib": "../../shared",
+        "mcp/util.js": "../lib/util.js",
+        "mcp/dep": "../vendor/dep",
+        ".crewhaus/commands/c.md": "../../cmds/c.md",
+        ".crewhaus/sub-agents": "../agents",
+        ".crewhaus/graders/g": "../../gr/g",
+        ".crewhaus/datasets/d": "../../cases/d",
+      },
+      [
+        "gr/g/index.ts",
+        "cases/d/v1.json",
+        "elsewhere/a/SKILL.md",
+        "notes/deep.md",
+        "shared/x.js",
+        "lib/util.js",
+        "vendor/dep/i.js",
+      ],
+    );
+    const calls = [
+      "elsewhere/a/SKILL.md",
+      "notes/deep.md",
+      "shared/x.js",
+      "lib/util.js",
+      "vendor/dep/i.js",
+      "cmds/c.md",
+      "agents/new.md",
+      "gr/g/index.ts",
+      "gr/g/new.ts",
+      "cases/d/v1.json",
+      // The same files through their links.
+      "skills/a/SKILL.md",
+      "mcp/util.js",
+    ].map(write);
+    expect(answers(cwd, MCP, calls)).toEqual(owners(calls));
+    for (const path of ["src/x.ts", "notes/other.md", "lib/other.js", "gr/other.ts"]) {
+      expect(answers(cwd, MCP, [write(path)])).toEqual([
+        ["Write", write(path)[1], "allow", "maintainer"],
+      ]);
+    }
+  });
+
+  test("what the runtime loads from .crewhaus asks where it lands, a work item's checkout does not", () => {
+    expect(HARNESS_LOADED_DIRS).toContain(`${SKILLS_RELATIVE}/**`);
+    const checkout = write(".crewhaus/workspaces/app/wt/item/src/a.ts");
+    for (const links of [
+      { ".crewhaus/skills": "../kit/skills" },
+      { ".crewhaus": "kit" },
+    ] as ReadonlyArray<Record<string, string>>) {
+      const cwd = layout(links, ["kit/skills/a/SKILL.md"]);
+      mkdirSync(join(cwd, ".crewhaus", "workspaces", "app", "wt", "item", "src"), {
+        recursive: true,
+      });
+      const asked = [write("kit/skills/a/SKILL.md"), write(".crewhaus/skills/a/SKILL.md")];
+      expect(answers(cwd, "", asked)).toEqual(owners(asked));
+      if (links[".crewhaus"] === undefined) {
+        expect(answers(cwd, "", [checkout])[0]?.[2]).toBe("allow");
+      }
+    }
+    // A skill kept in a checkout is the setup; the rest of the checkout is not.
+    const inItem = layout({ "skills/x": "../.crewhaus/workspaces/app/wt/item/kit" }, [
+      ".crewhaus/workspaces/app/wt/item/kit/SKILL.md",
+      ".crewhaus/workspaces/app/wt/item/src/a.ts",
+    ]);
+    const kit = write(".crewhaus/workspaces/app/wt/item/kit/SKILL.md");
+    expect(answers(inItem, "", [kit])).toEqual(owners([kit]));
+    expect(answers(inItem, "", [checkout])).toEqual([
+      ["Write", checkout[1], "allow", "maintainer"],
+    ]);
+    // A link of any other name kept directly in it.
+    const cwd = layout({ ".crewhaus/prompts": "../texts" }, ["texts/a.md"]);
+    expect(answers(cwd, "", [write("texts/a.md")])).toEqual(owners([write("texts/a.md")]));
+  });
+
+  test("past the links a compile follows, each write asks, and a command line that names a place found", () => {
+    const names = Array.from({ length: 70 }, (_, i) => `p${i}`);
+    const cwd = layout(
+      {
+        "crewhaus.yaml": "agent-v2.yaml",
+        ...Object.fromEntries(names.map((name) => [`skills/${name}`, `../${name}`])),
+      },
+      ["agent-v2.yaml", ...names.map((name) => `${name}/`)],
+    );
+    const checks =
+      "    classes:\n      draft: {policy: auto, commands: [cp], checks_on: this-computer}\n";
+    const asked: Asked[] = [
+      write("src/x.ts"),
+      write(".crewhaus/workspaces/app/wt/item/src/a.ts"),
+      ["Bash", { command: "cp a agent-v2.yaml" }],
+    ];
+    expect(answers(cwd, "", asked, checks)).toEqual(owners(asked));
+    const other: Asked = ["Bash", { command: "cp a b" }];
+    expect(answers(cwd, "", [other], checks)[0]?.[2]).toBe("allow");
   });
 });

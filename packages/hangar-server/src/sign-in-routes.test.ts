@@ -14,6 +14,7 @@ import {
   openDeviceRequests,
   openSignIn,
 } from "@crewhaus/access-control";
+import { PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { makeSeal } from "@crewhaus/control-contract/http";
 import { type Ledger, withLedgerLock } from "@crewhaus/control-records";
 import {
@@ -29,7 +30,7 @@ import {
   signInJs,
 } from "./__test__/browser";
 import { maskDeep } from "./mask";
-import { serveSignIn } from "./sign-in-routes";
+import { SIGN_IN_ROUTES, serveSignIn } from "./sign-in-routes";
 import { type TestServer, bootTestServer } from "./testkit";
 
 const servers: TestServer[] = [];
@@ -90,6 +91,66 @@ describe("a browser signs in", () => {
       const body = (await res.json()) as unknown;
       expect(maskDeep(body)).toEqual(body);
     }
+  });
+
+  test("every success of every sign-in route names the protocol, and so does a refusal", async () => {
+    let offset = 0;
+    const t = boot({ lanHost: "127.0.0.1", now: () => Date.now() + offset });
+    const seen: [string, number, string | null][] = [];
+    const recording = async (path: string, init?: RequestInit): Promise<Response> => {
+      const res = await t.fetchRaw(path, init);
+      if (path.startsWith("/api/v1/")) {
+        seen.push([path, res.status, res.headers.get(PROTOCOL_HEADER)]);
+      }
+      return res;
+    };
+    const browser = await signInFromBootLink(recording, t.server.bootPath as string);
+    const session = await refresh(
+      recording,
+      (await returning(recording, browser)).session as string,
+    );
+    const read = loadAccessSnapshot(t.hangarRoot);
+    if (read.state !== "present") throw new Error("no access records");
+    const owner = read.snapshot.owner as string;
+    const invite = async (): Promise<string> => {
+      const done = await openAccess(t.hangarRoot).createInvite(
+        { principal: owner },
+        { role: "viewer", scope: "home" },
+      );
+      if (!done.ok) throw new Error(done.reason);
+      return done.result.code;
+    };
+    await acceptInvite(recording, await invite(), "Ana");
+    expect((await acceptInviteTabOnly(recording, await invite(), "Bo")).status).toBe(200);
+    const pair = await makeSeal();
+    const started = (await (
+      await recording("/api/v1/auth/device", json({ seal: pair.seal }))
+    ).json()) as { issued: unknown; userCode: string };
+    const pollRef = await pair.open(started.issued, "auth.device.start");
+    const poll = async () => {
+      offset += 6_000;
+      const body = { pollRef, seal: (await makeSeal()).seal };
+      return (await recording("/api/v1/auth/device/poll", json(body))).json();
+    };
+    expect(await poll()).toEqual({ state: "pending" });
+    const devices = openDeviceRequests(t.hangarRoot);
+    const allowed = await devices.decide({
+      caller: owner,
+      code: started.userCode,
+      choice: "allow",
+    });
+    expect(allowed.ok).toBe(true);
+    expect(await poll()).toHaveProperty("issued");
+    const signOut = () =>
+      recording("/api/v1/auth/sign-out", {
+        ...json({}),
+        headers: { "content-type": "application/json", ...bearer(session) },
+      });
+    expect((await signOut()).status).toBe(200);
+    expect((await signOut()).status).toBe(401);
+    const succeeded = seen.filter(([, status]) => status === 200).map(([path]) => path);
+    expect([...new Set(succeeded)].sort()).toEqual(SIGN_IN_ROUTES.map((r) => r.path).sort());
+    for (const row of seen) expect(row).toEqual([row[0], row[1], PROTOCOL_ID]);
   });
 
   test("a request that also carries X-Forwarded-For still signs in through the exchange", async () => {

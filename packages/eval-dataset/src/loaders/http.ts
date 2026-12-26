@@ -1,3 +1,4 @@
+import { yamlFaultWords } from "@crewhaus/errors";
 import { parse as parseYaml } from "yaml";
 import { DatasetLoadError } from "../errors";
 import { DatasetSchema, type LoadedDataset, type Sample, SampleSchema } from "../index";
@@ -82,7 +83,7 @@ function parseYamlText(text: string, source: string): LoadedDataset {
   try {
     parsed = parseYaml(text);
   } catch (err) {
-    throw new DatasetLoadError(`malformed YAML in ${source}`, err);
+    throw new DatasetLoadError(`malformed YAML in ${source}: ${yamlFaultWords(err)}`);
   }
   if (Array.isArray(parsed)) {
     return { name: deriveName(source), samples: yieldSamples(parsed, source) };

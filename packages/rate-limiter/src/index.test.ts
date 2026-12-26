@@ -38,12 +38,12 @@ describe("rate-limiter — T1 token-bucket", () => {
     const buckets = new Map<string, BucketConfig>([
       ["tenant:t1", { kind: "token-bucket", capacity: 10, refillPerSec: 0.1 }],
     ]);
-    const rl = createRateLimiter({ buckets });
-    const t0 = Date.now();
-    for (let i = 0; i < 10; i++) {
-      await rl.acquire([{ dimension: "tenant", id: "t1" }], 1);
-    }
-    expect(Date.now() - t0).toBeLessThan(100);
+    // The clock stands still, so nothing refills, and no acquire may wait: the ten are
+    // the capacity the bucket starts with.
+    const rl = createRateLimiter({ buckets, now: () => 0 });
+    const take = () => rl.acquire([{ dimension: "tenant", id: "t1" }], 1, { maxWaitMs: 0 });
+    for (let i = 0; i < 10; i++) await take();
+    await expect(take()).rejects.toBeInstanceOf(RateLimitError);
   });
 
   test("blocks until refill when over capacity", async () => {

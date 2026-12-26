@@ -384,7 +384,7 @@ describe("DiffLint against a real repository", () => {
       });
       expect({ path, files: result.findings.map((f) => f.file) }).toEqual({ path, files: [file] });
     }
-  });
+  }, 20_000); // slow by construction: a lint, and its git calls, for each pattern
 
   test("a binary file is skipped rather than scanned as text", async () => {
     const repo = join(workspace, "repo");
@@ -549,6 +549,17 @@ describe("DocsSymbolCheck", () => {
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  test("a link whose place cannot be looked up is counted apart from one that leads out", async () => {
+    project("export function renderReport() {}\n", "`renderReport` lives here.\n");
+    symlinkSync("round.ts", join(workspace, "src/round.ts"));
+    symlinkSync("round.md", join(workspace, "docs/round.md"));
+    const result = await call<DocsResponse>(docsSymbolCheck, { docs: ["docs"], source: "src" });
+    const said = JSON.stringify(result);
+    expect(said).toContain("1 document symlink(s) lead where cannot be looked up");
+    expect(said).toContain("1 source symlink(s) lead where cannot be looked up");
+    expect(said).not.toContain("outside the workspace");
   });
 
   test("a symlink inside the SOURCE tree is not pulled into the symbol index", async () => {

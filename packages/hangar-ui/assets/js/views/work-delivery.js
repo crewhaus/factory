@@ -141,9 +141,9 @@ export const PUBLISH_WHYS = Object.freeze({
     fix: "Check the repository and the credential's access on GitHub, then publish again.",
   },
   "clone-settings": {
-    text: "This harness's copy of the repository has git settings Home did not make, so nothing was sent.",
+    text: "This harness's copy of the repository isn't as Home made it, so nothing was sent.",
     retry: false,
-    fix: "A person removes those settings from the copy's config file; the workspace's CLI line shows where it is.",
+    fix: "A person puts the copy's git folder right; the workspace's CLI line shows where it is.",
   },
   "base-missing": {
     text: "The repository has no branch by the name the spec gives as its base.",
@@ -375,8 +375,8 @@ export const MERGE_COPY = Object.freeze({
   unconfirmed: "GitHub hasn't confirmed it yet. Home checks before anything is tried again.",
   changed: "The pull request changed after it was checked. The new commit gets its own decision.",
   hostRefused: "GitHub wouldn't merge it: its branch rules or checks aren't met.",
-  revertConflict:
-    "The revert conflicts with newer work on the base. A person finishes it on GitHub.",
+  revertConflict: "This can't be undone cleanly from here. A person finishes it on GitHub.",
+  revertNotMerged: "Not reverted: GitHub doesn't show this pull request merged into its base.",
   revertOpened: (pr) =>
     `Revert pull request #${pr} was opened but couldn't merge. Finish it on GitHub.`,
   notAllowed: "You may not do this here.",
@@ -420,7 +420,12 @@ export function mergeAnswerWords(op, done, itemPullUrl = null) {
   }
   const code = receipt?.outcome?.code;
   if (code === "forbidden") return { text: MERGE_COPY.notAllowed };
-  if (code === "conflict") return { text: revert ? MERGE_COPY.revertConflict : MERGE_COPY.changed };
+  if (code === "conflict") {
+    if (!revert) return { text: MERGE_COPY.changed };
+    // A revert that was tried names itself among the effects; without one there was no merge to undo.
+    const tried = effects.some((e) => e?.kind === "work.revert");
+    return { text: tried ? MERGE_COPY.revertConflict : MERGE_COPY.revertNotMerged };
+  }
   if (code === "precondition_failed") {
     return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.hostRefused };
   }

@@ -27,9 +27,10 @@
  * applied ONCE at the M3 dispatch site (plus the M1/M2 payload seams), rather
  * than remembered per handler. A handler that forgets it inherits it anyway.
  */
-import { beforeMask, isSecretFlag, withoutUnseen } from "@crewhaus/run-inspect";
+import { yamlFaultWords } from "@crewhaus/errors";
+import { type MaskTreeOptions, beforeMask, maskTree } from "@crewhaus/run-inspect";
 import { REDACTED_VALUE, isCredentialKey, maskText } from "@crewhaus/spec-patch";
-import { hasLineBreak } from "./linear-mask";
+import { maskKeyedText, maskProse } from "./mask-document";
 
 /**
  * Mask one free-text document (a transcript chunk, a memory fact, a wiki body, a continuity
@@ -67,11 +68,13 @@ export function countMaskMarks(text: string): number {
 
 /**
  * Mask a JSON tree: values under credential-naming keys are replaced
- * wholesale; every other string is scrubbed (when a scrubber is supplied) and
- * then token-shape masked. Arrays/objects are walked; non-string scalars pass
- * through. In an array, every string in the element after a credential flag
- * (`--api-key`) is replaced as well. A key or a flag is read without its
- * invisible characters, so a split one is the same name.
+ * wholesale; every other string, a key too, is scrubbed (when a scrubber is
+ * supplied) and then token-shape masked. Arrays/objects are walked; non-string
+ * scalars pass through. In an array, every string in the element after a
+ * credential flag (`--api-key`) is replaced as well. A key or a flag is read
+ * without its invisible characters, so a split one is the same name. This is
+ * run-inspect's `maskTree`, the walker the terminal's views use too, with this
+ * server's names and marker.
  *
  * **Naming hazard — read before adding a response field.** Redaction is by
  * KEY NAME: `isCredentialKey` matches an exact `key` and any camel-case
@@ -90,34 +93,17 @@ export function countMaskMarks(text: string): number {
  * never to a global one.
  */
 export function maskDeep(value: unknown, scrub?: TextScrubber): unknown {
-  return maskTree(value, false, scrub);
+  return maskTree(value, maskerWith(scrub));
 }
 
-function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrubber): unknown {
-  if (typeof value === "string") {
-    if (underCredentialKey) return REDACTED_VALUE;
-    return maskText(scrub === undefined ? value : scrub(value));
-  }
-  if (Array.isArray(value)) {
-    // ARGV PAIRS. `["--api-key", "kZ8b…"]` splits the context word from the
-    // value across two elements, so no value-shape rule can ever see them
-    // adjacent — the flag has to be carried forward explicitly. That is the
-    // shape an MCP stdio connector's `args` takes. The flag, like a key
-    // below, is read without its invisible characters and served as written.
-    return value.map((v, i) =>
-      maskTree(v, underCredentialKey || isSecretFlag(value[i - 1], isCredentialKey), scrub),
-    );
-  }
-  if (typeof value === "object" && value !== null) {
-    // Each key is the output's own property: a key named `__proto__` stays a field.
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
-        k,
-        maskTree(v, underCredentialKey || isCredentialKey(withoutUnseen(k)), scrub),
-      ]),
-    );
-  }
-  return value;
+/** What this server's maskers know a secret by, and what they make of a text and of a value. */
+function maskerWith(scrub?: TextScrubber): MaskTreeOptions {
+  return {
+    isSecretName: isCredentialKey,
+    redacted: REDACTED_VALUE,
+    mask: (text) => maskText(scrub === undefined ? text : scrub(text)),
+    keepsScalars: true,
+  };
 }
 
 /**
@@ -137,109 +123,43 @@ function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrub
  * exits, each once, before `maskDeep` with the same scrubber.
  */
 export function readyForMask(value: unknown, scrub?: TextScrubber): unknown {
-  return beforeMask(value, {
-    isSecretName: isCredentialKey,
-    redacted: REDACTED_VALUE,
-    mask: (text) => maskText(scrub === undefined ? text : scrub(text)),
-    keepsUnseen: true,
-  });
+  return beforeMask(value, { ...maskerWith(scrub), keepsUnseen: true });
 }
 
 // ---------------------------------------------------------------------------
 // Key-aware masking of a document served as TEXT
 // ---------------------------------------------------------------------------
 
-/** A `$UPPER_SNAKE` env REFERENCE — a name, not a value; safe to show. */
-const ENV_REF_VALUE_RE = /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/;
-
-/** The same reference as a compiled bundle renders it — still a name, not a
- *  value. Built from parts so this file carries no literal member access. */
-const RUNTIME_ENV_VALUE_RE = new RegExp(`^${["process", "env"].join("\\.")}\\b`);
-
-/** `key: value` at the head of a line — optionally quoted (JSON), optionally
- *  a sequence item (YAML). */
-const KEYED_SCALAR_LINE_RE = /^([ \t]*(?:- )?)(["']?)([A-Za-z0-9_.-]+)\2:([ \t]*)(.*)$/;
-
-/**
- * Spec keys that LOOK credential-shaped to `isCredentialKey` (which matches a
- * trailing `Key`/`Token`/`Secret`/`Password`) but carry no secret.
- *
- * `sessionKey` is the one that bit: it selects a channel's session-routing
- * MODE — `thread` | `channel` | `user` — so redacting it hid a routing
- * decision from every channel harness's spec view while protecting nothing.
- *
- * Keep this list tiny and evidence-driven. A wrong entry here leaks a
- * credential, which is far worse than the over-redaction it cures.
- */
-const NON_CREDENTIAL_SPEC_KEYS: ReadonlySet<string> = new Set(["sessionKey"]);
-
-/**
- * Redaction placeholder, YAML-QUOTED.
- *
- * `[redacted]` unquoted is a flow SEQUENCE — a bare `botToken: [redacted]`
- * re-parses as a one-item list, so the masked document no longer has the
- * shape the original did. Quoting keeps a redacted scalar a scalar.
- */
-const REDACTED_YAML_SCALAR = `"${REDACTED_VALUE}"`;
-
-/**
- * Mask any document served as TEXT, line by line, WITHOUT parsing it.
- *
- * KEY-BASED REDACTION FOR TEXT. `maskDeep` redacts by key name, but only for
- * a document that was parsed into a tree — and a document served as text is
- * exactly the case that never was. So this reads the key off the line itself:
- * a scalar under a credential-naming key is redacted unless it is an env
- * REFERENCE (a name the operator needs to see) or a known non-secret key;
- * every other line still passes the value-shape masker, so a credential
- * pasted into prose or parked under an innocent key never survives either.
- *
- * That equivalence is the point. Before it, `GET /spec` answered
- * `signingSecret: "[redacted]"` while the raw browser handed the same bytes
- * over verbatim — and the compiled bundle, where the compiler bakes an inline
- * spec credential in as a literal, was covered by no per-extension special
- * case at all. One line-level rule covers YAML, the compiled bundle,
- * `.ini`/`.properties`, and a truncated JSON document served as text.
- */
-export function maskKeyedText(text: string): string {
-  const lines = text.split("\n").map((line) => {
-    // A line holding a `\r` (a CRLF document) cannot match: `(.*)$` stops
-    // at it. The pattern finds that out only after giving back the run
-    // before the value one character at a time, quadratic in the run.
-    const m = hasLineBreak(line) ? null : line.match(KEYED_SCALAR_LINE_RE);
-    if (m !== null) {
-      const [, indent = "", quote = "", key = "", gap = "", rest = ""] = m;
-      const value = rest.trim();
-      if (
-        value !== "" &&
-        !value.startsWith("#") &&
-        isCredentialKey(key) &&
-        !NON_CREDENTIAL_SPEC_KEYS.has(key) &&
-        !ENV_REF_VALUE_RE.test(stripQuotes(value)) &&
-        !RUNTIME_ENV_VALUE_RE.test(value)
-      ) {
-        return `${indent}${quote}${key}${quote}:${gap === "" ? " " : gap}${REDACTED_YAML_SCALAR}`;
-      }
-    }
-    return maskText(line);
-  });
-  return lines.join("\n");
-}
+export { maskKeyedText, maskProse };
 
 /**
  * Mask a YAML spec text (the spec may not parse — masking must still hold).
- * This is {@link maskKeyedText}, the line-level rule, under the name the spec
- * call sites read by.
+ * This is {@link maskKeyedText} under the name the spec call sites read by.
  */
 export function maskSpecYaml(yamlText: string): string {
   return maskKeyedText(yamlText);
 }
 
-function stripQuotes(s: string): string {
-  if (
-    s.length >= 2 &&
-    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
-  ) {
-    return s.slice(1, -1);
+/** Whether a file is meant to be YAML or JSON, by its name. */
+export const isYamlFile = (name: string): boolean => /\.(?:ya?ml|json)$/i.test(name);
+
+/**
+ * Mask a file of a harness that is shown whole, by its name: YAML and JSON as {@link maskKeyedText}
+ * masks it, and prose by the shape of what it holds.
+ */
+export function maskFileText(name: string, text: string): string {
+  return isYamlFile(name) ? maskKeyedText(text) : maskText(text);
+}
+
+/** What an error says to a person who may not see all of a harness's file, masked by its shape. */
+export function maskDiagnostic(said: unknown): string {
+  // Whoever parses YAML answers in fixed words. What the parser itself said gets them here: by its
+  // error's name, or, of an alias or a tag, by its words, which quote the text under any name.
+  const words = said instanceof Error ? said.message : String(said);
+  const own = words.search(/Unresolved (?:alias|tag)|Excessive alias count/);
+  if (own !== -1) return `invalid YAML: ${yamlFaultWords(new Error(words.slice(own)))}`;
+  if (said instanceof Error && /^(?:YAML|ReferenceError$)/.test(said.name)) {
+    return `invalid YAML: ${yamlFaultWords(said)}`;
   }
-  return s;
+  return maskText(words);
 }

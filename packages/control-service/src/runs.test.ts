@@ -44,6 +44,7 @@ import {
   createPendingApprovalStore,
   foldReadOnly,
 } from "@crewhaus/session-store";
+import { expireQueuedRuns } from "./recovery";
 import { inheritedMarksOf, planRerun } from "./rerun";
 import { type RetryRequest, planRetry } from "./retry";
 import {
@@ -58,14 +59,19 @@ import {
   versionAtLeast,
 } from "./runs";
 import {
+  type AccessHome,
   HOST,
   NOW,
   type Rig,
+  accessHome,
+  addMember,
   fakeProbe,
   park,
+  removeMember,
   removeTempDirs,
   rig,
   rowsOf,
+  signIn,
   tempDir,
   treeBytes,
 } from "./test-helpers";
@@ -99,7 +105,11 @@ async function submit<T>(
   kind: "runs.create" | "runs.cancel" | "runs.resume" | "runs.retry",
   runId: string,
   plan: RunPlan<T>,
-  who: { readonly actor?: string; readonly credentialRef?: string } = {},
+  who: {
+    readonly actor?: string;
+    readonly credentialRef?: string;
+    readonly sessionRef?: string;
+  } = {},
 ): Promise<{ receipt?: CommandReceipt; value?: T; refusal?: string }> {
   if (!plan.ok) return { refusal: `${plan.refusal.code} ${plan.refusal.reason}` };
   const answer = await r.service.commands.submit<T>(
@@ -110,6 +120,7 @@ async function submit<T>(
       via: "cli",
       ...(who.actor !== undefined ? { actor: who.actor } : {}),
       ...(who.credentialRef !== undefined ? { credentialRef: who.credentialRef } : {}),
+      ...(who.sessionRef !== undefined ? { sessionRef: who.sessionRef } : {}),
     },
     plan.effect,
   );
@@ -137,6 +148,19 @@ function plant(harness: string, row: Record<string, unknown>): void {
 function inputsOf(harness: string): string[] {
   const dir = join(harness, controlPaths(harness).inputsDir);
   return existsSync(dir) ? readdirSync(dir).sort() : [];
+}
+
+/** A compiled build in the harness, stamped by `compiledWith`. */
+function stamp(harness: string, compiledWith: string, entry = "agent.ts"): void {
+  mkdirSync(join(harness, "dist"), { recursive: true });
+  writeFileSync(join(harness, "dist", entry), "// bundle\n");
+  writeFileSync(
+    join(harness, "dist", "package.json"),
+    JSON.stringify({
+      name: "crewhaus-compiled-bundle",
+      crewhaus: { specHash: "x", compiledWith },
+    }),
+  );
 }
 
 const PARKED_SESSION = "sess_00000000000000aa";
@@ -272,18 +296,6 @@ describe("the adapter table", () => {
 });
 
 describe("starting a run", () => {
-  function stamp(harness: string, compiledWith: string, entry = "agent.ts"): void {
-    mkdirSync(join(harness, "dist"), { recursive: true });
-    writeFileSync(join(harness, "dist", entry), "// bundle\n");
-    writeFileSync(
-      join(harness, "dist", "package.json"),
-      JSON.stringify({
-        name: "crewhaus-compiled-bundle",
-        crewhaus: { specHash: "x", compiledWith },
-      }),
-    );
-  }
-
   test("a cli run: a 0600 record with the subject, a queued row naming who and the receipt, and one job start", async () => {
     const r = rig();
     const s = starter();
@@ -317,7 +329,10 @@ describe("starting a run", () => {
     const [queued] = runRows(r.harness, runId);
     expect(queued).toMatchObject({ state: "queued", trigger: API, cmd: done.receipt?.id });
     expect(queued?.["by"]).toBe(done.receipt?.actor);
-    expect(JSON.stringify(runRows(r.harness, runId))).not.toContain("ada");
+    // The name as a word of its own, alone or inside the subject: the digits of the digest in
+    // `by` can hold its letters, but never apart.
+    expect("app:home:ada").toMatch(/\bada\b/);
+    expect(JSON.stringify(runRows(r.harness, runId))).not.toMatch(/\bada\b/);
     expect(s.starts).toEqual([{ runId, inputFile: file }]);
     expect(
       reconcileRunCreate(done.receipt as CommandReceipt, {
@@ -484,8 +499,9 @@ describe("starting a run", () => {
     expect(runRows(r.harness, runId)).toEqual([
       expect.objectContaining({ state: "queued", tenant: HOME_RUN_TENANT, cmd: done.receipt?.id }),
     ]);
-    // A receipt that names no credential queues a row that names none.
+    // A receipt that names no credential and no session queues a row that names none.
     expect("byCredential" in (runRows(r.harness, runId)[0] ?? {})).toBe(false);
+    expect("bySession" in (runRows(r.harness, runId)[0] ?? {})).toBe(false);
     expect(inputsOf(r.harness)).toEqual([`${runId}.json`]);
     expect(
       reconcileRunCreate(done.receipt as CommandReceipt, {
@@ -496,10 +512,11 @@ describe("starting a run", () => {
     ).toBe("done");
   });
 
-  test("a run queued with a credential names that credential on its queued row, managed and job alike", async () => {
+  test("a run queued with a credential, from a sign-in session, names both on its queued row, managed and job alike", async () => {
     const r = rig({ authorizeActor: () => true });
     const actor = mintId("prn");
     const credentialRef = mintId("crd");
+    const sessionRef = mintId("crd");
     const offline = {
       status: async () => ({ ok: false, code: "unreachable", status: 0, reason: "down" }),
     } as unknown as ControlClient;
@@ -514,10 +531,16 @@ describe("starting a run", () => {
       admission: "queue",
       home: { controlClient: offline, controlTarget: (harnessDir) => ({ harnessDir }) },
     });
-    const queued = await submit(r, "runs.create", managedId, managed, { actor, credentialRef });
+    const who = { actor, credentialRef, sessionRef };
+    const queued = await submit(r, "runs.create", managedId, managed, who);
     expect(queued.receipt?.state).toBe("succeeded");
     expect(runRows(r.harness, managedId)).toEqual([
-      expect.objectContaining({ state: "queued", by: actor, byCredential: credentialRef }),
+      expect.objectContaining({
+        state: "queued",
+        by: actor,
+        byCredential: credentialRef,
+        bySession: sessionRef,
+      }),
     ]);
     const s = starter();
     const jobId = mintRunId();
@@ -530,12 +553,13 @@ describe("starting a run", () => {
       admission: "reject",
       home: s.home,
     });
-    const started = await submit(r, "runs.create", jobId, job, { actor, credentialRef });
+    const started = await submit(r, "runs.create", jobId, job, who);
     expect(started.receipt?.state).toBe("succeeded");
     expect(runRows(r.harness, jobId)[0]).toMatchObject({
       state: "queued",
       by: actor,
       byCredential: credentialRef,
+      bySession: sessionRef,
     });
   });
 
@@ -973,6 +997,431 @@ describe("starting a run", () => {
     expect(versionAtLeast("0.10.0", "0.9.0")).toBe(true);
     expect(versionAtLeast("0.8.2", "0.9.0")).toBe(false);
     expect(versionAtLeast("garbage", "0.9.0")).toBe(false);
+  });
+});
+
+/** A managed daemon that answers, and counts how often it was woken. */
+function daemon(onWake: () => void = () => undefined) {
+  const wakes = { count: 0 };
+  const client = {
+    status: async () => ({ ok: true, body: { capabilities: ["runs.create"] } }),
+    claimRuns: async () => {
+      wakes.count += 1;
+      onWake();
+      return { ok: true };
+    },
+  } as unknown as ControlClient;
+  const home: RunHome = {
+    controlClient: client,
+    controlTarget: (harnessDir) => ({ harnessDir }),
+    now: () => NOW,
+  };
+  return { home, wakes };
+}
+
+describe("whoever asked for a run is asked about again where it starts", () => {
+  const ANA = mintId("prn");
+  const admissionOf = (harness: string, runId: string) =>
+    readClaim(runsLedger(harness), `admit/${runId}`);
+
+  const create = (harness: string, target: string, runId: string, home: RunHome) =>
+    runAdapterFor(target).createRun({
+      harnessDir: harness,
+      harness: HRN,
+      target,
+      runId,
+      input: "Summarise.",
+      admission: "queue",
+      home,
+    });
+
+  /** Settle a removal, as the revoking command does, or as Home's catch-up does. */
+  const settles: Readonly<
+    Record<string, (h: AccessHome, changes: Awaited<ReturnType<typeof removeMember>>) => unknown>
+  > = {
+    "its sweep": (h, changes) =>
+      h.r.service.revocations.sweep({ changes }, { actor: "sys:reconcile" }),
+    "the catch-up": async (h) => {
+      const caught = await h.r.service.revocations.catchUp();
+      expect(caught.swept).toBe(true);
+      expect(await h.r.service.revocations.catchUp()).toEqual({ swept: false });
+    },
+  };
+
+  for (const target of ["cli", "managed"]) {
+    for (const [name, settle] of Object.entries(settles)) {
+      test(`${target}: a create planned before its member was removed and submitted after ${name} starts nothing`, async () => {
+        const h = await accessHome({ target });
+        const { harness } = h.r;
+        stamp(harness, "0.9.0", "daemon.ts");
+        const ana = await addMember(h, "Ana");
+        const s = starter();
+        const d = daemon();
+        const runId = mintRunId();
+        const plan = await create(harness, target, runId, { ...d.home, ...s.home });
+        await settle(h, await removeMember(h, ana.principal));
+
+        const done = await submit(h.r, "runs.create", runId, plan, { actor: ana.principal });
+        expect([done.receipt?.state, done.receipt?.outcome?.code]).toEqual([
+          "rejected",
+          "forbidden",
+        ]);
+        expect(done.receipt?.effects).toEqual([]);
+        expect(done.value).toMatchObject({ problem: expect.stringContaining("may not start") });
+        expect((done.value as { run?: unknown }).run).toBeUndefined();
+        expect(s.starts).toEqual([]);
+        expect(d.wakes.count).toBe(0);
+        expect(statesOf(harness, runId)).toEqual(["queued", "cancelled"]);
+        expect(runRows(harness, runId)[1]).toMatchObject({
+          reason: "authority-revoked",
+          by: "sys:reconcile",
+          cmd: done.receipt?.id,
+        });
+        expect(inputsOf(harness)).toEqual([]);
+        expect(admissionOf(harness, runId).ok).toBe(false);
+      });
+    }
+
+    test(`${target}: a check that cannot be decided starts no run whose command names a credential or a session, and starts one that names neither`, async () => {
+      for (const [who, starts] of [
+        [{ actor: ANA, credentialRef: mintId("crd") }, false],
+        [{ actor: ANA, sessionRef: mintId("crd") }, false],
+        [{ actor: ANA }, true],
+      ] as const) {
+        const r = rig({ authorizeActor: () => undefined });
+        stamp(r.harness, "0.9.0", "daemon.ts");
+        const s = starter();
+        const d = daemon();
+        const runId = mintRunId();
+        const plan = await create(r.harness, target, runId, { ...d.home, ...s.home });
+        const done = await submit(r, "runs.create", runId, plan, who);
+        expect(done.receipt?.state).toBe(starts ? "succeeded" : "rejected");
+        expect(statesOf(r.harness, runId)).toEqual(starts ? ["queued"] : ["queued", "cancelled"]);
+        expect(s.starts).toHaveLength(starts && target === "cli" ? 1 : 0);
+        expect(d.wakes.count).toBe(starts && target === "managed" ? 1 : 0);
+        expect(admissionOf(r.harness, runId).ok).toBe(starts && target === "managed");
+      }
+    });
+  }
+
+  for (const target of ["cli", "managed"]) {
+    test(`${target}: while the list of harnesses cannot be read, a role on a group starts nothing, and one on the harness does`, async () => {
+      let listed = true;
+      const h = await accessHome({ target, groups: ["team"], listed: () => listed });
+      const { harness } = h.r;
+      stamp(harness, "0.9.0", "daemon.ts");
+      const ana = await addMember(h, "Ana", "operator", "group:team");
+      const bob = await addMember(h, "Bob");
+      const s = starter();
+      const d = daemon();
+      const start = async (who: { readonly actor: string; readonly sessionRef?: string }) => {
+        const runId = mintRunId();
+        const plan = await create(harness, target, runId, { ...d.home, ...s.home });
+        const done = await submit(h.r, "runs.create", runId, plan, who);
+        return [
+          done.receipt?.state,
+          statesOf(harness, runId).at(-1),
+          admissionOf(harness, runId).ok,
+        ];
+      };
+      const [refused, starts] = [
+        ["rejected", "cancelled", false],
+        ["succeeded", "queued", target === "managed"],
+      ];
+      const session = { sessionRef: signIn(h, ana.principal).session };
+      const asAna = [{ actor: ana.principal }, { actor: ana.principal, ...session }];
+      for (const who of asAna) expect(await start(who)).toEqual(starts);
+      const before = [s.starts.length, d.wakes.count];
+      listed = false;
+      for (const who of asAna) expect(await start(who)).toEqual(refused);
+      expect([s.starts.length, d.wakes.count]).toEqual(before);
+      expect(await start({ actor: bob.principal })).toEqual(starts);
+      expect(await start({ actor: h.owner })).toEqual(starts);
+    });
+  }
+
+  test("a list of harnesses that cannot be read by a job's turn is a no there for a role on a group", async () => {
+    let listed = true;
+    const h = await accessHome({ groups: ["team"], listed: () => listed });
+    stamp(h.r.harness, "0.9.0", "daemon.ts");
+    const ana = await addMember(h, "Ana", "operator", "group:team");
+    const seen: boolean[] = [];
+    const runId = mintRunId();
+    const plan = await create(h.r.harness, "cli", runId, {
+      ...starter().home,
+      startRunJob: async (_dir, _apiRun, mayStart) => {
+        seen.push(mayStart());
+        listed = false;
+        seen.push(mayStart());
+        return { ok: false, reason: "plan-failed", stage: "spawn", error: new Error("no") };
+      },
+    });
+    const done = await submit(h.r, "runs.create", runId, plan, { actor: ana.principal });
+    expect(seen).toEqual([true, false]);
+    expect([done.receipt?.state, done.receipt?.outcome?.code]).toEqual(["rejected", "forbidden"]);
+    expect(statesOf(h.r.harness, runId)).toEqual(["queued", "cancelled"]);
+  });
+
+  test("the start is handed the check, and one refused when its turn comes is a refusal, not a failure", async () => {
+    for (const loses of [true, false]) {
+      let may = true;
+      const asked: unknown[][] = [];
+      const r = rig({
+        authorizeActor: (...args) => {
+          asked.push(args);
+          return may;
+        },
+      });
+      const seen: boolean[] = [];
+      const runId = mintRunId();
+      const plan = await create(r.harness, "cli", runId, {
+        startRunJob: async (_dir, _apiRun, mayStart) => {
+          seen.push(mayStart());
+          may = !loses;
+          seen.push(mayStart());
+          return { ok: false, reason: "plan-failed", stage: "spawn", error: new Error("no") };
+        },
+        now: () => NOW,
+      });
+      const who = { actor: ANA, credentialRef: mintId("crd"), sessionRef: mintId("crd") };
+      const done = await submit(r, "runs.create", runId, plan, who);
+      expect(seen).toEqual([true, !loses]);
+      expect([done.receipt?.state, done.receipt?.outcome?.code]).toEqual(
+        loses ? ["rejected", "forbidden"] : ["failed", "unavailable"],
+      );
+      expect(runRows(r.harness, runId)[1]).toMatchObject({
+        state: "cancelled",
+        reason: loses ? "authority-revoked" : "not-started",
+      });
+      // Each time: exactly who asked, for h.run.submit there, through what they came through.
+      expect(asked.length).toBeGreaterThan(2);
+      for (const args of asked) {
+        expect(args).toEqual([
+          ANA,
+          "h.run.submit",
+          runRefOf(HRN, runId),
+          who.credentialRef,
+          who.sessionRef,
+        ]);
+      }
+    }
+  });
+
+  test("a refused run somebody already holds is stopped; one that cannot be is said on the receipt", async () => {
+    for (const stops of [true, false]) {
+      const runId = mintRunId();
+      let harness = "";
+      const r = rig({
+        authorizeActor: () => {
+          // Another process took the run as soon as its row was written.
+          if (publishClaim(runsLedger(harness), `run/${runId}`, { pid: 1, host: "x" }).ok) {
+            plant(harness, { id: runId, state: "running" });
+          }
+          return false;
+        },
+      });
+      harness = r.harness;
+      const stopped: string[] = [];
+      const s = starter();
+      const plan = await create(harness, "cli", runId, {
+        ...s.home,
+        stopRunJob: async (_dir, id) => {
+          stopped.push(id);
+          return stops;
+        },
+      });
+      const done = await submit(r, "runs.create", runId, plan, { actor: ANA });
+      expect(stopped).toEqual([runId]);
+      expect(s.starts).toEqual([]);
+      expect([done.receipt?.state, done.receipt?.outcome?.code]).toEqual(["rejected", "forbidden"]);
+      expect(done.receipt?.effects).toEqual(
+        stops
+          ? []
+          : [{ kind: "run", ref: runRefOf(HRN, runId), status: "failed", note: "not-stopped" }],
+      );
+    }
+  });
+
+  test("a refused run whose claim cannot be taken is said on the receipt: not started, and still queued", async () => {
+    const r = rig({ authorizeActor: () => false });
+    // A file where the run claims' folder goes.
+    const claims = join(r.harness, ".crewhaus", "run", "control", "claims");
+    mkdirSync(claims, { recursive: true });
+    writeFileSync(join(claims, "run"), "not a folder\n");
+    const s = starter();
+    const runId = mintRunId();
+    const plan = await create(r.harness, "cli", runId, s.home);
+    const done = await submit(r, "runs.create", runId, plan, { actor: ANA });
+    expect([done.receipt?.state, done.receipt?.outcome?.code]).toEqual(["rejected", "forbidden"]);
+    expect(done.receipt?.effects).toEqual([
+      { kind: "run", ref: runRefOf(HRN, runId), status: "failed" },
+    ]);
+    expect(s.starts).toEqual([]);
+    expect(statesOf(r.harness, runId)).toEqual(["queued"]);
+  });
+
+  test("a managed run waits no longer than the access it was queued with lasts by its own date", async () => {
+    const HOUR = 3_600_000;
+    for (const [asked, waits] of [
+      [undefined, HOUR - 1],
+      [24 * HOUR, HOUR - 1],
+      [HOUR / 2, HOUR / 2],
+    ] as const) {
+      const h = await accessHome({ target: "managed" });
+      const { harness } = h.r;
+      stamp(harness, "0.9.0", "daemon.ts");
+      const minted = await h.access.mintServiceToken(
+        { principal: h.owner },
+        { service: "portal", permissions: ["h.run.submit"], harnesses: [HRN], ttlMs: HOUR },
+      );
+      if (!minted.ok) throw new Error(minted.reason);
+      const { principal, token } = minted.result;
+      for (const who of [{ actor: principal, credentialRef: token.id }, { actor: principal }]) {
+        const runId = mintRunId();
+        const plan = await runAdapterFor("managed").createRun({
+          harnessDir: harness,
+          harness: HRN,
+          target: "managed",
+          runId,
+          input: "Summarise.",
+          admission: "queue",
+          ...(asked !== undefined ? { queuedUntil: new Date(NOW + asked).toISOString() } : {}),
+          home: daemon().home,
+        });
+        const done = await submit(h.r, "runs.create", runId, plan, who);
+        expect(done.receipt?.state).toBe("succeeded");
+        expect(admissionOf(harness, runId).ok).toBe(true);
+        expect(runRows(harness, runId)[0]?.["queuedUntil"]).toBe(
+          new Date(NOW + waits).toISOString(),
+        );
+        // Home ends it then too, with no daemon running.
+        expect(await expireQueuedRuns(harness, NOW + waits)).toEqual([]);
+        expect(await expireQueuedRuns(harness, NOW + waits + 1)).toEqual([runId]);
+        expect(statesOf(harness, runId)).toEqual(["queued", "cancelled"]);
+      }
+      // A member's own access carries no date, so the limit asked for stands.
+      const ana = await addMember(h, "Ana");
+      const runId = mintRunId();
+      const plan = await create(harness, "managed", runId, daemon().home);
+      await submit(h.r, "runs.create", runId, plan, { actor: ana.principal });
+      expect("queuedUntil" in (runRows(harness, runId)[0] ?? {})).toBe(false);
+    }
+  });
+
+  test("a managed run is admitted before its daemon is woken; one that cannot be admitted wakes nobody and is withdrawn", async () => {
+    const admitted: unknown[] = [];
+    const r = rig({ authorizeActor: () => true });
+    stamp(r.harness, "0.9.0", "daemon.ts");
+    const runId = mintRunId();
+    const d = daemon(() => {
+      const read = admissionOf(r.harness, runId);
+      admitted.push(read.ok && read.content.record);
+    });
+    const plan = await create(r.harness, "managed", runId, d.home);
+    const done = await submit(r, "runs.create", runId, plan, { actor: ANA });
+    expect(done.receipt?.state).toBe("succeeded");
+    expect(admitted).toEqual([{ run: runId, cmd: done.receipt?.id }]);
+
+    const full = rig({ authorizeActor: () => true });
+    stamp(full.harness, "0.9.0", "daemon.ts");
+    // A file where the admissions' folder goes.
+    const claims = join(full.harness, ".crewhaus", "run", "control", "claims");
+    mkdirSync(claims, { recursive: true });
+    writeFileSync(join(claims, "admit"), "not a folder\n");
+    const other = mintRunId();
+    const later = daemon();
+    const refused = await submit(
+      full,
+      "runs.create",
+      other,
+      await create(full.harness, "managed", other, later.home),
+      { actor: ANA },
+    );
+    expect([refused.receipt?.state, refused.receipt?.outcome?.code]).toEqual([
+      "failed",
+      "unavailable",
+    ]);
+    expect(later.wakes.count).toBe(0);
+    expect(runRows(full.harness, other).at(-1)).toMatchObject({
+      state: "cancelled",
+      reason: "not-started",
+    });
+    expect(inputsOf(full.harness)).toEqual([]);
+  });
+
+  test("a resume whoever asks may not start leaves the run parked, its request and its input kept", async () => {
+    for (const refusedAt of ["before the start", "at its turn"]) {
+      let may = refusedAt === "at its turn";
+      const r = rig({ authorizeActor: () => may });
+      const { runId, approval } = await parkedRun(r);
+      stamp(r.harness, "0.9.0");
+      const store = createPendingApprovalStore({ rootDir: sessionRoot(r) });
+      expect(await store.resolve(approval.id, "grant", "sam")).not.toBeNull();
+      const inputs = inputsOf(r.harness);
+      const starts: ApiRunInput[] = [];
+      const plan = await runAdapterFor("workflow").resumeRun({
+        harnessDir: r.harness,
+        harness: HRN,
+        target: "workflow",
+        runId,
+        home: {
+          startRunJob: async (_dir, apiRun, mayStart) => {
+            starts.push(apiRun);
+            may = false;
+            expect(mayStart()).toBe(false);
+            return { ok: false, reason: "plan-failed", stage: "spawn", error: new Error("no") };
+          },
+        },
+      });
+      const done = await submit(r, "runs.resume", runId, plan, { actor: ANA });
+      expect([done.receipt?.state, done.receipt?.outcome?.code]).toEqual(["rejected", "forbidden"]);
+      expect(starts).toHaveLength(refusedAt === "at its turn" ? 1 : 0);
+      expect(statesOf(r.harness, runId).at(-1)).toBe("waiting-for-approval");
+      expect(inputsOf(r.harness)).toEqual(inputs);
+      expect(inputs).toHaveLength(1);
+      expect(approvalOf(r, approval.id)?.consumedAt).toBeUndefined();
+    }
+  });
+
+  test("a refused retry takes nothing: someone who may start it retries the run", async () => {
+    let may = false;
+    const r = rig({ authorizeActor: () => may });
+    const old = mintRunId();
+    for (const state of ["queued", "running", "interrupted"]) plant(r.harness, { id: old, state });
+    const inputs = join(r.harness, controlPaths(r.harness).inputsDir);
+    mkdirSync(inputs, { recursive: true });
+    writeFileSync(
+      join(inputs, `${old}.json`),
+      `${JSON.stringify({ v: 1, run: old, input: "x" })}\n`,
+    );
+    const s = starter();
+    const retry = async () =>
+      submit(
+        r,
+        "runs.retry",
+        old,
+        await planRetry({
+          harnessDir: r.harness,
+          harness: HRN,
+          target: "cli",
+          runId: old,
+          newRunId: mintRunId(),
+          envVars: {},
+          now: NOW,
+          home: s.home,
+        }),
+        { actor: ANA },
+      );
+    const refused = await retry();
+    expect([refused.receipt?.state, refused.receipt?.outcome?.code]).toEqual([
+      "rejected",
+      "forbidden",
+    ]);
+    expect(readClaim(runsLedger(r.harness), `retry/${old}`).ok).toBe(false);
+    expect(s.starts).toEqual([]);
+    may = true;
+    expect((await retry()).receipt?.state).toBe("succeeded");
+    expect(s.starts).toHaveLength(1);
   });
 });
 

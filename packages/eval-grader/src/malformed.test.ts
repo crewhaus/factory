@@ -3,14 +3,9 @@
  * whichever way the text is broken.
  */
 import { describe, expect, test } from "bun:test";
+import { yamlFaultWords } from "@crewhaus/errors";
 import { parse } from "yaml";
-import {
-  GraderError,
-  GradersRuleError,
-  applyGradersEdits,
-  parseGradersConfig,
-  yamlParseReason,
-} from "./index";
+import { GraderError, GradersRuleError, applyGradersEdits, parseGradersConfig } from "./index";
 
 /** Opaque, and in the broken place of each text. */
 const HELD = ["Qq1Rr2", "Ss3Tt4", "Uu5Vv6"].join("");
@@ -19,20 +14,35 @@ const HELD = ["Qq1Rr2", "Ss3Tt4", "Uu5Vv6"].join("");
 const BROKEN: Readonly<Record<string, readonly [text: string, reason: string]>> = {
   "an implicit key over two lines": [
     `KEY=${HELD}\nfoo: [`,
-    "Implicit keys need to be on a single line at line 1, column 1",
+    "a name goes on over several lines (line 1, column 1)",
   ],
-  "a key twice": [`${HELD}: 1\n${HELD}: 2\n`, "Map keys must be unique at line 2, column 1"],
+  "a key twice": [
+    `${HELD}: 1\n${HELD}: 2\n`,
+    "a name stands twice in the same map (line 2, column 1)",
+  ],
   "an unclosed quote": [
     `a: "${HELD}\n`,
-    "A quote, a bracket, a separator or a space is missing at line 2, column 1",
+    "a quote, a bracket, a comma, a colon or a space is missing (line 2, column 1)",
   ],
-  "an unresolved alias": [`a: *${HELD}\n`, "it is not valid YAML"],
-  "a bad escape": [`a: "\\U${HELD}"\n`, "it is not valid YAML at line 1, column 5"],
-  "a block scalar header": [`a: |${HELD}\n  x\n`, "it is not valid YAML at line 1, column 5"],
-  "an unknown tag handle": [`a: !${HELD}!x y\n`, "it is not valid YAML at line 1, column 4"],
+  "an unresolved alias": [
+    `a: *${HELD}\n`,
+    "a value begins with *, which names an anchor that is not there",
+  ],
+  "a bad escape": [
+    `a: "\\U${HELD}"\n`,
+    "a \\ in double quotes begins no escape YAML knows (line 1, column 5)",
+  ],
+  "a block scalar header": [
+    `a: |${HELD}\n  x\n`,
+    "something stands where YAML expects nothing or something else (line 1, column 5)",
+  ],
+  "an unknown tag handle": [
+    `a: !${HELD}!x y\n`,
+    "a tag does not fit its value, or is none YAML knows (line 1, column 4)",
+  ],
 };
 
-describe("yamlParseReason", () => {
+describe("the words for a graders file that is not YAML", () => {
   for (const [what, [text, reason]] of Object.entries(BROKEN)) {
     test(`${what} is told in one line, without the text`, () => {
       let thrown: unknown;
@@ -43,7 +53,7 @@ describe("yamlParseReason", () => {
       }
       expect(thrown).toBeInstanceOf(Error);
       expect(text).toContain(HELD);
-      expect(yamlParseReason(thrown)).toBe(reason);
+      expect(yamlFaultWords(thrown)).toBe(reason);
     });
   }
 
@@ -62,12 +72,12 @@ describe("yamlParseReason", () => {
       "MULTIPLE_TAGS",
       "TAB_AS_INDENT",
     ]) {
-      const reason = yamlParseReason(
+      const reason = yamlFaultWords(
         Object.assign(new Error(`${HELD}\n${HELD}`), { code, linePos: [{ line: 3, col: 7 }] }),
       );
       expect([code, reason.includes(HELD), reason.includes("\n")]).toEqual([code, false, false]);
-      expect(reason).toEndWith(" at line 3, column 7");
-      expect(reason).not.toStartWith("it is not valid YAML");
+      expect(reason).toEndWith(" (line 3, column 7)");
+      expect(reason).not.toStartWith("it can't be read");
     }
   });
 
@@ -80,7 +90,7 @@ describe("yamlParseReason", () => {
       undefined,
       null,
     ]) {
-      expect(yamlParseReason(thrown)).toBe("it is not valid YAML");
+      expect(yamlFaultWords(thrown)).toBe("it can't be read");
     }
   });
 });

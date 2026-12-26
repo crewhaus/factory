@@ -40,6 +40,7 @@ import { join, relative, sep } from "node:path";
 import { contentHash, registrySpecName } from "@crewhaus/spec-changelog";
 import type { Manifest, RegistryAdapter } from "@crewhaus/spec-registry";
 import { SpecRegistryError } from "@crewhaus/spec-registry";
+import { foldedName } from "@crewhaus/tool-safety/fs";
 import type { SafePath } from "../paths";
 import { type Failure, type Loaded, containUnder, fail, probeName, render } from "./result";
 
@@ -251,7 +252,7 @@ function tenantPathRels(tenantId: string, registryName: string): string[] {
  *
  * a `_`-prefixed directory directly inside a registry — the default root,
  * or any directory holding `_tenants` — which that registry reserves:
- * `_tenants` (in any letter case) holds its overlays, and its listing skips
+ * `_tenants` (in any spelling a disk opens it by) holds its overlays, and its listing skips
  * every other `_` name, as it skips a `_`-prefixed spec name.
  *
  * A `_`-prefixed directory anywhere else (`_infra/specs`) is an ordinary
@@ -259,23 +260,26 @@ function tenantPathRels(tenantId: string, registryName: string): string[] {
  */
 export function reservedRegistryRoot(root: SafePath, workspaceReal: string): string | undefined {
   const rel = relative(workspaceReal, root.real);
-  if (rel === "" || rel.startsWith("..")) return undefined;
+  if (rel === "") return undefined;
   const parts = rel.split(sep);
+  // Compared as a disk that folds names does, which opens a name under many
+  // spellings, and one that is not there yet has only the caller's.
+  const folded = parts.map(foldedName);
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i] as string;
-    if (!part.startsWith("_")) continue;
+    if (!folded[i]?.startsWith("_")) continue;
     const parentRel = parts.slice(0, i).join("/");
     // Anything but a definite "no `_tenants` here" counts as a registry.
     // The parent goes in as one string, not one argument per name: Bun's
     // `path.join` keeps only (argument count mod 65,536) of its arguments,
     // and the caller chose how deep this root is.
     const parentIsRegistry =
-      parentRel === DEFAULT_REGISTRY_RELDIR ||
+      folded.slice(0, i).join("/") === DEFAULT_REGISTRY_RELDIR ||
       probeName(join(workspaceReal, parts.slice(0, i).join(sep), TENANTS_DIRNAME)).kind !==
         "absent";
     if (!parentIsRegistry) continue;
     const where = render(parentRel === "" ? "." : parentRel);
-    return part.toLowerCase() === TENANTS_DIRNAME
+    return folded[i] === TENANTS_DIRNAME
       ? `it is inside "${render(parentRel === "" ? part : `${parentRel}/${part}`)}", the tenant-overlay directory of the registry at "${where}", where a spec's manifest.json would be read as a tenant's overlay`
       : `"${render(part)}" is a directory the registry at "${where}" skips (${HIDDEN_FROM_LISTING})`;
   }

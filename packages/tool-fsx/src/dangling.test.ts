@@ -1,15 +1,11 @@
 /**
  * The dangling-symlink containment escape (CWE-59), pinned.
  *
- * `existsSync` FOLLOWS symlinks, so a link whose target does not exist yet
- * answers false — and the containment walk then treats the link's own name as
- * part of the "does not exist yet" tail, re-appends it to the resolved root,
- * and passes. A write through that name then creates the file wherever the
- * link points. Probing with `lstat` keeps the name in the resolved portion,
- * which is what closes it.
- *
- * Every path-taking package in this repo carries a copy of the same resolver,
- * so this is the test that stops the copies drifting back.
+ * A link whose target does not exist yet is a name that is there: a write
+ * through it creates the file the link points at. So it is followed as any
+ * other link, and what it names has to lie inside the workspace. What every
+ * tool package answers for such a path is held in
+ * `scripts/one-path-walk.test.ts`.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";

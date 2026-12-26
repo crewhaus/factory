@@ -25,10 +25,9 @@ import { createHash } from "node:crypto";
 import { CrewhausError, LocalityRefusedError } from "@crewhaus/errors";
 import {
   type FenceEndpoint,
-  currentLocality,
-  fenceRefusal,
-  hostOfUrl,
-  isLoopbackHost,
+  endpointLocality,
+  endpointOfUrl,
+  requestRefusal,
 } from "@crewhaus/run-context";
 
 export type EmbedderProviderId = "openai" | "voyage" | "cohere" | "gemini" | "local" | "mock";
@@ -113,11 +112,19 @@ const EMBEDDER_FIXED_HOSTS: Readonly<Record<string, string>> = {
   gemini: "generativelanguage.googleapis.com",
 };
 
+/** `provider` at `url`: its host as it is fetched; none when the URL cannot be read. */
+function endpointAt(provider: string, url: string): EmbedderEndpoint {
+  const at: FenceEndpoint = { provider, ...endpointOfUrl(url) };
+  return { ...at, locality: endpointLocality(at) };
+}
+
 /**
  * Where `model` (an embedder string) sends its requests. `mock/` runs in
  * this process and counts as loopback; a provider's own endpoint is fixed;
  * a `local/` URL or a base URL override is read for its host, and one that
- * cannot be read leaves no host, which no fence allows. Pure.
+ * cannot be read, or is not http(s), leaves no host, which no fence allows.
+ * Pure: the proxies a request may go through are worked out when the fence is
+ * checked.
  */
 export function embedderEndpointOf(model: string, baseUrl?: string): EmbedderEndpoint {
   const parsed = parseEmbedderModel(model);
@@ -125,25 +132,22 @@ export function embedderEndpointOf(model: string, baseUrl?: string): EmbedderEnd
     return { provider: "mock", host: "localhost", locality: "loopback" };
   }
   const url = baseUrl ?? parsed.baseUrl;
+  if (url !== undefined) return endpointAt(parsed.providerId, url);
   const fixedHost = EMBEDDER_FIXED_HOSTS[parsed.providerId];
-  const host = url !== undefined ? hostOfUrl(url) : fixedHost;
-  const fixed = url === undefined && fixedHost !== undefined;
-  return {
+  const at: FenceEndpoint = {
     provider: parsed.providerId,
-    ...(host !== undefined ? { host } : {}),
-    ...(fixed ? { fixed: true } : {}),
-    locality: host !== undefined && isLoopbackHost(host) ? "loopback" : "remote",
+    ...(fixedHost !== undefined ? { host: fixedHost, fixed: true } : {}),
   };
+  return { ...at, locality: endpointLocality(at) };
 }
 
 /**
  * Refuse a request the ambient locality fence does not allow, before it is
- * sent (`LocalityRefusedError`). With no fence, nothing is checked.
+ * sent (`LocalityRefusedError`): its host, and the proxies it may go through
+ * now. With no fence, nothing is checked.
  */
 function checkFence(at: EmbedderEndpoint): void {
-  const fence = currentLocality();
-  if (fence === undefined) return;
-  const reason = fenceRefusal(fence, at);
+  const reason = requestRefusal(at);
   if (reason !== undefined) {
     throw new LocalityRefusedError(
       at.host !== undefined ? `${at.provider}:${at.host}` : at.provider,
@@ -215,18 +219,18 @@ class OpenAILikeEmbedder implements Embedder {
     public readonly model: string,
     baseUrl: string,
     private readonly apiKey: string | undefined,
-    /** A base URL the caller gave in place of the provider's own, for the fence. */
-    private readonly customBase?: string,
+    /** Whether `baseUrl` is not the provider's own endpoint, for the fence. */
+    private readonly custom: boolean,
   ) {
     this.provider = provider;
     this.baseUrl = normaliseEmbeddingsBaseUrl(baseUrl);
   }
   async embed(texts: ReadonlyArray<string>, opts: EmbedOptions = {}): Promise<number[][]> {
     if (texts.length === 0) return [];
-    const at: EmbedderEndpoint =
-      this.provider === "local"
-        ? embedderEndpointOf(`local/${this.model}@${this.baseUrl}`)
-        : embedderEndpointOf(`${this.provider}/${this.model}`, this.customBase);
+    // A base URL the caller or a `local/` model gave is judged as it is fetched.
+    const at = this.custom
+      ? endpointAt(this.provider, this.baseUrl)
+      : embedderEndpointOf(`${this.provider}/${this.model}`);
     const batchSize = opts.batchSize ?? DEFAULT_BATCH;
     const out: number[][] = [];
     for (let i = 0; i < texts.length; i += batchSize) {
@@ -334,7 +338,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? "https://api.openai.com",
         apiKey,
-        opts.baseUrl,
+        opts.baseUrl !== undefined,
       );
     }
     case "voyage": {
@@ -347,7 +351,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? "https://api.voyageai.com",
         apiKey,
-        opts.baseUrl,
+        opts.baseUrl !== undefined,
       );
     }
     case "cohere": {
@@ -362,7 +366,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? "https://api.cohere.ai/compatibility",
         apiKey,
-        opts.baseUrl,
+        opts.baseUrl !== undefined,
       );
     }
     case "gemini": {
@@ -385,6 +389,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? parsed.baseUrl ?? "",
         opts.apiKey,
+        true,
       );
     default: {
       const exhaustive: never = parsed.providerId;
