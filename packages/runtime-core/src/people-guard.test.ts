@@ -37,6 +37,7 @@ import { mintId } from "@crewhaus/control-contract";
 import { appendTouchedRow } from "@crewhaus/control-records";
 import { type FailureReport, toFailureReport } from "@crewhaus/errors";
 import type { Logger } from "@crewhaus/logging";
+import { clearAdapterCache, resolveModel } from "@crewhaus/model-router";
 import { emptyRuleSet } from "@crewhaus/permission-engine";
 import { unverifiedBundle } from "@crewhaus/provability";
 import {
@@ -75,12 +76,23 @@ const realFetch = globalThis.fetch;
 const ANTHROPIC = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] as const;
 const own = ANTHROPIC.map((name) => [name, process.env[name]] as const);
 let putBackProxies = (): void => {};
-beforeAll(() => {
+beforeAll(async () => {
   putBackProxies = withoutProxyVariables();
   for (const name of ANTHROPIC) Reflect.deleteProperty(process.env, name);
   process.env["ANTHROPIC_API_KEY"] = ["sk", "ant", "for", "tests"].join("-");
+  // The router keeps one client per provider in a process, with the `fetch` and the key it was
+  // made with. One is left here on purpose, as another test file may leave one, so that a test
+  // below that sent through it would fail in whatever order the files run.
+  clearAdapterCache();
+  globalThis.fetch = (async () => new Response("{}", { status: 401 })) as unknown as typeof fetch;
+  try {
+    await resolveModel(REMOTE);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 afterAll(() => {
+  clearAdapterCache();
   putBackProxies();
   for (const [name, value] of own) {
     if (value === undefined) Reflect.deleteProperty(process.env, name);
@@ -94,6 +106,8 @@ let sent: string[] = [];
 beforeEach(() => {
   sent = [];
   _resetPeopleGuardForTest();
+  // Each test's client is made in that test, with the `fetch` below.
+  clearAdapterCache();
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     sent.push(input instanceof Request ? await input.clone().text() : String(init?.body ?? ""));
     const event = (type: string, data: object) =>
