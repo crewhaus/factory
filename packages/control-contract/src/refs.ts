@@ -221,6 +221,7 @@ export const TRIGGER_KINDS = deepFreeze([
   "managed",
   "resume",
   "retry",
+  "federation",
 ] as const);
 
 export type TriggerKind = (typeof TRIGGER_KINDS)[number];

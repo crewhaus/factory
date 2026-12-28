@@ -8,6 +8,7 @@
     { "path": "../durable-execution" },
     { "path": "../errors" },
     { "path": "../evaluation-service" },
+    { "path": "../federation-protocol" },
     { "path": "../gateway-protocol" },
     { "path": "../gateway-server" },
     { "path": "../infra-utils" },

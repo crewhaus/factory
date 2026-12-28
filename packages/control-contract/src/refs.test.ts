@@ -494,6 +494,7 @@ describe("run-row vocabulary, pinned", () => {
       "managed",
       "resume",
       "retry",
+      "federation",
     ]);
     expect([...RUN_CAUSE_KINDS]).toEqual([
       "provider",
