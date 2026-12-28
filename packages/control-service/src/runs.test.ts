@@ -1787,7 +1787,9 @@ describe("cancelling a parked job run with no daemon", () => {
     expect(plan.ok ? "" : `${plan.refusal.code} ${plan.refusal.reason}`).toBe(
       "unsupported unsupported_by_shape",
     );
-    expect(plan.ok ? "" : plan.refusal.remedy).toContain("crewhaus approvals deny");
+    expect(plan.ok ? "" : plan.refusal.remedy).toContain(
+      "In the harness's folder, deny what it waits on with `CREWHAUS_SESSION_DIR=<CREWHAUS_TENANTS_ROOT>/<tenant>/sessions crewhaus approvals deny <appr>`",
+    );
     expect(receiptsOf(r.harness)).toEqual([]);
     expect(approvalOf(r, approval.id)?.supersededBy).toBeUndefined();
   });
