@@ -62,6 +62,7 @@ import { APPROVALS_DIRNAME } from "@crewhaus/session-store";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { OperativeArg, RegisteredTool } from "@crewhaus/tool-catalog";
 import { TOOL_FLAGS_BY_NAME } from "@crewhaus/tool-registry-manifest/flags";
+import { placeKey } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import {
   APPROVALS_FILENAME,
@@ -104,7 +105,12 @@ const DEFAULT_MAX_HARNESSES = 200;
 // shared input plumbing
 // ---------------------------------------------------------------------------
 
-type Refusal = { readonly ok: false; readonly message: string };
+type Refusal = {
+  readonly ok: false;
+  readonly message: string;
+  /** Why the place a path leads to could not be looked up; undefined for one that lies outside. */
+  readonly reason?: string | undefined;
+};
 type Ok<T> = { readonly ok: true; readonly value: T };
 type Loaded<T> = Ok<T> | Refusal;
 
@@ -142,7 +148,9 @@ function containedChild(toolName: string, dirWsRel: string, child: string): Load
   try {
     return { ok: true, value: resolveSafe(toolName, toPosix(path.join(dirWsRel, child))) };
   } catch (err) {
-    if (err instanceof ToolPermissionError) return { ok: false, message: err.message };
+    if (err instanceof ToolPermissionError) {
+      return { ok: false, message: err.message, reason: err.reason };
+    }
     throw err;
   }
 }
@@ -586,15 +594,17 @@ export const approvalsInbox: RegisteredTool = buildTool({
     const walkLimits: string[] = [];
     if (input.harnesses !== undefined) {
       targets = [];
-      // Deduplicate on the REAL path, so two spellings of one harness (a
-      // relative path, a trailing slash, a symlink) do not double-count its
-      // parks into the fleet totals.
+      // Deduplicate on the place each leads to, so two spellings of one
+      // harness (a relative path, a trailing slash, a symlink, another letter
+      // case where the disk folds it) do not double-count its parks into the
+      // fleet totals.
       const seen = new Set<string>();
       for (const given of input.harnesses) {
         const resolved = resolveDirArg("ApprovalsInbox", given);
         if (!resolved.ok) return resolved.message;
-        if (seen.has(resolved.value.real)) continue;
-        seen.add(resolved.value.real);
+        const place = placeKey(resolved.value.real);
+        if (seen.has(place)) continue;
+        seen.add(place);
         targets.push({
           rel: resolved.value.rel === "" ? "." : resolved.value.rel,
           wsRel: resolved.value.rel,
@@ -683,7 +693,10 @@ export const approvalsInbox: RegisteredTool = buildTool({
         // THAT harness, not for the page.
         unreadableHarnesses.push({
           harness: target.rel,
-          reason: "its approvals log resolves outside the workspace root",
+          reason:
+            logPath.reason === undefined
+              ? "its approvals log resolves outside the workspace root"
+              : `its approvals log could not be looked up: ${logPath.reason}`,
         });
         continue;
       }

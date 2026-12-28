@@ -54,14 +54,14 @@ import {
   copyTreeSafe,
   ensureDirContained,
   gitDirectoryWriteRefusal,
+  keptPlaces,
   landsInGitDirectory,
   namesGitDirectory,
-  protectedRootBeneath,
-  protectedRootHolding,
-  protectedRootsBeneath,
   protectedRootsOf,
   protectedWriteRefusal,
   resolveContained,
+  unplacedRefusal,
+  unresolvedReason,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import { openRegularFile } from "@crewhaus/tool-safety/streams";
@@ -106,6 +106,7 @@ import {
   type SafePath,
   ToolPermissionError,
   archiveEntryEscapes,
+  entryOf,
   isInside,
   resolveSafe,
   workspaceRoot,
@@ -256,9 +257,11 @@ function copyReachesProtected(
   roots: readonly string[],
 ): string | undefined {
   if (roots.length === 0) return undefined;
-  const holding = protectedRootHolding(destination, roots);
+  const kept = keptPlaces(roots);
+  const to = kept.placed(destination);
+  const holding = kept.holding(to);
   if (holding !== undefined) return holding;
-  for (const { root, rel } of protectedRootsBeneath(destination, roots)) {
+  for (const { root, rel } of kept.allBeneath(to)) {
     // The copy writes `<destination>/<x>` for each `<source>/<x>`: it reaches
     // the root when the source has something on the root's path below it —
     // a directory all the way to the root, or a file or link on the way,
@@ -340,15 +343,16 @@ export const stat: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("Stat", input.path);
-    // lstat on the LEXICAL path, so a symlink is reported as itself rather
+    // lstat on the name itself, so a symlink is reported as itself rather
     // than silently described as whatever it points at.
-    const info = peek(target.abs);
+    const entry = entryOf(target);
+    const info = peek(entry);
     if (info === undefined) {
       return json({ path: target.rel, exists: false });
     }
     let stats: ReturnType<typeof lstatSync>;
     try {
-      stats = lstatSync(target.abs);
+      stats = lstatSync(entry);
     } catch {
       // Removed between the two calls; report it gone rather than throwing.
       return json({ path: target.rel, exists: false });
@@ -366,8 +370,8 @@ export const stat: RegisteredTool = buildTool({
       links: stats.nlink,
     };
     if (info.kind === "symlink") {
-      const linkText = readlinkSync(target.abs);
-      const resolved = path.resolve(path.dirname(target.abs), linkText);
+      const linkText = readlinkSync(entry);
+      const resolved = path.resolve(path.dirname(entry), linkText);
       base["linkTarget"] = linkText;
       // Ask the containment guard rather than comparing strings: the
       // workspace root and the link may spell the same place differently
@@ -386,7 +390,7 @@ export const stat: RegisteredTool = buildTool({
           return false;
         }
       })();
-      base["linkBroken"] = !existsSync(target.abs);
+      base["linkBroken"] = !existsSync(entry);
       return json(base);
     }
     if (info.kind === "file" && input.hash !== false) {
@@ -413,7 +417,7 @@ export const fileHash: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("FileHash", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
     const algorithm = input.algorithm ?? "sha256";
@@ -469,7 +473,7 @@ export const tree: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("Tree", input.path ?? ".");
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such directory: ${target.rel === "" ? "." : target.rel}`;
     if (info.kind !== "dir") return `${target.rel} is a ${info.kind}, not a directory`;
 
@@ -525,7 +529,7 @@ export const diskUsage: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("DiskUsage", input.path ?? ".");
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such directory: ${target.rel === "" ? "." : target.rel}`;
     if (info.kind !== "dir") return `${target.rel} is a ${info.kind}, not a directory`;
 
@@ -599,7 +603,7 @@ export const findFiles: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("FindFiles", input.path ?? ".");
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such directory: ${target.rel === "" ? "." : target.rel}`;
     if (info.kind !== "dir") return `${target.rel} is a ${info.kind}, not a directory`;
 
@@ -712,7 +716,7 @@ export const readLines: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("ReadLines", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
 
@@ -890,7 +894,7 @@ export const tailFile: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("TailFile", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
 
@@ -955,13 +959,13 @@ export const makeDirectory: RegisteredTool = buildTool({
   destructive: true,
   execute: async (input) => {
     const target = resolveSafe("MakeDirectory", input.path);
-    const existing = peek(target.abs);
+    const existing = peek(entryOf(target));
     if (existing !== undefined) {
       if (existing.kind === "dir") return json({ path: target.rel, created: false, existed: true });
       return `${target.rel} already exists and is a ${existing.kind}, not a directory`;
     }
     try {
-      mkdirSync(target.abs, { recursive: input.parents !== false });
+      mkdirSync(target.real, { recursive: input.parents !== false });
     } catch (err) {
       return `could not create ${target.rel}: ${(err as Error).message}`;
     }
@@ -990,17 +994,17 @@ export const touchFile: RegisteredTool = buildTool({
       when = parseInstant(input.mtime);
       if (when === undefined) return `mtime is not a date I can read: ${input.mtime}`;
     }
-    const existing = peek(target.abs);
+    const existing = peek(entryOf(target));
     if (existing !== undefined && existing.kind !== "file") {
       return `${target.rel} already exists and is a ${existing.kind}, not a regular file`;
     }
     if (input.parents === true) {
-      mkdirSync(path.dirname(target.abs), { recursive: true });
+      mkdirSync(path.dirname(target.real), { recursive: true });
     }
     let created = false;
     if (existing === undefined) {
       try {
-        closeSync(openSync(target.abs, "a"));
+        closeSync(openSync(target.real, "a"));
         created = true;
       } catch (err) {
         return `could not create ${target.rel}: ${(err as Error).message}`;
@@ -1008,7 +1012,7 @@ export const touchFile: RegisteredTool = buildTool({
     }
     if (when !== undefined) {
       const seconds = when / 1000;
-      utimesSync(target.abs, seconds, seconds);
+      utimesSync(target.real, seconds, seconds);
     }
     return json({
       path: target.rel,
@@ -1056,16 +1060,16 @@ export const tempDir: RegisteredTool = buildTool({
     }
     const base = input.base ?? TEMP_BASE;
     const target = resolveSafe("TempDir", path.join(base, input.name));
-    const existing = peek(target.abs);
+    const existing = peek(entryOf(target));
     if (existing !== undefined && existing.kind !== "dir") {
       return `${target.rel} already exists and is a ${existing.kind}, not a directory`;
     }
     let cleared = false;
     if (existing !== undefined && input.clear === true) {
-      rmSync(target.abs, { recursive: true, force: true });
+      rmSync(target.real, { recursive: true, force: true });
       cleared = true;
     }
-    mkdirSync(target.abs, { recursive: true });
+    mkdirSync(target.real, { recursive: true });
     return json({
       path: target.rel,
       created: existing === undefined || cleared,
@@ -1175,8 +1179,10 @@ export const copyPath: RegisteredTool = buildTool({
       return `refusing to copy ${source.rel} into itself (${destination.rel})`;
     }
     if (source.abs === destination.abs) return "source and destination are the same path";
-    if (peek(source.abs) === undefined) return `no such path: ${source.rel}`;
-    if (copyReachesProtected(source.abs, destination.abs, protectedRootsOf(ctx)) !== undefined) {
+    if (peek(entryOf(source)) === undefined) return `no such path: ${source.rel}`;
+    if (
+      copyReachesProtected(entryOf(source), destination.abs, protectedRootsOf(ctx)) !== undefined
+    ) {
       return protectedWriteRefusal(
         "CopyPath",
         `copying ${source.rel} onto ${destination.rel === "" ? "." : destination.rel}`,
@@ -1367,14 +1373,11 @@ export const movePath: RegisteredTool = buildTool({
     // A move takes the source away whole and puts it at the destination
     // whole (replacing what is there): a runtime-state root under either is
     // removed or written.
-    const roots = protectedRootsOf(ctx);
+    const kept = keptPlaces(protectedRootsOf(ctx));
     if (
-      roots.length > 0 &&
-      [source.abs, destination.abs].some(
-        (p) =>
-          protectedRootHolding(p, roots) !== undefined ||
-          protectedRootBeneath(p, roots) !== undefined,
-      )
+      [source.abs, destination.abs]
+        .map(kept.placed)
+        .some((at) => kept.holding(at) !== undefined || kept.beneath(at) !== undefined)
     ) {
       return protectedWriteRefusal(
         "MovePath",
@@ -1385,7 +1388,7 @@ export const movePath: RegisteredTool = buildTool({
     if (isInside(source.abs, destination.abs)) {
       return `refusing to move ${source.rel} into itself (${destination.rel})`;
     }
-    const existing = peek(source.abs);
+    const existing = peek(entryOf(source));
     if (existing === undefined) return `no such path: ${source.rel}`;
     const root = workspaceRoot();
     // Where each really is: its directory resolved, its own name not
@@ -1586,15 +1589,17 @@ export const removePath: RegisteredTool = buildTool({
     const target = resolveSafe("RemovePath", input.path);
     if (target.abs === workspaceRoot()) return "refusing to delete the workspace root";
     // Deleting a directory deletes a runtime-state root beneath it.
-    const roots = protectedRootsOf(ctx);
-    if (
-      roots.length > 0 &&
-      (protectedRootHolding(target.abs, roots) !== undefined ||
-        protectedRootBeneath(target.abs, roots) !== undefined)
-    ) {
+    const kept = keptPlaces(protectedRootsOf(ctx));
+    const at = kept.placed(target.abs);
+    if (kept.holding(at) !== undefined || kept.beneath(at) !== undefined) {
       return protectedWriteRefusal("RemovePath", `removing ${target.rel}`);
     }
-    const existing = peek(target.abs);
+    // What is deleted is the name, in the directory it is really in.
+    const name = resolveContained(workspaceRoot(), relArg(target), { followLeaf: false });
+    if (!name.ok) throw new ToolPermissionError("RemovePath", input.path, unresolvedReason(name));
+    const entry = name.real;
+    if (entry === realpathSync(workspaceRoot())) return "refusing to delete the workspace root";
+    const existing = peek(entry);
     if (existing === undefined) {
       if (input.missingOk === true) {
         return json({ path: target.rel, removed: false, existed: false });
@@ -1637,7 +1642,7 @@ export const removePath: RegisteredTool = buildTool({
     if (input.dryRun === true) return json({ ...summary, dryRun: true, removed: false });
     // `rmSync` on a symlink removes the link itself, which is what we want:
     // following it would delete something outside the workspace.
-    rmSync(target.abs, { recursive: existing.kind === "dir", force: false });
+    rmSync(entry, { recursive: existing.kind === "dir", force: false });
     return json({ ...summary, dryRun: false, removed: true });
   },
 });
@@ -1678,12 +1683,12 @@ export const splitFile: RegisteredTool = buildTool({
   destructive: true,
   execute: async (input) => {
     const target = resolveSafe("SplitFile", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
 
     const outDir = resolveSafe("SplitFile", input.outputDir ?? (path.dirname(target.rel) || "."));
-    const outDirInfo = peek(outDir.abs);
+    const outDirInfo = peek(entryOf(outDir));
     if (outDirInfo !== undefined && outDirInfo.kind !== "dir") {
       return `${outDir.rel} is a ${outDirInfo.kind}, not a directory`;
     }
@@ -1754,7 +1759,7 @@ export const splitFile: RegisteredTool = buildTool({
 
     const parts = planned.map((part) => ({
       ...part,
-      abs: path.join(outDir.abs, part.name),
+      abs: path.join(outDir.real, part.name),
       rel: path.posix.join(outDir.rel === "" ? "." : outDir.rel, part.name),
     }));
     // A part name that is a symlink (dangling or not), a directory or a FIFO
@@ -1856,7 +1861,7 @@ export const concatFiles: RegisteredTool = buildTool({
     const sources: SafePath[] = [];
     for (const raw of input.paths) {
       const source = resolveSafe("ConcatFiles", raw);
-      const info = peek(source.abs);
+      const info = peek(entryOf(source));
       if (info === undefined) return `no such file: ${source.rel}`;
       if (info.kind !== "file") return `${source.rel} is a ${info.kind}, not a regular file`;
       if (source.abs === destination.abs) return "the destination is also one of the sources";
@@ -1864,9 +1869,9 @@ export const concatFiles: RegisteredTool = buildTool({
     }
     const separator = input.separator ?? "";
     const bytes =
-      sources.reduce((total, source) => total + (peek(source.abs)?.size ?? 0), 0) +
+      sources.reduce((total, source) => total + (peek(entryOf(source))?.size ?? 0), 0) +
       Buffer.byteLength(separator, "utf8") * Math.max(0, sources.length - 1);
-    const existing = peek(destination.abs);
+    const existing = peek(entryOf(destination));
     if (existing !== undefined && existing.kind !== "file") {
       // Without this, `overwrite: true` onto a directory reaches `openSync`
       // and throws EISDIR out of the tool instead of answering the caller.
@@ -1941,7 +1946,7 @@ function inspectArchive(
   toolName: string,
   target: SafePath,
 ): { format: ArchiveFormat; entries: ArchiveEntry[] } | string {
-  const info = peek(target.abs);
+  const info = peek(entryOf(target));
   if (info === undefined) return `no such file: ${target.rel}`;
   if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not an archive file`;
   let bytes: Buffer;
@@ -2203,7 +2208,7 @@ export const archiveExtract: RegisteredTool = buildTool({
   execute: async (input, ctx) => {
     const archive = resolveSafe("ArchiveExtract", input.archive);
     const destination = resolveSafe("ArchiveExtract", input.destination);
-    const destinationInfo = peek(destination.abs);
+    const destinationInfo = peek(entryOf(destination));
     if (destinationInfo !== undefined && destinationInfo.kind !== "dir") {
       return `${destination.rel} is a ${destinationInfo.kind}, not a directory to extract into`;
     }
@@ -2288,18 +2293,27 @@ export const archiveExtract: RegisteredTool = buildTool({
       .filter((name) => name !== "")
       .sort(compareStrings);
     const conflicts = topLevel.filter(
-      (name) => peek(path.join(destination.abs, name)) !== undefined,
+      (name) => peek(path.join(destination.real, name)) !== undefined,
     );
     // Each top-level member is promoted onto `<destination>/<name>`, merged
     // or (with overwrite) replacing what is there: one that is, or holds, a
     // runtime-state root would write into the run's own record or remove it.
     const roots = protectedRootsOf(ctx);
     if (roots.length > 0) {
+      const kept = keptPlaces(roots);
+      const into = destination.rel === "" ? "." : destination.rel;
+      const members = topLevel.map((name) => ({
+        name,
+        at: kept.placed(path.join(destination.abs, name)),
+      }));
+      const lost = members.find(({ at }) => !at.known);
+      if (lost !== undefined) {
+        const what = `extracting ${archive.rel} (its ${lost.name}) into ${into}`;
+        return unplacedRefusal("ArchiveExtract", what, lost.at.abs);
+      }
       const reaching = [
-        ...(protectedRootHolding(destination.abs, roots) !== undefined ? ["."] : []),
-        ...topLevel.filter(
-          (name) => protectedRootBeneath(path.join(destination.abs, name), roots) !== undefined,
-        ),
+        ...(kept.holding(destination.abs) !== undefined ? ["."] : []),
+        ...members.filter(({ at }) => kept.beneath(at) !== undefined).map(({ name }) => name),
       ];
       if (reaching.length > 0) {
         return protectedWriteRefusal(
@@ -2346,7 +2360,7 @@ export const archiveExtract: RegisteredTool = buildTool({
 
     const made = ensureDirContained(workspaceRoot(), relArg(destination));
     if (!made.ok) return json({ extracted: false, code: made.code, reason: made.reason });
-    const staging = path.join(destination.abs, STAGING_NAME);
+    const staging = path.join(destination.real, STAGING_NAME);
     if (peek(staging) !== undefined) {
       return `${path.posix.join(destination.rel === "" ? "." : destination.rel, STAGING_NAME)} already exists — remove it, it is left over from an interrupted extraction`;
     }
@@ -2459,7 +2473,7 @@ export const archiveExtract: RegisteredTool = buildTool({
     try {
       for (const name of readdirSorted(staging)) {
         const from = path.join(staging, name);
-        const to = path.join(destination.abs, name);
+        const to = path.join(destination.real, name);
         if (peek(to) !== undefined) rmSync(to, { recursive: true, force: true });
         renameSync(from, to);
         moved.push(name);
@@ -2501,7 +2515,7 @@ export const frontmatterRead: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("FrontmatterRead", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
     let text: string;
@@ -2571,7 +2585,7 @@ export const frontmatterWrite: RegisteredTool = buildTool({
   destructive: true,
   execute: async (input) => {
     const target = resolveSafe("FrontmatterWrite", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info !== undefined && info.kind !== "file") {
       return `${target.rel} is a ${info.kind}, not a regular file`;
     }
@@ -2655,7 +2669,7 @@ export const notebookRead: RegisteredTool = buildTool({
   concurrencySafe: true,
   execute: async (input) => {
     const target = resolveSafe("NotebookRead", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
     let notebook: ReturnType<typeof parseNotebook>;
@@ -2717,7 +2731,7 @@ export const notebookEdit: RegisteredTool = buildTool({
   destructive: true,
   execute: async (input) => {
     const target = resolveSafe("NotebookEdit", input.path);
-    const info = peek(target.abs);
+    const info = peek(entryOf(target));
     if (info === undefined) return `no such file: ${target.rel}`;
     if (info.kind !== "file") return `${target.rel} is a ${info.kind}, not a regular file`;
     if (input.mode !== "delete" && input.source === undefined) {

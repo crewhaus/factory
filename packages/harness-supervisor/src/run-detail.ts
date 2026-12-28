@@ -96,7 +96,7 @@ export function runDetail(
      *  over `env`. */
     readonly makeScrubber?: () => Scrubber;
     /** Applied to every event with that scrubber. Defaults to
-     *  {@link scrubDeep}, which replaces values and nothing else. */
+     *  {@link scrubDeep}, which knows the harness's own values and nothing else. */
     readonly mapEvent?: (event: unknown, scrub: Scrubber) => unknown;
   } = {},
 ): RunDetail | undefined {

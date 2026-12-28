@@ -357,6 +357,25 @@ describe("a granted request re-drives its parked call once while paused", () => 
     expect(model.calls()).toBe(1);
   });
 
+  test("a grant one of whose claims can't be read admits nothing, and admits again once it can", async () => {
+    const dir = harnessDir();
+    const sessionId = await conversation(dir);
+    const { park, grant } = granted(sessionId, { parkedAt: parkAfter(dir, sessionId) });
+    writeApprovals(dir, [park, grant]);
+    writeOperator(dir, { intake: { paused: true } });
+    serve(dir);
+    const claims = join(dir, "sessions", "approvals.d", "claims", "supersede");
+    mkdirSync(claims, { recursive: true });
+    const claim = join(claims, `${park.id}.json`);
+    writeFileSync(claim, "{");
+    const model = countingAdapter();
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).not.toBe("done");
+    expect(model.calls()).toBe(0);
+    rmSync(claim);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe("done");
+    expect(model.calls()).toBe(1);
+  });
+
   test("a new message after the grant and before its re-drive is refused as paused, and the grant waits for the re-drive", async () => {
     const dir = harnessDir();
     const sessionId = await conversation(dir);

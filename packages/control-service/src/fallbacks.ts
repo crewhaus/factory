@@ -39,9 +39,11 @@ import {
 import {
   type PendingApproval,
   approvalsLedger,
+  closedSessionRoot,
   containedSessionRoot,
   createPendingApprovalStore,
   foldReadOnly,
+  writeOwedLines,
 } from "@crewhaus/session-store";
 
 /** One fallback applied by a pass. */
@@ -54,7 +56,7 @@ export type FallbackPass = {
   readonly applied: readonly AppliedFallback[];
   /** A `pause-lane` fallback was applied: the caller pauses the harness, once. */
   readonly pause: boolean;
-  /** Why a source could not be read; nothing was applied from it. */
+  /** Why a source could not be read, or a due fallback not applied; the next pass tries again. */
   readonly problems: readonly string[];
 };
 
@@ -64,6 +66,11 @@ export type FallbackOptions = {
   readonly appliedBy: string;
   /** The session root to read; the harness's own when it lies inside the harness. */
   readonly rootDir?: string;
+  /**
+   * Why the sessions its environment files name can't be opened, as `closedSessionRoot` says it:
+   * the pass names it. Without `rootDir` and this, the harness's own folder is looked at.
+   */
+  readonly closed?: string;
   /**
    * Pause the harness's intake for a deadline, answering whether the operator record now
    * says paused. Absent: a due `pause-lane` fallback is left for a pass that can pause.
@@ -94,15 +101,29 @@ function sessionRootOf(harnessDir: string): string | undefined {
   }
 }
 
-/** Whether any decision of the harness is past its deadline with a fallback to apply. Reads only. */
+/** Why the approvals can't be looked at, so that no root is never taken for no approvals. */
+function closedOf(
+  harnessDir: string,
+  options: Pick<FallbackOptions, "rootDir" | "closed">,
+): string | undefined {
+  if (options.closed !== undefined || options.rootDir !== undefined) return options.closed;
+  return closedSessionRoot(harnessDir, {});
+}
+
+/**
+ * Whether a pass has something to do: a decision of the harness past its deadline with a fallback
+ * to apply, or records that can't be read, which the pass names. Reads only.
+ */
 export function hasDueFallback(
   harnessDir: string,
   options: Omit<FallbackOptions, "appliedBy">,
 ): boolean {
+  if (closedOf(harnessDir, options) !== undefined) return true;
   const root = options.rootDir ?? sessionRootOf(harnessDir);
   if (root !== undefined) {
     try {
       const folded = foldReadOnly(root);
+      if (folded.state === "unreadable") return true;
       const ledger = approvalsLedger(root);
       for (const record of folded.records) {
         const state = effectiveDecisionState(record, null, options.now);
@@ -113,9 +134,11 @@ export function hasDueFallback(
       }
     } catch {
       // An unreadable root is the pass's problem to report.
+      return true;
     }
   }
   const read = readActionDecisions(harnessDir);
+  if (read.state === "unreadable") return true;
   return (
     read.state === "present" && read.rows.some((r) => actionDecisionDue(harnessDir, r, options.now))
   );
@@ -126,7 +149,7 @@ function deferredUntilOf(claim: ReturnType<typeof readClaim>): number | undefine
   if (!claim.ok) return undefined;
   const until = (claim.content.record as { until?: unknown }).until;
   const ms = typeof until === "string" ? Date.parse(until) : Number.NaN;
-  return Number.isFinite(ms) ? ms : undefined;
+  return Number.isFinite(ms) && iso(ms) === until ? ms : undefined;
 }
 
 /**
@@ -137,13 +160,37 @@ function actionDecisionDue(harnessDir: string, row: ActionDecisionRow, now: numb
   if (!actionDecisionOverdue(row, now)) return false;
   const ledger = decisionsLedger(harnessDir);
   if (row.ifUnanswered === "pause-lane") return !pauseDone(ledger, row.id);
-  const claim = readClaim(ledger, `fallback/${row.id}`);
-  if (!claim.ok) return true;
-  const until = deferredUntilOf(claim);
-  return until !== undefined && now >= until;
+  // A deferral that can't be read, or holds no time, is due: applying it says what is wrong.
+  const until = deferredUntilOf(readClaim(ledger, `fallback/${row.id}`));
+  return until === undefined || now >= until;
 }
 
-/** Apply one `dec_` decision's due fallback, once. */
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** How many decisions one problem names. */
+const NAMED = 5;
+
+/** The due fallbacks that could not be applied, in one line: which, and why the first was not. */
+function notApplied(failed: readonly { readonly ref: string; readonly why: string }[]): string[] {
+  const [first] = failed;
+  if (first === undefined) return [];
+  const named = failed.slice(0, NAMED).map((f) => f.ref);
+  const more = failed.length > NAMED ? ` and ${failed.length - NAMED} more` : "";
+  return [`no fallback could be applied to ${named.join(", ")}${more}: ${first.why}`];
+}
+
+/** Write what a due fallback makes of a decision: whether this pass did, or another was first. */
+async function settled(harnessDir: string, next: ActionDecisionRow): Promise<boolean> {
+  const row = next as unknown as LedgerRecord;
+  const cas = await casAppend(decisionsLedger(harnessDir), next.id, "pending", row);
+  if (!cas.ok) throw new NotAppliedError(cas.reason);
+  return cas.applied;
+}
+
+/** A due fallback of one decision that can't be recorded, or whose earlier claim can't be read. */
+class NotAppliedError extends Error {}
+
+/** Apply one `dec_` decision's due fallback, once. It throws when that can't be recorded. */
 async function applyToActionDecision(
   harnessDir: string,
   row: ActionDecisionRow,
@@ -162,8 +209,7 @@ async function applyToActionDecision(
       appliedBy: options.appliedBy,
     };
     // The claim a person's decision takes: whoever is first wins.
-    const cas = await casAppend(ledger, row.id, "pending", decided as unknown as LedgerRecord);
-    return cas.ok && cas.applied ? { ref: row.id, outcome: fallback } : undefined;
+    return (await settled(harnessDir, decided)) ? { ref: row.id, outcome: fallback } : undefined;
   }
   const prior = readClaim(ledger, `fallback/${row.id}`);
   if (fallback === "defer") {
@@ -171,12 +217,14 @@ async function applyToActionDecision(
     // pending row, so the row's own deadline stays as it was opened.
     const until = deferredUntilOf(prior);
     if (prior.ok) {
+      if (until === undefined) throw new NotAppliedError("its deferral holds no time");
       // Past it, the decision ends as expired, never a second fallback.
-      if (until === undefined || options.now < until) return undefined;
+      if (options.now < until) return undefined;
       const ended: ActionDecisionRow = { ...row, state: "expired", expiredAt: iso(options.now) };
-      const cas = await casAppend(ledger, row.id, "pending", ended as unknown as LedgerRecord);
-      return cas.ok && cas.applied ? { ref: row.id, outcome: "expired" } : undefined;
+      return (await settled(harnessDir, ended)) ? { ref: row.id, outcome: "expired" } : undefined;
     }
+    // One that is there and can't be read may have run out: nobody decides past it unread.
+    if (prior.code !== "not-found") throw new NotAppliedError(prior.reason);
     const created = Date.parse(row.createdAt);
     const due = Date.parse(row.expiresAt);
     const length = Number.isFinite(created) && Number.isFinite(due) ? due - created : 0;
@@ -186,6 +234,7 @@ async function applyToActionDecision(
       until: iso(Math.max(due, options.now) + Math.max(length, 60_000)),
       appliedBy: options.appliedBy,
     });
+    if (!published.ok && published.code !== "exists") throw new NotAppliedError(published.reason);
     return published.ok ? { ref: row.id, outcome: "defer" } : undefined;
   }
   // pause-lane: the outcome's claim, once; the pause itself is the caller's second step.
@@ -197,7 +246,8 @@ async function applyToActionDecision(
   });
   if (published.ok) return { ref: row.id, outcome: "pause-lane" };
   // Another pass claimed it first: its pause may still be owed.
-  return published.code === "exists" ? { ref: row.id, outcome: "pause-lane" } : undefined;
+  if (published.code !== "exists") throw new NotAppliedError(published.reason);
+  return { ref: row.id, outcome: "pause-lane" };
 }
 
 /**
@@ -206,7 +256,8 @@ async function applyToActionDecision(
  * `options.pause` is given: its outcome is claimed, the harness is paused through it once
  * for the pass, and only then is the pause recorded as done (Home's sweep pauses through a
  * `controls.pause` command under the same system actor). `pause` in the answer says the
- * pass paused the harness.
+ * pass paused the harness. One request or decision whose fallback can't be applied holds
+ * back no other one: `problems` names it, and the next pass tries again.
  */
 export async function applyDueFallbacks(
   harnessDir: string,
@@ -216,15 +267,19 @@ export async function applyDueFallbacks(
   const problems: string[] = [];
   /** The pause-lane fallbacks whose outcome is claimed and whose pause is still owed. */
   const owed: { readonly ledger: Parameters<typeof readClaim>[0]; readonly ref: string }[] = [];
+  const closed = closedOf(harnessDir, options);
+  if (closed !== undefined) problems.push(`the approvals cannot be read: ${closed}`);
   const root = options.rootDir ?? sessionRootOf(harnessDir);
   if (root !== undefined) {
     let records: ReturnType<typeof foldReadOnly>["records"] = [];
     try {
-      records = foldReadOnly(root).records;
+      const folded = foldReadOnly(root);
+      records = folded.records;
+      if (folded.state === "unreadable") {
+        problems.push(`the approvals cannot be read: ${folded.reason}`);
+      }
     } catch (err) {
-      problems.push(
-        `the approvals cannot be read: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      problems.push(`the approvals cannot be read: ${messageOf(err)}`);
     }
     const ledger = approvalsLedger(root);
     const due = records.filter((record) => {
@@ -235,8 +290,24 @@ export async function applyDueFallbacks(
     });
     if (due.length > 0) {
       const store = createPendingApprovalStore({ rootDir: root, now: () => new Date(options.now) });
-      for (const record of due) {
-        const answer = await store.applyFallback(record.id, { appliedBy: options.appliedBy });
+      const failed: { readonly ref: string; readonly why: string }[] = [];
+      // Asked once, before the first: whether the approvals can be opened and locked at all. Any
+      // later error is the trouble of the request it met, and of no other.
+      let ready = due;
+      try {
+        await writeOwedLines(root);
+      } catch (err) {
+        ready = [];
+        failed.push(...due.map(({ id }) => ({ ref: id, why: messageOf(err) })));
+      }
+      for (const record of ready) {
+        let answer: Awaited<ReturnType<typeof store.applyFallback>>;
+        try {
+          answer = await store.applyFallback(record.id, { appliedBy: options.appliedBy });
+        } catch (err) {
+          failed.push({ ref: record.id, why: messageOf(err) });
+          continue;
+        }
         if (answer.outcome === "applied" && answer.applied === "pause-lane") {
           owed.push({ ledger, ref: record.id });
         } else if (answer.outcome === "applied" && answer.applied !== undefined) {
@@ -253,21 +324,32 @@ export async function applyDueFallbacks(
           owed.push({ ledger, ref: record.id });
         }
       }
+      problems.push(...notApplied(failed));
     }
   }
   const read = readActionDecisions(harnessDir);
   if (read.state === "unreadable") problems.push(`the decisions cannot be read: ${read.reason}`);
   if (read.state === "present") {
+    const failed: { readonly ref: string; readonly why: string }[] = [];
     for (const row of read.rows) {
       if (row.state !== "pending" || row.ifUnanswered === undefined) continue;
       if (actionDecisionState(row, options.now) !== "pending") continue;
       if (!actionDecisionDue(harnessDir, row, options.now)) continue;
       if (row.ifUnanswered === "pause-lane" && options.pause === undefined) continue;
-      const done = await applyToActionDecision(harnessDir, row, options);
+      let done: AppliedFallback | undefined;
+      try {
+        done = await applyToActionDecision(harnessDir, row, options);
+      } catch (err) {
+        failed.push({ ref: row.id, why: messageOf(err) });
+        if (err instanceof NotAppliedError) continue;
+        // The lock: it would be the same for each of the others.
+        break;
+      }
       if (done?.outcome === "pause-lane") {
         owed.push({ ledger: decisionsLedger(harnessDir), ref: row.id });
       } else if (done !== undefined) applied.push(done);
     }
+    problems.push(...notApplied(failed));
   }
   let paused = false;
   if (owed.length > 0 && options.pause !== undefined) {
@@ -282,11 +364,9 @@ export async function applyDueFallbacks(
     else {
       paused = true;
       for (const { ledger, ref } of owed) {
-        const done = publishClaim(ledger, pausedClaim(ref), {
-          outcome: "paused",
-          at: iso(options.now),
-          appliedBy: options.appliedBy,
-        });
+        const row = { outcome: "paused", at: iso(options.now), appliedBy: options.appliedBy };
+        // No row follows this claim.
+        const done = publishClaim(ledger, pausedClaim(ref), row, { recordsLater: true });
         if (done.ok || done.code === "exists") applied.push({ ref, outcome: "pause-lane" });
         else problems.push(`the pause for ${ref} could not be recorded (${done.code})`);
       }

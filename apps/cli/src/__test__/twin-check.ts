@@ -23,9 +23,15 @@
  *   - `cd <path> &&` before the command is accepted and skipped, and so is a
  *     `cp -R <from> <to> &&` copy step.
  *
+ * `--server <home>` on a noun Home's operations name runs the command against that Home
+ * (`remote-twin.ts`): the rest of the line has to be the twin of an operation that runs
+ * there, and a command the CLI takes here too.
+ *
  * Test-only: it imports the arg parser and the inventory, never the server.
  */
+import { CLI_VERBS, OPERATIONS } from "@crewhaus/control-contract";
 import { ArgParseError, parseArgs } from "@crewhaus/infra-utils";
+import { REMOTE_UNSUPPORTED } from "../remote-twin";
 import {
   type CliFamily,
   type Inventory,
@@ -874,6 +880,26 @@ function checkFamily(family: CliFamily, tokens: readonly Word[]): string | null 
   return null;
 }
 
+/** Why a command with `--server` at `at` would not run against another Home, or null. */
+function checkRemote(inv: Inventory, all: readonly Word[], at: number): string | null {
+  const home = all[at + 1];
+  if (home === undefined || home.text.startsWith("--")) return "--server needs a value";
+  const rest = [...all.slice(0, at), ...all.slice(at + 2)];
+  const [noun, verb] = [rest[1]?.text, rest[2]?.text];
+  const flags = rest.map((word) => word.text).filter((text) => text.startsWith("--"));
+  const runs = OPERATIONS.some((row) => {
+    const argv: readonly string[] = row.cliTwin?.argv ?? [];
+    return (
+      argv[0] === noun &&
+      argv[1] === verb &&
+      flags.every((flag) => argv.includes(flag)) &&
+      !Object.hasOwn(REMOTE_UNSUPPORTED, row.id)
+    );
+  });
+  if (!runs) return `"crewhaus ${noun} ${verb}" does not run against another Home as written`;
+  return checkCommand(inv, rest);
+}
+
 /**
  * Why one `crewhaus …` command would not run as written, or null when it
  * would. `words` starts with `crewhaus`; plain strings are read as unquoted
@@ -889,6 +915,8 @@ export function checkCommand(inv: Inventory, words: ReadonlyArray<string | Word>
   }
   const entry = findVerb(inv, verbWord.text);
   if (entry === undefined) return `unknown verb "${verbWord.text}"`;
+  const at = all.findIndex((word) => !word.quoted && word.text === "--server");
+  if (at !== -1 && Object.hasOwn(CLI_VERBS, verbWord.text)) return checkRemote(inv, all, at);
   const tokens = all.slice(2);
   return entry.kind === "legacy" ? checkLegacy(entry, tokens) : checkFamily(entry, tokens);
 }

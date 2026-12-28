@@ -270,6 +270,7 @@
       "dependencies": {
         "@anthropic-ai/sdk": "^0.96.0",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/token-budget": "workspace:*",
       },
       "devDependencies": {
@@ -300,6 +301,7 @@
       "dependencies": {
         "@crewhaus/adapter-anthropic": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/token-budget": "workspace:*",
         "@crewhaus/tool-schema-sanitizer": "workspace:*",
         "@google/genai": "^1.6.0",
@@ -1459,6 +1461,7 @@
         "@crewhaus/creation-engine": "workspace:*",
         "@crewhaus/data-retention-engine": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-report": "workspace:*",
         "@crewhaus/event-log": "workspace:*",
@@ -1847,6 +1850,7 @@
         "@crewhaus/harness-lifecycle": "workspace:*",
         "@crewhaus/knowledge-index": "workspace:*",
         "@crewhaus/people": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
@@ -2042,6 +2046,7 @@
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/dataset-ops": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-dataset": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-ops": "workspace:*",
@@ -2145,10 +2150,10 @@
         "@crewhaus/feedback-distill": "workspace:*",
         "@crewhaus/harness-supervisor": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
       },
       "devDependencies": {
         "@crewhaus/spec-patch": "workspace:*",
-        "@crewhaus/tool-safety": "workspace:*",
       },
     },
     "packages/runtime-core": {
@@ -2405,6 +2410,7 @@
       "name": "@crewhaus/spec-changelog",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/ir": "workspace:*",
         "@crewhaus/migration-engine": "workspace:*",
         "@crewhaus/migration-runner": "workspace:*",
@@ -2845,6 +2851,7 @@
         "@crewhaus/tool-executor": "workspace:*",
         "@crewhaus/tool-permission-matcher": "workspace:*",
         "@crewhaus/tool-registry-manifest": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "zod": "^3.23.8",
       },
     },
@@ -3465,6 +3472,7 @@
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "zod": "^3.23.8",
       },
       "devDependencies": {
@@ -3812,6 +3820,7 @@
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
         "@crewhaus/tool-proc": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "zod": "^3.23.8",
       },
       "devDependencies": {
@@ -4034,6 +4043,7 @@
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "yaml": "^2.6.0",
         "zod": "^3.23.8",
       },
@@ -4048,6 +4058,7 @@
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "zod": "^3.23.8",
       },
       "devDependencies": {

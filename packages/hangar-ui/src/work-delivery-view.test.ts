@@ -575,9 +575,17 @@ describe("a pull request's merge", () => {
       text: "Revert pull request #13 was opened but couldn't merge. Finish it on GitHub.",
       href: "https://github.com/acme/app/pull/13",
     });
-    expect(
-      mergeAnswerWords("work.revert", answer({ state: "failed", outcome: { code: "conflict" } }))
-        ?.text,
-    ).not.toContain("something went wrong");
+    // A revert that was tried and one with no merge to undo are told apart.
+    const conflict = (effects: readonly unknown[]) =>
+      mergeAnswerWords(
+        "work.revert",
+        answer({ state: "failed", outcome: { code: "conflict" }, effects }),
+      )?.text;
+    expect(conflict([{ kind: "work.revert", status: "failed" }])).toBe(
+      "This can't be undone cleanly from here. A person finishes it on GitHub.",
+    );
+    expect(conflict([])).toBe(
+      "Not reverted: GitHub doesn't show this pull request merged into its base.",
+    );
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { boundSpecsOf } from "./criteria";
+import { GraderError } from "./errors";
 import { stableDigest } from "./graders-hash";
 import {
   applyGradersEdits,
@@ -373,6 +374,21 @@ criteria:
     const file = FILE.replace("    substring: ok\n", "    substring: ok\n    note: kept\n");
     const out = applyGradersEdits(file, [{ op: "setMode", id: "ab", value: "observe" }]);
     expect(out.yaml).toContain("note: kept");
+  });
+
+  test("what stops the edited file from being written is said in fixed words", () => {
+    const name = ["plain", "Zq7w"].join("-");
+    // The edit takes away the anchor that an alias further down names.
+    const file = `${FILE}    owner: &${name} qa\n    description: *${name}\n`;
+    let said = "";
+    try {
+      applyGradersEdits(file, [{ op: "setOwner", id: "ab", value: null }]);
+    } catch (err) {
+      expect(err).toBeInstanceOf(GraderError);
+      said = (err as Error).message;
+    }
+    expect(said).toContain("names an anchor that is not there");
+    expect(said).not.toContain(name);
   });
 
   test("every op", () => {

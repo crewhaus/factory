@@ -40,6 +40,15 @@
  * claims it. An input with no row past {@link ORPHAN_INPUT_GRACE_MS} is removed
  * and never looked at again.
  *
+ * Admission. The daemon reads none of Home's access records, so it cannot ask
+ * whether whoever queued a run may still start it. Home asks, and then admits
+ * the run ({@link admitManagedRun}): a run of Home's tenant that a command
+ * queued (its row carries `cmd`) starts only once the claim `admit/<run>` names
+ * that run and that command. Until then it stays `queued`, looked at again on
+ * every pass, and its queue limit still applies. While an admitted run waits,
+ * Home asks again once a minute, and cancels it on a no. A run of any other
+ * tenant, and one no command queued, needs no admission.
+ *
  * The handler is branded (`MANAGED_RUN_HANDLER`), so the gateway hands it the
  * verdict on the run input it classified at "api", and the handler records a
  * refused input before it answers; kept input arrives tagged in the run's
@@ -86,6 +95,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type LeaseProbe,
+  type Ledger,
   type LedgerRecord,
   type RunSensitivityMarks,
   append,
@@ -127,6 +137,7 @@ import {
 import { type Tenant, buildTenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
 import {
   GatewayCodedError,
+  HOME_RUN_TENANT,
   MANAGED_RUN_HANDLER,
   MANAGED_RUN_PLANE,
   type ManagedRunPlane,
@@ -474,6 +485,8 @@ export type QueueManagedRunOptions = {
   readonly by: string;
   /** The credential (`crd_…`) it was queued with, written on its `queued` row beside `by`. */
   readonly byCredential?: string;
+  /** The sign-in session (`crd_…`) it was queued from, written on its `queued` row beside `by`. */
+  readonly bySession?: string;
   /**
    * Who the run serves, as a verified source named them. Kept in the input
    * file only, which the follower removes once it has read it.
@@ -515,7 +528,9 @@ export type QueueManagedRunAnswer =
  * `.crewhaus/run/control/inputs/<run>.json` (`0600`, created exclusively, inside
  * the harness on disk), then its `queued` row, with the tenant and who queued
  * it, goes on the run ledger. The daemon's follower claims and runs it, and
- * removes the file once it has read it. The one writer of queued managed runs.
+ * removes the file once it has read it; one a command queues for Home's tenant
+ * waits for its admission first ({@link admitManagedRun}). The one writer of
+ * queued managed runs.
  */
 export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAnswer {
   const env = opts.env ?? process.env;
@@ -548,6 +563,9 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
   }
   if (opts.byCredential !== undefined && !isId("crd", opts.byCredential)) {
     return { ok: false, reason: "byCredential must be a credential id (crd_…)" };
+  }
+  if (opts.bySession !== undefined && !isId("crd", opts.bySession)) {
+    return { ok: false, reason: "bySession must be a sign-in session id (crd_…)" };
   }
   if (opts.workItem !== undefined && !isId("wi", opts.workItem)) {
     return { ok: false, reason: "workItem must be a work item id (wi_…)" };
@@ -600,6 +618,7 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     tenant: opts.tenant,
     by: opts.by,
     ...(opts.byCredential !== undefined ? { byCredential: opts.byCredential } : {}),
+    ...(opts.bySession !== undefined ? { bySession: opts.bySession } : {}),
     ...(opts.deployment !== undefined ? { deployment: opts.deployment } : {}),
     ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     ...(opts.attemptOf !== undefined ? { attemptOf: opts.attemptOf } : {}),
@@ -612,6 +631,52 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     return { ok: false, reason: `the queued row could not be written: ${queued.code}` };
   }
   return { ok: true, runId };
+}
+
+export type AdmitManagedRunOptions = {
+  readonly harnessDir: string;
+  /** The queued run to admit. */
+  readonly runId: string;
+  /** The command receipt (`cmd_…`) that queued it, as its `queued` row names it. */
+  readonly cmd: string;
+};
+
+export type AdmitManagedRunAnswer =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+/** The claim that admits a queued run. */
+const admissionOf = (runId: string): string => `admit/${runId}`;
+
+/** Whether a queued run is admitted, by an admission that names this run and this command. */
+function isAdmitted(ledger: Ledger, runId: string, cmd: string): boolean {
+  const read = readClaim(ledger, admissionOf(runId));
+  return read.ok && read.content.record["run"] === runId && read.content.record["cmd"] === cmd;
+}
+
+/**
+ * Let a managed daemon start a run a command queued for Home's tenant: publish the claim
+ * `admit/<run>`, naming the run and the command. Home calls it once it has asked, with the
+ * run's row on the ledger, whether whoever queued the run may still start it. A run already
+ * admitted for the same command is admitted; an admission that names another is not one.
+ * The one writer of admissions.
+ */
+export function admitManagedRun(opts: AdmitManagedRunOptions): AdmitManagedRunAnswer {
+  if (!CANONICAL_RUN_ID_RE.test(opts.runId)) {
+    return { ok: false, reason: "an admission names a crewhaus run id: run_ and 26 characters" };
+  }
+  if (!isId("cmd", opts.cmd)) {
+    return { ok: false, reason: "an admission names a command receipt id (cmd_…)" };
+  }
+  const ledger = runsLedger(opts.harnessDir);
+  const published = publishClaim(ledger, admissionOf(opts.runId), {
+    run: opts.runId,
+    cmd: opts.cmd,
+  });
+  if (published.ok) return { ok: true };
+  return published.code === "exists" && isAdmitted(ledger, opts.runId, opts.cmd)
+    ? { ok: true }
+    : { ok: false, reason: published.reason };
 }
 
 /**
@@ -1361,6 +1426,12 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
       if (Number.isFinite(until) && now() > until) {
         settled.add(id);
         expireQueued(id, object.record);
+        continue;
+      }
+      // Home's own run waits until Home admits it: not settled, so the next pass looks
+      // again, and its queue limit above still ends it.
+      const cmd = object.record["cmd"];
+      if (tenantId === HOME_RUN_TENANT && typeof cmd === "string" && !isAdmitted(ledger, id, cmd)) {
         continue;
       }
       if (intakeVerdict(harnessDir).state === "closed") break;

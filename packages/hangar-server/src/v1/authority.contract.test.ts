@@ -4,8 +4,16 @@
  * rules and writes nothing. Home's two sweeps beside them: the agreement's fallbacks applied
  * at the deadline, and the agreement facts the inbox reads gathered off the request path.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { readAuthoritySnapshot } from "@crewhaus/attention";
 import { ATTENTION_MODULE, OPERATIONS, mintId } from "@crewhaus/control-contract";
@@ -18,6 +26,7 @@ import {
   foldReadOnly,
   generateApprovalId,
 } from "@crewhaus/session-store";
+import { landingFs } from "../../../compiler/src/lower/landing";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import type { HomePorts } from "../sweeps";
 import { authoritySnapshotSweep } from "./attention";
@@ -172,6 +181,22 @@ describe("authority.preview", () => {
     expect(tree(a.dir)).toEqual(before);
   });
 
+  test("the rules are worked out for the spec where it is", async () => {
+    // A link may be refused on Windows, so this asks which directory was looked at; the
+    // landings themselves are compile-service's tests.
+    const realpath = spyOn(landingFs, "realpath");
+    try {
+      const res = await home.call("POST", `/api/v1/harnesses/${a.id}/authority/preview`, {
+        body: {},
+      });
+      expect(res.status).toBe(200);
+      const asked = realpath.mock.calls.map(([at]) => realpathSync(at));
+      expect(asked).toContain(realpathSync(a.dir));
+    } finally {
+      realpath.mockRestore();
+    }
+  });
+
   test("a preset outside the three is refused", async () => {
     const res = await home.call("POST", `/api/v1/harnesses/${a.id}/authority/preview`, {
       body: { preset: "everything" },
@@ -266,6 +291,38 @@ describe("Home's sweeps", () => {
       appliedBy: "sys:scheduler",
     });
   });
+
+  // A folder's mode stops no one on Windows, and root opens whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "sessions that can't be opened are named by the fallback sweep, wherever its files keep them",
+    async () => {
+      const e = await home.harness("echo");
+      const own = join(e.dir, ".crewhaus", "sessions");
+      const moved = join(e.dir, "state");
+      for (const each of [own, moved]) mkdirSync(each, { recursive: true });
+      const sweep = async () => {
+        const warnings: string[] = [];
+        await DECISION_FALLBACKS_SWEEP.run({
+          now: Date.now(),
+          jobs: {} as never,
+          home: portsFor([e], []),
+          warn: (m) => warnings.push(m),
+        });
+        return warnings;
+      };
+      for (const place of [own, moved]) {
+        if (place === moved) writeFileSync(join(e.dir, ".env"), "CREWHAUS_SESSION_DIR=state\n");
+        expect(await sweep()).toEqual([]);
+        chmodSync(place, 0);
+        const warned = await sweep().finally(() => chmodSync(place, 0o700));
+        expect(warned).toEqual([
+          expect.stringMatching(
+            new RegExp(`^the decision fallbacks of ${e.id}: the approvals cannot be read: `),
+          ),
+        ]);
+      }
+    },
+  );
 
   test("the agreement facts sweep keeps a conflict the inbox then lists for the owner", async () => {
     const settings = join(a.dir, ".crewhaus", "settings.json");

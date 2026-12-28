@@ -559,7 +559,15 @@ export const openExternal: RegisteredTool = buildTool({
         }
         throw err;
       }
-      const refusal = refusePath(safe.real, fs().stat(safe.real));
+      // By the name the disk holds as well as the one resolved: a disk that
+      // folds names opens a file under spellings whose extension reads as another.
+      const facts = fs().stat(safe.real);
+      const named = fs().diskName(safe.real);
+      const refusal =
+        refusePath(safe.real, facts) ??
+        (named === undefined
+          ? "the name the disk holds for the path could not be read, so its type is not known"
+          : refusePath(named, facts));
       if (refusal !== undefined) {
         return json({ ...head, outcome: "refused", reason: refusal, kind: "path", path: safe.rel });
       }

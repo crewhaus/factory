@@ -6,7 +6,7 @@
  *
  * - {@link findPullByHead}, {@link createPull}, {@link updatePull}, {@link getPull},
  *   {@link pullReview}, {@link listBaseCommits}, {@link mergePull}, {@link pullFiles},
- *   {@link commitChecks}, {@link branchTip}, {@link branchRules} and {@link commentOnPull}
+ *   {@link commitChecks}, {@link pullsOfCommit}, {@link branchTip}, {@link branchRules} and {@link commentOnPull}
  *   each take a {@link CallCtx}, which {@link withPullsCall} builds for one API origin
  *   alone.
  * - A second create for one head answers `{exists: true}`: the 422 GitHub sends then is
@@ -105,6 +105,8 @@ export type PullInfo = {
   readonly mergeableState?: string;
   /** The base SHA the pull request records: what it was compared against, never the tip. */
   readonly baseSha?: string;
+  /** How many commits it holds. A read of one pull request carries it; a list does not. */
+  readonly commits?: number;
 };
 
 /** A request the host refused, or one that could not be read. */
@@ -156,6 +158,7 @@ export function pullInfoOf(raw: unknown): PullInfo | undefined {
   const url = str(r, "html_url");
   const mergeableState = str(r, "mergeable_state");
   const baseSha = str(base, "sha");
+  const commits = r?.["commits"];
   return {
     number,
     state,
@@ -171,6 +174,9 @@ export function pullInfoOf(raw: unknown): PullInfo | undefined {
       ? { mergeableState }
       : {}),
     ...(baseSha !== undefined && SHA_TEXT_RE.test(baseSha) ? { baseSha } : {}),
+    ...(typeof commits === "number" && Number.isSafeInteger(commits) && commits >= 0
+      ? { commits }
+      : {}),
   };
 }
 
@@ -472,9 +478,11 @@ const named = (name: string | undefined): { readonly name?: string } =>
  * Every check on a commit: its check runs (a finished one by its conclusion, uppercased;
  * a queued or running one as `PENDING`), its combined status's contexts (by state,
  * uppercased) and, when the commit has any status, the combined state itself, so a
- * failure there fails the rollup. Both lists are read page by page until their
- * `total_count` is reached. A read that does not reach it (a short page, a missing or
- * malformed `total_count`, or more than {@link COMMIT_CHECKS_PAGES_MAX} pages) answers
+ * failure there fails the rollup. Both lists are read page by page until as many different
+ * rows were read, by their `id`, as `total_count` says there are: a row listed twice counts
+ * once, and one with no `id` does not count. A read that does not reach it (a short page, a
+ * missing or malformed `total_count`, or more than {@link COMMIT_CHECKS_PAGES_MAX} pages)
+ * answers
  * `complete: false` and carries one more `PENDING` check, so a rollup of the list is
  * pending at best and never a success. A rollup reads them fail-closed.
  */
@@ -498,7 +506,7 @@ export async function commitChecks(
     each: (raw: unknown) => void,
     absentIsEmpty: boolean,
   ): Promise<{ readonly complete: boolean; readonly first?: Rec } | PullFailure> => {
-    let read = 0;
+    const ids = new Set<number>();
     let first: Rec | undefined;
     for (let page = 1; page <= COMMIT_CHECKS_PAGES_MAX; page += 1) {
       const res = await apiRequest(c, { method: "GET", path, query: { per_page: 100, page } });
@@ -513,10 +521,13 @@ export async function commitChecks(
         typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
       const list = body?.[key];
       const rows = Array.isArray(list) ? list : [];
-      for (const row of rows) each(row);
-      read += rows.length;
+      for (const row of rows) {
+        each(row);
+        const id = rec(row)?.["id"];
+        if (typeof id === "number" && Number.isSafeInteger(id)) ids.add(id);
+      }
       if (total === undefined) return { complete: false, ...(first ? { first } : {}) };
-      if (read >= total) return { complete: true, ...(first ? { first } : {}) };
+      if (ids.size >= total) return { complete: true, ...(first ? { first } : {}) };
       if (rows.length < 100) return { complete: false, ...(first ? { first } : {}) };
     }
     return { complete: false, ...(first ? { first } : {}) };
@@ -561,6 +572,33 @@ export async function commitChecks(
   const complete = runs.complete && statuses.complete;
   if (!complete) checks.push({ state: "PENDING" });
   return { ok: true, checks, complete };
+}
+
+/**
+ * The pull requests that brought a commit to the default branch, by number:
+ * `GET <repo>/commits/<sha>/pulls`. For a commit that is on another branch only, GitHub
+ * lists the open ones that hold it.
+ */
+export async function pullsOfCommit(
+  c: CallCtx,
+  repo: RepoName,
+  sha: string,
+): Promise<{ readonly ok: true; readonly numbers: readonly number[] } | PullFailure> {
+  if (!SHA_TEXT_RE.test(sha)) {
+    return { ok: false, status: 0, message: "reading a commit: it is not a full SHA" };
+  }
+  const res = await apiRequest(c, {
+    method: "GET",
+    path: `${repoPathOf(repo)}/commits/${sha}/pulls`,
+    query: { per_page: 100 },
+  });
+  if (!res.ok) return failure(res, "reading a commit's pull requests");
+  const numbers: number[] = [];
+  for (const raw of Array.isArray(res.json) ? res.json : []) {
+    const number = rec(raw)?.["number"];
+    if (typeof number === "number" && Number.isSafeInteger(number)) numbers.push(number);
+  }
+  return { ok: true, numbers };
 }
 
 /** The SHA a branch points at now: `GET <repo>/branches/<branch>`. */

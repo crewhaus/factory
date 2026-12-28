@@ -54,6 +54,7 @@ import {
   runsLedger,
 } from "@crewhaus/control-records";
 import {
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type ModelRead,
   RUNS_PROJECTION,
   type RunEntry,
@@ -62,6 +63,7 @@ import {
   type RunPlan,
   type RunRefusal,
   type RunsState,
+  START_PERMISSION,
   caughtUpModel,
   harnessesOfRun,
   isRunLedgerId,
@@ -517,7 +519,7 @@ export async function homeFor(ctx: V1Context, entry: HangarHarnessEntry): Promis
   const apiRunCapacity = deps.apiRunCapacity;
   return {
     ...(startRunJob !== undefined
-      ? { startRunJob: (_dir: string, apiRun) => startRunJob(entry, apiRun) }
+      ? { startRunJob: (_dir, apiRun, mayStart) => startRunJob(entry, apiRun, mayStart) }
       : {}),
     ...(stopRunJob !== undefined
       ? { stopRunJob: (_dir: string, runId: string) => stopRunJob(entry, runId) }
@@ -847,6 +849,22 @@ function queuedUntilOf(ctx: V1Context, admission: "reject" | "queue"): string | 
   return Number.isFinite(ms) ? new Date(ctx.deps.now() + ms).toISOString() : undefined;
 }
 
+/**
+ * A start its own check refused, or a repeat of one: 403, naming the permission it needed
+ * and the receipt. Any other receipt passes.
+ */
+function requireStartAllowed(receipt: CommandReceipt): void {
+  if (receipt.state !== "rejected" || receipt.outcome?.code !== "forbidden") return;
+  throw new V1Error({
+    status: 403,
+    code: "forbidden",
+    reason: "permission",
+    needs: START_PERMISSION,
+    message: API_RUN_NOT_ALLOWED_MESSAGE,
+    details: { receipt: receipt.id },
+  });
+}
+
 const create: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOr409(entry);
@@ -871,7 +889,10 @@ const create: V1Handler = async (ctx) => {
   const command = { target: `home/harness/${entry.id}`, ledger: { harness: dir } } as const;
   // A retry is answered with the run it started, whatever would be refused now.
   const replay = await replayedCommand(ctx, command);
-  if (replay !== undefined) return createdReplay(replay, entry, dir);
+  if (replay !== undefined) {
+    requireStartAllowed(replay.receipt);
+    return createdReplay(replay, entry, dir);
+  }
   const { input, attemptOf, marks } = createInputOf(ctx, entry, dir);
   const runId = mintRunId();
   const onInterrupt = ctx.body["onInterrupt"] === "retry-once" ? "retry-once" : undefined;
@@ -894,8 +915,9 @@ const create: V1Handler = async (ctx) => {
   if (!plan.ok) throw refusalError(plan.refusal);
   const submitted = await submitCommand(ctx, {
     ...command,
-    effect: async (receipt) => plan.effect(receipt),
+    effect: async (receipt, check) => plan.effect(receipt, check),
   });
+  requireStartAllowed(submitted.receipt);
   if (submitted.replayed) return createdReplay(submitted, entry, dir);
   const value = submitted.value;
   if (value?.run === undefined) {
@@ -987,7 +1009,7 @@ function runCommand(kind: "runs.cancel" | "runs.resume"): V1Handler {
     if (!plan.ok) throw refusalError(plan.refusal);
     const submitted = await submitCommand(ctx, {
       ...command,
-      effect: async (receipt) => plan.effect(receipt),
+      effect: async (receipt, check) => plan.effect(receipt, check),
     });
     return acceptedAnswer(submitted, {}, dir);
   };
@@ -1016,7 +1038,10 @@ export const retryHandler: V1Handler = async (ctx) => {
     ledger: { harness: dir },
   } as const;
   const replay = await replayedCommand(ctx, command);
-  if (replay !== undefined) return createdReplay(replay, found.entry, dir);
+  if (replay !== undefined) {
+    requireStartAllowed(replay.receipt);
+    return createdReplay(replay, found.entry, dir);
+  }
   // A run that read a person's records is retried only by whom it is released to. The plan
   // marks the new run from the same read.
   const runs = runsReadOf(ctx.deps, found.entry.id, dir);
@@ -1040,8 +1065,10 @@ export const retryHandler: V1Handler = async (ctx) => {
   }
   const submitted = await submitCommand(ctx, {
     ...command,
-    effect: async (receipt) => plan.effect(receipt),
+    effect: async (receipt, check) => plan.effect(receipt, check),
   });
+  // Before the claim's own refusal below: this run was not retried by anyone.
+  requireStartAllowed(submitted.receipt);
   if (submitted.replayed) return createdReplay(submitted, found.entry, dir);
   const value = submitted.value;
   if (value?.attempt !== undefined || submitted.receipt.state === "rejected") {

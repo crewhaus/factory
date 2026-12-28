@@ -190,7 +190,10 @@ function takeWaitingGrant(
   if (redrives === undefined || !SESSION_ID_RE.test(sessionId)) return false;
   const now = Date.now();
   const cutoff = now - DEFAULT_TTL_DAYS * MS_PER_DAY;
-  const records = foldReadOnly(sessionRoot).records.filter((r) => r.sessionId === sessionId);
+  const folded = foldReadOnly(sessionRoot);
+  // A claim of it that is there and can't be read may have ended it: it admits nothing.
+  if (folded.faults.some((fault) => fault.id === redrives)) return false;
+  const records = folded.records.filter((r) => r.sessionId === sessionId);
   for (const record of records) {
     if (record.id !== redrives || grantsSpent.has(record.id)) continue;
     if (record.always === true || !recordInScope(record, resumeScope)) continue;

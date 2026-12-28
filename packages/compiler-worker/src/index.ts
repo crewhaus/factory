@@ -14,7 +14,14 @@ import {
   permissionRuleFindings,
 } from "@crewhaus/compiler";
 import { projectLoop } from "@crewhaus/ir";
-import { type SpecIssue, parseSpecIssues, specJsonSchema } from "@crewhaus/spec";
+import {
+  type SpecIssue,
+  parseSpecIssues,
+  shortSpecIssues,
+  shortSpecMessage,
+  shortSpecPath,
+  specJsonSchema,
+} from "@crewhaus/spec";
 import { emitCfWorkerCli } from "@crewhaus/target-cf-worker-cli";
 import { emitCfWorkerGraph } from "@crewhaus/target-cf-worker-graph";
 import { emitCfWorkerWorkflow } from "@crewhaus/target-cf-worker-workflow";
@@ -26,11 +33,13 @@ import { handleProviderProxy } from "./proxy";
  * Bun runtime.
  *
  * Surface:
- *   POST /compile  { yaml: string, applyIrPasses?: boolean }
+ *   POST /compile  { yaml: string, applyIrPasses?: boolean, specFile?: string }
  *      → 200 { bundle: Bundle }
  *      → 400 { error: { code: "PARSE" | "COMPILE", message, path? }, issues }
  *      `issues` (loop contract 0.4, item 7) is the structured
- *      `parseSpecIssues()` list riding alongside the legacy flattened error
+ *      `parseSpecIssues()` list riding alongside the legacy flattened error,
+ *      kept short as the error's message is (`shortSpecIssues`): the first
+ *      problems, each with a short path, then how many more there are
  *      — `[{ path, message, code }]` for PARSE failures, `[]` when the spec
  *      parsed but compilation failed. The compile path is scope-gated
  *      server-side (FR-002, Pillar 3): a spec reaching an outward sink (a
@@ -42,7 +51,14 @@ import { handleProviderProxy } from "./proxy";
  *      each path (`assertCfWorkerSafetyEnforced`, the rule
  *      `crewhaus compile --emit-as cf-worker` runs). A built edge bundle's
  *      `warnings` end with the permission-rule findings
- *      (`permission-rule`, `permission-rule-note`) that command prints.
+ *      (`permission-rule`, `permission-rule-note`) that command prints. A
+ *      bundle's `warnings` are kept short too: the first ones, each with a
+ *      short path, then one (`more-warnings`) saying how many more there are.
+ *      `specFile` is the bare name of the spec's file (`agent.yaml`): under an
+ *      agreement, a spec named other than `crewhaus.yaml` asks its owner
+ *      before a tool changes that file. A name with a directory in it, or one
+ *      longer than a file's name can be (255 bytes), is 400 BAD_REQUEST. The
+ *      Worker reads no file for it.
  *
  *   POST /validate { yaml: string }
  *      → 200 { ok: true }
@@ -136,7 +152,30 @@ type CompileBody = {
   readonly applyIrPasses?: unknown;
   readonly emitAs?: unknown;
   readonly allowedOrigins?: unknown;
+  readonly specFile?: unknown;
 };
+
+/** The longest name of one file the common file systems take, in bytes of UTF-8. */
+const MOST_NAME_BYTES = 255;
+
+/**
+ * Whether `value` is one file's name: no directory, no `.` or `..`, no control character, and
+ * no longer than a file's name can be.
+ */
+function isBareFileName(value: unknown): value is string {
+  if (typeof value !== "string" || value === "" || value === "." || value === "..") return false;
+  // No character takes less than a byte, so a long text is not encoded to be counted.
+  if (value.length > MOST_NAME_BYTES) return false;
+  if (new TextEncoder().encode(value).length > MOST_NAME_BYTES) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    // C0 and C1 controls and DEL, then the two separators.
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2f || code === 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
 
 async function handleCompile(request: Request, env: Env, cors: HeadersInit): Promise<Response> {
   const body = await readJsonBody<CompileBody>(request, env);
@@ -147,6 +186,20 @@ async function handleCompile(request: Request, env: Env, cors: HeadersInit): Pro
       cors,
     );
   }
+  if (body.specFile !== undefined && !isBareFileName(body.specFile)) {
+    return jsonResponse(
+      {
+        error: {
+          code: "BAD_REQUEST",
+          message:
+            "body.specFile must be a file name without a directory, such as agent.yaml, of at most 255 bytes",
+        },
+      },
+      400,
+      cors,
+    );
+  }
+  const specFile = body.specFile !== undefined ? { specFile: body.specFile } : {};
   const applyIrPasses = body.applyIrPasses === true;
   const emitAs: "local" | "cf-worker" = body.emitAs === "cf-worker" ? "cf-worker" : "local";
 
@@ -158,7 +211,7 @@ async function handleCompile(request: Request, env: Env, cors: HeadersInit): Pro
       // Lowered with its warnings, as compile() lowers, so the hosted edge
       // compile says what the local one says (a parked provability block, a
       // key the shape carries unwired).
-      const lowered = lowerWithWarnings(spec);
+      const lowered = lowerWithWarnings(spec, specFile);
       const ir = lowered.ir;
       // The target first, as on 0.7.0: a tool finding on a shape the edge
       // cannot emit would send the caller to fix tools, only to meet this.
@@ -225,7 +278,10 @@ async function handleCompile(request: Request, env: Env, cors: HeadersInit): Pro
       // the CLI: { strict: true } refuses to emit a bundle that reaches an
       // outward sink (mcp__*, Fetch/WebFetch/SendMessage, …) whose external
       // scope is unverifiable offline. CompilerError surfaces as 400 COMPILE.
-      bundle = compile(body.yaml, { applyIrPasses, strict: true });
+      bundle = compile(body.yaml, { applyIrPasses, strict: true, ...specFile });
+    }
+    if (bundle.warnings !== undefined) {
+      bundle = { ...bundle, warnings: shortWarnings(bundle.warnings) };
     }
     return jsonResponse({ bundle }, 200, cors);
   } catch (err) {
@@ -236,16 +292,15 @@ async function handleCompile(request: Request, env: Env, cors: HeadersInit): Pro
     if (err instanceof SpecParseError) {
       return jsonResponse(
         {
-          error: { code: "PARSE", message: redactSecrets(err.message) },
+          error: { code: "PARSE", message: reflected(err) },
           issues: specIssuesFor(body.yaml, err),
         },
         400,
         cors,
       );
     }
-    const message = err instanceof Error ? err.message : String(err);
     return jsonResponse(
-      { error: { code: "COMPILE", message: redactSecrets(message) }, issues: [] },
+      { error: { code: "COMPILE", message: reflected(err) }, issues: [] },
       400,
       cors,
     );
@@ -303,13 +358,12 @@ async function handleValidate(request: Request, env: Env, cors: HeadersInit): Pr
     parseSpec(body.yaml);
     return jsonResponse({ ok: true }, 200, cors);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     // Legacy flattened `errors` kept verbatim for existing studio callers;
     // `issues` (loop contract 0.4, item 7) is the structured list.
     return jsonResponse(
       {
         ok: false,
-        errors: [{ message: redactSecrets(message) }],
+        errors: [{ message: reflected(err) }],
         issues: specIssuesFor(body.yaml, err),
       },
       200,
@@ -346,18 +400,62 @@ async function handleLoop(request: Request, env: Env, cors: HeadersInit): Promis
 
 /**
  * The structured issue list reflected to the client for a failed parse /
- * lower of `yaml`. SpecParseError → the full `parseSpecIssues()` list (the
- * structured counterpart of the thrown message); anything else (a lowering
- * error on a spec that parsed fine) → one synthetic root-path issue. Issue
- * messages pass through redactSecrets like every other reflected error.
+ * lower of `yaml`. SpecParseError → the `parseSpecIssues()` list (the
+ * structured counterpart of the thrown message), its first problems and how
+ * many more there are; anything else (a lowering error on a spec that parsed
+ * fine) → one synthetic root-path issue with the error's own message. Issue
+ * messages and paths pass through redactSecrets like every other reflected
+ * error.
  */
 function specIssuesFor(yaml: string, err: unknown): SpecIssue[] {
   const issues = err instanceof SpecParseError ? parseSpecIssues(yaml) : [];
-  if (issues.length === 0) {
-    const message = err instanceof Error ? err.message : String(err);
-    issues.push({ path: [], code: err instanceof SpecParseError ? "parse" : "compile", message });
+  if (issues.length > 0) return shortSpecIssues(issues, redactSecrets);
+  const code = err instanceof SpecParseError ? "parse" : "compile";
+  return [{ path: [], message: reflected(err), code }];
+}
+
+/**
+ * An error's message as an answer carries it: without anything like a key, and short.
+ * `parseSpec` names the first problems and counts the rest itself, so its message is not
+ * shortened again; what the compiler says about a spec keeps its own words whole.
+ */
+function reflected(err: unknown): string {
+  const message = redactSecrets(err instanceof Error ? err.message : String(err));
+  return err instanceof SpecParseError ? message : shortSpecMessage(message);
+}
+
+/** The most warnings an answer carries, and the most characters of them together. */
+const MOST_WARNINGS = 200;
+const MOST_WARNING_CHARS = 100_000;
+
+/**
+ * A bundle's warnings as an answer carries them: as they are within the limits, else the
+ * first ones, each with a short path, then how many more.
+ */
+function shortWarnings(warnings: ReadonlyArray<CompileWarning>): ReadonlyArray<CompileWarning> {
+  const all = warnings.reduce((n, one) => n + one.path.length + one.message.length, 0);
+  if (warnings.length <= MOST_WARNINGS && all <= MOST_WARNING_CHARS) return warnings;
+  const out: CompileWarning[] = [];
+  let chars = 0;
+  for (const warning of warnings) {
+    const one = {
+      ...warning,
+      path: shortSpecPath(warning.path),
+      message: shortSpecMessage(warning.message),
+    };
+    chars += one.path.length + one.message.length;
+    if (out.length === MOST_WARNINGS || chars > MOST_WARNING_CHARS) break;
+    out.push(one);
   }
-  return issues.map((issue) => ({ ...issue, message: redactSecrets(issue.message) }));
+  const more = warnings.length - out.length;
+  if (more > 0) {
+    out.push({
+      code: "more-warnings",
+      path: "",
+      message: `and ${more} more warning${more === 1 ? "" : "s"}`,
+    });
+  }
+  return out;
 }
 
 /**
@@ -447,12 +545,13 @@ function jsonResponse(body: unknown, status: number, cors: HeadersInit): Respons
 /**
  * Redact patterns that look like API keys before reflecting an error message
  * to the client. The compiler shouldn't see real keys (they're env refs in
- * IR), but defense-in-depth.
+ * IR), but defense-in-depth. A key cut short (`…`) is redacted whatever is
+ * left of it.
  */
 function redactSecrets(message: string): string {
   return message
-    .replace(/sk-ant-[A-Za-z0-9_\-]{20,}/g, "sk-ant-REDACTED")
-    .replace(/sk-[A-Za-z0-9_\-]{20,}/g, "sk-REDACTED")
-    .replace(/ghp_[A-Za-z0-9]{20,}/g, "ghp_REDACTED")
-    .replace(/gho_[A-Za-z0-9]{20,}/g, "gho_REDACTED");
+    .replace(/sk-ant-(?:[A-Za-z0-9_\-]{20,}|[A-Za-z0-9_\-]*(?=…))/g, "sk-ant-REDACTED")
+    .replace(/sk-(?!ant-REDACTED)(?:[A-Za-z0-9_\-]{20,}|[A-Za-z0-9_\-]*(?=…))/g, "sk-REDACTED")
+    .replace(/ghp_(?:[A-Za-z0-9]{20,}|[A-Za-z0-9]*(?=…))/g, "ghp_REDACTED")
+    .replace(/gho_(?:[A-Za-z0-9]{20,}|[A-Za-z0-9]*(?=…))/g, "gho_REDACTED");
 }

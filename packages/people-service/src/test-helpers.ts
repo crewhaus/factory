@@ -88,7 +88,7 @@ export type Fixture = {
 
 /** A harness whose every slot is on this computer: any grant fits it. */
 const LOCAL_ONLY = (): readonly HarnessDataPathEntry[] => [
-  { label: "agent.model", local: true, provider: "local", host: "127.0.0.1" },
+  { label: "agent.model", provider: "local", host: "127.0.0.1" },
 ];
 
 export async function fixture(

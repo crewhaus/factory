@@ -25,6 +25,10 @@ export type SafeFsCode =
   /** The path changed between being checked and being used. */
   | "changed"
   | "permission-denied"
+  /** The path, or a name in it, is longer than the system takes. */
+  | "path-too-long"
+  /** A link's text is not UTF-8, so no path can be written for where it leads. */
+  | "unreadable-link"
   /** A copy would exceed its entry or byte budget; nothing was written. */
   | "too-large"
   /** A copy whose destination is inside its own source, or the reverse. */
@@ -126,6 +130,18 @@ export function fromErrno(given: string, err: unknown, doing: string): SafeFsFai
       return fail("exists", given, `${quote(given)} already exists`);
     case "EISDIR":
       return notRegular(given, "directory");
+    case "ENAMETOOLONG":
+      return fail(
+        "path-too-long",
+        given,
+        `${quote(given)} could not be ${doing}: it, or a name in it, is longer than the system takes`,
+      );
+    case "EILSEQ":
+      return fail(
+        "unreadable-link",
+        given,
+        `${quote(given)} could not be ${doing}: a link's text on it is not UTF-8`,
+      );
     default:
       return fail(
         "io-error",
@@ -135,12 +151,43 @@ export function fromErrno(given: string, err: unknown, doing: string): SafeFsFai
   }
 }
 
-/** A path whose resolution threw: a link loop, or a directory that cannot be searched. */
+/**
+ * A path whose resolution threw: a link loop, a directory that cannot be
+ * searched, a path longer than the system takes, or a link whose text is not
+ * UTF-8.
+ */
 export function unresolvable(given: string, err: unknown): SafeFsFailure {
-  if ((err as { code?: unknown }).code === "ELOOP") {
+  const code = (err as { code?: unknown }).code;
+  if (code === "ELOOP") {
     return isSymlink(given, "its links loop or chain too deeply to resolve, so it was refused");
   }
   return fromErrno(given, err, "resolved");
+}
+
+/**
+ * Why the place a path leads to could not be looked up, for a caller that
+ * words its own refusal: a clause that follows a colon and names no path.
+ * Undefined when the place was looked up and lies outside the root.
+ */
+export function unresolvedReason(failure: SafeFsFailure): string | undefined {
+  switch (failure.code) {
+    case "escapes-root":
+      return undefined;
+    case "path-too-long":
+      return "it, or a name in it, is longer than the system takes, so where it leads cannot be looked up";
+    case "permission-denied":
+      return "a directory on the way may not be searched, so where it leads cannot be looked up";
+    case "is-symlink":
+      return "its links loop or chain too deeply to follow, so where it leads cannot be looked up";
+    case "unreadable-link":
+      return "a link on the way holds text that is not UTF-8, so where it leads cannot be looked up";
+    case "invalid-path":
+      return "it is empty or contains a NUL byte, so no file can have that name";
+    case "not-found":
+      return "the workspace root does not exist or cannot be read, so where it leads cannot be looked up";
+    default:
+      return "where it leads cannot be looked up";
+  }
 }
 
 /** A path argument a filesystem call can take at all. */

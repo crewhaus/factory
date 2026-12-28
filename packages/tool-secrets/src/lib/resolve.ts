@@ -24,7 +24,7 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { ENV_FILENAMES } from "@crewhaus/harness-supervisor";
-import { resolveSafe } from "../paths";
+import { ToolPermissionError, resolveSafe } from "../paths";
 import { type BackendOutcome, classify } from "./backends";
 import { decodeAssignment, liveAssignments, parseEnvDoc } from "./envfile";
 import { readWorkspaceText } from "./read";
@@ -61,10 +61,14 @@ function readFileValue(toolName: string, path: string): Resolution {
   let real: string;
   try {
     real = resolveSafe(toolName, path).real;
-  } catch {
+  } catch (err) {
+    const why = err instanceof ToolPermissionError ? err.reason : undefined;
     return {
       status: "error",
-      reason: `the path "${path}" resolves outside the workspace root, so it was not read. Secrets are read from inside the workspace only.`,
+      reason:
+        why === undefined
+          ? `the path "${path}" resolves outside the workspace root, so it was not read. Secrets are read from inside the workspace only.`
+          : `the path "${path}" was not read: ${why}.`,
       source: path,
     };
   }

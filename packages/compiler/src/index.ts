@@ -99,6 +99,7 @@ import {
   type HybridWiringShape,
   hybridWiringFamiliesForShape,
 } from "@crewhaus/model-service";
+import { WHOLE_DIRECTORY, WHOLE_DIRECTORY_NOTE } from "@crewhaus/permission-engine/authority";
 import {
   SPEC_PROFILE_NAME_RE,
   Spec,
@@ -122,6 +123,7 @@ import {
   parseSpec,
   provabilityLevelOf,
   provabilityObjectOf,
+  shortProblemLines,
 } from "@crewhaus/spec";
 import { emitBatchWorker } from "@crewhaus/target-batch-worker";
 import { emitBrowserDriver } from "@crewhaus/target-browser-driver";
@@ -274,7 +276,9 @@ export type LowerOptions = {
   /**
    * The path the spec was read from, when it was read from a file. Under an agreement, a
    * spec whose file is named other than `crewhaus.yaml` or `crewhaus.yml` carries its own
-   * file among the files the owner decides changes to. Absent: nothing more is carried.
+   * file among the files the owner decides changes to. An absolute path also lets the files
+   * the spec names, and the harness's own setup, be carried where their links lead inside the
+   * spec's directory. A bare name reads no file. Absent: nothing more is carried.
    */
   readonly specFile?: string;
   /**
@@ -365,7 +369,7 @@ export function compile(yamlText: string, opts: CompileOptions = {}): CompileRes
   // After the scope gate, so an unvettable outward sink still reads as that.
   const shapeTools = checkShapeTools(ir);
   if (shapeTools.errors.length > 0) {
-    throw new CompilerError(shapeTools.errors.map((e) => `${e.path}: ${e.message}`).join("\n"));
+    throw new CompilerError(shortProblemLines(shapeTools.errors).join("\n"));
   }
   // G45 — the VALIDATING ir-passes (graph reachability + edge/message-schema
   // resolution, §47 chain referential integrity, memory/continuity
@@ -2509,7 +2513,9 @@ export function assertCfWorkerSafetyEnforced(
     throw new CompilerError(
       [
         `cf-worker target cannot enforce ${refused.size} safety setting(s) this spec declares:`,
-        ...[...refused].map(([path, reason]) => `  ${path}: ${reason}`),
+        ...shortProblemLines([...refused].map(([path, message]) => ({ path, message }))).map(
+          (line) => `  ${line}`,
+        ),
         "Remove them, or keep them in a spec you compile without --emit-as cf-worker.",
       ].join("\n"),
     );
@@ -2582,7 +2588,7 @@ export function assertCfWorkerToolsEdgeSafe(ir: IrNode): ReadonlyArray<CompileWa
   // registered, so every call failed.
   const offShape = shapeRefusals(ir, sites);
   if (offShape.length > 0) {
-    throw new CompilerError(offShape.map((e) => `${e.path}: ${e.message}`).join("\n"));
+    throw new CompilerError(shortProblemLines(offShape).join("\n"));
   }
   const { rejected, warned } = partitionEdgeTools(sites.flatMap((site) => site.tools));
   if (rejected.length > 0) {
@@ -2592,7 +2598,7 @@ export function assertCfWorkerToolsEdgeSafe(ir: IrNode): ReadonlyArray<CompileWa
   }
   const refused = edgeToolConfigProblems(sites);
   if (refused.length > 0) {
-    throw new CompilerError(refused.map((p) => `${p.path}: ${p.message}`).join("\n"));
+    throw new CompilerError(shortProblemLines(refused).join("\n"));
   }
   const warnings: CompileWarning[] = [];
   const reported = new Set<string>();
@@ -6830,6 +6836,10 @@ export function lowerWithWarnings(
   const lowered = lowerWithContext(expanded, ctx);
   // The agreement's classes become rules after the spec's own; absent, the IR is untouched.
   const ir = withAuthority(lowered, expanded, toolSitesOf(lowered), opts.specFile);
+  const agreed = (ir as { readonly permissions?: IrPermissions }).permissions?.decisionPolicy;
+  if (agreed?.setupFiles?.includes(WHOLE_DIRECTORY) === true) {
+    warn(ctx, "authority-setup-not-followed", "permissions.authority", WHOLE_DIRECTORY_NOTE);
+  }
   noteSelfJudge(expanded, ir, ctx);
   assertDeclaredPricesNameOneModel(ir);
   return { ir, warnings: ctx.warnings };
@@ -7802,6 +7812,8 @@ function emit(ir: IrNode, opts: EmitReadmeOptions = {}): Bundle {
 
 export type { Bundle, IrV0, IrWorkflowV0, IrChannelV0, IrNode } from "@crewhaus/ir";
 export { type Spec, parseSpec, SpecParseError } from "@crewhaus/spec";
+export { carriedToolsOf } from "./lower/authority";
+export { specDirectory } from "./lower/landing";
 export {
   KNOWN_TOOLS,
   type LocatedRuleProblem,

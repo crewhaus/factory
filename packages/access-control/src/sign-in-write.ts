@@ -14,7 +14,14 @@ export type SignInRowWrite = {
   readonly row: object;
 };
 
-export type SignInWritten = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+export type SignInWritten =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      /** Every row is on disk; only the access revision could not be moved past them. */
+      readonly landed?: true;
+    };
 
 /**
  * Append sign-in rows while the caller already holds the access lock; move the access
@@ -37,7 +44,9 @@ export function appendSignInRowsLocked(
   }
   if (options.moveRevision) {
     const revision = readRevision(hangarRoot);
-    if (revision.state === "unreadable") return { ok: false, reason: revision.reason };
+    if (revision.state === "unreadable") {
+      return { ok: false, reason: revision.reason, landed: true };
+    }
     const at = options.now();
     const epoch = nextEpoch(
       { root: hangarRoot, now: options.now, harnesses: () => [], domains: new Map() },
@@ -45,7 +54,7 @@ export function appendSignInRowsLocked(
       at,
     );
     const moved = writeRevision(hangarRoot, epoch, new Date(at).toISOString());
-    if (!moved.ok) return moved;
+    if (!moved.ok) return { ...moved, landed: true };
   }
   return { ok: true };
 }

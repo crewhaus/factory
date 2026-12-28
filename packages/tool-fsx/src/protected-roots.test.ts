@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -23,6 +24,7 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
+import { PATH_MAX } from "@crewhaus/tool-safety/fs";
 import { buildTar } from "./archive-fixtures";
 import { _setExtractCommandForTest, archiveExtract, copyPath, movePath, removePath } from "./index";
 
@@ -257,3 +259,95 @@ describe("a repository's git directory, beneath a directory a writer names", () 
     expect(readFileSync(path.join(tmp, "r2", ".git", "config"), "utf8")).toBe("[core]\n");
   });
 });
+
+describe("a protected place, however the path to it is written", () => {
+  const RUN = path.join(".crewhaus", "run");
+  const many = (): string => {
+    const long = "L".repeat(250);
+    symlinkSync(".", path.join(tmp, long));
+    return `${long}/`.repeat(Math.ceil(PATH_MAX / 251));
+  };
+  const held = (): string[] => readdirSync(path.join(tmp, RUN));
+
+  beforeEach(() => {
+    mkdirSync(path.join(tmp, RUN));
+    symlinkSync(RUN, path.join(tmp, "lk"));
+    write("src.json", "{}");
+    ctx = { bridge: { protectedRoots: [path.join(tmp, RUN), RUN] } } as never;
+  });
+
+  test("CopyPath and MovePath: below a link, however deep, and through many links", async () => {
+    const front = many();
+    for (const destination of [
+      "lk/a/x.json",
+      `lk/${"a/".repeat(300)}x.json`,
+      `${front}${RUN}/a.json`,
+      `${front}lk/a.json`,
+    ]) {
+      for (const tool of [copyPath, movePath]) {
+        const said = await text(tool, { source: "src.json", destination, createParents: true });
+        expect({ destination: destination.slice(-24), said }).toEqual({
+          destination: destination.slice(-24),
+          said: expect.stringContaining("refused") as never,
+        });
+      }
+      expect(held()).toEqual([]);
+    }
+    expect(existsSync(path.join(tmp, "src.json"))).toBe(true);
+  });
+
+  test("RemovePath and ArchiveExtract: through many links", async () => {
+    const front = many();
+    write(`${RUN}/kept.json`, "{}");
+    expect(await text(removePath, { path: `${front}${RUN}/kept.json` })).toContain(REFUSED);
+    writeFileSync(path.join(tmp, "a.tar"), buildTar([{ name: "new.json", content: "{}" }]));
+    const out = await text(archiveExtract, { archive: "a.tar", destination: `${front}${RUN}` });
+    expect(out).toContain(REFUSED);
+    expect(held()).toEqual(["kept.json"]);
+  });
+
+  test("CopyPath reads what a tree holds, however the path to it is written", async () => {
+    const front = many();
+    write(`tree/${RUN}/new.json`, "{}");
+    for (const source of ["tree", `${front}tree`]) {
+      expect(await text(copyPath, { source, destination: ".", overwrite: true })).toContain(
+        REFUSED,
+      );
+    }
+    expect(held()).toEqual([]);
+  });
+
+  test("RemovePath acts on a name in the workspace, and never on the workspace", async () => {
+    const ws = path.join(tmp, "in");
+    mkdirSync(ws);
+    symlinkSync("..", path.join(ws, "up"));
+    symlinkSync("in", path.join(tmp, "back"));
+    process.chdir(ws);
+    const noRoots = {} as ToolExecuteContext;
+    expect(await refusalOf(removePath, { path: "up/back" }, noRoots)).toContain(
+      "escapes the workspace root",
+    );
+    expect(await text(removePath, { path: "up/in", recursive: true }, noRoots)).toContain(
+      "refusing to delete",
+    );
+    expect(readdirSync(tmp)).toContain("back");
+    expect(readdirSync(ws)).toEqual(["up"]);
+  });
+
+  test("ArchiveExtract onto a name that cannot be looked up says that", async () => {
+    symlinkSync("round", path.join(tmp, "round"));
+    writeFileSync(path.join(tmp, "b.tar"), buildTar([{ name: "round/x.json", content: "{}" }]));
+    const out = await text(archiveExtract, { archive: "b.tar", destination: ".", overwrite: true });
+    expect(out).toContain("(its round) into .: its links loop");
+    expect(out).not.toContain(REFUSED);
+  });
+});
+
+/** What a call answers or throws. */
+async function refusalOf(tool: RegisteredTool, input: unknown, with_ = ctx): Promise<string> {
+  try {
+    return await text(tool, input, with_);
+  } catch (err) {
+    return (err as Error).message;
+  }
+}

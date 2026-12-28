@@ -210,7 +210,8 @@ describe("createEnvScrubber, the work a text costs", () => {
       try {
         const out = scrub(text);
         const calls = includes.mock.calls.length;
-        expect([text, out, calls]).toEqual([text, text, 20]);
+        // And one look for an escape.
+        expect([text, out, calls]).toEqual([text, text, 20 + 1]);
       } finally {
         includes.mockRestore();
       }
@@ -254,7 +255,7 @@ describe("createEnvScrubber, the work a text costs", () => {
 });
 
 describe("scrubDeep", () => {
-  test("scrubs string values at every depth, leaving keys and scalars", () => {
+  test("scrubs string values at every depth, leaving the names of fields and scalars", () => {
     const scrub = createEnvScrubber({ OPENAI_API_KEY: FAKE_KEY });
     const event = {
       kind: "run_failed",

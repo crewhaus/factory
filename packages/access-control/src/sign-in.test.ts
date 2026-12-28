@@ -392,6 +392,36 @@ describe("sessions", () => {
   });
 });
 
+describe("revoking a device", () => {
+  const BY = mintId("prn");
+  const epochOf = (root: string): number | string => {
+    const read = readRevision(root);
+    return read.state === "present" ? read.value.epoch : read.state;
+  };
+
+  test("moves the access revision, so a sweep that did not settle it is made again", async () => {
+    const h = home();
+    const b = await enrol(h.handle);
+    const before = epochOf(h.root) as number;
+    const done = await h.handle.revokeDevice(b.device, { by: BY });
+    expect(done).toMatchObject({ ok: true, device: { id: b.device, state: "revoked" } });
+    expect(epochOf(h.root)).toBe(before + 1);
+    expect((await h.handle.verifyBearer(b.secret)).ok).toBe(false);
+  });
+
+  test("is done once its row is written, also when the revision cannot be moved", async () => {
+    const h = home();
+    const b = await enrol(h.handle);
+    writeFileSync(join(h.root, "access", "revision.json"), "not a revision\n");
+    expect(epochOf(h.root)).toBe("unreadable");
+    expect(await h.handle.revokeDevice(b.device, { by: BY })).toMatchObject({ ok: true });
+    expect(await h.handle.revokeDevice(b.device, { by: BY })).toMatchObject({
+      ok: false,
+      reason: "device_revoked",
+    });
+  });
+});
+
 describe("joining from an invite", () => {
   async function invited(role = "operator", scope?: string) {
     const fixture = await homeFixture();

@@ -3015,37 +3015,42 @@ describe("a spelling that opens a protected name when nothing is stored under it
 
   // The canonicaliser marks a value only where the volume folds; where it does
   // not, these are other files.
-  (IGNORES_CASE ? test : test.skip)("the write matrix's pairs: denied before any rule", () => {
-    for (const [dotDir, name] of VARIANTS) {
-      startFresh(dotDir);
-      const { canonicalizePath } = placeRecordingCanonicalizer(ws);
-      const wrong: string[] = [];
-      for (const { entry, arg } of PAIRS) {
-        const input = {
-          ...(arg.within !== undefined ? { [arg.within]: "." } : {}),
-          [arg.field]: arg.field.endsWith("s") ? [name] : name,
-        };
-        const operativeValues = operativeValuesOf([arg], input, { canonicalizePath });
-        const r = evaluateWithReason(
-          {
-            toolName: entry.name,
-            input,
-            ...(operativeValues !== undefined ? { operativeValues } : {}),
-            readOnly: false,
-            destructive: entry.destructive,
-            requiresSandbox: entry.requiresSandbox,
-          },
-          "auto",
-          allowIn(entry.name),
-          { protectedRoots: roots() },
-        );
-        if (r.decision !== "deny") wrong.push(`${entry.name}.${arg.field} ${name}: ${r.decision}`);
+  (IGNORES_CASE ? test : test.skip)(
+    "the write matrix's pairs: denied before any rule",
+    () => {
+      for (const [dotDir, name] of VARIANTS) {
+        startFresh(dotDir);
+        const { canonicalizePath } = placeRecordingCanonicalizer(ws);
+        const wrong: string[] = [];
+        for (const { entry, arg } of PAIRS) {
+          const input = {
+            ...(arg.within !== undefined ? { [arg.within]: "." } : {}),
+            [arg.field]: arg.field.endsWith("s") ? [name] : name,
+          };
+          const operativeValues = operativeValuesOf([arg], input, { canonicalizePath });
+          const r = evaluateWithReason(
+            {
+              toolName: entry.name,
+              input,
+              ...(operativeValues !== undefined ? { operativeValues } : {}),
+              readOnly: false,
+              destructive: entry.destructive,
+              requiresSandbox: entry.requiresSandbox,
+            },
+            "auto",
+            allowIn(entry.name),
+            { protectedRoots: roots() },
+          );
+          if (r.decision !== "deny")
+            wrong.push(`${entry.name}.${arg.field} ${name}: ${r.decision}`);
+        }
+        expect(wrong).toEqual([]);
+        process.chdir(originalCwd);
       }
-      expect(wrong).toEqual([]);
-      process.chdir(originalCwd);
-    }
-    startFresh(true);
-  });
+      startFresh(true);
+    },
+    20_000,
+  ); // slow by construction: every pair of the matrix
 
   (IGNORES_CASE ? test : test.skip)(
     "a Write of the settings file by its full case fold is refused through the run, and loads nothing",

@@ -71,9 +71,14 @@ export type V1Deps = {
   readonly observedDaemonStatus: (entry: HangarHarnessEntry) => Promise<DaemonStatus>;
   /**
    * Start one job for a run the control API queued, through Home's supervisor: its plan
-   * passes `apiRun`. Absent: Home starts no jobs, and a job run is refused.
+   * passes `apiRun`, and `mayStart` is asked at its turn. Absent: Home starts no jobs, and a
+   * job run is refused.
    */
-  readonly startRunJob?: (entry: HangarHarnessEntry, apiRun: ApiRunInput) => Promise<StartResult>;
+  readonly startRunJob?: (
+    entry: HangarHarnessEntry,
+    apiRun: ApiRunInput,
+    mayStart: () => boolean,
+  ) => Promise<StartResult>;
   /**
    * Queue the job that writes a harness's archive (`crewhaus state backup --out <path>`),
    * carrying out the command named. Absent: Home starts no jobs, and an export is refused.

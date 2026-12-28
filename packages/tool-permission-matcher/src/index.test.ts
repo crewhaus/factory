@@ -7,6 +7,7 @@ import {
   PatternParseError,
   compilePattern,
   escapeGlobLiteral,
+  globsMeet,
   matchesPattern,
 } from "./index";
 
@@ -476,5 +477,22 @@ describe("a deny or ask on a value that is not a path, spelled in another case",
       }),
     ).toBe(false);
     expect(fires("Thing(Straße)", "Thing", { kind: "id", canonical: ["STRASSE"] })).toBe(false);
+  });
+});
+
+describe("globsMeet", () => {
+  test("two globs meet when some one string matches both", () => {
+    for (const [a, b, meet] of [
+      ["skills/**", "**/SKILL.md", true],
+      ["kit/**", "kit/*/SKILL.md", true],
+      ["exam/a\\*b.yaml", "exam/a*b.yaml", true],
+      ["exam/a\\*b.yaml", "exam/a?.yaml", false],
+      ["a/**", "a", true],
+      ["**", "x/y", true],
+      ["a/*", "a/b/c", false],
+      ["src/**", "skills/**", false],
+    ] as const) {
+      expect([a, b, globsMeet(a, b), globsMeet(b, a)]).toEqual([a, b, meet, meet]);
+    }
   });
 });

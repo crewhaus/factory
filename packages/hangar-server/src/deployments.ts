@@ -58,10 +58,11 @@ function legacyRows(harnessDir: string): {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (err) {
+  } catch {
+    // The parser's own words may quote the file.
     return {
       rows: [],
-      error: `unparseable: ${err instanceof Error ? err.message : String(err)}`,
+      error: "unparseable: not valid JSON",
       present: true,
     };
   }

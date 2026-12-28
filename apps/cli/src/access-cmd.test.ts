@@ -3,7 +3,7 @@
  * identity. HOME, the Hangar root, the registry root and the watchme root are all set, so
  * nothing reaches the real `~/.crewhaus`, and no Home process runs.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -19,10 +19,14 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { PassThrough } from "node:stream";
 import { mintRunId } from "@crewhaus/control-contract";
+import * as records from "@crewhaus/control-records";
 import { append, foldStates, runsLedger } from "@crewhaus/control-records";
+import type { RunHome } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import {
   type AccessCommandResult,
+  awayLines,
+  notStoppedLines,
   observedLine,
   parseDuration,
   runAccessCommand,
@@ -451,6 +455,8 @@ describe("the verbs", () => {
     expect(revoked.exitCode).toBe(1);
     expect(revoked.lines).toEqual([
       "Revoked the operator role on alpha.",
+      `Couldn't look at 1 harness, its folder is not there: ${hrn}.`,
+      "Home looks at the runs that wait there once it is back.",
       "Could not update who may approve on alpha: the harness directory is missing.",
       "The change is recorded. Once that is fixed, run `crewhaus access sync`.",
     ]);
@@ -734,6 +740,205 @@ describe("revoking access settles what it left", () => {
     expect(removed.lines).toContain("Cancelled 1 queued run.");
     expect(runStateOf(queued)).toBe("cancelled");
   });
+
+  /** The member's run going, as the product writes one: only its queued row names them. */
+  async function memberWithRunningRun() {
+    const queued = await memberWithQueuedRun();
+    for (const state of ["preparing", "running"]) {
+      const answer = append(runsLedger(harnessDir), {
+        id: queued.run,
+        state,
+        at: new Date(clock).toISOString(),
+        trigger: { kind: "api" },
+        execution: "run_00000000000000aa",
+      });
+      if (!answer.ok) throw new Error(answer.code);
+    }
+    return queued;
+  }
+  const stopRevoke = (runHome?: () => RunHome): Promise<AccessCommandResult> =>
+    runAccessCommand(["revoke", "--member", "Ana", "--stop-running"], {
+      env,
+      now: () => clock,
+      identity: ME,
+      isPidAlive: () => false,
+      ...(runHome !== undefined ? { runHome } : {}),
+    });
+
+  for (const [name, breakLedger, runHome, why] of [
+    [
+      "with no record to stop it under",
+      // The ledger's digest key cannot be read: a directory stands where it goes.
+      () => mkdirSync(join(hangarRoot, "control", "keys", "digest.key"), { recursive: true }),
+      undefined,
+      "a stop needs a record in Home's command history, and none could be written",
+    ],
+    [
+      "that this command does not hold",
+      () => undefined,
+      () => ({}),
+      "this command can't reach what runs it",
+    ],
+    [
+      "whose stop did not go through",
+      () => undefined,
+      () => ({ stopRunJob: async () => false }),
+      "the stop didn't go through",
+    ],
+  ] as const) {
+    test(`--stop-running names a running run ${name}, says how to stop it, and exits non-zero`, async () => {
+      const { run: running } = await memberWithRunningRun();
+      const hrn = openHangarRegistry({ env, now: () => clock }).list()[0]?.id;
+      breakLedger();
+      const removed = await stopRevoke(runHome);
+      expect(removed.exitCode).toBe(1);
+      expect(removed.lines[0]).toStartWith("Removed Ana:");
+      expect((await membersJson()).members.map((m) => m.displayName)).not.toContain("Ana");
+      const said = removed.lines.indexOf(`Couldn't stop 1 running run: ${why}.`);
+      expect(said).toBeGreaterThan(0);
+      expect(removed.lines[said + 1]).toBe(
+        `  crewhaus runs cancel ${running} --harness ${hrn} --server <home>`,
+      );
+      expect(removed.lines.join("\n")).not.toContain("--stop-running");
+      expect(removed.lines.join("\n")).not.toContain("Still running");
+      expect(runStateOf(running)).toBe("running");
+    });
+  }
+
+  test("--stop-running that stops the run says so and exits 0; without the flag it is listed", async () => {
+    const { run: running } = await memberWithRunningRun();
+    const asked: string[] = [];
+    const removed = await stopRevoke(() => ({
+      stopRunJob: async (_dir, runId) => {
+        asked.push(runId);
+        return true;
+      },
+    }));
+    expect(removed.exitCode).toBe(0);
+    expect(asked).toEqual([running]);
+    expect(removed.lines).toContain("Asked 1 running run to stop.");
+    expect(removed.lines.join("\n")).not.toContain("Couldn't stop");
+  });
+
+  test("--stop-running that could not look at the running runs says so, how to stop one, and exits non-zero", async () => {
+    // Nothing here can settle what the access left.
+    const { run: first } = await memberWithRunningRun();
+    const none = await runAccessCommand(["revoke", "--member", "Ana", "--stop-running"], {
+      env,
+      now: () => clock,
+      identity: ME,
+      isPidAlive: () => false,
+      control: () => {
+        throw new Error("no control service");
+      },
+    });
+    expect(none.exitCode).toBe(1);
+    expect(none.lines[0]).toStartWith("Removed Ana:");
+    expect(none.lines).toContain(
+      "Couldn't check which runs are still running. Ask Home to stop each that shouldn't be:",
+    );
+    expect(none.lines).toContain(
+      "  crewhaus runs cancel <run> --harness <harness> --server <home>",
+    );
+    expect(none.lines.join("\n")).not.toContain("what it left is settled");
+    expect(runStateOf(first)).toBe("running");
+  });
+
+  test("--stop-running names a harness whose runs it could not read, and exits non-zero; without the flag it is said and the exit is 0", async () => {
+    for (const flag of [true, false]) {
+      const { prn } = await memberWithRunningRun();
+      const hrn = openHangarRegistry({ env, now: () => clock }).list()[0]?.id;
+      const real = records.foldStates;
+      const spy = spyOn(records, "foldStates").mockImplementation(((ledger: records.Ledger) =>
+        ledger.root === harnessDir &&
+        JSON.stringify(ledger.records) === JSON.stringify(runsLedger(harnessDir).records)
+          ? { ok: false, code: "io-error", path: "", reason: "gone" }
+          : real(ledger)) as never);
+      try {
+        const answer = await run(["revoke", "--member", prn, ...(flag ? ["--stop-running"] : [])]);
+        expect(answer.exitCode).toBe(flag ? 1 : 0);
+        const said = answer.lines.join("\n");
+        if (flag) {
+          expect(answer.lines).toContain(
+            "Couldn't check which runs are still running on 1 harness. Ask Home to stop each that shouldn't be:",
+          );
+          expect(answer.lines).toContain(
+            `  crewhaus runs cancel <run> --harness ${hrn} --server <home>`,
+          );
+        }
+        expect(said.includes("Couldn't read 1 harness")).toBe(!flag);
+        expect(said.includes("Couldn't check")).toBe(flag);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  test("a list of harnesses that cannot be read is no empty one: the access goes, --stop-running says it could not check and exits non-zero", async () => {
+    for (const flag of [true, false]) {
+      const { run: running, prn } = await memberWithRunningRun();
+      const { path } = openHangarRegistry({ env, now: () => clock });
+      const whole = readFileSync(path, "utf8");
+      writeFileSync(path, "{ not json");
+      const preview = await run(["revoke", "--member", prn, "--dry-run"]);
+      expect(preview.exitCode).toBe(1);
+      expect(preview.lines.join("\n")).toContain("list of harnesses cannot be read");
+      const answer = await run(["revoke", "--member", prn, ...(flag ? ["--stop-running"] : [])]);
+      expect(answer.exitCode).toBe(flag ? 1 : 0);
+      expect(answer.lines[0]).toStartWith("Removed ");
+      const said = answer.lines.join("\n");
+      expect(said.includes("Couldn't check which runs are still running. Ask Home")).toBe(flag);
+      expect(said).toContain("Couldn't look at the harnesses; what it left");
+      expect(said).not.toContain("Couldn't write the record");
+      expect(said).not.toContain("Couldn't read");
+      expect(readFileSync(path, "utf8")).toBe("{ not json");
+      writeFileSync(path, whole);
+      expect(runStateOf(running)).toBe("running");
+    }
+  });
+
+  test("the harnesses whose folder is not there are named, ten at most", () => {
+    const many = Array.from({ length: 12 }, (_, i) => `hrn_${i}`);
+    expect(awayLines(many)[0]).toBe(
+      `Couldn't look at 12 harnesses, their folders are not there: ${many.slice(0, 10).join(", ")} and 2 more.`,
+    );
+    expect(awayLines([])).toEqual([]);
+  });
+
+  test("--dry-run --stop-running says which runs would be asked to stop, never to add the flag", async () => {
+    const { run: running } = await memberWithRunningRun();
+    const preview = await run(["revoke", "--member", "Ana", "--stop-running", "--dry-run"]);
+    expect(preview.exitCode).toBe(0);
+    expect(preview.lines).toContain("  Would ask 1 running run to stop.");
+    expect(preview.lines.join("\n")).not.toContain("--stop-running");
+    const plain = await run(["revoke", "--member", "Ana", "--dry-run"]);
+    expect(plain.lines).toContain("  Still running: 1 run. Add --stop-running to stop it.");
+    expect(runStateOf(running)).toBe("running");
+  });
+
+  test("without --stop-running a running run is listed with the flag that stops it, and the exit is 0", async () => {
+    await memberWithRunningRun();
+    const removed = await run(["revoke", "--member", "Ana"]);
+    expect(removed.exitCode).toBe(0);
+    expect(removed.lines).toContain("Still running: 1 run. Add --stop-running to stop it.");
+  });
+
+  test("the runs that could not be stopped are named by reason, ten at most under each", () => {
+    const of = (why: "executor-offline" | "failed", n: number) =>
+      Array.from({ length: n }, (_, i) => ({ harness: "hrn_a", run: `run_${why}_${i}`, why }));
+    const lines = notStoppedLines([...of("failed", 1), ...of("executor-offline", 12)]);
+    expect(lines[0]).toBe(
+      "Couldn't stop 12 running runs: this command can't reach what runs them.",
+    );
+    expect(lines.slice(1, 11).every((line) => line.includes("run_executor-offline_"))).toBe(true);
+    expect(lines[11]).toBe("  and 2 more");
+    expect(lines.slice(12)).toEqual([
+      "Couldn't stop 1 running run: the stop didn't go through.",
+      "  crewhaus runs cancel run_failed_0 --harness hrn_a --server <home>",
+    ]);
+    expect(notStoppedLines([])).toEqual([]);
+  });
+
   test("a control ledger that cannot be written never keeps access in place", async () => {
     for (const breakLedger of [
       // The ledger's digest key cannot be read: a directory stands where it goes.

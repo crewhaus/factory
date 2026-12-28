@@ -9,6 +9,7 @@ import {
   heldInTree,
   openForReadFd,
   resolveContained,
+  unresolvedReason,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import {
@@ -41,10 +42,10 @@ export class ToolPermissionError extends CrewhausError {
   readonly toolName: string;
   readonly path: string;
 
-  constructor(toolName: string, attemptedPath: string) {
+  constructor(toolName: string, attemptedPath: string, reason?: string) {
     super(
       "tool",
-      `tool "${toolName}" rejected path "${attemptedPath}": resolved location escapes the workspace root`,
+      `tool "${toolName}" rejected path "${attemptedPath}": ${reason ?? "resolved location escapes the workspace root"}`,
     );
     this.toolName = toolName;
     this.path = attemptedPath;
@@ -69,7 +70,7 @@ function resolveSafe(toolName: string, rel: string, root: string = process.cwd()
   //    `evil -> a/y/../x` with `a/y -> ..` read as inside while the kernel
   //    lands one level above the workspace (C068). Fails closed.
   const resolved = resolveContained(rootResolved, abs);
-  if (!resolved.ok) throw new ToolPermissionError(toolName, rel);
+  if (!resolved.ok) throw new ToolPermissionError(toolName, rel, unresolvedReason(resolved));
   const real = resolved.real;
   // Read, Write and Edit then do their I/O through tool-safety, which
   // resolves the caller's path again, physically, and checks the open

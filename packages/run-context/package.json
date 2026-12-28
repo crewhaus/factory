@@ -7,7 +7,8 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./hosts": "./src/hosts.ts"
+    "./hosts": "./src/hosts.ts",
+    "./testing": "./src/testing.ts"
   },
   "scripts": {
     "test": "bun test src"

@@ -1,8 +1,9 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { type ApproverProjection, mintId } from "@crewhaus/control-contract";
+import * as records from "@crewhaus/control-records";
 import { type ApproverRead, append } from "@crewhaus/control-records";
 import {
   type JobQueue,
@@ -15,24 +16,46 @@ import {
 import type { Settlement } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
 import { outcomeOf } from "./refusal";
-import { type Rig, removeTempDirs, rig, rowsOf, setUpOwner, tempDir } from "./test-helpers";
+import { settledCounts } from "./revocation";
+import {
+  type Rig,
+  accessHome,
+  addMember,
+  deferred,
+  removeTempDirs,
+  rig,
+  rowsOf,
+  setUpOwner,
+  signIn,
+  tempDir,
+} from "./test-helpers";
 import type { ControlService } from "./wire";
 
 afterAll(removeTempDirs);
+const spies: { mockRestore(): void }[] = [];
+afterEach(() => {
+  for (const spy of spies.splice(0)) spy.mockRestore();
+});
 
 const HRN = "home/harness/hrn_0123456789abcdef";
 const MEMBER = mintId("prn");
 const CRD = mintId("crd");
 
-/** A runner whose jobs finish when the test says, with the answer it gives. */
+/**
+ * A runner whose jobs finish when the test says, with the answer it gives; one told to finish
+ * before it started finishes as soon as it does.
+ */
 function controllable() {
   const finishers = new Map<string, (answer: { exitCode?: number; error?: string }) => void>();
+  const early = new Map<string, { exitCode?: number; error?: string }>();
   const terminated: string[] = [];
   const started: string[] = [];
   const run: JobRunner = (job, ctx) =>
     new Promise((resolve) => {
       started.push(job.jobId);
       finishers.set(job.jobId, resolve);
+      const told = early.get(job.jobId);
+      if (told !== undefined) resolve(told);
       ctx.register({
         terminate: () => {
           terminated.push(job.jobId);
@@ -45,8 +68,11 @@ function controllable() {
     run,
     terminated,
     started,
-    finish: (jobId: string, answer: { exitCode?: number; error?: string } = { exitCode: 0 }) =>
-      finishers.get(jobId)?.(answer),
+    finish: (jobId: string, answer: { exitCode?: number; error?: string } = { exitCode: 0 }) => {
+      const finish = finishers.get(jobId);
+      if (finish === undefined) early.set(jobId, answer);
+      else finish(answer);
+    },
   };
 }
 
@@ -84,11 +110,14 @@ function setup(
   } = {},
 ): Setup {
   const authority: Authority = { answer: true, refuses: new Set(), calls: [] };
+  const harness = over.harness ?? tempDir("control-service-harness-");
   const r = rig({
     pid: 1000,
     mode: "server",
     ...(over.hangarRoot !== undefined ? { hangarRoot: over.hangarRoot } : {}),
-    ...(over.harness !== undefined ? { harness: over.harness } : {}),
+    harness,
+    // The harness Home lists: a revocation's sweep reads the ledgers of these.
+    registeredHarnesses: () => [{ id: "hrn_0123456789abcdef", dir: harness, groups: [] }],
     ...(over.approvers !== undefined ? { approvers: over.approvers } : {}),
     authorizeActor: (...args) => {
       authority.calls.push(args);
@@ -145,9 +174,15 @@ async function submitJob(
   return { receipt: answer.receipt, job: answer.value };
 }
 
+/**
+ * Every move asked for has landed, and so has every move those let a job ask for: a job that
+ * starts, one that ends, and the next one that takes its place each ask for one.
+ */
 const settled = async (s: Setup): Promise<void> => {
-  await Bun.sleep(0);
-  await s.service.jobs.idle();
+  for (let step = 0; step < 4; step += 1) {
+    await Bun.sleep(0);
+    await s.service.jobs.idle();
+  }
 };
 
 const stateOf = (s: Setup, id: string) => s.service.commands.get({ harness: s.harness }, id);
@@ -179,6 +214,7 @@ describe("a command carried out by a job moves with the job", () => {
   test("the receipt moves although only the first job row names the command", async () => {
     const s = setup();
     const { receipt, job } = await submitJob(s);
+    await settled(s);
     s.runner.finish(job.jobId);
     await s.queue.idle();
     await settled(s);
@@ -195,6 +231,7 @@ describe("a command carried out by a job moves with the job", () => {
   test("a failing job fails its command", async () => {
     const s = setup();
     const { receipt, job } = await submitJob(s);
+    await settled(s);
     s.runner.finish(job.jobId, { exitCode: 2 });
     await s.queue.idle();
     await settled(s);
@@ -355,6 +392,59 @@ describe("a job that carries a command starts only while its submitter may still
     expect(s.authority.calls).toEqual([[MEMBER, "h.job.run", HRN, CRD]]);
   });
 
+  test("a pending job that rests on a role on a group never runs when the list of harnesses cannot be read at its turn", async () => {
+    let listed = true;
+    const h = await accessHome({ groups: ["team"], listed: () => listed });
+    const ana = await addMember(h, "Ana", "operator", "group:team");
+    const bob = await addMember(h, "Bob");
+    const { jobs, commands } = h.r.service;
+    const runner = controllable();
+    const queue = createJobQueue({
+      store: jobs.wrapStore(createFileJobStore(join(tempDir(), "jobs.jsonl"))),
+      run: jobs.wrapRun(runner.run),
+      concurrency: 1,
+    });
+    const submitted = async (who: { readonly actor: string; readonly sessionRef?: string }) => {
+      const answer = await commands.submit(
+        {
+          kind: "runs.create",
+          target: HRN,
+          ledger: { harness: h.r.harness },
+          via: "home",
+          queued: true,
+          ...who,
+        },
+        async (receipt) => ({
+          value: queue.submit({
+            harnessDir: h.r.harness,
+            kind: "eval",
+            argv: ["eval"],
+            commandId: receipt.id,
+            by: receipt.actor,
+          }),
+        }),
+      );
+      if (!answer.ok || answer.replayed || answer.value === undefined) throw new Error("refused");
+      return { id: answer.receipt.id, job: answer.value.jobId };
+    };
+    const actor = ana.principal;
+    const first = await submitted({ actor });
+    const waits = [
+      await submitted({ actor }),
+      await submitted({ actor, sessionRef: signIn(h, actor).session }),
+    ];
+    const bobs = await submitted({ actor: bob.principal });
+    runner.finish(bobs.job);
+    listed = false;
+    runner.finish(first.job);
+    await queue.idle();
+    await jobs.idle();
+    expect(runner.started).toEqual([first.job, bobs.job]);
+    const stateNow = (id: string) => commands.get({ harness: h.r.harness }, id)?.state;
+    expect(waits.map(({ id }) => stateNow(id))).toEqual(["rejected", "rejected"]);
+    expect([first, bobs].map(({ id }) => stateNow(id))).toEqual(["succeeded", "succeeded"]);
+  });
+
   test("the same job runs while its credential holds the permission", async () => {
     const s = setup(1);
     const first = await submitJob(s);
@@ -501,9 +591,11 @@ describe("a job that carries a command starts only while its submitter may still
       run: s.service.jobs.wrapRun(plain.run),
     });
     const refused = await submitJob(s, queue, { actor: MEMBER, credentialRef: CRD });
-    s.authority.answer = false;
-    // The job started inside the submit, before the answer changed: it ran. The next one is refused.
+    await settled(s);
+    // The runner moved the receipt itself before it ran the job. The next one is refused.
     expect(plain.started).toEqual([refused.job.jobId]);
+    expect(statesOf(s, refused.receipt.id)).toEqual(["accepted", "running"]);
+    s.authority.answer = false;
     plain.finish(refused.job.jobId);
     await queue.idle();
     const second = await (async () => {
@@ -667,6 +759,193 @@ describe("a job that carries a command starts only while its submitter may still
   });
 });
 
+/** The answer of a ledger write. */
+type Moved = Awaited<ReturnType<typeof records.casAppend>>;
+
+/**
+ * Do `act` in place of the `accepted → running` move of each of the member's receipts: it is
+ * handed the real move, to make when it likes. Answers how often one was asked for.
+ */
+function atStart(act: (move: () => Promise<Moved>) => Promise<Moved>): { hits: number } {
+  const seen = { hits: 0 };
+  const real = records.casAppend;
+  const spy = spyOn(records, "casAppend").mockImplementation(async (...args) => {
+    const next = args[3] as { readonly state?: unknown; readonly actor?: unknown };
+    if (args[2] !== "accepted" || next.state !== "running" || next.actor !== MEMBER) {
+      return real(...args);
+    }
+    seen.hits += 1;
+    return act(() => real(...args));
+  });
+  spies.push(spy);
+  return seen;
+}
+
+/** A move the ledger does not take. */
+const UNWRITTEN = { ok: false, code: "io-error", reason: "no space left" } as unknown as Moved;
+
+describe("a job starts only once its receipt is running under this process", () => {
+  const sweepAll = (s: Setup) =>
+    s.service.revocations.sweep({ all: true }, { actor: "sys:reconcile" });
+
+  test("a revocation swept as the job starts wins its receipt: the job never runs, and its command is counted refused", async () => {
+    const s = setup();
+    let refused = -1;
+    const start = atStart(async (move) => {
+      s.authority.answer = false;
+      refused = settledCounts((await sweepAll(s)).effects).acceptedCommands;
+      return move();
+    });
+    const { receipt, job } = await submitJob(s, s.queue, { actor: MEMBER });
+    await s.queue.idle();
+    await settled(s);
+    expect(start.hits).toBe(1);
+    expect(refused).toBe(1);
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, job.jobId).at(-1)?.["state"]).toBe("cancelled");
+    expect(statesOf(s, receipt.id)).toEqual(["accepted", "rejected"]);
+    expect(stateOf(s, receipt.id)?.outcome?.code).toBe("forbidden");
+  });
+
+  test("a revocation swept once the job's receipt is running leaves it: the job runs, and no command is counted refused", async () => {
+    const s = setup();
+    let refused = -1;
+    const start = atStart(async (move) => {
+      const moved = await move();
+      s.authority.answer = false;
+      refused = settledCounts((await sweepAll(s)).effects).acceptedCommands;
+      return moved;
+    });
+    const { receipt, job } = await submitJob(s, s.queue, { actor: MEMBER });
+    await settled(s);
+    expect(start.hits).toBe(1);
+    expect(refused).toBe(0);
+    expect(s.runner.started).toEqual([job.jobId]);
+    s.runner.finish(job.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expect(statesOf(s, receipt.id)).toEqual(["accepted", "running", "succeeded"]);
+  });
+
+  test("a move that cannot be written starts nothing: the job ends cancelled, and so does its command", async () => {
+    const s = setup();
+    const start = atStart(async () => UNWRITTEN);
+    const { receipt, job } = await submitJob(s, s.queue, { actor: MEMBER });
+    await s.queue.idle();
+    await settled(s);
+    expect(start.hits).toBe(1);
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, job.jobId).at(-1)?.["state"]).toBe("cancelled");
+    expect(statesOf(s, receipt.id)).toEqual(["accepted", "cancelled"]);
+    expect(stateOf(s, receipt.id)?.effects).toEqual([
+      { kind: "job", ref: job.jobId, status: "skipped" },
+    ]);
+    expect(s.rig.warnings.some((w) => w.includes(receipt.id) && w.includes("no space left"))).toBe(
+      true,
+    );
+  });
+
+  test("nor does it through a runner whose store this adapter did not wrap", async () => {
+    const s = setup();
+    const plain = controllable();
+    const queue = createJobQueue({
+      store: createMemoryJobStore(),
+      run: s.service.jobs.wrapRun(plain.run),
+    });
+    const start = atStart(async () => UNWRITTEN);
+    const { receipt, job } = await submitJob(s, queue, { actor: MEMBER });
+    await queue.idle();
+    await settled(s);
+    expect(start.hits).toBe(1);
+    expect(plain.started).toEqual([]);
+    expect(queue.recent().find((row) => row.jobId === job.jobId)?.state).toBe("cancelled");
+    expect(statesOf(s, receipt.id)).toEqual(["accepted"]);
+  });
+
+  test("a receipt that is running under another process starts nothing here", async () => {
+    const s = setup();
+    const id = plantJobReceipt(s, MEMBER);
+    const ledger = commandsLedgerOf(s.harness);
+    const elsewhere = { pid: 999, startedAt: new Date().toISOString(), host: "x", head: "server" };
+    const [accepted] = rowsOf(ledger);
+    const moved = append(ledger, { ...accepted, state: "running", executor: elsewhere });
+    if (!moved.ok) throw new Error(moved.reason);
+    const job = s.queue.submit({
+      harnessDir: s.harness,
+      kind: "eval",
+      argv: ["eval"],
+      commandId: id,
+    });
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, job.jobId).at(-1)?.["state"]).toBe("cancelled");
+  });
+
+  test("a cancel that lands while the start waits for its move is kept: the job never runs", async () => {
+    const s = setup();
+    const asked = deferred();
+    const go = deferred();
+    const start = atStart(async (move) => {
+      asked.open();
+      await go.promise;
+      return move();
+    });
+    const { job } = await submitJob(s, s.queue, { actor: MEMBER });
+    await asked.promise;
+    s.queue.cancel(job.jobId);
+    go.open();
+    await s.queue.idle();
+    await settled(s);
+    expect(start.hits).toBe(1);
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, job.jobId).at(-1)?.["state"]).toBe("cancelled");
+    // Its receipt had moved to `running` by then: it ends failed, as cancelled.
+    const rows = rowsOf(commandsLedgerOf(s.harness)).filter((row) => row["id"] === job.commandId);
+    expect(rows.map((row) => row["state"])).toEqual(["accepted", "running", "failed"]);
+    expect((rows.at(-1)?.["outcome"] as { code?: string }).code).toBe("cancelled");
+  });
+
+  for (const lands of [true, false]) {
+    test(`a runner called after the store's move was made goes by the receipt: ${lands ? "running, the job runs" : "not running, it does not"}`, async () => {
+      const s = setup();
+      const store = s.service.jobs.wrapStore(createMemoryJobStore());
+      const plain = controllable();
+      const run = s.service.jobs.wrapRun(plain.run);
+      const start = atStart(async (move) => (lands ? move() : UNWRITTEN));
+      const id = plantJobReceipt(s, MEMBER);
+      const job = {
+        jobId: "job_0123456789abcdef",
+        harnessDir: s.harness,
+        kind: "eval",
+        argv: ["eval"],
+        mutating: true,
+        state: "pending",
+        enqueuedAt: new Date().toISOString(),
+        commandId: id,
+      } as const;
+      store.append(job);
+      const startedAt = new Date().toISOString();
+      store.append({ jobId: job.jobId, state: "running", startedAt });
+      await s.service.jobs.idle();
+      expect(start.hits).toBe(1);
+      const answer = run(
+        { ...job, state: "running", startedAt },
+        { register: () => undefined, isCancelled: () => false },
+      );
+      if (lands) {
+        await Bun.sleep(0);
+        expect(plain.started).toEqual([job.jobId]);
+        plain.finish(job.jobId);
+        expect(await answer).toEqual({ exitCode: 0 });
+      } else {
+        expect(await answer).toEqual({ cancelled: true });
+        expect(plain.started).toEqual([]);
+      }
+    });
+  }
+});
+
 describe("a job that carries a class is decided again for the person who asked, before it starts", () => {
   const LIST_OWNER = mintId("prn");
 
@@ -802,6 +1081,20 @@ describe("a job that carries a class is decided again for the person who asked, 
     const first = await submitJob(s);
     const held = await submitDeciding(s, "owner");
     read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "maintainer" }]);
+    s.runner.finish(first.job.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([first.job.jobId]);
+    expectRefused(s, held, "owner");
+  });
+
+  test("an owner-class job starts only under the list this Home wrote: another Home's, naming the same members, decides nothing", async () => {
+    const { s, read, hangarRoot } = deciding();
+    const members = [{ principal: MEMBER, decide: "owner" }] as const;
+    read.now = listOf(hangarRoot, members);
+    const first = await submitJob(s);
+    const held = await submitDeciding(s, "owner");
+    read.now = listOf(tempDir("control-service-other-home-"), members);
     s.runner.finish(first.job.jobId);
     await s.queue.idle();
     await settled(s);

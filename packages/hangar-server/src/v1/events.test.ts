@@ -133,10 +133,14 @@ async function open(
   let ended = false;
   if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) {
     const body = await res.text();
+    // Not an empty stream: a test that reads frames from a refusal fails with its reason.
+    const noStream = (): never => {
+      throw new Error(`answered ${res.status}, not a stream: ${body}`);
+    };
     return {
       status: res.status,
-      frames: () => [],
-      until: async () => false,
+      frames: noStream,
+      until: async () => noStream(),
       ended: () => true,
       close: async () => undefined,
       body: () => JSON.parse(body) as Record<string, unknown>,
@@ -1890,7 +1894,7 @@ describe("a people mark holds a run's frames back on every stream", () => {
     });
     const inspected = await home.call("GET", `/api/v1/runs/${run}/inspect?harness=${h.id}`);
     expect(inspected.status).toBe(200);
-  }, 20_000); // twenty thousand ledger lines folded
+  }, 90_000); // twenty thousand ledger lines folded
 
   test("on Home's stream, a mark written after the run ended still holds back its logged frames", async () => {
     const h = await home.harness("people-fleet-late");

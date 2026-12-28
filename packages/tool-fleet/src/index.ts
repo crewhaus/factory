@@ -88,10 +88,11 @@ import {
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
-  protectedRootBeneath,
-  protectedRootHolding,
+  keptPlaces,
+  placeKey,
   protectedRootsOf,
   protectedWriteRefusal,
+  unplacedRefusal,
 } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import {
@@ -1075,9 +1076,16 @@ export const compileBundle: RegisteredTool = buildTool({
           ? []
           : [located.entryPath, path.join(located.bundleDir, "package.json")]),
       ];
+      const kept = keptPlaces(roots, root);
+      const places = written.map(kept.placed);
+      const lost = roots.length > 0 ? places.find(({ known }) => !known) : undefined;
+      if (lost !== undefined) {
+        const why = unplacedRefusal(tool, `compiling ${shownDir}`, lost.abs, root);
+        return refusal(tool, "refused", why, view);
+      }
       if (
-        written.some((name) => protectedRootHolding(name, roots, root) !== undefined) ||
-        protectedRootBeneath(output, roots, root) !== undefined
+        places.some((at) => kept.holding(at) !== undefined) ||
+        places.slice(0, 1).some((at) => kept.beneath(at) !== undefined)
       ) {
         return refusal(tool, "refused", protectedWriteRefusal(tool, `compiling ${shownDir}`), view);
       }
@@ -1306,13 +1314,15 @@ export const cliVersionPin: RegisteredTool = buildTool({
     let truncated = false;
     let registryRows: number | undefined;
 
-    // Keyed by the REAL path: two spellings of one harness (a symlink, a
-    // trailing slash, the same row twice) must not be inspected — or
-    // counted in the version roll-up — twice.
+    // Keyed by the place it leads to: two spellings of one harness (a symlink,
+    // a trailing slash, another letter case where the disk folds it, the same
+    // row twice) must not be inspected — or counted in the version roll-up —
+    // twice.
     const already = new Set<string>();
     const take = (safe: SafePath): void => {
-      if (already.has(safe.real)) return;
-      already.add(safe.real);
+      const place = placeKey(safe.real);
+      if (already.has(place)) return;
+      already.add(place);
       selected.push(safe);
     };
 

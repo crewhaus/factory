@@ -69,7 +69,7 @@ import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { HttpError } from "./http";
 import { readRegularHead, readTextCapped } from "./jsonl";
 import { type M3Context, type M3Handler, requireTypedConfirm } from "./m3";
-import { maskSpecYaml, maskText } from "./mask";
+import { maskDiagnostic, maskSpecYaml, maskText } from "./mask";
 import {
   SPEC_SECURITY_PERMISSION,
   commitSpecEdits,
@@ -141,10 +141,9 @@ export const wizardTemplates: M3Handler = () => ({
       path: path.join("."),
     })),
     // Served verbatim, and deliberately so: a seed is a literal in the creation
-    // catalog (never data off a disk), and `maskSpecYaml` is a line scanner
-    // that redacts by key name — it turns `sessionKey: thread` into
-    // `[redacted]`, which YAML then reads as a one-item list. A corrupted
-    // preview would be a worse answer than an unmasked constant. The seeds
+    // catalog (never data off a disk), and `maskSpecYaml` redacts by key
+    // name: an example under `env` or `headers` would read `[redacted]`. A
+    // corrupted preview would be a worse answer than an unmasked constant. The seeds
     // are asserted credential-free by this module's own test.
     preview: t.seed,
   })),
@@ -204,7 +203,7 @@ export const wizardCreate: M3Handler = async (ctx) => {
   try {
     yaml = specFromTemplate(template, null, answers).yaml;
   } catch (err) {
-    return refusal("invalid_answers", maskText(err instanceof Error ? err.message : String(err)), {
+    return refusal("invalid_answers", maskDiagnostic(err), {
       template: template.id,
       target: template.target,
     });
@@ -273,7 +272,7 @@ export const wizardCreate: M3Handler = async (ctx) => {
       ...cmd,
     });
   } catch (err) {
-    return refusal("not_writable", maskText(err instanceof Error ? err.message : String(err)), {
+    return refusal("not_writable", maskDiagnostic(err), {
       dir,
     });
   }
@@ -526,7 +525,7 @@ export const graderWrite: M3Handler = (ctx) => {
     try {
       next = applyGradersEdits(stored.text, edits.data).yaml;
     } catch (err) {
-      throw new HttpError(400, `the edits do not apply: ${maskText(errMessage(err))}`);
+      throw new HttpError(400, `the edits do not apply: ${maskDiagnostic(err)}`);
     }
   }
   const mark = newlyMaskedSpan(stored.text, next);
@@ -540,7 +539,7 @@ export const graderWrite: M3Handler = (ctx) => {
   try {
     after = parseGradersConfig(next).config;
   } catch (err) {
-    throw new HttpError(400, `the graders file would not parse: ${maskText(errMessage(err))}`);
+    throw new HttpError(400, `the graders file would not parse: ${maskDiagnostic(err)}`);
   }
   const file = readSpecFile(ctx);
   const { owed, paths: loosenedPaths } = criteriaLoosenings(
@@ -653,10 +652,6 @@ function protectedInUnparsed(text: string): { path: string; why: string }[] {
     );
   }
   return out;
-}
-
-function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 // ---------------------------------------------------------------------------

@@ -80,6 +80,7 @@ import { type PortLedger, runfilePortClaims } from "./ports";
 import type { PrepareRefusal, PrepareRunner } from "./prepare";
 import { type ProcessOps, type SpawnedProcess, argvFingerprint } from "./process-ops";
 import {
+  API_START_NOT_ALLOWED,
   type RootEnding,
   closeExecution,
   openApiRoot,
@@ -352,6 +353,13 @@ export type SupervisorOptions = {
      *  the head can decide, and record and activate nothing. */
     readonly decideOnly: boolean;
   }) => Promise<AdmitAnswer>;
+  /**
+   * Whether whoever asked for this start may still make it, for a run the control API
+   * started (`plan.apiRun`). Asked once more after the last hook, before anything is
+   * activated, and again with the run's root about to be held, right before the spawn: on
+   * `false` nothing is activated or spawned, and the run's rows stay as they are.
+   */
+  readonly mayStart?: () => boolean;
   /**
    * Records whether the harness should be running, in its operator record, for the
    * recovery that runs after a reboot. Awaited with `"running"` after a person's start
@@ -1030,6 +1038,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         execution,
         at: new Date(clock.now()).toISOString(),
         holder: { pid: process.pid, host: hostname() },
+        ...(options.mayStart !== undefined ? { mayStart: options.mayStart } : {}),
       });
       if (!held.ok) return { refused: held.reason };
       currentRoot = plan.apiRun.runId;
@@ -1394,6 +1403,15 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // And once more after the last hook, before anything is activated or spawned.
       const disabledNow = operatorRefusal(options.harnessDir);
       if (disabledNow !== undefined) return refuseDisabled(disabledNow);
+      if (plan.apiRun !== undefined && options.mayStart?.() === false) {
+        setState("stopped");
+        return {
+          ok: false,
+          reason: "plan-failed",
+          stage: "plan",
+          error: new Error(`the run was not started: ${API_START_NOT_ALLOWED}`),
+        };
+      }
 
       // The build check, after every step that may write the bundle and before the run
       // id is minted, for a launch that runs a compiled bundle. An automatic start, and a

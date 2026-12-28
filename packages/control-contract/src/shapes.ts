@@ -542,7 +542,10 @@ export type RevocationSettled = {
   readonly queuedRuns: number;
   readonly acceptedCommands: number;
   readonly unusedGrants: number;
-  /** Runs still running, left as they are. */
+  /**
+   * Runs still running: left as they are, or asked to stop and not stopped (their effect is
+   * noted `not-stopped`, with the reason).
+   */
   readonly runningRuns: number;
   /** Runs asked to stop. */
   readonly stoppedRuns: number;

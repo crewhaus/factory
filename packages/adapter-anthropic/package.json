@@ -15,6 +15,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.96.0",
     "@crewhaus/errors": "workspace:*",
+    "@crewhaus/run-context": "workspace:*",
     "@crewhaus/token-budget": "workspace:*"
   },
   "devDependencies": {

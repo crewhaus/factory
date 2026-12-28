@@ -5,10 +5,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
+import { type PersonGrantCreateRequest, mintId } from "@crewhaus/control-contract";
 import { harnessKeys, openJson, packAad, readHarnessKey } from "@crewhaus/people/vault";
 import type { GrantRecord } from "@crewhaus/people/vault";
-import type { PeopleAdmin } from "./admin";
+import { RequestsNotEndedError } from "@crewhaus/session-store";
+import type { HarnessDataPathEntry, PeopleAdmin } from "./admin";
 import type { StoredClaim } from "./admin";
 import { type Pack, selectNotes } from "./grants";
 import { type Fixture, fixture, ok, removeTempDirs } from "./test-helpers";
@@ -134,13 +135,12 @@ describe("packs", () => {
       harnessDataPath: () => [
         {
           label: "agent: anthropic",
-          local: false,
           provider: "anthropic",
           host: "api.anthropic.com",
           fixed: true,
         },
-        { label: "embedder: local", local: true, provider: "local", host: "127.0.0.1" },
-        { label: "mcp_servers.search", local: false, provider: "mcp", host: "search.example" },
+        { label: "embedder: local", provider: "local", host: "127.0.0.1" },
+        { label: "mcp_servers.search", provider: "mcp", host: "search.example" },
       ],
     });
     const answer = await admin.createGrant(psn, {
@@ -170,6 +170,97 @@ describe("packs", () => {
       }),
     );
   });
+
+  test("a harness whose requests go through a proxy gets a grant only when the proxy fits it too", async () => {
+    const f = await fixture();
+    const psn = await profile(f.admin);
+    const { createPeopleAdmin } = await import("./admin");
+    const here = { label: "agent.model", provider: "local", host: "127.0.0.1" };
+    const answerFor = async (
+      via: NonNullable<HarnessDataPathEntry["via"]>,
+      processing: PersonGrantCreateRequest["processing"],
+    ) => {
+      const admin = createPeopleAdmin({
+        vault: f.vault,
+        receipts: f.receipts,
+        actor: f.owner,
+        now: f.clock.now,
+        harnessDataPath: () => [{ ...here, origin: "http://127.0.0.1:9", via }],
+      });
+      return admin.createGrant(psn, {
+        harness: await harnessId(),
+        slot: "asker",
+        purposes: ["communication"],
+        processing,
+      });
+    };
+    const kept = await answerFor([{ host: "127.0.0.1" }, { host: "proxy.example" }], {
+      mode: "this-computer",
+    });
+    expect(kept).toEqual(expect.objectContaining({ ok: false, reason: "remote-slot" }));
+    if (!kept.ok) {
+      expect(kept.message).toContain("agent.model may go through the proxy at proxy.example");
+      expect(kept.message).toContain("add 127.0.0.1 to NO_PROXY, and to no_proxy if that is set.");
+    }
+    const listed = { mode: "listed", hosts: ["gpu.example"] } as const;
+    const outside = await answerFor([{ host: "proxy.example" }], listed);
+    expect(outside).toEqual(expect.objectContaining({ ok: false, reason: "unlisted-slot" }));
+    if (!outside.ok) expect(outside.message).toContain("proxy.example");
+    const unread = await answerFor([{}], { mode: "listed", hosts: ["127.0.0.1"] });
+    if (!unread.ok) expect(unread.message).toContain("a proxy whose address can't be read");
+    expect(unread.ok).toBe(false);
+    ok(await answerFor([{ host: "proxy.example" }], { mode: "listed", hosts: ["proxy.example"] }));
+    ok(await answerFor([{ host: "localhost" }], { mode: "this-computer" }));
+    // Each grant derives keys, which is slow on a busy machine.
+  }, 20_000);
+
+  test("a refusal over a proxy names what makes it count, and advice that settles it", async () => {
+    const f = await fixture();
+    const psn = await profile(f.admin);
+    const { createPeopleAdmin } = await import("./admin");
+    const via = [{ host: "proxy.example" }];
+    const messageFor = async (at: Omit<HarnessDataPathEntry, "label" | "via">) => {
+      const admin = createPeopleAdmin({
+        vault: f.vault,
+        receipts: f.receipts,
+        actor: f.owner,
+        now: f.clock.now,
+        harnessDataPath: () => [{ label: "agent.model", ...at, via }],
+      });
+      const answer = await admin.createGrant(psn, {
+        harness: await harnessId(),
+        slot: "asker",
+        purposes: ["communication"],
+        processing: { mode: "listed", providers: ["acme"], hosts: ["gpu.example", "localhost"] },
+      });
+      return answer.ok ? "given" : answer.message;
+    };
+    const DIRECT = "to NO_PROXY, and to no_proxy if that is set.";
+    // Plain http, and https on this computer: the bypass list is all there is to say.
+    for (const at of [
+      { provider: "local", host: "gpu.example", origin: "http://gpu.example:9" },
+      { provider: "local", host: "localhost", origin: "https://localhost:9" },
+    ]) {
+      const message = await messageFor(at);
+      expect(message).toContain(`add ${at.host} ${DIRECT}`);
+      expect(message).not.toContain("certificate");
+    }
+    // Https elsewhere: the certificate settings are the reason, and the host still helps.
+    for (const at of [
+      { provider: "local", host: "gpu.example", origin: "https://gpu.example" },
+      { provider: "acme", host: "acme.example", fixed: true },
+    ]) {
+      const message = await messageFor(at);
+      expect(message).toContain("NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS");
+      expect(message).toContain(`add ${at.host} ${DIRECT}`);
+    }
+    // With no host known, naming one in a bypass list would change nothing.
+    const unnamed = await messageFor({ provider: "acme", fixed: true });
+    expect(unnamed).toContain("NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS");
+    expect(unnamed).toContain("Take that setting, or the proxy, out of its environment.");
+    expect(unnamed).not.toContain("NO_PROXY");
+    // Setting a profile up derives keys, which is slow on a busy machine.
+  }, 20_000);
 
   test("with no data path to read, no grant is given", async () => {
     const f = await fixture();
@@ -357,7 +448,7 @@ describe("revocation", () => {
       now: f.clock.now,
       supersedeForGrant: async (h, pgr) => {
         withdrawn.push(`${h}/${pgr}`);
-        return 2;
+        return withdrawn.length === 1 ? 2 : 0;
       },
     });
     const made = ok(
@@ -384,6 +475,68 @@ describe("revocation", () => {
     expect(f.receiptsNow().map((r) => r.kind)).toEqual(
       expect.arrayContaining(["people.grants.create", "people.grants.revoke"]),
     );
+  });
+
+  test("a request that could not be withdrawn is named, and revoking again withdraws it", async () => {
+    const f = await fixture();
+    const psn = await profile(f.admin);
+    const hrn = await harnessId();
+    const { createPeopleAdmin } = await import("./admin");
+    const open = "appr_00000000000000c1";
+    const answers: (() => number)[] = [
+      () => {
+        throw new RequestsNotEndedError("its claim can't be made", [open], ["appr_x", "appr_y"]);
+      },
+      () => {
+        throw new Error("the approvals can't be locked");
+      },
+      () => {
+        throw new RequestsNotEndedError("a part could not be read", [], ["appr_x"]);
+      },
+      () => 1,
+      () => 0,
+    ];
+    const admin = createPeopleAdmin({
+      harnessDataPath: () => [],
+      vault: f.vault,
+      receipts: f.receipts,
+      actor: f.owner,
+      now: f.clock.now,
+      supersedeForGrant: async () => (answers.shift() as () => number)(),
+    });
+    const { grant } = ok(
+      await admin.createGrant(psn, {
+        harness: hrn,
+        slot: "asker",
+        purposes: ["communication"],
+        processing: { mode: "this-computer" },
+      }),
+    );
+    expect(ok(await admin.revokeGrant(grant))).toEqual({
+      grant,
+      withdrawn: 2,
+      problem: `${open}: its claim can't be made`,
+    });
+    const effects = f.receiptsNow().at(-1)?.effects;
+    expect(effects).toContainEqual(
+      expect.objectContaining({ kind: "decisions", status: "failed" }),
+    );
+    const [view] = ok(await admin.listGrants(psn));
+    expect(view).toMatchObject({ state: "revoked", rev: 2 });
+    expect(ok(await admin.revokeGrant(grant))).toMatchObject({
+      withdrawn: 0,
+      problem: "the approvals can't be locked",
+    });
+    // None is named when it is not known which: only why.
+    expect(ok(await admin.revokeGrant(grant))).toEqual({
+      grant,
+      withdrawn: 1,
+      problem: "a part could not be read",
+    });
+    expect(ok(await admin.revokeGrant(grant))).toEqual({ grant, withdrawn: 1 });
+    expect(await admin.revokeGrant(grant)).toMatchObject({ ok: false, reason: "revoked" });
+    expect(answers).toEqual([]);
+    expect(ok(await admin.listGrants(psn))[0]).toMatchObject({ state: "revoked", rev: 2 });
   });
 
   test("a grant past its date reads expired, and the read writes nothing", async () => {
