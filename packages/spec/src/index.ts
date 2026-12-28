@@ -17,10 +17,12 @@ import { modelPriceBlock } from "./blocks/model-price";
 import { pluginsBlock } from "./blocks/plugins";
 import { repositoriesBlock } from "./blocks/repositories";
 import { scheduleBlockFrom } from "./blocks/schedule";
+import { managedTenantsIssues } from "./blocks/tenants";
 
 export { DELTA_090_ISSUES, type SpecAddIssue };
 export { PLUGIN_ENTRY_TOOL_NAME_PATTERN } from "./blocks/plugins";
 export { REPOSITORY_DEFAULTS, isCheckCommand } from "./blocks/repositories";
+export { MANAGED_RESERVED_TENANT_IDS } from "./blocks/tenants";
 export {
   AUTHORITY_CLASSES,
   AUTHORITY_PRESETS,
@@ -3510,7 +3512,7 @@ const managedSchema = z
     target: z.literal("managed"),
     models: modelsBlock,
     agent: managedAgentSchema,
-    tenants: z.array(managedTenantSchema).min(1),
+    tenants: z.array(managedTenantSchema).min(1).superRefine(managedTenantsIssues),
     permissions: permissionsBlock,
     compaction: compactionBlock,
     failure_taxonomy: failureTaxonomyBlock,

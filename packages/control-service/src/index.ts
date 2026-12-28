@@ -80,7 +80,6 @@ export {
   SECURITY_SETTINGS_PATHS,
   type SupersedeRequest,
   createDecisions,
-  governedAncestorOf,
   governedAncestorsOf,
   harnessForSessionRoot,
   principalOfActor,

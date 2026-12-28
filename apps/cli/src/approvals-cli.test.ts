@@ -523,9 +523,9 @@ describe("crewhaus approvals (CLI)", () => {
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBeUndefined();
   }, 30_000);
 
-  test("#383 — --always with a CREWHAUS_SESSION_DIR-located store fails closed (needs --dir)", async () => {
+  test("#383 — --always with a CREWHAUS_SESSION_DIR-located store and no harness here fails closed", async () => {
     // Seed the store in a RELOCATED root — the env var finds it, but the
-    // operator's cwd is no longer provably the harness root.
+    // operator's cwd is not a harness, so there is none to keep the rule in.
     const relocated = mkdtempSync(join(tmpdir(), "approvals-relocated-"));
     try {
       const { createPendingApprovalStore, hashApprovalInput } = await import(
@@ -551,7 +551,7 @@ describe("crewhaus approvals (CLI)", () => {
       });
       const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
       expect(exitCode).toBe(55);
-      expect(stderr).toContain("--dir <harness root>");
+      expect(stderr).toContain("Run this in the harness's folder");
       // Fails BEFORE recording anything: still pending, and no rule written.
       const record = (await relocatedStore.list()).find((a) => a.id === ID);
       expect(record?.decision).toBeUndefined();

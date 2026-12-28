@@ -1248,7 +1248,7 @@ async function cancelPlan(
         "A parked managed run is not cancelled here: its requests are kept with its tenant.",
         {
           remedy:
-            "Deny what it waits on with `crewhaus approvals deny <appr> --dir <the tenant's session folder>`.",
+            "In the harness's folder, deny what it waits on with `CREWHAUS_SESSION_DIR=<CREWHAUS_TENANTS_ROOT>/<tenant>/sessions crewhaus approvals deny <appr>`.",
         },
       );
     }

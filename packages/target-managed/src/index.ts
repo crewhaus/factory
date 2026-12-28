@@ -814,7 +814,7 @@ const __memEmbedder = createEmbedder({ model: ${escapeJsonString(memEmbedderMode
       : "";
   const permissionsField = renderManagedPermissions(ir, fabric.wired);
   // Loop contract 0.4 (G11) — the pending-approval store, built PER TURN and
-  // never at module scope: every turn runs inside the request's `withTenant`,
+  // never at module scope: every turn runs inside its tenant's `withTenant`,
   // and `resolveSessionRootDir` reads the ACTIVE tenant's rebased root. A
   // module-scope store would resolve once, outside any tenant scope, and pool
   // every tenant's parks — records that echo the raw tool input — into the
@@ -875,7 +875,9 @@ ${memBlock}${approvalsBoot}  return await runChatLoop({
  * and for each named lane alike: one fresh-session turn per declared tenant
  * with that lane's prompt, logged under the lane's id. The single lane's id is
  * the emitter constant `schedule`; a named lane's id is bound once as a JSON
- * string literal and reaches every log line only through that binding.
+ * string literal and reaches every log line only through that binding. Each
+ * turn runs inside its tenant's scope, as every other turn of this shape does,
+ * and managed-runs records it.
  */
 function scheduleTickBody(
   ir: IrManagedV0,
@@ -883,7 +885,7 @@ function scheduleTickBody(
   instructionsVar: string,
   tickVar: string,
 ): string {
-  const wakeTenant = memoryFabric(ir).wired ? "\n        tenant: __tenant," : "";
+  const wakeTenant = memoryFabric(ir).wired ? "\n            tenant: __tenant," : "";
   // `laneId` sits inside emitted template literals; `prefix` is an expression.
   const laneId = "fixed" in lane ? lane.fixed : "${__laneId}";
   const prefix = "fixed" in lane ? `"[${lane.fixed}]"` : "`[${__laneId}]`";
@@ -895,11 +897,19 @@ for (const __tenantId of Object.keys(TENANT_OVERRIDES)) {
   if (__tenant === undefined) continue;
   const __sessionId = \`sess_\${randomBytes(8).toString("hex")}\`;
   try {
-    const __reply = await runOneTurn({
-      tenantId: __tenantId,
-      sessionId: __sessionId,
-      input: ${instructionsVar},${wakeTenant.replace("\n        ", "\n      ")}
-    });
+    const __reply = await withTenant(__tenant, () =>
+      managedRuns.runScheduled({
+        tenant: __tenant,
+        sessionId: __sessionId,
+        turn: (runContext, log) =>
+          runOneTurn({
+            tenantId: __tenantId,
+            sessionId: __sessionId,
+            input: ${instructionsVar},${wakeTenant}
+            extraOptions: { runContext, justificationAuditSink: log, egressAuditSink: log },
+          }),
+      }),
+    );
     __control.counters.turns++;
     // The tenant turn's output is UNTRUSTED text on a stream the manager's log
     // pump parses for the control-port announcement — flattened to one bounded
@@ -910,7 +920,9 @@ for (const __tenantId of Object.keys(TENANT_OVERRIDES)) {
     // A dead provider account / classified failure for one tenant must not
     // stop the scheduler; render its report and keep ticking.
     if (isRunFailedError(__err)) {
-      process.stderr.write(\`\${formatRunFailure(__err.report, { prefix: ${prefix} })}\\n\`);
+      // A parked turn's report names the command that decides it for this tenant.
+      const __report = reportForLog(__err.report, __tenant);
+      process.stderr.write(\`\${formatRunFailure(__report, { prefix: ${prefix} })}\\n\`);
     } else {
       process.stderr.write(
         \`[${laneId}] tenant \${__tenantId} tick #\${__tickNo} error: \${(__err as Error).message}\\n\`,
@@ -1086,12 +1098,17 @@ const federation: GatewayFederationConfig | undefined =
             runId: \`fedrun_\${randomBytes(4).toString("hex")}\`,
             sessionId: \`fedsess_\${randomBytes(6).toString("hex")}\`,
           });
+          const fedLog = await gateway.getAuditLog(fedTenant);
           const reply = await withTenant(fedTenant, () =>
             runOneTurn({
               tenantId: fedTenant.id,
               sessionId: fedRunContext.sessionId,
               input: ctx.envelope.payload${tenantFieldFed},
-              extraOptions: { runContext: fedRunContext },
+              extraOptions: {
+                runContext: fedRunContext,
+                justificationAuditSink: fedLog,
+                egressAuditSink: fedLog,
+              },
             }),
           );
           return { reply };
@@ -1427,9 +1444,19 @@ if (__rootRefusal !== undefined) {
   process.exit(21);
 }`
     : "";
-  const managedRunsImport = `import { ${
+  // A deployment id reserved for Home's own runs ends the boot too (exit 21),
+  // whatever the spec declares.
+  const federationIdCheck = `
+const __federationRefusal = checkFederationDeploymentId(process.env);
+if (__federationRefusal !== undefined) {
+  console.error(__federationRefusal);
+  process.exit(21);
+}`;
+  const managedRunsImport = `import { checkFederationDeploymentId, ${
     pathToolDeclared ? "checkTenantsRoot, " : ""
-  }createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";`;
+  }createManagedRuns, ${
+    ir.schedule !== undefined || ir.scheduleLanes !== undefined ? "reportForLog, " : ""
+  }resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";`;
   const fsImports = feedbackOn
     ? "appendFileSync, existsSync, mkdirSync, readFileSync"
     : "readFileSync";
@@ -1471,7 +1498,7 @@ import { runOneTurn } from "./agent.ts";
 ${proofResult.importLine}
 import { randomBytes } from "node:crypto";
 import { ${fsImports} } from "node:fs";
-${renderObservabilityEnv(ir)}const TENANTS_ROOT = process.env.CREWHAUS_TENANTS_ROOT ?? "/tmp/crewhaus-tenants";${tenantsRootWarning}${tenantsRootPlacement}
+${renderObservabilityEnv(ir)}const TENANTS_ROOT = process.env.CREWHAUS_TENANTS_ROOT ?? "/tmp/crewhaus-tenants";${tenantsRootWarning}${tenantsRootPlacement}${federationIdCheck}
 const PORT = Number(process.env.PORT ?? 3000);
 // Bind every interface unless told otherwise. gateway.listen defaults to
 // 127.0.0.1 — right for a library, wrong here: this is the daemon's only
