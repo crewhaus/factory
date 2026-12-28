@@ -118,4 +118,15 @@ describe("envNameSource", () => {
     });
     expect(harnessEnvFacts({ A: "p" }).envNameSource(dir, "A")).toBe("process");
   });
+
+  test("envNameFile names the chain file that assigns a name, whatever the process holds", () => {
+    const dir = harness(["A=1", "B=1"], ["A=2"]);
+    const local = { file: realpathSync(join(dir, ".env.local")) };
+    for (const processEnv of [{}, { A: "p" }, { A: "" }]) {
+      const facts = harnessEnvFacts(processEnv);
+      expect(facts.envNameFile(dir, "A")).toEqual(local);
+      expect(facts.envNameFile(dir, "B")).toEqual({ file: realpathSync(join(dir, ".env")) });
+    }
+    expect(harnessEnvFacts({ NOWHERE: "p" }).envNameFile(dir, "NOWHERE")).toBeUndefined();
+  });
 });

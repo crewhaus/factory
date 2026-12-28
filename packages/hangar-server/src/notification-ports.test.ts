@@ -3,7 +3,8 @@
  * and cleared with null; whatever else stands at its place is told apart from none being
  * kept, and is neither read nor written through. What a person may send: Home's webhook only
  * when they manage Home's settings, one test a minute on each sink, and mail to an address
- * only after they enter the code mailed to it.
+ * only after they enter the code mailed to it. A write with a wrong code keeps its counted
+ * try and nothing else.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
@@ -21,6 +22,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { EMAIL_CODE_TRIES } from "@crewhaus/attention/notifications";
 import {
   EMAIL_UNCONFIRMED,
   SECRET_MAX_BYTES,
@@ -395,5 +397,67 @@ describe("what a person may send", () => {
       true,
     );
     expect(svc.sinkRows(viewer).find((r) => r.sink === "email")?.available).toBe(false);
+  });
+
+  test("a write with a wrong code keeps the counted try and nothing else; a right code keeps it whole", async () => {
+    const { svc, mails, root } = service();
+    const viewer = { member: VIEWER, owner: false, manages: false };
+    const address = ["vic", "example.test"].join("@");
+    const file = join(root, "notifications", "members", `${VIEWER}.json`);
+    const stored = (): Record<string, unknown> & { emailCheck: { tries: number } } =>
+      JSON.parse(readFileSync(file, "utf8"));
+    expect(svc.writeMine(viewer, { mutedGroups: ["ops"], sinks: { email: address } }).ok).toBe(
+      true,
+    );
+    expect(await svc.sendTest(viewer, "email")).toMatchObject({ state: "sent" });
+    const code = /\b(\d{6})\b/.exec(mails[0]?.label ?? "")?.[1] ?? "";
+    const wrong = code === "000000" ? "000001" : "000000";
+    const others = {
+      mutedGroups: ["everything"],
+      harnesses: { hrn_00000000000000a1: "off" },
+      letUrgentThrough: true,
+      digest: { at: "09:00", timezone: "UTC" },
+      sinks: { slack: true },
+    };
+
+    // Every wrong code counts, whatever was sent beside it, and only the count changes.
+    const before = stored();
+    expect(before.emailCheck.tries).toBe(0);
+    for (let tries = 1; tries <= EMAIL_CODE_TRIES; tries++) {
+      expect(svc.writeMine(viewer, { ...others, emailCode: wrong })).toMatchObject({
+        ok: false,
+        status: 400,
+      });
+      expect(stored()).toEqual({ ...before, emailCheck: { ...before.emailCheck, tries } });
+    }
+    // The tries are used up: the right code is refused now, and changes nothing either.
+    const spent = stored();
+    expect(svc.writeMine(viewer, { ...others, emailCode: code })).toMatchObject({
+      ok: false,
+      status: 400,
+    });
+    expect(stored()).toEqual(spent);
+    // A code for an address the same write changes is no try at the one that was mailed.
+    expect(
+      svc.writeMine(viewer, {
+        sinks: { email: ["bo", "example.test"].join("@") },
+        emailCode: wrong,
+      }),
+    ).toMatchObject({ ok: false, status: 400 });
+    expect(stored()).toEqual(spent);
+  });
+
+  test("a right code keeps every other field sent with it", async () => {
+    const { svc, mails } = service();
+    const viewer = { member: VIEWER, owner: false, manages: false };
+    const address = ["vic", "example.test"].join("@");
+    expect(svc.writeMine(viewer, { sinks: { email: address } }).ok).toBe(true);
+    await svc.sendTest(viewer, "email");
+    const code = /\b(\d{6})\b/.exec(mails[0]?.label ?? "")?.[1] ?? "";
+    expect(svc.writeMine(viewer, { mutedGroups: ["ops"], emailCode: code }).ok).toBe(true);
+    expect(mineOf(svc.recordOf(viewer))).toMatchObject({
+      mutedGroups: ["ops"],
+      emailConfirmed: true,
+    });
   });
 });

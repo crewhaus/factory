@@ -111,6 +111,7 @@ export {
   positionsAtEnd,
   resume,
   snapshotAt,
+  sourcesBehind,
 } from "./cursor";
 export {
   CHANNEL_CONVERSATION_LABEL,
