@@ -18,6 +18,19 @@ import { SPEC_SECURITY_PERMISSION } from "./spec-edit";
 export type BarsAccess = Pick<RequestAccess, "caller" | "authorize">;
 
 /**
+ * Whether a person is asking: never a service credential or a scoped token. Outside a
+ * request (`access` undefined): no.
+ *
+ * First consumers: {@link mayMoveBars}, and the pin routes, where a baseline an agent's
+ * tool cleared is replaced only by a person.
+ */
+export function isPerson(access: Pick<BarsAccess, "caller"> | undefined): boolean {
+  if (access === undefined) return false;
+  const { via } = access.caller;
+  return via !== "service" && via !== "scoped";
+}
+
+/**
  * Whether this caller may make the owner's moves on `harness`'s bars: a person, never a
  * service credential or a scoped token, who holds the security edit permission there.
  * Outside a request (`access` undefined): never.
@@ -26,9 +39,7 @@ export type BarsAccess = Pick<RequestAccess, "caller" | "authorize">;
  * operations, the older editor's pin and graders routes.
  */
 export function mayMoveBars(access: BarsAccess | undefined, harness: string): boolean {
-  if (access === undefined) return false;
-  const via = access.caller.via;
-  if (via === "service" || via === "scoped") return false;
+  if (access === undefined || !isPerson(access)) return false;
   return access.authorize(SPEC_SECURITY_PERMISSION, { harness }).allow;
 }
 

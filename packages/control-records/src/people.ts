@@ -246,18 +246,28 @@ export function readTouchedSessions(
   return { sessions: [...sessions].sort(), runs: [...runs].sort(), unread, truncated };
 }
 
+/** A sub-agent as the log that started it names it: its conversation, and the run it had. */
+export type StartedSubAgent = { readonly session: string; readonly run?: string };
+
 /**
  * The conversations the sub-agents of `from` ran in, and theirs, depth-bounded: each log's
- * `sub_agent_start` lines, by validated id only. A log is read inside the session root with
- * no link followed; one that is absent has started none.
+ * `sub_agent_start` lines, by validated id only, with the run each names in `started`. A
+ * log is read inside the session root with no link followed; one that is absent has
+ * started none.
  */
 function childSessionsOf(
   sessionRoot: string,
   from: readonly string[],
-): { readonly found: readonly string[]; readonly unread: number; readonly truncated: boolean } {
-  if (!existsSync(sessionRoot)) return { found: [], unread: 0, truncated: false };
+): {
+  readonly found: readonly string[];
+  readonly started: readonly StartedSubAgent[];
+  readonly unread: number;
+  readonly truncated: boolean;
+} {
+  if (!existsSync(sessionRoot)) return { found: [], started: [], unread: 0, truncated: false };
   const seen = new Set(from);
   const found: string[] = [];
+  const started: StartedSubAgent[] = [];
   let unread = 0;
   let truncated = false;
   let read = 0;
@@ -267,23 +277,24 @@ function childSessionsOf(
     for (const id of level) {
       if (read >= TOUCHED_LOGS) {
         truncated = true;
-        return { found, unread, truncated };
+        return { found, started, unread, truncated };
       }
       read += 1;
       const scanned = subAgentsIn(sessionRoot, `${id}.jsonl`);
       unread += scanned.unread;
       truncated ||= scanned.truncated;
       for (const child of scanned.children) {
-        if (seen.has(child)) continue;
-        seen.add(child);
-        found.push(child);
-        next.push(child);
+        if (seen.has(child.session)) continue;
+        seen.add(child.session);
+        found.push(child.session);
+        started.push(child);
+        next.push(child.session);
       }
     }
     level = next;
   }
   if (level.length > 0) truncated = true;
-  return { found, unread, truncated };
+  return { found, started, unread, truncated };
 }
 
 /**
@@ -356,17 +367,24 @@ function projectedSessions(
   return { found, unread, truncated };
 }
 
-/** The child conversations one log's `sub_agent_start` lines name. Reads only. */
+/** The sub-agents one log's `sub_agent_start` lines name. Reads only. */
 function subAgentsIn(
   sessionRoot: string,
   rel: string,
-): { readonly children: readonly string[]; readonly unread: number; readonly truncated: boolean } {
-  const children: string[] = [];
+): {
+  readonly children: readonly StartedSubAgent[];
+  readonly unread: number;
+  readonly truncated: boolean;
+} {
+  const children: StartedSubAgent[] = [];
   const scanned = scanLog(sessionRoot, rel, "sub_agent_start", (event) => {
     if (event.kind !== "sub_agent_start") return;
-    const child = (event.payload as { childSessionId?: unknown } | null | undefined)
-      ?.childSessionId;
-    if (typeof child === "string" && SESSION_ID_RE.test(child)) children.push(child);
+    const { childSessionId: session, childRunId: run } = (event.payload ?? {}) as {
+      readonly childSessionId?: unknown;
+      readonly childRunId?: unknown;
+    };
+    if (typeof session !== "string" || !SESSION_ID_RE.test(session)) return;
+    children.push({ session, ...(isRunId(run) ? { run } : {}) });
   });
   return { children, unread: scanned.unread, truncated: scanned.truncated };
 }
@@ -468,21 +486,33 @@ export type TouchedRowInput = {
 export async function appendTouchedRow(harnessDir: string, row: TouchedRowInput): Promise<boolean> {
   if (!SESSION_ID_RE.test(row.session) || !isId("pgr", row.grant)) return false;
   if (row.run !== undefined && !isRunId(row.run)) return false;
+  return appendTouchedLines(harnessDir, () => [
+    {
+      v: 1,
+      at: row.at,
+      session: row.session,
+      ...(row.run !== undefined ? { run: row.run } : {}),
+      grant: row.grant,
+      rev: row.rev,
+      slot: row.slot,
+      purpose: row.purpose,
+      domains: [...row.domains],
+      claims: row.claims,
+      ...(row.subjectRef !== undefined ? { subjectRef: row.subjectRef } : {}),
+      ...(row.tenant !== undefined ? { tenant: row.tenant } : {}),
+    },
+  ]);
+}
+
+/**
+ * Append the rows `linesFor` answers to `touched.jsonl`, in one append under the control
+ * lock, which is held while they are worked out. No row left to write is written: true.
+ */
+async function appendTouchedLines(
+  harnessDir: string,
+  linesFor: () => readonly Readonly<Record<string, unknown>>[],
+): Promise<boolean> {
   const paths = controlPaths(harnessDir);
-  const line = `${JSON.stringify({
-    v: 1,
-    at: row.at,
-    session: row.session,
-    ...(row.run !== undefined ? { run: row.run } : {}),
-    grant: row.grant,
-    rev: row.rev,
-    slot: row.slot,
-    purpose: row.purpose,
-    domains: [...row.domains],
-    claims: row.claims,
-    ...(row.subjectRef !== undefined ? { subjectRef: row.subjectRef } : {}),
-    ...(row.tenant !== undefined ? { tenant: row.tenant } : {}),
-  })}\n`;
   try {
     const people = ensureDirContained(harnessDir, dirname(paths.peopleTouchedFile), {
       mode: 0o700,
@@ -491,10 +521,181 @@ export async function appendTouchedRow(harnessDir: string, row: TouchedRowInput)
     const control = ensureDirContained(harnessDir, dirname(paths.lockFile), { mode: 0o700 });
     if (!control.ok) return false;
     return await withControlLock(join(control.real, basename(paths.lockFile)), async () => {
-      const done = appendRecord(harnessDir, paths.peopleTouchedFile, line);
-      return done.ok;
+      const text = linesFor()
+        .map((line) => `${JSON.stringify(line)}\n`)
+        .join("");
+      if (text === "") return true;
+      return appendRecord(harnessDir, paths.peopleTouchedFile, text).ok;
     });
   } catch {
     return false;
   }
+}
+
+/**
+ * One use of a profile by a conversation, as the harness's own records name it: ids and
+ * closed values, never a note or a person. A use with no `grant` is one whose record does
+ * not say which grant it was under.
+ *
+ * First consumer: the runtime's people guard, which holds a conversation to the grants it
+ * used.
+ */
+export type PeopleUse = {
+  readonly grant?: string;
+  readonly rev?: number;
+  readonly slot?: string;
+  readonly purpose?: string;
+  readonly domains?: readonly string[];
+};
+
+/** What {@link readTouchedConversation} answers. */
+export type TouchedConversation = {
+  /** Whether it used a profile, or the records could not say. */
+  readonly touched: boolean;
+  /** Whether a row or a line could not be read, so it may have used more than `uses` says. */
+  readonly undetermined: boolean;
+  /** The grants it used, the newest record of each. */
+  readonly uses: readonly PeopleUse[];
+  /**
+   * The ids of every note its own log names as sent, by grant. A grant of `uses` that is
+   * missing here is one whose notes can't be told: no line names it, or one that does
+   * doesn't say which notes.
+   */
+  readonly notes: ReadonlyMap<string, ReadonlySet<string>>;
+};
+
+/** The parts of a record of a use that have the shape they should. */
+function useOf(record: Readonly<Record<string, unknown>>): PeopleUse {
+  const { grant, rev, slot, purpose, domains } = record;
+  return {
+    ...(isId("pgr", grant) ? { grant: grant as string } : {}),
+    ...(typeof rev === "number" ? { rev } : {}),
+    ...(typeof slot === "string" ? { slot } : {}),
+    ...(typeof purpose === "string" ? { purpose } : {}),
+    ...(Array.isArray(domains) && domains.every((d) => typeof d === "string") ? { domains } : {}),
+  };
+}
+
+/**
+ * Whether one conversation of this harness used a person's profile, under which grants, and
+ * which notes it was sent: by the rows of `touched.jsonl` that name it, and by the `people_projected` lines of its
+ * own log. A harness that holds no people records has used no profile, and nothing of it is
+ * opened. What could not be read counts as touched, with `undetermined` set. Never throws
+ * and never writes. `sessionRoot` is {@link readTouchedSessions}'s.
+ *
+ * First consumer: the runtime's people guard, before a resumed conversation's first model
+ * call.
+ */
+export function readTouchedConversation(
+  root: string,
+  session: string,
+  options: { readonly sessionRoot?: string } = {},
+): TouchedConversation {
+  const notes = new Map<string, Set<string>>();
+  const none: TouchedConversation = { touched: false, undetermined: false, uses: [], notes };
+  if (!SESSION_ID_RE.test(session)) return none;
+  try {
+    const sessionRoot = options.sessionRoot ?? join(root, ".crewhaus", "sessions");
+    if (!holdsPeopleRecords(root, { sessionRoot })) return none;
+    const uses = new Map<string | undefined, PeopleUse>();
+    const found = readTouchedRows(root, "harness");
+    for (const row of found.rows) {
+      if (row.session === session) uses.set(row.grant, useOf(row));
+    }
+    const untold = new Set<string>();
+    const logged = scanLog(sessionRoot, `${session}.jsonl`, "people_projected", (event) => {
+      if (event.kind !== "people_projected") return;
+      const payload = (event.payload ?? {}) as Readonly<Record<string, unknown>>;
+      const use = useOf(payload);
+      if (!uses.has(use.grant)) uses.set(use.grant, use);
+      if (use.grant === undefined) return;
+      const refs = payload["claimRefs"];
+      if (!Array.isArray(refs) || !refs.every((ref) => typeof ref === "string")) {
+        untold.add(use.grant);
+        return;
+      }
+      const sent = notes.get(use.grant) ?? new Set<string>();
+      for (const ref of refs) sent.add(ref);
+      notes.set(use.grant, sent);
+    });
+    for (const grant of untold) notes.delete(grant);
+    const undetermined =
+      touchedUndetermined(found) ||
+      touchedUndetermined({ unread: logged.unread, truncated: logged.truncated });
+    return {
+      touched: uses.size > 0 || undetermined,
+      undetermined,
+      uses: [...uses.values()],
+      notes,
+    };
+  } catch {
+    return { touched: true, undetermined: true, uses: [], notes: new Map() };
+  }
+}
+
+/**
+ * Every sub-agent `session` started, and every one those started, as their logs name them.
+ * `unread` and `truncated` as in {@link readTouchedSessions}: more may have been started
+ * than `started` says. A sub-agent that ran on another host is not one of them. Reads only.
+ *
+ * First consumer: the runtime's people guard, at a conversation's first use of a profile.
+ */
+export function subAgentsStartedBy(
+  sessionRoot: string,
+  session: string,
+): {
+  readonly started: readonly StartedSubAgent[];
+  readonly unread: number;
+  readonly truncated: boolean;
+} {
+  const { started, unread, truncated } = childSessionsOf(sessionRoot, [session]);
+  return { started, unread, truncated };
+}
+
+/**
+ * Append one row to `touched.jsonl` for each of `children` under each of `uses`: the
+ * sub-agents of a conversation that used a profile are part of it. All of them in one
+ * append, as {@link appendTouchedRow} writes one. With no use known, one row a child that
+ * names no grant. A child the file already names under that grant gets no second row, so a
+ * conversation resumed for each message writes its earlier sub-agents once. Answers whether
+ * every row is there.
+ *
+ * First consumer: the runtime's people guard, before a sub-agent's first write and at a
+ * conversation's first use of a grant.
+ */
+export async function appendTouchedChildren(
+  harnessDir: string,
+  uses: readonly PeopleUse[],
+  children: readonly StartedSubAgent[],
+): Promise<boolean> {
+  if (children.length === 0) return true;
+  for (const child of children) {
+    if (!SESSION_ID_RE.test(child.session)) return false;
+    if (child.run !== undefined && !isRunId(child.run)) return false;
+  }
+  if (uses.some((use) => use.grant !== undefined && !isId("pgr", use.grant))) return false;
+  const under: readonly PeopleUse[] = uses.length > 0 ? uses : [{}];
+  const keyOf = (row: { session: string; run?: string; grant?: string }): string =>
+    `${row.session} ${row.run ?? ""} ${row.grant ?? ""}`;
+  return appendTouchedLines(harnessDir, () => {
+    const named = new Set(readTouchedRows(harnessDir, "harness").rows.map(keyOf));
+    const at = new Date().toISOString();
+    return under.flatMap((use) =>
+      children
+        .map((child) => ({
+          v: 1,
+          at,
+          session: child.session,
+          ...(child.run !== undefined ? { run: child.run } : {}),
+          ...useOf(use),
+          claims: 0,
+        }))
+        .filter((row) => {
+          const key = keyOf(row);
+          if (named.has(key)) return false;
+          named.add(key);
+          return true;
+        }),
+    );
+  });
 }

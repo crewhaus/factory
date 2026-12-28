@@ -238,7 +238,13 @@ A cancel goes by the run's folded state: a queued run is cancelled once its clai
 holds it; a parked job run is cancelled with no daemon running, after what it waits on is
 withdrawn (`run-cancelled`, naming the run): the requests bound to it, to the top-level runs
 its job started under it (`childRunsOf`) and to the runs those continue. It and each of its
-parked runs end `cancelled`, so no id or session of theirs resumes. A parked managed run
+parked runs end `cancelled`, so no id or session of theirs resumes. A request that can't be
+withdrawn is named in the answer, and keeps neither the others nor the run from ending;
+cancelling the run again withdraws what is left. So does cancelling a run again that was
+running and has been stopped. When the harness keeps its sessions outside
+its folder, the run is cancelled and the answer has a `decisions` effect `unknown`: the
+requests could not be looked at. While the run ledger can take no line, or the approvals
+can't be opened, read or locked, the cancel fails and nothing changes. A parked managed run
 keeps its requests with its tenant, and is not cancelled here. A resume starts a parked job
 run the API started again under the same run once what it waited on is decided; the job's
 loops continue the run that parked, so the decided grant is spent once. The CLI twins are

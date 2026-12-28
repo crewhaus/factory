@@ -420,6 +420,92 @@ describe("the notification poll — HM-183", () => {
     expect(calls).toBe(1);
   });
 
+  /** A poll whose reads the test answers one by one, in any order. */
+  function heldPoll() {
+    const reads: Array<{ answer(payload: unknown): Promise<void>; fail(): Promise<void> }> = [];
+    const poll = createNotificationPoll({
+      load: () =>
+        new Promise((resolve, reject) => {
+          reads.push({
+            answer: async (payload) => {
+              resolve(payload);
+              await flush();
+            },
+            fail: async () => {
+              reject(new Error("Home did not answer"));
+              await flush();
+            },
+          });
+        }),
+      schedule: () => 0,
+      cancel: () => {},
+      storage: null,
+    });
+    const badge = () => (poll.snapshot() as { badge: number } | null)?.badge ?? null;
+    return { poll, reads, badge };
+  }
+
+  test("the answer of a read that started before an accepted payload never replaces it", async () => {
+    const { poll, reads, badge } = heldPoll();
+    const seen: unknown[] = [];
+    poll.subscribe((payload: { badge: number }) => seen.push(payload.badge));
+    const before = poll.refresh();
+    await flush();
+    poll.accept({ badge: 0, delivered: [] });
+    // A view that asks now gets what was accepted, not the read from before it.
+    expect(await poll.current()).toEqual({ badge: 0, delivered: [] });
+    expect(reads).toHaveLength(1);
+    await reads[0]?.answer({ badge: 7, delivered: [] });
+    expect(await before).toEqual({ badge: 0, delivered: [] });
+    expect([badge(), seen]).toEqual([0, [0]]);
+    // The next read counts again.
+    const next = poll.refresh();
+    await flush();
+    await reads[1]?.answer({ badge: 2, delivered: [] });
+    expect(await next).toEqual({ badge: 2, delivered: [] });
+    expect(badge()).toBe(2);
+  });
+
+  test("a refresh after an accepted payload starts a read of its own, which later ones share", async () => {
+    for (const order of [
+      ["old", "new"],
+      ["new", "old"],
+    ]) {
+      const { poll, reads, badge } = heldPoll();
+      void poll.refresh();
+      await flush();
+      poll.accept({ badge: 0, delivered: [] });
+      const after = poll.refresh();
+      await flush();
+      expect(reads).toHaveLength(2);
+      for (const which of order) {
+        if (which === "old") await reads[0]?.answer({ badge: 7, delivered: [] });
+        else {
+          // While the newer read is on its way it is shared, whether or not the old one ended.
+          expect(poll.refresh()).toBe(after);
+          await reads[1]?.answer({ badge: 1, delivered: [] });
+        }
+      }
+      expect([order, reads.length, badge()]).toEqual([order, 2, 1]);
+      expect(await after).toEqual({ badge: 1, delivered: [] });
+    }
+  });
+
+  test("a read that fails after an accepted payload leaves that payload standing", async () => {
+    const { poll, reads, badge } = heldPoll();
+    poll.accept({ badge: 0, delivered: [] });
+    const after = poll.refresh();
+    await flush();
+    await reads[0]?.fail();
+    expect([await after, badge()]).toEqual([null, 0]);
+    // Something that is no payload is not one: a read on its way still counts.
+    const next = poll.refresh();
+    await flush();
+    poll.accept(null);
+    await reads[1]?.answer({ badge: 3, delivered: [] });
+    expect([(await next)?.badge, badge()]).toEqual([3, 3]);
+  });
+
   test("each delivery is announced once, however often the state is read", async () => {
     const shown: string[] = [];
     const parked = { label: "polymarket: 1 approval parked", at: "2026-11-13T00:00:10.000Z" };

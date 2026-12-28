@@ -11,19 +11,20 @@
  *
  * The unit runs `<program> hangar serve --resident`, where the program is the chvm shim
  * (`${CHVM_DIR:-~/.chvm}/shims/crewhaus`) when it is there, else the `crewhaus` your PATH
- * finds, so switching versions never leaves the unit pointing at an old binary. Its output
- * goes to `<hangarRoot>/service/resident.log`. Install shows exactly the file it writes
- * and the commands it runs, then asks (`--yes` for scripts; with no terminal and no
- * `--yes` it writes nothing). It refuses, before building any file, a PATH,
- * `CREWHAUS_HANGAR_ROOT`, `CHVM_DIR`, program path or Home directory holding a control
- * character (a line break, a tab, …), a program path that is not absolute, and on Linux
- * a program path holding `$`; the log paths after systemd's `append:` are written as they
- * are. It also refuses, before showing anything, a `service/` directory or
- * `service/resident.log` that is a link or not what it should be, and creates
- * `service/` owner-only inside Home's directory. A unit file it did not write
- * (no marker line) is never overwritten or removed. Uninstall stops the unit, removes only
- * the file it wrote and leaves every other file. Both are recorded as a receipt in Home's
- * ledger.
+ * finds, so switching versions never leaves the unit pointing at an old binary. The unit
+ * names no log file (its output is `/dev/null`): Home opens
+ * `<hangarRoot>/service/resident.log` itself and checks it before it writes there
+ * (`resident-log.ts`). It starts in `/`, so no folder's `.env` has a say in it. Install
+ * shows exactly the file it writes and the commands it runs, then asks (`--yes` for
+ * scripts; with no terminal and no `--yes` it writes nothing). It refuses, before building
+ * any file, a PATH, `CREWHAUS_HANGAR_ROOT`, `CHVM_DIR`, program path or Home directory
+ * holding a control character (a line break, a tab, …), a program path that is not
+ * absolute, and on Linux a program path holding `$`. It also refuses, before showing
+ * anything, a `service/` directory or `service/resident.log` that is a link or not what it
+ * should be, and creates `service/` owner-only inside Home's directory. A unit file it did
+ * not write (no marker line) is never overwritten or removed. Uninstall stops the unit,
+ * removes only the file it wrote and leaves every other file. Both are recorded as a
+ * receipt in Home's ledger.
  *
  * Side-effect free on import: the platform, home directory, user, environment, PATH
  * lookup, command runner, output and confirmation are all injected, and every command
@@ -68,7 +69,7 @@ export type ServiceDeps = {
   /** The OS user, for the linger hint. */
   readonly username: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  /** Home's directory: the log lands under it. */
+  /** Home's directory: Home opens its log under it. */
   readonly hangarRoot: string;
   /** The `crewhaus` the PATH resolves, as found (not resolved through links). */
   readonly which: (name: string) => string | undefined;
@@ -149,6 +150,9 @@ function unitEnv(env: Readonly<Record<string, string | undefined>>): Array<[stri
   return out;
 }
 
+/** Where the service starts: a folder of nobody's, so no folder's `.env` has a say in it. */
+const SERVICE_WORKDIR = "/";
+
 const xml = (text: string): string =>
   text
     .replaceAll("&", "&amp;")
@@ -156,12 +160,8 @@ const xml = (text: string): string =>
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 
-/** The launchd property list, every value escaped. */
-export function plistContent(
-  program: string,
-  logPath: string,
-  env: Array<[string, string]>,
-): string {
+/** The launchd property list, every value escaped. Home opens its own log, so none is named. */
+export function plistContent(program: string, env: Array<[string, string]>): string {
   const args = [program, "hangar", "serve", "--resident"]
     .map((arg) => `    <string>${xml(arg)}</string>`)
     .join("\n");
@@ -187,10 +187,12 @@ export function plistContent(
     "    <key>SuccessfulExit</key>",
     "    <false/>",
     "  </dict>",
+    "  <key>WorkingDirectory</key>",
+    `  <string>${SERVICE_WORKDIR}</string>`,
     "  <key>StandardOutPath</key>",
-    `  <string>${xml(logPath)}</string>`,
+    "  <string>/dev/null</string>",
     "  <key>StandardErrorPath</key>",
-    `  <string>${xml(logPath)}</string>`,
+    "  <string>/dev/null</string>",
     "  <key>EnvironmentVariables</key>",
     "  <dict>",
     vars,
@@ -206,14 +208,10 @@ const quoted = (text: string): string =>
   `"${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%")}"`;
 
 /**
- * The systemd user unit: the program and every `Environment=` value quoted, and the log
- * path after `append:` written as it is.
+ * The systemd user unit: the program and every `Environment=` value quoted. Home opens its
+ * own log, so none is named.
  */
-export function systemdContent(
-  program: string,
-  logPath: string,
-  env: Array<[string, string]>,
-): string {
+export function systemdContent(program: string, env: Array<[string, string]>): string {
   return [
     UNIT_MARKER,
     "[Unit]",
@@ -221,13 +219,12 @@ export function systemdContent(
     "",
     "[Service]",
     `ExecStart=${quoted(program)} hangar serve --resident`,
+    `WorkingDirectory=${SERVICE_WORKDIR}`,
     "Restart=on-failure",
     "RestartSec=10",
     ...env.map(([name, value]) => `Environment=${quoted(`${name}=${value}`)}`),
-    // systemd.exec `append:path` takes the path as written: it is not unquoted, so it is
-    // never quoted here.
-    `StandardOutput=append:${logPath.replaceAll("%", "%%")}`,
-    `StandardError=append:${logPath.replaceAll("%", "%%")}`,
+    "StandardOutput=null",
+    "StandardError=null",
     "",
     "[Install]",
     "WantedBy=default.target",
@@ -281,8 +278,8 @@ export function serviceValueRefusal(
       );
     }
   }
-  // The service starts with no working directory of its own and reads its first word as
-  // the program, so only an absolute path names one program and never an option.
+  // The service starts in no folder of the user's and reads its first word as the program,
+  // so only an absolute path names one program and never an option.
   if (!isAbsolute(program)) {
     return refuse(
       `The program path ${JSON.stringify(program)} is not absolute, so the service could not tell which program to run. Install crewhaus with chvm (\`npm i -g @crewhaus/chvm\`, then \`chvm install\`), then run this again.`,
@@ -328,14 +325,13 @@ export function planInstall(
   }
   const refused = serviceValueRefusal(deps.platform, found.program, deps.hangarRoot, deps.env);
   if (refused !== undefined) return { ok: false, result: refused };
-  const logPath = join(deps.hangarRoot, "service", "resident.log");
   const env = unitEnv(deps.env);
   if (deps.platform === "darwin") {
     return {
       ok: true,
       plan: {
         unitPath,
-        content: plistContent(found.program, logPath, env),
+        content: plistContent(found.program, env),
         program: found.program,
         programFrom: found.from,
         commands: [["launchctl", "bootstrap", `gui/${deps.uid}`, unitPath]],
@@ -347,7 +343,7 @@ export function planInstall(
     ok: true,
     plan: {
       unitPath,
-      content: systemdContent(found.program, logPath, env),
+      content: systemdContent(found.program, env),
       program: found.program,
       programFrom: found.from,
       commands: [
@@ -397,18 +393,13 @@ async function askFirst(
 const commandLine = (argv: readonly string[]): string => argv.join(" ");
 
 /**
- * Why the service's log directory cannot be used as it is, or `undefined`: `service/`
- * under Home's directory must be a real directory (or absent), and `resident.log` in it a
- * regular file with no other name (or absent), both owned by this user, so the unit's
- * output never lands anywhere else.
+ * Why the service's log cannot be used as it is, or `undefined`: `service/` under Home's
+ * directory must be a real directory (or absent), and `resident.log` in it a regular file
+ * with no other name (or absent), both owned by this user. A sentence with no full stop.
  */
-export function serviceLogRefusal(hangarRoot: string): ServiceResult | undefined {
+export function serviceLogProblem(hangarRoot: string): string | undefined {
   const dir = join(hangarRoot, "service");
   const log = join(dir, "resident.log");
-  const refuse = (line: string): ServiceResult => ({
-    lines: [line],
-    exitCode: EXIT_FOR_ERROR.invalid,
-  });
   for (const [path, want] of [
     [dir, "a directory"],
     [log, "a regular file"],
@@ -421,23 +412,28 @@ export function serviceLogRefusal(hangarRoot: string): ServiceResult | undefined
     }
     const fits = want === "a directory" ? st.isDirectory() : st.isFile();
     if (!fits) {
-      return refuse(
-        `${path} is ${st.isSymbolicLink() ? "a link" : `not ${want}`}, so the service's output cannot go there. Move it aside, then run this again.`,
-      );
+      return `${path} is ${st.isSymbolicLink() ? "a link" : `not ${want}`}, so the service's output cannot go there`;
     }
     const uid = process.getuid?.();
     if (want === "a regular file" && st.nlink > 1) {
-      return refuse(
-        `${path} is linked to another file, so the service's output cannot go there. Move it aside, then run this again.`,
-      );
+      return `${path} is linked to another file, so the service's output cannot go there`;
     }
     if (uid !== undefined && st.uid !== uid) {
-      return refuse(
-        `${path} belongs to another user, so the service's output cannot go there. Move it aside, then run this again.`,
-      );
+      return `${path} belongs to another user, so the service's output cannot go there`;
     }
   }
   return undefined;
+}
+
+/** {@link serviceLogProblem} as install refuses it: before anything is written or run. */
+export function serviceLogRefusal(hangarRoot: string): ServiceResult | undefined {
+  const problem = serviceLogProblem(hangarRoot);
+  return problem === undefined
+    ? undefined
+    : {
+        lines: [`${problem}. Move it aside, then run this again.`],
+        exitCode: EXIT_FOR_ERROR.invalid,
+      };
 }
 
 /** `crewhaus hangar install [--yes]`. */

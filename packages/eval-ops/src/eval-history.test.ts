@@ -6,6 +6,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,6 +14,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,20 +22,28 @@ import { join } from "node:path";
 import {
   type BaselineEntry,
   type RunIndexEntry,
+  appendBaselineMove,
+  appendBaselineMoveOutcome,
+  appendRunIndex,
+  clearBaseline,
   getBaseline,
+  loadRun,
   pinFromIndexEntry,
   readBaselines,
   readRunIndex,
   resolveBaseline,
+  setBaseline,
 } from "@crewhaus/eval-report";
 import type { EvalRoutingMode, EvalRunSummary, SampleResult } from "@crewhaus/eval-runner";
 import {
+  type FinishEvalOptions,
   abstainedSampleIds,
   costGateReason,
   datasetFilterMatches,
   finishEvalRun,
   gateRuns,
   routedInstrumentMismatch,
+  unionPredecessor,
 } from "./eval-history";
 
 const TMP_ROOTS: string[] = [];
@@ -155,6 +165,11 @@ async function finish(
     maxCostUsd?: number;
     armId?: string;
     routing?: EvalRoutingMode;
+    rebaseline?: boolean;
+    ownerCheck?: FinishEvalOptions["ownerCheck"];
+    notAPerson?: string;
+    regradeBaseline?: FinishEvalOptions["regradeBaseline"];
+    onLine?: (line: string) => void;
   } = {},
 ) {
   return finishEvalRun({
@@ -166,7 +181,10 @@ async function finish(
     gateRequested: opts.gateRequested ?? false,
     promote: opts.promote ?? true,
     evalsDir: ctx.evalsDir,
-    write: ctx.write,
+    write: (line) => {
+      ctx.write(line);
+      opts.onLine?.(line);
+    },
     warn: ctx.warn,
     ...(opts.costUsd !== undefined ? { costUsd: opts.costUsd } : {}),
     ...(opts.agentCostUsd !== undefined ? { agentCostUsd: opts.agentCostUsd } : {}),
@@ -175,6 +193,12 @@ async function finish(
     ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}),
     ...(opts.armId !== undefined ? { armId: opts.armId } : {}),
     ...(opts.routing !== undefined ? { routing: opts.routing } : {}),
+    ...(opts.rebaseline === true
+      ? { rebaseline: { reason: "instrument-changed", cmd: "crewhaus eval --rebaseline" } as const }
+      : {}),
+    ...(opts.ownerCheck !== undefined ? { ownerCheck: opts.ownerCheck } : {}),
+    ...(opts.notAPerson !== undefined ? { notAPerson: opts.notAPerson } : {}),
+    ...(opts.regradeBaseline !== undefined ? { regradeBaseline: opts.regradeBaseline } : {}),
   });
 }
 
@@ -2615,5 +2639,595 @@ describe("finishEvalRun — re-anchoring over a protected criterion", () => {
         expect(ctx.lines.join("\n")).toContain("protected criterion dates is gone or unprotected");
       }
     }
+  });
+});
+
+describe("finishEvalRun — a lineage whose pin an agent's tool cleared", () => {
+  const A = "run_aaaa1111aaaa1111";
+  const B = "run_bbbb2222bbbb2222";
+  const samples = [makeSample("a", true, 1)];
+
+  const C = "run_cccc3333cccc3333";
+  const heldTo = (runId: string, because = "cleared by the tool") =>
+    `[eval] the baseline ${runId} is not pinned (${because}); this run is still held to it`;
+  const HELD = heldTo(A);
+  const LOST = "its pin is gone from baselines.json";
+  const pinsOf = (ctx: Ctx) => readFileSync(join(ctx.evalsDir, "baselines.json"), "utf8");
+  const tear = (ctx: Ctx) =>
+    appendFileSync(join(ctx.evalsDir, "baseline-moves.jsonl"), "{ not json\n");
+  const ARM = { armId: "fast", routing: "candidate:$fast" as EvalRoutingMode };
+
+  /** A legacy pin, and beside it the per-arm lineage {@link ARM} pinned to run A; its key. */
+  async function legacyThenArm(ctx: Ctx, rows: SampleResult[]): Promise<string> {
+    const config = { gradersHash: "g1" };
+    await finish(ctx, makeRun(ctx, "run_prim1111prim1111", rows, config));
+    await finish(ctx, makeRun(ctx, "run_seed1111seed1111", rows, config), ARM);
+    await finish(ctx, makeRun(ctx, A, rows, config), ARM);
+    const at = resolveBaseline(
+      { specName: "concierge", datasetName: "smoke", ...ARM },
+      ctx.evalsDir,
+    );
+    expect(at.entry?.runId).toBe(A);
+    return at.key;
+  }
+
+  /** What the tool records and does for a clear of `from` on `lineage`. */
+  function toolClear(
+    ctx: Ctx,
+    lineage: string,
+    from: string | null,
+    ts = "2026-07-02T00:00:00.000Z",
+  ): void {
+    const move = appendBaselineMove(ctx.evalsDir, {
+      v: 1,
+      ts,
+      lineage,
+      from,
+      to: null,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    clearBaseline(lineage, ctx.evalsDir);
+    appendBaselineMoveOutcome(ctx.evalsDir, { move: move.digest, landed: true, ts });
+  }
+
+  /** A lineage pinned to run A (graders `g1`), then cleared by the tool. */
+  async function cleared(): Promise<{ ctx: Ctx; pins: () => string }> {
+    const ctx = newCtx();
+    await finish(ctx, makeRun(ctx, A, samples, { gradersHash: "g1" }));
+    toolClear(ctx, "concierge::smoke", A);
+    ctx.lines.length = 0;
+    return { ctx, pins: () => readFileSync(join(ctx.evalsDir, "baselines.json"), "utf8") };
+  }
+
+  test("a run measured differently sets no baseline and says why, and --rebaseline pins it", async () => {
+    const { ctx, pins } = await cleared();
+    const before = pins();
+    const run = makeRun(ctx, B, samples, { gradersHash: "g2" });
+    expect(await finish(ctx, run)).toEqual({ gateFailed: false, notComparable: "instrument" });
+    expect(await finish(ctx, run, { gateRequested: true })).toMatchObject({
+      gateFailed: true,
+      notComparable: "instrument",
+    });
+    expect(pins()).toBe(before);
+    expect(ctx.lines).toContain(HELD);
+    expect(ctx.lines.join("\n")).toContain(`not comparable with baseline ${A}`);
+    expect(ctx.lines.join("\n")).not.toContain("baseline set");
+    expect(await finish(ctx, run, { rebaseline: true })).toMatchObject({ rebaselined: true });
+    expect(getBaseline("concierge", "smoke", ctx.evalsDir)).toMatchObject({
+      runId: B,
+      rebaselined: { from: A, reason: "instrument-changed" },
+    });
+  });
+
+  test("a run at least as good as the cleared one passes against it, and is pinned with no mark", async () => {
+    const { ctx } = await cleared();
+    const run = makeRun(ctx, B, samples, { gradersHash: "g1" });
+    expect(await finish(ctx, run, { gateRequested: true })).toEqual({ gateFailed: false });
+    const pin = getBaseline("concierge", "smoke", ctx.evalsDir);
+    expect(pin?.runId).toBe(B);
+    expect(pin?.rebaselined).toBeUndefined();
+    expect(ctx.lines.filter((line) => line === HELD)).toHaveLength(1);
+    expect(ctx.lines).toContain("[eval] gate: PASS");
+    // It passed, so it is what the lineage is held to when its pin goes with another
+    // writer's change of the file.
+    clearBaseline("concierge::smoke", ctx.evalsDir);
+    ctx.lines.length = 0;
+    const before = pinsOf(ctx);
+    const worse = makeRun(ctx, C, [makeSample("a", false, 0)], { gradersHash: "g1" });
+    expect(await finish(ctx, worse, { gateRequested: true })).toMatchObject({
+      gateFailed: true,
+      gateReason: expect.stringContaining("pass-rate"),
+    });
+    const other = makeRun(ctx, C, samples, { gradersHash: "g3" });
+    expect(await finish(ctx, other)).toMatchObject({ notComparable: "instrument" });
+    expect(ctx.lines).toContain(heldTo(B, LOST));
+    expect(pinsOf(ctx)).toBe(before);
+  });
+
+  test("clear, a set alike, then its pin goes with another writer's change: a worse run fails the gate", async () => {
+    const good = [makeSample("a", true, 1), makeSample("b", true, 1)];
+    const bad = [makeSample("a", false, 0), makeSample("b", false, 0)];
+    for (const arm of [undefined, ARM]) {
+      const ctx = newCtx();
+      const key = arm === undefined ? "concierge::smoke" : await legacyThenArm(ctx, good);
+      if (arm === undefined) await finish(ctx, makeRun(ctx, A, good, { gradersHash: "g1" }));
+      await finish(ctx, makeRun(ctx, B, good, { gradersHash: "g1" }), { ...arm, promote: false });
+      toolClear(ctx, key, A);
+      const ts = "2026-07-03T00:00:00.000Z";
+      const set = appendBaselineMove(ctx.evalsDir, {
+        v: 1,
+        ts,
+        lineage: key,
+        from: null,
+        to: B,
+        reason: "manual",
+        cmd: "EvalBaselinePin",
+      });
+      if (!set.ok) throw new Error(set.reason);
+      appendBaselineMoveOutcome(ctx.evalsDir, { move: set.digest, landed: true, ts });
+      // The set's pin is not in the file: a write for another lineage took it along.
+      const before = pinsOf(ctx);
+      ctx.lines.length = 0;
+      const failed = await finish(ctx, makeRun(ctx, C, bad, { gradersHash: "g1" }), {
+        ...arm,
+        gateRequested: true,
+      });
+      expect([arm?.armId, failed.gateFailed]).toEqual([arm?.armId, true]);
+      expect(ctx.lines).toContain(heldTo(B, LOST));
+      expect(pinsOf(ctx)).toBe(before);
+    }
+  });
+
+  test("a run that passes with an instrument field recorded on one side only is pinned, as over a live pin", async () => {
+    const { ctx } = await cleared();
+    const run = makeRun(ctx, B, samples, { gradersHash: "g1", pluginsDigest: "p1" });
+    expect(await finish(ctx, run, { gateRequested: true })).toEqual({ gateFailed: false });
+    expect(ctx.lines).toContain(`[eval] baseline set: ${B} (promoted)`);
+    expect(getBaseline("concierge", "smoke", ctx.evalsDir)?.runId).toBe(B);
+  });
+
+  test("a pin a person makes while a run is judged stays, whatever this run would do", async () => {
+    const person = "run_eeee5555eeee5555";
+    /** Run A's answers, graded again as run B's graders do. */
+    const regradeBaseline = async (pinned: BaselineEntry) => {
+      const outDir = `${pinned.outDir}-again`;
+      persistRun(makeSummary("run_again", samples, outDir, 100, { gradersHash: "g2" }));
+      return loadRun(outDir);
+    };
+    for (const [at, gradersHash, opts] of [
+      ["[eval] gate: PASS", "g1", {}],
+      ["[eval] --rebaseline: re-anchoring", "g1", { rebaseline: true }],
+      ["[eval] gate: PASS (against the regraded", "g2", { regradeBaseline }],
+    ] as const) {
+      for (const live of [true, false]) {
+        const ctx = newCtx();
+        await finish(ctx, makeRun(ctx, A, samples, { gradersHash: "g1" }));
+        const seen = getBaseline("concierge", "smoke", ctx.evalsDir) as BaselineEntry;
+        if (!live) toolClear(ctx, "concierge::smoke", A);
+        await finish(ctx, makeRun(ctx, B, samples, { gradersHash }), {
+          ...opts,
+          onLine: (line) => {
+            if (line.startsWith(at)) setBaseline({ ...seen, runId: person }, ctx.evalsDir);
+          },
+        });
+        expect([at, live, getBaseline("concierge", "smoke", ctx.evalsDir)?.runId]).toEqual([
+          at,
+          live,
+          person,
+        ]);
+        expect(ctx.lines.join("\n")).toContain("another pin is there now, or none");
+      }
+    }
+  });
+
+  test("a first run is held to what the tool cleared by the time it is pinned", async () => {
+    const ctx = newCtx();
+    const replayed = { toolRecording: { mode: "replay", dir: "cassettes" } } as Partial<
+      EvalRunSummary["config"]
+    >;
+    const run = makeRun(ctx, B, samples, { gradersHash: "g2", ...replayed });
+    // The warning about a replayed run is the last thing said before its pin is written.
+    const warn = (line: string) => {
+      ctx.warn(line);
+      const row = JSON.parse(readFileSync(join(ctx.evalsDir, "index.jsonl"), "utf8"));
+      appendRunIndex({ ...row, runId: A, gradersHash: "g1" }, ctx.evalsDir);
+      toolClear(ctx, "concierge::smoke", A);
+    };
+    await finish({ ...ctx, warn }, run);
+    expect(ctx.warnings).toHaveLength(1);
+    expect(ctx.lines.join("\n")).toContain(
+      "baseline not set (first run for concierge/smoke): cleared",
+    );
+    expect(getBaseline("concierge", "smoke", ctx.evalsDir)).toBeUndefined();
+  });
+
+  test("a line that cannot be read holds back no lineage that never had a run before", async () => {
+    const { ctx } = await cleared();
+    await finish(ctx, makeRun(ctx, B, samples, { gradersHash: "g1" }));
+    tear(ctx);
+    for (const datasetName of ["other", "smoke+regressions@v1", "smoke+regressions@v2"]) {
+      const run = makeRun(ctx, `run_${datasetName.replace(/\W/g, "_")}`, samples, {
+        gradersHash: "g1",
+        datasetName,
+      });
+      const result = await finish(ctx, run, { gateRequested: true });
+      expect([datasetName, result]).toEqual([datasetName, { gateFailed: false }]);
+      expect(getBaseline("concierge", datasetName, ctx.evalsDir)?.runId).toBe(run.runId);
+    }
+  });
+
+  test("a run that does worse than the cleared one, or lost a case, is not pinned, and fails a requested gate", async () => {
+    const both = [makeSample("a", true, 1), makeSample("b", true, 1)];
+    for (const [name, rows, datasetHash, answer, reason] of [
+      ["worse", [makeSample("a", true, 1), makeSample("b", false, 0)], undefined, {}, "pass-rate"],
+      [
+        "a case gone",
+        [makeSample("a", true, 1)],
+        "e".repeat(64),
+        { notComparable: "cases_removed" },
+        "not comparable",
+      ],
+    ] as const) {
+      for (const arm of [undefined, ARM]) {
+        const ctx = newCtx();
+        const key = arm === undefined ? "concierge::smoke" : await legacyThenArm(ctx, both);
+        if (arm === undefined) await finish(ctx, makeRun(ctx, A, both, { gradersHash: "g1" }));
+        toolClear(ctx, key, A);
+        const before = readFileSync(join(ctx.evalsDir, "baselines.json"), "utf8");
+        const run = makeRun(ctx, B, [...rows], { gradersHash: "g1" });
+        const hash = datasetHash !== undefined ? { datasetHash } : {};
+        const at = [name, arm?.armId];
+        expect([at, await finish(ctx, run, { ...arm, ...hash })]).toEqual([
+          at,
+          { gateFailed: false, ...answer },
+        ]);
+        const gated = await finish(ctx, run, { ...arm, ...hash, gateRequested: true });
+        expect([at, gated]).toEqual([
+          at,
+          { gateFailed: true, gateReason: expect.stringContaining(reason), ...answer },
+        ]);
+        expect(readFileSync(join(ctx.evalsDir, "baselines.json"), "utf8")).toBe(before);
+      }
+    }
+  });
+
+  test("when the cleared run's results are gone, the run is not comparable with it", async () => {
+    const { ctx, pins } = await cleared();
+    const before = pins();
+    rmSync(join(ctx.root, A), { recursive: true, force: true });
+    const run = makeRun(ctx, B, samples, { gradersHash: "g1" });
+    expect(await finish(ctx, run, { gateRequested: true })).toMatchObject({
+      gateFailed: true,
+      notComparable: "baseline_unreadable",
+    });
+    expect(pins()).toBe(before);
+  });
+
+  test("a partial run is held to the cleared baseline as to a live one", async () => {
+    const { ctx, pins } = await cleared();
+    const before = pins();
+    const run = { ...makeRun(ctx, B, samples, { gradersHash: "g1" }), partial: true };
+    persistRun(run as EvalRunSummary);
+    const result = await finish(ctx, run as EvalRunSummary, { gateRequested: true });
+    expect(result.gateFailed).toBe(true);
+    expect(ctx.lines).toContain(`[eval] baseline kept: ${A}`);
+    expect(pins()).toBe(before);
+  });
+
+  test("a union run is held to its primary's cleared baseline, as to a live one", async () => {
+    const union = { datasetName: "smoke+regressions@v1", gradersHash: "g1" };
+    const worse = [makeSample("a", false, 0), makeSample("r1", true, 1)];
+    const good = [makeSample("a", true, 1), makeSample("r1", true, 1)];
+    const hash = { datasetHash: "u".repeat(64), gateRequested: true };
+    const digests = (outDir: string, ids: string[]) =>
+      writeFileSync(
+        join(outDir, "cases.json"),
+        JSON.stringify({ version: 1, digests: Object.fromEntries(ids.map((id) => [id, id])) }),
+      );
+    const { ctx, pins } = await cleared();
+    digests(join(ctx.root, A), ["a"]);
+    const before = pins();
+    const failing = makeRun(ctx, B, worse, union);
+    digests(failing.outDir, ["a", "r1"]);
+    const failed = await finish(ctx, failing, hash);
+    expect(failed.gateFailed).toBe(true);
+    expect(failed.gateReason).toContain("pass-rate dropped");
+    expect(ctx.lines.join("\n")).toContain(
+      `gating against ${A}, which the tool cleared for concierge/smoke`,
+    );
+    expect(pins()).toBe(before);
+    const passing = makeRun(ctx, "run_cccc3333cccc3333", good, union);
+    digests(passing.outDir, ["a", "r1"]);
+    expect(await finish(ctx, passing, hash)).toEqual({ gateFailed: false });
+    expect(getBaseline("concierge", union.datasetName, ctx.evalsDir)?.runId).toBe(passing.runId);
+    // The tool clears a lower union, and the next union follows that one.
+    toolClear(ctx, `concierge::${union.datasetName}`, passing.runId, "2026-07-03T00:00:00.000Z");
+    const next = makeRun(ctx, "run_dddd4444dddd4444", worse, {
+      ...union,
+      datasetName: "smoke+regressions@v2",
+    });
+    digests(next.outDir, ["a", "r1"]);
+    const after = pins();
+    expect((await finish(ctx, next, hash)).gateFailed).toBe(true);
+    expect(ctx.lines.join("\n")).toContain(
+      `gating against ${passing.runId}, which the tool cleared`,
+    );
+    expect(pins()).toBe(after);
+  });
+
+  test("a union run whose primary's cleared run cannot be told pins nothing, and fails a requested gate", async () => {
+    const { ctx, pins } = await cleared();
+    writeFileSync(join(ctx.evalsDir, "index.jsonl"), "");
+    const before = pins();
+    const union = { datasetName: "smoke+regressions@v1", gradersHash: "g1" };
+    const run = makeRun(ctx, B, samples, union);
+    expect(await finish(ctx, run)).toEqual({ gateFailed: false });
+    expect(await finish(ctx, run, { gateRequested: true })).toMatchObject({
+      gateFailed: true,
+      notComparable: "instrument",
+    });
+    expect(pins()).toBe(before);
+    expect((await finish(ctx, run, { rebaseline: true })).rebaselined).toBe(true);
+    expect(getBaseline("concierge", union.datasetName, ctx.evalsDir)?.rebaselined?.from).toBe(A);
+  });
+
+  test("a union lineage cleared beside its pinned primary is re-anchored from its own cleared run", async () => {
+    const ctx = newCtx();
+    const union = { datasetName: "smoke+regressions@v1", gradersHash: "g1" };
+    await finish(ctx, makeRun(ctx, "run_prim1111prim1111", samples, { gradersHash: "g1" }));
+    await finish(ctx, makeRun(ctx, A, samples, union));
+    expect(getBaseline("concierge", union.datasetName, ctx.evalsDir)?.runId).toBe(A);
+    toolClear(ctx, `concierge::${union.datasetName}`, A);
+    const run = makeRun(ctx, B, samples, { ...union, gradersHash: "g2" });
+    expect((await finish(ctx, run, { rebaseline: true })).rebaselined).toBe(true);
+    expect(getBaseline("concierge", union.datasetName, ctx.evalsDir)).toMatchObject({
+      runId: B,
+      rebaselined: { from: A },
+    });
+  });
+
+  test("--rebaseline over a cleared run that cannot be read asks the owner when this run has a protected criterion", async () => {
+    const criteria = [{ id: "dates", digest: "c1", protected: true, graders: [] }];
+    const no = () => ({ ok: false, reason: "not the owner" }) as const;
+    // The run's directory is gone; its row is gone too; the record itself cannot say.
+    for (const [name, breakIt] of [
+      ["results", () => {}],
+      ["row", (ctx: Ctx) => writeFileSync(join(ctx.evalsDir, "index.jsonl"), "")],
+      [
+        "record",
+        (ctx: Ctx) => appendFileSync(join(ctx.evalsDir, "baseline-moves.jsonl"), "{ not json\n"),
+      ],
+    ] as const) {
+      const { ctx, pins } = await cleared();
+      rmSync(join(ctx.root, A), { recursive: true, force: true });
+      breakIt(ctx);
+      const before = pins();
+      const config = { gradersHash: "g2", criteria } as Partial<EvalRunSummary["config"]>;
+      const run = makeRun(ctx, B, samples, config);
+      const refused = await finish(ctx, run, { rebaseline: true, ownerCheck: no });
+      expect([name, refused.gateFailed, refused.refused]).toEqual([
+        name,
+        true,
+        expect.stringContaining("needs this harness's owner (not the owner)"),
+      ]);
+      expect(pins()).toBe(before);
+      const allowed = await finish(ctx, run, {
+        rebaseline: true,
+        ownerCheck: () => ({ ok: true, principal: "prn_o" }),
+      });
+      expect([name, allowed.rebaselined]).toEqual([name, true]);
+      expect(getBaseline("concierge", "smoke", ctx.evalsDir)?.rebaselined).toMatchObject({
+        protectedChange: true,
+        by: "prn_o",
+        ...(name === "record" ? {} : { from: A }),
+      });
+    }
+  });
+
+  test("a command no person started re-anchors no union whose primary was cleared, known or not", async () => {
+    for (const known of [true, false]) {
+      const { ctx } = await cleared();
+      if (!known) writeFileSync(join(ctx.evalsDir, "index.jsonl"), "");
+      const before = pinsOf(ctx);
+      const union = { datasetName: "smoke+regressions@v1", gradersHash: "g2" };
+      const refused = await finish(ctx, makeRun(ctx, B, samples, union), {
+        rebaseline: true,
+        notAPerson: "an agent's tool started it",
+      });
+      expect([known, refused.gateFailed, refused.refused]).toEqual([
+        known,
+        true,
+        expect.stringContaining("only a person re-anchors it"),
+      ]);
+      expect(pinsOf(ctx)).toBe(before);
+    }
+  });
+
+  test("a union follows a newer pinned union over an older one that cannot be told, and never the reverse", async () => {
+    const ctx = newCtx();
+    const run = (n: number, passed = true) =>
+      makeRun(ctx, `run_v${n}`, [makeSample("a", passed, passed ? 1 : 0)], {
+        gradersHash: "g1",
+        datasetName: `smoke+regressions@v${n}`,
+      });
+    const lineage = (n: number) => ({
+      specName: "concierge",
+      datasetName: `smoke+regressions@v${n}`,
+    });
+    for (const n of [1, 3]) await finish(ctx, run(n));
+    const index = join(ctx.evalsDir, "index.jsonl");
+    const rows = readFileSync(index, "utf8").trim().split("\n");
+    const without = (runId: string) =>
+      writeFileSync(index, `${rows.filter((r) => !r.includes(`"${runId}"`)).join("\n")}\n`);
+    toolClear(ctx, "concierge::smoke+regressions@v1", "run_v1");
+    without("run_v1");
+    expect(unionPredecessor(lineage(4), ctx.evalsDir)).toMatchObject({ pin: { runId: "run_v3" } });
+    // v2 follows only v1.
+    expect(unionPredecessor(lineage(2), ctx.evalsDir)).toMatchObject({ state: "unknown" });
+    const failed = await finish(ctx, run(4, false), { gateRequested: true });
+    expect([failed.gateFailed, failed.gateReason]).toEqual([
+      true,
+      expect.stringContaining("pass-rate"),
+    ]);
+    // The newest one cannot be told, and an older one is known.
+    toolClear(ctx, "concierge::smoke+regressions@v3", "run_v3");
+    without("run_v3");
+    expect(unionPredecessor(lineage(4), ctx.evalsDir)).toMatchObject({
+      state: "unknown",
+      run: "run_v3",
+    });
+  });
+
+  test("--rebaseline names the cleared run and what changed since", async () => {
+    const { ctx } = await cleared();
+    const run = makeRun(ctx, B, [makeSample("z", true, 1)], { gradersHash: "g2" });
+    await finish(ctx, run, { rebaseline: true });
+    const out = ctx.lines.join("\n");
+    expect(out).toContain(`re-anchoring concierge/smoke (was ${A})`);
+    expect(out).toContain("cases removed: a");
+    expect(out).toContain("cases added: z");
+  });
+
+  test("a command no person started re-anchors nothing the tool cleared, and still re-anchors a live pin", async () => {
+    const { ctx, pins } = await cleared();
+    const before = pins();
+    const run = makeRun(ctx, B, samples, { gradersHash: "g2" });
+    const agent = { notAPerson: "an agent's tool started it" };
+    let regraded = 0;
+    const regradeBaseline = async () => {
+      regraded += 1;
+      throw new Error("not reached");
+    };
+    for (const flag of [{ rebaseline: true }, { regradeBaseline }]) {
+      const refused = await finish(ctx, run, { ...agent, ...flag });
+      expect(refused.gateFailed).toBe(true);
+      expect(refused.refused).toContain("only a person re-anchors it");
+      expect(pins()).toBe(before);
+    }
+    expect(regraded).toBe(0);
+    await finish(ctx, run, { rebaseline: true });
+    const next = makeRun(ctx, "run_cccc3333cccc3333", samples, { gradersHash: "g3" });
+    expect((await finish(ctx, next, { ...agent, rebaseline: true })).rebaselined).toBe(true);
+  });
+
+  test("when the record was not read whole every run is held, and --rebaseline pins", async () => {
+    const { ctx, pins } = await cleared();
+    const moves = join(ctx.evalsDir, "baseline-moves.jsonl");
+    truncateSync(moves, 9 * 1024 * 1024);
+    appendFileSync(moves, "\n");
+    toolClear(ctx, "concierge::other", null);
+    const before = pins();
+    for (const gradersHash of ["g1", "g2"]) {
+      ctx.lines.length = 0;
+      const run = makeRun(ctx, B, samples, { gradersHash });
+      expect(await finish(ctx, run)).toEqual({ gateFailed: false });
+      expect(ctx.lines).toEqual([
+        expect.stringContaining(
+          "[eval] baseline not set (first run for concierge/smoke): baseline-moves.jsonl could not",
+        ),
+      ]);
+      expect(await finish(ctx, run, { gateRequested: true })).toEqual({
+        gateFailed: true,
+        gateReason: expect.stringContaining("could not be read whole"),
+        notComparable: "instrument",
+      });
+      expect(pins()).toBe(before);
+      const out = ctx.lines.join("\n");
+      expect(out).toContain("`crewhaus eval --rebaseline --reason <code>`");
+      expect(out).toContain("could not be read whole");
+    }
+    const run = makeRun(ctx, B, samples, { gradersHash: "g2" });
+    expect((await finish(ctx, run, { rebaseline: true })).rebaselined).toBe(true);
+    expect(getBaseline("concierge", "smoke", ctx.evalsDir)?.runId).toBe(B);
+  });
+
+  test("--rebaseline over a cleared run that lists a protected criterion compares the two runs' cases", async () => {
+    const criteria = [{ id: "dates", digest: "c1", protected: true, graders: [] }];
+    const ctx = newCtx();
+    const both = [makeSample("a", true, 1), makeSample("b", true, 1)];
+    const config = { gradersHash: "g1", criteria } as Partial<EvalRunSummary["config"]>;
+    const inEvals = (runId: string, rows: SampleResult[]) => {
+      const summary = makeSummary(runId, rows, join(ctx.evalsDir, runId), 100, config);
+      persistRun(summary);
+      return summary;
+    };
+    await finish(ctx, inEvals(A, both));
+    toolClear(ctx, "concierge::smoke", A);
+    const before = readFileSync(join(ctx.evalsDir, "baselines.json"), "utf8");
+    const result = await finish(ctx, inEvals(B, samples), {
+      rebaseline: true,
+      gateRequested: true,
+    });
+    expect(result.gateFailed).toBe(true);
+    expect(ctx.lines.join("\n")).toContain("scope are gone: b");
+    expect(readFileSync(join(ctx.evalsDir, "baselines.json"), "utf8")).toBe(before);
+  });
+
+  test("a per-arm lineage beside a legacy pin is re-anchored once cleared, and follows its own rule otherwise", async () => {
+    const ctx = newCtx();
+    const arm = { armId: "fast", routing: "candidate:$fast" as EvalRoutingMode };
+    const key = { specName: "concierge", datasetName: "smoke", ...arm };
+    const ownPin = () => resolveBaseline(key, ctx.evalsDir).entry;
+    await finish(ctx, makeRun(ctx, "run_prim1111prim1111", samples, { gradersHash: "g1" }));
+    // Never cleared: there is nothing to re-anchor, and the per-arm rule applies.
+    ctx.lines.length = 0;
+    await finish(ctx, makeRun(ctx, A, samples, { gradersHash: "g1" }), {
+      ...arm,
+      rebaseline: true,
+    });
+    expect(ownPin()).toBeUndefined();
+    expect(ctx.lines).toEqual([
+      "[eval] --rebaseline: concierge/smoke#fast has no baseline of its own yet, so there is nothing to re-anchor — this run follows the per-arm lineage rule below.",
+      "[eval] new per-arm lineage concierge/smoke#fast — recorded, not gated and not promotable (the legacy concierge/smoke baseline measures a different instrument). Re-run to establish this arm's own baseline.",
+    ]);
+    // Established by its second run, then cleared by the tool.
+    await finish(ctx, makeRun(ctx, B, samples, { gradersHash: "g1" }), arm);
+    expect(ownPin()?.runId).toBe(B);
+    toolClear(ctx, resolveBaseline(key, ctx.evalsDir).key, B);
+    const next = makeRun(ctx, "run_cccc3333cccc3333", samples, { gradersHash: "g2" });
+    expect((await finish(ctx, next, { ...arm, gateRequested: true })).gateFailed).toBe(true);
+    expect(ownPin()).toBeUndefined();
+    await finish(ctx, next, { ...arm, rebaseline: true });
+    expect(ownPin()).toMatchObject({ runId: "run_cccc3333cccc3333", rebaselined: { from: B } });
+    expect(getBaseline("concierge", "smoke", ctx.evalsDir)?.runId).toBe("run_prim1111prim1111");
+  });
+
+  test("a per-arm lineage follows the per-arm rule beside a legacy pin the tool cleared", async () => {
+    const { ctx } = await cleared();
+    const run = makeRun(ctx, B, samples, { gradersHash: "g1" });
+    expect(await finish(ctx, run, ARM)).toEqual({ gateFailed: false });
+    expect(ctx.lines.join("\n")).toContain("new per-arm lineage concierge/smoke#fast");
+  });
+
+  test("the union follows the pin that was newest when it was cleared", async () => {
+    const ctx = newCtx();
+    const config = { gradersHash: "g1" };
+    const union = { ...config, datasetName: "smoke+regressions@v1" };
+    const primary = makeRun(ctx, A, samples, config);
+    await finish(ctx, primary);
+    await finish(ctx, makeRun(ctx, B, samples, union));
+    // A person pinned the primary's run after the union's; then the tool cleared it.
+    const key = "concierge::smoke";
+    const pinnedAt = "2026-08-01T00:00:00.000Z";
+    const move = appendBaselineMove(ctx.evalsDir, {
+      v: 1,
+      ts: "2026-08-02T00:00:00.000Z",
+      lineage: key,
+      from: A,
+      to: null,
+      pinnedAt,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    clearBaseline(key, ctx.evalsDir);
+    const lineage = { specName: "concierge", datasetName: "smoke+regressions@v2" };
+    expect(unionPredecessor(lineage, ctx.evalsDir)).toMatchObject({
+      state: "pinned",
+      cleared: true,
+      pin: { runId: A, ts: pinnedAt },
+    });
   });
 });

@@ -614,6 +614,18 @@ these on: they reach every harness that uses what each one names.
   Quality section; a re-anchor across measuring instruments is `crewhaus eval
   --rebaseline --reason <code>`.
 
+- **What an agent's tool cleared stays the baseline of a run that judges itself,
+  until a run passes against it, the tool sets a run measured the same way, or a
+  person sets a new one.** `crewhaus eval` compares and gates its next run
+  against the cleared baseline and says so, and `crewhaus criteria preview`,
+  `crewhaus fleet status` and `crewhaus harness show` read the same baseline. A
+  run that cannot be compared with it sets no baseline, and a requested `--gate`
+  fails. `crewhaus eval --rebaseline --reason <code>`, `crewhaus eval-report
+  baseline set` and a person's pin in Home still pin; a run measured differently
+  is recorded as a re-anchor from the run that was cleared, when the record names
+  it. A service credential, or a command an agent's tool started, re-anchors
+  nothing there.
+
 - **Write-backs and proposals keep a change record.** `crewhaus optimize
   --write-back`, `crewhaus optimize --from-advice --write-back` and an accepted
   `crewhaus flywheel run` record the change they wrote to the spec: the spec
@@ -1226,6 +1238,19 @@ these on: they reach every harness that uses what each one names.
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
 
+- **Failed runs with one cause are one notice.** While runs keep failing on one
+  provider credential, its funding or a budget, they share one notice, and its
+  `ref` is the id of their item in Needs you (`att_…`). It counts every failed
+  run in a harness's records, also one started in a terminal and a failed turn
+  of a daemon that keeps running. When another harness starts to fail for the
+  same cause, that is another notice. While a harness's run records cannot be
+  read, its failed runs wait; after ten minutes one notice of the kind
+  `runs-unreadable` says so.
+
+- **Incident and budget notices go when the number rises.** On Home's webhook,
+  open incidents and the tenth of a budget that is spent are told when they
+  rise; a fall sends nothing.
+
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block
   names for the names of its articles and records, so search can find them. It
@@ -1309,10 +1334,10 @@ these on: they reach every harness that uses what each one names.
   as unreadable. An audit log and a session's events are read a line at a time,
   each line up to 64 MiB. Home shows the newest 64 MiB of a run's events, and
   says when older ones were left out, and a routing scoreboard of up to 32 MiB.
-  What Home can't note in the harness's own log, such as a spec save, a review
-  verdict or the start of its daemon, is refused and not carried out. In a run
-  too, an approvals file or a file of run records past 256 MiB is not read, and
-  nothing is decided from it.
+  A spec save, a review verdict and the start of a harness's daemon are refused,
+  and not carried out, when Home can't note them in the harness's own log. In a
+  run too, an approvals file or a file of run records past 256 MiB is not read,
+  and nothing is decided from it.
 
 - **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and

@@ -5,7 +5,7 @@
  *
  * | Cause | Key | Groups across harnesses |
  * |---|---|---|
- * | credential | `credential:<provider>:<envName>@<sourceDigest>` (class `auth`/`billing`) | yes, when the env file is one file |
+ * | credential | `credential:<provider>:<envName>@<sourceDigest or hrn>` (class `auth`/`billing`) | yes, when one env file assigns the name |
  * | provider-limit | `provider-limit:<provider>:rate_limit` | yes, runs within an hour of each other |
  * | deployment | `deployment:<dep_…>` | yes |
  * | budget | `budget:<hrn>:total` (class `crewhaus_budget`) | no |
@@ -13,11 +13,13 @@
  * | message | `message:<hrn>:<class>:<signature>` (a failure-message cluster) | no |
  * | failure-class | `failure-class:<hrn>:<class>` | no |
  *
- * The credential's source is the env file that supplies the name in the harness's env
- * chain: `sourceDigest` is 16 hex of sha256 of its real path, so harnesses that read one
- * shared file share one cause. A name the process environment supplies, or no file at
- * all, keys per harness (`@hrn_…`). The provider and its credential names come from the
- * spec's model, through the same helpers the preflight uses.
+ * The credential's name is the first of the provider's names that an env file of the
+ * harness's chain assigns, and `sourceDigest` is 16 hex of sha256 of that file's real path,
+ * so harnesses that read one shared file share one cause. When no file of the chain assigns
+ * any of them, it is the provider's first name, keyed per harness (`@hrn_…`). What a process
+ * environment supplies is not part of the key, so Home and a terminal give one cause one id.
+ * The provider and its credential names come from the spec's model, through the same helpers
+ * the preflight uses.
  */
 import { closeSync, readSync } from "node:fs";
 import type { CauseKind } from "@crewhaus/control-contract";
@@ -30,7 +32,7 @@ import type { HarnessFacts, RunFact } from "./types";
 export type CredentialFacts = {
   readonly provider: string;
   readonly envName: string;
-  /** `@<16 hex>` of the supplying file, or `@<hrn>` when the name is not from a file. */
+  /** `@<16 hex>` of the env file that assigns the name, or `@<hrn>` when none does. */
   readonly source: string;
 };
 
@@ -167,8 +169,9 @@ function specText(dir: string): string | undefined {
 }
 
 /**
- * The credential a harness's runs use: the spec model's provider, the first of its
- * credential names the chain or the process supplies, and where that name comes from.
+ * The credential a harness's runs use, the same whoever asks: the spec model's provider, the
+ * first of its credential names an env file of the chain assigns, and that file; when none
+ * does, its first name and the harness.
  */
 export function credentialFactsOf(
   dir: string,
@@ -180,12 +183,12 @@ export function credentialFactsOf(
   const provider = segment(model === undefined ? undefined : selectedProvider(model), "unknown");
   const names = model === undefined ? [] : (modelCredentialGroups(model)[0] ?? []);
   for (const name of names) {
-    const source = facts.envNameSource(dir, name);
-    if (source === undefined) continue;
+    const assigned = facts.envNameFile(dir, name);
+    if (assigned === undefined) continue;
     return {
       provider,
       envName: segment(name, "unknown"),
-      source: source === "process" ? `@${harness}` : `@${digestPrefix(source.file, 16)}`,
+      source: `@${digestPrefix(assigned.file, 16)}`,
     };
   }
   return { provider, envName: segment(names[0], "none"), source: `@${harness}` };

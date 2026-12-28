@@ -34,6 +34,7 @@ import {
   holdsPeopleRecords,
   positionsAtEnd,
   publishClaim,
+  readClaim,
   readPage,
   readRecordFile,
   runsLedger,
@@ -422,17 +423,29 @@ export type RetryClaim =
  * claims live. The first claim wins; a second answers `exists` with the attempt the first
  * recorded (`current`), so two retries at once start one run. `record` names the command
  * and who asked, or why nothing started (`skipped`).
+ *
+ * A claim Home recorded as skipped started nothing, so it is no answer to someone who asks
+ * for the retry themselves (`asked`): theirs is then claimed once as `retry-asked/<run>`.
  */
 export function claimRetry(
   harnessDir: string,
   runId: string,
   record: Readonly<Record<string, unknown>>,
+  options: { readonly asked?: boolean } = {},
 ): RetryClaim {
-  const claimed = publishClaim(runsLedger(harnessDir), `retry/${runId}`, {
-    pid: process.pid,
-    host: hostname(),
-    ...record,
-  });
+  const ledger = runsLedger(harnessDir);
+  const content = { pid: process.pid, host: hostname(), ...record };
+  let claimed = publishClaim(ledger, `retry/${runId}`, content);
+  if (!claimed.ok && claimed.code === "exists" && options.asked === true) {
+    const first = readClaim(ledger, `retry/${runId}`);
+    if (
+      first.ok &&
+      typeof first.content.record["skipped"] === "string" &&
+      first.content.record["cmd"] === undefined
+    ) {
+      claimed = publishClaim(ledger, `retry-asked/${runId}`, content);
+    }
+  }
   if (claimed.ok) return { ok: true };
   if (claimed.code !== "exists") return { ok: false, code: claimed.code };
   const attempt = runRowsOfAttempt(harnessDir, runId);

@@ -1,10 +1,12 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -20,10 +22,12 @@ import {
   expireClaim,
   expireClaimHeldBy,
   foldStates,
+  ledgerAppendRefusal,
   listClaims,
   publishClaim,
   readClaim,
   withLedgerLock,
+  withdrawClaimLocked,
 } from "./ledger";
 import { dropSegmentsBefore } from "./retention";
 import { _setRollBytesForTest } from "./segments";
@@ -1034,4 +1038,58 @@ describe("a claim is one fact per claim and id", () => {
     if (!fold.ok) throw new Error(fold.reason);
     expect(fold.records).toBe(1);
   });
+});
+
+describe("while the records can't be written", () => {
+  // Root writes a file whatever its mode says.
+  const root = process.getuid?.() === 0;
+
+  test("ledgerAppendRefusal says why, and makes and writes nothing", () => {
+    const dir = tempDir();
+    const ledger = runsLedger(dir);
+    // No file yet: a new one can be made, and is not.
+    expect(ledgerAppendRefusal(ledger)).toBeUndefined();
+    expect(existsSync(segmentPath(ledger, 1))).toBe(false);
+    append(ledger, { id: "a" });
+    const before = readFileSync(segmentPath(ledger, 1), "utf8");
+    expect(ledgerAppendRefusal(ledger)).toBeUndefined();
+    if (!root) {
+      chmodSync(segmentPath(ledger, 1), 0o400);
+      expect(ledgerAppendRefusal(ledger)).toMatchObject({ ok: false, reason: expect.any(String) });
+      chmodSync(segmentPath(ledger, 1), 0o600);
+    }
+    expect(readFileSync(segmentPath(ledger, 1), "utf8")).toBe(before);
+    rmSync(segmentPath(ledger, 1));
+    mkdirSync(segmentPath(ledger, 1));
+    expect(ledgerAppendRefusal(ledger)).toMatchObject({ ok: false });
+  });
+
+  test("a claim whose record can follow later is published, naming the first segment", () => {
+    const dir = tempDir();
+    const ledger = runsLedger(dir);
+    if (!("dir" in ledger.records)) throw new TypeError("a segmented ledger");
+    const place = join(dir, ledger.records.dir);
+    mkdirSync(join(place, ".."), { recursive: true });
+    writeFileSync(place, "");
+    expect(publishClaim(ledger, "idem/one", { n: 1 }).ok).toBe(false);
+    expect(readClaim(ledger, "idem/one")).toMatchObject({ ok: false, code: "not-found" });
+    const later = { recordsLater: true };
+    expect(publishClaim(ledger, "idem/one", { n: 1 }, later)).toMatchObject({
+      ok: true,
+      content: { seg: 1 },
+    });
+    expect(publishClaim(ledger, "idem/one", { n: 2 }, later)).toMatchObject({ code: "exists" });
+    expect(readClaim(ledger, "idem/one")).toMatchObject({ content: { record: { n: 1 } } });
+  });
+});
+
+test("a claim its own caller takes back can be made again, and what a link names stays", async () => {
+  const dir = tempDir();
+  const ledger = runsLedger(dir);
+  publishClaim(ledger, "idem/one", { n: 1 });
+  expect(withdrawClaimLocked(ledger, "idem/one")).toEqual({ ok: true, removed: true });
+  expect(readClaim(ledger, "idem/one")).toMatchObject({ code: "not-found" });
+  expect(publishClaim(ledger, "idem/one", { n: 2 }).ok).toBe(true);
+  expect(withdrawClaimLocked(ledger, "idem/none")).toMatchObject({ ok: false });
+  expect(withdrawClaimLocked(ledger, "../out")).toMatchObject({ code: "invalid-path" });
 });
