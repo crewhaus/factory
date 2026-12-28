@@ -15,6 +15,7 @@ import {
   connectionsWouldChange,
   foldConnections,
   readSubjects,
+  warnTrouble,
 } from "@crewhaus/control-records";
 import type { Secrets } from "@crewhaus/secrets-manager";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
@@ -61,6 +62,13 @@ export type GithubHome = {
   };
   readonly now?: () => number;
 };
+
+/** Change Home's connections, and give the raw text of why not to Home's own log. */
+async function change<T>(home: GithubHome, step: (held: HeldConnections) => T) {
+  const done = await changeConnections(home.hangarRoot, step);
+  if (!done.ok) warnTrouble(done, home.ports.onWarn);
+  return done;
+}
 
 const ALL = ["repository", "github-installation", "github-app"] as const;
 
@@ -169,7 +177,7 @@ export async function recordWayBack(
   con: string,
   homeOrigin: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
-  const done = await changeConnections(home.hangarRoot, (held) => {
+  const done = await change(home, (held) => {
     const subject = held.subjects.get(con);
     if (subject === undefined || held.records.get(con)?.state === "removed") return false;
     held.name(con, { ...subject, homeOrigin });
@@ -214,7 +222,7 @@ export async function createAppRecord(
     issuesWrite: opts.issuesWrite,
     webhooks: opts.webhooks,
   };
-  const wrote = await changeConnections(home.hangarRoot, (held) => {
+  const wrote = await change(home, (held) => {
     held.name(con, {
       label: name,
       host: opts.host,
@@ -245,8 +253,8 @@ export async function completeConversion(
   cmd?: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
   const when = at(home);
-  const done = await changeConnections(
-    home.hangarRoot,
+  const done = await change(
+    home,
     (held): { readonly ok: boolean; readonly reason?: string } => {
       const record = held.records.get(con);
       if (record === undefined || record.kind !== "github-app")
@@ -364,7 +372,7 @@ export async function endUncreatedApp(
   con: string,
   cmd?: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
-  const done = await changeConnections(home.hangarRoot, (held) => {
+  const done = await change(home, (held) => {
     const record = held.records.get(con);
     return record?.kind === "github-app" && record.state === "creating"
       ? held.append(moveLine(record, "removed", at(home), cmd))
@@ -464,7 +472,7 @@ export async function recordWaiting(
     selection: "selected",
     permissions: {},
   };
-  const done = await changeConnections(home.hangarRoot, (held) => {
+  const done = await change(home, (held) => {
     const existing = [...held.records.values()].find(
       (c) => c.kind === "github-installation" && c.app === appCon && c.state === "waiting",
     );
@@ -734,7 +742,7 @@ export async function recordApp(
   harnesses: readonly LeaseHarness[] = [],
 ): Promise<SyncAnswer> {
   const refused: Refused = [];
-  const removed = await changeConnections(home.hangarRoot, (held) =>
+  const removed = await change(home, (held) =>
     applyGone(held, seen, cmd, refused),
   );
   if (removed.ok && removed.value === undefined) return notSynced(NO_APP);
@@ -743,7 +751,7 @@ export async function recordApp(
     gone !== undefined && gone.size > 0
       ? await endLeases(home, { under: gone, all: true }, harnesses)
       : { ended: [], left: [] };
-  const recorded = await changeConnections(home.hangarRoot, (held) =>
+  const recorded = await change(home, (held) =>
     applySeen(held, seen, cmd, refused),
   );
   const problem = saidOf([
@@ -974,7 +982,7 @@ export async function disconnectApp(
   const nothing: LeasesEnded = { ended: [], left: [] };
   const refused: Refused = [];
   const when = at(home);
-  const removed = await changeConnections(home.hangarRoot, (held) => {
+  const removed = await change(home, (held) => {
     const app = held.records.get(appCon);
     if (
       app === undefined ||

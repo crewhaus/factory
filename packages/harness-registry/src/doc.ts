@@ -175,12 +175,13 @@ export const EMPTY_DOC: HangarRegistryDoc = { v: 2, harnesses: [], scanRoots: []
  * Normalize a parsed document. `lifted` reports whether persisting the
  * normalized form would change the file in a schema-meaningful way (pre-v2
  * document, or entries that needed an id minted) — the signal `list()` uses
- * to heal the file on read.
+ * to heal the file on read. `dropped` counts the harness rows it could make nothing of, which
+ * writing the normalized form would lose; two rows for one folder are one row, not a drop.
  */
 export function normalizeDoc(
   rawUnknown: unknown,
   ctx: NormalizeCtx,
-): { doc: HangarRegistryDoc; lifted: boolean } {
+): { doc: HangarRegistryDoc; lifted: boolean; dropped: number } {
   const raw = asRecord(rawUnknown) ?? {};
   const liftingV1 = raw["v"] !== 2;
 
@@ -192,12 +193,16 @@ export function normalizeDoc(
     if (typeof id === "string" && HARNESS_ID_RE.test(id)) taken.add(id);
   }
   let minted = false;
+  let dropped = 0;
   const byDir = new Map<string, HangarHarnessEntry>();
   for (const rec of rawHarnesses) {
     const record = asRecord(rec);
-    if (record === undefined) continue;
-    const normalized = normalizeEntry(record, ctx, taken, liftingV1);
-    if (normalized === undefined) continue;
+    const normalized =
+      record === undefined ? undefined : normalizeEntry(record, ctx, taken, liftingV1);
+    if (normalized === undefined) {
+      dropped += 1;
+      continue;
+    }
     minted = minted || normalized.minted;
     byDir.set(normalized.entry.dir, normalized.entry); // last-wins per dir
   }
@@ -231,7 +236,7 @@ export function normalizeDoc(
     scanRoots,
     groups,
   };
-  return { doc, lifted: liftingV1 || minted };
+  return { doc, lifted: liftingV1 || minted, dropped };
 }
 
 /** Stable on-disk ordering: harnesses/scanRoots by dir, groups by order. */

@@ -144,6 +144,14 @@ export function requireCap(name: string, value: number): void {
 
 const LOCK_LABEL = "control-records";
 
+/**
+ * A lock another process held for as long as this one waits. Its message names the lock and
+ * the holder, so it is for a log; an answer is worded by the error's type.
+ */
+export class RecordsBusyError extends Error {
+  override readonly name = "RecordsBusyError";
+}
+
 function describeEntry(entry: Stats): string {
   if (entry.isSymbolicLink()) return "a symbolic link";
   if (entry.isFIFO()) return "a FIFO";

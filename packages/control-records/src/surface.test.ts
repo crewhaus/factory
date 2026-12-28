@@ -283,6 +283,8 @@ describe("what the package exports", () => {
         "CONNECTION_SUBJECT_LABEL",
         "appendConnection",
         "changeConnections",
+        "connectionsTrouble",
+        "warnTrouble",
         "connectionsWouldChange",
         "connectionBindingsFileOf",
         "connectionLineFrom",

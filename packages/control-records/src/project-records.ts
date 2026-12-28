@@ -184,9 +184,9 @@ export async function appendProjectEvents(
       }
       return { done: { ok: true, appended } };
     });
-    return "done" in answer ? answer.done : { ok: false, reason: answer.reason };
+    return "done" in answer ? answer.done : { ok: false, ...troubleOf(answer, EVENTS_WORDS) };
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    return { ok: false, ...troubleOf(err, EVENTS_WORDS) };
   }
 }
 

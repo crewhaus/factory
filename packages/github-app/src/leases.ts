@@ -651,7 +651,7 @@ export async function mintLease(opts: MintOptions): Promise<MintAnswer> {
   const placing: IssuedToken = { ...issued, ending: true, placing: true };
   const UNWRITTEN = "Home's record of its GitHub tokens cannot be written.";
   const step = async (work: () => string | undefined): Promise<string | undefined> => {
-    const held = await whileHeld(hangarRoot, work);
+    const held = await whileHeld(hangarRoot, work, ports.onWarn);
     return held.ok ? held.value : held.why;
   };
   let why = await step(() => {

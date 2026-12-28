@@ -210,6 +210,7 @@ export {
   writeConnectionBindings,
   writeSubjects,
 } from "./connections";
+export { type WriteTrouble, connectionsTrouble, warnTrouble } from "./trouble";
 export {
   type ProjectEvent,
   type ProjectEventCounts,

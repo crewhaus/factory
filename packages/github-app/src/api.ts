@@ -12,6 +12,11 @@ export type GithubPorts = {
   readonly now?: () => number;
   /** Admit a loopback server (a fake in tests, a declared-private host). */
   readonly allowLoopback?: boolean;
+  /**
+   * The log of the head these ports are lent by. What Home's own files and locks answer goes
+   * there whole; an answer or a receipt holds only what it comes to.
+   */
+  readonly onWarn?: (message: string) => void;
 };
 
 /** A request GitHub did not answer as asked. */

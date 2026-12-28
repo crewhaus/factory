@@ -35,6 +35,7 @@ import {
   readAt,
   readRecordFile,
   refusal,
+  RecordsBusyError,
   withControlLock,
 } from "./io";
 import { classifyLine, scanForward } from "./lines";
@@ -140,7 +141,8 @@ function lockedAppendFor(ledger: Ledger): LockedAppend {
 /**
  * Run `fn` under the ledger's lock, for a fold-then-append sequence. `fn` receives a
  * locked append that first seals a torn final line. A refused lock directory answers
- * its `SafeFsFailure`; a lock that cannot be taken rejects.
+ * its `SafeFsFailure`; a lock that cannot be taken rejects, with a `RecordsBusyError` when
+ * another process held it for as long as this one waits.
  *
  * First consumers: the run ledger and the receipts.
  */
@@ -157,7 +159,7 @@ export async function withLedgerLock<T>(
       await seam.afterLock?.();
       return fn(lockedAppendFor(ledger));
     },
-    seam.lockOptions,
+    { createError: (message) => new RecordsBusyError(message), ...seam.lockOptions },
   );
 }
 

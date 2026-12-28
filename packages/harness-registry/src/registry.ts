@@ -141,6 +141,16 @@ export class HarnessHeldError extends Error {
   }
 }
 
+/** Whether nothing at all is at `path`; a link that leads nowhere is something. */
+function nothingAt(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as { code?: unknown }).code === "ENOENT";
+  }
+}
+
 /**
  * The row of the harness at `dir`: the one under that spelling, else the one whose folder is
  * the same place, so a link to a harness's folder is not a second harness.
@@ -251,7 +261,9 @@ export type HangarRegistry = {
   /** True when `CREWHAUS_NO_REGISTRY` disabled all writes. */
   readonly disabled: boolean;
   /** All entries, missing-dir state freshly stamped (and persisted, along
-   *  with any pending v1 lift, unless writes are disabled). An unwritable
+   *  with any pending v1 lift, unless writes are disabled). A file that
+   *  cannot be read whole answers the rows it still gives and is left as it
+   *  is ({@link HangarRegistry.unreadable}). An unwritable
    *  registry root degrades to the computed, un-persisted view (reported
    *  via `onWarn`) — a read surface never fails on a persist error. */
   list(opts?: ListOptions): HangarHarnessEntry[];
@@ -281,6 +293,15 @@ export type HangarRegistry = {
    *  row for every reader. Best-effort: a list that cannot be written warns, and one that
    *  cannot be read is left as it is, with a warning. */
   noteHome(hangarRoot: string): void;
+  /**
+   * The registry file's path while it cannot be read whole: it is no list, a row of it names
+   * no folder, or something else is in its place. `undefined` when all of it was read, and
+   * when there is no file. What it still lists is true; what it does not list may be there.
+   * Reads only.
+   *
+   * First consumers: `crewhaus repo` and `crewhaus retire`, and Home's own of both.
+   */
+  unreadable(): string | undefined;
   /** Point an entry at a new dir (same id), clearing `missingSince`.
    *  Throws if `newDir` is already registered to a different entry. */
   relocate(id: string, newDir: string): HangarHarnessEntry | undefined;
@@ -498,17 +519,21 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       parsed = JSON.parse(text) as unknown;
       healable = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
     } catch (err) {
-      absent = !existed && (err as { code?: unknown }).code === "ENOENT";
+      absent = !existed && (err as { code?: unknown }).code === "ENOENT" && nothingAt(path);
       // Missing file → empty registry; unreadable/garbage file → empty view,
       // healed wholesale by the next write (watchme posture — never healed
       // by a read, in case the content is hand-recoverable).
       parsed = undefined;
     }
-    const { doc, lifted } = healable
+    const { doc, lifted, dropped } = healable
       ? normalizeDoc(parsed, { nowIso: nowIso(), mint })
-      : { doc: EMPTY_DOC, lifted: false };
+      : { doc: EMPTY_DOC, lifted: false, dropped: 0 };
+    const rows = healable ? (parsed as { readonly harnesses?: unknown }).harnesses : [];
+    const damaged = healable
+      ? dropped > 0 || (rows !== undefined && !Array.isArray(rows))
+      : !absent;
     afterRead?.();
-    return { doc, existed, damaged: !healable && !absent, healable, lifted, fp };
+    return { doc, existed, damaged, healable, lifted, fp };
   };
 
   const writeDoc = (doc: HangarRegistryDoc): void => {
@@ -654,8 +679,11 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
           return entry;
         });
         // Persist when stamps moved, or to heal a pre-v2 / id-less document.
-        // A registry that has never been written is NOT created by a read.
-        const write = stampsChanged || (state.existed && state.healable && state.lifted);
+        // A registry that has never been written is NOT created by a read, and one that
+        // cannot be read whole is not rewritten by one: what it still holds would be lost.
+        const write =
+          !state.damaged &&
+          (stampsChanged || (state.existed && state.healable && state.lifted));
         return { doc: { ...state.doc, harnesses: entries }, result: entries, write };
         // degrade: list() is semantically a READ — an unwritable registry root
         // (root-owned ~/.crewhaus, read-only home fs, disk full) must not take
@@ -874,6 +902,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
   };
 
   const homes = (): readonly string[] => homesOf(read().doc);
+
+  const unreadable = (): string | undefined => (read().damaged ? path : undefined);
 
   const noteHome = (hangarRoot: string): void => {
     const at = resolve(hangarRoot);
@@ -1153,6 +1183,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     }
     if (source.length === 0) return { imported: 0 };
     const { result } = mutate<number>((state) => {
+      // Home's start asks for this, not a person: a list they could repair stays as it is.
+      if (state.damaged) return { doc: state.doc, result: 0, write: false };
       const have = new Set(state.doc.harnesses.map((e) => e.dir));
       const taken = new Set(state.doc.harnesses.map((e) => e.id));
       const added: HangarHarnessEntry[] = [];
@@ -1202,6 +1234,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     heldBy,
     homes,
     noteHome,
+    unreadable,
     relocate,
     setGroups: (dirOrId, groups) => patchEntry(dirOrId, (e) => ({ ...e, groups: [...groups] })),
     setGroupOrder: (dirOrId, group, order) =>
