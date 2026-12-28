@@ -7,12 +7,13 @@
  * queued run is also found by the input that waits for it, however old. The resume of a paused
  * graph run has no input, and is found among the newest lines only. Ending one writes only
  * through the claim a start races for. Reads (`runs.get`, `runs.list`, the CLI)
- * never call either.
+ * never call either. For whom Home may retry a run on its own is {@link retryActorOf}'s answer.
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { canTransition, isId } from "@crewhaus/control-contract";
+import { type LocalIdentity, localActorOf } from "@crewhaus/access-control";
+import { STORED_LOCAL_ACTOR_RE, canTransition, isId } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
   append,
@@ -21,9 +22,12 @@ import {
   newestRunRows,
   publishClaim,
   readClaim,
+  readDigestKey,
   runsLedger,
+  storedLocalActor,
 } from "@crewhaus/control-records";
 import { removeApiRunInput } from "@crewhaus/harness-supervisor";
+import { localLinkOn } from "./actor";
 import { newestRunLines, newestRunState, runRowsOf } from "./rerun";
 import { type RunCreator, type RunHome, creatorOf, runRowOf } from "./runs";
 
@@ -70,6 +74,43 @@ export function retryOnceCandidates(harnessDir: string): RetryOnceCandidate[] {
     });
   }
   return out;
+}
+
+/** For whom Home may retry a run on its own. */
+export type RetryActor = "person" | "local" | "other" | "unknown";
+
+/**
+ * Whom an automatic retry of `run` would run for:
+ *
+ * | Who queued the run | Answer |
+ * |---|---|
+ * | a principal (`prn_`) | `person`: the caller checks that they may start runs there |
+ * | this computer's own user (`home.identity`), linked to no member, with no credential and no session | `local` |
+ * | a local user, while Home cannot tell whether it is this one or whether a member is linked to them | `unknown`: ask again later |
+ * | anyone else: a system actor, another local user, a local user while this one is linked to a member | `other` |
+ *
+ * Only `person` and `local` may be retried. A read: no digest key is made.
+ *
+ * First consumer: Home's automatic retry (`onInterrupt: "retry-once"`).
+ */
+export async function retryActorOf(
+  run: Pick<RetryOnceCandidate, "by" | "credential" | "session">,
+  home: {
+    readonly hangarRoot: string;
+    readonly harnessDir: string;
+    readonly identity: LocalIdentity;
+  },
+): Promise<RetryActor> {
+  if (isId("prn", run.by)) return "person";
+  // Only a principal acts with a credential, or from a sign-in session.
+  if (run.credential !== undefined || run.session !== undefined) return "other";
+  if (!STORED_LOCAL_ACTOR_RE.test(run.by)) return "other";
+  const link = localLinkOn(home.hangarRoot, home.harnessDir, home.identity);
+  if (link.state !== "none") return link.state === "linked" ? "other" : "unknown";
+  const key = await readDigestKey(home.harnessDir);
+  if (key.state !== "present") return "unknown";
+  const own = await storedLocalActor(key.hmac, localActorOf(home.identity));
+  return own === run.by ? "local" : "other";
 }
 
 /** An input as a start keeps it: `<run>.json`, or `<run>.txt` for a shape that reads stdin. */

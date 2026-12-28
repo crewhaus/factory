@@ -42,6 +42,7 @@ import {
   readRevision,
   writeRevision,
 } from "./files";
+import { localUserOf, sameLocalUser } from "./local-actor";
 import {
   type AccessContext,
   type Change,
@@ -382,21 +383,6 @@ export type SetUpResult = {
   readonly bootstrap: BootstrapOutcome;
 };
 
-function defaultDisplayName(localActor: string): string {
-  return localActor.slice("local:".length, localActor.lastIndexOf("@"));
-}
-
-/** Whether two local actors name the same OS user name, whatever the host. */
-function sameLocalUser(a: string, b: string): boolean {
-  if (!LOCAL_ACTOR_RE.test(a) || !LOCAL_ACTOR_RE.test(b)) return false;
-  const userA = defaultDisplayName(a);
-  const userB = defaultDisplayName(b);
-  // Windows user names ignore case.
-  return process.platform === "win32"
-    ? userA.toLowerCase() === userB.toLowerCase()
-    : userA === userB;
-}
-
 /**
  * Whether the Hangar root belongs to the OS user running this process. Where there are no
  * numeric user ids (Windows), the user name alone decides, and this answers `true`.
@@ -431,8 +417,8 @@ export async function ensureAccessSetUp(
   if (!LOCAL_ACTOR_RE.test(localActor)) {
     return refusal("invalid", "The local identity is not a local actor.");
   }
-  const displayName = checkDisplayName(input.displayName ?? defaultDisplayName(localActor));
-  const ownerName = isRefusal(displayName) ? defaultDisplayName(localActor) : displayName;
+  const displayName = checkDisplayName(input.displayName ?? localUserOf(localActor));
+  const ownerName = isRefusal(displayName) ? localUserOf(localActor) : displayName;
   try {
     mkdirSync(hangarRoot, { recursive: true, mode: 0o700 });
   } catch (err) {
