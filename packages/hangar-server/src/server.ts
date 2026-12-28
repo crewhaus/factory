@@ -219,7 +219,7 @@ import {
   evalsView,
   isRunId,
 } from "./evals";
-import { type GithubServing, githubArea, githubCallback, githubPages } from "./github";
+import { type GithubServing, flowResults, githubArea, githubCallback, githubPages } from "./github";
 import {
   GROUP_VERBS,
   type GroupPlan,
@@ -694,9 +694,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     now,
     registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),
-    linkSelf: async (principal, subject) => {
+    linkSelf: async (principal, subject, login) => {
       const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
         verifiedVia: "github",
+        login,
       });
       return done.ok
         ? { ok: true }
@@ -708,6 +709,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
   };
   const githubDocs = githubPages(githubServing);
+  const githubResults = flowResults(now);
   // Everything Home runs, GitHub's pieces included in the shipped composition, checked
   // before anything is written or bound.
   const areas = opts.areas === undefined ? [...HOME_AREAS, githubArea(githubServing)] : opts.areas;
@@ -3705,7 +3707,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     onWarn,
     version,
     ...(ownerSettings.baseUrl !== undefined ? { baseUrl: ownerSettings.baseUrl } : {}),
-    github: { ...githubServing, issuePage: (page) => githubDocs.issue(page) },
+    github: {
+      ...githubServing,
+      issuePage: (page) => githubDocs.issue(page),
+      flowResult: (ref, principal) => githubResults.read(ref, principal),
+    },
     harnessScrub,
     fleetScrub,
     daemonState: async (entry) => daemonStateOf((await processFor(entry)).snapshot().state),
@@ -3947,7 +3953,19 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     // back to. Answered before sign-in by necessity; each acts only on a single-use flow
     // Home started, in the browser that started it.
     if (pathname.startsWith("/oauth/github/")) {
-      const answered = githubDocs.open(req) ?? (await githubCallback(req, githubServing));
+      const answered =
+        githubDocs.open(req) ??
+        (await githubCallback(req, githubServing, {
+          // The page carries no session of Home's: a tab keeps its own. So the browser is told
+          // by a proxy's identity, or by the session the flow was started in.
+          signedIn: async (flow) => {
+            if (noAuth) return true;
+            const { answer } = await checkAccess(homeAccess, req, peer);
+            if (answer.kind === "principal" && answer.principal === flow.principal) return true;
+            return flow.session !== undefined && signIn.stands(flow.session, flow.principal);
+          },
+          keep: githubResults.keep,
+        }));
       if (answered !== undefined) return answered;
     }
 

@@ -3,8 +3,13 @@
  * only GitHub, with no other right over access, and recorded as verified by GitHub.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { homeFixture, ok, removeTempDirs } from "./test-helpers";
+import { readSubjects, subjectsText } from "./files";
+import { unlinkOwn } from "./personal";
+import { filesUnder, homeFixture, ok, removeTempDirs } from "./test-helpers";
+import { listLinks, listMembers } from "./views";
 
 afterAll(removeTempDirs);
 
@@ -61,5 +66,75 @@ describe("linking one's own account", () => {
     );
     expect(stranger.ok).toBe(false);
     expect(linked(home).map((l) => l.principal)).toEqual([home.owner]);
+  });
+});
+
+describe("the name of a linked GitHub account", () => {
+  const named = (login: string) => ({ ...VERIFIED, login });
+  const file = (home: { readonly root: string }) => join(home.root, "access", "subjects.json");
+
+  test("is in the names file alone, and in the list of links; no member's view or answer has it", async () => {
+    const { home, viv } = await withViewer();
+    const before = readFileSync(file(home), "utf8");
+    expect(before).not.toContain("logins");
+    const done = ok(
+      await home.access.linkSelf({ principal: viv }, "github:9001", named("viv-codes")),
+    );
+    expect(JSON.stringify(done)).not.toContain("viv-codes");
+    const holding = filesUnder(home.root).filter((rel) =>
+      readFileSync(join(home.root, rel), "utf8").includes("viv-codes"),
+    );
+    expect(holding).toEqual([join("access", "subjects.json")]);
+    const rows = listLinks(home.snapshot()).filter((l) => l.provider === "github");
+    expect(rows).toMatchObject([{ principal: viv, login: "viv-codes" }]);
+    expect(JSON.stringify(listMembers(home.snapshot(), Date.now()))).not.toContain("viv-codes");
+  });
+
+  test("goes with the link: by the owner, by oneself, and with the member", async () => {
+    const { home, viv } = await withViewer();
+    const ctx = { root: home.root, now: home.clock.now, harnesses: () => [], domains: new Map() };
+    const text = () => readFileSync(file(home), "utf8");
+    const link = async (id: number) =>
+      ok(await home.access.linkSelf({ principal: viv }, `github:${id}`, named("viv-codes"))).link
+        .id;
+    const first = await link(9001);
+    ok(await home.access.unlink(home.actor, first));
+    expect(text()).not.toMatch(/viv-codes|github:9001|logins/);
+    const second = await link(9002);
+    ok(await unlinkOwn(ctx, viv, second));
+    expect(text()).not.toMatch(/viv-codes|github:9002|logins/);
+    expect(linked(home).map((l) => l.state)).toEqual(["revoked", "revoked"]);
+    await link(9003);
+    expect(text()).toContain("viv-codes");
+    ok(await home.access.removeMember(home.actor, viv));
+    expect(text()).not.toMatch(/viv-codes|github:9003|logins/);
+  });
+
+  test("one that is no GitHub login is not kept, and a file without one is as it was", async () => {
+    const { home, viv } = await withViewer();
+    for (const [i, login] of ["", "-viv", "viv codes", "a".repeat(40), "viv\u202e"].entries()) {
+      ok(await home.access.linkSelf({ principal: viv }, `github:${9100 + i}`, named(login)));
+      expect(readFileSync(file(home), "utf8")).not.toContain("logins");
+    }
+    const read = readSubjects(home.root);
+    if (read.state !== "present") throw new Error("present");
+    const { principals, links } = read.value;
+    const sorted = JSON.parse(readFileSync(file(home), "utf8"));
+    expect(subjectsText({ v: 1, principals, links, logins: {} })).toBe(
+      `${JSON.stringify({ v: 1, principals: sorted.principals, links: sorted.links }, null, 2)}\n`,
+    );
+  });
+
+  test("a record of names of the wrong shape is the file's fault, as any other is", async () => {
+    const { home, viv } = await withViewer();
+    const { id } = ok(
+      await home.access.linkSelf({ principal: viv }, "github:9001", named("viv")),
+    ).link;
+    const body = JSON.parse(readFileSync(file(home), "utf8"));
+    expect(body.logins).toEqual({ [id]: "viv" });
+    for (const logins of [[], "viv", null, { [id]: 7 }, { viv: "viv" }]) {
+      writeFileSync(file(home), JSON.stringify({ ...body, logins }));
+      expect(readSubjects(home.root).state).toBe("unreadable");
+    }
   });
 });

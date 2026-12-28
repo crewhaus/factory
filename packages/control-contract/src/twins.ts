@@ -126,7 +126,7 @@ export const CLI_VERBS = deepFreeze({
   budget: ["show", "history", "extend"],
   hangar: ["status"],
   repo: ["list", "show", "add", "remove", "bind", "unbind", "sync", "grant", "ungrant"],
-  github: ["status", "sync", "refresh", "disconnect"],
+  github: ["status", "connect", "install", "sync", "refresh", "disconnect"],
   project: ["discover", "sources", "exclude", "outcomes", "reports", "report", "usage"],
   create: [
     "catalog",

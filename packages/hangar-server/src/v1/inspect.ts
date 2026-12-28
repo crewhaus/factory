@@ -73,7 +73,7 @@ import {
 import { readHarnessEnvFiles } from "../env-file";
 import { runShownOf, sessionWithheld } from "../people-marks";
 import type { HomeAreaRuntime } from "./areas";
-import { readCompiledWith } from "./compiler";
+import { atLeast09, readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -567,14 +567,6 @@ const work: V1Handler = async (ctx) => {
 // ---------------------------------------------------------------------------
 // Capabilities
 // ---------------------------------------------------------------------------
-
-/** Whether a `major.minor…` version is at least 0.9; `undefined` when it cannot be read. */
-function atLeast09(version: string | undefined): boolean | undefined {
-  const match = version === undefined ? null : /^(\d+)\.(\d+)/.exec(version);
-  if (match === null) return undefined;
-  const [major, minor] = [Number(match[1]), Number(match[2])];
-  return major > 0 || minor >= 9;
-}
 
 const RECORDS: CapabilityProvider = {
   key: "inspect.records",

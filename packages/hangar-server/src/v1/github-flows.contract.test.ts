@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadAccessSnapshot } from "@crewhaus/access-control";
+import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
 import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
@@ -19,6 +19,7 @@ import {
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById } from "@crewhaus/github-app";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
+import { signInFromBootLink } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { type TestServer, bootTestServer } from "../testkit";
 
@@ -85,12 +86,42 @@ async function follow(
   const state = new URL(target).searchParams.get("state") ?? "";
   expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/);
   expect(JSON.stringify(answer.body)).not.toContain(state);
-  const back = (purpose: string, query: Record<string, string>) =>
+  const back = (purpose: string, query: Record<string, string>, headers = {}) =>
     t.fetchRaw(`/oauth/github/${purpose}?${new URLSearchParams({ ...query, state })}`, {
-      headers: { cookie },
+      headers: { cookie, ...headers },
+      redirect: "manual",
     });
   return { target, state, name, back };
 }
+
+const AT_PAGE = /^\/#\/connections\/github\?flow=(cmd_[0-9a-hjkmnp-tv-z]{26})&outcome=([a-z-]+)$/;
+
+/** Where a way back sent a browser that is signed in: the receipt and the outcome it names. */
+function arrived(answer: Response): { readonly ref: string; readonly outcome: string } {
+  expect(answer.status).toBe(302);
+  expect(answer.headers.get("cache-control")).toBe("no-store");
+  expect(answer.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(answer.headers.get("set-cookie")).toMatch(
+    /^crewhaus_github_flow_[0-9a-f]{16}=; .*Max-Age=0/,
+  );
+  const [, ref, outcome] = AT_PAGE.exec(answer.headers.get("location") ?? "") ?? [];
+  if (ref === undefined || outcome === undefined) {
+    throw new Error(`went to ${answer.headers.get("location")}`);
+  }
+  return { ref, outcome };
+}
+
+const STATUS = "/api/v1/connections/github";
+type Told = { readonly heading: string; readonly next: string } & Record<string, unknown>;
+/** What Home says of one way back, to whoever asks. */
+const toldOf = async (home: V1Home, ref: string, secret?: string) => {
+  const read = await home.call("GET", `${STATUS}?flow=${ref}`, {
+    ...(secret !== undefined ? { secret } : {}),
+  });
+  expect(read.status).toBe(200);
+  expect(SCHEMAS["githubStatus"]?.safeParse(read.body).success).toBe(true);
+  return read.body["flow"] as Told | null;
+};
 
 describe("connecting GitHub from a browser", () => {
   let home: V1Home;
@@ -120,9 +151,15 @@ describe("connecting GitHub from a browser", () => {
         { name: "CrewHaus for sam", default_permissions: { metadata: "read" } },
         { login: "sam", type: "User" },
       );
-      const created = await create.back("manifest", { code });
-      expect(await created.text()).toContain("<h1>Your GitHub App is created</h1>");
-      expect(created.status).toBe(200);
+      const created = arrived(await create.back("manifest", { code }));
+      expect(created.outcome).toBe("app-created");
+      expect(await toldOf(home, created.ref)).toEqual({
+        ref: created.ref,
+        outcome: "app-created",
+        connection: con,
+        heading: "Your GitHub App is created",
+        next: "Choose the repositories it may use.",
+      });
 
       const install = await home.call("POST", `${APPS}/${con}/installations`, {
         body: {},
@@ -136,8 +173,9 @@ describe("connecting GitHub from a browser", () => {
       const app = fake.apps().at(-1);
       if (app === undefined) throw new Error("no app");
       fake.install(app.id, { account: "sam", repos: ["sam/notes"] });
-      const installed = await pick.back("setup", { setup_action: "install" });
-      expect(await installed.text()).toContain("<h1>GitHub is connected</h1>");
+      const installed = arrived(await pick.back("setup", { setup_action: "install" }));
+      expect(installed.outcome).toBe("installed");
+      expect((await toldOf(home, installed.ref))?.heading).toBe("GitHub is connected");
 
       const link = await home.call("POST", LINK, { body: {}, headers: key() });
       expect(link.status).toBe(200);
@@ -147,7 +185,13 @@ describe("connecting GitHub from a browser", () => {
       const signedIn = await sign.back("user", {
         code: fake.authorizeUser(app.clientId, { id: 4242, login: "sam" }),
       });
-      expect(await signedIn.text()).toContain("<h1>Your GitHub account is linked</h1>");
+      const linkedAt = arrived(signedIn);
+      expect(linkedAt.outcome).toBe("linked");
+      expect((await toldOf(home, linkedAt.ref))?.heading).toBe("Your GitHub account is linked");
+      const list = await home.call("GET", "/api/v1/access/links");
+      expect(
+        (list.body["items"] as Record<string, unknown>[]).filter((l) => l["login"] !== undefined),
+      ).toMatchObject([{ principal: home.owner, provider: "github", login: "sam" }]);
       const read = loadAccessSnapshot(home.t.hangarRoot);
       const links = read.state === "present" ? read.snapshot.links : [];
       expect(links.filter((link) => link.provider !== "local")).toMatchObject([
@@ -163,8 +207,13 @@ describe("connecting GitHub from a browser", () => {
         [home.owner, "succeeded"],
         [home.owner, "succeeded"],
       ]);
+      expect(callbacks.map((r) => r["id"])).toEqual([created.ref, installed.ref, linkedAt.ref]);
       const kept = everything(home.t.hangarRoot);
       for (const state of states) expect(kept).not.toContain(state);
+      // What a way back came to is in Home's memory alone.
+      for (const words of ["Choose the repositories", "Your harnesses can be given"]) {
+        expect(kept).not.toContain(words);
+      }
       // The link works once.
       expect((await sign.back("user", { code: "x" })).status).toBe(400);
 
@@ -172,14 +221,18 @@ describe("connecting GitHub from a browser", () => {
       const signIn = async (id: number) => {
         const again = await home.call("POST", LINK, { body: {}, headers: key() });
         const flow = await follow(home.t, again, "url");
-        const page = await flow.back("user", {
-          code: fake.authorizeUser(app.clientId, { id, login: "sam" }),
-        });
-        return page.text();
+        const { ref, outcome } = arrived(
+          await flow.back("user", {
+            code: fake.authorizeUser(app.clientId, { id, login: "sam" }),
+          }),
+        );
+        return { outcome, ...(await toldOf(home, ref)) };
       };
-      const mine = await signIn(4242);
-      expect(mine).toContain("<h1>Your GitHub account was already linked to you</h1>");
-      expect(mine).toContain("There is nothing else to do here.");
+      expect(await signIn(4242)).toMatchObject({
+        outcome: "already-linked",
+        heading: "Your GitHub account was already linked to you",
+        next: "There is nothing else to do here.",
+      });
       const ana = await home.member("Ana", "viewer");
       const linked = await home.call("POST", "/api/v1/access/links", {
         body: { subject: "github:5151", principal: ana.principal },
@@ -187,8 +240,108 @@ describe("connecting GitHub from a browser", () => {
       });
       expect(linked.status).toBe(200);
       const theirs = await signIn(5151);
-      expect(theirs).toContain("github:5151 is already linked to Ana.");
-      expect(theirs).toContain("owner can change who an account is linked to.");
+      expect(theirs.outcome).toBe("link-failed");
+      expect(theirs.next).toContain("github:5151 is already linked to Ana.");
+      expect(theirs.next).toContain("owner can change who an account is linked to.");
+    },
+    SLOW,
+  );
+
+  test(
+    "a flow's result is told to who started it, as often as they ask, and to no one else",
+    async () => {
+      const start = await home.call("POST", LINK, { body: {}, headers: key() });
+      const flow = await follow(home.t, start, "url");
+      const { ref } = arrived(await flow.back("user", { code: "never-issued" }));
+      const mine = await toldOf(home, ref);
+      expect(mine).toMatchObject({
+        outcome: "link-failed",
+        next: expect.stringContaining("Start again."),
+      });
+      expect(await toldOf(home, ref)).toEqual(mine);
+      expect(await toldOf(home, ref, await home.ownToken())).toEqual(mine);
+      const other = await home.member("Olu", "owner");
+      expect(await toldOf(home, ref, other.secret)).toBeNull();
+      expect(await toldOf(home, mintId("cmd"))).toBeNull();
+      // Its receipt says how it ended, in the control service's own words.
+      const receipt = await home.call("GET", `/api/v1/commands/${ref}`);
+      expect(JSON.stringify(receipt.body)).not.toContain("Start again.");
+      const wrong = await home.call("GET", `${STATUS}?flow=installed`);
+      expect(wrong.status).toBe(400);
+      expect((await home.call("GET", STATUS)).body).not.toHaveProperty("flow");
+    },
+    SLOW,
+  );
+
+  test(
+    "a flow started with a personal token, or in a session that has ended, comes back to the plain page",
+    async () => {
+      const con = ((await home.call("GET", STATUS)).body["apps"] as { connection: string }[])[0]
+        ?.connection;
+      const [app] = fake.apps();
+      if (app === undefined || con === undefined) throw new Error("no app");
+      const signIn = async (secret: string, before = async () => {}) => {
+        const start = await home.call("POST", LINK, {
+          body: { app: con },
+          headers: key(),
+          secret,
+        });
+        expect(start.status).toBe(200);
+        const flow = await follow(home.t, start, "url");
+        await before();
+        return flow.back("user", {
+          code: fake.authorizeUser(app.clientId, { id: 4242, login: "sam" }),
+        });
+      };
+      const heading = "<h1>Your GitHub account was already linked to you</h1>";
+      const page = async (answer: Response) => {
+        expect([answer.status, answer.headers.get("location")]).toEqual([200, null]);
+        const text = await answer.text();
+        expect(text).toContain(heading);
+        expect(text).toContain('<a href="/">Back to Home</a>');
+      };
+      await page(await signIn(await home.ownToken()));
+      // The same way for the app and its installation, started with Home's own key.
+      const secret = home.t.token;
+      const made = await home.call("POST", APPS, { body: APP_BODY, headers: key(), secret });
+      expect([made.status, made.body["error"]]).toEqual([200, undefined]);
+      const create = await follow(home.t, made, "formUrl");
+      const code = fake.submitManifest(
+        { name: create.name, default_permissions: { metadata: "read" } },
+        { login: "sam", type: "User" },
+      );
+      const created = await create.back("manifest", { code });
+      expect([created.status, await created.text()]).toEqual([
+        200,
+        expect.stringContaining("Open Home to choose the repositories it may use."),
+      ]);
+      const other = made.body["connection"] as string;
+      const picked = await home.call("POST", `${APPS}/${other}/installations`, {
+        body: {},
+        headers: key(),
+        secret,
+      });
+      const pick = await follow(home.t, picked, "url");
+      const asked = await pick.back("setup", { setup_action: "request" });
+      expect([asked.status, await asked.text()]).toEqual([
+        200,
+        expect.stringContaining("asked the organization's owners"),
+      ]);
+      // In a second browser of the owner's, signed out while GitHub was open.
+      const minted = await home.t.api("/api/boot-ticket", { method: "POST" });
+      const second = await signInFromBootLink(
+        home.t.fetchRaw,
+        (minted.body as { bootPath: string }).bootPath,
+      );
+      const out = async () => {
+        const done = await home.call("POST", "/api/v1/auth/sign-out", {
+          body: {},
+          secret: second.session,
+        });
+        expect(done.status).toBe(200);
+      };
+      arrived(await signIn(second.session));
+      await page(await signIn(second.session, out));
     },
     SLOW,
   );
@@ -282,7 +435,7 @@ describe("connecting GitHub from a browser", () => {
           { name: name ?? proposed, default_permissions: { metadata: "read" } },
           { login: org },
         );
-        expect((await back("manifest", { code })).status).toBe(200);
+        expect(arrived(await back("manifest", { code })).outcome).toBe("app-created");
         const con = start.body["connection"] as string;
         const status = await home.call("GET", "/api/v1/connections/github");
         const view = (status.body["apps"] as Record<string, unknown>[]).find(
@@ -346,11 +499,15 @@ describe("a Home with sign-in turned off", () => {
           { name, default_permissions: { metadata: "read" } },
           { login: "sam", type: "User" },
         );
-        expect((await back("manifest", { code })).status).toBe(200);
+        const created = arrived(await back("manifest", { code }));
         const con = start.body["connection"] as string;
+        // Nobody signs in here, so Home tells whoever asks.
+        const read = await t.fetchRaw(`${STATUS}?flow=${created.ref}`);
+        expect((await read.json()).flow).toMatchObject({ outcome: "app-created", connection: con });
         const pick = await follow(t, await post(`${APPS}/${con}/installations`, {}), "url");
-        const asked = await pick.back("setup", { setup_action: "request" });
-        expect(await asked.text()).toContain("asked the organization's owners");
+        expect(arrived(await pick.back("setup", { setup_action: "request" })).outcome).toBe(
+          "waiting",
+        );
         const byId = connectionsById(t.hangarRoot);
         if (typeof byId === "string") throw new Error(byId);
         expect([...byId.values()].map((c) => [c.kind, c.state]).sort()).toEqual([
@@ -375,6 +532,71 @@ describe("a Home with sign-in turned off", () => {
         expect(receiptsOf(t.hangarRoot)).toHaveLength(receipts);
       } finally {
         await t.stop();
+        await fake.stop();
+      }
+    },
+    SLOW,
+  );
+});
+
+describe("a Home behind a trusted proxy", () => {
+  test(
+    "a person the proxy names is sent on to the page; without that identity it is the plain one",
+    async () => {
+      const proof = ["proxy", "proof", "for", "github"].join("-");
+      const fake = fakeGitHub();
+      const server = { web: fake.url, api: fake.url };
+      const home = await v1Home({
+        github: { ports: { allowLoopback: true, serverFor: () => server } },
+        prepare: ({ hangarRoot }) =>
+          writeFileSync(
+            join(hangarRoot, "settings.json"),
+            JSON.stringify({
+              access: {
+                trustedProxy: {
+                  header: "X-Auth-User",
+                  hosts: [],
+                  peers: ["127.0.0.0/8"],
+                  secretDigest: new Bun.CryptoHasher("sha256").update(proof).digest("hex"),
+                },
+              },
+            }),
+          ),
+      });
+      try {
+        const linked = await openAccess(home.t.hangarRoot).link(
+          { principal: home.owner },
+          { subject: "proxy:x-auth-user:ana@example.test", member: "Ana", create: true },
+        );
+        if (!linked.ok) throw new Error(linked.reason);
+        const granted = await openAccess(home.t.hangarRoot).grant(
+          { principal: home.owner },
+          { member: "Ana", role: "owner", scope: "home" },
+        );
+        expect(granted.ok).toBe(true);
+        const ana = { "x-auth-user": "ana@example.test", "crewhaus-proxy-secret": proof };
+        for (const [headers, goesOn] of [
+          [ana, true],
+          [{}, false],
+          [{ "x-auth-user": "ana@example.test" }, false],
+        ] as const) {
+          const start = await home.call("POST", APPS, {
+            body: APP_BODY,
+            headers: { ...key(), ...ana },
+            secret: null,
+          });
+          expect(start.status).toBe(200);
+          const flow = await follow(home.t, start, "formUrl");
+          const code = fake.submitManifest(
+            { name: flow.name, default_permissions: { metadata: "read" } },
+            { login: "ana", type: "User" },
+          );
+          const answer = await flow.back("manifest", { code }, headers);
+          if (goesOn) expect(arrived(answer).outcome).toBe("app-created");
+          else expect([answer.status, answer.headers.get("location")]).toEqual([200, null]);
+        }
+      } finally {
+        await home.t.stop();
         await fake.stop();
       }
     },

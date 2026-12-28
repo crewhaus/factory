@@ -68,6 +68,8 @@ export type Flow = {
   readonly principal: string;
   readonly host: string;
   readonly connection?: string;
+  /** The sign-in session (`crd_…`) it was started in; absent when it was started in none. */
+  readonly session?: string;
   /** SHA-256 of the cookie value handed to the browser that started the flow. */
   readonly browserDigest: string;
   readonly expiresAt: string;
@@ -92,6 +94,7 @@ export function startFlow(
     readonly principal: string;
     readonly host: string;
     readonly connection?: string;
+    readonly session?: string;
   },
   now: () => number = Date.now,
 ): FlowBinding & { readonly state: string } {
@@ -104,6 +107,7 @@ export function startFlow(
     principal: flow.principal,
     host: flow.host,
     ...(flow.connection !== undefined ? { connection: flow.connection } : {}),
+    ...(flow.session !== undefined ? { session: flow.session } : {}),
     browserDigest: digestOf(browser),
     expiresAt: new Date(now() + FLOW_TTL_MS).toISOString(),
   };

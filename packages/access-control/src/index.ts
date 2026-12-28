@@ -35,6 +35,7 @@ export {
   type Refusal,
   type RemoveResult,
   type RevocationResult,
+  type SelfVerified,
   type RevocationTarget,
   type RevokeResult,
   SERVICE_TOKEN_TTL_MS,

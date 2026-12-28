@@ -79,6 +79,8 @@ export type GithubCommandHome = GithubHome & {
   readonly paths?: AccessRecords["paths"];
   /** Home's own address, where GitHub sends people back. */
   readonly homeOrigin: string;
+  /** The sign-in session (`crd_…`) the caller came through, when they came through one. */
+  readonly session?: string;
   /** The owner set Home's address, so there is no other one Home could be opened at. */
   readonly addressIsSet?: boolean;
   /** Home's public address for GitHub's webhooks, when the owner set one. */
@@ -200,6 +202,10 @@ function startFrom(
   };
 }
 
+/** What says on the way back whether the browser that started a flow is still signed in. */
+const sessionOf = (home: GithubCommandHome) =>
+  home.session !== undefined ? { session: home.session } : {};
+
 /** Home's own address, as an origin. */
 const addressOf = (home: GithubCommandHome): string => new URL(home.homeOrigin).origin;
 
@@ -235,6 +241,7 @@ export function githubCommands() {
               principal: receipt.actor,
               host: new URL(home.homeOrigin).host,
               connection: created.con,
+              ...sessionOf(home),
             },
             home.now,
           );
@@ -289,6 +296,7 @@ export function githubCommands() {
             principal: receipt.actor,
             host: new URL(home.homeOrigin).host,
             connection: con,
+            ...sessionOf(home),
           },
           home.now,
         );
@@ -567,6 +575,7 @@ export function githubCommands() {
             principal: receipt.actor,
             host: new URL(home.homeOrigin).host,
             connection: appId,
+            ...sessionOf(home),
           },
           home.now,
         );

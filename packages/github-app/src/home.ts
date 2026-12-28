@@ -40,6 +40,7 @@ import {
   type Permissions,
   apiBaseOf,
   appSettingsUrl,
+  installationSettingsUrl,
   repositorySubject,
   serverFor,
 } from "./manifest";
@@ -120,6 +121,24 @@ export function settingsPageOf(
   const { host, slug, login } = subject;
   if (app.accountType !== "organization") return appSettingsUrl({ host, slug });
   return login === undefined ? undefined : appSettingsUrl({ host, slug, org: login });
+}
+
+/**
+ * An installation's settings page on GitHub, when Home knows where it is and can answer it
+ * whole. GitHub installs an app that is not public only on the account that owns it, so the
+ * app says whether that is an organization, and on which server.
+ */
+export function installationPageOf(
+  app: Pick<ConnectionRecord, "accountType">,
+  subject: ConnectionSubject | undefined,
+  installation: Pick<ConnectionRecord, "installationId">,
+  login: string | undefined,
+): string | undefined {
+  const { installationId } = installation;
+  if (subject?.host === undefined || installationId === undefined) return undefined;
+  const at = { host: subject.host, installationId };
+  if (app.accountType !== "organization") return installationSettingsUrl(at);
+  return login === undefined ? undefined : installationSettingsUrl({ ...at, org: login });
 }
 
 /** Where GitHub sends people back to from an app, against the address Home is at now. */

@@ -171,6 +171,40 @@ export type GithubDisconnectRequest = { readonly confirmName: string };
 /** `me.links.github.start`: which app's sign-in links the account; the only one when absent. */
 export type GithubLinkStartRequest = { readonly app?: string };
 
+/** How a way back from GitHub ended: what the page reads to word and place its result. */
+export const GITHUB_FLOW_OUTCOMES = deepFreeze([
+  "app-created",
+  "app-pending",
+  "app-failed",
+  "installed",
+  "waiting",
+  "install-failed",
+  "linked",
+  "already-linked",
+  "link-failed",
+] as const);
+export type GithubFlowOutcome = (typeof GITHUB_FLOW_OUTCOMES)[number];
+
+/** `github.status`: with `flow`, the result of one way back from GitHub too. */
+export type GithubStatusQuery = {
+  /** The `github.callback` receipt the way back ran under. */
+  readonly flow?: string;
+};
+
+/**
+ * What one way back from GitHub came to. Home holds it for an hour, in memory, and answers
+ * it only to the person who started the flow.
+ */
+export type GithubFlowResult = {
+  readonly ref: string;
+  readonly outcome: GithubFlowOutcome;
+  /** The app the flow was started from; null when it was started from none. */
+  readonly connection: string | null;
+  readonly heading: string;
+  /** What to do next, in one or two sentences. */
+  readonly next: string;
+};
+
 /** Which of an app's secrets Home holds. Booleans only: a value is never read back. */
 export type GithubConfigured = {
   readonly pem: boolean;
@@ -187,6 +221,13 @@ export type GithubInstallationView = {
   readonly selection: "all" | "selected";
   readonly repositories: number;
   readonly permissions: Readonly<Record<string, string>>;
+  /**
+   * What the app asks for and this account has not granted, each `<permission>:<level>`.
+   * Empty while it waits for approval.
+   */
+  readonly lacks: readonly string[];
+  /** Where its owner accepts permissions and picks repositories on GitHub. */
+  readonly settingsUrl: string | null;
 };
 
 /** One app, as `github.status` reads it. */
@@ -205,6 +246,8 @@ export type GithubAppView = {
   readonly configured: GithubConfigured;
   /** Where its owner manages the app on GitHub. */
   readonly settingsUrl: string | null;
+  /** It was installed, and is on no account any more. */
+  readonly uninstalled: boolean;
   readonly installations: readonly GithubInstallationView[];
 };
 
@@ -230,6 +273,8 @@ export type GithubStatus = {
   readonly apps: readonly GithubAppView[];
   readonly bound: readonly GithubBoundView[];
   readonly truncated: boolean;
+  /** The flow the query named; null when Home holds no result of it for this caller. */
+  readonly flow?: GithubFlowResult | null;
 };
 
 const ULID = "ulid";

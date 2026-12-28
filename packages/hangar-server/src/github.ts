@@ -15,11 +15,19 @@
  *   same Host, at most once, before it expires. Its work runs as one `github.callback`
  *   command whose actor is the person who started it. GitHub's codes are traded once and
  *   dropped; a person's GitHub token is revoked as soon as their id is read.
- * - Every page, refusals included, is one small page with no script that says what to do
- *   next and links back to Home. A page with a form may post it only to GitHub's server.
+ * - Once a callback's work is done, a browser that is still signed in to Home goes on to
+ *   Home's GitHub page, with the receipt's id in the address. That page takes the result from
+ *   Home, which answers it only to the person who started the flow, never from the address.
+ * - Every other page, refusals included, is one small page with no script that says what to
+ *   do next and links back to Home. A page with a form may post it only to GitHub's server.
  */
 import { randomBytes } from "node:crypto";
-import { type ReceiptEffect, isId } from "@crewhaus/control-contract";
+import {
+  type GithubFlowOutcome,
+  type GithubFlowResult,
+  type ReceiptEffect,
+  isId,
+} from "@crewhaus/control-contract";
 import {
   type ControlService,
   type GithubPage,
@@ -95,8 +103,8 @@ export type GithubServing = {
   readonly registered?: () => readonly LeaseHarness[];
   /** Home's public address for webhooks, when the owner's `ingress` settings name one. */
   readonly publicUrl?: string;
-  /** Link a person's GitHub id to them, as GitHub verified it. */
-  readonly linkSelf?: (principal: string, subject: string) => Promise<SelfLinked>;
+  /** Link a person's GitHub id to them, with their name there, as GitHub verified it. */
+  readonly linkSelf?: (principal: string, subject: string, login: string) => Promise<SelfLinked>;
 };
 
 /** How linking a person's own account went. `holder`: whose it is already, when it is. */
@@ -335,12 +343,62 @@ export function githubPages(serving: Pick<GithubServing, "hangarRoot" | "now">) 
 /** How a callback's work ended: what the person reads, and what its receipt says was done. */
 type Ended = {
   readonly ok: boolean;
+  readonly outcome: GithubFlowOutcome;
   readonly heading: string;
   readonly next: string;
+  /** `next` as Home's own page says it, where the plain page first sends the person there. */
+  readonly inHome?: string;
   readonly effects: readonly ReceiptEffect[];
 };
 
 const START_AGAIN = "Nothing was connected. Open Home and start again.";
+
+/** The result of a way back, and the person it is for. */
+export type KeptResult = GithubFlowResult & { readonly principal: string };
+
+/** What Home does for a browser that is back from GitHub and still signed in. */
+export type GithubReturn = {
+  /** Whether this browser is signed in to Home as the person who started the flow. */
+  readonly signedIn: (flow: Flow) => Promise<boolean>;
+  /** Hold the result for Home's GitHub page to read. */
+  readonly keep: (result: KeptResult) => void;
+};
+
+const RESULT_TTL_MS = 60 * 60_000;
+const RESULTS_MAX = 200;
+
+/**
+ * The results of the last ways back, in memory alone: each for an hour, and at most two
+ * hundred, the oldest going first. Read as often as asked, by the page that shows one.
+ */
+export function flowResults(now: () => number) {
+  const held = new Map<string, KeptResult & { readonly expiry: number }>();
+  const sweep = () => {
+    for (const [ref, kept] of held) if (kept.expiry <= now()) held.delete(ref);
+  };
+  return {
+    keep(result: KeptResult): void {
+      sweep();
+      held.set(result.ref, { ...result, expiry: now() + RESULT_TTL_MS });
+      for (const ref of held.keys()) {
+        if (held.size <= RESULTS_MAX) break;
+        held.delete(ref);
+      }
+    },
+    /** The result `ref` names, for `principal`; with nobody signing in, for anyone. */
+    read(ref: string, principal: string | undefined): GithubFlowResult | undefined {
+      const kept = held.get(ref);
+      if (kept === undefined || kept.expiry <= now()) return undefined;
+      if (principal !== undefined && kept.principal !== principal) return undefined;
+      const { outcome, connection, heading, next } = kept;
+      return { ref, outcome, connection, heading, next };
+    },
+  };
+}
+
+/** Where a way back goes on to in Home: its GitHub page, naming the receipt and the outcome. */
+const pageAt = (ref: string, outcome: GithubFlowOutcome): string =>
+  `/#/connections/github?${new URLSearchParams({ flow: ref, outcome })}`;
 
 /** A browser back from GitHub with a new app: trade its code, keep its key, record it. */
 async function appCreated(
@@ -354,16 +412,24 @@ async function appCreated(
   const effect = (status: "done" | "failed"): ReceiptEffect[] => [
     { kind: "connection", ref: `home/connection/${con}`, status },
   ];
-  const ended = async (heading: string, next: string): Promise<Ended> => {
+  const ended = async (heading: string, next: string, inHome: string): Promise<Ended> => {
     // Nothing can create this app any more; its sweep ends the record when this cannot.
     await endUncreatedApp(home, con, cmd);
-    return { ok: false, heading, next, effects: effect("failed") };
+    return {
+      ok: false,
+      outcome: "app-failed",
+      heading,
+      next,
+      inHome,
+      effects: effect("failed"),
+    };
   };
   const host = hostOfApp(home.hangarRoot, con);
   if (host === undefined) {
     return ended(
       "Home could not finish this",
       `${noServer(home.hangarRoot)} Delete the app on GitHub, then open Home and start again.`,
+      `${noServer(home.hangarRoot)} Delete the app on GitHub, then start again.`,
     );
   }
   let app: Awaited<ReturnType<typeof convertManifest>>;
@@ -373,6 +439,7 @@ async function appCreated(
     return ended(
       "GitHub did not hand over the app",
       "Open Home and start again. If GitHub already lists the app, delete it there first.",
+      "Start again. If GitHub already lists the app, delete it there first.",
     );
   }
   const converted = {
@@ -392,9 +459,11 @@ async function appCreated(
     }
   } catch {
     const left = await deleteAppSecrets(home.secrets, con);
+    const kept = left.length > 0 ? `${secretsLeftWords(left)} ` : "";
     const answer = await ended(
       "Home could not store the app's key",
-      `${left.length > 0 ? `${secretsLeftWords(left)} ` : ""}Delete the app on GitHub, then open Home and start again.`,
+      `${kept}Delete the app on GitHub, then open Home and start again.`,
+      `${kept}Delete the app on GitHub, then start again.`,
     );
     // What the store kept goes on the flow, so Home's sweep deletes it.
     if (left.length > 0) noteFlow(home.hangarRoot, digest, { ...flow, converted });
@@ -404,6 +473,7 @@ async function appCreated(
   if (!completed.ok) {
     return {
       ok: false,
+      outcome: "app-pending",
       heading: "The app is created, and Home has not recorded it yet",
       next: "Home stored its key and tries again by itself within fifteen minutes.",
       effects: effect("failed"),
@@ -412,8 +482,10 @@ async function appCreated(
   finishFlow(home.hangarRoot, digest);
   return {
     ok: true,
+    outcome: "app-created",
     heading: "Your GitHub App is created",
     next: "Open Home to choose the repositories it may use.",
+    inHome: "Choose the repositories it may use.",
     effects: effect("done"),
   };
 }
@@ -435,12 +507,15 @@ async function appInstalled(
     return waiting === undefined
       ? {
           ok: false,
+          outcome: "install-failed",
           heading: "Home could not record the request",
           next: "The organization's owners were still asked. Open Home and start again.",
+          inHome: "The organization's owners were still asked. Start again.",
           effects: [{ kind: "connection", ref, status: "failed" }],
         }
       : {
           ok: true,
+          outcome: "waiting",
           heading: "GitHub asked the organization's owners to approve",
           next: "Home connects the repositories once they do. There is nothing else to do here.",
           effects: [{ kind: "connection", ref: `home/connection/${waiting}`, status: "done" }],
@@ -448,22 +523,32 @@ async function appInstalled(
   }
   const answer = await syncApp(home, con, cmd, harnesses);
   const effects = syncEffects(answer, ref);
-  return answer.problem === undefined
-    ? {
-        ok: true,
-        heading: "GitHub is connected",
-        next: `${answer.cut !== undefined ? `${answer.cut} ` : ""}Open Home to use the repositories you chose.`,
-        effects,
-      }
-    : {
-        ok: false,
-        heading: "Home could not read your repositories yet",
-        next:
-          answer.stuck === true
-            ? answer.problem
-            : `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
-        effects,
-      };
+  if (answer.problem === undefined) {
+    const cut = answer.cut !== undefined ? `${answer.cut} ` : "";
+    return {
+      ok: true,
+      outcome: "installed",
+      heading: "GitHub is connected",
+      next: `${cut}Open Home to use the repositories you chose.`,
+      inHome: `${cut}Your harnesses can be given the repositories you chose.`,
+      effects,
+    };
+  }
+  const stuck = answer.stuck === true;
+  return {
+    ok: false,
+    outcome: "install-failed",
+    heading: "Home could not read your repositories yet",
+    next: stuck
+      ? answer.problem
+      : `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
+    ...(stuck
+      ? {}
+      : {
+          inHome: `${answer.problem} Your choice on GitHub is kept. Choose Check now to try again.`,
+        }),
+    effects,
+  };
 }
 
 /**
@@ -480,18 +565,22 @@ async function accountLinked(
   flow: Flow,
   code: string,
 ): Promise<Ended> {
-  const failed = (next: string): Ended => ({
+  const failed = (next: string, inHome = next): Ended => ({
     ok: false,
+    outcome: "link-failed",
     heading: "Your GitHub account was not linked",
     next,
+    inHome,
     effects: [{ kind: "link", status: "failed" }],
   });
   const again = "Open Home and start again.";
+  const againHere = "Start again.";
   const byId = connectionsById(home.hangarRoot);
   const app = typeof byId === "string" ? undefined : byId.get(flow.connection as string);
   if (app?.appId === undefined || app.state !== "connected" || serving.linkSelf === undefined) {
     return failed(
       "This Home has no GitHub App to link accounts with. Connect GitHub in Home first.",
+      "This Home has no GitHub App to link accounts with. Connect GitHub first.",
     );
   }
   const client = await readClient(home.secrets, app.id);
@@ -506,16 +595,18 @@ async function accountLinked(
     const token = await exchangeUserCode(home.ports, server, { ...client, code });
     try {
       const user = await getUser(home.ports, server, token);
-      linked = await serving.linkSelf(flow.principal, linkSubjectOf(host, user.id));
+      linked = await serving.linkSelf(flow.principal, linkSubjectOf(host, user.id), user.login);
     } finally {
       await revokeUserToken(home.ports, server, { ...client, token });
     }
   } catch {
-    return failed(`GitHub could not be reached, or refused the sign-in. ${again}`);
+    const why = "GitHub could not be reached, or refused the sign-in.";
+    return failed(`${why} ${again}`, `${why} ${againHere}`);
   }
   if (linked.ok || linked.holder === "self") {
     return {
       ok: true,
+      outcome: linked.ok ? "linked" : "already-linked",
       heading: linked.ok
         ? "Your GitHub account is linked"
         : "Your GitHub account was already linked to you",
@@ -524,14 +615,19 @@ async function accountLinked(
     };
   }
   const why = linked.reason === undefined ? "" : `${linked.reason} `;
-  return failed(
-    linked.holder === "other"
-      ? `${why}Home's owner can change who an account is linked to.`
-      : `${why}${again}`,
-  );
+  return linked.holder === "other"
+    ? failed(`${why}Home's owner can change who an account is linked to.`)
+    : failed(`${why}${again}`, `${why}${againHere}`);
 }
 
 const PURPOSES: ReadonlySet<string> = new Set<FlowPurpose>(["manifest", "setup", "user"]);
+
+/** What a way back came to when its work stopped before it could say. */
+const FAILED: Readonly<Record<string, GithubFlowOutcome>> = {
+  manifest: "app-failed",
+  setup: "install-failed",
+  user: "link-failed",
+};
 
 /**
  * A browser coming back from GitHub, at `/oauth/github/<purpose>`: answers `undefined` for
@@ -539,10 +635,14 @@ const PURPOSES: ReadonlySet<string> = new Set<FlowPurpose>(["manifest", "setup",
  * the request carries the state of a flow this Home started, from the browser that started
  * it (its flow cookie), at the same Host. A taken flow's work runs once its `github.callback`
  * receipt is written; when it cannot be, nothing is done and the link works again.
+ *
+ * `back` is what Home does for a browser that is still signed in: it goes on to Home's GitHub
+ * page. Without it, or in any other browser, the answer is the plain page.
  */
 export async function githubCallback(
   req: Request,
   serving: GithubServing,
+  back?: GithubReturn,
 ): Promise<Response | undefined> {
   const url = new URL(req.url);
   const purpose = url.pathname.slice("/oauth/github/".length);
@@ -559,11 +659,13 @@ export async function githubCallback(
   const { flow, digest } = taken;
   const con = flow.connection;
   const code = url.searchParams.get("code") ?? "";
-  let begun = false;
+  let begun: string | undefined;
   let ended: Ended = {
     ok: false,
+    outcome: FAILED[purpose] as GithubFlowOutcome,
     heading: "Home could not finish this",
     next: START_AGAIN,
+    inHome: "Nothing was connected. Start again.",
     effects: [],
   };
   const work = async (cmd: string): Promise<Ended> => {
@@ -587,7 +689,7 @@ export async function githubCallback(
         body: { purpose },
       },
       async (receipt) => {
-        begun = true;
+        begun = receipt.id;
         ended = await work(receipt.id);
         return {
           settle: ended.ok
@@ -600,7 +702,7 @@ export async function githubCallback(
   } catch {
     // Said below: nothing was begun, or `ended` says how far it got.
   }
-  if (!begun) {
+  if (begun === undefined) {
     returnFlow(serving.hangarRoot, digest);
     return flowPage({
       status: 503,
@@ -612,11 +714,33 @@ export async function githubCallback(
   if (purpose !== "manifest" || pendingFlow(serving.hangarRoot, digest) === false) {
     finishFlow(serving.hangarRoot, digest);
   }
+  const clear = clearFlowCookie(digest, url.protocol === "https:");
+  // Asked once the work is done: a person who signed out meanwhile gets the plain page.
+  if (back !== undefined && (await back.signedIn(flow).catch(() => false))) {
+    const { outcome, heading } = ended;
+    back.keep({
+      ref: begun,
+      principal: flow.principal,
+      outcome,
+      connection: con ?? null,
+      heading,
+      next: ended.inHome ?? ended.next,
+    });
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: pageAt(begun, outcome),
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "set-cookie": clear,
+      },
+    });
+  }
   return flowPage({
     status: ended.ok ? 200 : 502,
     heading: ended.heading,
     next: ended.next,
-    clear: clearFlowCookie(digest, url.protocol === "https:"),
+    clear,
   });
 }
 

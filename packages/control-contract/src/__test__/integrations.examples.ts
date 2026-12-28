@@ -3,6 +3,7 @@ import { RECEIPT } from "./schema-examples.js";
 
 const HRN = "hrn_0123456789abcdef";
 const CON = "con_01hzx3k8m2v7q9w4r6t1y5z0ab";
+const CMD = "cmd_01hzx3k8m2v7q9w4r6t1y5z0ab";
 
 const SET = {
   harnesses: [HRN],
@@ -48,6 +49,7 @@ export const EXAMPLES = {
   githubReplaceKeyRequest: { privateKey: "pem text" },
   githubDisconnectRequest: { confirmName: "CrewHaus for acme" },
   githubLinkStartRequest: { app: CON },
+  githubStatusQuery: { flow: CMD },
   githubStatus: {
     present: true,
     note: null,
@@ -66,6 +68,7 @@ export const EXAMPLES = {
         updates: "polling",
         configured: { pem: true, webhook: true, client: true },
         settingsUrl: "https://github.com/organizations/acme/settings/apps/crewhaus-for-acme",
+        uninstalled: false,
         installations: [
           {
             connection: CON,
@@ -74,6 +77,8 @@ export const EXAMPLES = {
             selection: "selected",
             repositories: 3,
             permissions: { contents: "write", metadata: "read" },
+            lacks: ["pull_requests:write"],
+            settingsUrl: "https://github.com/organizations/acme/settings/installations/7",
           },
         ],
       },
@@ -89,5 +94,12 @@ export const EXAMPLES = {
       },
     ],
     truncated: false,
+    flow: {
+      ref: CMD,
+      outcome: "installed",
+      connection: CON,
+      heading: "GitHub is connected",
+      next: "Your harnesses can be given the repositories you chose.",
+    },
   },
 };

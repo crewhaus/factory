@@ -6,6 +6,7 @@
  * may make is revoking itself.
  */
 import { mintId } from "@crewhaus/control-contract";
+import { EMPTY_SUBJECTS, forgetLink, namesOf } from "./files";
 import {
   type AccessContext,
   type Change,
@@ -114,7 +115,7 @@ export function revokeOwnToken(
 
 /**
  * End one's own identity link: the self-service row of the link list. Refused for any link
- * that is not the caller's own.
+ * that is not the caller's own. What it was to is forgotten with it.
  *
  * First consumer: Home's `access.links.revoke` on one's own link.
  */
@@ -132,6 +133,8 @@ export function unlinkOwn(
         return refusal("not-found", "No link of yours has that id.");
       }
       if (row.state !== "active") return refusal("ended", "That link has already ended.");
+      const subjects = namesOf(state.snapshot?.subjects ?? EMPTY_SUBJECTS);
+      forgetLink(subjects, link);
       return {
         rows: [
           {
@@ -139,6 +142,7 @@ export function unlinkOwn(
             row: { ...row, state: "revoked", revokedAt: state.at, at: state.at, by: principal },
           },
         ],
+        subjects: { v: 1, ...subjects },
         result: { link },
       };
     },

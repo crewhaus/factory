@@ -12,8 +12,12 @@
  * is refused before its receipt, with the address to open.
  */
 import { homeAddressOf } from "@crewhaus/access-control";
-import { type GithubAppStartRequest, isId } from "@crewhaus/control-contract";
-import { readConnectionBindings } from "@crewhaus/control-records";
+import {
+  type GithubAppStartRequest,
+  type GithubFlowResult,
+  isId,
+} from "@crewhaus/control-contract";
+import { readConnectionBindings, readHomeInstallationBindings } from "@crewhaus/control-records";
 import {
   type GithubCommandHome,
   type GithubPage,
@@ -27,12 +31,16 @@ import {
   configuredOf,
   connectionsById,
   flowCookie,
+  installationPageOf,
+  lackingPermissions,
+  presetPermissions,
   settingsPageOf,
   subjectOfCon,
 } from "@crewhaus/github-app";
 import { leaseProblem, readLease } from "@crewhaus/tool-codehost/credentials";
 import type { GithubServing } from "../github";
-import type { V1Context, V1Handler } from "./context";
+import { atLeast09, readCompiledWith } from "./compiler";
+import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
@@ -42,6 +50,11 @@ import { refusalError } from "./work-shared";
 export type GithubDeps = GithubServing & {
   /** Keep a page that takes a browser to GitHub; answers its path on Home. */
   readonly issuePage: (page: GithubPage) => string;
+  /**
+   * What one way back from GitHub came to, for the person who started it (`principal`), or,
+   * without one, on a Home nobody signs in to.
+   */
+  readonly flowResult: (ref: string, principal: string | undefined) => GithubFlowResult | undefined;
 };
 
 const BOUND_CAP = 200;
@@ -124,6 +137,7 @@ async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
     paths: ctx.access.authorize("home.registry.manage").allow,
     homeOrigin: homeOriginOf(ctx),
     addressIsSet: ctx.deps.baseUrl !== undefined,
+    ...(ctx.sessionRef !== undefined ? { session: ctx.sessionRef } : {}),
     ...(github.publicUrl !== undefined ? { publicUrl: github.publicUrl } : {}),
     issuePage: github.issuePage,
   };
@@ -189,18 +203,41 @@ const conParam = (ctx: V1Context) => {
   return con;
 };
 
+/**
+ * The result of the way back the query names, when it names one: for the person who started
+ * the flow alone, and `null` for anyone else and for a ref Home holds nothing of.
+ */
+function flowOf(ctx: V1Context): { readonly flow?: GithubFlowResult | null } {
+  const ref = ctx.query["flow"];
+  if (ref === undefined) return {};
+  if (!isId("cmd", ref)) {
+    throw new V1Error({
+      status: 400,
+      code: "invalid",
+      reason: "invalid_field",
+      message: "A flow is named by its receipt, cmd_….",
+    });
+  }
+  const { caller } = ctx.access;
+  const read = ctx.deps.home.signIn.snapshot();
+  const owner = read.state === "present" ? read.snapshot.owner : undefined;
+  // Home's own key acts as the owner; with sign-in turned off, nobody is told apart.
+  const principal = caller.actor === null ? (owner ?? caller.principal) : caller.principal;
+  const asked = caller.via === "no-auth" ? undefined : principal;
+  return { flow: ctx.deps.github?.flowResult(ref, asked) ?? null };
+}
+
 const status: V1Handler = async (ctx) => {
   const github = ctx.deps.github;
   const empty = {
     present: false,
-    // Connecting needs a browser sign-in on a page this version of Home does not have, and
-    // no command does it, so the empty state names no verb.
-    note: "GitHub is not connected. Connecting it needs Home's GitHub page, which this version of Home does not have.",
-    verb: null,
+    note: "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
+    verb: "crewhaus github connect",
     store: null,
     apps: [],
     bound: [],
     truncated: false,
+    ...flowOf(ctx),
   };
   if (github === undefined)
     return {
@@ -216,7 +253,8 @@ const status: V1Handler = async (ctx) => {
       message: byId,
     });
   }
-  const all = [...byId.values()].filter((c) => c.state !== "removed");
+  const recorded = [...byId.values()];
+  const all = recorded.filter((c) => c.state !== "removed");
   const appRecords = all.filter((c) => c.kind === "github-app");
   if (appRecords.length === 0) return { status: 200, body: empty };
   const secrets = await github.secrets();
@@ -228,6 +266,8 @@ const status: V1Handler = async (ctx) => {
     if (app.appId !== undefined && store !== "file") {
       store = (await secrets.storeOf(appSecretName(app.id, "pem"))) ?? store;
     }
+    const asks = presetPermissions(app.access ?? "read", app.issuesWrite === true);
+    const installations = all.filter((i) => i.kind === "github-installation" && i.app === app.id);
     apps.push({
       connection: app.id,
       state: app.state,
@@ -240,12 +280,15 @@ const status: V1Handler = async (ctx) => {
       updates: app.webhooks === true ? "webhooks" : "polling",
       configured: await configuredOf(secrets, app.id),
       settingsUrl: settingsPageOf(app, subject) ?? null,
-      installations: all
-        .filter((i) => i.kind === "github-installation" && i.app === app.id)
-        .map((i) => ({
+      uninstalled:
+        installations.length === 0 &&
+        recorded.some((i) => i.kind === "github-installation" && i.app === app.id),
+      installations: installations.map((i) => {
+        const login = subjectOfCon(ctx.deps.hangarRoot, i.id)?.login;
+        return {
           connection: i.id,
           state: i.state,
-          account: subjectOfCon(ctx.deps.hangarRoot, i.id)?.login ?? "",
+          account: login ?? "",
           selection: i.selection ?? "selected",
           repositories: all.filter(
             (r) =>
@@ -254,7 +297,10 @@ const status: V1Handler = async (ctx) => {
               r.credentialRef.connection === i.id,
           ).length,
           permissions: { ...(i.permissions ?? {}) },
-        })),
+          lacks: i.state === "waiting" ? [] : lackingPermissions(asks, i.permissions ?? {}),
+          settingsUrl: installationPageOf(app, subject, i, login) ?? null,
+        };
+      }),
     });
   }
   const canSee = ctx.access.authorize("home.registry.manage").allow;
@@ -297,6 +343,7 @@ const status: V1Handler = async (ctx) => {
       apps,
       bound,
       truncated,
+      ...flowOf(ctx),
     },
   };
 };
@@ -365,3 +412,61 @@ export const GITHUB_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "github.disconnect": disconnect,
   "me.links.github.start": linkStart,
 };
+
+/**
+ * `codehost.installation`: whether this harness reaches its repositories through a GitHub
+ * App right now. Its build, Home's record of its bindings and the access files under it say
+ * so, in that order; GitHub is asked nothing. A reason names no binding and no repository.
+ */
+const INSTALLATION: CapabilityProvider = {
+  key: "codehost.installation",
+  answer: async (entry, ctx) => {
+    if (entry.missingSince !== null) {
+      return { supported: "unknown", reason: "This harness's folder is missing." };
+    }
+    // A cli harness runs from its spec, so it has no build to ask about.
+    const built = entry.target === "cli" ? true : atLeast09(readCompiledWith(entry));
+    if (built === undefined) {
+      return {
+        supported: "unknown",
+        reason:
+          "This harness has no build to read, so whether it can use GitHub App access is unknown.",
+        verb: "crewhaus compile",
+      };
+    }
+    if (!built) {
+      return {
+        supported: false,
+        reason: "This build is older than GitHub App access. Compile it again to use it.",
+        verb: "crewhaus compile",
+      };
+    }
+    const recorded = readHomeInstallationBindings(ctx.deps.hangarRoot);
+    if (recorded.state === "unreadable") {
+      return {
+        supported: "unknown",
+        reason: "Home cannot read its record of which harnesses use a GitHub App.",
+      };
+    }
+    const names = Object.keys(
+      recorded.state === "present" ? (recorded.bindings[entry.id] ?? {}) : {},
+    );
+    if (names.length === 0) {
+      return {
+        supported: false,
+        reason: "No repository of this harness is bound through a GitHub App.",
+        verb: "crewhaus repo bind",
+      };
+    }
+    const now = ctx.deps.now();
+    return names.some((name) => leaseProblem(readLease(entry.dir, name), now) !== undefined)
+      ? {
+          supported: false,
+          reason: "GitHub access has run out or was not issued yet.",
+          verb: `crewhaus github refresh --harness ${entry.id}`,
+        }
+      : { supported: true };
+  },
+};
+
+export const GITHUB_CAPABILITIES: readonly CapabilityProvider[] = [INSTALLATION];

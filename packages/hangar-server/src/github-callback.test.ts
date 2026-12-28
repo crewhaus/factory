@@ -8,7 +8,12 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ReceiptEffect, mintId, parseLinkSubject } from "@crewhaus/control-contract";
+import {
+  type GithubFlowOutcome,
+  type ReceiptEffect,
+  mintId,
+  parseLinkSubject,
+} from "@crewhaus/control-contract";
 import * as records from "@crewhaus/control-records";
 import {
   appendConnection,
@@ -20,7 +25,9 @@ import {
 import { unfinishedLines, wireControl, workspaceCommandsLedger } from "@crewhaus/control-service";
 import * as githubApp from "@crewhaus/github-app";
 import {
+  type Flow,
   type FlowBinding,
+  type FlowPurpose,
   LIST_LIMIT,
   PRESETS,
   configuredOf,
@@ -57,7 +64,11 @@ import {
   twoServers,
 } from "../../github-app/src/test-helpers";
 import {
+  type GithubReturn,
   type GithubServing,
+  type KeptResult,
+  type SelfLinked,
+  flowResults,
   githubCallback,
   githubInstallationsSweep,
   githubLeaseSweep,
@@ -879,6 +890,230 @@ describe("a token GitHub did not confirm is over", () => {
       await fake.stop();
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+});
+
+describe("a way back in a browser that is signed in to Home", () => {
+  /** Home's own part, and what it was given to hold. */
+  const returning = (signedIn: boolean | Error) => {
+    const kept: KeptResult[] = [];
+    const asked: Flow[] = [];
+    const back: GithubReturn = {
+      signedIn: async (flow) => {
+        asked.push(flow);
+        if (signedIn instanceof Error) throw signedIn;
+        return signedIn;
+      },
+      keep: (result) => kept.push(result),
+    };
+    return { back, kept, asked };
+  };
+
+  test("each way it can end goes on to Home's page under its own word, and the words are Home's to tell", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const principal = mintId("prn");
+      const session = mintId("crd");
+      const linkAs = (linked: SelfLinked) => servingOf(home, async () => linked);
+      const plain = servingOf(home, undefined);
+      const creating = async () => {
+        const made = await createAppRecord(
+          { hangarRoot: home.hangarRoot, secrets: home.secrets, ports: home.ports },
+          {
+            owner: principal,
+            host: "github.com",
+            access: "read",
+            issuesWrite: false,
+            webhooks: false,
+            homeOrigin: `http://${HOST}`,
+          },
+        );
+        if (!made.ok) throw new Error(made.reason);
+        return made.con;
+      };
+      const submitted = () =>
+        fake.submitManifest(
+          { name: "CrewHaus for sam", default_permissions: { metadata: "read" } },
+          { login: "sam", type: "User" },
+        );
+      const { clientId } = (await readClient(home.secrets, home.app.con)) ?? { clientId: "" };
+      const signIn = () => fake.authorizeUser(clientId, { id: 9001, login: "someone" });
+      const cases: ReadonlyArray<{
+        readonly outcome: GithubFlowOutcome;
+        readonly purpose: FlowPurpose;
+        readonly con: string;
+        readonly query: () => Record<string, string>;
+        readonly serving: GithubServing;
+        readonly before?: () => unknown;
+      }> = [
+        {
+          outcome: "app-created",
+          purpose: "manifest",
+          con: await creating(),
+          query: () => ({ code: submitted() }),
+          serving: plain,
+        },
+        {
+          outcome: "app-failed",
+          purpose: "manifest",
+          con: await creating(),
+          query: () => ({ code: "never-issued" }),
+          serving: plain,
+        },
+        {
+          outcome: "installed",
+          purpose: "setup",
+          con: home.app.con,
+          query: () => ({ setup_action: "install" }),
+          serving: plain,
+        },
+        {
+          outcome: "waiting",
+          purpose: "setup",
+          con: home.app.con,
+          query: () => ({ setup_action: "request" }),
+          serving: plain,
+        },
+        {
+          outcome: "linked",
+          purpose: "user",
+          con: home.app.con,
+          query: () => ({ code: signIn() }),
+          serving: linkAs({ ok: true }),
+        },
+        {
+          outcome: "already-linked",
+          purpose: "user",
+          con: home.app.con,
+          query: () => ({ code: signIn() }),
+          serving: linkAs({ ok: false, holder: "self" }),
+        },
+        {
+          outcome: "link-failed",
+          purpose: "user",
+          con: home.app.con,
+          query: () => ({ code: signIn() }),
+          serving: linkAs({ ok: false, holder: "other", reason: "It is Ana's." }),
+        },
+        {
+          outcome: "install-failed",
+          purpose: "setup",
+          con: home.app.con,
+          query: () => ({ setup_action: "install" }),
+          serving: plain,
+          before: () => home.secrets.delete(`github-app.${home.app.con}.pem`),
+        },
+      ];
+      for (const { outcome, purpose, con, query, serving, before } of cases) {
+        await before?.();
+        const flow = startFlow(home.hangarRoot, {
+          purpose,
+          principal,
+          host: HOST,
+          connection: con,
+          session,
+        });
+        const { back: page, kept, asked } = returning(true);
+        const answer = await githubCallback(
+          back(purpose, { state: flow.state, ...query() }, flow),
+          serving,
+          page,
+        );
+        const [result] = kept;
+        if (answer === undefined || result === undefined) throw new Error(outcome);
+        expect([outcome, answer.status, answer.headers.get("location")]).toEqual([
+          outcome,
+          302,
+          `/#/connections/github?flow=${result.ref}&outcome=${outcome}`,
+        ]);
+        expect(answer.headers.get("cache-control")).toBe("no-store");
+        expect(answer.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(answer.headers.get("set-cookie")).toContain(`${flowCookieName(flow.digest)}=;`);
+        expect(await answer.text()).toBe("");
+        expect(kept).toHaveLength(1);
+        expect(result).toMatchObject({ principal, outcome, connection: con });
+        expect([result.heading, result.next].join(" ")).not.toContain("Open Home");
+        expect(receiptsOf(home).at(-1)?.["id"]).toBe(result.ref);
+        // Home is asked about the flow as it was started, with its session.
+        expect(asked).toMatchObject([{ principal, session, connection: con }]);
+      }
+    } finally {
+      await fake.stop();
+    }
+  }, 60_000); // Two apps are made, each with an RSA key, slow on a busy machine.
+
+  test("where Home says it is not, or cannot say, the plain page answers and nothing is held", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      for (const signedIn of [false, new Error("unreadable")]) {
+        const flow = await userFlow(fake, home, mintId("prn"));
+        const { back: page, kept } = returning(signedIn);
+        const answer = await githubCallback(
+          back("user", { state: flow.state, code: flow.code }, flow),
+          servingOf(home, async () => ({ ok: true })),
+          page,
+        );
+        expect([answer?.status, answer?.headers.get("location")]).toEqual([200, null]);
+        expect(await shown(answer)).toContain("<h1>Your GitHub account is linked</h1>");
+        expect(kept).toEqual([]);
+      }
+      // No flow was taken: there is nothing to go on to, whoever is signed in.
+      const { back: page, kept, asked } = returning(true);
+      const spent = await githubCallback(
+        back("user", { state: "A".repeat(43), code: "x" }),
+        servingOf(home, undefined),
+        page,
+      );
+      const posted = await githubCallback(
+        new Request(`http://${HOST}/oauth/github/user`, { method: "POST" }),
+        servingOf(home, undefined),
+        page,
+      );
+      const flow = await userFlow(fake, home, mintId("prn"));
+      const closed = await githubCallback(
+        back("user", { state: flow.state, code: flow.code }, flow),
+        {
+          ...servingOf(home, undefined),
+          submit: () => Promise.reject(new Error("no receipt")),
+        },
+        page,
+      );
+      expect([spent?.status, posted?.status, closed?.status]).toEqual([400, 405, 503]);
+      expect([kept, asked]).toEqual([[], []]);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("a result is held for an hour, for two hundred ways back at most, the oldest going first", () => {
+    let now = 1_000_000;
+    const results = flowResults(() => now);
+    const principal = mintId("prn");
+    const of = (ref: string): KeptResult => ({
+      ref,
+      principal,
+      outcome: "linked",
+      connection: null,
+      heading: "Linked",
+      next: "Nothing.",
+    });
+    const refs = Array.from({ length: 201 }, () => mintId("cmd"));
+    const [first, second, last] = [refs[0], refs[1], refs[200]] as [string, string, string];
+    for (const ref of refs.slice(0, 200)) results.keep(of(ref));
+    const { principal: _principal, ...told } = of(first);
+    expect(results.read(first, principal)).toEqual(told);
+    expect(results.read(first, principal)).toEqual(told);
+    expect(results.read(first, mintId("prn"))).toBeUndefined();
+    expect(results.read(first, undefined)).toEqual(told);
+    results.keep(of(last));
+    expect(results.read(first, principal)).toBeUndefined();
+    expect(results.read(second, principal)?.ref).toBe(second);
+    now += 60 * 60_000 - 1;
+    expect(results.read(last, principal)?.ref).toBe(last);
+    now += 1;
+    expect(results.read(last, principal)).toBeUndefined();
+  });
 });
 
 describe("the webhook door", () => {
