@@ -136,10 +136,13 @@ import {
 } from "../packages/gateway-protocol/src/control";
 import {
   FEDERATION_MAX_BODY_BYTES,
+  type JwtClaims,
   createGatewayServer,
   signJwt,
+  verifyJwt,
 } from "../packages/gateway-server/src/index";
 import {
+  checkFederationDeploymentId,
   checkTenantsRoot,
   createManagedRuns,
   resolveGatewaySecret,
@@ -233,7 +236,7 @@ import {
   applySpecEdits,
   validatePatch,
 } from "../packages/spec-patch/src/index";
-import { type Spec, parseSpec } from "../packages/spec/src/index";
+import { MANAGED_RESERVED_TENANT_IDS, type Spec, parseSpec } from "../packages/spec/src/index";
 import { emitCfWorkerCli } from "../packages/target-cf-worker-cli/src/index";
 import { emitCfWorkerGraph } from "../packages/target-cf-worker-graph/src/index";
 import { emitCfWorkerWorkflow } from "../packages/target-cf-worker-workflow/src/index";
@@ -6355,6 +6358,114 @@ describe("the release notes name the tenant ids a managed daemon reserves", () =
         b.includes("refuses a client token whose `tenant_id`"),
       ) ?? "";
     expect(bullet).toContain("any letter case");
+    // The same ids are refused in a spec's tenants and as a deployment's own id.
+    expect([...MANAGED_RESERVED_TENANT_IDS].sort()).toEqual([...RESERVED_TENANT_IDS].sort());
+    for (const reserved of RESERVED_TENANT_IDS) {
+      for (const id of [reserved, reserved.toUpperCase()]) {
+        expect(() => parseSpec(managedSpec(id))).toThrow("is reserved");
+        expect(checkFederationDeploymentId({ CREWHAUS_FEDERATION_DEPLOYMENT_ID: id })).toContain(
+          "a name reserved",
+        );
+      }
+    }
+    expect(bullet).toContain("fails validation");
+    expect(bullet).toMatch(/\brenamed?\b/);
+    expect(bullet.replace(/\s+/g, " ")).toContain("not carried over");
+    expect(bullet).toContain("CREWHAUS_FEDERATION_DEPLOYMENT_ID");
+  });
+});
+
+/** A managed spec that declares these tenants. */
+function managedSpec(...ids: readonly string[]): string {
+  const tenants = ids.map(
+    (id) => `  - {id: ${id}, budget: {maxInputTokens: 1000, maxOutputTokens: 1000}}\n`,
+  );
+  return `name: tenants\ntarget: managed\nagent: {model: claude-sonnet-4-6, instructions: Answer.}\ntenants:\n${tenants.join("")}`;
+}
+
+describe("the release notes name what a managed daemon checks of a tenant and a token, and where scheduled turns run", () => {
+  const SECRET = ["default", "on", "tenants"].join("-");
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("tenant ids are told apart without letter case, in a spec and in a token", async () => {
+    expect(() => parseSpec(managedSpec("acme", "Acme"))).toThrow("letter case");
+    expect(() => parseSpec(managedSpec("acme", "acme"))).toThrow("declared twice");
+    expect(() => parseSpec(managedSpec("tenant-a", "tenant-b"))).not.toThrow();
+    const tenantsRoot = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-tenants-")));
+    try {
+      const { buildTenant } = await import("../packages/tenancy/src/index");
+      const server = createGatewayServer({
+        jwtSecret: SECRET,
+        tenantsRoot,
+        tenantOverrides: { acme: buildTenant("acme", { tenantsRoot }) },
+        handler: async () => ({ ok: true }),
+      });
+      const answerTo = (tenant_id: string): Promise<unknown> =>
+        server.handle({
+          bearer: signJwt({ tenant_id }, SECRET),
+          body: {
+            protocol: "crewhaus.v1",
+            id: "1",
+            method: "runs.create",
+            params: { spec: "s", input: "hi" },
+          },
+        });
+      expect(await answerTo("Acme")).toMatchObject({ error: { code: "unauthorized" } });
+      expect(await answerTo("acme")).toMatchObject({ result: { ok: true } });
+      // One the spec does not declare: as its folder is spelled.
+      mkdirSync(join(tenantsRoot, "Other"));
+      expect(await answerTo("other")).toMatchObject({ error: { code: "unauthorized" } });
+      expect(await answerTo("Other")).toMatchObject({ result: { ok: true } });
+    } finally {
+      rmSync(tenantsRoot, { recursive: true, force: true });
+    }
+    const bullet = bulletFor(
+      "Managed tenant ids are told apart without letter case, declared or not.",
+    );
+    expect(bullet).toContain("fails validation");
+    expect(bullet).toContain("401");
+    expect(bullet).toContain("CREWHAUS_TENANTS_ROOT");
+  });
+
+  test("a token's sub is a non-empty string or absent", () => {
+    const verify = (claims: Record<string, unknown>) =>
+      verifyJwt(signJwt(claims as unknown as JwtClaims, SECRET), SECRET);
+    expect(() => verify({ tenant_id: "acme", sub: ["alice"] })).toThrow("malformed sub");
+    expect(verify({ tenant_id: "acme", sub: "alice" }).sub).toBe("alice");
+    expect(verify({ tenant_id: "acme" }).sub).toBeUndefined();
+    expect(
+      bulletFor("A client token's `sub`, when present, must be a non-empty string."),
+    ).toContain("401");
+  });
+
+  test("a scheduled turn is emitted inside its tenant's scope, on the single lane and on named lanes", () => {
+    const schedules = [
+      "schedule: {kind: interval, every: 1h}\n",
+      "schedule:\n  - {name: nightly, kind: interval, every: 1h}\n",
+    ];
+    for (const schedule of schedules) {
+      const daemon = compile(`${managedSpec("acme")}${schedule}`, { readme: false }).files.find(
+        (file) => file.path === "daemon.ts",
+      )?.content;
+      expect(daemon ?? "").toMatch(
+        /await withTenant\(__tenant, \(\) =>\s+managedRuns\.runScheduled\(\{/,
+      );
+    }
+    const bullet = bulletFor(
+      "A managed deployment's scheduled turns run inside their tenant's scope.",
+    );
+    expect(bullet).toContain("from the harness's folder");
+    expect(bullet).toContain("CREWHAUS_SESSION_DIR=");
+    expect(bullet).toContain("crewhaus approvals grant");
+    expect(bullet).toContain("with `--always` it also makes a standing rule");
+    expect(bullet).toContain("covers every tenant of the harness");
+    expect(bullet).toContain("proof bundles");
+    expect(bullet).toContain("/tmp/crewhaus-tenants");
+    expect(bullet).toContain("carries only `.crewhaus/`, so back up a tenants root kept elsewhere");
   });
 });
 

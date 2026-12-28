@@ -7,7 +7,7 @@
  * only as a keyed digest. The turn is a stub that records its calls. No test
  * reaches a model, and no clock is read for timing.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -39,12 +39,19 @@ import {
   subjectRefOf,
 } from "@crewhaus/control-records";
 import { InMemoryBudgetStore } from "@crewhaus/durable-state";
-import { EXIT_CODES, RunFailedError } from "@crewhaus/errors";
+import { EXIT_CODES, type FailureReport, RunFailedError } from "@crewhaus/errors";
 import { type ControlPlane, createControlPlane } from "@crewhaus/gateway-protocol/control";
-import { type RunContext, currentSubject, isRunHeld } from "@crewhaus/run-context";
-import { type Tenant, buildTenant } from "@crewhaus/tenancy";
+import {
+  type RunContext,
+  type RunScope,
+  currentSubject,
+  isRunHeld,
+  runWithScope,
+} from "@crewhaus/run-context";
+import { type Tenant, buildTenant, currentTenantContext, withTenant } from "@crewhaus/tenancy";
 import {
   type GatewayServer,
+  type JwtClaims,
   createGatewayServer,
   isManagedRunHandler,
   signJwt,
@@ -59,9 +66,11 @@ import {
   type ManagedTurnArgs,
   ORPHAN_INPUT_GRACE_MS,
   admitManagedRun,
+  checkFederationDeploymentId,
   checkTenantsRoot,
   createManagedRuns,
   queueManagedRun,
+  reportForLog,
   resolveGatewaySecret,
 } from "./managed-runs";
 
@@ -840,6 +849,7 @@ describe("interrupted runs", () => {
     harnessDir: string,
     holder: Record<string, unknown>,
     claimAt?: string,
+    trigger: Record<string, unknown> = { kind: "api" },
   ): string {
     const id = mintRunId();
     const ledger = runsLedger(harnessDir);
@@ -858,7 +868,7 @@ describe("interrupted runs", () => {
         id,
         state: "running",
         at: new Date().toISOString(),
-        trigger: { kind: "api" },
+        trigger,
         session: "sess_0123456789abcdef",
         tenant: "tenant-a",
       }).ok,
@@ -878,6 +888,17 @@ describe("interrupted runs", () => {
     expect(rows.map((r) => r["state"])).toEqual(["running", "interrupted"]);
     expect(rows[1]).toMatchObject({ tenant: "tenant-a", by: "sys:reconcile" });
     expect(s.calls).toHaveLength(0);
+  });
+
+  test("an interrupted scheduled run keeps the lane that started it", async () => {
+    const s = setup({ probe: probe(false) });
+    const trigger = { kind: "schedule", lane: "schedule:nightly" };
+    const gone = { pid: 999_999, host: hostname() };
+    const id = plantRunning(s.harnessDir, gone, undefined, trigger);
+    await s.runs.start();
+    const rows = rowsOf(s.harnessDir, id);
+    expect(rows.map((r) => r["state"])).toEqual(["running", "interrupted"]);
+    expect(rows[1]).toMatchObject({ trigger, tenant: "tenant-a", by: "sys:reconcile" });
   });
 
   test("a live holder, one the probe cannot judge, and one on another host are left", async () => {
@@ -1328,6 +1349,72 @@ describe("queued runs", () => {
     ]);
   });
 
+  test("a queued run's tenant is looked up by its own declaration: `constructor` is an ordinary undeclared id", async () => {
+    const s = setup();
+    const runId = queue(s.harnessDir, { tenant: "constructor" });
+    await s.runs.claimQueued();
+    expect(statesOf(s.harnessDir, runId)).toEqual(["queued", "running", "succeeded"]);
+    expect(s.calls.map((call) => call.tenant)).toEqual([
+      buildTenant("constructor", { tenantsRoot: s.tenantsRoot }),
+    ]);
+  });
+
+  test("a queued run's tenant is told apart without letter case, declared or not", async () => {
+    const s = setup();
+    mkdirSync(join(s.tenantsRoot, "Acme"), { recursive: true });
+    const refused = ["Tenant-A", "acme"].map((tenant) => queue(s.harnessDir, { tenant }));
+    await s.runs.claimQueued();
+    const served = ["Acme", "other"].map((tenant) => queue(s.harnessDir, { tenant }));
+    await s.runs.claimQueued();
+    for (const id of refused) {
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "failed"]);
+      expect(rowsOf(s.harnessDir, id)[2]?.["failureClass"]).toBe("config");
+    }
+    for (const id of served) {
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "succeeded"]);
+    }
+    expect(s.calls.map((call) => call.tenant.id).sort()).toEqual(["Acme", "other"]);
+    expect(s.warnings.filter((line) => line.includes("letter case"))).toHaveLength(2);
+    // A tenant a queued run served has that spelling at the gateway too.
+    const other = await s.call("runs.create", create(CLEAN), { tenant: "OTHER" });
+    expect(other.error).toMatchObject({ code: "unauthorized" });
+    expect(s.calls).toHaveLength(2);
+  });
+
+  test("a reserved name in another letter case is not queued, and a row that names one never runs", async () => {
+    const s = setup();
+    for (const tenant of ["HOME", "Home"]) {
+      expect(
+        queueManagedRun({
+          harnessDir: s.harnessDir,
+          tenant,
+          input: CLEAN,
+          by: "sys:scheduler",
+          env: {},
+        }),
+      ).toEqual({ ok: false, reason: `tenant id "${tenant}" is reserved` });
+    }
+    expect(rowsAt(s.harnessDir)).toEqual([]);
+    // The same row, written by hand, as one a command queued.
+    const id = queue(s.harnessDir, { tenant: "other", cmd: mintId("cmd") });
+    const rename = (file: string): void =>
+      writeFileSync(file, readFileSync(file, "utf8").replaceAll('"other"', '"HOME"'));
+    const control = join(s.harnessDir, ".crewhaus/run/control");
+    rename(join(control, "inputs", `${id}.json`));
+    for (const name of readdirSync(join(control, "runs"))) {
+      if (name.endsWith(".jsonl")) rename(join(control, "runs", name));
+    }
+    await s.runs.claimQueued();
+    const rows = rowsOf(s.harnessDir, id);
+    expect(rows.map((r) => r["state"])).toEqual(["queued", "running", "failed"]);
+    expect(rows[2]).toMatchObject({ tenant: "HOME", failureClass: "config" });
+    expect(s.calls).toHaveLength(0);
+    // Home's own name, spelled as Home spells it, is served.
+    const home = queue(s.harnessDir, { tenant: "home" });
+    await s.runs.claimQueued();
+    expect(statesOf(s.harnessDir, home)).toEqual(["queued", "running", "succeeded"]);
+  });
+
   test("a follower of another deployment leaves it", async () => {
     const s = setup({ env: { CREWHAUS_DEPLOYMENT_ID: mintId("dep") } });
     const id = queue(s.harnessDir, { deployment: mintId("dep") });
@@ -1688,6 +1775,28 @@ describe("the subject", () => {
     expect(bareRows.some((r) => "subjectRef" in r)).toBe(false);
   });
 
+  test("a token whose sub is not a string is refused, and writes no run row", async () => {
+    const s = setup();
+    const bearer = signJwt(
+      { tenant_id: "tenant-a", sub: ["alice"] } as unknown as JwtClaims,
+      SECRET,
+    );
+    const res = (await s.gateway.handle({
+      bearer,
+      body: { protocol: "crewhaus.v1", id: "req-1", method: "runs.create", params: create(CLEAN) },
+    })) as Envelope;
+    expect(res.error).toMatchObject({
+      code: "unauthorized",
+      message: expect.stringMatching(/malformed sub/),
+    });
+    expect(s.calls).toHaveLength(0);
+    expect(rowsAt(s.harnessDir)).toEqual([]);
+    // Named by a string, the same person is a subject.
+    const named = await s.call("runs.create", create(CLEAN), { sub: "alice" });
+    const rows = rowsOf(s.harnessDir, (named.result as { runId: string }).runId);
+    expect(rows[1]?.["subjectRef"]).toBe(await subjectRefOf(s.harnessDir, "app:tenant-a:alice"));
+  });
+
   test("a subject in the params is refused: params are strict", async () => {
     const s = setup();
     const res = await s.call("runs.create", create(CLEAN, { subject: "app:tenant-a:forged" }));
@@ -1715,6 +1824,160 @@ describe("the subject", () => {
     for (const file of controlFiles(s.harnessDir)) {
       expect(`${file.path}:${file.text.includes(SUB)}`).toBe(`${file.path}:false`);
     }
+  });
+});
+
+describe("scheduled runs", () => {
+  const LANE: RunScope = {
+    trigger: { kind: "schedule", lane: "schedule" },
+    resumeScope: "lane:schedule",
+  };
+  const SESSION = "sess_0123456789abcdef";
+
+  /** One scheduled turn of tenant-a, called as the emitted tick calls it. */
+  const tick = (
+    s: Setup,
+    turn: (ctx: RunContext) => Promise<string>,
+    scope: RunScope = LANE,
+  ): Promise<string> =>
+    runWithScope(scope, () =>
+      withTenant(s.tenantA, () =>
+        s.runs.runScheduled({ tenant: s.tenantA, sessionId: SESSION, turn }),
+      ),
+    );
+
+  test("recorded running, then succeeded, with the tenant and the lane that started it", async () => {
+    const usage: unknown[] = [];
+    const s = setup({ recordUsage: async (tenantId, delta) => void usage.push([tenantId, delta]) });
+    const inside: unknown[] = [];
+    const reply = await tick(s, async (ctx) => {
+      inside.push(
+        currentTenantContext()?.tenant.id,
+        ctx.trigger,
+        ctx.resumeScope,
+        ctx.sessionId,
+        statesOf(s.harnessDir, ctx.runId),
+      );
+      return "Done.";
+    });
+    expect(reply).toBe("Done.");
+    expect(inside).toEqual(["tenant-a", LANE.trigger, LANE.resumeScope, SESSION, ["running"]]);
+    const rows = rowsAt(s.harnessDir);
+    expect(rows.map((r) => r["state"])).toEqual(["running", "succeeded"]);
+    for (const row of rows) {
+      expect(row).toMatchObject({ id: rows[0]?.["id"], tenant: "tenant-a", trigger: LANE.trigger });
+    }
+    expect(rows[0]).toMatchObject({ session: SESSION, resumeScope: "lane:schedule" });
+    expect(String(rows[0]?.["id"])).toMatch(CANONICAL_RUN_ID_RE);
+    expect(usage).toEqual([]);
+  });
+
+  test("the turn runs in its own tenant's scope, whatever scope the call is made in, with that tenant's audit log", async () => {
+    const s = setup();
+    const inside: unknown[] = [];
+    const run = (): Promise<string> =>
+      s.runs.runScheduled({
+        tenant: s.tenantA,
+        sessionId: SESSION,
+        turn: async (_ctx, log) => {
+          inside.push(currentTenantContext()?.tenant, log);
+          return "Done.";
+        },
+      });
+    await run();
+    await withTenant(s.tenantB, run);
+    const log = await s.gateway.getAuditLog(s.tenantA);
+    expect(inside).toHaveLength(4);
+    for (const at of [0, 2]) {
+      expect(inside[at]).toEqual(s.tenantA);
+      expect(inside[at + 1]).toBe(log);
+    }
+    expect(rowsAt(s.harnessDir).map((r) => r["tenant"])).toEqual(Array(4).fill("tenant-a"));
+  });
+
+  test("outside any lane's scope: a schedule trigger, resumed as its session", async () => {
+    const s = setup();
+    await tick(s, async () => "Done.", {});
+    const rows = rowsAt(s.harnessDir);
+    expect(rows.map((r) => r["trigger"])).toEqual([{ kind: "schedule" }, { kind: "schedule" }]);
+    expect(rows[0]?.["resumeScope"]).toBe(`session:${SESSION}`);
+  });
+
+  test("a turn that throws ends its run by its class, and the error reaches the caller", async () => {
+    const failing = (failureClass: string) =>
+      new RunFailedError({
+        class: failureClass as "approval_pending",
+        title: failureClass,
+        detail: "It ended.",
+        exitCode: 1,
+      });
+    for (const [failureClass, state, recorded] of [
+      ["provider_auth", "failed", "provider_auth"],
+      ["approval_pending", "waiting-for-approval", undefined],
+    ] as const) {
+      const s = setup();
+      const error = failing(failureClass);
+      const thrown = await tick(s, async () => {
+        throw error;
+      }).catch((err: unknown) => err);
+      expect(thrown).toBe(error);
+      const rows = rowsAt(s.harnessDir);
+      expect(rows.map((r) => r["state"])).toEqual(["running", state]);
+      expect(rows[1]?.["failureClass"]).toBe(recorded as string);
+      expect(rows[1]).toMatchObject({ tenant: "tenant-a", trigger: LANE.trigger });
+    }
+  });
+
+  test("its own tenant's cancel stops it; another tenant's answers ok:false and stops nothing", async () => {
+    let count: (() => number) | undefined;
+    const counters = { turns: 0 };
+    const s = setup({
+      control: {
+        onClaim: () => undefined,
+        onActiveRuns: (counter) => {
+          count = counter;
+        },
+        counters,
+      },
+    });
+    const entered = deferred<RunContext>();
+    const pending = tick(s, async (ctx) => {
+      entered.resolve(ctx);
+      await new Promise<void>((resolve) => {
+        ctx.abortSignal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return "stopped";
+    });
+    const ctx = await entered.promise;
+    expect(count?.()).toBe(1);
+    expect(s.runs.resolveRunEvents({ runId: ctx.runId, tenant: s.tenantA })).toBeUndefined();
+    const foreign = await s.call("runs.cancel", { runId: ctx.runId }, { tenant: "tenant-b" });
+    expect(foreign.result).toEqual({ ok: false });
+    expect(ctx.abortSignal.aborted).toBe(false);
+    const own = await s.call("runs.cancel", { runId: ctx.runId });
+    expect(own.result).toEqual({ ok: true });
+    expect(await pending).toBe("stopped");
+    expect(statesOf(s.harnessDir, ctx.runId)).toEqual(["running", "cancelled"]);
+    expect(count?.()).toBe(0);
+    expect(counters.turns).toBe(0);
+  });
+
+  test("while intake is closed no row is written, and the turn is still called", async () => {
+    const s = setup();
+    writeOperator(s.harnessDir, { desired: "paused" });
+    let called = 0;
+    const reply = await tick(s, async () => {
+      called += 1;
+      return "asked";
+    });
+    expect([reply, called]).toEqual(["asked", 1]);
+    expect(rowsAt(s.harnessDir)).toEqual([]);
+  });
+
+  test("with CREWHAUS_RUN_LEDGER=0: no row, and the reply comes back", async () => {
+    const s = setup({ env: { CREWHAUS_RUN_LEDGER: "0" } });
+    expect(await tick(s, async () => "Done.")).toBe("Done.");
+    expect(existsSync(join(s.harnessDir, ".crewhaus"))).toBe(false);
   });
 });
 
@@ -1916,5 +2179,95 @@ describe("checkTenantsRoot", () => {
     expect(checkTenantsRoot({ cwd, tenantsRoot: join(tempDir(), "tenants") })).toBeUndefined();
     expect(checkTenantsRoot({ cwd, tenantsRoot: "../elsewhere" })).toBeUndefined();
     expect(checkTenantsRoot({ cwd, tenantsRoot: join(dirname(cwd), "other") })).toBeUndefined();
+  });
+});
+
+describe("reportForLog", () => {
+  /** The advice a report carries for a harness that keeps its own approvals. */
+  const GENERAL =
+    "grant or deny approval appr_00112233aabbccdd out of band (e.g. `crewhaus approvals grant appr_00112233aabbccdd`; add `--always` to allow `Bash` from now on), then resume the run";
+  const parked = (detail: string, over: Partial<FailureReport> = {}) =>
+    new RunFailedError({
+      class: "approval_pending",
+      title: "awaiting tool approval",
+      detail,
+      remediation: GENERAL,
+      exitCode: 36,
+      ...over,
+    });
+  const at = (tenantsRoot: string): Tenant => buildTenant("tenant-a", { tenantsRoot });
+
+  test("a parked run's fix is one command, in the harness's folder and on the tenant's session folder", () => {
+    for (const detail of [
+      "`Bash` requires approval; the run is parked as approval appr_00112233aabbccdd",
+      "The change is large. The run is parked as approval appr_00112233aabbccdd.",
+      "`Read` at /parked as approval appr_1 moved; the run is parked as approval appr_00112233aabbccdd",
+    ]) {
+      const { report } = parked(detail);
+      expect(reportForLog(report, at("/srv/tenants"), "/srv/harness")).toEqual({
+        ...report,
+        remediation:
+          "decide it for tenant tenant-a (grant or deny; `--always` on a grant also makes a standing rule for this call, if one can name it, for every tenant) with: cd /srv/harness && CREWHAUS_SESSION_DIR=/srv/tenants/tenant-a/sessions crewhaus approvals grant appr_00112233aabbccdd",
+      });
+    }
+  });
+
+  test("a folder a shell would split is quoted, a report with no id points to the line above, and the harness is the working directory", () => {
+    const { report } = parked("Parked.", { remediation: "decide it" });
+    expect(reportForLog(report, at("/srv/it's here"), "/srv/my harness").remediation).toBe(
+      "decide it for tenant tenant-a (grant or deny) with: cd '/srv/my harness' && CREWHAUS_SESSION_DIR='/srv/it'\\''s here/tenant-a/sessions' crewhaus approvals grant <the approval id above>",
+    );
+    expect(reportForLog(report, at("/srv")).remediation).toContain(
+      `with: cd ${process.cwd()} && CREWHAUS_SESSION_DIR=/srv/tenant-a/sessions `,
+    );
+  });
+
+  test("any other report is answered as it is", () => {
+    const { report } = parked("It ended.", { class: "provider_auth", remediation: "Sign in." });
+    expect(reportForLog(report, at("/srv"))).toBe(report);
+  });
+
+  test("a requested run that parks says it in the daemon's log, once, and never to its client", async () => {
+    const s = setup({}, async () => {
+      throw parked("the run is parked as approval appr_00112233aabbccdd");
+    });
+    const written: string[] = [];
+    const spy = spyOn(process.stderr, "write").mockImplementation(((text: string) => {
+      written.push(text);
+      return true;
+    }) as typeof process.stderr.write);
+    let answer: Envelope;
+    try {
+      answer = await s.call("runs.create", create(CLEAN));
+    } finally {
+      spy.mockRestore();
+    }
+    const log = written.join("");
+    expect(log).toContain(
+      ` with: cd ${s.harnessDir} && CREWHAUS_SESSION_DIR=${s.tenantA.sessionRoot} crewhaus approvals grant appr_00112233aabbccdd\n`,
+    );
+    // It is the only command the log names.
+    expect(log.split("crewhaus approvals grant")).toHaveLength(2);
+    expect(answer.error).toBeDefined();
+    expect(JSON.stringify(answer)).not.toContain(s.tenantsRoot);
+  });
+});
+
+describe("checkFederationDeploymentId", () => {
+  const VARIABLE = "CREWHAUS_FEDERATION_DEPLOYMENT_ID";
+
+  test("a reserved name is refused in any letter case, naming the variable and the value", () => {
+    for (const id of ["home", "HOME", "Home"]) {
+      expect(checkFederationDeploymentId({ [VARIABLE]: id })).toBe(
+        `[managed] ${VARIABLE} is "${id}", a name reserved for the runs Home starts; give this deployment another id.`,
+      );
+    }
+  });
+
+  test("unset, empty, or a name that only resembles a reserved one is not", () => {
+    expect(checkFederationDeploymentId({})).toBeUndefined();
+    for (const id of ["", "home-team", "fleet"]) {
+      expect(checkFederationDeploymentId({ [VARIABLE]: id })).toBeUndefined();
+    }
   });
 });
