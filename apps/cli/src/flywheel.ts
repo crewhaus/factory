@@ -361,31 +361,82 @@ function whyUnread(ran: RunToEndResult): string {
   return said === "" ? how : `${how}: ${said}`;
 }
 
+/** The exit code git refuses with itself: no repository there, or one it does not take. */
+const GIT_REFUSED = 128;
+
+/** How git is asked. Tests give their own. */
+export type GitAccess = {
+  readonly run: (options: RunToEndOptions) => RunToEndResult;
+  /** Whether a git is on the PATH, also one that can't be started. */
+  readonly installed: () => boolean;
+};
+
+const systemGit: GitAccess = {
+  run: runToEnd,
+  installed: () => Bun.which("git", { PATH: process.env["PATH"] ?? "" }) !== null,
+};
+
+/**
+ * What came of one `git rev-parse` question about a repository.
+ * - `said`: git's answer.
+ * - `refused`: git does not take the folder for a repository or a work tree, whatever its reason.
+ * - `missing`: there is no git.
+ * - `unread`: git is there and did not answer.
+ */
+export type GitAnswer =
+  | { readonly kind: "said"; readonly text: string }
+  | { readonly kind: "refused" }
+  | { readonly kind: "missing" | "unread"; readonly why: string };
+
+/**
+ * Reads it. Only 0 and 128 are exit codes of git's own here. A git that can't run ends
+ * with another: 1 for Apple's `git` without usable developer tools, 126 or 127 for a
+ * version manager's shim. And ENOENT is also what a script gives whose interpreter is
+ * gone, so it means "not installed" only when no git is on the PATH.
+ */
+export function gitAnswer(ran: RunToEndResult, installed = systemGit.installed): GitAnswer {
+  if (ran.spawnErrorCode === "ENOENT" && !installed()) {
+    return { kind: "missing", why: whyUnread(ran) };
+  }
+  if (!ran.truncated) {
+    if (ran.exitCode === 0) return { kind: "said", text: ran.stdout.trim() };
+    if (ran.exitCode === GIT_REFUSED) return { kind: "refused" };
+  }
+  return { kind: "unread", why: whyUnread(ran) };
+}
+
+/** The same for `git rev-parse --is-inside-work-tree`, where only "true" and "false" are answers. */
+export function gitWorkTreeAnswer(
+  ran: RunToEndResult,
+  installed = systemGit.installed,
+): Exclude<GitAnswer, { kind: "said" }> | { readonly kind: "inside" } {
+  const answer = gitAnswer(ran, installed);
+  if (answer.kind !== "said") return answer;
+  if (answer.text === "true") return { kind: "inside" };
+  // A bare repository, or the inside of a `.git` folder.
+  if (answer.text === "false") return { kind: "refused" };
+  return { kind: "unread", why: "git answered neither true nor false" };
+}
+
 /**
  * Invariant guard: the flywheel must never run over uncommitted spec
  * changes — after an accepted write-back, `git diff` on the spec must mean
  * "the flywheel improved this", not "the flywheel's change is tangled with
  * the user's half-finished edit". Without git, or where git does not take the
  * folder for a work tree, whatever its reason, the check is moot and the run
- * proceeds. Where git can't be run, or `git status` fails, the spec is not taken
- * for clean: `unread` says why.
+ * proceeds. Where git is installed but can't be run, or `git status` fails, the
+ * spec is not taken for clean: `unread` says why.
  */
-export function gitSpecStatus(
-  absSpec: string,
-  run: (options: RunToEndOptions) => RunToEndResult = runToEnd,
-): GitSpecStatus {
+export function gitSpecStatus(absSpec: string, access: GitAccess = systemGit): GitSpecStatus {
   const git = (...args: string[]): RunToEndResult =>
-    run({
+    access.run({
       cmd: ["git", "-C", dirname(absSpec), ...args],
       timeoutMs: Number.POSITIVE_INFINITY,
       maxOutputBytes: 1024 * 1024,
     });
-  const inside = git("rev-parse", "--is-inside-work-tree");
-  if (inside.spawnErrorCode === "ENOENT") return { inRepo: false, dirty: false };
-  if (inside.exitCode === null) return { inRepo: true, dirty: true, unread: whyUnread(inside) };
-  if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
-    return { inRepo: false, dirty: false };
-  }
+  const tree = gitWorkTreeAnswer(git("rev-parse", "--is-inside-work-tree"), access.installed);
+  if (tree.kind === "unread") return { inRepo: true, dirty: true, unread: tree.why };
+  if (tree.kind !== "inside") return { inRepo: false, dirty: false };
   const status = git("status", "--porcelain", "--", absSpec);
   if (status.exitCode !== 0 || status.truncated) {
     return { inRepo: true, dirty: true, unread: whyUnread(status) };
@@ -396,27 +447,30 @@ export function gitSpecStatus(
 /**
  * The top folder of the work tree that holds `dir`, where a scaffolded workflow
  * has to land. Undefined without git, or where git does not take `dir` for a work
- * tree. A git that could not be run has not said so: that throws `refuse`'s error,
- * since GitHub never reads a workflow written anywhere else.
+ * tree, whatever its reason. A git that is installed but can't be run has not said
+ * so: that throws `refuse`'s error, since GitHub never reads a workflow written
+ * anywhere else.
  */
 export function gitToplevel(
   dir: string,
   refuse: (message: string) => Error,
-  run: (options: RunToEndOptions) => RunToEndResult = runToEnd,
+  access: GitAccess = systemGit,
 ): string | undefined {
-  const top = run({
-    cmd: ["git", "-C", dir, "rev-parse", "--show-toplevel"],
-    timeoutMs: Number.POSITIVE_INFINITY,
-    maxOutputBytes: 1024 * 1024,
-  });
-  if (top.spawnErrorCode === "ENOENT") return undefined;
-  if (top.exitCode === null || top.truncated) {
+  const top = gitAnswer(
+    access.run({
+      cmd: ["git", "-C", dir, "rev-parse", "--show-toplevel"],
+      timeoutMs: Number.POSITIVE_INFINITY,
+      maxOutputBytes: 1024 * 1024,
+    }),
+    access.installed,
+  );
+  if (top.kind === "unread") {
     throw refuse(
-      `git could not say where the repository starts (${whyUnread(top)}); no workflow was written`,
+      `git could not say where the repository starts (${top.why}); no workflow was written`,
     );
   }
-  const toplevel = top.exitCode === 0 ? top.stdout.trim() : "";
-  return toplevel === "" ? undefined : toplevel;
+  // An older git prints nothing where there is no work tree.
+  return top.kind === "said" && top.text !== "" ? top.text : undefined;
 }
 
 // -------- acceptance gate --------

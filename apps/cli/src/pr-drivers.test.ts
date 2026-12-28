@@ -104,6 +104,17 @@ describe.if(process.platform !== "win32")("the drivers that open a pull request"
       expect(asked().some((command) => command.startsWith("gh "))).toBe(false);
     }, 20_000); // slow by construction: the command line is started
 
+    test(`${name}: a git that can't run is not told as a folder without a repository`, async () => {
+      const { root, asked } = setup('echo "xcrun: error: no tools" >&2; exit 1');
+      const ran = await runCli(root, args);
+      expect(ran.exitCode).toBe(1);
+      expect(ran.stderr).toContain(
+        "git gave no answer (git exit 1: xcrun: error: no tools), so no pull request was opened",
+      );
+      expect(ran.stderr).not.toContain("not inside a git repository");
+      expect(asked()).toEqual(["git rev-parse --is-inside-work-tree"]);
+    }, 20_000); // slow by construction: the command line is started
+
     test(`${name}: outside a repository, and without git, it says which of the two it is`, async () => {
       const outside = setup('[ "$1" = rev-parse ] && exit 128');
       const refused = await runCli(outside.root, args);

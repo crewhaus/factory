@@ -63,8 +63,8 @@ export type RunToEndResult = {
   readonly spawnError?: string;
   /**
    * The system's code for that, when the program itself is the reason: `ENOENT` for one
-   * that is not installed or a `cwd` that does not exist. Absent when no file for the
-   * output could be made.
+   * that is not installed, a script whose interpreter is gone, or a `cwd` that does not
+   * exist. Absent when no file for the output could be made.
    */
   readonly spawnErrorCode?: string;
 };
@@ -89,7 +89,8 @@ function notStarted(spawnError: string, code?: unknown): RunToEndResult {
 /**
  * An open file that no longer has a name. It is in `opened` as soon as it is open. One for
  * output is opened for appending: a program may open its own output again and write from
- * the start, and what comes after must not land on top of that.
+ * the start, and what comes after must not land on top of that. The cost on Linux is the
+ * second of the two lines about it at {@link runToEnd}; it is far rarer.
  */
 function namelessFile(opened: number[], flags: "wx+" | "ax+"): number {
   const path = join(tmpdir(), `crewhaus-run-${randomBytes(16).toString("hex")}`);
@@ -139,7 +140,11 @@ function cutTo(bytes: Uint8Array, maxBytes: number): Kept {
  *   the background is not waited for and not killed, and what it prints later is not in
  *   the answer.
  * - On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what
- *   it had printed there before. What it prints from then on is in the answer.
+ *   it had printed there before, and can lose more when it goes on printing through both.
+ *   `truncated` does not say so.
+ * - On Linux, a Bun program that prints 2 MiB or more with one `writeFileSync(1, text)` comes
+ *   back with zero bytes in front of the text, as many as the text is long (Bun 1.3.14 makes
+ *   room first, and the text lands behind it).
  * - When no file for the output can be made (no such temp folder, a full disk), the
  *   program is not started, and `spawnError` says why.
  * - It throws only for a bad limit (`RangeError`), before anything is started. Whatever

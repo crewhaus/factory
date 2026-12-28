@@ -1056,6 +1056,7 @@ import {
   gateSplitRefusal,
   gitSpecStatus,
   gitToplevel,
+  gitWorkTreeAnswer,
   parseGateSplit,
   resolveFlywheelData,
   resolveFlywheelKnobs,
@@ -2819,7 +2820,7 @@ async function runStrictScopeGate(yamlText: string): Promise<void> {
  * Resolve where a scaffolded workflow must land: the git toplevel of
  * `harnessAbsDir` when it is inside a work tree, else `fallbackRoot` (the
  * cwd — no repo exists yet, so the user's `git init` will land there). A git
- * that could not be run ends the command.
+ * that is installed but can't be run ends the command.
  * `harnessDir` is the harness's root-relative POSIX path ("" = the harness
  * IS the root) for the workflow's `defaults.run.working-directory`.
  */
@@ -19585,22 +19586,27 @@ function prDriverRun(
   };
 }
 
+/** Throws `outside` where git takes this folder for no work tree, and git's reason when it gave no answer. */
+function needWorkTree(refuse: (message: string) => Error, outside: string): void {
+  const tree = gitWorkTreeAnswer(startForPr("git", ["rev-parse", "--is-inside-work-tree"]));
+  if (tree.kind === "inside") return;
+  throw refuse(
+    tree.kind === "refused"
+      ? outside
+      : `git gave no answer (${tree.why}), so no pull request was opened`,
+  );
+}
+
 /** The production git/gh publish driver — branch → write manifest → commit →
  *  push → `gh pr create` (argv arrays, no shell). NEVER auto-merges. */
 function createPublishPrDriver(): PublishPrDriver {
   return async (plan: PublishPrPlan) => {
-    const run = prDriverRun((message) => new MarketplaceCliError(message));
-    const inside = startForPr("git", ["rev-parse", "--is-inside-work-tree"]);
-    if (inside.exitCode === null) {
-      throw new MarketplaceCliError(
-        `git gave no answer (${inside.spawnError ?? inside.signal}), so no pull request was opened`,
-      );
-    }
-    if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
-      throw new MarketplaceCliError(
-        "not inside a git repository — `crewhaus plugins publish` opens a PR against the registry repo (run it from the checkout, or use --dry-run)",
-      );
-    }
+    const refuse = (message: string): Error => new MarketplaceCliError(message);
+    const run = prDriverRun(refuse);
+    needWorkTree(
+      refuse,
+      "not inside a git repository — `crewhaus plugins publish` opens a PR against the registry repo (run it from the checkout, or use --dry-run)",
+    );
     run("git", ["checkout", "-b", plan.branch]);
     for (const [rel, contents] of Object.entries(plan.files)) {
       const abs = resolve(process.cwd(), rel);
@@ -20799,19 +20805,12 @@ async function runPropose(args: ParsedArgs): Promise<void> {
  */
 function createGitPrDriver(): GitPrDriver {
   return async (plan) => {
-    const run = prDriverRun((message) => new ProposeError(message));
-    // Refuse to run outside a git work tree with a clear message.
-    const inside = startForPr("git", ["rev-parse", "--is-inside-work-tree"]);
-    if (inside.exitCode === null) {
-      throw new ProposeError(
-        `git gave no answer (${inside.spawnError ?? inside.signal}), so no pull request was opened`,
-      );
-    }
-    if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
-      throw new ProposeError(
-        "not inside a git repository — `crewhaus propose` opens a PR against the spec's repo (run it from the checkout, or use --dry-run)",
-      );
-    }
+    const refuse = (message: string): Error => new ProposeError(message);
+    const run = prDriverRun(refuse);
+    needWorkTree(
+      refuse,
+      "not inside a git repository — `crewhaus propose` opens a PR against the spec's repo (run it from the checkout, or use --dry-run)",
+    );
     run("git", ["checkout", "-b", plan.branch]);
     for (const [rel, contents] of Object.entries(plan.files)) {
       const abs = resolve(process.cwd(), rel);

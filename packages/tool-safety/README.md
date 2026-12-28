@@ -161,7 +161,9 @@ Use `spawnBounded` for whatever can be awaited. Use `runToEnd` where nothing can
 - At `timeoutMs` the program is killed with SIGKILL. `Infinity` means no limit.
 - `maxOutputBytes` bounds what is read into memory of each stream, not what the program writes to the disk.
 - It returns when the program itself has ended. A background process it left is neither waited for nor killed.
-- On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what it had printed there before. What it prints from then on is in the answer.
+- On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what it had printed there before, and can lose more when it goes on printing through both. `truncated` does not say so.
+- On Linux, a Bun program that prints 2 MiB or more with one `writeFileSync(1, text)` comes back with zero bytes in front of the text, as many as the text is long. Bun 1.3.14 makes room for the text first, and the text then lands behind it.
+- `spawnErrorCode` is `ENOENT` for a program that is not installed, for a script whose interpreter is gone, and for a `cwd` that does not exist.
 - When no file for the output can be made, the program is not started. `spawnError` says why, and `spawnErrorCode` stays absent, so a missing temp folder never reads as a missing program.
 - Left out, `env` is `process.env` as it is at the call.
 
