@@ -283,6 +283,16 @@ describe("emitEval — bridge mode (cluster S)", () => {
     expect(code).not.toContain("createBridgeInvoker");
     expect(code).not.toContain("guardHistorySamples");
     expect(code).not.toContain("__entry");
+    expect(code).toContain(" (target: eval, ir version: 0)\n");
+  });
+
+  test("the source header names the shape a bridge measures", () => {
+    for (const sourceTarget of ["workflow", "browser", "onchain-game"]) {
+      const bridge = { ...workflowBridge, sourceTarget };
+      const lines = (emitEval(makeIr(), { bridge }).files[0]?.content ?? "").split("\n");
+      const header = lines.find((line) => line.startsWith("// Source spec: ")) ?? "";
+      expect(header).toEndWith(` (target: eval, ir version: 0, measures: ${sourceTarget})`);
+    }
   });
 
   test("an entry-driven bridge imports the compiled runtime and wires the invoker", () => {

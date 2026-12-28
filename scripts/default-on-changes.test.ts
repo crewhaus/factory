@@ -63,6 +63,7 @@ import { assertOutDirNotLinked, writeBundleFile } from "../apps/cli/src/bundle-w
 import { emitCfWorkerBundle } from "../apps/cli/src/cf-worker-emit";
 import { directControl, runDaemonCommand } from "../apps/cli/src/daemon-cmd";
 import { LEASE_BUSY_EXIT } from "../apps/cli/src/mutating-lease";
+import { prepareBridgedCandidate } from "../apps/cli/src/optimize-stages";
 import {
   SERVE_TOKEN_FILE,
   resolveServeBind,
@@ -861,6 +862,7 @@ describe("the release notes name every change a harness without provability: see
         mkdirSync(join(base, dir));
       }
       const elsewhere = join(base, "elsewhere.ts");
+      writeFileSync(elsewhere, "run();\n");
       const noSpec = relativeRoots(join(base, "plain"), elsewhere);
       expect(noSpec.length).toBeGreaterThan(0);
 
@@ -931,6 +933,109 @@ describe("the release notes name every change a harness without provability: see
     expect(argv).toContain("--compile");
     expect(argv).toContain("--no-compile-autoload-bunfig");
   });
+
+  test("the runtime-state floor: a harness whose spec has another name than the default is protected, and named", () => {
+    const floor = (
+      bullets.find((b) =>
+        b.includes("A harness's own files are protected whatever its spec file is called."),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-named-")));
+    const relativeRoots = (cwd: string, entry: string, specFile?: string): string[] =>
+      runtimeStateRoots(undefined, undefined, cwd, {}, entry, {
+        ...(specFile !== undefined ? { specFile } : {}),
+      })
+        .filter((root) => !isAbsolute(root))
+        .map((root) => root.split(sep).join("/"));
+    try {
+      const plain = join(base, "plain");
+      const harness = join(base, "harness");
+      mkdirSync(plain);
+      mkdirSync(join(harness, "dist"), { recursive: true });
+      const elsewhere = join(base, "elsewhere.ts");
+      writeFileSync(elsewhere, "run();\n");
+      const usual = relativeRoots(plain, elsewhere);
+      expect(usual.length).toBeGreaterThan(0);
+      const added = (roots: readonly string[]): string[] =>
+        roots.filter((root) => !usual.includes(root)).sort();
+
+      // The sets are written out here, not read from the code that makes them.
+      const yaml =
+        "name: h\ntarget: channel\nagent:\n  model: m\n  instructions: Answer.\nchannels:\n  slack:\n    botToken: $SLACK_BOT_TOKEN\n    signingSecret: $SLACK_SIGNING_SECRET\nrouting:\n  sessionKey: thread\n";
+      const specFile = join(harness, "agent.yaml");
+      writeFileSync(specFile, yaml);
+      for (const file of compile(yaml, { specFile }).files) {
+        writeFileSync(join(harness, "dist", file.path), file.content);
+      }
+      writeFileSync(join(harness, "dist", "package.json"), '{"name":"mine"}');
+      const compiled = added(relativeRoots(harness, join(harness, "dist", "daemon.ts")));
+      expect(compiled).toEqual([
+        "agent.yaml",
+        "build",
+        "crewhaus.yaml",
+        "crewhaus.yml",
+        "dist",
+        "jsconfig.json",
+        "node_modules",
+        "package.json",
+        "tsconfig.json",
+      ]);
+      for (const name of compiled) {
+        expect({ name, named: floor.includes(`\`${name}\``) }).toEqual({ name, named: true });
+      }
+
+      // Where the bundle stands at a project's root, the code files and lockfiles beside it
+      // are the harness's own, whoever wrote the `package.json` there.
+      const project = join(base, "project");
+      mkdirSync(project);
+      for (const file of compile(yaml, { specFile }).files) {
+        writeFileSync(join(project, file.path), file.content);
+      }
+      writeFileSync(join(project, "package.json"), '{"name":"mine"}');
+      writeFileSync(join(project, "util.ts"), "");
+      writeFileSync(join(project, "notes.md"), "");
+      const standing = added(relativeRoots(project, join(project, "daemon.ts")));
+      expect(standing).toEqual(
+        expect.arrayContaining(["agent.yaml", "bun.lock", "bun.lockb", "package.json", "util.ts"]),
+      );
+      expect(standing).not.toContain("notes.md");
+      expect(floor).toContain(
+        "the directory the bundle was written to, or, when that is the working directory, the code files and lockfiles at its top",
+      );
+      expect(floor).toContain("Compile into a directory of its own");
+
+      // An eval bridge holds what the harness it measures holds.
+      const bridged = join(base, "bridged");
+      mkdirSync(join(bridged, "dist", "eval"), { recursive: true });
+      writeFileSync(join(bridged, "crewhaus.yaml"), "name: h\ntarget: browser\n");
+      writeFileSync(
+        join(bridged, "dist", "eval", "agent.ts"),
+        '// Source spec: "h" (target: eval, ir version: 0, measures: browser)\n',
+      );
+      expect(added(relativeRoots(bridged, join(bridged, "dist", "eval", "agent.ts")))).toEqual([
+        "build",
+        "dist",
+        "node_modules",
+      ]);
+      expect(floor).toContain("holds what the harness it measures holds");
+
+      // A run started from the file, not compiled.
+      const started = added(relativeRoots(harness, elsewhere, specFile));
+      expect(started).toEqual(["build", "dist", "node_modules"]);
+      expect(floor).toContain(
+        "it is `dist`, `build` and `node_modules` in the working directory that holds the spec",
+      );
+      expect(floor).toContain("a multi-stage spec's `crewhaus optimize` included");
+      // So does a run whose own entry cannot be read, wherever that is.
+      expect(added(relativeRoots(plain, join(base, "gone.ts")))).toEqual(started);
+      expect(floor).toContain("whose own program file is gone or cannot be read");
+      expect(floor).toContain("`crewhaus run`");
+      expect(floor).toContain("`crewhaus serve --mcp`");
+      expect(floor).toContain("compiled again");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 20_000); // Compiles a channel spec.
 
   test("CompileBundle: another directory whose output directory holds a root is refused, and named", async () => {
     // The real tool, in a workspace of its own. A sibling with a `dist` of its
@@ -4180,7 +4285,7 @@ describe("the release notes name what the decision service changes for every har
     );
   });
 
-  test("in-process eval, optimize, serve and change-check runs name the spec's directory to the floor", async () => {
+  test("in-process eval, optimize, serve and change-check runs name the spec's directory and file to the floor", async () => {
     // Every eval the CLI runs in-process names the spec it loaded.
     const cli = readFileSync(join(ROOT, "apps", "cli", "src", "index.ts"), "utf8");
     const callOf = (text: string, at: number): string => {
@@ -4202,6 +4307,7 @@ describe("the release notes name what the decision service changes for every har
     }
     expect(calls).toHaveLength(9);
     expect(calls.filter((call) => !/\bspecDir: /.test(call))).toEqual([]);
+    expect(calls.filter((call) => !/\bspecFile: /.test(call))).toEqual([]);
     // `crewhaus serve --mcp` names the served spec's real directory on every turn.
     const serveAt = cli.indexOf("async function buildServeRuntime(");
     expect(serveAt).toBeGreaterThan(-1);
@@ -4224,13 +4330,13 @@ describe("the release notes name what the decision service changes for every har
     expect(serve).toContain("...commonOptions,\n    model,");
     const commonAt = serve.indexOf("const commonOptions = {");
     expect(commonAt).toBeGreaterThan(-1);
-    expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n/);
-    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec));");
+    expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n {4}specFile,\n/);
+    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);");
     // `crewhaus changes check` names the real directory of the spec the change targets.
     const quality = readFileSync(join(ROOT, "apps", "cli", "src", "quality-runners.ts"), "utf8");
     const qualityAt = quality.indexOf("runEvalCore({");
     expect(qualityAt).toBeGreaterThan(-1);
-    expect(callOf(quality, qualityAt)).toMatch(/\bspecDir,/);
+    expect(callOf(quality, qualityAt)).toMatch(/\bspecDir,\s+specFile,/);
     expect(quality).toContain(
       'const specDir = runSpecDirOf(resolve(opts.harnessDir, opts.spec ?? "crewhaus.yaml"));',
     );
@@ -4238,39 +4344,79 @@ describe("the release notes name what the decision service changes for every har
     const runnersAt = changes.indexOf("qualityRunners({");
     expect(runnersAt).toBeGreaterThan(-1);
     expect(callOf(changes, runnersAt)).toContain("spec: specRel,");
-    // The eval runner hands the directory to every sample's chat loop.
+    // The eval runner names both to every sample's agent, whichever invoker starts it: its
+    // own chat loop, and the compiled runtime `optimize` drives for a multi-stage spec.
     const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-spec-dir-")));
-    const seen: Array<Record<string, unknown>> = [];
+    const harness = join(root, "harness");
+    const other = join(root, "spec");
+    mkdirSync(harness);
+    mkdirSync(other);
+    const rootsSeen: Array<readonly string[]> = [];
+    const look = (): void => {
+      rootsSeen.push(runtimeStateRoots(undefined, undefined, harness, {}));
+    };
     try {
       const ir = lower(
         parseSpec("name: shop\ntarget: cli\nagent:\n  model: m\n  instructions: Answer.\n"),
       );
       if (ir.target !== "cli") throw new Error("expected a cli spec");
+      const workflow =
+        "name: flow\ntarget: workflow\nmodel: m\nsteps:\n  - name: draft\n    instructions: Answer.\n";
+      writeFileSync(join(harness, "agent.yaml"), workflow);
+      const bridged = await prepareBridgedCandidate({
+        patchedYaml: workflow,
+        specFile: join(harness, "agent.yaml"),
+        candidateDir: join(root, "candidate"),
+        // The compiled entry's own export, asked for its floor in place of a model.
+        importEntry: async () => ({
+          runForEval: async () => {
+            look();
+            return "an answer";
+          },
+        }),
+      });
       const { compiled } = parseGradersConfig(
         'graders:\n  - name: any\n    type: contains\n    substring: "a"\n',
       );
       async function* samples() {
         yield { id: "a", input: "q" };
       }
-      await runEval({
-        ir,
-        dataset: { name: "smoke", samples: samples() },
-        compiledGraders: compiled,
-        opts: {
-          outDir: join(root, "run"),
-          cwd: root,
-          specDir: join(root, "spec"),
-          retryErrors: false,
-          chatLoop: async (opts) => {
-            seen.push(opts as unknown as Record<string, unknown>);
-            return "an answer";
+      for (const [run, how] of [
+        [
+          "loop",
+          {
+            ir,
+            chatLoop: async () => {
+              look();
+              return "an answer";
+            },
           },
-        },
-      });
+        ],
+        ["bridge", { ir: bridged.ir as unknown as typeof ir, invoker: bridged.invoker as never }],
+      ] as const) {
+        const { ir: measured, ...seam } = how;
+        await runEval({
+          ir: measured,
+          dataset: { name: "smoke", samples: samples() },
+          compiledGraders: compiled,
+          opts: {
+            outDir: join(root, run),
+            cwd: root,
+            specDir: other,
+            specFile: join(harness, "agent.yaml"),
+            retryErrors: false,
+            ...seam,
+          },
+        });
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-    expect(seen.map((opts) => opts["specDir"])).toEqual([join(root, "spec")]);
+    const named = ["dist", "build", "node_modules", join(other, ".crewhaus", "run")];
+    expect(rootsSeen.map((roots) => named.filter((name) => roots.includes(name)))).toEqual([
+      named,
+      named,
+    ]);
     const bullet = bulletFor("keep a spec's records out of an").replace(/\s+/g, " ");
     expect(bullet).toContain("that directory's `.crewhaus/run` is on the runtime-state floor");
     expect(bullet).toContain("`crewhaus optimize`");

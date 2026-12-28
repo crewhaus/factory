@@ -88,7 +88,16 @@ export { type ProposedAllow, guardsOverridden, overrideNote } from "./override";
 
 /** What a person reads when {@link WHOLE_DIRECTORY} is carried. */
 export const WHOLE_DIRECTORY_NOTE =
-  "Every tool that writes a file in the harness's directory asks the owner first: its skills, an MCP server's directory or another directory of its setup holds more files or links than a compile follows, or one it cannot read. Keep those directories small and readable, or start the server from a directory of its own.";
+  "Every tool that writes a file in the harness's directory asks the owner first: its skills, an MCP server's directory or another directory of its setup holds more files or links than a compile follows, or one it cannot read, or is, or holds, a link to the harness's own directory or one above it. Keep those directories small and readable, remove such a link or replace it with a directory of its own, or start the server from a directory of its own.";
+
+/**
+ * {@link WHOLE_DIRECTORY_NOTE}, naming the link when one is why ({@link CarriedTools.wholeDirectoryLink}).
+ */
+export function wholeDirectoryNote(link: string | undefined): string {
+  return link === undefined
+    ? WHOLE_DIRECTORY_NOTE
+    : `Every tool that writes a file in the harness's directory asks the owner first: the link ${JSON.stringify(link)} makes a directory of its setup the harness's own directory or one above it. Remove that link, or replace it with a directory of its own.`;
+}
 
 export type Preset = "observe" | "prepare" | "operate";
 export type ClassPolicy = IrClassPolicy;
@@ -271,6 +280,12 @@ export type CarriedTools = {
    * park is the owner's.
    */
   readonly setupFiles?: readonly string[];
+  /**
+   * The link that makes a directory of the setup the spec's own directory or one that holds
+   * it, when that is why {@link WHOLE_DIRECTORY} is carried: for the note alone, no rule reads
+   * it.
+   */
+  readonly wholeDirectoryLink?: string;
   /** The `owner/name` of each `repositories:` binding on GitHub. */
   readonly githubRepositories?: readonly string[];
   /** Whether a `repositories:` binding is on another host. */
@@ -567,7 +582,9 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     ...new Set([...(carried.mcpServerFiles ?? []), ...(carried.setupFiles ?? [])]),
   ].sort();
   const carriedInCheckouts = carriedSetup.filter((glob) => globsMeet(glob, WORK_ITEM_CHECKOUTS));
-  if (carriedSetup.includes(WHOLE_DIRECTORY)) notes.push(WHOLE_DIRECTORY_NOTE);
+  if (carriedSetup.includes(WHOLE_DIRECTORY)) {
+    notes.push(wholeDirectoryNote(carried.wholeDirectoryLink));
+  }
 
   // A listed command runs on its own on this computer only once the owner confirmed it;
   // otherwise it runs on its own only in a sandbox, through a sandboxed tool.
