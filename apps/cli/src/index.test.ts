@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -164,9 +165,15 @@ describe("crewhaus compile", () => {
     expect(result.stdout).toContain("pinned @crewhaus manifest was NOT written");
   }, 20_000);
 
-  test("--with-eval-harness emits a pinned manifest for the eval bridge too", async () => {
-    const result = await runCli(["compile", CHANNEL_SPEC, "--with-eval-harness", "-o", tmp]);
+  test("--with-eval-harness emits a pinned manifest for the eval bridge too, and both bundles name the spec's file", async () => {
+    const spec = join(sandboxCwd, "agent.yaml");
+    copyFileSync(CHANNEL_SPEC, spec);
+    const result = await runCli(["compile", spec, "--with-eval-harness", "-o", tmp]);
     expect(result.exitCode).toBe(0);
+    for (const entry of ["daemon.ts", join("eval", "agent.ts")]) {
+      const text = readFileSync(join(tmp, entry), "utf-8");
+      expect([entry, text.split('\n// Spec file: "agent.yaml"\n').length]).toEqual([entry, 2]);
+    }
     // Primary (channel) bundle and the projected eval bridge each carry
     // their own manifest — each is its own standalone local bundle.
     for (const dir of [tmp, join(tmp, "eval")]) {

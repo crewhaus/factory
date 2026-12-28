@@ -99,7 +99,7 @@ import {
   type HybridWiringShape,
   hybridWiringFamiliesForShape,
 } from "@crewhaus/model-service";
-import { WHOLE_DIRECTORY, WHOLE_DIRECTORY_NOTE } from "@crewhaus/permission-engine/authority";
+import { WHOLE_DIRECTORY, wholeDirectoryNote } from "@crewhaus/permission-engine/authority";
 import {
   SPEC_PROFILE_NAME_RE,
   Spec,
@@ -179,7 +179,7 @@ import {
 // tools on the edge). Imported via the `/tool-policy` SUBPATH so this offline
 // gate never drags the loop into the compiler-worker's CF bundle.
 import { partitionEdgeTools } from "@crewhaus/worker-runtime/tool-policy";
-import { withAuthority } from "./lower/authority";
+import { carriedToolsOf, withAuthority } from "./lower/authority";
 import { lowerBudgetPeriod } from "./lower/budget-period";
 import { lowerDelegation } from "./lower/delegation";
 import {
@@ -192,6 +192,7 @@ import { lowerPlugins } from "./lower/plugins";
 import { lowerRepositories } from "./lower/repositories";
 import { lowerSchedule, parseDurationToMs } from "./lower/schedule";
 import { PERMISSION_RULE_NOTES } from "./permission-rules";
+import { withSpecFileLine } from "./spec-file-line";
 import { toolConfigWidenings } from "./tool-config-widening";
 
 /**
@@ -262,7 +263,11 @@ export type CompileOptions = {
    * compile is deterministic. See {@link LowerOptions.today}.
    */
   readonly today?: string;
-  /** The path the spec was read from. See {@link LowerOptions.specFile}. */
+  /**
+   * The path the spec was read from. See {@link LowerOptions.specFile}. A name other than
+   * `crewhaus.yaml` or `crewhaus.yml` is also written into the bundle, without its
+   * directory ({@link withSpecFileLine}).
+   */
   readonly specFile?: string;
 };
 
@@ -391,11 +396,13 @@ export function compile(yamlText: string, opts: CompileOptions = {}): CompileRes
   // Cluster S — the eval-entry variant is chosen at the SAME point in the
   // pipeline as the ordinary emit (post-passes), so the two bundles cannot
   // drift. `undefined` = this shape needs no re-emission.
-  const bundle =
+  const emitted =
     opts.evalEntry === true
       ? (emitSourceBundleWithEvalEntry(ir, { readme: opts.readme !== false }) ??
         emit(ir, { readme: opts.readme !== false }))
       : emit(ir, { readme: opts.readme !== false });
+  // Whichever variant it is, a spec under another name is named to the floor of its run.
+  const bundle = withSpecFileLine(emitted, opts.specFile);
   return {
     files: bundle.files,
     warnings: [
@@ -6838,7 +6845,10 @@ export function lowerWithWarnings(
   const ir = withAuthority(lowered, expanded, toolSitesOf(lowered), opts.specFile);
   const agreed = (ir as { readonly permissions?: IrPermissions }).permissions?.decisionPolicy;
   if (agreed?.setupFiles?.includes(WHOLE_DIRECTORY) === true) {
-    warn(ctx, "authority-setup-not-followed", "permissions.authority", WHOLE_DIRECTORY_NOTE);
+    // The same answer the agreement's rules were written from; nothing is read again.
+    const { wholeDirectoryLink } = carriedToolsOf(ir, toolSitesOf(ir), opts.specFile);
+    const note = wholeDirectoryNote(wholeDirectoryLink);
+    warn(ctx, "authority-setup-not-followed", "permissions.authority", note);
   }
   noteSelfJudge(expanded, ir, ctx);
   assertDeclaredPricesNameOneModel(ir);
@@ -7814,6 +7824,7 @@ export type { Bundle, IrV0, IrWorkflowV0, IrChannelV0, IrNode } from "@crewhaus/
 export { type Spec, parseSpec, SpecParseError } from "@crewhaus/spec";
 export { carriedToolsOf } from "./lower/authority";
 export { specDirectory } from "./lower/landing";
+export { specFileName, withSpecFileLine } from "./spec-file-line";
 export {
   KNOWN_TOOLS,
   type LocatedRuleProblem,
