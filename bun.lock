@@ -2742,6 +2742,7 @@
       },
       "devDependencies": {
         "@crewhaus/durable-execution": "workspace:*",
+        "@crewhaus/federation-protocol": "workspace:*",
         "@crewhaus/gateway-server": "workspace:*",
       },
     },
