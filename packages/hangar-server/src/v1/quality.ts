@@ -64,6 +64,8 @@ import {
 } from "@crewhaus/eval-grader";
 import {
   type RunIndexEntry,
+  clearedPinOf,
+  clearedPinRefusal,
   latestRunIndexEntries,
   lineageOfEntry,
   lookupBaseline,
@@ -114,7 +116,7 @@ import {
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import { pinBaseline } from "../actions";
-import { mayMoveBars } from "../bars";
+import { isPerson, mayMoveBars } from "../bars";
 import { criteriaLoosenings, newlyMaskedSpan } from "../builders";
 import { MAX_TEXT_BYTES } from "../constants";
 import { readEvalIndex, readPinnedBaselines } from "../eval-files";
@@ -718,13 +720,15 @@ const MOVES_MAX = 50;
 
 /**
  * The baseline pins an agent's tool moved or cleared, newest first, each with the receipt
- * the reconciler wrote for it (`null` until it has). Both files are read contained to the
- * evals directory, only as regular files and without waiting.
+ * the reconciler wrote for it (`null` until it has). A move known not to have landed is
+ * left out: nothing moved. Both files are read contained to the evals directory, from their
+ * newest end, only as regular files and without waiting.
  */
 export function baselineMovesOf(evals: string): QualityBaselineMove[] {
   const { moves } = readBaselineMoves(evals);
   const { receipts } = readBaselineMoveReceipts(evals);
   return moves
+    .filter((m) => m.landed ?? receipts.get(m.digest)?.landed ?? true)
     .slice(-MOVES_MAX)
     .reverse()
     .map(({ move, digest }) => {
@@ -1382,13 +1386,17 @@ const criteriaSave: V1Handler = async (ctx) => {
  * What pinning `runId` would change about a protected criterion, decided before anything
  * is recorded: the digests the index rows record, and (from both runs' results) a case
  * inside a protected criterion's scope that the run no longer holds, or a replaced run
- * whose results cannot be read while its pin lists protected criteria. `undefined` when
- * the run is not in the index (the pin itself refuses that).
+ * whose results cannot be read while its pin lists protected criteria. On a lineage with
+ * no live pin, the pin an agent's tool cleared is the one replaced, as the pin itself
+ * takes it, and `held` says why only a person pins this run there, when that is so.
+ * `undefined` when the run is not in the index (the pin itself refuses that).
  */
 function protectedMovesOf(
   dir: string,
   runId: string,
-): { readonly moves: readonly string[]; readonly specName: string } | undefined {
+):
+  | { readonly moves: readonly string[]; readonly specName: string; readonly held?: string }
+  | undefined {
   const evals = resolveInside(dir, [...EVALS]);
   if (evals === undefined) return undefined;
   let index: ReturnType<typeof readEvalIndex>;
@@ -1400,19 +1408,31 @@ function protectedMovesOf(
   }
   const run = [...index].reverse().find((r) => r.runId === runId);
   if (run === undefined) return undefined;
-  let replaced: ReturnType<typeof lookupBaseline>["entry"];
+  let lookup: ReturnType<typeof lookupBaseline>;
   try {
-    replaced = lookupBaseline(readPinnedBaselines(evals), lineageOfEntry(run)).entry;
+    lookup = lookupBaseline(readPinnedBaselines(evals), lineageOfEntry(run));
   } catch {
     // A pin file Home cannot read is the pin's to refuse; nothing protected is known moved.
-    replaced = undefined;
+    return { moves: [], specName: run.specName };
   }
-  if (replaced === undefined) return { moves: [], specName: run.specName };
+  let replaced: Parameters<typeof protectedPinChanges>[2] = lookup.entry;
+  let held: string | undefined;
+  if (replaced === undefined) {
+    const cleared = clearedPinOf(evals, lookup.key, index, runId);
+    held = clearedPinRefusal(run, cleared)?.reason;
+    if (cleared.state === "cleared") replaced = cleared.pin;
+    else if (cleared.state === "unknown" && cleared.run !== undefined) {
+      replaced = { runId: cleared.run };
+    }
+  }
+  const hold = held !== undefined ? { held } : {};
+  if (replaced === undefined) return { moves: [], specName: run.specName, ...hold };
   const digests = protectedDigestChanges(replaced.protectedCriteria, run.protectedCriteria);
   const results = protectedPinChanges(evals, run, replaced);
   return {
     moves: [...digests, ...results.filter((r) => !digests.includes(r))],
     specName: run.specName,
+    ...hold,
   };
 }
 
@@ -1422,6 +1442,15 @@ const pin: V1Handler = async (ctx) => {
   await writerPass(ctx, entry, dir);
   // The owner's part is decided before anything is recorded: a refusal writes no receipt.
   const planned = protectedMovesOf(dir, runId);
+  const person = isPerson(ctx.access);
+  if (planned?.held !== undefined && !person) {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "pin_refused",
+      message: said(ctx, dir, planned.held),
+    });
+  }
   const owner = planned !== undefined && planned.moves.length > 0;
   if (owner) {
     // The owner's move: a person holding the security edit permission, never a token.
@@ -1466,6 +1495,7 @@ const pin: V1Handler = async (ctx) => {
         ...(typeof ctx.body["confirmName"] === "string"
           ? { confirmName: ctx.body["confirmName"] }
           : {}),
+        person,
         authorize: () =>
           mayMoveBars(ctx.access, entry.id)
             ? { allow: true, principal: ctx.access.caller.principal }

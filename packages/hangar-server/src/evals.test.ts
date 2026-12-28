@@ -58,7 +58,7 @@ function pinned(latest: RunIndexEntry, base = row("run_base", 0.8, "2026-01-01T0
   const dir = evalsDirOf(harness());
   appendRunIndex(base, dir);
   appendRunIndex(latest, dir);
-  const pin = pinRun(base, base.ts, dir);
+  const pin = pinRun(base, base.ts, dir, { clearedPin: "replace" });
   if (!pin.ok) throw new Error("the baseline must be pinnable");
   return dir;
 }
@@ -118,7 +118,8 @@ describe("evalHealth", () => {
     appendRunIndex(older, dir);
     appendRunIndex(resumed, dir);
     appendRunIndex(row("run_a", 0.6, NEXT), dir);
-    if (!pinRun(resumed, resumed.ts, dir).ok) throw new Error("must pin");
+    if (!pinRun(resumed, resumed.ts, dir, { clearedPin: "replace" }).ok)
+      throw new Error("must pin");
     expect(evalHealth(dir, SPEC).state).toBe("regressed");
   });
 

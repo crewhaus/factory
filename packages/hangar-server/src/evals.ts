@@ -64,6 +64,7 @@ const PIN_REFUSAL_COPY: Readonly<Record<PinRefusal["code"], string>> = {
   protected: "It changes a protected check, so only the owner can make it the baseline.",
   receipt: "Its record could not be written, so the baseline was kept.",
   reanchor: "It was measured differently, so moving the baseline onto it is a person's call.",
+  changed: "The baseline moved before this run could be pinned.",
 };
 
 export type EvalsView = {

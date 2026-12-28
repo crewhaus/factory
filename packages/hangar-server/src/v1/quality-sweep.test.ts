@@ -10,7 +10,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { withMutatingLease } from "@crewhaus/control-records";
-import { appendBaselineMove } from "@crewhaus/eval-report";
+import { appendBaselineMove, appendBaselineMoveOutcome } from "@crewhaus/eval-report";
 import {
   type ChangeRow,
   type CheckRunners,
@@ -221,7 +221,12 @@ describe("the quality-changes sweep", () => {
       run: "run_00000000000000c1",
       session: "sess_00000000000000c1",
     });
-    expect(appended.ok).toBe(true);
+    if (!appended.ok) throw new Error(appended.reason);
+    appendBaselineMoveOutcome(evals, {
+      move: appended.digest,
+      landed: true,
+      ts: new Date(NOW).toISOString(),
+    });
     const submitted: unknown[] = [];
     await tick([dir], submitted);
     expect(submitted).toHaveLength(1);

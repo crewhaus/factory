@@ -11,6 +11,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { appendBaselineMove, appendBaselineMoveOutcome } from "@crewhaus/eval-report";
 
 // `tsc -b` also compiles this file into `dist/`; resolve the CLI entrypoint
 // from the source tree so the dist test copy can still spawn it.
@@ -482,6 +483,91 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     expect(exitCode).toBe(1);
     expect(stderr).toContain("cases inside protected criterion cites's scope are gone: b");
     expect(readFileSync(join(evalsDir, "baselines.json"), "utf-8")).toBe(pins);
+  }, 30_000);
+
+  /** `concierge::smoke`, cleared by an agent's tool from run a; then `baseline set` onto run b. */
+  async function setAfterClear(opts: {
+    readonly rows: string;
+    readonly env?: Record<string, string>;
+  }) {
+    const root = newTempRoot();
+    const evalsDir = join(root, ".crewhaus", "evals");
+    mkdirSync(evalsDir, { recursive: true });
+    writeFileSync(join(evalsDir, "index.jsonl"), opts.rows);
+    writeFileSync(join(evalsDir, "baselines.json"), "{}\n");
+    const ts = new Date().toISOString();
+    const move = appendBaselineMove(evalsDir, {
+      v: 1,
+      ts,
+      lineage: "concierge::smoke",
+      from: "run_aaaa1111aaaa1111",
+      to: null,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    appendBaselineMoveOutcome(evalsDir, { move: move.digest, landed: true, ts });
+    const child = Bun.spawn(
+      [process.execPath, CLI_PATH, "eval-report", "baseline", "set", "run_bbbb2222bbbb2222"],
+      {
+        cwd: root,
+        env: { PATH: process.env["PATH"] ?? "", ...HERMETIC_REGISTRY, ...opts.env },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    const pins = readFileSync(join(evalsDir, "baselines.json"), "utf-8");
+    return { stdout, stderr, exitCode, pins };
+  }
+  /** Run b's row, graded differently from run a. */
+  const otherGraders = () =>
+    `${JSON.stringify({ ...JSON.parse(indexEntry("run_bbbb2222bbbb2222")), gradersHash: "h".repeat(64) })}\n`;
+
+  test("baseline set after an agent's tool cleared the pin names the cleared run, under its receipt", async () => {
+    const rows = `${indexEntry("run_aaaa1111aaaa1111")}${otherGraders()}`;
+    const { stdout, exitCode, pins } = await setAfterClear({ rows });
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("(run_aaaa1111aaaa1111) was measured with a different instrument");
+    expect(stdout).toContain("records a manual re-anchor");
+    expect(JSON.parse(pins)["concierge::smoke"]).toMatchObject({
+      runId: "run_bbbb2222bbbb2222",
+      rebaselined: {
+        from: "run_aaaa1111aaaa1111",
+        reason: "manual",
+        cmd: "crewhaus eval-report baseline set",
+        receipt: expect.stringMatching(/^cmd_/),
+      },
+    });
+  }, 30_000);
+
+  test("baseline set says the cleared run could not be compared when its row is gone", async () => {
+    const { stdout, exitCode, pins } = await setAfterClear({
+      rows: indexEntry("run_bbbb2222bbbb2222"),
+    });
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain(
+      "the run it replaces (run_aaaa1111aaaa1111) cannot be read to compare instruments",
+    );
+    expect(stdout).not.toContain("different instrument");
+    expect(JSON.parse(pins)["concierge::smoke"]["rebaselined"]["from"]).toBe(
+      "run_aaaa1111aaaa1111",
+    );
+  }, 30_000);
+
+  test("baseline set started by an agent's tool re-anchors nothing the tool cleared", async () => {
+    const { stderr, exitCode, pins } = await setAfterClear({
+      rows: `${indexEntry("run_aaaa1111aaaa1111")}${otherGraders()}`,
+      env: { CREWHAUS_AGENT_TOOL: "Bash" },
+    });
+    expect(exitCode).not.toBe(0);
+    expect(stderr).toContain("cleared by the tool");
+    expect(pins).toBe("{}\n");
   }, 30_000);
 
   test("a manual pin carries the run's latency and cost, as Hangar's always did", async () => {

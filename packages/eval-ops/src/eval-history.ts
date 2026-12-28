@@ -10,6 +10,15 @@
  *   run (`<primary>+regressions@vN`) with no baseline of its own gates
  *   against the most recent pin of its primary (or of a lower union) on the
  *   cases both share, and pins its own lineage on a pass.
+ * - What an agent's tool cleared stays the baseline of a run that judges
+ *   itself, until a run passes against it, the tool sets a run measured the
+ *   same way, or a person sets a new one. On a lineage with no live pin the
+ *   run is held to the newest run the record of the tool's moves names
+ *   (`clearedPinOf` in `@crewhaus/eval-report`) as to a live pin, and so is a
+ *   union run to a predecessor's. When that run cannot be told, nothing is
+ *   pinned and a requested gate fails.
+ * - A pin is written only over the pin this run was judged against: with
+ *   another there by then, nothing is pinned.
  * - A run is gated only when it is comparable with its baseline
  *   (`comparability` in `@crewhaus/eval-report`): it is not partial, it
  *   measured something, the baseline run can be read, the measuring
@@ -66,12 +75,14 @@
  *   is recorded, never pinned on any path, and fails the gate, for the same
  *   reason.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   type BaselineEntry,
   type BaselineLineage,
   type CaseDigests,
+  type ClearedPin,
   type ComparabilityRule,
+  DEFAULT_EVALS_DIR,
   HistoryWriteError,
   type LoadedRun,
   type MeasuredOptions,
@@ -81,10 +92,14 @@ import {
   type ReportDiff,
   ReportError,
   type RunIndexEntry,
+  baselineKey,
   baselineKeyFor,
+  clearedPinOf,
+  clearedPinRefusal,
   comparability,
   diffReports,
   formatInstrumentChange,
+  heldBecause,
   instrumentChanges,
   isLegacyLineage,
   lineageOfEntry,
@@ -98,6 +113,7 @@ import {
   readCaseDigests,
   readRunIndexLatest,
   recordEvalRun,
+  recordedLineages,
   resolveBaseline,
   runIndexEntryFromSummary,
   unmeasurableRun,
@@ -204,6 +220,12 @@ export type FinishEvalOptions = {
     | { readonly ok: true; readonly principal?: string }
     | { readonly ok: false; readonly reason: string };
   /**
+   * Why the command is not a person's own, when it is not: an agent's tool started it, or
+   * a job of Home's whose asker was not decided to be the owner.
+   * A re-anchor of what an agent's tool cleared is then refused.
+   */
+  readonly notAPerson?: string;
+  /**
    * Run a re-anchor (`rebaseline`, `regradeBaseline`) under a command receipt: called
    * with the pin, which takes the receipt's id for the mark it records. Absent, the pin
    * runs with no receipt. A hook that cannot write its receipt answers a `receipt`
@@ -216,13 +238,17 @@ export type FinishEvalResult = {
   /** True only when `gateRequested` and the regression gate failed. */
   readonly gateFailed: boolean;
   readonly gateReason?: string;
-  /** Why the run could not be gated against its baseline, when it could not. */
+  /**
+   * Why the run could not be gated against its baseline, when it could not. `instrument`
+   * too for a requested gate on a lineage whose cleared baseline cannot be told.
+   */
   readonly notComparable?: ComparabilityRule;
   /** This run re-anchored its lineage (`--rebaseline`, `--regrade-baseline`). */
   readonly rebaselined?: true;
   /**
    * A re-anchor the caller asked for was refused before anything was pinned,
-   * with why (a protected criterion changed and the owner check did not pass).
+   * with why (a protected criterion changed and the owner check did not pass, or
+   * an agent's tool cleared the baseline and no person is asking).
    */
   readonly refused?: string;
   /** The run `--regrade-baseline` recorded: the baseline's answers, regraded. */
@@ -487,8 +513,12 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
   // refusal is a warning with its remedy, never an exception that loses the
   // verdict: the gate below still runs, against the history as it stands.
   const historyRefused = (what: string, err: HistoryWriteError): void => {
+    const remedy =
+      err.refusal === "changed"
+        ? ""
+        : " To keep an eval history, make .crewhaus and .crewhaus/evals real directories inside the project, and baselines.json and index.jsonl regular files, not links.";
     warn(
-      `[eval] warning: ${what} — ${err.message}. The run itself is complete (results in ${absOut}). To keep an eval history, make .crewhaus and .crewhaus/evals real directories inside the project, and baselines.json and index.jsonl regular files, not links.`,
+      `[eval] warning: ${what} — ${err.message}. The run itself is complete (results in ${absOut}).${remedy}`,
     );
   };
   let entry: RunIndexEntry;
@@ -512,7 +542,7 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
     }
   };
 
-  const pinCurrentRun = (label: string): void => {
+  const pinCurrentRun = (label: string, passedAgainst?: string): void => {
     // NEW-HUNT-3 — a budget-aborted run records its unexecuted samples as
     // synthetic errors, and a run in which every case errored or none produced
     // a verdict has measured nothing: pinning either would seed every later
@@ -540,6 +570,9 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
     try {
       const pinned = pinRun(entry, entry.ts, opts.evalsDir, {
         cmd: "crewhaus eval",
+        clearedPin: "hold",
+        over: own ?? null,
+        ...(passedAgainst !== undefined ? { passedAgainst } : {}),
         ownerCheck: askOwner,
       });
       if (!pinned.ok) {
@@ -569,6 +602,18 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
     : `${specName}/${datasetName}#${entry.armId ?? "routed"}`;
   const lookup = resolveBaseline(lineage, opts.evalsDir);
   const own = lookup.entry;
+  // With no live pin, the run the record of the tool's moves names is still the bar.
+  const evalsDir = opts.evalsDir ?? DEFAULT_EVALS_DIR;
+  const held: ClearedPin =
+    own === undefined
+      ? clearedPinOf(evalsDir, lookup.key, undefined, summary.runId)
+      : { state: "none" };
+  const bar = own ?? (held.state === "cleared" ? held.pin : undefined);
+  if (held.state === "cleared" && opts.rebaseline === undefined) {
+    write(
+      `[eval] the baseline ${held.pin.runId} is not pinned (${heldBecause(held)}); this run is still held to it`,
+    );
+  }
 
   // A partial run, or one that measured nothing, is held to no baseline and
   // can be none: under --gate it fails, on a first run too.
@@ -577,19 +622,26 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
     if (opts.rebaseline !== undefined) {
       write(`[eval] --rebaseline: ${pinRefusal(entry)?.reason ?? unmeasurable.reason}`);
     }
-    if (own !== undefined || opts.gateRequested || opts.rebaseline !== undefined) {
-      if (own === undefined && opts.rebaseline === undefined) {
+    if (bar !== undefined || opts.gateRequested || opts.rebaseline !== undefined) {
+      if (bar === undefined && opts.rebaseline === undefined) {
         pinCurrentRun(`first run for ${lineageLabel}`);
       }
       write(`[eval] gate: FAIL — ${unmeasurable.reason}`);
-      if (own !== undefined) write(`[eval] baseline kept: ${own.runId}`);
+      if (bar !== undefined) write(`[eval] baseline kept: ${bar.runId}`);
       return opts.gateRequested
         ? { gateFailed: true, gateReason: unmeasurable.reason, notComparable: unmeasurable.rule }
         : { gateFailed: false };
     }
   }
 
-  if (own === undefined && lookup.legacyPresent) {
+  // Beside a legacy baseline, live or cleared by an agent's tool.
+  const besideLegacy =
+    lookup.legacyPresent ||
+    (bar === undefined &&
+      !isLegacyLineage(lineage) &&
+      clearedPinOf(evalsDir, baselineKey(specName, datasetName)).state !== "none");
+
+  if (bar === undefined && held.state === "none" && besideLegacy) {
     // The one V2-specific rule (§6.1): a per-arm lineage that does not exist
     // yet, alongside a legacy baseline that does, is NOT a "first run". Pinning
     // the FIRST such run would let the very run that creates the lineage
@@ -630,15 +682,56 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
 
   // A regression-union run with no baseline of its own is gated against its
   // primary's (or a lower union's) most recent pin, on the cases both share.
-  const predecessor = own === undefined ? unionPredecessor(lineage, opts.evalsDir) : undefined;
-  const baseline = own ?? predecessor;
+  const before =
+    bar === undefined && held.state === "none"
+      ? unionPredecessor(lineage, opts.evalsDir)
+      : undefined;
+  const predecessor = before?.state === "pinned" ? before.pin : undefined;
+  const baseline = bar ?? predecessor;
   const firstRunLabel =
     predecessor !== undefined
       ? `first run for ${lineageLabel}, gated against ${predecessor.runId} (${specName}/${predecessor.datasetName})`
       : `first run for ${lineageLabel}`;
 
+  // What the tool cleared, on this lineage or on the one it follows, cannot be told.
+  const unknown =
+    held.state === "unknown" ? held : before?.state === "unknown" ? before : undefined;
+
+  // What an agent's tool cleared is a person's to re-anchor.
+  const clearedHere =
+    held.state === "cleared" ||
+    unknown !== undefined ||
+    (before?.state === "pinned" && before.cleared);
+  const reanchorFlag =
+    opts.rebaseline !== undefined
+      ? "--rebaseline"
+      : opts.regradeBaseline !== undefined
+        ? "--regrade-baseline"
+        : undefined;
+  if (clearedHere && reanchorFlag !== undefined && opts.notAPerson !== undefined) {
+    const why = heldBecause(before ?? held);
+    const refused = `${reanchorFlag}: this baseline is not pinned (${why}), and only a person re-anchors it (${opts.notAPerson})`;
+    write(`[eval] ${refused}`);
+    if (baseline !== undefined) write(`[eval] baseline kept: ${baseline.runId}`);
+    return { gateFailed: true, gateReason: refused, refused };
+  }
+
   if (opts.rebaseline !== undefined) {
-    return rebaselineOnto(baseline, opts.rebaseline);
+    const over: ReplacedRun | undefined =
+      baseline ??
+      (unknown?.run !== undefined
+        ? { runId: unknown.run, outDir: join(evalsDir, unknown.run) }
+        : undefined);
+    return rebaselineOnto(over, opts.rebaseline, unknown !== undefined);
+  }
+
+  if (unknown !== undefined) {
+    const reason =
+      clearedPinRefusal(entry, unknown)?.reason ?? "what the tool cleared here is not known";
+    write(`[eval] baseline not set (${firstRunLabel}): ${reason}`);
+    if (!opts.gateRequested) return { gateFailed: false };
+    write(`[eval] gate: FAIL — ${reason}`);
+    return { gateFailed: true, gateReason: reason, notComparable: "instrument" };
   }
 
   if (baseline === undefined) {
@@ -647,7 +740,7 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
   }
   if (predecessor !== undefined) {
     write(
-      `[eval] no baseline for ${lineageLabel} yet — gating against ${predecessor.runId}, pinned for ${specName}/${predecessor.datasetName}, on the cases both runs share`,
+      `[eval] no baseline for ${lineageLabel} yet — gating against ${predecessor.runId}, ${before?.state === "pinned" && before.cleared ? (before.lost === true ? "last pinned" : "which the tool cleared") : "pinned"} for ${specName}/${predecessor.datasetName}, on the cases both runs share`,
     );
   }
 
@@ -868,7 +961,7 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
   if (predecessor !== undefined) {
     pinCurrentRun(firstRunLabel);
   } else if (opts.promote) {
-    pinCurrentRun("promoted");
+    pinCurrentRun("promoted", baseline.runId);
   } else {
     write(`[eval] baseline kept: ${baseline.runId} (--no-promote)`);
   }
@@ -1030,6 +1123,8 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
             ...(receipt !== undefined ? { receipt } : {}),
           },
           ownerCheck: askOwner,
+          clearedPin: "replace",
+          over: own ?? null,
         });
       outcome =
         opts.reanchorCommand !== undefined
@@ -1057,12 +1152,15 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
 
   /**
    * `--rebaseline`: re-anchor the lineage on this run. Prints what changed
-   * against the replaced baseline when it can be read, then pins with the
-   * mark. The run is already known to be measurable.
+   * against the replaced baseline, live or cleared by an agent's tool, when it
+   * can be read, then pins with the mark. The run is already known to be
+   * measurable. `clearedUnknown`: something was, or may have been, cleared here
+   * and cannot be compared.
    */
   async function rebaselineOnto(
-    replaced: BaselineEntry | undefined,
+    replaced: ReplacedRun | undefined,
     rebaseline: { readonly reason: RebaselineReason; readonly cmd: string },
+    clearedUnknown: boolean,
   ): Promise<FinishEvalResult> {
     let replacedSummary: EvalRunSummary | undefined;
     if (replaced !== undefined) {
@@ -1111,16 +1209,20 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
       }
       protectedMark = owner.mark;
     } else if (
-      replaced !== undefined &&
+      (replaced !== undefined || clearedUnknown) &&
       (summary.config.criteria ?? []).some((c) => c.protected === true)
     ) {
       // The replaced baseline cannot be read, so nothing shows which of this
       // run's protected criteria it was measured with: the owner decides.
       const check = askOwner();
       if (!check.ok) {
-        const refused = `--rebaseline: the baseline run ${replaced.runId} could not be read to check its protected criteria — re-anchoring over a protected criterion needs this harness's owner (${check.reason})`;
+        const was =
+          replaced !== undefined
+            ? `the baseline run ${replaced.runId} could not be read`
+            : "the baseline it is held to is not known, so it could not be read";
+        const refused = `--rebaseline: ${was} to check its protected criteria — re-anchoring over a protected criterion needs this harness's owner (${check.reason})`;
         write(`[eval] ${refused}`);
-        write(`[eval] baseline kept: ${replaced.runId}`);
+        write(`[eval] baseline kept: ${replaced?.runId ?? "(none)"}`);
         return { gateFailed: true, gateReason: refused, refused };
       }
       protectedMark = {
@@ -1141,6 +1243,8 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
             ...(receipt !== undefined ? { receipt } : {}),
           },
           ownerCheck: askOwner,
+          clearedPin: "replace",
+          over: own ?? null,
         });
       outcome =
         opts.reanchorCommand !== undefined
@@ -1191,46 +1295,93 @@ const REGRADE_REMEASURES: ReadonlySet<string> = new Set([
 /** The regression-union suffix a run's datasetName carries. */
 const UNION_SUFFIX = /^(.*)\+regressions@v(\d+)$/;
 
+/** The run a re-anchor replaces, as far as it is known. */
+type ReplacedRun = Pick<BaselineEntry, "runId" | "outDir">;
+
+/** What a union run with no baseline of its own follows ({@link unionPredecessor}). */
+export type UnionPredecessor =
+  | {
+      readonly state: "pinned";
+      readonly pin: BaselineEntry;
+      /** This pin is not in `baselines.json` now: the lineage is held to it (`clearedPinOf`). */
+      readonly cleared: boolean;
+      /** No clear is on record for it: its pin is gone from the file some other way. */
+      readonly lost?: true;
+    }
+  /** One of them is held to a run that cannot be told or compared. */
+  | Extract<ClearedPin, { state: "unknown" }>;
+
 /**
  * For a regression-union lineage (`<primary>+regressions@vN`) with no pin of
  * its own: the most recently pinned baseline of the same spec and arm whose
- * dataset is the primary or a lower union (`+regressions@vM`, M < N).
- * `undefined` for any other lineage, and when none is pinned.
+ * dataset is the primary or a lower union (`+regressions@vM`, M < N). A pin an
+ * agent's tool cleared counts as if it were still there (`clearedPinOf`). One
+ * that cannot be told answers `unknown`, except a lower union older than one
+ * that can: a union is not run again once a higher one is, so its pin is not
+ * the most recent. `undefined` for any other lineage, and when none was pinned.
  */
 export function unionPredecessor(
   lineage: BaselineLineage,
-  evalsDir?: string,
-): BaselineEntry | undefined {
+  evalsDir: string = DEFAULT_EVALS_DIR,
+): UnionPredecessor | undefined {
   const m = UNION_SUFFIX.exec(lineage.datasetName);
   if (m === null) return undefined;
   const primary = m[1] as string;
   const version = Number(m[2]);
-  let pins: BaselineEntry[];
+  let pins: Record<string, BaselineEntry>;
   try {
-    pins = Object.values(readBaselines(evalsDir));
+    pins = readBaselines(evalsDir);
   } catch {
     return undefined;
   }
+  const keyOf = (datasetName: string): string => baselineKeyFor({ ...lineage, datasetName });
   const sameArm = (pin: BaselineEntry): boolean =>
     baselineKeyFor(lineageOfEntry({ ...pin, datasetName: lineage.datasetName })) ===
     baselineKeyFor(lineage);
-  const lower = (datasetName: string): boolean => {
-    if (datasetName === primary) return true;
+  /** The version of a union of this primary; -1 for the primary; `undefined` for others. */
+  const versionOf = (datasetName: string): number | undefined => {
+    if (datasetName === primary) return -1;
     const own = UNION_SUFFIX.exec(datasetName);
-    return own !== null && own[1] === primary && Number(own[2]) < version;
+    return own !== null && own[1] === primary ? Number(own[2]) : undefined;
   };
+  const lower = (datasetName: string): boolean => (versionOf(datasetName) ?? version) < version;
   const tsOf = (pin: BaselineEntry): number => {
     const t = Date.parse(pin.ts);
     return Number.isNaN(t) ? Number.NEGATIVE_INFINITY : t;
   };
-  let best: BaselineEntry | undefined;
-  for (const pin of pins) {
+  const found: { pin: BaselineEntry; cleared: boolean; lost?: true }[] = [];
+  for (const pin of Object.values(pins)) {
     if (typeof pin !== "object" || pin === null) continue;
     if (pin.specName !== lineage.specName || typeof pin.datasetName !== "string") continue;
     if (!lower(pin.datasetName) || !sameArm(pin)) continue;
-    if (best === undefined || tsOf(pin) >= tsOf(best)) best = pin;
+    found.push({ pin, cleared: false });
   }
-  return best;
+  // The primary, and each lower union the tool's record of moves names, with no live pin.
+  const [head = "", tail = ""] = keyOf("\0").split("\0");
+  const keys = new Map([[keyOf(primary), primary]]);
+  for (const key of recordedLineages(evalsDir)) {
+    if (key.length <= head.length + tail.length) continue;
+    if (!key.startsWith(head) || !key.endsWith(tail)) continue;
+    const datasetName = key.slice(head.length, key.length - tail.length);
+    if (lower(datasetName)) keys.set(key, datasetName);
+  }
+  const untold: { at: number; was: Extract<ClearedPin, { state: "unknown" }> }[] = [];
+  for (const [key, datasetName] of keys) {
+    if (Object.hasOwn(pins, key)) continue;
+    const was = clearedPinOf(evalsDir, key);
+    if (was.state === "unknown") untold.push({ at: versionOf(datasetName) ?? -1, was });
+    if (was.state === "cleared") {
+      found.push({ pin: was.pin, cleared: true, ...(was.lost === true ? { lost: true } : {}) });
+    }
+  }
+  const newest = Math.max(-1, ...found.map(({ pin }) => versionOf(pin.datasetName) ?? -1));
+  const open = untold.find(({ at }) => at === -1 || at > newest);
+  if (open !== undefined) return open.was;
+  let best: (typeof found)[number] | undefined;
+  for (const one of found) {
+    if (best === undefined || tsOf(one.pin) >= tsOf(best.pin)) best = one;
+  }
+  return best === undefined ? undefined : { state: "pinned", ...best };
 }
 
 /** A loaded run cut to `ids`, its aggregates recomputed over them. */

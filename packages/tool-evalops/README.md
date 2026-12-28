@@ -103,7 +103,7 @@ interval is worse than none.
   `unknown`, never `pass`.
 - A lineage with no pinned baseline is reported as one, with the reason: that is
   exactly the case where a regression gate passes because there is nothing to
-  fail against.
+  fail against. One whose pin this tool cleared is reported as held to it instead.
 
 ## The lineage comes from the run, not from the request
 
@@ -117,15 +117,29 @@ pin it replaces: moving a baseline onto a run measured differently is a
 re-anchor a person makes with `crewhaus eval --rebaseline --reason <code>`.
 It never moves or clears a pin over a protected criterion: a run that changes
 one (its digest, how it is measured, or a case inside its scope, read from both
-runs' results) is refused, and so is a `clear` of a pin that lists one. A
-lineage it cleared stays held to the pin it cleared: a later `set` there takes
-only a run measured like that one.
+runs' results) is refused, and so is a `clear` of a pin that lists one.
+
+What it cleared stays the baseline of a run that judges itself, until a run
+passes against it, this tool sets a run measured the same way, or a person sets a
+new one. `crewhaus eval` gates its next run against the cleared pin. When the
+record cannot say what was cleared, nothing is pinned, a requested `--gate`
+fails, and a person re-anchors with `crewhaus eval --rebaseline --reason <code>`.
+
+A lineage with no pin is held to the newest run the record names for it, also
+when its pin left `baselines.json` some other way. Whoever takes a pin out of
+that file by hand sets the next one with `crewhaus eval --rebaseline --reason
+<code>`.
+
+A `set` or a `clear` changes only the pin it was planned against. When another is
+there by the time it is written, the call is refused and nothing is written.
 
 Each move and clear is recorded before the pin is written: one content-free
 line in `baseline-moves.jsonl` beside `baselines.json`, with the lineage, the
 runs it moved from and to, the `reason` the call gave (`manual` by default) and
-the run and session it came from. A receipt is written for each line afterwards,
-and Home's Quality section lists each move with its reason, run and receipt.
+the run and session it came from. Once the pin write has ended, a second line in
+the same file says whether it landed, naming the first by its sha256. A receipt is
+written afterwards for each move that landed, and Home's Quality section lists each
+move with its reason, run and receipt.
 
 `dryRun` runs the same planner the real call runs and then simply does not
 commit it. There is no parallel preview path — that is how `tool-hostfs`'s

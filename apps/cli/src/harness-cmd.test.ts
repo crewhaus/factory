@@ -12,7 +12,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type HarnessCommandResult, runHarnessCommand } from "./harness-cmd";
+import {
+  type RunIndexEntry,
+  appendBaselineMove,
+  appendBaselineMoveOutcome,
+  appendRunIndex,
+  baselineKeyFor,
+  lineageOfEntry,
+} from "@crewhaus/eval-report";
+import { type HarnessCommandResult, readEvalHealth, runHarnessCommand } from "./harness-cmd";
 
 let root: string;
 let regRoot: string;
@@ -648,5 +656,59 @@ describe("harness capabilities", () => {
 
   test("a directory with no spec is refused", async () => {
     await expect(run(["capabilities", join(root, "nowhere")])).rejects.toThrow("no crewhaus.yaml");
+  });
+});
+
+describe("eval health with no live pin", () => {
+  const row = (runId: string, passRate: number, more: Partial<RunIndexEntry> = {}) =>
+    ({
+      runId,
+      specName: "shop",
+      specHash: "h",
+      datasetName: "smoke",
+      datasetHash: "d",
+      passRate,
+      meanScore: passRate,
+      sampleCount: 2,
+      ts: `2026-11-0${runId.length}T00:00:00.000Z`,
+      outDir: `/abs/${runId}`,
+      ...more,
+    }) satisfies RunIndexEntry;
+
+  test("a lineage is measured against what an agent's tool cleared, on its own arm", () => {
+    for (const arm of [{}, { armId: "fast", routing: "candidate:$fast" as const }]) {
+      const evals = join(root, `evals-${Object.keys(arm).length}`);
+      const first = row("r1", 1, arm);
+      appendRunIndex(first, evals);
+      appendRunIndex(row("r22", 0, arm), evals);
+      expect(readEvalHealth(evals, "shop")).toEqual({
+        healthy: true,
+        note: "2 run(s), no baseline pinned",
+      });
+      const ts = "2026-11-05T00:00:00.000Z";
+      const move = appendBaselineMove(evals, {
+        v: 1,
+        ts,
+        lineage: baselineKeyFor(lineageOfEntry(first)),
+        from: "r1",
+        to: null,
+        reason: "reset",
+        cmd: "EvalBaselinePin",
+      });
+      if (!move.ok) throw new Error(move.reason);
+      appendBaselineMoveOutcome(evals, { move: move.digest, landed: true, ts });
+      const name = "armId" in arm ? "smoke#fast" : "smoke";
+      expect(readEvalHealth(evals, "shop")).toEqual({
+        healthy: false,
+        note: `below baseline: ${name} 0% < baseline 100%`,
+      });
+      // What it is held to cannot be told: said, and never shown as healthy.
+      writeFileSync(join(evals, "baseline-moves.jsonl"), "{ not json\n");
+      expect(readEvalHealth(evals, "shop")).toEqual({
+        healthy: false,
+        note: `cannot tell what ${name} is held to (baseline-moves.jsonl could not be read whole)`,
+        state: "not_measured",
+      });
+    }
   });
 });
