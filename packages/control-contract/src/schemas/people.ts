@@ -32,7 +32,7 @@ import {
 } from "../areas/people.js";
 import { HARNESS_ID_RE } from "../ids.js";
 import { isId } from "../index.js";
-import { listEnvelope, principalId } from "./core.js";
+import { listEnvelope, principalId, sessionId } from "./core.js";
 
 function oneOf<const T extends readonly [string, ...string[]]>(list: T) {
   return z.enum(list as unknown as [T[number], ...T[number][]]);
@@ -246,6 +246,7 @@ export const erasurePlan = z
           at: timestamp.optional(),
           hrn: z.string().regex(HARNESS_ID_RE).optional(),
           harness: z.string().min(1).max(200).optional(),
+          sessions: z.array(sessionId).optional(),
         })
         .passthrough(),
     ),

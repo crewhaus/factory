@@ -230,6 +230,27 @@ these on: they reach every harness that uses what each one names.
   targets) or `crewhaus serve --mcp`, that directory's `.crewhaus/run` is
   on the runtime-state floor, as it is for `crewhaus run`.
 
+- **A harness's own files are protected whatever its spec file is called.** The
+  runtime-state floor holds what a harness's next start runs, so no permission
+  rule lets an agent's tool write it. In a compiled harness whose target is
+  neither `cli` nor `browser`, that is the spec under the name it was compiled
+  from (`agent.yaml`, say; `crewhaus.yaml` and `crewhaus.yml` always), `dist`,
+  `build`, `node_modules`, `package.json`, `tsconfig.json`, `jsconfig.json` and
+  the directory the bundle was written to, or, when that is the working
+  directory, the code files and lockfiles at its top, whoever wrote the
+  `package.json` there; on `channel` and `managed`, project memory and skills as
+  well. Compile into a directory of its own to keep a project's code the
+  permission rules' to decide. For `cli` and `browser`, compiled or started with
+  `crewhaus run`, and for `crewhaus serve --mcp` and the evals the CLI runs
+  in-process, a multi-stage spec's `crewhaus optimize` included, it is `dist`,
+  `build` and `node_modules` in the working directory that holds the spec, while
+  the spec and `package.json` stay the project's to edit. A run whose own program
+  file is gone or cannot be read holds those three too. An eval bundle that
+  `--with-eval-harness` writes holds what the harness it measures holds. A bundle
+  compiled from a spec that is not called `crewhaus.yaml` or `crewhaus.yml` holds
+  the file's name, without its directory. A compiled harness picks this up when
+  it is compiled again and its `@crewhaus` packages are installed at this release.
+
 - **An approval covers the work it was asked in, and is used once.** A grant
   counts for the call it was asked about, in the conversation, batch job,
   scheduled lane or supervised job that asked, and only while the harness runs
@@ -844,7 +865,42 @@ these on: they reach every harness that uses what each one names.
   id is refused in any letter case, with 401, before the request reaches the
   daemon's handler. It is reserved for the runs Home starts on a managed
   daemon, so a deployment that issued tokens for a tenant named `home` issues
-  them under another id.
+  them under another id. A spec that declares a tenant `home`, in any letter
+  case, fails validation, and a daemon whose
+  `CREWHAUS_FEDERATION_DEPLOYMENT_ID` is `home` exits 21 before it listens. A
+  declared `home` tenant must be renamed before you compile; its saved state is
+  not carried over to the new name, and its folder is moved out of
+  `CREWHAUS_TENANTS_ROOT`, where that name is Home's own. Recompile a daemon to
+  pick up the boot check.
+
+- **Managed tenant ids are told apart without letter case, declared or not.** A
+  spec that declares two tenants whose ids are equal, or differ only in letter
+  case, fails validation: give each tenant its own id. A token names a declared
+  tenant as the spec writes it, and any other tenant as its folder under
+  `CREWHAUS_TENANTS_ROOT` is spelled, or as the running daemon first served it.
+  Another letter case is refused with 401, and a queued run that names one ends
+  as failed. An issuer with two ids that differ only in letter case keeps one and
+  gives the other tenant a new id. If `CREWHAUS_TENANTS_ROOT` lists a folder for
+  each of the two, rename the one of the tenant that gets the new id.
+
+- **A client token's `sub`, when present, must be a non-empty string.** Any
+  other value is refused with 401, before the request reaches the daemon's
+  handler. A token without a `sub` is served.
+
+- **A managed deployment's scheduled turns run inside their tenant's scope.**
+  Their conversations, parked approvals, saved tool results, proof bundles and
+  audit records are kept under `<CREWHAUS_TENANTS_ROOT>/<tenant>/`. The default
+  root is `/tmp/crewhaus-tenants`. `crewhaus state backup` carries only
+  `.crewhaus/`, so back up a tenants root kept elsewhere yourself; a spec with
+  file tools needs one outside the harness. Each run is recorded with its tenant
+  and its lane and, like every managed run, without a cost. Decide a parked one
+  from the harness's folder with the command the daemon's log names,
+  `CREWHAUS_SESSION_DIR=<CREWHAUS_TENANTS_ROOT>/<tenant>/sessions crewhaus approvals grant <id>`.
+  The harness in whose folder it is run decides. A grant is for one run; with
+  `--always` it also makes a standing rule for that call, which covers every
+  tenant of the harness. A call no such rule can name needs an `alwaysAllow` rule
+  in the spec to run without asking. The Work tools are refused there, as in
+  every tenant's run. Recompile a daemon to pick this up.
 
 - **A harness's Panes tab lists only the plugins waiting to add a tab or
   observer there.** `GET /api/h/:id/panes` lists in `waiting` an installed

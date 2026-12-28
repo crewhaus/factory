@@ -16,7 +16,7 @@
   },
   "managed-repositories": {
     "agent.ts": "7a9bc2f632cbb3707153bf94be5256f002bf6a32c79ae9b82660d2e6a4fd2cc4",
-    "daemon.ts": "ee4bcbf513025fd7e0b7a4007e002f26a4906d18629c6fad19adc1c3b444cb8e",
+    "daemon.ts": "05e0644b7668a0dc31071cd65f1d787d14e678e0d60f1d5f8d868f6f78f916a8",
     "README.md": "9eb27d9be0bae230a231058dfedc558780cc24d5ca55c196cf3688f1045ac0ef"
   },
   "workflow-repositories": {

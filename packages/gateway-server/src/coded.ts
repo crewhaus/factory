@@ -49,6 +49,11 @@ export const HOME_RUN_TENANT = "home";
 /** Tenant ids no client token may carry, in any letter case: they belong to Home's own runs. */
 export const RESERVED_TENANT_IDS: ReadonlySet<string> = new Set([HOME_RUN_TENANT]);
 
+/** Whether `id` is one of {@link RESERVED_TENANT_IDS}, in any letter case. */
+export function isReservedTenantName(id: string): boolean {
+  return RESERVED_TENANT_IDS.has(id.toLowerCase());
+}
+
 /** Whether `handler` carries {@link MANAGED_RUN_HANDLER}. */
 export function isManagedRunHandler(handler: unknown): boolean {
   return (

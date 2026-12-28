@@ -3,10 +3,11 @@
  * the project memory files the runtime loads at the working directory, exactly those,
  * or the skill directories discovery reads; an operator edits them. Only inside the
  * credential scope (a channel or managed run and its loops), only for a channel or
- * managed spec or one whose target cannot be read, and only at the working directory.
+ * managed entry or spec, or one of the two that cannot be read, and only at the working
+ * directory.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import {
@@ -122,6 +123,66 @@ describe("the project memory and skills floor", () => {
         evaluateWithReason(write(cwd, "AGENTS.md"), "auto", allowWrites, { protectedRoots: roots })
           .decision,
       ).toBe("allow");
+    }
+  });
+
+  test("an entry outside the working directory, and one that cannot be read, hold them the same way", () => {
+    const held = (entryOf: (cwd: string) => string): boolean[] => {
+      const cwd = workspace("cli");
+      const roots = credentialFloorScope.run(true, () =>
+        runtimeStateRoots(undefined, undefined, cwd, {}, entryOf(cwd)),
+      );
+      return [...MEMORY, SKILLS_RELATIVE].map((name) => roots.includes(name));
+    };
+    const all = [...MEMORY, SKILLS_RELATIVE].map(() => true);
+    const none = all.map(() => false);
+    const released = (header: string): string => {
+      const at = join(workspace(), "daemon.ts");
+      writeFileSync(at, `// Source spec: "h" ${header}\n`);
+      return at;
+    };
+    for (const target of ["channel", "managed"]) {
+      const entry = released(`(target: ${target}, ir version: 0)`);
+      expect(held(() => entry)).toEqual(all);
+      expect(
+        held((cwd) => {
+          symlinkSync(join(entry, ".."), join(cwd, "dist"));
+          return join(cwd, "dist", "daemon.ts");
+        }),
+      ).toEqual(all);
+      // An eval bridge holds what the harness it measures holds.
+      const bridge = released(`(target: eval, ir version: 0, measures: ${target})`);
+      expect(held(() => bridge)).toEqual(all);
+    }
+    expect(held((cwd) => join(cwd, "dist", "gone.ts"))).toEqual(all);
+    expect(held(() => released("(target: cli, ir version: 0)"))).toEqual(none);
+    expect(held(() => released("(target: eval, ir version: 0, measures: browser)"))).toEqual(none);
+    expect(held(() => "/$bunfs/root/crewhaus")).toEqual(none);
+  });
+
+  test("a channel or managed entry holds them, whatever spec lies at the working directory", () => {
+    const rootsFrom = (target: string, scoped: boolean): string[] => {
+      const cwd = workspace("cli");
+      mkdirSync(join(cwd, "dist"));
+      const entry = join(cwd, "dist", "daemon.ts");
+      writeFileSync(
+        entry,
+        `// Source spec: "h" (target: ${target}, ir version: 0)\n// Spec file: "agent.yaml"\n`,
+      );
+      const compute = () => runtimeStateRoots(undefined, undefined, cwd, {}, entry);
+      return scoped ? credentialFloorScope.run(true, compute) : compute();
+    };
+    for (const [target, scoped, held] of [
+      ["channel", true, true],
+      ["managed", true, true],
+      ["channel", false, false],
+      ["cli", true, false],
+      ["workflow", true, false],
+    ] as const) {
+      const roots = rootsFrom(target, scoped);
+      for (const name of [...MEMORY, SKILLS_RELATIVE]) {
+        expect([target, scoped, name, roots.includes(name)]).toEqual([target, scoped, name, held]);
+      }
     }
   });
 

@@ -13,9 +13,19 @@
  *      gating, composition of accepted stages, and the RUN-level budget.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseGradersConfig } from "@crewhaus/eval-grader";
+import { runEval } from "@crewhaus/eval-runner";
+import { runtimeStateRoots } from "@crewhaus/runtime-core";
 import {
   BridgedCandidateError,
   type StageRunOutcome,
@@ -114,6 +124,53 @@ describe("prepareBridgedCandidate", () => {
     expect(seen[0]?.opts["sessionId"]).toBe("sess_1");
     expect(seen[0]?.opts["sessionRootDir"]).toBe(join(dir, "sample"));
   });
+
+  test("under an eval that names its spec, each sample's runtime is on the floor of that spec's harness", async () => {
+    const { compiled } = parseGradersConfig(
+      'graders:\n  - name: ran\n    type: contains\n    substring: "ran"\n',
+    );
+    const held = async (name: string, yaml: string): Promise<string[]> => {
+      const cwd = realpathSync(newTmp());
+      const specFile = join(cwd, name);
+      writeFileSync(specFile, yaml);
+      let roots: readonly string[] = [];
+      const { ir, invoker } = await prepareBridgedCandidate({
+        patchedYaml: yaml,
+        specFile,
+        candidateDir: join(cwd, ".crewhaus", "optimize", "001"),
+        importEntry: async () => ({
+          runForEval: async () => {
+            roots = runtimeStateRoots(undefined, undefined, cwd, {});
+            return "ran";
+          },
+        }),
+      });
+      await runEval({
+        ir: ir as unknown as Parameters<typeof runEval>[0]["ir"],
+        dataset: {
+          name: "d",
+          samples: (async function* () {
+            yield { id: "s1", input: "go" };
+          })(),
+        },
+        compiledGraders: compiled,
+        opts: {
+          outDir: join(cwd, ".crewhaus", "evals", "run"),
+          cwd,
+          specDir: cwd,
+          specFile,
+          retryErrors: false,
+          invoker: invoker as never,
+        },
+      });
+      return ["dist", "build", "node_modules"].filter((tree) => roots.includes(tree));
+    };
+    for (const yaml of [WORKFLOW_YAML, CREW_YAML]) {
+      for (const name of ["crewhaus.yaml", "agent.yaml"]) {
+        expect([name, await held(name, yaml)]).toEqual([name, ["dist", "build", "node_modules"]]);
+      }
+    }
+  }, 20_000); // Four compiles and evals.
 
   test("the stage digest MOVES when a stage's instructions change", async () => {
     const dir = newTmp();

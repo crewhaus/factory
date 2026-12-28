@@ -4,7 +4,15 @@
  * and a rename, or an in-place append that never follows a link; directories are made
  * one component at a time and refuse a link. Directories are 0700 and files 0600.
  */
-import { closeSync, lstatSync, readSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import {
+  type Stats,
+  closeSync,
+  lstatSync,
+  readSync,
+  readdirSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { withFileLock } from "@crewhaus/infra-utils";
 import {
@@ -150,11 +158,35 @@ export function writeText(root: string, rel: string, text: string, overwrite = t
   if (!written.ok) throw failed(written);
 }
 
-/** Append one line in place, never through a link or into a file with another name. */
+/** What ends a line that was never finished: with it, the line is no JSON, whatever it held. */
+const UNFINISHED = "#\n";
+
+/** Whether a contained file ends in the middle of a line. An absent or empty one does not. */
+function endsMidLine(root: string, rel: string): boolean {
+  const opened = openForReadFd(root, rel, { maxBytes: "in-parts", followLeafSymlink: false });
+  if (!opened.ok) {
+    if (opened.code === "not-found") return false;
+    throw failed(opened);
+  }
+  try {
+    const { size } = opened.stats;
+    if (size === 0) return false;
+    const last = new Uint8Array(1);
+    return readSync(opened.fd, last, 0, 1, size - 1) !== 1 || last[0] !== 0x0a;
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
+/**
+ * Append one line in place, never through a link or into a file with another name. A line
+ * an earlier append left unfinished stays one no reader uses, and this one stands by itself.
+ */
 export function appendLine(root: string, rel: string, line: string): number {
   const parent = parentOf(rel);
   if (parent !== undefined) ensureDir(root, parent);
-  const appended = appendContained(root, rel, `${line}\n`, {
+  const before = endsMidLine(root, rel) ? UNFINISHED : "";
+  const appended = appendContained(root, rel, `${before}${line}\n`, {
     create: true,
     mode: FILE_MODE,
     hardLinks: "refuse",
@@ -163,21 +195,47 @@ export function appendLine(root: string, rel: string, line: string): number {
   return appended.size;
 }
 
+const errnoOf = (err: unknown): string => {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "unknown error";
+};
+
+/**
+ * What is at `rel`, no link followed, or `undefined` when nothing is there. Only the system
+ * saying so means nothing is there: any other failure throws, so what could not be looked
+ * at is never taken for absent, by a read or by a delete.
+ */
+function entryAt(root: string, rel: string): Stats | undefined {
+  try {
+    return lstatSync(join(root, rel));
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw new VaultError("unreadable", `${rel} can't be looked at (${code})`);
+  }
+}
+
+/** Run one delete of `rel`. Already gone is done; any other failure is the vault's own error. */
+function deleting(rel: string, run: () => void): void {
+  try {
+    run();
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code !== "ENOENT") throw new VaultError("unreadable", `${rel} can't be deleted (${code})`);
+  }
+}
+
 /**
  * Whether every component of `rel` below the root is a real directory: absent answers
- * `false`, a link or a file on the way throws. Deletes and directory listings go through
- * it, so neither ever acts through a link.
+ * `false`, a link or a file on the way throws, and so does one that can't be looked at.
+ * Deletes and directory listings go through it, so neither ever acts through a link.
  */
 export function realDir(root: string, rel: string): boolean {
-  let at = root;
+  let at = "";
   for (const part of rel.split("/").filter((p) => p !== "")) {
-    at = join(at, part);
-    let entry: ReturnType<typeof lstatSync>;
-    try {
-      entry = lstatSync(at);
-    } catch {
-      return false;
-    }
+    at = at === "" ? part : `${at}/${part}`;
+    const entry = entryAt(root, at);
+    if (entry === undefined) return false;
     if (entry.isSymbolicLink() || !entry.isDirectory()) {
       throw new VaultError("unsafe-path", `${rel} is not a plain directory inside the vault`);
     }
@@ -188,55 +246,69 @@ export function realDir(root: string, rel: string): boolean {
 /** The names in a contained directory that match `pattern`, sorted. Absent is empty. */
 export function listNames(root: string, rel: string, pattern: RegExp): string[] {
   if (!realDir(root, rel)) return [];
-  return readdirSync(join(root, rel))
-    .filter((name) => pattern.test(name))
-    .sort();
+  let names: string[];
+  try {
+    names = readdirSync(join(root, rel));
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code === "ENOENT") return [];
+    throw new VaultError("unreadable", `${rel} can't be listed (${code})`);
+  }
+  return names.filter((name) => pattern.test(name)).sort();
 }
 
 /** The size of a contained file, or `undefined` when it is absent. A link throws. */
 export function sizeOf(root: string, rel: string): number | undefined {
   const parent = parentOf(rel);
   if (parent !== undefined && !realDir(root, parent)) return undefined;
-  try {
-    const entry = lstatSync(join(root, rel));
-    if (!entry.isFile()) throw new VaultError("unsafe-path", `${rel} is not a plain file`);
-    return entry.size;
-  } catch (err) {
-    if (err instanceof VaultError) throw err;
-    return undefined;
-  }
+  const entry = entryAt(root, rel);
+  if (entry === undefined) return undefined;
+  if (!entry.isFile()) throw new VaultError("unsafe-path", `${rel} is not a plain file`);
+  return entry.size;
 }
 
-/** Delete a contained file; absent is done. Never through a link on the way. */
+/**
+ * Delete a contained file, and every copy of it that {@link writeText} began beside it and
+ * never put in place; absent is done. Never through a link on the way. It returns only
+ * when nothing of the file is left: one that can't be looked at or deleted throws.
+ */
 export function removeFile(root: string, rel: string): void {
-  const parent = parentOf(rel);
-  if (parent !== undefined && !realDir(root, parent)) return;
-  let entry: ReturnType<typeof lstatSync>;
-  try {
-    entry = lstatSync(join(root, rel));
-  } catch {
-    return;
-  }
-  if (entry.isDirectory()) throw new VaultError("unsafe-path", `${rel} is a directory`);
-  unlinkSync(join(root, rel));
+  const parent = parentOf(rel) ?? "";
+  if (!realDir(root, parent)) return;
+  const entry = entryAt(root, rel);
+  if (entry?.isDirectory()) throw new VaultError("unsafe-path", `${rel} is a directory`);
+  if (entry !== undefined) deleting(rel, () => unlinkSync(join(root, rel)));
+  removeUnplaced(root, rel);
 }
 
-/** Delete a contained directory and everything in it; absent is done. A link is removed, never followed. */
+/** Delete every copy of `rel` that {@link writeText} began beside it and never put in place. */
+export function removeUnplaced(root: string, rel: string): void {
+  const parent = parentOf(rel) ?? "";
+  const at = parent === "" ? "" : `${parent}/`;
+  const unplaced = `.${rel.slice(at.length)}.`;
+  for (const name of listNames(root, parent, /\.tmp$/)) {
+    if (name.startsWith(unplaced)) removeTree(root, `${at}${name}`);
+  }
+}
+
+/**
+ * Delete a contained directory and everything in it; absent is done. A link is removed,
+ * never followed. Like {@link removeFile}, it returns only when nothing is left.
+ */
 export function removeTree(root: string, rel: string): void {
   const parent = parentOf(rel);
   if (parent !== undefined && !realDir(root, parent)) return;
+  const entry = entryAt(root, rel);
+  if (entry === undefined) return;
   const path = join(root, rel);
-  let entry: ReturnType<typeof lstatSync>;
-  try {
-    entry = lstatSync(path);
-  } catch {
-    return;
-  }
   if (entry.isSymbolicLink() || !entry.isDirectory()) {
-    unlinkSync(path);
+    deleting(rel, () => unlinkSync(path));
     return;
   }
-  rmSync(path, { recursive: true, force: true });
+  deleting(rel, () => rmSync(path, { recursive: true, force: true }));
+  if (entryAt(root, rel) !== undefined) {
+    throw new VaultError("unreadable", `${rel} can't be deleted`);
+  }
 }
 
 /**

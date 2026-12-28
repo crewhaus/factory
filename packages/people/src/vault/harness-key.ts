@@ -77,10 +77,11 @@ export function environmentHarnessKey(spaceKey: Uint8Array, hrn: string): Promis
   return deriveBytes(spaceKey, `${DOMAIN}/harness-key|${hrn}`);
 }
 
+/** Its entry in the credential store, named after the root as the disk spells it. */
 async function keychainName(root: string, hrn: string): Promise<string> {
   let real = root;
   try {
-    real = realpathSync(root);
+    real = realpathSync.native(root);
   } catch {
     // Not created yet: its resolved name stands in.
   }

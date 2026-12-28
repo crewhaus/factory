@@ -3,8 +3,11 @@
  * `@crewhaus/gateway-protocol` over JSON-over-HTTP.
  *
  * Auth: HS256 JWT bearer tokens. Token claims must include
- * `tenant_id`, an `iat` not in the future, and an `exp` in the future.
- * A reserved tenant id (`RESERVED_TENANT_IDS`) is refused, in any letter case.
+ * `tenant_id`, an `iat` not in the future, and an `exp` in the future; a
+ * `sub`, when present, is a non-empty string.
+ * A reserved tenant id (`RESERVED_TENANT_IDS`) is refused, in any letter case,
+ * and a token spells a tenant's id as that tenant's is spelled
+ * (`./tenant-names`).
  * The signing secret is verified against `opts.jwtSecret`. Tokens are
  * NEVER minted by the daemon — they're issued by an external IDP and
  * the daemon only verifies. (For the smoke test we mint with the same
@@ -65,14 +68,15 @@ import {
   readRequestBodyCapped,
 } from "@crewhaus/gateway-protocol/body-limit";
 import { withInboundContent } from "@crewhaus/run-context";
-import { type Tenant, buildTenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
+import { type Tenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
 import {
   GatewayCodedError,
-  RESERVED_TENANT_IDS,
   clientRunIdsOf,
   isManagedRunHandler,
+  isReservedTenantName,
 } from "./coded";
 import { estimateRunUsage } from "./estimate";
+import { createTenantNames } from "./tenant-names";
 
 export {
   GatewayCodedError,
@@ -181,8 +185,12 @@ export function verifyJwt(token: string, secret: string, now: () => number = Dat
     throw new GatewayServerError("JWT missing tenant_id claim");
   }
   validateTenantId(claims.tenant_id);
-  if (RESERVED_TENANT_IDS.has(claims.tenant_id.toLowerCase()))
+  if (isReservedTenantName(claims.tenant_id))
     throw new GatewayServerError("JWT tenant_id is reserved");
+  // Whoever reads `sub` (the handler, the audit rows, a run's subject) reads a name.
+  const sub: unknown = claims.sub;
+  if (sub !== undefined && (typeof sub !== "string" || sub === ""))
+    throw new GatewayServerError("JWT malformed sub claim");
   const nowMs = now();
   // `exp` is mandatory — an absent (or non-numeric) `exp` must not mean
   // "never expires" (CWE-613).
@@ -778,12 +786,17 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
     };
   }
 
-  function tenantFor(claims: JwtClaims): Tenant {
-    const override = opts.tenantOverrides?.[claims.tenant_id];
-    if (override !== undefined) return override;
-    return buildTenant(claims.tenant_id, {
-      ...(opts.tenantsRoot !== undefined ? { tenantsRoot: opts.tenantsRoot } : {}),
-    });
+  const tenantNamed = createTenantNames(opts);
+
+  /**
+   * What a bearer this gateway admits says, and the tenant it names: the claims
+   * `verifyJwt` answers, with a `tenant_id` spelled as that tenant's id is.
+   */
+  function admitted(bearer: string): { readonly claims: JwtClaims; readonly tenant: Tenant } {
+    const claims = verifyJwt(bearer, opts.jwtSecret, now);
+    const named = tenantNamed(claims.tenant_id);
+    if (!named.ok) throw new GatewayServerError(`JWT tenant_id ${named.reason}`);
+    return { claims, tenant: named.tenant };
   }
 
   async function getAuditLog(tenant: Tenant): Promise<AuditLog> {
@@ -803,7 +816,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       return errorResponse(encodeError("?", ErrorCode.Unauthorized, "missing bearer token"));
     }
     try {
-      verifyJwt(bearer, opts.jwtSecret, now);
+      admitted(bearer);
       return undefined;
     } catch (err) {
       return errorResponse(errorEnvelopeFor(err, "?"));
@@ -816,8 +829,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       if (typeof bearer !== "string" || bearer === "") {
         return encodeError("?", ErrorCode.Unauthorized, "missing bearer token");
       }
-      const claims = verifyJwt(bearer, opts.jwtSecret, now);
-      const tenant = tenantFor(claims);
+      const { claims, tenant } = admitted(bearer);
       const decoded = decodeRequest(envelope, { clientRunIds: clientRunIdsOf(opts.handler) });
       id = decoded.id;
       // New work enters only while the operator record admits it: refused here,
@@ -947,7 +959,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
 
   /**
    * Open a `runs.subscribe` SSE stream. Runs the SAME admission as
-   * `handleEnvelope` (bearer → `verifyJwt` → `tenantFor` → `decodeRequest`) but
+   * `handleEnvelope` (bearer → `admitted` → `decodeRequest`) but
    * DEVIATES after admission: no budget reservation (a long-lived read-only
    * stream carries no token cost and must not pin a reservation for its whole
    * lifetime) and no intake-gate shedding (observability must stay reachable
@@ -965,8 +977,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       if (typeof bearer !== "string" || bearer === "") {
         return errorResponse(encodeError("?", ErrorCode.Unauthorized, "missing bearer token"));
       }
-      const claims = verifyJwt(bearer, opts.jwtSecret, now);
-      const tenant = tenantFor(claims);
+      const { claims, tenant } = admitted(bearer);
       const decoded = decodeRequest(envelope, { clientRunIds: clientRunIdsOf(opts.handler) });
       id = decoded.id;
       if (decoded.method !== "runs.subscribe") {
