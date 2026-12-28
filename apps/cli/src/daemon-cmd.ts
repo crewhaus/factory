@@ -119,12 +119,15 @@ import {
   runPreflightGate,
   systemClock,
 } from "@crewhaus/harness-supervisor";
+import { AGENT_TOOL_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { runDetail, runLogFile } from "@crewhaus/harness-supervisor/run-detail";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { cliAgreementPort } from "./agreement-port";
 import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
+import { type FirstLeaseOptions, mintFirstLeases } from "./first-lease";
 import { residentState } from "./hangar-service";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
 import { exitLines, jsonOut, printable } from "./printable";
@@ -158,6 +161,10 @@ export type DaemonCommandOptions = {
   readonly fetch?: typeof fetch;
   /** The local user this head acts as; injected in tests. Defaults to this process's. */
   readonly identity?: LocalIdentity;
+  /** This computer's keychain, for the GitHub access a start mints; absent, Home's files. */
+  readonly keychain?: KeychainPort;
+  /** How GitHub is reached for it, and when a start stops waiting; injected in tests. */
+  readonly github?: Pick<FirstLeaseOptions, "ports" | "deadline">;
 };
 
 const DAEMON_USAGE_LINES: readonly string[] = [
@@ -705,12 +712,12 @@ export function harnessIdOf(dir: string, opts: DaemonCommandOptions): string | u
  * directory), from its registry row alone: nothing in the folder is asked, so it answers the
  * same when the spec, or the folder itself, is gone. `undefined` when no row matches.
  *
- * First consumer: `crewhaus repo bind|unbind`.
+ * First consumers: `crewhaus repo bind|unbind`, and the GitHub access a start mints.
  */
 export function listedHarness(
   ref: string | undefined,
   opts: DaemonCommandOptions,
-): { readonly id: string; readonly dir: string } | undefined {
+): Pick<HangarHarnessEntry, "id" | "dir" | "archived"> | undefined {
   const rows = openRegistrySafe(opts)?.list() ?? [];
   if (ref?.startsWith("hrn_")) return rows.find((e) => e.id === ref);
   const dir = resolve(opts.cwd ?? process.cwd(), ref ?? "");
@@ -794,6 +801,28 @@ async function receipted(
 // start / restart
 // ---------------------------------------------------------------------------
 
+/**
+ * What a start says of the GitHub access it minted first: nothing when there was none to
+ * mint, or it was minted. Only for the harness Home lists at this folder, and never for an
+ * agent's tool, since refreshing access is a person's command.
+ */
+async function firstLeaseLines(
+  harness: ResolvedHarness,
+  opts: DaemonCommandOptions,
+): Promise<readonly string[]> {
+  const env = opts.env ?? process.env;
+  const agentTool = env[AGENT_TOOL_ENV];
+  if (agentTool !== undefined && agentTool !== "") return [];
+  const row = listedHarness(harness.dir, opts);
+  if (row === undefined || row.archived !== undefined) return [];
+  return mintFirstLeases({
+    hangarRoot: resolveHangarRoot(env),
+    harness: { id: row.id, dir: harness.dir },
+    keychain: opts.keychain,
+    ...opts.github,
+  });
+}
+
 /** A restart refused before it stopped anything: the daemon keeps running. */
 function keptLine(name: string, reason: string): string {
   return `${name}: not restarted, it keeps running — ${reason}`;
@@ -863,6 +892,7 @@ async function daemonStart(
         // a supervisor with no pid stops nothing, leaves the runfile in place,
         // and then refuses its own start with "already running".
         if (restart) await supervisor.adopt();
+        const access = await firstLeaseLines(harness, opts);
         const result = restart ? await supervisor.restart() : await supervisor.start();
         const settle = settleStart(result);
         if (result.ok) {
@@ -878,6 +908,7 @@ async function daemonStart(
                 // "nothing recompiled and nobody said so" is the failure this
                 // whole path exists to end.
                 ...(result.prepared ?? []).map((note) => `  ${note}`),
+                ...access,
                 `  class ${runClassFor(harness.target)} · state ${plan.state}`,
                 `  logs: crewhaus daemon logs ${harness.dir} --run ${result.runId}`,
               ],

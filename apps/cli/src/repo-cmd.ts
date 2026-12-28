@@ -38,7 +38,7 @@ import {
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
-import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
@@ -50,6 +50,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { githubAccess } from "./github-access";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -485,18 +486,6 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   return {
     lines: [done[verb], ...open, `  receipt ${receipt.id}`],
     exitCode: 0,
-  };
-}
-
-/** Home's secret store and GitHub, for a command that ends a token Home issued. */
-export function githubAccess(
-  hangarRoot: string,
-  keychain?: KeychainPort,
-  ports: GithubAccessPorts["ports"] = {},
-): GithubAccessPorts {
-  return {
-    secrets: () => createHomeSecrets(hangarRoot, keychain !== undefined ? { keychain } : {}),
-    ports,
   };
 }
 

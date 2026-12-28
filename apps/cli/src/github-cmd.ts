@@ -1,12 +1,13 @@
 /**
  * `crewhaus github` — Home's own GitHub App (#522): see it, keep it in step with GitHub,
  * mint a harness's one-hour repository tokens, and disconnect it. Creating the app and
- * picking its repositories need a browser sign-in on Home's GitHub page, which this
- * version of Home does not have: `connect` and `install` say so and exit `unsupported`. The
- * verbs run through the same control service Home uses, so they work with Home stopped, and
- * they are a person's: an agent's tool cannot run the writes.
+ * picking its repositories need a browser sign-in to GitHub, which starts on Home's GitHub
+ * page: `connect` and `install` print that page's address, and need Home to be running. The
+ * other verbs run through the same control service Home uses, so they work with Home
+ * stopped, and they are a person's: an agent's tool cannot run the writes.
  */
 import { existsSync } from "node:fs";
+import { readOwnerSettings } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
 import {
   type ControlService,
@@ -27,7 +28,14 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { needsGithubPage } from "./github-page";
+import {
+  type GithubPageAsk,
+  HOME_NOT_RUNNING,
+  githubPageAsk,
+  githubPageLines,
+  githubPageUrl,
+} from "./github-page";
+import type { HangarLock } from "./hangar-cmd";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -57,21 +65,23 @@ export type GithubCmdDeps = {
   readonly keychain?: KeychainPort;
   /** How GitHub is reached; injected in tests, which point it at a fake. */
   readonly github?: GithubCommandHome["ports"];
+  /** The lock of the Home running here, when one is (`runningLock`); injected in tests. */
+  readonly lock?: (hangarRoot: string) => Pick<HangarLock, "url" | "port"> | undefined;
 };
 
 export type GithubOutput = { readonly lines: readonly string[]; readonly exitCode: number };
 
 const USAGE = [
   "usage: crewhaus github status [--json]",
-  "       crewhaus github connect",
-  "       crewhaus github install",
+  "       crewhaus github connect [--json]",
+  "       crewhaus github install [<con>] [--json]",
   "       crewhaus github sync <con>",
   "       crewhaus github refresh [--harness <h>]",
   "       crewhaus github disconnect <con> --confirm <app name>",
   "  Home's own GitHub App. Creating it and picking its repositories need a browser",
-  "  sign-in on Home's GitHub page, which this version of Home does not have, so connect",
-  "  and install say so and exit non-zero. <h> is a harness id or its directory; without",
-  "  it, the current directory.",
+  "  sign-in to GitHub, so connect and install print the address of Home's GitHub page,",
+  "  where both start. <h> is a harness id or its directory; without it, the current",
+  "  directory.",
 ];
 
 const WRITES: ReadonlySet<Sub> = new Set(["sync", "refresh", "disconnect"]);
@@ -115,7 +125,8 @@ function statusLines(hangarRoot: string, json: boolean): GithubOutput {
   if (rows.length === 0) {
     return {
       lines: [
-        "GitHub is not connected. Connecting it needs Home's GitHub page, which this version of Home does not have.",
+        "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
+        "  try: crewhaus github connect",
       ],
       exitCode: 0,
     };
@@ -127,6 +138,40 @@ function statusLines(hangarRoot: string, json: boolean): GithubOutput {
     ]),
     exitCode: 0,
   };
+}
+
+/**
+ * The address of Home's GitHub page, for a browser on this computer: the owner's own address
+ * for Home when they set one, else loopback at the port Home runs on. It holds no key and no
+ * sign-in link.
+ */
+async function pageLines(
+  label: string,
+  ask: GithubPageAsk,
+  hangarRoot: string,
+  deps: GithubCmdDeps,
+  json: boolean,
+): Promise<GithubOutput> {
+  if ("problem" in ask) return { lines: [ask.problem], exitCode: exitFor("invalid") };
+  if (ask.app !== undefined) {
+    const byId = connectionsById(hangarRoot);
+    if (typeof byId === "string") {
+      return { lines: [`${label}: ${byId}`], exitCode: exitFor("unavailable") };
+    }
+    const app = byId.get(ask.app);
+    if (app?.kind !== "github-app" || app.state === "removed") {
+      return { lines: [`${label}: No GitHub App has that id.`], exitCode: exitFor("not_found") };
+    }
+  }
+  const { loopbackBase, runningLock } = await import("./hangar-cmd");
+  const lock = (deps.lock ?? runningLock)(hangarRoot);
+  if (lock === undefined) {
+    return { lines: [`${label}: ${HOME_NOT_RUNNING}`], exitCode: exitFor("unavailable") };
+  }
+  const read = readOwnerSettings(hangarRoot);
+  const own = read.ok ? read.settings.baseUrl : undefined;
+  const url = githubPageUrl(own ?? loopbackBase(lock.url, lock.port), ask.app);
+  return { lines: json ? [jsonOut({ url })] : githubPageLines(url, "here"), exitCode: 0 };
 }
 
 async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promise<GithubOutput> {
@@ -153,10 +198,8 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
   const json = args.booleans.has("json");
   const hangarRoot = resolveHangarRoot(env);
   if (verb === "status") return statusLines(hangarRoot, json);
-  const needsPage = needsGithubPage(["github", verb]);
-  if (needsPage !== undefined) {
-    return { lines: [needsPage], exitCode: EXIT_FOR_ERROR.unsupported };
-  }
+  const ask = githubPageAsk(["github", verb, ...args.positional]);
+  if (ask !== undefined) return pageLines(label, ask, hangarRoot, deps, json);
   const opts: DaemonCommandOptions = {
     ...(deps.env !== undefined ? { env: deps.env } : {}),
     ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),

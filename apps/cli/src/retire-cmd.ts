@@ -55,8 +55,8 @@ import {
   resolveHarness,
   supervisorFor,
 } from "./daemon-cmd";
+import { githubAccess } from "./github-access";
 import { recordRetainedCopy } from "./people-retained";
-import { githubAccess } from "./repo-cmd";
 import {
   peopleArtifactsIn,
   peopleArtifactsOf,
