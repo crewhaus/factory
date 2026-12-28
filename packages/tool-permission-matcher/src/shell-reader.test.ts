@@ -436,6 +436,32 @@ const TABLE: Readonly<Record<string, ReadonlyArray<Row>>> = {
     ['env -i -- PATH="$PATH" LOG="$LOG" N="$N" zzrun a', "35da"],
     ["env -S '\"zz\"run a # b'", "35d"],
     ["env -S 'A=1\\_zzrun\\_a'", "35d"],
+    // A blank its text spells is part of the word it stands in.
+    ["env -S '-u X\\tb zzrun a'", "35d"],
+    ["env -S '-u X\\nb zzrun a'", "35d"],
+    ["env -S 'zzrun a\\tb'", { "zzrun a\tb": "35d" }],
+    ["env -S '\"A B\"=1 zzrun a'", "35d"],
+    // Each word after the text is one, whatever it holds.
+    ["env -S 'bash -c' 'zzrun a'", "35d"],
+    ["env -S 'bash -c' 'A=1 zzrun $1' b a", { "zzrun a": "35d" }],
+    ['env -S \'env -i PATH="${PATH}" LOG="${LOG}" N="${N}" bash -c\' \'zzrun a\'', "35d"],
+    ["env -S '-u X' 'A=b c' zzrun a", "35d"],
+    ["env -S '-u X' 'A=b;c' zzrun a", "35d"],
+    ["env -S '-u X' \"A='\" zzrun a", "35d"],
+    ["env -S '-u X' 'A=#' zzrun a", "35d"],
+    ["env -S '-u X' zzrun 'a b'", { "zzrun a b": "35d" }],
+    ["env -S -u 'X b' zzrun a", "35d"],
+    ["env -S -u '{b,c}' zzrun a", "35d"],
+    ["env -S A=1 'B=b c' zzrun a", "35d"],
+    ["env -S '' 'A=b c' zzrun a", "35d"],
+    ["b='c d'; env -S -u '$b' zzrun a", "35d"],
+    ["env -S 'zzrun \"a\\_b\"'", { "zzrun a b": "35d" }],
+    // It ends a word at the blanks of ASCII only,
+    ["env -S '-u X\u00a0y zzrun a'", "35d"],
+    // and behind a setting a word with a `=` is one more, whatever it starts with.
+    ["env A=1 -x=u zzrun a", "35da"],
+    ["env -S 'A=1 -x=u zzrun a'", "35d"],
+    ["env A=1 --= -o=C zzrun a", "35da"],
   ],
   "more nesting or wrappers than are read": [
     [
@@ -847,6 +873,72 @@ describe("a deny fires on what any of the shells runs", () => {
       "IFS=$(printf '\\x2c'); c='-u,A,b'; env $c",
       // Nor one whose escapes are no escapes to the shell, or are signs of their own,
       "IFS=$(printf \\n); c='-u,A,b'; env $c",
+      // Versions of `env` differ on a second `-S`, wherever it stands before the program,
+      "env -S b -S c",
+      "env -S b --split-string=c",
+      "env -S b -vS c",
+      "env -S b A=1 -S c",
+      "env -S b -u X -Sc",
+      "env -S b --unset X -Sc",
+      "env -Sb -Sc",
+      "env '-S-S b' c",
+      "env -S '-u X' -S b c",
+      "env -S '-u' X -S b c",
+      // as the value of another option,
+      "env -u '-Sb c' d",
+      "env -C '-S/ b' c",
+      "env -u -Sx -S 'b c' d",
+      "env -a '-Sb c' d",
+      // and on one spelled another way, or behind an option cut short.
+      "env -iS b c",
+      "env -iSb c",
+      "env --split b c",
+      "env --split=b c",
+      "env --unse A -S b c",
+      // Some read no option behind a setting, or behind a `-`.
+      "env A=1 '-SB=1 b' c",
+      "env A=1 --split-string=b c",
+      "env - --split-string=b c",
+      "sudo env -iS b c",
+      // Some go on after a comment, at the next line.
+      "env -S '#b\nc d' e",
+      // and some join two lines a backslash stands between.
+      "env -S '-u X \\\nb c'",
+      "env -S '-i b\\\nc d'",
+      // One with no long options reads those that start with `--` letter by letter,
+      "env --P /x b",
+      "env --C / b",
+      "env --iu X b",
+      `env --S"'b' c"`,
+      // and a variable the text names may be the program, no word at all, or an option's value.
+      "env -S 'A=1 ${X} b c'",
+      "env -S 'A=1 ${X}b c'",
+      "env -S '-u ${X} b c'",
+      "env -S '-u${X} b c d'",
+      "env -S '-${X} b c'",
+      "env -S '${X}=1 b c'",
+      // What only a run could tell stays so: as a program behind the text,
+      "alias q='env -S nice'\nq ./b* c",
+      "env -S '-u X' 'A=b #' $(a) b",
+      "x=$(a); env -S '-u X' 'A=b #' $x b",
+      "env -S '-u X' 'A=b #' ./b* c",
+      "env -S sudo -p 'a #' $(b) c",
+      "env -S '-u X' \"A='\" $(a) \"B='\" c",
+      "env -S sudo -p '#' <(a) c",
+      // and as the text.
+      "alias q='env -S'\nq \"$(a) b\"",
+      "alias q='env -S'\nx=$(a); q \"$x b\"",
+      "alias q='env -S'\nq \"b$(a) c\"",
+      "alias q='env -S'\nq \"A=$(a) b\"",
+      "alias q='env -S'\nq \"nice $(a) b\"",
+      'HOME=$(a); env -S ~/"b c"',
+      "env -S <(a)",
+      "env -S >(a)",
+      'env -S "A=`a` b"',
+      // An xargs may put any part of one in.
+      "echo b | xargs -I% env -S '% c' d",
+      "echo b | xargs -I% env -S '-u X' % d",
+      "echo b | xargs env -S 'sh -c'",
       "IFS=$(printf '\\n'),; c='-u,A,b'; env $c",
       `IFS=$(echo "\\n"); c='-u\\A\\b'; env $c`,
       `IFS=$(echo -E "\\n"); c='-u\\A\\b'; env $c`,
@@ -875,6 +967,10 @@ describe("a deny fires on what any of the shells runs", () => {
     // And a named one on the text last written for a variable, however it is quoted.
     for (const [rule, line] of [
       ["rm b", "v=rm; \\$v b"],
+      // Behind the text of an `env -S`, on a word only a run could tell as it stands.
+      ["rm -rf /*", "env -S 'rm\\_-rf' /*"],
+      ["rm -rf /etc/**", "env -S 'rm\\_-rf' /etc/$(echo x)"],
+      ["rm **$x", "alias q='env -S rm'\nq \"a b\" $x"],
       ["rm **", 'v=rm; sh <<<"\\$v b" <f'],
       ["zzrun **", "{zzrun,}"],
       ["a b", "sudo -R xargs -t {a,b}"],
@@ -1290,6 +1386,43 @@ describe("an allow covers a line only as every shell reads it", () => {
       'echo "a; $(b) c $(d=(1 2); echo "${d[1]}")"; npm test',
       'IFS=,; read -r a b < list; ~/bin/tool "$a"',
       "env -u CI NODE_ENV=test npm test",
+      // An `env` line that every version of it reads the same.
+      "env A=1 make",
+      "env -uSSH_AUTH_SOCK ssh h",
+      "env -i sort -S 10M f",
+      "env FOO=1 gcc -S x.c",
+      "env -S 'gcc -O2' -DSIZE=4 x.c",
+      "env -S gcc -c x.c -S",
+      "env -S curl -sS http://x",
+      "env -S 'curl -S http://x'",
+      "env -S 'A=1 curl -S' http://x",
+      "env -S 'git log' --stat",
+      "env -S 'deno run' -A x.ts",
+      "env -S 'npm test' -- -S",
+      "env -S b d -iS c",
+      "env -S b --split c",
+      "env -S 'A=1 node' 'my file.js'",
+      "env -S A=1 node 'my file.js'",
+      "env -S '-i node' x.js",
+      "env -S '-i' node x.js",
+      "env -S A=1 -uSSH_AUTH_SOCK ssh h",
+      "env -S 'npm test # all'",
+      "env -S '-u X' 'A=b c' make",
+      "env -S 'node -e' 'let a = 1; f(a)'",
+      "env -S '-i PATH=/bin node' 'my file.js'",
+      "env -S 'PATH=${HOME}/bin node' x.js",
+      "env -S '--unset=${X} make'",
+      "env -S 'npm test ${FLAGS}'",
+      `env -S "npm test --prefix $(pwd)"`,
+      `env -S "docker run -v $(pwd):/w img"`,
+      "env -S 'npm run' 'build x' $ARGS",
+      "env -S 'npm test' -- \"$(cat f)\"",
+      "env -S 'npm test' 'a b' *.ts",
+      "env --unset FOO make",
+      "env --unset FOO --unset BAR npm test",
+      "env --unset=FOO make",
+      "env --unset=FOO ./run.sh",
+      "env --ignore-environment ls",
       "ls | xargs -n 1 -P 4 npm test --",
       // An IFS splits what a variable holds, and not a line it hands over whole.
       "IFS=$'\\n'; c='ls -l'; eval \"$c\"",
@@ -1395,6 +1528,69 @@ describe("the options a shell is started with", () => {
     }
   });
 
+  test("where the program can't be told, the argv is one of the lines it runs", () => {
+    for (const [argv, line] of [
+      [["env", "-S", "a", "-S", "b c"], "env -S a -S b\\ c"],
+      [["env", "-iS", "a;", "", "b"], "env -iS a\\; '' b"],
+      [["env", "-u", "-Sa b", "c\nd"], "env -u -Sa\\ b c'\n'd"],
+      [["bash", "+c", "a"], "bash +c a"],
+      [["xargs", "sh"], "xargs sh"],
+    ] as const) {
+      expect(linesRunBy(argv)).toContain(line);
+      expect(shellRestrictReading(line).unknownProgram).toBeDefined();
+    }
+    expect(linesRunBy(["env", "-S", "a", "b"])).toEqual(["a b"]);
+    expect(linesRunBy(["env", "-u", "A", "a", "-S", "b"])).toEqual([]);
+  });
+
+  test("the program behind an `env` option that takes a value, and behind a `-`", () => {
+    for (const line of [
+      "env -f a zzrun b",
+      "env --file a zzrun b",
+      "env --env0-from a zzrun b",
+      "env -- - zzrun b",
+      "env -- - A=1 zzrun b",
+      "env -i -- A=1 - zzrun b",
+      "env - -x=u zzrun b",
+    ]) {
+      expect({ line, fires: decides("zzrun b", line, "restrict") }).toEqual({ line, fires: true });
+      expect(shellRestrictReading(line).unknownProgram).toBeUndefined();
+    }
+  });
+
+  test("a plain name behind an `env --unset` is a variable, and a program", () => {
+    for (const line of [
+      "env --unset A zzrun b",
+      // To an `env` with no long options that is a `-u` and its value.
+      "env --unset zzrun b",
+      "sudo env --un zzrun b",
+      "env -S '--unset zzrun b'",
+    ]) {
+      expect({ line, fires: decides("zzrun b", line, "restrict") }).toEqual({ line, fires: true });
+      expect(shellRestrictReading(line).unknownProgram).toBeUndefined();
+    }
+    // Any other word there, and a program that runs more, can't be told.
+    for (const line of [
+      "env --unset -u A b",
+      "env --unset -i --unset b c",
+      "env --unset -i --unset b",
+      "env --unset A=1 b",
+      "env --unset $(a) b",
+      "env --unset $x b",
+      "env --unset <(a) b",
+      "env --unset nice a",
+      "env --unset bash -c 'a b'",
+      "env --unset python3 -c a",
+      "env --unset eval a",
+      "echo b | xargs -I% env --unset % a",
+      "echo b | xargs -IX env --unset X a",
+      "echo b | xargs env --unset",
+    ]) {
+      const { unknownProgram } = shellRestrictReading(line);
+      expect({ line, isTold: unknownProgram === undefined }).toEqual({ line, isTold: false });
+    }
+  });
+
   test("each reading of an option that may take a name is kept", () => {
     expect(linesRunBy(["sh", "-oc", "errexit", "a b"]).sort()).toEqual(["a b", "errexit"]);
   });
@@ -1423,6 +1619,12 @@ describe("the options a shell is started with", () => {
       { chdirs: [{ from: 2, dir: "d" }] },
       { chdirs: [] },
     ]);
+    // Behind a setting `env` takes no more options; `sudo` does.
+    expect(both("sudo", "A=1", "--chd=d", "./x")).toMatchObject([
+      { chdirs: [{ from: 3, dir: "d" }] },
+      { chdirs: [] },
+    ]);
+    expect(both("env", "A=1", "--chd=d", "./x")).toMatchObject([{ chdirs: [] }, { chdirs: [] }]);
     expect(both("bash", "-init-file", "f", "./x.sh")).toMatchObject([
       { operands: [3], kernelScript: 3 },
       { operands: [2, 3] },

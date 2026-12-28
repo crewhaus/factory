@@ -269,15 +269,15 @@ type AnyWrapper = Wrapper & {
   /** Short options whose value, if any, is the rest of their own word (`xargs -i{}`). */
   readonly shortGlued?: string;
 };
-/** The wrapper `name` with one more option that takes a value, short and long. */
-function withOption(name: string, short: string, long: string): [string, AnyWrapper] {
+/** The wrapper `name` with more options that take a value, short and long. */
+function withOption(name: string, short: string, ...long: string[]): [string, AnyWrapper] {
   const { shortWithValue, longWithValue = [], ...wrapper } = asWritten.WRAPPERS.get(name) ?? {};
-  const all = [...longWithValue, long];
+  const all = [...longWithValue, ...long];
   return [name, { ...wrapper, shortWithValue: `${shortWithValue}${short}`, longWithValue: all }];
 }
 const WRAPPERS: ReadonlyMap<string, AnyWrapper> = new Map<string, AnyWrapper>([
   ...asWritten.WRAPPERS,
-  withOption("env", "a", "argv0"),
+  withOption("env", "af", "argv0", "file", "env0-from"),
   withOption("sudo", "R", "chroot"),
   [
     "xargs",
@@ -329,21 +329,25 @@ function unwrap(words: ReadonlyArray<string>, k: number): Unwrapped | undefined 
   let line: string | undefined;
   let chdir: string | undefined;
   let path: string | undefined;
+  // Behind a setting or a `-`, `env` takes no more options (`sudo` does): `-x=y` is a setting too.
+  let set = false;
   // What follows the text of an `env -S` goes on from its words.
   while (j < words.length && line === undefined) {
     const w = words[j] as string;
     if (w === "--") {
       j++;
-      // `env` still takes what it sets.
-      while (wrapper.lookupPath !== undefined && words[j]?.includes("=")) j++;
+      // `env` still takes what it sets, and a `-` for its `-i`.
+      while (wrapper.lookupPath !== undefined && /^-$|=/.test(words[j] ?? "")) j++;
       break;
     }
     if (w === "-" && wrapper.assignments === true) {
+      set = true;
       j++;
       continue;
     }
     // `env` takes any word with a `=` in it for a variable, whatever its name.
-    if (wrapper.assignments === true && !w.startsWith("-") && w.includes("=")) {
+    if (wrapper.assignments === true && (set || !w.startsWith("-")) && w.includes("=")) {
+      set = wrapper.lookupPath !== undefined;
       if (w.startsWith("PATH=")) path = w.slice("PATH=".length);
       j++;
       continue;
@@ -491,11 +495,77 @@ function xargsReplaces(options: ReadonlyArray<string>): string | undefined {
   return undefined;
 }
 
+/** An option that may have `env` split its value: `-S`, `-iS`, `--split-string`, also cut short. */
+const MAY_SPLIT = /^-[i0v]*S|^--s/;
+/** One that some versions of `env` split before they read any option. */
+const SPLITS_FIRST = /^(?:-v{0,2}S|--split-string)/;
+/**
+ * One that only an `env` with no long options runs, as macOS has it: it reads the letters behind
+ * the `--` one by one.
+ */
+const READ_BY_LETTER = /^--(?:[-i0v]*[CPS]|[-i0v]+u)/;
+/** An option whose value is the next word, as those versions see it. */
+const TAKES_NEXT = /^-(?!-).*[aCfu]$|^--(?:argv0|chdir|file|unset)$/;
+
+/**
+ * Whether versions of `env` may find different programs behind `own`, the
+ * words up to its program or through the text of its first `-S`, or different
+ * words behind that text. `split` is the words of the text and `rest` those after it.
+ */
+function envsDiffer(
+  own: ReadonlyArray<string>,
+  text: string | undefined,
+  split: ReadonlyArray<string>,
+  rest: ReadonlyArray<string>,
+): boolean {
+  if (own.some((w) => READ_BY_LETTER.test(w))) return true;
+  const [splits, another] = own.filter((w) => MAY_SPLIT.test(w));
+  if (splits === undefined) return false;
+  if (text === undefined || another !== undefined || !SPLITS_FIRST.test(splits)) return true;
+  // Some read no option behind a setting or a `-`.
+  if (own.slice(0, own.indexOf(splits)).some((w) => w === "-" || /^(?!-)[^=]*=/.test(w)))
+    return true;
+  // They tell an option cut short, and so its value, only later.
+  const long = WRAPPERS.get("env")?.longWithValue ?? [];
+  const cutShort = (w: string): boolean => {
+    const name = w.startsWith("--") ? w.slice(2).split("=")[0] : undefined;
+    return name !== undefined && long.some((l) => l !== name && l.startsWith(name));
+  };
+  if (own.some(cutShort)) return true;
+  // Some join two lines a backslash stands between, and some go on after a comment at the next.
+  if (text.includes("\\\n")) return true;
+  const comment = text.indexOf("#");
+  if (comment !== -1 && text.includes("\n", comment)) return true;
+  // What the text leaves for `env` to read.
+  const words = [...split, ...rest];
+  const program = (unwrap(["env", ...words], 0)?.at ?? words.length + 1) - 1;
+  if (words.slice(0, program).some((w) => MAY_SPLIT.test(w))) return true;
+  // Up to the program, a variable the text names changes nothing only behind a `=`.
+  const isToldIn = /^[^"=]+=/;
+  if (split.slice(0, program + 1).some((w) => w.includes('"${') && !isToldIn.test(w))) return true;
+  for (const [i, w] of rest.entries()) {
+    if (SPLITS_FIRST.test(w)) return true;
+    if (TAKES_NEXT.test(rest[i - 1] ?? "")) continue;
+    if (w === "--" || !/^-|=/.test(w)) break;
+  }
+  return false;
+}
+
+/** What `env -S` makes of a letter behind a backslash; any other stands for itself. */
+const ENV_ESCAPES: ReadonlyMap<string, string> = new Map([
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["v", "\v"],
+  ["_", " "],
+]);
+
 /**
  * The words `env -S` makes of its text, each written for a shell to read: its
  * quotes and escapes are its own, and `${NAME}` is a variable.
  */
-function splitForEnv(text: string): string {
+function splitForEnv(text: string): string[] {
   const words: string[] = [];
   let word: string | undefined;
   let quote = "";
@@ -510,19 +580,19 @@ function splitForEnv(text: string): string {
     if (escaped !== undefined) {
       if (quote === "'" && !"\\'".includes(escaped)) add(`\\\\${shellWord(escaped)}`);
       else if (quote !== "'" && escaped === "c") break;
-      else if (quote === "" && "_fnrtv".includes(escaped)) end();
-      else add(shellWord(escaped === "_" ? " " : escaped));
+      else if (quote === "" && escaped === "_") end();
+      else add(shellWord(ENV_ESCAPES.get(escaped) ?? escaped));
     } else if (name !== undefined && quote !== "'") add(`"\${${name}}"`);
     else if (piece === quote) quote = "";
     else if (quote === "" && (piece === "'" || piece === '"')) {
       quote = piece;
       add("");
-    } else if (quote === "" && /\s/.test(piece)) end();
+    } else if (quote === "" && /[ \t\n\v\f\r]/.test(piece)) end();
     else if (quote === "" && word === undefined && piece === "#") break;
     else add([...piece].map(shellWord).join(""));
   }
   end();
-  return words.map((w) => w || "''").join(" ");
+  return words.map((w) => w || "''");
 }
 
 /** A character as a shell line spells it. */
@@ -530,17 +600,48 @@ function shellWord(c: string): string {
   return /[\w@%+=:,./-]/.test(c) ? c : c === "\n" ? "'\n'" : `\\${c}`;
 }
 
+/** An argv as a shell line that hands on the same words. */
+function shellLineOf(words: ReadonlyArray<string>): string {
+  return words.map((w) => [...w].map(shellWord).join("") || "''").join(" ");
+}
+
+/** Whether a program may run another one its words name, or a text among them. */
+function runsMore(program: string): boolean {
+  const name = programName(program);
+  return WRAPPERS.has(name) || RUNS_LINE.has(name) || interpreterCodeOptions(name) !== undefined;
+}
+
+/**
+ * Whether the words of an `env -S` text, one only a run could tell, show a program that runs no
+ * other: up to it none holds a sign of what a shell puts in.
+ */
+function showsProgram(split: ReadonlyArray<string>): boolean {
+  const at = unwrap(["env", ...split], 0)?.at;
+  if (at === undefined || runsMore(split[at - 1] ?? "")) return false;
+  return !split.slice(0, at).some((w) => /[$`*?[<>~]/.test(w));
+}
+
+/** What stands in a line for a word only a run could tell. */
+const UNTOLD_WORD = '"$(:)"';
+
 /** The most wrappers one command is read through. */
 const MAX_WRAPPERS = 16;
 const TOO_MANY_WRAPPERS = "a program behind more wrappers than are read";
+const ENVS_DIFFER = "a program versions of `env` find in different places";
 
 /**
  * Follow the wrappers of the command whose program is `values[first]`: the
  * index each wrapped command starts at, the lines an `eval`, a `trap`, an
  * `env -S` or a shell's `-c` at the end of the chain runs, and the directory
- * each wrapper moves to and PATH it sets on the way.
+ * each wrapper moves to and PATH it sets on the way. `spelled` is one of the
+ * words as a line has it that holds the same one; `undefined` when only a run
+ * could tell it.
  */
-function followWrappers(values: ReadonlyArray<string>, first: number): Followed {
+function followWrappers(
+  values: ReadonlyArray<string>,
+  first: number,
+  spelled = (at: number): string | undefined => shellLineOf([values[at] as string]),
+): Followed {
   const out: Followed = { starts: [], lines: [], chdirs: [], paths: [] };
   // After an `xargs`, what it reads on its input goes on from the last word,
   // or stands wherever its `-I` says.
@@ -575,6 +676,21 @@ function followWrappers(values: ReadonlyArray<string>, first: number): Followed 
     }
     const jobs = name === "jobs" && values[k + 1] === "-x";
     const inner = jobs ? { at: k + 2 } : unwrap(values, k);
+    const text = inner?.line;
+    const split = name === "env" && text !== undefined ? splitForEnv(text) : [];
+    const rest = text !== undefined ? values.slice(inner?.at) : [];
+    if (name === "env") {
+      const own = values.slice(k + 1, inner?.at);
+      if (envsDiffer(own, text, split, rest)) out.unread = ENVS_DIFFER;
+      // To one with no long options `--unset` is a `-u` and its value: the next word is its program.
+      const at = k + 2 + own.findIndex((w) => /^--un[^=]*$/.test(w));
+      const next = at > k + 1 ? values[at] : undefined;
+      if (next !== undefined) {
+        out.starts.push(at);
+        const isRead = replaced !== undefined && next.includes(replaced);
+        if (!/^\w+$/.test(next) || runsMore(next) || isRead) out.unread = ENVS_DIFFER;
+      }
+    }
     if (inner === undefined || inner.at >= values.length) {
       const open = WRAPPERS.has(name) || readsScriptOnInput(values, k);
       if (more && open) out.unread = "a program `xargs` reads on its input";
@@ -583,15 +699,19 @@ function followWrappers(values: ReadonlyArray<string>, first: number): Followed 
     if (inner.chdir !== undefined) out.chdirs.push({ from: inner.at, dir: inner.chdir });
     if (inner.path !== undefined) out.paths.push({ from: inner.at, path: inner.path });
     if (inner.line !== undefined) {
-      const rest = values.slice(inner.at);
-      const split = [splitForEnv(inner.line), ...rest].join(" ");
-      if (/^\S*"\$\{/.test(split)) out.unread = "a program named by a variable `env -S` puts in";
+      // The last word it has read is the one with the text.
+      if (spelled(inner.at - 1) === undefined && !showsProgram(split)) {
+        out.unread = "a program in a text only a run tells";
+      }
       // An option, or a word with a `=`, is for `env` to read.
-      const again = /^\s*(?:-|[^\s=]*=)/.test(split);
-      out.lines.push({
-        line: again ? `env ${split}` : split,
-        written: [inner.line, ...rest].join(" "),
-      });
+      const by = /^-|=/.test([...split, ...rest][0] ?? "") ? ["env"] : [];
+      const written = [inner.line, ...rest].join(" ");
+      if (more) out.unread = "a program `xargs` reads on its input";
+      // Each word after the text stays the one it is; a deny may also be on the text of one.
+      for (const behind of [rest, rest.map((_, i) => spelled(inner.at + i) ?? UNTOLD_WORD)]) {
+        const line = [...by, ...split, ...behind].join(" ");
+        if (!out.lines.some((run) => run.line === line)) out.lines.push({ line, written });
+      }
       break;
     }
     if (name === "xargs") {
@@ -608,14 +728,14 @@ function followWrappers(values: ReadonlyArray<string>, first: number): Followed 
  * The lines an argv runs through a shell, an `eval` or an `env -S`, after
  * any wrappers — `["sh", "-c", "a && b"]` runs `a && b`. For a tool that
  * spawns an argv with no shell of its own (RunCommand): the program it
- * names may be one, and a deny or ask then reads the line it runs.
+ * names may be one, and a deny or ask then reads the line it runs. Where the
+ * program can't be told, the argv itself is one of them, written as a line.
  */
 export function linesRunBy(words: ReadonlyArray<string>): string[] {
-  const lines = followWrappers(words, 0).lines.flatMap((run) => [
-    run.written ?? run.line,
-    run.line,
-  ]);
-  return [...new Set([...lines, ...asWritten.linesRunBy(words)])];
+  const { lines, unread } = followWrappers(words, 0);
+  const found = lines.flatMap((run) => [run.written ?? run.line, run.line]);
+  if (unread !== undefined) found.push(shellLineOf(words));
+  return [...new Set([...found, ...asWritten.linesRunBy(words)])];
 }
 
 /** Shells that take a long option after one dash too, and the ones no script depends on. */
@@ -1936,6 +2056,10 @@ function operandAt(words: ReadonlyArray<string>, k: number, oneDash: boolean): n
   return script ?? words.length;
 }
 
+/** A field as a line has it that holds the same word, unless only a run could tell it. */
+const spelledField = ({ text, run, unresolved, pattern }: Field): string | undefined =>
+  run !== undefined || unresolved || pattern ? undefined : shellLineOf([text]);
+
 /** Read the fields one command's words become. */
 function readFields(
   tokens: ReadonlyArray<ReadToken>,
@@ -1960,7 +2084,7 @@ function readFields(
   for (const [i, t] of tokens.entries()) {
     if (t.redirect && t.op === "<<<") state.hereStrings.add(targets[i]?.text ?? "");
   }
-  const followed = followWrappers(values, 0);
+  const followed = followWrappers(values, 0, (at) => spelledField(fields[at] as Field));
   const starts = [0, ...followed.starts];
   if (state.commands === undefined && unspread) {
     spellTargets(tokens, targets, words, first, fields, starts, pick, place);

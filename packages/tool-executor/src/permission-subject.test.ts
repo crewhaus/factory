@@ -3607,6 +3607,39 @@ describe("a command's stdin field: the line a shell given no script runs", () =>
     expect(at("restrict", "Run(rm *)", step)).toBe(true);
   });
 
+  test("every deny and ask fires on an argv whose program can't be told", () => {
+    for (const argv of [
+      ["env", "-S", "a", "-S", "b"],
+      ["env", "-iS", "a b", "c"],
+      ["env", "-u", "-Sa b", "c"],
+      ["sudo", "env", "--split", "a", "b"],
+    ]) {
+      expect({ argv, fires: at("restrict", "Run(rm *)", { argv }) }).toEqual({ argv, fires: true });
+    }
+    for (const argv of [
+      ["env", "-S", "a b", "c"],
+      ["env", "-S", "-u X", "A=b c", "d"],
+      ["env", "-u", "X", "a", "-S", "b c"],
+      ["env", "A=b c", "d"],
+    ]) {
+      expect({ argv, fires: at("restrict", "Run(rm *)", { argv }) }).toEqual({
+        argv,
+        fires: false,
+      });
+    }
+  });
+
+  test("each word an argv gives an `env -S` stays the one it is", () => {
+    for (const argv of [
+      ["env", "-S", "sh -c", "rm x"],
+      ["env", "-S", "sudo sh -c", "rm x"],
+      ["env", "-S", "-u X", "A=b c", "rm", "x"],
+      ["env", "-S", "sudo", "-p", "#", "rm", "x"],
+    ]) {
+      expect({ argv, fires: at("restrict", "Run(rm *)", { argv }) }).toEqual({ argv, fires: true });
+    }
+  });
+
   test("control: text handed to a script or to a program that is no shell is data", () => {
     expect(at("restrict", "Run(rm *)", { argv: ["sh", "x.sh"], stdin: "rm -f x" })).toBe(false);
     expect(at("restrict", "Run(rm *)", { argv: ["sh", "-c", "cat"], stdin: "rm -f x" })).toBe(
