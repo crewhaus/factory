@@ -395,7 +395,7 @@ describe("who may act, and on what", () => {
     });
     expect(snooze.status).toBe(404);
     expect([tree(a.dir), tree(b.dir)]).toEqual(before);
-  });
+  }, 20_000); // every write, asked three ways
 
   test("an operator does not decide a maintainer's request, and is not given one", async () => {
     const h = await harness({
@@ -470,7 +470,7 @@ describe("a refused request writes nothing", () => {
       state: "open",
       evidenceRev: item["evidenceRev"],
     });
-  });
+  }, 20_000); // sixteen requests, one after another
 });
 
 describe("what a choice starts", () => {
