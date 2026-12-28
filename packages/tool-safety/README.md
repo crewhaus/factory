@@ -182,7 +182,7 @@ The result's `bytes` is a view of the buffer the file was read into, not a copy,
 
 Each tool package's `resolveSafe` asks `resolveContained` about the path the caller NAMED. The audit's defects were in everything after that: `package.json` joined onto a contained directory and read through a planted link, `baselines.json` written through a dangling one, a temp name like `<golden>.tmp-<pid>` that a link was already waiting at, and a copy that wrote through a symlinked directory under its destination. Every function here takes a root and a path relative to it (or absolute inside it). Each one resolves the path the way the kernel does, links included, and requires the place it physically lands to be inside the root's realpath.
 
-Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `reason` names the caller's path and why (`escapes-root`, `is-symlink`, `not-regular-file` with its `kind`, `exists`, `changed` …). It never names where an escaping path led or what is there, because a tool result is also a transcript, a trace and an eval report.
+Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `reason` names the caller's path, a relative one with `/` on every system (`quotePath` writes it so for a caller's own refusals), and why (`escapes-root`, `is-symlink`, `not-regular-file` with its `kind`, `exists`, `changed` …). It never names where an escaping path led or what is there, because a tool result is also a transcript, a trace and an eval report.
 
 ### Resolving: `resolveContained(root, path, { followLeaf? })`
 

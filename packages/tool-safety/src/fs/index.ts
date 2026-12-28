@@ -55,12 +55,14 @@
  *   {@link heldFileRefusal} is the refusal.
  *
  * Every refusal is a {@link SafeFsFailure} naming the caller's path and the
- * reason, never where an escaping path led or what is there.
+ * reason, never where an escaping path led or what is there. {@link quotePath}
+ * is how it writes that path, for a caller's own refusals.
  */
 export {
   type SafeFsCode,
   type SafeFsFailure,
   SafeFsError,
+  quote as quotePath,
   unresolvedReason,
 } from "./failure";
 export { type FileKind, fileKind } from "../streams/file";

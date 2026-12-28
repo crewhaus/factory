@@ -34,6 +34,7 @@ import {
   appendContained,
   appendRefusal,
   ensureDirContained,
+  quotePath,
   resolveContained,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
@@ -513,7 +514,7 @@ export function listClaims(
   if (!at.ok) return at.code === "not-found" ? { ok: true, names: [], truncated: false } : at;
   const inside = relative(claimsDir.real, at.real);
   if (inside === "" || inside.startsWith("..") || isAbsolute(inside)) {
-    return refusal("escapes-root", rel, `${JSON.stringify(rel)} is not inside the ledger's claims`);
+    return refusal("escapes-root", rel, `${quotePath(rel)} is not inside the ledger's claims`);
   }
   let entries: readonly string[];
   try {

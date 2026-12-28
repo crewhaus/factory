@@ -11,11 +11,13 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  rmdirSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { openAuditLog, verify } from "@crewhaus/audit-log";
 import {
   AREA_MODULES,
@@ -1822,7 +1824,7 @@ describe.skipIf(process.getuid?.() === 0)("what can't be written down changes no
       expect(refused).toMatchObject({ ok: false, code: "unavailable" });
       const { reason } = refused as DelegationRefusal;
       expect(reason).toContain("nothing was changed");
-      expect(reason).toContain(relative(t.r.harness, file));
+      expect(reason).toContain(`"${relative(t.r.harness, file).split(sep).join("/")}"`);
       expect(reason).not.toContain(t.r.harness);
       expect(claimed(t, proposal, 2)).toBe(false);
     }
@@ -3202,9 +3204,14 @@ describe.skipIf(process.getuid?.() === 0)("while the whole folder of records is 
 
   test("nothing is asked again while the rules' log can't be read whole", async () => {
     const { t, d } = await waiting();
+    // A directory at its name: a file's mode stops no reader on Windows.
     const [log] = filesIn(control(t, "delegation-log")) as [string];
-    chmodSync(log, 0);
-    await apply(t).finally(() => chmodSync(log, 0o600));
+    renameSync(log, `${log}.kept`);
+    mkdirSync(log);
+    await apply(t).finally(() => {
+      rmdirSync(log);
+      renameSync(`${log}.kept`, log);
+    });
     expect([decisionRow(t.r.harness, d.id)?.state, askedFor(t, d)]).toEqual(["granted", 0]);
     await apply(t);
     handedBack(t, d.id, "re-asked");
