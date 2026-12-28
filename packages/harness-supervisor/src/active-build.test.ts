@@ -289,22 +289,44 @@ describe("what the head gets ready before the spawn", () => {
     expect([asked, ops.children.length]).toEqual([0, 0]);
   });
 
+  /** What may change while it is asked, by the reason a start is then refused for. */
+  const meanwhile = [
+    ["build-not-active", (dir: string) => put(dir, "dist/daemon.ts", "// swapped\n")],
+    [
+      "disabled",
+      (dir: string) =>
+        writeOperatorRecord(dir, {
+          deployment: {
+            disabled: true,
+            since: "2026-12-01T00:00:00.000Z",
+            by: "prn_a",
+            cmd: "cmd_x",
+          },
+        }),
+    ],
+  ] as const;
+
+  test("a restart refused for what changed while it was asked leaves the daemon running, and says so", async () => {
+    for (const [reason, change] of meanwhile) {
+      const dir = harness();
+      activateBuildForTest(dir, "dist/daemon.ts");
+      let restarting = false;
+      const { ops, supervisor } = supervise(dir, {
+        admit: checked(dir),
+        beforeSpawn: async () => {
+          if (restarting) await change(dir);
+        },
+      });
+      expect((await supervisor.start()).ok).toBe(true);
+      restarting = true;
+      expect(await supervisor.restart()).toMatchObject({ ok: false, reason, kept: true });
+      expect(ops.children.map((c) => ops.isAlive(c.pid))).toEqual([true]);
+      expect(supervisor.snapshot().state).toBe("running");
+    }
+  });
+
   test("a harness disabled, or a build changed, while it was asked does not start", async () => {
-    for (const [reason, change] of [
-      ["build-not-active", (dir: string) => put(dir, "dist/daemon.ts", "// swapped\n")],
-      [
-        "disabled",
-        (dir: string) =>
-          writeOperatorRecord(dir, {
-            deployment: {
-              disabled: true,
-              since: "2026-12-01T00:00:00.000Z",
-              by: "prn_a",
-              cmd: "cmd_x",
-            },
-          }),
-      ],
-    ] as const) {
+    for (const [reason, change] of meanwhile) {
       const dir = harness();
       activateBuildForTest(dir, "dist/daemon.ts");
       const { ops, supervisor } = supervise(dir, {

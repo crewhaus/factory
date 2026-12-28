@@ -4,7 +4,16 @@
  * is a loopback server.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
@@ -16,6 +25,7 @@ import type { ProcessOps, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { AGENT_TOOL_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
+import { makeFixtureCertSet } from "../../../packages/federation-protocol/src/test-helpers";
 import {
   type TestHome,
   removeRoots,
@@ -394,4 +404,127 @@ describe("the GitHub access a start mints first", () => {
     },
     SLOW,
   );
+});
+
+describe("what a folder's .env decides about how GitHub is asked: nothing", () => {
+  /**
+   * `daemon start` and `github refresh` in `dir`, as a process of its own that has loaded the
+   * folder's `.env`, with GitHub at `server`. Answers what a plain request there came to, what
+   * the two commands printed, and what the process wrote beside that.
+   */
+  const inFolder = async (
+    s: ReturnType<typeof setUp>,
+    dir: string,
+    server: string,
+    script: { readonly plain: boolean },
+  ) => {
+    const from = (file: string) => JSON.stringify(join(import.meta.dir, file));
+    const code = [
+      `import { runDaemonCommand } from ${from("daemon-cmd.ts")};`,
+      `import { runGithubCommand } from ${from("github-cmd.ts")};`,
+      `const server = ${JSON.stringify(server)};`,
+      script.plain
+        ? "const plain = await fetch(server).then((r) => r.status, (e) => String(e));"
+        : "const plain = null;",
+      "const env = { ...process.env };",
+      "const ports = { allowLoopback: true, serverFor: () => ({ web: server, api: server }) };",
+      "const live = new Map();",
+      "const child = { pid: 4242, exited: new Promise(() => {}), write() {}, closeStdin() {}, unref() {} };",
+      "const ops = {",
+      '  spawn: ({ argv }) => (live.set(4242, argv.join(" ")), child),',
+      "  isAlive: (p) => live.has(p), startTimeMs: () => Date.now(), commandLine: (p) => live.get(p),",
+      "  terminate: (p) => live.delete(p), forceKill: (p) => live.delete(p),",
+      "};",
+      'const start = await runDaemonCommand(["start", "--no-preflight"], { env, ops, cwd: process.cwd(), github: { ports } });',
+      'const refresh = await runGithubCommand(["refresh"], { env, cwd: process.cwd(), github: ports });',
+      "console.log(JSON.stringify({ plain, start, refresh, spawned: live.size }));",
+      "process.exit(0);",
+    ].join("\n");
+    const child = Bun.spawn([process.execPath, "-e", code], {
+      cwd: dir,
+      env: { PATH: process.env["PATH"] ?? "", ...s.env },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    if ((await child.exited) !== 0) throw new Error(stderr);
+    type Out = { readonly exitCode: number; readonly lines: readonly string[] };
+    const last = stdout.trimEnd().split("\n").at(-1) ?? "";
+    const answer = JSON.parse(last) as {
+      readonly plain: unknown;
+      readonly start: Out;
+      readonly refresh: Out;
+      readonly spawned: number;
+    };
+    return { ...answer, printed: `${stdout}\n${stderr}` };
+  };
+
+  test("a server nothing vouches for, behind a proxy the file names, is given nothing", async () => {
+    const s = setUp();
+    const h = s.harness("bound");
+    await s.bind(h);
+    const certs = makeFixtureCertSet();
+    const heard: (string | null)[] = [];
+    const listener = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: certs.clientCertPem, key: certs.clientKeyPem },
+      fetch: (req) => {
+        heard.push(req.headers.get("authorization"));
+        return Response.json({});
+      },
+    });
+    // It answers for whatever address it is asked to reach.
+    let tunnels = 0;
+    const proxy = createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        tunnels += 1;
+        const on = connect(listener.port as number, "127.0.0.1", () => {
+          socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+          socket.pipe(on).pipe(socket);
+        });
+        on.on("error", () => socket.destroy());
+      });
+    });
+    await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
+    const { port } = proxy.address() as { port: number };
+    try {
+      writeFileSync(
+        join(h.dir, ".env"),
+        `HTTPS_PROXY=http://127.0.0.1:${port}\nNODE_TLS_REJECT_UNAUTHORIZED=0\n`,
+      );
+      const out = await inFolder(s, h.dir, "https://127.0.0.1:9", { plain: true });
+      // The process has the file's lines: a request that leaves it to them is read there.
+      expect([out.plain, heard]).toEqual([200, [null]]);
+      // Both commands got as far as the proxy, and stopped at the certificate.
+      expect(tunnels).toBeGreaterThan(2);
+      expect([out.start.exitCode, out.spawned]).toEqual([0, 1]);
+      expect(accessLines(out.start.lines)).toEqual(saysNot(realpathSync(h.dir), ".*certificate"));
+      expect(out.refresh.exitCode).not.toBe(0);
+      expect(out.refresh.lines.join("\n")).toContain("certificate");
+      expect(state(h.dir)).toBe("absent");
+    } finally {
+      proxy.close();
+      await listener.stop(true);
+    }
+  }, 60_000); // A child that loads the command line's modules; CI starts one far slower.
+
+  test("no request is printed, though the file asks for every one to be", async () => {
+    const s = setUp();
+    const h = s.harness("bound");
+    await s.bind(h);
+    writeFileSync(join(h.dir, ".env"), "BUN_CONFIG_VERBOSE_FETCH=curl\n");
+    const out = await inFolder(s, h.dir, fake.url, { plain: true });
+    expect([out.start.exitCode, out.refresh.exitCode, out.spawned]).toEqual([0, 0, 1]);
+    expect(state(h.dir)).toBe("present");
+    // The one that leaves it to the file is; none that carries anything is.
+    expect(out.printed).toContain(fake.url);
+    expect(out.printed).not.toContain("Bearer");
+    expect(out.printed).not.toContain("access_tokens");
+  }, 60_000); // As above.
 });

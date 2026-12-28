@@ -635,6 +635,41 @@ describe("what a reader is told of Home's own files", () => {
     SLOW,
   );
 
+  test(
+    "a retire whose harness's records are in use says so, with no folder and no process",
+    async () => {
+      const warned: string[] = [];
+      const own = await v1Home({ keychain, onWarn: (line) => warned.push(line) });
+      try {
+        const h = await own.harness("in-use");
+        const max = await own.member("Max", "owner", { scope: `harness:${h.id}` });
+        const retire = `/api/v1/harnesses/${h.id}/controls/retire`;
+        const plan = await send(own, "POST", retire, {}, max.secret);
+        const lock = join(h.dir, controlPaths(h.dir).lockFile);
+        const body = { dryRun: false, confirmName: "in-use", nonce: plan.body["nonce"] };
+        warned.length = 0;
+        mkdirSync(dirname(lock), { recursive: true });
+        writeFileSync(lock, JSON.stringify({ pid: 424242 }));
+        const done = await send(own, "POST", retire, body, max.secret);
+        rmSync(lock);
+        expect(done.body["steps"]).toContainEqual({
+          kind: "stopAndDisable",
+          status: "failed",
+          note: "Not changed: The harness's operator record is in use. Try again.",
+        });
+        const text = JSON.stringify(done.body);
+        expect(text).not.toContain("424242");
+        expect(text).not.toContain(inJson(own.t.workspace));
+        // Home's own log has the folder and the holder.
+        expect(warned.join("\n")).toContain(lock);
+        expect(warned.join("\n")).toContain("424242");
+      } finally {
+        await own.t.stop();
+      }
+    },
+    SLOW,
+  );
+
   // Where the mode of a folder stops nobody, there is nothing to see.
   test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "a retire Home could not write down names no folder to who asked, and Home's log has it",

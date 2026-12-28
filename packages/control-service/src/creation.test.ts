@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -23,7 +24,9 @@ import { CREATION_COMMAND_KINDS, type CommandReceipt, mintId } from "@crewhaus/c
 import {
   type HomeInstallationBinding,
   appendConnection,
+  changeConnections,
   connectionBindingsFileOf,
+  connectionLineFrom,
   connectionSubjectDigest,
   controlPaths,
   foldConnections,
@@ -2534,19 +2537,60 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
   );
 
   slow(
-    "a sync that failed leaves the connection unreachable, and the next refresh still mints",
+    "a sync of one harness's own never says whether the app covers the repository, and the next refresh still mints",
     () =>
       on(async (w) => {
-        const work = projectCommands({
-          sync: async () => ({ ok: false, code: "unavailable", message: "no answer" }),
-        });
-        const done = await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
-        expect(done.receipt?.state).toBe("failed");
-        const fold = foldConnections(w.r.hangarRoot);
-        expect(fold.ok && fold.connections.find((c) => c.id === w.home.repo.con)?.state).toBe(
-          "unreachable",
-        );
+        const { con } = w.home.repo;
+        let answer: { ok: true } | { ok: false; code: string; message: string } = { ok: true };
+        const work = projectCommands({ sync: async () => answer });
+        const stateNow = () => {
+          const fold = foldConnections(w.r.hangarRoot);
+          return fold.ok ? fold.connections.find((c) => c.id === con)?.state : fold.reason;
+        };
+        const stateAfter = async (ok: boolean) => {
+          answer = ok ? { ok } : { ok, code: "unavailable", message: "no answer" };
+          const done = await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
+          expect(done.receipt?.state).toBe(ok ? "succeeded" : "failed");
+          // The harness's own log says the state it stays in.
+          expect(eventsOf(w.r).at(-1)).toMatchObject({
+            type: "connection.synced",
+            sync: ok ? "ok" : "failed",
+            state: stateNow(),
+          });
+          return stateNow();
+        };
+        expect(stateNow()).toBe("pending");
+        expect(await stateAfter(false)).toBe("pending");
         expect(await w.refresh()).toMatchObject({ minted: 1, failed: [] });
+        expect(await stateAfter(true)).toBe("connected");
+        expect(await stateAfter(false)).toBe("connected");
+        // Nor when the harness's own file no longer says that an app reaches it.
+        rewrite(w, (b) => {
+          Reflect.deleteProperty(b["app"] as object, "credentialRef");
+        });
+        expect(await stateAfter(false)).toBe("connected");
+        // One GitHub took off the installation stays off it, whatever a sync could still read.
+        await changeConnections(w.r.hangarRoot, (held) => {
+          const found = held.records.get(con);
+          if (found === undefined) throw new Error("no record");
+          const at = new Date(NOW).toISOString();
+          held.append(connectionLineFrom(found, { event: "state", state: "unreachable", at }));
+        });
+        expect(await stateAfter(true)).toBe("unreachable");
+        // A file that names another kind of connection moves none.
+        rewrite(w, (b) => {
+          (b["app"] as { connection: string }).connection = w.home.installation.con;
+        });
+        const text = () => {
+          const folder = join(w.r.hangarRoot, "connections");
+          const logs = readdirSync(folder).filter((name) => name.endsWith(".jsonl"));
+          expect(logs.length).toBeGreaterThan(0);
+          return logs.map((name) => readFileSync(join(folder, name), "utf8")).join("");
+        };
+        const before = text();
+        answer = { ok: true };
+        await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
+        expect(text()).toBe(before);
       }),
   );
 });

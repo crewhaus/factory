@@ -398,9 +398,13 @@ describe("what the page says", () => {
         ...over,
       });
     expect(of({ links: links({ ...row, login: "sam" }) }).links).toEqual([
-      { id: LNK, line: "Linked as @sam on GitHub" },
+      { id: LNK, line: "Linked as @sam on GitHub", ended: "@sam is no longer linked" },
     ]);
-    expect(of({ links: links(row) }).links[0].line).toBe("Linked to a GitHub account");
+    expect(of({ links: links(row) }).links[0]).toEqual({
+      id: LNK,
+      line: "Linked to a GitHub account",
+      ended: "That GitHub account is no longer linked",
+    });
     expect(of({}).state).toBe("ready");
     for (const other of [
       { ...row, principal: "prn_x" },
@@ -463,7 +467,7 @@ describe("the page, used", () => {
   let address: string[];
   let shown: AbortController;
   /** What the reads of `github.status` answer instead, first to last; then `status` again. */
-  let fails: Array<Answer | "nothing">;
+  let fails: Array<Answer | "nothing" | Promise<Answer>>;
   /** Each `flow` the reads of `github.status` asked for. */
   let flows: Array<string | null>;
   let meRead: boolean;
@@ -489,7 +493,7 @@ describe("the page, used", () => {
     if (path === "/api/v1/connections/github") {
       const asked = new URLSearchParams(query).get("flow");
       flows.push(asked);
-      const instead = fails.shift();
+      const instead = await fails.shift();
       if (instead === "nothing") throw new Error("no answer");
       if (instead !== undefined) return Response.json(instead.body, { status: instead.status });
       return Response.json({ ...status, ...(asked === null ? {} : { flow }) });
@@ -825,6 +829,29 @@ describe("the page, used", () => {
     expect(byId("github-no-app")).toBeNull();
   });
 
+  test("opened from a link beside the page, it goes to what its address asks for all the same", async () => {
+    flow = null;
+    for (const [query, focus] of [
+      [{ app: CON }, `github-app-${CON}`],
+      [{ app: OTHER }, "github-no-app"],
+      [{ flow: CMD, outcome: "installed" }, `github-repositories-${CON}`],
+    ] as const) {
+      clearFakeDom();
+      const beside = new FakeNode("a");
+      fakeBody.appendChild(beside);
+      beside.focus();
+      await open(query);
+      expect(focused()).toBe(focus);
+    }
+    // An address that asks for nothing leaves focus to the console, which says the page's title.
+    clearFakeDom();
+    const beside = new FakeNode("a");
+    fakeBody.appendChild(beside);
+    beside.focus();
+    await open();
+    expect(fakeDocument.activeElement).toBe(beside);
+  });
+
   /** An answer that waits until it is let go. */
   const held = (answer: Answer = { status: 200, body: receipt() }) => {
     let go: () => void = () => {};
@@ -933,12 +960,40 @@ describe("the page, used", () => {
     expect(sent.at(-1)?.id).toBe("access.links.revoke");
     expect(focused()).toBe("github-account");
     const words = fakeDocument.activeElement.parentNode?.textContent ?? "";
-    expect(words).toContain("Your GitHub account is no longer linked");
+    expect(words).toContain("@sam is no longer linked");
     expect(words).not.toMatch(/is linked|nothing else to do/);
-    expect(said.at(-1)).toBe("Your GitHub account is no longer linked.");
+    expect(said.at(-1)).toBe("@sam is no longer linked.");
     // What it came to goes with the next thing the person turns to.
     await press("Connect another account");
     expect(root.textContent).not.toContain("no longer linked");
+  });
+
+  test("with two accounts linked, Unlink names the one that is no longer, and the other stays", async () => {
+    const second = `lnk_${"7".repeat(26)}`;
+    const row = { provider: "github", principal: ME, state: "active" };
+    const work = { ...row, id: second, login: "sam-at-work" };
+    links = [{ ...row, id: LNK, login: "sam" }, work];
+    await open();
+    // A press that was refused says why once: the next one has another answer.
+    const message = "Home's access records are in use.";
+    on["access.links.revoke"] = () => ({
+      status: 503,
+      body: { error: { code: "unavailable", message } },
+    });
+    await press("Unlink");
+    expect(byId(`github-unlink-${LNK}-why`).textContent).toBe(message);
+    const next = held();
+    on["access.links.revoke"] = next.wait;
+    await press("Unlink");
+    expect(byId(`github-unlink-${LNK}-why`).textContent).toBe("");
+    links = [work];
+    next.go();
+    await spoken();
+    const words = byId("github-account").parentNode?.textContent ?? "";
+    expect(words).toContain("@sam is no longer linked");
+    expect(words).toContain("Linked as @sam-at-work on GitHub");
+    expect(words).not.toContain("Your GitHub account is");
+    expect(said.at(-1)).toBe("@sam is no longer linked.");
   });
 
   test("who asks could not be read: nobody's link is called theirs, and none is offered to unlink", async () => {
@@ -1099,6 +1154,16 @@ describe("the page, used", () => {
     expect(unread.textContent).toContain(note);
     expect(unread.textContent).not.toContain("No harness uses these repositories yet.");
     clearFakeDom();
+    // With no app it is said beside how to connect one, whoever is listed.
+    status = { ...EMPTY, boundNote: note };
+    const alone = await open();
+    expect(byId("github-harnesses").parentNode?.textContent).toBe(`Harnesses${note}`);
+    expect(alone.textContent).toContain("Connect GitHub");
+    clearFakeDom();
+    status = EMPTY;
+    await open();
+    expect(byId("github-harnesses")).toBeNull();
+    clearFakeDom();
     status = statusOf();
     const first = await open();
     expect(first.textContent).toContain("To see your repositories' ids: crewhaus repo list");
@@ -1218,6 +1283,55 @@ describe("the page, used", () => {
     });
     await press("Continue to GitHub");
     expect(sent.at(-1)?.body).toMatchObject({ org: "acme", access: "propose" });
+  });
+
+  test("Start again takes the place of what an act before it came to", async () => {
+    status = statusOf({ apps: [app(), app({ connection: OTHER, state: "failed", name: "Two" })] });
+    const root = await open();
+    await press("Check now");
+    expect(root.textContent).toContain("Home has read this app on GitHub again");
+    await press("Start again");
+    expect(root.textContent).not.toContain("Home has read this app on GitHub again");
+  });
+
+  test("a read that ends after a later one draws nothing over it", async () => {
+    links = [{ id: LNK, provider: "github", principal: ME, state: "active", login: "sam" }];
+    await open();
+    const slow = held({ status: 200, body: statusOf({ apps: [app({ name: "The older read" })] }) });
+    // Two acts of two controls: what the first one reads comes last.
+    fails = [slow.wait()];
+    await press("Check now");
+    status = statusOf({ apps: [app({ name: "The later read" })] });
+    await press("Unlink");
+    expect(fakeBody.textContent).toContain("The later read");
+    // The first act is not over: its button, drawn again meanwhile, still says so.
+    expect(byId(`github-check-${CON}`).attrs["aria-disabled"]).toBe("true");
+    slow.go();
+    await spoken();
+    expect(byId(`github-check-${CON}`).attrs["aria-disabled"]).toBeUndefined();
+    expect(fakeBody.textContent).toContain("The later read");
+    expect(fakeBody.textContent).not.toContain("The older read");
+  });
+
+  test("a key that is refused late leaves focus where the person is", async () => {
+    status = statusOf({ apps: [app({ configured: { pem: false } })] });
+    await open();
+    const refused = held({
+      status: 400,
+      body: { error: { code: "invalid", message: "That is not an RSA private key." } },
+    });
+    on["github.apps.key.replace"] = refused.wait;
+    const input = byId(`github-key-${CON}`);
+    input.files = [{ name: "app.pem", text: async () => "the text of a key" }];
+    byId(`github-key-${CON}-send`).focus();
+    byId(`github-key-${CON}-send`).click();
+    byId(`github-check-${CON}`).focus();
+    refused.go();
+    await spoken();
+    expect([focused(), said.at(-1)]).toEqual([
+      `github-check-${CON}`,
+      "That is not an RSA private key.",
+    ]);
   });
 
   test("a page that was left draws and says nothing more", async () => {

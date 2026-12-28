@@ -359,7 +359,8 @@ export type SupervisorOptions = {
    * restart of a running daemon before it is stopped, so the daemon is not down meanwhile.
    * A start that is refused never asks it. It decides nothing, and one that throws changes
    * nothing. It writes no part of the build, and the operator's record and the build are
-   * checked again when it is done.
+   * checked again when it is done: for a restart before the daemon is stopped, so what
+   * refuses the start then leaves the daemon running.
    */
   readonly beforeSpawn?: () => Promise<void>;
   /**
@@ -1237,6 +1238,32 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   };
 
   /**
+   * Why the start a restart makes would be refused, decided while the daemon still runs, and
+   * whether its run can be written down, and what it prints. Changes nothing.
+   */
+  const restartRefusal = async (
+    gateOptions: GateOptions = {},
+  ): Promise<StartRefusal | undefined> => {
+    const refused = await decideStart({
+      harnessDir: options.harnessDir,
+      target: options.target,
+      plan: options.plan,
+      gateOptions,
+      ...(options.gate !== undefined ? { gate: options.gate } : {}),
+      ...(options.prepare !== undefined ? { prepare: options.prepare } : {}),
+      ...(options.admit !== undefined ? { admit: options.admit } : {}),
+    });
+    if (refused !== undefined) return refused;
+    try {
+      requireRunLedger(options.harnessDir);
+      requireRunLog(options.harnessDir);
+      return undefined;
+    } catch (err) {
+      return { ok: false, reason: "plan-failed", stage: "plan", error: toError(err) };
+    }
+  };
+
+  /**
    * One start, and for a person's start of a daemon the record that it should be running.
    * The record waits on a lock, so the start is over before it: a daemon that crashes
    * meanwhile must find its restart allowed.
@@ -1908,25 +1935,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // While a daemon runs, the start this restart makes is decided before the stop: a
       // refusal leaves the daemon running and says so.
       if (pid !== undefined || verifyRunfile(readRunfile(options.harnessDir), options.ops).live) {
-        const refused = await decideStart({
-          harnessDir: options.harnessDir,
-          target: options.target,
-          plan: options.plan,
-          gateOptions: gateOptions ?? {},
-          ...(options.gate !== undefined ? { gate: options.gate } : {}),
-          ...(options.prepare !== undefined ? { prepare: options.prepare } : {}),
-          ...(options.admit !== undefined ? { admit: options.admit } : {}),
-        });
+        const refused = await restartRefusal(gateOptions);
         if (refused !== undefined) return { ...refused, kept: true };
-        // So is whether its run can be written down, and what it prints.
-        try {
-          requireRunLedger(options.harnessDir);
-          requireRunLog(options.harnessDir);
-        } catch (err) {
-          const error = toError(err);
-          return { ok: false, reason: "plan-failed", stage: "plan", error, kept: true };
+        if (options.beforeSpawn !== undefined) {
+          await getReady();
+          // It may have waited, so what may have changed meanwhile is asked again.
+          const since = await restartRefusal(gateOptions);
+          if (since !== undefined) return { ...since, kept: true };
         }
-        await getReady();
         ready = true;
       }
       await stopRun({}, { record: false });

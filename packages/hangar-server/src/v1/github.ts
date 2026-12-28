@@ -17,7 +17,11 @@ import {
   type GithubFlowResult,
   isId,
 } from "@crewhaus/control-contract";
-import { readConnectionBindings, readHomeInstallationBindings } from "@crewhaus/control-records";
+import {
+  type ConnectionBindingsRead,
+  readConnectionBindings,
+  readHomeInstallationBindings,
+} from "@crewhaus/control-records";
 import {
   type GithubCommandHome,
   type GithubPage,
@@ -239,8 +243,12 @@ const standsUntil = (tokens: readonly IssuedToken[]): string | null =>
     .at(-1) ?? null;
 
 /** Whether the harness's own file names the binding as Home's record does, in words when not. */
-function ownFileNote(dir: string, name: string, connection: string, repo: string): string | null {
-  const read = readConnectionBindings(dir);
+function ownFileNote(
+  read: ConnectionBindingsRead,
+  name: string,
+  connection: string,
+  repo: string,
+): string | null {
   if (read.state === "unreadable") {
     return "The harness's own list of its repositories can't be read.";
   }
@@ -296,15 +304,26 @@ function boundOf(ctx: V1Context): {
     const { harness, binding, repo, repoId } = token;
     const at = `${harness}/${binding}`;
     const bound = all.get(at);
-    if (bound?.repoId === repoId) bound.tokens.push(token);
-    else {
+    // Each GitHub server numbers its own repositories, so the number alone names none.
+    if (bound?.connection === token.connection && bound.repoId === repoId) {
+      bound.tokens.push(token);
+    } else {
       // Its binding has ended, or names another repository now: it stands all the same.
-      const old = all.get(`${at}/${repoId}`) ?? { harness, binding, repo, repoId, tokens: [] };
+      const was = `${at}/${token.connection}/${repoId}`;
+      const old = all.get(was) ?? { harness, binding, repo, repoId, tokens: [] };
       old.tokens.push(token);
-      all.set(`${at}/${repoId}`, old);
+      all.set(was, old);
     }
   }
-  const rows = [...all.values()].map((access) => {
+  /** Each harness's own list, read once however many rows it has. */
+  const lists = new Map<string, ConnectionBindingsRead>();
+  const ownList = (dir: string): ConnectionBindingsRead => {
+    const read = lists.get(dir) ?? readConnectionBindings(dir);
+    lists.set(dir, read);
+    return read;
+  };
+  // Cut before a harness's files are read: only what is answered is looked at.
+  const rows = [...all.values()].slice(0, BOUND_CAP).map((access) => {
     const { harness, binding, repo, connection, tokens } = access;
     const entry = entries.get(harness);
     const dir = entry === undefined ? undefined : liveDirOf(entry);
@@ -333,7 +352,7 @@ function boundOf(ctx: V1Context): {
       why,
       note: ended
         ? "It is no longer bound, and GitHub has not confirmed that this access is over."
-        : (gone ?? (bound ? ownFileNote(dir as string, binding, connection, repo) : null)),
+        : (gone ?? (bound ? ownFileNote(ownList(dir as string), binding, connection, repo) : null)),
       // Access is renewed where the harness is; anywhere else a person ends it by its id, once
       // Home's whole list says that no harness there has it.
       verb:
@@ -352,7 +371,7 @@ function boundOf(ctx: V1Context): {
       : issued.state === "unreadable"
         ? "Home cannot read its record of the GitHub access it issued, so how long each lasts is not known."
         : null;
-  return { bound: rows.slice(0, BOUND_CAP), truncated: rows.length > BOUND_CAP, note };
+  return { bound: rows, truncated: all.size > BOUND_CAP, note };
 }
 
 const status: V1Handler = async (ctx) => {
@@ -385,14 +404,17 @@ const status: V1Handler = async (ctx) => {
   const all = recorded.filter((c) => c.state !== "removed");
   const appRecords = all.filter((c) => c.kind === "github-app");
   const canSee = ctx.access.authorize("home.registry.manage").allow;
-  const { note, ...reach } = canSee
+  const { note: unread, ...reach } = canSee
     ? boundOf(ctx)
-    : {
-        bound: [],
-        truncated: false,
-        note: "Ask an owner of this Home to see which harnesses use these repositories.",
-      };
-  if (appRecords.length === 0) return { status: 200, body: { ...empty, ...reach } };
+    : { bound: [], truncated: false, note: null };
+  if (appRecords.length === 0) {
+    // Access may outlive the last app, so a record that cannot be read is said here too.
+    const boundNote = unread === null ? {} : { boundNote: unread };
+    return { status: 200, body: { ...empty, ...reach, ...boundNote } };
+  }
+  const note = canSee
+    ? unread
+    : "Ask an owner of this Home to see which harnesses use these repositories.";
   // Apps GitHub made whose key is kept: Home's sweep finishes their records.
   const recording = new Set(
     pendingConversions(ctx.deps.hangarRoot).map(({ flow }) => flow.connection),

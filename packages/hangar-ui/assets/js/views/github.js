@@ -463,6 +463,11 @@ export function accountModel({ meRead, self, links, apps, mayConnect }) {
         id: text(l.id),
         line:
           text(l.login) !== "" ? `Linked as @${l.login} on GitHub` : "Linked to a GitHub account",
+        // By name: another account of theirs may still be linked.
+        ended:
+          text(l.login) !== ""
+            ? `@${l.login} is no longer linked`
+            : "That GitHub account is no longer linked",
       })),
     };
   }
@@ -711,12 +716,11 @@ const accountOf = ({ me, links, apps }) =>
   });
 
 const UNREAD = "Can't reach GitHub's connections right now.";
-const UNLINKED = "Your GitHub account is no longer linked";
 
 /**
  * The person's own GitHub account: link it, or who it is linked to, with Unlink. `again`
- * draws whatever holds it afresh, once the button it is given has unlinked; `here` says it is
- * on the GitHub page. One function for that page and for Your account.
+ * draws whatever holds it afresh, once the button it is given has unlinked, and is told in
+ * words which account that was; `here` says it is on the GitHub page. One function for that page and for Your account.
  */
 export async function githubAccount({ me, links, apps, signal, again, here = false }) {
   const model = accountOf({ me, links, apps });
@@ -735,9 +739,9 @@ export async function githubAccount({ me, links, apps, signal, again, here = fal
             }).run();
             if (signal?.aborted === true) return;
             if (!wasMade(answer)) return why.says(whyNotMade(answer) ?? "It is still linked.");
-            const read = await again(unlink);
+            const read = await again(unlink, link.ended);
             const unread = read?.seen === false;
-            announce(`${UNLINKED}.${unread ? ` ${UNREAD}` : ""}`, { assertive: unread });
+            announce(`${link.ended}.${unread ? ` ${UNREAD}` : ""}`, { assertive: unread });
           },
           { id: `github-unlink-${link.id}`, "aria-describedby": `github-linked-${link.id}` },
         );
@@ -888,14 +892,16 @@ export async function renderGithub(root, ctx = {}) {
 
   /**
    * Draw what was read. Focus goes to the first of `to` that is on the page, unless the
-   * person has moved on from `from`, the control they pressed: then it stays with them.
+   * person has moved on from `from`, the control they pressed: then it stays with them. On
+   * the page's first drawing nothing was pressed (`from` is `null`): focus is still on what
+   * brought them here, a link of the menu perhaps, so it moves to what the address asked for.
    */
   const show = async (found, to = [], from = null) => {
     last = found;
     const parts = await partsOf(found);
     if (gone()) return;
     const was = placeOf(root, from);
-    const free = was === null && focusFree(from);
+    const free = was === null && (from === null || focusFree(from));
     const next = new Map();
     for (const { key, says, make } of parts) {
       const sign = JSON.stringify(says);
@@ -1489,11 +1495,12 @@ export async function renderGithub(root, ctx = {}) {
     }
     const reach = {
       rows: list(body.bound).map((row) => boundModel(row, names)),
-      note: none ? "" : text(body.note),
+      // With no app, `note` says how to connect one, as this page itself does.
+      note: text(none ? body.boundNote : body.note),
       truncated: body.truncated === true,
       refreshes: can(me, "h.connection.manage"),
     };
-    const reaches = served && (!none || reach.rows.length > 0);
+    const reaches = served && (!none || reach.rows.length > 0 || reach.note !== "");
     const open = served && settings && (none || state.connecting);
     // Someone who may not read Home's apps still has an account of their own.
     const accounts = served || status.status === 403;
@@ -1582,8 +1589,8 @@ export async function renderGithub(root, ctx = {}) {
     const inside = await githubAccount({
       ...given,
       signal,
-      again: (from) => {
-        state.result = { at: ACCOUNT_ID, heading: UNLINKED, lines: [] };
+      again: (from, heading) => {
+        state.result = { at: ACCOUNT_ID, heading, lines: [] };
         return again([ACCOUNT_ID], from);
       },
       here: true,

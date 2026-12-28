@@ -279,6 +279,11 @@ export type GithubStatus = {
   readonly store: "keychain" | "file" | null;
   readonly apps: readonly GithubAppView[];
   readonly bound: readonly GithubBoundView[];
+  /**
+   * With no app connected, where `note` says how to connect one: why `bound` may not hold
+   * every harness that still has access. With an app connected, `note` itself says it.
+   */
+  readonly boundNote?: string;
   readonly truncated: boolean;
   /** The flow the query named; null when Home holds no result of it for this caller. */
   readonly flow?: GithubFlowResult | null;

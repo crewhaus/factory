@@ -1042,6 +1042,31 @@ describe("a way back in a browser that is signed in to Home", () => {
     }
   }, 60_000); // Two apps are made, each with an RSA key, slow on a busy machine.
 
+  test("what to press to try again is a button Home's page has there, or where it is when its name varies", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      for (const [purpose, next] of [
+        ["manifest", "Choose Continue to GitHub to try again."],
+        // The card calls it Continue to GitHub, or Install it again once the app was removed.
+        ["setup", "To try again, use the button under Repositories."],
+        ["user", "Choose Link GitHub to try again."],
+      ] as const) {
+        // A flow with no app on record: nothing can be done with it.
+        const flow = startFlow(home.hangarRoot, { purpose, principal: mintId("prn"), host: HOST });
+        const { back: page, kept } = returning(true);
+        await githubCallback(
+          back(purpose, { state: flow.state }, flow),
+          servingOf(home, async () => ({ ok: true })),
+          page,
+        );
+        expect([purpose, kept[0]?.next]).toEqual([purpose, `Nothing was connected. ${next}`]);
+      }
+    } finally {
+      await fake.stop();
+    }
+  });
+
   test("where Home says it is not, or cannot say, the plain page answers and nothing is held", async () => {
     const fake = fakeGitHub();
     try {

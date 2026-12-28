@@ -356,6 +356,14 @@ const START_AGAIN = "Nothing was connected. Open Home and start again.";
 /** What Home's own page says to press, by the button's name: a word alone may name another. */
 const GO_AGAIN = "Choose Continue to GitHub to try again.";
 const LINK_AGAIN = "Choose Link GitHub to try again.";
+/** The card's one button there has another name once the app was removed on GitHub. */
+const INSTALL_AGAIN = "To try again, use the button under Repositories.";
+/** How each flow is started again from Home's own page. */
+const AGAIN: Readonly<Record<FlowPurpose, string>> = {
+  manifest: GO_AGAIN,
+  setup: INSTALL_AGAIN,
+  user: LINK_AGAIN,
+};
 
 /** The result of a way back, and the person it is for. */
 export type KeptResult = GithubFlowResult & { readonly principal: string };
@@ -514,7 +522,7 @@ async function appInstalled(
           outcome: "install-failed",
           heading: "Home could not record the request",
           next: "The organization's owners were still asked. Open Home and start again.",
-          inHome: `The organization's owners were still asked. ${GO_AGAIN}`,
+          inHome: `The organization's owners were still asked. ${INSTALL_AGAIN}`,
           effects: [{ kind: "connection", ref, status: "failed" }],
         }
       : {
@@ -668,7 +676,7 @@ export async function githubCallback(
     outcome: FAILED[purpose] as GithubFlowOutcome,
     heading: "Home could not finish this",
     next: START_AGAIN,
-    inHome: `Nothing was connected. ${purpose === "user" ? LINK_AGAIN : GO_AGAIN}`,
+    inHome: `Nothing was connected. ${AGAIN[purpose as FlowPurpose]}`,
     effects: [],
   };
   const work = async (cmd: string): Promise<Ended> => {

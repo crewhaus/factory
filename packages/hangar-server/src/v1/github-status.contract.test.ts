@@ -6,7 +6,7 @@
  * harness's files only add why it cannot use it, or that they say otherwise.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import {
@@ -158,6 +158,23 @@ describe("the repositories of an installation", () => {
         await sync(seeded);
         expect([covered, await counted()]).toEqual([covered, covered.length]);
       }
+    },
+    SLOW,
+  );
+});
+
+describe("the repositories of an installation, beside one harness's own sync", () => {
+  test(
+    "stay counted when that sync fails, as it does before its access is issued",
+    async () => {
+      const h = await home.harness("sync-fails");
+      const seeded = await seed(h, ["acme/docs"]);
+      const counted = async () => (await appOf(seeded)).installations[0]?.["repositories"];
+      expect(await counted()).toBe(2);
+      // No access is issued yet, so there is nothing to sync with.
+      const done = await post(`/api/v1/harnesses/${h.id}/connections/app/sync`);
+      expect(done.body["receipt"]).toMatchObject({ state: "failed" });
+      expect(await counted()).toBe(2);
     },
     SLOW,
   );
@@ -315,6 +332,136 @@ describe("which harness reaches which repository", () => {
     SLOW,
   );
 
+  /** Change Home's record of the tokens it issued, as only Home does. */
+  const issuedRecord = (change: (tokens: Row[]) => Row[]) => {
+    const file = join(home.t.hangarRoot, "connections", "github-tokens.json");
+    const doc = JSON.parse(readFileSync(file, "utf8")) as { tokens: Row[] };
+    writeFileSync(file, JSON.stringify({ ...doc, tokens: change(doc.tokens) }));
+  };
+
+  test(
+    "is only what Home issued and GitHub still takes: not a file's word, a token run out or one that is over",
+    async () => {
+      const h = await home.harness("not-issued");
+      await seed(h);
+      await refresh(h.id);
+      const has = (await boundTo(h.id)).rows[0];
+      expect(has).toMatchObject({ leaseUntil: expect.any(String), why: null });
+      const mine = (t: Row) => t["harness"] === h.id;
+      const file = join(home.t.hangarRoot, "connections", "github-tokens.json");
+      const whole = readFileSync(file, "utf8");
+      const past = new Date(clock - 1000).toISOString();
+      const none = { ...has, leaseUntil: null, why: "absent" };
+      for (const [what, change] of [
+        ["over", (t: Row) => [{ ...t, ending: true, over: true }]],
+        ["run out", (t: Row) => [{ ...t, expiresAt: past }]],
+        // Its lease file is there still, and is the harness's own word.
+        ["not on record", () => []],
+      ] as const) {
+        issuedRecord((all) => all.flatMap((t) => (mine(t) ? change(t) : [t])));
+        const verb = `crewhaus github refresh --harness ${h.id}`;
+        expect([what, await boundTo(h.id)]).toEqual([
+          what,
+          { rows: [{ ...none, verb }], note: null },
+        ]);
+        writeFileSync(file, whole);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "keeps a token for the repository bound before apart, one with the same number on another server too",
+    async () => {
+      const h = await home.harness("bound-again");
+      const seeded = await seed(h, ["acme/docs"]);
+      await refresh(h.id);
+      const until = (await boundTo(h.id)).rows[0]?.["leaseUntil"];
+      expect(until).toEqual(expect.any(String));
+      const [other] = seeded.extraRepos;
+      if (other === undefined) throw new Error("no other repository");
+      // Each GitHub server numbers its own: the second row has the first one's number.
+      for (const [connection, repoId] of [
+        [other.con, other.id],
+        [other.con, seeded.repo.id],
+        [seeded.repo.con, other.id],
+      ] as const) {
+        await writeHomeInstallationBinding(home.t.hangarRoot, {
+          harness: h.id,
+          name: "app",
+          binding: { connection, repoId, repo: other.fullName, scope: "read" },
+        });
+        const { rows } = await boundTo(h.id);
+        expect([repoId, rows]).toMatchObject([
+          repoId,
+          [
+            { repo: "acme/docs", leaseUntil: null },
+            {
+              repo: "acme/widgets",
+              leaseUntil: until,
+              note: expect.stringContaining("no longer bound"),
+              verb: null,
+            },
+          ],
+        ]);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "says a retired harness is retired, with the command that ends its access",
+    async () => {
+      const h = await home.harness("retired-one");
+      await seed(h);
+      await refresh(h.id);
+      const list = join(home.t.registryRoot, "harnesses.json");
+      const whole = readFileSync(list, "utf8");
+      const doc = JSON.parse(whole) as { harnesses: Row[] };
+      const archived = { at: new Date(clock).toISOString(), by: "prn_a", cmd: "cmd_a" };
+      const harnesses = doc.harnesses.map((e) => (e["id"] === h.id ? { ...e, archived } : e));
+      writeFileSync(list, JSON.stringify({ ...doc, harnesses }));
+      expect((await boundTo(h.id)).rows).toMatchObject([
+        {
+          leaseUntil: expect.any(String),
+          note: "This harness is retired.",
+          verb: `crewhaus repo unbind app --harness ${h.id}`,
+        },
+      ]);
+      writeFileSync(list, whole);
+    },
+    SLOW,
+  );
+
+  test(
+    "is listed to two hundred, and says when there are more",
+    async () => {
+      const file = join(home.t.hangarRoot, "connections", "installation-bindings.json");
+      const whole = readFileSync(file, "utf8");
+      const doc = JSON.parse(whole) as { bindings: Record<string, Record<string, unknown>> };
+      const [one] = Object.values(doc.bindings).flatMap((named) => Object.values(named));
+      const of = (n: number) => ({
+        [`hrn_${"0".repeat(16)}`]: Object.fromEntries(
+          Array.from({ length: n }, (_, i) => [`repo-${i}`, one]),
+        ),
+      });
+      const tokens = join(home.t.hangarRoot, "connections", "github-tokens.json");
+      const issued = readFileSync(tokens, "utf8");
+      issuedRecord(() => []);
+      for (const [n, rows, truncated] of [
+        [200, 200, false],
+        [201, 200, true],
+      ] as const) {
+        writeFileSync(file, JSON.stringify({ ...doc, bindings: of(n) }));
+        const { body } = await get(STATUS);
+        expect([(body["bound"] as Row[]).length, body["truncated"]]).toEqual([rows, truncated]);
+      }
+      writeFileSync(file, whole);
+      writeFileSync(tokens, issued);
+    },
+    SLOW,
+  );
+
   test(
     "is not said to be nobody when Home's own records cannot be read",
     async () => {
@@ -336,6 +483,69 @@ describe("which harness reaches which repository", () => {
           { repo: "acme/widgets", leaseUntil, why: null, note: null, verb: null },
         ]);
         writeFileSync(file, text);
+      }
+    },
+    SLOW,
+  );
+});
+
+describe("with no app connected any more", () => {
+  test(
+    "access that still stands is listed, and a record Home cannot read is said beside how to connect",
+    async () => {
+      const own = await v1Home({
+        github: {
+          ports: { allowLoopback: true, serverFor: () => ({ web: fake.url, api: fake.url }) },
+        },
+      });
+      try {
+        const h = await own.harness("outlives-its-app");
+        await seedHome(fake, {
+          at: { hangarRoot: own.t.hangarRoot, harnessDir: h.dir, harness: h.id },
+        });
+        const refreshed = await own.call("POST", `/api/v1/harnesses/${h.id}/github/refresh`, {
+          body: {},
+          headers: { [IDEMPOTENCY_HEADER]: "outlives" },
+        });
+        expect(refreshed.body["receipt"]).toMatchObject({ state: "succeeded" });
+        const folder = join(own.t.hangarRoot, "connections");
+        // Every connection is off Home's log, and what it bound and issued is on record still.
+        const logs = readdirSync(folder).filter((name) => name.endsWith(".jsonl"));
+        expect(logs.length).toBeGreaterThan(0);
+        for (const name of logs) rmSync(join(folder, name));
+        const read = async () => (await own.call("GET", STATUS)).body;
+        const connect =
+          "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).";
+        const stands = await read();
+        expect(stands).toMatchObject({
+          present: false,
+          note: connect,
+          apps: [],
+          bound: [{ harness: h.id, repo: "acme/widgets", leaseUntil: expect.any(String) }],
+        });
+        expect(stands).not.toHaveProperty("boundNote");
+        for (const [name, what] of [
+          ["installation-bindings.json", "which harnesses use a GitHub App"],
+          ["github-tokens.json", "the GitHub access it issued"],
+        ] as const) {
+          const file = join(folder, name);
+          const text = readFileSync(file, "utf8");
+          writeFileSync(file, "{");
+          expect(await read()).toMatchObject({
+            present: false,
+            note: connect,
+            boundNote: expect.stringContaining(`Home cannot read its record of ${what}`),
+          });
+          writeFileSync(file, text);
+        }
+        // Whoever may not see harnesses is told of neither.
+        writeFileSync(join(folder, "github-tokens.json"), "{");
+        const rae = await own.member("Rae", "viewer");
+        const seen = (await own.call("GET", STATUS, { secret: rae.secret })).body;
+        expect(seen["bound"]).toEqual([]);
+        expect(seen).not.toHaveProperty("boundNote");
+      } finally {
+        await own.t.stop();
       }
     },
     SLOW,

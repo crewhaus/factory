@@ -190,6 +190,7 @@ export const githubStatus = z
     store: z.enum(["keychain", "file"]).nullable(),
     apps: z.array(githubAppView),
     bound: z.array(githubBoundView),
+    boundNote: z.string().optional(),
     truncated: z.boolean(),
     flow: githubFlowResult.nullable().optional(),
   })

@@ -67,6 +67,7 @@ import {
   type ProjectEvent,
   appendConnection,
   appendProjectEvents,
+  changeConnections,
   connectProjectUsage,
   connectionLineFrom,
   connectionSubjectDigest,
@@ -1462,7 +1463,8 @@ export function projectCommands(ports: ProjectPorts = {}) {
 
     /**
      * `connections.sync`: the binding's managed clone, fetched at its base; the connection
-     * moves to `connected`, or `unreachable` when the host could not be read.
+     * moves to `connected`, or `unreachable` when the host could not be read. What a GitHub
+     * App reaches stays as the app's own sync left it ({@link moveConnection}).
      */
     sync(home: ConnectionHome | undefined, head: ProjectHead, name: string): ProjectPlan {
       const read = readConnectionBindings(head.harnessDir);
@@ -1697,8 +1699,13 @@ export function projectCommands(ports: ProjectPorts = {}) {
 export type ProjectCommands = ReturnType<typeof projectCommands>;
 
 /**
- * Move a connection to `connected` or `unreachable` after a sync, when the log allows it.
- * Answers the state the connection then has, or `undefined` when it cannot be told.
+ * Move a repository to `connected` or `unreachable` after one harness's sync, when the log
+ * allows it. Answers the state the connection then has, or `undefined` when it cannot be told.
+ *
+ * Whether a GitHub App's installation covers a repository is for the app's own sync to say:
+ * one harness's sync fails before its access is issued, and succeeds on a public repository
+ * the app no longer covers. So for such a repository it only ends `pending`. Home's own record
+ * decides which one that is, never the harness's file.
  */
 async function moveConnection(
   home: ConnectionHome,
@@ -1706,19 +1713,23 @@ async function moveConnection(
   state: "connected" | "unreachable",
   cmd: string,
 ): Promise<ConnectionState | undefined> {
-  const fold = foldConnections(home.hangarRoot, { cap: Number.MAX_SAFE_INTEGER });
-  const found = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
-  if (found === undefined) return undefined;
-  const wrote = await appendConnection(
-    home.hangarRoot,
-    connectionLineFrom(found, {
-      event: "state",
-      state,
-      at: new Date((home.now ?? Date.now)()).toISOString(),
-      cmd,
-    }),
-  );
-  return wrote.ok ? state : undefined;
+  const done = await changeConnections(home.hangarRoot, (held): ConnectionState | undefined => {
+    const found = held.records.get(con);
+    if (found === undefined) return undefined;
+    const installed = found.credentialRef?.kind === "installation";
+    const first = found.state === "pending" && state === "connected";
+    if (found.kind !== "repository" || (installed && !first)) return found.state;
+    const wrote = held.append(
+      connectionLineFrom(found, {
+        event: "state",
+        state,
+        at: new Date((home.now ?? Date.now)()).toISOString(),
+        cmd,
+      }),
+    );
+    return wrote.ok ? state : undefined;
+  });
+  return done.ok ? done.value : undefined;
 }
 
 // ---------------------------------------------------------------------------

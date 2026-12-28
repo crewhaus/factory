@@ -2,6 +2,12 @@
  * Home's own requests to the GitHub server the owner connected. Every URL's origin passes
  * `assertCodehostOrigin` first; redirects are refused, each request has a 30-second deadline
  * and each answer is read to at most 1 MiB. No answer's text reaches a model.
+ *
+ * What a request carries (an app's signed token, a client secret, a token Home issued) is for
+ * that server alone: its certificate is always checked and nothing of the request is printed,
+ * whatever the environment, or a `.env` file in the folder a command starts in, says about
+ * either ({@link SEALED}). A server with a certificate of its own authority is trusted through
+ * `NODE_EXTRA_CA_CERTS`, set in the shell.
  */
 import { assertCodehostOrigin } from "@crewhaus/tool-codehost/credentials";
 import type { GithubServer, Permissions } from "./manifest";
@@ -29,6 +35,9 @@ export class GithubApiError extends Error {
     super(message);
   }
 }
+
+/** What each request settles for itself, whatever the environment says. */
+const SEALED = { tls: { rejectUnauthorized: true }, verbose: false } as const;
 
 const TIMEOUT_MS = 30_000;
 const BODY_MAX = 1024 * 1024;
@@ -78,7 +87,8 @@ export async function githubRequest(
     redirect: "manual",
     signal: AbortSignal.timeout(TIMEOUT_MS),
     ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-  });
+    ...SEALED,
+  } as RequestInit);
   if (res.status >= 300 && res.status < 400) {
     throw new GithubApiError("GitHub answered with a redirect, which is not followed.", res.status);
   }
