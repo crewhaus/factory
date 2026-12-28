@@ -78,6 +78,7 @@ import {
   fenceRefusal,
   isLoopbackHost,
 } from "@crewhaus/run-context/hosts";
+import { RequestsNotEndedError } from "@crewhaus/session-store";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import {
@@ -340,7 +341,8 @@ export type PeopleAdminOptions = {
   /**
    * Withdraw the open requests in the conversations a grant touched, superseded
    * `people-grant-revoked`. Answers how many it withdrew and, when it could not look at
-   * all of them, why. Without this port every revoke says the requests were not checked.
+   * all of them, why. It throws when one could not be withdrawn, which keeps no other one
+   * open. Without this port every revoke says the requests were not checked.
    */
   readonly supersedeForGrant?: (hrn: string, pgr: string) => Promise<RequestsWithdrawn>;
 };
@@ -367,7 +369,13 @@ export type RequestsWithdrawn = {
   readonly withdrawn: number;
   /** Absent when every conversation the grant touched was looked at. */
   readonly unchecked?: RequestsUnchecked;
+  /** Beside `unchecked`: which requests are still open, when that is known, and what is in the way. */
+  readonly problem?: string;
 };
+
+/** What revoking a grant did. Revoke it again for the requests `unchecked` is about. */
+export type GrantRevoked = { readonly grant: string } & RequestsWithdrawn &
+  Pick<HarnessesLeft, "notIndexed" | "noRecord">;
 
 /**
  * One place a harness sends text, as a grant is checked against it: where its requests go,
@@ -2168,8 +2176,15 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     if (options.supersedeForGrant === undefined) return { withdrawn: 0, unchecked: "no-check" };
     try {
       return await options.supersedeForGrant(hrn, pgr);
-    } catch {
-      return { withdrawn: 0, unchecked: "withdrawal-failed" };
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      const some = err instanceof RequestsNotEndedError ? err : undefined;
+      return {
+        withdrawn: some?.superseded.length ?? 0,
+        unchecked: "withdrawal-failed",
+        problem:
+          some === undefined || some.open.length === 0 ? why : `${some.open.join(", ")}: ${why}`,
+      };
     }
   };
 
@@ -2187,14 +2202,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
    * be ended on record. It is taken out of every harness all the same, and the refusal says
    * so and names the file.
    */
-  const revokeGrant = (
-    pgr: string,
-  ): Promise<
-    Answer<
-      { readonly grant: string } & RequestsWithdrawn &
-        Pick<HarnessesLeft, "notIndexed" | "noRecord">
-    >
-  > =>
+  const revokeGrant = (pgr: string): Promise<Answer<GrantRevoked>> =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -2281,7 +2289,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
                 : {
                     kind: "approvals",
                     ref,
-                    status: "unknown",
+                    status: unchecked === "withdrawal-failed" ? "failed" : "unknown",
                     note: unchecked,
                     ...(withdrawn > 0 ? { observed: String(withdrawn) } : {}),
                   },

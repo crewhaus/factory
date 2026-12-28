@@ -487,6 +487,15 @@ function justificationCard(body, ctx) {
     nodes.push(m3Empty(body, "No justification records yet"));
     return nodes;
   }
+  const sealed = Number(body.sealedRecords ?? 0);
+  if (sealed > 0) {
+    nodes.push(
+      el("p", {
+        class: "muted",
+        text: `${sealed} sealed: the conversation used private profile notes, so the text can't be shown.`,
+      }),
+    );
+  }
   nodes.push(
     collapsible(
       [el("span", { class: "muted", text: "verbatim justifications" })],

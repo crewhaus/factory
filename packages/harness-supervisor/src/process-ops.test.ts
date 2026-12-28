@@ -199,6 +199,14 @@ describe("posix adapter", () => {
   });
 });
 
+describe("the default runner", () => {
+  test.if(process.platform !== "win32")("asks the real `ps`", () => {
+    const ops = createPosixProcessOps({ platform: "darwin" });
+    expect(ops.startTimeMs(process.pid)).toBeNumber();
+    expect(ops.commandLine(process.pid)).toContain("bun");
+  });
+});
+
 describe("windows adapter", () => {
   test("stops the tree with taskkill /T and escalates with /F", () => {
     const invocations: Array<[string, readonly string[]]> = [];

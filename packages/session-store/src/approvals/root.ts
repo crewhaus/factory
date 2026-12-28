@@ -164,3 +164,59 @@ export function containedSessionRoot(
   const answer = resolveHarnessSessionRoot(harnessDir, vars);
   return answer.contained ? answer.root : undefined;
 }
+
+/** The code a failed look at a path gave. */
+function codeOf(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "unknown error";
+}
+
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why the sessions a harness keeps inside its folder can't be looked at, when they are there and
+ * can't be opened. `undefined` when nothing is in the way: they can be reached, there are none, or
+ * they are kept outside the harness, which `resolveHarnessSessionRoot` says.
+ *
+ * `containedSessionRoot` answers no root for such a harness, or the default in the place of an
+ * override. Whoever takes that for no approvals asks here first.
+ *
+ * First consumers: the control service's pass over what is due, its cancel of a run and its
+ * revocation sweep.
+ */
+export function closedSessionRoot(
+  harnessDir: string,
+  vars: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const answer = resolveHarnessSessionRoot(harnessDir, vars);
+  if (answer.contained && !answer.overrideIgnored) return undefined;
+  const override = vars[SESSION_DIR_ENV]?.trim();
+  const named = override === undefined || override === "" ? answer.root : override;
+  const base = resolve(harnessDir);
+  const target = isAbsolute(named) ? resolve(named) : resolve(base, named);
+  let why: string | undefined;
+  for (let at = target; ; at = dirname(at)) {
+    let real: string;
+    try {
+      real = realpathSync(at);
+    } catch (err) {
+      const code = codeOf(err);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        // Where a link leads can't be told: it may be outside.
+        if (isLink(at)) return undefined;
+        why = `${at} can't be opened (${code})`;
+      }
+      if (at === base || dirname(at) === at) return why;
+      continue;
+    }
+    // The deepest part of it that can be opened: what is closed below lies where this does.
+    const realBase = realOf(base);
+    return realBase !== undefined && inside(realBase, real) ? why : undefined;
+  }
+}

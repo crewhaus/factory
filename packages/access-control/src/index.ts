@@ -171,8 +171,10 @@ export type { DeviceJwk, DeviceRow, SessionEndReason, SessionRow } from "./sign-
 export {
   type AccessSnapshot,
   type AccessSnapshotRead,
+  type LocalLink,
   loadAccessSnapshot,
   localPrincipalOf,
+  readLocalLink,
   scopedEpochOf,
 } from "./snapshot";
 export {

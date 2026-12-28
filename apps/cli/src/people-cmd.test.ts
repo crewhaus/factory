@@ -24,13 +24,14 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { append, foldStates, runsLedger } from "@crewhaus/control-records";
+import { append, appendTouchedRow, foldStates, runsLedger } from "@crewhaus/control-records";
 import { receiptOf, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { SAVED_KEY_ROTATION } from "@crewhaus/people-service";
 import { type SecretsPort, openVault } from "@crewhaus/people/vault";
 import {
   createPendingApprovalStore,
   evictExpiredSessions,
+  foldReadOnly,
   hashApprovalInput,
   openApprovalsIn,
 } from "@crewhaus/session-store";
@@ -573,6 +574,64 @@ describe("grants", () => {
     await expect(run(["revoke", "psn_x"])).rejects.toThrow("is not a grant");
   });
 
+  test("a revoke that leaves a request open says which and why, and exits 1 until it is withdrawn", async () => {
+    await setUp();
+    const psn = await addMe();
+    const hrn = "hrn_00000000000000e4";
+    registerHarness(hrn, "claude-sonnet-4-5");
+    const dir = registered[0]?.dir as string;
+    const slot = ["--slot", "asker", "--purpose", "communication"];
+    const to = ["--processing", "listed", "--service", "anthropic"];
+    const granted = await run(["grant", psn, "--harness", hrn, ...slot, ...to]);
+    const pgr = /pgr_[0-9a-z]{26}/.exec(granted.lines[0] ?? "")?.[0] as string;
+    const session = "sess_00000000000000e4";
+    const at = new Date(clock).toISOString();
+    const row = { grant: pgr, rev: 1, slot: "asker", purpose: "communication", domains: [] };
+    expect(await appendTouchedRow(dir, { at, session, ...row })).toBe(true);
+    const root = join(dir, ".crewhaus", "sessions");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, `${session}.jsonl`), "");
+    const store = createPendingApprovalStore({ rootDir: root, now: () => new Date(clock) });
+    const [stuck, other] = ["appr_00000000000000f1", "appr_00000000000000f2"];
+    for (const id of [stuck, other]) {
+      const call = { toolName: "Bash", inputHash: "h", runId: "run_x", surface: "single-turn" };
+      await store.persist({ id, ...call, sessionId: session, createdAt: at });
+    }
+    const blocked = join(root, "approvals.d", "claims", "supersede", `${stuck}.json`);
+    mkdirSync(blocked, { recursive: true });
+    const first = await run(["revoke", pgr]);
+    expect(first).toEqual({
+      lines: [
+        "Revoked. The harness can't read these notes any more.",
+        "1 waiting request(s) from those conversations were withdrawn.",
+        expect.stringMatching(
+          new RegExp(`^Not every waiting request could be withdrawn: ${stuck}: `),
+        ),
+        `Run this again once that is fixed: crewhaus people revoke ${pgr}`,
+      ],
+      exitCode: 1,
+    });
+    // The harness's folder away: its requests can't be looked at.
+    renameSync(dir, `${dir}-moved`);
+    const away = await run(["revoke", pgr]);
+    expect(away.exitCode).toBe(1);
+    expect(away.lines.join("\n")).toContain("isn't in its folder");
+    renameSync(`${dir}-moved`, dir);
+    rmSync(blocked, { recursive: true });
+    // Taken off the list, its folder is there still, and so is what waits in it.
+    const listed = registered.splice(0);
+    const off = await run(["revoke", pgr]);
+    expect(off.exitCode).toBe(1);
+    expect(off.lines.join("\n")).toContain("the harness isn't registered here");
+    expect(off.lines.join("\n")).toContain("crewhaus harness add <dir>");
+    registered.push(...listed);
+    expect((await run(["revoke", pgr])).exitCode).toBe(0);
+    expect(foldReadOnly(root).records.map((r) => r.supersededReason)).toEqual([
+      "people-grant-revoked",
+      "people-grant-revoked",
+    ]);
+  }, 20_000);
+
   test("a grant must fit where the harness sends text, and one that can't be read gets none", async () => {
     await setUp();
     const psn = await addMe();
@@ -702,11 +761,14 @@ describe("grants", () => {
 
   const MISSING = "some of them are no longer where the harness keeps its own";
   const OUTSIDE = "the harness's conversations are kept outside its folder";
+  const UNKNOWN = "the harness isn't registered here, or it isn't in its folder";
   /** What to do about each, where it is not only to run it again. */
   const NEXT: Readonly<Record<string, string>> = {
     [MISSING]:
       "If it keeps them somewhere else, set CREWHAUS_SESSION_DIR to that and run this again",
     [OUTSIDE]: "Once CREWHAUS_SESSION_DIR names a folder inside it, run this again",
+    [UNKNOWN]:
+      "Once its folder is back, or registered again (crewhaus harness add <dir>), run this again",
   };
 
   /** The effects of the last revoke's receipt, as `[kind, status, note]`, and a count beside a note. */
@@ -738,22 +800,17 @@ describe("grants", () => {
     ])[] = [
       [
         "harness-unknown",
-        "the harness isn't registered here, or it isn't in its folder",
+        UNKNOWN,
         false,
         () => {
           registered = [];
         },
       ],
-      [
-        "harness-unknown",
-        "the harness isn't registered here, or it isn't in its folder",
-        false,
-        (s) => renameSync(s.dir, `${s.dir}-away`),
-      ],
+      ["harness-unknown", UNKNOWN, false, (s) => renameSync(s.dir, `${s.dir}-away`)],
       [
         // Where a volume is mounted once it is back.
         "harness-unknown",
-        "the harness isn't registered here, or it isn't in its folder",
+        UNKNOWN,
         false,
         (s) => {
           renameSync(s.dir, `${s.dir}-away`);
@@ -812,13 +869,24 @@ describe("grants", () => {
         lines: [
           REVOKED,
           ...(withdrawn ? [WITHDREW] : []),
-          uncheckedLine(words, s.pgr, NEXT[words]),
+          ...(reason === "withdrawal-failed"
+            ? [
+                expect.stringMatching(/^Not every waiting request could be withdrawn: ./),
+                `Run this again once that is fixed: crewhaus people revoke ${s.pgr}`,
+              ]
+            : [uncheckedLine(words, s.pgr, NEXT[words])]),
         ],
-        exitCode: 0,
+        // The grant has ended; a script is told that requests may still wait.
+        exitCode: 1,
       });
       expect(revokeEffects()).toEqual([
         ["vault", "done", undefined],
-        ["approvals", "unknown", reason, ...(withdrawn ? ["1"] : [])],
+        [
+          "approvals",
+          reason === "withdrawal-failed" ? "failed" : "unknown",
+          reason,
+          ...(withdrawn ? ["1"] : []),
+        ],
       ]);
       if (withdrawn) expect(s.open()).toEqual([]);
     }

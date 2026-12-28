@@ -100,8 +100,9 @@ describe("post-match (await) return paths with forced cache miss", () => {
 
 describe("policy matrix — every TrustOrigin × SinkScope cell", () => {
   // Every non-user origin: warn on configured, block on dynamic, except `api`,
-  // which warns on both, and `people`, which blocks on both (a note leaves
-  // only through a sink its grant names, passed as an override). Derived from
+  // which warns on both, and `people`, which blocks on both (the runtime
+  // passes a warn as an override only for a tool that every grant the
+  // conversation used names). Derived from
   // the classifier's declared origin list (0.6.0 §10.1) so a new origin is
   // covered the moment it exists.
   const nonUser: TrustOrigin[] = TRUST_ORIGINS.filter((o) => o !== "user");

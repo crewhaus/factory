@@ -26,19 +26,25 @@ import {
   type Vault,
   VaultError,
   type VaultObservation,
+  harnessKeys,
+  openJson,
   openVault,
+  packAad,
+  readHarnessKey,
 } from "@crewhaus/people/vault";
+import { RequestsNotEndedError } from "@crewhaus/session-store";
 import {
   type HarnessDataPathEntry,
   NOT_FOUND,
   type PeopleAdmin,
   type PeopleAdminOptions,
   type RequestsUnchecked,
+  type RequestsWithdrawn,
   type StoredClaim,
   createPeopleAdmin,
   currentNotes,
 } from "./admin";
-import { grantEndOf, grantState, selectNotes } from "./grants";
+import { type Pack, grantEndOf, grantState, selectNotes } from "./grants";
 import {
   type Fixture,
   MODES_IGNORED,
@@ -1448,12 +1454,75 @@ describe("revocation", () => {
     );
   });
 
+  test("a request that could not be withdrawn is named, and revoking again withdraws it", async () => {
+    const f = await fixture();
+    const psn = await profile(f.admin);
+    const hrn = await harnessId();
+    const open = "appr_00000000000000c1";
+    const answers: (() => RequestsWithdrawn)[] = [
+      () => {
+        throw new RequestsNotEndedError("its claim can't be made", [open], ["appr_x", "appr_y"]);
+      },
+      () => {
+        throw new Error("the approvals can't be locked");
+      },
+      () => {
+        throw new RequestsNotEndedError("a part could not be read", [], ["appr_x"]);
+      },
+      () => ({ withdrawn: 1 }),
+      () => ({ withdrawn: 0 }),
+    ];
+    const admin = createPeopleAdmin({
+      harnessDataPath: () => [],
+      vault: f.vault,
+      receipts: f.receipts,
+      actor: f.owner,
+      now: f.clock.now,
+      supersedeForGrant: async () => (answers.shift() as () => RequestsWithdrawn)(),
+    });
+    const { grant } = ok(
+      await admin.createGrant(psn, {
+        harness: hrn,
+        slot: "asker",
+        purposes: ["communication"],
+        processing: { mode: "this-computer" },
+      }),
+    );
+    expect(ok(await admin.revokeGrant(grant))).toEqual({
+      grant,
+      withdrawn: 2,
+      unchecked: "withdrawal-failed",
+      problem: `${open}: its claim can't be made`,
+    });
+    const effects = f.receiptsNow().at(-1)?.effects;
+    expect(effects).toContainEqual(
+      expect.objectContaining({ kind: "approvals", status: "failed", observed: "2" }),
+    );
+    const [view] = ok(await admin.listGrants(psn));
+    expect(view).toMatchObject({ state: "revoked", rev: 2 });
+    expect(ok(await admin.revokeGrant(grant))).toMatchObject({
+      withdrawn: 0,
+      problem: "the approvals can't be locked",
+    });
+    // None is named when it is not known which: only why.
+    expect(ok(await admin.revokeGrant(grant))).toEqual({
+      grant,
+      withdrawn: 1,
+      unchecked: "withdrawal-failed",
+      problem: "a part could not be read",
+    });
+    expect(ok(await admin.revokeGrant(grant))).toEqual({ grant, withdrawn: 1 });
+    expect(ok(await admin.revokeGrant(grant))).toEqual({ grant, withdrawn: 0 });
+    expect(answers).toEqual([]);
+    expect(ok(await admin.listGrants(psn))[0]).toMatchObject({ state: "revoked", rev: 2 });
+  });
+
   test("a revoke that landed succeeds, and says why the waiting requests were not checked", async () => {
     const f = await fixture();
     const psn = await profile(f.admin);
     const hrn = await harnessId();
     type Port = NonNullable<PeopleAdminOptions["supersedeForGrant"]>;
-    const answers: readonly (readonly [RequestsUnchecked, number, Port | undefined])[] = [
+    const answers: readonly (readonly [RequestsUnchecked, number, Port | undefined, string?])[] = [
       ...(
         [
           ["harness-unknown", 0],
@@ -1472,14 +1541,20 @@ describe("revocation", () => {
         async () => {
           throw new Error("the port stopped");
         },
+        "the port stopped",
       ],
       ["no-check", 0, undefined],
     ];
-    for (const [unchecked, withdrawn, port] of answers) {
+    for (const [unchecked, withdrawn, port, problem] of answers) {
       const { grant } = ok(await f.admin.createGrant(psn, request(hrn)));
       const known = new Set(settledOf(f, "people.grants.revoke").map((r) => r.id));
       const admin = over(f, f.vault, port !== undefined ? { supersedeForGrant: port } : {});
-      expect(ok(await admin.revokeGrant(grant))).toEqual({ grant, withdrawn, unchecked });
+      expect(ok(await admin.revokeGrant(grant))).toEqual({
+        grant,
+        withdrawn,
+        unchecked,
+        ...(problem !== undefined ? { problem } : {}),
+      });
       expect(recordOf(f, grant)).toEqual(expect.objectContaining({ state: "revoked", rev: 2 }));
       const receipt = settledOf(f, "people.grants.revoke").find((r) => !known.has(r.id));
       expect(receipt?.state).toBe("succeeded");
@@ -1488,7 +1563,7 @@ describe("revocation", () => {
         {
           kind: "approvals",
           ref: `home/pgrant/${grant}`,
-          status: "unknown",
+          status: unchecked === "withdrawal-failed" ? "failed" : "unknown",
           note: unchecked,
           // What it did withdraw is on the receipt too.
           ...(withdrawn > 0 ? { observed: String(withdrawn) } : {}),

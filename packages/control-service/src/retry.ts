@@ -5,7 +5,8 @@
  * A retry needs the run to have ended `interrupted` or `failed`, and its request kept. Its
  * effect claims `retry/<run>` on the run ledger before it starts anything: the first
  * claim starts the new run (its `queued` row carries `attemptOf`), and any later one
- * starts nothing and answers `conflict` naming the attempt already started. A retry
+ * starts nothing and answers `conflict` naming the attempt already started. When Home
+ * skipped its automatic retry, someone who asks for the retry still gets one. A retry
  * queues (`admission: queue`), so a managed daemon that is not running picks it up when
  * it starts. Whether whoever asked may start it is asked before the claim is taken, so a
  * retry refused there leaves the run's one retry to someone who may. The new run carries
@@ -89,7 +90,12 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
           value: { problem: API_RUN_NOT_ALLOWED_MESSAGE, warnings: [] },
         };
       }
-      const claimed = claimRetry(req.harnessDir, req.runId, { cmd: receipt.id, by: receipt.actor });
+      const claimed = claimRetry(
+        req.harnessDir,
+        req.runId,
+        { cmd: receipt.id, by: receipt.actor },
+        { asked: req.automatic !== true },
+      );
       if (!claimed.ok) {
         return {
           settle: { state: "rejected", outcome: outcomeOf("conflict") },

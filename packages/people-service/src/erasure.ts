@@ -129,8 +129,15 @@ export type PersonErasurePorts = {
    * again from its mark.
    */
   readonly cancelRun: (hrn: string, run: string) => Promise<void>;
-  /** Withdraw one open request, superseded `people-erased`. */
-  readonly supersede: (hrn: string, decision: string, reason: "people-erased") => Promise<void>;
+  /**
+   * Withdraw these open requests of one harness, superseded `people-erased`. It throws when one
+   * could not be ended, which keeps no other one open.
+   */
+  readonly supersede: (
+    hrn: string,
+    decisions: readonly string[],
+    reason: "people-erased",
+  ) => Promise<void>;
   /** The redactor `knowledge sync --push` writes through, so its copies are found. */
   readonly redact?: Redactor;
   /** Home's root, where the search indexes are. */
@@ -1305,10 +1312,9 @@ export async function finishFromMark(
     const grant = storeGrant(mark, reach, dir, sessionRoot);
     await step(`reach:${reach.hrn}`);
     await step(`runs:${reach.hrn}`);
-    const open = new Set(openRequestsIn(ports, row, sessionRoot, reach.sessions));
-    for (const decision of reach.decisions) {
-      if (open.has(decision)) await ports.supersede(reach.hrn, decision, "people-erased");
-    }
+    // Read again: what was asked in the place of a planned one is in the same conversation.
+    const open = openRequestsIn(ports, row, sessionRoot, reach.sessions);
+    if (open.length > 0) await ports.supersede(reach.hrn, open, "people-erased");
     await step(`requests:${reach.hrn}`);
     // The knowledge erasure first: what the conversations left is found by their ids.
     if (reach.sessions.length > 0) {

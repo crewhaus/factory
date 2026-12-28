@@ -1646,7 +1646,8 @@ async function grantsVerb(session: Session, argv: readonly string[]): Promise<Pe
 
 /** Why a revoke could not check the waiting requests, and when to run it again, in words. */
 const UNCHECKED_WORDS: Readonly<Record<RequestsUnchecked, string>> = {
-  "harness-unknown": "the harness isn't registered here, or it isn't in its folder. Run this again",
+  "harness-unknown":
+    "the harness isn't registered here, or it isn't in its folder. Once its folder is back, or registered again (crewhaus harness add <dir>), run this again",
   "sessions-elsewhere":
     "the harness's conversations are kept outside its folder. Once CREWHAUS_SESSION_DIR names a folder inside it, run this again",
   "conversations-missing":
@@ -1665,20 +1666,27 @@ async function revokeVerb(session: Session, argv: readonly string[]): Promise<Pe
   if ("done" in opened) return opened.done;
   const answer = await opened.admin.revokeGrant(pgr);
   if (!answer.ok) return answerLines(answer);
+  const { withdrawn, unchecked, problem } = answer.value;
   return {
     lines: [
       "Revoked. The harness can't read these notes any more.",
       ...leftLines(answer.value),
-      ...(answer.value.withdrawn > 0
-        ? [`${answer.value.withdrawn} waiting request(s) from those conversations were withdrawn.`]
+      ...(withdrawn > 0
+        ? [`${withdrawn} waiting request(s) from those conversations were withdrawn.`]
         : []),
-      ...(answer.value.unchecked !== undefined
+      ...(problem !== undefined
         ? [
-            `Waiting requests from those conversations could not be checked: ${UNCHECKED_WORDS[answer.value.unchecked]}: crewhaus people revoke ${pgr}`,
+            `Not every waiting request could be withdrawn: ${problem}`,
+            `Run this again once that is fixed: crewhaus people revoke ${pgr}`,
+          ]
+        : []),
+      ...(unchecked !== undefined && problem === undefined
+        ? [
+            `Waiting requests from those conversations could not be checked: ${UNCHECKED_WORDS[unchecked]}: crewhaus people revoke ${pgr}`,
           ]
         : []),
     ],
-    exitCode: 0,
+    exitCode: unchecked !== undefined ? 1 : 0,
   };
 }
 

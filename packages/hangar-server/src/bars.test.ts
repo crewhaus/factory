@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { Caller, CallerVerdict } from "./access";
-import { type BarsAccess, barsRefusal, mayMoveBars } from "./bars";
+import { type BarsAccess, barsRefusal, isPerson, mayMoveBars } from "./bars";
 import { HttpError } from "./http";
 
 const HARNESS = "hrn_00000000000000a1";
@@ -47,6 +47,19 @@ describe("who may move a harness's bars", () => {
 
   test("outside a request nobody may", () => {
     expect(mayMoveBars(undefined, HARNESS)).toBe(false);
+  });
+});
+
+describe("whether a person is asking", () => {
+  test("a service credential, a scoped token and nobody are not one, whatever they are granted", () => {
+    expect((["service", "scoped"] as const).map((via) => isPerson(accessFor(via, true)))).toEqual([
+      false,
+      false,
+    ]);
+    expect(isPerson(undefined)).toBe(false);
+    for (const via of ["session", "personal", "bootstrap", "no-auth"] as const) {
+      expect(`${via}: ${isPerson(accessFor(via, false))}`).toBe(`${via}: true`);
+    }
   });
 });
 

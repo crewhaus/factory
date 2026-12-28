@@ -6,6 +6,7 @@
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -299,6 +300,219 @@ describe("the sweep", () => {
       ),
     ).rejects.toThrow("not a reason to supersede");
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "every unused approval of theirs is asked again, also while no line can be written",
+    async () => {
+      const h = await home();
+      const ana = await member(h, "Ana");
+      const root = join(h.r.harness, ".crewhaus", "sessions");
+      mkdirSync(root, { recursive: true });
+      const store = createPendingApprovalStore({ rootDir: root });
+      const grants: string[] = [];
+      for (const path of ["/work/a.txt", "/work/b.txt", "/work/c.txt"]) {
+        const input = { path };
+        const id = generateApprovalId();
+        grants.push(id);
+        await store.persist({
+          id,
+          toolName: "Write",
+          inputHash: hashApprovalInput("Write", input),
+          input,
+          runId: "run_x",
+          sessionId: "sess_x",
+          surface: "single-turn",
+          createdAt: new Date().toISOString(),
+        });
+        await store.decide(
+          id,
+          { choice: "grant", actor: { principal: ana.principal } },
+          { authorize: () => ({ ok: true, principal: ana.principal }) },
+        );
+      }
+      const done = await h.access.revoke({ principal: h.owner }, ana.grant.id);
+      if (!done.ok) throw new Error(done.reason);
+      const files = ["approvals.jsonl", join("approvals.d", "decisions", "000001.jsonl")];
+      for (const file of files) chmodSync(join(root, file), 0o400);
+      const answer = await h.r.service.revocations
+        .sweep({ changes: done.changes }, { actor: h.owner, receipt: revokingReceipt(h) })
+        .finally(() => {
+          for (const file of files) chmodSync(join(root, file), 0o600);
+        });
+      expect(answer.effects.filter((e) => e.kind === "decision")).toEqual(
+        grants.map((ref) => ({ kind: "decision", ref, status: "done", observed: "asked again" })),
+      );
+      const reasons = () =>
+        grants.map((id) => foldReadOnly(root).records.find((r) => r.id === id)?.supersededReason);
+      expect(reasons()).toEqual(["decider-revoked", "decider-revoked", "decider-revoked"]);
+      const waiting = foldReadOnly(root).records.filter((r) => r.supersededBy === undefined);
+      expect(waiting.map((r) => r.supersedes?.id).sort()).toEqual([...grants].sort());
+    },
+  );
+
+  test("a sweep made again asks again what the first one could not", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const root = join(h.r.harness, ".crewhaus", "sessions");
+    mkdirSync(root, { recursive: true });
+    const store = createPendingApprovalStore({ rootDir: root });
+    const grants: string[] = [];
+    for (const path of ["/work/a.txt", "/work/b.txt"]) {
+      const id = generateApprovalId();
+      grants.push(id);
+      await store.persist({
+        id,
+        toolName: "Write",
+        inputHash: hashApprovalInput("Write", { path }),
+        runId: "run_x",
+        sessionId: "sess_x",
+        surface: "single-turn",
+        createdAt: new Date().toISOString(),
+      });
+      await store.decide(
+        id,
+        { choice: "grant", actor: { principal: ana.principal } },
+        { authorize: () => ({ ok: true, principal: ana.principal }) },
+      );
+    }
+    const done = await h.access.revoke({ principal: h.owner }, ana.grant.id);
+    if (!done.ok) throw new Error(done.reason);
+    const sweep = async () => {
+      const by = { actor: h.owner, receipt: revokingReceipt(h) };
+      const answer = await h.r.service.revocations.sweep({ changes: done.changes }, by);
+      return answer.effects.filter((e) => e.kind === "decision").map((e) => [e.ref, e.status]);
+    };
+    const blocked = join(root, "approvals.d", "claims", "supersede", `${grants[0]}.json`);
+    mkdirSync(blocked, { recursive: true });
+    const warned = spyOn(console, "warn").mockImplementation(() => undefined);
+    expect(await sweep()).toEqual([
+      [grants[0], "failed"],
+      [grants[1], "done"],
+    ]);
+    warned.mockRestore();
+    rmSync(blocked, { recursive: true });
+    expect(await sweep()).toEqual([[grants[0], "done"]]);
+    expect(await sweep()).toEqual([]);
+  });
+
+  test("the catch-up comes back until every approval of theirs is asked again", async () => {
+    const h = await home();
+    const [ana, ben] = [await member(h, "Ana"), await member(h, "Ben")];
+    const root = join(h.r.harness, ".crewhaus", "sessions");
+    mkdirSync(root, { recursive: true });
+    const store = createPendingApprovalStore({ rootDir: root });
+    const id = generateApprovalId();
+    await store.persist({
+      id,
+      toolName: "Write",
+      inputHash: hashApprovalInput("Write", { path: "/work/a.txt" }),
+      runId: "run_x",
+      sessionId: "sess_x",
+      surface: "single-turn",
+      createdAt: new Date().toISOString(),
+    });
+    await store.decide(
+      id,
+      { choice: "grant", actor: { principal: ana.principal } },
+      { authorize: () => ({ ok: true, principal: ana.principal }) },
+    );
+    const { revocations } = h.r.service;
+    expect((await revocations.catchUp()).swept).toBe(true);
+    const revoke = async (grant: string) => {
+      const done = await h.access.revoke({ principal: h.owner }, grant);
+      if (!done.ok) throw new Error(done.reason);
+    };
+    const blocked = join(root, "approvals.d", "claims", "supersede", `${id}.json`);
+    mkdirSync(blocked, { recursive: true });
+    const decisions = async () => {
+      const caught = await revocations.catchUp();
+      if (!caught.swept) return "nothing to sweep";
+      return caught.effects.filter((e) => e.kind === "decision").map((e) => [e.ref, e.status]);
+    };
+    await revoke(ana.grant.id);
+    expect(await decisions()).toEqual([[id, "failed"]]);
+    expect(await decisions()).toEqual([[id, "failed"]]);
+    // A change of someone else's access in between does not narrow what is swept again.
+    await revoke(ben.grant.id);
+    expect(await decisions()).toEqual([[id, "failed"]]);
+    // Said once, however often it comes back.
+    expect(h.r.warnings.filter((text) => text.includes("asked again"))).toHaveLength(1);
+    rmSync(blocked, { recursive: true });
+    expect(await decisions()).toEqual([[id, "done"]]);
+    expect(await decisions()).toEqual("nothing to sweep");
+    const record = foldReadOnly(root).records.find((r) => r.id === id);
+    expect(record?.supersededReason).toBe("decider-revoked");
+  });
+
+  /** An approval of `who`, not used yet, in the harness's own sessions. */
+  async function unused(h: Home, who: string): Promise<{ readonly root: string; id: string }> {
+    const root = join(h.r.harness, ".crewhaus", "sessions");
+    mkdirSync(root, { recursive: true });
+    const store = createPendingApprovalStore({ rootDir: root });
+    const id = generateApprovalId();
+    await store.persist({
+      id,
+      toolName: "Write",
+      inputHash: hashApprovalInput("Write", { path: "/work/a.txt" }),
+      runId: "run_x",
+      sessionId: "sess_x",
+      surface: "single-turn",
+      createdAt: new Date().toISOString(),
+    });
+    const by = { choice: "grant", actor: { principal: who } } as const;
+    await store.decide(id, by, { authorize: () => ({ ok: true, principal: who }) });
+    return { root, id };
+  }
+
+  test("a catch-up that was cut off is made again whole, whatever changed since", async () => {
+    const h = await home();
+    const [ana, ben] = [await member(h, "Ana"), await member(h, "Ben")];
+    const { root, id } = await unused(h, ana.principal);
+    const { revocations } = h.r.service;
+    expect((await revocations.catchUp()).swept).toBe(true);
+    await h.access.revoke({ principal: h.owner }, ana.grant.id);
+    const cut = {
+      get id(): string {
+        throw new Error("cut off");
+      },
+      dir: tempDir("revocation-cut-"),
+      groups: [],
+    };
+    h.harnesses.unshift(cut);
+    await expect(revocations.catchUp()).rejects.toThrow("cut off");
+    h.harnesses.shift();
+    await h.access.revoke({ principal: h.owner }, ben.grant.id);
+    expect(await revocations.catchUp()).toMatchObject({
+      effects: expect.arrayContaining([
+        { kind: "decision", ref: id, status: "done", observed: "asked again" },
+      ]),
+    });
+    const record = foldReadOnly(root).records.find((r) => r.id === id);
+    expect(record?.supersededReason).toBe("decider-revoked");
+  });
+
+  // A folder's mode stops no one on Windows, and root opens whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "sessions that can't be opened are not taken for no approvals: the catch-up comes back to them",
+    async () => {
+      const h = await home();
+      const ana = await member(h, "Ana");
+      const { root, id } = await unused(h, ana.principal);
+      const { revocations } = h.r.service;
+      await revocations.catchUp();
+      await h.access.revoke({ principal: h.owner }, ana.grant.id);
+      chmodSync(root, 0);
+      const closed = await revocations.catchUp().finally(() => chmodSync(root, 0o700));
+      expect(closed).toMatchObject({
+        effects: [{ kind: "harness", ref: HRN, status: "unknown" }],
+      });
+      expect(await revocations.catchUp()).toMatchObject({
+        effects: [{ kind: "decision", ref: id, status: "done", observed: "asked again" }],
+      });
+      expect(await revocations.catchUp()).toEqual({ swept: false });
+    },
+  );
 
   test("standing rules the principal made are listed for review, never removed", async () => {
     const h = await home();

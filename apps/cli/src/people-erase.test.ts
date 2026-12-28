@@ -13,6 +13,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -26,14 +27,20 @@ import {
   openAccess,
 } from "@crewhaus/access-control";
 import { mintId } from "@crewhaus/control-contract";
-import { append, foldStates } from "@crewhaus/control-records";
+import { append, appendTouchedRow, controlPaths, foldStates } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, wireControl, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { createPeopleAdmin } from "@crewhaus/people-service";
 import { type Vault, openVault } from "@crewhaus/people/vault";
+import { createPendingApprovalStore, openApprovalsIn } from "@crewhaus/session-store";
 import { cliAuthorizeActor } from "./control-authority";
 import { runPeopleCommand } from "./people-cmd";
 import { peopleDomains } from "./people-domains";
-import { erasurePortsFor, harnessSessionRoot, peopleRuntime } from "./people-runtime";
+import {
+  erasurePortsFor,
+  grantRevocationFor,
+  harnessSessionRoot,
+  peopleRuntime,
+} from "./people-runtime";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -384,6 +391,84 @@ describe("what a CLI head's erasure acts through", () => {
       },
     });
     expect(() => ports.harnesses()).toThrow("the harness registry could not be read");
+  });
+
+  test("a revoked grant withdraws what its conversations ask, and says when they are kept elsewhere", async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-people-revoke-")));
+    roots.push(base);
+    const dir = join(base, "alpha");
+    const sessions = join(dir, ".crewhaus", "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const [hrn, pgr] = ["hrn_00000000000000e7", mintId("pgr")];
+    const session = "sess_00000000000000e7";
+    const at = new Date().toISOString();
+    expect(
+      await appendTouchedRow(dir, {
+        at,
+        session,
+        grant: pgr,
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: [],
+      }),
+    ).toBe(true);
+    writeFileSync(join(sessions, `${session}.jsonl`), "");
+    const store = createPendingApprovalStore({ rootDir: sessions });
+    const ids = ["appr_00000000000000e1", "appr_00000000000000e2"];
+    for (const id of ids) {
+      await store.persist({
+        id,
+        toolName: "Bash",
+        inputHash: "h",
+        runId: "run_x",
+        sessionId: session,
+        surface: "single-turn",
+        createdAt: new Date().toISOString(),
+      });
+    }
+    const entry = { id: hrn, kind: "local", dir, specName: "alpha" };
+    const revoke = grantRevocationFor({
+      env: {},
+      hangarRoot: "/nowhere",
+      now: () => Date.now(),
+      openRegistry: () => ({ list: () => [entry] }) as never,
+    });
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 2 });
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0 });
+    writeFileSync(join(dir, ".env"), `CREWHAUS_SESSION_DIR=${join(base, "elsewhere")}\n`);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0, unchecked: "sessions-elsewhere" });
+    rmSync(join(dir, ".env"));
+
+    // A part of what names the conversations can't be read: what is found is withdrawn first.
+    const touched = join(dir, controlPaths(dir).peopleTouchedFile);
+    const rows = readFileSync(touched, "utf8");
+    writeFileSync(touched, `${rows}{"v":\n`);
+    const third = "appr_00000000000000e3";
+    await store.persist({
+      id: third,
+      toolName: "Bash",
+      inputHash: "h",
+      runId: "run_x",
+      sessionId: session,
+      surface: "single-turn",
+      createdAt: new Date().toISOString(),
+    });
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 1, unchecked: "records-unread" });
+    writeFileSync(touched, rows);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0 });
+    expect(openApprovalsIn(sessions, [session], Date.now())).toEqual([]);
+
+    // A folder that is not there (unmounted, moved) is not a harness with nothing to withdraw.
+    renameSync(dir, `${dir}-moved`);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0, unchecked: "harness-unknown" });
+    renameSync(`${dir}-moved`, dir);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0 });
+    // Nor is one that is not registered here: its folder, and what waits there, may still be.
+    expect(await revoke("hrn_00000000000000e8", pgr)).toEqual({
+      withdrawn: 0,
+      unchecked: "harness-unknown",
+    });
   });
 
   test("the session root is the harness's own, from its environment files, and only inside its folder", () => {

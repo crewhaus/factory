@@ -135,7 +135,7 @@ describe("the program the unit runs", () => {
 });
 
 describe("install on macOS", () => {
-  test("the property list: marker, program arguments, RunAtLoad, KeepAlive, log, environment", () => {
+  test("the property list: marker, program arguments, RunAtLoad, KeepAlive, no log file, environment", () => {
     const r = rig({ env: { PATH: "/p", CREWHAUS_HANGAR_ROOT: "/h & co" } });
     const planned = planInstall(r.deps);
     if (!planned.ok) throw new Error("refused");
@@ -151,7 +151,12 @@ describe("install on macOS", () => {
     expect(text).toContain(
       "<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>",
     );
-    expect(text).toContain(`<string>${join(r.hangarRoot, "service", "resident.log")}</string>`);
+    // No folder of the user's, so no folder's `.env` has a say in it.
+    expect(text).toContain("<key>WorkingDirectory</key>\n  <string>/</string>");
+    // Home opens its own log.
+    expect(text).toContain("<key>StandardOutPath</key>\n  <string>/dev/null</string>");
+    expect(text).toContain("<key>StandardErrorPath</key>\n  <string>/dev/null</string>");
+    expect(text).not.toContain("resident.log");
     expect(text).toContain("<key>PATH</key>\n    <string>/p</string>");
     expect(text).toContain("<string>/h &amp; co</string>");
     expect(text).not.toContain("CHVM_DIR");
@@ -349,6 +354,10 @@ describe("install on Linux", () => {
     expect(lines).toContain('ExecStart="/usr/local/bin/crewhaus" hangar serve --resident');
     expect(lines).toContain("Restart=on-failure");
     expect(lines[lines.indexOf("Restart=on-failure") + 1]).toBe("RestartSec=10");
+    // No folder of the user's, so no folder's `.env` has a say in it.
+    expect(lines.filter((line) => line.startsWith("WorkingDirectory"))).toEqual([
+      "WorkingDirectory=/",
+    ]);
     expect(lines).toContain("WantedBy=default.target");
     expect(lines).toContain('Environment="PATH=/p 1"');
     expect(lines).toContain('Environment="CHVM_DIR=/c"');
@@ -427,20 +436,17 @@ describe("install on Linux", () => {
     );
   });
 
-  test("Home's directory with a space is written as it is after append:", () => {
-    // systemd.exec `append:path` takes the path as written and never unquotes it, so the
-    // path stays unquoted and a space inside it is kept.
+  test("the unit names no log file: Home opens its own", () => {
     const r = rig({ platform: "linux" });
     const root = join(r.home, "my home", "hangar");
     const planned = planInstall({ ...r.deps, hangarRoot: root });
     if (!planned.ok) throw new Error(planned.result.lines.join(" "));
     const lines = planned.plan.content.split("\n");
-    const log = join(root, "service", "resident.log");
-    expect(lines).toContain(`StandardOutput=append:${log}`);
-    expect(lines).toContain(`StandardError=append:${log}`);
-    for (const line of lines.filter((l) => l.includes("append:"))) {
-      expect(line).not.toContain('"');
-    }
+    expect(lines.filter((line) => line.startsWith("Standard"))).toEqual([
+      "StandardOutput=null",
+      "StandardError=null",
+    ]);
+    expect(planned.plan.content).not.toContain("resident.log");
   });
 });
 

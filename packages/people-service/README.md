@@ -34,7 +34,8 @@ control-service nor access-control. Reads write nothing.
 | `createGrant`, `revokeGrant`, `listGrants`, `manifestFor` | let a harness use a profile, end that, and show who may read what |
 
 A revoke that answers `ok` has ended the grant, and says how many waiting requests it withdrew from the
-conversations that used it. When it could not check them all it says why (`unchecked`). Revoking the same
+conversations that used it. When it could not check them all it says why (`unchecked`), and when
+it knows which are still open, or what is in the way, it names them (`problem`). Revoking the same
 grant again writes no record: it repeats that check, and puts the harness's index right. A conversation the
 session store has let go of is not one left unchecked, as far as a run on record or the line that started it as
 a sub-agent tells when it was last used.

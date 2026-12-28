@@ -207,8 +207,8 @@ export const APPROVAL_GONE =
 /**
  * Why tool approval `ref`, in the store at `rootDir`, does not stand as a grant a standing
  * rule may be made from, or `undefined` when it does: the store reads, the record is in
- * it, it was granted, and it was neither superseded nor ended. The store is read whole
- * and never rewritten.
+ * it, every claim of it can be read, it was granted, and it was neither superseded nor
+ * ended. The store is read whole and never rewritten.
  */
 export function approvalStillStands(rootDir: string, ref: string): string | undefined {
   let folded: ReturnType<typeof foldReadOnly>;
@@ -218,6 +218,7 @@ export function approvalStillStands(rootDir: string, ref: string): string | unde
     return APPROVAL_GONE;
   }
   if (folded.state === "unreadable") return APPROVAL_GONE;
+  if (folded.faults.some((fault) => fault.id === ref)) return APPROVAL_GONE;
   const record = folded.records.find((r) => r.id === ref);
   if (record === undefined || record.supersededBy !== undefined) return APPROVAL_GONE;
   if (record.expiredAt !== undefined || record.decision !== "grant") return APPROVAL_GONE;

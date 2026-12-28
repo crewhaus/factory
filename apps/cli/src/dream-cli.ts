@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 /**
  * v0.3.0 PR 14 (design §6.3) — the `crewhaus dream run|status|init` verbs.
  *
@@ -45,7 +44,7 @@ import { runChatLoop } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { DREAM_WORKFLOW_RELPATH, buildDreamWorkflowYaml } from "./ci-scaffold";
-import { scaffoldWorkflowFile } from "./flywheel";
+import { gitToplevel, scaffoldWorkflowFile } from "./flywheel";
 import { holdCliMutatingLease } from "./mutating-lease";
 import { runSpecDirOf } from "./surface-disclosure";
 
@@ -468,11 +467,9 @@ function workflowRootFor(
   root: string;
   harnessDir: string;
 } {
-  const top = spawnSync("git", ["-C", harnessAbsDir, "rev-parse", "--show-toplevel"], {
-    encoding: "utf-8",
-  });
-  const toplevel = top.status === 0 ? top.stdout.trim() : "";
-  const root = toplevel !== "" ? toplevel : realpathSync(fallbackRoot);
+  const root =
+    gitToplevel(harnessAbsDir, (message) => new DreamCliError(`crewhaus dream init: ${message}`)) ??
+    realpathSync(fallbackRoot);
   const rel = relative(root, realpathSync(harnessAbsDir));
   if (rel === "" || rel === ".") return { root, harnessDir: "" };
   if (rel.startsWith("..") || isAbsolute(rel)) return { root: harnessAbsDir, harnessDir: "" };

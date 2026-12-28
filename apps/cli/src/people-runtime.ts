@@ -42,6 +42,7 @@ import {
 import type { Vault } from "@crewhaus/people/vault";
 import {
   DEFAULT_TTL_DAYS,
+  closedSessionRoot,
   openApprovalsIn,
   resolveHarnessSessionRoot,
   supersedeErasedApprovals,
@@ -149,13 +150,13 @@ export function erasurePortsFor(
         );
       }
     },
-    async supersede(hrn, decision) {
+    async supersede(hrn, decisions) {
       const dir = dirOf(hrn);
       const root = harnessSessionRoot(dir, opts.env);
       if (root === undefined) {
         throw new Error(`the conversations of ${hrn} are kept outside its folder`);
       }
-      await supersedeErasedApprovals(root, [decision], () => new Date(opts.now()));
+      await supersedeErasedApprovals(root, decisions, () => new Date(opts.now()));
     },
     mayManage: (dir) => ownerCheck(dir, undefined, opts.env).ok,
   };
@@ -181,10 +182,10 @@ function missingFrom(root: string, touched: TouchedSessions, nowMs: number): rea
  * Withdraw the open requests in the conversations one grant touched on one harness,
  * superseded `people-grant-revoked`. Answers how many it withdrew and, when it could not
  * look at all of them, why: a harness not registered here or not in its folder, a session
- * root outside the folder, records that can't be read whole, a conversation used lately that
- * has no log in the session root (its requests may be somewhere else; what is found is
- * withdrawn in both cases), an approvals file that can't be read, or a withdrawal that
- * stopped.
+ * root outside the folder or one that can't be opened, records that can't be read whole, a
+ * conversation used lately that has no log in the session root (its requests may be somewhere
+ * else; what is found is withdrawn in both cases), or an approvals file that can't be read.
+ * It throws when a request could not be withdrawn, which keeps no other one open.
  */
 export function grantRevocationFor(
   opts: PeopleRuntimeOptions,
@@ -203,7 +204,10 @@ export function grantRevocationFor(
     // The records of a harness that is not there read as none, so that is asked first.
     if (dir === undefined || !harnessPresent(dir)) return none("harness-unknown");
     const root = orNothing(() => harnessSessionRoot(dir, opts.env));
-    if (root === undefined) return none("sessions-elsewhere");
+    if (root === undefined) {
+      const problem = orNothing(() => closedSessionRoot(dir, mergedSpawnEnv(opts.env, dir).env));
+      return { ...none("sessions-elsewhere"), ...(problem !== undefined ? { problem } : {}) };
+    }
     const touched = orNothing(() => readTouchedSessions(dir, { grants: [pgr], sessionRoot: root }));
     if (touched === undefined) return none("records-unread");
     const answer = (withdrawn: number): RequestsWithdrawn => {
@@ -216,17 +220,13 @@ export function grantRevocationFor(
     const open = orNothing(() => openApprovalsIn(root, touched.sessions, opts.now()));
     if (open === undefined) return none("approvals-unread");
     if (open.length === 0) return answer(0);
-    try {
-      const done = await supersedeErasedApprovals(
-        root,
-        open,
-        () => new Date(opts.now()),
-        "people-grant-revoked",
-      );
-      return answer(done.superseded.length);
-    } catch {
-      return none("withdrawal-failed");
-    }
+    const done = await supersedeErasedApprovals(
+      root,
+      open,
+      () => new Date(opts.now()),
+      "people-grant-revoked",
+    );
+    return answer(done.superseded.length);
   };
 }
 

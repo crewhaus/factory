@@ -6,13 +6,16 @@
  * `~/.crewhaus`. Lock semantics are unit-tested with fake pid-liveness
  * probes; the `status --json` running case boots a real in-process
  * `startHangarServer` on an ephemeral port. The subprocesses are the
- * `hangar serve --smoke` end-to-end (the release workflow's smoke entry) and
- * the dotenv rows, which need Bun's own `.env` loader; each is spawned with an
+ * `hangar serve --smoke` end-to-end (the release workflow's smoke entry), one
+ * `serve --resident` as the installed service starts it, and the dotenv rows, which need Bun's own `.env` loader; each is spawned with an
  * explicit generous timeout per the CI rule.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1846,6 +1849,7 @@ describe("hangar and the installed service", () => {
     );
     const installed = await statusOf(false);
     expect(installed.text).toContain("resident: installed, not running");
+    expect(installed.text).toContain("to see why, run `crewhaus hangar serve --resident`");
     expect(installed.resident["state"]).toBe("installed");
 
     writeHangarLock(ws.hangarRoot, { ...LOCK, mode: "resident", version: "0.9.0" });
@@ -1919,6 +1923,117 @@ describe("hangar and the installed service", () => {
           .lastRecovery,
       ).toBeUndefined();
     },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "status names a file Home set aside, and says while the service runs why it may have no log",
+    async () => {
+      const ws = newWorkspace();
+      const dir = join(ws.hangarRoot, "service");
+      const aside = join(dir, "resident.log.aside-20261225T075012345Z-42");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(aside, "");
+      const statusOf = async (alive: boolean) => {
+        const opts = {
+          env: ws.env,
+          isPidAlive: () => alive,
+          ...BOOTED_BEFORE_LOCK,
+          service: service(ws),
+        };
+        const text = await runHangarCommand(["status"], opts);
+        const json = await runHangarCommand(["status", "--json"], opts);
+        const { resident } = JSON.parse(json.lines.join("\n")) as {
+          resident: Record<string, unknown>;
+        };
+        return { lines: text.lines.filter((line) => line.startsWith("log:")), resident };
+      };
+      const moved = `log: service/resident.log was not a file only Home writes, so Home moved it to ${aside} and started a new one. Look at it, then delete it.`;
+      const stopped = await statusOf(false);
+      expect(stopped.lines).toEqual([moved]);
+      expect(stopped.resident["log"]).toEqual({ movedAside: [aside] });
+
+      // A resident Home that no installed unit started keeps its output where it was sent.
+      writeHangarLock(ws.hangarRoot, { ...LOCK, mode: "resident" });
+      expect((await statusOf(true)).lines).toEqual([moved]);
+
+      mkdirSync(join(ws.root, "Library", "LaunchAgents"), { recursive: true });
+      writeFileSync(
+        plist(ws.root),
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!-- written by crewhaus hangar install -->\n<plist/>\n',
+      );
+      const problem = `${join(dir, "resident.log")} is not there`;
+      const running = await statusOf(true);
+      expect(running.lines).toEqual([moved, `log: Home may be running without a log: ${problem}.`]);
+      expect(running.resident["log"]).toEqual({ movedAside: [aside], problem });
+      expect((await statusOf(false)).lines).toEqual([moved]);
+
+      // A directory that cannot be looked into is said, never a status that fails. Root may
+      // look anywhere.
+      if (process.getuid?.() === 0) return;
+      chmodSync(dir, 0o000);
+      try {
+        const closed = await statusOf(true);
+        const why = `${join(dir, "resident.log")} cannot be looked at (EACCES)`;
+        expect(closed.lines).toEqual([`log: Home may be running without a log: ${why}.`]);
+        expect(closed.resident["log"]).toEqual({ problem: why });
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "the service writes its log to a file of its own: a linked one is set aside unwritten, and status names it",
+    async () => {
+      const ws = newWorkspace();
+      const dir = join(ws.hangarRoot, "service");
+      const log = join(dir, "resident.log");
+      const target = join(ws.root, "profile");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(target, "# shell profile\n");
+      linkSync(target, log);
+      // Its own HOME, so neither process reads this computer's service file.
+      const env = { ...ws.env, HOME: ws.root };
+      const proc = Bun.spawn(
+        [process.execPath, CLI_PATH, "hangar", "serve", "--resident", "--port", "0"],
+        {
+          cwd: ws.root,
+          env: { ...env, PATH: process.env["PATH"] ?? "" },
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        },
+      );
+      try {
+        // Until it has said where it listens, which it does last.
+        const said = () => existsSync(log) && readFileSync(log, "utf8").includes("└─");
+        for (let i = 0; i < 1_600 && proc.exitCode === null && !said(); i += 1) {
+          await Bun.sleep(50);
+        }
+        expect(readHangarLock(ws.hangarRoot)).toMatchObject({ pid: proc.pid, mode: "resident" });
+        proc.kill("SIGTERM");
+        expect(await proc.exited).toBe(0);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+        await proc.exited;
+      }
+      expect(readFileSync(target, "utf8")).toBe("# shell profile\n");
+      const aside = readdirSync(dir).filter((name) => name.startsWith("resident.log.aside-"));
+      expect(aside).toHaveLength(1);
+      const movedTo = join(dir, aside[0] as string);
+      expect(lstatSync(movedTo).ino).toBe(lstatSync(target).ino);
+      const st = lstatSync(log);
+      expect([st.isFile(), st.nlink, st.mode & 0o777]).toEqual([true, 1, 0o600]);
+      const text = readFileSync(log, "utf8");
+      expect(text).toContain("┌─ Hangar — the CrewHaus harness manager");
+      expect(text).toContain("hangar: shutting down…");
+      const status = await runHangarCommand(["status"], { env });
+      expect(status.lines.filter((line) => line.startsWith("log:"))).toEqual([
+        `log: service/resident.log was not a file only Home writes, so Home moved it to ${movedTo} and started a new one. Look at it, then delete it.`,
+      ]);
+    },
+    // A whole Home in a process of its own; CI runners start one far slower than a laptop.
+    120_000,
   );
 
   test("a lock with no mode is a window's", () => {
