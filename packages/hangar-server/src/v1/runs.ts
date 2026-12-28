@@ -79,6 +79,7 @@ import {
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { RUN_LEDGER_NAME, readPrunedRuns, runEventsPath } from "@crewhaus/harness-supervisor";
 import { readHarnessEnvFiles } from "../env-file";
+import { touchedKept, touchedOf } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
@@ -305,15 +306,29 @@ function lineageOfFound(ctx: V1Context, found: Pick<RunFound, "entry" | "dir">):
   return lineageOfRead(found.dir, runsReadOf(ctx.deps, found.entry.id, found.dir));
 }
 
-/** Whether a found run reads `people` and the people domain keeps it from this caller. */
+/**
+ * Whether what a found run wrote is kept from this caller: it reads `people` and the people
+ * domain does not release it, or it, or a conversation its rows name, used private profile
+ * notes (`../sessions` `touchedKept`).
+ */
 export function peopleWithheld(
   ctx: V1Context,
   found: RunFound,
   runId: string,
   lineage: RunLineage = lineageOfFound(ctx, found),
 ): boolean {
-  if (runMarkOf(found, runId, lineage) !== "people") return false;
-  return !peopleReleasedFor(ctx, found.entry.id, lineage)(runId);
+  if (
+    runMarkOf(found, runId, lineage) === "people" &&
+    !peopleReleasedFor(ctx, found.entry.id, lineage)(runId)
+  ) {
+    return true;
+  }
+  const touched = touchedOf(ctx.access, found.dir);
+  const caller = { access: ctx.access, harness: found.entry.id };
+  if (touchedKept(touched, { run: runId }, caller) !== undefined) return true;
+  return found.rows.some(({ session }) => {
+    return typeof session === "string" && touchedKept(touched, { session }, caller) !== undefined;
+  });
 }
 
 /** The refusal for a run whose records name a person's, to a caller they are not released to. */

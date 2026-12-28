@@ -271,6 +271,8 @@ describe("what the package exports", () => {
         "readTail",
         "readTouchedConversation",
         "readTouchedSessions",
+        "runStartersIn",
+        "startedByNothing",
         "subAgentsStartedBy",
         "refreshOperatorRecord",
         "registerIntakeRoot",

@@ -490,8 +490,8 @@ describe("the people rule", () => {
   ): PeopleRule => ({
     touched: () => touched,
     externalTool: () => answer,
-    childStarts: async ({ session, run }) => {
-      asked.push(`${session} ${run}`);
+    childStarts: async ({ session, run, parent }) => {
+      asked.push(`${session} ${run} ${parent}`);
       return records;
     },
   });
@@ -535,7 +535,7 @@ describe("the people rule", () => {
   });
 
   test("a sub-agent is recorded by both, and needs both", async () => {
-    const child = { session: "sess_00000000000000c1", run: mintRunId() };
+    const child = { session: "sess_00000000000000c1", run: mintRunId(), parent: mintRunId() };
     for (const [a, b] of [
       [true, true],
       [true, false],
@@ -544,7 +544,7 @@ describe("the people rule", () => {
       const asked: string[] = [];
       const both = await nested(rule(true, "refuse", asked, a), rule(true, "refuse", asked, b));
       expect(await both?.childStarts(child)).toBe(a && b);
-      expect(asked).toEqual(Array(2).fill(`${child.session} ${child.run}`));
+      expect(asked).toEqual(Array(2).fill(`${child.session} ${child.run} ${child.parent}`));
     }
   });
 });

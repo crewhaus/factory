@@ -1332,6 +1332,8 @@ export {
   SESSION_DIR_ENV,
   closedSessionRoot,
   containedSessionRoot,
+  harnessSessionPlaces,
+  harnessSessionRoots,
   resolveHarnessSessionRoot,
 } from "./approvals/root";
 export {

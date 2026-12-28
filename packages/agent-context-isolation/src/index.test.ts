@@ -340,7 +340,7 @@ describe("a sub-agent of a conversation that used profile notes", () => {
   });
   const opts = { name: "helper", instructions: "i", tools: [] };
 
-  test("is recorded, by its conversation and its run, before anything of it is on disk", async () => {
+  test("is recorded, by its conversation, its run and the run that starts it, before anything of it is on disk", async () => {
     const root = newTempRoot();
     try {
       const { parent, parentLog } = await makeParent(root);
@@ -357,7 +357,14 @@ describe("a sub-agent of a conversation that used profile notes", () => {
         () => createIsolatedContext(parent, opts),
       );
       expect(seen).toEqual([
-        { child: { session: child.sessionId, run: child.runContext.runId }, files: before },
+        {
+          child: {
+            session: child.sessionId,
+            run: child.runContext.runId,
+            parent: parent.runContext.runId,
+          },
+          files: before,
+        },
       ]);
       await child.eventLog.append({ kind: "user_message", payload: { content: "x" } });
       expect(readdirSync(root)).toContain(`${child.sessionId}.jsonl`);

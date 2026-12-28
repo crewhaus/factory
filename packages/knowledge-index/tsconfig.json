@@ -13,6 +13,7 @@
     { "path": "../eval-grader" },
     { "path": "../grader-safety-classifiers" },
     { "path": "../harness-lifecycle" },
+    { "path": "../harness-supervisor" },
     { "path": "../memory-store" },
     { "path": "../pii-redactor" },
     { "path": "../session-store" },

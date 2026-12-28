@@ -43,6 +43,7 @@ import { unverifiedBundle } from "@crewhaus/provability";
 import {
   type LocalityFence,
   createRunContext,
+  mintRunId,
   runWithScope,
   tagContent,
 } from "@crewhaus/run-context";
@@ -1074,6 +1075,26 @@ describe("a resumed conversation that used notes", () => {
     expect(done.lines.filter((line) => line.kind.startsWith("people_"))).toMatchObject([
       { kind: "people_withheld", payload: { slot: "asker", reason: "record-failed" } },
     ]);
+  });
+
+  test("a sub-agent from before its first notes is recorded with the run that started it", async () => {
+    const h = harness();
+    const session = (await talk(h, { _adapter: scripted([]) })).session;
+    const [child, childRun] = ["sess_00000000000000c1", mintRunId()];
+    const file = join(h.sessions, `${session}.jsonl`);
+    const linesOf = (path: string) =>
+      readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line));
+    const stamped = linesOf(file).find((line) => line.kind === "run_stamp");
+    const payload = { name: "helper", childSessionId: child, childRunId: childRun };
+    writeFileSync(file, `${JSON.stringify({ kind: "sub_agent_start", payload })}\n`, { flag: "a" });
+    await talk(h, { _adapter: scripted([]), resume: { sessionId: session }, people: seamOver(h) });
+    const parent = stamped?.payload.run;
+    expect(parent).toMatch(/^run_/);
+    const rows = linesOf(h.touched).filter((line) => line.session === child);
+    expect(rows).toMatchObject([{ run: childRun, parent, grant: GRANT }]);
   });
 
   test("its tools are refused from the first call, and a live seam's notes still come", async () => {

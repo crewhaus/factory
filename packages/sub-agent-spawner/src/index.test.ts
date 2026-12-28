@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -11,6 +11,7 @@ import {
   type SubAgentDefinition,
   projectParentHandle,
 } from "@crewhaus/agent-context-isolation";
+import { controlPaths } from "@crewhaus/control-records";
 import { isRunFailedError } from "@crewhaus/errors";
 import { type EventLog, openEventLog } from "@crewhaus/event-log";
 import { type RuleSet, emptyRuleSet } from "@crewhaus/permission-engine";
@@ -1865,6 +1866,15 @@ describe("spawnSubAgent — a conversation that used profile notes", () => {
       }
       expect([ran, asked]).toEqual([[], []]);
       expect([...new Set(projectedFor)]).toEqual([runContext.sessionId]);
+      // Each is on record with the run that started it.
+      const recordedRows = readFileSync(join(root, controlPaths(root).peopleTouchedFile), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { run?: string; parent?: string });
+      expect(recordedRows.map(({ parent }) => parent)).toEqual([
+        runContext.runId,
+        recordedRows[0]?.run,
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
