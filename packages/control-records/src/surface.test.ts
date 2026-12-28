@@ -123,6 +123,7 @@ describe("what the package exports", () => {
       [
         "ACTION_DECISION_TTL_MS",
         "CACHE_INDEX_DIR",
+        "OPERATOR_WORDS",
         "agreementRevisionsFileOf",
         "appendAgreementRevision",
         "appendAllLocked",
@@ -298,6 +299,7 @@ describe("what the package exports", () => {
         "appendConnection",
         "changeConnections",
         "connectionsTrouble",
+        "troubleOf",
         "warnTrouble",
         "connectionsWouldChange",
         "connectionBindingsFileOf",

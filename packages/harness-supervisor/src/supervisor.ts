@@ -354,6 +354,15 @@ export type SupervisorOptions = {
     readonly decideOnly: boolean;
   }) => Promise<AdmitAnswer>;
   /**
+   * What the head gets ready for a person's start, once nothing refuses it any more: asked
+   * once, after the operator, preflight and build checks and before the spawn, and for a
+   * restart of a running daemon before it is stopped, so the daemon is not down meanwhile.
+   * A start that is refused never asks it. It decides nothing, and one that throws changes
+   * nothing. It writes no part of the build, and the operator's record and the build are
+   * checked again when it is done.
+   */
+  readonly beforeSpawn?: () => Promise<void>;
+  /**
    * Whether whoever asked for this start may still make it, for a run the control API
    * started (`plan.apiRun`). Asked once more after the last hook, before anything is
    * activated, and again with the run's root about to be held, right before the spawn: on
@@ -1214,6 +1223,19 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     return { ok: false, reason: "build-not-active", message };
   };
 
+  /** `ready`: the restart that makes this start has had {@link SupervisorOptions.beforeSpawn}. */
+  type StartKind = { readonly automatic?: boolean; readonly ready?: boolean };
+
+  const getReady = async (): Promise<void> => {
+    try {
+      await options.beforeSpawn?.();
+    } catch (err) {
+      warn(
+        `${options.harnessDir}: not everything was ready before the start: ${toError(err).message}`,
+      );
+    }
+  };
+
   /**
    * One start, and for a person's start of a daemon the record that it should be running.
    * The record waits on a lock, so the start is over before it: a daemon that crashes
@@ -1221,7 +1243,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    */
   const start = async (
     gateOptions: GateOptions = {},
-    internal: { readonly automatic?: boolean } = {},
+    internal: StartKind = {},
   ): Promise<StartResult> => {
     const record: { desired?: ReturnType<typeof recordDesired> } = {};
     const result = await launch(gateOptions, internal, () => {
@@ -1239,7 +1261,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    */
   const launch = async (
     gateOptions: GateOptions,
-    internal: { readonly automatic?: boolean },
+    internal: StartKind,
     daemonUp: () => void,
   ): Promise<StartResult> => {
     if (closed) {
@@ -1455,6 +1477,22 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         } else {
           const check = verifyActiveBuild(options.harnessDir, options.target, launched);
           deployment = check.ok ? check.deployment : undefined;
+        }
+      }
+      if (
+        options.beforeSpawn !== undefined &&
+        internal.automatic !== true &&
+        internal.ready !== true
+      ) {
+        await getReady();
+        // It may have waited, so what may have changed meanwhile is asked again.
+        const disabledMeanwhile = operatorRefusal(options.harnessDir);
+        if (disabledMeanwhile !== undefined) return refuseDisabled(disabledMeanwhile);
+        if (plan.launchMode === "compiled" && deployment !== undefined) {
+          const launched = launchedEntryOf(options.harnessDir, plan.bundleDir, plan.entry);
+          const check = verifyActiveBuild(options.harnessDir, options.target, launched);
+          if (!check.ok) return refuseBuild(check.message);
+          deployment = check.deployment;
         }
       }
       refusal = undefined;
@@ -1866,6 +1904,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // "stop" without a pid is a no-op that used to delete a LIVE daemon's
       // runfile and spawn a duplicate beside it.
       await adoptIfRunfile();
+      let ready = false;
       // While a daemon runs, the start this restart makes is decided before the stop: a
       // refusal leaves the daemon running and says so.
       if (pid !== undefined || verifyRunfile(readRunfile(options.harnessDir), options.ops).live) {
@@ -1887,9 +1926,11 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
           const error = toError(err);
           return { ok: false, reason: "plan-failed", stage: "plan", error, kept: true };
         }
+        await getReady();
+        ready = true;
       }
       await stopRun({}, { record: false });
-      return start(gateOptions);
+      return start(gateOptions, { ready });
     },
     drain: async (request, timeoutMs) => {
       if (pid === undefined) {

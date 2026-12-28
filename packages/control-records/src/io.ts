@@ -196,5 +196,9 @@ export async function withControlLock<T>(
       `${label}: ${lockPath} is ${describeEntry(entry)}, not a lock file — refusing to wait on it, remove it or read it. If nothing should be there, delete it and retry.`,
     );
   }
-  return withFileLock(lockPath, fn, { label: LOCK_LABEL, ...options });
+  return withFileLock(lockPath, fn, {
+    label: LOCK_LABEL,
+    createError: (message) => new RecordsBusyError(message),
+    ...options,
+  });
 }

@@ -127,7 +127,8 @@ import { cliAgreementPort } from "./agreement-port";
 import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
-import { type FirstLeaseOptions, mintFirstLeases } from "./first-lease";
+import { type FirstLeaseOptions, mintFirstLeases, notFromHere } from "./first-lease";
+import { homeRefusal } from "./github-access";
 import { residentState } from "./hangar-service";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
 import { exitLines, jsonOut, printable } from "./printable";
@@ -383,6 +384,8 @@ export function supervisorFor(
     readonly mayStart?: () => boolean;
   } = {},
   head: StartHead = "cli-direct",
+  /** What a start gets ready once nothing refuses it (`SupervisorOptions.beforeSpawn`). */
+  beforeSpawn?: () => Promise<void>,
 ): HarnessSupervisor {
   const env = opts.env ?? process.env;
   const ops = opts.ops ?? createProcessOps();
@@ -449,6 +452,7 @@ export function supervisorFor(
       });
     },
     ...(run.mayStart !== undefined ? { mayStart: run.mayStart } : {}),
+    ...(beforeSpawn !== undefined ? { beforeSpawn } : {}),
     clock: opts.clock ?? systemClock,
     managerVersion: cliVersion() ?? "0.0.0",
     // A person's start and stop are written down for the recovery that runs after a reboot.
@@ -803,21 +807,27 @@ async function receipted(
 
 /**
  * What a start says of the GitHub access it minted first: nothing when there was none to
- * mint, or it was minted. Only for the harness Home lists at this folder, and never for an
- * agent's tool, since refreshing access is a person's command.
+ * mint, or it was minted. Only for the harness Home lists at this folder, by the list and
+ * the Home the shell names and no file in the folder, and never for an agent's tool, since
+ * refreshing access is a person's command.
  */
 async function firstLeaseLines(
   harness: ResolvedHarness,
   opts: DaemonCommandOptions,
+  verb: "start" | "restart",
 ): Promise<readonly string[]> {
   const env = opts.env ?? process.env;
   const agentTool = env[AGENT_TOOL_ENV];
   if (agentTool !== undefined && agentTool !== "") return [];
+  const asked = { command: `daemon ${verb}`, cwd: opts.cwd };
+  const refusal = homeRefusal(asked);
+  if (refusal !== undefined) return notFromHere(harness.dir, refusal);
   const row = listedHarness(harness.dir, opts);
   if (row === undefined || row.archived !== undefined) return [];
   return mintFirstLeases({
     hangarRoot: resolveHangarRoot(env),
     harness: { id: row.id, dir: harness.dir },
+    asked,
     keychain: opts.keychain,
     ...opts.github,
   });
@@ -868,6 +878,7 @@ async function daemonStart(
     restart ? "controls.restart" : "controls.start",
     opts,
     async () => {
+      let access: readonly string[] = [];
       const supervisor = supervisorFor(
         harness,
         opts,
@@ -885,6 +896,9 @@ async function daemonStart(
             : {},
         {},
         head,
+        async () => {
+          access = await firstLeaseLines(harness, opts, verb);
+        },
       );
       try {
         // A restart from the terminal is by construction a restart of a daemon
@@ -892,7 +906,6 @@ async function daemonStart(
         // a supervisor with no pid stops nothing, leaves the runfile in place,
         // and then refuses its own start with "already running".
         if (restart) await supervisor.adopt();
-        const access = await firstLeaseLines(harness, opts);
         const result = restart ? await supervisor.restart() : await supervisor.start();
         const settle = settleStart(result);
         if (result.ok) {

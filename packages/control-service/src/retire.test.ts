@@ -93,6 +93,8 @@ function setUp(
   extra: {
     readonly revokers?: readonly RetireRevoker[];
     readonly sessionRoot?: string | null;
+    readonly raw?: boolean;
+    readonly onWarn?: (message: string) => void;
   } = {},
 ) {
   const hangarRoot = tempDir("control-service-home-");
@@ -115,6 +117,8 @@ function setUp(
     holder: { pid: 1, host: "h" },
     ...(extra.revokers !== undefined ? { revokers: extra.revokers } : {}),
     ...("sessionRoot" in extra ? { sessionRoot: extra.sessionRoot } : {}),
+    ...(extra.raw !== undefined ? { raw: extra.raw } : {}),
+    ...(extra.onWarn !== undefined ? { onWarn: extra.onWarn } : {}),
   });
   return { hangarRoot, harness, registry, row, receipt, steps };
 }
@@ -349,6 +353,37 @@ describe("retire's own steps", () => {
     const t = setUp({ revokers: [{ ...ending, connections: true }] });
     expect((await t.steps.revokeConnections()).detail).toBe("1 revoker(s) ran");
   });
+
+  test("a step that could not write says which record it was; its raw text goes to Home's log, or to the person at its computer", async () => {
+    for (const raw of [false, true]) {
+      const warned: string[] = [];
+      const s = setUp({ raw, onWarn: (line) => warned.push(line) });
+      const lock = join(s.hangarRoot, "control", "lock");
+      mkdirSync(join(s.hangarRoot, "control"), { recursive: true });
+      writeFileSync(lock, JSON.stringify({ pid: 424242 }));
+      const held = await s.steps.recordLifecycle();
+      rmSync(lock);
+      // The control folder's place is taken by a file.
+      const operator = join(s.harness, ".crewhaus", "run", "control");
+      mkdirSync(join(s.harness, ".crewhaus", "run"), { recursive: true });
+      writeFileSync(operator, "");
+      const kept = await s.steps.keepDisabled();
+      expect([held.ok, kept.ok]).toEqual([false, false]);
+      if (raw) {
+        expect(held.detail).toContain(`${lock} is held by pid 424242`);
+        expect(warned).toEqual([]);
+        continue;
+      }
+      expect(held.detail).toBe("Home's lifecycle record is in use. Try again.");
+      expect(kept.detail).toEndWith("run `crewhaus daemon disable` in its directory");
+      for (const detail of [held.detail, kept.detail]) {
+        expect(detail).not.toContain(s.hangarRoot);
+        expect(detail).not.toContain(s.harness);
+        expect(detail).not.toContain("424242");
+      }
+      expect(warned[0]).toContain(`${lock} is held by pid 424242`);
+    }
+  }, 20_000); // It waits its whole two seconds for a held lock, twice.
 
   test("an unregistered harness's row is skipped", async () => {
     const s = setUp();

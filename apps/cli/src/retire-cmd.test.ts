@@ -216,6 +216,23 @@ function setUp(
   return { root, dir, hangarRoot, registryRoot, row, ops, opts, calls, retire };
 }
 
+describe("a retire in a folder whose .env file names Home's folders", () => {
+  test("ends nothing in that Home and changes nothing, a dry run too", async () => {
+    const s = setUp();
+    writeFileSync(join(s.dir, ".env"), "CREWHAUS_HANGAR_ROOT=./.x\n");
+    const before = tree(s.root);
+    for (const dryRun of [true, false]) {
+      const out = await s.retire({ cwd: s.dir, dryRun });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+      expect(out.lines).toEqual([
+        expect.stringContaining("crewhaus retire: CREWHAUS_HANGAR_ROOT is set in ./.env."),
+      ]);
+    }
+    expect(tree(s.root)).toEqual(before);
+    expect(s.calls).toEqual([]);
+  });
+});
+
 describe("the state a retire keeps holds no people record", () => {
   const TOKENS = ["run/control-token", "run/gateway-jwt-secret", "run/mcp-token"];
   const ORDINARY = "sess_00000000000000b2";

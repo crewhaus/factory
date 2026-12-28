@@ -153,6 +153,7 @@ const githubAppView = z
     configured: githubConfigured,
     settingsUrl: z.string().nullable(),
     uninstalled: z.boolean(),
+    recording: z.boolean(),
     installations: z.array(githubInstallationView),
   })
   .passthrough();
@@ -164,6 +165,7 @@ const githubBoundView = z
     repo: z.string(),
     leaseUntil: z.string().nullable(),
     why: z.string().nullable(),
+    note: z.string().nullable(),
     verb: z.string().nullable(),
   })
   .passthrough();

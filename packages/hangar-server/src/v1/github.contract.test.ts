@@ -78,6 +78,12 @@ const keychain: KeychainPort = {
 let keys = 0;
 const post = (path: string, body: unknown = {}) =>
   home.call("POST", path, { body, headers: { [IDEMPOTENCY_HEADER]: `github-${++keys}` } });
+const send = (own: V1Home, method: string, path: string, body?: unknown, secret?: string) =>
+  own.call(method, path, {
+    ...(body !== undefined ? { body } : {}),
+    ...(secret !== undefined ? { secret } : {}),
+    headers: { [IDEMPOTENCY_HEADER]: `reader-${++keys}` },
+  });
 const refresh = async (): Promise<string> => {
   const done = await post(`/api/v1/harnesses/${h.id}/github/refresh`);
   expect(done.body["receipt"]).toMatchObject({ state: "succeeded" });
@@ -116,7 +122,7 @@ describe("a harness bound through a GitHub App", () => {
       const read = await home.call("GET", "/api/v1/connections/github", { secret: viewer.secret });
       expect(read.body).toMatchObject({
         present: true,
-        note: "You need permission to manage Home's registry to see which harnesses use this.",
+        note: "Ask an owner of this Home to see which harnesses use these repositories.",
         bound: [],
       });
     },
@@ -137,7 +143,9 @@ describe("a harness bound through a GitHub App", () => {
       const lease = await Bun.file(file()).json();
       expect(now?.["leaseUntil"]).toBe(lease.expiresAt);
       writeFileSync(file(), JSON.stringify({ ...lease, expiresAt: lease.issuedAt }));
-      expect(await access()).toMatchObject({ leaseUntil: lease.issuedAt, why: "expired", verb });
+      // What Home issued stands until the time Home has for it, whatever the file says.
+      const until = lease.expiresAt;
+      expect(await access()).toMatchObject({ leaseUntil: until, why: "expired", verb });
       rmSync(file());
     },
     SLOW,
@@ -549,13 +557,6 @@ describe("a harness another Home that serves the list has access on record for",
 });
 
 describe("what a reader is told of Home's own files", () => {
-  const send = (own: V1Home, method: string, path: string, body?: unknown, secret?: string) =>
-    own.call(method, path, {
-      ...(body !== undefined ? { body } : {}),
-      ...(secret !== undefined ? { secret } : {}),
-      headers: { [IDEMPOTENCY_HEADER]: `reader-${++keys}` },
-    });
-
   test(
     "a change Home could not write down says why in its receipt, and its folder and the holder are in Home's log alone",
     async () => {
@@ -634,6 +635,36 @@ describe("what a reader is told of Home's own files", () => {
     SLOW,
   );
 
+  // Where the mode of a folder stops nobody, there is nothing to see.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a retire Home could not write down names no folder to who asked, and Home's log has it",
+    async () => {
+      const warned: string[] = [];
+      const own = await v1Home({ keychain, onWarn: (line) => warned.push(line) });
+      try {
+        const h = await own.harness("written-down");
+        const max = await own.member("Max", "owner", { scope: `harness:${h.id}` });
+        const retire = `/api/v1/harnesses/${h.id}/controls/retire`;
+        const plan = await send(own, "POST", retire, {}, max.secret);
+        const body = { dryRun: false, confirmName: "written-down", nonce: plan.body["nonce"] };
+        warned.length = 0;
+        chmodSync(own.t.registryRoot, 0o500);
+        const done = await send(own, "POST", retire, body, max.secret);
+        chmodSync(own.t.registryRoot, 0o700);
+        expect(done.body["steps"]).toContainEqual({
+          kind: "archiveRegistryRow",
+          status: "failed",
+          note: "Home's list of harnesses cannot be written (EACCES).",
+        });
+        expect(warned.join("\n")).toContain(own.t.registryRoot);
+        expect(JSON.stringify(done.body)).not.toContain(inJson(own.t.workspace));
+      } finally {
+        await own.t.stop();
+      }
+    },
+    SLOW,
+  );
+
   test(
     "one who may see a harness and no other is told of the rest by a count, with no name, id or folder",
     async () => {
@@ -676,6 +707,39 @@ describe("what a reader is told of Home's own files", () => {
 });
 
 describe("a Home whose list of harnesses is damaged", () => {
+  test(
+    "refuses to refresh a harness it cannot place, and names the list's file only to who manages Home",
+    async () => {
+      const own = await v1Home({ keychain });
+      try {
+        const h = await own.harness("retired-here");
+        const list = join(own.t.registryRoot, "harnesses.json");
+        const doc = JSON.parse(readFileSync(list, "utf8")) as { harnesses: object[] };
+        const archived = { at: "2026-12-01T00:00:00.000Z", by: "local", cmd: "cmd" };
+        const harnesses = [
+          ...doc.harnesses.map((row) => ({ ...row, archived })),
+          { specName: "lost" },
+        ];
+        writeFileSync(list, JSON.stringify({ ...doc, harnesses }));
+        const max = await own.member("Max", "maintainer", { scope: `harness:${h.id}` });
+        const refresh = `/api/v1/harnesses/${h.id}/github/refresh`;
+        for (const [secret, named] of [
+          [max.secret, false],
+          [undefined, true],
+        ] as const) {
+          const refused = await send(own, "POST", refresh, {}, secret);
+          const error = refused.body["error"] as Record<string, unknown>;
+          expect([refused.status, error["reason"]]).toEqual([503, "registry_unreadable"]);
+          expect(error["message"]).toStartWith("Home cannot read its list of harnesses");
+          expect(String(error["message"]).includes(list)).toBe(named);
+        }
+      } finally {
+        await own.t.stop();
+      }
+    },
+    SLOW,
+  );
+
   test(
     "starts, leaves the list as it is, and says where it is",
     async () => {

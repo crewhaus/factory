@@ -14,7 +14,8 @@ const OWNER_TEXT = {
 } as const;
 
 /** Why replacing a key has no twin: a key never goes in a command line. */
-export const GITHUB_KEY_NO_TWIN = "Upload the key in Home; a key never goes in argv.";
+export const GITHUB_KEY_NO_TWIN =
+  "There is no command for this, so that the key stays out of your shell's history.";
 
 /** Why linking has no twin: GitHub signs the person in, in a browser. */
 export const GITHUB_LINK_NO_TWIN = "Linking needs a browser sign-in to GitHub.";

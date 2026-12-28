@@ -27,16 +27,20 @@ import {
 } from "@crewhaus/control-service";
 import {
   type FlowBinding,
+  type IssuedToken,
   appSecretName,
   configuredOf,
   connectionsById,
   flowCookie,
   installationPageOf,
   lackingPermissions,
+  pendingConversions,
   presetPermissions,
+  readIssued,
   settingsPageOf,
   subjectOfCon,
 } from "@crewhaus/github-app";
+import { unbindCommand } from "@crewhaus/harness-registry";
 import { leaseProblem, readLease } from "@crewhaus/tool-codehost/credentials";
 import type { GithubServing } from "../github";
 import { atLeast09, readCompiledWith } from "./compiler";
@@ -227,6 +231,130 @@ function flowOf(ctx: V1Context): { readonly flow?: GithubFlowResult | null } {
   return { flow: ctx.deps.github?.flowResult(ref, asked) ?? null };
 }
 
+/** Until when the access Home issued stands: the last of its tokens GitHub may still take. */
+const standsUntil = (tokens: readonly IssuedToken[]): string | null =>
+  tokens
+    .map((t) => new Date(t.expiresAt).toISOString())
+    .sort()
+    .at(-1) ?? null;
+
+/** Whether the harness's own file names the binding as Home's record does, in words when not. */
+function ownFileNote(dir: string, name: string, connection: string, repo: string): string | null {
+  const read = readConnectionBindings(dir);
+  if (read.state === "unreadable") {
+    return "The harness's own list of its repositories can't be read.";
+  }
+  const own = read.state === "present" ? read.file.bindings[name] : undefined;
+  if (own === undefined) return "The harness's own list of its repositories does not name it.";
+  return own.connection === connection && own.repo === repo
+    ? null
+    : "The harness's own list of its repositories names another one.";
+}
+
+/**
+ * Which harness reaches which repository, and until when: Home's record of what a person
+ * bound, and its record of the tokens it issued. A harness can write what is in its own
+ * folder, so its files only add why it cannot use its access, or that they say otherwise: a
+ * row never goes away, or changes its repository or its time, by what a harness writes.
+ */
+function boundOf(ctx: V1Context): {
+  readonly bound: readonly Record<string, unknown>[];
+  readonly truncated: boolean;
+  readonly note: string | null;
+} {
+  const now = ctx.deps.now();
+  const recorded = readHomeInstallationBindings(ctx.deps.hangarRoot);
+  const issued = readIssued(ctx.deps.hangarRoot);
+  const entries = new Map(ctx.deps.registry.list().map((e) => [e.id, e]));
+  const listWhole = ctx.deps.registry.unreadable() === undefined;
+  type Access = {
+    readonly harness: string;
+    readonly binding: string;
+    readonly repo: string;
+    readonly repoId: number;
+    /** The connection it is bound to; absent for a token no binding on record is for. */
+    readonly connection?: string;
+    readonly tokens: IssuedToken[];
+  };
+  const all = new Map<string, Access>();
+  if (recorded.state === "present") {
+    for (const [harness, named] of Object.entries(recorded.bindings)) {
+      for (const [binding, { connection, repo, repoId }] of Object.entries(named)) {
+        all.set(`${harness}/${binding}`, {
+          harness,
+          binding,
+          repo,
+          repoId,
+          connection,
+          tokens: [],
+        });
+      }
+    }
+  }
+  for (const token of issued.state === "read" ? issued.tokens : []) {
+    if (token.over === true || Date.parse(token.expiresAt) <= now) continue;
+    const { harness, binding, repo, repoId } = token;
+    const at = `${harness}/${binding}`;
+    const bound = all.get(at);
+    if (bound?.repoId === repoId) bound.tokens.push(token);
+    else {
+      // Its binding has ended, or names another repository now: it stands all the same.
+      const old = all.get(`${at}/${repoId}`) ?? { harness, binding, repo, repoId, tokens: [] };
+      old.tokens.push(token);
+      all.set(`${at}/${repoId}`, old);
+    }
+  }
+  const rows = [...all.values()].map((access) => {
+    const { harness, binding, repo, connection, tokens } = access;
+    const entry = entries.get(harness);
+    const dir = entry === undefined ? undefined : liveDirOf(entry);
+    const leaseUntil = standsUntil(tokens);
+    const problem = dir === undefined ? undefined : leaseProblem(readLease(dir, binding), now);
+    // A file that says there is access Home never issued is no access.
+    const none = leaseUntil === null && issued.state === "read";
+    const gone =
+      entry === undefined
+        ? listWhole
+          ? "It is not on Home's list of harnesses."
+          : "Home cannot read its whole list of harnesses, so it may be a harness that is there."
+        : entry.archived !== undefined
+          ? "This harness is retired."
+          : dir === undefined
+            ? "This harness's folder is missing."
+            : undefined;
+    const bound = connection !== undefined;
+    const ended = !bound && recorded.state !== "unreadable";
+    const why = problem?.why ?? (none || dir === undefined ? "absent" : null);
+    return {
+      harness,
+      binding,
+      repo,
+      leaseUntil,
+      why,
+      note: ended
+        ? "It is no longer bound, and GitHub has not confirmed that this access is over."
+        : (gone ?? (bound ? ownFileNote(dir as string, binding, connection, repo) : null)),
+      // Access is renewed where the harness is; anywhere else a person ends it by its id, once
+      // Home's whole list says that no harness there has it.
+      verb:
+        !bound || (entry === undefined && !listWhole)
+          ? null
+          : gone !== undefined
+            ? unbindCommand(binding, harness)
+            : why !== null
+              ? `crewhaus github refresh --harness ${harness}`
+              : null,
+    };
+  });
+  const note =
+    recorded.state === "unreadable"
+      ? "Home cannot read its record of which harnesses use a GitHub App, so harnesses may be missing here."
+      : issued.state === "unreadable"
+        ? "Home cannot read its record of the GitHub access it issued, so how long each lasts is not known."
+        : null;
+  return { bound: rows.slice(0, BOUND_CAP), truncated: rows.length > BOUND_CAP, note };
+}
+
 const status: V1Handler = async (ctx) => {
   const github = ctx.deps.github;
   const empty = {
@@ -256,7 +384,19 @@ const status: V1Handler = async (ctx) => {
   const recorded = [...byId.values()];
   const all = recorded.filter((c) => c.state !== "removed");
   const appRecords = all.filter((c) => c.kind === "github-app");
-  if (appRecords.length === 0) return { status: 200, body: empty };
+  const canSee = ctx.access.authorize("home.registry.manage").allow;
+  const { note, ...reach } = canSee
+    ? boundOf(ctx)
+    : {
+        bound: [],
+        truncated: false,
+        note: "Ask an owner of this Home to see which harnesses use these repositories.",
+      };
+  if (appRecords.length === 0) return { status: 200, body: { ...empty, ...reach } };
+  // Apps GitHub made whose key is kept: Home's sweep finishes their records.
+  const recording = new Set(
+    pendingConversions(ctx.deps.hangarRoot).map(({ flow }) => flow.connection),
+  );
   const secrets = await github.secrets();
   const apps = [];
   // The weaker place is said when any app's key is kept there.
@@ -283,6 +423,7 @@ const status: V1Handler = async (ctx) => {
       uninstalled:
         installations.length === 0 &&
         recorded.some((i) => i.kind === "github-installation" && i.app === app.id),
+      recording: app.state === "creating" && recording.has(app.id),
       installations: installations.map((i) => {
         const login = subjectOfCon(ctx.deps.hangarRoot, i.id)?.login;
         return {
@@ -293,6 +434,8 @@ const status: V1Handler = async (ctx) => {
           repositories: all.filter(
             (r) =>
               r.kind === "repository" &&
+              // One taken off the installation on GitHub stays on record, out of reach.
+              r.state !== "unreachable" &&
               r.credentialRef?.kind === "installation" &&
               r.credentialRef.connection === i.id,
           ).length,
@@ -303,48 +446,9 @@ const status: V1Handler = async (ctx) => {
       }),
     });
   }
-  const canSee = ctx.access.authorize("home.registry.manage").allow;
-  const bound: Record<string, unknown>[] = [];
-  let truncated = false;
-  for (const entry of canSee
-    ? ctx.deps.registry.list().filter((e) => e.archived === undefined)
-    : []) {
-    const dir = liveDirOf(entry);
-    if (dir === undefined) continue;
-    const read = readConnectionBindings(dir);
-    if (read.state !== "present") continue;
-    for (const [name, b] of Object.entries(read.file.bindings)) {
-      if (b.credentialRef?.kind !== "installation") continue;
-      if (bound.length >= BOUND_CAP) {
-        truncated = true;
-        break;
-      }
-      const lease = readLease(dir, name);
-      const problem = leaseProblem(lease, ctx.deps.now());
-      bound.push({
-        harness: entry.id,
-        binding: name,
-        repo: b.repo ?? "",
-        leaseUntil: lease.state === "present" ? lease.lease.expiresAt : null,
-        why: problem?.why ?? null,
-        verb: problem === undefined ? null : `crewhaus github refresh --harness ${entry.id}`,
-      });
-    }
-  }
   return {
     status: 200,
-    body: {
-      present: true,
-      note: canSee
-        ? null
-        : "You need permission to manage Home's registry to see which harnesses use this.",
-      verb: null,
-      store,
-      apps,
-      bound,
-      truncated,
-      ...flowOf(ctx),
-    },
+    body: { present: true, note, verb: null, store, apps, ...reach, ...flowOf(ctx) },
   };
 };
 

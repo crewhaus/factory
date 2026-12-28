@@ -843,6 +843,7 @@ function githubStates(harness: RouteHarness): ScreenState[] {
     configured: { pem: true, webhook: true, client: true },
     settingsUrl: `${settings}/apps/crewhaus-for-acme`,
     uninstalled: false,
+    recording: false,
     installations: [installation],
   };
   const state = (
@@ -862,8 +863,9 @@ function githubStates(harness: RouteHarness): ScreenState[] {
           harness: harness.id,
           binding: "app",
           repo: "acme/app",
-          leaseUntil: "2026-12-09T14:32:00.000Z",
+          leaseUntil: null,
           why: "expired",
+          note: null,
           verb: `crewhaus github refresh --harness ${harness.id}`,
         },
       ],

@@ -10,7 +10,7 @@ import { RecordsBusyError } from "./io";
 export type WriteTrouble = { readonly reason: string; readonly detail?: string };
 
 /** What a change was made to, in the words its trouble is told in. */
-type TroubleWords = {
+export type TroubleWords = {
   /** Another process holds the record's lock. */
   readonly held: string;
   /** The folder cannot be written; the system's own code follows it. */
@@ -36,10 +36,27 @@ export const EVENTS_WORDS: TroubleWords = {
   other: "The harness's project log could not be written.",
 };
 
+export const USAGE_WORDS: TroubleWords = {
+  held: "The harness's usage file record is in use. Try again.",
+  folder: "The harness's usage file record cannot be written",
+  other: "The harness's usage file record could not be changed.",
+};
+
+/** First consumers: the operator record's writer here, and control-service's retire. */
+export const OPERATOR_WORDS: TroubleWords = {
+  held: "The harness's operator record is in use. Try again.",
+  folder: "The harness's operator record cannot be written",
+  other: "The harness's operator record could not be changed.",
+};
+
 /** The system's codes that say a place cannot be written, whatever the change is. */
 const NOT_WRITABLE: ReadonlySet<unknown> = new Set(["EACCES", "EPERM", "EROFS", "ENOSPC"]);
 
-/** `err` is what was thrown, or the refusal of a folder or a file that was answered. */
+/**
+ * `err` is what was thrown, or the refusal of a folder or a file that was answered.
+ *
+ * First consumers: the writers here, and control-service's retire.
+ */
 export function troubleOf(err: unknown, words: TroubleWords): WriteTrouble & { detail: string } {
   const { code, reason, message } = Object(err) as Readonly<Record<string, unknown>>;
   const why = NOT_WRITABLE.has(code)

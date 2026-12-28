@@ -9,7 +9,7 @@ import type { GithubAccessPorts } from "@crewhaus/control-service";
 import { refreshLeases } from "@crewhaus/github-app";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { leaseProblem, readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
-import { githubAccess } from "./github-access";
+import { type HomeAsked, githubAccess } from "./github-access";
 
 /** How long a start waits for all of it: Home's secret store and every request. */
 const DEADLINE_MS = 10_000;
@@ -20,6 +20,8 @@ export type FirstLeaseOptions = {
   readonly hangarRoot: string;
   /** The harness as Home lists it: its row's id, at that row's folder. */
   readonly harness: { readonly id: string; readonly dir: string };
+  /** The command that starts it, and the folder that was run in. */
+  readonly asked: HomeAsked;
   readonly keychain?: KeychainPort | undefined;
   /** How GitHub is reached; injected in tests, which point it at a fake. */
   readonly ports?: GithubAccessPorts["ports"] | undefined;
@@ -55,6 +57,20 @@ function namesIn(dir: string): readonly string[] {
     : [];
 }
 
+const retryLine = (dir: string): string =>
+  `  try: crewhaus github refresh --harness ${shellWord(dir)}`;
+
+/**
+ * What a start says when a `.env` file in the folder it was run in names Home's folders
+ * (`refusal`): nothing is minted from there, and a harness that has a repository through a
+ * GitHub App is told so. Reads the harness's own file alone.
+ */
+export function notFromHere(dir: string, refusal: string): readonly string[] {
+  return namesIn(dir).length === 0
+    ? []
+    : [`  GitHub access was not issued: ${refusal}`, retryLine(dir)];
+}
+
 /**
  * Mint what is missing. Answers the lines to print: none when the harness has no repository
  * through a GitHub App, or has its access. Home's secret store is opened, and GitHub asked,
@@ -62,7 +78,7 @@ function namesIn(dir: string): readonly string[] {
  */
 export async function mintFirstLeases(opts: FirstLeaseOptions): Promise<readonly string[]> {
   const { hangarRoot, harness } = opts;
-  const retry = `  try: crewhaus github refresh --harness ${shellWord(harness.dir)}`;
+  const retry = retryLine(harness.dir);
   const not = (failed: readonly { readonly binding: string; readonly why: string }[]) =>
     failed.length === 0
       ? []
@@ -85,7 +101,7 @@ export async function mintFirstLeases(opts: FirstLeaseOptions): Promise<readonly
       refreshLeases({
         hangarRoot,
         harnesses: [harness],
-        ...githubAccess(hangarRoot, opts.keychain, {
+        ...githubAccess(hangarRoot, opts.asked, opts.keychain, {
           ...ports,
           // One deadline for every request together, beside each request's own.
           fetch: (input, init) =>

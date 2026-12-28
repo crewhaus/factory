@@ -19,7 +19,7 @@ import {
 import { connectionsById, subjectOfCon } from "@crewhaus/github-app";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { terminalSafe } from "@crewhaus/run-inspect";
-import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
@@ -28,6 +28,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { githubAccess, homeRefusal } from "./github-access";
 import {
   type GithubPageAsk,
   HOME_NOT_RUNNING,
@@ -195,6 +196,10 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
     };
   }
   const args = parseArgs(label, argv.slice(1), CLI_FAMILY.sub[verb].flags);
+  // Every verb speaks for one Home, which its records, its keys and its page's address are of.
+  const asked = { command: label, cwd: deps.cwd };
+  const refusal = homeRefusal(asked);
+  if (refusal !== undefined) return { lines: [refusal], exitCode: exitFor("invalid") };
   const json = args.booleans.has("json");
   const hangarRoot = resolveHangarRoot(env);
   if (verb === "status") return statusLines(hangarRoot, json);
@@ -219,10 +224,7 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
       .map((e) => ({ id: e.id, dir: e.dir }));
   const home: GithubCommandHome = {
     hangarRoot,
-    secrets: await createHomeSecrets(
-      hangarRoot,
-      deps.keychain !== undefined ? { keychain: deps.keychain } : {},
-    ),
+    secrets: await githubAccess(hangarRoot, asked, deps.keychain).secrets(),
     ports: deps.github ?? {},
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     harnesses: live,

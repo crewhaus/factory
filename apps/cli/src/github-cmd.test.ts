@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
@@ -146,6 +146,44 @@ describe("crewhaus github", () => {
       expect(out.exitCode).not.toBe(0);
       expect(out.lines.join("\n")).toContain("a person does this");
     }
+  });
+
+  test("no verb goes by a Home that a .env file in the folder names: no address, and no change", async () => {
+    const e = env();
+    const folder = join(e.HOME, "harness");
+    mkdirSync(join(folder, ".x"), { recursive: true });
+    writeFileSync(
+      join(folder, ".x", "settings.json"),
+      JSON.stringify({ links: { baseUrl: "https://home.other.example" } }),
+    );
+    writeFileSync(join(folder, ".env"), "CREWHAUS_HANGAR_ROOT=./.x\n");
+    const con = mintId("con");
+    for (const argv of [
+      ["connect"],
+      ["connect", "--json"],
+      ["install"],
+      ["status"],
+      ["sync", con],
+      ["refresh"],
+      ["disconnect", con, "--confirm", "x"],
+    ]) {
+      const out = await runGithubCommand(argv, {
+        // As Bun has it before any code runs.
+        env: { ...e, CREWHAUS_HANGAR_ROOT: join(folder, ".x") },
+        cwd: folder,
+        lock: () => ({ url: "http://127.0.0.1:7787", port: 7787 }),
+      });
+      expect([argv[0], out.exitCode, out.lines.length]).toEqual([
+        argv[0],
+        EXIT_FOR_ERROR.invalid,
+        1,
+      ]);
+      expect(out.lines[0]).toStartWith(
+        `crewhaus github ${argv[0]}: CREWHAUS_HANGAR_ROOT is set in ./.env.`,
+      );
+      expect(out.lines[0]).not.toContain("http");
+    }
+    expect(readdirSync(join(folder, ".x"))).toEqual(["settings.json"]);
   });
 
   test("disconnect without the app's name typed exactly is refused, and the app stays", async () => {

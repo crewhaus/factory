@@ -11,6 +11,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -159,6 +160,37 @@ describe("crewhaus repo", () => {
     expect(removed.lines.join("\n")).toContain("try: crewhaus repo unbind");
     expect((await w.repo(["unbind", "widgets", "--harness", w.harness])).exitCode).toBe(0);
     expect((await w.repo(["remove", con])).exitCode).toBe(0);
+  });
+
+  test("Home's records are changed in no Home a .env file in the folder names, and nothing is written", async () => {
+    const root = tmp("repo-dotenv-");
+    const home = join(root, ".x");
+    writeFileSync(join(root, ".env"), "export CREWHAUS_HANGAR_ROOT=./.x\n");
+    writeFileSync(join(root, "crewhaus.yaml"), "name: x\ntarget: cli\n");
+    const con = mintId("con");
+    for (const argv of [
+      ["add", "acme/app"],
+      ["remove", con],
+      ["bind", "app", con],
+      ["unbind", "app"],
+      ["unbind", "app", "--harness", HRN],
+      ["grant", con, mintId("prn")],
+      ["ungrant", con, mintId("prn")],
+    ]) {
+      const out = await runRepoCommand(argv, {
+        env: {
+          CREWHAUS_HANGAR_ROOT: home,
+          CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+          HOME: root,
+        },
+        cwd: root,
+      });
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.invalid]);
+      expect(out.lines).toEqual([
+        expect.stringContaining(`crewhaus repo ${argv[0]}: CREWHAUS_HANGAR_ROOT is set in ./.env.`),
+      ]);
+    }
+    expect(readdirSync(root).sort()).toEqual([".env", "crewhaus.yaml"]);
   });
 
   test("list says which server a repository is on when that is not GitHub's own, in text and in --json", async () => {

@@ -50,7 +50,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { githubAccess } from "./github-access";
+import { githubAccess, homeRefusal } from "./github-access";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -163,6 +163,13 @@ async function repoCommandLines(argv: readonly string[], deps: RepoDeps): Promis
       exitCode: EXIT_FOR_ERROR.forbidden,
     };
   }
+  // Home's own records are changed in the Home the shell names, never in one a folder's file
+  // does. A sync changes the harness's own copy alone.
+  const refusal =
+    WRITES.has(verb) && verb !== "sync"
+      ? homeRefusal({ command: `repo ${verb}`, cwd: deps.cwd })
+      : undefined;
+  if (refusal !== undefined) return { lines: [refusal], exitCode: exitFor("invalid") };
   try {
     return await runVerb(verb, argv.slice(1), deps);
   } catch (err) {
@@ -300,7 +307,12 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   const control = (): ControlService => deps.control?.() ?? directControl(opts);
   const caller = { by: "", managesRegistry: true };
   // A change to a binding may end a token Home issued; its store is opened only then.
-  const github = githubAccess(home.hangarRoot, deps.keychain, deps.github);
+  const github = githubAccess(
+    home.hangarRoot,
+    { command: label, cwd: deps.cwd },
+    deps.keychain,
+    deps.github,
+  );
 
   if (verb === "list") return connectionLines(home, json);
   if (verb === "show") {

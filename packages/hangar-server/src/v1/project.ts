@@ -136,7 +136,7 @@ function callerOf(ctx: V1Context): ConnectionCaller {
 }
 
 function headFor(ctx: V1Context, entry: HangarHarnessEntry, dir: string): ProjectHead {
-  return { harnessDir: dir, harness: entry.id, now: ctx.deps.now };
+  return { harnessDir: dir, harness: entry.id, now: ctx.deps.now, onWarn: ctx.deps.onWarn };
 }
 
 function asError(refusal: ProjectCommandRefusal): V1Error {

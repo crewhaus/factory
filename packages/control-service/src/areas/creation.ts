@@ -160,6 +160,8 @@ export type ProjectHead = {
   /** The harness id (`hrn_…`), for the refs a receipt names. */
   readonly harness: string;
   readonly now?: () => number;
+  /** Home's own log: the raw text of a write that was not made, which no answer holds. */
+  readonly onWarn?: (message: string) => void;
 };
 
 /**
@@ -1624,7 +1626,10 @@ export function projectCommands(ports: ProjectPorts = {}) {
             boundBy: receipt.actor,
             cmd: receipt.id,
           });
-          if (!wrote.ok) return failedSettle("unavailable", wrote.reason);
+          if (!wrote.ok) {
+            warnTrouble(wrote, head.onWarn);
+            return failedSettle("unavailable", wrote.reason);
+          }
           return {
             settle: {
               state: "succeeded",
@@ -1645,7 +1650,10 @@ export function projectCommands(ports: ProjectPorts = {}) {
         ok: true,
         effect: async () => {
           const wrote = await disconnectProjectUsage(head.harnessDir);
-          if (!wrote.ok) return failedSettle("unavailable", wrote.reason);
+          if (!wrote.ok) {
+            warnTrouble(wrote, head.onWarn);
+            return failedSettle("unavailable", wrote.reason);
+          }
           return {
             settle: {
               state: "succeeded",

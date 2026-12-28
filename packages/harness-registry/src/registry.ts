@@ -301,7 +301,8 @@ export type HangarRegistry = {
    *  registry's default place and each one {@link noteHome} was told of. Reads only. */
   homes(): readonly string[];
   /** The list's file, when it is there and cannot be read whole: it is no list, or a row of
-   *  it names no folder. A harness it does not answer may be on it then. Reads only. */
+   *  it names no folder or has an id that is none. A harness it does not answer may be on it
+   *  then. Reads only. */
   unreadable(): string | undefined;
   /** Remember a Home root that serves this list, so the GitHub access it records holds a
    *  row for every reader. Best-effort: a list that cannot be written warns, and one that
@@ -550,12 +551,12 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       // by a read, in case the content is hand-recoverable).
       parsed = undefined;
     }
-    const { doc, lifted, dropped } = healable
+    const { doc, lifted, damaged } = healable
       ? normalizeDoc(parsed, { nowIso: nowIso(), mint })
-      : { doc: EMPTY_DOC, lifted: false, dropped: 0 };
+      : { doc: EMPTY_DOC, lifted: false, damaged: 0 };
     afterRead?.();
     const listed = absent || (healable && Array.isArray(asRecord(parsed)?.["harnesses"]));
-    return { doc, existed, healable, listed, whole: listed && dropped === 0, lifted, fp };
+    return { doc, existed, healable, listed, whole: listed && damaged === 0, lifted, fp };
   };
 
   const writeDoc = (doc: HangarRegistryDoc): void => {
@@ -744,7 +745,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     return entry;
   };
 
-  const upsert = (fields: UpsertFields): HangarHarnessEntry => {
+  /** `asked`: a person asked for this row, so it may take the place of a damaged list. */
+  const enter = (fields: UpsertFields, asked: boolean): HangarHarnessEntry => {
     const dir = resolve(fields.dir);
     const stampIso = nowIso();
     // The harness's own id, when it carries one: read once, never written here.
@@ -753,6 +755,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     let kept: string | undefined;
     const { result, wrote } = mutate<HangarHarnessEntry>(
       (state) => {
+        if (!asked && !state.whole) throw new RegistryUnreadableError(path);
         rekeyed = undefined;
         kept = undefined;
         const existing = rowAt(state.doc.harnesses, dir);
@@ -829,7 +832,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
           write: true,
         };
       },
-      { stampIso, replacesUnreadable: true },
+      { stampIso, replacesUnreadable: asked },
     );
     if (wrote && rekeyed !== undefined) {
       recordIdMap({ at: stampIso, from: rekeyed.from, to: rekeyed.to, dir: result.dir });
@@ -838,6 +841,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     if (wrote) watchmeRefresh(result);
     return result;
   };
+
+  const upsert = (fields: UpsertFields): HangarHarnessEntry => enter(fields, true);
 
   /** Append one re-key to `<hangarRoot>/control/id-map.jsonl`. Best-effort. */
   const recordIdMap = (row: {
@@ -1200,15 +1205,19 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
   const registerHook = (fields: RegisterHookFields): RegisterHookResult => {
     try {
       if (disabled) return { ok: false, error: "registry disabled (CREWHAUS_NO_REGISTRY)" };
-      const entry = upsert({
-        dir: fields.dir,
-        specName: fields.specName,
-        target: fields.target,
-        origin: "run-hook",
-        originDetail: fields.originDetail,
-      });
+      const entry = enter(
+        {
+          dir: fields.dir,
+          specName: fields.specName,
+          target: fields.target,
+          origin: "run-hook",
+          originDetail: fields.originDetail,
+        },
+        false,
+      );
       return { ok: true, id: entry.id };
     } catch (err) {
+      if (err instanceof RegistryUnreadableError) warnLeft();
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   };

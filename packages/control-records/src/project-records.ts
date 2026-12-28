@@ -35,7 +35,7 @@ import { withControlLock } from "./io";
 import { withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
 import { readPage } from "./tail";
-import { EVENTS_WORDS, troubleOf } from "./trouble";
+import { EVENTS_WORDS, USAGE_WORDS, type WriteTrouble, troubleOf } from "./trouble";
 
 // ---------------------------------------------------------------------------
 // The project event log
@@ -142,7 +142,7 @@ export function projectEventOf(
 
 export type ProjectEventsWrite =
   | { readonly ok: true; readonly appended: number }
-  | { readonly ok: false; readonly reason: string };
+  | ({ readonly ok: false } & WriteTrouble);
 
 /**
  * Append events to the log, one line each, under its lock. With a receipt (`cmd`), nothing
@@ -180,7 +180,7 @@ export async function appendProjectEvents(
       let appended = 0;
       for (const line of lines) {
         const written = append(line);
-        if (!written.ok) return { done: { ok: false, reason: written.reason } };
+        if (!written.ok) return { done: { ok: false, ...troubleOf(written, EVENTS_WORDS) } };
         appended += 1;
       }
       return { done: { ok: true, appended } };
@@ -231,7 +231,7 @@ export type ProjectUsageFileRead =
 
 export type ProjectUsageWrite =
   | { readonly ok: true; readonly changed: boolean }
-  | { readonly ok: false; readonly reason: string };
+  | ({ readonly ok: false } & WriteTrouble);
 
 /**
  * `.crewhaus/run/control/usage.json`, relative to the harness.
@@ -302,17 +302,13 @@ async function underControlLock(
   harnessDir: string,
   fn: () => ProjectUsageWrite,
 ): Promise<ProjectUsageWrite> {
-  const rel = projectUsageFileOf(harnessDir);
   const paths = controlPaths(harnessDir);
   const dir = ensureDirContained(harnessDir, paths.controlDir, { mode: 0o700 });
-  if (!dir.ok) return { ok: false, reason: `${rel} can't be written: ${dir.reason}` };
+  if (!dir.ok) return { ok: false, ...troubleOf(dir, USAGE_WORDS) };
   try {
     return await withControlLock(join(dir.real, basename(paths.lockFile)), async () => fn());
   } catch (err) {
-    return {
-      ok: false,
-      reason: `${rel} can't be written: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    return { ok: false, ...troubleOf(err, USAGE_WORDS) };
   }
 }
 
@@ -324,7 +320,7 @@ function writeUsage(harnessDir: string, file: ProjectUsageFile): ProjectUsageWri
   });
   return written.ok
     ? { ok: true, changed: true }
-    : { ok: false, reason: `${rel} can't be written: ${written.reason}` };
+    : { ok: false, ...troubleOf(written, USAGE_WORDS) };
 }
 
 /** The kind of usage file a name says it is. */
@@ -433,7 +429,7 @@ export async function disconnectProjectUsage(harnessDir: string): Promise<Projec
   if (!at.ok) {
     return at.code === "not-found"
       ? { ok: true, changed: false }
-      : { ok: false, reason: at.reason };
+      : { ok: false, ...troubleOf(at, USAGE_WORDS) };
   }
   return underControlLock(harnessDir, () => {
     try {
@@ -444,7 +440,7 @@ export async function disconnectProjectUsage(harnessDir: string): Promise<Projec
     try {
       rmSync(at.real, { force: true });
     } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+      return { ok: false, ...troubleOf(err, USAGE_WORDS) };
     }
     return { ok: true, changed: true };
   });

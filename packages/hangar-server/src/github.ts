@@ -353,6 +353,10 @@ type Ended = {
 
 const START_AGAIN = "Nothing was connected. Open Home and start again.";
 
+/** What Home's own page says to press, by the button's name: a word alone may name another. */
+const GO_AGAIN = "Choose Continue to GitHub to try again.";
+const LINK_AGAIN = "Choose Link GitHub to try again.";
+
 /** The result of a way back, and the person it is for. */
 export type KeptResult = GithubFlowResult & { readonly principal: string };
 
@@ -429,7 +433,7 @@ async function appCreated(
     return ended(
       "Home could not finish this",
       `${noServer(home.hangarRoot)} Delete the app on GitHub, then open Home and start again.`,
-      `${noServer(home.hangarRoot)} Delete the app on GitHub, then start again.`,
+      `${noServer(home.hangarRoot)} Delete the app on GitHub. ${GO_AGAIN}`,
     );
   }
   let app: Awaited<ReturnType<typeof convertManifest>>;
@@ -439,7 +443,7 @@ async function appCreated(
     return ended(
       "GitHub did not hand over the app",
       "Open Home and start again. If GitHub already lists the app, delete it there first.",
-      "Start again. If GitHub already lists the app, delete it there first.",
+      `If GitHub already lists the app, delete it there first. ${GO_AGAIN}`,
     );
   }
   const converted = {
@@ -463,7 +467,7 @@ async function appCreated(
     const answer = await ended(
       "Home could not store the app's key",
       `${kept}Delete the app on GitHub, then open Home and start again.`,
-      `${kept}Delete the app on GitHub, then start again.`,
+      `${kept}Delete the app on GitHub. ${GO_AGAIN}`,
     );
     // What the store kept goes on the flow, so Home's sweep deletes it.
     if (left.length > 0) noteFlow(home.hangarRoot, digest, { ...flow, converted });
@@ -510,7 +514,7 @@ async function appInstalled(
           outcome: "install-failed",
           heading: "Home could not record the request",
           next: "The organization's owners were still asked. Open Home and start again.",
-          inHome: "The organization's owners were still asked. Start again.",
+          inHome: `The organization's owners were still asked. ${GO_AGAIN}`,
           effects: [{ kind: "connection", ref, status: "failed" }],
         }
       : {
@@ -574,7 +578,6 @@ async function accountLinked(
     effects: [{ kind: "link", status: "failed" }],
   });
   const again = "Open Home and start again.";
-  const againHere = "Start again.";
   const byId = connectionsById(home.hangarRoot);
   const app = typeof byId === "string" ? undefined : byId.get(flow.connection as string);
   if (app?.appId === undefined || app.state !== "connected" || serving.linkSelf === undefined) {
@@ -601,7 +604,7 @@ async function accountLinked(
     }
   } catch {
     const why = "GitHub could not be reached, or refused the sign-in.";
-    return failed(`${why} ${again}`, `${why} ${againHere}`);
+    return failed(`${why} ${again}`, `${why} ${LINK_AGAIN}`);
   }
   if (linked.ok || linked.holder === "self") {
     return {
@@ -617,7 +620,7 @@ async function accountLinked(
   const why = linked.reason === undefined ? "" : `${linked.reason} `;
   return linked.holder === "other"
     ? failed(`${why}Home's owner can change who an account is linked to.`)
-    : failed(`${why}${again}`, `${why}${againHere}`);
+    : failed(`${why}${again}`, `${why}${LINK_AGAIN}`);
 }
 
 const PURPOSES: ReadonlySet<string> = new Set<FlowPurpose>(["manifest", "setup", "user"]);
@@ -665,7 +668,7 @@ export async function githubCallback(
     outcome: FAILED[purpose] as GithubFlowOutcome,
     heading: "Home could not finish this",
     next: START_AGAIN,
-    inHome: "Nothing was connected. Start again.",
+    inHome: `Nothing was connected. ${purpose === "user" ? LINK_AGAIN : GO_AGAIN}`,
     effects: [],
   };
   const work = async (cmd: string): Promise<Ended> => {

@@ -248,18 +248,25 @@ export type GithubAppView = {
   readonly settingsUrl: string | null;
   /** It was installed, and is on no account any more. */
   readonly uninstalled: boolean;
+  /** GitHub created it and Home holds its key; Home finishes its record by itself. */
+  readonly recording: boolean;
   readonly installations: readonly GithubInstallationView[];
 };
 
-/** One harness binding a repository an installation backs, and how long its access lasts. */
+/**
+ * One harness's access to a repository an installation backs, as Home's own records have it.
+ * What the harness's files say of it is only ever a `why` or a `note`.
+ */
 export type GithubBoundView = {
   readonly harness: string;
   readonly binding: string;
   readonly repo: string;
-  /** When its current access ends; null when it has none. */
+  /** Until when the access Home issued for it stands on GitHub; null when none does. */
   readonly leaseUntil: string | null;
-  /** Why it has no access now: `absent`, `unreadable` or `expired`; null when it has. */
+  /** Why the harness cannot use it now: `absent`, `unreadable` or `expired`; null when it can. */
   readonly why: string | null;
+  /** What Home's records and the harness's folder or files do not agree on; null for nothing. */
+  readonly note: string | null;
   readonly verb: string | null;
 };
 

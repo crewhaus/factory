@@ -29,7 +29,6 @@ import {
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import {
-  RecordsBusyError,
   appendRecord,
   decodeStrict,
   ioFailure,
@@ -208,7 +207,7 @@ export async function withLedgerLock<T>(
       await seam.afterLock?.();
       return fn(lockedAppendFor(ledger));
     },
-    { createError: (message) => new RecordsBusyError(message), ...seam.lockOptions },
+    seam.lockOptions,
   );
 }
 

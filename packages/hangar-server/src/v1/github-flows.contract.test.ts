@@ -19,7 +19,7 @@ import {
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById } from "@crewhaus/github-app";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
-import { signInFromBootLink } from "../__test__/browser";
+import { acceptInvite, signInFromBootLink } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { type TestServer, bootTestServer } from "../testkit";
 
@@ -256,16 +256,32 @@ describe("connecting GitHub from a browser", () => {
       const mine = await toldOf(home, ref);
       expect(mine).toMatchObject({
         outcome: "link-failed",
-        next: expect.stringContaining("Start again."),
+        next: expect.stringContaining("Choose Link GitHub to try again."),
       });
       expect(await toldOf(home, ref)).toEqual(mine);
       expect(await toldOf(home, ref, await home.ownToken())).toEqual(mine);
-      const other = await home.member("Olu", "owner");
-      expect(await toldOf(home, ref, other.secret)).toBeNull();
+      const invite = await openAccess(home.t.hangarRoot).createInvite(
+        { principal: home.owner },
+        { role: "maintainer", scope: "home" },
+      );
+      if (!invite.ok) throw new Error(invite.reason);
+      const olu = await acceptInvite(home.t.fetchRaw, invite.result.code, "Olu");
+      expect(await toldOf(home, ref, olu.session)).toBeNull();
+      // Home's own key speaks for the owner: it reads the owner's flows, and no other member's.
+      expect(await toldOf(home, ref, home.t.token)).toEqual(mine);
+      const started = await home.call("POST", LINK, {
+        body: {},
+        headers: key(),
+        secret: olu.session,
+      });
+      const { back } = await follow(home.t, started, "url");
+      const olus = arrived(await back("user", { code: "never-issued" })).ref;
+      expect(await toldOf(home, olus, olu.session)).toMatchObject({ outcome: "link-failed" });
+      expect(await toldOf(home, olus, home.t.token)).toBeNull();
       expect(await toldOf(home, mintId("cmd"))).toBeNull();
       // Its receipt says how it ended, in the control service's own words.
       const receipt = await home.call("GET", `/api/v1/commands/${ref}`);
-      expect(JSON.stringify(receipt.body)).not.toContain("Start again.");
+      expect(JSON.stringify(receipt.body)).not.toContain("to try again.");
       const wrong = await home.call("GET", `${STATUS}?flow=installed`);
       expect(wrong.status).toBe(400);
       expect((await home.call("GET", STATUS)).body).not.toHaveProperty("flow");
@@ -541,7 +557,7 @@ describe("a Home with sign-in turned off", () => {
 
 describe("a Home behind a trusted proxy", () => {
   test(
-    "a person the proxy names is sent on to the page; without that identity it is the plain one",
+    "the person who started it is sent on to the page; another one the proxy names, or none, gets the plain one",
     async () => {
       const proof = ["proxy", "proof", "for", "github"].join("-");
       const fake = fakeGitHub();
@@ -574,9 +590,21 @@ describe("a Home behind a trusted proxy", () => {
           { member: "Ana", role: "owner", scope: "home" },
         );
         expect(granted.ok).toBe(true);
+        const ben = await openAccess(home.t.hangarRoot).link(
+          { principal: home.owner },
+          { subject: "proxy:x-auth-user:ben@example.test", member: "Ben", create: true },
+        );
+        expect(ben.ok).toBe(true);
+        const benIs = await openAccess(home.t.hangarRoot).grant(
+          { principal: home.owner },
+          { member: "Ben", role: "owner", scope: "home" },
+        );
+        expect(benIs.ok).toBe(true);
         const ana = { "x-auth-user": "ana@example.test", "crewhaus-proxy-secret": proof };
         for (const [headers, goesOn] of [
           [ana, true],
+          // Another member the proxy names, in the browser that holds the flow's cookie.
+          [{ ...ana, "x-auth-user": "ben@example.test" }, false],
           [{}, false],
           [{ "x-auth-user": "ana@example.test" }, false],
         ] as const) {

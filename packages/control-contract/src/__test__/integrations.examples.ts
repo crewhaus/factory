@@ -69,6 +69,7 @@ export const EXAMPLES = {
         configured: { pem: true, webhook: true, client: true },
         settingsUrl: "https://github.com/organizations/acme/settings/apps/crewhaus-for-acme",
         uninstalled: false,
+        recording: false,
         installations: [
           {
             connection: CON,
@@ -90,6 +91,7 @@ export const EXAMPLES = {
         repo: "acme/app",
         leaseUntil: "2026-12-09T14:32:00.000Z",
         why: null,
+        note: null,
         verb: null,
       },
     ],

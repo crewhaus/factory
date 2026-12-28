@@ -4,13 +4,14 @@
  * is a loopback server.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { foldStates } from "@crewhaus/control-records";
+import { dirname, join } from "node:path";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { connectionBindingsFileOf, foldStates } from "@crewhaus/control-records";
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { deleteLease, refreshLeases } from "@crewhaus/github-app";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ProcessOps, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { AGENT_TOOL_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
@@ -119,6 +120,30 @@ const accessLines = (lines: readonly string[]) =>
   lines.filter((l) => l.includes("GitHub access") || l.includes("github refresh"));
 
 describe("the GitHub access a start mints first", () => {
+  /** Home's keychain, noting each time it is asked for anything. */
+  const watched = () => {
+    const opened: string[] = [];
+    const keychain: KeychainPort = {
+      get: async ({ name }) => {
+        opened.push(name);
+        return null;
+      },
+      set: async ({ name }) => void opened.push(name),
+      delete: async ({ name }) => {
+        opened.push(name);
+        return false;
+      },
+    };
+    return { opened, keychain };
+  };
+  /** A harness's own file that says which one it is, as the folder itself may write it. */
+  const names = (dir: string, id: string) => {
+    const file = join(dir, HARNESS_IDENTITY_REL);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ v: 1, id, createdAt: "2026-12-01T00:00:00.000Z" }));
+  };
+  const mints = () => fake.requests().filter((r) => r.includes("access_tokens"));
+
   test(
     "is there before the process is, is kept while it has time left, and leaves no receipt and no line",
     async () => {
@@ -146,25 +171,14 @@ describe("the GitHub access a start mints first", () => {
     "is asked for only where Home's own list and record say so, and its secret store opened only then",
     async () => {
       const s = setUp();
-      const opened: string[] = [];
-      const keychain: KeychainPort = {
-        get: async ({ name }) => {
-          opened.push(name);
-          return null;
-        },
-        set: async ({ name }) => void opened.push(name),
-        delete: async ({ name }) => {
-          opened.push(name);
-          return false;
-        },
-      };
+      const { opened, keychain } = watched();
       const bound = s.harness("bound");
       const home = await s.bind(bound);
       const asked = fake.requests().length;
       // Another harness, with no binding on record.
       const plain = s.harness("plain");
       expect((await s.start(plain, home, { keychain })).exitCode).toBe(0);
-      // One that is retired, one off the list, and one an agent's tool starts.
+      // One that is retired, and one an agent's tool starts.
       s.registry.archive(bound.id, { at: "t", by: "local", cmd: "cmd" });
       expect(accessLines((await s.start(bound, home, { keychain })).lines)).toEqual([]);
       const agent = { ...s.env, [AGENT_TOOL_ENV]: "1" };
@@ -181,6 +195,94 @@ describe("the GitHub access a start mints first", () => {
           .slice(asked)
           .filter((r) => r.includes("access_tokens")),
       ).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "is only for the harness Home lists at that folder, whatever id the folder itself names",
+    async () => {
+      const s = setUp();
+      const { opened, keychain } = watched();
+      const h = s.harness("bound");
+      const home = await s.bind(h);
+      names(h.dir, h.id);
+      // A copy of its folder, its id and its bindings with it, at a place Home does not list.
+      const copy = join(s.root, "copy");
+      cpSync(h.dir, copy, { recursive: true });
+      const list = s.registry.path;
+      const whole = readFileSync(list, "utf8");
+      const copied = await s.start({ dir: copy }, home, { keychain });
+      expect([copied.exitCode, accessLines(copied.lines)]).toEqual([0, []]);
+      // The folder itself, once it is off the list.
+      const doc = JSON.parse(whole) as { harnesses: { id: string }[] };
+      const harnesses = doc.harnesses.filter((row) => row.id !== h.id);
+      writeFileSync(list, JSON.stringify({ ...doc, harnesses }));
+      const off = await s.start(h, home, { keychain });
+      expect([off.exitCode, accessLines(off.lines)]).toEqual([0, []]);
+      expect(s.starts).toEqual([
+        { dir: copy, lease: "absent" },
+        { dir: h.dir, lease: "absent" },
+      ]);
+      expect([opened, mints(), fake.issuedTokens()]).toEqual([[], [], []]);
+      // Back on it, the same folder gets its access.
+      writeFileSync(list, whole);
+      expect((await s.start(h, home, {}, "restart")).exitCode).toBe(0);
+      expect([s.starts.at(-1)?.lease, mints().length]).toEqual(["present", 1]);
+    },
+    SLOW,
+  );
+
+  for (const variable of ["CREWHAUS_REGISTRY_ROOT", "CREWHAUS_HANGAR_ROOT"] as const) {
+    test(
+      `comes from no list and no Home a file in the folder names (${variable})`,
+      async () => {
+        const s = setUp();
+        const { opened, keychain } = watched();
+        const bound = s.harness("payments");
+        const home = await s.bind(bound);
+        const other = s.harness("chatbot");
+        // Its own list, which gives it the other harness's id, and that harness's bindings.
+        const own = join(other.dir, "own");
+        const lists = openHangarRegistry({ env: { ...s.env, CREWHAUS_REGISTRY_ROOT: own } });
+        names(other.dir, bound.id);
+        expect(lists.upsert({ dir: other.dir, specName: "chatbot", target: "channel" }).id).toBe(
+          bound.id,
+        );
+        const file = (dir: string) => join(dir, connectionBindingsFileOf(dir));
+        mkdirSync(dirname(file(other.dir)), { recursive: true });
+        cpSync(file(bound.dir), file(other.dir));
+        const value = variable === "CREWHAUS_REGISTRY_ROOT" ? own : s.env.CREWHAUS_HANGAR_ROOT;
+        writeFileSync(join(other.dir, ".env"), `${variable}=${value}\n`);
+        // What Bun makes of that file, before any code runs.
+        const env = { ...s.env, CREWHAUS_REGISTRY_ROOT: own, [variable]: value };
+        const out = await s.start(other, home, { keychain, env });
+        expect(out.exitCode).toBe(0);
+        expect(s.starts).toEqual([{ dir: other.dir, lease: "absent" }]);
+        expect(accessLines(out.lines)).toEqual([
+          expect.stringContaining(
+            `GitHub access was not issued: crewhaus daemon start: ${variable} is set in ./.env.`,
+          ),
+          `  try: crewhaus github refresh --harness ${shellWord(other.dir)}`,
+        ]);
+        expect([opened, mints(), fake.issuedTokens()]).toEqual([[], [], []]);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "is not issued to a harness whose start is refused",
+    async () => {
+      const s = setUp();
+      const { opened, keychain } = watched();
+      const h = s.harness("bound");
+      const home = await s.bind(h);
+      const disabled = await runDaemonCommand(["disable"], { env: s.env, ops: s.ops, cwd: h.dir });
+      expect(disabled.exitCode).toBe(0);
+      const refused = await s.start(h, home, { keychain });
+      expect(refused.exitCode).toBe(EXIT_FOR_ERROR.disabled);
+      expect([s.starts, state(h.dir), opened, mints()]).toEqual([[], "absent", [], []]);
     },
     SLOW,
   );

@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { openHarnessRegistry as openWatchmeRegistry } from "@crewhaus/watchme-store";
 import { HOME_ACCESS_REL, atHome, readRecordedAccess, unbindCommand } from "./github-access";
 import { HARNESS_IDENTITY_REL } from "./identity";
 import { HarnessHeldError, openHangarRegistry } from "./registry";
@@ -324,6 +325,68 @@ describe("a row with GitHub access on record", () => {
     reg.list();
     const kept = JSON.parse(readFileSync(reg.path, "utf8")).harnesses;
     expect(kept.find((e: { id: string }) => e.id === A).missingSince).toBeString();
+  });
+
+  test("a row whose id is damaged answers under one stand-in, and no read or start writes it down", () => {
+    const w = world();
+    const other = join(w.root, "other home");
+    const dir = w.harness("bot");
+    const reg = w.open(other);
+    mkdirSync(dirname(reg.path), { recursive: true });
+    for (const id of [A.slice(0, -1), "", 7, null]) {
+      const text = JSON.stringify({ v: 2, harnesses: [{ id, dir, specName: "bot" }] });
+      writeFileSync(reg.path, text);
+      expect(reg.unreadable()).toBe(reg.path);
+      const [row] = reg.list();
+      expect([row?.dir, row?.id]).toEqual([dir, expect.stringMatching(/^hrn_[0-9a-f]{16}$/)]);
+      // Another process names it the same, so what is recorded under it is found again.
+      expect(w.open(other).list()[0]?.id).toBe(row?.id as string);
+      reg.noteHome(other);
+      expect(reg.registerHook({ dir, originDetail: "run" }).ok).toBe(false);
+      expect(readFileSync(reg.path, "utf8")).toBe(text);
+    }
+    // A row with no id at all is an old one: it gets its own, for good.
+    writeFileSync(reg.path, JSON.stringify({ v: 2, harnesses: [{ dir, specName: "bot" }] }));
+    expect(reg.unreadable()).toBeUndefined();
+    const { id } = reg.list()[0] as { id: string };
+    expect(JSON.parse(readFileSync(reg.path, "utf8")).harnesses[0].id).toBe(id);
+  });
+
+  test("a command that lists its own folder, and the watchme import, leave a damaged list as it is", () => {
+    const w = world();
+    const reg = w.open();
+    const dir = w.harness("bot");
+    const watched = w.harness("watched");
+    openWatchmeRegistry(join(w.root, "watchme"), { now: () => 1_000 }).register({
+      dir: watched,
+      specName: "watched",
+      target: "cli",
+    });
+    const row = { id: A, dir, specName: "bot", registeredAt: "2026-01-01T00:00:00.000Z" };
+    mkdirSync(dirname(reg.path), { recursive: true });
+    const hook = (at: string) => reg.registerHook({ dir: at, originDetail: "compile" });
+    for (const text of [
+      JSON.stringify({ v: 2, harnesses: [row, { id: B, specName: "lost" }] }).slice(0, -3),
+      JSON.stringify({ v: 2, harnesses: [row, { id: B, specName: "lost" }] }),
+    ]) {
+      writeFileSync(reg.path, text);
+      for (const unasked of [
+        () => expect(hook(w.harness("third"))).toEqual({ ok: false, error: expect.any(String) }),
+        () => expect(hook(dir).ok).toBe(false),
+        () => expect(reg.seedFromWatchme()).toEqual({ imported: 0 }),
+      ]) {
+        w.warnings.length = 0;
+        unasked();
+        expect(w.warnings).toEqual([expect.stringContaining("left as it is")]);
+        expect(readFileSync(reg.path, "utf8")).toBe(text);
+        expect(reg.unreadable()).toBe(reg.path);
+      }
+    }
+    // What a person asks for is written, and a whole list takes both.
+    expect(reg.upsert({ dir }).id).toBe(A);
+    expect(reg.unreadable()).toBeUndefined();
+    expect(hook(w.harness("third")).ok).toBe(true);
+    expect(reg.seedFromWatchme()).toEqual({ imported: 1 });
   });
 
   test("a command for another Home is written for the shell it is pasted in", () => {
