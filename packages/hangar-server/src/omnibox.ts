@@ -765,7 +765,7 @@ export async function searchHome(index: OmniIndex, opts: HomeSearch): Promise<Om
         : decision !== undefined
           ? { kind: "decision" as const, ref: `${harness.id}/decision/${decision}` }
           : undefined;
-    return about === undefined || gate({ hrn: harness.id, dir: harness.dir }, about);
+    return about === undefined || gate({ hrn: harness.id, dir: harness.dir }, about) !== false;
   };
   const entries: HeldEntry[] = [];
   const unindexed = new Set<string>();

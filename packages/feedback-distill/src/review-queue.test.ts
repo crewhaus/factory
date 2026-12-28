@@ -19,6 +19,9 @@ import {
   type ReviewQueueEntry,
   claimReviewEntry,
   enqueueReviewEntries,
+  entriesFromQuarantine,
+  entriesFromRaterTies,
+  quotedConversationOf,
   readReviewQueue,
   resolveReviewEntry,
   reviewClaimName,
@@ -140,5 +143,47 @@ describe("a review entry is resolved once", () => {
     const answer = resolveReviewEntry(dir, id, "pass", TS, ANA);
     expect(answer.outcome).toBe("unavailable");
     expect(lines(dir)).toHaveLength(1);
+  });
+});
+
+describe("the conversation an entry quotes", () => {
+  const SESSION = "sess_00000000000000a1";
+  const mined = (metadata?: Record<string, unknown>) =>
+    entriesFromQuarantine(
+      [{ id: "mine_retry_t1", input: "what they wrote", ...(metadata ? { metadata } : {}) }],
+      { dataset: "bot-hardcases", ts: TS },
+    )[0] as ReviewQueueEntry;
+
+  test("a mined case carries the one it is from, beside its reference, and keeps its id", () => {
+    const entry = mined({ signal: "retry", sessionId: SESSION });
+    expect(entry.origin).toEqual({ sessionId: SESSION });
+    expect(entry.sourceRef).toEqual({ dataset: "bot-hardcases", sampleId: "mine_retry_t1" });
+    expect(entry.id).toBe(mined().id);
+    expect(quotedConversationOf(entry)).toEqual({ session: SESSION });
+    // It is still said once the entry is resolved.
+    const { dir } = harness();
+    enqueueReviewEntries(dir, [entry]);
+    resolveReviewEntry(dir, entry.id, "pass", TS);
+    const kept = readReviewQueue(dir).find(({ id }) => id === entry.id) as ReviewQueueEntry;
+    expect([kept.status, quotedConversationOf(kept)]).toEqual(["resolved", { session: SESSION }]);
+  });
+
+  test("a mined case that names none quotes one that is not named", () => {
+    for (const metadata of [undefined, {}, { sessionId: "not a session" }, { sessionId: 7 }]) {
+      const entry = mined(metadata);
+      expect(Object.keys(entry)).not.toContain("origin");
+      expect(quotedConversationOf(entry)).toEqual({});
+    }
+    const odd = { ...mined(), origin: null } as unknown as ReviewQueueEntry;
+    expect(quotedConversationOf(odd)).toEqual({});
+  });
+
+  test("a rated turn goes by its own session, and an eval's sample quotes none", () => {
+    const [tie] = entriesFromRaterTies([{ sessionId: SESSION, turnNumber: 1, votes: [] }], {
+      ts: TS,
+    });
+    expect(quotedConversationOf(tie as ReviewQueueEntry)).toEqual({ session: SESSION });
+    const { dir } = harness();
+    expect(quotedConversationOf(readReviewQueue(dir)[0] as ReviewQueueEntry)).toBeUndefined();
   });
 });

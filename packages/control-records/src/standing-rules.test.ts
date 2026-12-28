@@ -180,6 +180,28 @@ describe("casAppendLocked", () => {
     ).toBe(true);
   });
 
+  test("a request may name the session folder its approval is in, as a text", async () => {
+    const root = tempDir();
+    const plant = (sessionRoot: unknown) =>
+      casAppend(decisionsLedger(root), mintId("dec"), null, {
+        kind: "standing-rule-proposal",
+        createdAt: iso(T0),
+        expiresAt: iso(T0 + PROPOSAL_TTL_MS),
+        requiredClass: "owner",
+        derivedFrom: APPR,
+        sessionRoot,
+        proposedBy: PRN,
+        terms: { ruleKind: "allow", tool: "Write", pattern: "Write(a)", expiresAt: iso(T0) },
+        state: "pending",
+      });
+    for (const value of ["tenants/t1/sessions", "", 7]) await plant(value);
+    const read = readProposals(root);
+    expect(read.state === "present" && read.rows.map((row) => row.sessionRoot)).toEqual([
+      "tenants/t1/sessions",
+    ]);
+    expect(read.state === "present" && read.anomalies).toHaveLength(2);
+  });
+
   test("the first decision on a request wins by its generation claim", async () => {
     const root = tempDir();
     const ledger = decisionsLedger(root);

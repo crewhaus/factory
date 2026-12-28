@@ -14,6 +14,8 @@
  * - {@link samePlace} / {@link placeKey} / {@link placesOverlap} /
  *   {@link relativeToPlace}: whether two paths lead to the same entry, or one
  *   beneath the other, however each is spelled.
+ * - {@link placeOnDisk}: where a path lands, spelled as the disk spells it, for a
+ *   text that has to stand for the place.
  * - {@link openForRead}: at most N bytes of a contained regular file.
  * - {@link writeFileSafe} / {@link beginAtomicWrite}: temp + rename, never
  *   through a link, permission bits kept on overwrite.
@@ -82,6 +84,7 @@ export {
   lstatEntry,
   physicalPath,
   physicalPlace,
+  placeOnDisk,
   placesOverlap,
   relativeToPlace,
   resolveAmong,

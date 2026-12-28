@@ -70,7 +70,8 @@
 // too: on pipeline the REPL asks a person at its prompt, the runtime's default,
 // and the eval entry `--with-eval-harness` builds reads the setting.
 // authority-setup-not-followed too: the build asks for more than its agreement lists, never
-// for less, and how many files a directory holds can change between two builds.
+// for less, and how many files a directory of the setup holds, or whether it is, or holds, a
+// link to the harness's own directory, can change between two builds.
 export const INFORMATIONAL_COMPILE_WARNING_CODES: readonly string[] = [
   "channel-reactions-join",
   "channel-plugins-at-start",

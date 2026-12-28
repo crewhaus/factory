@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   type RuleSet,
   type ToolCallContext,
@@ -40,6 +40,8 @@ import {
   credentialFloorScope,
   declaredEnvFiles,
   relocatingFieldLeftOut,
+  runSpecDirScope,
+  runSpecFileScope,
   runtimeRecordRoots,
   runtimeStateRoots,
   storeFileRoots,
@@ -831,6 +833,8 @@ describe("what a harness's next start runs", () => {
     }
     return cwd;
   }
+  /** A program in a directory of its own that says nothing about itself, as the CLI is. */
+  const ELSEWHERE = join(dirWith({ "agent.ts": "run();\n" }), "agent.ts");
   /** The names of {@link NAMED} the run protects, in that order. */
   function protectedNames(cwd: string, entry: string): string[] {
     const roots = runtimeStateRoots(undefined, undefined, cwd, {}, entry);
@@ -963,7 +967,7 @@ describe("what a harness's next start runs", () => {
     test("a plain project, whichever the entry: neither the trees nor the inputs", () => {
       const cwd = dirWith({ "dist/daemon.ts": "", "package.json": '{"name":"mine"}' });
       expect(protectedNames(cwd, join(cwd, "dist", "daemon.ts"))).toEqual([]);
-      expect(protectedNames(dirWith(), "/opt/elsewhere/agent.ts")).toEqual([]);
+      expect(protectedNames(dirWith(), ELSEWHERE)).toEqual([]);
     });
 
     test("a bundle started from inside itself: its code, its manifest, its dependencies and its resolver config", () => {
@@ -1200,6 +1204,427 @@ describe("what a harness's next start runs", () => {
     });
   });
 
+  describe("the running entry says its target and its spec's file name", () => {
+    /** An entry as `crewhaus compile` writes it, with the line that carries a spec's name. */
+    const entryOf = (target: string, specLine?: string): string =>
+      [
+        "// GENERATED",
+        "//",
+        `// Source spec: "a (target: cli, b)" (target: ${target}, ir version: 1)`,
+        ...(specLine !== undefined ? [specLine] : []),
+        "",
+      ].join("\n");
+    const carrying = (name: string): string => `// Spec file: ${JSON.stringify(name)}`;
+    /** The entry of an eval bridge, which says the shape it measures. */
+    const bridgeOf = (shape: string, specLine?: string): string =>
+      entryOf("eval", specLine).replace("ir version: 1)", `ir version: 0, measures: ${shape})`);
+    const MANIFESTS = {
+      "the stamped manifest": BUNDLE_MANIFEST,
+      "a person's own manifest": '{"name":"mine"}',
+      "no manifest": undefined,
+    } as const;
+    /** Where the bundle lies, and whether its spec lies at the working directory. */
+    const LAYOUTS = {
+      "in dist": { dir: "dist", spec: true },
+      "in out": { dir: "out", spec: true },
+      "two directories below": { dir: join("a", "b"), spec: true },
+      "beside its spec": { dir: ".", spec: true },
+      "started from inside itself": { dir: ".", spec: false },
+    } as const;
+    const CONFIG = ["node_modules", "tsconfig.json", "jsconfig.json", "package.json"];
+    const EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
+    const CODE = ["agent", "daemon"].flatMap((stem) => [
+      ...EXTENSIONS.map((extension) => `${stem}${extension}`),
+      ...[...EXTENSIONS, ".json"].map((extension) => `${stem}.js${extension}`),
+    ]);
+    const LOCKS = ["bun.lock", "bun.lockb"];
+
+    /** Every root of a run, the working directory written as `<cwd>`, as a sorted set. */
+    const rootsOf = (cwd: string, entry: string): string[] =>
+      runtimeStateRoots(undefined, undefined, cwd, {}, entry)
+        .map((root) => (within(root, cwd) ? join("<cwd>", relative(cwd, root)) : root))
+        .sort();
+    const within = (root: string, cwd: string): boolean =>
+      isAbsolute(root) && !relative(cwd, root).startsWith("..");
+    /** The roots every working directory has. */
+    const usual = (): string[] => rootsOf(dirWith(), ELSEWHERE);
+    /** `names`, absolute and relative, beside the roots every working directory has. */
+    const beside = (names: readonly string[]): string[] =>
+      [...new Set([...usual(), ...names.flatMap((name) => [name, join("<cwd>", name)])])].sort();
+
+    /** The roots of a bundle in `dir`, with `files` at the working directory. */
+    function bundleRoots(
+      dir: string,
+      entry: string,
+      manifest: string | undefined,
+      files: Readonly<Record<string, string>> = {},
+    ): string[] {
+      const cwd = dirWith({
+        ...files,
+        [join(dir, "daemon.ts")]: entry,
+        [join(dir, "agent.ts")]: "",
+        ...(manifest !== undefined ? { [join(dir, "package.json")]: manifest } : {}),
+      });
+      return rootsOf(cwd, join(cwd, dir, "daemon.ts"));
+    }
+
+    /** What each layout adds for a channel harness whose spec is `crewhaus.yaml`. */
+    const EXPECTED: Readonly<Record<keyof typeof LAYOUTS, readonly string[]>> = {
+      "in dist": [...TREES, ...INPUTS],
+      "in out": [...TREES, ...INPUTS, "out"],
+      "two directories below": [
+        ...TREES,
+        ...INPUTS,
+        join("a", "b"),
+        ...CONFIG.map((name) => join("a", name)),
+      ],
+      "beside its spec": [...TREES, ...INPUTS, ...CODE, ...LOCKS],
+      "started from inside itself": ["node_modules", ...INPUTS, ...CODE, ...LOCKS],
+    };
+
+    for (const [where, { dir, spec }] of Object.entries(LAYOUTS)) {
+      const expected = EXPECTED[where as keyof typeof LAYOUTS];
+      const at = (name: string) => (spec ? { [name]: "name: h\ntarget: channel\n" } : {});
+      for (const [which, manifest] of Object.entries(MANIFESTS)) {
+        test(`a channel bundle ${where}, with ${which}: the same roots, and its spec under its own name`, () => {
+          expect(bundleRoots(dir, entryOf("channel"), manifest, at("crewhaus.yaml"))).toEqual(
+            beside(expected),
+          );
+          expect(
+            bundleRoots(
+              dir,
+              entryOf("channel", carrying("agent.yaml")),
+              manifest,
+              at("agent.yaml"),
+            ),
+          ).toEqual(beside([...expected, "agent.yaml"]));
+          if (!spec) return;
+          expect(
+            bundleRoots(dir, entryOf("channel", carrying("agent.yaml")), manifest, {
+              ...at("agent.yaml"),
+              "crewhaus.yaml": "name: other\ntarget: cli\n",
+            }),
+          ).toEqual(beside([...expected, "agent.yaml"]));
+        });
+      }
+    }
+
+    test("a cli bundle keeps the trees, and leaves its spec and package.json to the rules", () => {
+      const cli = "name: h\ntarget: cli\n";
+      const named = entryOf("cli", carrying("agent.yaml"));
+      for (const manifest of Object.values(MANIFESTS)) {
+        expect(bundleRoots("dist", entryOf("cli"), manifest, { "crewhaus.yaml": cli })).toEqual(
+          beside(TREES),
+        );
+        expect(bundleRoots("dist", named, manifest, { "agent.yaml": cli })).toEqual(beside(TREES));
+      }
+      // The stamped manifest names the directory; a person's own, or none, does not.
+      expect(bundleRoots("out", named, BUNDLE_MANIFEST, { "agent.yaml": cli })).toEqual(
+        beside([...TREES, "out"]),
+      );
+      for (const dir of ["out", "."]) {
+        for (const manifest of ['{"name":"mine"}', undefined]) {
+          expect(bundleRoots(dir, named, manifest, { "agent.yaml": cli })).toEqual(beside(TREES));
+          expect(bundleRoots(dir, entryOf("browser"), manifest)).toEqual(usual());
+        }
+      }
+      // Beside its spec, the stamped manifest names the bundle's own files.
+      expect(bundleRoots(".", named, BUNDLE_MANIFEST, { "agent.yaml": cli })).toEqual(
+        beside([...TREES, ...INPUTS, ...CODE, ...LOCKS]),
+      );
+    });
+
+    test("beside a channel crewhaus.yaml, a cli bundle's own spec stays the project's file", () => {
+      const files = {
+        "crewhaus.yaml": "name: h\ntarget: channel\n",
+        "agent.yaml": "name: other\ntarget: cli\n",
+      };
+      const named = entryOf("cli", carrying("agent.yaml"));
+      expect(bundleRoots("out", named, BUNDLE_MANIFEST, files)).toEqual(
+        beside([...TREES, ...INPUTS, "out"]),
+      );
+      expect(bundleRoots("out", named, undefined, files)).toEqual(beside([...TREES, ...INPUTS]));
+    });
+
+    describe("wherever the entry lies", () => {
+      /** Where the entry is written, and where the run starts it from. */
+      const PLACES = {
+        "dist is a link to a directory outside": (cwd: string, text: string) => {
+          const release = dirWith({ "daemon.ts": text });
+          symlinkSync(release, join(cwd, "dist"));
+          return { entry: join(cwd, "dist", "daemon.ts"), outside: release };
+        },
+        "the bundle lies outside the working directory": (_cwd: string, text: string) => {
+          const release = dirWith({ "daemon.ts": text });
+          return { entry: join(release, "daemon.ts"), outside: release };
+        },
+        "the bundle lies under node_modules": (cwd: string, text: string) => {
+          const at = join(cwd, "node_modules", "bundle");
+          mkdirSync(at, { recursive: true });
+          writeFileSync(join(at, "daemon.ts"), text);
+          return { entry: join(at, "daemon.ts"), outside: "<none>" };
+        },
+      } as const;
+      for (const [where, place] of Object.entries(PLACES)) {
+        for (const target of ["channel", "cli"]) {
+          test(`${where}: a ${target} harness has the roots crewhaus.yaml gives it`, () => {
+            const spec = `name: h\ntarget: ${target}\n`;
+            const rootsWith = (name: string, line?: string): string[] => {
+              const cwd = dirWith({ [name]: spec });
+              const { entry, outside } = place(cwd, entryOf(target, line));
+              return rootsOf(cwd, entry)
+                .map((root) => root.replace(outside, "<outside>"))
+                .sort();
+            };
+            const byDefault = rootsWith("crewhaus.yaml");
+            const linked = where.startsWith("dist is a link") ? ["<outside>"] : [];
+            expect(byDefault).toEqual([...beside(TREES), ...linked].sort());
+            expect(rootsWith("agent.yaml", carrying("agent.yaml"))).toEqual(byDefault);
+          });
+        }
+      }
+
+      test("an entry elsewhere whose spec does not lie here adds nothing", () => {
+        const release = dirWith({ "daemon.ts": entryOf("channel", carrying("agent.yaml")) });
+        expect(rootsOf(dirWith(), join(release, "daemon.ts"))).toEqual(usual());
+      });
+
+      test("a header in the code of a program elsewhere is not its own", () => {
+        const text = `run();\n${entryOf("channel", carrying("agent.yaml"))}`;
+        const program = join(dirWith({ "tool.ts": text }), "tool.ts");
+        expect(rootsOf(dirWith({ "agent.yaml": "" }), program)).toEqual(usual());
+      });
+    });
+
+    test("an entry that cannot be read holds the trees, as crewhaus.yaml does", () => {
+      const at = dirWith({
+        "headless.ts": '#!/usr/bin/env bun\n// Source spec: "h" (target\nrun();\n',
+        "folder/x": "",
+      });
+      for (const entry of ["gone.ts", "folder", "headless.ts", join("x\0", "y.ts")]) {
+        expect([entry, rootsOf(dirWith(), join(at, entry))]).toEqual([entry, beside(TREES)]);
+      }
+      // A device is no regular file: nothing is read from it.
+      if (sep === "/") expect(rootsOf(dirWith(), "/dev/null")).toEqual(beside(TREES));
+    });
+
+    test("an entry no disk holds says nothing: a single-file binary's, and a program given as text", () => {
+      for (const entry of [
+        "/$bunfs/root/crewhaus",
+        "B:\\~BUN\\root\\crewhaus.exe",
+        join(dirWith(), "[eval]"),
+        join(dirWith(), "[stdin]"),
+        "",
+      ]) {
+        expect([entry, rootsOf(dirWith(), entry)]).toEqual([entry, usual()]);
+        const withSpec = dirWith({ "crewhaus.yaml": "name: h\ntarget: channel\n" });
+        expect([entry, rootsOf(withSpec, entry)]).toEqual([entry, beside(TREES)]);
+      }
+    });
+
+    describe("an eval bridge holds what the harness it measures holds", () => {
+      /** The roots, without those a directory among them already holds. */
+      const outermost = (roots: readonly string[]): string[] =>
+        roots.filter(
+          (root) => !roots.some((other) => other !== root && root.startsWith(`${other}${sep}`)),
+        );
+      const harnessAndBridge = (args: {
+        readonly shape: string;
+        readonly out: string;
+        readonly name: string;
+        readonly manifest: string | undefined;
+      }): { readonly harness: string[]; readonly bridge: string[] } => {
+        const line = args.name === "crewhaus.yaml" ? undefined : carrying(args.name);
+        const cwd = dirWith({
+          [args.name]: `name: h\ntarget: ${args.shape}\n`,
+          [join(args.out, "agent.ts")]: entryOf(args.shape, line),
+          [join(args.out, "eval", "agent.ts")]: bridgeOf(args.shape, line),
+          ...(args.manifest !== undefined
+            ? {
+                [join(args.out, "package.json")]: args.manifest,
+                [join(args.out, "eval", "package.json")]: args.manifest,
+              }
+            : {}),
+        });
+        return {
+          harness: outermost(rootsOf(cwd, join(cwd, args.out, "agent.ts"))),
+          bridge: outermost(rootsOf(cwd, join(cwd, args.out, "eval", "agent.ts"))),
+        };
+      };
+
+      for (const shape of ["browser", "workflow", "channel"]) {
+        test(`${shape}, in dist and in out, whatever the manifest and the spec's name`, () => {
+          for (const out of ["dist", "out"]) {
+            for (const manifest of Object.values(MANIFESTS)) {
+              for (const name of ["crewhaus.yaml", "agent.yaml"]) {
+                const { harness, bridge } = harnessAndBridge({ shape, out, name, manifest });
+                expect([out, manifest, name, bridge]).toEqual([out, manifest, name, harness]);
+              }
+            }
+          }
+        });
+      }
+
+      test("a browser harness's spec and package.json stay the project's, and a workflow's do not", () => {
+        const roots = (shape: string): string[] =>
+          harnessAndBridge({ shape, out: "dist", name: "crewhaus.yaml", manifest: BUNDLE_MANIFEST })
+            .bridge;
+        expect(roots("browser")).toEqual(beside(TREES));
+        expect(roots("workflow")).toEqual(beside([...TREES, ...INPUTS]));
+      });
+
+      test("a header that names no shape counts as non-interactive", () => {
+        const cwd = dirWith({
+          "crewhaus.yaml": "name: h\ntarget: browser\n",
+          "dist/eval/agent.ts": entryOf("eval"),
+        });
+        const roots = outermost(rootsOf(cwd, join(cwd, "dist", "eval", "agent.ts")));
+        expect(roots).toEqual(beside([...TREES, ...INPUTS]));
+      });
+
+      test("only an eval header measures a shape", () => {
+        const text = entryOf("workflow").replace("ir version: 1)", "ir version: 1, measures: cli)");
+        const cwd = dirWith({ "crewhaus.yaml": "", "dist/agent.ts": text });
+        expect(rootsOf(cwd, join(cwd, "dist", "agent.ts"))).toEqual(beside([...TREES, ...INPUTS]));
+      });
+    });
+
+    test.skipIf(sep === "\\")("a backslash is a character of a file's name", () => {
+      const name = "a\\b.yaml";
+      const cwd = dirWith({
+        [name]: "name: h\ntarget: channel\n",
+        "dist/agent.ts": entryOf("channel", carrying(name)),
+      });
+      expect(rootsOf(cwd, join(cwd, "dist", "agent.ts"))).toEqual(
+        beside([...TREES, ...INPUTS, name]),
+      );
+    });
+
+    for (const [label, line] of [
+      ["a path above", carrying("../x.yaml")],
+      ["a path below", carrying("a/b.yaml")],
+      // On Windows, where a backslash separates.
+      ...(sep === "\\" ? [["a path with a backslash", carrying("a\\b.yaml")] as const] : []),
+      ["the directory itself", carrying(".")],
+      ["the directory above", carrying("..")],
+      ["a name with a NUL", carrying("a\0b.yaml")],
+      ["an empty name", carrying("")],
+      ["a number", "// Spec file: 5"],
+      ["a list", '// Spec file: ["agent.yaml"]'],
+      ["a text that does not parse", '// Spec file: "agent.yaml'],
+      ["a line further down", `//\n${carrying("agent.yaml")}`],
+    ] as const) {
+      test(`${label} is no spec's name`, () => {
+        const files = { "agent.yaml": "name: h\ntarget: channel\n", "a/b.yaml": "", "x.yaml": "" };
+        // The target still counts: the bundle's directory, and a default spec's names.
+        expect(bundleRoots("dist", entryOf("channel", line), undefined, files)).toEqual(
+          beside(["dist", "node_modules", ...INPUTS]),
+        );
+        expect(bundleRoots("dist", entryOf("cli", line), undefined, files)).toEqual(usual());
+      });
+    }
+
+    test("the entry is read once: one written over later does not change the answer", () => {
+      const cwd = dirWith({
+        "agent.yaml": "name: h\ntarget: channel\n",
+        "dist/daemon.ts": entryOf("channel", carrying("agent.yaml")),
+      });
+      const entry = join(cwd, "dist", "daemon.ts");
+      const first = rootsOf(cwd, entry);
+      expect(first).toContain("agent.yaml");
+      writeFileSync(entry, entryOf("cli"));
+      rmSync(join(cwd, "agent.yaml"));
+      expect(rootsOf(cwd, entry)).toEqual(first);
+    });
+  });
+
+  describe("a run started from a spec file, not compiled", () => {
+    const SPEC = "name: h\ntarget: cli\n";
+    const CLI = ELSEWHERE;
+    const roots = (cwd: string, specFile?: string): string[] =>
+      runtimeStateRoots(undefined, undefined, cwd, {}, CLI, {
+        ...(specFile !== undefined ? { specFile } : {}),
+      });
+    const withoutCwd = (cwd: string, list: readonly string[]): string[] =>
+      list.map((root) => root.replace(cwd, "<cwd>")).sort();
+
+    test("a spec at the working directory has the roots crewhaus.yaml has, whatever it is called", () => {
+      const byDefault = dirWith({ "crewhaus.yaml": SPEC });
+      const named = dirWith({ "agent.yaml": SPEC });
+      const expected = withoutCwd(byDefault, roots(byDefault));
+      for (const name of TREES) expect(expected).toContain(name);
+      for (const name of INPUTS) expect(expected).not.toContain(name);
+      const absolute = roots(named, join(named, "agent.yaml"));
+      expect(withoutCwd(named, absolute)).toEqual(expected);
+      expect(roots(named, "agent.yaml")).toEqual(absolute);
+      // The run's scope names it when no caller does.
+      expect(runSpecFileScope.run(join(named, "agent.yaml"), () => roots(named))).toEqual(absolute);
+    });
+
+    test("every copy of this module shares the run's spec, and reads it", async () => {
+      const copy = (await import(`./state-roots.ts?${"copy"}`)) as {
+        readonly runtimeStateRoots: typeof runtimeStateRoots;
+      };
+      expect(copy.runtimeStateRoots).not.toBe(runtimeStateRoots);
+      const cwd = dirWith({ "agent.yaml": SPEC });
+      const specDir = dirWith();
+      const from = (compute: typeof runtimeStateRoots): string[] =>
+        runSpecDirScope.run(specDir, () =>
+          runSpecFileScope.run(join(cwd, "agent.yaml"), () =>
+            compute(undefined, undefined, cwd, {}, CLI),
+          ),
+        );
+      expect(from(copy.runtimeStateRoots)).toEqual(from(runtimeStateRoots));
+      expect(from(copy.runtimeStateRoots)).toEqual(
+        expect.arrayContaining([...TREES, join(specDir, ".crewhaus", "run")]),
+      );
+    });
+
+    test("a link at the working directory is a spec there, and so is a file named through a link to it", () => {
+      const kept = dirWith({ "specs/agent.yaml": SPEC });
+      const cwd = dirWith();
+      symlinkSync(join(kept, "specs", "agent.yaml"), join(cwd, "agent.yaml"));
+      expect(roots(cwd, join(cwd, "agent.yaml"))).toEqual(
+        expect.arrayContaining([...TREES, join(cwd, "dist")]),
+      );
+      const via = join(dirWith(), "via");
+      symlinkSync(cwd, via);
+      expect(roots(cwd, join(via, "agent.yaml"))).toEqual(expect.arrayContaining(TREES));
+      expect(roots(via, join(cwd, "agent.yaml"))).toEqual(expect.arrayContaining(TREES));
+    });
+
+    test("a spec in another directory, one that is not there and an empty path add nothing", () => {
+      const cwd = dirWith({ "below/agent.yaml": SPEC });
+      const plain = roots(cwd);
+      expect(plain).not.toContain("dist");
+      for (const specFile of [
+        join(dirWith({ "agent.yaml": SPEC }), "agent.yaml"),
+        join(cwd, "below", "agent.yaml"),
+        join(cwd, "gone.yaml"),
+        "",
+      ]) {
+        expect(roots(cwd, specFile)).toEqual(plain);
+      }
+    });
+
+    test("two specs in one process each get an answer of their own, kept when the file goes", () => {
+      const cwd = dirWith({ "agent.yaml": SPEC });
+      const away = join(dirWith({ "agent.yaml": SPEC }), "agent.yaml");
+      const here = join(cwd, "agent.yaml");
+      expect(roots(cwd, away)).not.toContain("dist");
+      const first = roots(cwd, here);
+      expect(first).toContain("dist");
+      rmSync(here);
+      expect(roots(cwd, here)).toEqual(first);
+      expect(roots(cwd, away)).not.toContain("dist");
+      // One that was not there at the first answer keeps that answer too.
+      const later = join(cwd, "later.yaml");
+      const before = roots(cwd, later);
+      writeFileSync(later, SPEC);
+      expect(roots(cwd, later)).toEqual(before);
+    });
+  });
+
   describe("the answer is kept for the life of the process", () => {
     test("a spec removed after the first answer does not change the next", () => {
       const cwd = dirWith({ "crewhaus.yaml": "name: h\ntarget: channel\n", "dist/daemon.ts": "" });
@@ -1212,9 +1637,9 @@ describe("what a harness's next start runs", () => {
 
     test("a spec added after the first answer does not change the next", () => {
       const cwd = dirWith();
-      expect(protectedNames(cwd, "/opt/elsewhere/agent.ts")).toEqual([]);
+      expect(protectedNames(cwd, ELSEWHERE)).toEqual([]);
       writeFileSync(join(cwd, "crewhaus.yaml"), "name: h\ntarget: channel\n");
-      expect(protectedNames(cwd, "/opt/elsewhere/agent.ts")).toEqual([]);
+      expect(protectedNames(cwd, ELSEWHERE)).toEqual([]);
     });
 
     test("a target changed after the first answer does not change the next", () => {
@@ -1240,7 +1665,7 @@ describe("what a harness's next start runs", () => {
       const cwd = dirWith(spec);
       const other = dirWith();
       expect(protectedNames(cwd, join(cwd, "dist", "daemon.ts"))).toEqual([...TREES, ...INPUTS]);
-      expect(protectedNames(cwd, "/opt/elsewhere/agent.ts")).toEqual(TREES);
+      expect(protectedNames(cwd, ELSEWHERE)).toEqual(TREES);
       expect(protectedNames(other, join(cwd, "dist", "daemon.ts"))).toEqual([]);
     });
   });

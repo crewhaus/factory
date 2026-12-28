@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { runSpecDirScope, runtimeStateRoots } from "@crewhaus/runtime-core";
+import { runSpecDirScope, runSpecFileScope, runtimeStateRoots } from "@crewhaus/runtime-core";
 import { protectedRootHolding } from "@crewhaus/tool-safety/fs";
 import {
   discloseSurfaceChange,
@@ -210,6 +210,20 @@ describe("the spec's real directory", () => {
     expect(surfaceRecordDir(link)).toBe(join(real, ".crewhaus", "run", "spec"));
     // The same directory reaches the floor through the run's scope.
     expect(withRunSpecDir(link, () => runSpecDirScope.getStore())).toBe(real);
+    // The spec's own path reaches it as it was given.
+    expect(withRunSpecDir(link, () => runSpecFileScope.getStore())).toBe(link);
+  });
+
+  test("a run of agent.yaml in the working directory holds the trees its harness starts from", () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "surface-disclosure-cwd-")));
+    dirs.push(cwd);
+    const spec = join(cwd, "agent.yaml");
+    writeFileSync(spec, SPEC);
+    const roots = withRunSpecDir(spec, () =>
+      runtimeStateRoots(undefined, undefined, cwd, {}, undefined),
+    );
+    for (const name of ["dist", "build", "node_modules"]) expect(roots).toContain(name);
+    for (const name of ["agent.yaml", "package.json"]) expect(roots).not.toContain(name);
   });
 
   test("a spec whose real path cannot be read names its directory as given", () => {

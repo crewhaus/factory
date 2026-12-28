@@ -18,6 +18,7 @@ import {
   setupFilePath,
 } from "@crewhaus/permission-engine/authority";
 import { escapeGlobLiteral } from "@crewhaus/tool-permission-matcher";
+import { specFileName } from "../spec-file-line";
 import { type Landings, type Linked, landingIn } from "./landing";
 import { parseDurationToMs } from "./schedule";
 
@@ -112,25 +113,18 @@ function stdioServers(
   });
 }
 
-/** The spec file names the setup globs already name. */
-const DEFAULT_SPEC_NAMES: ReadonlySet<string> = new Set(["crewhaus.yaml", "crewhaus.yml"]);
-
 /**
  * The files the spec names for itself, as it writes them: the IR's `learning.exam` dataset
- * and graders, and the spec's own file when its basename is not `crewhaus.yaml` or
- * `crewhaus.yml`. A path outside the workspace satisfies every ask, and a path written above
+ * and graders. A path outside the workspace satisfies every ask, and a path written above
  * the spec's directory is carried where it lands when that is inside ({@link landingsOf}).
+ * The spec's own file is one more, by its name on the disk ({@link specFileName}).
  */
-function namedFiles(ir: IrNode, specFile: string | undefined): string[] {
+function namedFiles(ir: IrNode): string[] {
   const out: unknown[] = [];
   const exam = (ir as { readonly learning?: { readonly exam?: Record<string, unknown> } }).learning
     ?.exam;
   if (exam !== undefined && exam !== null && typeof exam === "object") {
     out.push(exam["dataset"], exam["graders"]);
-  }
-  if (specFile !== undefined) {
-    const base = specFile.replace(/\\/g, "/").split("/").pop() ?? "";
-    if (base !== "" && !DEFAULT_SPEC_NAMES.has(base)) out.push(base);
   }
   return out.filter((path): path is string => typeof path === "string");
 }
@@ -192,30 +186,41 @@ const NAMED_FILES = 1_000;
  * program loads what sits beside its script. Some programs collapse a `..` before they open a
  * path and some leave it to the OS, so an MCP path with one is read both ways. The links kept
  * inside `skills/`, an MCP server's directory and the other directories of the setup are
- * followed the same way. {@link WHOLE_DIRECTORY} is among them when there is more than a
- * compile follows, or something it cannot read, beside the places found so far.
+ * followed the same way. {@link WHOLE_DIRECTORY} is among them, beside the places found so
+ * far, when there is more than a compile follows, or something it cannot read, and when a link
+ * makes a directory of the setup, or an MCP server's, the spec's own directory or one that
+ * holds it: what the harness loads from there is then whatever lies in the spec's directory. A
+ * script that lies at the top of that directory, or lands there through a link, is carried as
+ * that one file. `wholeLink` is the first such link found.
  */
 function landingsOf(
   land: Landings,
   files: readonly string[],
+  own: string | undefined,
   servers: ReturnType<typeof stdioServers>,
-): string[] {
+): { readonly globs: readonly string[]; readonly wholeLink?: string } {
   const places = { files: new Set<string>(), directories: new Set<string>() };
   // The directories an ask already covers whole, as written, and the real ones to look into.
   const written = new Set(SETUP_DIRECTORIES);
   const real = new Set<string>();
+  let wholeLink: string | undefined;
   const directory = (dir: string, options: { readonly opened?: boolean } = {}): void => {
     const led = land.of(dir, options);
     for (const place of [...led.through, ...led.at]) places.directories.add(place);
     for (const place of led.crossed) places.files.add(place);
-    const own = setupFilePath(dir);
-    const relative = own !== undefined && !own.startsWith("/");
-    if (relative) written.add(own);
+    wholeLink ??= led.coversAll;
+    const inSetup = setupFilePath(dir);
+    const relative = inSetup !== undefined && !inSetup.startsWith("/");
+    if (relative) written.add(inSetup);
     if (relative || led.at.length > 0) for (const place of led.real) real.add(place);
   };
   const file = (
     path: string,
-    options: { readonly opened?: boolean; readonly siblings?: boolean } = {},
+    options: {
+      readonly opened?: boolean;
+      readonly siblings?: boolean;
+      readonly name?: boolean;
+    } = {},
   ): void => {
     const led = land.of(path, options);
     for (const place of [...led.through, ...led.crossed, ...led.at]) places.files.add(place);
@@ -228,6 +233,7 @@ function landingsOf(
     }
   };
   for (const path of files) file(path);
+  if (own !== undefined) file(own, { name: true });
   for (const { command, args } of servers) {
     const paths = mcpServerPaths(command, args);
     for (const path of paths.files) {
@@ -246,8 +252,11 @@ function landingsOf(
   for (const place of state.files) places.files.add(place);
   for (const place of state.directories) places.directories.add(place);
 
-  const kept = linkedPlaces(land.linkedBelow(real), new Set([...written, ...places.directories]));
-  const out = new Set<string>(land.incomplete() || kept.whole ? [WHOLE_DIRECTORY] : []);
+  const below = land.linkedBelow(real);
+  const kept = linkedPlaces(below, new Set([...written, ...places.directories]));
+  wholeLink ??= state.coversAll ?? below.coversAll;
+  const whole = wholeLink !== undefined || kept.whole || land.incomplete();
+  const out = new Set<string>(whole ? [WHOLE_DIRECTORY] : []);
   for (const place of [...places.files, ...kept.files]) {
     if (!SETUP_FILES.has(place) && !heldBy(SETUP_DIRECTORIES, place)) {
       out.add(escapeGlobLiteral(place));
@@ -256,7 +265,7 @@ function landingsOf(
   for (const place of [...places.directories, ...kept.directories]) {
     if (!heldBy(SETUP_DIRECTORIES, place)) out.add(`${escapeGlobLiteral(place)}/**`);
   }
-  return [...out];
+  return { globs: [...out], ...(wholeLink !== undefined ? { wholeLink } : {}) };
 }
 
 /**
@@ -267,9 +276,9 @@ function landingsOf(
  * in a work item's checkout is that checkout.
  */
 function linkedPlaces(
-  linked: Linked,
+  linked: Pick<Linked, "files" | "directories">,
   carried: ReadonlySet<string>,
-): Linked & { readonly whole: boolean } {
+): Pick<Linked, "files" | "directories"> & { readonly whole: boolean } {
   const uncovered = (place: string): boolean => !heldBy(carried, place);
   const directories = new Set([...linked.directories].filter(uncovered));
   for (const place of [...directories]) {
@@ -326,7 +335,8 @@ export function carriedToolsOf(
       : [];
   const mcp = (ir as { readonly mcp_servers?: Readonly<Record<string, unknown>> }).mcp_servers;
   const servers = stdioServers(mcp);
-  const named = namedFiles(ir, specFile);
+  const named = namedFiles(ir);
+  const own = specFileName(specFile);
   const land = landingIn(specFile);
   const setupFiles = new Set(
     named.flatMap((path) => {
@@ -334,7 +344,9 @@ export function carriedToolsOf(
       return file === undefined ? [] : [escapeGlobLiteral(file)];
     }),
   );
-  if (land !== undefined) for (const glob of landingsOf(land, named, servers)) setupFiles.add(glob);
+  if (own !== undefined) setupFiles.add(escapeGlobLiteral(own));
+  const landed = land !== undefined ? landingsOf(land, named, own, servers) : undefined;
+  for (const glob of landed?.globs ?? []) setupFiles.add(glob);
   return {
     tools: carriedKeys(sites),
     mcpServers: Object.keys(mcp ?? {}),
@@ -342,6 +354,7 @@ export function carriedToolsOf(
       ...new Set(servers.flatMap(({ command, args }) => mcpServerFiles(command, args))),
     ].sort(),
     ...(setupFiles.size > 0 ? { setupFiles: [...setupFiles].sort() } : {}),
+    ...(landed?.wholeLink !== undefined ? { wholeDirectoryLink: landed.wholeLink } : {}),
     githubRepositories: repositories
       .filter((r) => r.server.api === "https://api.github.com")
       .map((r) => r.repo),

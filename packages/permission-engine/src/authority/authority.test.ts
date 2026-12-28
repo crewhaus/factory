@@ -54,6 +54,7 @@ import {
   resolveActionClass,
   setupFilePath,
   shipCommandFamilyOf,
+  wholeDirectoryNote,
 } from "./index";
 import { commandSetupPatterns, touchesHarnessSetup } from "./setup-paths";
 
@@ -367,6 +368,13 @@ describe("the preview", () => {
       patterns.indexOf(`alwaysAllow Write(${WORK_ITEM_CHECKOUTS})`),
     );
     expect(notes).toContain(WHOLE_DIRECTORY_NOTE);
+    // A link that is the reason is named, by its own path.
+    const linked = expandAuthority(
+      { preset: "prepare" },
+      { tools: ["write"], setupFiles: ["**"], wholeDirectoryLink: "skills/all" },
+    ).notes;
+    expect(linked).toEqual([wholeDirectoryNote("skills/all")]);
+    expect(linked[0]).toContain('the link "skills/all" makes');
     expect(policy.setupFiles).toEqual(["**"]);
     expect(commandSetupPatterns(["**"])).toEqual(commandSetupPatterns());
     expect(expandAuthority({ preset: "prepare" }, { tools: ["write"] }).notes).toEqual([]);

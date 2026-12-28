@@ -1285,6 +1285,7 @@ export {
   evictSessionApprovals,
   expireOpenApprovals,
   generateApprovalId,
+  holdsApprovalsOf,
   openApprovalsIn,
   openApprovalsOf,
   parseDeferUntil,
@@ -1331,6 +1332,8 @@ export {
   SESSION_DIR_ENV,
   closedSessionRoot,
   containedSessionRoot,
+  harnessSessionPlaces,
+  harnessSessionRoots,
   resolveHarnessSessionRoot,
 } from "./approvals/root";
 export {

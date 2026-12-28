@@ -27,6 +27,7 @@
     "@crewhaus/run-context": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/tool-project": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*",
     "@crewhaus/tool-work": "workspace:*",
     "@crewhaus/wiki-store": "workspace:*",
     "axe-core": "4.14.0",

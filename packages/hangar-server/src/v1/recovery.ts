@@ -16,7 +16,11 @@ import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
 import { retryHandler } from "./runs";
 
-/** Retry each interrupted run that asked for one automatic retry, as the one who queued it. */
+/**
+ * Retry each interrupted run that asked for one automatic retry, as the one who queued it: a
+ * member who may still start runs there, or this computer's own user. Anyone else's one
+ * retry is claimed as skipped, and nothing starts; a person may still ask for it.
+ */
 export const RETRY_ONCE_SWEEP: Sweep<HomePorts> = {
   name: "runs-retry-once",
   everyMs: 60_000,

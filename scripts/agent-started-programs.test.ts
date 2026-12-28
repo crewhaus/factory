@@ -41,11 +41,15 @@ const STARTS: ReadonlyArray<{ readonly pattern: RegExp; readonly planted: string
     planted: 'import {\n  type Subprocess,\n  $,\n} from "bun";',
   },
   { pattern: /\bspawnBounded\b/, planted: "const r = await spawnBounded({ cmd: argv });" },
+  {
+    pattern: /\brunToEnd\b/,
+    planted: "const r = runToEnd({ cmd: argv, timeoutMs, maxOutputBytes });",
+  },
 ];
 
 /** One hit for each place that starts a process. */
 const CALLS =
-  /\bBun\.spawn(?:Sync)?\b|\bBun\.\$|\bBun\s*(?:\?\.\s*)?\[|(?<!\bfunction\s+)\bspawnBounded\s*\(/g;
+  /\bBun\.spawn(?:Sync)?\b|\bBun\.\$|\bBun\s*(?:\?\.\s*)?\[|(?<!\bfunction\s+)\b(?:spawnBounded|runToEnd)\s*\(/g;
 /** The same under a bare name, in a file that takes one from `bun` or `child_process`. */
 const BARE_CALLS =
   /(?<![.\w])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|(?<![\w$])\$`/g;
@@ -121,10 +125,14 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     starts: 2,
     none: "the shared way to run a program: its callers choose the environment and are listed here themselves",
   },
+  "packages/tool-safety/src/streams/run-to-end.ts": {
+    starts: 2,
+    none: "the shared way to run a program synchronously: its callers choose the environment and are listed here themselves",
+  },
   "packages/tool-safety/src/streams/index.ts": { starts: 0, none: "passes that one on" },
 };
 
-/** Its `spawnBounded` is one of the patterns, so whoever calls it is found by that. */
+/** Its `spawnBounded` and `runToEnd` are among the patterns, so whoever calls one is found by that. */
 const SHARED = "tool-safety";
 
 const CONTAINER =

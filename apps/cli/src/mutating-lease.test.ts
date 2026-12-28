@@ -340,6 +340,8 @@ describe("the lease's name is for the job's own command", () => {
         for (const each of names.split(","))
           expect([name, starters]).toEqual([name, expect.arrayContaining([each.trim()])]);
       }
+      // `runToEnd` hands on `process.env` as it is now when it is given none.
+      seen += [...text.matchAll(/(?<![\w.])runToEnd\(/g)].length;
       for (const start of text.matchAll(/(?<![\w.])(?:Bun\.)?spawn(?:Sync)?\(/g)) {
         seen += 1;
         let end = start.index + start[0].length;

@@ -68,6 +68,40 @@ function articleOrigin(article: WikiArticle): KnowledgeItem["origin"] {
     : { kind: "unknown" };
 }
 
+/**
+ * Whether an article's version was written in a conversation that used a person's profile: it
+ * is that person's data. The current one is an item with no text, an older one is in no item's
+ * history, and neither door that rolls an article back takes it as a new version. When which
+ * conversations did can't be told, every version that names one is.
+ *
+ * First consumers: the item model, and both doors that roll an article back.
+ */
+export function writtenWithProfile(
+  read: HarnessRead,
+  { createdBy }: Pick<WikiArticle, "createdBy">,
+): boolean {
+  return createdBy !== undefined && read.touchedSessions().has(createdBy.sessionId);
+}
+
+/** The newest of these versions, oldest first, that a rollback may take. */
+async function takenBack(
+  read: HarnessRead,
+  store: WikiStore,
+  slug: string,
+  older: readonly number[],
+): Promise<number | undefined> {
+  if (older.length === 0 || !read.touchedSessions().any) return older[older.length - 1];
+  for (const n of [...older].reverse()) {
+    try {
+      const version = await store.getVersion(slug, n);
+      if (version !== null && !writtenWithProfile(read, version)) return n;
+    } catch {
+      // One that can't be read is not one to go back to.
+    }
+  }
+  return undefined;
+}
+
 async function foldArticle(
   read: HarnessRead,
   at: SpecWiki,
@@ -89,10 +123,9 @@ async function foldArticle(
       ? "This wiki is kept the older way; the harness moves it when it next writes."
       : "Customer memory is changed by the deployment that serves the customer.";
   const archived = article.status === "archived";
-  const last = older[older.length - 1];
   // Written in a conversation that used a person's profile: listed only as a content-free row.
-  const session = article.createdBy?.sessionId;
-  const touched = session !== undefined && read.touchedSessions().has(session);
+  const touched = writtenWithProfile(read, article);
+  const last = own && !touched ? await takenBack(read, at.store, slug, older) : undefined;
   // The version it took the place of, as an item id names one.
   const before =
     article.supersedes === undefined

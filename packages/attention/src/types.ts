@@ -328,6 +328,12 @@ export type ItemContext = {
   readonly now: number;
   /** Bodies (tool input, review excerpts) only for a caller who may read the content. */
   readonly content: boolean;
+  /**
+   * Whether this caller may read what a conversation says, asked before one is quoted to a
+   * content reader; `undefined` is one whose id is not known, which could be any. Absent
+   * means shown.
+   */
+  readonly sessionShown?: (session: string | undefined) => boolean;
   readonly freshness: AttentionFreshness;
   /**
    * Whether the read of its run ledger ended before the ledger did; a caller that does not

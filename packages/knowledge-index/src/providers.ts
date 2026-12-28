@@ -27,6 +27,8 @@ export type SearchRow = {
   readonly title: string;
   /** Shown instead of `title` to a reader who may read content. */
   readonly contentTitle?: string;
+  /** `contentTitle` is the harness's own, such as a work item's, and no conversation's name. */
+  readonly ownTitle?: true;
   /** The title is a sentence, shown up to a preview's length. */
   readonly longTitle?: true;
   /** More words it is found by, without content permission. */
@@ -60,6 +62,8 @@ export type SearchDoc = {
   readonly ref: string;
   readonly title: string;
   readonly contentTitle?: string;
+  /** See {@link SearchRow.ownTitle}. */
+  readonly ownTitle?: true;
   readonly preview?: string;
   readonly status?: string;
   readonly updatedAt?: string;
@@ -94,6 +98,7 @@ export function indexedRow(row: SearchRow): IndexedDoc {
       ref: row.ref,
       title: row.longTitle === true ? previewOf(row.title) : titleOf(row.title),
       ...(row.contentTitle !== undefined ? { contentTitle: titleOf(row.contentTitle) } : {}),
+      ...(row.ownTitle === true ? { ownTitle: true as const } : {}),
       ...(row.body !== undefined && row.body !== "" ? { preview: previewOf(row.body) } : {}),
       ...(row.status !== undefined ? { status: row.status } : {}),
       ...(row.updatedAt !== undefined ? { updatedAt: row.updatedAt } : {}),

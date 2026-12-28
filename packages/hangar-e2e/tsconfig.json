@@ -21,6 +21,7 @@
     { "path": "../run-context" },
     { "path": "../service-fakes" },
     { "path": "../session-store" },
+    { "path": "../tool-safety" },
     { "path": "../tool-work" },
     { "path": "../wiki-store" }
   ],
