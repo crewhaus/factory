@@ -137,6 +137,13 @@ import {
 import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
+import {
+  openResidentLog,
+  outputIsDiscarded,
+  residentLogLines,
+  residentLogReport,
+  sendOutputTo,
+} from "./resident-log";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
 
@@ -1270,6 +1277,18 @@ async function hangarServe(
   const flags = parseServeFlags(argv);
   refuseDotenvRoots(opts);
   const env = opts.env ?? process.env;
+  // The installed service: its unit sends the output nowhere, and Home opens its own log
+  // before anything is said. A host with its own server or its own `write` keeps its output,
+  // and so does a `--resident` run whose output goes anywhere else.
+  if (
+    flags.resident &&
+    opts.startServer === undefined &&
+    opts.write === undefined &&
+    outputIsDiscarded()
+  ) {
+    const log = openResidentLog(resolveHangarRoot(env));
+    if (log.ok) sendOutputTo(log.fd);
+  }
   // HM-201 — the remote-bind opt-in. `parseServeFlags` is pure argv, and
   // this gate reads the environment, so it lives here rather than in the
   // parser: everything the refusal depends on is injected, and the check
@@ -1638,6 +1657,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
   const residentLive = running && lock !== undefined && lockMode(lock) === "resident";
   const resident = residentLive ? "running" : unit.state;
   const lastRecovery = readLastRecovery(hangarRoot);
+  const log = residentLogReport(hangarRoot, unit.state === "installed" && residentLive);
 
   if (args.flags.get("json") === true) {
     return {
@@ -1673,6 +1693,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
                 },
               }
             : {}),
+          ...(log !== undefined ? { log } : {}),
         },
       }),
       exitCode: 0,
@@ -1718,6 +1739,9 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
     // Beside a process that could not be confirmed as Home, whether it runs is not known.
     lines.push(
       `resident: installed${note === undefined ? ", not running" : ""} (${unit.unitPath ?? "unit file"})`,
+      ...(note === undefined
+        ? ["  to see why, run `crewhaus hangar serve --resident` yourself"]
+        : []),
     );
   } else {
     lines.push(
@@ -1729,6 +1753,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
       `last recovery: ${lastRecovery.at} (${lastRecovery.restarted} restarted, ${lastRecovery.skipped} skipped)`,
     );
   }
+  lines.push(...residentLogLines(log));
   return { lines, exitCode: 0 };
 }
 
