@@ -1,6 +1,6 @@
 /**
- * What only Home can see of a knowledge command whose outcome nobody saw: its own search
- * index and setting, and what a harness keeps in Thredz. The control service asks through
+ * What only Home can see of a command whose outcome nobody saw: its own search index, its
+ * settings, and what a harness keeps in Thredz. The control service asks through
  * `ControlDeps.observeExternal`; it reads nothing here itself.
  *
  * - An article's new version says which command wrote it, in its edit message.
@@ -25,6 +25,7 @@ import {
   harnessOfTarget,
 } from "@crewhaus/control-service";
 import { Shard } from "@crewhaus/knowledge-index";
+import type { AssistantSettings } from "./settings";
 import { arrayFrom, asRecord, callThredz, resolveThredzIdentity, stringField } from "./thredz";
 import type { ThredzPort } from "./thredz-index";
 import {
@@ -53,6 +54,8 @@ export type ObserverDeps = {
   readonly slugOf: (hrn: string) => string | undefined;
   /** Absent: nothing in Thredz is looked at. */
   readonly thredz?: ThredzPort;
+  /** The assistant's setting as Home's file holds it; `undefined` while it is off. */
+  readonly assistant?: () => AssistantSettings | undefined;
   readonly now: () => number;
 };
 
@@ -203,6 +206,30 @@ async function indexSet(receipt: CommandReceipt, deps: ObserverDeps): Promise<Re
   return (await askedRequest(receipt, at, now)) !== undefined ? "done" : "unknown";
 }
 
+/** Every request that leaves the assistant's setting as it is now. */
+function* assistantRequests(stored: AssistantSettings | undefined) {
+  if (stored === undefined) {
+    yield { body: { enabled: false } };
+    return;
+  }
+  const { connection: provider, dailyCapUsd, dailyCapAnswers } = stored;
+  for (const on of [{ enabled: true, provider }, {}]) {
+    for (const usd of [{}, { dailyCapUsd }]) {
+      for (const answers of [{}, { dailyCapAnswers }]) {
+        yield { body: { ...on, ...usd, ...answers } };
+      }
+    }
+  }
+}
+
+/** The assistant is set up as was asked for. */
+async function assistantSet(receipt: CommandReceipt, deps: ObserverDeps): Promise<Reconciliation> {
+  if (deps.assistant === undefined) return "unknown";
+  const at = { ledger: "workspace", hangarRoot: deps.hangarRoot } as const;
+  const asked = await askedRequest(receipt, at, assistantRequests(deps.assistant()));
+  return asked !== undefined ? "done" : "unknown";
+}
+
 /** What Thredz says of a command that may have reached it. */
 async function askThredz(receipt: CommandReceipt, deps: ObserverDeps): Promise<Reconciliation> {
   const at = subjectOf(receipt, deps);
@@ -236,6 +263,7 @@ export function homeObserver(
   return async (receipt) => {
     if (receipt.kind === "knowledge.reindex") return reindexed(receipt, deps);
     if (receipt.kind === "knowledge.thredz.index") return await indexSet(receipt, deps);
+    if (receipt.kind === "assistant.settings.set") return await assistantSet(receipt, deps);
     const age = deps.now() - Date.parse(receipt.acceptedAt);
     if (age > LOOK_FOR_MS || deps.now() < (next.get(receipt.id) ?? 0)) return "unknown";
     const answer = await askThredz(receipt, deps);

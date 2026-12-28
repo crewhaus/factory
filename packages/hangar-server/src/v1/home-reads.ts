@@ -3,16 +3,17 @@
  * harness, and who may work on one harness. Each reads only the harnesses the caller may
  * read, filtered before anything is counted or added up, and writes nothing.
  *
- * - `home.status`: the host Home runs on and how this browser reached it, its version,
- *   whether it runs as a service, and its harnesses counted by what they are doing. A
- *   count Home cannot know is left out with a note, never shown as zero.
+ * - `home.status`: how this browser reached Home, its version, whether it runs as a
+ *   service, and its harnesses counted by what they are doing. The host's name goes to
+ *   people who manage Home's settings (`./host-name.ts`). A count Home cannot know is left
+ *   out with a note, never shown as zero.
  * - `home.spend`: each harness's budget fold for the current period, and the totals of
  *   the priced amounts. A call nothing could price is counted as unknown, never `$0`, and
  *   the totals then say they are at least what they show.
  * - `home.harnessAccess`: the people whose grants cover one harness, in plain terms:
- *   names, roles and where each grant applies. No secret and no linked account.
+ *   names, roles and where each grant applies. No secret and no linked account. A caller
+ *   who manages access also gets the id of each grant on this harness, to remove it by.
  */
-import { hostname } from "node:os";
 import { listMembers } from "@crewhaus/access-control";
 import type { HomeSpend, HomeStatus, SpendRow } from "@crewhaus/control-contract";
 import {
@@ -31,6 +32,7 @@ import { readSpecText } from "./budget";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { displayOf } from "./harnesses";
+import { hostNameFor } from "./host-name";
 import { harnessOf, liveDirOf, visibleHarnesses } from "./resolve";
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -128,8 +130,13 @@ export const homeStatus: V1Handler = async (ctx) => {
       note: "Some harnesses' spending limits cannot be read, so the harnesses waiting for budget are not counted.",
     });
   }
+  const name = hostNameFor(ctx.access);
   const body: HomeStatus = {
-    host: { name: hostname(), loopback: reachedBy === "loopback", reachedBy },
+    host: {
+      ...(name !== undefined ? { name } : {}),
+      loopback: reachedBy === "loopback",
+      reachedBy,
+    },
     version: ctx.deps.version,
     // Whether Home runs as a service is decided by the command that started it.
     service: { installed: "unknown" },
@@ -247,6 +254,8 @@ export const homeHarnessAccess: V1Handler = async (ctx) => {
     scope === "home" ||
     scope === `harness:${entry.id}` ||
     entry.groups.some((group) => scope === `group:${group}`);
+  // Only an owner removes a grant, so only an owner is told which one it is.
+  const manages = ctx.access.authorize("home.access.manage").allow;
   const members = listMembers(read.snapshot, ctx.deps.now()).flatMap((member) => {
     const grants = member.grants
       .filter((grant) => grant.live && covers(grant.scope))
@@ -256,6 +265,7 @@ export const homeHarnessAccess: V1Handler = async (ctx) => {
           ? []
           : [
               {
+                ...(manages && kind === "harness" ? { id: grant.id } : {}),
                 role: grant.role,
                 scope: kind,
                 ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}),

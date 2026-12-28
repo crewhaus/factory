@@ -2999,7 +2999,8 @@ figure.chart svg {
 /* On a wide screen the inspector sits beside the page: the page, and the slots
    above it, keep their width clear of it, so no control lies under the panel. */
 @media (min-width: 861px) {
-  body:has(#view > aside.inspector) :is(#view, #banners, #first-run) {
+  body:has(#view > aside.inspector) :is(#view, #banners, #first-run),
+  body:has(> aside.assistant) :is(#view, #banners, #first-run) {
     padding-right: calc(min(440px, 100vw - 32px) + 32px);
   }
 }
@@ -3063,6 +3064,139 @@ dialog.inspector-full {
 .inspector-head h2,
 dialog.inspector-full .modal-title {
   overflow-wrap: anywhere;
+}
+.inspector-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+/* The assistant takes the inspector's place beside the page: its conversation scrolls,
+   and the field stays in reach under it. Where even a short conversation and the field don't
+   fit, the whole panel scrolls: its body is never smaller than what stands in it. */
+.assistant {
+  position: fixed;
+  z-index: 15;
+  top: 64px;
+  right: 16px;
+  bottom: 16px;
+  width: min(440px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--rule-2);
+}
+.assistant h2,
+dialog.assistant-full .modal-title {
+  overflow-wrap: anywhere;
+}
+.assistant-body {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.assistant-list {
+  flex: 1 1 0px;
+  min-height: 6rem;
+  overflow-y: auto;
+}
+.suggestion-details {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+.suggestion-details dt {
+  color: var(--ink-2);
+}
+.suggestion-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.assistant-turns {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* What a turn holds for screen readers alone is placed in the turn, so it scrolls with the
+   conversation and takes no room of its own in the panel. */
+.assistant-turn {
+  position: relative;
+}
+.assistant-question {
+  padding: 8px;
+  background: var(--panel-2);
+  border-radius: var(--radius-sm);
+}
+.assistant-question,
+.assistant-text,
+.suggestion-why {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.assistant-label {
+  margin: 0;
+  font-weight: 600;
+}
+.assistant-used > summary {
+  min-height: 24px;
+  padding: 4px 0;
+  cursor: pointer;
+}
+.assistant-used li {
+  overflow-wrap: anywhere;
+  padding: 4px 0;
+}
+.assistant-field {
+  width: 100%;
+  resize: vertical;
+}
+.assistant-actions,
+.suggestion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.assistant-limits {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-top: 8px;
+}
+dialog.assistant-full {
+  inset: 0;
+  flex-direction: column;
+  width: 100vw;
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0;
+  border-radius: 0;
+}
+dialog.assistant-full[open] {
+  display: flex;
+}
+dialog.assistant-full .modal-body {
+  display: flex;
+  flex: 1 0 auto;
+  min-width: 0;
+}
+dialog.assistant-full .assistant-body {
+  flex: 1 1 0px;
+}
+/* On a short screen the panel is one scroll area, not two. */
+@media (max-height: 520px) {
+  .assistant-list {
+    flex: 0 0 auto;
+    min-height: 0;
+    overflow-y: visible;
+  }
 }
 /* The run inspector's views (inspect/run/*.js). */
 .it-badge {

@@ -917,7 +917,8 @@ describe("every job route carries what it checked into the job's start-time chec
     // that hand the pin and the spec editor the request's own check, and Home's
     // notifications, which ask whether each person may read a harness before telling them
     // about it, and whether a person manages Home's settings before they may test Home's
-    // shared webhook). The walk fails any job route that reaches one.
+    // shared webhook; and `withoutPeople`, the request's own authority with nothing about a
+    // person released, for a read Home makes in process). The walk fails any job route that reaches one.
     expect(places(authorizeOutsideMemberCalls)).toEqual([
       "access.ts (top level)",
       "access.ts (top level)",
@@ -925,6 +926,7 @@ describe("every job route carries what it checked into the job's start-time chec
       "access.ts peopleReleasedTo",
       "access.ts requestAccessFor",
       "access.ts systemAccess",
+      "access.ts withoutPeople",
       "actions.ts pinBaseline",
       "advisor.ts advisorSweepItems",
       "m3.ts (top level)",
@@ -939,18 +941,24 @@ describe("every job route carries what it checked into the job's start-time chec
     // The server's own access plumbing (the choke point, the request context and the
     // per-harness visibility probe), the one rule for the owner's moves on a harness's bars
     // and its refusal (`bars.ts`, asked with the request's own authority for the harness it
-    // names), the menu's one read (`omnibox.ts`), and the v1 operations, which are not job rows, authorize by other names,
+    // names), the menu's one read (`omnibox.ts`), the assistant's question and what it may
+    // suggest, whether an answer may name Home's computer, and the v1 operations, which are not job rows, authorize by other names,
     // outside any M3 handler.
     expect(
       [...new Set(hits(/\b(?:access\??|context)\.authorize\s*(?:\?\.\s*)?\(/g, () => true))].sort(),
     ).toEqual(
       [
         "access.ts requestAllows",
+        "access.ts withoutPeople",
+        "assistant/scope.ts scopeOf",
+        "assistant/turn.ts runTurn",
         "bars.ts barsRefusal",
         "bars.ts mayMoveBars",
         "omnibox.ts searchHome",
         "server.ts startHangarServer",
         "v1/access-ops.ts manages",
+        "v1/assistant.ts mayAskSomewhere",
+        "v1/assistant.ts status",
         "v1/attention-acts.ts requireOn",
         "v1/attention.ts youOf",
         "v1/authority.ts get",
@@ -965,7 +973,9 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/events.ts viewOf",
         "v1/github.ts status",
         "v1/harnesses.ts get",
+        "v1/home-reads.ts homeHarnessAccess",
         "v1/home.ts seesHostPaths",
+        "v1/host-name.ts hostNameFor",
         "v1/knowledge-shared.ts offersFor",
         "v1/knowledge-writes.ts managesErasure",
         "v1/meta.ts me",

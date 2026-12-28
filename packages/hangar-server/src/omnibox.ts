@@ -100,7 +100,7 @@ export type OmniEntry = {
  * then calls the ordinary route — so an action inherits every guard,
  * every read-only refusal and every audit trail the button beside it has.
  */
-export type OmniAction = {
+export type OmniControl = {
   readonly id: string;
   readonly label: string;
   /**
@@ -123,6 +123,24 @@ export type OmniAction = {
   /** Always true. Present so a client cannot treat any action as immediate. */
   readonly confirm: true;
 };
+
+/**
+ * The menu's last row, for someone who may ask Home's assistant: it opens the assistant
+ * with these words in its field, about the object the page shows, and sends nothing. It is
+ * the one row that needs no confirmation, since it changes nothing and asks nothing.
+ */
+export type OmniAsk = {
+  readonly id: "ask";
+  readonly label: string;
+  readonly route: "assistant.ask";
+  readonly operation: "assistant.ask";
+  readonly params: Readonly<Record<string, never>>;
+  /** No command: the question is not asked yet. */
+  readonly cliTwin: null;
+  readonly confirm: false;
+};
+
+export type OmniAction = OmniControl | OmniAsk;
 
 export type OmniResults = {
   readonly query: string;
@@ -247,9 +265,12 @@ export function matchActions(
   query: string,
   harnesses: readonly ActionHarness[],
   limit = 5,
-  /** Whether the caller holds a provider's permission on a harness; absent allows all. */
-  allowed: (permission: string, harness: string) => boolean = () => true,
-): readonly OmniAction[] {
+  /**
+   * Whether the caller holds a provider's permission on a harness. Absent, nobody is known
+   * to hold one, so an action that needs a permission is not offered.
+   */
+  allowed: (permission: string, harness: string) => boolean = () => false,
+): readonly OmniControl[] {
   const q = query.trim().toLowerCase();
   const spaceAt = q.indexOf(" ");
   if (spaceAt <= 0) return [];
@@ -275,6 +296,16 @@ export function matchActions(
       confirm: true as const,
     }));
 }
+
+const askRow = (query: string): OmniAsk => ({
+  id: "ask",
+  label: `Ask the assistant: “${query}”`,
+  route: "assistant.ask",
+  operation: "assistant.ask",
+  params: {},
+  cliTwin: null,
+  confirm: false,
+});
 
 // ---------------------------------------------------------------------------
 // Per-harness entry building (filesystem, capped, containment-checked)
@@ -580,6 +611,8 @@ export type OmniSearchOptions = {
   readonly ownerOf?: (harnessId: string) => string | undefined;
   /** Whether the caller holds `permission` on a harness, for the actions it may be offered. */
   readonly allowed?: (permission: string, harness: string) => boolean;
+  /** Whether the caller may ask Home's assistant now, and so is offered its row. */
+  readonly mayAsk?: boolean;
   /** Whether the caller may be shown an entry at all: asked before it is ranked or counted. */
   readonly shown?: (entry: HeldEntry) => boolean;
   /** What the search index answered, for the harnesses that have one. */
@@ -626,7 +659,7 @@ export function createOmniIndex(
 
   return {
     search: (query, harnesses, limit = OMNI_LIMIT, options = {}) => {
-      const { ownerOf, allowed, shown, found } = options;
+      const { ownerOf, allowed, shown, found, mayAsk } = options;
       const q = typeof query === "string" ? query.trim() : "";
       if (q === "") {
         const size = heldFor(harnesses, shown).length;
@@ -658,7 +691,10 @@ export function createOmniIndex(
                 const owner = ownerOf(entry.harnessId);
                 return owner === undefined ? entry : { ...entry, owner };
               }),
-        actions: matchActions(q, harnesses, 5, allowed),
+        actions: [
+          ...matchActions(q, harnesses, 5, allowed),
+          ...(mayAsk === true ? [askRow(q)] : []),
+        ],
         indexed,
         size: held.length,
       };
@@ -689,6 +725,8 @@ export type HomeSearch = {
   /** Who is asking; absent, no content and no action is given. */
   readonly access: RequestAccess | undefined;
   readonly ownerOf: NonNullable<OmniSearchOptions["ownerOf"]>;
+  /** Whether Home's assistant answers questions now. */
+  readonly assistantAnswers: boolean;
 };
 
 /** What a fact or an article says of itself when it is not one to jump to. */
@@ -750,7 +788,7 @@ function entryOfHit(
  */
 export async function searchHome(index: OmniIndex, opts: HomeSearch): Promise<OmniResults> {
   registerHomeSearchProviders();
-  const { query, harnesses, hangarRoot, now, access, ownerOf } = opts;
+  const { query, harnesses, hangarRoot, now, access, ownerOf, assistantAnswers } = opts;
   const q = (query.get("q") ?? "").trim();
   const asked = Number.parseInt(query.get("limit") ?? "", 10);
   const limit = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 100) : OMNI_LIMIT;
@@ -805,9 +843,12 @@ export async function searchHome(index: OmniIndex, opts: HomeSearch): Promise<Om
       if (row !== undefined) entries.push(row);
     }
   }
+  const allowed = (permission: string, harness: string): boolean =>
+    access?.authorize(permission, { harness }).allow === true;
   return index.search(q, harnesses, limit, {
     ownerOf,
-    allowed: (permission, harness) => access?.authorize(permission, { harness }).allow === true,
+    allowed,
+    mayAsk: assistantAnswers && harnesses.some(({ id }) => allowed("home.assistant.use", id)),
     shown,
     found: {
       harnesses: new Set([...byId.keys()].filter((id) => !unindexed.has(id))),

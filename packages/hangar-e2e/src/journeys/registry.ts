@@ -1,6 +1,7 @@
 /** Every journey. A guard fails if a `*.journey.ts` on disk is not listed here. */
 import { a11yFloor } from "./a11y-floor.journey";
 import { a11ySelfTest } from "./a11y-self-test.journey";
+import { assistant } from "./assistant.journey";
 import { axeGate } from "./axe-gate.journey";
 import { axeStates } from "./axe-states.journey";
 import { benchDryRun } from "./bench-dry-run.journey";
@@ -98,4 +99,5 @@ export const JOURNEYS: readonly Journey[] = [
   creationRedteam,
   creationApproval,
   stewardSourcesAndReports,
+  assistant,
 ];

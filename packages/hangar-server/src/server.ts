@@ -187,6 +187,7 @@ import {
   refusedDecisionMessage,
   resolveApproval,
 } from "./approvals";
+import { type AssistantOptions, createAssistant } from "./assistant/service";
 import { isPerson, mayMoveBars } from "./bars";
 import { bundleFreshness } from "./bundle-freshness";
 import { connectionEventsProjection } from "./connection-events";
@@ -358,6 +359,7 @@ import {
   openSettingsStore,
   readOnlyExempt,
   readOnlyRefusal,
+  storedAssistant,
 } from "./settings";
 import { SIGN_IN_ROUTES, isSignInPath, serveSignIn } from "./sign-in-routes";
 import { SPEC_SECURITY_PERMISSION, placeholderIssues } from "./spec-edit";
@@ -424,6 +426,8 @@ export type HangarServerOptions = {
    * broken one refuses boot.
    */
   readonly domains?: Readonly<Record<string, DomainChecker>>;
+  /** How Home's assistant reaches the model the owner connected. Absent: it answers nothing. */
+  readonly assistant?: AssistantOptions;
   /** Prebuilt UI assets served at `/` and exact asset paths. Absent → a
    *  minimal built-in index page listing the API routes. */
   readonly assets?: Readonly<Record<string, StaticAsset>>;
@@ -858,6 +862,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         harnessDirOf: liveDirOfHarness,
         slugOf: (hrn) => registry.get(hrn)?.slug,
         thredz,
+        assistant: () => storedAssistant(settings.path),
         now,
       }),
       jobEffects: async (receipt, dir) => {
@@ -3305,6 +3310,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           controlService.approvers,
           scopedNamer(signIn.snapshot(), now()),
         ),
+        assistantAnswers: assistant.now().state === "on",
       });
       return json(maskDeep(answer, fleetScrub()));
     }
@@ -3690,6 +3696,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return env["USER"] ?? undefined;
     }
   };
+  const assistant = createAssistant({
+    hangarRoot,
+    now,
+    onWarn,
+    settings: {
+      get: () => storedAssistant(settings.path),
+      set: (next) => settings.setAssistant(next),
+    },
+    ...(opts.assistant !== undefined ? { options: opts.assistant } : {}),
+  });
   // The stream cursor key, made once here; a stream only reads what this resolved to.
   const streamCursorKey = ensureStreamCursorKey(hangarRoot);
   const v1Router = createV1Router({
@@ -3802,6 +3818,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     thredz,
     knowledgeThredz: thredzNames.of,
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
+    viewNow: () => accessView(signIn.snapshot()),
+    assistant,
     streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
   });

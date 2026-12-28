@@ -13,7 +13,9 @@
  *   link works. The link arrives sealed to this tab and is opened here, in a secure
  *   context only; outside one, the page says where to open Home instead.
  * - Apps and scripts: service tokens, listed by their prefix and last use; a new token is
- *   shown once.
+ *   shown once. [Revoke] first shows what it settles, as [Remove] does.
+ * - Setup › Access: someone who manages access can remove a grant for that harness alone,
+ *   after the same question.
  *
  * Every action shows its command-line twin. The models are pure and exported for tests;
  * the pages build DOM with `el` only.
@@ -23,7 +25,7 @@ import { clear, copyBtn, el, skeleton } from "../dom.js";
 import { canSeal, makeSeal } from "../sealed.js";
 import { shellQuote } from "../supervision.js";
 import { emptyFor } from "../ui/empty.js";
-import { call, createAction } from "../v1.js";
+import { call, createAction, wasMade, whyNotMade } from "../v1.js";
 
 /** A value as one argument of a command a person may paste: bare when plainly safe, else quoted. Pure. */
 export function shellArg(value) {
@@ -262,17 +264,19 @@ export async function renderAccess(root, ctx = {}) {
   const tokensPart = el("div");
   const draw = (answers) => {
     const rows = rowsOf(answers, self);
-    const redraw = async () => {
+    const redraw = async (focusId = "access-members") => {
       const again = await readAccessLists();
       if (ctx.signal?.aborted) return again;
       draw(again);
-      document.getElementById("access-members")?.focus();
+      document.getElementById(focusId)?.focus();
       return again;
     };
     membersPart.replaceChildren(
       membersSection(rows, self, status, removalBlocked(answers), redraw),
     );
-    tokensPart.replaceChildren(tokensSection(answers.tokens.body, rows, redraw));
+    tokensPart.replaceChildren(
+      tokensSection(answers.tokens.body, rows, status, () => redraw("access-apps-and-scripts")),
+    );
   };
   draw(first);
   root.appendChild(membersPart);
@@ -321,8 +325,15 @@ function membersSection(rows, self, status, blocked, redraw) {
   ]);
 }
 
-/** What removing someone would settle, in words, from the preview's answer. Pure. */
-export function previewLines(preview) {
+/** How many standing rules a preview names. Pure. */
+const ruleCount = (preview) =>
+  Array.isArray(preview?.standingRules) ? preview.standingRules.length : 0;
+
+/**
+ * What removing someone would settle, in words, from the preview's answer. `rules: false`
+ * leaves out the standing rules, for a page that links to them itself. Pure.
+ */
+export function previewLines(preview, { rules: withRules = true } = {}) {
   if (preview === null || typeof preview !== "object") return [];
   const count = (n) => (Number.isFinite(n) ? n : 0);
   const lines = [];
@@ -330,7 +341,7 @@ export function previewLines(preview) {
   const commands = count(preview.acceptedCommands);
   const grants = count(preview.unusedGrants);
   const running = Array.isArray(preview.runningRuns) ? preview.runningRuns.length : 0;
-  const rules = Array.isArray(preview.standingRules) ? preview.standingRules.length : 0;
+  const rules = withRules ? ruleCount(preview) : 0;
   const unknown = Array.isArray(preview.unknown) ? preview.unknown.length : 0;
   if (queued > 0) lines.push(`${queued} queued ${queued === 1 ? "run is" : "runs are"} cancelled.`);
   if (commands > 0) {
@@ -477,58 +488,127 @@ export function removalSummary(row, answer) {
 }
 
 /**
- * [Remove], then its confirmation in place: what removing them would settle, the choice to
- * stop their running runs too, and Remove or Cancel. When the lists were not read whole,
- * the command that removes them instead, and why.
+ * A control that asks in place before it does anything. A click reads what confirming would
+ * settle (`access.revocations.preview`, which changes nothing) and shows the question; only
+ * the confirming button calls `run(stopRunning)`, and [Cancel] puts the control back and
+ * focuses it. `run` answers why it was not done, which is shown beside the question, or
+ * nothing. `target` tells the controls of one page apart.
+ *
+ * The question names the group, and what confirming settles describes the confirming button,
+ * which takes focus: someone who hears the page hears both before a second press. No button
+ * is `disabled` while it waits, so focus stays where it is.
  */
-function removeControl(row, status, blocked, redraw) {
+function confirmInPlace({
+  label,
+  name,
+  tone,
+  target,
+  question,
+  linesOf,
+  notes,
+  stopText,
+  confirm,
+  twin,
+  run,
+}) {
   const holder = el("div", { class: "remove-control" });
-  if (blocked !== null) {
-    holder.appendChild(
-      el("code", { class: "twin-cmd mono", tabindex: "0", text: memberTwin(row) }),
-    );
-    return holder;
-  }
+  const questionId = `confirm-${target}`;
+  const aboutId = `confirm-about-${target}`;
+  const waits = (button, on) => button.setAttribute("aria-disabled", String(on));
+  const waiting = (button) => button.getAttribute("aria-disabled") === "true";
+  const back = () => {
+    holder.removeAttribute("role");
+    holder.removeAttribute("aria-labelledby");
+    holder.replaceChildren(ask);
+    ask.focus();
+  };
   const ask = el("button", {
-    class: "btn btn-danger",
+    class: `btn ${tone}`,
     type: "button",
-    text: "Remove",
-    "aria-label": `Remove ${row.name}`,
+    text: label,
+    "aria-label": name,
     onClick: async () => {
-      const preview = await call("access.revocations.preview", { body: { target: row.id } });
-      const lines = preview.ok ? previewLines(preview.body) : [];
-      const stopId = `stop-running-${row.id}`;
+      // One press, one question: a second while it loads would clear what was ticked in it.
+      if (waiting(ask)) return;
+      waits(ask, true);
+      const preview = await call("access.revocations.preview", { body: { target } });
+      waits(ask, false);
+      const stopId = `stop-running-${target}`;
       const stop = el("input", { type: "checkbox", id: stopId });
+      const said = el("p", { class: "muted", role: "status", "aria-live": "polite" });
       const cancel = el("button", {
         class: "btn btn-ghost",
         type: "button",
         text: "Cancel",
         onClick: () => {
-          holder.replaceChildren(ask);
-          ask.focus();
+          if (!waiting(cancel)) back();
         },
       });
       const yes = el("button", {
         class: "btn btn-danger",
         type: "button",
-        text: `Remove ${row.name}`,
-        onClick: () => void removeMember(row, stop.checked === true, status, redraw),
+        text: confirm,
+        "aria-describedby": aboutId,
+        onClick: async () => {
+          if (waiting(yes)) return;
+          waits(yes, true);
+          waits(cancel, true);
+          const why = await run(stop.checked === true);
+          if (why === undefined) return;
+          said.textContent = why;
+          waits(yes, false);
+          waits(cancel, false);
+          yes.focus();
+        },
       });
+      holder.setAttribute("role", "group");
+      holder.setAttribute("aria-labelledby", questionId);
       holder.replaceChildren(
-        el("p", { text: `Remove ${row.name}? They're signed out everywhere and lose access now.` }),
-        ...(preview.ok
-          ? lines.map((line) => el("p", { class: "muted", text: line }))
-          : [el("p", { class: "muted", text: "What else this settles couldn't be read." })]),
-        el("label", { class: "check", for: stopId }, [stop, " Also stop their running runs"]),
+        el("p", { id: questionId, text: question }),
+        el("div", { id: aboutId }, [
+          ...(preview.ok
+            ? linesOf(preview.body).map((line) => el("p", { class: "muted" }, line))
+            : [el("p", { class: "muted", text: "What else this settles couldn't be read." })]),
+          ...notes.map((note) => el("p", { class: "muted", text: note })),
+          el("p", { class: "sr-only", text: `There is a checkbox before this: ${stopText}.` }),
+        ]),
+        el("label", { class: "check", for: stopId }, [stop, ` ${stopText}`]),
         yes,
         cancel,
-        el("code", { class: "twin-cmd mono", tabindex: "0", text: memberTwin(row) }),
+        el("code", { class: "twin-cmd mono", tabindex: "0", text: twin }),
+        said,
       );
       yes.focus();
     },
   });
   holder.appendChild(ask);
   return holder;
+}
+
+/**
+ * [Remove], then its confirmation in place: what removing them would settle, the choice to
+ * stop their running runs too, and Remove or Cancel. When the lists were not read whole,
+ * the command that removes them instead, and why.
+ */
+function removeControl(row, status, blocked, redraw) {
+  if (blocked !== null) {
+    return el("div", { class: "remove-control" }, [
+      el("code", { class: "twin-cmd mono", tabindex: "0", text: memberTwin(row) }),
+    ]);
+  }
+  return confirmInPlace({
+    label: "Remove",
+    name: `Remove ${row.name}`,
+    tone: "btn-danger",
+    target: row.id,
+    question: `Remove ${row.name}? They're signed out everywhere and lose access now.`,
+    linesOf: previewLines,
+    notes: [],
+    stopText: "Also stop their running runs",
+    confirm: `Remove ${row.name}`,
+    twin: memberTwin(row),
+    run: (stopRunning) => removeMember(row, stopRunning, status, redraw),
+  });
 }
 
 /** One request removes them on the server; the status is worded from its receipt. */
@@ -625,7 +705,38 @@ function inviteSection(harness) {
   ]);
 }
 
-function tokensSection(list, rows, reload) {
+/**
+ * [Revoke] on a service's token: what it settles first, then Revoke or Cancel. The list is
+ * read again only once the token is revoked.
+ */
+function revokeControl(token, services, status, reload) {
+  const service = services.find((row) => row.id === token.principal);
+  const name = service?.name ?? String(token.prefixHint ?? token.id);
+  return confirmInPlace({
+    label: "Revoke",
+    name: `Revoke ${name} (${String(token.prefixHint ?? token.id)})`,
+    tone: "btn-ghost",
+    target: token.id,
+    question: `Revoke ${name}?`,
+    linesOf: previewLines,
+    notes: ["Apps using it stop working at once."],
+    stopText: "Also stop its running runs",
+    confirm: `Revoke ${name}`,
+    twin: `crewhaus access revoke ${shellArg(token.id)}`,
+    run: async (stopRunning) => {
+      const answer = await createAction("access.tokens.revoke", {
+        params: { crd: token.id },
+        body: stopRunning ? { stopRunning: true } : {},
+      }).run();
+      if (!wasMade(answer)) return `It was not revoked. ${whyNotMade(answer) ?? ""}`.trim();
+      status.textContent = `${name}: the token is revoked.`;
+      await reload();
+      return undefined;
+    },
+  });
+}
+
+function tokensSection(list, rows, status, reload) {
   const items = Array.isArray(list?.items) ? list.items : [];
   const services = rows.filter((row) => row.kind === "service");
   const shown = el("div", { class: "token-result", role: "status", "aria-live": "polite" });
@@ -647,18 +758,7 @@ function tokensSection(list, rows, reload) {
                 class: "muted",
                 text: t.lastUsedAt ? ` last used ${t.lastUsedAt}` : " not used yet",
               }),
-              el("button", {
-                class: "btn btn-ghost",
-                type: "button",
-                text: "Revoke",
-                onClick: async () => {
-                  await createAction("access.tokens.revoke", {
-                    params: { crd: t.id },
-                    body: {},
-                  }).run();
-                  reload();
-                },
-              }),
+              revokeControl(t, services, status, reload),
             ]),
           ),
         ),
@@ -699,8 +799,75 @@ function tokensSection(list, rows, reload) {
   ]);
 }
 
+/** A preview's lines on Setup › Access: the standing rules link to where they are reviewed. */
+function grantPreviewLines(preview, harness) {
+  const rules = ruleCount(preview);
+  const lines = previewLines(preview, { rules: false });
+  if (rules > 0) {
+    lines.push([
+      `${rules} standing ${rules === 1 ? "rule they made stays" : "rules they made stay"}. Review them in `,
+      el("a", {
+        href: `#/h/${encodeURIComponent(harness)}/setup/authority`,
+        text: "Setup › Authority",
+      }),
+      ".",
+    ]);
+  }
+  return lines;
+}
+
+/** A role as it is said inside a sentence. */
+const roleIn = (role) => (ROLE_WORD[role] ?? String(role)).toLowerCase();
+
+const GRANTED = Object.freeze({
+  home: "on all harnesses",
+  group: "through a group",
+  harness: "on this harness",
+});
+
+/** What someone still holds here once one of their grants is gone, or nothing. Pure. */
+export function stillHolds(member, others) {
+  if (others.length === 0) return [];
+  const held = others.map((g) => `${roleIn(g.role)} (${GRANTED[g.scope] ?? "elsewhere"})`);
+  return [`${member} can still use it as: ${held.join(", ")}.`];
+}
+
+/**
+ * [Remove] on a grant for this harness alone, after the same question as everywhere else. It
+ * removes that grant and says so by its role; `others` are what they hold here beside it.
+ */
+function removeGrantControl({ member, grant, others, harness, harnessName, done }) {
+  const role = roleIn(grant.role);
+  return confirmInPlace({
+    label: others.some((g) => typeof g.id === "string") ? `Remove ${role} access` : "Remove",
+    name: `Remove ${member}'s ${role} access`,
+    tone: "btn-ghost",
+    target: grant.id,
+    question: `Remove ${member}'s ${role} access to ${harnessName}?`,
+    linesOf: (preview) => grantPreviewLines(preview, harness),
+    notes: stillHolds(member, others),
+    stopText: "Also stop their running runs",
+    confirm: `Remove ${member}'s ${role} access`,
+    twin: `crewhaus access revoke ${shellArg(grant.id)}`,
+    run: async (stopRunning) => {
+      const answer = await createAction("access.grants.revoke", {
+        params: { grt: grant.id },
+        body: stopRunning ? { stopRunning: true } : {},
+      }).run();
+      if (!wasMade(answer)) return `It was not removed. ${whyNotMade(answer) ?? ""}`.trim();
+      await done(`${member}'s ${role} access to ${harnessName} is removed.`);
+      return undefined;
+    },
+  });
+}
+
 /** Setup › Access: who can work on this harness, from `home.harnessAccess`. */
 export async function renderHarnessAccess(root, ctx = {}) {
+  await drawHarnessAccess(root, ctx);
+}
+
+/** `said`: what was just done here, shown and focused once the page is read again. */
+async function drawHarnessAccess(root, ctx, said) {
   clear(root).appendChild(skeleton(3));
   const [answer, me] = await Promise.all([
     call("home.harnessAccess", { params: { h: ctx.id } }),
@@ -720,6 +887,13 @@ export async function renderHarnessAccess(root, ctx = {}) {
   }
   const name = String(ctx.detail?.inventory?.specName ?? ctx.detail?.entry?.specName ?? ctx.id);
   const members = Array.isArray(answer.body?.members) ? answer.body.members : [];
+  const manages = me.ok && me.body?.can?.["home.access.manage"] === true;
+  const done = (words) => drawHarnessAccess(root, ctx, words);
+  if (said !== undefined) {
+    const note = el("p", { class: "access-status", role: "status", tabindex: "-1", text: said });
+    root.appendChild(note);
+    note.focus();
+  }
   root.appendChild(
     section(`Who can work on ${name}`, [
       el(
@@ -737,10 +911,22 @@ export async function renderHarnessAccess(root, ctx = {}) {
                 )
                 .join(", ")}`,
             }),
+            ...(manages && Array.isArray(m.grants) ? m.grants : [])
+              .filter((g) => typeof g.id === "string")
+              .map((grant) =>
+                removeGrantControl({
+                  member: String(m.name ?? m.principal),
+                  grant,
+                  others: m.grants.filter((other) => other !== grant),
+                  harness: String(ctx.id),
+                  harnessName: name,
+                  done,
+                }),
+              ),
           ]),
         ),
       ),
-      me.ok && me.body?.can?.["home.access.manage"] === true
+      manages
         ? el("a", {
             class: "btn",
             href: `#/settings/access?harness=${encodeURIComponent(ctx.id)}`,
@@ -763,8 +949,16 @@ export function hostLines(status, platform = "") {
     lan: "over the local network",
     proxy: "through a proxy",
   };
+  // Home names its computer only to some people; without a name, the line says how this
+  // browser reached it, and never guesses which computer that is.
+  const where =
+    typeof host.name === "string"
+      ? `Home runs on ${host.name}, reached ${reached[host.reachedBy] ?? "here"}.`
+      : host.loopback === true || host.reachedBy === "loopback"
+        ? "Home runs on this computer."
+        : `You reach Home ${host.reachedBy === "proxy" ? "through a proxy" : "over the local network"}.`;
   const lines = [
-    `Home runs on ${String(host.name ?? "this computer")}, reached ${reached[host.reachedBy] ?? "here"}.`,
+    where,
     `Version ${String(status?.version ?? "unknown")}.`,
     status?.service?.installed === true
       ? "Home runs as a service and starts again after a restart."

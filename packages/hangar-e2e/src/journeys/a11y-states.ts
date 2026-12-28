@@ -18,12 +18,13 @@ import { sampleArtifactDirName } from "@crewhaus/eval-runner";
 import type { Page, Route } from "playwright";
 import { type FakeThredz, fakeThredz } from "service-fakes";
 import { TOURED_TEMPLATES } from "../a11y/gate";
-import type { Home } from "../boot";
+import { type Home, bootHome } from "../boot";
 import { HARNESSES_ROUTE, HOME_ROUTE, type RouteHarness, routeFor } from "../console-routes";
 import type { Fleet, SeededHarness } from "../seed/fleet";
 import type { InspectSeed } from "../seed/inspect";
 import type { ExpectedStatus, Session } from "../session";
 import { settle } from "../settle";
+import { modelOnLoopback, turnAssistantOn } from "./assistant-shared";
 import type { JourneyScope } from "./journey";
 import { type PlantedQuality, plantQuality } from "./planted-evals";
 
@@ -89,7 +90,21 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     seed,
     ...(harness.inspect !== undefined ? { proof: { sessionId: harness.inspect.evalSession } } : {}),
   });
-  const home = scope.home(fleet);
+  // The assistant is on, so what it adds to a page, its panel and its card are swept too.
+  const model = modelOnLoopback(scope);
+  model.script({
+    content: [
+      { type: "text", text: "It finished: its last check passed." },
+      {
+        type: "tool_use",
+        name: "suggest",
+        input: { operation: "controls.pause", params: {}, body: {}, reason: "To be safe." },
+      },
+    ],
+  });
+  const home = bootHome(fleet, { assistant: model.options });
+  scope.defer(() => home.stop());
+  await turnAssistantOn(home);
   // One installed plugin, waiting for the owner's OK, so the plugin review is swept.
   mkdirSync(join(home.pluginsDir, "notes-pane"), { recursive: true });
   writeFileSync(
@@ -333,7 +348,47 @@ export function screenStates(
     await settle(page, `${nav} ${label}`);
     await waitFor(page, `nav[aria-label="${nav}"] [aria-current="true"]`, label);
   };
+  /** The panel's own Close, and nothing of this conversation left for the next state. */
+  const closeAssistant = async (page: Page): Promise<void> => {
+    await page
+      .locator("[data-assistant]")
+      .getByRole("button", { name: /^Close/ })
+      .click();
+    await page.evaluate(() => sessionStorage.removeItem("hangar.assistant"));
+  };
+  const openAssistant = async (page: Page): Promise<void> => {
+    await page.locator("#view").getByRole("button", { name: "Ask about this" }).first().click();
+    await waitFor(page, "[data-assistant] #assistant-question", "the assistant's question field");
+  };
   const states: ScreenState[] = [
+    {
+      template: "#/h/:id",
+      state: "assistant empty",
+      route: h("#/h/:id"),
+      open: openAssistant,
+      leave: closeAssistant,
+    },
+    {
+      template: "#/h/:id",
+      state: "assistant answer and suggestion",
+      route: h("#/h/:id"),
+      open: async (page) => {
+        await openAssistant(page);
+        await page.locator("#assistant-question").fill("Should I pause it?");
+        await page.keyboard.press("Enter");
+        await waitFor(page, "[data-assistant] .suggestion", "the suggestion's card");
+        await page.locator(".assistant-used > summary").first().click();
+      },
+      leave: closeAssistant,
+    },
+    {
+      template: "#/settings/home",
+      state: "assistant card",
+      route: "#/settings/home",
+      open: async (page) => {
+        await waitFor(page, ".assistant-card form.assistant-limits", "the assistant's limits");
+      },
+    },
     {
       template: HOME_ROUTE,
       state: "bindings sheet",

@@ -6,7 +6,7 @@
  * out.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   SETTINGS_FILENAME,
   normalizeWebhookUrl,
   openSettingsStore,
+  storedAssistant,
 } from "./settings";
 import { bootTestServer } from "./testkit";
 
@@ -55,6 +56,67 @@ describe("openSettingsStore", () => {
       store.update({ knowledge: { thredzIndex: true } });
       expect(stored()).not.toHaveProperty("knowledge");
       expect(store.get()).not.toHaveProperty("knowledge");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the assistant is off unless its whole setting is there, and off takes it out of the file", () => {
+    const dir = root();
+    try {
+      const path = join(dir, SETTINGS_FILENAME);
+      const on = {
+        enabled: true,
+        connection: "anthropic",
+        dailyCapUsd: 0.5,
+        dailyCapAnswers: 5,
+      } as const;
+      const store = openSettingsStore(dir);
+      expect(storedAssistant(path)).toBeUndefined();
+      expect(store.setAssistant(on)).toBe(true);
+      // Another setting leaves it as the file holds it.
+      store.update({ readOnly: true });
+      expect(storedAssistant(path)).toEqual(on);
+      // Turned off in the file by hand: a later change of another setting keeps it off.
+      const { assistant: _off, ...rest } = JSON.parse(readFileSync(path, "utf8"));
+      writeFileSync(path, JSON.stringify(rest));
+      store.update({ readOnly: false });
+      expect(storedAssistant(path)).toBeUndefined();
+      for (const damaged of [
+        true,
+        { ...on, enabled: "yes" },
+        { ...on, connection: "" },
+        { ...on, connection: undefined },
+        { ...on, dailyCapUsd: 0 },
+        { ...on, dailyCapUsd: "5" },
+        { ...on, dailyCapAnswers: 1.5 },
+        { ...on, dailyCapAnswers: 501 },
+      ]) {
+        writeFileSync(path, JSON.stringify({ version: 1, assistant: damaged }));
+        expect(storedAssistant(path)).toBeUndefined();
+      }
+      expect(store.setAssistant(on)).toBe(true);
+      expect(store.setAssistant(undefined)).toBe(true);
+      expect(JSON.parse(readFileSync(path, "utf8"))).not.toHaveProperty("assistant");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a write that fails says so, and the assistant is what the file holds", () => {
+    const dir = root();
+    try {
+      const path = join(dir, SETTINGS_FILENAME);
+      const store = openSettingsStore(dir, { onWarn: () => {} });
+      mkdirSync(path);
+      const on = {
+        enabled: true,
+        connection: "anthropic",
+        dailyCapUsd: 1,
+        dailyCapAnswers: 5,
+      } as const;
+      expect(store.setAssistant(on)).toBe(false);
+      expect(storedAssistant(path)).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

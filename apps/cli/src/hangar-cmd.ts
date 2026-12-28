@@ -118,6 +118,7 @@ import { encodeQr, renderQrLines, renderedWidth } from "@crewhaus/qr-code";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { inviteAsLocalUser } from "./access-cmd";
 import { cliAgreementPort } from "./agreement-port";
+import { assistantModel } from "./assistant-model";
 import { cliAuthorizeActor } from "./control-authority";
 import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
 import { rotateTokenVerb } from "./hangar-rotate";
@@ -151,6 +152,9 @@ import { cliVersion } from "./version";
 /** What a verb returns: lines for stdout + the process exit code. `serve`
  *  streams through the `write` sink instead (it blocks), so its lines come
  *  back empty. */
+/** How Home's assistant reaches a model: made in `assistant-model.ts`, handed over here. */
+export type AssistantModel = NonNullable<NonNullable<HangarServerOptions["assistant"]>["model"]>;
+
 export type HangarCommandResult = {
   readonly lines: readonly string[];
   /** 0, 1, or a control-plane exit (53 conflict, 54 unsupported, 55 invalid). */
@@ -1392,6 +1396,7 @@ async function hangarServe(
     // Home's own secrets (a GitHub App's key) go to this computer's keychain.
     ...(opts.startServer === undefined && !flags.smoke ? { keychain: Bun.secrets } : {}),
     signedTemplates: signedTemplates(env),
+    assistant: { model: assistantModel(hangarRoot, env) },
   });
 
   // Claim the lock with the real bound port. The pre-boot check above makes

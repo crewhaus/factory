@@ -516,6 +516,16 @@ describe("Access", () => {
     expect(lines[0]).toBe("Home runs on studio, reached over the local network.");
     expect(lines.at(-1)).toContain("isn't supported on Windows yet");
   });
+
+  test("Hosts without a name says how Home is reached, and names no computer", () => {
+    const first = (host: Record<string, unknown>) =>
+      hostLines({ host, version: "0.9.0", service: { installed: "unknown" } })[0];
+    expect(first({ loopback: true, reachedBy: "loopback" })).toBe("Home runs on this computer.");
+    expect(first({ loopback: false, reachedBy: "lan" })).toBe(
+      "You reach Home over the local network.",
+    );
+    expect(first({ loopback: false, reachedBy: "proxy" })).toBe("You reach Home through a proxy.");
+  });
 });
 
 describe("the new console files", () => {

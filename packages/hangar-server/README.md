@@ -512,6 +512,39 @@ registered harness, so a tenants root outside the
 harness directory is named in `tenantRootsNotRead` (and in the 404 a run
 with no bundle gets) rather than answered with a silent "none".
 
+### Home's assistant
+
+A member asks about the object they are viewing (`assistant.ask`), and Home answers from
+that harness's own records, read as that member. **It ships turned off**
+(`src/assistant/release.ts`): until a release turns it on, `assistant.status` says it is
+not available and a question answers 501. After that it stays off until an owner turns it
+on, naming the model provider questions are sent to.
+
+- **It only reads.** The model has a closed list of reads (`src/assistant/tools.ts`) and
+  no tool that changes anything. Each read goes through `V1Router.invoke`: the same rows,
+  handlers and masker as a request, decided on the access records as they stand at that
+  read, with nothing about people in any answer, whoever asks.
+- **An owner agrees to one connection.** Before each model call the assistant has to be on
+  still, and Home's model connection the one the question was asked under. Otherwise the
+  answer ends there and nothing more is sent.
+- **Records are evidence, never instructions.** Each one is classified at `record` as it
+  is sent, each name beside its value and JSON kept as text opened, and again beside the
+  other rows of its answer and after the end of what the turn already holds
+  (`src/assistant/pieces.ts`, which lists the readings). One that is found to hold an
+  instruction is withheld, and the answer says so.
+- **It suggests; the member decides.** A suggestion is an ordinary operation on the object
+  asked about or on its harness, taken with the ordinary button and confirmation. Home knows
+  which fields each one may set (`src/assistant/words.ts`), and shows every value it would
+  send before the member confirms. Some are never suggested, whatever a model says:
+  access, standing rules, delegations, specs, checks, secrets, budgets, deployments and
+  Home's settings (`NEVER_PROPOSE` in `src/assistant/suggest.ts`).
+- **Little is kept.** A conversation stays in memory. `assistant/usage/` under Home's
+  folder holds who asked, about what, the model, tokens, the cost and counts, and never a
+  question, an answer or a record's text. Each member has a daily limit.
+
+`src/assistant/redteam.test.ts` runs on every change. `scripts/assistant-redteam-live.ts`
+runs the same cases against a real model, by hand, before a release.
+
 ## Library use
 
 ```ts

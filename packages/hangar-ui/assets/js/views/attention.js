@@ -730,6 +730,7 @@ function drawCard(item, ctx) {
           ref: m.ref,
           label: m.title,
           operation: { id: "attention.get", params: { ref: m.ref } },
+          harness: onlyHarnessOf(item),
         }),
       ]),
       discussion(item, {
@@ -748,6 +749,13 @@ function drawCard(item, ctx) {
       ]),
     ],
   );
+}
+
+/** The one harness an item is about, or null for none or several. */
+function onlyHarnessOf(item) {
+  const several = Array.isArray(item.harnesses) ? item.harnesses : [];
+  const named = new Set([...several, ...(typeof item.harness === "string" ? [item.harness] : [])]);
+  return named.size === 1 ? [...named][0] : null;
 }
 
 /** The bands and their cards; `j`/`k` move between cards while focus is inside. */

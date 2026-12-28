@@ -34,6 +34,8 @@ export type BootHomeOptions = {
   readonly now?: () => number;
   /** What Home's tick learns about this computer, in place of probing the one it runs on. */
   readonly hostFacts?: NonNullable<Parameters<typeof startHangarServer>[0]>["hostFacts"];
+  /** Home's assistant: how it reaches a model, and whether this Home has it released. */
+  readonly assistant?: NonNullable<Parameters<typeof startHangarServer>[0]>["assistant"];
 };
 
 export type Home = HomeAddress & {
@@ -100,6 +102,7 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
     },
     ...(processLayer !== undefined ? { processLayer } : {}),
     ...(opts.hostFacts !== undefined ? { hostFacts: opts.hostFacts } : {}),
+    ...(opts.assistant !== undefined ? { assistant: opts.assistant } : {}),
   });
   const { bootPath, token } = server;
   if (bootPath === undefined || token === undefined) {

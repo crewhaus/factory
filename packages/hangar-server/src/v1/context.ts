@@ -11,7 +11,8 @@ import type { ControlClient, ControlTarget } from "@crewhaus/gateway-protocol/co
 import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput, JobRecord, StartResult } from "@crewhaus/harness-supervisor";
 import type { ThredzSource } from "@crewhaus/knowledge-index";
-import type { Caller, HomeAccess, RequestAccess } from "../access";
+import type { AccessView, Caller, HomeAccess, RequestAccess } from "../access";
+import type { Assistant } from "../assistant/service";
 import type { TextScrubber } from "../mask";
 import type { HomeNotificationsService } from "../notification-ports";
 import type { DemoAvailability } from "../onboarding";
@@ -175,6 +176,11 @@ export type V1Deps = {
    */
   readonly accessNow?: (caller: Caller) => RequestAccess;
   /**
+   * The access records and the registry as they stand now, for a read Home makes in
+   * process for a member. Absent: no such read is served.
+   */
+  readonly viewNow?: () => AccessView;
+  /**
    * The key a run's, an execution's and a harness's stream seal their cursors with, made
    * once where Home starts; `undefined` when it cannot be read. Absent, or `undefined`: those
    * streams refuse to open (503), never sending a plain cursor.
@@ -197,7 +203,35 @@ export type V1Deps = {
     readonly id: string;
     readonly dir: string;
   }) => ThredzSource | undefined;
+  /** Home's assistant. Absent: the `assistant.*` operations answer that Home has none. */
+  readonly assistant?: Assistant;
 };
+
+/** One read `invoke` is asked for. */
+export type InvokeRead = {
+  readonly operation: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly query?: Readonly<Record<string, string>>;
+  readonly body?: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+  /** Said by every caller: what is about people is never in the answer. */
+  readonly withholdPeople: true;
+  /** The one harness the read may be about: a row that names another is refused. */
+  readonly onlyHarness?: string;
+  /** The origin Home is reached at, for the links an answer carries. */
+  readonly origin?: string;
+};
+
+/** What `invoke` answers: the masked body, or why there is none. */
+export type InvokeAnswer =
+  | { readonly ok: true; readonly status: number; readonly body: unknown }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: string;
+      readonly reason: string;
+      readonly message: string;
+    };
 
 export type V1Context = {
   readonly req: Request;
@@ -232,6 +266,16 @@ export type V1Context = {
   }>;
   /** Every area's sources of a harness's event stream. */
   readonly streamSources: readonly StreamSourceDecl[];
+  /** One read as this request's caller, in process: see `V1Router.invoke`. */
+  readonly invoke: (read: Omit<InvokeRead, "origin">) => Promise<InvokeAnswer>;
+  /**
+   * The harness an operation with these params would act on, as the choke point works it
+   * out: `null` when it names none, `undefined` when the params do not fit its path.
+   */
+  readonly actsOn: (
+    op: OperationRow,
+    params: Readonly<Record<string, string>>,
+  ) => string | null | undefined;
 };
 
 /** A handler's answer with a body. `scrubDir` names the harness whose secrets the masker scrubs. */
