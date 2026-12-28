@@ -266,8 +266,8 @@ describe("crewhaus repo", () => {
       ]) {
         const refused = await w.repoIn(copy, argv, seeded.ports);
         expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-        expect(refused.lines.join("\n")).toContain(`crewhaus harness add ${copy}`);
-        expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness add ${copy}`);
+        expect(refused.lines.join("\n")).toContain(`crewhaus harness add ${shellWord(copy)}`);
+        expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness add ${shellWord(copy)}`);
         // The original is where Home lists it, so no command here ends its access.
         expect(refused.lines.join("\n")).not.toContain("--harness");
       }
@@ -293,7 +293,9 @@ describe("crewhaus repo", () => {
       renameSync(w.harness, away);
       const moved = await w.repoIn(copy, ["unbind", "app"], seeded.ports);
       expect(moved.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-      expect(moved.lines.join("\n")).toContain(`crewhaus harness relocate ${HRN} ${copy}`);
+      expect(moved.lines.join("\n")).toContain(
+        `crewhaus harness relocate ${HRN} ${shellWord(copy)}`,
+      );
       renameSync(away, w.harness);
       // Where Home lists it, unbinding ends the token.
       expect((await w.repoIn(w.harness, ["unbind", "app"], seeded.ports)).exitCode).toBe(0);
@@ -572,7 +574,9 @@ describe("crewhaus repo", () => {
           const before = recorded();
           const refused = await w.repoIn(there, ["unbind", "app"], ports);
           expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-          expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness relocate ${HRN} ${there}`);
+          expect(refused.lines.at(-1)).toBe(
+            `  try: crewhaus harness relocate ${HRN} ${shellWord(there)}`,
+          );
           // An ordinary command lists the folder as a harness of its own.
           await harness("add", there);
           expect(rowAt(w, there)?.id).not.toBe(HRN);

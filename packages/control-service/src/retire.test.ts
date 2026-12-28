@@ -703,6 +703,26 @@ describe("retiring a harness Home issued a GitHub token to", () => {
           expect(there?.verb).toStartWith("crewhaus harness add ");
           expect(there?.message).toContain(`left alone: ${HARNESS_ID}`);
           expect(there?.message).not.toContain("repo unbind");
+          // Nor is it while a healthy one's record stands beside one that is off the list.
+          const beside = { id: "hrn_00000000000000f3", dir: tempDir("control-service-there-") };
+          writeFileSync(join(beside.dir, "crewhaus.yaml"), "name: there\n");
+          if (record === "github-tokens.json") {
+            const kept = readHomeInstallationBindings(home.hangarRoot);
+            if (kept.state !== "present") throw new Error("recorded");
+            const binding = kept.bindings[HARNESS_ID]?.["app"] ?? null;
+            const put = (to: typeof binding) =>
+              writeHomeInstallationBinding(home.hangarRoot, {
+                harness: beside.id,
+                name: "app",
+                binding: to,
+              });
+            await put(binding);
+            const both = at([beside]);
+            expect(both?.message).toContain(`left alone: ${beside.id}`);
+            expect(both?.message).toContain(`app for ${HARNESS_ID}, which is not on its list`);
+            expect(both?.verb).toStartWith("crewhaus harness add ");
+            await put(null);
+          }
           writeFileSync(file, "{");
           expect(at([])).toMatchObject({ code: "unavailable", reason: "bindings_unreadable" });
           writeFileSync(file, text);
