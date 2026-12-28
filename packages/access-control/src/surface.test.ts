@@ -93,6 +93,7 @@ describe("what the package exports", () => {
         "localPrincipalOf",
         "mintIssuedSecret",
         "openAccess",
+        "readLocalLink",
         "redeemInvite",
         // Stage 2: signing in.
         "BOOTSTRAP_PRINCIPAL",

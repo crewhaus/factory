@@ -109,7 +109,7 @@ describe("a file that does not parse", () => {
 
   test("the reason says why and where", () => {
     expect(said(() => touchesOf(BASE, `KEY=${HELD}\nfoo: [`))).toBe(
-      "the proposed spec does not parse: Implicit keys need to be on a single line at line 1, column 1",
+      "the proposed spec does not parse: a name goes on over several lines (line 1, column 1)",
     );
   });
 

@@ -13,7 +13,8 @@
  * the text. The rest of it stays as it came, but for its invisible characters, a carriage return
  * included.
  */
-import { withoutUnseen } from "@crewhaus/harness-supervisor/unseen";
+import { defineOwn, maskedKeys } from "@crewhaus/harness-supervisor/masked-keys";
+import { isSecretFlag, withoutUnseen } from "@crewhaus/harness-supervisor/unseen";
 
 /** How {@link beforeMask} recognises a secret's key, and what replaces its value. */
 export type BeforeMaskOptions = {
@@ -37,19 +38,6 @@ const VIEW_DEPTH = 256;
 
 /** What a subtree past the walk's depth cap becomes: never the subtree itself. */
 export const TOO_DEEP_MARKER = "[too deep to show]";
-
-/** A `--flag` / `-f`, and its name. */
-const FLAG_RE = /^--?([A-Za-z][A-Za-z0-9_-]*)$/;
-
-/**
- * Whether an argument list's `element` is a flag with a secret's name (`--api-key`), read
- * without its invisible characters. The element after one is the secret.
- */
-export function isSecretFlag(element: unknown, isSecretName: (name: string) => boolean): boolean {
-  if (typeof element !== "string") return false;
-  const name = FLAG_RE.exec(withoutUnseen(element))?.[1];
-  return name !== undefined && isSecretName(name);
-}
 
 // ---------------------------------------------------------------------------
 // The stretches a reading hides
@@ -382,12 +370,107 @@ function quotedIn(
 }
 
 /**
- * The secrets' values that the strings read so far ended inside of: the backslashes of the
- * quote that ends each, and how many backslashes the last of those strings ends in. One text
- * may be recorded as many strings, the lines of a file or the pieces of a stream, so such a
- * value goes on in the strings after it, up to that quote.
+ * What the strings read so far left open. One text may be recorded as many strings, the lines of a
+ * file or the pieces of a stream, so what is open goes on in the strings after it.
  */
-type OpenValues = Map<number, number>;
+type OpenValues = {
+  /**
+   * The secrets' values that they ended inside of: the backslashes of the quote that ends each,
+   * and how many backslashes the last of those strings ends in.
+   */
+  readonly inside: Map<number, number>;
+  /** The secret's name or flag that the last of them ended right behind, when it did. */
+  awaited?: AwaitedValue;
+};
+
+/**
+ * A value that has not begun: `"password":` ends one string, and the next holds the value. How many
+ * backslashes the quotes of the name have, what stands behind it, and whether it is a flag that may
+ * be an object's value (`"flag": "--api-key",`), where a key may follow.
+ */
+type AwaitedValue = {
+  readonly escapes: number;
+  readonly after: ":" | ",";
+  readonly isValue: boolean;
+};
+
+const noneOpen = (): OpenValues => ({ inside: new Map() });
+
+/** `open` one text further in or out, each depth of quotes changed by `turn`; `turn` may drop one. */
+function openAt(
+  { inside, awaited }: OpenValues,
+  turn: (escapes: number, already: number) => readonly [number, number] | undefined,
+): OpenValues {
+  const out = noneOpen();
+  for (const [escapes, already] of inside) {
+    const turned = turn(escapes, already);
+    if (turned !== undefined) out.inside.set(...turned);
+  }
+  const quote = awaited === undefined ? undefined : turn(awaited.escapes, 0);
+  if (awaited !== undefined && quote !== undefined) out.awaited = { ...awaited, escapes: quote[0] };
+  return out;
+}
+
+/** What `open` holds now, instead of what it held. */
+function reopen(open: OpenValues, now: OpenValues): void {
+  open.inside.clear();
+  for (const [escapes, already] of now.inside) open.inside.set(escapes, already);
+  open.awaited = now.awaited;
+}
+
+/** A quoted name or flag at the end of a text; see {@link QUOTED_NAME_RE}. */
+const LAST_NAME_RE = new RegExp(`"((?:[A-Za-z0-9_.-]|${ESCAPED}){1,128})(\\\\{0,7})"$`);
+/** So many characters hold such a name, a few of them written as escapes. */
+const LAST_NAME_MAX = 512;
+
+/** The value a text leaves to the string after it, when it ends right behind a secret's name or flag. */
+function awaitedAfter(s: string, { isSecretName }: BeforeMaskOptions): AwaitedValue | undefined {
+  const end = spaceStart(s, s.length);
+  const after = s[end - 1];
+  if (after !== ":" && after !== ",") return undefined;
+  const nameEnd = spaceStart(s, end - 1);
+  if (s[nameEnd - 1] !== '"') return undefined;
+  const name = LAST_NAME_RE.exec(s.slice(Math.max(0, nameEnd - LAST_NAME_MAX), nameEnd));
+  if (name === null) return undefined;
+  const written = name[2] as string;
+  const begins = nameEnd - name[0].length - written.length;
+  // The quote in front of a name is written like the one after it.
+  if (!s.startsWith(written, begins)) return undefined;
+  const reads = quotedName(name[1] as string);
+  const secret = after === "," ? isSecretFlag(reads, isSecretName) : isSecretName(reads);
+  if (!secret) return undefined;
+  return { escapes: written.length, after, isValue: after === "," && followsKey(s, begins) };
+}
+
+const SPACE_RE = new RegExp(SPACE, "y");
+/** A value without quotes: a word, up to the next space or separator. */
+const PLAIN_VALUE_RE = /[^\s"[\]{},]+/y;
+
+/**
+ * Where the value that is awaited stands in `s`, with `cut` when the text ends inside of it;
+ * `"later"` when `s` is nothing but space, and `undefined` when it holds no such value: another
+ * kind of quote, a list or an object, or an object's next key.
+ */
+function awaitedIn(
+  s: string,
+  { escapes, after, isValue }: AwaitedValue,
+): { readonly start: number; readonly end: number; readonly cut: boolean } | "later" | undefined {
+  SPACE_RE.lastIndex = 0;
+  SPACE_RE.test(s);
+  const at = SPACE_RE.lastIndex;
+  if (at === s.length) return "later";
+  if (s.startsWith(`${"\\".repeat(escapes)}"`, at)) {
+    const start = at + escapes + 1;
+    const close = quotedValueEnd(s, start, escapes);
+    if (close === -1) return { start, end: s.length, cut: true };
+    COLON_NEXT_RE.lastIndex = close + escapes + 1;
+    if (isValue && COLON_NEXT_RE.test(s)) return undefined;
+    return { start, end: close, cut: false };
+  }
+  PLAIN_VALUE_RE.lastIndex = at;
+  if (after === "," || !PLAIN_VALUE_RE.test(s)) return undefined;
+  return { start: at, end: PLAIN_VALUE_RE.lastIndex, cut: false };
+}
 
 /**
  * What the quoted names and flags of a text hide in it: the names first, then the flags in what
@@ -402,16 +485,26 @@ function namedIn(s: string, options: BeforeMaskOptions, open: OpenValues): reado
   let last = 0;
   while (s[s.length - 1 - last] === "\\") last += 1;
   let end = 0;
-  if (open.size > 0) {
+  let begun: Edit | undefined;
+  const { inside, awaited } = open;
+  if (inside.size > 0 || awaited !== undefined) {
     const read = edited(named, flags);
-    for (const [escapes, already] of open) {
+    for (const [escapes, already] of inside) {
       const close = quotedValueEnd(read, 0, escapes, already);
-      if (close === -1) open.set(escapes, last === s.length ? already + last : last);
-      else open.delete(escapes);
+      if (close === -1) inside.set(escapes, last === s.length ? already + last : last);
+      else inside.delete(escapes);
       end = Math.max(end, close === -1 ? read.length : close);
     }
+    const value = awaited === undefined ? undefined : awaitedIn(read, awaited);
+    if (value !== "later") open.awaited = undefined;
+    if (value !== undefined && value !== "later" && end === 0) {
+      if (value.cut) cut.add((awaited as AwaitedValue).escapes);
+      begun = { start: value.start, end: value.end, text: options.redacted };
+    }
   }
-  for (const escapes of cut) open.set(escapes, last);
+  for (const escapes of cut) inside.set(escapes, last);
+  if (inside.size === 0) open.awaited = awaitedAfter(s, options) ?? open.awaited;
+  if (begun !== undefined) return inTurn(edits, [begun]);
   return end === 0 ? edits : inTurn(edits, [{ start: 0, end, text: options.redacted }]);
 }
 
@@ -636,6 +729,9 @@ function recordsIn(
     }
     if (token === "]" || token === "}") {
       around.pop();
+      // A value a string in it left to the next one is not to come.
+      open.awaited = undefined;
+      if (asWritten !== undefined) asWritten.awaited = undefined;
       // A value it leaves out after a name is not to come.
       secret = false;
       if (hidden?.around === around.length) {
@@ -653,9 +749,9 @@ function recordsIn(
     if (isString && asWritten !== undefined) {
       // No value goes on in a key. One that begins there goes on after it: with a quote too many
       // in a value, its first part may read as a key.
-      const goesOn: OpenValues = isKey ? new Map() : asWritten;
+      const goesOn: OpenValues = isKey ? noneOpen() : asWritten;
       first = namedIn(body, options, goesOn);
-      for (const [escapes, already] of goesOn) asWritten.set(escapes, already);
+      for (const [escapes, already] of goesOn.inside) asWritten.inside.set(escapes, already);
     }
     const readString = (goesOn: OpenValues): void => {
       for (const edit of stringIn(body, first, options, goesOn, depth + 1, again)) {
@@ -667,7 +763,7 @@ function recordsIn(
     if (isKey) secret = !opens && options.isSecretName(afterQuote(withoutUnseen(text)));
     if (isKey && !opens) {
       // A key stands between two parts of a value and is none of them.
-      if (hidden === undefined) readString(new Map());
+      if (hidden === undefined) readString(noneOpen());
       continue;
     }
     const named = secret && token !== "null";
@@ -762,19 +858,19 @@ function hiddenIn(
     return [{ start: 0, end: s.length, text: options.redacted }];
   }
   // The values a string ends inside of, as each reads and, with a quote too many, as written.
-  const within: OpenValues = new Map();
+  let within: OpenValues = noneOpen();
   let asWritten: OpenValues | undefined;
   // What is hidden before the records are read, and the text that leaves.
   const readings: Array<readonly [readonly Edit[], string]> = [];
   if (holdsRecords(s, firstQuote)) {
     // Inside the text a quote has one level of escapes less; one with none is the text's own.
-    for (const [escapes, already] of open) {
-      if (escapes > 0) within.set((escapes - 1) / 2, already >> 1);
-    }
-    open.clear();
+    within = openAt(open, (escapes, already) =>
+      escapes > 0 ? [(escapes - 1) / 2, already >> 1] : undefined,
+    );
+    reopen(open, noneOpen());
     readings.push([NONE, s]);
   } else {
-    asWritten = new Map([...open].filter(([escapes]) => escapes > 0));
+    asWritten = openAt(open, (escapes, already) => (escapes > 0 ? [escapes, already] : undefined));
     // Read as any text first: there a value's end still differs from a quote too many in it.
     // What is hidden so may have cut the text's records apart, or may hold the name or the
     // bracket another value needs, so they are read with it and without it.
@@ -786,12 +882,13 @@ function hiddenIn(
   }
   let hidden = NONE;
   for (const [first, text] of readings) {
-    const reads = new Map(within);
+    const reads = openAt(within, (escapes, already) => [escapes, already]);
     // Of two readings only one reads the texts in it both ways, or each level doubles the work.
     const both = again && (first === NONE || readings.length === 1);
-    const written = asWritten && new Map(asWritten);
+    const written =
+      asWritten && openAt(asWritten, (escapes, already) => [escapes, already] as const);
     const records = recordsIn(text, options, reads, depth, both, written);
-    for (const [escapes, already] of reads) open.set(2 * escapes + 1, 2 * already);
+    for (const [escapes, already] of reads.inside) open.inside.set(2 * escapes + 1, 2 * already);
     hidden = either(hidden, inTurn(first, records));
   }
   return withMasked(s, hidden, (text) => maskedTightIn(text, options));
@@ -815,9 +912,9 @@ class AskedTooMuch extends Error {}
 
 /**
  * One string of a view made ready, or `redacted` when that takes more questions to the masker
- * than {@link ASKED_MAX} allows.
+ * than {@link ASKED_MAX} allows. `open`: what the strings before it left open.
  */
-function stringReady(s: string, given: BeforeMaskOptions): string {
+function stringReady(s: string, given: BeforeMaskOptions, open = noneOpen()): string {
   // Texts in texts are read in more than one way, and the masker is asked once for each.
   const answers = new Map<string, string>();
   let asked = 0;
@@ -830,10 +927,11 @@ function stringReady(s: string, given: BeforeMaskOptions): string {
     return answer;
   };
   try {
-    return readString(s, { ...given, mask });
+    return readString(s, { ...given, mask }, open);
   } catch (error) {
-    if (error instanceof AskedTooMuch) return given.redacted;
-    throw error;
+    if (!(error instanceof AskedTooMuch)) throw error;
+    reopen(open, noneOpen());
+    return given.redacted;
   }
 }
 
@@ -844,9 +942,9 @@ function stringReady(s: string, given: BeforeMaskOptions): string {
  * there is taken out too. With `keepsUnseen`, the string as it came when nothing is hidden and the
  * masker would not change the text without them.
  */
-function readString(s: string, options: BeforeMaskOptions): string {
+function readString(s: string, options: BeforeMaskOptions, open: OpenValues): string {
   const seen = withoutUnseen(s);
-  const edits = hiddenIn(seen, options, new Map(), 1, true);
+  const edits = hiddenIn(seen, options, open, 1, true);
   const asItCame = seen === s ? NONE : maskedIn(s, options, seen);
   if (asItCame.length > 0 || edited(seen, edits) !== seen) {
     const all = withMasked(seen, edits, (text) => maskedIn(text, options));
@@ -854,11 +952,6 @@ function readString(s: string, options: BeforeMaskOptions): string {
   }
   const keeps = options.keepsUnseen === true && (seen === s || options.mask(seen) === seen);
   return keeps ? s : seen;
-}
-
-/** Define `key` on `out` as its own property: a key named `__proto__` stays a field. */
-function defineOwn(out: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /**
@@ -902,11 +995,18 @@ function keyOut(
  * served without the invisible characters; with `keepsUnseen`, one keeps them unless something
  * in it is hidden here or by the masker. A view's key keeps them when taking them out would make
  * it another key's name, and a key that is a secret's name once they are out has its value
- * replaced. A subtree of the view past the walk's depth cap becomes {@link TOO_DEEP_MARKER}.
+ * replaced. In a key a secret is looked for as in a string, and no two keys become one
+ * (`maskedKeys`). A subtree of the view past the walk's depth cap becomes {@link TOO_DEEP_MARKER}.
  * Every key is the output's own property. The head's own masker runs after it, and only then is
  * anything cut short.
  */
 export function beforeMask(view: unknown, options: BeforeMaskOptions): unknown {
+  // A key is masked here to the end, so that of two that read the same the later one gets the
+  // number. One that only loses invisible characters is `keyOut`'s.
+  const names = maskedKeys((raw) => {
+    const masked = options.mask(stringReady(raw, options));
+    return masked === withoutUnseen(raw) ? raw : masked;
+  });
   const walk = (value: unknown, depth: number, underFlag: boolean): unknown => {
     if (typeof value === "string") {
       return underFlag ? options.redacted : stringReady(value, options);
@@ -916,17 +1016,27 @@ export function beforeMask(view: unknown, options: BeforeMaskOptions): unknown {
       return typeof value === "object" && value !== null ? TOO_DEEP_MARKER : value;
     }
     if (Array.isArray(value)) {
-      return value.map((item, i) =>
-        walk(item, depth + 1, underFlag || isSecretFlag(value[i - 1], options.isSecretName)),
-      );
+      // The strings of a list may be the lines of one text, as in a JSON text's list.
+      const open = noneOpen();
+      return value.map((item, i) => {
+        const hidden = underFlag || isSecretFlag(value[i - 1], options.isSecretName);
+        if (typeof item !== "string") return walk(item, depth + 1, hidden);
+        if (!hidden) return stringReady(item, options, open);
+        // It is read all the same: a value it ends inside of goes on in the strings after it.
+        namedIn(withoutUnseen(item), options, open);
+        return options.redacted;
+      });
     }
     if (typeof value === "object" && value !== null) {
       const out: Record<string, unknown> = {};
+      const nameOf = names(value, out);
       for (const [raw, item] of Object.entries(value)) {
         const seen = withoutUnseen(raw);
-        const key = keyOut(raw, seen, value, out, options.keepsUnseen !== true);
-        // A secret's name split by an unseen character is a secret's name: the masker
-        // reads the key as written, so its value is replaced here.
+        const masked = nameOf(raw);
+        const key =
+          masked === raw ? keyOut(raw, seen, value, out, options.keepsUnseen !== true) : masked;
+        // A secret's name split by an unseen character is a secret's name, and so is one that
+        // was masked itself: the masker reads the key it is given, so its value is replaced here.
         const split =
           key !== seen && options.isSecretName(seen) && item !== null && item !== undefined;
         defineOwn(out, key, split ? options.redacted : walk(item, depth + 1, underFlag));

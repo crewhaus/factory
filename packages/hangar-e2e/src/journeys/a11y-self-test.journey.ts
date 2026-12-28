@@ -17,6 +17,7 @@ import { reducedMotionFindings } from "../a11y/reduced-motion";
 import { REFLOW_WIDTH, reflowFinding } from "../a11y/reflow";
 import { textSpacingFindings } from "../a11y/text-spacing";
 import { openSession } from "../session";
+import { focusSeen, keysOnly, pickByTyping, pressEnterOn, tabTo } from "./by-keyboard";
 import type { Journey } from "./journey";
 import { plantedHtml, servePlantedPages } from "./planted-pages";
 
@@ -109,6 +110,15 @@ const PAGES = {
   },
   "gated-animation": {
     html: plantedHtml(`<main><h1>Plant</h1><div class="gated">Spin</div></main>`, sheet),
+  },
+  controls: {
+    html: plantedHtml(
+      `<main><h1>Clean</h1><input class="wide" aria-label="Words">
+       <select class="wide" aria-label="Way"><option value="a">Prose</option><option value="b">Raw</option></select>
+       <button class="wide" id="open">Open</button>
+       <div id="overlay" hidden><button class="wide" id="inner">Close</button></div></main>`,
+      `${sheet}${code}`,
+    ),
   },
   "covered-focus": {
     html: plantedHtml(
@@ -425,6 +435,75 @@ export const a11ySelfTest: Journey = {
       "focus-obscured",
     );
     expectNothing("focusObscuredFinding", [(await clean(focusFirst)).result]);
+
+    // keys only: the page reports each step no key makes, whichever call made it
+    const stepped = async (steps: (page: Page) => Promise<unknown>): Promise<string> =>
+      (
+        await onPage("controls", async (page) => {
+          const keys = await keysOnly(page);
+          await steps(page);
+          return await keys.assertKeysOnly().then(
+            () => "",
+            (error: Error) => error.message,
+          );
+        })
+      ).result;
+    const field = (page: Page) => page.getByLabel("Words");
+    for (const [what, wanted, steps] of [
+      ["a click", "pointerdown", (page) => page.locator("#open").click()],
+      ["a pointer moved", "pointermove", (page) => page.mouse.move(20, 20)],
+      ["a script's click", "click", (page) => page.locator("#open").dispatchEvent("click")],
+      ["focus from outside", "focusin", (page) => page.locator("#open").focus()],
+      ["a script's focus", "focusin", (page) => field(page).evaluate((node) => node.focus())],
+      [
+        "focus from outside after typing",
+        "focusin",
+        async (page) => {
+          await tabTo(page, field(page), "the field");
+          await page.keyboard.type("ab");
+          await page.locator("#open").focus();
+        },
+      ],
+      [
+        "a fill",
+        "input",
+        async (page) => {
+          await tabTo(page, field(page), "the field");
+          await field(page).fill("ab");
+        },
+      ],
+      [
+        "a picked option",
+        "input",
+        async (page) => {
+          await tabTo(page, page.getByLabel("Way"), "the select");
+          await page.getByLabel("Way").selectOption("b");
+        },
+      ],
+      [
+        "a click after a reload",
+        "pointerdown",
+        async (page) => {
+          await page.reload();
+          await page.locator("#open").click();
+        },
+      ],
+    ] as ReadonlyArray<[string, string, (page: Page) => Promise<unknown>]>) {
+      const said = await stepped(steps);
+      if (!said.includes(`${wanted} on <`)) {
+        fail("keysOnly", `went quiet on ${what}: wanted ${wanted}, saw ${JSON.stringify(said)}`);
+      }
+    }
+    // Keys alone, with focus the page itself moves in answer to one, and Tab once round.
+    const byKeys = await stepped(async (page) => {
+      await tabTo(page, field(page), "the field");
+      await page.keyboard.type("two words");
+      await pickByTyping(page, page.getByLabel("Way"), "Raw", "b", "the select");
+      await pressEnterOn(page, page.locator("#open"), "the button");
+      await focusSeen(page, page.locator("#inner"), "what the button opened");
+      await tabTo(page, field(page), "the field again");
+    });
+    if (byKeys !== "") fail("keysOnly", `fired on a page worked by keys alone: ${byKeys}`);
 
     // focus tour: every stop judged, and a trap at the end
     expectRule(

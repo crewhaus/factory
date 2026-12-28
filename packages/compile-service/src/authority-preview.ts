@@ -6,8 +6,7 @@
  *
  * First consumers: `crewhaus permissions preview` and Home's `authority.preview`.
  */
-import { lower, toolSitesOf } from "@crewhaus/compiler";
-import type { IrNode } from "@crewhaus/ir";
+import { carriedToolsOf, lower, specDirectory, toolSitesOf } from "@crewhaus/compiler";
 import type { PermissionRule } from "@crewhaus/permission-engine";
 import {
   type AuthorityBlock,
@@ -34,37 +33,33 @@ function blockOf(spec: unknown, preset: Preset | undefined): AuthorityBlock {
 
 /**
  * Preview the agreement in `yamlText` (with `preset` in place of its own), against
- * `existing` rules (the harness's settings file, the spec's own rules). Throws the spec's
- * own parse error for a spec that does not parse.
+ * `existing` rules (the harness's settings file, the spec's own rules). `specFile` is the
+ * path the spec was read from (`LowerOptions.specFile`): with the one a compile is given,
+ * the rows are the rules that compile writes. Throws the spec's own parse error for a spec
+ * that does not parse.
  */
 export function previewAgreement(
   yamlText: string,
-  options: { readonly preset?: Preset; readonly existing?: readonly PermissionRule[] } = {},
+  options: {
+    readonly preset?: Preset;
+    readonly existing?: readonly PermissionRule[];
+    readonly specFile?: string;
+  } = {},
 ): AuthorityPreview {
   const spec = parseSpec(yamlText);
   const block = blockOf(spec, options.preset);
-  const ir = lower(spec) as IrNode & {
-    readonly mcp_servers?: Readonly<Record<string, unknown>>;
-    readonly repositories?: ReadonlyArray<{ repo: string; server: { api: string } }>;
-    readonly permissions?: { readonly rules?: ReadonlyArray<{ type: string; pattern: string }> };
-  };
-  const tools = toolSitesOf(ir).flatMap((site) => site.tools);
-  const repositories = ir.repositories ?? [];
+  const ir = lower(spec, options.specFile !== undefined ? { specFile: options.specFile } : {});
   const own: PermissionRule[] = (
     ((spec as { permissions?: { rules?: Array<{ type: string; pattern: string }> } }).permissions
       ?.rules ?? []) as Array<{ type: PermissionRule["type"]; pattern: string }>
   ).map((r) => ({ type: r.type, pattern: r.pattern, source: "yaml" }));
   const preview = previewAuthority(
     block,
-    {
-      tools,
-      mcpServers: Object.keys(ir.mcp_servers ?? {}),
-      githubRepositories: repositories
-        .filter((r) => r.server.api === "https://api.github.com")
-        .map((r) => r.repo),
-      otherHostRepositories: repositories.some((r) => r.server.api !== "https://api.github.com"),
-    },
+    // The files, tools and repositories the compiled rules are written for.
+    carriedToolsOf(ir, toolSitesOf(ir), options.specFile),
     [...(options.existing ?? []), ...own],
+    // A settings rule written as an absolute path is about this harness when it is here.
+    specDirectory(options.specFile),
   );
   return {
     rows: preview.rows,

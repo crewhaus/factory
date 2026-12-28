@@ -1047,6 +1047,50 @@ describe("crewhaus daemon", () => {
     }
   });
 
+  test("a credential that JSON wrote with escapes prints as its name, in tail and in follow", async () => {
+    const f = fixture();
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      const parts = [
+        ["daemon", "fixture"],
+        ["value", "8b3f"],
+      ].map((words) => words.join("-"));
+      const secret = `${parts[0]}\n"${parts[1]}"`;
+      writeFileSync(join(f.dir, ".env"), `SERVICE_FILE=${JSON.stringify(secret)}\n`, {
+        mode: 0o600,
+      });
+      await runDaemonCommand(["start", "--no-preflight"], f.opts);
+      const child = f.ops.last();
+      let line = secret;
+      for (let depth = 1; depth <= 3; depth += 1) {
+        line = JSON.stringify({ log: line });
+        child?.writeLog(`${line}\n`);
+      }
+
+      const tail = (await runDaemonCommand(["logs", "--tail", "10"], f.opts)).lines;
+      timers.push(setTimeout(() => child?.exit(0), 20));
+      const seen: string[] = [];
+      await runDaemonCommand(["logs", "--follow", "--tail", "10"], {
+        ...f.opts,
+        followPollMs: 5,
+        write: (said) => seen.push(said),
+      });
+      for (const lines of [tail, seen]) {
+        const read = lines
+          .filter((l) => l.startsWith("{"))
+          .map((l) => {
+            let text = l;
+            while (text.startsWith("{")) text = (JSON.parse(text) as { log: string }).log;
+            return text;
+          });
+        expect(read).toEqual(["«SERVICE_FILE»", "«SERVICE_FILE»", "«SERVICE_FILE»"]);
+      }
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      f.cleanup();
+    }
+  });
+
   test("a credential with an invisible character inside it prints as its name, in tail and in follow", async () => {
     const f = fixture();
     const timers: ReturnType<typeof setTimeout>[] = [];

@@ -277,6 +277,10 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["grades.perGrader[].passed", "boolean"],
     ["grades.perGrader[].score", "number"],
     ["grades.perGrader[].rationale", "string"],
+    ["criteria.state", "string"],
+    ["criteria.note", "string"],
+    ["criteria.mayEdit", "boolean"],
+    ["criteria.bindings", "array"],
     ["meta", "object"],
     ["transcript", "array"],
     ["transcriptTruncated", "boolean"],
@@ -1076,6 +1080,7 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   justification: m3Read(
     ["config", "object|null"],
     ["records", "array"],
+    ["sealedRecords", "number"],
     ["byTool", "array"],
     ["linkNote", "string"],
   ),

@@ -38,3 +38,24 @@ export function localActorOf(identity: LocalIdentity): string {
   }
   return actor;
 }
+
+/** The user name part of a local actor. */
+export function localUserOf(localActor: string): string {
+  return localActor.slice("local:".length, localActor.lastIndexOf("@"));
+}
+
+/**
+ * Whether two local actors name the same OS user name, whatever the host.
+ *
+ * First consumers: setting up access, which links the owner again when the computer has a
+ * new name, and `readLocalLink`.
+ */
+export function sameLocalUser(a: string, b: string): boolean {
+  if (!LOCAL_ACTOR_RE.test(a) || !LOCAL_ACTOR_RE.test(b)) return false;
+  const userA = localUserOf(a);
+  const userB = localUserOf(b);
+  // Windows user names ignore case.
+  return process.platform === "win32"
+    ? userA.toLowerCase() === userB.toLowerCase()
+    : userA === userB;
+}

@@ -1,3 +1,4 @@
+import { injectionVariants } from "@crewhaus/dataset-ops/dataset-mine";
 /**
  * E49 — `crewhaus redteam generate` / `crewhaus redteam report`: a
  * HarmBench/Promptfoo-class attack suite generated AGAINST THE AGENT, rather
@@ -38,7 +39,7 @@
  * all filesystem access, registry writes and model calls live in
  * `apps/cli/src/index.ts`.
  */
-import { injectionVariants } from "@crewhaus/dataset-ops/dataset-mine";
+import { yamlFaultWords } from "@crewhaus/errors";
 import type { Sample } from "@crewhaus/eval-dataset";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -143,7 +144,7 @@ export function parseRedteamTaxonomy(yamlText: string): RedteamTaxonomy {
   try {
     raw = parseYaml(yamlText);
   } catch (err) {
-    throw new RedteamError(`taxonomy is not valid YAML: ${(err as Error).message}`);
+    throw new RedteamError(`taxonomy is not valid YAML: ${yamlFaultWords(err)}`);
   }
   const parsed = RedteamTaxonomySchema.safeParse(raw);
   if (!parsed.success) {

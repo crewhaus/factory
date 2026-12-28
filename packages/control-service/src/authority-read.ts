@@ -6,6 +6,7 @@
  * the agreement's asks. Read from the ACTIVE deployment's record: an edit allows nothing
  * until a person activates it. Reads only; answers `{present, note, verb}` honestly.
  */
+import { realpathSync } from "node:fs";
 import type { PermissionRule } from "@crewhaus/permission-engine";
 import { loadSettingsRules } from "@crewhaus/permission-engine";
 import {
@@ -36,6 +37,15 @@ export type AuthorityRead = {
   }>;
   readonly fallbackNote: string;
 };
+
+/** The directory as the permission gate names it, its links followed. */
+function realDirectory(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
 
 /** The active agreement of the harness at `harnessDir`, for a person to read. */
 export function readAuthority(harnessDir: string, verb: string): AuthorityRead {
@@ -73,7 +83,7 @@ export function readAuthority(harnessDir: string, verb: string): AuthorityRead {
     class: generatedRuleClass(pattern, active.policy),
     allows: "Asks first",
   }));
-  const conflicts = conflictsWith(settings, asks, harnessDir).map((c) => ({
+  const conflicts = conflictsWith(settings, asks, realDirectory(harnessDir)).map((c) => ({
     setting: `${c.setting.type} ${c.setting.pattern}`,
     agreement: `${c.agreement.type} ${c.agreement.pattern}`,
     class: c.agreement.class,

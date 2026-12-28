@@ -70,7 +70,6 @@ import {
   foldReadOnly,
   parseDeferUntil,
 } from "@crewhaus/session-store";
-import { REDACTED_VALUE, isCredentialKey, maskText } from "@crewhaus/spec-patch";
 import { cliAgreementSettings } from "./agreement-port";
 import {
   DEFER_REASON_CODES,
@@ -85,6 +84,7 @@ import {
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 import { notAPerson } from "./owner-check";
 import { displayPattern, escapeControls, jsonOut, printable, printableLines } from "./printable";
+import { maskedValue } from "./runs-inspect";
 import { shellQuote } from "./schedule-generate";
 
 export { displayPattern } from "./printable";
@@ -476,21 +476,12 @@ function ruleCommand(deps: ApprovalsDeps, harnessDir: string) {
 }
 
 /**
- * A tool input as the preview shows it: a value under a credential's key, and what `maskText`
- * finds in a text, hidden. `crewhaus inbox` shows a request's input the same way.
+ * A tool input as the preview shows it: masked as `crewhaus runs inspect` masks a view, its
+ * invisible characters kept, since whoever decides sees them as escapes. `crewhaus inbox` shows a
+ * request's input the same way.
  */
-export function masked(value: unknown, underKey = false): unknown {
-  if (typeof value === "string") return underKey ? REDACTED_VALUE : maskText(value);
-  if (Array.isArray(value)) return value.map((item) => masked(item, underKey));
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        masked(item, underKey || isCredentialKey(key)),
-      ]),
-    );
-  }
-  return underKey && value !== null && value !== undefined ? REDACTED_VALUE : value;
+export function masked(value: unknown): unknown {
+  return maskedValue(value, { keepsUnseen: true });
 }
 
 /** Approvals in the store a wider glob would also cover: the count, and the first five, masked. */

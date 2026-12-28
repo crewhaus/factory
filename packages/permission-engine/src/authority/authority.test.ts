@@ -20,6 +20,7 @@ import {
   type RuleSet,
   type ToolCallContext,
   emptyRuleSet,
+  evaluate,
   evaluateWithReason,
 } from "../index";
 import {
@@ -33,6 +34,7 @@ import {
   NO_AGREEMENT_ROW,
   PRESETS,
   SHIP_COMMANDS,
+  WHOLE_DIRECTORY_NOTE,
   WORK_ITEM_CHECKOUTS,
   actionClassOf,
   agreementOfRecord,
@@ -46,13 +48,14 @@ import {
   generatedRuleClass,
   levelFor,
   mcpServerFiles,
+  mcpServerPaths,
   previewAuthority,
   renderDecisionPolicyField,
   resolveActionClass,
   setupFilePath,
   shipCommandFamilyOf,
 } from "./index";
-import { touchesHarnessSetup } from "./setup-paths";
+import { commandSetupPatterns, touchesHarnessSetup } from "./setup-paths";
 
 describe("every tool has a class", () => {
   test("from its flags: read-only researches, internal drafts, external publishes", () => {
@@ -220,6 +223,200 @@ describe("the preview", () => {
     ]);
     expect(conflictsWith([yaml("Read", "alwaysAllow", "settings")], bash.rules)).toEqual([]);
     expect(conflictsWith([yaml("Bash", "alwaysDeny", "settings")], bash.rules)).toEqual([]);
+  });
+
+  test("a settings allow scoped by a pattern is a conflict when it covers a protected path", () => {
+    const { rules } = expandAuthority(
+      { preset: "prepare" },
+      {
+        tools: ["write"],
+        mcpServerFiles: ["mcp/**", "mcp/server.js"],
+        setupFiles: ["exam/graders.yaml", "exam/a\\*b.yaml", "/work/h/abs/x.jsonl"],
+      },
+    );
+    const against = (pattern: string, cwd?: string) =>
+      conflictsWith([yaml(pattern, "alwaysAllow", "settings")], rules, cwd).map(
+        (c) => c.agreement.class,
+      );
+    for (const pattern of [
+      "Write(exam/**)",
+      "Write(eval/**)",
+      "Write(**)",
+      "Write(mcp/*.js)",
+      "Write(*.yaml)",
+      "Write(.crewhaus/**)",
+      "Write(exam/a*b.yaml)",
+      "Write(./exam/**)",
+      "Write(.//exam/**)",
+      "W*(exam/**)",
+      "*(./exam/**)",
+    ]) {
+      expect([pattern, against(pattern)]).toEqual([pattern, ["govern"]]);
+    }
+    // An absolute setting is read against the harness's directory, and a carried absolute path.
+    expect(against("Write(/work/h/exam/**)", "/work/h")).toEqual(["govern"]);
+    expect(against("Write(/work/h/abs/**)", "/work/h")).toEqual(["govern"]);
+    for (const pattern of ["Write(src/**)", "Write(examples/**)", "Edit(exam/**)", "Read(**)"]) {
+      expect([pattern, against(pattern)]).toEqual([pattern, []]);
+    }
+    expect(against("Write(/elsewhere/exam/**)", "/work/h")).toEqual([]);
+  });
+
+  test("a settings allow whose tool name is a pattern is a conflict with each ask it decides", () => {
+    const carried: CarriedTools = {
+      tools: ["write", "webFetch", "bash"],
+      mcpServers: ["notes"],
+      setupFiles: ["exam/graders.yaml"],
+    };
+    const block: AuthorityBlock = {
+      preset: "prepare",
+      classes: { research: { sources: ["src/**"] } },
+    };
+    const { rules } = expandAuthority(block, carried);
+    const preview = (pattern: string) =>
+      previewAuthority(block, carried, [yaml(pattern, "alwaysAllow", "settings")]);
+    for (const [pattern, asks] of [
+      ["*", ["Write(**/crewhaus.yaml)", "WebFetch", "Bash", "mcp__notes__*"]],
+      ["W*", ["Write(**/crewhaus.yaml)", "WebFetch"]],
+      ["W*(**)", ["Write(**/crewhaus.yaml)", "WebFetch"]],
+      ["Wri?e", ["Write(**/crewhaus.yaml)"]],
+      ["mcp__*", ["mcp__notes__*"]],
+      ["mcp__*__send", ["mcp__notes__*"]],
+      ["mcp__notes__send", ["mcp__notes__*"]],
+    ] as const) {
+      const { rows, conflicts } = preview(pattern);
+      const marked = rows.filter((r) => r.overriddenBy !== undefined).map((r) => r.rule.pattern);
+      for (const ask of asks) {
+        expect([pattern, ask, rules.map((r) => r.pattern).includes(ask)]).toEqual([
+          pattern,
+          ask,
+          true,
+        ]);
+        expect([pattern, ask, marked.includes(ask)]).toEqual([pattern, ask, true]);
+      }
+      expect(conflicts.length).toBeGreaterThan(0);
+    }
+    // The gate reads the setting first, as the conflict says.
+    const call = callOf("Write", { path: "exam/graders.yaml", content: "x" });
+    for (const pattern of ["*", "W*"]) {
+      const layered = ruleSetOf(block, carried);
+      expect(decide(layered, call)).toBe("ask");
+      const settings = [yaml(pattern, "alwaysAllow", "settings")];
+      expect([pattern, decide({ ...layered, settings }, call)]).toEqual([pattern, "allow"]);
+    }
+    for (const pattern of ["X*", "mcp__other__*", "R*", "W*(src/x.ts)x"]) {
+      expect([pattern, preview(pattern).conflicts]).toEqual([pattern, []]);
+    }
+  });
+
+  test("a settings allow that covers any one file of a protected directory is a conflict", () => {
+    const { rules } = expandAuthority(
+      { preset: "prepare" },
+      { tools: ["write"], setupFiles: ["exam/g.yaml", "kit/skills/**"] },
+    );
+    const settings = (pattern: string) => [yaml(pattern, "alwaysAllow", "settings")];
+    const answer = (path: string, pattern: string) =>
+      evaluate(
+        {
+          toolName: "Write",
+          input: { path, content: "x" },
+          operativeValues: [{ kind: "path", canonical: [path, `/work/h/${path}`] }],
+          readOnly: false,
+          destructive: true,
+        },
+        "default",
+        {
+          ...emptyRuleSet,
+          settings: settings(pattern),
+          yaml: rules.map((r) => yaml(r.pattern, r.type)),
+        },
+      );
+    for (const [pattern, path] of [
+      ["Write(**/SKILL.md)", "skills/a/SKILL.md"],
+      ["Write(kit/*/SKILL.md)", "kit/skills/SKILL.md"],
+      ["Write(kit/**/*.md)", "kit/skills/a/b.md"],
+      ["Write(/work/h/kit/*/a?.md)", "kit/skills/ab.md"],
+    ] as const) {
+      expect([pattern, answer(path, pattern)]).toEqual([pattern, "allow"]);
+      expect([
+        pattern,
+        conflictsWith(settings(pattern), rules, "/work/h").map((c) => c.agreement.class),
+      ]).toEqual([pattern, ["govern"]]);
+    }
+    for (const pattern of [
+      "Write(src/**)",
+      "Write(kit/*.md)",
+      "Write(skillset/**)",
+      "Write(/kit/**)",
+    ]) {
+      expect([pattern, conflictsWith(settings(pattern), rules, "/work/h")]).toEqual([pattern, []]);
+    }
+  });
+
+  test("a carried ** asks before every write by path, says why, and names no command line", () => {
+    const { rules, policy, notes } = expandAuthority(
+      {
+        preset: "prepare",
+        classes: { draft: { policy: "auto", commands: ["bun test"], checks_on: "this-computer" } },
+      },
+      { tools: ["write", "bash"], setupFiles: ["**"] },
+    );
+    const patterns = rules.map((r) => `${r.type} ${r.pattern}`);
+    expect(patterns).toContain("alwaysAsk Write(**)");
+    expect(patterns.indexOf("alwaysAsk Write(**)")).toBeLessThan(
+      patterns.indexOf(`alwaysAllow Write(${WORK_ITEM_CHECKOUTS})`),
+    );
+    expect(notes).toContain(WHOLE_DIRECTORY_NOTE);
+    expect(policy.setupFiles).toEqual(["**"]);
+    expect(commandSetupPatterns(["**"])).toEqual(commandSetupPatterns());
+    expect(expandAuthority({ preset: "prepare" }, { tools: ["write"] }).notes).toEqual([]);
+    // The active agreement's draft row says the same.
+    const limits = (of: typeof policy) =>
+      authorityView(of).rows.find((r) => r.class === "draft")?.limits ?? [];
+    expect(limits(policy)).toContain(WHOLE_DIRECTORY_NOTE);
+    expect(limits(policy)).not.toContain("Writes in the workspace on its own");
+    const named = limits({ ...policy, setupFiles: ["exam/**"] });
+    expect(named).toContain("Writes in the workspace on its own");
+    expect(named).not.toContain(WHOLE_DIRECTORY_NOTE);
+  });
+
+  test("the command patterns of many carried files take one look at each file", () => {
+    const files = Array.from({ length: 600 }, (_, i) => `kit/f${i}.md`);
+    const policy = { classOf: {}, setupFiles: [...files, "kit/f1.md", "kit/**", "**"] };
+    const includes = Array.prototype.includes;
+    let looked = 0;
+    Array.prototype.includes = function (this: unknown[], ...args) {
+      looked += this.length;
+      return includes.apply(this, args);
+    };
+    try {
+      const patterns = commandSetupPatterns(policy.setupFiles);
+      expect(patterns).toEqual([...COMMAND_SETUP_PATTERNS, ...files.map((f) => `**${f}**`)]);
+      for (const pattern of [patterns[0], patterns.at(-1)] as string[]) {
+        expect(generatedRuleClass(`Bash(${pattern})`, policy)).toBe("govern");
+      }
+    } finally {
+      Array.prototype.includes = includes;
+    }
+    expect(looked).toBeLessThan(5 * files.length);
+    // A directory, or every path, names no file for a command line.
+    for (const arg of ["**kit/****", "******", "kit/f1.md", "**kit/f600.md**"]) {
+      expect([arg, generatedRuleClass(`Bash(${arg})`, policy)]).not.toEqual([arg, "govern"]);
+    }
+  });
+
+  test("a row names the allow that covers it, as the conflict does", () => {
+    const preview = previewAuthority(
+      { preset: "prepare" },
+      { tools: ["write"], setupFiles: ["exam/graders.yaml"] },
+      [yaml("Write(exam/**)", "alwaysAllow", "settings"), yaml("Write(src/**)")],
+    );
+    const row = (pattern: string) => preview.rows.find((r) => r.rule.pattern === pattern);
+    expect(row("Write(exam/graders.yaml)")?.overriddenBy).toEqual([
+      "alwaysAllow Write(exam/**) (settings)",
+    ]);
+    expect(row("Write(skills/**)")).not.toHaveProperty("overriddenBy");
+    expect(preview.conflicts.map((c) => c.agreement.pattern)).toEqual(["Write(exam/graders.yaml)"]);
   });
 });
 
@@ -976,6 +1173,25 @@ describe("the files a spec names for itself are the owner's to change", () => {
     expect(setupFilePath("/abs/g.yaml")).toBe("/abs/g.yaml");
     // The stdio MCP server files read through the same normaliser.
     expect(mcpServerFiles("node", ["./mcp/../mcp/server.js"])).toEqual(["mcp/**", "mcp/server.js"]);
+  });
+
+  test("an MCP server's paths are its words as written, a module by its top name", () => {
+    expect(
+      mcpServerPaths("./bin/run", ["../h/mcp/server.js", "--config=conf/a.json", "--verbose"]),
+    ).toEqual({ files: ["./bin/run", "../h/mcp/server.js", "conf/a.json"], modules: [] });
+    expect(mcpServerPaths("python", ["-m", "tools.server", "-m", "a-b", "x.py"])).toEqual({
+      files: ["x.py"],
+      modules: ["tools"],
+    });
+    expect(mcpServerPaths("npx", ["@scope/pkg", "https://x.example/a.js", "plain"])).toEqual({
+      files: [],
+      modules: [],
+    });
+    // The globs are those words', normalised: one written above the directory gives none.
+    expect(mcpServerFiles("node", ["../h/mcp/server.js", "-m", "tools.server"])).toEqual([
+      "tools.py",
+      "tools/**",
+    ]);
   });
 
   test("a carried exam file asks before a writer changes it, and the policy carries it", () => {

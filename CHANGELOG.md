@@ -593,6 +593,18 @@ these on: they reach every harness that uses what each one names.
   Quality section; a re-anchor across measuring instruments is `crewhaus eval
   --rebaseline --reason <code>`.
 
+- **What an agent's tool cleared stays the baseline of a run that judges itself,
+  until a run passes against it, the tool sets a run measured the same way, or a
+  person sets a new one.** `crewhaus eval` compares and gates its next run
+  against the cleared baseline and says so, and `crewhaus criteria preview`,
+  `crewhaus fleet status` and `crewhaus harness show` read the same baseline. A
+  run that cannot be compared with it sets no baseline, and a requested `--gate`
+  fails. `crewhaus eval --rebaseline --reason <code>`, `crewhaus eval-report
+  baseline set` and a person's pin in Home still pin; a run measured differently
+  is recorded as a re-anchor from the run that was cleared, when the record names
+  it. A service credential, or a command an agent's tool started, re-anchors
+  nothing there.
+
 - **Write-backs and proposals keep a change record.** `crewhaus optimize
   --write-back`, `crewhaus optimize --from-advice --write-back` and an accepted
   `crewhaus flywheel run` record the change they wrote to the spec: the spec
@@ -1086,9 +1098,17 @@ these on: they reach every harness that uses what each one names.
   changes `eval/graders.yaml`, `graders.yaml`, `eval/dataset.jsonl`,
   `eval/sentinel.jsonl`, `eval/sentinel-baseline/`, the files `learning.exam`
   names, a spec compiled under a name other than `crewhaus.yaml`, or a file a
-  stdio MCP server starts from. Such a request, and a command line that names
-  the harness's own setup, waits for the owner. Recompile a daemon to pick this
-  up.
+  stdio MCP server starts from. When the spec, a memory file, `skills/` or one
+  of these files is a link, or sits under one, the file it leads to inside the
+  harness's directory asks too, and so does what a link kept in `skills/` or in
+  an MCP server's directory leads to. Such a request, and a command line that
+  names the harness's own setup, waits for the owner. Recompile a daemon to pick
+  this up.
+
+- **The message about a refused spec stays short.** It names the first 50
+  problems, each with a short path, and says how many more there are. The
+  `issues` a hosted compile answers with do the same. An editor still marks
+  every problem.
 
 - **An agreement's listed commands are checked for programs that run another
   command.** `permissions.authority.classes.draft.commands` refuses runners
@@ -1197,6 +1217,19 @@ these on: they reach every harness that uses what each one names.
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
 
+- **Failed runs with one cause are one notice.** While runs keep failing on one
+  provider credential, its funding or a budget, they share one notice, and its
+  `ref` is the id of their item in Needs you (`att_…`). It counts every failed
+  run in a harness's records, also one started in a terminal and a failed turn
+  of a daemon that keeps running. When another harness starts to fail for the
+  same cause, that is another notice. While a harness's run records cannot be
+  read, its failed runs wait; after ten minutes one notice of the kind
+  `runs-unreadable` says so.
+
+- **Incident and budget notices go when the number rises.** On Home's webhook,
+  open incidents and the tenth of a budget that is spent are told when they
+  rise; a fall sends nothing.
+
 - **Home reads article and record names from a harness's Thredz workspace.** On
   a timer, a Home asks the workspace each registered harness's `thredz:` block
   names for the names of its articles and records, so search can find them. It
@@ -1211,7 +1244,26 @@ these on: they reach every harness that uses what each one names.
   shown as `«NAME»`; the characters of any other line are left alone by this.
   Where a tool call's input or an event that Home or `crewhaus runs inspect`
   shows as a record has a list of arguments as one of its fields, the string
-  after a credential flag such as `--api-key` is hidden.
+  after a credential flag such as `--api-key` is hidden. `crewhaus approvals`
+  and `crewhaus inbox` hide it in a request too, and a credential in a JSON text
+  inside one. A harness's own secret is found too where JSON writes it with
+  escapes, and one of several lines whatever its line ends are. In a record, and
+  in the events a run stores, it is also hidden where it is a field's name,
+  which then reads as the variable's name. A field keeps its name where a
+  variable such as `DB_NAME` or `LOG_LEVEL` holds that word.
+
+- **Home hides a credential in a file it shows as text wherever the file's
+  structure names it.** That is under a credential's name or after its flag, in
+  a list, a block of text or the lines below, and in a comment from the first
+  one that names a credential on. The spec and its versions, the export, the
+  graders, a proposed spec and the raw files show `"[redacted]"` there and keep
+  their layout, and the name of a variable (`$NAME`) stays. A file that can't be
+  read hides more: what follows a credential's name stays hidden up to the next
+  top-level entry. In a note or a log, the rest of the name's line is hidden. A
+  change to a spec is refused when a comment in it holds `[redacted]` or `«NAME»`
+  in place of what the file has. In the differences between two specs, in Home,
+  the terminal and a harness's `CHANGELOG.md`, the value after a credential flag
+  reads `[redacted]` too.
 
 - **A harness's Thredz pages in Home use the key in that harness's own `.env`
   file, and send it only over https or to this computer.** The same holds for
@@ -1261,10 +1313,10 @@ these on: they reach every harness that uses what each one names.
   as unreadable. An audit log and a session's events are read a line at a time,
   each line up to 64 MiB. Home shows the newest 64 MiB of a run's events, and
   says when older ones were left out, and a routing scoreboard of up to 32 MiB.
-  What Home can't note in the harness's own log, such as a spec save, a review
-  verdict or the start of its daemon, is refused and not carried out. In a run
-  too, an approvals file or a file of run records past 256 MiB is not read, and
-  nothing is decided from it.
+  A spec save, a review verdict and the start of a harness's daemon are refused,
+  and not carried out, when Home can't note them in the harness's own log. In a
+  run too, an approvals file or a file of run records past 256 MiB is not read,
+  and nothing is decided from it.
 
 - **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and

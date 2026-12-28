@@ -78,3 +78,39 @@ describe("compileDraft", () => {
     );
   });
 });
+
+describe("compileDraft takes the path the spec was read from", () => {
+  const PREPARE = "permissions:\n  authority:\n    preset: prepare\n";
+  const draftOf = (text: string, specFile?: string, emitAs?: "cf-worker") =>
+    compileDraft(text, {
+      compiledWith: VERSION,
+      ...(specFile !== undefined ? { specFile } : {}),
+      ...(emitAs !== undefined ? { emitAs } : {}),
+    });
+  const contentOf = (files: ReadonlyArray<{ path: string; content: string }>, path: string) =>
+    files.find((f) => f.path === path)?.content ?? "";
+
+  test("a local draft of agent.yaml asks before a tool changes agent.yaml", async () => {
+    const text = `${ABSENT_CORPUS.cli}tools: [write]\n${PREPARE}`;
+    const named = await draftOf(text, "agent.yaml");
+    expect(contentOf(named.files, "agent.ts")).toContain("Write(agent.yaml)");
+    const plain = await draftOf(text);
+    expect(contentOf(plain.files, "agent.ts")).not.toContain("Write(agent.yaml)");
+    expect((await draftOf(text, "crewhaus.yaml")).files).toEqual(plain.files);
+    // A shape that prints the decision policy prints the file in it.
+    const workflow = `${ABSENT_CORPUS.workflow}    tools: [write]\n${PREPARE}`;
+    const printed = (files: ReadonlyArray<{ content: string }>) =>
+      files.some((f) => f.content.includes('"setupFiles":["agent.yaml"]'));
+    expect(printed((await draftOf(workflow, "agent.yaml")).files)).toBe(true);
+    expect(printed((await draftOf(workflow)).files)).toBe(false);
+  }, 20_000); // compiles a spec five times
+
+  test("a cf-worker draft does too", async () => {
+    const text = `${ABSENT_CORPUS.cli}tools: [exportJson]\n${PREPARE}`;
+    const named = await draftOf(text, "agent.yaml", "cf-worker");
+    expect(contentOf(named.files, "worker.js")).toContain("ExportJson(agent.yaml)");
+    const plain = await draftOf(text, undefined, "cf-worker");
+    expect(contentOf(plain.files, "worker.js")).not.toContain("ExportJson(agent.yaml)");
+    expect((await draftOf(text, "crewhaus.yaml", "cf-worker")).files).toEqual(plain.files);
+  }, 20_000); // compiles a spec three times
+});

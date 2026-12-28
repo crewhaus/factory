@@ -1354,7 +1354,7 @@ import {
   runStagedOptimize,
   writeBackStagedResult,
 } from "./optimize-stages";
-import { ownerCheck } from "./owner-check";
+import { notAPerson, ownerCheck } from "./owner-check";
 import { recordRetainedCopy } from "./people-retained";
 import { leftOutLine, withoutTouched } from "./people-touched";
 import { guardsOverridden, overrideNote } from "./permissions-override";
@@ -10966,9 +10966,12 @@ async function runEvalSubcommand(args: ParsedArgs, hooks: EvalRunHooks = {}): Pr
 
   // Run-history: append to the index, diff/gate against the pinned baseline,
   // and promote per policy (see packages/eval-ops/src/eval-history.ts).
+  const asker = notAPerson(process.env);
   const finish = await finishEvalRun({
     summary,
     specName: ir.name,
+    // What an agent's tool cleared is re-anchored only by a person.
+    ...(asker !== undefined ? { notAPerson: asker } : {}),
     // Stable spec identity for baseline-collision detection: the resolved
     // source path survives instruction edits (so an edited spec keeps its
     // lineage) yet differs across distinct spec files that share a `name:`.
@@ -12942,6 +12945,8 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
         pin: (receipt) =>
           pinRun(found, new Date().toISOString(), undefined, {
             cmd: "crewhaus eval-report baseline set",
+            // Only a person's pin replaces one an agent's tool cleared.
+            clearedPin: notAPerson(process.env) === undefined ? "replace" : "hold",
             ownerCheck: () => ownerCheck(process.cwd(), undefined, process.env),
             protectedChanges: "from-results",
             ...(receipt !== undefined ? { receipt } : {}),
@@ -12950,7 +12955,11 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
       if (!pinned.ok) die(`eval-report baseline set: ${pinned.refusal.reason}`);
       if (pinned.pin.rebaselined !== undefined) {
         process.stdout.write(
-          `${printable(`[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`)}\n`,
+          `${printable(
+            pinned.instrumentCompared === false
+              ? `[eval-report] the run it replaces (${pinned.pin.rebaselined.from ?? "none"}) cannot be read to compare instruments — this pin records a manual re-anchor`
+              : `[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`,
+          )}\n`,
         );
       }
       const armLabel =
@@ -16053,7 +16062,7 @@ function specGuardRules(cwd: string): {
     return { rules: BUILTIN_DEFAULT_RULES, label: "the spec" };
   }
   try {
-    const ir = lower(parseSpec(readFileSync(specPath, "utf-8"))) as {
+    const ir = lower(parseSpec(readFileSync(specPath, "utf-8")), { specFile: specPath }) as {
       readonly permissions?: {
         readonly rules?: ReadonlyArray<{
           type: "alwaysAllow" | "alwaysDeny" | "alwaysAsk";

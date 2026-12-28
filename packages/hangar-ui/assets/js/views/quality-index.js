@@ -19,6 +19,7 @@ import {
   overviewModel,
   trendRows,
 } from "./quality-models.js";
+import { findOutLine } from "./quality-proof.js";
 
 function chip(tone, word) {
   return statusBadge(tone, word);
@@ -128,6 +129,7 @@ export async function renderQualityIndex(root, ctx) {
       el("p", null, [chip(m.health.tone, m.health.word), " ", m.latest]),
       m.stale !== null ? el("p", { class: "muted", text: m.stale }) : null,
       m.proof !== null ? el("p", { class: "muted", text: m.proof }) : null,
+      m.proofVerb !== null ? findOutLine(m.proofVerb) : null,
       m.badge !== null ? el("p", null, [chip(m.badge.tone, m.badge.word)]) : null,
     ].filter((line) => line !== null),
   );

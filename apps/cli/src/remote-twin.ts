@@ -1,8 +1,9 @@
 /**
- * Every verb an operation names as its CLI twin runs against a remote Home with
- * `--server <url>`, or with `CREWHAUS_SERVER` set: `crewhaus daemon pause <h> --server
- * https://home.example` is that Home's `controls.pause`, sent with the personal token
- * `crewhaus login` kept for it, and Home's own checks decide it.
+ * A verb an operation names as its CLI twin runs against a remote Home with
+ * `--server <url>`, or with `CREWHAUS_SERVER` set, when the twin carries what the operation
+ * needs (see {@link REMOTE_UNSUPPORTED} for the ones that do not): `crewhaus daemon pause <h>
+ * --server https://home.example` is that Home's `controls.pause`, sent with the personal
+ * token `crewhaus login` kept for it, and Home's own checks decide it.
  *
  * - The command line is matched against the operation table's twins with `parseTwin`, and
  *   the request is built from the twin's params through one closed table: nothing from the
@@ -13,15 +14,20 @@
  *   `Idempotency-Key`, the one given with `--idempotency-key` or a fresh one, and goes
  *   through the control service's client head (`wireClientControl`), which carries nothing
  *   out on this computer. A read sends no key.
+ * - A success counts only when it is one Home gives (`./home-answer`), for a read too: a
+ *   command that writes a receipt exits 0 only when the answer holds one that says it is
+ *   done or on its way.
  * - What Home answers is printed at this module's one exit, with every display control
  *   escaped (`./printable`): its words and the twin it names on a refusal, `Done`,
- *   `Accepted` or `Not done` with the receipt's id, what went wrong, what was left undone
- *   (a token that stays valid, and until when) and what to do next, or the body of a read.
+ *   `Accepted` or `Not done` with the receipt's id, what went wrong, a new run's id, Home's
+ *   warnings, what was left undone (a token that stays valid, and until when) and what to do
+ *   next, or the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
  *   is named, with the same command to run on Home's computer.
- * - A command line no twin takes is answered with the usage of the ones that run there. One
- *   that runs on Home's computer only ({@link LOCAL_FORMS}) is answered with that command
- *   and the `crewhaus api` call that does the same.
+ * - A command line no twin takes is answered with the usage of the ones that run there, or
+ *   with the `crewhaus api` call when the verb's twins do not. One that runs on Home's
+ *   computer only ({@link LOCAL_FORMS}) is answered with that command and the `crewhaus api`
+ *   call that does the same.
  *
  * With only `CREWHAUS_SERVER` set, a verb runs remotely when its noun and verb are a
  * twin's; any other sub-verb (starting Home, opening it, a verb with no twin) runs here,
@@ -43,8 +49,8 @@ import {
   type CliTwin,
   type CommandReceipt,
   EXIT_FOR_ERROR,
-  EXIT_FOR_REJECTED_RECEIPT,
   type ErrorCode,
+  HARNESS_ID_RE,
   IDEMPOTENCY_VALUE_RE,
   IDEMPOTENT_REPLAYED_HEADER,
   OPERATIONS,
@@ -62,9 +68,9 @@ import {
   wireClientControl,
 } from "@crewhaus/control-service";
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
-import { closestOperations } from "./api-cmd";
 import { type FamilyArgs, parseFamilyArgs } from "./family-args";
 import { needsGithubPage } from "./github-page";
+import { isReceiptState, notHomesAnswer, receiptExit } from "./home-answer";
 import { exitLines } from "./printable";
 import {
   type CommandFolder,
@@ -108,9 +114,9 @@ const ACCESS = ON_HOMES_COMPUTER["home.access.manage"] as string;
 
 /**
  * Rows a twin matches that do not run against a Home elsewhere, each with why: the twin's
- * params cannot fill the request, or the row is done on Home's computer
- * ({@link ON_HOMES_COMPUTER}). Each is answered `unsupported`; the first kind with the
- * `crewhaus api` call that does it.
+ * params cannot fill the request, they make one Home always refuses, or the row is done on
+ * Home's computer ({@link ON_HOMES_COMPUTER}). Each is answered `unsupported`, all but the
+ * last kind with the `crewhaus api` call that does it.
  */
 export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "github.disconnect": SETTINGS,
@@ -175,9 +181,20 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "people.grants.revoke": "its twin does not name the profile the grant belongs to",
   "people.erasure.run": "it needs a typed confirmation and a nonce",
   "work.create": "it needs a title and a kind its twin does not carry",
+  "work.update": "it needs the fields to change, which its twin does not carry",
   "budget.extend": "it needs the period's revision, which its twin does not carry",
   "project.usage.connect": "its twin names a file on Home's computer",
   "creation.agreement.edit": "it needs the agreement's revision, which its twin does not carry",
+};
+
+/**
+ * What a twin leaves out that the verb is refused without on Home's computer too, by row:
+ * shown after the command there, for the person to fill in.
+ */
+const LOCAL_NEEDS: Readonly<Record<string, string>> = {
+  "work.create": "--title <title>",
+  "work.update": "--title <title>",
+  "people.grants.create": "--slot <slot> --purpose <purpose> --processing <where>",
 };
 
 /**
@@ -294,6 +311,32 @@ async function isLocalForm(form: LocalForm, words: readonly string[]): Promise<b
   }
 }
 
+/**
+ * The rows whose twin starts with these two words, one row per twin; a word a twin leaves
+ * open (`approvals {choice}`) is any it takes there.
+ */
+function nearRows(words: readonly string[]): OperationRow[] {
+  const typed = words.slice(0, 2);
+  return OPERATIONS.filter(
+    (row) =>
+      row.cliTwin !== null &&
+      !Object.hasOwn(SHARED_TWINS, row.id) &&
+      parseTwin({ argv: row.cliTwin.argv.slice(0, 2) }, typed) !== null,
+  ) as OperationRow[];
+}
+
+/** Whether these words are a verb whose own `--dir` is why it has no remote form. */
+function dirIsItsOwn(words: readonly string[]): boolean {
+  const near = nearRows(words);
+  return (
+    near.length > 0 &&
+    near.every(
+      (row) =>
+        Object.hasOwn(REMOTE_UNSUPPORTED, row.id) && row.cliTwin?.argv.includes("--dir") === true,
+    )
+  );
+}
+
 /** What to say of a command line that no twin takes. */
 async function noTwin(
   words: readonly string[],
@@ -308,13 +351,7 @@ async function noTwin(
   const api = (ops: readonly string[]) =>
     ops.map((op) => `  try: crewhaus api ${op} --server ${origin}`);
   const here = [`  On Home's computer: ${local}`];
-  const near = OPERATIONS.filter(
-    (row) =>
-      row.cliTwin !== null &&
-      !Object.hasOwn(SHARED_TWINS, row.id) &&
-      row.cliTwin.argv[0] === noun &&
-      row.cliTwin.argv[1] === verb,
-  );
+  const near = nearRows(words);
   const elsewhere =
     form !== undefined && (await isLocalForm(form, words)) ? [...api(form.ops), ...here] : [];
   if (near.length === 0) {
@@ -324,10 +361,9 @@ async function noTwin(
         ? elsewhere.length > 0
           ? elsewhere
           : api(form.ops)
-        : [
-            ...api(closestOperations(`${noun ?? ""}.${verb ?? ""}`)),
-            ...(noun === "create" ? [] : here),
-          ];
+        : noun === "create"
+          ? []
+          : here;
     return { lines: [`${local} has no remote form.`, ...lines], code: "unsupported" };
   }
   // Only a row that runs there has a usage with --server to give.
@@ -344,6 +380,10 @@ async function noTwin(
       ...[...new Set(runs.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
         (usage) => `  ${usage} --server <url>`,
       ),
+      ...(runs.some((row) => row.cliTwin?.argv.includes("{hrn}")) &&
+      !words.some((word) => HARNESS_ID_RE.test(word))
+        ? [`  A harness is named by its id (hrn_...): crewhaus harness list --server ${origin}`]
+        : []),
       ...runs.flatMap((row) => TWIN_NOTES[row.id] ?? []).map((note) => `  ${note}`),
       ...new Set(
         near
@@ -401,10 +441,10 @@ export type RemoteRequest = {
 /** The words a twin's placeholder is shown as in a usage line. */
 function placeholderWord(token: string): string {
   const name = token.slice(1, -1);
-  return name === "hrn" ? "<harness>" : `<${name}>`;
+  return name === "hrn" ? "<harness id>" : `<${name}>`;
 }
 
-/** A twin as a usage line: `crewhaus daemon wake <harness> --lane <lane>`. */
+/** A twin as a usage line: `crewhaus daemon wake <harness id> --lane <lane>`. */
 export function twinUsage(twin: CliTwin): string {
   return [
     "crewhaus",
@@ -488,11 +528,13 @@ export function requestFor(
 /**
  * The client head's way to Home: one `client.call` per command, with the request's own
  * idempotency key. Every answer is handed to `seen` whole, so the printer reads Home's own
- * words, its twin and its remedy, not only what a refusal keeps.
+ * words, its twin and its remedy, not only what a refusal keeps. A success that is not one
+ * the Home at `origin` gives is a refusal here, so a receipt handed on is one Home sent.
  */
 export function remoteSubmit(
   client: HangarClient,
   seen: (answer: CallAnswer) => void,
+  origin: string,
 ): RemoteSubmit {
   return async (request) => {
     const row = OPERATIONS.find((op) => op.id === request.kind);
@@ -502,9 +544,12 @@ export function remoteSubmit(
         refusal: { code: "invalid", message: `Home has no operation "${request.kind}".` },
       };
     }
-    const answer = await client.call(row.id, {
+    const asked = {
       params: request.params ?? {},
       query: Object.fromEntries(request.query ?? []),
+    };
+    const answer = await client.call(row.id, {
+      ...asked,
       ...(request.body !== undefined ? { body: request.body } : {}),
       ...(request.idempotency !== undefined ? { idempotencyKey: request.idempotency } : {}),
     });
@@ -512,7 +557,9 @@ export function remoteSubmit(
     if (!answer.ok) {
       return { ok: false, refusal: { code: answer.error.code, message: answer.error.message } };
     }
-    const body = (answer.body ?? {}) as Record<string, unknown>;
+    const refusal = notHomesAnswer(row, answer, { origin, ...asked });
+    if (refusal !== undefined) return { ok: false, refusal };
+    const body = answer.body as Record<string, unknown>;
     const receipt = body["receipt"] as CommandReceipt;
     return answer.headers.get(IDEMPOTENT_REPLAYED_HEADER) === "true"
       ? { ok: true, replayed: true, receipt }
@@ -605,18 +652,19 @@ export function remoteApplies(
   return envServerOf(env) !== undefined && verbs.includes(argv[1] ?? "");
 }
 
-const isReceiptState = (receipt: unknown): receipt is CommandReceipt =>
-  typeof receipt === "object" &&
-  receipt !== null &&
-  typeof (receipt as Record<string, unknown>)["id"] === "string" &&
-  typeof (receipt as Record<string, unknown>)["state"] === "string";
+/** The run an answer names, by the id alone or as an object that holds it. */
+function runIdOf(run: unknown): string | undefined {
+  const id = typeof run === "object" && run !== null ? (run as Record<string, unknown>)["id"] : run;
+  return typeof id === "string" && id !== "" ? id : undefined;
+}
 
-/** The lines a receipt-bearing answer prints, and its exit. */
+/** The lines a receipt-bearing answer to the command `words` prints. */
 function receiptLines(
   body: Readonly<Record<string, unknown>>,
   receipt: CommandReceipt,
   origin: string,
-): { readonly lines: string[]; readonly exitCode: number } {
+  words: readonly string[],
+): string[] {
   const text = (field: string): string[] =>
     typeof body[field] === "string" && body[field] !== "" ? [`  ${body[field]}`] : [];
   const lines = typeof body["line"] === "string" ? [body["line"]] : [];
@@ -629,38 +677,33 @@ function receiptLines(
     openLines(Array.isArray(receipt.effects) ? receipt.effects : [], body["stands"])
       .filter((note, i, all) => all.indexOf(note) === i && !before.some((l) => l.includes(note)))
       .map((note) => `  ${note}`);
+  /** The run it made, and Home's warnings, each where the lines before do not say it already. */
+  const withNotes = (before: readonly string[]): string[] => {
+    const said = [...before];
+    const run = runIdOf(body["run"]);
+    if (run !== undefined && !words.includes(run)) said.push(`  run ${run}`);
+    for (const note of Array.isArray(body["warnings"]) ? body["warnings"] : []) {
+      if (typeof note === "string" && !said.some((l) => l.includes(note))) {
+        said.push(`  note: ${note}`);
+      }
+    }
+    return said;
+  };
   if (state === "succeeded") {
-    const said = [...lines, `Done (${id})`, ...text("problem")];
-    return { lines: [...said, ...unfinished(said), ...text("next")], exitCode: 0 };
+    const said = withNotes([...lines, `Done (${id})`, ...text("problem")]);
+    return [...said, ...unfinished(said), ...text("next")];
   }
   if (state === "accepted" || state === "running") {
-    return {
-      lines: [
-        ...lines,
-        `Accepted (${id}): follow it with crewhaus commands show ${id} --server ${origin}`,
-        ...text("next"),
-      ],
-      exitCode: 0,
-    };
+    const follow = `Accepted (${id}): follow it with crewhaus commands show ${id} --server ${origin}`;
+    return [...withNotes([...lines, follow]), ...text("next")];
   }
-  const why = [
+  const why = withNotes([
     ...lines,
     `Not done (${id})`,
     ...(typeof outcome?.message === "string" ? [`  ${outcome.message}`] : []),
     ...(body["problem"] !== outcome?.message ? text("problem") : []),
-  ];
-  const notDone = [...why, ...unfinished(why), ...text("next")];
-  if (state === "rejected") {
-    return {
-      lines: notDone,
-      exitCode: outcome?.code === "disabled" ? EXIT_FOR_ERROR.disabled : EXIT_FOR_REJECTED_RECEIPT,
-    };
-  }
-  const code = outcome?.code as ErrorCode | undefined;
-  return {
-    lines: notDone,
-    exitCode: code !== undefined && Object.hasOwn(EXIT_FOR_ERROR, code) ? EXIT_FOR_ERROR[code] : 1,
-  };
+  ]);
+  return [...why, ...unfinished(why), ...text("next")];
 }
 
 /**
@@ -707,7 +750,13 @@ export async function runRemoteTwin(
   if ("line" in home) return done([home.line], home.exitCode);
   if (home.note !== undefined) said.note = home.note;
   const { origin } = home;
-  if (flags.dir) return done(dirRefusal(flags.rest, origin), EXIT_FOR_ERROR.invalid);
+  if (flags.dir) {
+    if (!dirIsItsOwn(flags.rest)) {
+      return done(dirRefusal(flags.rest, origin), EXIT_FOR_ERROR.invalid);
+    }
+    const { lines, code } = await noTwin(flags.rest, local, origin);
+    return done(lines, EXIT_FOR_ERROR[code]);
+  }
   if (flags.idempotencyKey !== undefined && !IDEMPOTENCY_VALUE_RE.test(flags.idempotencyKey)) {
     return done(
       ["--idempotency-key takes 1 to 128 letters, digits, dots, colons, dashes or underscores"],
@@ -736,7 +785,7 @@ export async function runRemoteTwin(
         ...(Object.hasOwn(ON_HOMES_COMPUTER, row.permission)
           ? []
           : [`  try: crewhaus api ${row.id} --server ${origin}`]),
-        `  On Home's computer: ${local}`,
+        `  On Home's computer: ${[local, LOCAL_NEEDS[row.id] ?? []].flat().join(" ")}`,
       ],
       EXIT_FOR_ERROR.unsupported,
     );
@@ -766,9 +815,13 @@ export async function runRemoteTwin(
     });
   } else {
     const control = wireClientControl(
-      remoteSubmit(client, (seen) => {
-        answer = seen;
-      }),
+      remoteSubmit(
+        client,
+        (seen) => {
+          answer = seen;
+        },
+        origin,
+      ),
     );
     const hrn = parsed?.params["hrn"];
     const submit: SubmitRequest = {
@@ -804,19 +857,28 @@ export async function runRemoteTwin(
       Object.hasOwn(EXIT_FOR_ERROR, error.code) ? EXIT_FOR_ERROR[error.code] : 1,
     );
   }
-  const body = answer.body;
-  const receipt =
-    typeof body === "object" && body !== null
-      ? (body as Record<string, unknown>)["receipt"]
-      : undefined;
+  const refusal = notHomesAnswer(row, answer, {
+    origin,
+    params: request.params,
+    query: request.query,
+  });
+  if (refusal !== undefined) {
+    return done(
+      [json ? JSON.stringify({ error: refusal }, null, 2) : refusal.message],
+      EXIT_FOR_ERROR[refusal.code],
+    );
+  }
+  const body = answer.body as Record<string, unknown>;
+  const printed = JSON.stringify(body, null, 2);
+  const receipt = body["receipt"];
+  if (row.receipt === "none" || !isReceiptState(receipt)) {
+    return done(json ? [printed] : printed.split("\n"), 0);
+  }
   // The exit is the receipt's in either format: --json changes what is printed, not it.
-  const printed =
-    row.receipt !== "none" && isReceiptState(receipt)
-      ? receiptLines(body as Record<string, unknown>, receipt, origin)
-      : undefined;
-  if (json) return done([JSON.stringify(body ?? null, null, 2)], printed?.exitCode ?? 0);
-  if (printed !== undefined) return done(printed.lines, printed.exitCode);
-  return done(JSON.stringify(body ?? null, null, 2).split("\n"), 0);
+  return done(
+    json ? [printed] : receiptLines(body, receipt, origin, flags.rest),
+    receiptExit(receipt),
+  );
 }
 
 /**

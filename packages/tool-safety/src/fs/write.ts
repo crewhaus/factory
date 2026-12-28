@@ -692,7 +692,7 @@ export function appendContained(
  * something that the append is to put on record. Nothing is written and nothing is made. Of a file
  * that is not there yet, the nearest directory that is there is asked whether it takes a new one.
  *
- * First consumers: an approval's decision, and the rating a review leaves.
+ * First consumers: a ledger of control-records, and the rating a review leaves.
  */
 export function appendRefusal(
   root: string,

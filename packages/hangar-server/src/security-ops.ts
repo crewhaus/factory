@@ -552,13 +552,30 @@ type JustificationRow = {
   readonly confidence: number | null;
   readonly justification: string;
   readonly reason: string | null;
+  /** The record's text is sealed: its conversation used a person's profile notes. */
+  readonly sealed?: true;
   readonly ts: string | null;
   readonly seq: number;
 };
 
+/** What stands in a row where the record holds sealed text. */
+const SEALED = "sealed";
+
+/** Whether an audit field holds sealed text in place of words (runtime-core's people guard). */
+function isSealed(value: unknown): boolean {
+  const field = asRecord(value);
+  return field !== undefined && Object.hasOwn(field, "sealed");
+}
+
+/** An audit field's free text for a row: the word for sealed text, else masked by value. */
+function auditText(value: unknown): string {
+  return isSealed(value) ? SEALED : maskText(String(value));
+}
+
 function justificationRows(ctx: M3Context): JustificationRow[] {
   return foldAudit(ctx, JUSTIFICATION_KIND).records.map((record) => {
     const payload = asRecord(record.payload) ?? {};
+    const sealed = isSealed(payload["justification"]) || isSealed(payload["reason"]);
     return {
       toolName: asString(payload["toolName"]) ?? "unknown",
       verdict: asString(payload["verdict"]) ?? "unknown",
@@ -567,9 +584,13 @@ function justificationRows(ctx: M3Context): JustificationRow[] {
       // The justification IS the audit artifact and is stored verbatim, so
       // it reaches this response as FREE TEXT and gets the value-shape
       // masker: an agent that pasted a token into its own rationale must
-      // not have it re-served here.
-      justification: maskText(asString(payload["justification"]) ?? ""),
-      reason: payload["reason"] === undefined ? null : maskText(String(payload["reason"])),
+      // not have it re-served here. A conversation that used a person's
+      // profile notes has it sealed: the row says so in its place.
+      justification: isSealed(payload["justification"])
+        ? SEALED
+        : maskText(asString(payload["justification"]) ?? ""),
+      reason: payload["reason"] === undefined ? null : auditText(payload["reason"]),
+      ...(sealed ? { sealed: true as const } : {}),
       ts: record.ts,
       seq: record.seq,
     };
@@ -598,6 +619,7 @@ export const justification: M3Handler = (ctx) => {
     ),
     config: asRecord(at(spec.doc, ["security", "justification"])) ?? null,
     records: rows,
+    sealedRecords: rows.filter((row) => row.sealed === true).length,
     byTool: [...byTool.entries()]
       .sort((a, b) => (a[0] < b[0] ? -1 : 1))
       .map(([toolName, tally]) => ({ toolName, ...tally })),
@@ -696,6 +718,7 @@ export const justificationPreflight: M3Handler = (ctx) => {
           ? null
           : confidences.reduce((sum, value) => sum + value, 0) / confidences.length,
       recentReasons: denies.slice(-5).map((row) => row.reason),
+      sealedRecords: rows.filter((row) => row.sealed === true).length,
     },
     likelyVerdict:
       rows.length === 0 ? "unknown" : denies.length > rows.length / 2 ? "deny" : "allow",
