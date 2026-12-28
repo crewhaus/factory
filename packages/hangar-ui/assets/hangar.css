@@ -3288,6 +3288,51 @@ dialog.inspector-full .modal-title {
   word-break: break-all;
 }
 
+/* GitHub: steps read down the page, and a name, a command or an address wraps in its card. */
+.github-card,
+.github-connect,
+.github-account,
+.github-harnesses {
+  overflow-wrap: anywhere;
+}
+.github-steps {
+  margin: 0;
+  padding-inline-start: 1.5rem;
+}
+.github-steps > li + li,
+.github-act,
+.github-repositories,
+.github-key {
+  margin-top: 14px;
+}
+.github-connect fieldset {
+  margin-inline: 0;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+}
+.github-connect .field {
+  align-items: stretch;
+}
+.github-connect .field[hidden] {
+  display: none;
+}
+.github-connect .field > *,
+.github-key .field > * {
+  max-width: 100%;
+  margin-block: 0;
+}
+.github-result {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--rule-2);
+}
+.github-result p {
+  margin: 0;
+}
+.same-as code {
+  overflow-wrap: anywhere;
+}
+
 /* Quality: a next command or a run id wraps inside its card at any width. */
 .cli-twins code,
 .quality-change code,

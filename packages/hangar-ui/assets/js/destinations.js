@@ -53,6 +53,7 @@ export const PEOPLE_PAGES = Object.freeze([]);
 // biome-ignore format: one row per line, so an area appends its row without touching the shell
 export const CONNECTION_KINDS = Object.freeze([
   { id: "credentials", title: "Credentials", describe: "Which keys each harness has, provider by provider. Values are never shown.", load: () => import("./views/creds.js"), render: (m, root, ctx) => m.renderCredentialsMatrix(root, ctx) },
+  { id: "github", title: "GitHub", describe: "Which repositories your harnesses may use, through your own GitHub App.", load: () => import("./views/github.js"), render: (m, root, ctx) => m.renderGithub(root, ctx) },
   { id: "thredz", title: "Thredz", describe: "The Thredz workspaces your harnesses share.", load: () => import("./views/thredz.js"), render: (m, root, ctx) => m.renderThredzGlobal(root, ctx) },
   { id: "hosts", title: "Hosts", describe: "The computer Home runs on, how it is reached, and whether it starts again after a restart.", load: () => import("./views/access.js"), render: (m, root, ctx) => m.renderHosts(root, ctx) },
 ]);
