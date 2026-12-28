@@ -7538,6 +7538,61 @@ describe("the permission rule checks do a bounded amount of work", () => {
   });
 });
 
+describe("the release notes name how a deny or ask reads a shell command", () => {
+  test("it fires on what any shell runs, an allow reads the line as written, and a bullet says so", async () => {
+    const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+    const { TOOL_FLAGS } = await import("../packages/tool-registry-manifest/src/flags");
+    const decide = (flag: string, tool: string, input: unknown, rules: RuleSet["yaml"]) =>
+      evaluate(
+        {
+          toolName: tool,
+          input,
+          operativeValues: operativeValuesOf(TOOL_FLAGS[flag]?.operativeArgs as never, input),
+          readOnly: false,
+          destructive: true,
+        },
+        "default",
+        { ...emptyRuleSet, yaml: rules },
+      );
+    const rulesFor = (tool: string, allow: string): RuleSet["yaml"] => [
+      { type: "alwaysDeny", pattern: `${tool}(**git push**)`, source: "yaml" },
+      { type: "alwaysDeny", pattern: `${tool}(**secret**)`, source: "yaml" },
+      { type: "alwaysAllow", pattern: `${tool}(${allow})`, source: "yaml" },
+    ];
+    const LINES = [
+      // A descriptor is closed in bash; `&` ends a command in dash.
+      ['bun test; >&- "git" push', "deny"],
+      ['bun test &>/dev/null "git" push', "deny"],
+      ['bun test > "sec"ret.txt', "deny"],
+      ["f=sec; bun test > ${f}ret.txt", "deny"],
+      // The program cannot be told from the text: no rule names one, and each fires.
+      ["source <(kubectl completion bash); bun test", "deny"],
+      ['bun test "$(a "$(b "$(c "$(d)")")")"', "deny"],
+      ["bun test > other.txt", "allow"],
+    ] as const;
+    expect(TOOL_FLAGS["bash"]?.operativeArgs).toBeDefined();
+    expect(TOOL_FLAGS["runCommand"]?.operativeArgs).toBeDefined();
+    for (const [line, decision] of LINES) {
+      const shell = decide("bash", "Bash", { command: line }, rulesFor("Bash", "bun test *"));
+      const argv = { argv: ["sh", "-c", line] };
+      const run = decide("runCommand", "RunCommand", argv, rulesFor("RunCommand", "sh **"));
+      expect({ line, shell, run }).toEqual({ line, shell: decision, run: decision });
+    }
+    // Dash runs the word after `&>` as a program, so no allow rests on the text alone.
+    const asks = decide("bash", "Bash", { command: "bun test &>log a" }, rulesFor("Bash", "bun *"));
+    expect(asks).toBe("ask");
+    const bullets = defaultOnBullets(changelog, LATER_HEADINGS).filter((b) =>
+      b.includes("A deny or ask rule on a shell command fires on what the shell runs"),
+    );
+    expect(bullets.length).toBe(1);
+    const bullet = bullets[0]?.replace(/\s+/g, " ") ?? "";
+    expect(bullet).toContain("A scoped allow rule reads the line as written");
+    expect(bullet).toContain(
+      "Where the program can't be told from the text, every deny and every ask fires;",
+    );
+  });
+});
+
 describe("the release notes name the agreement's default-on changes", () => {
   const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
   const bulletFor = (needle: string): string =>

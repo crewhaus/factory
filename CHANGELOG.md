@@ -1029,6 +1029,19 @@ these on: they reach every harness that uses what each one names.
   `permission-rule-note` naming the rule where the checks stopped; that rule
   and the rules after it are not checked.
 
+- **A deny or ask rule on a shell command fires on what the shell runs.** A deny
+  or an ask is checked against the programs and files the line names, as each
+  common shell reads it, with the quoting taken off and the text the line itself
+  gives a variable put in. Where the program can't be told from the text, every
+  deny and every ask fires; an argument or a file that can't be told, and a
+  variable the line never sets, are read as written. This holds in `Bash`,
+  `Shell` and a line a command hands to `sh -c`. A scoped allow rule reads the
+  line as written, and covers it only where each of those shells runs the
+  commands the text shows. `Bash(**)`, `Bash(*)` where the line holds no `/`,
+  and an allow that writes out the exact line grant it too. Where the gate cannot
+  read a line to its end, because it nests deeper or its texts come to more than
+  is read, only an allow for every command, such as `Bash(**)`, grants it.
+
 - **`PermissionAudit` matches rules against tools within one bound.** On a very
   large spec, where the bound is reached, it marks each tool it did not decide
   `unverified`, leaves the rules it did not classify out of `unusedRules`,
