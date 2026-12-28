@@ -8898,7 +8898,7 @@ describe("the release notes name which env and spec files are read", () => {
     expect(bullet).toContain(`a routing scoreboard of up to ${mib(ARMS_MAX_BYTES)}`);
     expect(bullet).toContain(`a line at a time, each line up to ${mib(LINE_MAX_BYTES)}`);
     expect(bullet).toContain(
-      "such as a spec save, a review verdict or the start of its daemon, is refused",
+      "A spec save, a review verdict and the start of a harness's daemon are refused, and not carried out,",
     );
     expect(bullet).toContain(`a file of run records past ${mib(LOG_MAX_BYTES)} is not read`);
   });

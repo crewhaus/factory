@@ -1288,10 +1288,10 @@ these on: they reach every harness that uses what each one names.
   as unreadable. An audit log and a session's events are read a line at a time,
   each line up to 64 MiB. Home shows the newest 64 MiB of a run's events, and
   says when older ones were left out, and a routing scoreboard of up to 32 MiB.
-  What Home can't note in the harness's own log, such as a spec save, a review
-  verdict or the start of its daemon, is refused and not carried out. In a run
-  too, an approvals file or a file of run records past 256 MiB is not read, and
-  nothing is decided from it.
+  A spec save, a review verdict and the start of a harness's daemon are refused,
+  and not carried out, when Home can't note them in the harness's own log. In a
+  run too, an approvals file or a file of run records past 256 MiB is not read,
+  and nothing is decided from it.
 
 - **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and

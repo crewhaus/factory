@@ -7,11 +7,12 @@
  * run's own loop resumes as the item once the supervisor holds its root.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type CommandReceipt, mintId, mintRunId } from "@crewhaus/control-contract";
 import {
+  append,
   controlPaths,
   foldStates,
   runsLedger,
@@ -33,6 +34,7 @@ import {
   type Rig,
   accessHome,
   addMember,
+  park,
   removeTempDirs,
   rig,
   rowsOf,
@@ -815,6 +817,32 @@ describe("a run for a work item", () => {
     expect(openWorkStore(r.harness).get(wi)).toMatchObject({
       item: { state: "closed", outcome: "cancelled" },
     });
+  });
+
+  test("work.cancel names what a cancelled run left open", async () => {
+    const r = rig();
+    const work = workCommands();
+    const wi = await opened(r);
+    const s = starter();
+    const runId = mintRunId();
+    const plan = await work.start(headOf(r, { tools: true }), PERSON, wi, s.home, runId);
+    await submit(r, "work.start", workRefOf(HRN, wi), plan);
+    for (const state of ["preparing", "running", "waiting-for-approval"]) {
+      append(runsLedger(r.harness), { id: runId, state, at: new Date(NOW).toISOString() });
+    }
+    const asked = { runId, createdAt: new Date().toISOString() };
+    const { id } = await park(r.harness, "Bash", { command: "ls" }, asked);
+    const claims = join(r.harness, ".crewhaus", "sessions", "approvals.d", "claims", "supersede");
+    mkdirSync(join(claims, `${id}.json`), { recursive: true });
+    const done = await submit(
+      r,
+      "work.cancel",
+      workRefOf(HRN, wi),
+      await work.cancel(headOf(r), PERSON, wi, s.home),
+    );
+    expect(done.receipt?.state).toBe("succeeded");
+    expect(done.value?.warnings).toEqual([expect.stringContaining(id)]);
+    expect(runRows(r.harness, runId).at(-1)?.["state"]).toBe("cancelled");
   });
 });
 
