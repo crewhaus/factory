@@ -71,6 +71,12 @@ refuses any directory that holds anything this package did not put there —
 and the workspace root always. `mode: "merge"` is the way to write into a
 directory that is not ours.
 
+Two entries of a document can be one file on a disk that does not tell letter
+case, or the two forms of an accented letter, apart. `StateImport` then writes
+one of the two and lists the other under `refused`, as it does for a path the
+document holds twice. A dry run writes nothing, so it cannot tell whether the
+disk holds two spellings as one file; it names such pairs under `sameIfFolded`.
+
 `StateImport` never writes the run's own record either (0.8.0): the session
 logs, the tool results the runtime saved to a file, and the proof bundles,
 which the runtime hands each call on its bridge with the files that control

@@ -53,7 +53,6 @@ import {
   openRepo,
   resolveInsideRoot,
   skippedPatchPaths,
-  symlinksCreatedByPatch,
   truncationNote,
   unmergedApplyPaths,
   withoutApplyProgress,
@@ -77,7 +76,8 @@ import {
   splitNul,
   withoutTrailingNewlines,
 } from "./lib/parse";
-import { isInside, realOrUndefined } from "./repo-bounds";
+import { type PatchLink, patchLinks } from "./patch-links";
+import { realOrUndefined } from "./repo-bounds";
 
 // ---------------------------------------------------------------------------
 // shared schema fragments and flag sets
@@ -1607,12 +1607,10 @@ function unreverseRename(shown: string): string {
 
 /**
  * The first symbolic link a patch would create whose target leaves the
- * WORKSPACE, as the link's own path, or undefined. git applies paths relative
- * to the directory it runs in (`repo.cwd`), so the link lands at
- * `cwd/<path>`; a relative target resolves against the link's own directory,
- * an absolute one stands as written. The parent directory is realpath'd (it
- * is inside the tree), the target joined onto it and normalised, and the
- * result must be inside the workspace root. A target that cannot be resolved
+ * WORKSPACE, or cannot be looked up, as the link's own path, or undefined.
+ * Where each leads is worked out link by link, together with the other links
+ * read from the patch (`./patch-links`), and both that place and the text joined
+ * onto the link's directory have to be inside. A target that cannot be looked up
  * is treated as leading out — git would still create the link.
  *
  * The bound is the workspace root (the directory the harness runs from), NOT
@@ -1623,30 +1621,8 @@ function unreverseRename(shown: string): string {
  * `repo.root` refused that legitimate link and, worse, said it "points
  * outside the workspace" when it did not.
  */
-function escapingSymlink(
-  patchText: string,
-  repo: { readonly cwd: string },
-  strip: number,
-): string | undefined {
-  const rootReal = realOrUndefined(process.cwd());
-  if (rootReal === undefined) return undefined;
-  for (const link of symlinksCreatedByPatch(patchText, strip)) {
-    if (link.target === "") continue; // a rename with no hunk keeps the target
-    if (!isInside(rootReal, linkTarget(link, repo))) return link.path;
-  }
-  return undefined;
-}
-
-/** Where a symbolic link a diff creates leads: its parent realpath'd, its target joined on. */
-function linkTarget(
-  link: { readonly path: string; readonly target: string },
-  repo: { readonly cwd: string },
-): string {
-  const linkAbs = nodePath.resolve(repo.cwd, link.path);
-  const parentReal = realOrUndefined(nodePath.dirname(linkAbs)) ?? nodePath.dirname(linkAbs);
-  return nodePath.isAbsolute(link.target)
-    ? nodePath.resolve(link.target)
-    : nodePath.resolve(parentReal, link.target);
+function escapingSymlink(links: readonly PatchLink[]): string | undefined {
+  return links.find((link) => !link.inside)?.path;
 }
 
 /**
@@ -1654,19 +1630,14 @@ function linkTarget(
  * creates: one leads to such a file, or to a directory holding one in `held`,
  * or where it leads cannot be looked up. Undefined when none does.
  */
-function linkOntoHeldRefusal(
-  patchText: string,
-  repo: { readonly cwd: string },
-  strip: number,
-  held: KeptPlaces,
-): string | undefined {
-  for (const link of symlinksCreatedByPatch(patchText, strip)) {
-    if (link.target === "") continue; // a rename with no hunk keeps the target
-    const target = held.placed(linkTarget(link, repo));
+function linkOntoHeldRefusal(links: readonly PatchLink[], held: KeptPlaces): string | undefined {
+  for (const link of links) {
     const what = `the symbolic link ${link.path} in the diff`;
-    if (!target.known) return unplacedRefusal("GitApplyPatch", what, target.abs);
-    if (held.holdsFile(target) || held.beneath(target) !== undefined) {
-      return heldFileRefusal("GitApplyPatch", what);
+    for (const target of link.places.map(held.placed)) {
+      if (!target.known) return unplacedRefusal("GitApplyPatch", what, target.abs);
+      if (held.holdsFile(target) || held.beneath(target) !== undefined) {
+        return heldFileRefusal("GitApplyPatch", what);
+      }
     }
   }
   return undefined;
@@ -1675,21 +1646,12 @@ function linkOntoHeldRefusal(
 /**
  * Why a symbolic link a patch creates may not be: its target lies in one of the
  * run's protected roots, or cannot be looked up. A later write through it would
- * land in the run's own record while naming a path outside it. The link's
- * location is read from the repository's top and from cwd alike, as the names
- * above are.
+ * land in the run's own record while naming a path outside it.
  */
-function linkIntoRootRefusal(
-  patchText: string,
-  bases: readonly string[],
-  strip: number,
-  kept: KeptPlaces,
-): string | undefined {
-  for (const link of symlinksCreatedByPatch(patchText, strip)) {
-    if (link.target === "") continue;
+function linkIntoRootRefusal(links: readonly PatchLink[], kept: KeptPlaces): string | undefined {
+  for (const link of links) {
     const what = `the patch's link ${link.path}`;
-    for (const base of bases) {
-      const target = kept.placed(linkTarget(link, { cwd: base }));
+    for (const target of link.places.map(kept.placed)) {
       if (!target.known) return unplacedRefusal("GitApplyPatch", what, target.abs);
       if (kept.holding(target) !== undefined) return protectedWriteRefusal("GitApplyPatch", what);
     }
@@ -1793,6 +1755,16 @@ export const gitApplyPatch: RegisteredTool = buildTool({
     // for each name the diff reads from too: a copy's or a rename's source.
     const roots = protectedRootsOf(ctx);
     const heldRoots = credentialRootsOf(ctx);
+    const links = patchLinks(input.patch, repo.root, input.strip ?? 1);
+    if (links === undefined) {
+      return json({
+        applied: false,
+        checkedOnly,
+        wouldApply: false,
+        reason:
+          "GitApplyPatch: following the symbolic links in the patch takes too long, so where they lead is not known. Nothing was applied. Apply it in smaller patches.",
+      });
+    }
     if (roots.length > 0 || heldRoots.length > 0) {
       const named = new Set<string>();
       for (const reverse of [false, true]) {
@@ -1843,10 +1815,8 @@ export const gitApplyPatch: RegisteredTool = buildTool({
       // A link a run keeps from its tools is named as such, before the floor's
       // own reading of where a link leads.
       const link =
-        (heldRoots.length === 0
-          ? undefined
-          : linkOntoHeldRefusal(input.patch, repo, input.strip ?? 1, held)) ??
-        linkIntoRootRefusal(input.patch, bases, input.strip ?? 1, kept);
+        (heldRoots.length === 0 ? undefined : linkOntoHeldRefusal(links, held)) ??
+        linkIntoRootRefusal(links, kept);
       if (link !== undefined) return refuseNamed(link);
       const heldName =
         heldRoots.length === 0 ? undefined : places.find(({ at }) => held.holdsFile(at));
@@ -1861,13 +1831,13 @@ export const gitApplyPatch: RegisteredTool = buildTool({
     // later write follows out of the workspace (C070's model-only enabler).
     // git's own path rule contains the link's LOCATION, not its target, so
     // this refuses the patch whole before anything is written.
-    const escaping = escapingSymlink(input.patch, repo, input.strip ?? 1);
+    const escaping = escapingSymlink(links);
     if (escaping !== undefined) {
       return json({
         applied: false,
         checkedOnly,
         wouldApply: false,
-        reason: `GitApplyPatch: the patch would create a symbolic link (${escaping}) whose target points outside the workspace. git stores a link's target as its content and applies it without a word, so a later write through the link would leave the workspace. Nothing was applied. Remove that link from the patch, or point it inside the workspace.`,
+        reason: `GitApplyPatch: the patch would create a symbolic link (${escaping}) whose target points outside the workspace or cannot be looked up. git stores a link's target as its content and applies it without a word, so a later write through the link could leave the workspace. Nothing was applied. Remove that link from the patch, or point it inside the workspace.`,
       });
     }
 

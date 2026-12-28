@@ -46,7 +46,7 @@ import { type PhysicalOptions, placeOnDisk, resolveContained } from "./resolve";
 export { foldedName } from "./names";
 
 /** An absolute path with each name folded ({@link foldedName}); a drive's letter in one case. */
-function foldedPath(path: string): string {
+export function foldedPath(path: string): string {
   const { root } = parse(path);
   return `${root.toLowerCase()}${path.slice(root.length).split(sep).map(foldedName).join(sep)}`;
 }

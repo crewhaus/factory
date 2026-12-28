@@ -137,6 +137,13 @@ describe("foldedName: a name as a filesystem that does not tell names apart comp
       ["caf\u0065\u0301", "caf\u00E9"],
       ["\u03A3\u03A3", "\u03C3\u03C3"],
       ["a\u200Cb\uFEFF", "ab"],
+      ["a\u00ADb\u034F\uFE0F\u{E0001}", "ab"],
+      // Marks in another order, on a letter that brings one of its own.
+      ["\u0386\u0301\u0345", "\u03AC\u0301\u03B9"],
+      ["\u03AC\u0345\u0301", "\u03AC\u0301\u03B9"],
+      // Marks that a code point nobody sees keeps apart stay in their order.
+      ["\u03B1\u0345\u00AD\u0301", "\u03B1\u03AF"],
+      ["\u03B1\u03B9\u00AD\u0301", "\u03B1\u03AF"],
       ["settings.json.", "settings.json"],
       ["settings.json .", "settings.json"],
       ["settings.json::$DATA", "settings.json"],

@@ -1707,6 +1707,134 @@ describe("a record goes by its own name", () => {
     expect(both).toMatchObject({ written: 2 });
   });
 
+  /** Two paths of a document that some disks hold as one file: by letter case, accent, directory. */
+  const pairs = [
+    ["kv/ns/A.json", "kv/ns/a.json"],
+    ["kv/ns/e\u0301.json", "kv/ns/\u00e9.json"],
+    ["kv/NS/a.json", "kv/ns/a.json"],
+    ["kv/ns/\u0386\u0301\u0345.json", "kv/ns/\u03ac\u0301\u0345.json"],
+  ] as const;
+  const twoOf = ([first, second]: readonly [string, string]) => ({
+    version: 1,
+    files: [
+      { ...record("a", 20), path: second },
+      { ...record("a", 10), path: first },
+    ],
+  });
+  /** Does the disk open one of these names under the other? */
+  const isOneFile = ([first, second]: readonly [string, string]): boolean => {
+    const [here, there] = [path.join(tmp, "ask", first), path.join(tmp, "ask", second)];
+    mkdirSync(path.dirname(here), { recursive: true });
+    writeFileSync(here, "");
+    const one = existsSync(there);
+    rmSync(path.join(tmp, "ask"), { recursive: true });
+    return one;
+  };
+
+  test("an import counts what the disk holds: of two names for one file it writes the first", async () => {
+    for (const mode of ["merge", "replace"]) {
+      for (const pair of pairs) {
+        rmSync(statePath(), { recursive: true, force: true });
+        const [first, second] = pair;
+        const document = twoOf(pair);
+        const out = await run(stateImport, { document, mode });
+        if (isOneFile(pair)) {
+          expect(out).toMatchObject({
+            planned: 1,
+            written: 1,
+            totalBytes: Buffer.byteLength(document.files[1]?.content ?? ""),
+            files: [first],
+            refused: [{ path: second, reason: `is the same file as "${first}"` }],
+          });
+        } else {
+          expect(out).toMatchObject({ planned: 2, written: 2, files: [first, second] });
+          expect(out.refused).toBeUndefined();
+          expect(valueIn(statePath(second))).toBe(20);
+        }
+        expect(valueIn(statePath(first))).toBe(10);
+        expect(out.sameIfFolded).toBeUndefined();
+      }
+    }
+  });
+
+  test("an import into a directory that is there already counts what the disk holds", async () => {
+    for (const pair of pairs) {
+      rmSync(statePath(), { recursive: true, force: true });
+      mkdirSync(statePath("kv", "ns"), { recursive: true });
+      const out = await run(stateImport, { document: twoOf(pair) });
+      const values = new Map([
+        [pair[0], 10],
+        [pair[1], 20],
+      ]);
+      const names: string[] = out.files;
+      expect(names).toHaveLength(isOneFile(pair) ? 1 : 2);
+      expect(out).toMatchObject({ planned: names.length, written: names.length });
+      const left = pair.filter((name) => !names.includes(name));
+      expect(out.refused).toEqual(
+        left.length === 0
+          ? undefined
+          : [{ path: left[0], reason: `is the same file as "${names[0]}"` }],
+      );
+      for (const name of names) expect(valueIn(statePath(name))).toBe(values.get(name));
+    }
+  });
+
+  test("an import writes a name its document holds twice once, and says so, a dry run too", async () => {
+    const files = [record("a", 1), record("a", 2)];
+    for (const mode of ["merge", "replace"]) {
+      for (const dryRun of [true, false]) {
+        const out = await run(stateImport, { document: { version: 1, files }, mode, dryRun });
+        expect(out).toMatchObject({
+          planned: 1,
+          written: dryRun ? 0 : 1,
+          totalBytes: Buffer.byteLength(files[0]?.content ?? ""),
+          files: ["kv/ns/a.json"],
+          refused: [{ path: "kv/ns/a.json", reason: 'is the same file as "kv/ns/a.json"' }],
+        });
+        expect("sameIfFolded" in out).toBe(false);
+      }
+      expect(valueIn(ns("a.json"))).toBe(1);
+    }
+  });
+
+  test("a dry run names the entries that are one file where names are folded", async () => {
+    for (const mode of ["merge", "replace"]) {
+      for (const pair of pairs) {
+        const out = await run(stateImport, { document: twoOf(pair), mode, dryRun: true });
+        expect(out).toMatchObject({
+          planned: 2,
+          written: 0,
+          sameIfFolded: [{ path: pair[1], other: pair[0] }],
+        });
+      }
+      const document = { version: 1, files: [record("a", 1), record("b", 2)] };
+      const plain = await run(stateImport, { document, mode, dryRun: true });
+      expect(plain).toMatchObject({ planned: 2 });
+      expect("sameIfFolded" in plain).toBe(false);
+    }
+    expect(existsSync(statePath())).toBe(false);
+  });
+
+  test("a dry run places an entry where its mode writes it", async () => {
+    await set("a", 1);
+    symlinkSync("ns", statePath("kv", "alias"));
+    const files = [record("z", 1), { ...record("z", 2), path: "kv/alias/Z.json" }];
+    const document = { version: 1, files };
+    expect(await run(stateImport, { document, dryRun: true })).toMatchObject({
+      sameIfFolded: [{ path: "kv/ns/z.json", other: "kv/alias/Z.json" }],
+    });
+    // A replace takes the link away first, so there the two are in two directories.
+    const replace = await run(stateImport, { document, mode: "replace", dryRun: true });
+    expect("sameIfFolded" in replace).toBe(false);
+  });
+
+  test("a dry run names no pair that is on the disk as two entries", async () => {
+    const pair = pairs[0];
+    await run(stateImport, { document: twoOf(pair) });
+    const out = await run(stateImport, { document: twoOf(pair), dryRun: true });
+    expect("sameIfFolded" in out).toBe(isOneFile(pair));
+  });
+
   test("an entry is refused by its name as well as by where it lands", async () => {
     mkdirSync(path.join(tmp, "st"));
     mkdirSync(path.join(tmp, "st", "plain"));
