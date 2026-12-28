@@ -447,11 +447,9 @@ function sentence(line) {
 }
 
 /** What an act or a way back came to: a heading, and what to do next. */
-function resultBox(result, id) {
-  return el("div", { class: `github-result ${result.ok === false ? "is-bad" : ""}`.trim() }, [
-    el("p", { class: "github-result-heading", id: id ?? null }, [
-      el("strong", { text: result.heading }),
-    ]),
+function resultBox(result) {
+  return el("div", { class: "github-result" }, [
+    el("p", null, [el("strong", { text: result.heading })]),
     ...result.lines.map(sentence),
   ]);
 }
@@ -670,7 +668,7 @@ export async function renderGithub(root, ctx = {}) {
   const state = {
     choices: { ...EMPTY_CHOICES },
     connecting: false,
-    /** `{at, heading, lines, ok}`: `at` is the id of the heading it is drawn under. */
+    /** `{at, heading, lines}`: `at` is the id of the heading it is drawn under. */
     result: null,
   };
   clear(root).appendChild(skeleton(4));
@@ -706,7 +704,6 @@ export async function renderGithub(root, ctx = {}) {
     const why = made ? undefined : whyNotMade(answer);
     state.result = {
       at,
-      ok: made,
       heading: made ? done : not,
       lines: [
         ...(why === undefined ? [] : [why]),
@@ -861,7 +858,6 @@ export async function renderGithub(root, ctx = {}) {
       if (!wasMade(answer)) return says(whyNotMade(answer) ?? "Home did not take the key.");
       state.result = {
         at: cardId(card.connection),
-        ok: true,
         heading: "Home has the key",
         lines: [],
       };
@@ -1201,7 +1197,6 @@ export async function renderGithub(root, ctx = {}) {
     if (focusId === CREATE_ID) state.connecting = true;
     state.result = {
       at: back.known ? focusId : RESULT_ID,
-      ok: true,
       heading: back.heading,
       lines: back.lines,
     };
