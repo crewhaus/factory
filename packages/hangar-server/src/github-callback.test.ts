@@ -801,7 +801,11 @@ describe("the page after picking repositories, for an app Home cannot sync", () 
           back("setup", { state: flow.state, setup_action: "install" }, flow),
           servingOf(home, undefined),
         );
-        const page = await shown(answer);
+        const raw = (await answer?.text()) ?? "";
+        // Escaped on every platform, whichever quotes its command takes.
+        expect(raw).toContain("&lt;co&gt;");
+        expect(raw).not.toContain("<co>");
+        const page = shownOn(raw);
         expect(page).toContain(says(home.hangarRoot, home.app.con));
         expect(page).not.toContain("sync GitHub again");
         expect(fake.requests()).toHaveLength(before);

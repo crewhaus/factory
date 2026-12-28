@@ -122,7 +122,9 @@ function homeOf(ctx: V1Context): ConnectionHome {
     homes: () => ctx.deps.registry.homes(),
     sees: visibleToRequest,
     paths: callerOf(ctx).managesRegistry,
+    listUnreadable: () => ctx.deps.registry.unreadable(),
     now: ctx.deps.now,
+    onWarn: ctx.deps.onWarn,
   };
 }
 

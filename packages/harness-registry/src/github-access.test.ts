@@ -5,6 +5,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -259,8 +260,70 @@ describe("a row with GitHub access on record", () => {
     }
     // One that is not there is no damage: it is made.
     rmSync(reg.path);
+    expect(reg.unreadable()).toBeUndefined();
     reg.noteHome(other);
     expect(JSON.parse(readFileSync(reg.path, "utf8")).homeRoots).toEqual([other]);
+    expect(reg.unreadable()).toBeUndefined();
+  });
+
+  test("a list that is not one, or has a row that names no folder, is named, and no start writes over it", () => {
+    const w = world();
+    const other = join(w.root, "other home");
+    const reg = w.open(other);
+    const dir = w.harness("bot");
+    const row = { id: A, dir, specName: "bot", registeredAt: "2026-01-01T00:00:00.000Z" };
+    mkdirSync(dirname(reg.path), { recursive: true });
+    for (const text of [
+      JSON.stringify({ v: 2, harnesses: { [A]: row } }),
+      JSON.stringify({ v: 2, harnesses: [row, { id: B, specName: "lost" }] }),
+      JSON.stringify({ v: 2, harnesses: [row, "lost"] }),
+      `{"v":2,"harnesses":[${JSON.stringify(row)}`,
+    ]) {
+      writeFileSync(reg.path, text);
+      w.warnings.length = 0;
+      expect(reg.unreadable()).toBe(reg.path);
+      reg.noteHome(other);
+      expect(w.warnings).toEqual([expect.stringContaining("left as it is")]);
+      expect(readFileSync(reg.path, "utf8")).toBe(text);
+    }
+    // A link whose target is away is a list that is there: it stays a link, and nothing is
+    // made behind it.
+    rmSync(reg.path);
+    symlinkSync(join(w.root, "away.json"), reg.path);
+    w.warnings.length = 0;
+    expect(reg.unreadable()).toBe(reg.path);
+    reg.noteHome(other);
+    expect(w.warnings).toHaveLength(1);
+    expect(lstatSync(reg.path).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(w.root, "away.json"))).toBe(false);
+    // Two rows for one folder are one harness: nothing of the list is lost.
+    rmSync(reg.path);
+    writeFileSync(reg.path, JSON.stringify({ v: 2, harnesses: [row, { ...row, id: B }] }));
+    expect(reg.unreadable()).toBeUndefined();
+  });
+
+  test("reading a list with a row that names no folder answers the others and writes nothing", () => {
+    const w = world();
+    const reg = w.open();
+    const row = (id: string, dir: string) => ({ id, dir, specName: "bot", missingSince: null });
+    mkdirSync(dirname(reg.path), { recursive: true });
+    const text = JSON.stringify({
+      v: 2,
+      harnesses: [row(A, join(w.root, "gone")), { id: B, specName: "lost" }, { dir: w.root }],
+    });
+    writeFileSync(reg.path, text);
+    // One folder is gone and one row has no id yet: either is written down on a whole list.
+    const rows = reg.list();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((e) => e.id === A)?.missingSince).toBeString();
+    expect(readFileSync(reg.path, "utf8")).toBe(text);
+    writeFileSync(
+      reg.path,
+      JSON.stringify({ v: 2, harnesses: [row(A, join(w.root, "gone")), { dir: w.root }] }),
+    );
+    reg.list();
+    const kept = JSON.parse(readFileSync(reg.path, "utf8")).harnesses;
+    expect(kept.find((e: { id: string }) => e.id === A).missingSince).toBeString();
   });
 
   test("a command for another Home is written for the shell it is pasted in", () => {

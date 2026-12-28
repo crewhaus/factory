@@ -1971,6 +1971,105 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
     );
   }
 
+  slow(
+    "while Home cannot read its whole list, nothing it says puts a folder on it or ends another's access",
+    () =>
+      on(async (w) => {
+        await w.refresh();
+        const list = join(w.r.hangarRoot, "harnesses.json");
+        const lost: ConnectionHome = {
+          ...homeOf(w.r),
+          registeredDirs: () => [],
+          listUnreadable: () => list,
+          paths: true,
+        };
+        const refusal = {
+          code: "unavailable",
+          reason: "registry_unreadable",
+          message: `Home cannot read its list of harnesses (${list}). Repair it, or move it away to start a new list.`,
+          verb: null,
+        };
+        const through = { name: "app", connection: w.home.repo.con, scope: "read" as const };
+        const moved = {
+          ...lost,
+          registeredDirs: () => [{ id: HRN, dir: join(w.r.harness, "gone") }],
+        };
+        for (const plan of [
+          w.work.bind(lost, w.head, MANAGER, through),
+          w.work.bind(moved, w.head, MANAGER, through),
+          w.work.unbind(lost, w.head, "app"),
+        ]) {
+          expect(!plan.ok && plan.refusal).toEqual(refusal as never);
+        }
+        const told = w.work.unbind({ ...lost, paths: false }, w.head, "app");
+        expect(!told.ok && told.refusal.message).toBe(
+          "Home cannot read its list of harnesses. Repair it, or move it away to start a new list.",
+        );
+        // A listed folder beside the row that was lost: the lost one's access is named alone.
+        const mine = realpathSync(mkdtempSync(join(tmpdir(), "creation-own-")));
+        writeFileSync(join(mine, "crewhaus.yaml"), "name: own\n");
+        const beside = { ...lost, registeredDirs: () => [{ id: OTHER, dir: mine }] };
+        const plan = w.work.unbind(beside, { harnessDir: mine, harness: OTHER }, "app");
+        expect(!plan.ok && plan.refusal).toEqual({
+          code: "not_found",
+          reason: "binding_unknown",
+          message: `No repository is bound as app. Home still has GitHub access on record as app, to propose changes, for ${HRN}. Home cannot read its whole list of harnesses, so it may be a harness that is there.`,
+        });
+        expect(w.fake.revokedTokens()).toEqual([]);
+        // By its id, access is ended from Home's own record alone.
+        const ended = await w.change(
+          "connections.unbind",
+          w.work.unbind(lost, { harness: HRN }, "app"),
+        );
+        expect(ended.value?.["did"]).toBe(
+          `Ended app for ${HRN}. Home cannot read its list of harnesses, so a folder that lists app still does.`,
+        );
+        expect(w.fake.revokedTokens()).toEqual([w.fake.issuedTokens()[0]?.token as string]);
+      }),
+  );
+
+  slow(
+    "an unbind by an id on no list goes by this Home's record, and names what another still has",
+    () =>
+      on(async (w) => {
+        const other = realpathSync(mkdtempSync(join(tmpdir(), "creation-home-")));
+        const kept = readHomeInstallationBindings(w.r.hangarRoot);
+        if (kept.state !== "present") throw new Error("recorded");
+        const binding = kept.bindings[HRN]?.["app"] ?? null;
+        const home: ConnectionHome = {
+          ...homeOf(w.r),
+          paths: true,
+          registeredDirs: () => [],
+          homes: () => [w.r.hangarRoot, other],
+        };
+        const unbind = () => w.work.unbind(home, { harness: HRN }, "app");
+        await writeHomeInstallationBinding(other, { harness: HRN, name: "app", binding });
+        const first = await w.change("connections.unbind", unbind());
+        expect(first.receipt?.state).toBe("succeeded");
+        expect(first.value?.["stands"]).toEqual([
+          expect.stringContaining(`To end it: ${unbindCommand("app", HRN, other)}`),
+        ]);
+        expect(unfinishedLines(first.receipt?.effects)).toEqual([
+          "1 record of GitHub access that may be this harness's still stands.",
+        ]);
+        // The other Home's record cannot be read, and this Home's is and holds the name.
+        await writeHomeInstallationBinding(w.r.hangarRoot, { harness: HRN, name: "app", binding });
+        writeFileSync(join(other, "connections", "installation-bindings.json"), "{");
+        const done = await w.change("connections.unbind", unbind());
+        expect(done.receipt?.state).toBe("succeeded");
+        expect(w.recorded()).toBeUndefined();
+        expect(done.value?.["stands"]).toEqual([
+          expect.stringContaining(join(other, "connections")),
+        ]);
+        // With nothing of its own to end, it may be the other's, so nothing is taken for done.
+        const none = unbind();
+        expect(!none.ok && none.refusal).toMatchObject({
+          reason: "bindings_unreadable",
+          message: expect.stringContaining("Repair it first."),
+        });
+      }),
+  );
+
   slow("a token that is out counts as access on record, without a binding", () =>
     on(async (w) => {
       await w.refresh();

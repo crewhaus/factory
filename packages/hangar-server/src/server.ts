@@ -690,7 +690,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return homeSecrets;
     },
     submit: (request, effect) => controlService.commands.submit(request, effect),
-    ports: opts.github?.ports ?? {},
+    ports: { ...opts.github?.ports, onWarn },
     now,
     registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),

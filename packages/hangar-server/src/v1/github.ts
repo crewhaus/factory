@@ -120,6 +120,8 @@ async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
         const dir = liveDirOf(e);
         return dir === undefined ? [] : [{ id: e.id, dir }];
       }),
+    listUnreadable: () => ctx.deps.registry.unreadable(),
+    paths: ctx.access.authorize("home.registry.manage").allow,
     homeOrigin: homeOriginOf(ctx),
     addressIsSet: ctx.deps.baseUrl !== undefined,
     ...(github.publicUrl !== undefined ? { publicUrl: github.publicUrl } : {}),

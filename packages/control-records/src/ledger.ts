@@ -29,6 +29,7 @@ import {
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import {
+  RecordsBusyError,
   appendRecord,
   decodeStrict,
   ioFailure,
@@ -37,7 +38,6 @@ import {
   readAt,
   readRecordFile,
   refusal,
-  RecordsBusyError,
   withControlLock,
 } from "./io";
 import { classifyLine, scanForward } from "./lines";

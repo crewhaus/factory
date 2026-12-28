@@ -2,7 +2,7 @@
  * A Home with one converted app, one installation and one bound repository, against
  * `fakeGitHub`: the fixture the lease and Home tests share. Test-only.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONNECTION_KINDS, mintId } from "@crewhaus/control-contract";
@@ -256,6 +256,9 @@ export async function seedHome(
   const hangarRoot = opts.at?.hangarRoot ?? tempRoot("github-home-");
   const harnessDir = opts.at?.harnessDir ?? tempRoot("github-harness-");
   const harness = opts.at?.harness ?? HARNESS_ID;
+  // A harness is there by its spec, not by the folder Home's records make in it.
+  const spec = join(harnessDir, "crewhaus.yaml");
+  if (!existsSync(spec)) writeFileSync(spec, "name: widgets\ntarget: cli\n");
   const secrets = await createHomeSecrets(hangarRoot);
   const server = { web: fake.url, api: fake.url };
   const ports = {

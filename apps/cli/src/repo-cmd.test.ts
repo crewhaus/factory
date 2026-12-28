@@ -48,7 +48,7 @@ import {
   openHangarRegistry,
   unbindCommand,
 } from "@crewhaus/harness-registry";
-import { readLease } from "@crewhaus/tool-codehost/credentials";
+import { readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
 import {
   REVOKE,
@@ -521,8 +521,8 @@ describe("crewhaus repo", () => {
           const before = recorded();
           const refused = await w.repoIn(there, ["unbind", "app"], ports);
           expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-          const relocate = `crewhaus harness relocate ${HRN} ${there}`;
-          const add = `crewhaus harness add ${there}`;
+          const relocate = `crewhaus harness relocate ${HRN} ${shellWord(there)}`;
+          const add = `crewhaus harness add ${shellWord(there)}`;
           const copied = what === "copied";
           expect(refused.lines.at(-1)).toBe(`  try: ${copied ? add : relocate}`);
           expect(refused.lines[0]).toContain(`(${add})`);

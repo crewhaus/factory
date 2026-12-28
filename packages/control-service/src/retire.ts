@@ -78,6 +78,8 @@ export type RetireRegistry = {
   ): unknown;
   /** Every Home root whose records count for the list (`HangarRegistry.homes`). */
   homes?(): readonly string[];
+  /** The list's file while it cannot be read whole (`HangarRegistry.unreadable`). */
+  unreadable?(): string | undefined;
 };
 
 export type RetireStepsOptions = {
@@ -166,6 +168,7 @@ function revokerContext(options: RevokersOf, actor: string): RetireRevokerContex
           list: {
             registeredDirs: () => registry.list(),
             homes: () => registry.homes?.() ?? [],
+            listUnreadable: () => registry.unreadable?.(),
             now: options.now,
             ...(options.sees !== undefined ? { sees: options.sees } : {}),
             ...(options.paths !== undefined ? { paths: options.paths } : {}),

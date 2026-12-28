@@ -184,6 +184,9 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     harnesses: live,
     registered,
+    listUnreadable: () => openHangarRegistry({ env }).unreadable(),
+    // Whoever runs this is at Home's own computer.
+    paths: true,
     homeOrigin: "http://127.0.0.1",
   };
   let plan: ProjectPlan;

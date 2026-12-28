@@ -300,9 +300,12 @@ export type HangarRegistry = {
   /** The Home roots whose records count for this list: this handle's own first, then the
    *  registry's default place and each one {@link noteHome} was told of. Reads only. */
   homes(): readonly string[];
+  /** The list's file, when it is there and cannot be read whole: it is no list, or a row of
+   *  it names no folder. A harness it does not answer may be on it then. Reads only. */
+  unreadable(): string | undefined;
   /** Remember a Home root that serves this list, so the GitHub access it records holds a
    *  row for every reader. Best-effort: a list that cannot be written warns, and one that
-   *  cannot be read is left as it is, with a warning. */
+   *  cannot be read whole is left as it is, with a warning. */
   noteHome(hangarRoot: string): void;
   /** Point an entry at a new dir (same id), clearing `missingSince`.
    *  Throws if `newDir` is already registered to a different entry. */
@@ -378,8 +381,8 @@ export type HangarRegistry = {
   adoptionSince(): string | undefined;
   /** One-time merge of the legacy watchme registry (idempotent — safe to
    *  call every boot; already-registered dirs are left untouched). Imported
-   *  entries get origin `import` / originDetail `watchme`. A list that cannot be read is
-   *  left as it is, with a warning. */
+   *  entries get origin `import` / originDetail `watchme`. A list that cannot be read whole
+   *  is left as it is, with a warning. */
   seedFromWatchme(): { imported: number };
 };
 
@@ -414,6 +417,8 @@ type ReadState = {
    *  `harnesses` array. Anything else is there and cannot be read as a list, and a person may
    *  be able to repair it. */
   readonly listed: boolean;
+  /** Every row of the list was made something of, so writing it back loses none. */
+  readonly whole: boolean;
   /** Persisting the normalized doc would change the schema (v1 lift or
    *  minted ids). */
   readonly lifted: boolean;
@@ -545,12 +550,12 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       // by a read, in case the content is hand-recoverable).
       parsed = undefined;
     }
-    const { doc, lifted } = healable
+    const { doc, lifted, dropped } = healable
       ? normalizeDoc(parsed, { nowIso: nowIso(), mint })
-      : { doc: EMPTY_DOC, lifted: false };
+      : { doc: EMPTY_DOC, lifted: false, dropped: 0 };
     afterRead?.();
     const listed = absent || (healable && Array.isArray(asRecord(parsed)?.["harnesses"]));
-    return { doc, existed, healable, listed, lifted, fp };
+    return { doc, existed, healable, listed, whole: listed && dropped === 0, lifted, fp };
   };
 
   const writeDoc = (doc: HangarRegistryDoc): void => {
@@ -712,11 +717,11 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
           }
           return entry;
         });
-        // Persist when stamps moved, or to heal a pre-v2 / id-less document.
-        // A registry that has never been written is NOT created by a read, and one that holds
-        // no list is left for the next write.
+        // Persist when stamps moved, or to heal a pre-v2 / id-less document. A registry that
+        // has never been written is NOT created by a read, and a list that is not read whole
+        // is left as it is: a person may be able to repair what this write would lose.
         const write =
-          stampsChanged || (state.existed && state.healable && state.listed && state.lifted);
+          state.whole && (stampsChanged || (state.existed && state.healable && state.lifted));
         return { doc: { ...state.doc, harnesses: entries }, result: entries, write };
         // degrade: list() is semantically a READ — an unwritable registry root
         // (root-owned ~/.crewhaus, read-only home fs, disk full) must not take
@@ -938,6 +943,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
 
   const homes = (): readonly string[] => homesOf(read().doc);
 
+  const unreadable = (): string | undefined => (read().whole ? undefined : path);
+
   const noteHome = (hangarRoot: string): void => {
     const at = resolve(hangarRoot);
     if (at === defaultHome) return;
@@ -945,7 +952,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     mutate<undefined>(
       (state) => {
         // Nobody asked for this write, so it never replaces a list a person could repair.
-        unlisted = !state.listed;
+        unlisted = !state.whole;
         if (unlisted) return { doc: state.doc, result: undefined, write: false };
         const noted = Array.isArray(state.doc.homeRoots) ? state.doc.homeRoots : [];
         return noted.includes(at)
@@ -1218,7 +1225,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     if (source.length === 0) return { imported: 0 };
     let unlisted = false;
     const { result } = mutate<number>((state) => {
-      unlisted = !state.listed;
+      unlisted = !state.whole;
       if (unlisted) return { doc: state.doc, result: 0, write: false };
       const have = new Set(state.doc.harnesses.map((e) => e.dir));
       const taken = new Set(state.doc.harnesses.map((e) => e.id));
@@ -1269,6 +1276,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     remove,
     heldBy,
     homes,
+    unreadable,
     noteHome,
     relocate,
     setGroups: (dirOrId, groups) => patchEntry(dirOrId, (e) => ({ ...e, groups: [...groups] })),

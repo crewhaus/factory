@@ -168,6 +168,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
       hangarRoot,
       registeredDirs: () => registry?.list() ?? [],
       homes: () => registry?.homes() ?? [],
+      listUnreadable: () => registry?.unreadable(),
       // Whoever runs this is at Home's own computer.
       paths: true,
       now,

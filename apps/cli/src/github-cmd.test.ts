@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { connectionsById, refreshLeases } from "@crewhaus/github-app";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import {
   HARNESS_ID,
   REVOKE,
@@ -112,11 +113,10 @@ describe("crewhaus github", () => {
       Reflect.deleteProperty(body.subjects[home.app.con], "host");
       writeFileSync(names, JSON.stringify(body));
       const synced = await run(["sync", home.app.con]);
-      const printed = synced.lines
-        .join("\n")
-        .match(/crewhaus github disconnect (con_\w+) --confirm '([^']+)'/);
-      expect(printed?.slice(1)).toEqual([home.app.con, "CrewHaus for acme"]);
-      const [, con, typed] = printed as unknown as [string, string, string];
+      const [con, typed] = [home.app.con, "CrewHaus for acme"];
+      expect(synced.lines.join("\n")).toContain(
+        `crewhaus github disconnect ${con} --confirm ${shellWord(typed)}`,
+      );
       const done = await run(["disconnect", con, "--confirm", typed]);
       expect(done.exitCode).toBe(0);
       const byId = connectionsById(home.hangarRoot);

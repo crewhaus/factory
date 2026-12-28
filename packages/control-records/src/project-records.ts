@@ -35,6 +35,7 @@ import { withControlLock } from "./io";
 import { withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
 import { readPage } from "./tail";
+import { EVENTS_WORDS, troubleOf } from "./trouble";
 
 // ---------------------------------------------------------------------------
 // The project event log

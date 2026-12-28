@@ -253,32 +253,29 @@ export async function completeConversion(
   cmd?: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
   const when = at(home);
-  const done = await change(
-    home,
-    (held): { readonly ok: boolean; readonly reason?: string } => {
-      const record = held.records.get(con);
-      if (record === undefined || record.kind !== "github-app")
-        return { ok: false, reason: "No app has that id." };
-      if (record.state === "connected" && record.appId === app.id) return { ok: true };
-      if (record.state !== "creating") return { ok: false, reason: `The app is ${record.state}.` };
-      const wrote = held.append(
-        moveLine(record, "connected", when, cmd, {
-          appId: app.id,
-          ...(app.ownerId !== undefined ? { accountId: app.ownerId } : {}),
-          accountType: app.ownerType === "Organization" ? "organization" : "personal",
-        }),
-      );
-      if (!wrote.ok) return { ok: false, reason: wrote.reason };
-      const subject = held.subjects.get(con);
-      held.name(con, {
-        ...subject,
-        label: subject?.label ?? appNameFor(app.ownerLogin),
-        ...(app.slug !== undefined ? { slug: app.slug } : {}),
-        ...(app.ownerLogin !== undefined ? { login: app.ownerLogin } : {}),
-      });
-      return { ok: true };
-    },
-  );
+  const done = await change(home, (held): { readonly ok: boolean; readonly reason?: string } => {
+    const record = held.records.get(con);
+    if (record === undefined || record.kind !== "github-app")
+      return { ok: false, reason: "No app has that id." };
+    if (record.state === "connected" && record.appId === app.id) return { ok: true };
+    if (record.state !== "creating") return { ok: false, reason: `The app is ${record.state}.` };
+    const wrote = held.append(
+      moveLine(record, "connected", when, cmd, {
+        appId: app.id,
+        ...(app.ownerId !== undefined ? { accountId: app.ownerId } : {}),
+        accountType: app.ownerType === "Organization" ? "organization" : "personal",
+      }),
+    );
+    if (!wrote.ok) return { ok: false, reason: wrote.reason };
+    const subject = held.subjects.get(con);
+    held.name(con, {
+      ...subject,
+      label: subject?.label ?? appNameFor(app.ownerLogin),
+      ...(app.slug !== undefined ? { slug: app.slug } : {}),
+      ...(app.ownerLogin !== undefined ? { login: app.ownerLogin } : {}),
+    });
+    return { ok: true };
+  });
   return done.ok ? done.value : { ok: false, reason: done.reason };
 }
 
@@ -742,18 +739,14 @@ export async function recordApp(
   harnesses: readonly LeaseHarness[] = [],
 ): Promise<SyncAnswer> {
   const refused: Refused = [];
-  const removed = await change(home, (held) =>
-    applyGone(held, seen, cmd, refused),
-  );
+  const removed = await change(home, (held) => applyGone(held, seen, cmd, refused));
   if (removed.ok && removed.value === undefined) return notSynced(NO_APP);
   const gone = removed.ok ? removed.value : undefined;
   const over: Awaited<ReturnType<typeof endLeases>> =
     gone !== undefined && gone.size > 0
       ? await endLeases(home, { under: gone, all: true }, harnesses)
       : { ended: [], left: [] };
-  const recorded = await change(home, (held) =>
-    applySeen(held, seen, cmd, refused),
-  );
+  const recorded = await change(home, (held) => applySeen(held, seen, cmd, refused));
   const problem = saidOf([
     removed.ok ? bindingsLeftWords(removed) : removed.reason,
     recorded.ok ? bindingsLeftWords(recorded) : recorded.reason,

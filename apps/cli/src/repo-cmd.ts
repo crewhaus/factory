@@ -222,6 +222,7 @@ function homeOf(
         return [];
       }
     },
+    listUnreadable: () => openHangarRegistry({ env }).unreadable(),
     noteHome: () => {
       try {
         openHangarRegistry({ env }).noteHome(resolveHangarRoot(env));
@@ -449,11 +450,13 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     };
   const receipt = answer.receipt;
   const value = answer.replayed ? undefined : answer.value;
+  // A script and a person read the same exit code: a conflict is only what another change won.
+  const exitCode =
+    receipt.state === "succeeded"
+      ? 0
+      : exitFor(receipt.state === "rejected" ? "conflict" : "unavailable");
   if (json) {
-    return {
-      lines: [jsonOut({ receipt, ...(value !== undefined ? value : {}) })],
-      exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
-    };
+    return { lines: [jsonOut({ receipt, ...(value !== undefined ? value : {}) })], exitCode };
   }
   // What the command could not do or confirm, and what stands on another record.
   const open = openLines(receipt.effects, value?.stands).map((line) => `  ${terminalSafe(line)}`);
@@ -464,7 +467,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
         ...open,
         `  receipt ${receipt.id}`,
       ],
-      exitCode: receipt.state === "rejected" ? EXIT_FOR_ERROR.conflict : EXIT_FOR_ERROR.unavailable,
+      exitCode,
     };
   }
   const done: Record<Exclude<Sub, "list" | "show">, string> = {

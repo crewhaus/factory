@@ -25,7 +25,7 @@ import { join, resolve } from "node:path";
 import type { ConnectionScope, ReceiptEffect } from "@crewhaus/control-contract";
 import { readConnectionBindings, readHomeInstallationBindings } from "@crewhaus/control-records";
 import { leasedBindings, readIssued } from "@crewhaus/github-app";
-import { unbindCommand } from "@crewhaus/harness-registry";
+import { HARNESS_IDENTITY_REL, unbindCommand } from "@crewhaus/harness-registry";
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import type { ProjectCommandRefusal } from "./creation";
 import { STANDS_KIND } from "./lease-effects";
@@ -38,6 +38,11 @@ export type AccessRecords = {
   readonly registeredDirs: () => readonly { readonly id: string; readonly dir: string }[];
   /** Every Home root that serves this list (`HangarRegistry.homes`). Default: this one. */
   readonly homes?: () => readonly string[];
+  /**
+   * The list's file, while the list cannot be read whole (`HangarRegistry.unreadable`): a
+   * folder it does not place may be on it then. Every head that has the list supplies it.
+   */
+  readonly listUnreadable?: () => string | undefined;
   /** Whether the caller may be told of this harness. Default: of every one. */
   readonly sees?: (harness: string) => boolean;
   /**
@@ -77,7 +82,10 @@ export function isFolder(path: string): boolean {
   }
 }
 
-/** Whether something of a harness is in this folder: its spec file, or its `.crewhaus` folder. */
+/**
+ * Whether a harness is in this folder: its spec file, or the id it wrote of itself. A
+ * `.crewhaus` folder alone says nothing, since Home's own controls make one.
+ */
 function holdsHarness(dir: string): boolean {
   const isFile = (name: string): boolean => {
     try {
@@ -86,7 +94,7 @@ function holdsHarness(dir: string): boolean {
       return false;
     }
   };
-  return isFolder(join(dir, ".crewhaus")) || isFile("crewhaus.yaml") || isFile("crewhaus.yml");
+  return isFile("crewhaus.yaml") || isFile("crewhaus.yml") || isFile(HARNESS_IDENTITY_REL);
 }
 
 const realOf = (path: string): string => {
@@ -229,13 +237,41 @@ export const relocateVerb = (id: string, folder = "<folder>"): string =>
 const seenBy = (home: Pick<AccessRecords, "sees">) => (r: RecordedName) =>
   home.sees?.(r.harness) ?? true;
 
+/** While the list is not read whole, a harness it does not place may be one that is there. */
+const mayBeListed = (home: Pick<AccessRecords, "listUnreadable">, r: RecordedName): boolean =>
+  r.at === "unlisted" && home.listUnreadable?.() !== undefined;
+
 /**
  * The command that ends the access one record names, wherever it is run. `undefined` for
- * another Home's record when the caller may not be told where that Home is.
+ * another Home's record when the caller may not be told where that Home is, and for a harness
+ * that may be on the part of the list Home cannot read.
  */
-function endsRecord(home: Pick<AccessRecords, "paths">, r: RecordedName): string | undefined {
+function endsRecord(
+  home: Pick<AccessRecords, "paths" | "listUnreadable">,
+  r: RecordedName,
+): string | undefined {
   if (r.root !== undefined && home.paths !== true) return undefined;
+  if (mayBeListed(home, r)) return undefined;
   return unbindCommand(r.name, r.harness, r.root);
+}
+
+/**
+ * Why nothing is said or done about a folder Home does not list, while it cannot read its
+ * list of harnesses: the folder may be on it. It names no command, since each that puts a
+ * folder on the list would write over what a person can still repair. `undefined` when the
+ * list is read whole.
+ */
+export function listTrouble(
+  home: Pick<AccessRecords, "paths" | "listUnreadable">,
+): ProjectCommandRefusal | undefined {
+  const path = home.listUnreadable?.();
+  if (path === undefined) return undefined;
+  return {
+    code: "unavailable",
+    reason: "registry_unreadable",
+    message: `Home cannot read its list of harnesses${home.paths === true ? ` (${path})` : ""}. Repair it, or move it away to start a new list.`,
+    verb: null,
+  };
 }
 
 /** The first command that ends access that may be the folder's, or `undefined`. */
@@ -260,10 +296,14 @@ const holderOf = (r: Pick<Unread, "root">): string =>
 
 /** One record that stands, in words, with the command that ends it, or who can. */
 function standsWords(home: AccessRecords, r: RecordedName): string {
-  const ends = endsRecord(home, r);
-  return `${holderOf(r)} still has GitHub access on record as ${r.name}${
+  const has = `${holderOf(r)} still has GitHub access on record as ${r.name}${
     r.scope === "propose" ? ", to propose changes," : ""
-  } for ${r.harness}${PLACE[r.at]}. ${
+  } for ${r.harness}`;
+  if (mayBeListed(home, r)) {
+    return `${has}. Home cannot read its whole list of harnesses, so it may be a harness that is there.`;
+  }
+  const ends = endsRecord(home, r);
+  return `${has}${PLACE[r.at]}. ${
     ends !== undefined ? `To end it: ${ends}` : "Someone who manages that Home can end it."
   }`;
 }
@@ -278,16 +318,32 @@ function hiddenWords(home: AccessRecords, names: readonly RecordedName[]): strin
 
 const NAMED = 3;
 
-/** Other harnesses' access, in one line and with no command; `undefined` when there is none. */
-function othersWords(home: AccessRecords, others: readonly RecordedName[]): string | undefined {
+/**
+ * Other harnesses' access, in one line and with no command; `undefined` when there is none.
+ * A name is told like an id, only for a harness the caller may see. `asked` is the name the
+ * caller gave, which every record here is under.
+ */
+function othersWords(
+  home: AccessRecords,
+  others: readonly RecordedName[],
+  asked?: string,
+): string | undefined {
   if (others.length === 0) return undefined;
-  const names = [...new Set(others.map((r) => r.name))].join(", ");
   const all = new Set(others.map((r) => r.harness)).size;
-  const ids = [...new Set(others.filter(seenBy(home)).map((r) => r.harness))].slice(0, NAMED);
-  const more = all - ids.length;
-  return ids.length === 0
-    ? `Also on record as ${names}, and left alone: ${more} other ${more === 1 ? "harness" : "harnesses"}.`
-    : `Also on record as ${names}, and left alone: ${ids.join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
+  const seen = others.filter(seenBy(home));
+  const seenIds = [...new Set(seen.map((r) => r.harness))];
+  const ids = seenIds.slice(0, NAMED);
+  const names = asked ?? [...new Set(seen.map((r) => r.name))].join(", ");
+  const also = `Also on record${names === "" ? "" : ` as ${names}`}, and left alone: `;
+  if (ids.length === 0) return `${also}${all} other ${all === 1 ? "harness" : "harnesses"}.`;
+  // A harness the caller may not see is counted apart, since it may be under another name.
+  const more = (asked === undefined ? seenIds.length : all) - ids.length;
+  const hidden = asked === undefined ? all - seenIds.length : 0;
+  return `${also}${ids.join(", ")}${more > 0 ? ` and ${more} more` : ""}${
+    hidden > 0
+      ? `; and GitHub access of ${hidden} more ${hidden === 1 ? "harness" : "harnesses"}`
+      : ""
+  }.`;
 }
 
 /** What a refusal says when a record cannot be read: its own reason, and that it is repaired. */
@@ -311,13 +367,17 @@ export type StandsSaid = {
   readonly named: readonly string[];
 };
 
-export function standsSaid(home: AccessRecords, around: Omit<AccessAround, "own">): StandsSaid {
+export function standsSaid(
+  home: AccessRecords,
+  around: Omit<AccessAround, "own">,
+  asked?: string,
+): StandsSaid {
   const { mine, others, unread } = around;
   const lines = [
     ...mine.filter(seenBy(home)).map((r) => standsWords(home, r)),
     hiddenWords(home, mine),
     ...unread.map((u) => repairWords(home, u)),
-    othersWords(home, others),
+    othersWords(home, others, asked),
   ];
   const n = mine.length;
   return {
@@ -341,15 +401,24 @@ export const standsEffects = (said: Pick<StandsSaid, "kept">): ReceiptEffect[] =
  * Why nothing is taken for done in a folder Home does not list, while Home has access on
  * record: what may be this folder's is named with the command that ends it, another
  * harness's is mentioned, and the suggestion is what gives this folder its place on the
- * list. It is an unbind only when no record is of a harness on the list. `undefined` when
- * Home has nothing on record.
+ * list. It is an unbind only when no record is of a harness on the list. `asked` is the one
+ * name the command is about. `undefined` when Home has nothing on record.
+ *
+ * While Home cannot read its list, the folder may be on it, so nothing on record is read and
+ * nothing is suggested ({@link listTrouble}).
  */
 export function refusedOffList(
   home: AccessRecords,
   dir: string,
-  wanted: (name: string) => boolean = () => true,
+  asked?: string,
 ): ProjectCommandRefusal | undefined {
-  const { mine, others, unread } = accessAround(home, { dir }, wanted);
+  const trouble = listTrouble(home);
+  if (trouble !== undefined) return trouble;
+  const { mine, others, unread } = accessAround(
+    home,
+    { dir },
+    (name) => asked === undefined || name === asked,
+  );
   const [broken] = unread;
   if (broken !== undefined) {
     return {
@@ -374,7 +443,7 @@ export function refusedOffList(
         : ""
     }`,
     hiddenWords(home, mine),
-    othersWords(home, others),
+    othersWords(home, others, asked),
     moved.length > 0
       ? `If this is where that harness went, tell Home (${moved.join("; or ")})`
       : undefined,
