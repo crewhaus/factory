@@ -73,16 +73,21 @@ const PAGE = 500;
 
 const dayOf = (iso: string): string => iso.slice(0, 10);
 
-export function openUsageLedger(
-  hangarRoot: string,
-  deps: { readonly now: () => number; readonly onWarn: (message: string) => void },
-): UsageLedger {
-  const ledger: Ledger = {
+/** The ledger of what the assistant was used for. A line is the record; nothing here is claimed. */
+function assistantUsageLedger(hangarRoot: string): Ledger {
+  return {
     root: hangarRoot,
     records: { dir: USAGE_DIR },
     lock: "assistant/usage.lock",
     claims: "assistant/claims",
   };
+}
+
+export function openUsageLedger(
+  hangarRoot: string,
+  deps: { readonly now: () => number; readonly onWarn: (message: string) => void },
+): UsageLedger {
+  const ledger = assistantUsageLedger(hangarRoot);
   const at = (): string => new Date(deps.now()).toISOString();
   const write = (line: Readonly<Record<string, unknown>>): boolean => {
     const answer = append(ledger, line);
