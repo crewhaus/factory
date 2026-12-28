@@ -132,7 +132,67 @@ export type RunScope = {
    * that names its own gets what both allow ({@link intersectFences}).
    */
   readonly locality?: LocalityFence;
+  /**
+   * What a conversation that may use a person's profile notes holds its tools and
+   * sub-agents to. Read with {@link currentPeopleRule}, by the loop that armed it and by
+   * every loop it starts. A nested scope that names none keeps it; one that names its own
+   * is held to both.
+   */
+  readonly peopleRule?: PeopleRule;
 };
+
+/**
+ * The rule of a conversation that may use a person's profile notes. It holds functions and
+ * the ids they are asked about: never a note, a person or a heading.
+ */
+export type PeopleRule = {
+  /** Whether this conversation, or one it descends from, has used a profile. */
+  readonly touched: () => boolean;
+  /**
+   * What a call to an external tool is held to, asked at each call. `refuse`: it never
+   * runs, since the notes stay on this computer, or the resumed conversation was sent notes
+   * the run has not been sent again. `block`: the words of a note the run was sent block it
+   * (a note corrected since is recognized by its new words only). `warn`: they warn, since
+   * every grant the conversation used names the tool. `undefined`: no rule.
+   */
+  readonly externalTool: (toolName: string) => "refuse" | "block" | "warn" | undefined;
+  /**
+   * Record a sub-agent as part of the conversation, before anything of it is written.
+   * Answers false when it could not be recorded: the sub-agent is then not started.
+   */
+  readonly childStarts: (child: {
+    readonly session: string;
+    readonly run: string;
+  }) => Promise<boolean>;
+};
+
+/** The people rule the current scope arms, or `undefined` with none. */
+export function currentPeopleRule(): PeopleRule | undefined {
+  return ambient().getStore()?.run?.peopleRule;
+}
+
+/** How strict an answer of {@link PeopleRule.externalTool} is. */
+const STRICTNESS = { refuse: 3, block: 2, warn: 1 } as const;
+
+/**
+ * The rule that holds to both `outer` and `inner`: touched when either is, the stricter
+ * answer for a tool, and a sub-agent recorded by both.
+ */
+function bothRules(outer: PeopleRule | undefined, inner: PeopleRule): PeopleRule {
+  if (outer === undefined) return inner;
+  return {
+    touched: () => outer.touched() || inner.touched(),
+    externalTool: (toolName) => {
+      const answers = [outer.externalTool(toolName), inner.externalTool(toolName)] as const;
+      const [a, b] = answers.map((answer) => (answer === undefined ? 0 : STRICTNESS[answer]));
+      return (a ?? 0) >= (b ?? 0) ? answers[0] : answers[1];
+    },
+    childStarts: async (child) => {
+      const recorded = await outer.childStarts(child);
+      return (await inner.childStarts(child)) && recorded;
+    },
+  };
+}
 
 /** The locality fence the current scope arms, or `undefined` with none. */
 export function currentLocality(): LocalityFence | undefined {
@@ -204,6 +264,7 @@ type RunFields = {
   readonly runId?: RunIdSlot;
   readonly redrives?: string;
   readonly locality?: LocalityFence;
+  readonly peopleRule?: PeopleRule;
 };
 
 type AmbientStore = { readonly inbound?: InboundSlot; readonly run?: RunFields };
@@ -264,6 +325,10 @@ export function runWithScope<T>(scope: RunScope, fn: () => T): T {
     // A nested fence only ever narrows the one around it.
     ...(scope.locality !== undefined
       ? { locality: intersectFences(outer?.locality, scope.locality) }
+      : {}),
+    // As does a nested rule: the one around it still holds.
+    ...(scope.peopleRule !== undefined
+      ? { peopleRule: bothRules(outer?.peopleRule, scope.peopleRule) }
       : {}),
     ...(scope.runId !== undefined
       ? {

@@ -1,3 +1,4 @@
+import type { ChangeSurface } from "@crewhaus/control-contract";
 /**
  * What a change touches, read off the difference between the file before and after:
  * the change surfaces (prompts, tools, retrieval, routing, budgets, criteria, cases),
@@ -10,14 +11,13 @@
  * protected bar). A change that touches a protected bar, the intent or a security
  * surface needs the owner to adopt it; any other needs a maintainer.
  */
-import type { ChangeSurface } from "@crewhaus/control-contract";
+import { yamlFaultWords } from "@crewhaus/errors";
 import {
   type GradersConfig,
   boundSpecsOf,
   criterionDigest,
   loosening,
   parseGradersConfig,
-  yamlParseReason,
 } from "@crewhaus/eval-grader";
 import {
   UNBOUNDED_SPEC,
@@ -127,7 +127,7 @@ function yamlOrThrow(text: string, what: string): unknown {
   try {
     return parseYaml(text);
   } catch (err) {
-    throw new Error(`${what} does not parse: ${yamlParseReason(err)}`);
+    throw new Error(`${what} does not parse: ${yamlFaultWords(err)}`);
   }
 }
 

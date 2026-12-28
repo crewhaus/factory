@@ -12,6 +12,7 @@ export {
   type BaselineMoveSubmit,
   type ReconcileMovesOptions,
   type ReconciledMoves,
+  BASELINE_MOVE_GRACE_MS,
   hasUnreceiptedMoves,
   reconcileBaselineMoves,
   toolCallOf,

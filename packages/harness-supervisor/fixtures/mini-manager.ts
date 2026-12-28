@@ -16,6 +16,9 @@
  * attached child, this process stays alive and the test times out — which is
  * the bug, reproduced.
  *
+ * The status file says `up <daemonPid> <attachedPid>` once both children have
+ * spoken, or `failed: <why>` when one of them has not.
+ *
  * Argv: `<daemonHarnessDir> <attachedHarnessDir> <statusFile>`.
  */
 import { appendFileSync } from "node:fs";
@@ -87,6 +90,13 @@ daemon.subscribe((event) => {
   if (event.type === "output" && event.prose.includes("fixture: pid")) daemonSpoke = true;
 });
 
+// And until the attached child has said it is up, which it does once it ignores
+// SIGTERM: a stop that came before that would end it with nothing forced.
+let attachedSpoke = false;
+attached.subscribe((event) => {
+  if (event.type === "output" && event.prose.includes("fixture: up")) attachedSpoke = true;
+});
+
 await daemon.start();
 await attached.start();
 
@@ -103,8 +113,15 @@ process.on("SIGTERM", () => {
   })();
 });
 
-for (let i = 0; i < 400; i += 1) {
-  if (daemonSpoke && attached.snapshot().state === "running") break;
-  await Bun.sleep(25);
+// The test waits 20 s for this process: give up a little before it does, to say why.
+while (!(daemonSpoke && attachedSpoke) && process.uptime() < 18) await Bun.sleep(25);
+if (!daemonSpoke || !attachedSpoke) {
+  // The test learns the children's pids from the `up` line only: end them here.
+  for (const pid of [daemon.snapshot().pid, attached.snapshot().pid]) {
+    if (pid !== undefined && pid !== null) ops.forceKill(pid);
+  }
+  const why = `a child never spoke: daemon ${daemonSpoke}, attached ${attachedSpoke}`;
+  say(`failed: ${why}`);
+  throw new Error(why);
 }
 say(`up ${daemon.snapshot().pid ?? 0} ${attached.snapshot().pid ?? 0}`);

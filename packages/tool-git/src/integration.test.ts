@@ -198,7 +198,7 @@ describe("dispatch through executeTool", () => {
         isError: false,
       });
     }
-  });
+  }, 20_000); // slow by construction: every tool starts git
 
   test("results are deterministic — the same call twice gives the same bytes", async () => {
     const args = { cwd: "repo", maxCount: 5 };

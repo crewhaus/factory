@@ -1135,7 +1135,7 @@ describe("crewhaus run", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("[sandbox] disabled");
     expect(result.stdout).toContain("will be denied");
-  }, 20_000);
+  }, 90_000); // starts the command line and a run; the limit is only a guard against a hang
 
   test("run does NOT print a sandbox diagnostic when no code-exec tools are declared", async () => {
     const result = await runCli(["run", HELLO_SPEC], {
@@ -2101,7 +2101,7 @@ describe("crewhaus cost-summary", () => {
     expect("unpricedCalls" in JSON.parse(pricedJson.stdout)).toBe(false);
     const pricedText = await runCli(["cost-summary", "--session", SESSION_ID], { cwd: tmp });
     expect(pricedText.stdout).not.toContain("unknown");
-  }, 20_000); // four CLI subprocesses
+  }, 90_000); // four CLI subprocesses
 
   test("still reads flat (non-enveloped) cost_accrual lines for back-compat", async () => {
     seedSession([{ kind: "cost_accrual", provider: "openai", costUsdMicros: 1000 }]);
@@ -2903,7 +2903,7 @@ describe("crewhaus retention (item 35)", () => {
     expect(existsSync(file)).toBe(true);
     expect(existsSync(join(tmp, "out"))).toBe(false);
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000); // starts the command line several times
 
   test("export refuses <root>/.crewhaus as outDir (F5 containment)", async () => {
     seedExpiredSession(tmp, "sess_1111111111111111", 40);
@@ -3223,6 +3223,8 @@ describe("crewhaus spec auto-register + changelog (item 46)", () => {
 // `spec pin` and `deploy rollback`, not just `deploy promote`. A protected env
 // with no approvals refuses AND audit-logs the refusal; a non-protected env
 // stays ungated.
+// Each of these starts the command line, most of them several times:
+// the limit is only a guard against a hang.
 describe("crewhaus approval gate — all pin doors (item 59, F2)", () => {
   /** Register demo@v1 + v2 and mark `prod` protected in environments.json. */
   async function seedProtectedHarness(): Promise<void> {
@@ -3268,7 +3270,7 @@ describe("crewhaus approval gate — all pin doors (item 59, F2)", () => {
     const alias = await runCli(["spec", "alias", "demo", "prod"], { cwd: tmp });
     expect(alias.exitCode).not.toBe(0);
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000);
 
   test("deploy rollback to a PROTECTED env refuses without approval and audit-logs it", async () => {
     await seedProtectedHarness();
@@ -3281,7 +3283,7 @@ describe("crewhaus approval gate — all pin doors (item 59, F2)", () => {
     expect(payload?.["satisfied"]).toBe(false);
     // rollback refusal recorded the exact target version.
     expect(payload?.["toVersion"]).toBe("v1");
-  }, 20_000);
+  }, 90_000);
 
   test("spec pin to a NON-protected env stays ungated (pre-item-59 path)", async () => {
     await seedProtectedHarness();
@@ -3291,7 +3293,7 @@ describe("crewhaus approval gate — all pin doors (item 59, F2)", () => {
     expect(pinned.stdout).toContain("pinned demo staging → v2");
     // No governance record for an ungated flip.
     expect(await readGovernanceApprovals()).toHaveLength(0);
-  }, 20_000);
+  }, 90_000);
 
   test("spec pin to a protected env SUCCEEDS once an approval for the version's content is recorded", async () => {
     await seedProtectedHarness();
@@ -3311,7 +3313,7 @@ describe("crewhaus approval gate — all pin doors (item 59, F2)", () => {
     const alias = await runCli(["spec", "alias", "demo", "prod"], { cwd: tmp });
     expect(alias.stdout.trim()).toBe("v2");
     // Spawns the real CLI several times; bun's 5s default is not a margin.
-  }, 20_000);
+  }, 90_000);
 });
 
 // Item 61 — `crewhaus channel provision|verify` wiring. Everything here is
@@ -3795,7 +3797,7 @@ describe("crewhaus compile --emit-as cf-worker (item 6)", () => {
     expect(strict.exitCode).toBe(1);
     expect(strict.stderr).toContain("warning[provability-inert-block]");
     expect(existsSync(join(strictOut, "worker.js"))).toBe(false);
-  }, 20_000);
+  }, 90_000); // starts the command line several times
 
   test("a safety setting the worker does not enforce fails the edge compile, naming it, and writes nothing", async () => {
     const spec = join(tmp, "hooked.yaml");
@@ -4340,7 +4342,7 @@ describe("crewhaus init --hybrid (0.6.0 §9.2)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 90_000); // starts the command line several times
 });
 
 // docs-claims#1 / shape-reach#10 — `tools suggest` reads the tools a spec

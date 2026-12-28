@@ -78,6 +78,16 @@ gateway:
 `;
 
 describe("setThredzSpace", () => {
+  test("a spec that can't be written back is left alone, and why is said in fixed words", async () => {
+    const value = ["plain", "Zq7w"].join("-");
+    const spec = `${COMMENTED_SPEC}note: *${value}\n`;
+    const specPath = writeSpec(spec);
+    const said = await setThredzSpace(specPath, "crew-secretary").then(String, String);
+    expect(said).toContain("names an anchor that is not there");
+    expect(said).not.toContain(value);
+    expect(readFileSync(specPath, "utf8")).toBe(spec);
+  });
+
   test("changes only the thredz.space line, leaving comments and order intact", async () => {
     const specPath = writeSpec(COMMENTED_SPEC);
     const result = await setThredzSpace(specPath, "crew-secretary");

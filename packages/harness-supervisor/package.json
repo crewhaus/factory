@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./run-detail": "./src/run-detail.ts",
     "./job-kinds": "./src/job-kinds.ts",
+    "./masked-keys": "./src/masked-keys.ts",
     "./unseen": "./src/unseen.ts"
   },
   "scripts": {

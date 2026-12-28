@@ -440,6 +440,19 @@ export function positionsAtEnd(sources: ResumeSources, vector: CursorSources): b
 }
 
 /**
+ * The sources whose read a resume ended before their end: at a cap, or at a file or folder
+ * that could not be opened. Every other source was read whole.
+ *
+ * First consumer: the read models, whose readers may need one source only.
+ */
+export function sourcesBehind(sources: ResumeSources, answer: ResumeAnswer): CursorSource[] {
+  if (!answer.stopped) return [];
+  return (Object.keys(sources) as CursorSource[]).filter(
+    (name) => !positionsAtEnd({ [name]: sources[name] }, answer.next),
+  );
+}
+
+/**
  * {@link positionsAtEnd}, and each held position's tail still fits its file: the 64 bytes
  * before its offset hash as they did when it was saved. A file rewritten in place at the
  * same length inside that window is not at its end: the next `resume` answers its reset.

@@ -1,5 +1,4 @@
 #!/usr/bin/env bun
-import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
@@ -532,6 +531,7 @@ import {
 } from "@crewhaus/tool-categories";
 import { registerMcpServer, registerOptionalMcpServer } from "@crewhaus/tool-mcp";
 import { NON_CLI_TOOL_FLAGS } from "@crewhaus/tool-registry-manifest/flags";
+import { type RunToEndResult, runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { createTaskTool } from "@crewhaus/tool-task";
 import { type CostAccrualEvent, type ProviderId, TraceEventBus } from "@crewhaus/trace-event-bus";
 // "Watch me" (design/watch-me.md §2) — the durable per-harness digest store,
@@ -1054,12 +1054,14 @@ import {
   formatGateSplitLine,
   formatRatingsShadowWarning,
   gateSplitRefusal,
+  gitSpecStatus,
+  gitToplevel,
+  gitWorkTreeAnswer,
   parseGateSplit,
   resolveFlywheelData,
   resolveFlywheelKnobs,
   runFlywheelLoop,
   scaffoldWorkflowFile,
-  specIsDirty,
 } from "./flywheel";
 // NEW-HUNT-11 — `crewhaus graders card`: render the graders.yaml as the
 // deterministic markdown rubric card (the measurement-instrument
@@ -1352,7 +1354,7 @@ import {
   runStagedOptimize,
   writeBackStagedResult,
 } from "./optimize-stages";
-import { ownerCheck } from "./owner-check";
+import { notAPerson, ownerCheck } from "./owner-check";
 import { recordRetainedCopy } from "./people-retained";
 import { leftOutLine, withoutTouched } from "./people-touched";
 import { guardsOverridden, overrideNote } from "./permissions-override";
@@ -2817,7 +2819,8 @@ async function runStrictScopeGate(yamlText: string): Promise<void> {
  * REPO ROOT; a scaffold written inside a nested harness dir never runs.
  * Resolve where a scaffolded workflow must land: the git toplevel of
  * `harnessAbsDir` when it is inside a work tree, else `fallbackRoot` (the
- * cwd — no repo exists yet, so the user's `git init` will land there).
+ * cwd — no repo exists yet, so the user's `git init` will land there). A git
+ * that is installed but can't be run ends the command.
  * `harnessDir` is the harness's root-relative POSIX path ("" = the harness
  * IS the root) for the workflow's `defaults.run.working-directory`.
  */
@@ -2825,13 +2828,9 @@ function resolveWorkflowRoot(
   harnessAbsDir: string,
   fallbackRoot: string,
 ): { root: string; harnessDir: string } {
-  const top = spawnSync("git", ["-C", harnessAbsDir, "rev-parse", "--show-toplevel"], {
-    encoding: "utf-8",
-  });
-  const toplevel = top.status === 0 ? top.stdout.trim() : "";
   // realpath both sides so symlinked paths (macOS /tmp → /private/tmp) do
   // not derail the relative() computation against git's resolved toplevel.
-  const root = toplevel !== "" ? toplevel : realpathSync(fallbackRoot);
+  const root = gitToplevel(harnessAbsDir, die) ?? realpathSync(fallbackRoot);
   const rel = relative(root, realpathSync(harnessAbsDir));
   if (rel === "" || rel === ".") return { root, harnessDir: "" };
   // A harness outside the resolved root (odd, but possible with an absolute
@@ -8825,28 +8824,6 @@ async function createClaudeMutatorForSpec(
 // -------- item 45: crewhaus flywheel init|run --------
 
 /**
- * Invariant guard: the flywheel must never run over uncommitted spec
- * changes — after an accepted write-back, `git diff` on the spec must mean
- * "the flywheel improved this", not "the flywheel's change is tangled with
- * the user's half-finished edit". Outside a git work tree the check is
- * moot (nothing to tangle with) and the run proceeds, mirroring the demo
- * script's NO_GIT path.
- */
-function gitSpecStatus(absSpec: string): { inRepo: boolean; dirty: boolean } {
-  const dir = dirname(absSpec);
-  const inside = spawnSync("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], {
-    encoding: "utf-8",
-  });
-  if (inside.status !== 0 || inside.stdout.trim() !== "true") {
-    return { inRepo: false, dirty: false };
-  }
-  const status = spawnSync("git", ["-C", dir, "status", "--porcelain", "--", absSpec], {
-    encoding: "utf-8",
-  });
-  return { inRepo: true, dirty: specIsDirty(status.stdout ?? "") };
-}
-
-/**
  * Item 45 — `crewhaus flywheel init|run`. `run` executes the complete
  * nightly self-improvement loop in-process (no shelling out to crewhaus
  * subcommands): compile gate → baseline eval → optimize (accept-then-write:
@@ -8969,7 +8946,16 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
 
   // Invariant: never run over uncommitted spec changes (see gitSpecStatus).
   const git = gitSpecStatus(absSpec);
-  if (git.inRepo && git.dirty) {
+  if (git.unread !== undefined) {
+    if (args.flags["allow-dirty"] !== true) {
+      die(
+        `git could not say whether ${specPath} has uncommitted changes (${git.unread}), and the flywheel does not run without knowing (an accepted write-back would tangle with your edits). Repair that first, or pass --allow-dirty.`,
+      );
+    }
+    process.stderr.write(
+      `crewhaus: [flywheel] warning: git could not say whether ${specPath} has uncommitted changes (${git.unread}); running anyway (--allow-dirty)\n`,
+    );
+  } else if (git.inRepo && git.dirty) {
     if (args.flags["allow-dirty"] !== true) {
       die(
         `${specPath} has uncommitted changes — the flywheel refuses to run over a dirty spec (an accepted write-back would tangle with your edits). Commit or stash first, or pass --allow-dirty.`,
@@ -10980,9 +10966,12 @@ async function runEvalSubcommand(args: ParsedArgs, hooks: EvalRunHooks = {}): Pr
 
   // Run-history: append to the index, diff/gate against the pinned baseline,
   // and promote per policy (see packages/eval-ops/src/eval-history.ts).
+  const asker = notAPerson(process.env);
   const finish = await finishEvalRun({
     summary,
     specName: ir.name,
+    // What an agent's tool cleared is re-anchored only by a person.
+    ...(asker !== undefined ? { notAPerson: asker } : {}),
     // Stable spec identity for baseline-collision detection: the resolved
     // source path survives instruction edits (so an edited spec keeps its
     // lineage) yet differs across distinct spec files that share a `name:`.
@@ -12956,6 +12945,8 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
         pin: (receipt) =>
           pinRun(found, new Date().toISOString(), undefined, {
             cmd: "crewhaus eval-report baseline set",
+            // Only a person's pin replaces one an agent's tool cleared.
+            clearedPin: notAPerson(process.env) === undefined ? "replace" : "hold",
             ownerCheck: () => ownerCheck(process.cwd(), undefined, process.env),
             protectedChanges: "from-results",
             ...(receipt !== undefined ? { receipt } : {}),
@@ -12964,7 +12955,11 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
       if (!pinned.ok) die(`eval-report baseline set: ${pinned.refusal.reason}`);
       if (pinned.pin.rebaselined !== undefined) {
         process.stdout.write(
-          `${printable(`[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`)}\n`,
+          `${printable(
+            pinned.instrumentCompared === false
+              ? `[eval-report] the run it replaces (${pinned.pin.rebaselined.from ?? "none"}) cannot be read to compare instruments — this pin records a manual re-anchor`
+              : `[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`,
+          )}\n`,
         );
       }
       const armLabel =
@@ -16067,7 +16062,7 @@ function specGuardRules(cwd: string): {
     return { rules: BUILTIN_DEFAULT_RULES, label: "the spec" };
   }
   try {
-    const ir = lower(parseSpec(readFileSync(specPath, "utf-8"))) as {
+    const ir = lower(parseSpec(readFileSync(specPath, "utf-8")), { specFile: specPath }) as {
       readonly permissions?: {
         readonly rules?: ReadonlyArray<{
           type: "alwaysAllow" | "alwaysDeny" | "alwaysAsk";
@@ -19572,25 +19567,55 @@ async function runPluginPublish(
   );
 }
 
+/**
+ * One git or gh command of the drivers that open a pull request. Synchronous on
+ * purpose: git may ask at the terminal for a passphrase, a user name or a
+ * signing PIN, and `spawnBounded`'s children have no terminal to ask at.
+ */
+function startForPr(bin: string, argv: ReadonlyArray<string>): RunToEndResult {
+  return runToEnd({
+    cmd: [bin, ...argv],
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 16 * 1024 * 1024,
+  });
+}
+
+/** Those commands, each started once: what one printed, or `refuse`'s error when it failed. */
+function prDriverRun(
+  refuse: (message: string) => Error,
+): (bin: string, argv: ReadonlyArray<string>) => string {
+  return (bin, argv) => {
+    const ran = startForPr(bin, argv);
+    if (ran.exitCode !== 0) {
+      throw refuse(
+        `\`${bin} ${argv.join(" ")}\` failed (${ran.spawnError === undefined ? `exit ${ran.exitCode ?? "signal"}` : "not started"}): ${ran.spawnError ?? ran.stderr.trim()}`,
+      );
+    }
+    return ran.stdout;
+  };
+}
+
+/** Throws `outside` where git takes this folder for no work tree, and git's reason when it gave no answer. */
+function needWorkTree(refuse: (message: string) => Error, outside: string): void {
+  const tree = gitWorkTreeAnswer(startForPr("git", ["rev-parse", "--is-inside-work-tree"]));
+  if (tree.kind === "inside") return;
+  throw refuse(
+    tree.kind === "refused"
+      ? outside
+      : `git gave no answer (${tree.why}), so no pull request was opened`,
+  );
+}
+
 /** The production git/gh publish driver — branch → write manifest → commit →
  *  push → `gh pr create` (argv arrays, no shell). NEVER auto-merges. */
 function createPublishPrDriver(): PublishPrDriver {
   return async (plan: PublishPrPlan) => {
-    const run = (bin: string, argv: ReadonlyArray<string>): string => {
-      const proc = spawnSync(bin, [...argv], { encoding: "utf-8" });
-      if (proc.status !== 0) {
-        throw new MarketplaceCliError(
-          `\`${bin} ${argv.join(" ")}\` failed (exit ${proc.status ?? "signal"}): ${(proc.stderr ?? "").toString().trim()}`,
-        );
-      }
-      return (proc.stdout ?? "").toString();
-    };
-    const inside = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { encoding: "utf-8" });
-    if (inside.status !== 0 || inside.stdout?.trim() !== "true") {
-      throw new MarketplaceCliError(
-        "not inside a git repository — `crewhaus plugins publish` opens a PR against the registry repo (run it from the checkout, or use --dry-run)",
-      );
-    }
+    const refuse = (message: string): Error => new MarketplaceCliError(message);
+    const run = prDriverRun(refuse);
+    needWorkTree(
+      refuse,
+      "not inside a git repository — `crewhaus plugins publish` opens a PR against the registry repo (run it from the checkout, or use --dry-run)",
+    );
     run("git", ["checkout", "-b", plan.branch]);
     for (const [rel, contents] of Object.entries(plan.files)) {
       const abs = resolve(process.cwd(), rel);
@@ -20789,22 +20814,12 @@ async function runPropose(args: ParsedArgs): Promise<void> {
  */
 function createGitPrDriver(): GitPrDriver {
   return async (plan) => {
-    const run = (bin: string, argv: ReadonlyArray<string>): string => {
-      const proc = spawnSync(bin, [...argv], { encoding: "utf-8" });
-      if (proc.status !== 0) {
-        throw new ProposeError(
-          `\`${bin} ${argv.join(" ")}\` failed (exit ${proc.status ?? "signal"}): ${(proc.stderr ?? "").toString().trim()}`,
-        );
-      }
-      return (proc.stdout ?? "").toString();
-    };
-    // Refuse to run outside a git work tree with a clear message.
-    const inside = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { encoding: "utf-8" });
-    if (inside.status !== 0 || inside.stdout?.trim() !== "true") {
-      throw new ProposeError(
-        "not inside a git repository — `crewhaus propose` opens a PR against the spec's repo (run it from the checkout, or use --dry-run)",
-      );
-    }
+    const refuse = (message: string): Error => new ProposeError(message);
+    const run = prDriverRun(refuse);
+    needWorkTree(
+      refuse,
+      "not inside a git repository — `crewhaus propose` opens a PR against the spec's repo (run it from the checkout, or use --dry-run)",
+    );
     run("git", ["checkout", "-b", plan.branch]);
     for (const [rel, contents] of Object.entries(plan.files)) {
       const abs = resolve(process.cwd(), rel);

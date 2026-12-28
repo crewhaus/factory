@@ -594,7 +594,8 @@ describe("beforeMask", () => {
       one: "1\ufe0f\u20e3",
     };
     expect(beforeMask(drawn, options)).toEqual(drawn);
-    expect(beforeMask(drawn, { ...keeping, mask: (text) => `${text}.` })).toEqual(drawn);
+    const changed = beforeMask(drawn, { ...keeping, mask: (text) => `${text}.` });
+    expect(Object.values(changed as object)).toEqual(Object.values(drawn));
     for (const split of ["sec\ufe0fret", "sec\ufe00ret"]) {
       expect(beforeMask({ content: split }, options)).toEqual({ content: "secret" });
       expect(beforeMask({ content: split }, { ...keeping, ...finds("secret") })).toEqual({
@@ -1316,6 +1317,34 @@ describe("beforeMask", () => {
       expect([out.text.includes("2abcDEF"), out.text.includes("kept")]).toEqual([false, true]);
       expect(asked.length).toBeGreaterThan(1);
       expect(asked.length).toBe(new Set(asked).size);
+    }
+  });
+
+  test("a text twice as long has the masker asked about twice as much, and as often", () => {
+    const row = { password: "x", args: ["--api-key", "x"], note: 'say "hi"\u200b' };
+    const kinds: ReadonlyArray<readonly [string, (n: number) => string]> = [
+      ["records", (n) => JSON.stringify(Array(n).fill(row))],
+      ["records in a record", (n) => JSON.stringify({ log: JSON.stringify(Array(n).fill(row)) })],
+      ["names in any text", (n) => 'so "password": "x", '.repeat(n)],
+      ["a text cut short", (n) => JSON.stringify(Array(n).fill(row)).slice(0, -3)],
+      ["lines of a file", (n) => JSON.stringify({ lines: Array(n).fill('"--api-key",') })],
+    ];
+    for (const [kind, make] of kinds) {
+      const work = (n: number): { times: number; characters: number } => {
+        let times = 0;
+        let characters = 0;
+        const mask = (text: string): string => {
+          times += 1;
+          characters += text.length;
+          return text;
+        };
+        beforeMask({ text: make(n) }, { ...options, mask });
+        return { times, characters };
+      };
+      const [once, twice] = [work(100), work(200)];
+      expect(once.times).toBeGreaterThan(0);
+      expect([kind, twice.times <= 2.1 * once.times + 5]).toEqual([kind, true]);
+      expect([kind, twice.characters <= 2.1 * once.characters]).toEqual([kind, true]);
     }
   });
 

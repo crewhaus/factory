@@ -30,9 +30,10 @@
  *
  * Catalog layer: F2 (compiler periphery). Brief: 278.
  */
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, yamlFaultWords } from "@crewhaus/errors";
+import { isSecretField, isSecretFlag } from "@crewhaus/infra-utils/unseen";
 import { type Spec, parseSpec } from "@crewhaus/spec";
-import { isCollection, isSeq, parse, parseDocument, stringify } from "yaml";
+import { isCollection, isSeq, parseDocument, parse as parseYaml, stringify } from "yaml";
 import { z } from "zod";
 import { renderMinimal } from "./minimal-diff";
 import { DELTA_090_KEYS } from "./owner-keys";
@@ -55,10 +56,18 @@ export {
   REDACTED_VALUE,
   carriesCredential,
   credentialFormIn,
+  type Stretch,
   isCredentialKey,
   maskCredentialTokens,
+  maskStretches,
 } from "./redact";
-export { maskText } from "./mask-text";
+export { credentialStretches, maskText } from "./mask-text";
+export {
+  type PlacedNode,
+  type PlacedYaml,
+  placedYaml,
+  yamlFault,
+} from "./yaml-places";
 export { DELTA_090_KEYS, type OwnerKey } from "./owner-keys";
 export {
   type ProtectedBarChange,
@@ -172,7 +181,7 @@ export function applySpecPatch(yamlText: string, patch: SpecPatch): ApplySpecPat
   try {
     doc = parseDocument(yamlText);
   } catch (err) {
-    throw new SpecPatchError("input YAML is not parseable", err);
+    throw new SpecPatchError(`input YAML is not parseable: ${yamlFaultWords(err)}`);
   }
   // Verify the patch matches the spec's target. Cheap pre-check so we
   // fail with a useful message before the Zod validation later.
@@ -230,10 +239,7 @@ export function applySpecPatch(yamlText: string, patch: SpecPatch): ApplySpecPat
     }
   }
 
-  const { yaml: newYaml, formatting } = renderMinimal(yamlText, doc, [path]) ?? {
-    yaml: doc.toString(),
-    formatting: "restyled" as const,
-  };
+  const { yaml: newYaml, formatting } = writtenBack(yamlText, doc, [path]);
   let spec: Spec;
   try {
     spec = parseSpec(newYaml);
@@ -241,6 +247,35 @@ export function applySpecPatch(yamlText: string, patch: SpecPatch): ApplySpecPat
     throw new SpecPatchError(`patched YAML failed spec validation: ${(err as Error).message}`, err);
   }
   return { yaml: newYaml, spec, formatting };
+}
+
+/**
+ * The edited document as text: only the ranges `touched` names are changed, or all of it is written
+ * anew where that can't be done. What stops the library from writing it is said in fixed words.
+ */
+function writtenBack(
+  yamlText: string,
+  doc: ReturnType<typeof parseDocument>,
+  touched: Parameters<typeof renderMinimal>[2],
+): Pick<ApplySpecEditsResult, "yaml" | "formatting"> {
+  try {
+    return (
+      renderMinimal(yamlText, doc, touched) ?? { yaml: doc.toString(), formatting: "restyled" }
+    );
+  } catch (err) {
+    throw new SpecPatchError(
+      `the edited YAML can't be written: ${yamlFaultWords(doc.errors[0] ?? err)}`,
+    );
+  }
+}
+
+/** The values of a document. What stops the library from making them is said in fixed words. */
+function valuesOf(doc: ReturnType<typeof parseDocument>): unknown {
+  try {
+    return doc.toJS();
+  } catch (err) {
+    throw new SpecPatchError(`the YAML can't be read: ${yamlFaultWords(err)}`);
+  }
 }
 
 /** The first proper prefix of `path` whose value is a scalar (not a collection), if any. */
@@ -556,15 +591,13 @@ export function applySpecEdits(
   try {
     doc = parseDocument(yamlText);
   } catch (err) {
-    throw new SpecPatchError("input YAML is not parseable", err);
+    throw new SpecPatchError(`input YAML is not parseable: ${yamlFaultWords(err)}`);
   }
   // `parseDocument` collects syntax errors on `doc.errors` instead of
   // throwing — without this check they'd only surface as the CST's opaque
   // "Document with errors cannot be stringified" at toString() time.
   if (doc.errors.length > 0) {
-    throw new SpecPatchError(
-      `input YAML is not parseable: ${doc.errors[0]?.message ?? "unknown error"}`,
-    );
+    throw new SpecPatchError(`input YAML is not parseable: ${yamlFaultWords(doc.errors[0])}`);
   }
 
   if (opts.restrictToOptimizable === true) {
@@ -606,11 +639,11 @@ export function applySpecEdits(
     applied += 1;
   });
 
-  const { yaml: newYaml, formatting } = renderMinimal(
+  const { yaml: newYaml, formatting } = writtenBack(
     yamlText,
     doc,
     edits.map((edit) => edit.path),
-  ) ?? { yaml: doc.toString(), formatting: "restyled" as const };
+  );
   let spec: Spec;
   try {
     spec = parse(newYaml);
@@ -621,13 +654,13 @@ export function applySpecEdits(
     // #514 — the whole batch, leaf by leaf, judged together. Both sides are
     // parsed so schema defaults apply alike, whatever form an edit's value
     // took (a value copied from a parsed spec carries defaults the text omits).
-    const written: unknown = doc.toJS();
+    const written = valuesOf(doc);
     let before: unknown;
     let after: unknown = spec;
     try {
       before = parse(yamlText);
     } catch {
-      before = parseDocument(yamlText).toJS();
+      before = valuesOf(parseDocument(yamlText));
       after = written;
     }
     const blocked = admitBlockPatch(spec.target, before, after, [], { written });
@@ -2113,17 +2146,17 @@ export function diffSpecYaml(beforeYaml: string, afterYaml: string): ReadonlyArr
   let before: unknown;
   let after: unknown;
   try {
-    before = parse(beforeYaml);
+    before = parseYaml(beforeYaml);
   } catch (err) {
-    throw new SpecPatchError("diff: previous YAML is not parseable", err);
+    throw new SpecPatchError(`diff: previous YAML is not parseable: ${yamlFaultWords(err)}`);
   }
   try {
-    after = parse(afterYaml);
+    after = parseYaml(afterYaml);
   } catch (err) {
-    throw new SpecPatchError("diff: new YAML is not parseable", err);
+    throw new SpecPatchError(`diff: new YAML is not parseable: ${yamlFaultWords(err)}`);
   }
   const out: SpecDiffEntry[] = [];
-  walkDiff(before, after, "", out, []);
+  walkDiff(before, after, "", out, false);
   return out;
 }
 
@@ -2142,27 +2175,24 @@ function leafEqual(a: unknown, b: unknown): boolean {
  * CHANGELOG.md` on every compile and echoes through `crewhaus spec log`, so
  * the redaction has to happen HERE in the differ, for every consumer:
  *
- *   - a value under a credential-carrying key — final or parent segment
- *     (`agent.api_key`, `mcp_servers.*.env.TOKEN`, sse `headers.*`) —
+ *   - a value under a credential-carrying key — any segment of its path
+ *     (`agent.api_key`, `mcp_servers.*.env.TOKEN`, sse `headers.*`) — or in
+ *     the element after a credential flag of a list (`args: [--api-key, …]`)
  *     renders as `[redacted]`, never the value;
  *   - every other value has nested credential keys redacted and
  *     credential-shaped tokens masked out of its strings (an `sk-…` pasted
  *     into `instructions` prose) BEFORE `formatDiffValue` truncates.
  *
- * `keyTrail` is the chain of property keys down to the value; array indices
- * are not keys and don't appear in it.
+ * `hidden` says that the path down to the value names it so.
  */
-function renderDiffValue(value: unknown, keyTrail: ReadonlyArray<string>): string {
-  const finalKey = keyTrail[keyTrail.length - 1];
-  const parentKey = keyTrail[keyTrail.length - 2];
-  if (
-    (finalKey !== undefined && isCredentialKey(finalKey)) ||
-    (parentKey !== undefined && isCredentialKey(parentKey))
-  ) {
-    return REDACTED_VALUE;
-  }
-  return formatDiffValue(redactTree(value));
+function renderDiffValue(value: unknown, hidden: boolean): string {
+  return hidden ? REDACTED_VALUE : formatDiffValue(redactTree(value));
 }
+
+/** Whether what stands under `key` is a credential. */
+const namesItsValue = (key: string): boolean => isSecretField(key, isCredentialKey);
+/** Whether the element of a list after `element` is a credential: `element` is a flag that names one. */
+const namesNextElement = (element: unknown): boolean => isSecretFlag(element, isCredentialKey);
 
 /** Deep-copy `value` with credential-keyed leaves replaced by `[redacted]`
  *  and credential-shaped tokens masked inside the remaining strings, so an
@@ -2170,12 +2200,12 @@ function renderDiffValue(value: unknown, keyTrail: ReadonlyArray<string>): strin
  *  smuggle secrets through its compact-JSON rendering. */
 function redactTree(value: unknown, underCredentialKey = false): unknown {
   if (Array.isArray(value)) {
-    return value.map((v) => redactTree(v, underCredentialKey));
+    return value.map((v, i) => redactTree(v, underCredentialKey || namesNextElement(value[i - 1])));
   }
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = redactTree(v, underCredentialKey || isCredentialKey(k));
+      out[k] = redactTree(v, underCredentialKey || namesItsValue(k));
     }
     return out;
   }
@@ -2188,24 +2218,24 @@ function walkDiff(
   b: unknown,
   path: string,
   out: SpecDiffEntry[],
-  keyTrail: ReadonlyArray<string>,
+  hidden: boolean,
 ): void {
   if (isPlainObject(a) && isPlainObject(b)) {
     // Union of keys, a's ordering first — deterministic output.
     const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
     for (const key of keys) {
       const childPath = path === "" ? key : `${path}.${key}`;
-      const childTrail = [...keyTrail, key];
+      const childHidden = hidden || namesItsValue(key);
       if (!(key in a)) {
-        out.push({ kind: "added", path: childPath, after: renderDiffValue(b[key], childTrail) });
+        out.push({ kind: "added", path: childPath, after: renderDiffValue(b[key], childHidden) });
       } else if (!(key in b)) {
         out.push({
           kind: "removed",
           path: childPath,
-          before: renderDiffValue(a[key], childTrail),
+          before: renderDiffValue(a[key], childHidden),
         });
       } else {
-        walkDiff(a[key], b[key], childPath, out, childTrail);
+        walkDiff(a[key], b[key], childPath, out, childHidden);
       }
     }
     return;
@@ -2214,12 +2244,13 @@ function walkDiff(
     const len = Math.max(a.length, b.length);
     for (let i = 0; i < len; i++) {
       const childPath = `${path}[${i}]`;
+      const childHidden = hidden || namesNextElement(a[i - 1]) || namesNextElement(b[i - 1]);
       if (i >= a.length) {
-        out.push({ kind: "added", path: childPath, after: renderDiffValue(b[i], keyTrail) });
+        out.push({ kind: "added", path: childPath, after: renderDiffValue(b[i], childHidden) });
       } else if (i >= b.length) {
-        out.push({ kind: "removed", path: childPath, before: renderDiffValue(a[i], keyTrail) });
+        out.push({ kind: "removed", path: childPath, before: renderDiffValue(a[i], childHidden) });
       } else {
-        walkDiff(a[i], b[i], childPath, out, keyTrail);
+        walkDiff(a[i], b[i], childPath, out, childHidden);
       }
     }
     return;
@@ -2229,8 +2260,8 @@ function walkDiff(
     out.push({
       kind: "changed",
       path: path === "" ? "(root)" : path,
-      before: renderDiffValue(a, keyTrail),
-      after: renderDiffValue(b, keyTrail),
+      before: renderDiffValue(a, hidden),
+      after: renderDiffValue(b, hidden),
     });
   }
 }

@@ -23,6 +23,7 @@ import type { AcquireFileLockOptions } from "@crewhaus/infra-utils";
 import {
   type SafeFsFailure,
   appendContained,
+  appendRefusal,
   ensureDirContained,
   resolveContained,
   writeFileSafe,
@@ -104,6 +105,18 @@ export function append(ledger: Ledger, record: LedgerRecord): AppendAnswer {
     hardLinks: "refuse",
   });
   return written.ok ? { ok: true, seg: target.seg } : written;
+}
+
+/**
+ * Why the ledger can take no line now, or `undefined` when it can. No record is written, and no file
+ * is made for one.
+ *
+ * First consumer: control-service, before the cancel of a parked run withdraws what it waits on.
+ */
+export function ledgerAppendRefusal(ledger: Ledger): SafeFsFailure | undefined {
+  const target = appendTarget(ledger);
+  if (!target.ok) return target;
+  return appendRefusal(ledger.root, target.rel, { hardLinks: "refuse" });
 }
 
 /** The record's last byte is `\n`; `undefined` when the file cannot say (the append will). */
@@ -243,16 +256,24 @@ export type PublishAnswer = { readonly ok: true; readonly content: ClaimContent 
 
 /**
  * Publish a claim file whole, or answer `code: "exists"` when another writer got there
- * first. The exclusive publish is the decision.
+ * first. The exclusive publish is the decision. With `recordsLater`, for a caller whose
+ * record can follow the claim at any time, it is published also while the records' place
+ * can't be used: it then names the first segment, so a repair looks through all of them.
  *
  * First consumer: session-store's `decide`, which appends to two files under its own lock.
  */
-export function publishClaim(ledger: Ledger, claim: string, record: LedgerRecord): PublishAnswer {
+export function publishClaim(
+  ledger: Ledger,
+  claim: string,
+  record: LedgerRecord,
+  options: { readonly recordsLater?: boolean } = {},
+): PublishAnswer {
   const rel = claimRel(ledger, claim);
   if (typeof rel !== "string") return rel;
   const target = appendTarget(ledger);
-  if (!target.ok) return target;
-  const content: ClaimContent = { v: 1, claim, at: stamp(), seg: target.seg, record };
+  if (!target.ok && options.recordsLater !== true) return target;
+  const seg = target.ok ? target.seg : "file" in ledger.records ? 0 : 1;
+  const content: ClaimContent = { v: 1, claim, at: stamp(), seg, record };
   const text = `${JSON.stringify(content)}\n`;
   if (Buffer.byteLength(text) > MAX_CLAIM_BYTES) {
     return refusal("too-large", rel, `claim ${JSON.stringify(claim)} is too large to publish`);
@@ -491,6 +512,29 @@ export function listClaims(
     : { ok: true, names, truncated: false };
 }
 
+/** Remove the claim file at `rel`, contained: a link planted at its name goes, never what it names. */
+function removeClaimAt(ledger: Ledger, rel: string): ExpireAnswer {
+  const resolved = resolveContained(ledger.root, rel, { followLeaf: false });
+  if (!resolved.ok) return resolved;
+  try {
+    unlinkSync(resolved.real);
+  } catch (err) {
+    return ioFailure(rel, err, "remove");
+  }
+  return { ok: true, removed: true };
+}
+
+/**
+ * Take back a claim the caller itself has just published, for a caller that holds the ledger's
+ * lock and has written nothing by it.
+ *
+ * First consumer: session-store's `consume`, when the grant was ended while it was being spent.
+ */
+export function withdrawClaimLocked(ledger: Ledger, claim: string): ExpireAnswer {
+  const rel = claimRel(ledger, claim);
+  return typeof rel === "string" ? removeClaimAt(ledger, rel) : rel;
+}
+
 export type ExpireAnswer = { readonly ok: true; readonly removed: boolean } | SafeFsFailure;
 
 /**
@@ -521,14 +565,7 @@ export async function expireClaim(
     if (!read.ok) return read.code === "not-found" ? { ok: true, removed: false } : read;
     const at = Date.parse(read.content.at);
     if (!Number.isFinite(at) || at >= notBefore) return { ok: true, removed: false };
-    const resolved = resolveContained(ledger.root, rel, { followLeaf: false });
-    if (!resolved.ok) return resolved;
-    try {
-      unlinkSync(resolved.real);
-    } catch (err) {
-      return ioFailure(rel, err, "remove");
-    }
-    return { ok: true, removed: true };
+    return removeClaimAt(ledger, rel);
   });
 }
 
@@ -560,14 +597,7 @@ export async function expireClaimHeldBy(
     const read = readClaim(ledger, claim);
     if (!read.ok) return read.code === "not-found" ? { ok: true, removed: false } : read;
     if (read.content.record["id"] !== receiptId) return { ok: true, removed: false };
-    const resolved = resolveContained(ledger.root, rel, { followLeaf: false });
-    if (!resolved.ok) return resolved;
-    try {
-      unlinkSync(resolved.real);
-    } catch (err) {
-      return ioFailure(rel, err, "remove");
-    }
-    return { ok: true, removed: true };
+    return removeClaimAt(ledger, rel);
   });
 }
 

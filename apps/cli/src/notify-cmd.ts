@@ -392,6 +392,8 @@ function statusOut(
   const mine = mineOf(record);
   const sinks = person === undefined ? [] : service.sinkRows(person);
   const day = person === undefined ? undefined : lastDay(service, person, now);
+  /** Home holds a webhook URL it does not use; the webhook's row below says why. */
+  const unused = home.webhookProblem !== undefined;
   if (json) {
     return {
       lines: [
@@ -402,7 +404,7 @@ function statusOut(
               rules: home.rules,
               quietHours: home.quietHours,
               mutedGroups: home.mutedGroups,
-              webhookSet: home.webhookUrl !== null,
+              webhookSet: home.webhookUrl !== null || unused,
             },
             you:
               person === undefined
@@ -438,7 +440,7 @@ function statusOut(
   lines.push(
     `  Quiet hours: ${q.enabled ? `${String(q.startHour).padStart(2, "0")}:00-${String(q.endHour).padStart(2, "0")}:00` : "off"}`,
     `  Muted groups: ${home.mutedGroups.length > 0 ? home.mutedGroups.join(", ") : "none"}`,
-    `  Webhook: ${home.webhookUrl !== null ? "set" : "not set"}`,
+    `  Webhook: ${unused ? "set, but not used" : home.webhookUrl !== null ? "set" : "not set"}`,
     "",
   );
   if (person === undefined) {

@@ -104,6 +104,22 @@ describe("buildSecurityDigest — audit rollup", () => {
     expect(d.audit.absentDeclaredKinds).toEqual([...DECLARED_AUDIT_KINDS]);
   });
 
+  test("a justification whose text is sealed counts like any other", async () => {
+    const sealed = { sealed: { alg: "A256GCM", kid: "k", iv: "i", ct: "c" } };
+    await seedAudit(
+      [{}, { justification: sealed, reason: sealed }, { justification: { sealed: null } }].map(
+        (over) => ({
+          kind: "permission_justification_evaluated" as const,
+          payload: justificationPayload(over),
+          atMs: NOW - MS_PER_DAY,
+        }),
+      ),
+    );
+    const d = buildSecurityDigest({ rootDir: root, window: window(7), now: () => NOW });
+    expect([d.justification.evaluated, d.justification.denied]).toEqual([3, 3]);
+    expect(d.justification.topDeniedTools[0]?.toolName).toBe("send_message");
+  });
+
   test("ranks denied tools with judge identity, confidence, and deny rate", async () => {
     await seedAudit([
       {

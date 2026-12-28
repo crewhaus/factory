@@ -21,12 +21,14 @@
  *    whose `decision` differs from the claim's is ignored wherever it sits, so a
  *    flipped line an 0.8.x compaction kept cannot shut out the lines that agree
  *    with the claim (the spend of a grant among them). Read the claims first
- *    ({@link foldWithClaims}), then fold.
+ *    ({@link foldWithClaims}), then fold;
+ *  - a supersede claim ends its request and asks another in its place, and both are so
+ *    from the claim on, whether or not their lines reached the file.
  *
  * A claim that cannot be read is reported as a fault and the file's record is left
  * as it is: a read never repairs. Repairs happen under the lock, in `decide.ts`.
  */
-import { closeSync, readdirSync } from "node:fs";
+import { closeSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   APPROVAL_ID_RE,
@@ -44,6 +46,7 @@ import { openForReadFd, resolveContained } from "@crewhaus/tool-safety/fs";
 import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import { fencePath } from "../fence";
 import type { ApprovalDecision, PendingApproval } from "../index";
+import { freshRequest } from "./fresh";
 import { APPROVALS_CLAIMS_DIR, DEFAULT_APPROVALS_FILENAME, approvalsLedger } from "./log";
 
 /**
@@ -233,9 +236,17 @@ export type SupersedeClaim = {
   readonly reason: SupersedeReason;
   /** When the fresh request was parked, so a repair parks it with the same time. */
   readonly parkedAt: string;
-  /** The member who superseded it, when a surface named one: a `prn_`, never text. */
+  /** Who superseded it, as a stored actor (a `prn_` id or a keyed digest), never text. */
   readonly byPrincipal?: string;
+  /** The surface its log line names, so a line added later names the same one. */
+  readonly via?: string;
 };
+
+/**
+ * What a fallback claim records: a deferral and when it ends, or that the harness is paused for the
+ * request.
+ */
+export type FallbackClaim = { readonly outcome: "defer" | "pause-lane"; readonly until?: string };
 
 /** What a consume claim records: when the grant was spent, and by which run. */
 export type ConsumeClaim = {
@@ -323,13 +334,30 @@ export function parseSupersedeClaim(
     return "its supersededBy is not an approval id";
   }
   if (typeof parkedAt !== "string") return "its parkedAt is not a string";
-  const { byPrincipal } = record;
+  const { byPrincipal, via } = record;
   return {
     supersededBy,
     reason: reason as SupersedeReason,
     parkedAt,
-    ...(isId("prn", byPrincipal) ? { byPrincipal: byPrincipal as string } : {}),
+    ...(isStoredPrincipal(byPrincipal) ? { byPrincipal: byPrincipal as string } : {}),
+    ...(typeof via === "string" && SURFACE_RE.test(via) ? { via } : {}),
   };
+}
+
+/** What a surface's name may hold. */
+const SURFACE_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/** A fallback claim's record, or why it is not one: a deferral ends at a time. */
+export function parseFallbackClaim(
+  record: Readonly<Record<string, unknown>>,
+): FallbackClaim | string {
+  const { outcome, until } = record;
+  if (outcome === "pause-lane") return { outcome };
+  if (outcome !== "defer") return "its outcome is not a fallback";
+  const ms = typeof until === "string" ? Date.parse(until) : Number.NaN;
+  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== until)
+    return "its until is not a time";
+  return { outcome, until };
 }
 
 /**
@@ -453,7 +481,8 @@ function claimIds(root: string, kind: string): ReadonlySet<string> | undefined {
 
 /**
  * The decision, supersede and consume claims for `ids`, read with control-records'
- * `readClaim` on the session root's ledger. Synchronous; creates nothing. Each
+ * `readClaim` on the session root's ledger. A fallback claim adds nothing to a record, and
+ * one that can't be read is a fault like any other. Synchronous; creates nothing. Each
  * claims directory is listed once, and a claim is read only for an id in `ids`.
  */
 export function readClaims(rootDir: string, ids: Iterable<string>): ClaimsRead {
@@ -461,6 +490,7 @@ export function readClaims(rootDir: string, ids: Iterable<string>): ClaimsRead {
   const decisionIds = claimIds(ledger.root, "decision");
   const supersedeIds = claimIds(ledger.root, "supersede");
   const consumeIds = claimIds(ledger.root, "consume");
+  const fallbackIds = claimIds(ledger.root, "fallback");
   const decisions = new Map<string, ReadDecisionClaim>();
   const supersedes = new Map<string, ReadSupersedeClaim>();
   const consumes = new Map<string, ReadConsumeClaim>();
@@ -492,6 +522,7 @@ export function readClaims(rootDir: string, ids: Iterable<string>): ClaimsRead {
     if (supersede !== undefined) supersedes.set(id, supersede);
     const consume = read("consume", id, consumeIds, parseConsumeClaim);
     if (consume !== undefined) consumes.set(id, consume);
+    read("fallback", id, fallbackIds, parseFallbackClaim);
   }
   return { decisions, supersedes, consumes, faults };
 }
@@ -513,6 +544,39 @@ export function applyClaims(
   });
 }
 
+/**
+ * The requests that supersede claims ask in the place of `records` and whose own line is not in
+ * the file yet (`parked` names what is), each with its own claims applied. Answers them with the
+ * claims read for them.
+ */
+export function askedByClaims(
+  rootDir: string,
+  parked: Set<string>,
+  records: readonly PendingApproval[],
+  claims: ClaimsRead,
+): { readonly records: readonly PendingApproval[]; readonly claims: readonly ClaimsRead[] } {
+  const all: PendingApproval[] = [];
+  const read: ClaimsRead[] = [];
+  let from = records;
+  let by = claims;
+  for (;;) {
+    const asked = from.flatMap((record) => {
+      const claim = by.supersedes.get(record.id)?.claim;
+      if (claim === undefined || wasWithdrawn(record) || parked.has(claim.supersededBy)) return [];
+      parked.add(claim.supersededBy);
+      return [freshRequest(record, claim.supersededBy, claim.parkedAt) as PendingApproval];
+    });
+    if (asked.length === 0) return { records: all, claims: read };
+    by = readClaims(
+      rootDir,
+      asked.map((record) => record.id),
+    );
+    from = applyClaims(asked, by);
+    all.push(...from);
+    read.push(by);
+  }
+}
+
 /** Each id's claimed choice, for {@link foldApprovalRecords}' `claimed`. */
 export function claimedChoices(claims: ClaimsRead): Map<string, ApprovalDecision> {
   const claimed = new Map<string, ApprovalDecision>();
@@ -520,7 +584,7 @@ export function claimedChoices(claims: ClaimsRead): Map<string, ApprovalDecision
   return claimed;
 }
 
-const NO_CLAIMS: ClaimsRead = {
+export const NO_CLAIMS: ClaimsRead = {
   decisions: new Map(),
   supersedes: new Map(),
   consumes: new Map(),
@@ -537,9 +601,9 @@ export type ClaimFold = ApprovalFold & {
  * Fold rendezvous lines the way every reader and writer does: read the session
  * root's claims for the ids the lines name, fold first-decision-wins with each
  * claim's choice deciding (so a line that disagrees with a claim is ignored), then
- * apply the claims. `select` limits the ids whose claims are read and whose records
- * come back. Synchronous and read-only: it creates nothing, and a claim it cannot
- * read is a fault, never a repair.
+ * apply the claims, the requests they ask in the place of others included. `select` limits
+ * the ids whose claims are read and whose records come back. Synchronous and read-only: it
+ * creates nothing, and a claim it cannot read is a fault, never a repair.
  */
 export function foldWithClaims(
   rootDir: string,
@@ -547,19 +611,33 @@ export function foldWithClaims(
   opts: { readonly select?: (line: PendingApproval) => boolean } = {},
 ): ClaimFold {
   const ids = new Set<string>();
+  const parked = new Set<string>();
   for (const value of objects) {
-    if (isPendingApprovalShape(value) && (opts.select?.(value) ?? true)) ids.add(value.id);
+    if (!isPendingApprovalShape(value)) continue;
+    parked.add(value.id);
+    if (opts.select?.(value) ?? true) ids.add(value.id);
   }
   const claims = ids.size === 0 ? NO_CLAIMS : readClaims(rootDir, ids);
   const folded = foldApprovalRecords(objects, { claimed: claimedChoices(claims) });
-  const records =
+  const lined =
     opts.select === undefined ? folded.records : folded.records.filter((r) => ids.has(r.id));
+  const records = applyClaims(lined, claims);
+  const asked = askedByClaims(rootDir, parked, records, claims);
+  const read = [claims, ...asked.claims];
   return {
-    records: applyClaims(records, claims),
+    records: [...records, ...asked.records],
     ignored: folded.ignored,
     ignoredById: folded.ignoredById,
-    faults: claims.faults,
-    claims,
+    faults: read.flatMap((each) => each.faults),
+    claims:
+      asked.claims.length === 0
+        ? claims
+        : {
+            decisions: new Map(read.flatMap((each) => [...each.decisions])),
+            supersedes: new Map(read.flatMap((each) => [...each.supersedes])),
+            consumes: new Map(read.flatMap((each) => [...each.consumes])),
+            faults: read.flatMap((each) => each.faults),
+          },
   };
 }
 
@@ -582,6 +660,19 @@ export type ApprovalsFileRead =
       readonly code: string;
     };
 
+/** The file's folder is there, or may be, and can't be opened: what is in it is not known. */
+function closedFolder(abs: string): ApprovalsFileRead | undefined {
+  try {
+    realpathSync(dirname(abs));
+    return undefined;
+  } catch (err) {
+    const code = String((err as { code?: unknown }).code);
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    const reason = `the folder ${dirname(abs)} can't be opened: ${code}`;
+    return { state: "unreadable", path: abs, reason, code: "permission-denied" };
+  }
+}
+
 /**
  * `approvals.jsonl` read whole and parsed line by line, never through a link at the
  * name. A line that does not parse is skipped (a torn final line is a write still
@@ -601,7 +692,7 @@ export function readApprovalsFile(rootDir: string): ApprovalsFileRead {
     followLeafSymlink: false,
   });
   if (!opened.ok) {
-    if (opened.code === "not-found") return { state: "absent" };
+    if (opened.code === "not-found") return closedFolder(abs) ?? { state: "absent" };
     if (opened.code === "too-large") return tooLarge;
     return { state: "unreadable", path: abs, reason: opened.reason, code: opened.code };
   }

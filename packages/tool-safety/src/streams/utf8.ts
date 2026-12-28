@@ -7,9 +7,12 @@
  * starts at the first byte that can begin a character.
  */
 
-/** Decode a head; an incomplete final character is dropped unless `complete`. */
-export function decodeHead(bytes: Uint8Array, complete: boolean): string {
-  const decoder = new TextDecoder();
+/**
+ * Decode a head; an incomplete final character is dropped unless `complete`. A byte order
+ * mark at the start is dropped too, unless `keepMark` asks for the text as it was written.
+ */
+export function decodeHead(bytes: Uint8Array, complete: boolean, keepMark = false): string {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: keepMark });
   return complete ? decoder.decode(bytes) : decoder.decode(bytes, { stream: true });
 }
 

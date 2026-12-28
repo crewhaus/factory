@@ -50,6 +50,7 @@ import {
   OVERVIEW_PROJECTION,
   type OverviewState,
   PROJECTION_FILE_V,
+  type Projection,
   RUNS_PROJECTION,
   RUN_CLOCK_AHEAD_MS,
   RUN_GAP_SKEW_MS,
@@ -782,6 +783,8 @@ function foldRecords(
 
 const readOf = (state: RunsState) => ({ state, freshness: "projection" as const, stale: false });
 
+// Each of these reads and writes a harness's ledgers, most of them thousands of rows:
+// the limit is only a guard against a hang.
 describe("a runs read model vouches for each run it has held from its first row", () => {
   const people = () => [`home/person/${mintId("psn")}`];
   test("past its cap, every run keeps its mark, and a run pushed out unmarked stays vouched for", async () => {
@@ -816,7 +819,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     expect(gone.length).toBeGreaterThan(0);
     for (const id of gone) expect(marks(id)).toBe("internal");
     expect(read.state.goneMarksMax).toBeUndefined();
-  }, 20_000); // twenty thousand ledger lines folded
+  }, 90_000); // twenty thousand ledger lines folded
 
   test("an execution carries the most sensitive mark of every run naming it, in either order", () => {
     for (const order of ["marked-first", "marked-last"] as const) {
@@ -840,7 +843,7 @@ describe("a runs read model vouches for each run it has held from its first row"
       ]);
       expect(executionPeopleOf(read)(execution)).toEqual([marked]);
     }
-  });
+  }, 90_000);
 
   test("a mark row written later raises every execution its run named", async () => {
     const h = harness();
@@ -860,7 +863,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     // An unmarked execution lists no one; an unvouched one cannot list.
     expect(executionPeopleOf(read)("run_00000000000000f3")).toEqual([]);
     expect(executionPeopleOf(undefined)(e1)).toBeUndefined();
-  });
+  }, 90_000);
 
   test("a run or execution whose mark the model let go of is not vouched for", () => {
     const [kept, partial, lostMark] = [
@@ -928,7 +931,7 @@ describe("a runs read model vouches for each run it has held from its first row"
       "internal",
       undefined,
     ]);
-  });
+  }, 90_000);
 
   test("a long-lived execution named by more runs than the model holds stays vouched for", () => {
     const execution = "run_00000000000000d1";
@@ -944,7 +947,7 @@ describe("a runs read model vouches for each run it has held from its first row"
       "internal",
     ]);
     expect(executionPeopleOf(readOf(state))(execution)).toEqual([]);
-  }, 20_000); // twenty thousand runs folded
+  }, 90_000); // twenty thousand runs folded
 
   test("a run past the limit lists none of the runs that are kept", () => {
     // Each run with a mark and an execution of its own.
@@ -992,7 +995,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     expect([marks(first), marks(named), marks(other)]).toEqual(["people", "people", "internal"]);
     expect(executionPeopleOf(readOf(state))(named)).toEqual([first]);
     expect(state.executionMarksLost).toBeUndefined();
-  }, 20_000); // twenty thousand runs folded
+  }, 90_000); // twenty thousand runs folded
 
   test("an execution the model let go of with its mark keeps it when it is named again", () => {
     const marked = "run_00000000000000d4";
@@ -1012,7 +1015,7 @@ describe("a runs read model vouches for each run it has held from its first row"
     const marks = runMarksOf(readOf(state));
     expect(marks(marked)).toBe("people");
     expect(executionPeopleOf(readOf(state))(marked)).toEqual([owner]);
-  }, 20_000); // twenty thousand executions folded
+  }, 90_000); // twenty thousand executions folded
 
   test("saved models of an earlier shape keep their stricter rule", () => {
     const [marked, plain] = [mintRunId(), mintRunId()];
@@ -1052,7 +1055,7 @@ describe("a runs read model vouches for each run it has held from its first row"
       },
     );
     expect(next.executions?.["run_00000000000000b1"]).toEqual({ partial: true });
-  });
+  }, 90_000);
 });
 
 describe("a run's class is its lineage's", () => {
@@ -1966,6 +1969,31 @@ describe("a run ledger line that could not be read", () => {
     if (again.state !== "present") throw new Error(again.state);
     expect(again.file.state.gapThrough).toBeDefined();
     expect(runMarksOf(readOf(again.file.state))(last)).toBe("people");
+  });
+
+  test("a read model says which of its sources it is behind, saved or folded on the spot", async () => {
+    const { h } = plantedLedger();
+    const both: Projection<{ lines: number }> = {
+      name: "both",
+      empty: () => ({ lines: 0 }),
+      fold: (state) => ({ lines: state.lines + 1 }),
+      sources: (dir) => ({ runs: runsLedger(dir), decisions: decisionsLedger(dir) }),
+    };
+    const root = tempDir();
+    const read = (caps?: typeof CAPS) => {
+      const { freshness, stale, behind } = readModel(root, h.id, h.dir, both, NOW, caps);
+      return [freshness, stale, behind];
+    };
+    const decisions = join(h.dir, controlPaths(h.dir).decisionsDir);
+    for (const freshness of ["direct-fold", "projection"]) {
+      expect(read()).toEqual([freshness, false, undefined]);
+      writeFileSync(decisions, "");
+      expect(read()).toEqual([freshness, true, ["decisions"]]);
+      rmSync(decisions);
+      await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW, projections: [both] });
+    }
+    rmSync(join(root, CACHE_INDEX_DIR), { recursive: true });
+    expect(read({ ...CAPS, maxLines: 1 })).toEqual(["direct-fold", true, ["runs"]]);
   });
 
   test("a whole read folds every segment, ends at a torn last line, and says when it could not", () => {

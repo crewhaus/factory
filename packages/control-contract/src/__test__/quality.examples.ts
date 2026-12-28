@@ -18,6 +18,11 @@ const CHANGE = {
 };
 const LINE = { runId: RUN, ts: AT, dataset: "support", passed: 42, failed: 2, total: 45 };
 const PROOF = { state: "not-declared", note: "Proof checks are off for this harness." };
+const PROOF_UNKNOWN = {
+  state: "unknown",
+  note: "It can't be told yet whether proof checks run. This harness has no build yet.",
+  verb: "crewhaus compile",
+};
 const HELD_OUT_USE = {
   version: "v1",
   at: AT,
@@ -79,10 +84,29 @@ export const EXAMPLES = {
     ...READ,
     criteria: [
       { id: "dates-local", source: "criteria", title: "Dates", mode: "enforce", protected: true },
+      {
+        id: "answers-kind",
+        source: "criteria",
+        title: "Answers are kind",
+        mode: "observe",
+        protected: false,
+        observed: { run: RUN, graded: 3, wouldFail: 2, note: "" },
+      },
     ],
     revision: REV,
   },
-  qualityCriterion: { ...READ, criterion: null, revision: null },
+  qualityCriterion: {
+    ...READ,
+    criterion: {
+      id: "answers-kind",
+      source: "criteria",
+      title: "Answers are kind",
+      mode: "observe",
+      protected: false,
+      observed: { run: null, note: "No run has measured it with the current checks yet." },
+    },
+    revision: REV,
+  },
   qualityCriteriaPreview: { ...READ, deterministic: true, changes: [{ criterion: "dates-local" }] },
   qualityEvalRuns: { ...READ, runs: [LINE], truncated: false },
   qualityEvalRun: { ...READ, run: LINE },
@@ -108,5 +132,5 @@ export const EXAMPLES = {
   qualityChanges: { ...READ, changes: [CHANGE] },
   qualityChange: { ...READ, change: CHANGE },
   qualityAgreement: { ...READ, grader: "judge", report: AGREEMENT },
-  qualityProof: { ...READ, run: RUN, session: null, claims: [], proof: PROOF },
+  qualityProof: { ...READ, run: RUN, session: null, claims: [], proof: PROOF_UNKNOWN },
 };

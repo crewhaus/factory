@@ -49,6 +49,7 @@
  * entry file runs an argv switch on import): the run loop, filesystem and
  * process exit live in `apps/cli/src/index.ts`.
  */
+import { yamlFaultWords } from "@crewhaus/errors";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -187,7 +188,7 @@ export function parseSuiteManifest(yamlText: string): SuiteManifest {
   try {
     raw = parseYaml(yamlText);
   } catch (err) {
-    throw new EvalSuiteError(`suite manifest is not valid YAML: ${(err as Error).message}`);
+    throw new EvalSuiteError(`suite manifest is not valid YAML: ${yamlFaultWords(err)}`);
   }
   const parsed = SuiteManifestSchema.safeParse(raw);
   if (!parsed.success) {

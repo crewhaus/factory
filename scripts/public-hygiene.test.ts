@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 
 const ROOT = dirname(import.meta.dir);
 
@@ -70,15 +71,18 @@ type TextFile = { readonly path: string; readonly text: string };
 
 /** Tracked files under `root` that are regular, present and not binary. */
 function trackedTexts(root: string): { files: TextFile[]; skipped: number } {
-  const listed = Bun.spawnSync(["git", "ls-files", "-z"], {
+  const listed = runToEnd({
+    cmd: ["git", "ls-files", "-z"],
     cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
   });
-  if (listed.exitCode !== 0) throw new Error(`git ls-files failed: ${listed.stderr.toString()}`);
+  if (listed.exitCode !== 0 || listed.truncated) {
+    throw new Error(`git ls-files failed: ${listed.spawnError ?? listed.stderr}`);
+  }
   const files: TextFile[] = [];
   let skipped = 0;
-  for (const path of listed.stdout.toString().split("\0")) {
+  for (const path of listed.stdout.split("\0")) {
     if (path === "") continue;
     const abs = join(root, path);
     let regular = false;

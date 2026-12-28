@@ -33,6 +33,7 @@ describe("purity", () => {
       "index.ts",
       "lines.ts",
       "load.ts",
+      "mask-tree.ts",
       "model.ts",
       "projection.ts",
       "records.ts",

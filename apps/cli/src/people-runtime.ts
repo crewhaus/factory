@@ -9,11 +9,11 @@
  * naming the receipt, or, once the profile's row is gone, a row naming its person: a
  * resumed run finishes the first run's mark, under the first run's receipt.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lower } from "@crewhaus/compiler";
 import { isId, parseRef } from "@crewhaus/control-contract";
-import { readTouchedSessions } from "@crewhaus/control-records";
+import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
 import { type AreaRuntime, NEEDS_DECISION, outcomeOf } from "@crewhaus/control-service";
 import type { Redactor } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
@@ -29,6 +29,8 @@ import {
 } from "@crewhaus/people-service/erasure";
 import type { Vault } from "@crewhaus/people/vault";
 import {
+  RequestsNotEndedError,
+  closedSessionRoot,
   openApprovalsIn,
   resolveHarnessSessionRoot,
   supersedeErasedApprovals,
@@ -132,13 +134,13 @@ export function erasurePortsFor(
         );
       }
     },
-    async supersede(hrn, decision) {
+    async supersede(hrn, decisions) {
       const dir = dirOf(hrn);
       const root = harnessSessionRoot(dir);
       if (root === undefined) {
         throw new Error(`the conversations of ${hrn} are kept outside its folder`);
       }
-      await supersedeErasedApprovals(root, [decision], () => new Date(opts.now()));
+      await supersedeErasedApprovals(root, decisions, () => new Date(opts.now()));
     },
     mayManage: (dir) => ownerCheck(dir, undefined, opts.env).ok,
   };
@@ -146,28 +148,53 @@ export function erasurePortsFor(
 
 /**
  * Withdraw the open requests in the conversations one grant touched on one harness,
- * superseded `people-grant-revoked`. A harness not registered here, or whose
- * conversations are kept outside its folder, has none this head can reach.
+ * superseded `people-grant-revoked`. Requests that can't be looked at are never taken for none: it
+ * throws when the harness is not registered here (its folder may still be there, and the harness at
+ * work), when its folder is not there, can't be opened or keeps its conversations elsewhere, and,
+ * once those it finds are withdrawn, when a part of what names the conversations could not be read.
  */
 export function grantRevocationFor(
   opts: PeopleRuntimeOptions,
 ): (hrn: string, pgr: string) => Promise<number> {
   return async (hrn, pgr) => {
     const dir = harnessesOf(opts).find((h) => h.hrn === hrn)?.dir;
-    if (dir === undefined) return 0;
+    if (dir === undefined) {
+      throw new Error(
+        `the harness ${hrn} is not registered here, so its requests could not be looked at; register its folder again (crewhaus harness add <dir>)`,
+      );
+    }
+    if (!existsSync(dir)) {
+      throw new Error(
+        `the folder of the harness ${hrn} is not there, so its requests could not be looked at`,
+      );
+    }
     const root = harnessSessionRoot(dir);
-    if (root === undefined) return 0;
+    if (root === undefined) {
+      const closed = closedSessionRoot(dir, readHarnessEnvFiles(dir).vars);
+      const why = closed ?? `the conversations of ${hrn} are kept outside its folder`;
+      throw new Error(`${why}, so its requests could not be looked at`);
+    }
     const touched = readTouchedSessions(dir, { grants: [pgr], sessionRoot: root });
-    if (touched.sessions.length === 0) return 0;
-    const open = openApprovalsIn(root, touched.sessions, opts.now());
-    if (open.length === 0) return 0;
-    const done = await supersedeErasedApprovals(
-      root,
-      open,
-      () => new Date(opts.now()),
-      "people-grant-revoked",
-    );
-    return done.superseded.length;
+    const open =
+      touched.sessions.length > 0 ? openApprovalsIn(root, touched.sessions, opts.now()) : [];
+    const { superseded, owed } =
+      open.length > 0
+        ? await supersedeErasedApprovals(
+            root,
+            open,
+            () => new Date(opts.now()),
+            "people-grant-revoked",
+          )
+        : { superseded: [], owed: undefined };
+    if (touchedUndetermined(touched)) {
+      throw new RequestsNotEndedError(
+        `a part of what names the conversations of ${hrn} could not be read, so not every request could be looked at`,
+        [],
+        superseded,
+        owed,
+      );
+    }
+    return superseded.length;
   };
 }
 

@@ -11,6 +11,7 @@
  * limit, approval count, last approval time, patch and the patch's digest. No tool input,
  * no reason and no name is kept.
  */
+import { realpathSync } from "node:fs";
 import {
   type IndexRead,
   projectionRel,
@@ -77,6 +78,15 @@ function settingsAllows(dir: string): PermissionRule[] {
   }
 }
 
+/** The directory as the permission gate names it, its links followed. */
+function realDirectory(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
 /** The conflicts between the harness's settings and its ACTIVE agreement. Reads only. */
 function conflictsOf(dir: string): AuthorityConflictFact[] {
   const read = readDeployments(dir);
@@ -88,7 +98,8 @@ function conflictsOf(dir: string): AuthorityConflictFact[] {
     class: generatedRuleClass(pattern, active.policy),
     allows: "Asks first",
   }));
-  return conflictsWith(settingsAllows(dir), asks, dir).map(({ setting, agreement }) => ({
+  const found = conflictsWith(settingsAllows(dir), asks, realDirectory(dir));
+  return found.map(({ setting, agreement }) => ({
     setting: setting.pattern,
     agreement: agreement.pattern,
     class: agreement.class,

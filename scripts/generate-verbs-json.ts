@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadFamilies } from "../apps/cli/src/__test__/families";
 import { composeInventory, inventoryDocument } from "../apps/cli/src/verbs";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REL = join("apps", "cli", "verbs.json");
@@ -27,16 +28,18 @@ const BIOME = join(REPO_ROOT, "node_modules", ".bin", "biome");
 
 /** `text` as the pinned biome formats a file at `apps/cli/verbs.json`. */
 function biomeFormat(text: string): string {
-  const result = Bun.spawnSync([BIOME, "format", `--stdin-file-path=${REL}`], {
+  const result = runToEnd({
+    cmd: [BIOME, "format", `--stdin-file-path=${REL}`],
     cwd: REPO_ROOT,
-    stdin: new TextEncoder().encode(text),
-    stdout: "pipe",
-    stderr: "pipe",
+    stdin: text,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
   });
   if (result.exitCode !== 0) {
-    throw new Error(`biome format failed: ${result.stderr.toString()}`);
+    throw new Error(`biome format failed: ${result.spawnError ?? result.stderr}`);
   }
-  return result.stdout.toString();
+  if (result.truncated) throw new Error("biome format failed: its answer is too long");
+  return result.stdout;
 }
 
 const document = inventoryDocument(composeInventory(await loadFamilies()));

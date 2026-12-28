@@ -29,6 +29,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import {
   MAX_OUTPUT_CHARS,
   credentialExcludes,
@@ -77,17 +78,17 @@ type Ran = { code: number; stdout: string; stderr: string };
 
 /** Drive the real binary directly, for building fixtures and for cross-checks. */
 function git(args: string[], cwd: string, env: Record<string, string> = {}): Ran {
-  const proc = Bun.spawnSync(["git", ...args], {
+  const ran = runToEnd({
+    cmd: ["git", ...args],
     cwd,
     env: { ...process.env, ...env },
-    stdout: "pipe",
-    stderr: "pipe",
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 16 * 1024 * 1024,
   });
-  return {
-    code: proc.exitCode,
-    stdout: proc.stdout.toString(),
-    stderr: proc.stderr.toString(),
-  };
+  if (ran.exitCode === null || ran.truncated) {
+    throw new Error(`git ${args.join(" ")}: ${ran.spawnError ?? ran.signal ?? "too long"}`);
+  }
+  return { code: ran.exitCode, stdout: ran.stdout, stderr: ran.stderr };
 }
 
 /**

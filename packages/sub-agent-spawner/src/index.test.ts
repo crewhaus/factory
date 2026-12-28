@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
-import type {
-  ParentRunHandle,
-  SpawnSubAgentOptions,
-  SubAgentDefinition,
+import {
+  type ParentRunHandle,
+  type RuntimeBridge,
+  type SpawnSubAgentOptions,
+  type SubAgentDefinition,
+  projectParentHandle,
 } from "@crewhaus/agent-context-isolation";
 import { isRunFailedError } from "@crewhaus/errors";
 import { type EventLog, openEventLog } from "@crewhaus/event-log";
@@ -1707,6 +1709,162 @@ describe("spawnSubAgent — the parent's justification judge and audit log (0.7.
       expect(s.logged.map((r) => (r.payload as { judgeModel: string }).judgeModel)).toEqual([
         "spec-judge",
       ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("spawnSubAgent — a conversation that used profile notes", () => {
+  const NOTE = "Prefers replies before nine in the morning.";
+  const REFUSED =
+    "This conversation uses private profile notes that may not leave through this tool, so it can't be used now.";
+  const useOf = (id: string, name: string, input: unknown): Anthropic.ContentBlock =>
+    ({ type: "tool_use", id, name, input }) as Anthropic.ToolUseBlock;
+  const say = (text: string): Anthropic.ContentBlock =>
+    ({ type: "text", text, citations: null }) as Anthropic.TextBlock;
+  const task = (id: string, to: string) =>
+    useOf(id, "Task", { description: "d", prompt: "look it up", subagent_type: to });
+
+  test("holds its sub-agent's tools, and its sub-agent's sub-agent's, to its own rule, and hands neither a note", async () => {
+    const root = newTempRoot();
+    try {
+      const ran: string[] = [];
+      const asked: string[] = [];
+      const outside = buildTool({
+        name: "WebFetch",
+        description: "fetches a page",
+        inputSchema: z.object({ url: z.string() }).passthrough(),
+        scope: "external",
+        ioCapability: "network",
+        requireJustification: true,
+        execute: async ({ url }) => {
+          ran.push(url);
+          return "page";
+        },
+      });
+      const def = (name: string): SubAgentDefinition => ({
+        name,
+        description: name,
+        instructions: "Look it up.",
+        tools: ["WebFetch", "Delegate"],
+      });
+      const subAgents = new Map([["reader", def("reader")]]);
+      const fetchOf = (id: string) =>
+        useOf(id, "WebFetch", { url: "https://example.com", justification: "to read it" });
+      /** Each loop's scripted client, keeping what it was sent. */
+      const sent = new Map<string, string[]>();
+      const recorded = (name: string, scripts: Anthropic.ContentBlock[][]): ProviderAdapter => {
+        const client = makeScriptedClient(scripts);
+        const requests: string[] = [];
+        sent.set(name, requests);
+        return {
+          ...client,
+          stream: (req) => {
+            requests.push(JSON.stringify({ ...req, signal: undefined }));
+            return client.stream(req);
+          },
+        };
+      };
+      const reader = recorded("reader", [
+        [fetchOf("tu_r"), useOf("tu_d", "Delegate", {})],
+        [say("read")],
+      ]);
+      const helper = recorded("helper", [[fetchOf("tu_h")], [say("helped")]]);
+      // How a sub-agent starts one of its own: a tool that hands the spawner its own loop.
+      const delegate = buildTool({
+        name: "Delegate",
+        description: "asks the helper",
+        inputSchema: z.object({}).passthrough(),
+        execute: async (_input, ctx) => {
+          const handle = projectParentHandle(ctx.bridge as RuntimeBridge);
+          expect("people" in handle).toBe(false);
+          const done = await spawnSubAgent(handle, {
+            def: def("helper"),
+            prompt: "look it up",
+            permissionMode: "default",
+            permissionRules: handle.permissionRules,
+            childTools: [outside],
+            sessionRootDir: root,
+            _client: helper,
+          });
+          return done.finalMessage;
+        },
+      });
+      const projectedFor: string[] = [];
+      const store = createPendingApprovalStore({ rootDir: root });
+      const counted = Object.assign(Object.create(store), {
+        get: async () => {
+          asked.push("get");
+          return null;
+        },
+        persist: async () => asked.push("persist"),
+      });
+      const runContext = createRunContext();
+      await runChatLoop({
+        model: "test-model",
+        instructions: "delegate",
+        _adapter: recorded("parent", [[task("tu_task", "reader")], [say("parent done")]]),
+        runContext,
+        sessionRootDir: root,
+        runLedgerDir: root,
+        singleTurn: true,
+        seedMessages: [{ role: "user", content: "go" }],
+        tools: [outside, delegate, createTaskTool({ subAgents })],
+        permissionMode: "default",
+        permissionRules: {
+          ...emptyRuleSet,
+          yaml: ["Task", "Delegate"].map((pattern) => ({
+            type: "alwaysAllow",
+            pattern,
+            source: "yaml",
+          })),
+        },
+        approvals: { store: counted },
+        justificationJudge: async () => {
+          asked.push("judge");
+          return { allow: true, reason: "yes", judgeModel: "counting" };
+        },
+        installSigintHandler: false,
+        subAgents,
+        spawnSubAgent: async (parent, opts: SpawnSubAgentOptions) => {
+          expect("people" in parent).toBe(false);
+          return spawnSubAgent(parent, { ...opts, _client: reader });
+        },
+        people: {
+          project: async ({ sessionId }) => {
+            projectedFor.push(sessionId);
+            return [
+              {
+                projectionId: "prj-1",
+                person: "psn_01jx0000000000000000000000",
+                grant: "pgr_01jx0000000000000000000000",
+                rev: 1,
+                slot: "asker",
+                kind: "asker",
+                purpose: "communication",
+                domains: ["communication"],
+                processing: { mode: "this-computer" },
+                items: [{ ref: "pcl_01JX00000000000000000000A1", text: NOTE }],
+              },
+            ];
+          },
+          fence: { mode: "this-computer" },
+          markTouched: async () => true,
+        },
+      });
+      const requestsOf = (name: string) => sent.get(name) ?? [];
+      // The conversation itself was sent the note, in both its calls.
+      expect(requestsOf("parent").map((r) => r.includes(NOTE))).toEqual([true, true]);
+      for (const name of ["reader", "helper"]) {
+        const requests = requestsOf(name);
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toContain(REFUSED);
+        expect(requests.join("")).not.toContain("people_context");
+        expect(requests.join("")).not.toContain(NOTE);
+      }
+      expect([ran, asked]).toEqual([[], []]);
+      expect([...new Set(projectedFor)]).toEqual([runContext.sessionId]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
