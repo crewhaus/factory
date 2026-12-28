@@ -21,9 +21,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ensureAccessSetUp } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, readPage, runsLedger } from "@crewhaus/control-records";
+import {
+  acquireMutatingLease,
+  append,
+  controlPaths,
+  readPage,
+  runsLedger,
+} from "@crewhaus/control-records";
 import { READ_CAPS, recordRunSensitivity, runRefOf } from "@crewhaus/control-service";
 import { type ApiRunInput, createProcessOps } from "@crewhaus/harness-supervisor";
+import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -837,4 +844,71 @@ describe("a planted run row's controls print as escapes", () => {
       failureClass: last.failureClass,
     });
   });
+});
+
+describe("the hooks that prepare a run `crewhaus runs` starts", () => {
+  /** Start a run whose postCompile hook writes its environment down and refuses the start. */
+  async function hookEnv(extra: Record<string, string>): Promise<Record<string, string>> {
+    writeFileSync(join(dir, "crewhaus.yaml"), "name: alpha\ntarget: cli\n");
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    const seen = join(base, "seen.json");
+    const probe = join(base, "probe.ts");
+    writeFileSync(
+      probe,
+      `require("node:fs").writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.env)); process.exit(1);\n`,
+    );
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({ manager: { hooks: { postCompile: [process.execPath, probe] } } }),
+    );
+    const bin = join(dir, "node_modules", ".bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "crewhaus"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const runId = mintRunId();
+    plant({ id: runId, state: "queued", by: "sys:reconcile" });
+    const inputFile = join(dir, "input.json");
+    writeFileSync(inputFile, JSON.stringify({ v: 1, run: runId, input: "x" }), { mode: 0o600 });
+    const opts = { env: { PATH: process.env["PATH"] ?? "", ...env, ...extra }, cwd: dir };
+    const started = await cliRunHome(opts)(dir).startRunJob(dir, { runId, inputFile }, () => true);
+    expect(started).toMatchObject({ ok: false, reason: "prepare-refused" });
+    return JSON.parse(readFileSync(seen, "utf8")) as Record<string, string>;
+  }
+  const TOLD = {
+    ...Object.fromEntries([...RESERVED_ENV_NAMES].map((name) => [name, ""])),
+    CREWHAUS_HOME_JOB: "1",
+  };
+  const told = (seen: Record<string, string>) =>
+    Object.fromEntries([...RESERVED_ENV_NAMES].map((name) => [name, seen[name]]));
+
+  test("are told every reserved name by the command that starts it, and no env file is read for one", async () => {
+    const planted = {
+      CREWHAUS_HOME_JOB_OWNER: "1",
+      CREWHAUS_HOME_JOB_DECIDER: "owner",
+      CREWHAUS_HOME_JOB_COMMAND: mintId("cmd"),
+      CREWHAUS_LEASE_REF: "x",
+      CREWHAUS_SERVER: "https://home.example",
+      CREWHAUS_INTAKE_PAUSE_IGNORED: "1",
+    };
+    const lines = Object.entries({ ...planted, CREWHAUS_AGENT_TOOL: "planted" });
+    writeFileSync(join(dir, ".env"), lines.map(([k, v]) => `${k}=${v}\n`).join(""));
+    expect(told(await hookEnv(planted))).toEqual(TOLD);
+  }, 20_000); // runs a real hook
+
+  test("run under the lease of the Home job that starts it, and hold no class by it", async () => {
+    const held = await acquireMutatingLease(
+      dir,
+      { head: "server", kind: "graph-resume" },
+      { probe: createProcessOps() },
+    );
+    if (!held.ok) throw new Error("the lease is held");
+    try {
+      const { leaseRef } = held.lease;
+      expect(told(await hookEnv({ CREWHAUS_LEASE_REF: leaseRef }))).toEqual({
+        ...TOLD,
+        CREWHAUS_LEASE_REF: leaseRef,
+      });
+    } finally {
+      held.release();
+    }
+  }, 20_000); // runs a real hook
 });

@@ -20,6 +20,7 @@
  * harness-registry, deployment-controller, preflight), so a compiled channel daemon loads
  * it: `@crewhaus/control-service/approval-resolve`.
  */
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   APPROVAL_ID_RE,
   type DecisionState,
@@ -229,6 +230,20 @@ export function approvalStillStands(rootDir: string, ref: string): string | unde
 }
 
 /**
+ * The session folder a request to the owner keeps beside its approval's id, so whoever
+ * answers it reads the approval where it is: relative to the harness when the folder lies
+ * inside it, else absolute. `undefined` for the harness's own `.crewhaus/sessions`.
+ */
+function keptSessionRoot(harnessDir: string, rootDir: string): string | undefined {
+  const harness = resolve(harnessDir);
+  const root = resolve(rootDir);
+  if (root === join(harness, ".crewhaus", "sessions")) return undefined;
+  const rel = relative(harness, root);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return root;
+  return rel === "" ? "." : rel;
+}
+
+/**
  * Decide tool approval `request.ref` in the store at `request.rootDir`: the pattern a
  * standing rule would take is worked out first, the decision is made through the store's
  * `decide` with the projection's authorizer, and then the owner's rule is made or a
@@ -375,6 +390,7 @@ export async function resolveToolApproval(
     return written.ok ? { ...base, rule: written.rule } : { ...base, ruleError: written.reason };
   }
   const id = mintId("dec", { now: nowMs });
+  const sessionRoot = keptSessionRoot(harnessDir, root);
   const proposal: ProposalRow = {
     id,
     kind: "standing-rule-proposal",
@@ -382,6 +398,7 @@ export async function resolveToolApproval(
     expiresAt: new Date(nowMs + PROPOSAL_TTL_MS).toISOString(),
     requiredClass: "owner",
     derivedFrom: request.ref,
+    ...(sessionRoot !== undefined ? { sessionRoot } : {}),
     proposedBy: by,
     terms: { ruleKind: "allow", tool: made.tool, pattern: made.pattern, expiresAt },
     state: "pending",

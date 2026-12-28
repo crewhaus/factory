@@ -1,13 +1,15 @@
 /**
- * `RunEvalOptions.specDir`: every agent the default invoker starts for a spec
- * kept in another directory has that spec's record (`<specDir>/.crewhaus/run/spec`)
- * on its runtime-state floor, and a spec in the working directory adds no root.
+ * `RunEvalOptions.specDir` and `specFile`: every agent an eval starts, whichever
+ * invoker starts it, has the record of a spec kept in another directory
+ * (`<specDir>/.crewhaus/run/spec`) on its runtime-state floor, and the trees a
+ * harness starts from when its spec lies at the working directory. A spec's
+ * directory that is the working directory adds no root.
  *
  * The real `runChatLoop` runs behind the `chatLoop` seam with a scripted model;
  * the wrapper allows every tool call by rule, so only the floor can refuse one.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lower } from "@crewhaus/compiler";
@@ -15,7 +17,12 @@ import type { Sample } from "@crewhaus/eval-dataset";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
 import type { IrV0 } from "@crewhaus/ir";
 import { emptyRuleSet } from "@crewhaus/permission-engine";
-import { runChatLoop } from "@crewhaus/runtime-core";
+import {
+  runChatLoop,
+  runSpecDirScope,
+  runSpecFileScope,
+  runtimeStateRoots,
+} from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import type { TraceEvent } from "@crewhaus/trace-event-bus";
@@ -108,12 +115,12 @@ async function* samplesOf(samples: Sample[]): AsyncIterable<Sample> {
   for (const s of samples) yield s;
 }
 
-/** What one eval saw: the Write's decisions and paths, the probe's lists, the loop's options. */
+/** What one eval saw: the Write's decisions and paths, the probe's lists, the spec each loop is told of. */
 interface Seen {
   readonly decisions: string[];
   readonly written: string[];
   readonly bridgeRoots: Array<readonly string[] | undefined>;
-  readonly loopOpts: Array<Record<string, unknown>>;
+  readonly specs: Array<{ readonly dir: string | undefined; readonly file: string | undefined }>;
 }
 
 /**
@@ -126,9 +133,10 @@ async function evalOnce(args: {
   readonly outDir: string;
   readonly path: string;
   readonly specDir: string | undefined;
+  readonly specFile?: string;
   readonly sessionRootDir?: string;
 }): Promise<Seen> {
-  const seen: Seen = { decisions: [], written: [], bridgeRoots: [], loopOpts: [] };
+  const seen: Seen = { decisions: [], written: [], bridgeRoots: [], specs: [] };
   const write: RegisteredTool = {
     name: "Write",
     description: "write a file",
@@ -166,7 +174,7 @@ async function evalOnce(args: {
     requireJustification: false,
   };
   const chatLoop = (opts: Parameters<typeof runChatLoop>[0]) => {
-    seen.loopOpts.push(opts as unknown as Record<string, unknown>);
+    seen.specs.push({ dir: runSpecDirScope.getStore(), file: runSpecFileScope.getStore() });
     opts.runContext?.eventBus.subscribe((e: TraceEvent) => {
       if (e.kind === "permission_decision") {
         const d = e as TraceEvent & { toolName: string; decision: string };
@@ -217,6 +225,7 @@ async function evalOnce(args: {
         concurrency: 1,
         retryErrors: false,
         ...(args.specDir !== undefined ? { specDir: args.specDir } : {}),
+        ...(args.specFile !== undefined ? { specFile: args.specFile } : {}),
       },
     });
   } finally {
@@ -237,7 +246,7 @@ describe("an eval names its spec's directory to the floor", () => {
       path: target,
       specDir,
     });
-    expect(guarded.loopOpts[0]?.["specDir"]).toBe(specDir);
+    expect(guarded.specs).toEqual([{ dir: specDir, file: undefined }]);
     expect(guarded.decisions).toEqual(["deny"]);
     expect(guarded.written).toEqual([]);
 
@@ -283,16 +292,93 @@ describe("an eval names its spec's directory to the floor", () => {
     // Three full evals through the live loop, slow by construction on a loaded runner.
   }, 30_000);
 
-  test("an eval that names no spec directory hands the loop no specDir key", async () => {
+  test("beside a spec of any name, a sample's write to a tree its harness starts from is refused", async () => {
+    const cwd = tempDir("eval-spec-file-cwd-");
+    const specFile = join(cwd, "agent.yaml");
+    writeFileSync(specFile, "name: h\ntarget: cli\n");
+    const target = join(cwd, "build", "x.ts");
+    const run = (named: string | undefined) =>
+      evalOnce({
+        cwd,
+        outDir: join(tempDir("eval-spec-file-out-"), "run"),
+        path: target,
+        specDir: undefined,
+        ...(named !== undefined ? { specFile: named } : {}),
+      });
+
+    const guarded = await run(specFile);
+    expect(guarded.specs).toEqual([{ dir: undefined, file: specFile }]);
+    expect(guarded.decisions).toEqual(["deny"]);
+    expect(guarded.written).toEqual([]);
+
+    const open = await run(undefined);
+    expect(open.decisions).toEqual(["allow"]);
+    expect(open.written).toEqual([target]);
+    // Two full evals through the live loop, slow by construction on a loaded runner.
+  }, 30_000);
+
+  test("a caller's own invoker runs every sample on the same floor", async () => {
+    const specDir = tempDir("eval-own-invoker-spec-");
+    const { compiled } = parseGradersConfig(
+      'graders:\n  - name: done\n    type: contains\n    substring: "done"\n',
+    );
+    const trees = ["dist", "build", "node_modules"];
+    const record = join(specDir, ".crewhaus", "run");
+    /** Which of the roots each sample's agent would find on its floor. */
+    const held = async (name: string, opts: { specDir?: string; specFile?: string }) => {
+      const cwd = tempDir("eval-own-invoker-cwd-");
+      writeFileSync(join(cwd, name), "name: h\ntarget: workflow\n");
+      const seen: string[][] = [];
+      await runEval({
+        ir: IR(),
+        dataset: {
+          name: "d",
+          samples: samplesOf([
+            { id: "s1", input: "a" },
+            { id: "s2", input: "b" },
+          ]),
+        },
+        compiledGraders: compiled,
+        opts: {
+          outDir: join(tempDir("eval-own-invoker-out-"), "run"),
+          cwd,
+          concurrency: 2,
+          retryErrors: false,
+          // The watchdog wraps the invoker as well.
+          sampleTimeoutMs: 20_000,
+          ...opts,
+          ...(opts.specFile !== undefined ? { specFile: join(cwd, opts.specFile) } : {}),
+          invoker: async () => {
+            await Promise.resolve();
+            const roots = runtimeStateRoots(undefined, undefined, cwd, {});
+            seen.push([...trees, record].filter((root) => roots.includes(root)));
+            return { agentOutput: "done" };
+          },
+        },
+      });
+      return seen;
+    };
+    for (const name of ["crewhaus.yaml", "agent.yaml"]) {
+      const all = [...trees, record];
+      expect([name, await held(name, { specDir, specFile: name })]).toEqual([name, [all, all]]);
+    }
+    expect(await held("agent.yaml", {})).toEqual([[], []]);
+    // Three evals, slow by construction on a loaded runner.
+  }, 30_000);
+
+  test("an eval that names no spec leaves the scope it runs in", async () => {
     const cwd = tempDir("eval-spec-dir-cwd-");
-    const seen = await evalOnce({
-      cwd,
-      outDir: join(tempDir("eval-spec-dir-out-"), "run"),
-      path: join(cwd, "notes.txt"),
-      specDir: undefined,
-    });
-    expect(seen.loopOpts).toHaveLength(1);
-    expect("specDir" in (seen.loopOpts[0] ?? {})).toBe(false);
-    // A full eval through the live loop, slow by construction on a loaded runner.
+    const once = () =>
+      evalOnce({
+        cwd,
+        outDir: join(tempDir("eval-spec-dir-out-"), "run"),
+        path: join(cwd, "notes.txt"),
+        specDir: undefined,
+      });
+    expect((await once()).specs).toEqual([{ dir: undefined, file: undefined }]);
+    const outer = join(cwd, "agent.yaml");
+    const inside = await runSpecDirScope.run(cwd, () => runSpecFileScope.run(outer, once));
+    expect(inside.specs).toEqual([{ dir: cwd, file: outer }]);
+    // Two full evals through the live loop, slow by construction on a loaded runner.
   }, 30_000);
 });

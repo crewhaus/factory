@@ -1,21 +1,44 @@
 /**
  * Home's recovery sweeps: an interrupted run that asked for one automatic retry is retried
- * once, as the person who queued it, and only while they may still submit runs; a queued
- * run past its queue limit is cancelled, and so is one whose asker may no longer start it,
- * whatever Home saw of the change that took it away. Home's tick is driven by the test, on
- * its clock.
+ * once, as the one who queued it: a member, and only while they may still submit runs, or
+ * this computer's own user. Anyone else's starts nothing. A queued run past its queue limit is
+ * cancelled, and so is one whose asker may no longer start it, whatever Home saw of the change
+ * that took it away. Home's tick is driven by the test, on its clock.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { openAccess } from "@crewhaus/access-control";
+import { localActorOf, openAccess } from "@crewhaus/access-control";
 import { mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, readClaim, readPage, runsLedger } from "@crewhaus/control-records";
-import { SWEPT_FILE, commandsLedgerOf } from "@crewhaus/control-service";
+import {
+  append,
+  controlPaths,
+  ensureDigestKey,
+  readClaim,
+  readPage,
+  runsLedger,
+  storedLocalActor,
+} from "@crewhaus/control-records";
+import {
+  SWEPT_FILE,
+  commandsLedgerOf,
+  currentLocalIdentity,
+  readStoredActor,
+} from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { acceptInvite } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { makeFixtureHarness } from "../fixture";
 import type { HomePorts } from "../sweeps";
+import { bootTestServer } from "../testkit";
 import { QUEUE_EXPIRY_SWEEP } from "./recovery";
 
 let home: V1Home;
@@ -34,17 +57,22 @@ const rowsOf = (dir: string) =>
     .items.map((item) => ({ ...item.record }))
     .reverse();
 
-async function managed(name: string) {
-  const h = await home.harness(name, { target: "managed" });
-  mkdirSync(join(h.dir, "dist"), { recursive: true });
-  writeFileSync(join(h.dir, "dist", "daemon.ts"), "// bundle\n");
+/** Give the harness a compiled bundle, so a run of it can start. */
+function bundled(dir: string): void {
+  mkdirSync(join(dir, "dist"), { recursive: true });
+  writeFileSync(join(dir, "dist", "daemon.ts"), "// bundle\n");
   writeFileSync(
-    join(h.dir, "dist", "package.json"),
+    join(dir, "dist", "package.json"),
     JSON.stringify({
       name: "crewhaus-compiled-bundle",
       crewhaus: { specHash: "x", compiledWith: "0.9.0" },
     }),
   );
+}
+
+async function managed(name: string) {
+  const h = await home.harness(name, { target: "managed" });
+  bundled(h.dir);
   return h;
 }
 
@@ -107,6 +135,170 @@ describe("an interrupted run that asked to be retried once", () => {
   });
 });
 
+describe("whom Home's automatic retry runs for", () => {
+  const skippedOf = (dir: string, run: string) => {
+    const claim = readClaim(runsLedger(dir), `retry/${run}`);
+    return claim.ok ? claim.content.record : undefined;
+  };
+  const inputsOf = (dir: string) => readdirSync(join(dir, controlPaths(dir).inputsDir)).sort();
+  const ownDigest = async (dir: string): Promise<string> => {
+    const key = await ensureDigestKey(dir);
+    if (key.state !== "present") throw new Error(key.state);
+    return storedLocalActor(key.hmac, localActorOf(currentLocalIdentity()));
+  };
+
+  test("a run no member and no user of this computer queued starts nothing, and its one retry is claimed as skipped", async () => {
+    const h = await managed("retry-once-actor");
+    // This computer's user is linked to the owner here, so their digest names nobody.
+    const own = await ownDigest(h.dir);
+    for (const by of ["sys:reconcile", "sys:x", `local:#${"0".repeat(64)}`, own]) {
+      const old = interrupted(h.dir, by);
+      const rows = rowsOf(h.dir).length;
+      const inputs = inputsOf(h.dir);
+      clock += 61_000;
+      await tick();
+      const record = skippedOf(h.dir, old);
+      expect([by, record?.["skipped"]]).toEqual([by, "actor"]);
+      // The claim holds the reason and names no one.
+      expect("by" in (record ?? {})).toBe(false);
+      expect(rowsOf(h.dir)).toHaveLength(rows);
+      expect(inputsOf(h.dir)).toEqual(inputs);
+      clock += 61_000;
+      await tick();
+      expect(skippedOf(h.dir, old)).toEqual(record);
+      expect(rowsOf(h.dir)).toHaveLength(rows);
+    }
+  }, 20_000); // eight recovery ticks
+
+  test("while the access records can't be read nothing is claimed or started, and once they can it is decided", async () => {
+    const h = await managed("retry-once-damaged");
+    const old = interrupted(h.dir, await ownDigest(h.dir));
+    const rows = rowsOf(h.dir).length;
+    for (const file of ["links.jsonl", "revision.json"]) {
+      const path = join(home.t.hangarRoot, "access", file);
+      const text = readFileSync(path, "utf8");
+      writeFileSync(path, "not a record\n");
+      try {
+        clock += 61_000;
+        await tick();
+      } finally {
+        writeFileSync(path, text);
+      }
+      expect([file, skippedOf(h.dir, old)]).toEqual([file, undefined]);
+      expect(rowsOf(h.dir)).toHaveLength(rows);
+    }
+    clock += 61_000;
+    await tick();
+    expect(skippedOf(h.dir, old)?.["skipped"]).toBe("actor");
+    expect(rowsOf(h.dir)).toHaveLength(rows);
+  }, 20_000); // three recovery ticks
+
+  test("while the harness's approver list can't be read nothing is claimed or started, and once it can it is decided", async () => {
+    const h = await managed("retry-once-no-list");
+    const old = interrupted(h.dir, await ownDigest(h.dir));
+    const rows = rowsOf(h.dir).length;
+    // A directory at its name: Home can neither read it nor write the list anew.
+    const file = join(h.dir, controlPaths(h.dir).approversFile);
+    rmSync(file, { force: true });
+    mkdirSync(join(file, "kept"), { recursive: true });
+    // The list is read again a second after it was last read.
+    const real = Date.now;
+    let ahead = 0;
+    const later = spyOn(Date, "now").mockImplementation(() => real() + ahead);
+    const pass = async () => {
+      ahead += 5_000;
+      clock += 61_000;
+      await tick();
+    };
+    try {
+      await pass();
+      expect(skippedOf(h.dir, old)).toBeUndefined();
+      expect(rowsOf(h.dir)).toHaveLength(rows);
+      rmSync(file, { recursive: true });
+      await pass();
+    } finally {
+      later.mockRestore();
+    }
+    expect(skippedOf(h.dir, old)?.["skipped"]).toBe("actor");
+    expect(rowsOf(h.dir)).toHaveLength(rows);
+  }, 20_000); // two recovery ticks
+
+  test("a retry Home skipped is still there for a person to ask for, once", async () => {
+    const h = await managed("retry-after-skip");
+    const vic = await home.member("Vera", "operator");
+    const runs = [
+      interrupted(h.dir, await ownDigest(h.dir)),
+      interrupted(h.dir, vic.principal),
+    ] as const;
+    const revoked = await openAccess(home.t.hangarRoot).revoke(
+      { principal: home.owner },
+      vic.grant,
+    );
+    expect(revoked.ok).toBe(true);
+    clock += 61_000;
+    await tick();
+    expect(runs.map((run) => skippedOf(h.dir, run)?.["skipped"])).toEqual(["actor", "permission"]);
+    for (const run of runs) {
+      const ask = () =>
+        home.call("POST", `/api/v1/runs/${run}/retry?harness=${h.id}`, { body: {} });
+      const answers = await Promise.all([ask(), ask()]);
+      expect(answers.map((answer) => answer.status).sort()).toEqual([202, 409]);
+      expect((await ask()).status).toBe(409);
+      const attempts = rowsOf(h.dir).filter(
+        (row) => row["attemptOf"] === run && row["state"] === "queued",
+      );
+      expect(attempts.map((row) => row["by"])).toEqual([home.owner]);
+    }
+    // Home never adds one of its own.
+    const rows = rowsOf(h.dir).length;
+    clock += 61_000;
+    await tick();
+    expect(rowsOf(h.dir)).toHaveLength(rows);
+  }, 20_000); // two recovery ticks and six requests
+
+  test("a run this computer's own user queued is retried once as them, while no member is linked to them", async () => {
+    let now = Date.now();
+    const t = bootTestServer({ now: () => now });
+    try {
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "own"), {
+        specName: "own",
+        target: "managed",
+      });
+      bundled(dir);
+      const added = await t.api("/api/harnesses", {
+        method: "POST",
+        body: JSON.stringify({ dir }),
+      });
+      expect(added.body["entry"]).toBeDefined();
+      const own = await ownDigest(dir);
+      expect(await readStoredActor(t.hangarRoot, dir, currentLocalIdentity())).toBe(own);
+      const old = interrupted(dir, own);
+      const pass = async () => {
+        now += 61_000;
+        await t.server.scheduler.tick();
+        await t.server.scheduler.idle();
+      };
+      // While the digest key cannot be read, nothing is decided and nothing is claimed.
+      const keyFile = join(dir, controlPaths(dir).digestKeyFile);
+      const key = readFileSync(keyFile, "utf8");
+      writeFileSync(keyFile, "not a key\n");
+      await pass();
+      expect(skippedOf(dir, old)).toBeUndefined();
+      expect(rowsOf(dir).some((row) => row["attemptOf"] === old)).toBe(false);
+      writeFileSync(keyFile, key);
+      await pass();
+      await pass();
+      const attempts = rowsOf(dir).filter(
+        (row) => row["attemptOf"] === old && row["state"] === "queued",
+      );
+      expect(attempts.map((row) => row["by"])).toEqual([own]);
+      expect(skippedOf(dir, old)?.["skipped"]).toBeUndefined();
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home of its own and three recovery ticks
+});
+
 describe("an interrupted run queued from a browser session", () => {
   /** A member signed in from a browser, and the session their commands name. */
   async function browsing(h: { id: string; dir: string }, name: string) {
@@ -153,7 +345,7 @@ describe("an interrupted run queued from a browser session", () => {
     expect(rowsOf(h.dir).some((row) => row["attemptOf"] === second)).toBe(false);
     const claim = readClaim(runsLedger(h.dir), `retry/${second}`);
     expect(claim.ok && claim.content.record["skipped"]).toBe("permission");
-  });
+  }, 20_000); // a browser's sign-in and two recovery ticks
 });
 
 describe("a queued run past its queue limit", () => {

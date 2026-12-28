@@ -95,6 +95,11 @@ const CONSUMERS: readonly Row[] = [
     why: "Names the local person who acted, on the line being written.",
   },
   {
+    file: "packages/control-service/src/recovery.ts",
+    calls: 1,
+    why: "Compares who queued a run with this computer's own user, before an automatic retry.",
+  },
+  {
     file: "packages/quality-service/src/digests.ts",
     calls: 1,
     why: "The digest of a proposed change, compared when it is applied.",

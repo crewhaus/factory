@@ -49,7 +49,7 @@
  * a command of its own through `hooks.ruleCommand`, so its row carries that receipt.
  */
 import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   BOOTSTRAP_PRINCIPAL,
   type LocalIdentity,
@@ -290,11 +290,6 @@ function realOf(path: string): string {
   }
 }
 
-function inside(parent: string, child: string): boolean {
-  const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-}
-
 export type HarnessFound =
   | { readonly state: "one"; readonly dir: string }
   | { readonly state: "several"; readonly dirs: readonly string[] }
@@ -329,18 +324,6 @@ function crewhausAncestors(rootDir: string): string[] {
 }
 
 /**
- * The nearest governed harness above a session root: an ancestor (as written, or where
- * the root lands on disk) whose approver list is present or cannot be read. A session
- * root inside it is decided only by the harness it belongs to, named with `--dir`.
- */
-export function governedAncestorOf(
-  rootDir: string,
-  approvers: (harnessDir: string) => ApproverRead = readApproverProjection,
-): string | undefined {
-  return crewhausAncestors(rootDir).find((dir) => approvers(dir).state !== "absent");
-}
-
-/**
  * Every governed harness above a session root, with its approver read: each ancestor (as
  * written, or where the root lands on disk) whose approver list is present or cannot be
  * read, each directory once by its real path. Those of the root as written come first,
@@ -364,8 +347,12 @@ export function governedAncestorsOf(
  * Candidates: the live registry rows, the working directory, and each ancestor that
  * holds `.crewhaus/` of the root as written and of where it lands on disk, so a root
  * reached through a link is matched to the harness it lies in. One matches when the
- * session root its own environment files give it is the root, or when the root lies
- * inside its tenants root (`<candidate>/.crewhaus/tenants`).
+ * session root its own environment files give it is the root, or when the root is a
+ * tenant's in its own tenants root: `<candidate>/.crewhaus/tenants/<tenant>/sessions`,
+ * and no deeper, since a folder in there may be another harness's tenants root.
+ *
+ * `holdsTenants` says which candidate may answer for the tenants root in it; absent, each
+ * may. A user's own `.crewhaus/` can hold a harness's tenants root and is not a harness.
  *
  * A candidate whose own session root is the root but lies outside the candidate is kept
  * apart: a harness that holds the root inside it answers first (`one` or `several`), and
@@ -374,9 +361,14 @@ export function governedAncestorsOf(
  */
 export function harnessForSessionRoot(
   rootDir: string,
-  options: { readonly registry?: () => readonly string[]; readonly cwd?: string } = {},
+  options: {
+    readonly registry?: () => readonly string[];
+    readonly cwd?: string;
+    readonly holdsTenants?: (candidate: string) => boolean;
+  } = {},
 ): HarnessFound {
   const target = realOf(rootDir);
+  const tenantsRoot = basename(target) === "sessions" ? dirname(dirname(target)) : undefined;
   const candidates: string[] = [...(options.registry?.() ?? [])];
   if (options.cwd !== undefined) candidates.push(options.cwd);
   candidates.push(...crewhausAncestors(rootDir));
@@ -391,9 +383,14 @@ export function harnessForSessionRoot(
     } catch {
       continue;
     }
-    const tenants = realOf(join(candidate, ".crewhaus", "tenants"));
-    if (inside(tenants, target)) matches.set(real, candidate);
-    else if (realOf(own.root) === target) (own.contained ? matches : outside).set(real, candidate);
+    if (
+      realOf(join(candidate, ".crewhaus", "tenants")) === tenantsRoot &&
+      options.holdsTenants?.(candidate) !== false
+    ) {
+      matches.set(real, candidate);
+    } else if (realOf(own.root) === target) {
+      (own.contained ? matches : outside).set(real, candidate);
+    }
   }
   const dirs = [...matches.values()];
   if (dirs.length === 1) return { state: "one", dir: dirs[0] as string };
@@ -810,9 +807,9 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
 
   /**
    * Whether a request to the owner still asks for exactly the rule its approval gives: the
-   * approval is in the store (`rootDir`, else the harness's own root), was granted and
-   * still stands (not superseded, not ended by the store's sweep), and its call's narrow
-   * rule is the request's tool and pattern.
+   * approval is in the store the request names (`sessionRoot`; else `rootDir`, else the
+   * harness's own root), was granted and still stands (not superseded, not ended by the
+   * store's sweep), and its call's narrow rule is the request's tool and pattern.
    */
   const termsStillDerive = (
     harnessDir: string,
@@ -820,7 +817,13 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     row: ProposalRow,
   ): boolean => {
     if (row.derivedFrom === undefined) return false;
-    const root = rootOf(harnessDir, rootDir);
+    const kept = row.sessionRoot;
+    const root =
+      kept === undefined
+        ? rootOf(harnessDir, rootDir)
+        : isAbsolute(kept)
+          ? kept
+          : join(harnessDir, kept);
     if (root === undefined) return false;
     if (approvalStillStands(root, row.derivedFrom) !== undefined) return false;
     let folded: ReturnType<typeof foldReadOnly>;

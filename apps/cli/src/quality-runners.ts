@@ -181,8 +181,10 @@ export function qualityRunners(opts: QualityRunnersOptions): CheckRunners {
           datasetHash: args.datasetHash,
           gradersHash: gradersConfigHash(config),
           cwd: opts.harnessDir,
-          // The checked spec's record is on the floor of every agent the check starts.
+          // The checked spec's record, and what its harness starts from, are on the floor
+          // of every agent the check starts.
           specDir,
+          specFile,
           ...(opts.chatLoop !== undefined ? { chatLoop: opts.chatLoop } : {}),
           ...(args.replayToolsDir !== undefined ? { replayToolsDir: args.replayToolsDir } : {}),
           ...(graderRegistry !== undefined ? { graderRegistry } : {}),

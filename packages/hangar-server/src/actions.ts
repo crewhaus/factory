@@ -179,6 +179,11 @@ export function pinBaseline(args: {
   readonly confirmName?: string;
   /** Whether the caller may make a pin that changes a protected criterion. */
   readonly authorize: PinBaselineAuthorizer;
+  /**
+   * Whether a person is asking (`isPerson`). Only a person's pin replaces a pin an agent's
+   * tool cleared; any other caller pins there only a run measured like the cleared one.
+   */
+  readonly person: boolean;
 }): PinBaselineResult {
   const evalsDir = resolveInside(args.harnessDir, [".crewhaus", "evals"]);
   if (evalsDir === undefined) {
@@ -209,6 +214,7 @@ export function pinBaseline(args: {
     const specName = run.specName;
     pinned = pinRun(run, args.nowIso, evalsDir, {
       cmd: "hangar",
+      clearedPin: args.person ? "replace" : "hold",
       // A run that drops a protected criterion's case, or measures one differently,
       // is the owner's to pin, as a moved digest is.
       protectedChanges: "from-results",

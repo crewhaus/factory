@@ -100,6 +100,12 @@ export type ProposalRow = {
   readonly requiredClass: DecisionClass;
   /** The tool approval an `allow` request was made from. A `delegate` request has none. */
   readonly derivedFrom?: string;
+  /**
+   * The session folder the approval in `derivedFrom` is kept in, when that is not the
+   * harness's `.crewhaus/sessions`: relative to the harness when it lies inside it, else
+   * absolute. First writer: the request a member's `--always` files.
+   */
+  readonly sessionRoot?: string;
   readonly proposedBy: string;
   readonly terms: StandingRuleTerms;
   readonly state: "pending" | "granted" | "denied";
@@ -369,6 +375,7 @@ export function proposalOf(row: LedgerRecord): ProposalRow | undefined {
     isInstant(r["expiresAt"]) &&
     (DECISION_CLASSES as readonly unknown[]).includes(r["requiredClass"]) &&
     isStoredActor(r["proposedBy"]) &&
+    optional(r["sessionRoot"], isText) &&
     termsOk &&
     (r["state"] === "pending" || r["state"] === "granted" || r["state"] === "denied") &&
     optional(r["decision"], (v) => v === "grant" || v === "deny") &&

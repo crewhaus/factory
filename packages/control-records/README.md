@@ -27,7 +27,7 @@ are the run ledger and the receipts. Directories are created only on a write pat
 | `<ledger>/NNNNNN.jsonl`, `<ledger>/watermark.json` | a segmented ledger, and `{v, seg, at}` for what has been dropped |
 | `<ledger>.jsonl` | a single-file ledger, which never rolls; its positions are at segment `0` |
 | `keys/digest.key` | the harness's digest key: 64 lowercase hex and a newline |
-| `leases/mutating.json` | `{v, pid, startedAt?, host, head, kind, acquiredAt, leaseRef}` |
+| `leases/mutating.json` | `{v, pid, startedAt?, host, head, kind, acquiredAt, leaseRef, cmd?, decider?}` |
 | `operator.json` | whether intake is paused and the deployment disabled |
 | `approvers.json` | the harness's copy of who may decide what, Home's address (`homeUrl`) when the owner set one, and the Home root whose access records wrote it (`accessRoot`) |
 | `runs/NNNNNN.jsonl` | the run ledger (`runsLedger(harnessDir)`, on the run machine) |
@@ -180,7 +180,7 @@ Stored digests join forever, so this format is a pin. The label keeps two purpos
 
 | Export | Contract | First consumer |
 |---|---|---|
-| `acquireMutatingLease(harnessDir, {head, kind}, {waitMs, probe, now, sleep})` | Publishes exclusively. A contender polls until `waitMs`, then answers `{ok: false, holder}` naming kind, head, pid, host and since. | Home's job runner and the CLI's long mutating verbs |
+| `acquireMutatingLease(harnessDir, {head, kind, cmd?, decider?}, {waitMs, probe, now, sleep})` | Publishes exclusively. `cmd` and `decider` record the receipt a Home job carries out and the class Home decided for the person who asked. A contender polls until `waitMs`, then answers `{ok: false, holder}` naming kind, head, pid, host and since. | Home's job runner and the CLI's long mutating verbs |
 | `withMutatingLease(harnessDir, who, fn, options)` | Runs `fn` holding the lease, and releases it when `fn` returns or throws. | Home's job runner and the CLI's long mutating verbs |
 | `readMutatingLease(harnessDir)` | A pure read. | Home's job runner and the CLI's long mutating verbs |
 | `holderProvablyDead({pid, startedAtMs?, host}, probe, host)` | The lease's own liveness rule, for any recorded process. | the lease; command recovery, judging a receipt's executor |

@@ -14,7 +14,8 @@
  * A decision counts by who makes it: the local user, as the member Home's access
  * records link them to. `--by` is a label shown with the decision and grants no
  * authority. A command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set) decides
- * nothing: a person decides approvals.
+ * nothing: a person decides approvals. So does one Home runs for someone it did not decide
+ * is the owner (`notAPerson`).
  *
  * A request for the settings someone chose for a new harness is listed and shown with what
  * each setting would be and what it is now, to who may decide it, and `grant` shows them
@@ -24,6 +25,7 @@
  * so a test drives it in-process.
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { LocalIdentity } from "@crewhaus/access-control";
@@ -37,6 +39,7 @@ import {
 import {
   type AgreementApprovalRow,
   agreementApprovalState,
+  controlPaths,
   readAgreementApprovals,
   readApproverProjection,
   readHarnessIdentity,
@@ -53,13 +56,12 @@ import {
   type Settlement,
   callValues,
   currentLocalIdentity,
-  governedAncestorOf,
   governedAncestorsOf,
   harnessForSessionRoot,
   outcomeOf,
 } from "@crewhaus/control-service";
 import type { ApprovalSetting, ApprovalSettings } from "@crewhaus/creation-engine";
-import { resolveHangarRoot } from "@crewhaus/harness-registry";
+import { resolveHangarRoot, resolveRegistryRoot } from "@crewhaus/harness-registry";
 import { AGENT_TOOL_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
 import { emptyRuleSet, evaluate } from "@crewhaus/permission-engine";
@@ -99,9 +101,21 @@ export { AGENT_TOOL_ENV };
 export const AGENT_TOOL_REFUSAL =
   "This command was started by an agent's tool; a person decides approvals.";
 
-/** The line printed when a session root found through the environment names no harness. */
+/** The line printed when a session root found through the environment names several harnesses. */
 export const NO_HARNESS_LINE =
   "Could not tell which harness these approvals belong to; pass --dir <harness> so its approver list applies.";
+
+/**
+ * The line printed when no harness names the session root and the working directory is not
+ * one. `--dir` reads a harness's own sessions folder, never this one, so it is not advised.
+ */
+export const NO_HARNESS_FOLDER_LINE =
+  "Could not tell which harness these approvals belong to; run this in the harness's folder so its approver list applies.";
+
+/** The line printed when the harness in the working directory decides a root kept outside it. */
+export function decidedHereLine(harnessDir: string): string {
+  return `These approvals are kept outside the harness's own sessions folder. ${harnessDir} decides them: its approver list applies, and a standing rule made here covers every run of that harness.`;
+}
 
 /** The sub-verbs that change something, and so refuse under an agent's tool. */
 const CHANGES: ReadonlySet<string> = new Set(["grant", "deny", "supersede", "defer", "revoke"]);
@@ -123,6 +137,16 @@ function realOrResolved(path: string): string {
  * Other heads that write a harness's control state may ask the same.
  */
 export function isKnownHarness(dir: string, deps: Pick<ApprovalsDeps, "registryDirs">): boolean {
+  if (isRegisteredOrIdentified(dir, deps)) return true;
+  try {
+    return statSync(join(dir, ".crewhaus")).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a live registry row names `dir`, by its real path, or it has its own `harness.json`. */
+function isRegisteredOrIdentified(dir: string, deps: Pick<ApprovalsDeps, "registryDirs">): boolean {
   const real = realOrResolved(dir);
   let rows: readonly string[] = [];
   try {
@@ -130,13 +154,32 @@ export function isKnownHarness(dir: string, deps: Pick<ApprovalsDeps, "registryD
   } catch {
     // A registry that cannot be read names no harness.
   }
-  if (rows.some((row) => realOrResolved(row) === real)) return true;
-  if (readHarnessIdentity(dir).state !== "absent") return true;
-  try {
-    return statSync(join(dir, ".crewhaus")).isDirectory();
-  } catch {
-    return false;
-  }
+  return (
+    rows.some((row) => realOrResolved(row) === real) || readHarnessIdentity(dir).state !== "absent"
+  );
+}
+
+/**
+ * Whether something besides a `.crewhaus/` folder says `dir` is a harness: the registry,
+ * its `harness.json`, its spec, its approver list or the record of its runs. A daemon
+ * makes the folders of its tenants root, so `.crewhaus/` above one says nothing about
+ * whose tenants they are.
+ */
+function isNamedHarness(dir: string, deps: Pick<ApprovalsDeps, "registryDirs">): boolean {
+  return (
+    isRegisteredOrIdentified(dir, deps) ||
+    existsSync(join(dir, "crewhaus.yaml")) ||
+    existsSync(join(dir, controlPaths(dir).runsDir)) ||
+    readApproverProjection(dir).state !== "absent"
+  );
+}
+
+/** Whether `dir`'s `.crewhaus/` is where this user's CrewHaus keeps its own files. */
+function holdsUserState(dir: string, env: ApprovalsDeps["env"]): boolean {
+  const state = realOrResolved(join(dir, ".crewhaus"));
+  return [join(homedir(), ".crewhaus"), resolveRegistryRoot(env)].some(
+    (root) => realOrResolved(root) === state,
+  );
 }
 
 export type ApprovalsDeps = {
@@ -264,11 +307,12 @@ type Located =
 
 /**
  * The refusal for a session root inside a governed harness that the harness it was
- * matched to (or none) does not decide. `--dir` reaches only a harness's own store, so
- * the advice names the governed harness, whose own approvals are the ones it decides.
+ * matched to (or none) does not decide. The advice names the governed harness: its folder,
+ * where its list decides any session root inside it, and `--dir`, which reaches only its
+ * own store.
  */
 function liesInsideMessage(rootDir: string, governed: string): string {
-  return `the approvals under ${rootDir} lie inside ${governed}, a harness with a list of who may approve, and are decided only as that harness's own approvals; pass --dir ${governed} to decide those`;
+  return `the approvals under ${rootDir} lie inside ${governed}, a harness with a list of who may approve, and are decided only as that harness's; run this in ${governed} without --dir, or pass --dir ${governed} for the approvals in its own sessions folder`;
 }
 
 /** Whether real path `child` is `parent` or lies inside it. */
@@ -319,13 +363,19 @@ function governedRefusal(rootDir: string, harnessDir: string | undefined): strin
  * harnesses whose own sessions folder lies outside them name is refused when any of them
  * has an approver list, or with `--always` (`--dir` names the harness).
  *
+ * A root no harness names (a managed tenant's, under a tenants root of its own) is decided
+ * by the working directory when that is a known harness with `.crewhaus/`: its approver
+ * list says who may, and `--always` makes the rule there. Anywhere else no harness decides
+ * it, and `--always` is refused, since there is no harness to keep the rule in. A folder
+ * whose `.crewhaus/tenants` holds the root answers before the working directory only when
+ * it is a harness by more than that folder ({@link isNamedHarness}). The folder of the
+ * user's own `.crewhaus/` never answers before a harness in the working directory, and is
+ * itself a harness here only by the same signs.
+ *
  * Whichever way the root is found (`--dir`, the working directory or the environment), a
  * root that lies inside a harness with an approver list is decided only by that harness
- * ({@link governedRefusal}); otherwise it is refused (`--dir` names the harness whose own
- * approvals it decides). A root the environment names that matches no harness and lies
- * inside a governed one is refused too. A root that names none and lies inside no
- * governed harness is decided by the working directory only when that is a known harness
- * with `.crewhaus/`. A refusal writes nothing.
+ * ({@link governedRefusal}), named with `--dir` or by running in its folder; otherwise it is
+ * refused. A refusal writes nothing.
  */
 function locate(args: ParsedArgs, deps: ApprovalsDeps, always: boolean): Located {
   const found = matchRoot(args, deps, always);
@@ -334,22 +384,20 @@ function locate(args: ParsedArgs, deps: ApprovalsDeps, always: boolean): Located
   if (refused !== undefined) {
     return { ok: false, code: EXIT_FOR_ERROR.invalid, message: refused };
   }
-  if (found.noHarness) deps.stderr(`${NO_HARNESS_LINE}\n`);
+  if (found.line !== undefined) deps.stderr(`${printable(found.line)}\n`);
   return { ok: true, rootDir: found.rootDir, harnessDir: found.harnessDir };
 }
 
-/** {@link locate}'s match, before the governed-harness check; `noHarness` asks for its line. */
+/** {@link locate}'s match, before the governed-harness check; `line` is what to print about it. */
 function matchRoot(
   args: ParsedArgs,
   deps: ApprovalsDeps,
   always: boolean,
-):
-  | (Located & { readonly ok: false })
-  | (Located & { readonly ok: true; readonly noHarness: boolean }) {
+): (Located & { readonly ok: false }) | (Located & { readonly ok: true; readonly line?: string }) {
   const dir = str(args, "dir");
   if (dir !== undefined) {
     const harnessDir = resolve(deps.cwd, dir);
-    return { ok: true, rootDir: join(harnessDir, SESSIONS_SUBDIR), harnessDir, noHarness: false };
+    return { ok: true, rootDir: join(harnessDir, SESSIONS_SUBDIR), harnessDir };
   }
   const scoped = deps.scopedSessionRoot();
   if (scoped === undefined) {
@@ -357,18 +405,27 @@ function matchRoot(
       ok: true,
       rootDir: join(deps.cwd, SESSIONS_SUBDIR),
       harnessDir: isKnownHarness(deps.cwd, deps) ? deps.cwd : undefined,
-      noHarness: false,
     };
   }
   // The working directory is a candidate only when it is a known harness with `.crewhaus/`:
   // a directory that only names the root in an environment file decides nothing.
-  const cwdHolds = isKnownHarness(deps.cwd, deps) && existsSync(join(deps.cwd, ".crewhaus"));
+  const cwdHolds =
+    isKnownHarness(deps.cwd, deps) &&
+    existsSync(join(deps.cwd, ".crewhaus")) &&
+    (!holdsUserState(deps.cwd, deps.env) || isNamedHarness(deps.cwd, deps));
+  const here = realOrResolved(deps.cwd);
+  const holdsTenants = (dir: string): boolean => {
+    if (cwdHolds && realOrResolved(dir) === here) return true;
+    if (holdsUserState(dir, deps.env)) return !cwdHolds && isNamedHarness(dir, deps);
+    return !cwdHolds || isNamedHarness(dir, deps);
+  };
   const found = harnessForSessionRoot(scoped, {
     registry: deps.registryDirs,
     ...(cwdHolds ? { cwd: deps.cwd } : {}),
+    holdsTenants,
   });
   if (found.state === "one") {
-    return { ok: true, rootDir: scoped, harnessDir: found.dir, noHarness: false };
+    return { ok: true, rootDir: scoped, harnessDir: found.dir };
   }
   if (found.state === "several") {
     const governed = found.dirs.some((d) => readApproverProjection(d).state !== "absent");
@@ -379,7 +436,7 @@ function matchRoot(
         message: `the approvals under ${scoped} belong to more than one harness (${found.dirs.join(", ")}); pass --dir <harness> to say which`,
       };
     }
-    return { ok: true, rootDir: scoped, harnessDir: undefined, noHarness: true };
+    return { ok: true, rootDir: scoped, harnessDir: undefined, line: NO_HARNESS_LINE };
   }
   if (found.state === "outside") {
     // Harnesses whose own sessions folder lands on the root from outside them: a governed
@@ -393,30 +450,28 @@ function matchRoot(
       };
     }
     const one = found.dirs.length === 1 ? found.dirs[0] : undefined;
-    return { ok: true, rootDir: scoped, harnessDir: one, noHarness: one === undefined };
+    return {
+      ok: true,
+      rootDir: scoped,
+      harnessDir: one,
+      ...(one === undefined ? { line: NO_HARNESS_LINE } : {}),
+    };
+  }
+  // The root matches no harness. Whether a governed one above it leaves it to the working
+  // directory is `governedRefusal`'s to say.
+  if (cwdHolds) {
+    return { ok: true, rootDir: scoped, harnessDir: deps.cwd, line: decidedHereLine(deps.cwd) };
   }
   if (always) {
     return {
       ok: false,
       code: EXIT_FOR_ERROR.invalid,
-      message: `--always writes .crewhaus/settings.json under the HARNESS root, but the approvals store was located via CREWHAUS_SESSION_DIR/tenant scope (${scoped}), and no harness it belongs to was found. Re-run with --dir <harness root>.`,
+      message:
+        governedRefusal(scoped, undefined) ??
+        `--always keeps a standing rule in a harness, and none that the approvals under ${scoped} belong to was found. Run this in the harness's folder, or without --always to grant this call once.`,
     };
   }
-  // The root matches no harness, so no governed harness above it names it as its own.
-  const governed = governedAncestorOf(scoped);
-  if (governed !== undefined) {
-    return {
-      ok: false,
-      code: EXIT_FOR_ERROR.invalid,
-      message: liesInsideMessage(scoped, governed),
-    };
-  }
-  return {
-    ok: true,
-    rootDir: scoped,
-    harnessDir: cwdHolds ? deps.cwd : undefined,
-    noHarness: true,
-  };
+  return { ok: true, rootDir: scoped, harnessDir: undefined, line: NO_HARNESS_FOLDER_LINE };
 }
 
 /** Run `change` as a receipted command, after this process's one recovery of the harness. */
@@ -598,16 +653,6 @@ async function settingsRequests(
   return asked.sort((a, b) => (a.row.createdAt < b.row.createdAt ? 1 : -1));
 }
 
-/** Whether `id` is a request for settings here: one whose record cannot be read counts as one. */
-export function isAgreement(harnessDir: string | undefined, id: string): boolean {
-  if (harnessDir === undefined) return false;
-  const ledger = readAgreementApprovals(harnessDir);
-  return (
-    ledger.state === "unreadable" ||
-    (ledger.state === "present" && ledger.rows.some((r) => r.id === id))
-  );
-}
-
 /** Each setting in a line, with what it names under it; credentials hidden. */
 function settingLines(settings: readonly ApprovalSetting[]): string[] {
   const line = (text: string): string => displayPattern(String(masked(text)));
@@ -690,6 +735,9 @@ export async function runApprovalsCommand(
   if (CHANGES.has(action) && agentTool !== undefined && agentTool !== "") {
     return fail(EXIT_FOR_ERROR.forbidden, AGENT_TOOL_REFUSAL);
   }
+  // Home runs its jobs as this computer's user, who may not be who asked for the job.
+  const notPerson = CHANGES.has(action) ? notAPerson(deps.env) : undefined;
+  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   const json = args.flags["json"] === true;
   const now = deps.now ?? (() => Date.now());
 
@@ -938,10 +986,6 @@ export async function runApprovalsCommand(
     ).trim();
   }
 
-  // Home runs its jobs as this computer's user, who may not be who asked for the job.
-  const notPerson =
-    isId("dec", id) && isAgreement(harnessDir, id) ? notAPerson(deps.env) : undefined;
-  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   if (choice === "grant" && isId("dec", id)) {
     const request = (await settingsRequests(harnessDir, actor, deps, now(), id))?.[0];
     // Who may not decide it, and one already settled, are answered by the decision itself.
@@ -1102,6 +1146,9 @@ async function listRules(harnessDir: string, deps: ApprovalsDeps, json: boolean)
       lines.push(
         `  ${proposal.id}  ${displayPattern(proposal.terms.pattern)}  until ${displayPattern(proposal.terms.expiresAt)}`,
       );
+      if (proposal.sessionRoot !== undefined) {
+        lines.push(`    asked for an approval kept in ${displayPattern(proposal.sessionRoot)}`);
+      }
       for (const verb of proposal.verbs) lines.push(`    ${verb}`);
     }
   }

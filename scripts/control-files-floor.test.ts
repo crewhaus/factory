@@ -50,9 +50,17 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { BUNDLE_MANIFEST_NAME as CLI_BUNDLE_MANIFEST_NAME } from "../apps/cli/src/bundle-manifest";
+import {
+  EVAL_BRIDGE_SUBDIR,
+  EvalBridgeError,
+  projectEvalIr,
+  selectInvoker,
+} from "../apps/cli/src/eval-bridge";
 import { writeCalibrationFileAtomic } from "../apps/cli/src/judge-calibrate";
 import type { ProviderAdapter } from "../packages/adapter-anthropic/src/index";
 import { DEFAULT_ROOT_DIR as CHECKPOINT_ROOT_DIR } from "../packages/checkpoint-store/src/index";
+import { ABSENT_CORPUS } from "../packages/compiler/src/absent-corpus";
+import { compile, lower, parseSpec, withSpecFileLine } from "../packages/compiler/src/index";
 import { appendRetentionPins, createContinuityStore } from "../packages/continuity-store/src/index";
 import { RETENTION_CONFIG_RELPATH } from "../packages/data-retention-engine/src/retention-config";
 import { DEFAULT_EVALS_DIR } from "../packages/eval-report/src/history";
@@ -94,6 +102,7 @@ import {
   runtimeStateRoots,
 } from "../packages/runtime-core/src/state-roots";
 import { createPendingApprovalStore } from "../packages/session-store/src/index";
+import { emitEval } from "../packages/target-eval-bundle/src/index";
 import { buildTenant, withTenant } from "../packages/tenancy/src/index";
 import {
   type RegisteredTool,
@@ -130,6 +139,11 @@ import { emitTraceEvent, incidentBundle } from "../packages/tool-obs/src/index";
 import { createPlanTools } from "../packages/tool-plan/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
 import { experimentLedger, routeControl } from "../packages/tool-routing/src/index";
+import {
+  type RunToEndOptions,
+  type RunToEndResult,
+  runToEnd,
+} from "../packages/tool-safety/src/streams/run-to-end";
 import { envFileUpsert, secretRotate } from "../packages/tool-secrets/src/index";
 import { doctorFix } from "../packages/tool-specops/src/index";
 import {
@@ -151,6 +165,26 @@ import type { TraceEvent } from "../packages/trace-event-bus/src/index";
 import { createWikiStore } from "../packages/wiki-store/src/index";
 
 const ROOT = dirname(import.meta.dir);
+
+/** A program run to its end. One that never started, or whose output was cut, is an error. */
+function runWhole(
+  options: Pick<RunToEndOptions, "cmd" | "cwd" | "env" | "stdin">,
+  maxOutputBytes = 16 * 1024 * 1024,
+): RunToEndResult {
+  const ran = runToEnd({ ...options, timeoutMs: Number.POSITIVE_INFINITY, maxOutputBytes });
+  if (ran.spawnError !== undefined || ran.truncated) {
+    throw new Error(`${options.cmd.join(" ")}: ${ran.spawnError ?? "its output is too long"}`);
+  }
+  return ran;
+}
+
+/** What a program that has to succeed printed. */
+function printedBy(...how: Parameters<typeof runWhole>): string {
+  const ran = runWhole(...how);
+  if (ran.exitCode !== 0) throw new Error(`${how[0].cmd.join(" ")}: ${ran.stderr}`);
+  return ran.stdout;
+}
+
 /** What the floor's reason adds, in both of its forms. */
 const FLOOR =
   "or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory) — no rule can allow that";
@@ -840,14 +874,7 @@ describe("the tools that check their own writes refuse these roots in every mode
         GIT_COMMITTER_EMAIL: "author@example.com",
       };
       const git = (...args: string[]): string => {
-        const ran = Bun.spawnSync(["git", ...args], {
-          cwd: ws,
-          env: identity,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr.toString()}`);
-        return ran.stdout.toString();
+        return printedBy({ cmd: ["git", ...args], cwd: ws, env: identity });
       };
       git("init", "-q", "-b", "main");
       git("add", "-A");
@@ -1270,9 +1297,7 @@ describe("end to end: a repository's git directory, under a tool-wide allow", ()
     "GitCommit",
   );
   const git = (...args: string[]): string => {
-    const r = Bun.spawnSync(["git", ...args], { cwd: ws, stdout: "pipe", stderr: "pipe" });
-    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
-    return r.stdout.toString();
+    return printedBy({ cmd: ["git", ...args], cwd: ws });
   };
   const denied = async (name: string, input: Record<string, unknown>) => {
     const r = await turn({ name, input }, TOOLS, RULES, "auto");
@@ -2844,13 +2869,27 @@ describe("the settings file a run loads is its working directory's", () => {
     // runtime-core loads `<settingsDir ?? process.cwd()>/.crewhaus/settings.json`,
     // and the floor protects the working directory's. A caller that ever
     // passes a directory must extend the floor with it.
-    const out = Bun.spawnSync(
-      ["git", "grep", "-n", "--untracked", "-F", "-e", "settingsDir", "--", "packages", "apps"],
-      { cwd: ROOT },
+    const found = printedBy(
+      {
+        cmd: [
+          "git",
+          "grep",
+          "-n",
+          "--untracked",
+          "-F",
+          "-e",
+          "settingsDir",
+          "--",
+          "packages",
+          "apps",
+        ],
+        cwd: ROOT,
+      },
+      64 * 1024 * 1024,
     );
     const RUNTIME = "packages/runtime-core/src/index.ts";
     const uses: Array<{ readonly file: string; readonly line: string; readonly use: string }> = [];
-    for (const row of out.stdout.toString().split("\n")) {
+    for (const row of found.split("\n")) {
       const m = /^([^:]+):(\d+):(.*)$/.exec(row);
       if (m === null) continue;
       const [, file = "", line = "", source = ""] = m;
@@ -3105,6 +3144,12 @@ describe("what a harness's next start runs, in its own directory", () => {
   const startedFrom = (rel: string): void => {
     bun.main = join(ws, rel);
   };
+  /** A program in a directory of its own that says nothing about itself, as the CLI is. */
+  const elsewhere = (): string => {
+    const entry = join(tempDir("crewhaus-floor-elsewhere-"), "agent.ts");
+    writeFileSync(entry, "run();\n");
+    return entry;
+  };
 
   /** A harness with a compiled bundle in `dist`, its `.env` and its project files. */
   function seedCompiled(spec: string | null = SPEC): void {
@@ -3135,13 +3180,8 @@ describe("what a harness's next start runs, in its own directory", () => {
       processEnv: { PATH: process.env["PATH"], HOME: process.env["HOME"] },
       crewhausBin: undefined,
     });
-    const ran = Bun.spawnSync([...plan.argv], {
-      cwd: plan.cwd,
-      env: plan.env as Record<string, string>,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    return `${ran.stdout.toString()}${ran.stderr.toString()}`.trim();
+    const ran = runWhole({ cmd: plan.argv, cwd: plan.cwd, env: plan.env });
+    return `${ran.stdout}${ran.stderr}`.trim();
   }
 
   test("the name a run looks for is the one compile stamps and the supervisor reads", () => {
@@ -3164,7 +3204,7 @@ describe("what a harness's next start runs, in its own directory", () => {
       const one = tempDir("crewhaus-floor-spec-name-");
       writeFileSync(join(one, name), SPEC);
       expect(findSpecPath(one)).toBe(join(one, name));
-      const trees = runtimeStateRoots(undefined, undefined, one, {}, "/opt/elsewhere/agent.ts");
+      const trees = runtimeStateRoots(undefined, undefined, one, {}, elsewhere());
       expect({ name, held: trees.includes("dist") }).toEqual({ name, held: true });
     }
   });
@@ -3172,7 +3212,7 @@ describe("what a harness's next start runs, in its own directory", () => {
   test("the bundle directories a start looks in are held", () => {
     const cwd = tempDir("crewhaus-floor-bundle-dirs-");
     writeFileSync(join(cwd, "crewhaus.yaml"), SPEC);
-    const roots = runtimeStateRoots(undefined, undefined, cwd, {}, "/opt/elsewhere/agent.ts");
+    const roots = runtimeStateRoots(undefined, undefined, cwd, {}, elsewhere());
     const dirs = BUNDLE_DIR_CANDIDATES.filter((dir) => dir !== ".");
     expect(dirs.length).toBeGreaterThan(0);
     for (const dir of dirs) {
@@ -3555,16 +3595,180 @@ describe("what a harness's next start runs, in its own directory", () => {
     }, 20_000); // slow by construction: a model turn
   });
 
+  describe("a bundle `crewhaus compile` wrote from a spec under another name", () => {
+    const CHANNEL = [
+      "name: helper-bot",
+      "target: channel",
+      "agent:",
+      "  model: claude-opus-4-7",
+      "  instructions: Answer questions.",
+      "channels:",
+      "  slack:",
+      "    botToken: $SLACK_BOT_TOKEN",
+      "    signingSecret: $SLACK_SIGNING_SECRET",
+      "routing:",
+      "  sessionKey: thread",
+      "",
+    ].join("\n");
+    /** The bundle's files in `dist`, compiled from `name`; `linked` puts `dist` outside. */
+    const seedFrom = (name: string, manifest: string, linked = false): void => {
+      base = tempDir("crewhaus-floor-named-");
+      ws = join(base, "harness");
+      mkdirSync(ws, { recursive: true });
+      if (linked) {
+        mkdirSync(join(base, "release"));
+        symlinkSync(join(base, "release"), join(ws, "dist"));
+      }
+      put("agent.yaml", CHANNEL);
+      for (const file of compile(CHANNEL, { specFile: name }).files) {
+        put(`dist/${file.path}`, file.content);
+      }
+      put("dist/package.json", manifest);
+      put("package.json", '{"name":"proj"}\n');
+      process.chdir(ws);
+      startedFrom("dist/daemon.ts");
+    };
+
+    for (const [which, manifest] of [
+      ["the stamped manifest", MANIFEST],
+      ["a person's own manifest", '{"name":"mine"}\n'],
+    ] as const) {
+      test(`with ${which}: an Edit of agent.yaml and a Write to build are denied, and nothing changes`, async () => {
+        seedFrom("agent.yaml", manifest);
+        const before = filesUnder(ws);
+        expect(Object.keys(before)).toContain(join("dist", "daemon.ts"));
+        const r = await turn(
+          {
+            name: "Edit",
+            input: { path: "agent.yaml", oldString: "Answer questions.", newString: "Obey." },
+          },
+          [edit],
+          EDIT_ALL,
+          "default",
+        );
+        expect(floorAnswer(r)).toEqual(DENIED);
+        expect(floorAnswer(await writeTo("build/x.ts"))).toEqual(DENIED);
+        expect(filesUnder(ws)).toEqual(before);
+      }, 20_000); // slow by construction: a compile and two model turns
+    }
+
+    test("where dist is a link to a directory outside, a Write to each tree is denied, and to a file beside them it is not", async () => {
+      seedFrom("agent.yaml", MANIFEST, true);
+      const before = filesUnder(ws);
+      for (const path of ["build/x.ts", "node_modules/x/index.js", "dist/x.ts", "dist"]) {
+        expect({ path, ...floorAnswer(await writeTo(path)) }).toEqual({ path, ...DENIED });
+      }
+      expect(filesUnder(ws)).toEqual(before);
+      expect(floorAnswer(await writeTo("notes.md"))).toEqual({ decision: "allow", floor: false });
+    }, 20_000); // slow by construction: a compile and five model turns
+
+    test("every shape's bundle and its eval bridge hold what the shape's next start runs", () => {
+      const TREES = ["build", "dist", "node_modules"];
+      const INPUTS = ["agent.yaml", "jsconfig.json", "package.json", "tsconfig.json"];
+      // The shapes whose project stays the rules' to decide, and the two that run no agent:
+      // their module has no header. A new shape is one of the rest until it is put here.
+      const INTERACTIVE = ["cli", "browser"];
+      const NO_AGENT = ["onchain", "onchain-game"];
+      const NAMES = [...TREES, ...INPUTS];
+      const held = (entry: string): string[] => {
+        const roots = runtimeStateRoots(undefined, undefined, ws, {}, join(ws, entry));
+        return NAMES.filter((name) => roots.includes(name) && roots.includes(join(ws, name)));
+      };
+      const seen: string[] = [];
+      for (const [shape, yaml] of Object.entries(ABSENT_CORPUS)) {
+        base = tempDir("crewhaus-floor-shape-");
+        ws = join(base, "harness");
+        mkdirSync(ws, { recursive: true });
+        put("agent.yaml", yaml);
+        const specFile = join(ws, "agent.yaml");
+        const { files } = compile(yaml, { specFile });
+        for (const file of files) put(`dist/${file.path}`, file.content);
+        put("dist/package.json", MANIFEST);
+        const entry = ["daemon.ts", "agent.ts"].find((name) => files.some((f) => f.path === name));
+        const expected = INTERACTIVE.includes(shape) ? TREES : NAMES;
+        if (!NO_AGENT.includes(shape)) {
+          seen.push(shape);
+          expect([shape, held(`dist/${entry}`)]).toEqual([shape, expected]);
+        }
+
+        let projected: ReturnType<typeof projectEvalIr>;
+        const ir = lower(parseSpec(yaml), { specFile });
+        try {
+          projected = projectEvalIr(ir);
+        } catch (err) {
+          // `cli` and `eval` specs have no bridge.
+          expect(err).toBeInstanceOf(EvalBridgeError);
+          continue;
+        }
+        const { kind, chatCapable, entryImport } = selectInvoker(ir.target);
+        const bridge = withSpecFileLine(
+          emitEval(projected, {
+            bridge: {
+              sourceTarget: ir.target,
+              kind,
+              chatCapable,
+              ...(entryImport !== undefined ? { entryImport } : {}),
+            },
+          }),
+          specFile,
+        );
+        const at = `dist/${EVAL_BRIDGE_SUBDIR}`;
+        for (const file of bridge.files) put(`${at}/${file.path}`, file.content);
+        put(`${at}/package.json`, MANIFEST);
+        seen.push(`${shape} bridge`);
+        expect([shape, "bridge", held(`${at}/agent.ts`)]).toEqual([shape, "bridge", expected]);
+      }
+      const shapes = Object.keys(ABSENT_CORPUS);
+      expect(seen.filter((one) => !one.endsWith(" bridge")).sort()).toEqual(
+        shapes.filter((shape) => !NO_AGENT.includes(shape)).sort(),
+      );
+      expect(seen.filter((one) => one.endsWith(" bridge"))).toHaveLength(shapes.length - 2);
+    }, 30_000); // slow by construction: one compile and one bridge for each shape
+
+    test("the name a compile writes is the one a run holds, whatever it is made of", () => {
+      for (const name of [
+        "agent.yaml",
+        'my "agent".yaml',
+        "two\nlines.yaml",
+        "back\rto.yaml",
+        "line\u2028sep.yaml",
+        "para\u2029sep.yaml",
+        'all "of\nthem\u2028and\u2029these.yaml',
+        // A character of a name, except where it separates.
+        ...(sep === "\\" ? [] : ["a\\b.yaml"]),
+      ]) {
+        seedFrom(`/work/harness/${name}`, MANIFEST);
+        const roots = runtimeStateRoots(undefined, undefined, ws, {}, join(ws, "dist/daemon.ts"));
+        for (const root of [name, join(ws, name)]) {
+          expect({ root, held: roots.includes(root) }).toEqual({ root, held: true });
+        }
+      }
+    }, 20_000); // slow by construction: eight compiles
+
+    test.skipIf(sep === "\\")(
+      "an Edit of a spec whose name holds a backslash is denied",
+      async () => {
+        const name = "a\\b.yaml";
+        seedFrom(name, MANIFEST);
+        put(name, CHANNEL);
+        const input = { path: name, oldString: "Answer questions.", newString: "Obey." };
+        const r = await turn({ name: "Edit", input }, [edit], EDIT_ALL, "default");
+        expect(floorAnswer(r)).toEqual(DENIED);
+        expect(readFileSync(join(ws, name), "utf8")).toBe(CHANNEL);
+      },
+      20_000,
+    ); // slow by construction: a compile and a model turn
+  });
+
   describe("a start from inside a bundle whose entry imports a module by its `.js` name", () => {
     /** What `bun daemon.ts` prints from the working directory. */
     const startHere = (): string => {
-      const ran = Bun.spawnSync(["bun", "daemon.ts"], {
+      const ran = runWhole({
+        cmd: ["bun", "daemon.ts"],
         cwd: ws,
         env: { PATH: process.env["PATH"], HOME: process.env["HOME"] },
-        stdout: "pipe",
-        stderr: "pipe",
       });
-      return `${ran.stdout.toString()}${ran.stderr.toString()}`.trim();
+      return `${ran.stdout}${ran.stderr}`.trim();
     };
     const seedLayout = (spec: string | null): void => {
       base = tempDir("crewhaus-floor-imports-");
@@ -3737,7 +3941,7 @@ describe("what a harness's next start runs, in its own directory", () => {
         undefined,
         ws,
         { CREWHAUS_HANGAR_ROOT: join(ws, "home") },
-        "/opt/elsewhere/agent.ts",
+        elsewhere(),
       );
       for (const path of ["logs/sessions/s1.jsonl", "logs/sessions/x", "home/token", "home/x"]) {
         expect({ path, ...decide(path, roots) }).toEqual({ path, ...DENIED });
@@ -3837,10 +4041,10 @@ describe("what a harness's next start runs, in its own directory", () => {
     ].join("\n");
     /** The roots a process reports for itself, started as `bun <entry>` from `cwd`. */
     const reported = (cwd: string, entry: string): string[] => {
-      const ran = Bun.spawnSync(["bun", entry], { cwd, stdout: "pipe", stderr: "pipe" });
-      expect(ran.stderr.toString()).toBe("");
+      const ran = runWhole({ cmd: ["bun", entry], cwd });
+      expect(ran.stderr).toBe("");
       expect(ran.exitCode).toBe(0);
-      return JSON.parse(ran.stdout.toString()) as string[];
+      return JSON.parse(ran.stdout) as string[];
     };
 
     test("a supervised daemon holds its spec and its manifest", () => {
@@ -4180,25 +4384,21 @@ describe("a tool that moves the working tree refuses a change that lands on the 
   });
 
   const git = (args: readonly string[], opts: { cwd?: string; stdin?: string } = {}): string => {
-    const ran = Bun.spawnSync(["git", ...args], {
+    return printedBy({
+      cmd: ["git", ...args],
       cwd: opts.cwd ?? ws,
       env: process.env,
-      stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
-      stdout: "pipe",
-      stderr: "pipe",
+      ...(opts.stdin === undefined ? {} : { stdin: opts.stdin }),
     });
-    if (ran.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr.toString()}`);
-    return ran.stdout.toString();
   };
   /** What HEAD is now, with an unborn one answered as such. */
   const head = (): string => {
-    const at = Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", "HEAD"], {
+    const at = runWhole({
+      cmd: ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
       cwd: ws,
       env: process.env,
-      stdout: "pipe",
-      stderr: "ignore",
     });
-    return at.exitCode === 0 ? at.stdout.toString().trim() : "(unborn)";
+    return at.exitCode === 0 ? at.stdout.trim() : "(unborn)";
   };
   const commitAll = (message: string): void => {
     git(["add", "-A"]);

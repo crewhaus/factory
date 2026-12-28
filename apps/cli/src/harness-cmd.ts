@@ -37,7 +37,10 @@ import {
  */
 import { yamlFaultWords } from "@crewhaus/errors";
 import {
+  type BaselineEntry,
   baselineKeyFor,
+  clearedPinOf,
+  heldBecause,
   lineageOfEntry,
   readBaselines,
   readRunIndexLatest,
@@ -333,7 +336,9 @@ function inventoryDeps(): BuildInventoryDeps {
 
 /** The baseline-comparison eval-health reader `fleet status` and
  *  `harness list` both wire: healthy unless the newest run for a pinned
- *  LINEAGE fell below that baseline run's pass rate. Exported because the
+ *  LINEAGE fell below that baseline run's pass rate. With no live pin, a lineage
+ *  is held to what an agent's tool cleared there, as `crewhaus eval` holds it,
+ *  and one where that cannot be told needs attention. Exported because the
  *  entry file's `crewhaus fleet status` wires the very same reader — the two
  *  copies drifted apart once already (one learned the 0.6.0 lineage key and
  *  the other did not), so there is exactly one now. */
@@ -341,8 +346,19 @@ export const readEvalHealth: EvalHealthReader = (evalsDir) => {
   const runs = readRunIndexLatest(evalsDir);
   if (runs.length === 0) return { healthy: true, note: "no runs recorded" };
   const baselines = readBaselines(evalsDir);
-  const baselineList = Object.values(baselines);
-  if (baselineList.length === 0) {
+  const baselineList: BaselineEntry[] = Object.values(baselines);
+  const armOf = (e: Pick<BaselineEntry, "datasetName" | "armId" | "routing">): string =>
+    `${e.datasetName}${e.armId !== undefined ? `#${e.armId}` : e.routing !== undefined ? "#routed" : ""}`;
+  const untold: string[] = [];
+  for (const [key, run] of new Map(runs.map((r) => [baselineKeyFor(lineageOfEntry(r)), r]))) {
+    if (Object.hasOwn(baselines, key)) continue;
+    const held = clearedPinOf(evalsDir, key, runs);
+    if (held.state === "cleared") baselineList.push(held.pin);
+    if (held.state === "unknown") {
+      untold.push(`cannot tell what ${armOf(run)} is held to (${heldBecause(held)})`);
+    }
+  }
+  if (baselineList.length === 0 && untold.length === 0) {
     return { healthy: true, note: `${runs.length} run(s), no baseline pinned` };
   }
   let regressed = false;
@@ -361,15 +377,16 @@ export const readEvalHealth: EvalHealthReader = (evalsDir) => {
     if (latest === undefined || baselineRun === undefined) continue;
     if (latest.passRate < baselineRun.passRate) {
       regressed = true;
-      const armSuffix =
-        b.armId !== undefined ? `#${b.armId}` : b.routing !== undefined ? "#routed" : "";
       notes.push(
-        `${b.datasetName}${armSuffix} ${(latest.passRate * 100).toFixed(0)}% < baseline ${(baselineRun.passRate * 100).toFixed(0)}%`,
+        `${armOf(b)} ${(latest.passRate * 100).toFixed(0)}% < baseline ${(baselineRun.passRate * 100).toFixed(0)}%`,
       );
     }
   }
-  return regressed
-    ? { healthy: false, note: `below baseline: ${notes.join("; ")}` }
+  if (regressed) {
+    return { healthy: false, note: [`below baseline: ${notes.join("; ")}`, ...untold].join("; ") };
+  }
+  return untold.length > 0
+    ? { healthy: false, note: untold.join("; "), state: "not_measured" }
     : { healthy: true, note: "all baselines held" };
 };
 

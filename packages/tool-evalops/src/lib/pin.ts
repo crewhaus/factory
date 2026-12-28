@@ -23,10 +23,14 @@
  * The tool moves a pin only onto a run measured like it, and never over a protected
  * criterion: a run that changes one (its digest, how it is measured, or a case inside
  * its scope, read from both runs' results) is refused, and so is a clear of a pin that
- * lists one. A lineage this tool cleared is held to the pin it cleared: a later `set` is
- * refused unless its run is measured like that one. Each move and clear is recorded first,
- * in `baseline-moves.jsonl`, with the run and session it came from and its reason; a
- * receipt is written for it afterwards.
+ * lists one. What this tool cleared stays the baseline of a run that judges itself, until
+ * a run passes against it, this tool sets a run measured the same way, or a person sets a
+ * new one (`@crewhaus/eval-report`'s `clearedPinOf`, which the plan, the commit and every
+ * other pin path share): a later `set` is refused unless its run is measured like the
+ * cleared one. A set and a clear change only the pin the plan saw: with another there when
+ * they are written, nothing is. Each move and clear is recorded first, in
+ * `baseline-moves.jsonl`, with the run and session it came from and its reason, and then
+ * how it ended; a receipt is written afterwards for each one that landed.
  */
 import * as path from "node:path";
 import {
@@ -35,16 +39,19 @@ import {
   type BaselineLineage,
   type BaselineLookup,
   type BaselinesFile,
+  type ClearedPin,
   HistoryWriteError,
   ReportError,
   type RunIndexEntry,
   baselineKey,
   baselineKeyFor,
   clearBaseline,
+  clearedPinOf,
+  clearedPinRefusal,
+  heldBecause,
   pinFromIndexEntry,
   pinRun,
   protectedPinChanges,
-  readBaselineMoves,
   sameInstrumentRefusal,
 } from "@crewhaus/eval-report";
 import { probeKind, resolveContained } from "@crewhaus/tool-safety/fs";
@@ -61,6 +68,10 @@ import {
 import { RESULTS_FILENAME } from "./run";
 
 export type PinAction = "show" | "set" | "clear";
+
+/** What a cleared pin goes on being, as the warnings say it. */
+const STAYS =
+  "stays the baseline of a run that judges itself, until a run passes against it, this tool sets a run measured the same way, or a person sets a new one";
 
 /** What a pin this tool writes records as having pinned it. */
 const PIN_CMD = "EvalBaselinePin";
@@ -122,24 +133,6 @@ export type PlanInput = {
 };
 
 /**
- * What a `set` onto a lineage with no live pin is held to: when this tool's own last
- * recorded move for the lineage cleared it, the pin it cleared. A clear here therefore
- * never opens a lineage to a run measured another way; only a person's re-anchor does.
- * `"unknown"` when the record of moves, or the cleared run's index row, cannot be read.
- */
-function clearedPinOf(input: PlanInput): BaselineEntry | "unknown" | undefined {
-  const read = readBaselineMoves(input.evalsDir.real);
-  if (read.unreadable !== undefined) return "unknown";
-  const last = [...read.moves].reverse().find((m) => m.move.lineage === input.lookup.key);
-  if (last === undefined || last.move.to !== null || last.move.from === null) return undefined;
-  const from = last.move.from;
-  const row = [...(input.entries ?? [])].reverse().find((e) => e.runId === from);
-  if (row === undefined) return "unknown";
-  const entry = pinFromIndexEntry(row, row.ts, { lineageKey: input.lookup.key });
-  return entry.ok ? entry.pin : "unknown";
-}
-
-/**
  * Decide what a pin call would do, without doing it.
  *
  * `dryRun` and the real call both run THIS function and then differ only in
@@ -162,9 +155,18 @@ export function planPin(input: PlanInput): Loaded<PinPlan> {
         ? `${input.lineage.specName}/${input.lineage.datasetName}#routed`
         : `${input.lineage.specName}/${input.lineage.datasetName}`;
   const warnings: string[] = [];
+  // With no live pin, the run the record of this tool's moves names is the one held to.
+  const cleared: ClearedPin =
+    previous === undefined
+      ? clearedPinOf(input.evalsDir.real, key, input.entries ?? [], input.row?.runId)
+      : { state: "none" };
   if (previous === undefined && input.action !== "set") {
     warnings.push(
-      `no baseline is pinned for ${label} — a regression gate against this lineage has nothing to compare and passes vacuously`,
+      cleared.state === "none"
+        ? `no baseline is pinned for ${label} — a regression gate against this lineage has nothing to compare and passes vacuously`
+        : cleared.state === "cleared"
+          ? `no baseline is pinned for ${label} (${heldBecause(cleared)}): run ${cleared.pin.runId} ${STAYS}`
+          : `no baseline is pinned for ${label}, and what it is held to cannot be compared (${heldBecause(cleared)}): a requested gate fails until a person re-anchors it with \`crewhaus eval --rebaseline --reason <code>\``,
     );
   }
   if (legacyPresent) {
@@ -216,10 +218,7 @@ export function planPin(input: PlanInput): Loaded<PinPlan> {
         value: {
           ...base,
           previous,
-          warnings: [
-            ...warnings,
-            `clearing ${label}'s pin on run ${previous.runId}: until a run is pinned again, its regression gate has nothing to compare against`,
-          ],
+          warnings: [...warnings, `clearing ${label}'s pin on run ${previous.runId}: it ${STAYS}`],
           changes: true,
         },
       };
@@ -255,31 +254,19 @@ export function planPin(input: PlanInput): Loaded<PinPlan> {
   // pinned; the write below asks the same question (`sameInstrumentOnly`).
   const reanchor = sameInstrumentRefusal(row, previous);
   if (reanchor !== undefined) return fail("refused", reanchor.reason);
-  if (previous === undefined) {
-    // A lineage this tool cleared is held to the pin it cleared.
-    const cleared = clearedPinOf(input);
-    if (cleared === "unknown") {
-      return fail(
-        "refused",
-        `${label}'s pin was cleared by this tool, and the run it cleared cannot be read to compare instruments — a person re-anchors it with \`crewhaus eval --rebaseline --reason <code>\``,
-      );
-    }
-    const again = cleared === undefined ? undefined : sameInstrumentRefusal(row, cleared);
-    if (again !== undefined) {
-      return fail(
-        "refused",
-        `${label}'s pin was cleared by this tool, and run ${row.runId} is not measured like the run it cleared (${again.reason})`,
-      );
-    }
-  }
+  // With no live pin, a lineage this tool cleared is held to the pin it cleared; the
+  // write below asks the same question (`clearedPin: "hold"`).
+  const held = clearedPinRefusal(row, cleared);
+  if (held !== undefined) return fail("refused", held.reason);
+  const replaced = previous ?? (cleared.state === "cleared" ? cleared.pin : undefined);
   // No owner check is offered here: a pin that changes a protected criterion
   // is refused, and the refusal names the command the owner uses.
   // What else the run changes about a protected criterion, read from both runs'
   // results: a dropped case inside its scope, or a criterion measured differently.
-  const protectedMoves = protectedPinChanges(input.evalsDir.real, row, previous);
+  const protectedMoves = protectedPinChanges(input.evalsDir.real, row, replaced);
   const pinned = pinFromIndexEntry(row, row.ts, {
     lineageKey: key,
-    ...(previous !== undefined ? { replaced: previous } : {}),
+    ...(replaced !== undefined ? { replaced } : {}),
     protectedChanges: protectedMoves,
   });
   if (!pinned.ok) {
@@ -398,19 +385,26 @@ export function commitPin(
       const pinned = pinRun(row, row.ts, dir.real, {
         lineageKey: plan.key,
         cmd: PIN_CMD,
+        clearedPin: "hold",
+        over: plan.previous ?? null,
         sameInstrumentOnly: true,
         protectedChanges: "from-results",
       });
       if (!pinned.ok) {
         return fail(
-          pinned.refusal.code === "protected" || pinned.refusal.code === "reanchor"
+          ["protected", "reanchor", "changed"].includes(pinned.refusal.code)
             ? "refused"
             : "bad-input",
           pinned.refusal.reason,
         );
       }
     } else if (plan.action === "clear" && plan.previous !== undefined) {
-      clearBaseline(plan.key, dir.real);
+      if (!clearBaseline(plan.key, dir.real, plan.previous)) {
+        return fail(
+          "refused",
+          `${plan.label} is not pinned to run ${plan.previous.runId} as it was any more: another pin is there now, or none, and nothing was written`,
+        );
+      }
     }
   } catch (err) {
     const shown = `${renderPath(dirRel)}/${BASELINES_FILENAME}`;

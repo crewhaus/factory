@@ -759,7 +759,7 @@ describe("adopt", () => {
       plan: h.plan,
     });
     expect(await second.adopt()).toBe("lost");
-    expect(second.snapshot().forensics?.tail).toEqual(["it died alone"]);
+    expect(second.snapshot().forensics).toEqual({ runId: runfile.runId, tail: ["it died alone"] });
     expect(second.snapshot().state).toBe("crashed");
     second.close();
   });

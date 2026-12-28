@@ -4,7 +4,7 @@
 import { loadRetentionConfig } from "@crewhaus/data-retention-engine";
 import { createBudgetStore } from "@crewhaus/durable-state";
 import { createGatewayServer, type GatewayFederationConfig } from "@crewhaus/gateway-server";
-import { createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";
+import { checkFederationDeploymentId, createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";
 import { openAuditLog } from "@crewhaus/audit-log";
 import { createControlPlane, runDrainSweep } from "@crewhaus/gateway-protocol/control";
 import { createRunContext } from "@crewhaus/run-context";
@@ -15,6 +15,11 @@ import { runOneTurn } from "./agent.ts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 const TENANTS_ROOT = process.env.CREWHAUS_TENANTS_ROOT ?? "/tmp/crewhaus-tenants";
+const __federationRefusal = checkFederationDeploymentId(process.env);
+if (__federationRefusal !== undefined) {
+  console.error(__federationRefusal);
+  process.exit(21);
+}
 const PORT = Number(process.env.PORT ?? 3000);
 // Bind every interface unless told otherwise. gateway.listen defaults to
 // 127.0.0.1 — right for a library, wrong here: this is the daemon's only
@@ -195,12 +200,17 @@ const federation: GatewayFederationConfig | undefined =
             runId: `fedrun_${randomBytes(4).toString("hex")}`,
             sessionId: `fedsess_${randomBytes(6).toString("hex")}`,
           });
+          const fedLog = await gateway.getAuditLog(fedTenant);
           const reply = await withTenant(fedTenant, () =>
             runOneTurn({
               tenantId: fedTenant.id,
               sessionId: fedRunContext.sessionId,
               input: ctx.envelope.payload,
-              extraOptions: { runContext: fedRunContext },
+              extraOptions: {
+                runContext: fedRunContext,
+                justificationAuditSink: fedLog,
+                egressAuditSink: fedLog,
+              },
             }),
           );
           return { reply };

@@ -37,7 +37,7 @@ import type { DecisionActor } from "./decisions";
 import {
   SECURITY_SETTINGS_PATHS,
   createDecisions,
-  governedAncestorOf,
+  governedAncestorsOf,
   harnessForSessionRoot,
   settingsWriteClass,
 } from "./decisions";
@@ -54,6 +54,7 @@ import {
   NOW,
   linkLocalMember,
   park,
+  parkAt,
   plantProjection,
   removeTempDirs,
   rig,
@@ -1285,6 +1286,37 @@ describe("harnessForSessionRoot", () => {
     expect(harnessForSessionRoot(root, { cwd: tempDir() })).toEqual({ state: "one", dir: h });
   });
 
+  test("a folder below the tenants root is not that harness's: a tenant's root lies right under it", () => {
+    const h = harnessWithEnv(tempDir());
+    const tenants = join(h, ".crewhaus", "tenants");
+    for (const root of [
+      join(tenants, "other-harness", "t1", "sessions"),
+      join(tenants, "t1", "elsewhere"),
+      join(tenants, "sessions"),
+      tenants,
+    ]) {
+      expect(harnessForSessionRoot(root, { registry: () => [h] })).toEqual({ state: "none" });
+    }
+  });
+
+  test("a folder `holdsTenants` turns down does not answer for the tenants root in it", () => {
+    const h = harnessWithEnv(tempDir());
+    const other = harnessWithEnv(tempDir());
+    const root = join(h, ".crewhaus", "tenants", "t1", "sessions");
+    const asked: string[] = [];
+    const holdsTenants = (dir: string): boolean => {
+      asked.push(dir);
+      return false;
+    };
+    expect(harnessForSessionRoot(root, { cwd: other, holdsTenants })).toEqual({ state: "none" });
+    expect(asked).toEqual([h]);
+    // Its own sessions folder is its own whatever is said of the tenants.
+    expect(harnessForSessionRoot(join(h, ".crewhaus", "sessions"), { holdsTenants })).toEqual({
+      state: "one",
+      dir: h,
+    });
+  });
+
   test("a root inside a harness nested in another belongs to the nested harness alone", () => {
     const outer = harnessWithEnv(tempDir(), join("inner", "s"));
     const inner = harnessWithEnv(join(outer, "inner"), "s");
@@ -1676,6 +1708,83 @@ describe("a request to the owner is granted only on the terms its approval gives
     const read = readProposals(harness);
     return read.state === "present" ? read.rows.find((row) => row.id === id)?.state : read.state;
   };
+
+  test("a request keeps the folder its approval is in, and the owner grants it from any head", async () => {
+    const heads = [
+      () => ({}),
+      (harness: string) => ({ rootDir: join(harness, ".crewhaus", "sessions") }),
+    ];
+    for (const head of heads) {
+      const r = governed();
+      const inHarness = join(".crewhaus", "tenants", "t1", "sessions");
+      const outside = join(tempDir(), "t1", "sessions");
+      const places = [
+        { root: join(r.harness, inHarness), kept: inHarness },
+        { root: outside, kept: outside },
+      ];
+      for (const { root, kept } of places) {
+        const path = kept === outside ? "notes/a.md" : "notes/b.md";
+        const p = await parkAt(root, "Write", { path });
+        const asked = await r.service.decisions.resolve({
+          harnessDir: r.harness,
+          rootDir: root,
+          ref: p.id,
+          choice: "grant",
+          actor: as(r.maintainer),
+          via: "cli",
+          always: true,
+        });
+        expect(asked.proposal?.sessionRoot).toBe(kept);
+        const granted = await r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ...head(r.harness),
+          ref: asked.proposal?.id ?? "",
+          choice: "grant",
+          actor: as(r.owner),
+          via: "cli",
+        });
+        expect([granted.outcome, granted.rule?.pattern]).toEqual(["decided", `Write(${path})`]);
+      }
+    }
+  });
+
+  test("an approval that no longer stands in the folder a request keeps gives no rule", async () => {
+    const r = governed();
+    const root = join(tempDir(), "t1", "sessions");
+    const p = await parkAt(root, "Write", { path: "notes/a.md" });
+    const asked = await r.service.decisions.resolve({
+      harnessDir: r.harness,
+      rootDir: root,
+      ref: p.id,
+      choice: "grant",
+      actor: as(r.maintainer),
+      via: "cli",
+      always: true,
+    });
+    const gone = await r.service.decisions.supersede({
+      harnessDir: r.harness,
+      rootDir: root,
+      ref: p.id,
+      reason: "decided-in-error",
+      actor: as(r.owner),
+      via: "cli",
+    });
+    expect(gone.outcome).toBe("superseded");
+    const granted = await r.service.decisions.resolve({
+      harnessDir: r.harness,
+      ref: asked.proposal?.id ?? "",
+      choice: "grant",
+      actor: as(r.owner),
+      via: "cli",
+    });
+    expect(granted.outcome).toBe("invalid");
+    expect(granted.reason).toContain("ask for it again");
+    expect(readStandingRules(r.harness).state).toBe("absent");
+  });
+
+  test("a request about the harness's own sessions folder names no folder", async () => {
+    expect((await filed()).honest.sessionRoot).toBeUndefined();
+  });
 
   test("a planted whole-tool pattern, a far end and an approval no store holds are invalid, and write nothing", async () => {
     const r = await filed();
@@ -2081,8 +2190,8 @@ describe("a session root reached through a link", () => {
       throw err;
     }
     expect(harnessForSessionRoot(link, { cwd: tempDir() })).toEqual({ state: "one", dir: h });
-    expect(governedAncestorOf(link)).toBe(h);
-    expect(governedAncestorOf(join(tempDir(), "s"))).toBeUndefined();
+    expect(governedAncestorsOf(link).map((above) => above.dir)).toEqual([h]);
+    expect(governedAncestorsOf(join(tempDir(), "s"))).toEqual([]);
   });
 });
 

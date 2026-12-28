@@ -1374,3 +1374,72 @@ describe("a candidate that abstains on a case the base measured", () => {
     expect(check.reason).toContain("not measured: hard");
   });
 });
+
+describe("who may decide is asked again right before the first write", () => {
+  test("a rollback nobody may decide any more writes nothing; one somebody may is made", async () => {
+    const dir = await harness();
+    const row = await propose(dir);
+    const { runners } = fakeRunners((_l, a) => allPass(a));
+    const checked = await checkChange({ harnessDir: dir, chg: row.id, runners, actor: ACTOR, now });
+    if (!checked.ok) throw new Error(checked.reason);
+    await grant(dir, checked.decision as string);
+    const adopted = await adoptChange({
+      harnessDir: dir,
+      chg: row.id,
+      expect: row.base.revision,
+      withoutHoldout: true,
+      actor: ACTOR,
+      mayDecide: () => true,
+      instrumentNow: sameInstrument,
+      now,
+    });
+    if (!adopted.ok) throw new Error(adopted.reason);
+    const back = {
+      harnessDir: dir,
+      chg: row.id,
+      expect: adopted.row.adoption?.revision as string,
+      actor: ACTOR,
+      now,
+    };
+    const asked: string[] = [];
+    const refused = await rollbackChange({
+      ...back,
+      mayDecide: (needed) => {
+        asked.push(needed);
+        return false;
+      },
+    });
+    expect(refused).toMatchObject({ ok: false, code: "not-authorized" });
+    expect(asked).toEqual(["maintainer"]);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(CANDIDATE);
+    expect(readChange(dir, row.id)?.state).toBe("adopted");
+    expect((await rollbackChange({ ...back, mayDecide: () => true })).ok).toBe(true);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+  });
+
+  test("a live check nobody may confirm any more starts nothing; a check that is not live asks nobody", async () => {
+    const dir = await harness();
+    const row = await propose(dir);
+    const { runners, calls } = fakeRunners((_l, a) => allPass(a));
+    const base = { harnessDir: dir, chg: row.id, runners, actor: ACTOR, now };
+    for (const answers of [[false], [true, false]]) {
+      const left = [...answers];
+      const refused = await checkChange({
+        ...base,
+        live: { confirmedBy: ACTOR },
+        mayDecide: () => left.shift() ?? false,
+      });
+      expect(refused).toMatchObject({ ok: false, code: "not-authorized" });
+      expect(left).toEqual([]);
+      expect(calls.evals).toEqual([]);
+      expect(readChange(dir, row.id)?.state).toBe("proposed");
+    }
+    const checked = await checkChange({
+      ...base,
+      mayDecide: () => {
+        throw new Error("asked");
+      },
+    });
+    expect(checked.ok).toBe(true);
+  });
+});

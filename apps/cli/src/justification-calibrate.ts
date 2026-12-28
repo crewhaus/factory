@@ -43,7 +43,13 @@ import { type JustificationJudge, ruleBasedJustificationJudge } from "@crewhaus/
 
 export type JustificationRecord = {
   readonly toolName: string;
-  readonly justification: string;
+  /** The words the model gave, or `undefined` for a {@link sealed} record. */
+  readonly justification?: string;
+  /**
+   * The record's text is sealed: its conversation used a person's profile notes, and only
+   * their key opens it. Its tool, verdict, judge and confidence are as in any record.
+   */
+  readonly sealed?: true;
   readonly verdict: "allow" | "deny";
   readonly reason?: string;
   readonly judgeModel: string;
@@ -56,8 +62,15 @@ function asObject(v: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** Whether an audit field holds sealed text in place of words (runtime-core's people guard). */
+function isSealed(value: unknown): boolean {
+  const field = asObject(value);
+  return field !== undefined && Object.hasOwn(field, "sealed");
+}
+
 /** Extract `permission_justification_evaluated` records from parsed audit
- *  objects, defensively (malformed/other kinds skipped). */
+ *  objects, defensively (malformed/other kinds skipped). A record whose text is
+ *  sealed is kept, without it. */
 export function extractJustificationRecords(
   auditObjects: ReadonlyArray<unknown>,
 ): JustificationRecord[] {
@@ -71,11 +84,13 @@ export function extractJustificationRecords(
     const justification = typeof p["justification"] === "string" ? p["justification"] : undefined;
     const verdict = p["verdict"];
     const judgeModel = typeof p["judgeModel"] === "string" ? p["judgeModel"] : "(unknown)";
-    if (toolName === undefined || justification === undefined) continue;
+    const sealed = isSealed(p["justification"]);
+    if (toolName === undefined || (justification === undefined && !sealed)) continue;
     if (verdict !== "allow" && verdict !== "deny") continue;
     out.push({
       toolName,
-      justification,
+      ...(justification !== undefined ? { justification } : {}),
+      ...(sealed ? { sealed: true as const } : {}),
       verdict,
       ...(typeof p["reason"] === "string" ? { reason: p["reason"] } : {}),
       judgeModel,
@@ -166,7 +181,15 @@ export type CalibrationResult = {
   readonly proposedThreshold: number;
   /** Tools whose ALLOW verdicts disagree with the outcome (over-allow). */
   readonly highDisagreementTools: ReadonlyArray<string>;
+  /** Records among `evaluated` whose text is sealed; absent with none. */
+  readonly sealed?: number;
 };
+
+/** How many of `records` are sealed, as the results carry it: nothing with none. */
+function sealedCount(records: ReadonlyArray<JustificationRecord>): { readonly sealed?: number } {
+  const sealed = records.filter((record) => record.sealed === true).length;
+  return sealed > 0 ? { sealed } : {};
+}
 
 /**
  * Propose a confidence threshold that best separates ALLOW verdicts whose
@@ -321,6 +344,7 @@ export function calibrateJustification(
     estimatedFalseBlockRate,
     proposedThreshold,
     highDisagreementTools: highDisagreement.sort(),
+    ...sealedCount(records),
   };
 }
 
@@ -339,6 +363,8 @@ export type PreflightResult = {
   /** True when no sessionGoal was supplied (rule-based fidelity is degraded —
    *  only the length check runs). */
   readonly degraded: boolean;
+  /** Records that were not replayed because their text is sealed; absent with none. */
+  readonly sealed?: number;
 };
 
 /**
@@ -347,7 +373,8 @@ export type PreflightResult = {
  * no credentials — a clean explanation for the LLM-judge path is that it needs
  * a live model, which preflight does not spin up). `sessionGoal` is the spec's
  * `agent.instructions`; without it the rule-based judge runs degraded (length
- * check only) and `degraded` is true.
+ * check only) and `degraded` is true. A record whose text is sealed has no words to
+ * judge: it is counted in `sealed` and left out of the sample.
  */
 export async function preflightJustification(
   records: ReadonlyArray<JustificationRecord>,
@@ -362,7 +389,10 @@ export async function preflightJustification(
     stored: "allow" | "deny";
     replayed: "allow" | "deny";
   }>;
+  let sampled = 0;
   for (const r of records) {
+    if (r.justification === undefined) continue;
+    sampled += 1;
     const verdict = await judge({
       toolName: r.toolName,
       justification: r.justification,
@@ -377,11 +407,12 @@ export async function preflightJustification(
     }
   }
   return {
-    sampled: records.length,
+    sampled,
     wouldAllow,
     wouldDeny,
     flips,
     degraded: sessionGoal.length === 0,
+    ...sealedCount(records),
   };
 }
 
@@ -393,6 +424,9 @@ export function renderCalibrationLines(r: CalibrationResult): ReadonlyArray<stri
   lines.push(
     `${r.evaluated} justification(s) evaluated: ${r.allowed} allow, ${r.denied} deny (deny rate ${pct(r.denyRate)})`,
   );
+  if (r.sealed !== undefined) {
+    lines.push(`${r.sealed} justification(s) are sealed: only their verdicts are counted`);
+  }
   lines.push(
     `allow-agreement (allowed tools that succeeded / trusted allows): ${pct(r.allowAgreementRate)}`,
   );
@@ -423,6 +457,9 @@ export function renderPreflightLines(r: PreflightResult): ReadonlyArray<string> 
   lines.push(
     `preflight: ${r.sampled} historical justification(s) replayed → ${r.wouldAllow} allow, ${r.wouldDeny} deny, ${r.flips.length} flip(s) vs the stored verdict`,
   );
+  if (r.sealed !== undefined) {
+    lines.push(`${r.sealed} justification(s) are sealed and were not replayed`);
+  }
   if (r.degraded) {
     lines.push(
       "  ~ no session goal supplied (spec agent.instructions) — rule-based replay ran DEGRADED (length check only); pass a spec for full-fidelity replay",

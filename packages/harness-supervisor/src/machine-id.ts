@@ -12,9 +12,9 @@
  * sha256 digest, never as read, and is `undefined` when no source answers. It is read once
  * per process ({@link machineId}); {@link readMachineId} takes its sources injected.
  */
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 
 /** How long one probe may take. */
 export const MACHINE_ID_TIMEOUT_MS = 2_000;
@@ -46,19 +46,9 @@ export const LINUX_MACHINE_FILES: readonly string[] = [
 ];
 
 const defaultExec = (argv: readonly string[], timeoutMs: number): string | undefined => {
-  const [program, ...rest] = argv;
-  if (program === undefined) return undefined;
-  try {
-    const ran = spawnSync(program, rest, {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return ran.status === 0 && typeof ran.stdout === "string" ? ran.stdout : undefined;
-  } catch {
-    return undefined;
-  }
+  if (argv.length === 0) return undefined;
+  const ran = runToEnd({ cmd: argv, timeoutMs, maxOutputBytes: 1024 * 1024 });
+  return ran.exitCode === 0 && !ran.truncated ? ran.stdout : undefined;
 };
 
 const defaultReadFile = (path: string): string | undefined => {

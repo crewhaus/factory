@@ -91,6 +91,22 @@ const ONE_PASS: ReadonlyArray<string> = [
   "^\\[(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})\\]$",
   "<([^<>]*)>",
   "^\\+?[\\d\\s().-]+$",
+  "^[-+]",
+  "^BASH_(?:ALIASES|CMDS)$",
+  "[$`]",
+  // What the shells read apart: one character, one word, or a `$` and what continues its line.
+  "[<>([{]|\\$(?:\\\\\\n)*['\"]|\\\\$|\\b(?:time|coproc|function|select)\\b",
+  // `time` with an option behind it.
+  "\\btime[ \\t]+-",
+  // A list as it is set or used, or any other word.
+  "\\$\\{\\w+(?:\\[(?:[@*0]|[1-9][0-9]{0,8})\\])?\\}|\\$\\w+|(\\w+)=\\(|(\\w+)",
+  // The first substitution in a word.
+  "\\$\\(|`",
+  // A variable's name after its `$`.
+  "\\$\\{?([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])",
+  "\\$(?:\\{([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])\\}|([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]))",
+  // Plain text in a shell line, up to the next character that means something.
+  "[^ \\t\\n\\\\'\"`$;&|()<>#=[]+",
 ];
 const unlisted = (runs: ReadonlyArray<string>): string[] =>
   runs.filter((r) => !ONE_PASS.some((p) => r.startsWith(`/${p}/`)));

@@ -37,14 +37,17 @@
  *   logs that a session directory puts at the working directory.
  * - In a harness's own directory, what its next start runs. Each test here is
  *   the weakest that matches what it protects ({@link Standing}): a directory
- *   that holds a spec keeps `dist`, `build` and `node_modules` as generated
- *   trees; a compiled non-interactive bundle running from there also keeps the
- *   spec and the root `package.json`, `tsconfig.json` and `jsconfig.json`; a
- *   bundle started from inside its own directory keeps its code files, its
- *   manifest and lockfile, its dependencies and the spec's names; a compiled
+ *   that holds a spec, under a default name or the one the running bundle
+ *   carries, keeps `dist`, `build` and `node_modules` as generated trees; a
+ *   compiled non-interactive bundle running from there also keeps the spec and
+ *   the root `package.json`, `tsconfig.json` and `jsconfig.json`; a bundle
+ *   started from inside its own directory keeps its code files, its manifest
+ *   and lockfile, its dependencies and the spec's names; a compiled
  *   non-interactive bundle in a directory below keeps that directory and what
- *   lies between it and the working directory. A plain project, a project under
- *   another harness and an interactive target keep editing their own files.
+ *   lies between it and the working directory. A bundle is told by the header of
+ *   its entry or by the manifest `crewhaus compile` stamps beside it, and an eval
+ *   bridge keeps what the harness it measures keeps. A plain project, a project
+ *   under another harness and an interactive target keep editing their own files.
  *
  * CrewHaus's own code still writes all of them; the floor applies to tool
  * calls only.
@@ -58,7 +61,7 @@
  * call acts beneath with).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DEFAULT_ROOT_DIR } from "@crewhaus/event-log";
@@ -185,13 +188,11 @@ const SPEC_NAMES: readonly string[] = ["crewhaus.yaml", "crewhaus.yml"];
 /** The trees `crewhaus compile` and a package manager generate at a harness's root. */
 const INSTALLED_TREES: readonly string[] = ["dist", "build", "node_modules"];
 
-/** What a compiled non-interactive harness reads when it starts or compiles again. */
-const COMPILED_INPUTS: readonly string[] = [
-  ...SPEC_NAMES,
-  "tsconfig.json",
-  "jsconfig.json",
-  "package.json",
-];
+/**
+ * What a compiled non-interactive harness reads when it starts or compiles again, beside
+ * its spec ({@link Standing.specNames}).
+ */
+const COMPILED_INPUTS: readonly string[] = ["tsconfig.json", "jsconfig.json", "package.json"];
 
 /**
  * The name `crewhaus compile` stamps in the manifest beside a bundle's entry.
@@ -236,8 +237,29 @@ const BUNDLE_CONFIG: readonly string[] = [
 /** The lockfile a bundle's install reads, whether or not it exists yet. */
 const BUNDLE_LOCKFILES: readonly string[] = ["bun.lock", "bun.lockb"];
 
-/** The header a target's emitter writes at the top of a bundle's entry. */
-const ENTRY_TARGET = /^\/\/ Source spec: .*\(target: ([A-Za-z-]+),/m;
+/**
+ * The header a target's emitter writes at the top of a bundle's entry, with the target it
+ * names; for an eval bridge, the shape it measures; and the line `crewhaus compile` puts
+ * directly below it for a spec under another name than {@link SPEC_NAMES}, with that name
+ * as JSON.
+ */
+const ENTRY_HEADER =
+  /^\/\/ Source spec: .*\(target: ([A-Za-z-]+),(?: ir version: \d+, measures: ([A-Za-z-]+)\))?.*(?:\r?\n\/\/ Spec file: (.*))?/m;
+
+/** How every such header starts. */
+const ENTRY_HEADER_START = /^\/\/ Source spec: /m;
+
+/** The comment and blank lines a file starts with, where the emitters write the header. */
+const FIRST_COMMENTS = /^(?:(?:#!|\/\/).*(?:\r?\n|$)|[ \t]*\r?\n)*/;
+
+/**
+ * An entry no disk holds: the one of a single-file binary, a path inside the program, and
+ * the names Bun gives a program it was handed as text (`bun -e`, `bun run -`).
+ */
+const VIRTUAL_ENTRY = /[\\/](?:(?:\$bunfs|~BUN)[\\/]|\[(?:eval|stdin)\]$)/;
+
+/** The directory `crewhaus compile --with-eval-harness` writes its bridge to, in the bundle's own. */
+const BRIDGE_DIRECTORY = "eval";
 
 /**
  * The gate records a tool keeps its own store in, through a format of its own:
@@ -341,51 +363,74 @@ export function declaredEnvFiles(cwd: string): string[] {
  */
 type Standing = {
   /**
-   * A spec sits at the working directory. Its `dist`, `build` and
-   * `node_modules` are generated or installed, and a tool that works on the
-   * directory recompiles or installs rather than editing them by hand. A
-   * project with no spec keeps them as ordinary directories.
+   * A spec sits at the working directory: under a name of {@link SPEC_NAMES},
+   * under the one the running entry carries, wherever that entry lies, or as the
+   * file the run was started from ({@link runSpecFileScope}). An entry that cannot
+   * be read ({@link Entry.unread}) may name one, so it counts as well. Its `dist`,
+   * `build` and `node_modules` are generated or installed, and a tool that works on
+   * the directory recompiles or installs rather than editing them by hand. A project
+   * with no spec keeps them as ordinary directories.
    */
   readonly holdsSpec: boolean;
   /**
-   * The process is a compiled non-interactive bundle of that spec: its entry
-   * lies inside the working directory and not under `node_modules`, and the
-   * spec's `target:` is present and is neither `cli` nor `browser`. The
-   * directory is then this harness's installation alone, so the spec and the
-   * root `package.json`, `tsconfig.json` and `jsconfig.json` are its compiled
-   * inputs. An interactive target keeps editing them, as its project's files.
+   * The process is a compiled non-interactive bundle: its entry lies inside the
+   * working directory and not under `node_modules`, and the target the entry's
+   * header names, or the `target:` of a spec with a default name at the working
+   * directory, is present and is neither `cli` nor `browser`. The directory is
+   * then this harness's installation alone, so the spec and the root
+   * `package.json`, `tsconfig.json` and `jsconfig.json` are its compiled inputs.
+   * An interactive target keeps editing them, as its project's files.
    */
   readonly compiledDaemon: boolean;
   /**
+   * Does the running entry hold project memory and skills ({@link memoryFloorRoots})?
+   * Its header names a target of {@link MEMORY_FLOOR_TARGETS}, or it cannot be read.
+   * Where the entry lies does not matter.
+   */
+  readonly entryHoldsMemory: boolean;
+  /**
+   * The names the harness's spec goes by: {@link SPEC_NAMES}, and the one the
+   * entry carries when its own header names a non-interactive target. An
+   * interactive bundle's spec is its project's file, whatever lies beside it. They
+   * are roots where {@link Standing.compiledDaemon} holds, as it does for each entry
+   * that adds a name here.
+   */
+  readonly specNames: readonly string[];
+  /**
    * The bundle this process started from, by names relative to the working
-   * directory, when the manifest `crewhaus compile` stamps sits beside the
-   * entry. A directory below the working directory is named whole; when the
-   * entry is a non-interactive target's, so are the spec's names at the working
+   * directory. The entry is a bundle's when its header names a non-interactive
+   * target, whatever `package.json` lies beside it, or when the manifest
+   * `crewhaus compile` stamps does; the header of an interactive target alone
+   * says nothing, since such a bundle may sit in a person's own project
+   * directory. A directory below the working directory is named whole; when the
+   * entry is a non-interactive target's, so are {@link SPEC_NAMES} at the working
    * directory and the dependencies, manifest and resolver config of each
    * directory from the bundle's parent up to it, and an interactive target's
-   * bundle leaves its project to the rules. A bundle started from inside itself
-   * has no spec beside it, so the manifest is the test: its dependencies, its
-   * manifest, its lockfile, its resolver config and the spec's names are named,
-   * whether or not each exists, with the code files and lockfiles at the top of
-   * the directory present when the run starts and every other spelling of each
-   * code file's name (`agent.js` and `agent.js.ts` for `agent.ts`). A file an
-   * agent adds there for its own notes or data, such as `state.json`, stays the
-   * rules' to decide. An interactive target in its own directory names nothing
-   * here.
+   * bundle leaves its project to the rules. In a bundle started from inside
+   * itself, its dependencies, its manifest, its lockfile, its resolver config and
+   * {@link SPEC_NAMES} are named, whether or not each exists, with the code files
+   * and lockfiles at the top of the directory present when the run starts and
+   * every other spelling of each code file's name (`agent.js` and `agent.js.ts`
+   * for `agent.ts`). A file an agent adds there for its own notes or data, such
+   * as `state.json`, stays the rules' to decide. An interactive target in the
+   * directory of a spec with a default name names nothing here. An eval bridge
+   * names its own directory and, in the same way, the one of the harness it
+   * measures, which holds it.
    */
   readonly ownBundle: readonly string[];
 };
 
 /**
- * The answers so far, by working directory and entry. Answered once per
- * process: a child loop computes its roots again, and a call that moves the
- * spec does not change the answer for the rest of the process.
+ * The answers so far, by working directory, entry and the path of the spec the
+ * run was started from. Answered once per process: a child loop computes its
+ * roots again, and a call that moves the spec does not change the answer for the
+ * rest of the process. The path is part of the key, and whether a file is there
+ * is part of the answer.
  */
 const STANDINGS = new Map<string, Standing>();
 
 /** `entry` relative to the working directory, when it really lies inside it and not under `node_modules`. */
-function entryInside(cwd: string, entry: string | undefined): string | undefined {
-  if (entry === undefined) return undefined;
+function entryInside(cwd: string, entry: string): string | undefined {
   let real: string;
   try {
     // A compiled binary's virtual entry has no real path, and lies in no directory here.
@@ -425,26 +470,88 @@ function holdsBundleManifest(dir: string): boolean {
   }
 }
 
+/** Does this target answer without a person at its prompt? No target is no answer. */
+function nonInteractive(target: string | undefined): boolean {
+  return target !== undefined && target !== "cli" && target !== "browser";
+}
+
 /**
- * Is the entry a non-interactive target's? Its header names the target; an entry
- * with no such header goes by the file name the daemon targets give it.
+ * The spec's file name as an entry carries it, read back: a plain file name, or
+ * `undefined` for anything else, a path and a text that does not parse included. What
+ * separates a directory from a name is the system's own rule, so a backslash does on
+ * Windows and is part of the name elsewhere.
  */
-function entryNonInteractive(cwd: string, entryRel: string): boolean {
+function carriedSpecName(json: string | undefined): string | undefined {
+  if (json === undefined) return undefined;
+  let name: unknown;
+  try {
+    name = JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+  if (typeof name !== "string" || name === "" || name === "." || name === "..") return undefined;
+  return name.includes("\0") || basename(name) !== name ? undefined : name;
+}
+
+/** What a running entry says about itself. */
+type Entry = {
+  /** The target its header names; for an eval bridge, the shape it measures. */
+  readonly target?: string;
+  /** The name of its spec's file, when that is not one of {@link SPEC_NAMES}. */
+  readonly specName?: string;
+  /**
+   * Is it a non-interactive target's? Its header names the target; an entry with no
+   * such header goes by the file name the daemon targets give it.
+   */
+  readonly daemon: boolean;
+  /** Is it an eval bridge that names the shape it measures? */
+  readonly bridge?: true;
+  /**
+   * What it is cannot be told: it is not on the disk, is no regular file or cannot be
+   * read, or it starts with a header that names no target. A program without a header is
+   * none of these, and neither is {@link VIRTUAL_ENTRY}.
+   */
+  readonly unread?: true;
+};
+
+/**
+ * {@link Entry}, read from the file once, wherever it lies. In an entry inside the working
+ * directory (at `entryRel`) the header is looked for in the whole file, and in any other
+ * only among the comments it starts with: a program elsewhere may hold such a line in its
+ * code.
+ */
+function readEntry(entry: string | undefined, entryRel: string | undefined): Entry {
+  if (entry === undefined || entry === "" || VIRTUAL_ENTRY.test(entry)) return { daemon: false };
   let source: string;
   try {
-    source = readFileSync(join(cwd, entryRel), "utf8");
+    if (!statSync(entry).isFile()) return { daemon: false, unread: true };
+    source = readFileSync(entry, "utf8");
   } catch {
-    return false;
+    return { daemon: false, unread: true };
   }
-  const target = ENTRY_TARGET.exec(source)?.[1];
-  return target !== undefined
-    ? target !== "cli" && target !== "browser"
-    : basename(entryRel) === "daemon.ts";
+  const start = FIRST_COMMENTS.exec(source)?.[0] ?? "";
+  const header = ENTRY_HEADER.exec(entryRel !== undefined ? source : start);
+  const named = header?.[1];
+  if (named === undefined) {
+    return {
+      daemon: basename(entryRel ?? entry) === "daemon.ts",
+      ...(ENTRY_HEADER_START.test(start) ? { unread: true as const } : {}),
+    };
+  }
+  const measured = named === "eval" ? header?.[2] : undefined;
+  const target = measured ?? named;
+  const specName = carriedSpecName(header?.[3]);
+  return {
+    target,
+    ...(specName !== undefined ? { specName } : {}),
+    daemon: nonInteractive(target),
+    ...(measured !== undefined ? { bridge: true as const } : {}),
+  };
 }
 
 /** {@link Standing.ownBundle} for a bundle in `dir`, a directory below the working directory. */
-function bundleBelowNames(dir: string, nonInteractive: boolean): readonly string[] {
-  if (!nonInteractive) return [dir];
+function bundleBelowNames(dir: string, daemon: boolean): readonly string[] {
+  if (!daemon) return [dir];
   const names = new Set([dir, ...SPEC_NAMES]);
   let at = dir;
   do {
@@ -454,13 +561,31 @@ function bundleBelowNames(dir: string, nonInteractive: boolean): readonly string
   return [...names];
 }
 
-/** {@link Standing.ownBundle}, for an entry at `entryRel` in `cwd`. */
-function ownBundleNames(cwd: string, entryRel: string, compiledDaemon: boolean): readonly string[] {
+/** {@link Standing.ownBundle}, for the entry at `entryRel` in `cwd`. */
+function ownBundleNames(
+  cwd: string,
+  entryRel: string,
+  entry: Entry,
+  compiledDaemon: boolean,
+): readonly string[] {
   const dir = dirname(entryRel);
-  if (!holdsBundleManifest(join(cwd, dir))) return [];
-  if (dir !== ".") {
-    return bundleBelowNames(dir, compiledDaemon || entryNonInteractive(cwd, entryRel));
-  }
+  // A bridge lies in a directory of the bundle it measures, which that harness holds.
+  const dirs = [
+    dir,
+    ...(entry.bridge === true && basename(dir) === BRIDGE_DIRECTORY ? [dirname(dir)] : []),
+  ];
+  return dirs.flatMap((one) => bundleNamesAt(cwd, one, entry, compiledDaemon));
+}
+
+/** {@link ownBundleNames} for a bundle in `dir`, relative to `cwd`. */
+function bundleNamesAt(
+  cwd: string,
+  dir: string,
+  entry: Entry,
+  compiledDaemon: boolean,
+): readonly string[] {
+  if (!nonInteractive(entry.target) && !holdsBundleManifest(join(cwd, dir))) return [];
+  if (dir !== ".") return bundleBelowNames(dir, compiledDaemon || entry.daemon);
   const names = new Set([...BUNDLE_CONFIG, ...BUNDLE_LOCKFILES, ...SPEC_NAMES]);
   try {
     for (const file of readdirSync(cwd, { withFileTypes: true })) {
@@ -481,21 +606,47 @@ function ownBundleNames(cwd: string, entryRel: string, compiledDaemon: boolean):
   return [...names];
 }
 
+/**
+ * Is `specFile`, a path as a person gave it, a file of the working directory? Links of its
+ * directory are followed and the file's own is not: a link in the working directory is a
+ * spec there, wherever it leads.
+ */
+function liesAt(cwd: string, specFile: string | undefined): boolean {
+  if (specFile === undefined || !existsSync(specFile)) return false;
+  const dir = dirname(specFile);
+  return (followed(dir) ?? dir) === (followed(resolve(cwd)) ?? resolve(cwd));
+}
+
 /** {@link Standing}, read from the disk the first time and remembered after. */
-function standingOf(cwd: string, entry: string | undefined): Standing {
-  const key = `${cwd}\0${entry ?? ""}`;
+function standingOf(cwd: string, entry: string | undefined, runSpecFile?: string): Standing {
+  const specFile = runSpecFile ? resolve(cwd, runSpecFile) : undefined;
+  const key = `${cwd}\0${entry ?? ""}\0${specFile ?? ""}`;
   const known = STANDINGS.get(key);
   if (known !== undefined) return known;
-  const holdsSpec = SPEC_NAMES.some((name) => existsSync(join(cwd, name)));
-  const entryRel = entryInside(cwd, entry);
-  const target = entryRel !== undefined && holdsSpec ? specTarget(cwd) : undefined;
-  const compiledDaemon = target !== undefined && target !== "cli" && target !== "browser";
+  const holds = (name: string): boolean => existsSync(join(cwd, name));
+  const defaultSpec = SPEC_NAMES.some(holds);
+  // The entry is the program that was started: what it says holds wherever it lies. Only an
+  // entry inside the working directory makes that directory a compiled harness's own.
+  const entryRel = entry === undefined ? undefined : entryInside(cwd, entry);
+  const running = readEntry(entry, entryRel);
+  const { target: entryTarget, specName } = running;
+  const unread = running.unread === true;
+  const compiledDaemon =
+    entryRel !== undefined &&
+    (nonInteractive(entryTarget) || (defaultSpec && nonInteractive(specTarget(cwd))));
+  const specNames =
+    specName !== undefined && nonInteractive(entryTarget) ? [...SPEC_NAMES, specName] : SPEC_NAMES;
   const standing: Standing = {
-    holdsSpec,
+    holdsSpec:
+      defaultSpec || unread || (specName !== undefined && holds(specName)) || liesAt(cwd, specFile),
     compiledDaemon,
+    entryHoldsMemory: unread || holdsMemory(entryTarget),
+    specNames,
+    // Only a spec with a default name says that this directory is its project: the bundle of
+    // a spec under another name keeps the directory it was written to.
     ownBundle:
-      entryRel !== undefined && (!holdsSpec || compiledDaemon)
-        ? ownBundleNames(cwd, entryRel, compiledDaemon)
+      entryRel !== undefined && (!defaultSpec || compiledDaemon)
+        ? ownBundleNames(cwd, entryRel, running, compiledDaemon)
         : [],
   };
   STANDINGS.set(key, standing);
@@ -561,9 +712,15 @@ function addSpellings(into: Set<string>, root: string, cwd: string): void {
  *   these three variables alone.
  * - What the harness's next start runs, by what the working directory is to
  *   this process ({@link Standing}): `dist`, `build` and `node_modules`; the
- *   compiled inputs; and the bundle the process started from. `entry` is the
- *   process's entry file, `Bun.main` unless a test names another, and the
- *   answer is kept for the life of the process.
+ *   compiled inputs, the spec among them under whatever name the entry carries;
+ *   and the bundle the process started from. `entry` is the process's entry
+ *   file, `Bun.main` unless a test names another; its header is read once,
+ *   wherever the entry lies, and the answer is kept for the life of the
+ *   process. With one that cannot be read, `dist`, `build` and `node_modules`
+ *   are roots. A run that is not compiled says which file it was started from,
+ *   `more.specFile` (a run's `specFile` option, else {@link runSpecFileScope}'s
+ *   value): when that file lies at the working directory, `dist`, `build` and
+ *   `node_modules` there are roots, and the spec itself is the project's to edit.
  * - The files the run's hooks name directly ({@link hookTargetFiles}): the
  *   argv of `manager.hooks.postCompile` and `.preSpawn` and each `hooks[].command`
  *   in `<cwd>/.crewhaus/settings.json`, and `more.hookCommands`, the commands of
@@ -578,9 +735,10 @@ function addSpellings(into: Set<string>, root: string, cwd: string): void {
  *   {@link runSpecDirScope}'s value) is set and its real path is not the working
  *   directory's. In the spec's own directory it is already `.crewhaus/run`.
  * - Project memory and skills, on a run in {@link credentialFloorScope} (a
- *   `channel` or `managed` run, and the loops it starts) whose spec at the working
- *   directory has a target {@link MEMORY_FLOOR_TARGETS} names, or whose target
- *   cannot be read: the memory files the runtime loads at the working directory
+ *   `channel` or `managed` run, and the loops it starts) whose entry's header or
+ *   whose spec at the working directory names a target of
+ *   {@link MEMORY_FLOOR_TARGETS}, or where one of the two cannot be read: the
+ *   memory files the runtime loads at the working directory
  *   (`AGENTS.md`, `CLAUDE.md`, `CODE-COMPANION.md`, `AGENT.md` and `LESSONS.md`,
  *   exactly those files there) and the skill directories discovery reads,
  *   `<cwd>/.crewhaus/skills` and `~/.crewhaus/skills`, whole
@@ -601,11 +759,15 @@ export function runtimeStateRoots(
   cwd: string = process.cwd(),
   env: Readonly<Record<string, string | undefined>> = process.env,
   entry: string | undefined = (globalThis as { Bun?: { main?: string } }).Bun?.main,
-  more: { readonly hookCommands?: readonly string[]; readonly specDir?: string } = {},
+  more: {
+    readonly hookCommands?: readonly string[];
+    readonly specDir?: string;
+    readonly specFile?: string;
+  } = {},
 ): string[] {
   const sessions = resolve(cwd, sessionRootDir ?? DEFAULT_ROOT_DIR);
   const specDir = more.specDir ?? runSpecDirScope.getStore();
-  const standing = standingOf(cwd, entry);
+  const standing = standingOf(cwd, entry, more.specFile ?? runSpecFileScope.getStore());
   const atCwd = (names: readonly string[]): string[] => names.map((name) => resolve(cwd, name));
   /**
    * Each group of roots, and what becomes of a root that holds the working
@@ -655,7 +817,10 @@ export function runtimeStateRoots(
     // What the harness's next start runs. Each lies inside the working
     // directory, so none holds it.
     { roots: standing.holdsSpec ? atCwd(INSTALLED_TREES) : [], holdingCwd: "protect" },
-    { roots: standing.compiledDaemon ? atCwd(COMPILED_INPUTS) : [], holdingCwd: "protect" },
+    {
+      roots: standing.compiledDaemon ? atCwd([...standing.specNames, ...COMPILED_INPUTS]) : [],
+      holdingCwd: "protect",
+    },
     { roots: atCwd(standing.ownBundle), holdingCwd: "protect" },
     // The files the run's hooks name directly. A hook that names the working
     // directory names nothing (a directory), and one that holds it is left to the rules.
@@ -663,7 +828,7 @@ export function runtimeStateRoots(
     // The run directory (spec record, period ledger) of a spec kept in another directory.
     { roots: specRecordRoots(specDir, cwd), holdingCwd: "skip" },
     // Project memory and skills on a channel or managed run, which an operator edits.
-    { roots: memoryFloorRoots(cwd), holdingCwd: "skip" },
+    { roots: memoryFloorRoots(cwd, standing.entryHoldsMemory), holdingCwd: "skip" },
     // Each steward workspace's git directory. It lies inside the working directory.
     { roots: workspaceGitRoots(cwd), holdingCwd: "protect" },
   ];
@@ -821,26 +986,33 @@ export const credentialFloorScope = new AsyncLocalStorage<true>();
 /**
  * The targets whose runs hold their project memory and skills on the floor: on a
  * run in {@link credentialFloorScope} (a `channel` or `managed` run, and the loops
- * it starts) whose spec at the working directory has one of these targets, or
- * whose target cannot be read, the floor denies the agent's tool calls that write
- * them (`Bash` and `RunCommand` aside), and an operator edits them.
+ * it starts) whose entry's header or whose spec at the working directory names one
+ * of these targets, or where one of the two cannot be read, the floor denies
+ * the agent's tool calls that write them (`Bash` and `RunCommand` aside), and an
+ * operator edits them.
  */
 export const MEMORY_FLOOR_TARGETS = ["channel", "managed"] as const;
 
+/** Is `target` one of {@link MEMORY_FLOOR_TARGETS}? */
+function holdsMemory(target: string | undefined): boolean {
+  return target !== undefined && (MEMORY_FLOOR_TARGETS as readonly string[]).includes(target);
+}
+
 /**
  * The memory files and skill directories of a run in {@link credentialFloorScope}
- * whose spec at `cwd` has a {@link MEMORY_FLOOR_TARGETS} target, or whose target
- * cannot be read; `[]` otherwise. The memory files are the ones the runtime loads
+ * when the running entry holds them ({@link Standing.entryHoldsMemory}), or the target
+ * of the spec at `cwd` is in {@link MEMORY_FLOOR_TARGETS} or cannot be read; `[]`
+ * otherwise. The memory files are the ones the runtime loads
  * at the working directory (`CANONICAL_MEMORY_FILES`), exactly those; the skill
  * directories are the two discovery reads, `<cwd>/.crewhaus/skills` and
  * `~/.crewhaus/skills`, whole. The same names under another directory (a clone, a
  * worktree, `docs/AGENTS.md`) are not roots.
  */
-function memoryFloorRoots(cwd: string): string[] {
+function memoryFloorRoots(cwd: string, entryHoldsMemory: boolean): string[] {
   if (credentialFloorScope.getStore() !== true) return [];
-  const target = specTarget(cwd);
-  if (target !== undefined && !(MEMORY_FLOOR_TARGETS as readonly string[]).includes(target)) {
-    return [];
+  if (!entryHoldsMemory) {
+    const target = specTarget(cwd);
+    if (target !== undefined && !holdsMemory(target)) return [];
   }
   return [
     ...CANONICAL_MEMORY_FILES.map((name) => resolve(cwd, name)),
@@ -850,13 +1022,34 @@ function memoryFloorRoots(cwd: string): string[] {
 }
 
 /**
- * The directory of the spec a run was started from, for the whole of that run, nested
- * loops included: `crewhaus run` and `crewhaus runs resume` enter it, so the spec
- * directory's whole `.crewhaus/run` (the spec's record, and the period ledger and intake
- * state a declared `budget.period` keeps there) is on the floor when the spec lives
- * outside the working directory.
+ * The scope kept on `globalThis` under this name. A run may start loops of another copy of
+ * this package (`crewhaus optimize` imports a candidate's compiled bundle, which finds its
+ * own packages), and they are part of the run, so every copy shares the scope.
  */
-export const runSpecDirScope = new AsyncLocalStorage<string>();
+function sharedScope(name: string): AsyncLocalStorage<string> {
+  const key = Symbol.for(`@crewhaus/runtime-core/${name}`);
+  const holder = globalThis as unknown as Record<symbol, AsyncLocalStorage<string> | undefined>;
+  const scope = holder[key] ?? new AsyncLocalStorage<string>();
+  holder[key] = scope;
+  return scope;
+}
+
+/**
+ * The directory of the spec a run was started from, for the whole of that run, nested
+ * loops included: `crewhaus run`, `crewhaus runs resume` and each eval that names its spec
+ * enter it, so the spec directory's whole `.crewhaus/run` (the spec's record, and the period
+ * ledger and intake state a declared `budget.period` keeps there) is on the floor when the
+ * spec lives outside the working directory.
+ */
+export const runSpecDirScope = sharedScope("run-spec-dir");
+
+/**
+ * The path of the spec a run was started from, as the person gave it, for the whole of that
+ * run, nested loops included: whoever enters {@link runSpecDirScope} enters it beside that.
+ * A spec at the working directory has its `dist`, `build` and `node_modules` on the floor
+ * whatever the file is called.
+ */
+export const runSpecFileScope = sharedScope("run-spec-file");
 
 /**
  * `<real spec dir>/.crewhaus/run`, all of it, unless the spec's directory is the

@@ -1,23 +1,45 @@
 /**
  * The runs a head retries once on its own, and the queued runs it ends: past their queue
  * limit, or asked for by someone who may no longer start them. All are decided from the run
- * ledger, through the claims a start races for.
+ * ledger, through the claims a start races for. For whom Home may retry one on its own has
+ * tests of its own below.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
+import { localActorOf } from "@crewhaus/access-control";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import * as records from "@crewhaus/control-records";
 import {
   RUN_ROW_PAGE_LINES,
   append,
   controlPaths,
+  ensureDigestKey,
   publishClaim,
   runsLedger,
+  storedLocalActor,
 } from "@crewhaus/control-records";
-import { expireQueuedRuns, retryOnceCandidates } from "./recovery";
+import { expireQueuedRuns, retryActorOf, retryOnceCandidates } from "./recovery";
 import { claimRetry } from "./rerun";
-import { NOW, removeTempDirs, rowsOf, tempDir } from "./test-helpers";
+import {
+  NOW,
+  linkLocalMember,
+  plantProjection,
+  removeTempDirs,
+  rowsOf,
+  setUpOwner,
+  tempDir,
+} from "./test-helpers";
 
 afterEach(() => removeTempDirs());
 
@@ -105,6 +127,233 @@ describe("the runs retried once on their own", () => {
     expect(retryOnceCandidates(harness)).toEqual([
       { runId: id, by, credential: byCredential, session: bySession },
     ]);
+  });
+
+  test("a claim Home skipped leaves one retry to who asks for it; a claim that started leaves none", () => {
+    const harness = tempDir("recovery-");
+    const taken = { ok: false, code: "exists" } as const;
+    const asked = { asked: true } as const;
+    const skipped = mintRunId();
+    expect(claimRetry(harness, skipped, { skipped: "actor" }).ok).toBe(true);
+    // Home's own retry never goes past it.
+    expect(claimRetry(harness, skipped, { cmd: mintId("cmd") })).toEqual(taken);
+    expect(claimRetry(harness, skipped, { cmd: mintId("cmd") }, asked)).toEqual({ ok: true });
+    expect(claimRetry(harness, skipped, { cmd: mintId("cmd") }, asked)).toEqual(taken);
+    const started = mintRunId();
+    expect(claimRetry(harness, started, { cmd: mintId("cmd") }, asked)).toEqual({ ok: true });
+    expect(claimRetry(harness, started, { cmd: mintId("cmd") }, asked)).toEqual(taken);
+  });
+});
+
+describe("for whom Home may retry a run on its own", () => {
+  const ME = { username: "olive", hostname: "laptop" } as const;
+  const digestOf = async (
+    harness: string,
+    who: typeof ME | { username: string; hostname: string },
+  ) => {
+    const key = await ensureDigestKey(harness);
+    if (key.state !== "present") throw new Error(key.state);
+    return storedLocalActor(key.hmac, localActorOf(who));
+  };
+  const CRD = mintId("crd");
+
+  test("a member; this computer's own user; nobody else, and no digest key is made to tell", async () => {
+    const hangarRoot = tempDir("recovery-home-");
+    const harnessDir = tempDir("recovery-");
+    const own = await digestOf(harnessDir, ME);
+    const ask = (by: string, credential?: string) =>
+      retryActorOf(
+        { by, ...(credential !== undefined ? { credential } : {}) },
+        { hangarRoot, harnessDir, identity: ME },
+      );
+    const prn = mintId("prn");
+    expect(await ask(prn)).toBe("person");
+    expect(await ask(prn, CRD)).toBe("person");
+    expect(await ask(own)).toBe("local");
+    // Only a principal acts with a credential, or from a sign-in session.
+    expect(await ask(own, CRD)).toBe("other");
+    expect(
+      await retryActorOf({ by: own, session: CRD }, { hangarRoot, harnessDir, identity: ME }),
+    ).toBe("other");
+    for (const by of [
+      "sys:reconcile",
+      "sys:x",
+      localActorOf(ME),
+      `local:#${"0".repeat(64)}`,
+      await digestOf(harnessDir, { username: "mallory", hostname: "elsewhere" }),
+      await digestOf(tempDir("recovery-other-"), ME),
+      `${own}\n`,
+      "prn_",
+      "",
+    ]) {
+      expect([by, await ask(by)]).toEqual([by, "other"]);
+    }
+  });
+
+  test("a local digest is unknown, not refused, while the key is absent or cannot be read", async () => {
+    const hangarRoot = tempDir("recovery-home-");
+    const harnessDir = tempDir("recovery-");
+    const own = await digestOf(harnessDir, ME);
+    const ask = (by: string) => retryActorOf({ by }, { hangarRoot, harnessDir, identity: ME });
+    const keyFile = join(harnessDir, controlPaths(harnessDir).digestKeyFile);
+    writeFileSync(keyFile, "not a key\n");
+    expect(await ask(own)).toBe("unknown");
+    expect(await ask("sys:x")).toBe("other");
+    rmSync(keyFile);
+    expect(await ask(own)).toBe("unknown");
+    expect(existsSync(keyFile)).toBe(false);
+  });
+
+  test("this user's digest is nobody's once a member is linked to them, with or without a key", async () => {
+    const hangarRoot = tempDir("recovery-home-");
+    const harnessDir = tempDir("recovery-");
+    const own = await digestOf(harnessDir, ME);
+    const home = { hangarRoot, harnessDir, identity: ME };
+    expect(await retryActorOf({ by: own }, home)).toBe("local");
+    const owner = await setUpOwner(hangarRoot, ME);
+    expect(await retryActorOf({ by: own }, home)).toBe("other");
+    expect(await retryActorOf({ by: owner }, home)).toBe("person");
+    rmSync(join(harnessDir, controlPaths(harnessDir).digestKeyFile));
+    expect(await retryActorOf({ by: own }, home)).toBe("other");
+  });
+
+  test("a local user no member is linked to stays themselves on a Home that others use", async () => {
+    const hangarRoot = tempDir("recovery-home-");
+    const owner = await setUpOwner(hangarRoot, { username: "kim", hostname: "laptop" });
+    const harnessDir = tempDir("recovery-");
+    const home = { hangarRoot, harnessDir, identity: ME };
+    const own = await digestOf(harnessDir, ME);
+    expect(await retryActorOf({ by: own }, home)).toBe("local");
+    linkLocalMember(hangarRoot, ME, owner);
+    expect(await retryActorOf({ by: own }, home)).toBe("other");
+  });
+
+  const ACCESS_FILES = [
+    "links.jsonl",
+    "principals.jsonl",
+    "grants.jsonl",
+    "subjects.json",
+    "revision.json",
+  ];
+
+  /** What `retryActorOf` answers for the linked user's digest while `damage` stands. */
+  async function whileDamaged(
+    damage: (access: string, hangarRoot: string, harnessDir: string) => undefined | (() => void),
+  ): Promise<string> {
+    const hangarRoot = tempDir("recovery-home-");
+    // A harness of its own each time: a projection is read again only after a second.
+    const harnessDir = tempDir("recovery-");
+    await setUpOwner(hangarRoot, ME);
+    const by = await digestOf(harnessDir, ME);
+    const undo = damage(join(hangarRoot, "access"), hangarRoot, harnessDir);
+    try {
+      return await retryActorOf({ by }, { hangarRoot, harnessDir, identity: ME });
+    } finally {
+      undo?.();
+    }
+  }
+
+  test("unknown while the access records are damaged, and decided once they can be read", async () => {
+    for (const file of ACCESS_FILES) {
+      const answer = await whileDamaged((access) => {
+        writeFileSync(join(access, file), "not a record\n");
+        return undefined;
+      });
+      expect([file, answer]).toEqual([file, "unknown"]);
+    }
+    const hangarRoot = tempDir("recovery-home-");
+    const harnessDir = tempDir("recovery-");
+    await setUpOwner(hangarRoot, ME);
+    const by = await digestOf(harnessDir, ME);
+    const revision = join(hangarRoot, "access", "revision.json");
+    const text = readFileSync(revision, "utf8");
+    const ask = () => retryActorOf({ by }, { hangarRoot, harnessDir, identity: ME });
+    writeFileSync(revision, "{");
+    expect(await ask()).toBe("unknown");
+    writeFileSync(revision, text);
+    expect(await ask()).toBe("other");
+  });
+
+  // Root reads any file.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "unknown while the access records may not be read",
+    async () => {
+      for (const name of [...ACCESS_FILES, ""]) {
+        const answer = await whileDamaged((access) => {
+          const path = join(access, name);
+          chmodSync(path, 0o000);
+          return () => chmodSync(path, 0o700);
+        });
+        expect([name, answer]).toEqual([name, "unknown"]);
+      }
+    },
+  );
+
+  test("unknown while a part of the access records is missing", async () => {
+    for (const files of [
+      ["links.jsonl"],
+      ["principals.jsonl"],
+      ["subjects.json"],
+      ["links.jsonl", "subjects.json"],
+      ACCESS_FILES,
+    ]) {
+      const answer = await whileDamaged((access) => {
+        for (const file of files) rmSync(join(access, file));
+        return undefined;
+      });
+      expect([files, answer]).toEqual([files, "unknown"]);
+    }
+  });
+
+  test("unknown while Home's directory does not resolve, or its records are gone from a Home that was set up", async () => {
+    const noRoot = await whileDamaged((_access, hangarRoot) => {
+      rmSync(hangarRoot, { recursive: true });
+      return undefined;
+    });
+    expect(noRoot).toBe("unknown");
+    const goneWithProjection = await whileDamaged((access, hangarRoot, harnessDir) => {
+      plantProjection(harnessDir, mintId("prn"), [], { accessRoot: realpathSync(hangarRoot) });
+      rmSync(access, { recursive: true });
+      return undefined;
+    });
+    expect(goneWithProjection).toBe("unknown");
+  });
+
+  test("unknown while the harness's approver list can't be read, or names another Home or none", async () => {
+    const answers: string[] = [];
+    for (const accessRoot of ["/elsewhere", null]) {
+      answers.push(
+        await whileDamaged((_access, _root, harnessDir) => {
+          plantProjection(harnessDir, mintId("prn"), [], { accessRoot });
+          return undefined;
+        }),
+      );
+    }
+    for (const text of ["not json\n", "{}\n"]) {
+      answers.push(
+        await whileDamaged((_access, _root, harnessDir) => {
+          plantProjection(harnessDir, mintId("prn"), [], { accessRoot: null });
+          writeFileSync(join(harnessDir, controlPaths(harnessDir).approversFile), text);
+          return undefined;
+        }),
+      );
+    }
+    expect(answers).toEqual(["unknown", "unknown", "unknown", "unknown"]);
+    // One that names this Home is no obstacle.
+    const named = await whileDamaged((_access, hangarRoot, harnessDir) => {
+      plantProjection(harnessDir, mintId("prn"), [], { accessRoot: realpathSync(hangarRoot) });
+      return undefined;
+    });
+    expect(named).toBe("other");
+  });
+
+  test("unknown while the same user is linked under another computer name", async () => {
+    const hangarRoot = tempDir("recovery-home-");
+    const harnessDir = tempDir("recovery-");
+    await setUpOwner(hangarRoot, ME);
+    const identity = { ...ME, hostname: "laptop.lan" };
+    const by = await digestOf(harnessDir, identity);
+    expect(await retryActorOf({ by }, { hangarRoot, harnessDir, identity })).toBe("unknown");
   });
 });
 

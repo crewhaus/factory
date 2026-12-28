@@ -31,7 +31,7 @@ import { append, appendTouchedRow, controlPaths, foldStates } from "@crewhaus/co
 import { AREA_RUNTIMES, wireControl, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { createPeopleAdmin } from "@crewhaus/people-service";
 import { type Vault, openVault } from "@crewhaus/people/vault";
-import { createPendingApprovalStore } from "@crewhaus/session-store";
+import { createPendingApprovalStore, openApprovalsIn } from "@crewhaus/session-store";
 import { cliAuthorizeActor } from "./control-authority";
 import { runPeopleCommand } from "./people-cmd";
 import { peopleDomains } from "./people-domains";
@@ -413,6 +413,7 @@ describe("what a CLI head's erasure acts through", () => {
         domains: [],
       }),
     ).toBe(true);
+    writeFileSync(join(sessions, `${session}.jsonl`), "");
     const store = createPendingApprovalStore({ rootDir: sessions });
     const ids = ["appr_00000000000000e1", "appr_00000000000000e2"];
     for (const id of ids) {
@@ -433,10 +434,10 @@ describe("what a CLI head's erasure acts through", () => {
       now: () => Date.now(),
       openRegistry: () => ({ list: () => [entry] }) as never,
     });
-    expect(await revoke(hrn, pgr)).toBe(2);
-    expect(await revoke(hrn, pgr)).toBe(0);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 2 });
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0 });
     writeFileSync(join(dir, ".env"), `CREWHAUS_SESSION_DIR=${join(base, "elsewhere")}\n`);
-    await expect(revoke(hrn, pgr)).rejects.toThrow("could not be looked at");
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0, unchecked: "sessions-elsewhere" });
     rmSync(join(dir, ".env"));
 
     // A part of what names the conversations can't be read: what is found is withdrawn first.
@@ -453,22 +454,21 @@ describe("what a CLI head's erasure acts through", () => {
       surface: "single-turn",
       createdAt: new Date().toISOString(),
     });
-    await expect(revoke(hrn, pgr)).rejects.toMatchObject({
-      message: expect.stringContaining("not every request could be looked at"),
-      superseded: [third],
-    });
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 1, unchecked: "records-unread" });
     writeFileSync(touched, rows);
-    expect(await revoke(hrn, pgr)).toBe(0);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0 });
+    expect(openApprovalsIn(sessions, [session], Date.now())).toEqual([]);
 
     // A folder that is not there (unmounted, moved) is not a harness with nothing to withdraw.
     renameSync(dir, `${dir}-moved`);
-    await expect(revoke(hrn, pgr)).rejects.toThrow("is not there");
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0, unchecked: "harness-unknown" });
     renameSync(`${dir}-moved`, dir);
-    expect(await revoke(hrn, pgr)).toBe(0);
+    expect(await revoke(hrn, pgr)).toEqual({ withdrawn: 0 });
     // Nor is one that is not registered here: its folder, and what waits there, may still be.
-    await expect(revoke("hrn_00000000000000e8", pgr)).rejects.toThrow(
-      "is not registered here, so its requests could not be looked at; register its folder again (crewhaus harness add <dir>)",
-    );
+    expect(await revoke("hrn_00000000000000e8", pgr)).toEqual({
+      withdrawn: 0,
+      unchecked: "harness-unknown",
+    });
   });
 
   test("the session root is the harness's own, from its environment files, and only inside its folder", () => {
@@ -476,17 +476,31 @@ describe("what a CLI head's erasure acts through", () => {
     roots.push(base);
     const dir = join(base, "alpha");
     mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
-    expect(harnessSessionRoot(dir)).toBe(join(dir, ".crewhaus", "sessions"));
+    expect(harnessSessionRoot(dir, {})).toBe(join(dir, ".crewhaus", "sessions"));
     writeFileSync(join(dir, ".env"), "CREWHAUS_SESSION_DIR=data/sessions\n");
-    expect(harnessSessionRoot(dir)).toBe(join(dir, "data", "sessions"));
+    expect(harnessSessionRoot(dir, {})).toBe(join(dir, "data", "sessions"));
+    // This process's own variable wins over the files, as it does for a start from here.
+    expect(harnessSessionRoot(dir, { CREWHAUS_SESSION_DIR: join(dir, "own") })).toBe(
+      join(dir, "own"),
+    );
+    expect(
+      harnessSessionRoot(dir, { CREWHAUS_SESSION_DIR: join(base, "elsewhere") }),
+    ).toBeUndefined();
+    const ports = erasurePortsFor({
+      env: { CREWHAUS_SESSION_DIR: join(base, "elsewhere") },
+      hangarRoot: "/nowhere",
+      now: () => 0,
+      openRegistry: () => ({ list: () => [] }) as never,
+    });
+    expect(ports.sessionRootOf?.(dir)).toBeUndefined();
     // One that points out of the folder is never read, and neither is the default then.
     writeFileSync(join(dir, ".env"), `CREWHAUS_SESSION_DIR=${join(base, "elsewhere")}\n`);
-    expect(harnessSessionRoot(dir)).toBeUndefined();
+    expect(harnessSessionRoot(dir, {})).toBeUndefined();
     // A default root that is a link out of the folder is never read either.
     rmSync(join(dir, ".env"));
     rmSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
     mkdirSync(join(base, "victim"), { recursive: true });
     symlinkSync(join(base, "victim"), join(dir, ".crewhaus", "sessions"));
-    expect(harnessSessionRoot(dir)).toBeUndefined();
+    expect(harnessSessionRoot(dir, {})).toBeUndefined();
   });
 });

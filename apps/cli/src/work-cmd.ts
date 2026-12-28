@@ -19,7 +19,9 @@
  * | `publish <wi>` | publishes the change a run of the harness made and judged, as a pull request |
  *
  * Every change refuses when the command was started by an agent's tool: the harness
- * proposes through its own Work tools, and a person decides.
+ * proposes through its own Work tools, and a person decides. `merge` and `revert` also
+ * refuse in a command Home runs for someone it did not decide is the owner: `merge` decides
+ * the pull request's merge request, as `crewhaus approvals grant` does.
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -76,6 +78,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { notAPerson } from "./owner-check";
 import { escapeControls, exitLines, jsonOut } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
@@ -312,6 +315,11 @@ export async function runWorkCommand(
       lines: [`work ${verb}: this command was started by an agent's tool; a person does this`],
       exitCode: EXIT_FOR_ERROR.forbidden,
     });
+  }
+  // Home runs its jobs as this computer's user, who may not be who asked for the job.
+  const notPerson = verb === "merge" || verb === "revert" ? notAPerson(env) : undefined;
+  if (notPerson !== undefined) {
+    return done({ lines: [`work ${verb}: ${notPerson}`], exitCode: EXIT_FOR_ERROR.forbidden });
   }
   try {
     return done(await runVerb(verb, argv.slice(1), deps));

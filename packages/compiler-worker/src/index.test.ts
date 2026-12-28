@@ -1276,6 +1276,17 @@ permissions:
     }
   }, 20_000); // Compiles a spec six times.
 
+  test("a local bundle names the spec's file, and one of a default name or none is the same text", async () => {
+    const yaml = spec("read").slice(0, spec("read").indexOf("permissions:"));
+    const plain = await (await post({ yaml })).text();
+    const named = await (await post({ yaml, specFile: "agent.yaml" })).text();
+    // The answer is JSON, so the line's quotes are escaped in it.
+    const line = '// Spec file: \\"agent.yaml\\"\\n';
+    expect(named).toContain(line);
+    expect(named.replace(line, "")).toBe(plain);
+    expect(await (await post({ yaml, specFile: "crewhaus.yaml" })).text()).toBe(plain);
+  }, 20_000); // Compiles a spec three times.
+
   test("a specFile that is not one file's name is 400 BAD_REQUEST", async () => {
     for (const specFile of [
       5,

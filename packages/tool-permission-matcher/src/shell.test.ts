@@ -831,14 +831,14 @@ describe("programWords: the words of a command that name code it runs", () => {
 
 describe("shellProgramWords: each simple command of a line, unquoted, at every level", () => {
   const read = (line: string) =>
-    shellProgramWords(line).map((c) => ({
+    shellProgramWords(line).commands.map((c) => ({
       words: c.words,
       programs: c.programs.programs.map((i) => c.words[i]),
       operands: c.programs.operands.map((i) => c.words[i]),
     }));
   /** Each command's program and the directories it may run in (`?`: not told). */
   const dirs = (line: string) =>
-    shellProgramWords(line).map((c) => [
+    shellProgramWords(line).commands.map((c) => [
       c.words.join(" "),
       c.dirs === undefined
         ? "?"
@@ -939,21 +939,23 @@ describe("shellProgramWords: each simple command of a line, unquoted, at every l
   });
 
   test("a pattern the shell expands, a script on the input, and a PATH the line sets", () => {
-    const [sh] = shellProgramWords("sh l*/../run.sh 'q*'");
+    const [sh] = shellProgramWords("sh l*/../run.sh 'q*'").commands;
     expect(sh?.patterns).toEqual([1]);
-    expect(shellProgramWords("x='*'; sh $x").at(-1)?.patterns).toEqual([1]);
-    expect(shellProgramWords("sh < link/../run.sh")[0]?.stdinScript).toBe("link/../run.sh");
-    expect(shellProgramWords("node < 'x.js'")[0]?.stdinScript).toBe("x.js");
+    expect(shellProgramWords("x='*'; sh $x").commands.at(-1)?.patterns).toEqual([1]);
+    expect(shellProgramWords("sh < link/../run.sh").commands[0]?.stdinScript).toBe(
+      "link/../run.sh",
+    );
+    expect(shellProgramWords("node < 'x.js'").commands[0]?.stdinScript).toBe("x.js");
     // An interpreter with a script, or code, of its own reads data there.
-    expect(shellProgramWords("sh x.sh < data")[0]?.stdinScript).toBeUndefined();
-    expect(shellProgramWords("python3 -c 'x' < data")[0]?.stdinScript).toBeUndefined();
-    expect(shellProgramWords("PATH=link/.. run.sh")[0]?.programs.paths).toEqual([
+    expect(shellProgramWords("sh x.sh < data").commands[0]?.stdinScript).toBeUndefined();
+    expect(shellProgramWords("python3 -c 'x' < data").commands[0]?.stdinScript).toBeUndefined();
+    expect(shellProgramWords("PATH=link/.. run.sh").commands[0]?.programs.paths).toEqual([
       { from: 0, path: "link/.." },
     ]);
-    expect(shellProgramWords("export PATH=bin; run.sh").at(-1)?.programs.paths).toEqual([
+    expect(shellProgramWords("export PATH=bin; run.sh").commands.at(-1)?.programs.paths).toEqual([
       { from: 0, path: "bin" },
     ]);
-    expect(shellProgramWords("PATH=$(x) run.sh")[0]?.programs.paths).toEqual([]);
+    expect(shellProgramWords("PATH=$(x) run.sh").commands[0]?.programs.paths).toEqual([]);
   });
 });
 

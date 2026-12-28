@@ -1851,6 +1851,27 @@ function foldedRecords(
 }
 
 /**
+ * Whether the approvals log of a root holds a request of these conversations, open or
+ * answered. A read, like {@link openApprovalsIn}.
+ *
+ * First consumer: the person erasure, which leaves no place for another while it holds one.
+ */
+export function holdsApprovalsOf(rootDir: string, sessionIds: readonly string[]): boolean {
+  const read = readApprovalsFile(rootDir);
+  if (read.state === "absent") return false;
+  if (read.state === "unreadable") {
+    throw new RuntimeError(
+      `session-store: refusing to read the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
+    );
+  }
+  const sessions = new Set(sessionIds);
+  const { records } = foldWithClaims(rootDir, read.objects, {
+    select: (a) => sessions.has(a.sessionId),
+  });
+  return records.some((record) => sessions.has(record.sessionId));
+}
+
+/**
  * The records of a root, under the lock, in file order, repairs folded in: one can park a
  * fresh request that the file did not hold yet.
  */

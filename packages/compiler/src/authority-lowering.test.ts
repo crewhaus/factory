@@ -422,18 +422,33 @@ describe("the files a spec names for itself", () => {
     "memory:\n  wiki:\n    enabled: true\nlearning:\n  domain: coffee\n  exam: { dataset: ./eval/x.jsonl, graders: exam/graders.yaml }\n";
   const PREPARE = "permissions:\n  authority:\n    preset: prepare\n";
   const filesOf = (yaml: string, extra: { readonly specFile?: string } = {}) =>
-    compile(yaml, { ...opts, ...extra }).files.map((f) => [f.path, f.content]);
+    compile(yaml, { ...opts, ...extra }).files.map((f) => [f.path, f.content] as const);
 
-  test("a spec with learning.exam and no agreement lowers and compiles the same with or without a spec file", () => {
+  test("a spec with learning.exam and no agreement lowers the same with or without a spec file, and its bundle differs by the line that names the file", () => {
     const yaml = cli("[read, write]", EXAM);
     const bare = lower(parseSpec(yaml), opts);
-    const named = lower(parseSpec(yaml), { ...opts, specFile: "agent.yaml" });
-    expect(JSON.stringify(named)).toBe(JSON.stringify(bare));
-    expect(filesOf(yaml, { specFile: "agent.yaml" })).toEqual(filesOf(yaml));
+    const other = lower(parseSpec(yaml), { ...opts, specFile: "agent.yaml" });
+    expect(JSON.stringify(other)).toBe(JSON.stringify(bare));
+    const plain = filesOf(yaml);
+    const files = filesOf(yaml, { specFile: "agent.yaml" });
+    const line = '// Spec file: "agent.yaml"\n';
+    expect(files.map(([path, content]) => [path, content.replace(line, "")])).toEqual(
+      plain.map((file) => [...file]),
+    );
+    // One line in each file that names its source, and none in the others.
+    let named = 0;
+    for (const [path, content] of files) {
+      const expected = /^\/\/ Source spec: /m.test(content) ? 1 : 0;
+      named += expected;
+      expect([path, content.split("// Spec file: ").length - 1]).toEqual([path, expected]);
+    }
+    expect(named).toBeGreaterThan(0);
+    expect(filesOf(yaml, { specFile: "crewhaus.yaml" })).toEqual(plain);
+    expect(filesOf(yaml, { specFile: "dir/crewhaus.yml" })).toEqual(plain);
     expect((bare as unknown as { permissions: Permissions }).permissions).not.toHaveProperty(
       "decisionPolicy",
     );
-  }, 20_000); // Compiles a spec twice.
+  }, 20_000); // Compiles a spec four times.
 
   test("an agreement with no exam, MCP server or spec name carries no setupFiles", () => {
     const p = permissionsOf(AUTHORITY_CLI);
@@ -629,8 +644,9 @@ describe("the files a spec names ask where they land", () => {
     expect(
       setupOf(harness({ a: "b", b: "a", out: "../../elsewhere" }), exam("a/x.jsonl", "out/g.yaml")),
     ).toEqual(["a/x.jsonl", "b/x.jsonl", "out/g.yaml"]);
-    // A directory that lands on the spec's own directory names no glob; its file still lands.
+    // A directory that lands on the spec's own directory names all of it, and its file lands.
     expect(setupOf(harness({ mcp: "." }, ["server.js"]), server("node", "mcp/server.js"))).toEqual([
+      "**",
       "mcp/**",
       "mcp/server.js",
       "server.js",
@@ -682,9 +698,8 @@ describe("the files a spec names ask where they land", () => {
         ".crewhaus/skills/s": "../../later",
         ".crewhaus/graders/g": "../../judges/g",
         ".crewhaus/datasets/d/v1.json": "../../../cases/v1.json",
-        // Outside, and the directory itself: neither names a place below it.
+        // Outside: it names no place below the directory.
         "skills/out": "../../away",
-        "skills/self": "..",
       },
       [
         "elsewhere/a/SKILL.md",
@@ -709,6 +724,67 @@ describe("the files a spec names ask where they land", () => {
       "shared/**",
     ]);
   });
+
+  test("where a link makes a directory of the setup the harness's own, or one above it, every write asks", () => {
+    const mcp = server("node", "mcp/server.js");
+    /** The links of a harness, its files, its server's block, and the link that makes every write ask. */
+    const rows: ReadonlyArray<
+      readonly [
+        links: Readonly<Record<string, string>>,
+        files: readonly string[],
+        block: string,
+        link: string | undefined,
+      ]
+    > = [
+      [{ skills: "." }, ["foo/SKILL.md"], "", "skills"],
+      [{ "skills/all": ".." }, ["foo/SKILL.md"], "", "skills/all"],
+      [{ skills: ".." }, [], "", "skills"],
+      [{ "skills/all": "../.." }, [], "", "skills/all"],
+      [{ ".crewhaus/skills": ".." }, ["foo/SKILL.md"], "", ".crewhaus/skills"],
+      [{ ".crewhaus/graders/g": "../.." }, ["index.ts"], "", ".crewhaus/graders/g"],
+      [{ ".crewhaus/x": ".." }, [], "", ".crewhaus/x"],
+      [{ mcp: "." }, ["server.js"], mcp, "mcp"],
+      // Through a second link, which is the one that leads there.
+      [{ skills: "here", here: "." }, [], "", "here"],
+      [{ "skills/all": "../here", here: "." }, [], "", "here"],
+      [{ skills: "kit", "kit/all": ".." }, [], "", "kit/all"],
+      [{}, ["server.js"], server("node", "server.js"), undefined],
+      [{}, [], server("node", "../server.js"), undefined],
+      [{ "mcp/server.js": "../server.js" }, ["server.js"], mcp, undefined],
+      [{ ".crewhaus": "." }, ["skills/foo/SKILL.md"], "", undefined],
+      [{ "mcp/node_modules/x": "../../pkg/x" }, ["mcp/server.js", "pkg/x/i.js"], mcp, undefined],
+      [{ link: "real" }, ["real/", "server.js"], server("node", "link/../server.js"), undefined],
+    ];
+    /** Whether every write asks, and what the compile says about it. */
+    const told = (dir: string, block: string): readonly [boolean, readonly string[]] => {
+      const yaml = cli("[write]", `${block}${PREPARE}`);
+      const specFile = join(dir, "crewhaus.yaml");
+      const setup = setupOf(dir, block);
+      return [
+        Array.isArray(setup) && setup.includes("**"),
+        compile(yaml, { ...opts, specFile })
+          .warnings.filter((w) => w.code === "authority-setup-not-followed")
+          .map((w) => w.message),
+      ];
+    };
+    for (const [links, files, block, link] of rows) {
+      expect([links, block, ...told(harness(links, files), block)]).toEqual([
+        links,
+        block,
+        link !== undefined,
+        link !== undefined
+          ? [expect.stringContaining(`the link ${JSON.stringify(link)} makes`)]
+          : [],
+      ]);
+    }
+    // An absolute path to a script at the top, given through a linked directory above it.
+    const dir = harness({}, ["server.js"]);
+    const parent = join(dirname(dir), "parent");
+    symlinkSync(dirname(dir), parent);
+    const script = join(parent, basename(dir), "server.js");
+    expect(told(dir, server("node", script))).toEqual([false, []]);
+    expect(setupOf(dir, server("node", script))).toContain("server.js");
+  }, 20_000); // Compiles eighteen specs.
 
   test("a link directly in .crewhaus is carried where it leads, the work items' checkouts are not", () => {
     const dir = harness(

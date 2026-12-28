@@ -110,6 +110,22 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return stdout;
 }
 
+/** POSIX only: on Windows git's output needs no file. */
+test.if(process.platform !== "win32")("a git that gave no answer is not a missing branch", () => {
+  const fake = start({ repos: ["acme/widgets"] });
+  const sha = fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a" });
+  const before = process.env["TMPDIR"];
+  process.env["TMPDIR"] = join(tempDir(), "no-such-temp");
+  try {
+    expect(() => fake.branchSha("acme/widgets", "main")).toThrow("git rev-parse gave no answer: ");
+  } finally {
+    if (before === undefined) Reflect.deleteProperty(process.env, "TMPDIR");
+    else process.env["TMPDIR"] = before;
+  }
+  expect(fake.branchSha("acme/widgets", "main")).toBe(sha);
+  expect(fake.branchSha("acme/widgets", "gone")).toBeUndefined();
+});
+
 describe("the REST subset", () => {
   test("a repository reads back, and one that was never made is a 404", async () => {
     const fake = start({ repos: ["acme/widgets"] });

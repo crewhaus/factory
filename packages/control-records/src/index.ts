@@ -62,12 +62,24 @@ export { lockProblem, namedFromInside } from "./places";
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
+  type PeopleUse,
+  type StartedSubAgent,
+  type TouchedConversation,
+  type RowlessId,
+  type RunStart,
+  type RunStarters,
+  type SessionRoots,
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
+  appendTouchedChildren,
   appendTouchedRow,
   holdsPeopleRecords,
+  readTouchedConversation,
   readTouchedSessions,
+  runStartersIn,
+  startedByNothing,
+  subAgentsStartedBy,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
@@ -121,6 +133,7 @@ export {
   positionsAtEnd,
   resume,
   snapshotAt,
+  sourcesBehind,
 } from "./cursor";
 export {
   CHANNEL_CONVERSATION_LABEL,
@@ -263,6 +276,7 @@ export {
   type HeldLease,
   type LeaseHead,
   type LeaseHolder,
+  type LeaseJob,
   type LeaseOptions,
   type LeaseProbe,
   type LeaseRead,

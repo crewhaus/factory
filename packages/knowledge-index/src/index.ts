@@ -17,6 +17,7 @@ export {
   foldItems,
 } from "./adapters";
 export { NOT_PERSONAL } from "./adapters/facts";
+export { writtenWithProfile } from "./adapters/wiki";
 export { type ParsedLesson, lessonIdOf, parseLessons } from "./adapters/sources";
 export {
   CONFLICTS_MAX,

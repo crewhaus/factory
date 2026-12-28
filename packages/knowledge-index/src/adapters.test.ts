@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, renameSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { isKnowledgeStore, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { ensureDigestKey } from "@crewhaus/control-records";
@@ -596,6 +596,79 @@ describe("history", () => {
       expect(history.length).toBe(1);
       expect(JSON.stringify(history)).not.toContain(planted);
     }
+  });
+
+  test("which conversations used a profile is read where the harness keeps its session logs", async () => {
+    const start = (child: string) =>
+      `${JSON.stringify({ kind: "sub_agent_start", payload: { childSessionId: child } })}\n`;
+    const answers = (dir: string) => {
+      const { has, any } = readOf(dir).touchedSessions();
+      return [[SESS, OTHER_SESS, GONE_SESS].map(has), any];
+    };
+    const dir = tempDir();
+    write(dir, ".env", "CREWHAUS_SESSION_DIR=data/sessions\n");
+    write(dir, `data/sessions/${SESS}.jsonl`, start(OTHER_SESS));
+    expect(answers(dir)).toEqual([[false, false, false], false]);
+    await touchedSession(dir, SESS);
+    expect(answers(dir)).toEqual([[true, true, false], true]);
+    // The logs a harness left in the usual folder are its own as well.
+    write(dir, `.crewhaus/sessions/${SESS}.jsonl`, start(GONE_SESS));
+    expect(answers(dir)).toEqual([[true, true, true], true]);
+    // One left there that leads outside the harness, or can't be opened, may say anything.
+    const usual = join(dir, ".crewhaus", "sessions");
+    const away = join(tempDir(), "sessions");
+    write(dir, `.crewhaus/sessions/${SESS}.jsonl`, "");
+    expect(answers(dir)).toEqual([[true, true, false], true]);
+    renameSync(usual, away);
+    expect(answers(dir)).toEqual([[true, true, false], true]);
+    symlinkSync(away, usual);
+    expect(answers(dir)).toEqual([[true, true, true], true]);
+    rmSync(usual);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      mkdirSync(usual, { mode: 0o000 });
+      expect(answers(dir)).toEqual([[true, true, true], true]);
+      chmodSync(usual, 0o700);
+    }
+    // A folder outside the harness is not read: then any conversation may have used one.
+    const outside = tempDir();
+    for (const how of ["linked", "named"] as const) {
+      const far = tempDir();
+      if (how === "linked") {
+        mkdirSync(join(far, ".crewhaus"), { recursive: true });
+        symlinkSync(outside, join(far, ".crewhaus", "sessions"));
+      } else write(far, ".env", `CREWHAUS_SESSION_DIR=${outside}\n`);
+      write(outside, `${OTHER_SESS}.jsonl`, '{"kind":"people_projected","payload":{}}\n');
+      expect([how, answers(far)]).toEqual([how, [[false, false, false], false]]);
+      await touchedSession(far, SESS);
+      expect([how, answers(far)]).toEqual([how, [[true, true, true], true]]);
+    }
+  });
+
+  test("a rollback is offered to the newest version that was not written with a profile", async () => {
+    const dir = tempDir();
+    const articles = wiki(dir);
+    const id = "wiki~bot~-~terms";
+    const write = (body: string, expectedVersion: number, session?: string) =>
+      articles.write({
+        slug: "terms",
+        title: "Terms",
+        body,
+        ...(expectedVersion > 0 ? { expectedVersion } : {}),
+        ...(session !== undefined
+          ? { createdBy: { sessionId: session } }
+          : { author: { kind: "operator" as const, via: "cli" as const } }),
+      });
+    await write("Ten days.", 0);
+    await write("Twenty days.", 1);
+    await write("Pat pays late.", 2, SESS);
+    await write("Thirty days.", 3);
+    const offer = async () => {
+      const item = (await readItem(reader(dir), id))?.item;
+      return item?.operations.find(({ op }) => op === "rollback");
+    };
+    expect((await offer())?.cliTwin).toContain("--to 3 ");
+    await touchedSession(dir, SESS);
+    expect((await offer())?.cliTwin).toContain("--to 2 ");
   });
 
   test("a store that keeps none answers none", async () => {

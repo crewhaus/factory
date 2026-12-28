@@ -1150,7 +1150,7 @@ describe("setting aside", () => {
     const request = { dir: f.dir, item, actor: SAM, via: "home" as const };
     await dismissItem({ ...request, reasonCode: "not-now", note: "after the launch" }, f.deps);
     await reopenItem({ ...request, item: one(f.items({ state: "all" })) }, f.deps);
-    await acknowledgeItem({ ...request, item: one(f.items()), note: "seen" }, f.deps);
+    await acknowledgeItem({ ...request, item: one(f.items()), note: "noticed" }, f.deps);
     const raw = readFileSync(join(f.dir, ".crewhaus", "advisor", "decisions.jsonl"), "utf8")
       .trim()
       .split("\n")
@@ -1158,7 +1158,7 @@ describe("setting aside", () => {
     expect(raw.map((l) => [l["v"], l["action"], l["reason"] ?? null])).toEqual([
       [2, "dismissed", "after the launch"],
       [2, "reopened", null],
-      [2, "acknowledged", "seen"],
+      [2, "acknowledged", "noticed"],
     ]);
     for (const line of raw) {
       expect(line["itemId"]).toBe("evals-none");
@@ -1172,7 +1172,7 @@ describe("setting aside", () => {
     expect(kept.map((l) => l["action"])).toEqual(["dismissed", "reopened"]);
     // A person's words stay there: the actions ledger holds codes.
     expect(JSON.stringify(lines(f.dir))).not.toContain("launch");
-    expect(JSON.stringify(lines(f.dir))).not.toContain("seen");
+    expect(JSON.stringify(lines(f.dir))).not.toContain("noticed");
   });
 
   test("a note belongs to an Advisor finding; a problem is discussed", async () => {

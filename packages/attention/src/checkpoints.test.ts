@@ -29,7 +29,7 @@ function harness(name: string): string {
 const graphs = (dir: string) => join(dir, GRAPHS_REL);
 
 /** A run the store paused: its run id and its checkpoint. */
-async function paused(dir: string, node = "ship", prompt = "Ship it to acme?") {
+async function paused(dir: string, node = "ship", prompt = "Ship it to julia?") {
   const store = createCheckpointStore({ rootDir: graphs(dir), now: () => new Date(NOW - 60_000) });
   const grun = newGraphRunId();
   const cp = await store.save({ graphRunId: grun, nodeName: node, state: { secret: "s" } });
@@ -91,13 +91,13 @@ describe("a paused graph run", () => {
     const closed = read(dir).items[0] as AttentionItem;
     expect(closed.body).toBeUndefined();
     expect(closed.bodyWithheld).toBe(true);
-    expect(JSON.stringify(closed)).not.toContain("acme");
+    expect(JSON.stringify(closed)).not.toContain("julia");
     const open = read(dir, true).items[0] as AttentionItem;
-    expect(open.body).toEqual({ question: "Ship it to acme?" });
+    expect(open.body).toEqual({ question: "Ship it to julia?" });
     expect(JSON.stringify(open)).not.toContain("secret");
     // The saved model keeps no question.
     const model = refreshModel(emptyModel(), dir, testFacts());
-    expect(JSON.stringify(model)).not.toContain("acme");
+    expect(JSON.stringify(model)).not.toContain("julia");
   });
 
   test("waits again at its next gate as an item of its own", async () => {
@@ -172,13 +172,13 @@ describe("what is not a paused run is no item", () => {
         checkpointId: newCheckpointId(),
         nodeName: "n",
         prompt: "p",
-        at: `${iso(NOW)} (call jane)`,
+        at: `${iso(NOW)} (call julia)`,
       },
     });
     utimesSync(join(graphs(dir), grun), NOW / 1000, (NOW - 120_000) / 1000);
     const item = read(dir).items[0];
     expect(item?.since).toBe(iso(NOW - 120_000));
-    expect(JSON.stringify(item)).not.toContain("jane");
+    expect(JSON.stringify(item)).not.toContain("julia");
   });
 });
 
