@@ -6,17 +6,20 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appendSettingsRule, loadSettingsRules } from "./index";
+import { appendSettingsRule, loadSettingsRules, settingsWriteRefusal } from "./index";
 
 const ROOTS: string[] = [];
 afterAll(() => {
@@ -33,6 +36,46 @@ function layout(): { ws: string; victim: string } {
   writeFileSync(victim, "ORIGINAL\n");
   return { ws, victim };
 }
+
+describe("settingsWriteRefusal asks what the write needs, and writes nothing", () => {
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "the folder the file is in, also through a link inside the harness",
+    () => {
+      const ws = realpathSync(mkdtempSync(join(tmpdir(), "settings-refusal-")));
+      try {
+        // Not there yet: the write makes it.
+        expect(settingsWriteRefusal(ws)).toBeUndefined();
+        expect(existsSync(join(ws, ".crewhaus"))).toBe(false);
+        const [state, kept] = [join(ws, ".crewhaus"), join(ws, "kept")];
+        for (const dir of [state, kept]) mkdirSync(dir);
+        const refusedWhile = (closed: string) => {
+          chmodSync(closed, 0o500);
+          const why = settingsWriteRefusal(ws);
+          let wrote = true;
+          try {
+            appendSettingsRule(ws, { type: "alwaysAllow", pattern: "Skill" });
+          } catch {
+            wrote = false;
+          }
+          chmodSync(closed, 0o700);
+          return { why, wrote };
+        };
+        const closed = refusedWhile(state);
+        expect(closed.wrote).toBe(false);
+        expect(closed.why).toContain("can't be replaced");
+        expect(closed.why).not.toContain(ws);
+        writeFileSync(join(kept, "settings.json"), "{}");
+        symlinkSync(join("..", "kept", "settings.json"), join(state, "settings.json"));
+        expect(settingsWriteRefusal(ws)).toBeUndefined();
+        expect(refusedWhile(kept)).toMatchObject({ wrote: false });
+        expect(refusedWhile(kept).why).toContain("can't be replaced");
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
+      }
+    },
+  );
+});
 
 describe("appendSettingsRule never writes through a planted link (0.7.1)", () => {
   test("a link at settings.json.tmp is not written through", () => {

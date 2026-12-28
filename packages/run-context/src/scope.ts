@@ -159,10 +159,12 @@ export type PeopleRule = {
   /**
    * Record a sub-agent as part of the conversation, before anything of it is written.
    * Answers false when it could not be recorded: the sub-agent is then not started.
+   * `parent` is the run that starts it.
    */
   readonly childStarts: (child: {
     readonly session: string;
     readonly run: string;
+    readonly parent?: string;
   }) => Promise<boolean>;
 };
 

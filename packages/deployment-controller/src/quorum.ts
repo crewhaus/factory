@@ -30,18 +30,25 @@ import {
   DEPLOY_QUORUM_TTL_MS,
   type DeployQuorumRow,
   type LedgerRecord,
+  casAppendForLineLocked,
   casAppendLocked,
   createApproverReader,
   decisionsLedger,
   deployQuorumOf,
   deployQuorumState,
+  foldStanding,
+  ledgerAppendRefusal,
+  lockProblem,
+  namedFromInside,
   publishClaim,
+  publishForLine,
   readClaim,
   readDeployQuorums,
   readRecordFile,
   withLedgerLock,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
-import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { appendRefusal, ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import {
   APPROVALS_RELDIR,
   type ApprovalDecision,
@@ -83,7 +90,7 @@ async function locked<T>(
     }
     return answer as T;
   } catch (err) {
-    return { lockFailed: reasonOf(err) };
+    return { lockFailed: lockProblem(decisionsLedger(harnessDir), err) };
   }
 }
 
@@ -282,6 +289,22 @@ function addApproval(
   return written.ok ? undefined : written.reason;
 }
 
+/**
+ * Why an approval can't be added to the file every gate reads, or `undefined`. The file is read whole
+ * and replaced, so its folder has to take a new one. Nothing is written.
+ */
+function gateRefusal(
+  harnessDir: string,
+  dec: string,
+  subject: DeployQuorumSubject,
+): string | undefined {
+  const rel = join(APPROVALS_RELDIR, approvalsFileName(subject.spec, subject.environment));
+  const raw = rawApprovals(harnessDir, rel);
+  if ("reason" in raw) return raw.reason;
+  const folder = appendRefusal(harnessDir, join(APPROVALS_RELDIR, `${dec}.new`));
+  return folder && `${APPROVALS_RELDIR} takes no file (${folder.code})`;
+}
+
 /** The quorum's count now, from the file every gate reads. */
 function countNow(harnessDir: string, subject: DeployQuorumSubject): ApprovalDecision {
   return decideApproval({
@@ -294,10 +317,75 @@ function countNow(harnessDir: string, subject: DeployQuorumSubject): ApprovalDec
   });
 }
 
+/** A vote that is cast, and stands, while what follows from it can't be written yet. */
+const cast = (why: string): QuorumVoteAnswer => ({
+  outcome: "unavailable",
+  reason: `the vote is cast and stands, but can't be counted yet: ${why}. Vote the same again to finish it.`,
+});
+
+/** A vote that made the decision, which stands and is read as made, while its line can't be written. */
+const castAndMade = (why: string): QuorumVoteAnswer => ({
+  outcome: "unavailable",
+  reason: `the vote is cast and stands, and with it the decision, but its line can't be written yet: ${why}`,
+});
+
+/** The quorum's decision as this vote makes it. */
+const decided = (row: DeployQuorumRow, vote: QuorumVote): DeployQuorumRow => ({
+  ...row,
+  state: vote.choice === "approve" ? "granted" : "denied",
+  decision: vote.choice === "approve" ? "grant" : "deny",
+  decidedAt: iso(vote.now),
+  decidedByPrincipal: vote.principal,
+});
+
+/** Whether this person's same vote is the one that made the decision. */
+const decidedBy = (row: DeployQuorumRow, vote: QuorumVote): boolean =>
+  row.state === decided(row, vote).state && row.decidedByPrincipal === vote.principal;
+
+/** The decision another vote made first, as its record holds it. */
+const winnerOf = (current: LedgerRecord | null, row: DeployQuorumRow): DeployQuorumRow =>
+  (current === null ? undefined : deployQuorumOf(current)) ?? row;
+
+/**
+ * A person's no ends the decision, whoever approved: the decision's own move is what counts, so it
+ * is made first, and the vote's claim, which keeps this person from voting again, follows it.
+ */
+async function deny(
+  harnessDir: string,
+  row: DeployQuorumRow,
+  vote: QuorumVote,
+  claim: string,
+  count: ApprovalDecision,
+): Promise<QuorumVoteAnswer> {
+  const ledger = decisionsLedger(harnessDir);
+  const next = decided(row, vote);
+  const move = next as unknown as LedgerRecord;
+  const cas = await casAppendForLineLocked(ledger, row.id, "pending", move);
+  if (!cas.ok && cas.claimed !== true) return { outcome: "unavailable", reason: cas.reason };
+  if (cas.ok && !cas.applied) {
+    return { outcome: "already-decided", row: winnerOf(cas.current, row) };
+  }
+  publishClaim(ledger, claim, {
+    id: row.id,
+    principal: vote.principal,
+    choice: vote.choice,
+    at: iso(vote.now),
+  });
+  return cas.ok
+    ? {
+        outcome: "recorded",
+        row: next,
+        counted: count.countedApprovers,
+        required: count.required,
+      }
+    : castAndMade(cas.reason);
+}
+
 /**
  * Record one person's vote on a quorum decision, once. The first vote of a person counts;
  * asking again answers `already-voted`. A vote whose recording was cut short is finished
- * by asking again.
+ * by asking again. What the decision already is comes before anything else: a deny that stands
+ * lets no later approval into the file every gate reads.
  *
  * First consumers: `crewhaus deploy approve` and the inbox.
  */
@@ -308,23 +396,52 @@ export async function recordQuorumVote(
 ): Promise<QuorumVoteAnswer> {
   const problem = quorumVoterProblem(harnessDir, vote, vote.now);
   if (problem !== undefined) return { outcome: "forbidden", reason: problem };
+  const standing = foldStanding(decisionsLedger(harnessDir));
+  const unwritten = standing.ok && standing.owed.includes(dec);
+  if (unwritten) await writeOwedMoves(decisionsLedger(harnessDir));
   const answer = await locked<QuorumVoteAnswer>(harnessDir, async () => {
     const ledger = decisionsLedger(harnessDir);
     const read = readDeployQuorums(harnessDir);
     if (read.state === "unreadable") return { outcome: "unavailable", reason: read.reason };
     const row = read.state === "present" ? read.rows.find((r) => r.id === dec) : undefined;
     if (row === undefined) return { outcome: "not-found" };
+    const unread = read.state === "present" ? read.unread?.get(dec) : undefined;
+    if (unread !== undefined) return { outcome: "unavailable", reason: unread };
+    if (unwritten && decidedBy(row, vote)) {
+      // This person's own vote decided it, and only its line was missing.
+      const closed = ledgerAppendRefusal(ledger);
+      if (closed !== undefined) return castAndMade(closed.reason);
+      try {
+        const { countedApprovers, required } = countNow(harnessDir, row.subject);
+        return { outcome: "recorded", row, counted: countedApprovers, required };
+      } catch (err) {
+        return cast(namedFromInside(harnessDir, reasonOf(err)));
+      }
+    }
     const state = deployQuorumState(row, vote.now);
     if (state === "expired") return { outcome: "expired", row };
     if (state !== "pending") return { outcome: "already-decided", row };
     // What the vote will count against is read before anything is written.
+    let before: ApprovalDecision;
     try {
-      countNow(harnessDir, row.subject);
+      before = countNow(harnessDir, row.subject);
     } catch (err) {
-      return { outcome: "unavailable", reason: reasonOf(err) };
+      return { outcome: "unavailable", reason: namedFromInside(harnessDir, reasonOf(err)) };
     }
     const claim = quorumVoteClaim(dec, vote.principal);
-    const published = publishClaim(ledger, claim, {
+    const voted = readClaim(ledger, claim);
+    if (!voted.ok && voted.code !== "not-found") {
+      return { outcome: "unavailable", reason: voted.reason };
+    }
+    if (voted.ok && voted.content.record["choice"] !== vote.choice) {
+      return { outcome: "already-voted", row };
+    }
+    if (vote.choice === "deny") return deny(harnessDir, row, vote, claim, before);
+    if (!voted.ok) {
+      const closed = gateRefusal(harnessDir, dec, row.subject);
+      if (closed !== undefined) return { outcome: "unavailable", reason: closed };
+    }
+    const published = publishForLine(ledger, claim, {
       id: dec,
       principal: vote.principal,
       choice: vote.choice,
@@ -332,35 +449,27 @@ export async function recordQuorumVote(
     });
     if (!published.ok) {
       if (published.code !== "exists") return { outcome: "unavailable", reason: published.reason };
-      const held = readClaim(ledger, claim);
-      if (!held.ok) return { outcome: "unavailable", reason: held.reason };
       // The same person asking the same again finishes a recording that was cut short.
-      if (held.content.record["choice"] !== vote.choice) return { outcome: "already-voted", row };
-      if (vote.choice === "approve") {
-        const rel = join(
-          APPROVALS_RELDIR,
-          approvalsFileName(row.subject.spec, row.subject.environment),
-        );
-        const raw = rawApprovals(harnessDir, rel);
-        if ("reason" in raw) return { outcome: "unavailable", reason: raw.reason };
-        if (holdsApproval(raw.entries, vote.principal, row.subject)) {
-          return { outcome: "already-voted", row };
-        }
+      const rel = join(
+        APPROVALS_RELDIR,
+        approvalsFileName(row.subject.spec, row.subject.environment),
+      );
+      const raw = rawApprovals(harnessDir, rel);
+      if ("reason" in raw) return { outcome: "unavailable", reason: raw.reason };
+      // Counted already, unless the decision it made was not made: that is finished below.
+      if (holdsApproval(raw.entries, vote.principal, row.subject) && !before.satisfied) {
+        return { outcome: "already-voted", row };
       }
     }
-    if (vote.choice === "approve") {
-      const failed = addApproval(harnessDir, row.subject, vote);
-      if (failed !== undefined) return { outcome: "unavailable", reason: failed };
-    }
+    const failed = addApproval(harnessDir, row.subject, vote);
+    if (failed !== undefined) return cast(failed);
     let count: ApprovalDecision;
     try {
       count = countNow(harnessDir, row.subject);
     } catch (err) {
-      return { outcome: "unavailable", reason: reasonOf(err) };
+      return cast(namedFromInside(harnessDir, reasonOf(err)));
     }
-    const ended =
-      vote.choice === "deny" ? "denied" : count.satisfied ? ("granted" as const) : undefined;
-    if (ended === undefined) {
+    if (!count.satisfied) {
       return {
         outcome: "recorded",
         row,
@@ -368,16 +477,10 @@ export async function recordQuorumVote(
         required: count.required,
       };
     }
-    const next: DeployQuorumRow = {
-      ...row,
-      state: ended,
-      decision: ended === "granted" ? "grant" : "deny",
-      decidedAt: iso(vote.now),
-      decidedByPrincipal: vote.principal,
-    };
+    const next = decided(row, vote);
     const cas = await casAppendLocked(ledger, dec, "pending", next as unknown as LedgerRecord);
-    if (!cas.ok) return { outcome: "unavailable", reason: cas.reason };
-    if (!cas.applied) return { outcome: "already-decided", row };
+    if (!cas.ok) return (cas.claimed === true ? castAndMade : cast)(cas.reason);
+    if (!cas.applied) return { outcome: "already-decided", row: winnerOf(cas.current, row) };
     return {
       outcome: "recorded",
       row: next,
@@ -417,7 +520,8 @@ export async function settleQuorumDecision(
       row.state,
       next as unknown as LedgerRecord,
     );
-    return cas.ok && cas.applied;
+    // One that is claimed is settled, whatever happens to its line.
+    return cas.ok ? cas.applied : cas.claimed === true;
   });
   return answer === true;
 }

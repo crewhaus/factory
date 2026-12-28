@@ -65,7 +65,12 @@ import {
   sourcePathOf,
 } from "@crewhaus/control-records";
 import type { RequestAccess } from "../access";
-import { LIVE_MARKS_REFRESH_MS, executionMarksOf } from "../people-marks";
+import {
+  LIVE_MARKS_REFRESH_MS,
+  type PeopleMarks,
+  executionMarksOf,
+  peopleMarksOf,
+} from "../people-marks";
 import { reachableSessionRoot } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -561,21 +566,33 @@ async function canonicalRunStream(
   let vouched = false;
   let markedAt: number | undefined;
   let askedInBatch = false;
-  const raiseMark = (): void => {
-    if (marked === "people") return;
+  let marks: PeopleMarks | undefined;
+  // What keeps the touched records for as long as the stream is open.
+  const holder = {};
+  const look = (): void => {
     const now = ctx.deps.now();
     const recent =
       markedAt !== undefined && now >= markedAt && now - markedAt < LIVE_MARKS_REFRESH_MS;
     if (vouched ? recent : askedInBatch) return;
     markedAt = now;
     askedInBatch = true;
-    const mark = modelMarksOf(ctx.deps, harness, found.dir)(runId);
-    vouched = mark !== undefined;
-    if (mark !== undefined) marked = moreSensitive(marked, mark);
+    marks = peopleMarksOf(ctx.deps, undefined, harness, found.dir, holder);
+    vouched = marks.vouched(runId);
+    if (vouched) marked = moreSensitive(marked, marks.mark(runId));
+  };
+  // Whether the run's conversation used private profile notes; sticky, as a mark is. Asked
+  // for its trace only: a row holds a state and a failure class, and goes by the mark alone.
+  let touched = false;
+  const traceTouched = (): boolean => {
+    if (touched) return true;
+    look();
+    const why = marks?.touched(runId);
+    touched = why === "touched";
+    return why !== undefined;
   };
   // Asked for a frame that may be sent, so a stream with nothing to say reads no model.
   const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
-    if (fields !== undefined) raiseMark();
+    if (fields !== undefined && marked !== "people") look();
     const out = raised(fields, vouched ? marked : "people");
     if (out === undefined || hiddenBy(view, out.sensitivity, access, harness)) return undefined;
     return out;
@@ -583,7 +600,12 @@ async function canonicalRunStream(
   const traceOf = (record: Readonly<Record<string, unknown>>, access: RequestAccess) => {
     const owner = record["runId"];
     if (typeof owner === "string" && owner !== runId) return undefined;
-    return sent(traceLineEvent(record, harness, runId), access);
+    const fields = traceLineEvent(record, harness, runId);
+    if (fields === undefined) return undefined;
+    if (!traceTouched() && marks?.lineTouched(record) === undefined) return sent(fields, access);
+    // A people frame is released by its `ref` alone. This one must never be given a `ref`:
+    // such a conversation is released to no one.
+    return sent(raised(fields, "people"), access);
   };
   let unreachableSession = false;
   // Another process holds the execution's trace capture: said once, before any trace frame.
@@ -729,10 +751,13 @@ async function executionStream(
   // The runs' marks, read once per batch. The execution's own lines carry the most
   // sensitive mark of every canonical run naming it; a trace line carries its own run's
   // mark when it is that run's, as on that run's stream, and the execution's otherwise.
-  // A mark that cannot be read is `people`.
+  // A mark that cannot be read is `people`, and so is a trace line of a conversation that
+  // used private profile notes: it must never be given a `ref`, by which one is released.
   let marks: ReturnType<typeof executionMarksOf> | undefined;
+  // What keeps the touched records for as long as the stream is open.
+  const holder = {};
   const marksNow = () => {
-    marks ??= executionMarksOf(ctx.deps, harness, found.dir, execution);
+    marks ??= executionMarksOf(ctx.deps, harness, found.dir, execution, holder);
     return marks;
   };
   const sent = (

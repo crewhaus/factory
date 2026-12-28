@@ -3,10 +3,21 @@
  * injected clock and confirm: each verb's happy path, and every refusal.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
+import { mintId } from "@crewhaus/control-contract";
+import { appendTouchedRow } from "@crewhaus/control-records";
 import { type ParsedArgs, parseArgs } from "@crewhaus/infra-utils";
 import { retireLesson } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
@@ -234,6 +245,105 @@ describe("wiki write, archive and rollback", () => {
     expect(
       await runWikiRollback(wikiArgs(["rollback", "faq", "--to", "1", "--expect", "2"]), io()),
     ).toBe(1);
+  });
+
+  test("a version written in a conversation that used a person's profile is not one to go back to", async () => {
+    const [noted, plain] = ["sess_00000000000000a1", "sess_00000000000000a2"];
+    const write = (body: string, version: number, sessionId: string) =>
+      wiki().write({
+        slug: "faq",
+        title: "FAQ",
+        body,
+        createdBy: { sessionId },
+        ...(version > 1 ? { expectedVersion: version - 1 } : {}),
+      });
+    await write("Sam opens at eight", 1, noted);
+    await write("We open at nine", 2, plain);
+    const written = await appendTouchedRow(cwd, {
+      at: NOW.toISOString(),
+      session: noted,
+      grant: mintId("pgr"),
+      rev: 1,
+      slot: "asker",
+      purpose: "communication",
+      domains: ["work"],
+      claims: 1,
+    });
+    expect(written).toBe(true);
+    const back = (to: number, expected: number) =>
+      runWikiRollback(
+        wikiArgs(["rollback", "faq", "--to", String(to), "--expect", String(expected)]),
+        io(),
+      );
+    await expect(back(1, 2)).rejects.toThrow(
+      'wiki rollback: "faq" has no v1; there is no version it can go back to',
+    );
+    expect(await wiki().get("faq")).toMatchObject({ version: 2, body: "We open at nine" });
+    for (const [body, version] of [
+      ["We open at ten", 3],
+      ["We open at eleven", 4],
+      ["We open at noon", 5],
+    ] as const) {
+      await write(body, version, plain);
+    }
+    await expect(back(1, 5)).rejects.toThrow("the versions it can go back to are v2 to v4");
+    expect(out).toEqual([]);
+    expect(await back(2, 5)).toBe(0);
+    expect((await wiki().get("faq"))?.body).toBe("We open at nine");
+  });
+
+  test("a sub-agent's version is judged by the logs of the folder the harness keeps them in", async () => {
+    const [noted, child] = ["sess_00000000000000a1", "sess_00000000000000a3"];
+    await wiki().write({
+      slug: "faq",
+      title: "FAQ",
+      body: "Sam opens at eight",
+      createdBy: { sessionId: child },
+    });
+    await wiki().write({ slug: "faq", title: "FAQ", body: "We open at nine", expectedVersion: 1 });
+    writeFileSync(join(cwd, ".env"), "CREWHAUS_SESSION_DIR=data/sessions\n");
+    mkdirSync(join(cwd, "data", "sessions"), { recursive: true });
+    const start = { kind: "sub_agent_start", payload: { childSessionId: child } };
+    const named = join(cwd, "data", "sessions", `${noted}.jsonl`);
+    writeFileSync(named, `${JSON.stringify(start)}\n`);
+    const written = await appendTouchedRow(cwd, {
+      at: NOW.toISOString(),
+      session: noted,
+      grant: mintId("pgr"),
+      rev: 1,
+      slot: "asker",
+      purpose: "communication",
+      domains: ["work"],
+      claims: 1,
+    });
+    expect(written).toBe(true);
+    await expect(
+      runWikiRollback(wikiArgs(["rollback", "faq", "--to", "1", "--expect", "2"]), io()),
+    ).rejects.toThrow('"faq" has no v1; there is no version it can go back to');
+    expect((await wiki().get("faq"))?.version).toBe(2);
+    // The log stayed in the usual folder, which then leads to one outside.
+    const usual = join(cwd, ".crewhaus", "sessions");
+    const away = mkdtempSync(join(tmpdir(), "knowledge-edit-away-"));
+    try {
+      for (const leave of [
+        () => {
+          mkdirSync(usual, { recursive: true });
+          renameSync(named, join(usual, `${noted}.jsonl`));
+        },
+        () => {
+          rmSync(usual, { recursive: true });
+          symlinkSync(away, usual, "junction");
+        },
+      ]) {
+        leave();
+        await expect(
+          runWikiRollback(wikiArgs(["rollback", "faq", "--to", "1", "--expect", "2"]), io()),
+        ).rejects.toThrow('"faq" has no v1; there is no version it can go back to');
+        expect((await wiki().get("faq"))?.version).toBe(2);
+      }
+    } finally {
+      rmSync(away, { recursive: true, force: true });
+    }
   });
 });
 

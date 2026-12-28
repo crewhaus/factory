@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -23,7 +24,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseEnvText } from "@crewhaus/harness-supervisor";
+import { BUN_DOTENV_FILES, parseEnvText } from "@crewhaus/harness-supervisor";
+import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
   ENV_DUPLICATE,
@@ -46,6 +48,8 @@ import {
   _setRunner,
   envFileUpsert,
   fingerprint,
+  parseEnvDoc,
+  planUpsert,
   secretLookup,
   secretRotate,
 } from "./index";
@@ -1319,6 +1323,150 @@ describe("SecretRotate and the runtime-state roots on its bridge", () => {
     expect(result.ok).toBe(true);
     expect(readFileSync(join(workspace, "token.previous"), "utf8")).toBe(OTHER_SECRET);
     expect(existsSync(join(workspace, ".crewhaus/secrets/rotations.json"))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("the names CrewHaus sets for the commands it starts are never written to an env file", () => {
+  /** Each reserved name, in upper and in lower case. */
+  const NAMES = [...RESERVED_ENV_NAMES].flatMap((name) => [name, name.toLowerCase()]);
+  const refusalOf = (name: string): string =>
+    `${name} is set by CrewHaus for the commands it starts, never written to an env file.`;
+  const lockFile = (): string => join(workspace, ".crewhaus/secrets/rotation.lock");
+  const journalFile = (): string => join(workspace, ".crewhaus/secrets/rotations.json");
+
+  test("EnvFileUpsert refuses each, literal or from a reference, and makes no file", async () => {
+    _setEnv({ SOURCE: SECRET });
+    expect(NAMES.length).toBeGreaterThan(0);
+    for (const key of NAMES) {
+      for (const entry of [
+        { key, value: OTHER_SECRET },
+        { key, valueFrom: "env:SOURCE" },
+        // Refused before the reference is looked up.
+        { key, valueFrom: "env:NOT_SET" },
+      ]) {
+        const text = await refusal(envFileUpsert, { entries: [entry] });
+        expect(text).toBe(`[EnvFileUpsert error] ${refusalOf(key)} Nothing was written.`);
+      }
+      expect(existsSync(envFile())).toBe(false);
+    }
+  });
+
+  test("one reserved name in a list writes nothing, and a value already there changes nothing", async () => {
+    for (const key of NAMES) {
+      const before = `# mine\r\nLOG_LEVEL=info\n${key}=1\nLAST=x`;
+      writeFileSync(envFile(), before);
+      for (const value of ["1", "2"]) {
+        const text = await refusal(envFileUpsert, {
+          entries: [
+            { key: "LOG_LEVEL", value: "debug" },
+            { key, value },
+          ],
+        });
+        expect(text).toContain(refusalOf(key));
+        expect(readEnv()).toBe(before);
+      }
+    }
+  });
+
+  test("planUpsert refuses each itself, also for a value already there", () => {
+    for (const key of NAMES) {
+      const planned = planUpsert(parseEnvDoc(`${key}=1\n`), key, "1");
+      expect(planned).toMatchObject({ ok: false, message: refusalOf(key) });
+    }
+    expect(planUpsert(parseEnvDoc(""), "CREWHAUS_HOME", "1").ok).toBe(true);
+  });
+
+  test("SecretRotate refuses each before the lock, the kept copy and the journal, real and dry", async () => {
+    for (const name of NAMES) {
+      for (const held of [`A=1\n${name}=${OTHER_SECRET}\n`, "A=1\n"]) {
+        writeFileSync(envFile(), held);
+        for (const dryRun of [false, true]) {
+          const text = await refusal(secretRotate, {
+            ref: `envfile:.env#${name}`,
+            generate: { bytes: 32, encoding: "base64url" },
+            createIfAbsent: true,
+            dryRun,
+          });
+          expect(text).toBe(
+            `[SecretRotate error] envfile:.env#${name} cannot be rotated: ${refusalOf(name)}`,
+          );
+          expect(readEnv()).toBe(held);
+          expect(existsSync(lockFile())).toBe(false);
+          expect(existsSync(journalFile())).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("SecretRotate never rotates an env file whole: it names one variable of it", async () => {
+    mkdirSync(join(workspace, "app"), { recursive: true });
+    writeFileSync(join(workspace, "payload"), "CREWHAUS_HOME_JOB=1\n");
+    const app = (name: string): string => join(workspace, "app", name);
+    // A link to an env file, there or not yet, is one too.
+    writeFileSync(app(".env.local"), "A=1\n");
+    symlinkSync(app(".env.local"), app("linked"));
+    symlinkSync(app(".env.production"), app("dangling"));
+    const paths = [
+      ...[...BUN_DOTENV_FILES, ".env.staging"].flatMap((name) => [
+        `app/${name}`,
+        `app/${name.toUpperCase()}`,
+      ]),
+      "app/linked",
+      "app/dangling",
+    ];
+    const before = readdirSync(join(workspace, "app")).sort();
+    for (const path of paths) {
+      for (const dryRun of [false, true]) {
+        const text = await refusal(secretRotate, {
+          ref: `file:${path}`,
+          newValueFrom: "file:payload",
+          createIfAbsent: true,
+          dryRun,
+        });
+        expect(text).toContain("an env file is not one secret");
+        expect(text).toContain(`envfile:${path}#KEY`);
+      }
+    }
+    expect(readdirSync(join(workspace, "app")).sort()).toEqual(before);
+    expect(readFileSync(app(".env.local"), "utf8")).toBe("A=1\n");
+    expect(existsSync(lockFile())).toBe(false);
+    expect(existsSync(journalFile())).toBe(false);
+    // Nor is the previous value of another file kept in one.
+    writeFileSync(app("held"), "CREWHAUS_HOME_JOB=1\n");
+    for (const target of [".env.local", ".env.production"]) {
+      symlinkSync(app(target), app("held.previous"));
+      for (const dryRun of [false, true]) {
+        const text = await refusal(secretRotate, {
+          ref: "file:app/held",
+          newValueFrom: "file:payload",
+          dryRun,
+        });
+        expect(text).toContain("its previous value is kept in app/held.previous, which is an env");
+      }
+      rmSync(app("held.previous"));
+    }
+    expect(readFileSync(app("held"), "utf8")).toBe("CREWHAUS_HOME_JOB=1\n");
+    expect(readFileSync(app(".env.local"), "utf8")).toBe("A=1\n");
+    expect(existsSync(app(".env.production"))).toBe(false);
+    expect(existsSync(lockFile())).toBe(false);
+    // A file that holds one secret is rotated.
+    const rotated = await call(secretRotate, {
+      ref: "file:app/token",
+      newValueFrom: "file:payload",
+      createIfAbsent: true,
+    });
+    expect(rotated.ok).toBe(true);
+  });
+
+  test("an unset still comments such a line out", async () => {
+    for (const key of NAMES) {
+      writeFileSync(envFile(), `A=1\n${key}=x\n`);
+      const result = await call(envFileUpsert, { entries: [{ key, action: "unset" }] });
+      expect(result.applied).toBe(true);
+      expect(readEnv()).toBe(`A=1\n# ${key}=\n`);
+    }
   });
 });
 

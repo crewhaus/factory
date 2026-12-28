@@ -13,6 +13,7 @@ import {
   type Ledger,
   decisionsLedger,
   delegationsLedger,
+  foldStanding,
   readPage,
 } from "@crewhaus/control-records";
 import { DELEGATIONS_REVOKER } from "../delegations";
@@ -35,11 +36,18 @@ export function ledgerNames(ledger: Ledger, cmd: string): boolean {
 
 type Observe = (receipt: CommandReceipt, harnessDir: string) => boolean;
 
+/** {@link ledgerNames}, or a move under this receipt that is claimed and has no line yet. */
+function movedUnder(ledger: Ledger, cmd: string): boolean {
+  if (ledgerNames(ledger, cmd)) return true;
+  const fold = foldStanding(ledger);
+  return fold.ok && fold.owed.some((id) => fold.objects.get(id)?.record["cmd"] === cmd);
+}
+
 const onRules: Observe = (receipt, harnessDir) =>
-  ledgerNames(delegationsLedger(harnessDir), receipt.id);
+  movedUnder(delegationsLedger(harnessDir), receipt.id);
 
 const onRequests: Observe = (receipt, harnessDir) =>
-  ledgerNames(decisionsLedger(harnessDir), receipt.id);
+  movedUnder(decisionsLedger(harnessDir), receipt.id);
 
 const executorFor =
   (observe: Observe): Executor =>

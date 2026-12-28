@@ -44,7 +44,7 @@ import { type AccessRecords, folderNames } from "./areas/access-on-record";
 import { type GithubAccessPorts, unfinishedLines } from "./areas/lease-effects";
 import type { Reconciler, RetireItem, RetireRevoker, RetireRevokerContext } from "./executor";
 import { applyOperatorControl } from "./operator-controls";
-import { revokeStandingRule } from "./rules";
+import { notStopped, revokeStandingRule } from "./rules";
 
 /** Home's lifecycle record, relative to its root. */
 export const LIFECYCLE_FILE = join("control", "lifecycle.jsonl");
@@ -376,6 +376,9 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
       const active = read.state === "present" ? read.rows.filter((r) => r.state === "active") : [];
       let revoked = 0;
       const failed: string[] = [];
+      for (const [id, why] of (read.state === "present" ? read.unread : undefined) ?? []) {
+        failed.push(`${id}: ${notStopped(why)}`);
+      }
       for (const rule of active) {
         const answer = await revokeStandingRule({
           harnessDir,

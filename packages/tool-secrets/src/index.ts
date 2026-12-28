@@ -56,10 +56,12 @@ import {
   type EnvDoc,
   encodeBare,
   exportedAssignment,
+  isDotenvPath,
   parseEnvDoc,
   planUnset,
   planUpsert,
   renderEnvDoc,
+  reservedKeyRefusal,
 } from "./lib/envfile";
 import { describeValue, fingerprint } from "./lib/fingerprint";
 import {
@@ -528,6 +530,10 @@ export const envFileUpsert: RegisteredTool = buildTool({
       }
       seen.add(entry.key);
       if (action === "set") {
+        const reserved = reservedKeyRefusal(entry.key);
+        if (reserved !== undefined) {
+          return `[EnvFileUpsert error] ${reserved} Nothing was written.`;
+        }
         const given = [entry.value, entry.valueFrom].filter((v) => v !== undefined).length;
         if (given !== 1) {
           return `[EnvFileUpsert error] ${entry.key} needs exactly one of value or valueFrom (${given === 0 ? "neither was given" : "both were given"}). Guessing which one you meant could write the wrong secret.`;
@@ -710,6 +716,17 @@ async function writeValue(
     : { ok: false, message: outcome.reason };
 }
 
+/** Whether a `file:` path is an env file, by its own name or by where its links lead. */
+function namesEnvFile(path: string): boolean {
+  if (isDotenvPath(path)) return true;
+  try {
+    return isDotenvPath(resolveSafe("SecretRotate", path).real);
+  } catch {
+    // Outside the workspace: the write that would reach it refuses it.
+    return false;
+  }
+}
+
 /** Where a backend keeps the previous value while the new one is proven. */
 function previousRef(ref: SecretRef): SecretRef | undefined {
   if (ref.kind === "envfile")
@@ -796,6 +813,21 @@ export const secretRotate: RegisteredTool = buildTool({
     if (notRotatable !== undefined) {
       return `[SecretRotate error] ${label} cannot be rotated: ${notRotatable}`;
     }
+    // Before the lock, the value and the kept copy: a name CrewHaus sets itself is never
+    // written to an env file, so nothing about it is read, kept or recorded.
+    const reserved = ref.kind === "envfile" ? reservedKeyRefusal(ref.key) : undefined;
+    if (reserved !== undefined) {
+      return `[SecretRotate error] ${label} cannot be rotated: ${reserved}`;
+    }
+    // A `file:` secret is the whole file; an env file holds many, each rotated by its name.
+    // The kept copy is written whole as well, so its path is no env file either.
+    const kept = previousRef(ref);
+    if (ref.kind === "file" && namesEnvFile(ref.path)) {
+      return `[SecretRotate error] ${label} cannot be rotated: an env file is not one secret. Name the variable: envfile:${ref.path}#KEY.`;
+    }
+    if (kept?.kind === "file" && namesEnvFile(kept.path)) {
+      return `[SecretRotate error] ${label} cannot be rotated: its previous value is kept in ${kept.path}, which is an env file.`;
+    }
 
     const wantGenerate = input.generate !== undefined;
     const wantFrom = input.newValueFrom !== undefined;
@@ -806,7 +838,6 @@ export const secretRotate: RegisteredTool = buildTool({
     // The lock, the journal and a `file:` secret's kept copy are written at
     // paths no field names, each where its links lead, so they meet the
     // runtime-state roots here: before the lock, so a dry run refuses too.
-    const kept = previousRef(ref);
     for (const rel of [LOCK_PATH, JOURNAL_PATH, ...(kept?.kind === "file" ? [kept.path] : [])]) {
       let real: string;
       try {

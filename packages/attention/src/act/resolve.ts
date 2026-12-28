@@ -144,7 +144,7 @@ function planApproval(request: ResolveItemRequest, deps: ActDeps): ActPlan {
       if (decided.length === 0) return refusalOf(answers[0] as ResolveAnswer);
       const detail =
         decided.length < answers.length
-          ? `${decided.length} of ${answers.length} requests were decided; the others were already settled.`
+          ? `${decided.length} of ${answers.length} requests were decided. The others were not: ${refusalOf(answers.find((a) => a.outcome !== "decided") as ResolveAnswer).message}`
           : decided[0]?.ruleError !== undefined
             ? "It is allowed this once. The rule for next time could not be made."
             : undefined;
@@ -264,7 +264,7 @@ function planQuorum(request: ResolveItemRequest, deps: ActDeps): ActPlan {
           });
         case "already-voted":
           return refuse("already_decided", "already_voted", "You already answered this.");
-        default:
+        case "already-decided":
           return refuse("already_decided", "already_decided", "This was already settled.", {
             current: { state: answer.row.state },
           });

@@ -1798,7 +1798,7 @@ describe("crewhaus daemon pause|resume|disable|enable", () => {
         { ...f.opts, env: { ...f.opts.env, CREWHAUS_INTAKE_PAUSE_IGNORED: "1" } },
       );
       expect(open.exitCode).toBe(0);
-      expect(f.ops.last()?.request.env["CREWHAUS_INTAKE_PAUSE_IGNORED"]).toBeUndefined();
+      expect(f.ops.last()?.request.env["CREWHAUS_INTAKE_PAUSE_IGNORED"]).toBe("");
       await runDaemonCommand(["pause"], f.opts);
       const ignored = await runDaemonCommand(
         ["submit", "--brief-file", "brief.md", "--no-preflight", "--ignore-pause"],

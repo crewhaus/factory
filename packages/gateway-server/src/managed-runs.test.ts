@@ -1350,6 +1350,15 @@ describe("queued runs", () => {
     ]);
   });
 
+  test("a daemon told of no deployment starts a queued run that names one", async () => {
+    for (const env of [{}, { CREWHAUS_DEPLOYMENT_ID: "" }]) {
+      const s = setup({ env });
+      const id = queue(s.harnessDir, { deployment: mintId("dep") });
+      await s.runs.claimQueued();
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "succeeded"]);
+    }
+  });
+
   test("a queued run's tenant is looked up by its own declaration: `constructor` is an ordinary undeclared id", async () => {
     const s = setup();
     const runId = queue(s.harnessDir, { tenant: "constructor" });

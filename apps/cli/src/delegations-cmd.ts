@@ -16,7 +16,8 @@
  * | `revoke <rule>` · `revoke --all` | the owner | turns it off |
  * | `apply [--harness <h>]` | an operator | one pass of what Home's sweep runs every minute |
  *
- * Every write refuses when the command was started by an agent's tool. `apply` is the
+ * Every write refuses when the command was started by an agent's tool, and every write but
+ * `apply` in a command Home runs for someone it did not decide is the owner. `apply` is the
  * one write that takes the harness's mutating lease: a pass waits for nothing a person is
  * doing, and a refusal names who holds it. On a computer without Home's service, a cron
  * line running `crewhaus delegations apply --harness <h>` applies the rules.
@@ -45,6 +46,7 @@ import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-reg
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { notAPerson } from "./owner-check";
 import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -407,6 +409,14 @@ async function delegationsCommand(
       exitCode: EXIT_FOR_ERROR.forbidden,
     };
   }
+  // A rule is an owner's or a maintainer's to change; `apply` only carries out what stands.
+  const notPerson = WRITES.has(verb) && verb !== "apply" ? notAPerson(env) : undefined;
+  if (notPerson !== undefined) {
+    return {
+      lines: [`delegations ${verb}: ${notPerson}`],
+      exitCode: EXIT_FOR_ERROR.forbidden,
+    };
+  }
   const label = `delegations ${verb}`;
   const args = parseArgs(label, argv.slice(1), CLI_FAMILY.sub[verb].flags);
   const json = args.booleans.has("json");
@@ -742,6 +752,11 @@ async function delegationsCommand(
                 })
               : `${harness.id}: ${value === undefined || !value.ran ? "nothing to apply" : `${value.decided} decided, ${value.refused} refused, ${value.notApplied} not applied, ${value.suspended} suspended, ${value.rolledBack} rolled back, ${value.kept} kept`}`,
           );
+          if (!json && value?.unread !== undefined) {
+            lines.push(
+              `${harness.id}: what was last changed about ${value.unread.join(", ")} can't be read, so it was neither applied nor ended`,
+            );
+          }
         }
         if (harnesses.length === 0)
           lines.push("delegations apply: no live harness is registered here");

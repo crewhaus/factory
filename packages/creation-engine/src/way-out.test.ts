@@ -19,7 +19,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { type LedgerRecord, casAppend, commandsLedgerOf } from "@crewhaus/control-records";
+import { mintId } from "@crewhaus/control-contract";
+import {
+  type LedgerRecord,
+  casAppend,
+  commandsLedgerOf,
+  decisionsLedger,
+  segmentRel,
+} from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { generateHarness, newFolderProblem } from "./generation";
@@ -662,6 +669,34 @@ describe("what CrewHaus kept in the folder", () => {
     const done = await s.clean("helper");
     expect(done.kept.map((k) => k.why)).toEqual(["it holds this harness's history"]);
     expect(existsSync(dir)).toBe(true);
+  });
+
+  asPerson("an owner's grant keeps the folder also while its line is missing", async () => {
+    for (const state of ["denied", "granted", "unread"] as const) {
+      const s = setup(`owner-${state}`);
+      const dir = join(temp(`owner-${state}-in`), "helper");
+      await s.said({ dir });
+      const ledger = decisionsLedger(dir);
+      const id = mintId("dec");
+      const row = { kind: "agreement-approval", subject: { crs: s.crs } };
+      await casAppend(ledger, id, null, { ...row, state: "pending" });
+      const claim = join(dir, ledger.claims, "gen", id, "2.json");
+      if (state === "unread") writeFileSync(claim, "{");
+      else {
+        const file = join(dir, segmentRel(ledger.records, 1));
+        chmodSync(file, 0o400);
+        const decision = state === "granted" ? "grant" : "deny";
+        const cas = await casAppend(ledger, id, "pending", { ...row, state, decision });
+        chmodSync(file, 0o600);
+        expect(cas).toMatchObject({ ok: false, claimed: true });
+      }
+      const done = await s.clean("helper");
+      expect([state, done.kept.map((k) => k.why)]).toEqual([
+        state,
+        state === "denied" ? [] : ["it holds this harness's history"],
+      ]);
+      expect(existsSync(dir)).toBe(state !== "denied");
+    }
   });
 
   test("a later change to the spec keeps the folder, even once it was undone", async () => {

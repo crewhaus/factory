@@ -703,9 +703,11 @@ export const SUB_AGENT_NOT_RECORDED =
   "The sub-agent was not started: this conversation uses private profile notes, and the sub-agent could not be recorded as part of it.";
 
 /** Whether the ambient people rule recorded the child; true with no rule, false on a throw. */
-async function recordedByPeopleRule(session: string, run: string): Promise<boolean> {
+async function recordedByPeopleRule(child: RunContext): Promise<boolean> {
+  const { sessionId: session, runId: run, parent } = child;
   try {
-    return (await currentPeopleRule()?.childStarts({ session, run })) ?? true;
+    const started = { session, run, ...(parent !== undefined ? { parent } : {}) };
+    return (await currentPeopleRule()?.childStarts(started)) ?? true;
   } catch {
     return false;
   }
@@ -721,7 +723,8 @@ async function recordedByPeopleRule(session: string, run: string): Promise<boole
  *   - The child's `EventLog` is opened against the same `sessionRootDir`
  *     as the parent so logs collocate, but writes to a different file.
  *   - In a conversation that used profile notes (run-context's `PeopleRule`) the
- *     child is recorded as part of it first; one that could not be is not started.
+ *     child is recorded as part of it first, with the parent's run as the one that started
+ *     it; one that could not be is not started.
  *     The child gets no people field: the rule it is held to is the ambient one.
  *   - The state container starts empty — no parent state bleeds in.
  *
@@ -781,7 +784,7 @@ export async function createIsolatedContext(
   try {
     // A conversation that used profile notes records a sub-agent as part of it before
     // anything of the child is on disk, so what the child leaves is found with the rest.
-    if (!(await recordedByPeopleRule(childSessionId, childRunId))) {
+    if (!(await recordedByPeopleRule(runContext))) {
       throw new RuntimeError(SUB_AGENT_NOT_RECORDED);
     }
     eventLog = await openEventLog(

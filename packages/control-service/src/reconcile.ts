@@ -24,7 +24,7 @@
  * a read.
  */
 import type { CommandReceipt } from "@crewhaus/control-contract";
-import { type Ledger, foldStates } from "@crewhaus/control-records";
+import { type Ledger, foldStanding, writeOwedMoves } from "@crewhaus/control-records";
 import { type CommandsInternals, harnessDirOfTarget, receiptOf, settledRow } from "./commands";
 import type { ControlCore } from "./context";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
@@ -66,12 +66,13 @@ export function createReconcile(
       targets.push({ ledger: commandsLedgerOf(scope.harness), dir: scope.harness });
     }
     for (const { ledger, dir } of targets) {
-      const fold = foldStates(ledger);
+      const fold = foldStanding(ledger);
       if (!fold.ok) {
         if (fold.code !== "not-found")
           core.warn(`control-service: reconciliation skipped a ledger: ${fold.reason}`);
         continue;
       }
+      if (fold.owed.length > 0) await writeOwedMoves(ledger);
       const overtaken = supersededControls(fold.objects.values(), dir !== undefined);
       for (const object of fold.objects.values()) {
         if (object.state !== "unknown") continue;

@@ -2,11 +2,12 @@
  * Custody: each place the space key can be kept, and each way it cannot be reached. A
  * key that cannot be reached is `locked` with the reason, never "no profiles".
  */
-import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, readdirSync } from "node:fs";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { KEYCHAIN_SERVICE, keyFileOf, probeKeychain } from "./custody";
 import { VaultError } from "./files";
+import { readHarnessKey } from "./harness-key";
 import { OWNER, fakeSecrets, mustOpen, removeTempDirs, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -58,6 +59,30 @@ describe("keychain", () => {
         reason: "The credential store could not be read: no secret service.",
       }),
     );
+  });
+
+  test("one vault finds its keys however its root is spelled", async () => {
+    const { base, root } = freshRoot();
+    const secrets = fakeSecrets();
+    const hrn = "hrn_00000000000000a1";
+    const vault = mustOpen({ root, secrets });
+    await vault.setUp({ custody: "keychain", owner: OWNER });
+    await vault.write((w) => w.ensureHarnessKey(hrn));
+    const native = realpathSync.native;
+    const real = native(root);
+    const asked = join(base, "asked", "otherwise");
+    mkdirSync(join(asked, ".."));
+    renameSync(root, asked);
+    // As Windows answers for another letter case: only `native` gives the name on the disk.
+    const answers = spyOn(realpathSync, "native").mockImplementation(((p: string) =>
+      p === asked ? real : native(p)) as typeof native);
+    try {
+      expect((await mustOpen({ root: asked, secrets }).status()).state).toBe("ready");
+      const key = await readHarnessKey({ root: asked, hrn, custody: "keychain", secrets });
+      expect(key.state).toBe("present");
+    } finally {
+      answers.mockRestore();
+    }
   });
 
   test("absent: an item that is gone reads as locked, and no port refuses set up", async () => {
