@@ -1421,6 +1421,29 @@ these on: they reach every harness that uses what each one names.
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and
   a larger file is refused. Give `"in-parts"` when it reads a part at a time.
 
+- **`EnvFileUpsert` and `SecretRotate` refuse the names CrewHaus reserves for
+  itself, in any letter case.** These are the names it sets for the commands it
+  starts, such as `CREWHAUS_HOME_JOB` and `CREWHAUS_SERVER`. An `EnvFileUpsert`
+  with `action: "unset"` still comments such a line out. `SecretRotate` rotates
+  one variable of an env file, `envfile:<path>#KEY`, and refuses a whole `.env`
+  or `.env.<name>` file as a `file:` reference.
+
+- **These refuse inside a run that the API or `crewhaus runs` starts as its own
+  process.** Such a run, with the hooks that prepare it, counts as a Home job that
+  acts for nobody Home decided. They refuse in any other job Home runs too, its
+  hooks included, unless Home decided that whoever asked for the job may make
+  them. Make the change in Home, or run the command itself in your own terminal.
+  - Deciding a request: `crewhaus approvals grant`, `deny`, `supersede`, `defer`
+    and `revoke`, `inbox decide`, `defer` and `undefer`, every change with
+    `delegations` but `apply`, `budget extend`, `deploy approve`, `work merge`
+    and `revert`, and `runs resume --decision`.
+  - Re-anchoring a baseline, pinning over or loosening a protected criterion,
+    changing what the spec lets the harness do, adopting, rolling back or
+    live-checking a change, setting Home's model, removing a harness a setup
+    made, erasing what a harness knows (a person's data copied into another
+    harness included), and changing something in a Home with `crewhaus api` or
+    `--server`.
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers

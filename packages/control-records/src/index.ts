@@ -266,6 +266,7 @@ export {
   type HeldLease,
   type LeaseHead,
   type LeaseHolder,
+  type LeaseJob,
   type LeaseOptions,
   type LeaseProbe,
   type LeaseRead,

@@ -23,6 +23,7 @@ import {
 } from "@crewhaus/control-records";
 import { memoryContentHash } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { parseArgs } from "@crewhaus/infra-utils";
 import {
   HarnessRead,
@@ -902,6 +903,10 @@ describe("erase", () => {
     owner = (at) => ownerCheck(at, undefined, { CREWHAUS_AGENT_TOOL: "Bash" });
     expect(await refused(`erase ${person} --yes --confirm bot`)).toBe(
       "Nothing was deleted: this command was started by an agent's tool; a person makes this change",
+    );
+    owner = (at) => ownerCheck(at, undefined, homeSpawnEnv({}, undefined, {}));
+    expect(await refused(`erase ${person} --yes --confirm bot`)).toContain(
+      "run by Home for someone it did not decide is the owner",
     );
     expect(snapshot()).toEqual(before);
     // The owner of every harness it reaches: a copy in one they don't own refuses it all.

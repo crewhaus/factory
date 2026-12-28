@@ -33,6 +33,7 @@ import {
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { parseManagerHook, resolveHookCommand } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import {
   NO_PRINCIPAL_REASON,
   type PendingApproval,
@@ -1238,6 +1239,38 @@ describe("a command an agent's tool started", () => {
     expect(receipts(r.harness)).toEqual([]);
     expect((await r.run(["list"], { env })).code).toBe(0);
     expect((await r.run(["rules"], { env })).code).toBe(0);
+  }, 30_000);
+});
+
+describe("a command Home runs for someone it did not decide is the owner", () => {
+  test("decides nothing and ends no rule, and still lists; one Home decided is the owner's decides", async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const root = sessionsOf(r.harness);
+    const p = await park(root);
+    const before = readFileSync(join(root, "approvals.jsonl"));
+    // What a run started through the API is told.
+    const env = { ...r.env, ...homeSpawnEnv({}, undefined, {}) };
+    for (const argv of [
+      ["grant", p.id],
+      ["grant", p.id, "--always"],
+      ["deny", p.id],
+      ["supersede", p.id, "--reason", "other"],
+      ["defer", p.id, "--until", "2099-01-01T00:00:00Z", "--reason", "scheduled"],
+      ["revoke", mintId("rule")],
+      ["revoke", "--legacy", "Bash"],
+    ]) {
+      const refused = await r.run(argv, { env });
+      expect([argv.join(" "), refused.code]).toEqual([argv.join(" "), 51]);
+      expect(refused.stderr).toContain("run by Home for someone it did not decide is the owner");
+    }
+    expect(readFileSync(join(root, "approvals.jsonl")).equals(before)).toBe(true);
+    expect(decisionClaims(root)).toEqual([]);
+    expect(receipts(r.harness)).toEqual([]);
+    expect((await r.run(["list"], { env })).code).toBe(0);
+    expect((await r.run(["rules"], { env })).code).toBe(0);
+    const owners = homeSpawnEnv({ needs: ["h.spec.edit.security"] }, undefined, {});
+    expect((await r.run(["deny", p.id], { env: { ...r.env, ...owners } })).code).toBe(0);
   }, 30_000);
 });
 

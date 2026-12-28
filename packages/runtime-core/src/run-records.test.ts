@@ -39,6 +39,7 @@ import {
 import { buildTool } from "@crewhaus/tool-builder";
 import { type TraceEvent, TraceEventBus } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
+import { runRevisions } from "./decision-binding";
 import {
   type ContinuityLedgerEntry,
   type EgressAuditSink,
@@ -320,6 +321,11 @@ describe("run_stamp", () => {
     });
     expect(recordedSpecRevision({}, optHash)).toEqual({ specHash: optHash, source: "interpreter" });
     expect(recordedSpecRevision({}, undefined)).toEqual({ state: "not-recorded" });
+    // An empty name is a run that has none.
+    expect(recordedSpecRevision({ CREWHAUS_SPEC_HASH: "" }, undefined)).toEqual({
+      state: "not-recorded",
+    });
+    expect(runRevisions({ CREWHAUS_DEPLOYMENT_ID: "", CREWHAUS_SPEC_HASH: "" })).toEqual({});
     expect(recordedSpecRevision({ CREWHAUS_SPEC_HASH: "NOT A HASH!" }, undefined)).toEqual({
       state: "not-recorded",
     });

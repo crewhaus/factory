@@ -115,7 +115,13 @@ import {
 } from "./runfiles";
 import { type Scrubber, createEnvScrubber, scrubbableEnvKeys } from "./scrub";
 import type { SupervisedChild } from "./shutdown";
-import { type SpawnPlan, isSupervisedClass, loadEnvChain, runClassFor } from "./spawn-contracts";
+import {
+  type SpawnPlan,
+  isSupervisedClass,
+  loadEnvChain,
+  runClassFor,
+  stampEnv,
+} from "./spawn-contracts";
 import {
   type StartRefusal,
   automaticSpecRefusal,
@@ -440,13 +446,13 @@ export type HarnessSupervisor = {
 
 export const DEFAULT_PUMP_INTERVAL_MS = 250;
 
-/** The deployment a run was started from, stamped from the active record. */
+/** The deployment a run was started from, stamped from the active record; `""` for none. */
 export const DEPLOYMENT_ID_ENV = "CREWHAUS_DEPLOYMENT_ID";
-/** The active deployment's spec revision, stamped beside it. */
+/** The active deployment's spec revision, stamped beside it; `""` when there is none. */
 export const SPEC_HASH_ENV = "CREWHAUS_SPEC_HASH";
 /**
- * Set to `"1"` when `--ignore-pause` let the start past a paused intake, from
- * the plan alone (runtime-core's `INTAKE_PAUSE_IGNORED_ENV` names the same
+ * `"1"` when `--ignore-pause` let the start past a paused intake and `""` when
+ * it did not, from the plan alone (runtime-core's `INTAKE_PAUSE_IGNORED_ENV` names the same
  * variable; the run's `run_stamp` records it).
  */
 export const INTAKE_PAUSE_IGNORED_ENV = "CREWHAUS_INTAKE_PAUSE_IGNORED";
@@ -1022,17 +1028,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     deployment: ActiveDeployment | undefined,
   ): Promise<{ readonly env: Record<string, string> } | { readonly refused: string }> => {
     currentRoot = undefined;
-    // The deployment stamps come from the active record alone, run ledger on or off: a
-    // `.env` line or the manager's own environment never supplies them.
-    const stamped: Record<string, string> = { ...plan.env };
-    Reflect.deleteProperty(stamped, DEPLOYMENT_ID_ENV);
-    Reflect.deleteProperty(stamped, SPEC_HASH_ENV);
-    Reflect.deleteProperty(stamped, INTAKE_PAUSE_IGNORED_ENV);
-    if (plan.pauseIgnored === true) stamped[INTAKE_PAUSE_IGNORED_ENV] = "1";
-    if (deployment !== undefined) {
-      stamped[DEPLOYMENT_ID_ENV] = deployment.id;
-      if (deployment.specHash !== undefined) stamped[SPEC_HASH_ENV] = deployment.specHash;
-    }
+    // The deployment stamps come from the active record alone and the pause stamp from the
+    // plan alone, run ledger on or off. Each is always present, `""` for none, so neither a
+    // `.env` line nor the manager's own environment supplies one.
+    const stamped = stampEnv(plan.env, {
+      [DEPLOYMENT_ID_ENV]: deployment?.id ?? "",
+      [SPEC_HASH_ENV]: deployment?.specHash ?? "",
+      [INTAKE_PAUSE_IGNORED_ENV]: plan.pauseIgnored === true ? "1" : "",
+    });
     rowsOff = runLedgerOff(plan.env);
     if (plan.apiRun !== undefined) {
       if (rowsOff) return { refused: "this harness records no run rows (CREWHAUS_RUN_LEDGER=0)" };

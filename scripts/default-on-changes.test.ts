@@ -9737,3 +9737,169 @@ describe("the release notes say incident and budget notices go when the number r
     }
   });
 });
+
+describe("the names CrewHaus reserves for itself are never written by the .env tools", () => {
+  test("a set of each is refused in upper and lower case, and the bullet names both tools", async () => {
+    const { parseEnvDoc, planUpsert } = await import("../packages/tool-secrets/src/lib/envfile");
+    const { RESERVED_ENV_NAMES } = await import("../packages/harness-supervisor/src/job-kinds");
+    expect(RESERVED_ENV_NAMES.size).toBeGreaterThan(0);
+    for (const name of RESERVED_ENV_NAMES) {
+      for (const key of [name, name.toLowerCase()]) {
+        const planned = planUpsert(parseEnvDoc(""), key, "1");
+        expect([key, planned.ok]).toEqual([key, false]);
+        expect(planned.ok ? "" : planned.message).toContain("is set by CrewHaus");
+      }
+    }
+    // An ordinary name is taken.
+    expect(planUpsert(parseEnvDoc(""), "LOG_LEVEL", "debug").ok).toBe(true);
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("the names CrewHaus reserves for"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of ["`EnvFileUpsert`", "`SecretRotate`", "in any letter case", "unset"]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("a run the API or `crewhaus runs` starts acts for nobody Home decided", () => {
+  test("the moves the bullet names refuse in such a run and not in a person's terminal", async () => {
+    const { buildSpawnPlan } = await import("../packages/harness-supervisor/src/spawn-contracts");
+    const { EXIT_FOR_ERROR, mintId, mintRunId } = await import(
+      "../packages/control-contract/src/index"
+    );
+    const { notAPerson } = await import("../apps/cli/src/owner-check");
+    const { writeMarkerRefusal } = await import("../apps/cli/src/remote-homes");
+    const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
+    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
+    const { runBudgetCommand } = await import("../apps/cli/src/budget-cmd");
+    const { runApprovalsCommand } = await import("../apps/cli/src/approvals-cmd");
+    const { runWorkCommand } = await import("../apps/cli/src/work-cmd");
+    const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
+    const { runInboxCommand } = await import("../apps/cli/src/inbox-cmd");
+    const { runCreateCommand } = await import("../apps/cli/src/create-cmd");
+    const { currentLocalIdentity } = await import("../packages/control-service/src/index");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
+    const dir = join(root, "h");
+    try {
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "crewhaus.yaml"),
+        "name: demo\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\nbudget:\n  usd: 5\n  period: {every: month, usd: 1}\n",
+      );
+      const base = {
+        harnessDir: dir,
+        target: "cli",
+        processEnv: {
+          PATH: "/bin",
+          CREWHAUS_HANGAR_ROOT: join(root, "hangar"),
+          CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+          CREWHAUS_NO_REGISTRY: "1",
+        },
+        crewhausBin: "/bin/crewhaus",
+      };
+      const apiRun = { runId: mintRunId(), inputFile: join(dir, "input.json") };
+      const inRun = buildSpawnPlan({ ...base, apiRun }).env;
+      const terminal = buildSpawnPlan(base).env;
+      expect(notAPerson(inRun)).toContain("the owner makes this change");
+      expect(notAPerson(terminal)).toBeUndefined();
+      expect(writeMarkerRefusal(inRun)).toContain("run by Home for someone it did not decide");
+      expect(writeMarkerRefusal(terminal)).toBeUndefined();
+      const chg = mintId("chg");
+      const rev = `sha256:${"a".repeat(64)}`;
+      const approvals = async (env: Record<string, string>, action: string, ref: string) => {
+        const { directControl } = await import("../apps/cli/src/daemon-cmd");
+        const identity = currentLocalIdentity();
+        const always = action === "grant" ? { always: true } : {};
+        const exitCode = await runApprovalsCommand(
+          { positional: [ref], flags: { dir, ...always } },
+          action,
+          {
+            env,
+            cwd: dir,
+            identity,
+            stdout: () => undefined,
+            stderr: () => undefined,
+            scopedSessionRoot: () => undefined,
+            isTTY: () => false,
+            ask: async () => "",
+            control: directControl({ env, identity }),
+            registryDirs: () => [],
+            harnessIdOf: () => undefined,
+          },
+        );
+        return { exitCode };
+      };
+      const rule = mintId("rule");
+      const moves: Record<
+        string,
+        (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
+      > = {
+        "changes adopt": (env) =>
+          runChangesCommand(["adopt", chg, "--expect", rev], { cwd: dir, env }),
+        "changes rollback": (env) =>
+          runChangesCommand(["rollback", chg, "--expect", rev], { cwd: dir, env }),
+        "changes check --live": (env) =>
+          runChangesCommand(["check", chg, "--live"], { cwd: dir, env }),
+        "delegations enable": (env) =>
+          runDelegationsCommand(["enable", "merge", "--harness", dir], { cwd: dir, env }),
+        "budget extend": (env) =>
+          runBudgetCommand(["extend", "--usd", "0", "--reason", "incident", "--harness", dir], {
+            cwd: dir,
+            env,
+          }),
+        "approvals grant --always": (env) => approvals(env, "grant", "appr_0000000000000000"),
+        "approvals revoke": (env) => approvals(env, "revoke", rule),
+        "approvals defer": (env) => approvals(env, "defer", mintId("dec")),
+        "inbox decide": (env) =>
+          runInboxCommand(["decide", `att_${"0".repeat(26)}`, "grant", "--harness", dir], {
+            cwd: dir,
+            env,
+          }),
+        "work merge": (env) =>
+          runWorkCommand(["merge", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "work revert": (env) =>
+          runWorkCommand(["revert", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "runs resume --decision": (env) =>
+          runRunsCommand(
+            ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
+            { cwd: dir, env },
+          ),
+        "create model set": (env) =>
+          runCreateCommand(["model", "set", "anthropic/claude-opus-4-7"], { cwd: dir, env }),
+      };
+      for (const [move, run] of Object.entries(moves)) {
+        expect([move, (await run(inRun)).exitCode]).toEqual([move, EXIT_FOR_ERROR.forbidden]);
+        const own = await run(terminal).catch(() => ({ exitCode: -1 }));
+        expect([move, own.exitCode === EXIT_FOR_ERROR.forbidden]).toEqual([move, false]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("These refuse inside a run"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "that the API or `crewhaus runs` starts",
+      "counts as a Home job",
+      "Re-anchoring a baseline",
+      "`crewhaus approvals grant`, `deny`, `supersede`, `defer` and `revoke`",
+      "`inbox decide`, `defer` and `undefer`",
+      "every change with `delegations` but `apply`",
+      "`budget extend`, `deploy approve`, `work merge` and `revert`",
+      "`runs resume --decision`",
+      "adopting, rolling back or live-checking a change",
+      "setting Home's model",
+      "removing a harness a setup made",
+      "erasing what a harness knows",
+      "in any other job Home runs too, its hooks included",
+      "`crewhaus api` or `--server`",
+      "in Home, or run the command itself in your own terminal",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  }, 20_000); // drives several commands, each through its own control service
+});

@@ -35,7 +35,9 @@
  * that lives in somebody's editor. Every edit here is a splice: one line
  * changes, and the bytes around it are the bytes that were there.
  */
+import { basename } from "node:path";
 import { parseEnvText, unquoteEnvValue } from "@crewhaus/harness-supervisor";
+import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { ENV_NAME_RE, type Refusal, type Resolved, refuse } from "./refs";
 
 /**
@@ -309,6 +311,22 @@ export type Edit = {
 };
 
 /**
+ * Why `key` is never assigned in an env file, or `undefined` when it may be. The names
+ * CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES`) are refused in any letter
+ * case. The sentence names the variable, never a value.
+ */
+export function reservedKeyRefusal(key: string): string | undefined {
+  if (!RESERVED_ENV_NAMES.has(key.toUpperCase())) return undefined;
+  return `${key} is set by CrewHaus for the commands it starts, never written to an env file.`;
+}
+
+/** Whether a path names a `.env` or `.env.<name>` file, in any letter case. */
+export function isDotenvPath(path: string): boolean {
+  const name = basename(path).toLowerCase();
+  return name === ".env" || name.startsWith(".env.");
+}
+
+/**
  * Plan the one line that changes for `KEY=value`.
  *
  * A live assignment is rewritten where it stands, keeping its `export ` prefix
@@ -319,7 +337,9 @@ export type Edit = {
  *
  * Returns a refusal when the file assigns the key twice: the later line is
  * what the harness reads, so rewriting either one would be a guess, and the
- * operator would be told a value was set that has no effect.
+ * operator would be told a value was set that has no effect. A name CrewHaus
+ * sets itself is refused too, whatever the file holds ({@link
+ * reservedKeyRefusal}); {@link planUnset} still comments such a line out.
  */
 export function planUpsert(doc: EnvDoc, key: string, value: string): Resolved<Edit> {
   if (!ENV_NAME_RE.test(key)) {
@@ -327,6 +347,8 @@ export function planUpsert(doc: EnvDoc, key: string, value: string): Resolved<Ed
       `"${key}" is not a .env key (letters, digits and underscore, not starting with a digit).`,
     );
   }
+  const reserved = reservedKeyRefusal(key);
+  if (reserved !== undefined) return refuse(reserved);
   const live = liveAssignments(doc, key);
   if (live.length > 1) {
     const where = live.map((index) => index + 1).join(" and ");

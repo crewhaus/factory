@@ -14,17 +14,29 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { foldStates } from "@crewhaus/control-records";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
+import {
+  type LeaseRecord,
+  acquireMutatingLease,
+  controlPaths,
+  foldStates,
+} from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import type { EvalRunSummary } from "@crewhaus/eval-runner";
+import { createProcessOps } from "@crewhaus/harness-supervisor";
+import {
+  HOME_JOB_DECIDER_ENV,
+  HOME_JOB_ENV,
+  QUALITY_CHANGE_JOB_KIND,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { contentRefOf, readChanges } from "@crewhaus/quality-service";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { producedLines, proposeChange, recordWriteBack } from "./change-producers";
 import { runChangesCommand } from "./changes-cmd";
 import { runFlywheelLoop } from "./flywheel";
+import { _releaseHeldLeasesForTest } from "./mutating-lease";
 import { reanchorUnderReceipt } from "./quality-receipts";
 
 const roots: string[] = [];
@@ -759,10 +771,64 @@ describe("what a change's files hold prints with its controls escaped", () => {
 });
 
 describe("inside a command Home runs as a job, a change is acted on only at the class Home decided", () => {
-  const homeJob = (decider: string) => ({
+  const CMD = mintId("cmd");
+  const homeJob = (decider: string, leaseRef: string) => ({
     CREWHAUS_HOME_JOB: "1",
     CREWHAUS_HOME_JOB_DECIDER: decider,
+    CREWHAUS_HOME_JOB_COMMAND: CMD,
+    CREWHAUS_LEASE_REF: leaseRef,
   });
+
+  /**
+   * Run `fn` while Home's server holds the harness's mutating lease for a job on a change that
+   * it decided at `decider`, given the lease's ref and its release.
+   */
+  async function underHomeLease(
+    dir: string,
+    decider: "maintainer" | "owner" | undefined,
+    fn: (ref: string, release: () => boolean) => Promise<void>,
+  ): Promise<void> {
+    const held = await acquireMutatingLease(
+      dir,
+      {
+        head: "server",
+        kind: QUALITY_CHANGE_JOB_KIND,
+        cmd: CMD,
+        ...(decider !== undefined ? { decider } : {}),
+      },
+      { probe: createProcessOps() },
+    );
+    if (!held.ok) throw new Error("the lease is held");
+    try {
+      await fn(held.lease.leaseRef, () => held.release());
+    } finally {
+      held.release();
+    }
+  }
+
+  /** A list on which the local user decides nothing. */
+  const listNobody = (dir: string): void =>
+    put(
+      dir,
+      ".crewhaus/run/control/approvers.json",
+      `${JSON.stringify({
+        v: 1,
+        epoch: 1,
+        generatedAt: new Date().toISOString(),
+        harness: "hrn_00000000000000c1",
+        owner: "prn_0000000000000000000000000z",
+        governedSince: new Date(Date.now() - 86_400_000).toISOString(),
+        members: [],
+        links: [],
+      })}\n`,
+    );
+
+  /** The revision a change was proposed on. */
+  function baseRevision(dir: string, chg: string): string {
+    const read = readChanges(dir);
+    if (read.state !== "present") throw new Error(read.state);
+    return read.rows.find((row) => row.id === chg)?.base.revision as string;
+  }
   const INTENT = `${PROPOSED}intent:\n  purpose: Help the customer.\n`;
   const REV = `sha256:${"a".repeat(64)}`;
 
@@ -818,71 +884,233 @@ describe("inside a command Home runs as a job, a change is acted on only at the 
   test("with no class, adopt, rollback and a live check are refused, and nothing is written", async () => {
     const { dir, env } = harness();
     const chg = await filed(dir, PROPOSED);
-    await refusedAll(dir, { ...env, ...homeJob("") }, [
-      ["adopt", chg, "--expect", REV],
-      ["rollback", chg, "--expect", REV],
-      ["check", chg, "--live", "--yes"],
-    ]);
-    // Any value but a class is no class.
-    await refusedAll(dir, { ...env, ...homeJob("operator") }, [["adopt", chg, "--expect", REV]]);
+    await underHomeLease(dir, undefined, async (ref) => {
+      await refusedAll(dir, { ...env, ...homeJob("", ref) }, [
+        ["adopt", chg, "--expect", REV],
+        ["rollback", chg, "--expect", REV],
+        ["check", chg, "--live", "--yes"],
+      ]);
+      // Any value but a class is no class.
+      await refusedAll(dir, { ...env, ...homeJob("operator", ref) }, [
+        ["adopt", chg, "--expect", REV],
+      ]);
+    });
   });
 
   test("with a maintainer's class, a change only the owner adopts or rolls back is refused, and nothing is written", async () => {
     const { dir, env } = harness();
     const chg = await filed(dir, INTENT);
-    await refusedAll(dir, { ...env, ...homeJob("maintainer") }, [
+    await underHomeLease(dir, "maintainer", (ref) =>
+      refusedAll(dir, { ...env, ...homeJob("maintainer", ref) }, [
+        ["adopt", chg, "--expect", REV],
+        ["rollback", chg, "--expect", REV],
+      ]),
+    );
+  });
+
+  test("the owner's class counts only under a lease Home holds for the job now", async () => {
+    const { dir, env } = harness();
+    const chg = await filed(dir, INTENT);
+    const argvs = [
       ["adopt", chg, "--expect", REV],
       ["rollback", chg, "--expect", REV],
-    ]);
-  });
+      ["check", chg, "--live", "--yes"],
+    ];
+    const file = controlPaths(dir).mutatingLeaseFile;
+    const REF = "the-lease";
+    const lease = (over: Partial<LeaseRecord>): string =>
+      `${JSON.stringify({
+        v: 1,
+        pid: process.pid,
+        host: hostname(),
+        head: "server",
+        kind: QUALITY_CHANGE_JOB_KIND,
+        acquiredAt: new Date().toISOString(),
+        leaseRef: REF,
+        cmd: CMD,
+        decider: "owner",
+        ...over,
+      })}\n`;
+    // No lease at all, whatever ref the command names.
+    for (const ref of ["", REF]) {
+      await refusedAll(dir, { ...env, ...homeJob("owner", ref) }, argvs);
+    }
+    // Home's lease for another job, or none named.
+    put(dir, file, lease({}));
+    for (const ref of ["", "another-lease"]) {
+      await refusedAll(dir, { ...env, ...homeJob("owner", ref) }, argvs);
+    }
+    // A process that has ended.
+    const gone = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore" });
+    await gone.exited;
+    const started = createProcessOps().startTimeMs(process.pid);
+    const records = [
+      lease({ head: "cli" }),
+      lease({ head: "resident" }),
+      lease({ pid: gone.pid }),
+      "not a lease\n",
+      // Taken for a job of another kind, for another receipt or none, or at another class or none.
+      lease({ kind: "quality-eval" }),
+      lease({ kind: "compile" }),
+      lease({ cmd: mintId("cmd") }),
+      lease({ cmd: undefined }),
+      lease({ decider: "maintainer" }),
+      lease({ decider: undefined }),
+      // This process's number, held by one that started an hour before it: a reused number.
+      ...(started !== undefined ? [lease({ startedAt: started - 3_600_000 })] : []),
+    ];
+    for (const record of records) {
+      put(dir, file, record);
+      await refusedAll(dir, { ...env, ...homeJob("owner", REF) }, argvs);
+    }
+    // The positive control: the same record, held by this process, and the class counts.
+    put(dir, file, lease({}));
+    const counted = await runChangesCommand(["adopt", chg, "--expect", REV], {
+      cwd: dir,
+      env: { ...env, ...homeJob("owner", REF) },
+    });
+    expect(counted.exitCode).not.toBe(0);
+    expect(counted.lines.join("\n")).not.toContain("did not decide");
+  }, 20_000); // starts a process, and each verb reads the lease holder's start time
+
+  test("on the real command line, a class with no lease of Home's adopts, rolls back and checks live nothing", async () => {
+    const { dir, env } = harness();
+    const chg = await granted(dir, INTENT);
+    listNobody(dir);
+    put(dir, ".env", `${HOME_JOB_ENV}=1\n${HOME_JOB_DECIDER_ENV}=owner\n`);
+    const before = tree(dir);
+    for (const argv of [
+      ["adopt", chg, "--expect", baseRevision(dir, chg), "--without-holdout"],
+      ["rollback", chg, "--expect", baseRevision(dir, chg)],
+      ["check", chg, "--live", "--yes"],
+    ]) {
+      const proc = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "index.ts"), "changes", ...argv],
+        {
+          cwd: dir,
+          env: { PATH: process.env["PATH"] ?? "", HOME: dirname(dir), ...env },
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [out, err, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(`${argv[0]}: ${out}${err}`).toContain("run by Home for someone it did not decide");
+      expect(`${argv[0]}: ${exitCode}`).toBe(`${argv[0]}: ${EXIT_FOR_ERROR.forbidden}`);
+      expect(tree(dir)).toEqual(before);
+    }
+  }, 90_000); // starts the command line three times
 
   test("with the owner's class, an owner's change adopts, whatever the local user's place on the list", async () => {
     const { dir, env } = harness();
     const chg = await granted(dir, INTENT);
-    // A list on which the local user decides nothing.
-    put(
-      dir,
-      ".crewhaus/run/control/approvers.json",
-      `${JSON.stringify({
-        v: 1,
-        epoch: 1,
-        generatedAt: new Date().toISOString(),
-        harness: "hrn_00000000000000c1",
-        owner: "prn_0000000000000000000000000z",
-        governedSince: new Date(Date.now() - 86_400_000).toISOString(),
-        members: [],
-        links: [],
-      })}\n`,
-    );
-    const read = readChanges(dir);
-    if (read.state !== "present") throw new Error(read.state);
-    const rev = read.rows.find((row) => row.id === chg)?.base.revision as string;
-    const argv = ["adopt", chg, "--expect", rev, "--without-holdout"];
+    listNobody(dir);
+    const argv = ["adopt", chg, "--expect", baseRevision(dir, chg), "--without-holdout"];
     // The positive control: outside a Home job, the list decides, and it refuses.
     const outside = await runChangesCommand(argv, { cwd: dir, env });
     expect(outside.exitCode).not.toBe(0);
     expect(outside.lines.join("\n")).toContain("needs the harness's owner");
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
-    const adopted = await runChangesCommand(argv, {
-      cwd: dir,
-      env: { ...env, ...homeJob("owner") },
+    // The command holds the lease for the rest of its process, which is this one.
+    _releaseHeldLeasesForTest();
+    await underHomeLease(dir, "owner", async (ref) => {
+      const adopted = await runChangesCommand(argv, {
+        cwd: dir,
+        env: { ...env, ...homeJob("owner", ref) },
+      });
+      expect(adopted.lines.join("\n")).not.toContain("did not decide");
+      expect(adopted.exitCode).toBe(0);
     });
-    expect(adopted.lines.join("\n")).not.toContain("did not decide");
-    expect(adopted.exitCode).toBe(0);
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(INTENT);
   }, 20_000); // compiles the spec to compute the instrument now
 
   test("with a maintainer's class, a maintainer's change adopts", async () => {
     const { dir, env } = harness();
     const chg = await granted(dir);
-    const read = readChanges(dir);
-    if (read.state !== "present") throw new Error(read.state);
-    const rev = read.rows.find((row) => row.id === chg)?.base.revision as string;
-    const adopted = await runChangesCommand(["adopt", chg, "--expect", rev, "--without-holdout"], {
-      cwd: dir,
-      env: { ...env, ...homeJob("maintainer") },
+    const argv = ["adopt", chg, "--expect", baseRevision(dir, chg), "--without-holdout"];
+    await underHomeLease(dir, "maintainer", async (ref) => {
+      const adopted = await runChangesCommand(argv, {
+        cwd: dir,
+        env: { ...env, ...homeJob("maintainer", ref) },
+      });
+      expect(adopted.exitCode).toBe(0);
     });
-    expect(adopted.exitCode).toBe(0);
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(PROPOSED);
   }, 20_000); // compiles the spec to compute the instrument now
+
+  test("a command that names no receipt holds no class", async () => {
+    const { dir, env } = harness();
+    const chg = await filed(dir, PROPOSED);
+    await underHomeLease(dir, "maintainer", (ref) =>
+      refusedAll(dir, { ...env, ...homeJob("maintainer", ref), CREWHAUS_HOME_JOB_COMMAND: "" }, [
+        ["adopt", chg, "--expect", REV],
+        ["check", chg, "--live", "--yes"],
+      ]),
+    );
+  });
+
+  test("a rollback asks again right before it writes: Home's lease has to stand until then", async () => {
+    const { dir, env } = harness();
+    const chg = await granted(dir);
+    const adopt = ["adopt", chg, "--expect", baseRevision(dir, chg), "--without-holdout"];
+    expect((await runChangesCommand(adopt, { cwd: dir, env })).exitCode).toBe(0);
+    _releaseHeldLeasesForTest();
+    const adopted = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+    const { readChange } = await import("@crewhaus/quality-service");
+    const revision = readChange(dir, chg)?.adoption?.revision as string;
+    const argv = ["rollback", chg, "--expect", revision];
+    await underHomeLease(dir, "maintainer", async (ref, release) => {
+      let ended = false;
+      const out = await runChangesCommand(argv, {
+        cwd: dir,
+        env: { ...env, ...homeJob("maintainer", ref) },
+        // The clock is first read after the command's own check: the lease ends there.
+        now: () => {
+          ended = release() || ended;
+          return Date.now();
+        },
+      });
+      expect(ended).toBe(true);
+      expect(out.lines.join("\n")).toContain("needs a maintainer or the owner");
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    });
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(adopted);
+    expect(readChange(dir, chg)?.state).toBe("adopted");
+    // The positive control: under a lease that stands, the same rollback is made.
+    _releaseHeldLeasesForTest();
+    await underHomeLease(dir, "maintainer", async (ref) => {
+      const out = await runChangesCommand(argv, {
+        cwd: dir,
+        env: { ...env, ...homeJob("maintainer", ref) },
+      });
+      expect(out.exitCode).toBe(0);
+    });
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+  }, 20_000); // adopts, which compiles the spec, and rolls back twice
+
+  test("a live check asks again right before it starts: Home's lease has to stand until then", async () => {
+    const { dir, env } = harness();
+    put(dir, "eval/dataset.jsonl", `${JSON.stringify({ id: "c0", input: "q" })}\n`);
+    const chg = await filed(dir, PROPOSED);
+    await underHomeLease(dir, "maintainer", async (ref, release) => {
+      let ended = false;
+      const out = await runChangesCommand(["check", chg, "--live", "--yes"], {
+        cwd: dir,
+        env: { ...env, ...homeJob("maintainer", ref) },
+        now: () => {
+          ended = release() || ended;
+          return Date.now();
+        },
+      });
+      expect(ended).toBe(true);
+      expect(out.lines.join("\n")).toContain("a live check needs a maintainer or the owner");
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    });
+    const read = readChanges(dir);
+    expect(read.state === "present" && read.rows.find((r) => r.id === chg)?.state).toBe("proposed");
+  }, 20_000); // reads the lease holder's start time from the system
 });

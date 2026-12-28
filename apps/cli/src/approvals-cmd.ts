@@ -14,7 +14,8 @@
  * A decision counts by who makes it: the local user, as the member Home's access
  * records link them to. `--by` is a label shown with the decision and grants no
  * authority. A command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set) decides
- * nothing: a person decides approvals.
+ * nothing: a person decides approvals. So does one Home runs for someone it did not decide
+ * is the owner (`notAPerson`).
  *
  * A request for the settings someone chose for a new harness is listed and shown with what
  * each setting would be and what it is now, to who may decide it, and `grant` shows them
@@ -642,16 +643,6 @@ async function settingsRequests(
   return asked.sort((a, b) => (a.row.createdAt < b.row.createdAt ? 1 : -1));
 }
 
-/** Whether `id` is a request for settings here: one whose record cannot be read counts as one. */
-export function isAgreement(harnessDir: string | undefined, id: string): boolean {
-  if (harnessDir === undefined) return false;
-  const ledger = readAgreementApprovals(harnessDir);
-  return (
-    ledger.state === "unreadable" ||
-    (ledger.state === "present" && ledger.rows.some((r) => r.id === id))
-  );
-}
-
 /** Each setting in a line, with what it names under it; credentials hidden. */
 function settingLines(settings: readonly ApprovalSetting[]): string[] {
   const line = (text: string): string => displayPattern(String(masked(text)));
@@ -734,6 +725,9 @@ export async function runApprovalsCommand(
   if (CHANGES.has(action) && agentTool !== undefined && agentTool !== "") {
     return fail(EXIT_FOR_ERROR.forbidden, AGENT_TOOL_REFUSAL);
   }
+  // Home runs its jobs as this computer's user, who may not be who asked for the job.
+  const notPerson = CHANGES.has(action) ? notAPerson(deps.env) : undefined;
+  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   const json = args.flags["json"] === true;
   const now = deps.now ?? (() => Date.now());
 
@@ -976,10 +970,6 @@ export async function runApprovalsCommand(
     ).trim();
   }
 
-  // Home runs its jobs as this computer's user, who may not be who asked for the job.
-  const notPerson =
-    isId("dec", id) && isAgreement(harnessDir, id) ? notAPerson(deps.env) : undefined;
-  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   if (choice === "grant" && isId("dec", id)) {
     const request = (await settingsRequests(harnessDir, actor, deps, now(), id))?.[0];
     // Who may not decide it, and one already settled, are answered by the decision itself.
