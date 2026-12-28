@@ -1095,6 +1095,42 @@ describe("MediaProbe", () => {
     }
   }, 15_000);
 
+  test("the ffprobe it starts is marked as an agent's and names no remote Home", async () => {
+    const bin = path.join(tmp, "recording-bin");
+    mkdirSync(bin);
+    const seen = path.join(tmp, "seen.txt");
+    writeFileSync(
+      path.join(tmp, ".env"),
+      "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n",
+    );
+    writeFileSync(
+      path.join(bin, "record.cjs"),
+      `require("node:fs").writeFileSync(${JSON.stringify(seen)}, JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]));\n`,
+    );
+    writeFileSync(
+      path.join(bin, "ffprobe"),
+      `#!/bin/sh\n${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(bin, "record.cjs"))}\ncat <<'JSON'\n${SAMPLE_FFPROBE_JSON}\nJSON\n`,
+    );
+    chmodSync(path.join(bin, "ffprobe"), 0o755);
+    process.env["PATH"] = `${bin}:${originalPath}`;
+    put("clip.mp4", new Uint8Array(8));
+    const before = process.env["CREWHAUS_SERVER"];
+    try {
+      for (const parent of [undefined, "https://other.example"]) {
+        if (parent === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+        else process.env["CREWHAUS_SERVER"] = parent;
+        const result = await run(mediaProbe, { path: "clip.mp4" });
+        expect(result.streamCount).toBe(2);
+        expect(readFileSync(seen, "utf8")).toBe('["MediaProbe",""]');
+        rmSync(seen);
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+      else process.env["CREWHAUS_SERVER"] = before;
+    }
+    // Real child processes; CI starts one far slower than a laptop.
+  }, 20_000);
+
   test("a directory is refused before anything is spawned", async () => {
     process.env["PATH"] = `${binDir}:${originalPath}`;
     mkdirSync(path.join(tmp, "media"));

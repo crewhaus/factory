@@ -9,10 +9,14 @@
  * after, and it is never recorded kept.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { QUALITY_HOLDOUT_VERDICTS, mintId } from "@crewhaus/control-contract";
-import { appendBaselineMove } from "@crewhaus/eval-report";
+import {
+  appendBaselineMove,
+  appendBaselineMoveOutcome,
+  appendBaselineMoveReceipt,
+} from "@crewhaus/eval-report";
 import {
   type ChangeRow,
   type CheckRunners,
@@ -218,6 +222,28 @@ describe("a regressed change reads regressed, before the sweep records it and af
 });
 
 describe("a trend, as the Results table reads it", () => {
+  test("the runs of an index are read once for all its series", () => {
+    // An index with a series of its own for each run.
+    const reads = (runs: number): number => {
+      let count = 0;
+      const entries = Array.from({ length: runs }, (_, i) => ({
+        get runId() {
+          count += 1;
+          return `run_${i}`;
+        },
+        specName: `s${i}`,
+        datasetName: `d${i}`,
+        ts: "2026-01-01T00:00:00Z",
+        passRate: 1,
+        meanScore: 1,
+        sampleCount: 1,
+      }));
+      expect(trendSeries(entries as never, new Set())).toHaveLength(runs);
+      return count;
+    };
+    expect(reads(200)).toBe(10 * reads(20));
+  });
+
   test("a run measured with other checks starts a labelled break; one that measured nothing is hollow", () => {
     const row = (runId: string, ts: string, extra: Record<string, unknown> = {}) => ({
       runId,
@@ -284,7 +310,12 @@ describe("an agent's baseline moves, as the Quality index lists them", () => {
       run: "run_00000000000000c1",
       session: "sess_00000000000000c1",
     });
-    expect(appended.ok).toBe(true);
+    if (!appended.ok) throw new Error(appended.reason);
+    appendBaselineMoveOutcome(evals, {
+      move: appended.digest,
+      landed: true,
+      ts: new Date(NOW).toISOString(),
+    });
     const [move] = baselineMovesOf(evals);
     expect(move).toMatchObject({ to: null, receipt: null, toolCall: null });
     const words = moveWords(move) as { words: string; chip: string };
@@ -297,5 +328,52 @@ describe("an agent's baseline moves, as the Quality index lists them", () => {
     const [receipted] = baselineMovesOf(evals);
     expect(receipted?.receipt).toMatch(/^cmd_/);
     expect((moveWords(receipted) as { chip: string }).chip).toBe("Recorded");
+  });
+
+  /** One move on `shop::smoke`, recorded now; its digest. */
+  function record(evals: string, to: string | null): string {
+    const appended = appendBaselineMove(evals, {
+      v: 1,
+      ts: new Date(NOW).toISOString(),
+      lineage: "shop::smoke",
+      from: "run_00000000000000a1",
+      to,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!appended.ok) throw new Error(appended.reason);
+    return appended.digest;
+  }
+
+  test("the newest move of a record past the read limit is listed first", async () => {
+    const evals = join(await harness(), ".crewhaus", "evals");
+    const path = join(evals, "baseline-moves.jsonl");
+    mkdirSync(evals, { recursive: true });
+    writeFileSync(path, "");
+    truncateSync(path, 9 * 1024 * 1024);
+    appendFileSync(path, "\n");
+    record(evals, "run_00000000000000a2");
+    record(evals, null);
+    expect(baselineMovesOf(evals).map((m) => m.to)).toEqual([null, "run_00000000000000a2"]);
+  });
+
+  test("a move known not to have landed is not listed, and one not decided yet is", async () => {
+    const evals = join(await harness(), ".crewhaus", "evals");
+    mkdirSync(evals, { recursive: true });
+    const ts = new Date(NOW).toISOString();
+    appendBaselineMoveOutcome(evals, {
+      move: record(evals, "run_00000000000000a2"),
+      landed: false,
+      ts,
+    });
+    appendBaselineMoveReceipt(evals, {
+      v: 1,
+      move: record(evals, "run_00000000000000a3"),
+      toolCall: "not recorded",
+      landed: false,
+      ts,
+    });
+    record(evals, "run_00000000000000a4");
+    expect(baselineMovesOf(evals).map((m) => m.to)).toEqual(["run_00000000000000a4"]);
   });
 });

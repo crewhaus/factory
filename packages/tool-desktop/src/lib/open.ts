@@ -51,6 +51,7 @@
  *             as a window title and splits an unquoted one on `&`, so a URL
  *             with a query string opens something other than what was asked.
  */
+import { foldedName } from "@crewhaus/tool-safety/fs";
 import { type HostPlatform, type SessionEnv, linuxDisplayEnv, linuxSession } from "../host";
 import type { RunRequest } from "../run";
 import { looksLikeFlag, powershellArgv, registerPowerShellScript } from "./escape";
@@ -580,8 +581,12 @@ export function refusePath(absolutePath: string, facts: PathFacts | undefined): 
   if (facts === undefined || !facts.exists) {
     return "the path does not exist (or its parent could not be read)";
   }
-  const extension = extensionOf(absolutePath);
-  if (DANGEROUS_EXTENSIONS.has(extension)) {
+  // As written, and as a disk that folds names reads it (`note.\u017Fh` is `note.sh`).
+  const extension = [
+    extensionOf(absolutePath),
+    extensionOf(foldedName(absolutePath.split(/[\\/]/).pop() ?? "")),
+  ].find((found) => DANGEROUS_EXTENSIONS.has(found));
+  if (extension !== undefined) {
     return `the path ends in ".${extension}", which a desktop RUNS, installs, mounts or imports on open, or follows to a target this tool never got to check — "open this" and "run this" are the same gesture to an operating system, so it is refused`;
   }
   if (facts.isFile && isExecutable(facts)) {

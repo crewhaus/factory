@@ -11,9 +11,9 @@ import { realpathSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import {
   type LocalIdentity,
-  loadAccessSnapshot,
+  type LocalLink,
   localActorOf,
-  localPrincipalOf,
+  readLocalLink,
 } from "@crewhaus/access-control";
 import { STORED_LOCAL_ACTOR_RE } from "@crewhaus/control-contract";
 import { readApproverProjection, readDigestKey, storedLocalActor } from "@crewhaus/control-records";
@@ -31,34 +31,48 @@ export function currentLocalIdentity(): LocalIdentity {
 }
 
 /**
- * The principal the access records under `hangarRoot` link `identity` to, as harness
- * `harnessDir` counts it, or `undefined`. The root is resolved to its real path once and
- * the records read are the ones under that path. With `harnessDir` set and an approver
- * projection present there, the link counts only when the projection's `accessRoot` is
- * that same path; a projection that cannot be read counts no link.
+ * Whether the access records under `hangarRoot` link `identity` to a principal, as harness
+ * `harnessDir` counts it. The root is resolved to its real path once and the records read
+ * are the ones under that path. With `harnessDir` set and an approver projection present
+ * there, a link counts only when the projection's `accessRoot` is that same path.
+ *
+ * `none` means the records were read and show nobody is linked, or that Home was never set
+ * up. `unknown` is everything that can't be told: a root that does not resolve, a snapshot
+ * or projection that is there and can't be read, a projection that names another root or
+ * none, records that are missing or not whole ({@link readLocalLink}). It never throws.
+ *
+ * First consumer: `retryActorOf`, which acts on `none`.
  */
+export function localLinkOn(
+  hangarRoot: string,
+  harnessDir: string | undefined,
+  identity: LocalIdentity,
+): LocalLink {
+  const unknown = { state: "unknown" } as const;
+  try {
+    const real = realpathSync(hangarRoot);
+    const projection = harnessDir === undefined ? undefined : readApproverProjection(harnessDir);
+    if (projection?.state === "unreadable") return unknown;
+    if (projection?.state === "present" && projection.projection.accessRoot !== real) {
+      return unknown;
+    }
+    const link = readLocalLink(real, localActorOf(identity));
+    // A projection from this root says it was set up, so its records should be here.
+    const lost = link.state === "none" && !link.setUp && projection?.state === "present";
+    return lost ? unknown : link;
+  } catch {
+    return unknown;
+  }
+}
+
+/** The principal {@link localLinkOn} finds, or `undefined` for none and for "can't be told". */
 function linkedPrincipal(
   hangarRoot: string,
   harnessDir: string | undefined,
   identity: LocalIdentity,
 ): string | undefined {
-  let real: string;
-  try {
-    real = realpathSync(hangarRoot);
-  } catch {
-    // A root that does not resolve holds no access records.
-    return undefined;
-  }
-  if (harnessDir !== undefined) {
-    const projection = readApproverProjection(harnessDir);
-    if (projection.state === "unreadable") return undefined;
-    if (projection.state === "present" && projection.projection.accessRoot !== real) {
-      return undefined;
-    }
-  }
-  const snapshot = loadAccessSnapshot(real);
-  if (snapshot.state !== "present") return undefined;
-  return localPrincipalOf(snapshot.snapshot, localActorOf(identity));
+  const link = localLinkOn(hangarRoot, harnessDir, identity);
+  return link.state === "linked" ? link.principal : undefined;
 }
 
 /**
@@ -75,13 +89,10 @@ export async function storedActorFor(
   identity: LocalIdentity,
   key: CryptoKey,
 ): Promise<string> {
-  try {
-    const principal = linkedPrincipal(hangarRoot, harnessDir, identity);
-    if (principal !== undefined) return principal;
-  } catch {
-    // An access tree or projection that cannot be read is the same as none: the digest stands in.
-  }
-  return storedLocalActor(key, localActorOf(identity));
+  return (
+    linkedPrincipal(hangarRoot, harnessDir, identity) ??
+    (await storedLocalActor(key, localActorOf(identity)))
+  );
 }
 
 /**
@@ -112,9 +123,5 @@ export async function readStoredActor(
 ): Promise<string | undefined> {
   const key = await readDigestKey(harnessDir);
   if (key.state === "present") return storedActorFor(hangarRoot, harnessDir, identity, key.hmac);
-  try {
-    return linkedPrincipal(hangarRoot, harnessDir, identity);
-  } catch {
-    return undefined;
-  }
+  return linkedPrincipal(hangarRoot, harnessDir, identity);
 }

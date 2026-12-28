@@ -105,6 +105,23 @@ plugins:
     expect(lower(parseSpec(withPluginsOverride(YAML, []))).plugins).toBeUndefined();
   });
 
+  test("a text that is no YAML is refused in fixed words", () => {
+    const value = ["plain", "Zq7w"].join("-");
+    for (const [line, words] of [
+      [`note: *${value}`, "names an anchor that is not there"],
+      [`note: "${value}`, "is missing (line "],
+    ] as const) {
+      let said = "";
+      try {
+        withPluginsOverride(`${YAML}\n${line}\n`, ["notes"]);
+      } catch (err) {
+        said = String(err);
+      }
+      expect(said).toContain(words);
+      expect(said).not.toContain(value);
+    }
+  });
+
   test("a malformed object entry the flag names is refused by the compile, not widened", () => {
     const bad = YAML.replace("tools: [Read]", "tools: Read");
     expect(() => compile(withPluginsOverride(bad, ["weather-pane"]), { readme: false })).toThrow();

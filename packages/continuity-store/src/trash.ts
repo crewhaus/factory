@@ -12,10 +12,11 @@
  * story later without re-deriving the layout.
  */
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import { appendContained } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 
 /**
  * Why the trash did not do what was asked: there is no such snapshot, something stands where
@@ -349,8 +350,10 @@ export async function restoredBy(cmd: string, crewhausDir: string): Promise<bool
   const root = resolve(crewhausDir);
   const file = join(root, RESTORED_REL);
   if (!(await isOwnFolder(join(root, TRASH_DIR_NAME)))) return false;
-  if (!(await isThere(file)) || !(await lstat(file)).isFile()) return false;
-  return (await readFile(file, "utf8")).split("\n").some((line) => {
+  if (!(await isThere(file))) return false;
+  const rows = readRegularFile(file, LOG_MAX_BYTES, { followLinks: false });
+  if (rows.kind !== "read") return false;
+  return rows.text.split("\n").some((line) => {
     try {
       return (JSON.parse(line) as { cmd?: unknown } | null)?.cmd === cmd;
     } catch {

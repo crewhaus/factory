@@ -24,6 +24,8 @@ import {
 } from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
 import { type CodehostLease, leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import { runGit } from "@crewhaus/tool-git/run";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import { type WorkActor, type WorkInput, openWorkStore } from "../work-items/index";
 import type { AcceptanceJudge } from "./acceptance";
@@ -35,6 +37,7 @@ import {
   type WorkspaceEngine,
   createWorkspaceEngine,
 } from "./engine";
+import type { GitPort } from "./git";
 import type { PublishText } from "./pr-body";
 
 export const REPO = "acme/app";
@@ -86,20 +89,27 @@ const cleanEnv = (home: string): Record<string, string> => ({
   GIT_CONFIG_VALUE_1: "0",
 });
 
+const RUN_LIMITS = {
+  timeoutMs: Number.POSITIVE_INFINITY,
+  maxOutputBytes: 16 * 1024 * 1024,
+} as const;
+
 /** Run git outside the engine, as a test would on its own checkout. */
 export function plainGit(
   cwd: string,
   args: readonly string[],
   more: Record<string, string> = {},
 ): string {
-  const done = Bun.spawnSync(["git", ...args], {
+  const done = runToEnd({
+    cmd: ["git", ...args],
     cwd,
     env: { ...cleanEnv(cwd), ...more },
-    stdout: "pipe",
-    stderr: "pipe",
+    ...RUN_LIMITS,
   });
-  if (done.exitCode !== 0) throw new Error(`git ${args[0]}: ${done.stderr.toString()}`);
-  return done.stdout.toString().trim();
+  if (done.exitCode !== 0 || done.truncated) {
+    throw new Error(`git ${args[0]}: ${done.spawnError ?? done.stderr}`);
+  }
+  return done.stdout.trim();
 }
 
 /** The same, without blocking: the fake host answers from this process. */
@@ -116,6 +126,13 @@ async function remoteGit(cwd: string, args: readonly string[]): Promise<void> {
 
 function authHeader(token: string): string {
   return `http.extraheader=AUTHORIZATION: basic ${Buffer.from(`x:${token}`).toString("base64")}`;
+}
+
+/** A git runner a test acts around: it answers a call itself, or runs it and acts beside it. */
+export function aroundGit(
+  act: (args: readonly string[], run: () => ReturnType<GitPort>) => ReturnType<GitPort>,
+): GitPort {
+  return (args, opts) => act(args, () => runGit(args, opts));
 }
 
 /**
@@ -408,12 +425,15 @@ export function hostRunner(
 ): CheckRunner {
   return async ({ argv, image, worktree }) => {
     calls.push({ argv, image, worktree });
-    const done = Bun.spawnSync([...argv], { cwd: worktree, stdout: "pipe", stderr: "pipe" });
+    const done = runToEnd({ cmd: argv, cwd: worktree, ...RUN_LIMITS });
+    if (done.spawnError !== undefined || done.truncated) {
+      throw new Error(`${argv[0]}: ${done.spawnError ?? "its output is too long"}`);
+    }
     return {
       ran: true,
       exit: done.exitCode,
       timedOut: false,
-      output: `${done.stdout.toString()}${done.stderr.toString()}`,
+      output: `${done.stdout}${done.stderr}`,
     };
   };
 }

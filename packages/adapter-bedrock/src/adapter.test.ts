@@ -494,6 +494,38 @@ describe("createBedrockAdapter — region resolution", () => {
   });
 });
 
+describe("createBedrockAdapter — the endpoint of its own environment", () => {
+  type Endpoint = (() => Promise<{ hostname: string }>) | undefined;
+  const endpointOf = (env: Record<string, string>): Endpoint =>
+    (
+      createBedrockAdapter({ family: "anthropic", region: "us-east-1" }, env) as unknown as {
+        client: { config: { endpoint?: Endpoint } };
+      }
+    ).client.config.endpoint;
+
+  test("the endpoint the environment names is kept, whatever process.env says later", async () => {
+    const saved = process.env["AWS_ENDPOINT_URL"];
+    try {
+      const own = endpointOf({ AWS_ENDPOINT_URL: "https://one.example" });
+      const specific = endpointOf({
+        AWS_ENDPOINT_URL: "https://one.example",
+        AWS_ENDPOINT_URL_BEDROCK_RUNTIME: "https://two.example",
+      });
+      process.env["AWS_ENDPOINT_URL"] = "https://decoy.example";
+      expect((await own?.())?.hostname).toBe("one.example");
+      expect((await specific?.())?.hostname).toBe("two.example");
+    } finally {
+      if (saved === undefined) Reflect.deleteProperty(process.env, "AWS_ENDPOINT_URL");
+      else process.env["AWS_ENDPOINT_URL"] = saved;
+    }
+  });
+
+  test("with neither name set, or set empty, the SDK resolves the endpoint", () => {
+    expect(endpointOf({})).toBeUndefined();
+    expect(endpointOf({ AWS_ENDPOINT_URL: "" })).toBeUndefined();
+  });
+});
+
 describe("normaliseBedrockError — taxonomy mapping (via send failures)", () => {
   async function streamError(family: BedrockFamily, err: unknown): Promise<unknown> {
     const { client } = fakeClient({ sendError: err });

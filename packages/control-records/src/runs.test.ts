@@ -8,7 +8,7 @@ import {
   CHANNEL_SENDER_LABEL,
   LOCAL_ACTOR_LABEL,
 } from "./digest";
-import { append, foldStates } from "./ledger";
+import { _setLedgerSeamsForTest, append, foldStates } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
 import {
   RUN_ROW_PAGE_LINES,
@@ -91,7 +91,7 @@ describe("appendPreparingRun", () => {
 });
 
 describe("settleUnstartedRun", () => {
-  const close = { state: "cancelled" as const, at: AT, fields: { reason: "not-admitted" } };
+  const close = { state: "cancelled" as const, at: () => AT, fields: { reason: "not-admitted" } };
 
   test("a run still preparing is closed, keeping its trigger", async () => {
     const root = tempDir();
@@ -143,7 +143,7 @@ describe("settleUnstartedRun", () => {
     appendPreparingRun(ledger, { id: "run_f", at: AT, trigger: TRIGGER, holder: HOLDER });
     const answer = await settleUnstartedRun(ledger, "run_f", {
       state: "succeeded" as never,
-      at: AT,
+      at: () => AT,
       fields: {},
     });
     expect(answer).toEqual({ ok: true, settled: false });
@@ -216,6 +216,35 @@ describe("recordRunSensitivity", () => {
     ).toMatchObject({ ok: false, refused: "unknown-run" });
   });
 
+  test("a mark and a settle are stamped where they are written, once the ledger's lock is held", async () => {
+    const root = tempDir();
+    const ledger = runsLedger(root);
+    const id = mintRunId();
+    appendPreparingRun(ledger, { id, at: AT, trigger: TRIGGER, holder: HOLDER });
+    let locked = "before the lock";
+    _setLedgerSeamsForTest({
+      afterLock: () => {
+        locked = "2026-11-12T10:00:01.000Z";
+      },
+    });
+    try {
+      const marked = await recordRunSensitivity(
+        root,
+        id,
+        { peopleProjection: [person()] },
+        { now: () => Date.parse(locked) },
+      );
+      expect(marked).toEqual({ ok: true });
+      expect(lines(root).at(-1)?.["at"]).toBe("2026-11-12T10:00:01.000Z");
+      locked = "before the lock";
+      const close = { state: "failed" as const, at: () => locked, fields: {} };
+      expect(await settleUnstartedRun(ledger, id, close)).toEqual({ ok: true, settled: true });
+      expect(lines(root).at(-1)?.["at"]).toBe("2026-11-12T10:00:01.000Z");
+    } finally {
+      _setLedgerSeamsForTest(undefined);
+    }
+  });
+
   test("a mark after preparing leaves the run settled by settleUnstartedRun", async () => {
     const root = tempDir();
     const ledger = runsLedger(root);
@@ -228,7 +257,7 @@ describe("recordRunSensitivity", () => {
     expect(newestRunRows(ledger).get(id)?.["state"]).toBe("preparing");
     const settled = await settleUnstartedRun(ledger, id, {
       state: "interrupted",
-      at: AT,
+      at: () => AT,
       fields: {},
     });
     expect(settled).toEqual({ ok: true, settled: true });

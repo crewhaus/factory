@@ -31,7 +31,13 @@
  * Pure and IR-only: no `node:` import, no filesystem, no pricing table, no
  * clock.
  */
-import { type FenceEndpoint, hostOfUrl, isLoopbackHost } from "@crewhaus/run-context/hosts";
+import {
+  type FenceEndpoint,
+  type GoogleFamily,
+  endpointLocality,
+  endpointOfUrl,
+  googleEndpointOf,
+} from "@crewhaus/run-context/hosts";
 import type {
   IrModelPool,
   IrModelProfile,
@@ -538,8 +544,13 @@ export type DataPathEntry = FenceEndpoint & {
   readonly kind: DataPathKind;
   /** Where in the spec it comes from (`agent.model`, `mcp_servers.search`, …). */
   readonly label: string;
-  /** `loopback` only when the host is known to be this computer. */
+  /**
+   * `loopback` only when the host is known to be this computer, and so is every proxy the
+   * requests may go through.
+   */
   readonly locality: "loopback" | "remote";
+  /** A `gemini/` or `vertex/` model: the client that serves it, whose environment moves it. */
+  readonly family?: GoogleFamily;
 };
 
 /** Every place a harness sends data, from its IR alone. */
@@ -547,32 +558,38 @@ export type DataPathManifest = {
   readonly entries: readonly DataPathEntry[];
 };
 
-/** A provider's own fixed host, for the providers that have one. */
+/**
+ * A provider's own fixed host, for the providers that have one. The named compatible hosts
+ * are the router's (`OPENAI_COMPAT_HOSTS`); a test pins the two together.
+ */
 const FIXED_MODEL_HOSTS: Readonly<Record<string, string>> = {
   anthropic: "api.anthropic.com",
   openai: "api.openai.com",
-  gemini: "generativelanguage.googleapis.com",
-  vertex: "aiplatform.googleapis.com",
+  groq: "api.groq.com",
+  together: "api.together.xyz",
+  fireworks: "api.fireworks.ai",
+  openrouter: "openrouter.ai",
+  deepseek: "api.deepseek.com",
+  xai: "api.x.ai",
+  mistral: "api.mistral.ai",
+  cerebras: "api.cerebras.ai",
 };
 
 /** The default `local/<model>` server (model-router `LOCAL_DEFAULT_BASE_URL`). */
-const LOCAL_DEFAULT_HOST = "localhost";
+const LOCAL_DEFAULT_BASE_URL = "http://localhost:11434/v1";
 
-function entryOf(
-  kind: DataPathKind,
-  label: string,
-  provider: string,
-  host: string | undefined,
-  fixed: boolean,
-): DataPathEntry {
-  return {
-    kind,
-    label,
-    provider,
-    ...(host !== undefined ? { host } : {}),
-    ...(fixed ? { fixed: true } : {}),
-    locality: host !== undefined && isLoopbackHost(host) ? "loopback" : "remote",
-  };
+function entryOf(kind: DataPathKind, label: string, at: FenceEndpoint): DataPathEntry {
+  return { kind, label, ...at, locality: endpointLocality(at) };
+}
+
+/** `provider` at a URL the spec names; no host when there is none, or it cannot be read. */
+function atUrl(provider: string, url: string | undefined): FenceEndpoint {
+  return { provider, ...(url !== undefined ? endpointOfUrl(url) : {}) };
+}
+
+/** `provider` at its own endpoint. */
+function atOwn(provider: string, host: string | undefined): FenceEndpoint {
+  return { provider, ...(host !== undefined ? { host } : {}), fixed: true };
 }
 
 /**
@@ -584,24 +601,29 @@ export function modelDataPath(model: string, label: string): DataPathEntry {
   if (model.startsWith("local/")) {
     const rest = model.slice("local/".length);
     const at = rest.indexOf("@");
-    const host = at === -1 ? LOCAL_DEFAULT_HOST : hostOfUrl(rest.slice(at + 1));
-    return entryOf("model", label, "local", host, false);
+    const url = at === -1 ? LOCAL_DEFAULT_BASE_URL : rest.slice(at + 1);
+    return entryOf("model", label, atUrl("local", url));
   }
-  if (model.startsWith("azure/")) return entryOf("model", label, "azure", undefined, false);
-  if (model.startsWith("vertex/")) {
-    return entryOf("model", label, "vertex", FIXED_MODEL_HOSTS["vertex"], true);
+  if (model.startsWith("azure/")) return entryOf("model", label, { provider: "azure" });
+  if (model.startsWith("vertex/") || model.startsWith("gemini/")) {
+    const family = model.startsWith("gemini/")
+      ? "gemini"
+      : model.startsWith("vertex/claude-")
+        ? "claude-vertex"
+        : "gemini-vertex";
+    return { ...entryOf("model", label, googleEndpointOf(family, {}).at), family };
   }
   // Bedrock's endpoint can come from the AWS shared config as well as the
   // environment, so no host is known from the spec alone.
-  if (model.startsWith("bedrock/")) return entryOf("model", label, "bedrock", undefined, false);
+  if (model.startsWith("bedrock/")) return entryOf("model", label, { provider: "bedrock" });
   if (model.startsWith("claude-")) {
-    return entryOf("model", label, "anthropic", FIXED_MODEL_HOSTS["anthropic"], true);
+    return entryOf("model", label, atOwn("anthropic", FIXED_MODEL_HOSTS["anthropic"]));
   }
   const slash = model.indexOf("/");
   const provider = slash > 0 ? model.slice(0, slash) : model;
-  // A named provider with its own endpoint (`openai/`, `gemini/`, or a named
-  // compatible host such as `groq/`): its name is what a fence lists.
-  return entryOf("model", label, provider, FIXED_MODEL_HOSTS[provider], true);
+  // A named provider with its own endpoint (`openai/`, or a named compatible host
+  // such as `groq/`): a fence lists its name or its host.
+  return entryOf("model", label, atOwn(provider, FIXED_MODEL_HOSTS[provider]));
 }
 
 /** The fixed hosts of the embedding providers (`@crewhaus/embedder`). */
@@ -613,22 +635,18 @@ const FIXED_EMBEDDER_HOSTS: Readonly<Record<string, string>> = {
 };
 
 function embedderDataPath(spec: string, label: string): DataPathEntry {
-  if (spec.startsWith("mock/")) return entryOf("embedder", label, "mock", "localhost", false);
+  if (spec.startsWith("mock/")) {
+    return entryOf("embedder", label, { provider: "mock", host: "localhost" });
+  }
   if (spec.startsWith("local/")) {
     const rest = spec.slice("local/".length);
     const at = rest.lastIndexOf("@");
-    return entryOf(
-      "embedder",
-      label,
-      "local",
-      at === -1 ? undefined : hostOfUrl(rest.slice(at + 1)),
-      false,
-    );
+    return entryOf("embedder", label, atUrl("local", at === -1 ? undefined : rest.slice(at + 1)));
   }
   const slash = spec.indexOf("/");
   const provider = slash > 0 ? spec.slice(0, slash) : spec;
   const host = FIXED_EMBEDDER_HOSTS[provider];
-  return entryOf("embedder", label, provider, host, host !== undefined);
+  return entryOf("embedder", label, host !== undefined ? atOwn(provider, host) : { provider });
 }
 
 /**
@@ -652,9 +670,7 @@ export function dataPathManifest(ir: IrNode): DataPathManifest {
       entryOf(
         "federation",
         `${prefix}sub_agents.${sa.name}.federation.url`,
-        "federation",
-        hostOfUrl(sa.federation.url),
-        false,
+        atUrl("federation", sa.federation.url),
       ),
     );
   };
@@ -687,21 +703,11 @@ export function dataPathManifest(ir: IrNode): DataPathManifest {
   }
   const otel = aux.observability?.otel;
   if (otel !== undefined) {
-    const endpoint = otel.endpoint;
-    entries.push(
-      entryOf(
-        "otel",
-        "observability.otel.endpoint",
-        "otel",
-        endpoint !== undefined ? hostOfUrl(endpoint) : undefined,
-        false,
-      ),
-    );
+    entries.push(entryOf("otel", "observability.otel.endpoint", atUrl("otel", otel.endpoint)));
   }
   for (const [name, server] of Object.entries(aux.mcp_servers ?? {})) {
-    const host =
-      server.transport === "sse" && server.url !== undefined ? hostOfUrl(server.url) : undefined;
-    entries.push(entryOf("tool", `mcp_servers.${name}`, `mcp:${name}`, host, false));
+    const url = server.transport === "sse" ? server.url : undefined;
+    entries.push(entryOf("tool", `mcp_servers.${name}`, atUrl(`mcp:${name}`, url)));
   }
   if (aux.thredz !== undefined) {
     const base = aux.thredz.baseUrl;
@@ -709,9 +715,7 @@ export function dataPathManifest(ir: IrNode): DataPathManifest {
       entryOf(
         "tool",
         "thredz",
-        "thredz",
-        base !== undefined ? hostOfUrl(base) : undefined,
-        base === undefined,
+        base !== undefined ? atUrl("thredz", base) : atOwn("thredz", undefined),
       ),
     );
   }

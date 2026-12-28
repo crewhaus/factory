@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DomainChecker } from "@crewhaus/access-control";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, runsLedger } from "@crewhaus/control-records";
+import { append, appendTouchedRow, controlPaths, runsLedger } from "@crewhaus/control-records";
 import {
   READ_CAPS,
   RUNS_PROJECTION,
@@ -31,6 +31,7 @@ import { logLine, makeFixtureHarness } from "./fixture";
 import {
   LIVE_MARKS_REFRESH_MS,
   liveExecutionShown,
+  peopleMarksOf,
   sessionWithheld,
   sessionsWithheldOf,
 } from "./people-marks";
@@ -410,6 +411,267 @@ describe("every file and run a marked run's records reach", () => {
         sessionWithheld(deps, undefined, hrn, harness, s),
       ),
     ).toEqual([true, false, false]);
+  }, 30_000); // twenty thousand ledger lines folded
+});
+
+describe("what a run with no rows of its own saved", () => {
+  let allow = false;
+  const people: DomainChecker = (request) =>
+    allow && request.ref !== undefined
+      ? { allow: true, grant: "test-people-rule" }
+      : { allow: false, needs: request.permission, role: null };
+  const [CHILD_SESSION, GRAND_SESSION, OWN_SESSION] = [
+    "sess_00000000000000f5",
+    "sess_00000000000000f6",
+    "sess_00000000000000f7",
+  ];
+  const start = (childRunId: string, childSessionId: string) =>
+    logLine("sub_agent_start", { name: "helper", childRunId, childSessionId }, AT);
+
+  /** A signed-in owner's Home, and one harness whose marked run started a chain of two. */
+  async function chained(name: string) {
+    allow = false;
+    const t = bootTestServer({ domains: { people } });
+    const [parent, child, grand, alone] = [mintRunId(), mintRunId(), mintRunId(), mintRunId()];
+    const said = logLine("assistant_message", { content: [{ type: "text", text: CANARY }] }, AT);
+    const dir = makeFixtureHarness(join(t.harnessesRoot, name), {
+      specName: name,
+      sessions: [
+        {
+          id: SESSION,
+          log: [logLine("run_stamp", { run: parent }, AT), start(child, CHILD_SESSION)],
+        },
+        {
+          id: CHILD_SESSION,
+          log: [
+            logLine("run_stamp", { run: child, parent }, AT),
+            said,
+            start(grand, GRAND_SESSION),
+          ],
+        },
+        {
+          id: GRAND_SESSION,
+          log: [logLine("run_stamp", { run: grand, parent: child }, AT), said],
+        },
+        { id: OWN_SESSION, log: [logLine("run_stamp", { run: alone }, AT), said] },
+      ],
+    });
+    const id = await register(t, dir);
+    row(dir, parent, "running", { session: SESSION });
+    for (const run of [child, grand, alone]) {
+      const results = join(dir, ".crewhaus", "tool-results", run);
+      mkdirSync(results, { recursive: true });
+      writeFileSync(join(results, "toolu_01.txt"), `${CANARY}\n`);
+    }
+    const owner = await signInFromBootLink(t.fetchRaw, t.server.bootPath as string);
+    const get = async (path: string) => {
+      const res = await t.fetchRaw(path, { headers: bearer(owner.session) });
+      return { status: res.status, text: await res.text() };
+    };
+    const saved = (run: string) =>
+      get(
+        `/api/h/${id}/inspect/raw?path=${encodeURIComponent(`.crewhaus/tool-results/${run}/toolu_01.txt`)}`,
+      );
+    /** Refused with the reason while nothing is released, and served whole once it is. */
+    const expectKept = async (what: string, read: () => ReturnType<typeof get>) => {
+      allow = false;
+      const refused = await read();
+      expect([what, refused.status, refused.text.includes("people_withheld")]).toEqual([
+        what,
+        403,
+        true,
+      ]);
+      expect(refused.text).not.toContain(CANARY);
+      allow = true;
+      const served = await read();
+      expect([what, served.status, served.text.includes(CANARY)]).toEqual([what, 200, true]);
+      allow = false;
+    };
+    const drop = (session: string) =>
+      rmSync(join(dir, ".crewhaus", "sessions", `${session}.jsonl`));
+    return { t, dir, id, parent, child, grand, alone, get, saved, expectKept, drop };
+  }
+
+  test("goes by the run that started it, with whichever log is left to say so", async () => {
+    const h = await chained("people-saved-results");
+    try {
+      expect(await recordRunSensitivity(h.dir, h.parent, { peopleProjection: [person()] })).toEqual(
+        { ok: true },
+      );
+      await h.expectKept("child, every log", () => h.saved(h.child));
+      await h.expectKept("grandchild, every log", () => h.saved(h.grand));
+      const conversation = `/api/h/${h.id}/sessions/${GRAND_SESSION}`;
+      await h.expectKept("the grandchild's conversation", () => h.get(conversation));
+      // One that nothing started is its own, whoever else is marked.
+      expect((await h.saved(h.alone)).status).toBe(200);
+      h.drop(GRAND_SESSION);
+      await h.expectKept("grandchild, its log gone", () => h.saved(h.grand));
+      h.drop(CHILD_SESSION);
+      await h.expectKept("child, its log gone", () => h.saved(h.child));
+      // No log is left that says who started the grandchild.
+      await h.expectKept("grandchild, two logs gone", () => h.saved(h.grand));
+      h.drop(SESSION);
+      await h.expectKept("child, both logs gone", () => h.saved(h.child));
+    } finally {
+      await h.t.stop();
+    }
+  }, 30_000);
+
+  test("goes with the conversation its own stamp is in", async () => {
+    const h = await chained("people-saved-noted");
+    try {
+      const touch = async (session: string) =>
+        expect(
+          await appendTouchedRow(h.dir, {
+            at: AT,
+            session,
+            grant: mintId("pgr"),
+            rev: 1,
+            slot: "asker",
+            purpose: "communication",
+            domains: ["work"],
+            claims: 1,
+          }),
+        ).toBe(true);
+      await touch("sess_00000000000000ff");
+      for (const run of [h.child, h.alone]) expect((await h.saved(run)).status).toBe(200);
+      await touch(OWN_SESSION);
+      allow = true;
+      expect((await h.saved(h.alone)).status).toBe(403);
+      expect((await h.saved(h.child)).status).toBe(200);
+      await touch(SESSION);
+      for (const run of [h.child, h.grand]) expect((await h.saved(run)).status).toBe(403);
+    } finally {
+      await h.t.stop();
+    }
+  }, 30_000);
+
+  test("is served on a harness that keeps nothing about people, and withheld when a log can't be read", async () => {
+    const h = await chained("people-saved-plain");
+    try {
+      h.drop(SESSION);
+      h.drop(CHILD_SESSION);
+      for (const run of [h.child, h.grand, h.alone]) {
+        expect((await h.saved(run)).status).toBe(200);
+      }
+      const other = mintRunId();
+      row(h.dir, other, "running", {});
+      expect(await recordRunSensitivity(h.dir, other, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      expect((await h.saved(h.alone)).status).toBe(200);
+      const log = join(h.dir, ".crewhaus", "sessions", `${GRAND_SESSION}.jsonl`);
+      expect((await h.saved(h.grand)).status).toBe(403);
+      row(h.dir, h.child, "running", {});
+      expect((await h.saved(h.grand)).status).toBe(200);
+      appendFileSync(log, '{"kind":"run_stamp","payload":{\n');
+      expect((await h.saved(h.grand)).status).toBe(403);
+      // One whose own stamp says that nothing started it has no start to miss.
+      expect((await h.saved(h.alone)).status).toBe(200);
+    } finally {
+      await h.t.stop();
+    }
+  }, 30_000);
+
+  test("a chain of starts longer than is followed is withheld", () => {
+    const dir = mkdtempSync(join(tmpdir(), "people-chain-"));
+    dirs.push(dir);
+    const chain = Array.from({ length: 34 }, () => mintRunId());
+    const log = chain.map((run, i) =>
+      logLine("run_stamp", { run, ...(i > 0 ? { parent: chain[i - 1] } : {}) }, AT),
+    );
+    makeFixtureHarness(dir, { sessions: [{ id: SESSION, log }] });
+    // Something is kept from this caller, so the chain is looked up at all.
+    row(dir, mintRunId(), "running", { peopleProjection: [person()] });
+    const deps = { hangarRoot: dir, now: () => Date.parse(AT) };
+    const marks = peopleMarksOf(deps, undefined, "hrn_0000000000000001", dir);
+    const why = (i: number) => marks.ranFor(chain[i] as string, new Map());
+    expect([why(0), why(32), why(33)]).toEqual([undefined, undefined, "undetermined"]);
+  });
+});
+
+describe("what a run that came from a marked run wrote", () => {
+  test("a sub-agent's conversation goes by the run that started it, over a chain of any length", async () => {
+    const t = bootTestServer();
+    try {
+      const [source, loop] = [mintRunId(), mintRunId()];
+      const chain = Array.from({ length: 40 }, () => mintRunId());
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "people-legacy-chain"), {
+        specName: "people-legacy-chain",
+        sessions: [
+          {
+            id: SESSION,
+            log: [
+              ...chain.map((run, i) =>
+                logLine("run_stamp", { run, parent: i === 0 ? loop : chain[i - 1] }, AT),
+              ),
+              logLine("assistant_message", { content: [{ type: "text", text: CANARY }] }, AT),
+            ],
+          },
+        ],
+      });
+      const id = await register(t, dir);
+      row(dir, source, "running");
+      row(dir, loop, "running", { parent: source });
+      const path = `/api/h/${id}/sessions/${SESSION}`;
+      // Read by a chain of runs none of which reads people.
+      const other = mintRunId();
+      row(dir, other, "running");
+      expect(await recordRunSensitivity(dir, other, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      expect((await t.api(path)).status).toBe(200);
+      expect(await recordRunSensitivity(dir, source, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      const res = await t.api(path);
+      expect([res.status, res.body["reason"]]).toEqual([403, "people_withheld"]);
+      expect(JSON.stringify(res.body)).not.toContain(CANARY);
+      const deps = { hangarRoot: t.hangarRoot, now: Date.now };
+      const parents = new Map(chain.map((run, i) => [run, i === 0 ? loop : (chain[i - 1] ?? "")]));
+      const { ownerOf } = peopleMarksOf(deps, undefined, id, dir);
+      expect(ownerOf(chain.at(-1) as string, parents)).toBe(loop);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("the saved summary of a loop pushed out of the run index is withheld, in the list and on the route", async () => {
+    const root = mkdtempSync(join(tmpdir(), "people-loop-root-"));
+    const harness = mkdtempSync(join(tmpdir(), "people-loop-"));
+    dirs.push(root, harness);
+    const hrn = "hrn_0000000000000001";
+    const t0 = Date.parse(AT);
+    const [mine, plain] = ["sess_00000000000000e1", "sess_00000000000000e2"];
+    const [source, loop, other] = [0, 1, 2].map((i) => mintRunId({ now: t0 + i })) as [
+      string,
+      string,
+      string,
+    ];
+    row(harness, source, "running");
+    expect(await recordRunSensitivity(harness, source, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(harness, loop, "succeeded", { parent: source, session: mine });
+    row(harness, other, "succeeded", { session: plain });
+    const lines = Array.from({ length: RUN_MODEL_MAX + 1 }, () =>
+      JSON.stringify({ id: mintRunId({ now: t0 + 1000 }), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(harness, controlPaths(harness).runsDir, "000001.jsonl"), `${lines}\n`);
+    await projectOnce({
+      hangarRoot: root,
+      harnesses: [{ id: hrn, dir: harness }],
+      now: t0,
+      projections: [RUNS_PROJECTION],
+      caps: { maxLines: 50_000, maxBytes: 64 * 1024 * 1024 },
+    });
+    const deps = { hangarRoot: root, now: () => t0 };
+    const listed = sessionsWithheldOf(deps, undefined, hrn, harness);
+    expect([mine, plain].map((s) => listed(s, true))).toEqual([true, false]);
+    expect([mine, plain].map((s) => sessionWithheld(deps, undefined, hrn, harness, s))).toEqual([
+      true,
+      false,
+    ]);
   }, 30_000); // twenty thousand ledger lines folded
 });
 

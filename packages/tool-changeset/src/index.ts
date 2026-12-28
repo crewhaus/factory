@@ -384,6 +384,8 @@ type Collected = {
   readonly unreadableDirs: string[];
   /** Symlinked entries whose target is outside the workspace; never opened. */
   readonly escaped: string[];
+  /** Links whose place could not be looked up. */
+  readonly unplaced: string[];
   hitFileCap: boolean;
 };
 
@@ -392,6 +394,7 @@ const newCollected = (): Collected => ({
   oversized: [],
   unreadableDirs: [],
   escaped: [],
+  unplaced: [],
   hitFileCap: false,
 });
 
@@ -467,13 +470,14 @@ function collectFiles(
       into.hitFileCap = true;
       return into;
     }
-    const abs = join(root, rel, entry.name);
+    let abs = join(root, rel, entry.name);
     const relPath = toPosix(join(rel, entry.name));
     if (entry.isSymbolicLink()) {
       try {
-        resolveSafe(toolName, abs);
-      } catch {
-        into.escaped.push(relPath);
+        abs = resolveSafe(toolName, abs).real;
+      } catch (err) {
+        const why = err instanceof ToolPermissionError ? err.reason : undefined;
+        (why === undefined ? into.escaped : into.unplaced).push(relPath);
         continue;
       }
     }
@@ -646,6 +650,7 @@ export const docsSymbolCheck: RegisteredTool = buildTool({
     const unreadable: string[] = [];
     const docDirsUnreadable: string[] = [];
     const docsEscaped: string[] = [];
+    const docsUnplaced: string[] = [];
     let docsHitCap = false;
     if (input.docsText !== undefined) {
       const label = input.docsLabel ?? "(docsText)";
@@ -679,6 +684,7 @@ export const docsSymbolCheck: RegisteredTool = buildTool({
       unreadable.push(...found.oversized);
       docDirsUnreadable.push(...found.unreadableDirs);
       docsEscaped.push(...found.escaped);
+      docsUnplaced.push(...found.unplaced);
       docsHitCap ||= found.hitFileCap;
       for (const file of found.files) {
         // A directory walk yields paths relative to that directory; a
@@ -722,13 +728,17 @@ export const docsSymbolCheck: RegisteredTool = buildTool({
         `${docDirsUnreadable.length} documentation directory(ies) could not be listed and were not checked: ${docDirsUnreadable.slice(0, 5).join(", ")}`,
       );
     }
-    for (const [kind, escaped] of [
-      ["document", docsEscaped],
-      ["source", sources.escaped],
+    const leadOut = "point outside the workspace root";
+    const unplaced = "lead where cannot be looked up";
+    for (const [kind, why, left] of [
+      ["document", leadOut, docsEscaped],
+      ["source", leadOut, sources.escaped],
+      ["document", unplaced, docsUnplaced],
+      ["source", unplaced, sources.unplaced],
     ] as const) {
-      if (escaped.length === 0) continue;
+      if (left.length === 0) continue;
       warnings.push(
-        `${escaped.length} ${kind} symlink(s) point outside the workspace root and were not read: ${escaped.slice(0, 5).join(", ")}${kind === "source" ? " — a symbol that lives only behind one of them reads as missing" : ""}`,
+        `${left.length} ${kind} symlink(s) ${why} and were not read: ${left.slice(0, 5).join(", ")}${kind === "source" ? " — a symbol that lives only behind one of them reads as missing" : ""}`,
       );
     }
     if (sources.oversized.length > 0) {

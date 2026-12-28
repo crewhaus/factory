@@ -146,16 +146,65 @@ describe("permissions.authority", () => {
       "fish",
       "busybox",
       "watch",
+      "corepack",
+      "corepack pnpm",
+      "mise exec",
+      "doppler run",
+      "direnv exec .",
+      "pipenv run",
+      "flock /tmp/l",
+      "time uv",
+      "sometool run",
+      "bun test --",
+      "cmd /c",
+      "watch make",
+      "su bob make",
+      "gtimeout 10",
+      "sometool run --quiet",
+      "bundle exec bash",
+      "npm run watch",
+      "yarn workspace web",
+      "git rebase",
+      "npm exe",
+      "bun test packages/bun",
     ]) {
       expect({
         command,
         refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),
       }).toMatchObject({
         command,
-        refusal: expect.stringContaining("which runs another command: list the command it runs"),
+        refusal: expect.stringContaining("which can run another command: list the command it runs"),
       });
     }
-    for (const command of ["npx tsc", "time make", "bun test", "bun run lint"]) {
+    // The refusal also says what a command holds past its first word.
+    const told = refusal({
+      authority: { classes: { draft: { commands: ["bun test packages/bun"] } } },
+    });
+    expect(told).toContain("Past its first word, a listed command holds no --");
+    expect(told).toContain("by a program that runs others (sh, env, watch)");
+    expect(told).toContain("no git, gh, npm, bun, pnpm, yarn or crewhaus command that merges");
+    expect(told).toContain("as the last part of a path, counts too");
+    for (const command of ["yarn workspace web publish", "npm publis", "git subtree push"]) {
+      expect({
+        command,
+        refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),
+      }).toMatchObject({
+        command,
+        refusal: expect.stringContaining("which can merge, push, release or publish"),
+      });
+    }
+    for (const command of [
+      "npx tsc",
+      "time make",
+      "bun test",
+      "bun run lint",
+      "pnpm exec tsc",
+      "uv run pytest",
+      "vitest watch",
+      "vitest run",
+      "npm run build",
+      "bundle exec rspec",
+    ]) {
       expect({
         command,
         refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),

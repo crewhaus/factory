@@ -269,6 +269,15 @@ function boundPause(opts: ResumeOptions): string | undefined {
   return fromEnv === undefined || fromEnv === "" ? undefined : fromEnv;
 }
 
+/** The run a pause is written in, and the root its process was started for, when it has one. */
+function pausedRunOf(runContext: RunContext): { readonly run: string; readonly root?: string } {
+  const root = typeof process === "undefined" ? undefined : process.env["CREWHAUS_RUN_ID"];
+  return {
+    run: runContext.runId,
+    ...(root !== undefined && root !== "" ? { root } : {}),
+  };
+}
+
 export interface GraphBuilder<Input, State> {
   addNode(name: NodeName, fn: NodeFn<State>): GraphBuilder<Input, State>;
   addEdge(
@@ -664,6 +673,9 @@ class CompiledGraph<Input, State> implements RunnableGraph<Input, State> {
               checkpointId: cp.id,
               nodeName,
               prompt: err.prompt,
+              // The run whose loops wrote this state, and the job it belongs to: a run that
+              // goes on from here carries their marks.
+              ...pausedRunOf(runContext),
             });
             yield {
               kind: "hitl_pause",

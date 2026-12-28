@@ -3,7 +3,7 @@
  * the list keeps it to its id, times and counts, and the transcript route refuses it.
  */
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { logLine, makeFixtureHarness } from "./fixture";
 import { bootTestServer } from "./testkit";
@@ -135,4 +135,53 @@ describe("legacy session routes", () => {
       await t.stop();
     }
   });
+
+  test("with the sessions folder unreachable, every saved summary is withheld where people records are kept", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      for (const holds of [true, false]) {
+        const name = holds ? "far-people" : "far-plain";
+        const dir = makeFixtureHarness(join(t.harnessesRoot, name), {
+          sessionIndex: {
+            [TOUCHED]: { summarizedAt: "2026-08-02T00:00:00.000Z", lastAnswer: "hello there" },
+            [PLAIN]: { summarizedAt: "2026-08-02T00:00:00.000Z", lastAnswer: "hello there" },
+          },
+        });
+        const reg = await t.api("/api/harnesses", {
+          method: "POST",
+          body: JSON.stringify({ dir }),
+        });
+        const id = (reg.body["entry"] as { id: string }).id;
+        const elsewhere = join(t.workspace, `${name}-elsewhere`);
+        renameSync(join(dir, ".crewhaus", "sessions"), elsewhere);
+        // What the folder outside holds decides nothing: it is never read.
+        writeFileSync(
+          join(elsewhere, `${TOUCHED}.jsonl`),
+          `${JSON.stringify(logLine("people_projected", { grant: GRANT }))}\n`,
+        );
+        symlinkSync(elsewhere, join(dir, ".crewhaus", "sessions"), "junction");
+        if (holds) {
+          const people = join(dir, ".crewhaus", "run", "control", "people");
+          mkdirSync(people, { recursive: true });
+          writeFileSync(
+            join(people, "touched.jsonl"),
+            `${JSON.stringify({ v: 1, at: "2026-08-02T00:00:00.000Z", session: TOUCHED, grant: GRANT })}\n`,
+          );
+        }
+        for (const session of [TOUCHED, PLAIN]) {
+          const rel = `.crewhaus/sessions-index/${session}.json`;
+          const res = await t.api(`/api/h/${id}/inspect/raw?path=${encodeURIComponent(rel)}`);
+          expect([holds, session, res.status]).toEqual([holds, session, holds ? 403 : 200]);
+          expect(JSON.stringify(res.body).includes("hello there")).toBe(!holds);
+          if (holds) expect(res.body["reason"]).toBe("people_withheld");
+        }
+        // The list is empty, and its note says why.
+        const list = await t.api(`/api/h/${id}/sessions`);
+        expect([list.status, list.body["sessions"]]).toEqual([200, []]);
+        expect(String(list.body["note"])).toContain("unreachable");
+      }
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
 });

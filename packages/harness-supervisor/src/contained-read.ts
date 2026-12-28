@@ -15,11 +15,10 @@ export function readHarnessRecordText(
   path: string,
   maxBytes: number,
 ): string | undefined {
-  const opened = openRecordFd(harnessDir, path, true);
+  const opened = openRecordFd(harnessDir, path, maxBytes, true);
   if (!opened.ok) return undefined;
   try {
     const size = opened.stats.size;
-    if (size > maxBytes) return undefined;
     const bytes = new Uint8Array(size);
     const got = size === 0 ? 0 : readAt(opened.fd, bytes, size, 0);
     return new TextDecoder().decode(bytes.subarray(0, got));

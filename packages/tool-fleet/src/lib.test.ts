@@ -321,7 +321,7 @@ test("probeSettings reports the file's mode so a rewrite can keep it", () => {
 // the environment a compile gets
 // ---------------------------------------------------------------------------
 
-test("spawnEnv forwards a minimal base plus the names it was given, and nothing else", () => {
+test("spawnEnv forwards a minimal base plus the names it was given, marked as an agent's, and nothing else", () => {
   const source = {
     PATH: "/usr/bin",
     HOME: "/home/me",
@@ -330,14 +330,38 @@ test("spawnEnv forwards a minimal base plus the names it was given, and nothing 
     WANTED: "yes",
     ABSENT: undefined,
   };
-  const { env, forwarded } = spawnEnv(["WANTED", "ABSENT"], source);
+  const { env, forwarded } = spawnEnv("CompileBundle", ["WANTED", "ABSENT"], source);
   console.log(`SPAWN_ENV ${JSON.stringify(Object.keys(env).sort())}`);
-  expect(Object.keys(env).sort()).toEqual(["HOME", "PATH", "WANTED"]);
+  expect(Object.keys(env).sort()).toEqual([
+    "CREWHAUS_AGENT_TOOL",
+    "CREWHAUS_SERVER",
+    "HOME",
+    "PATH",
+    "WANTED",
+  ]);
   // A name with no value is not reported as forwarded — the report is about
   // what the child actually received.
   expect(forwarded).toEqual(["WANTED"]);
   expect(env["ANTHROPIC_API_KEY"]).toBeUndefined();
   expect(env["NPM_TOKEN"]).toBeUndefined();
+});
+
+test("spawnEnv names the tool and an empty remote Home, whatever the call asked to forward", () => {
+  const source = {
+    PATH: "/usr/bin",
+    CREWHAUS_SERVER: "https://home.example",
+    Crewhaus_Server: "https://home.example",
+    CREWHAUS_AGENT_TOOL: "planted",
+  };
+  const asked = ["CREWHAUS_SERVER", "Crewhaus_Server", "CREWHAUS_AGENT_TOOL"];
+  const { env, forwarded } = spawnEnv("CompileBundle", asked, source);
+  expect(env).toEqual({
+    PATH: "/usr/bin",
+    CREWHAUS_AGENT_TOOL: "CompileBundle",
+    CREWHAUS_SERVER: "",
+  });
+  expect(forwarded).toEqual([]);
+  expect(spawnEnv("CliVersionPin", [], source).env["CREWHAUS_AGENT_TOOL"]).toBe("CliVersionPin");
 });
 
 /**

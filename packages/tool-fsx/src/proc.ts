@@ -7,6 +7,7 @@
  * name containing a space, a quote or a `;` is an argument rather than a
  * command. No tool in this package builds a shell line.
  */
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 
 export type RunResult = {
   readonly code: number;
@@ -23,6 +24,12 @@ export const MAX_PROCESS_TIMEOUT_MS = 600_000;
 const DRAIN_GRACE_MS = 500;
 
 export type RunOptions = {
+  /**
+   * The agent's tool that starts the program: `CREWHAUS_AGENT_TOOL` in the
+   * child, with an empty `CREWHAUS_SERVER` (`agentChildEnv`). A marker, not a
+   * boundary.
+   */
+  readonly agentTool: string;
   readonly cwd: string;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
@@ -43,7 +50,7 @@ export async function runProcess(
       // AppleDouble member for every file carrying an extended attribute.
       // Those members are host state, not content: without this the same
       // directory archives differently on macOS and on Linux.
-      env: { ...process.env, COPYFILE_DISABLE: "1" },
+      env: agentChildEnv({ ...process.env, COPYFILE_DISABLE: "1" }, options.agentTool),
       // The runtime aborts the turn by firing this signal; Bun forwards it
       // to the child as SIGTERM, so a cancelled turn does not leave a
       // process behind.

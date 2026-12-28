@@ -1,4 +1,4 @@
-import { dirname as pathDirname } from "node:path";
+import { dirname as pathDirname, resolve as resolvePath } from "node:path";
 import * as readline from "node:readline/promises";
 import type Anthropic from "@anthropic-ai/sdk";
 import { type AbortTree, createAbortTree } from "@crewhaus/abort-controller";
@@ -166,12 +166,11 @@ import {
 } from "@crewhaus/routing-store";
 import {
   DATA_LINEAGE_CAP,
+  type PeopleRule,
   type RunContext,
   createRunContext,
-  currentLocality,
-  fenceCovers,
+  currentPeopleRule,
   mintRunId,
-  runWithScope,
   tagContent,
 } from "@crewhaus/run-context";
 import {
@@ -276,6 +275,15 @@ import {
   placeRecordingCanonicalizer,
   workspaceRootSpellings,
 } from "./path-canonical";
+import {
+  PEOPLE_TOOL_REFUSED,
+  type PeopleGuardPlaces,
+  mayNeedPeopleGuard,
+  peopleGuardCovers,
+  peopleGuardFor,
+  peopleGuardOf,
+  underPeopleGuard,
+} from "./people-guard";
 import { type PeopleSeam, createPeopleTurns } from "./people-seam";
 import {
   type PreRouteArm,
@@ -298,6 +306,7 @@ import {
   recordRunPark,
   resumeScopeOf,
   runFactsOf,
+  runMarkPlaceOf,
   runSubjectRef,
   withRunRows,
 } from "./run-ledger";
@@ -357,11 +366,12 @@ import {
   credentialFloorScope,
   relocatingFieldLeftOut,
   runSpecDirScope,
+  runSpecFileScope,
   runtimeRecordRoots,
   runtimeStateRoots,
   storeFileRoots,
 } from "./state-roots";
-export { runSpecDirScope, runtimeStateRoots } from "./state-roots";
+export { runSpecDirScope, runSpecFileScope, runtimeStateRoots } from "./state-roots";
 import {
   type ServingModel,
   type ToolLimitVerdict,
@@ -833,6 +843,19 @@ export type {
   JanitorStepStatus,
 } from "./janitor";
 
+// The people seam a harness passes as `RunChatLoopOptions.people`, the one for a
+// harness with no grant in force, and what a tool refused in such a conversation
+// answers.
+export {
+  type PeopleItem,
+  type PeopleLimits,
+  type PeopleProjection,
+  type PeopleSeam,
+  type SealedAuditText,
+  fenceOnlyPeopleSeam,
+} from "./people-seam";
+export { PEOPLE_TOOL_REFUSED } from "./people-guard";
+
 // Loop contract 0.4 (Batch C, item 4) — agent identity generation. Lives in
 // its own module (`./identity`) but is re-exported here because emitted
 // bundles and the CLI only import the package root. The CLI calls
@@ -1096,6 +1119,10 @@ async function findApprovalForPlace(
   );
   return [...matches].sort((a, b) => touched(b) - touched(a))[0] ?? null;
 }
+
+/** Why a tool call, or the provability gate's own request, was refused: `./people-guard`. */
+const PEOPLE_REFUSAL_REASON =
+  "egress: the conversation used private profile notes that may not leave through this tool";
 
 /** What the model is told when the egress check blocks a call. */
 const EGRESS_DENIED_RESULT =
@@ -2311,6 +2338,14 @@ export type RunChatLoopOptions = {
    */
   specDir?: string;
   /**
+   * The path of the spec this run was started from, as the person gave it. When
+   * that file lies at the working directory, `dist`, `build` and `node_modules`
+   * there are on the runtime-state floor for this run and every loop it starts,
+   * whatever the file is called (`./state-roots`).
+   * Absent: the path {@link runSpecFileScope} holds for the run, if any.
+   */
+  specFile?: string;
+  /**
    * 0.6.0 §16 Q6 — `false` keeps this run entirely IN MEMORY: no session
    * `.json`, no event-log `.jsonl`, no watch-me sidecar, no TTL sweep of the
    * sessions dir or the approvals log. Set by the nested single-turn side
@@ -2460,10 +2495,16 @@ export type RunChatLoopOptions = {
     readonly refreshEvery?: number;
   };
   /**
-   * A person's profile notes, in a conversation the person let this harness use
-   * them in (`./people-seam`). Omitted → no people block, and the request is
+   * Profile notes, in a conversation the person they are about let this harness
+   * use them in (`./people-seam`). Omitted → no people block, and the request is
    * byte-identical. Kept as an injected seam so runtime-core imports neither
    * people package. Sub-agents get no people field.
+   *
+   * A conversation that used notes keeps to its grants' rules (`./people-guard`):
+   * for its models, its tools, its sub-agents and its audit records, and again
+   * whenever it is resumed. A resumed conversation is looked up in the harness's
+   * records with or without this option; a harness with no grant in force passes
+   * {@link fenceOnlyPeopleSeam} to say where the grants that ended let notes go.
    */
   people?: PeopleSeam;
   /**
@@ -2626,7 +2667,8 @@ export type RunChatLoopOptions = {
   /**
    * Pillar 3 (FR-004) intent gate — durable audit sink. When supplied,
    * every justification-evaluated tool call appends a
-   * `permission_justification_evaluated` record (verbatim payload) to this
+   * `permission_justification_evaluated` record (verbatim payload; in a
+   * conversation that used profile notes, its text sealed) to this
    * hash-chained sink IN ADDITION to publishing the `permission_decision`
    * trace event. This is the durable, tamper-evident audit artifact the
    * `permission_justification_evaluated` AuditKind was created for; the
@@ -4172,6 +4214,12 @@ function withoutNarration(text: string, echo: ReadonlyArray<ReadonlySet<string>>
     .trim();
 }
 
+/** Where the records of who used profile notes are, for the guard (`./people-guard`). */
+const peoplePlaces = (opts: RunChatLoopOptions): PeopleGuardPlaces => ({
+  harnessDir: resolvePath(ledgerRoot(opts, opts.settingsDir)),
+  sessionRoot: resolvePath(resolveSessionRootDir(opts.sessionRootDir) ?? DEFAULT_ROOT_DIR),
+});
+
 export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   // A `channel` or `managed` run answers people other than its operator, so it
   // and the loops it starts (a sub-agent, a consult) share one scope, and each
@@ -4182,18 +4230,23 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   ) {
     return credentialFloorScope.run(true, () => runChatLoop(opts));
   }
-  // The spec's directory holds for this run and the loops it starts (a sub-agent,
+  // The spec's directory and file hold for this run and the loops it starts (a sub-agent,
   // a workflow step, a crew role), which compute their own floor.
   if (opts.specDir !== undefined && runSpecDirScope.getStore() !== opts.specDir) {
     const specDir = opts.specDir;
     return runSpecDirScope.run(specDir, () => runChatLoop(opts));
   }
-  // A conversation that uses profile notes runs inside its grant's locality fence
-  // (inside any fence already around it, never wider), so every model this loop and
-  // the loops it starts resolve is held to it.
-  if (opts.people !== undefined && !fenceCovers(currentLocality(), opts.people.fence)) {
-    const fence = opts.people.fence;
-    return runWithScope({ locality: fence }, () => runChatLoop(opts));
+  if (opts.specFile !== undefined && runSpecFileScope.getStore() !== opts.specFile) {
+    const specFile = opts.specFile;
+    return runSpecFileScope.run(specFile, () => runChatLoop(opts));
+  }
+  // A conversation that may use profile notes, or that used them before it is resumed
+  // here, runs inside its grants' locality fence (inside any fence already around it,
+  // never wider) and under their rule for its tools and sub-agents, so this loop and
+  // every loop it starts is held to both (`./people-guard`).
+  if (!hasRunRows(opts) && mayNeedPeopleGuard(opts)) {
+    const guard = await peopleGuardOf(opts, peoplePlaces(opts));
+    if (guard !== undefined) return underPeopleGuard(opts, guard, () => runChatLoop(opts));
   }
   // Each invocation records how it ended for its run's rows (`./run-ledger`), once
   // the operator record admits it (`./admission`).
@@ -4538,6 +4591,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     {
       hookCommands: opts.hooks?.map((hook) => hook.command) ?? [],
       ...(opts.specDir !== undefined ? { specDir: opts.specDir } : {}),
+      ...(opts.specFile !== undefined ? { specFile: opts.specFile } : {}),
     },
   );
   // The continuity store's own files: only its tools write them. Files, not
@@ -5206,6 +5260,12 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       }
     }
     await replayLog.close();
+    // Its messages are read: the rule this loop runs under has to cover them all.
+    if (!peopleGuardCovers(opts, peoplePlaces(opts))) {
+      throw new RuntimeError(
+        `cannot --resume "${sessionId}": it used private profile notes somewhere else while it was being resumed here. Resume it again.`,
+      );
+    }
   } else {
     // If the caller supplied a runContext, honour its sessionId (already
     // sess_<16 hex> by construction) so logs and the persisted file agree.
@@ -5594,7 +5654,15 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     persistSession,
     ...(opts.people?.subjectRef !== undefined ? { seamRef: opts.people.subjectRef } : {}),
   });
-  const peopleTurns = opts.people !== undefined ? createPeopleTurns(opts.people) : undefined;
+  // What a conversation that used profile notes is held to (`./people-guard`), and the
+  // audit sink its justifications go to, its sub-agents' too: sealed while it is touched.
+  const peopleGuard = peopleGuardFor(opts);
+  const peopleTurns =
+    opts.people !== undefined ? createPeopleTurns(opts.people, peopleGuard?.records) : undefined;
+  const justificationAuditSink: JustificationAuditSink | undefined =
+    opts.justificationAuditSink !== undefined && peopleGuard !== undefined
+      ? peopleGuard.auditSink(opts.justificationAuditSink, runContext.logger)
+      : opts.justificationAuditSink;
   openRunRows({
     runContext,
     opts,
@@ -7339,6 +7407,45 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       });
     }
 
+    // In a conversation that used profile notes, an external tool that not every grant
+    // names is refused while the notes stay on this computer, and in a resumed
+    // conversation until this loop was sent every note the conversation was sent before
+    // (`./people-guard`): the call is refused before any hook, rule, prompt, judge or
+    // run, and leaves an approval it was granted unspent. The rule is the ambient one,
+    // so it binds a sub-agent's calls too.
+    const refusedForNotes = async (
+      content: string = PEOPLE_TOOL_REFUSED,
+    ): Promise<Anthropic.ToolResultBlockParam> => {
+      // Nothing ran, an approved input included.
+      replayedFrom = undefined;
+      bus.publish({
+        ...checkEnvelope(),
+        kind: "permission_decision",
+        toolName: tu.name,
+        decision: "deny",
+        mode: permissionMode,
+        outcome: "egress-blocked",
+        reason: PEOPLE_REFUSAL_REASON,
+        ...callAttribution,
+        toolUseId: tu.id,
+      });
+      await spans.verdict(toolSpan.id, {
+        gate: "egress",
+        outcome: "block",
+        mode: permissionMode,
+        reason: PEOPLE_REFUSAL_REASON,
+      });
+      return finish({
+        type: "tool_result",
+        tool_use_id: tu.id,
+        content,
+        is_error: true,
+      });
+    };
+    if (tool.scope === "external" && currentPeopleRule()?.externalTool(tu.name) === "refuse") {
+      return refusedForNotes();
+    }
+
     // Section 11 — pre-tool hook: short-circuit with the hook's reason
     // when any matching hook returns deny/block.
     const preHook = await fireHook(
@@ -7995,7 +8102,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // require the model to include one in the input and evaluate it via the
     // configured judge (rule-based by default; runtime callers can pass an
     // LLM-backed judge for production). The justification is captured to
-    // audit-log verbatim. The session goal we compare against is the spec's
+    // audit-log verbatim (sealed in a conversation that used profile notes,
+    // `./people-guard`). The session goal we compare against is the spec's
     // `instructions` field — fixed at compile time, not influenced by runtime
     // input, so an attacker who controls the user prompt cannot also
     // re-define the goal under which their justification gets scored.
@@ -8019,7 +8127,11 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         toolName: tu.name,
         decision: verdict.allow ? "allow" : "deny",
         mode: permissionMode,
-        reason: `justification: ${verdict.reason} [judge=${verdict.judgeModel}]`,
+        // The judge may quote the notes: a conversation that used them publishes no
+        // word of it, as its audit record holds the reason sealed.
+        reason: `justification: ${
+          currentPeopleRule()?.touched() === true ? "[sealed]" : verdict.reason
+        } [judge=${verdict.judgeModel}]`,
         // FR-004 — promote the judge identity (and confidence) to
         // first-class fields on the canonical permission_decision event so
         // the `permission_justification_evaluated` audit story records WHO
@@ -8045,17 +8157,19 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       // record per justification-evaluated call (allow OR deny — the audit
       // trail must capture denials too), storing the justification VERBATIM
       // alongside the verdict and the judge identity, exactly the payload
-      // shape `@crewhaus/audit-log` documents for this kind. Best-effort but
+      // shape `@crewhaus/audit-log` documents for this kind. In a conversation
+      // that used profile notes the sink seals the justification and the
+      // reason first (`./people-guard`). Best-effort but
       // surfaced: an I/O failure on the audit trail is logged and swallowed so
       // a full audit disk does not crash a governed run, mirroring how the
       // egress fabric treats its own audit surface. Absent sink → no-op.
       // The record names its run, session and tool call, and the action's
       // keyed digest, so it joins the call's verdict lines by id.
       let justificationAudited = false;
-      if (opts.justificationAuditSink !== undefined) {
+      if (justificationAuditSink !== undefined) {
         try {
           const actionDigest = await spans.toolDigest(toolSpan);
-          await opts.justificationAuditSink.append({
+          await justificationAuditSink.append({
             kind: "permission_justification_evaluated",
             payload: {
               toolName: tu.name,
@@ -8108,20 +8222,33 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // map. A `block` verdict means the payload contains content that was
     // tagged from a non-`"user"` origin and policy disallows transmission;
     // we deny the call before it fires. `warn` logs but proceeds.
+    // `notesHeldTo` is what the people rule answered when the payload was checked.
     //
     // Resolve the sink-scope so the egress block tier is actually reachable
     // (#144): runtime-joined MCP sinks and tools that send to a destination
     // the model chose default to `"external-dynamic"` (block non-user-origin
     // content); other spec-declared sinks stay `"external-configured"`
     // (warn). Callers can override via `opts.resolveSinkScope`.
+    let notesHeldTo: ReturnType<PeopleRule["externalTool"]>;
     if (tool.scope === "external") {
       // (#386) — scan the OPERATIVE payload: for injected-justification
       // tools this is what `executeTool` actually transmits to the sink.
       const payload = JSON.stringify(operativeInput ?? null);
       const sinkScope = (opts.resolveSinkScope ?? defaultSinkScope)(tu.name, tool);
+      // Asked again: a grant that named this tool may have ended while a person or
+      // a judge was deciding.
+      const notesRule = currentPeopleRule()?.externalTool(tu.name);
+      if (notesRule === "refuse") {
+        heldGrant?.release();
+        return refusedForNotes();
+      }
+      notesHeldTo = notesRule;
       const classified = await classifyEgress(payload, runContext, {
         sinkId: tu.name,
         sinkScope,
+        // Notes may leave through a tool that every grant the conversation used
+        // names: there they warn, and are recorded. Anywhere else they block.
+        ...(notesRule === "warn" ? { override: { people: "warn" } as const } : {}),
         // FR-006: forward the caller-selected matcher when present. Absent
         // (every existing caller) → classifyEgress defaults to the
         // substring matcher, so the scope gate / sinkScope / policy fold
@@ -8130,7 +8257,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       });
       // A person's profile notes leave only as their own grant says: no
       // approval turns a block that found them into a warn.
-      const carriesPeople = classified.originsFound.includes("people");
+      const carriesPeople = classified.originsFound.includes("people") && notesRule !== "warn";
       // An ordinary call, whose verdict is `pass` or `warn`, reads no approval.
       if (classified.verdict === "block" && heldGrant === undefined) {
         await holdRuleAllowedGrant();
@@ -8281,6 +8408,28 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
           content: `[rate-limited] ${(err as Error).message}. Wait before retrying "${tu.name}", or proceed another way.`,
           is_error: true,
         });
+      }
+    }
+
+    // The people rule, asked once more when nothing else is left to wait for: a grant
+    // that named this tool may have ended while the call waited, or the conversation
+    // may have used its first notes.
+    if (tool.scope === "external") {
+      const notesRule = currentPeopleRule()?.externalTool(tu.name);
+      const refuse = notesRule === "refuse";
+      if (refuse || (notesRule === "block" && notesHeldTo !== "block")) {
+        const carriesNotes =
+          refuse ||
+          (
+            await classifyEgress(JSON.stringify(operativeInput ?? null), runContext, {
+              sinkId: tu.name,
+              sinkScope: "external-dynamic",
+            })
+          ).originsFound.includes("people");
+        if (carriesNotes) {
+          heldGrant?.release();
+          return refusedForNotes(refuse ? PEOPLE_TOOL_REFUSED : EGRESS_DENIED_RESULT);
+        }
       }
     }
 
@@ -8458,9 +8607,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       ...(opts.justificationJudge !== undefined
         ? { justificationJudge: opts.justificationJudge }
         : {}),
-      ...(opts.justificationAuditSink !== undefined
-        ? { justificationAuditSink: opts.justificationAuditSink }
-        : {}),
+      ...(justificationAuditSink !== undefined ? { justificationAuditSink } : {}),
       ...(opts.egressAuditSink !== undefined ? { egressAuditSink: opts.egressAuditSink } : {}),
       // A child spends from this run's meter live, and prices as this run does. It
       // names the call that dispatched this tool as an ancestor: that call settles
@@ -10074,12 +10221,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                     rc: runContext,
                     sessionId,
                     runId: runContext.runId,
-                    // The run ledger the run's rows go to: its sensitivity mark goes there too.
-                    ...(persistSession &&
-                    opts.runLedgerDir !== null &&
-                    process.env["CREWHAUS_RUN_LEDGER"] !== "0"
-                      ? { harnessDir: ledgerRoot(opts, opts.settingsDir) }
-                      : {}),
+                    // The run the sensitivity mark goes on, in the ledger that holds it.
+                    markPlace: runMarkPlaceOf(runContext, opts, opts.settingsDir, persistSession),
                     logEvent: (kind, payload) => logEvent(kind, payload),
                     publish: (event) =>
                       bus.publish({ ...bus.envelope(), kind: "people_context", ...event }),
@@ -12315,20 +12458,27 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
    * that reached the run any other way ({@link handedByBoundary}), carries
    * nothing new back to its host, so a match on it is let through, and the
    * event says why: refusing it would fail an honest citation of a search
-   * result. Built per verification over the transcript it reads.
+   * result. Where a conversation's profile notes refuse an external tool, no such
+   * request is sent either (`./people-guard`). Built per verification over the
+   * transcript it reads.
    */
   const gateEgressScreen =
     (messages: readonly Anthropic.MessageParam[], pass: ChildSpan) =>
     async (payload: string, sinkId: string): Promise<GateEgressScreen> => {
-      const egress = await classifyEgress(payload, runContext, {
-        sinkId,
-        sinkScope: "external-dynamic",
-        ...(opts.egressMatcher !== undefined ? { matcher: opts.egressMatcher } : {}),
-      });
-      const handed = egress.verdict === "block" && handedByBoundary(messages, payload, egress);
+      const refused = currentPeopleRule()?.externalTool(sinkId) === "refuse";
+      const sink = { sinkId, sinkScope: "external-dynamic" as const };
+      const egress: Awaited<ReturnType<typeof classifyEgress>> = refused
+        ? { ...sink, verdict: "block", originsFound: [], matchCount: 0, fromCache: false }
+        : await classifyEgress(payload, runContext, {
+            ...sink,
+            ...(opts.egressMatcher !== undefined ? { matcher: opts.egressMatcher } : {}),
+          });
+      const handed =
+        !refused && egress.verdict === "block" && handedByBoundary(messages, payload, egress);
       const verdict = handed ? "pass" : egress.verdict;
-      const reason =
-        egress.originsFound.length > 0
+      const reason = refused
+        ? PEOPLE_REFUSAL_REASON
+        : egress.originsFound.length > 0
           ? handed
             ? `egress: the URL was handed to the run verbatim (${summarizeEgress(egress)})`
             : `egress: ${summarizeEgress(egress)}`
@@ -12633,9 +12783,9 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // §5.3 — the hash-chained audit record beside the justification gate's,
     // best-effort but surfaced exactly like that path: a full audit disk
     // must not crash a governed run.
-    if (opts.justificationAuditSink !== undefined) {
+    if (justificationAuditSink !== undefined) {
       try {
-        await opts.justificationAuditSink.append({
+        await justificationAuditSink.append({
           kind: "provability_evaluated",
           payload: { ...summary, turnNumber, sessionId },
         });

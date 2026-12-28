@@ -16,14 +16,14 @@
  *   server's details are shown only to whoever manages Home's settings, the signing secret
  *   and the mail password never; a write is a workspace command.
  *
- * A read-only personal token reads here, and neither writes nor sends. Every refusal writes
- * nothing.
+ * Only a person sets preferences and sends test notices: a caller Home's access records do
+ * not name as an active member, and a read-only personal token, do neither. Every refusal
+ * writes nothing.
  */
 import {
   NOTICE_SINKS,
   type NoticeSink,
   runNotificationsTick,
-  smtpSettingsOf,
 } from "@crewhaus/attention/notifications";
 import type { HomeNotifications } from "@crewhaus/attention/notifications";
 import { outcomeOf } from "@crewhaus/control-service";
@@ -33,12 +33,13 @@ import {
   OS_OWNER_ONLY,
   SMTP_PASSWORD_SECRET,
   WEBHOOK_SIGNING_SECRET,
+  holdsWebhook,
   lastDay,
   mineOf,
   signingSecretProblem,
 } from "../notification-ports";
 import type { Sweep } from "../scheduler-host";
-import { normalizeWebhookUrl } from "../settings";
+import { notificationsProblem } from "../settings";
 import type { HomePorts } from "../sweeps";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -84,14 +85,14 @@ const manages = (ctx: V1Context): boolean =>
 const personOf = (ctx: V1Context, service: HomeNotificationsService): NotifiedPerson =>
   service.personOf(ctx.access.caller, manages(ctx));
 
-/** A read-only personal token changes nothing here and sends nothing. */
-function refuseReadOnly(ctx: V1Context, service: HomeNotificationsService): void {
-  const refusal = service.readOnlyRefusal(ctx.access.caller);
+/** Only a person, and not through a read-only token, changes anything here or sends. */
+function refuseNonPerson(ctx: V1Context, service: HomeNotificationsService): void {
+  const refusal = service.personRefusal(ctx.access.caller);
   if (refusal !== undefined) {
     throw new V1Error({
-      status: 403,
+      status: refusal.status,
       code: "forbidden",
-      reason: "read_only_token",
+      reason: refusal.reason ?? "not_a_person",
       message: refusal.message,
     });
   }
@@ -162,7 +163,7 @@ const preferencesGet: V1Handler = async (ctx) => {
 const preferencesPut: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
   const person = personOf(ctx, service);
-  refuseReadOnly(ctx, service);
+  refuseNonPerson(ctx, service);
   const replay = await replayedCommand(ctx, { ledger: "workspace" });
   if (replay !== undefined) return acceptedAnswer(replay);
   const problem = service.mineProblem(person, ctx.body);
@@ -183,15 +184,20 @@ const preferencesPut: V1Handler = async (ctx) => {
         settle:
           status === 400
             ? { state: "rejected" as const, outcome: outcomeOf("invalid") }
-            : { state: "failed" as const, outcome: outcomeOf("internal") },
+            : status === 403
+              ? { state: "rejected" as const, outcome: outcomeOf("forbidden") }
+              : { state: "failed" as const, outcome: outcomeOf("internal") },
         value: { status, reason: written.reason },
       };
     },
   });
   if (submitted.value !== undefined) {
-    throw submitted.value.status === 400
-      ? invalid(submitted.value.reason)
-      : new V1Error({ status: 500, code: "internal", message: submitted.value.reason });
+    const { status, reason } = submitted.value;
+    if (status === 400) throw invalid(reason);
+    if (status === 403) {
+      throw new V1Error({ status, code: "forbidden", reason: "not_a_person", message: reason });
+    }
+    throw new V1Error({ status: 500, code: "internal", message: reason });
   }
   return acceptedAnswer(submitted);
 };
@@ -199,7 +205,7 @@ const preferencesPut: V1Handler = async (ctx) => {
 const test: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
   const person = personOf(ctx, service);
-  refuseReadOnly(ctx, service);
+  refuseNonPerson(ctx, service);
   const replay = await replayedCommand(ctx, { ledger: "workspace" });
   if (replay !== undefined) return acceptedAnswer(replay);
   const sink = ctx.body["sink"];
@@ -252,6 +258,9 @@ const digest: V1Handler = async (ctx) => {
   };
 };
 
+/** What someone who does not manage Home's settings is told of a URL Home does not use. */
+const WEBHOOK_UNUSED = "Home's webhook is not in use.";
+
 /** Home's shared block, as `notifications.settings.get` answers it to this caller. */
 export function settingsView(
   service: HomeNotificationsService,
@@ -259,16 +268,32 @@ export function settingsView(
   managesSettings: boolean,
 ) {
   const smtp = current.smtp ?? null;
+  const signing = service.secrets.stateOf(WEBHOOK_SIGNING_SECRET);
+  const login = service.secrets.stateOf(SMTP_PASSWORD_SECRET);
   return {
     rules: current.rules,
     quietHours: current.quietHours,
     mutedGroups: current.mutedGroups,
     webhookUrl: managesSettings ? current.webhookUrl : null,
-    webhookSet: current.webhookUrl !== null,
-    webhookSigned: service.secrets.has(WEBHOOK_SIGNING_SECRET),
+    webhookSet: holdsWebhook(current),
+    webhookSigned: signing.state === "set",
+    /**
+     * Why nothing is posted: the URL is one Home does not use, or its secret cannot be read.
+     * What is wrong with the URL says something of it, so only its managers are told that.
+     */
+    webhookProblem:
+      current.webhookProblem !== undefined
+        ? managesSettings
+          ? current.webhookProblem
+          : WEBHOOK_UNUSED
+        : signing.state === "unreadable"
+          ? signing.reason
+          : null,
     smtp: managesSettings ? smtp : null,
     smtpSet: smtp !== null,
-    smtpLogin: service.secrets.has(SMTP_PASSWORD_SECRET),
+    smtpLogin: login.state === "set",
+    /** Why no mail is sent while its password cannot be read. */
+    smtpProblem: login.state === "unreadable" ? login.reason : null,
   };
 }
 
@@ -283,15 +308,9 @@ const settingsPut: V1Handler = async (ctx) => {
   if (replay !== undefined) return acceptedAnswer(replay);
   const body = ctx.body;
   // Everything is checked before anything is written.
-  if (Object.hasOwn(body, "webhookUrl")) {
-    const checked = normalizeWebhookUrl(body["webhookUrl"]);
-    if (checked.error !== undefined) throw invalid(checked.error);
-  }
-  if (Object.hasOwn(body, "smtp")) {
-    const checked = smtpSettingsOf(body["smtp"] ?? null);
-    if (checked !== null && "problem" in checked) throw invalid(checked.problem);
-  }
-  const signing = body["webhookSigning"];
+  const refused = notificationsProblem(body);
+  if (refused !== undefined) throw invalid(refused);
+  const signing = body["webhookSigningSecret"];
   if (typeof signing === "string") {
     const problem = signingSecretProblem(signing);
     if (problem !== undefined) throw invalid(problem);
@@ -313,8 +332,8 @@ const settingsPut: V1Handler = async (ctx) => {
         }
       }
       for (const [field, name] of [
-        ["webhookSigning", WEBHOOK_SIGNING_SECRET],
-        ["smtpPass", SMTP_PASSWORD_SECRET],
+        ["webhookSigningSecret", WEBHOOK_SIGNING_SECRET],
+        ["smtpPassword", SMTP_PASSWORD_SECRET],
       ] as const) {
         if (!Object.hasOwn(body, field)) continue;
         const value = body[field];

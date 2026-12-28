@@ -32,6 +32,7 @@ import {
   resolveCrewhausBin,
 } from "@crewhaus/harness-supervisor";
 import { parseSpec, parseSpecIssues } from "@crewhaus/spec";
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 import { openForReadSync } from "@crewhaus/tool-safety/fs";
 import { readFileBoundedSync } from "@crewhaus/tool-safety/streams";
 import type { SafePath } from "../paths";
@@ -504,7 +505,15 @@ export function externalBinRefusal(
  */
 const BASE_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SHELL"] as const;
 
+/**
+ * The environment `tool` starts a program with: {@link BASE_ENV_KEYS}, the names
+ * asked for, and, over both, the marker of an agent's tool and an empty remote
+ * Home (`agentChildEnv`). Those two are never the caller's to forward, so neither
+ * is reported as forwarded. A compile and the `bun install` after it run the
+ * harness's own programs. The marker is not a boundary.
+ */
 export function spawnEnv(
+  tool: string,
   forward: readonly string[] = [],
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): { readonly env: Record<string, string>; readonly forwarded: string[] } {
@@ -514,11 +523,13 @@ export function spawnEnv(
     if (typeof value === "string") env[key] = value;
   }
   const forwarded: string[] = [];
+  const laid = agentChildEnv({}, tool);
   for (const key of forward) {
     const value = source[key];
     if (typeof value !== "string") continue;
+    if (Object.hasOwn(laid, key.toUpperCase())) continue;
     env[key] = value;
     forwarded.push(key);
   }
-  return { env, forwarded: forwarded.sort() };
+  return { env: agentChildEnv(env, tool), forwarded: forwarded.sort() };
 }

@@ -4,7 +4,15 @@
  * caller that injects nothing gets.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _setIoTapForTest } from "@crewhaus/control-records";
@@ -18,6 +26,7 @@ import {
 } from "./run-detail";
 import { appendRunLedger, ensureRunDir, runEventsPath, runIndexPath, runLogPath } from "./runfiles";
 import type { Scrubber } from "./scrub";
+import { RUN_EVENTS_REPLAY_MAX_BYTES } from "./trace-pump";
 import type { RunLedgerEntry } from "./types";
 
 const RUN = "run_00000000000000a1";
@@ -184,6 +193,19 @@ describe("runDetail — what does", () => {
     expect(whole?.events).toHaveLength(5);
     expect(whole?.eventsTruncated).toBe(false);
   });
+
+  test("a log past what a replay reads answers its newest events, and says older ones were left out", () => {
+    const dir = harness();
+    appendRunLedger(dir, entry(RUN));
+    writeEvents(dir, RUN, [{ kind: "first" }]);
+    const path = runEventsPath(dir, RUN);
+    // Sized, never written: one long line of nothing, then the newest event.
+    truncateSync(path, RUN_EVENTS_REPLAY_MAX_BYTES);
+    appendFileSync(path, `\n${JSON.stringify({ kind: "last" })}\n`);
+    const detail = runDetail(dir, RUN);
+    expect(detail?.events).toEqual([{ kind: "last" }]);
+    expect(detail?.eventsTruncated).toBe(true);
+  }, 20_000); // reads 64 MiB
 });
 
 describe("runsView", () => {

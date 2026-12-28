@@ -873,15 +873,22 @@ export type RunEvalOptions = {
   readonly invoker?: AgentInvoker;
   readonly cwd?: string;
   /**
-   * The directory of the spec this eval measures. The default invoker hands it
-   * to every sample's chat loop (`RunChatLoopOptions.specDir`), so that spec
-   * directory's whole `.crewhaus/run` (the spec's record, and the period ledger
-   * and intake state a declared `budget.period` keeps there) is on the
-   * runtime-state floor of every agent the eval starts. A caller-supplied
-   * `invoker` runs its own loop and does not read it. A declared period's ledger
-   * is rooted here too.
+   * The directory of the spec this eval measures. Every sample runs in
+   * runtime-core's `runSpecDirScope` with it, whichever invoker the eval uses, a
+   * caller-supplied {@link invoker} included, so that spec directory's whole
+   * `.crewhaus/run` (the spec's record, and the period ledger and intake state a
+   * declared `budget.period` keeps there) is on the runtime-state floor of every
+   * agent the eval starts. A declared period's ledger is rooted here too.
    */
   readonly specDir?: string;
+  /**
+   * The path of the spec this eval measures, as the person gave it. Every sample
+   * runs in runtime-core's `runSpecFileScope` with it, whichever invoker the eval
+   * uses, so that a spec at the working directory has its `dist`, `build` and
+   * `node_modules` on the runtime-state floor of every agent the eval starts,
+   * whatever the file is called.
+   */
+  readonly specFile?: string;
   /**
    * Stops the run as SIGINT does: no further sample starts, and a judge call
    * waiting for room on the budget period ends its wait and is never sent.

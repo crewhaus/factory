@@ -46,11 +46,13 @@
  * `--read-only` posture: that mode refuses every mutating request, so no
  * start and no compile job reaches this module at all.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { specRevision } from "@crewhaus/ir/policy";
+import { RECORD_MAX_BYTES, readRegularText, replaceFile } from "@crewhaus/tool-safety/regular-file";
 import { activeDeployment, verifyActiveBuild } from "./active-build";
 import { type BundleFreshness, bundleFreshness } from "./bundle-freshness";
+import { readSpecText } from "./env-read";
 import {
   type ManagerHook,
   type ManagerHookName,
@@ -237,7 +239,7 @@ export function hookLogPath(harnessDir: string): string {
  *  missing record, never an error on the start path. */
 export function readHookRunLog(harnessDir: string): HookRunLog {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(hookLogPath(harnessDir), "utf8"));
+    const parsed: unknown = JSON.parse(readRegularText(hookLogPath(harnessDir), RECORD_MAX_BYTES));
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
     return parsed as HookRunLog;
   } catch {
@@ -256,9 +258,7 @@ export function recordHookRun(
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const next: HookRunLog = { ...readHookRunLog(harnessDir), [name]: record };
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, path);
+    replaceFile(path, `${JSON.stringify(next, null, 2)}\n`);
   } catch {
     // Bookkeeping. A record we cannot write is not a reason to refuse a
     // start whose hook has already succeeded.
@@ -362,10 +362,8 @@ export function bundleStaleness(harnessRoot: string, target: string): BundleFres
   if (specPath === undefined || bundle === undefined) {
     return { state: "unknown", exact: false, label: "no compiled bundle found" };
   }
-  let specYaml: string;
-  try {
-    specYaml = readFileSync(specPath, "utf8");
-  } catch {
+  const specYaml = readSpecText(specPath);
+  if (specYaml === undefined) {
     return { state: "unknown", exact: false, label: "crewhaus.yaml is unreadable" };
   }
   return bundleFreshness({
@@ -399,14 +397,18 @@ export async function compileIfStale(deps: PrepareDeps): Promise<PrepareOutcome>
 export const SAVED_NOT_ACTIVE_NOTE =
   "the saved revision isn't active — activate it to run it (crewhaus deploy activate)";
 
+/** Shown when `manager.autoCompile` can't tell the saved revision, so it compiles nothing. */
+export const SPEC_UNREAD_NOTE =
+  "crewhaus.yaml can't be read whole (a regular file of at most 16 MiB), so nothing was compiled";
+
 /**
  * `manager.autoCompile`'s compile: it rebuilds only the active revision. With an active
- * deployment, a saved spec whose revision is not the active one compiles nothing (the
- * start goes on to the build check with the active build); an active build whose files hold
- * a link compiles nothing, and the build check refuses it, naming the link; the active
- * revision whose build is missing or does not match recompiles, and the build check then
- * decides. With
- * no deployment record it compiles a stale bundle, and the start's admission decides.
+ * deployment, a saved spec whose revision is not the active one, or can't be told because
+ * the file can't be read, compiles nothing (the start goes on to the build check with the
+ * active build); an active build whose files hold a link compiles nothing, and the build
+ * check refuses it, naming the link; the active revision whose build is missing or does not
+ * match recompiles, and the build check then decides. With no deployment record it compiles
+ * a stale bundle, and the start's admission decides.
  */
 export async function compileActiveRevision(deps: PrepareDeps): Promise<PrepareOutcome> {
   const decision = activeRevisionDecision(deps);
@@ -415,6 +417,8 @@ export async function compileActiveRevision(deps: PrepareDeps): Promise<PrepareO
       return compileIfStale(deps);
     case "saved-not-active":
       return { ok: true, replan: false, notes: [SAVED_NOT_ACTIVE_NOTE], activeOnly: true };
+    case "spec-unread":
+      return { ok: true, replan: false, notes: [SPEC_UNREAD_NOTE], activeOnly: true };
     case "active-build":
       return { ok: true, replan: false, notes: ["bundle: the active build"], activeOnly: true };
     case "link":
@@ -435,6 +439,7 @@ export async function compileActiveRevision(deps: PrepareDeps): Promise<PrepareO
 type ActiveRevisionDecision =
   | { readonly kind: "no-active" }
   | { readonly kind: "saved-not-active" }
+  | { readonly kind: "spec-unread" }
   | { readonly kind: "active-build" }
   | { readonly kind: "link" }
   | { readonly kind: "rebuild"; readonly was: string };
@@ -444,13 +449,10 @@ function activeRevisionDecision(deps: PrepareDeps): ActiveRevisionDecision {
   if (active === undefined) return { kind: "no-active" };
   const specPath = findSpecPath(deps.harnessDir);
   if (specPath !== undefined && active.specHash !== undefined) {
-    let saved: string | undefined;
-    try {
-      saved = specRevision(readFileSync(specPath, "utf8"));
-    } catch {
-      saved = undefined;
-    }
-    if (saved !== undefined && saved !== active.specHash) return { kind: "saved-not-active" };
+    const text = readSpecText(specPath);
+    // A revision that can't be told is not the active one: only a match goes on to a rebuild.
+    if (text === undefined) return { kind: "spec-unread" };
+    if (specRevision(text) !== active.specHash) return { kind: "saved-not-active" };
   }
   const check = verifyActiveBuild(deps.harnessDir, deps.target);
   if (check.ok) return { kind: "active-build" };

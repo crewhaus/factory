@@ -20,6 +20,7 @@ import {
   LOG_TAIL_LINES,
   type LeaseProbe,
   PUMP_LEASE_TTL_MS,
+  RUN_INDEX_MAX_BYTES,
   commandArgvOf,
   commandLineRuns,
   completeUtf8Length,
@@ -916,6 +917,23 @@ describe("the run index", () => {
     for (const entry of index) {
       expect(lineAt(f.eventsFile, entry.off)).toMatchObject({ runId: entry.run, turn: 1 });
     }
+  });
+
+  test("an index larger than is read of it counts as none, and its runs are written again", () => {
+    const f = harnessFiles();
+    const files = { logFile: f.logFile, eventsFile: f.eventsFile, cursorFile: f.cursorFile };
+    const pumpTurn = (turn: number) => {
+      appendFileSync(f.logFile, `${ev(ONE, turn)}\n`);
+      const pump = createLogPump(files);
+      pump.pumpOnce();
+      pump.close();
+      return indexLines(f.index).length;
+    };
+    expect(pumpTurn(1)).toBe(1);
+    appendFileSync(f.index, "\n".repeat(RUN_INDEX_MAX_BYTES - statSize(f.index)));
+    expect(pumpTurn(2)).toBe(1);
+    appendFileSync(f.index, "\n");
+    expect(pumpTurn(3)).toBe(2);
   });
 
   test("a link planted at the index is never written through; the run is read by scan", () => {

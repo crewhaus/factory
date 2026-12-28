@@ -16,9 +16,18 @@
  *     reported honestly rather than faked.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { _setRegularFileHooksForTest } from "@crewhaus/tool-safety/regular-file";
 import { Glob } from "bun";
 import { runCorpusEval } from "./__test__/eval-corpus";
 import { evalArgv } from "./eval-inputs";
@@ -919,6 +928,8 @@ describe("F-7 — the annotation → distill join", () => {
     writeJson(dir, [".crewhaus", "evals", "run_000000000000aa01", "s1", "meta.json"], {
       latencyMs: 5,
     });
+    // It writes no feedback record, so where the feedback folder leads is no matter.
+    symlinkSync(tmpdir(), `${dir}/.crewhaus/feedback`);
     const id = await register(t, dir);
     const res = await t.api(`/api/h/${id}/evals/run_000000000000aa01/s1/annotate`, {
       method: "POST",
@@ -941,6 +952,37 @@ describe("F-7 — the annotation → distill join", () => {
     expect(rows[0]?.verdict).toBe("fail");
     // The console says so out loud rather than showing an empty pipeline.
     expect(String(listed.body["note"])).toContain("cannot reach distill");
+  });
+
+  test("the list reads the env files once, however many annotations it shows", async () => {
+    const t = boot();
+    const dir = labHarness(t);
+    writeFileSync(join(dir, ".env"), "PLACE=here\n");
+    const id = await register(t, dir);
+    const log = join(dir, ".crewhaus", "evals", "run_000000000000aa01", "s1", "annotations.jsonl");
+    const opensWith = async (n: number): Promise<number> => {
+      const row = (i: number) => ({
+        verdict: "fail",
+        sessionId: `sess_${`${i}`.padStart(16, "0")}`,
+      });
+      writeFileSync(
+        log,
+        Array.from({ length: n }, (_, i) => `${JSON.stringify(row(i))}\n`).join(""),
+      );
+      let opens = 0;
+      _setRegularFileHooksForTest({
+        beforeOpen: (path) => {
+          if (path.endsWith(`${sep}.env`)) opens += 1;
+        },
+      });
+      const { body } = await t.api(`/api/h/${id}/evals/annotations`);
+      _setRegularFileHooksForTest({});
+      expect((body["annotations"] as unknown[]).length).toBe(n);
+      return opens;
+    };
+    const forOne = await opensWith(1);
+    expect(forOne).toBeGreaterThan(0);
+    expect(await opensWith(20)).toBe(forOne);
   });
 
   test("writes a real FeedbackRecord when the sample recorded a session id", async () => {
@@ -991,6 +1033,68 @@ describe("empty states", () => {
     // applicable", never an empty panel it cannot interpret.
     const voice = await t.api(`/api/h/${id}/evals/voice`);
     expect(voice.body["applicable"]).toBe(false);
+  });
+});
+
+describe("the judge calibration a harness holds", () => {
+  const AT = "2026-08-01T00:00:00.000Z";
+  const EXTRA = ["Qq1Rr2", "Ss3Tt4", "Uu5Vv6"].join("");
+
+  async function read(name: string, file: unknown) {
+    const t = boot();
+    const dir = makeFixtureHarness(join(t.harnessesRoot, name), { specName: name });
+    writeJson(dir, [".crewhaus", "judge-calibration.json"], file);
+    const { status, body } = await t.api(`/api/h/${await register(t, dir)}/evals/judge`);
+    expect(status).toBe(200);
+    return body;
+  }
+
+  test("is served as each spec's cut, judge model, time and pair count, and nothing else of the file", async () => {
+    const entry = {
+      minScore: 0.72,
+      model: "judge-model",
+      correlation: 0.91,
+      bias: -0.03,
+      pairCount: 24,
+      updatedAt: AT,
+    };
+    const body = await read("calibrated", {
+      version: 1,
+      calibrations: {
+        calibrated: {
+          ...entry,
+          answer: EXTRA,
+          roc: { points: [EXTRA] },
+          byPair: { "arm::judge-model": { arm: EXTRA, ...entry } },
+        },
+        other: { minScore: 0.5, updatedAt: `Jan 1 2001 (${EXTRA})`, model: "m".repeat(201) },
+        uncut: { model: EXTRA, pairCount: 3 },
+        ["s".repeat(201)]: entry,
+      },
+    });
+    expect(Object.keys(body).sort()).toEqual(["appliesTo", "note", "present", "specs", "verb"]);
+    expect(body["appliesTo"]).toBe("calibrated");
+    expect(body["specs"]).toEqual([
+      { spec: "calibrated", cut: 0.72, judgeModel: "judge-model", calibratedAt: AT, pairs: 24 },
+      { spec: "other", cut: 0.5, judgeModel: null, calibratedAt: null, pairs: null },
+    ]);
+    expect(JSON.stringify(body)).not.toContain(EXTRA);
+  });
+
+  test("is read from a file keyed by spec at its top level too", async () => {
+    const body = await read("flat", {
+      version: 1,
+      flat: { cut: 0.6, judgeModel: "judge-model", calibratedAt: AT, pairs: 8, roc: { a: EXTRA } },
+    });
+    expect(body["specs"]).toEqual([
+      { spec: "flat", cut: 0.6, judgeModel: "judge-model", calibratedAt: AT, pairs: 8 },
+    ]);
+    expect(JSON.stringify(body)).not.toContain(EXTRA);
+  });
+
+  test("is absent when the file holds no cut", async () => {
+    const body = await read("no-cut", { version: 1, calibrations: {} });
+    expect([body["present"], body["specs"]]).toEqual([false, []]);
   });
 });
 

@@ -4,6 +4,6 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../watchme-store" }],
+  "references": [{ "path": "../tool-safety" }, { "path": "../watchme-store" }],
   "include": ["src/**/*"]
 }

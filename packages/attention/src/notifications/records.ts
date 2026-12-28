@@ -8,10 +8,12 @@
  * - **What was sent**, one segmented ledger per person under `notifications/delivered/<id>`
  *   (`home` for Home's webhook), so one person's notices never crowd out another's: one
  *   line per send attempt with ids, codes and times only (never a title, a label, an input,
- *   a question or an address), and the claims, shared by all, that keep a notice from going
- *   out twice: `try/<notice>-<n>` before attempt `n`, `sent/<notice>` after a send that
- *   worked, `state/<key>` for a condition while it holds, so it is not told again until it
- *   clears, and `quota/…` for each test notice a person sends in a day.
+ *   a question or an address), and the claims, shared by all, that count its attempts and
+ *   end them once one worked: `try/<notice>-<n>` before attempt `n`, `sent/<notice>` after a
+ *   send that worked. Beside them, what Home remembers between ticks: `state/<key>` for a
+ *   condition while it holds, `level/…` for how its count moved and `held/…` for a daily
+ *   summary quiet hours hold (`episodes.ts`), and `quota/…` for each test notice a person
+ *   sends in a day.
  * - **An email address is used only once confirmed**: Home mails a code to a new address
  *   (as that person's test notice, so the test limits hold), keeps only the code's hash,
  *   and uses the address only after its person enters the code.
@@ -89,6 +91,15 @@ export function closedSlug(name: string): string {
   return slug === "" ? "harness" : slug;
 }
 
+/**
+ * The one name a notice carries for a harness: its registry slug made lower-kebab, else its
+ * id as it is. The registry keeps a row's slug as it finds it, so anything but text with a
+ * letter or a digit in it is no slug. Pure.
+ */
+export function harnessNameOf(id: string, slug: unknown): string {
+  return typeof slug === "string" && /[a-z0-9]/i.test(slug) ? closedSlug(slug) : id;
+}
+
 /** How a person hears about one harness. */
 export const HARNESS_CHOICES = ["all", "digest", "off"] as const;
 export type HarnessChoice = (typeof HARNESS_CHOICES)[number];
@@ -116,6 +127,11 @@ export type HomeNotifications = {
   readonly quietHours: QuietHours;
   readonly mutedGroups: readonly string[];
   readonly webhookUrl: string | null;
+  /**
+   * Why the webhook URL Home's settings file holds is not used, as a sentence that never
+   * quotes it. `webhookUrl` is then null, so nothing is sent there.
+   */
+  readonly webhookProblem?: string;
   readonly smtp?: SmtpSettings | null;
 };
 
@@ -678,6 +694,8 @@ export type DeliveryLine = {
   readonly harness?: string;
   readonly harnesses?: readonly string[];
   readonly ref: string;
+  /** Present on a line about an item about people, `ref`: a list asks again who may see it. */
+  readonly people?: true;
   readonly evidenceRev?: string;
   readonly member: string;
   readonly sink: NoticeSink;
@@ -698,7 +716,7 @@ export function noticeIdOf(
     .slice(0, 32);
 }
 
-/** The claim a condition holds while it is told: its key, hashed to a claim name. */
+/** The claim that keeps a condition's episode while it holds: its key, hashed to a claim name. */
 export function stateClaimOf(key: string): string {
   return `state/${createHash("sha256").update(`v1|state|${key}`, "utf8").digest("hex").slice(0, 32)}`;
 }

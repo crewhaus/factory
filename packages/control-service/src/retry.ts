@@ -1,4 +1,3 @@
-import type { RunSensitivityMarks } from "@crewhaus/control-records";
 /**
  * Retry a run that ended without finishing its work: the one re-run primitive with
  * `runs.create`'s `from` ({@link planRerun}), plus the run's one retry claim.
@@ -6,17 +5,23 @@ import type { RunSensitivityMarks } from "@crewhaus/control-records";
  * A retry needs the run to have ended `interrupted` or `failed`, and its request kept. Its
  * effect claims `retry/<run>` on the run ledger before it starts anything: the first
  * claim starts the new run (its `queued` row carries `attemptOf`), and any later one
- * starts nothing and answers `conflict` naming the attempt already started. A retry
+ * starts nothing and answers `conflict` naming the attempt already started. When Home
+ * skipped its automatic retry, someone who asks for the retry still gets one. A retry
  * queues (`admission: queue`), so a managed daemon that is not running picks it up when
- * it starts.
+ * it starts. Whether whoever asked may start it is asked before the claim is taken, so a
+ * retry refused there leaves the run's one retry to someone who may. The new run carries
+ * the marks the plan answers, whichever head asked.
  */
+import type { ModelRead, RunsState } from "./projector";
 import { outcomeOf } from "./refusal";
 import { claimRetry, newestRunState, planRerun } from "./rerun";
 import {
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type RunCreateValue,
   type RunHome,
   type RunPlan,
   type RunRefusal,
+  START_PERMISSION,
   runAdapterFor,
 } from "./runs";
 
@@ -36,8 +41,8 @@ export type RetryRequest = {
   readonly expect?: string;
   /** A retry Home started on its own (`retry-once`): the new run's trigger kind is `retry`. */
   readonly automatic?: boolean;
-  /** The marks the new run carries from its first row on: the retried run's. */
-  readonly marks?: RunSensitivityMarks;
+  /** The read of the runs model the head already has; without one the ledger is folded. */
+  readonly runs?: ModelRead<RunsState>;
 };
 
 /** What a retry's effect answers: the new run, or the attempt a first retry already started. */
@@ -50,6 +55,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
     harness: req.harness,
     envVars: req.envVars,
     now: req.now,
+    ...(req.runs !== undefined ? { runs: req.runs } : {}),
   });
   if (!planned.ok) return planned;
   const state = newestRunState(planned.rows);
@@ -71,14 +77,25 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
     admission: "queue",
     attemptOf: req.runId,
     ...(req.automatic === true ? { triggerKind: "retry" as const } : {}),
-    ...(req.marks !== undefined ? { marks: req.marks } : {}),
+    ...(planned.marks !== undefined ? { marks: planned.marks } : {}),
     home: req.home,
   });
   if (!create.ok) return create;
   return {
     ok: true,
-    async effect(receipt) {
-      const claimed = claimRetry(req.harnessDir, req.runId, { cmd: receipt.id, by: receipt.actor });
+    async effect(receipt, check) {
+      if (!check(START_PERMISSION)) {
+        return {
+          settle: { state: "rejected", outcome: outcomeOf("forbidden") },
+          value: { problem: API_RUN_NOT_ALLOWED_MESSAGE, warnings: [] },
+        };
+      }
+      const claimed = claimRetry(
+        req.harnessDir,
+        req.runId,
+        { cmd: receipt.id, by: receipt.actor },
+        { asked: req.automatic !== true },
+      );
       if (!claimed.ok) {
         return {
           settle: { state: "rejected", outcome: outcomeOf("conflict") },
@@ -94,7 +111,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
           },
         };
       }
-      return create.effect(receipt);
+      return create.effect(receipt, check);
     },
   };
 }

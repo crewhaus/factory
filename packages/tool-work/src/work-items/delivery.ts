@@ -31,7 +31,7 @@ import {
   canonicalJson,
   isId,
 } from "@crewhaus/control-contract";
-import { type Ledger, harnessLedger, readPage } from "@crewhaus/control-records";
+import { type Ledger, harnessLedger, joinRow, readPage } from "@crewhaus/control-records";
 import { workDirOf } from "./records";
 import type { WorkStateFacts } from "./state";
 
@@ -173,7 +173,8 @@ export type FoldedAttempt = PublishLine;
 
 /** Every attempt of every item, oldest first per item. A line the machine refuses is skipped. */
 export function readAttempts(harnessDir: string): ReadonlyMap<string, readonly FoldedAttempt[]> {
-  const byId = new Map<string, FoldedAttempt>();
+  // One object per attempt, which each of its lines adds to.
+  const byId = new Map<string, Record<string, unknown>>();
   for (const raw of readLedgerLines(publishLedger(harnessDir)).lines) {
     const line = raw as unknown as PublishLine;
     if (
@@ -184,12 +185,16 @@ export function readAttempts(harnessDir: string): ReadonlyMap<string, readonly F
     ) {
       continue;
     }
-    const current = byId.get(line.id);
-    if (!legal("work-publish", current?.state, line.state, ["started"])) continue;
-    byId.set(line.id, { ...current, ...line });
+    const held = byId.get(line.id);
+    const from = held?.["state"] as WorkPublishState | undefined;
+    if (!legal("work-publish", from, line.state, ["started"])) continue;
+    const known = held ?? (Object.create(null) as Record<string, unknown>);
+    joinRow(known, line);
+    if (held === undefined) byId.set(line.id, known);
   }
   const out = new Map<string, FoldedAttempt[]>();
-  for (const attempt of byId.values()) {
+  for (const known of byId.values()) {
+    const attempt = { ...known } as FoldedAttempt;
     const list = out.get(attempt.wi) ?? [];
     list.push(attempt);
     out.set(attempt.wi, list);
@@ -249,8 +254,21 @@ export function heldOutKey(baseSha: string, headSha: string, checkSet: string): 
   return `${baseSha}:${headSha}:${checkSet}`;
 }
 
+/** A workspace while its lines are folded: its results are added to in place. */
+type FoldingWorkspace = Omit<FoldedWorkspace, "results" | "heldOut"> & {
+  readonly results: Map<string, readonly { readonly k: number; readonly exit: number }[]>;
+  readonly heldOut: Map<
+    string,
+    {
+      readonly mergeTree: string;
+      readonly results: readonly { readonly k: number; readonly exit: number }[];
+      readonly at: string;
+    }
+  >;
+};
+
 export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWorkspace> {
-  const out = new Map<string, FoldedWorkspace>();
+  const out = new Map<string, FoldingWorkspace>();
   for (const raw of readLedgerLines(workspacesLedger(harnessDir)).lines) {
     const line = raw as unknown as WorkspaceLine;
     if (!isId("wi", line.id)) continue;
@@ -262,16 +280,14 @@ export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWo
         continue;
       }
       if (!Array.isArray(line.results) || typeof line.checkSet !== "string") continue;
-      const heldOut = new Map(current.heldOut);
-      heldOut.set(heldOutKey(line.baseSha, line.headSha, line.checkSet), {
+      current.heldOut.set(heldOutKey(line.baseSha, line.headSha, line.checkSet), {
         mergeTree: line.mergeTree,
         results: line.results,
         at: line.at,
       });
-      out.set(line.id, { ...current, heldOut });
       continue;
     }
-    const results = new Map(current?.results ?? []);
+    const results: FoldingWorkspace["results"] = current?.results ?? new Map();
     if (line.event === "checked" && line.headSha !== undefined && Array.isArray(line.results)) {
       results.set(line.headSha, line.results);
     }

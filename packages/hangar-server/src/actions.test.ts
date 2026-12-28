@@ -55,6 +55,7 @@ describe("pinBaseline", () => {
     const link = join(dir, ".crewhaus", "evals", "baselines.json");
     symlinkSync(join(dir, "shared", "baselines.json"), link);
     const result = pinBaseline({
+      person: true,
       harnessDir: dir,
       runId: RUN_ID,
       nowIso: "2026-09-26T00:00:00Z",
@@ -69,6 +70,7 @@ describe("pinBaseline", () => {
   test("a plain harness still pins", () => {
     const dir = harness();
     const result = pinBaseline({
+      person: true,
       harnessDir: dir,
       runId: RUN_ID,
       nowIso: "2026-09-26T00:00:00Z",
@@ -141,6 +143,7 @@ describe("pinBaseline over a changed protected criterion", () => {
     readFileSync(join(dir, ".crewhaus", "evals", "baselines.json"), "utf8");
   const pin = (dir: string, authorize: PinBaselineAuthorizer, confirmName?: string) =>
     pinBaseline({
+      person: true,
       harnessDir: dir,
       runId: NEW,
       nowIso: "2026-11-02T00:00:00Z",
@@ -205,6 +208,7 @@ describe("pinBaseline over a changed protected criterion", () => {
     let asked = 0;
     for (const confirmName of [undefined, "guarded"]) {
       const result = pinBaseline({
+        person: true,
         harnessDir: dir,
         runId: OLD,
         nowIso: "2026-11-02T00:00:00Z",

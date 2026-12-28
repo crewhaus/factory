@@ -23,8 +23,9 @@
  * removes the whole `routing/` state. Like the arms file it is local,
  * single-writer and tenant-fenced; Hangar never writes it.
  */
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { Scoreboard } from "./scoreboard.js";
 import { writeStoreFile } from "./store-io.js";
 
@@ -60,10 +61,10 @@ export function readRouteFreeze(
   if (!existsSync(path)) return undefined;
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    raw = JSON.parse(readRegularText(path, RECORD_MAX_BYTES));
   } catch (err) {
     onMalformed?.(
-      `${path} is not valid JSON (${err instanceof Error ? err.message : String(err)})`,
+      `${path} ${err instanceof SyntaxError ? "is not valid JSON" : "can't be read"} (${err instanceof Error ? err.message : String(err)})`,
     );
     return undefined;
   }

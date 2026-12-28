@@ -19,8 +19,9 @@
  * over fake process ops.
  */
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { JobRecord } from "@crewhaus/harness-supervisor";
+import { type JobRecord, readRunLedger } from "@crewhaus/harness-supervisor";
 import { makeFixtureHarness } from "./fixture";
 import {
   declaredExpose,
@@ -192,6 +193,26 @@ describe("runtime — the mcp-server projection", () => {
     }
   });
 
+  test("a start whose run can't be noted goes ahead, and says which file by its place in the harness", async () => {
+    const seen: JobRecord[] = [];
+    const t = bootTestServer({ now: () => NOW, runJob: parkingRunner(seen) });
+    try {
+      const dir = cliHarness(t, "mcp-unnoted");
+      const id = await register(t, dir);
+      mkdirSync(join(dir, ".crewhaus", "run", "runs.jsonl"), { recursive: true });
+      const { status, body } = await t.api(`/api/h/${id}/mcp-servers/start`, {
+        method: "POST",
+        body: JSON.stringify({ transport: "stdio" }),
+      });
+      expect(status).toBe(200);
+      expect(body["started"]).toBe(true);
+      expect(body["ledgerError"]).toContain("runs.jsonl");
+      expect(body["ledgerError"]).not.toContain(dir);
+    } finally {
+      await t.stop();
+    }
+  });
+
   test("start goes through the queue in the HARNESS dir, opens a ledger row, and hands back a watchable runId", async () => {
     const seen: JobRecord[] = [];
     const t = bootTestServer({ now: () => NOW, runJob: parkingRunner(seen) });
@@ -235,6 +256,46 @@ describe("runtime — the mcp-server projection", () => {
       await t.stop();
     }
   });
+
+  test("a projection's row, and a dev loop's, says when it ended", async () => {
+    let clock = NOW;
+    let end: () => void = () => {};
+    const t = bootTestServer({
+      now: () => clock,
+      runJob: () =>
+        new Promise((resolve) => {
+          end = () => resolve({ exitCode: 0 });
+        }),
+    });
+    try {
+      const dir = cliHarness(t, "ends");
+      const id = await register(t, dir);
+      const rowOf = (runId: unknown) => readRunLedger(dir).find((row) => row.runId === runId);
+      for (const route of ["mcp-servers", "dev"]) {
+        const { body } = await t.api(`/api/h/${id}/${route}/start`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        expect([route, body["started"]]).toEqual([route, true]);
+        const runId = body["runId"];
+        expect([route, rowOf(runId)?.endedAt]).toEqual([route, undefined]);
+        clock += 60_000;
+        end();
+        while (rowOf(runId)?.endedAt === undefined) await Bun.sleep(5);
+        expect([route, rowOf(runId)?.endedAt]).toEqual([route, new Date(clock).toISOString()]);
+      }
+      // One whose harness is gone when it ends leaves nothing where that was.
+      const { body } = await t.api(`/api/h/${id}/dev/start`, { method: "POST", body: "{}" });
+      expect(body["started"]).toBe(true);
+      rmSync(dir, { recursive: true });
+      end();
+      const running = async () => (await t.api("/api/jobs")).body["running"] as unknown[];
+      while ((await running()).length > 0) await Bun.sleep(5);
+      expect(existsSync(dir)).toBe(false);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // it waits for each row's end to be written
 
   test("the projection is a singleton, and an http start probes the port it was given", async () => {
     const seen: JobRecord[] = [];

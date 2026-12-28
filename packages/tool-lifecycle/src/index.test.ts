@@ -49,6 +49,18 @@ const TOOLS = [harnessRetire, storeMigrate, retentionEnforce, knowledgeSync];
 const DAY_MS = 86_400_000;
 
 const originalCwd = process.cwd();
+
+/** Whether the disk under the temp directory opens one entry under another letter case. */
+const FOLDS_CASE = ((): boolean => {
+  const dir = mkdtempSync(path.join(tmpdir(), "crewhaus-case-"));
+  try {
+    writeFileSync(path.join(dir, "a"), "");
+    return existsSync(path.join(dir, "A"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 let tmp: string;
 const outside: string[] = [];
 
@@ -222,6 +234,20 @@ test("HarnessRetire dry run previews the plan and touches nothing", async () => 
   // Nothing on disk moved, and the archive was not even created.
   expect(existsSync(path.join(tmp, "archive"))).toBe(false);
   expect(existsSync(path.join(tmp, ".crewhaus"))).toBe(true);
+});
+
+test("HarnessRetire says why a state directory cannot be looked up", async () => {
+  harness();
+  mkdirSync(path.join(tmp, "fleet", "lost"), { recursive: true });
+  symlinkSync(".crewhaus", path.join(tmp, "fleet", "lost", ".crewhaus"));
+  const out = String(
+    await harnessRetire.execute(
+      { spec: "demo", dir: "fleet/lost", archiveDir: "archive", registryDir: "registry" } as never,
+      { bridge: { protectedRoots: [".crewhaus/settings.json"] } } as never,
+    ),
+  );
+  expect(out).toContain("retiring fleet/lost: its links loop");
+  expect(out).not.toContain("own record");
 });
 
 test("HarnessRetire refuses the harness it runs in, as a preview and for real, and retires another", async () => {
@@ -835,6 +861,66 @@ test("StoreMigrate refuses a destination that overlaps the live store", async ()
   console.log(`MIGRATE_OVERLAP ${String(r["reason"]).slice(0, 140)}`);
   expect(r["status"]).toBe("refused");
   expect(String(r["reason"])).toContain("overlaps the live store");
+});
+
+test.skipIf(!FOLDS_CASE)(
+  "a store's own receipt is known in another letter case (skipped where the disk tells case apart)",
+  async () => {
+    store();
+    mkdirSync(path.join(tmp, "agent"));
+    renameSync(path.join(tmp, ".crewhaus"), path.join(tmp, "agent", ".crewhaus"));
+    const again = { to: "moved", dryRun: false, overwrite: true };
+    const first = await callJson(storeMigrate, { ...again, dir: "agent" });
+    expect(first["status"]).toBe("applied");
+    const receipt = path.join(tmp, "moved/store-migration.json");
+    const written = JSON.parse(readFileSync(receipt, "utf8")) as Json;
+    // As a run started from the other spelling records it.
+    const source = String(written["sourceRoot"]);
+    writeFileSync(
+      receipt,
+      JSON.stringify({
+        ...written,
+        sourceRoot: path.join(path.dirname(source), path.basename(source).toUpperCase()),
+      }),
+    );
+    const second = await callJson(storeMigrate, { ...again, dir: "AGENT" });
+    expect(String(second["reason"] ?? "")).not.toContain("DIFFERENT store");
+    expect(second["status"]).toBe("applied");
+  },
+);
+
+test.skipIf(!FOLDS_CASE)(
+  "the live store is known in another letter case (skipped where the disk tells case apart)",
+  async () => {
+    store();
+    const before = tree(path.join(tmp, ".crewhaus"));
+    for (const to of [".CREWHAUS", ".CrewHaus/SESSIONS/copy"]) {
+      const r = await callJson(storeMigrate, { to, dryRun: false, overwrite: true });
+      expect({ to, status: r["status"] }).toEqual({ to, status: "refused" });
+      expect(String(r["reason"])).toContain("overlaps the live store");
+    }
+    const real = { dryRun: false, acceptUnverified: true };
+    const retired = await callJson(harnessRetire, {
+      spec: "demo",
+      archiveDir: ".CREWHAUS/archive",
+      ...real,
+    });
+    expect(retired["status"]).toBe("refused");
+    expect(String(retired["reason"])).toContain("overlap");
+    expect(tree(path.join(tmp, ".crewhaus"))).toEqual(before);
+  },
+);
+
+test("a path that cannot be looked up is unreadable, not a link that leads out", async () => {
+  store();
+  mkdirSync(path.join(tmp, "moved/sessions"), { recursive: true });
+  const name = `${sessionId(1)}.json`;
+  symlinkSync(name, path.join(tmp, "moved/sessions", name));
+  const r = await callJson(storeMigrate, { to: "moved", dryRun: false, overwrite: true });
+  expect(r["status"]).toBe("refused");
+  expect(r["code"]).toBe("unreadable");
+  expect(String(r["reason"])).toContain("cannot be looked up");
+  expect(String(r["reason"])).not.toContain("leads out");
 });
 
 test("StoreMigrate refuses a version change instead of copying records unchanged", async () => {

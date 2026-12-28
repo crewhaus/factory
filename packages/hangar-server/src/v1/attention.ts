@@ -31,6 +31,7 @@ import {
   attentionProjection,
   authoritySnapshotRecord,
   authoritySnapshotRel,
+  folderReadable,
   gatherAuthority,
   harnessAttention,
   metricsOf,
@@ -50,11 +51,12 @@ import {
   parseRef,
 } from "@crewhaus/control-contract";
 import { attentionActionsLedger, writeIndexRecord } from "@crewhaus/control-records";
-import { type Projection, mergeItemOf, readModel } from "@crewhaus/control-service";
+import { type Projection, mergeItemOf, mergeRecordsOf, readModel } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
 import { conflictTextOf } from "../knowledge-conflicts";
+import { sessionsShownOf } from "../people-marks";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
@@ -81,16 +83,17 @@ const iso = (ms: number): string => new Date(ms).toISOString();
  * `attention-authority` sweep keeps for it in Home's index. No read gathers it.
  */
 function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
+  const records = mergeRecordsOf(dir);
   return {
     envVars: (d) => HOME_FACTS.envVars(d),
-    envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
+    envNameFile: (d, name) => HOME_FACTS.envNameFile(d, name),
     authoritySnapshot: (d) => (d === dir ? readAuthoritySnapshot(hangarRoot, hrn) : undefined),
     // What it knows that disagrees, which the `knowledge-conflicts` sweep keeps the same way.
     knowledgeConflicts: (d) => (d === dir ? readConflictSnapshot(hangarRoot, hrn) : undefined),
     // A merge decision's pull request and repository, from the harness's own records.
     mergeItem: (d, ref) => {
       if (d !== dir) return undefined;
-      const item = mergeItemOf(d, ref);
+      const item = mergeItemOf(d, ref, records);
       return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
     },
   };
@@ -104,8 +107,11 @@ export function harnessAttentionOf(
   now: number,
   content: boolean,
   viewer?: string,
+  sessionShown?: (session: string | undefined) => boolean,
 ): HarnessAttention {
   const read = readModel(hangarRoot, entry.id, dir, ATTENTION_PROJECTION, now);
+  const shut = !folderReadable(dir);
+  const stale = read.stale || shut;
   const advisor = readAdvisorSnapshot(hangarRoot, entry.id);
   return harnessAttention(
     read.state,
@@ -114,8 +120,10 @@ export function harnessAttentionOf(
       dir,
       now,
       content,
-      freshness: { asOf: iso(now), mode: read.freshness, ...(read.stale ? { stale: true } : {}) },
+      freshness: { asOf: iso(now), mode: read.freshness, ...(stale ? { stale: true } : {}) },
+      runsBehind: shut || read.behind?.includes("runs") === true,
       ...(viewer !== undefined ? { viewer } : {}),
+      ...(sessionShown !== undefined ? { sessionShown } : {}),
     },
     { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },
   );
@@ -188,6 +196,8 @@ async function perHarnessOf(
   now: number,
 ): Promise<HarnessAttention[]> {
   const actor = actorOf(ctx);
+  // What a review entry quotes goes with the conversation it is from.
+  const shown = sessionsShownOf(ctx.deps, ctx.access);
   return Promise.all(
     scope.harnesses.map(async ({ entry, dir }) => {
       // What a person hid from their own list is hidden from theirs alone: the harness's
@@ -202,6 +212,7 @@ async function perHarnessOf(
         now,
         ctx.access.canReadContent(entry.id),
         viewer,
+        (session) => shown({ id: entry.id, dir }, session),
       );
     }),
   );

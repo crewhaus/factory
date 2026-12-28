@@ -109,6 +109,12 @@ function num(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
+/** An item while its lines are folded: its runs and its history are added to in place. */
+type FoldingItem = Omit<FoldedWorkItem, "runs" | "history"> & {
+  readonly runs: string[];
+  readonly history: WorkLogLine[];
+};
+
 /** Which events may start an item, and which need one. */
 const OPENING = "opened";
 
@@ -118,7 +124,9 @@ export function foldWorkLines(lines: readonly Readonly<Record<string, unknown>>[
   readonly corrections: WorkCorrection[];
   readonly anomalies: number;
 } {
-  const items = new Map<string, FoldedWorkItem>();
+  const items = new Map<string, FoldingItem>();
+  /** The runs each item has, to add each once. */
+  const linked = new Map<string, Set<string>>();
   const corrections: WorkCorrection[] = [];
   const facts = new Set<string>();
   let anomalies = 0;
@@ -173,12 +181,8 @@ export function foldWorkLines(lines: readonly Readonly<Record<string, unknown>>[
       });
       continue;
     }
-    const next: Record<string, unknown> = {
-      ...current,
-      state: to,
-      updatedAt: at,
-      history: [...current.history, line],
-    };
+    current.history.push(line);
+    const next: Record<string, unknown> = { ...current, state: to, updatedAt: at };
     const rev = num(raw["rev"]);
     if (rev !== undefined && rev > current.rev) next["rev"] = rev;
     for (const key of ["kind", "basis", "parent"] as const) {
@@ -188,7 +192,11 @@ export function foldWorkLines(lines: readonly Readonly<Record<string, unknown>>[
     switch (line.event) {
       case "linked": {
         const run = str(raw["run"]);
-        if (run !== undefined && !current.runs.includes(run)) next["runs"] = [...current.runs, run];
+        if (run === undefined) break;
+        const runs = linked.get(id) ?? new Set<string>();
+        linked.set(id, runs);
+        if (!runs.has(run)) current.runs.push(run);
+        runs.add(run);
         break;
       }
       case "ranked": {
@@ -218,7 +226,7 @@ export function foldWorkLines(lines: readonly Readonly<Record<string, unknown>>[
       default:
         break;
     }
-    items.set(id, next as FoldedWorkItem);
+    items.set(id, next as FoldingItem);
   }
   return { items, corrections, anomalies };
 }

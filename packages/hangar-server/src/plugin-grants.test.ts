@@ -476,6 +476,69 @@ describe("the harnesses whose crewhaus.yaml still loads a plugin", () => {
     ]);
   });
 
+  test.skipIf(process.platform === "win32")(
+    "a named pipe put at a spec's name while it is being read: the answer comes, and cannot tell",
+    async () => {
+      // The child puts a pipe at the spec's name as the read begins. It is killed at a
+      // deadline, so the answer has to come without waiting.
+      const r = toolsPlugin(["Bash"]);
+      const a = harnessDir(HRN_A, specWith("[probe-tools]"));
+      const probe = join(root, "probe.test.ts");
+      writeFileSync(
+        probe,
+        `import { expect, mock, test } from "bun:test";
+         import * as ns from "node:fs";
+         const real = { ...ns };
+         let swapped = 0;
+         const swap = (path) => {
+           if (!String(path).endsWith("/crewhaus.yaml") || swapped > 0) return;
+           swapped += 1;
+           real.rmSync(path);
+           if (Bun.spawnSync(["mkfifo", path]).exitCode !== 0) throw new Error("mkfifo failed");
+         };
+         const hooked = {
+           ...real,
+           statSync: (path, ...rest) => {
+             const stats = real.statSync(path, ...rest);
+             swap(path);
+             return stats;
+           },
+           openSync: (path, ...rest) => {
+             swap(path);
+             return real.openSync(path, ...rest);
+           },
+         };
+         mock.module("node:fs", () => ({ ...hooked, default: hooked }));
+         const { stillLoadedBy } = await import(${JSON.stringify(join(import.meta.dir, "plugin-grants.ts"))});
+         test("probe", () => {
+           const still = stillLoadedBy(
+             ${JSON.stringify(r)},
+             ${JSON.stringify(SERVED_NOTHING)},
+             [${JSON.stringify(a)}],
+             ${JSON.stringify(hangarRoot)},
+           );
+           expect([swapped, still]).toEqual([1, [{ id: ${JSON.stringify(HRN_A)}, tools: null }]]);
+         });
+        `,
+      );
+      const child = Bun.spawn([process.execPath, "test", "./probe.test.ts"], {
+        cwd: root,
+        env: { ...process.env },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 20_000,
+        killSignal: "SIGKILL",
+      });
+      const err = await new Response(child.stderr).text();
+      await child.exited;
+      expect({ signal: child.signalCode, exit: child.exitCode, err }).toMatchObject({
+        signal: null,
+        exit: 0,
+      });
+    },
+    30_000, // a child process, bounded by its own deadline
+  );
+
   test("a spec file that is there but cannot be read names its harness with no tool list", () => {
     const r = toolsPlugin(["Bash"]);
     const dirSpec = harnessDir(HRN_B);

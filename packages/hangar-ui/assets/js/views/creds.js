@@ -152,6 +152,10 @@ function envCards(body, ctx, reload) {
       ? m3Empty(body, "No credential requirement is declared by this spec")
       : keyTable(keys, ctx, reload),
   );
+  // With no keys the empty state above already carries the note.
+  if (keys.length > 0 && typeof body.note === "string") {
+    nodes.push(el("p", { text: body.note }));
+  }
   nodes.push(
     el("p", { class: "muted", text: `writes go to ${String(body.editTarget ?? ".env")} (0600)` }),
   );

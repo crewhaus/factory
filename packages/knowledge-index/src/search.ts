@@ -63,8 +63,10 @@ export type SearchOptions = {
   /**
    * Whether the reader may get this doc at all, asked before anything is ranked, counted or
    * cut: what a reader's own permissions say beyond reading the harness and its content.
+   * `"names"`: they may get it as a reader without content does. It is found, scored and shown
+   * by its name alone, whatever they may read of the rest.
    */
-  readonly allowDoc?: (harness: SearchHarness, doc: SearchDoc) => boolean;
+  readonly allowDoc?: (harness: SearchHarness, doc: SearchDoc) => boolean | "names";
   /**
    * Rank a doc by this, given the title the reader would see, and not by the words it says;
    * 0 leaves it out. `q` is then the caller's own to read: no filter in it is applied here.
@@ -289,14 +291,32 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
             i: Number(hit.id),
             score: hit.score,
           }));
-    for (const { i, score } of scored) {
+    /** Each doc's score by its name alone, worked out when one is asked for. */
+    let byName: ReadonlyMap<number, number> | undefined;
+    const nameScore = (i: number): number | undefined => {
+      if (query.words === "") return 0;
+      byName ??= new Map(
+        searchIndex(source.postings.names, query.words, { limit: -1 }).hits.map((hit) => [
+          Number(hit.id),
+          hit.score,
+        ]),
+      );
+      return byName.get(i);
+    };
+    for (const { i, score: whole } of scored) {
       const doc = source.docs[i];
       if (doc === undefined || !visible(doc, scope, content)) continue;
       if (wanted !== undefined && !wanted.has(doc.kind)) continue;
-      if (opts.allowDoc?.(source.harness, doc) === false) continue;
-      if (!passes(doc, query, now)) continue;
-      const ranked = rankBy === undefined ? score : rankBy(asNow(doc, now), titleFor(doc, content));
-      if (rankBy === undefined || ranked > 0) matches.push({ source, doc, score: ranked, content });
+      const allowed = opts.allowDoc?.(source.harness, doc) ?? true;
+      if (allowed === false || !passes(doc, query, now)) continue;
+      const reads = content && allowed !== "names";
+      if (content && !reads && !inAudience(doc, "names")) continue;
+      const score = reads === content ? whole : nameScore(i);
+      if (score === undefined) continue;
+      const ranked = rankBy === undefined ? score : rankBy(asNow(doc, now), titleFor(doc, reads));
+      if (rankBy === undefined || ranked > 0) {
+        matches.push({ source, doc, score: ranked, content: reads });
+      }
     }
   }
   matches.sort(

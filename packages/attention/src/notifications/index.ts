@@ -9,6 +9,7 @@ export {
   DEFAULT_QUIET_HOURS,
   DEFAULT_RULES,
   type HarnessSignal,
+  FAILED_RUN_KINDS,
   KIND_LABELS,
   MAX_INAPP_DELIVERIES,
   NOTIFICATION_KINDS,
@@ -18,6 +19,7 @@ export {
   type NotificationRule,
   type NotificationSink,
   OS_NOTIFICATION_TITLE,
+  RUNS_UNREADABLE,
   type QuietHours,
   STATE_KEYED_KINDS,
   WEBHOOK_TIMEOUT_MS,
@@ -83,6 +85,7 @@ export {
   confirmedEmailOf,
   emailCodeHash,
   effectiveMemberRecord,
+  harnessNameOf,
   isLoopbackHost,
   isMemberRecordId,
   isTimeZone,
@@ -99,6 +102,7 @@ export {
   withEmailCheck,
   writeMemberRecord,
 } from "./records";
+export { STOP_WAIT_MS } from "./sender";
 export {
   type DefaultSendersDeps,
   type NotificationSenders,

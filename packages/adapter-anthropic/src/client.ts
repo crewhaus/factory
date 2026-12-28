@@ -7,9 +7,9 @@
  * billing instead of the API workspace.
  */
 
-import { execFileSync } from "node:child_process";
 import Anthropic from "@anthropic-ai/sdk";
 import { ProviderAuthError } from "@crewhaus/errors";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import type { ResolvedAuth } from "./auth.js";
 
 /**
@@ -37,18 +37,19 @@ const FALLBACK_CLAUDE_CLI_VERSION = "2.1.92";
 let warnedAboutCliFallback = false;
 
 /**
- * Indirection over `child_process.execFileSync` so the detection logic can
- * be unit-tested without spawning a real process. Only the success/throw
+ * Indirection over `runToEnd` so the detection logic can be unit-tested
+ * without spawning a real process. Only the success/throw
  * behaviour and the returned string matter to the caller.
  */
 export type ClaudeVersionProbe = (file: string, args: readonly string[]) => string;
 
-const defaultVersionProbe: ClaudeVersionProbe = (file, args) =>
-  execFileSync(file, [...args], {
-    encoding: "utf-8",
-    timeout: 1000,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
+const defaultVersionProbe: ClaudeVersionProbe = (file, args) => {
+  const ran = runToEnd({ cmd: [file, ...args], timeoutMs: 1000, maxOutputBytes: 64 * 1024 });
+  if (ran.exitCode !== 0 || ran.truncated) {
+    throw new Error(ran.spawnError ?? `${file} gave no answer`);
+  }
+  return ran.stdout;
+};
 
 /**
  * Probe the locally installed `claude` CLI for its version string so the
@@ -115,6 +116,9 @@ export const CLAUDE_CODE_HEADERS: {
 export const CLAUDE_CODE_SYSTEM_PREFIX =
   "You are Claude Code, Anthropic's official CLI for Claude.";
 
+/** The Anthropic API's own base URL. */
+const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+
 export function createAnthropicClient(
   auth: ResolvedAuth,
   env: NodeJS.ProcessEnv = process.env,
@@ -128,8 +132,8 @@ export function createAnthropicClient(
       "no Anthropic credentials found: set ANTHROPIC_AUTH_TOKEN (Claude subscription, recommended) or ANTHROPIC_API_KEY (pay-per-token) — see .env.example",
     );
   }
-  const baseURL = env["ANTHROPIC_BASE_URL"];
-  const baseURLOption = baseURL !== undefined && baseURL !== "" ? { baseURL } : {};
+  // Always named, the default included: the SDK reads what is left out from the process.
+  const baseURL = env["ANTHROPIC_BASE_URL"] || ANTHROPIC_BASE_URL;
   if (auth.mode === "oauth") {
     return {
       isOAuth: true,
@@ -141,12 +145,12 @@ export function createAnthropicClient(
           "anthropic-beta": OAUTH_BETAS.join(","),
           ...CLAUDE_CODE_HEADERS,
         },
-        ...baseURLOption,
+        baseURL,
       }),
     };
   }
   return {
     isOAuth: false,
-    client: new Anthropic({ apiKey: auth.token, authToken: null, ...baseURLOption }),
+    client: new Anthropic({ apiKey: auth.token, authToken: null, baseURL }),
   };
 }

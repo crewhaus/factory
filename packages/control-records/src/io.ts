@@ -10,6 +10,7 @@ import {
   type AppendResult,
   type ContainedFd,
   type ContainedRead,
+  type ReadLimit,
   type SafeFsCode,
   type SafeFsFailure,
   appendContained,
@@ -36,15 +37,22 @@ export function _setIoTapForTest(next: IoTap | undefined): void {
 }
 
 /**
- * Open a record for a streaming read: contained to `root`, without waiting, a regular
- * file only. The caller must `closeSync(fd)`.
+ * Open a record to read through its descriptor: contained to `root`, without waiting, a
+ * regular file only. `maxBytes` says how the caller takes it: a number for a record it reads
+ * whole (a larger one is refused as `too-large`), `"in-parts"` for one it reads a bounded part
+ * of at a time. The caller must `closeSync(fd)`.
  *
  * First consumers: this package's segment readers, then harness-supervisor's run records
  * (`runs.jsonl`, `settings.json`).
  */
-export function openRecordFd(root: string, given: string, followLeafSymlink = false): ContainedFd {
+export function openRecordFd(
+  root: string,
+  given: string,
+  maxBytes: ReadLimit,
+  followLeafSymlink = false,
+): ContainedFd {
   tap.open?.(given);
-  return openForReadFd(root, given, { followLeafSymlink });
+  return openForReadFd(root, given, { maxBytes, followLeafSymlink });
 }
 
 /**

@@ -67,6 +67,9 @@ import {
   type RunLedgerEntry,
   appendRunLedger,
   defaultPortProbe,
+  namedFromInside,
+  patchRunLedger,
+  readRunLedger,
   readRunLedgerView,
   readRunfile,
 } from "@crewhaus/harness-supervisor";
@@ -329,11 +332,13 @@ function watchPath(harnessId: string, runId: string): string {
 }
 
 /** Open a run-ledger row for a job-spawned runtime run, so the run history and
- *  the existing run routes can find it after a restart. Best effort: a ledger
- *  that cannot be written must not fail the start the operator asked for — it
- *  is reported instead. */
+ *  the existing run routes can find it after a restart, and write its end when
+ *  the job ends. A job that Home itself did not see end leaves its row open.
+ *  Best effort: a ledger that cannot be written must not fail the start the
+ *  operator asked for — it is reported instead. */
 function openLedgerRow(
   ctx: M3Context,
+  jobId: string,
   runId: string,
   kind: RunKind,
   argv: readonly string[],
@@ -348,11 +353,22 @@ function openLedgerRow(
       startedAt: new Date(ctx.now()).toISOString(),
       logFile: `logs/${runId}.log`,
     });
+    void ctx.jobs
+      .ended(jobId)
+      .then(() => {
+        // A harness that is gone by then gets no new record.
+        if (!readRunLedger(dir).some((row) => row.runId === runId)) return;
+        patchRunLedger(dir, { runId, endedAt: new Date(ctx.now()).toISOString() });
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.warn(`hangar-server: could not write the end of ${runId}: ${message}`);
+      });
     return null;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     ctx.warn(`hangar-server: could not open a run-ledger row for ${runId}: ${message}`);
-    return message;
+    return namedFromInside(dir, message);
   }
 }
 
@@ -582,7 +598,8 @@ export const mcpServerStart: M3Handler = (ctx) => {
   const argv = mcpArgv(specFile, transport, port ?? MCP_DEFAULT_PORT);
   const job = ctx.submitJob(MCP_JOB_KIND, argv);
   const runId = runIdForJob(job.jobId);
-  const ledgerError = runId === null ? null : openLedgerRow(ctx, runId, "mcp-server", argv);
+  const ledgerError =
+    runId === null ? null : openLedgerRow(ctx, job.jobId, runId, "mcp-server", argv);
   return {
     ok: true,
     started: true,
@@ -788,7 +805,7 @@ export const devStart: M3Handler = (ctx) => {
   const argv = devArgv(specFile, checkOnly);
   const job = ctx.submitJob(DEV_JOB_KIND, argv);
   const runId = runIdForJob(job.jobId);
-  const ledgerError = runId === null ? null : openLedgerRow(ctx, runId, "job", argv);
+  const ledgerError = runId === null ? null : openLedgerRow(ctx, job.jobId, runId, "job", argv);
   return {
     ok: true,
     started: true,

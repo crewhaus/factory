@@ -15,11 +15,13 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@crewhaus/errors": "workspace:*",
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/migration-engine": "workspace:*",
     "@crewhaus/migration-runner": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/spec-registry": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*",
     "yaml": "^2.6.0"
   },
   "devDependencies": {

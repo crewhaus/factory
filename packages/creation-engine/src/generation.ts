@@ -25,7 +25,6 @@ import {
   accessSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
   realpathSync,
   unlinkSync,
@@ -37,6 +36,11 @@ import type { HangarHarnessEntry, UpsertFields } from "@crewhaus/harness-registr
 import { parseSpec } from "@crewhaus/spec";
 import { commitSpec, createSpecFile, specRev } from "@crewhaus/spec-patch/commit";
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import {
+  RECORD_MAX_BYTES,
+  readRegularFile,
+  readRegularText,
+} from "@crewhaus/tool-safety/regular-file";
 import { stringify as toYaml } from "yaml";
 import { type ApprovalRef, approvalEdits, approvalRefOf, approvalText } from "./approval";
 import { isBelow, isUnder } from "./contained";
@@ -333,7 +337,9 @@ function grantedSpec(root: string, crs: string, path: string, asked: string): st
   );
   if (sent.state !== "present" || sent.text !== asked) return undefined;
   if (!ownsBytes(row, fileDigest(path))) return undefined;
-  const text = readFileSync(path, "utf8");
+  const spec = readRegularFile(path, RECORD_MAX_BYTES, { followLinks: false });
+  if (spec.kind !== "read") return undefined;
+  const { text } = spec;
   return approvalEdits(root, approvalRefOf(asked) as ApprovalRef, text).state === "applied"
     ? text
     : undefined;
@@ -367,7 +373,7 @@ async function writeInFolder(
   if (!isRealFolder(dir) || linkBetween(dir, path)) return false;
   if (file.kind === "spec-file") {
     if (before === undefined) return (opts.createSpecFile ?? createSpecFile)(path, file.text).ok;
-    const held = readFileSync(path, "utf8");
+    const held = readRegularText(path, RECORD_MAX_BYTES, { followLinks: false });
     if (digestOf(held) !== before) return false;
     const done = await commitSpec(
       { specPath: path },

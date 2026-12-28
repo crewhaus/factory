@@ -65,7 +65,12 @@ import {
   sourcePathOf,
 } from "@crewhaus/control-records";
 import type { RequestAccess } from "../access";
-import { executionMarksOf } from "../people-marks";
+import {
+  LIVE_MARKS_REFRESH_MS,
+  type PeopleMarks,
+  executionMarksOf,
+  peopleMarksOf,
+} from "../people-marks";
 import { reachableSessionRoot } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -86,7 +91,6 @@ import {
   findExecution,
   findRun,
   modelMarksOf,
-  runMarkOf,
   supervisorLedgerOf,
 } from "./runs";
 import { type StreamBatch, type StreamFrame, type StreamPlan, streamEnvelope } from "./stream";
@@ -553,18 +557,55 @@ async function canonicalRunStream(
       : newest;
   const session = execution === undefined ? newestSession(found.rows) : undefined;
   const noTrace = execution === undefined && session === undefined;
-  // The run's marks, sticky: what all of its rows say now (`people` when that cannot be
-  // read), raised by each mark row read later.
-  let marked: EventSensitivity = runMarkOf(ctx.deps, found, runId);
+  // The run's mark, sticky: every class found for it, by its rows, by its lineage, and by a
+  // mark that lands on another run of the lineage while the stream is open.
+  let marked: EventSensitivity = runSensitivityOf(found.rows);
+  // Whether the runs read model vouched for the run when it was last asked. While it does
+  // not, a frame is `people`, and the model is asked again at the next batch: it may only
+  // have been behind.
+  let vouched = false;
+  let markedAt: number | undefined;
+  let askedInBatch = false;
+  let marks: PeopleMarks | undefined;
+  // What keeps the touched records for as long as the stream is open.
+  const holder = {};
+  const look = (): void => {
+    const now = ctx.deps.now();
+    const recent =
+      markedAt !== undefined && now >= markedAt && now - markedAt < LIVE_MARKS_REFRESH_MS;
+    if (vouched ? recent : askedInBatch) return;
+    markedAt = now;
+    askedInBatch = true;
+    marks = peopleMarksOf(ctx.deps, undefined, harness, found.dir, holder);
+    vouched = marks.vouched(runId);
+    if (vouched) marked = moreSensitive(marked, marks.mark(runId));
+  };
+  // Whether the run's conversation used private profile notes; sticky, as a mark is. Asked
+  // for its trace only: a row holds a state and a failure class, and goes by the mark alone.
+  let touched = false;
+  const traceTouched = (): boolean => {
+    if (touched) return true;
+    look();
+    const why = marks?.touched(runId);
+    touched = why === "touched";
+    return why !== undefined;
+  };
+  // Asked for a frame that may be sent, so a stream with nothing to say reads no model.
   const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
-    const out = raised(fields, marked);
+    if (fields !== undefined && marked !== "people") look();
+    const out = raised(fields, vouched ? marked : "people");
     if (out === undefined || hiddenBy(view, out.sensitivity, access, harness)) return undefined;
     return out;
   };
   const traceOf = (record: Readonly<Record<string, unknown>>, access: RequestAccess) => {
     const owner = record["runId"];
     if (typeof owner === "string" && owner !== runId) return undefined;
-    return sent(traceLineEvent(record, harness, runId), access);
+    const fields = traceLineEvent(record, harness, runId);
+    if (fields === undefined) return undefined;
+    if (!traceTouched() && marks?.lineTouched(record) === undefined) return sent(fields, access);
+    // A people frame is released by its `ref` alone. This one must never be given a `ref`:
+    // such a conversation is released to no one.
+    return sent(raised(fields, "people"), access);
   };
   let unreachableSession = false;
   // Another process holds the execution's trace capture: said once, before any trace frame.
@@ -622,6 +663,7 @@ async function canonicalRunStream(
   // trace is read, whichever frame the stream resumed from.
   let ended = TERMINAL_RUN_STATES.has(String(newestStateful(found.rows)?.["state"]));
   const plan = planOf(ctx, start, (access) => {
+    askedInBatch = false;
     const batch = reader.read(access, (item) => {
       if (item.source !== "rows" || item.record["id"] !== runId) return false;
       const named = item.record["execution"];
@@ -709,10 +751,13 @@ async function executionStream(
   // The runs' marks, read once per batch. The execution's own lines carry the most
   // sensitive mark of every canonical run naming it; a trace line carries its own run's
   // mark when it is that run's, as on that run's stream, and the execution's otherwise.
-  // A mark that cannot be read is `people`.
+  // A mark that cannot be read is `people`, and so is a trace line of a conversation that
+  // used private profile notes: it must never be given a `ref`, by which one is released.
   let marks: ReturnType<typeof executionMarksOf> | undefined;
+  // What keeps the touched records for as long as the stream is open.
+  const holder = {};
   const marksNow = () => {
-    marks ??= executionMarksOf(ctx.deps, harness, found.dir, execution);
+    marks ??= executionMarksOf(ctx.deps, harness, found.dir, execution, holder);
     return marks;
   };
   const sent = (

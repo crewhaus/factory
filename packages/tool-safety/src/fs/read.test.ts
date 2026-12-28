@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -244,7 +245,7 @@ describe.if(posix)("a file with more than one name", () => {
         _setDescriptorPathSupportForTest(support);
         for (const [, read] of readers)
           check(await read(f.ws, given, { maxBytes: 100, ...options }));
-        const opened = openForReadFd(f.ws, given, options);
+        const opened = openForReadFd(f.ws, given, { maxBytes: "in-parts", ...options });
         if (opened.ok) closeSync(opened.fd);
         check(opened);
       }
@@ -314,7 +315,7 @@ describe("the root an answer names", () => {
       const r = await read(root, "sub/t.txt", { maxBytes: 10 });
       found.push(r.ok ? r.root : r.code);
     }
-    const opened = openForReadFd(root, "sub/t.txt");
+    const opened = openForReadFd(root, "sub/t.txt", { maxBytes: "in-parts" });
     if (opened.ok) closeSync(opened.fd);
     found.push(opened.ok ? opened.root : opened.code);
     return found;
@@ -369,7 +370,7 @@ describe("the root an answer names", () => {
         symlinkSync(elsewhere, above);
       },
     });
-    const opened = openForReadFd(root, "sub/t.txt");
+    const opened = openForReadFd(root, "sub/t.txt", { maxBytes: "in-parts" });
     back();
     if (opened.ok) closeSync(opened.fd);
     expect(opened).toMatchObject({ ok: true, root: led });
@@ -379,7 +380,7 @@ describe("the root an answer names", () => {
 
 describe("openForReadFd and position", () => {
   test("hands over the checked descriptor of a contained file", () => {
-    const opened = openForReadFd(f.ws, "note.txt");
+    const opened = openForReadFd(f.ws, "note.txt", { maxBytes: "in-parts" });
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     try {
@@ -390,10 +391,46 @@ describe("openForReadFd and position", () => {
     } finally {
       closeSync(opened.fd);
     }
-    expect(openForReadFd(f.ws, "../outside/secret.txt")).toMatchObject({
+    expect(openForReadFd(f.ws, "../outside/secret.txt", { maxBytes: 0 })).toMatchObject({
       ok: false,
       code: "escapes-root",
     });
+  });
+
+  test("a file of more than maxBytes is refused, and one taken in parts is not", () => {
+    for (const maxBytes of [5, "in-parts"] as const) {
+      const opened = openForReadFd(f.ws, "note.txt", { maxBytes });
+      expect(opened).toMatchObject({ ok: true });
+      if (opened.ok) closeSync(opened.fd);
+    }
+    expect(openForReadFd(f.ws, "note.txt", { maxBytes: 4 })).toEqual({
+      ok: false,
+      code: "too-large",
+      path: "note.txt",
+      reason: '"note.txt" is larger than the 4 bytes that are read of it',
+    });
+    const mib = 1024 * 1024;
+    writeFileSync(join(f.ws, "whole.log"), "");
+    truncateSync(join(f.ws, "whole.log"), 2 * mib + 1);
+    expect(openForReadFd(f.ws, "whole.log", { maxBytes: 2 * mib })).toMatchObject({
+      code: "too-large",
+      reason: '"whole.log" is larger than the 2 MiB that are read of it',
+    });
+  });
+
+  test("a limit that is no number is thrown, not taken for none", () => {
+    for (const maxBytes of [undefined, Number.NaN, -1, "whole"]) {
+      expect(() => openForReadFd(f.ws, "note.txt", { maxBytes: maxBytes as never })).toThrow(
+        RangeError,
+      );
+    }
+  });
+
+  test.if(posix)("a refusal for the size leaves no descriptor open", () => {
+    const open = () => readdirSync("/dev/fd").length;
+    const before = open();
+    for (let i = 0; i < 20; i++) openForReadFd(f.ws, "note.txt", { maxBytes: 4 });
+    expect(open()).toBe(before);
   });
 
   test("position reads from an offset", async () => {

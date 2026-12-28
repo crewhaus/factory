@@ -5,7 +5,9 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,6 +53,14 @@ describe("removePins", () => {
     writeFileSync(file(), "{not json");
     expect(() => removePins(root, [A])).toThrow(RetentionConfigError);
     expect(readFileSync(file(), "utf8")).toBe("{not json");
+  });
+
+  test("a file larger than is read of it is refused unchanged", () => {
+    const past = 1024 * 1024 + 1;
+    writeFileSync(file(), JSON.stringify({ pins: [A] }));
+    truncateSync(file(), past);
+    expect(() => removePins(root, [A])).toThrow("is larger than the 1 MiB that are read of it");
+    expect(statSync(file()).size).toBe(past);
   });
 
   test("a link out of the harness is refused, and what it points at is unchanged", () => {

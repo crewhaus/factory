@@ -71,7 +71,7 @@ import {
   timelineAll,
 } from "@crewhaus/run-inspect";
 import { readHarnessEnvFiles } from "../env-file";
-import { runShownOf, sessionWithheld } from "../people-marks";
+import { runListedOf, sessionWithheld } from "../people-marks";
 import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
@@ -181,15 +181,16 @@ function located(ctx: V1Context): {
 }
 
 /**
- * Which of a harness's runs this caller may see the sessions of: a run marked `people` (or
- * one whose marks cannot be read) only when the people domain releases it.
+ * Which of a harness's runs this caller may see the sessions of: a run that reads `people`
+ * only when the people domain releases every marked run of its lineage; one the runs model
+ * cannot vouch for, never.
  */
 function sessionShownOf(
   ctx: V1Context,
   entry: HangarHarnessEntry,
   dir: string,
 ): (run: string) => boolean {
-  return runShownOf(ctx.deps, ctx.access, entry.id, dir);
+  return runListedOf(ctx.deps, ctx.access, entry.id, dir);
 }
 
 const NO_ACCESS: InspectGap = { reason: "no-access" };

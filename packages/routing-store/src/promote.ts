@@ -68,8 +68,9 @@
  * `l`/`c`/`q`/`pf` — so a 0.5.x reader and this package's own reader both
  * fold a promoted line exactly as they fold any other line.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { NO_LIMIT_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import { readRouteFreeze } from "./freeze.js";
 import {
   QUALITY_LANE_PREFIX,
@@ -217,7 +218,7 @@ export function promoteLanes(rootDir: string, opts: PromoteOptions = {}): Promot
   let alreadyPromoted = 0;
   const stamp = now();
 
-  for (const raw of readFileSync(path, "utf8").split("\n")) {
+  for (const raw of readRegularText(path, NO_LIMIT_BYTES).split("\n")) {
     const line = raw.trim();
     if (line.length === 0) continue;
     let rec: Record<string, unknown>;

@@ -121,6 +121,7 @@ function itemOfGroup(
     state: effective.state,
     ...(effective.resolution !== undefined ? { resolution: effective.resolution } : {}),
     cause: draft.cause,
+    ...(draft.sensitivity !== undefined ? { sensitivity: draft.sensitivity } : {}),
     ...(draft.previousKey !== undefined
       ? { previous: attRefOf(scope, kind, draft.previousKey) }
       : {}),
@@ -159,6 +160,10 @@ export function groupAcross(perHarness: readonly HarnessGroups[], now: number): 
         clearedAt: undefined,
         freshness: [],
       };
+      // Marked in one harness, the whole of it is.
+      if (draft.sensitivity !== undefined) {
+        entry.draft = { ...entry.draft, sensitivity: draft.sensitivity };
+      }
       if (draft.clearedAt !== undefined) {
         entry.cleared.push(...draft.runs);
         if (entry.clearedAt === undefined || draft.clearedAt > entry.clearedAt) {

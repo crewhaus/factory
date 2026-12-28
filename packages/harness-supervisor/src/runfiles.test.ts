@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,6 +14,8 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { _setIoTapForTest } from "@crewhaus/control-records";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
+import { IN_PROPORTION, growth, workOf } from "../../control-records/src/__test__/work";
 import { machineId } from "./machine-id";
 import { runsView } from "./run-detail";
 import {
@@ -283,9 +286,66 @@ describe("the run ledger", () => {
   test("a missing ledger reads as empty", () => {
     expect(readRunLedger(tempHarness())).toEqual([]);
   });
+
+  test("a field that names a prototype is a field like any other", () => {
+    const dir = tempHarness();
+    ensureRunDir(dir);
+    writeFileSync(
+      join(runDir(dir), "runs.jsonl"),
+      '{"runId":"run_a","kind":"job","__proto__":{"failureClass":"billing"}}\n{"runId":"__proto__","kind":"job"}\n',
+    );
+    const [first, second] = readRunLedger(dir);
+    expect(first?.failureClass).toBeUndefined();
+    expect(Object.keys(first ?? {})).toEqual(["runId", "kind", "__proto__"]);
+    expect(second?.runId).toBe("__proto__");
+  });
+
+  test("a run of very many rows costs what its rows cost", async () => {
+    // Each row with a field of its own.
+    const listOf = (rows: number): string => {
+      const dir = tempHarness();
+      ensureRunDir(dir);
+      const lines = Array.from({ length: rows }, (_, i) => `{"runId":"run_a","f${i}":${i}}\n`);
+      writeFileSync(join(runDir(dir), "runs.jsonl"), lines.join(""));
+      return dir;
+    };
+    const [run] = readRunLedger(listOf(400)) as unknown as Array<Record<string, unknown>>;
+    expect(Object.keys(run ?? {})).toHaveLength(401);
+    expect([run?.["f0"], run?.["f399"]]).toEqual([0, 399]);
+    const grows = await growth((rows) => {
+      const dir = listOf(rows);
+      return () => readRunLedger(dir);
+    }, 400);
+    expect(grows).toBeLessThan(IN_PROPORTION);
+  }, 60_000);
 });
 
 describe("retention", () => {
+  test("a line of the run list as long as any costs what as many bytes in short lines cost", async () => {
+    const ids = Array.from({ length: 9 }, (_, i) => `run_000000000000000${i}`);
+    const MB = 1024 * 1024;
+    /** A prune that rewrites a list holding `lines`. */
+    const pruneOf = (lines: string) => {
+      const dir = tempHarness();
+      ensureRunDir(dir);
+      const rows = ids.map((runId) => `${JSON.stringify({ runId, kind: "job" })}\n`);
+      writeFileSync(join(runDir(dir), "runs.jsonl"), [lines, ...rows].join(""));
+      for (const id of ids) writeFileSync(join(logsDir(dir), `${id}.log`), "x");
+      return () => {
+        const done = pruneRuns(dir, { runs: 1, bytes: 1024 }, [], Date.now, undefined, {
+          ledgerReadMaxBytes: 4096,
+        });
+        expect(done.removedRuns).toHaveLength(8);
+        expect(done.compactedLedger).toBe(true);
+        expect(readRunLedger(dir).map((e) => e.runId)).toEqual([ids[8] as string]);
+      };
+    };
+    const megabytes = 16;
+    const long = await workOf(pruneOf(`${"x".repeat(megabytes * MB - 1)}\n`));
+    const short = await workOf(pruneOf(`${"x".repeat(MB - 1)}\n`.repeat(megabytes)));
+    expect(long / short).toBeLessThan(2);
+  }, 60_000);
+
   function makeRun(dir: string, id: string, bytes: number): void {
     ensureRunDir(dir);
     appendRunLedger(dir, {
@@ -697,5 +757,48 @@ describe("the run ledger is read within a byte budget", () => {
     expect(done.removedRuns.length).toBe(69);
     expect(done.compactedLedger).toBe(true);
     expect(readRunLedger(dir).map((e) => e.runId)).toEqual([oldest, ids[69] as string]);
+  });
+
+  /** A ledger of `runs` runs, one of them with a row of `wide` bytes, and each run's log. */
+  function ledgerOf(dir: string, runs: number, wide = 0): string[] {
+    const ids = Array.from({ length: runs }, (_, i) => `run_${String(i).padStart(16, "0")}`);
+    for (const [i, id] of ids.entries()) {
+      const argv = ["bun", i === 1 ? "é".repeat(wide / 2) : ""];
+      appendRunLedger(dir, { runId: id, kind: "daemon", argv, startedAt: "t", logFile: "x" });
+      writeFileSync(runLogPath(dir, id), "x");
+    }
+    return ids;
+  }
+  const prune = (dir: string) =>
+    pruneRuns(dir, { runs: 1, bytes: DEFAULT_RETENTION.bytes }, [], Date.now, undefined, {
+      ledgerReadMaxBytes: 4096,
+    });
+
+  test("a row that runs over many chunks is read whole", () => {
+    const dir = tempHarness();
+    const ids = ledgerOf(dir, 70, 1024 * 1024);
+    // Kept, as it has no captured files to remove: it must survive as it was.
+    rmSync(runLogPath(dir, ids[1] as string));
+    expect(prune(dir).compactedLedger).toBe(true);
+    const kept = readRunLedger(dir);
+    expect(kept.map((e) => e.runId)).toEqual([ids[1] as string, ids[69] as string]);
+    expect(kept[0]?.argv[1]).toBe("é".repeat(512 * 1024));
+  });
+
+  test("a ledger past the limit is left as it is, and the runs' own files still go", () => {
+    const dir = tempHarness();
+    const ids = ledgerOf(dir, 70);
+    const ledger = join(runDir(dir), "runs.jsonl");
+    const text = readFileSync(ledger, "utf8");
+    // Its newest runs stay at its end, where a read looks for them.
+    writeFileSync(ledger, "");
+    truncateSync(ledger, LOG_MAX_BYTES);
+    appendFileSync(ledger, `\n${text}`);
+    const size = statSync(ledger).size;
+    const done = prune(dir);
+    expect(done.compactedLedger).toBe(false);
+    expect(done.removedRuns.length).toBeGreaterThan(0);
+    expect(existsSync(runLogPath(dir, ids[69] as string))).toBe(true);
+    expect(statSync(ledger).size).toBe(size);
   });
 });

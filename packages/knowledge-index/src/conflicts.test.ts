@@ -9,6 +9,7 @@ import { isRef } from "@crewhaus/control-contract";
 import { ensureDigestKey, rotateDigestKey } from "@crewhaus/control-records";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { IN_PROPORTION, growth } from "../../control-records/src/__test__/work";
 import {
   GONE_SESS,
   HRN,
@@ -346,6 +347,19 @@ describe("project sources", () => {
   test("one source that says two things is no conflict with itself", async () => {
     expect(await find(tempDir(), [source(1, `${KEY} Eight\n${KEY} Nine`)])).toEqual([]);
   });
+
+  test("two that disagree on very many lines are one conflict, found at a cost that grows with them", async () => {
+    const read = (count: number) => {
+      const lines = (says: string) =>
+        Array.from({ length: count }, (_, i) => `key:rule-${i} ${says}`).join("\n");
+      const sources = [source(1, lines("on")), source(2, lines("off"))];
+      return () => readConflicts(readOf(tempDir()), { localWiki: false, sources: () => sources });
+    };
+    const { conflicts } = await read(300)();
+    expect(conflicts.map((each) => each.about.length)).toEqual([300]);
+    expect(conflicts[0]?.about.slice(0, 2)).toEqual(["rule-0", "rule-1"]);
+    expect(await growth(read, 300)).toBeLessThan(IN_PROPORTION);
+  }, 60_000);
 
   test("a line is read as it was written, across the pieces it was cut into", () => {
     const pieces = (verdicts: [string, string]) => [

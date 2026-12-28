@@ -237,6 +237,7 @@ export async function collectDiff(
     cwd,
     timeoutMs,
     readOnly: true,
+    agentTool: toolName,
     maxOutputChars: MAX_DIFF_CHARS,
     ...(Object.keys(indexEnv).length > 0 ? { env: indexEnv } : {}),
     ...(filters.value.configArgs.length > 0 ? { configArgs: filters.value.configArgs } : {}),
@@ -261,6 +262,7 @@ export async function collectDiff(
       // falls back to --no-index mode and says only "Not a git repository";
       // ask git which of the two it was, so the refusal names the real reason.
       const probe = await runGit(["rev-parse", "--git-dir"], {
+        agentTool: toolName,
         cwd,
         timeoutMs,
         readOnly: true,

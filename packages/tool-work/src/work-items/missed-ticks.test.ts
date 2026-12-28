@@ -107,6 +107,36 @@ describe("missed scheduled ticks", () => {
     ]);
   });
 
+  test("an hourly lane: a wake stands for the ticks just before it, an earlier gap stays", () => {
+    const schedule = { lane: "schedule:hourly", kind: "interval" as const, everyMs: HOUR };
+    const base = at("2026-11-26T04:30:00.000Z");
+    const run = (h: number) => ({ lane: "schedule:hourly", at: base + h * HOUR });
+    const fold = foldMissedTicks({
+      schedules: [schedule],
+      // Two ticks missed while nothing ran, then two more that the wake caught up on.
+      runs: [run(0), run(3), { ...run(6), catchUp: { missed: 2 } }, run(7)],
+      now: base + 7 * HOUR + 1,
+      since: base - 1,
+    });
+    expect(fold.items.map((t) => [t.at, t.label])).toEqual([
+      ["2026-11-26T06:30:00.000Z", "not-running"],
+      ["2026-11-26T05:30:00.000Z", "not-running"],
+    ]);
+    expect(fold.caughtUp.map((t) => [t.at, t.missed])).toEqual([["2026-11-26T10:30:00.000Z", 2]]);
+  });
+
+  test("a daily lane that last ran before the week lists that week's ticks only", () => {
+    const day = 24 * HOUR;
+    const fold = foldMissedTicks({
+      schedules: [{ lane: "schedule", kind: "interval" as const, everyMs: day }],
+      runs: [{ lane: "schedule", at: NOW - 10 * day + HOUR }],
+      now: NOW,
+    });
+    expect(fold.items.map((t) => at(t.at))).toEqual(
+      [1, 2, 3, 4, 5, 6, 7].map((days) => NOW - days * day + HOUR),
+    );
+  });
+
   test("a jittered cron whose runs fall within the jitter has no missed ticks", () => {
     const schedule = { ...DAILY, jitterMs: 30 * 60_000 };
     // Each day's run up to 25 minutes either side of 14:00.

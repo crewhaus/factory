@@ -45,7 +45,9 @@ import {
   fileKind,
   joinRel,
   openForReadSync,
+  placeKey,
   resolveContained,
+  samePlace,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import {
@@ -995,7 +997,9 @@ export const markdownLinkCheck: RegisteredTool = buildTool({
     // file given, or what the walk found (no hidden name, no link). A target
     // anywhere else is checked for existence, but its headings are not read —
     // reading them answered whether a file a rule denies carries a heading.
-    const checkedDocs = new Set(isDir ? docs.map((doc) => join(root, doc)) : [at.real]);
+    const checkedDocs = new Set(
+      (isDir ? docs.map((doc) => join(root, doc)) : [at.real]).map(placeKey),
+    );
     const anchorsUnchecked: Array<{ file: string; line: number; href: string; reason: string }> =
       [];
 
@@ -1076,7 +1080,8 @@ export const markdownLinkCheck: RegisteredTool = buildTool({
           continue;
         }
         if (input.checkAnchors && fragment !== undefined && /\.(md|mdx|markdown)$/i.test(target)) {
-          if (!checkedDocs.has(targetAt.real)) {
+          const targetKey = placeKey(targetAt.real);
+          if (!checkedDocs.has(targetKey)) {
             if (anchorsUnchecked.length < limit) {
               anchorsUnchecked.push({
                 file: label,
@@ -1087,7 +1092,7 @@ export const markdownLinkCheck: RegisteredTool = buildTool({
             }
             continue;
           }
-          let targetAnchors = anchorsOf.get(targetAt.real);
+          let targetAnchors = anchorsOf.get(targetKey);
           if (targetAnchors === undefined) {
             try {
               targetAnchors = headingAnchors(readCapped(targetAt.real, target).toString("utf-8"));
@@ -1100,7 +1105,7 @@ export const markdownLinkCheck: RegisteredTool = buildTool({
               });
               continue;
             }
-            anchorsOf.set(targetAt.real, targetAnchors);
+            anchorsOf.set(targetKey, targetAnchors);
           }
           if (!targetAnchors.has(fragment.toLowerCase())) {
             broken.push({
@@ -2046,15 +2051,17 @@ function readCorpus(given: string, pageReal: string | undefined): CorpusRead {
     let leaf: SafePath;
     try {
       leaf = resolveSafe("SeoLint", join(at.real, name));
-    } catch {
-      skipped.push({ file: name, reason: "it resolves outside the workspace" });
+    } catch (err) {
+      const why = err instanceof ToolPermissionError ? err.reason : undefined;
+      skipped.push({ file: name, reason: why ?? "it resolves outside the workspace" });
       continue;
     }
     // The page being linted is not a near-duplicate of itself. Compared on
-    // the RESOLVED path, so "published/a.html" and "./published/a.html" are
-    // the same file — the alternative is an error reading `the prose is 1.00
+    // the place it leads to, so "published/a.html" and "./published/a.html"
+    // are the same file, and "Published/A.html" where the disk opens it as
+    // that file — the alternative is an error reading `the prose is 1.00
     // similar to published/a.html` about the very page the caller passed in.
-    if (pageReal !== undefined && leaf.real === pageReal) {
+    if (pageReal !== undefined && samePlace(leaf.real, pageReal)) {
       itself = `${at.rel}/${toPosix(name)}`;
       continue;
     }

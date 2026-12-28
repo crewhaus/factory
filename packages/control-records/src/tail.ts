@@ -19,7 +19,7 @@ import {
 } from "./lines";
 import type { RecordSource } from "./paths";
 import { endPositions, isPosition } from "./positions";
-import { isSingleFile, retainedSegments, segmentRel } from "./segments";
+import { isSingleFile, openSegment, retainedSegments } from "./segments";
 
 export type TailOptions = {
   readonly maxLines: number;
@@ -62,7 +62,7 @@ export function readTail(root: string, given: string, options: TailOptions): Tai
   const { maxLines, maxBytes } = options;
   requireCap("maxLines", maxLines);
   requireCap("maxBytes", maxBytes);
-  const opened = openRecordFd(root, given, options.followLeafSymlink ?? false);
+  const opened = openRecordFd(root, given, "in-parts", options.followLeafSymlink ?? false);
   if (!opened.ok) {
     if (opened.code === "not-found") return { state: "absent" };
     return { state: "refused", code: opened.code, reason: opened.reason };
@@ -196,7 +196,7 @@ export function readPage(
   const order = retained.segs.filter((seg) => seg <= newest).reverse();
   for (const seg of order) {
     if (more) break;
-    const opened = openRecordFd(source.root, segmentRel(source.records, seg));
+    const opened = openSegment(source, seg);
     if (!opened.ok) {
       if (opened.code === "not-found") continue;
       gaps.push({ seg, off: 0, reason: "unreadable", bytes: 0, detail: opened.reason });
@@ -248,7 +248,7 @@ export function readPage(
 
 /** Whether a page position still fits its file. */
 function beforeFits(source: RecordSource, before: CursorPosition): boolean {
-  const opened = openRecordFd(source.root, segmentRel(source.records, before.seg));
+  const opened = openSegment(source, before.seg);
   if (!opened.ok) return false;
   try {
     return offsetFits(opened.fd, opened.stats.size, before.off, before.tail);

@@ -44,19 +44,32 @@ export {
 } from "./run-registry";
 export {
   type FenceEndpoint,
+  type GoogleEndpoint,
+  type GoogleFamily,
   type InboundContent,
   type LocalityFence,
+  type PeopleRule,
+  type ProxyEnvironment,
+  type ProxyHop,
   type RunScope,
   currentLocality,
+  currentPeopleRule,
   currentRedrive,
   currentSubject,
+  endpointLocality,
+  endpointOfUrl,
   fenceCovers,
   fenceRefusal,
+  googleEndpointOf,
   hostOfUrl,
   intersectFences,
   isLoopbackHost,
+  proxiesOf,
+  proxyVariablesInEffect,
+  requestRefusal,
   runWithScope,
   withInboundContent,
+  withProxies,
 } from "./scope";
 
 /**

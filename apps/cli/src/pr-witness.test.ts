@@ -3,7 +3,10 @@
  * exact spec and version whose body names the candidate's spec revision, weighs every
  * such PR, and a gh that fails or answers nonsense is no witness.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { specRevision } from "@crewhaus/ir/policy";
 import { assembleProposal } from "@crewhaus/spec-changelog/proposal";
 import {
@@ -314,6 +317,56 @@ describe("the proposal PR witness", () => {
       throw new Error("spawn gh ENOENT");
     };
     expect(readPrCheckViaGh(QUERY, throwing).conclusion).toBe("none");
+  });
+});
+
+/** POSIX only: the programs are shell scripts. */
+describe.if(process.platform !== "win32")("through the real `gh` and `git` on PATH", () => {
+  const bin = mkdtempSync(join(tmpdir(), "crewhaus-pr-witness-"));
+  afterAll(() => rmSync(bin, { recursive: true, force: true }));
+
+  /** `ask` with a program named `name` first on PATH. */
+  function withProgram<T>(name: string, body: string, ask: () => T): T {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const before = process.env["PATH"];
+    process.env["PATH"] = `${bin}${delimiter}${before ?? ""}`;
+    try {
+      return ask();
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "PATH");
+      else process.env["PATH"] = before;
+    }
+  }
+
+  test("a list over 1 MiB is read whole", () => {
+    const others = Array.from({ length: 30 }, (_, i) =>
+      proposal({
+        number: 100 + i,
+        title: "propose: other 1.0.0 (manual)",
+        body: "b".repeat(50_000),
+      }),
+    );
+    const list = JSON.stringify([...others, proposal()]);
+    expect(list.length).toBeGreaterThan(1024 * 1024);
+    writeFileSync(join(bin, "list.json"), list);
+    writeFileSync(join(bin, "content"), Buffer.from(HEAD_SPEC).toString("base64"));
+    const body = `case "$1" in pr) cat '${bin}/list.json' ;; api) cat '${bin}/content' ;; esac`;
+    expect(withProgram("gh", body, () => readPrCheckViaGh(QUERY))).toEqual({
+      conclusion: "success",
+      prNumber: 7,
+      url: "https://example.invalid/pr/7",
+    });
+    // The same answer from a gh that failed is no witness.
+    expect(withProgram("gh", `${body}\nexit 1`, () => readPrCheckViaGh(QUERY)).conclusion).toBe(
+      "none",
+    );
+  });
+
+  test("the prefix git prints is the path, up to the 1 MiB an answer may hold", () => {
+    const path = (body: string) => withProgram("git", body, () => repoSpecPath("/r/h"));
+    expect(path("echo harnesses/shop/")).toBe("harnesses/shop/crewhaus.yaml");
+    expect(path("exit 128")).toBeUndefined();
+    expect(path("head -c 1048577 /dev/zero | tr '\\0' a")).toBeUndefined();
   });
 });
 

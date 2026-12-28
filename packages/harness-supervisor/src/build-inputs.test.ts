@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildLinkMessage, verifyActiveBuild } from "./active-build";
@@ -103,6 +111,15 @@ describe("collectBuildFiles", () => {
     const paths = Array.isArray(files) ? files.map((f) => f.path) : [];
     expect(paths).toContain("extends:@tsconfig/bun");
     expect(paths).toContain("extends:../elsewhere.json");
+  });
+
+  test("a file past the limit is refused, named by its place in the harness", () => {
+    const dir = harness();
+    truncateSync(join(dir, "dist/daemon.ts"), 2 ** 31);
+    const taken = buildDigest(dir, DIST);
+    if (!("unreadable" in taken)) throw new Error("the build was read");
+    expect(taken.unreadable).toContain("dist/daemon.ts");
+    expect(taken.unreadable).not.toContain(dir);
   });
 
   test("a link replacing a file changes the digest and is never read", () => {

@@ -25,22 +25,23 @@
  * one from a patch) had every event of the run appended to a file of its
  * choosing, a shell rc file included.
  *
- * Read semantics: `read({ since?, until? })` opens a fresh read stream
- * via `node:readline`, parses each line as JSON, and yields events in
+ * Read semantics: `read({ since?, until? })` opens the file afresh, reads it
+ * a line at a time, parses each line as JSON, and yields events in
  * insertion order (filtered by epoch `ts` if either bound is supplied).
  * Missing files yield zero events. A malformed line throws
  * `RuntimeError` carrying the line number — event logs must round-trip
- * cleanly.
+ * cleanly — and so does a line longer than any event
+ * (@crewhaus/tool-safety's `LINE_MAX_BYTES`).
  *
  * Reference: `claude-code/utils/sessionStorage.ts`,
  * `AI-Harness-Systems.md` §append-only event history.
  */
-import { createReadStream, existsSync, mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { RuntimeError } from "@crewhaus/errors";
 import { assertSamePath, currentTenantContext, requireTenant } from "@crewhaus/tenancy";
 import { appendContained, openForReadFd } from "@crewhaus/tool-safety/fs";
+import { RegularFileError, readLines } from "@crewhaus/tool-safety/regular-file";
 
 export const DEFAULT_ROOT_DIR = ".crewhaus/sessions";
 const ID_REGEX = /^sess_[0-9a-f]{16}$/;
@@ -483,7 +484,9 @@ async function* readEvents(
   // 0.7.1: opened without following a link at the name, as the append is, so
   // `--resume` never replays another file's lines as this session's history
   // (and a FIFO there cannot block it).
-  const opened = openForReadFd(dirname(fullPath), basename(fullPath), {
+  const name = basename(fullPath);
+  const opened = openForReadFd(dirname(fullPath), name, {
+    maxBytes: "in-parts",
     followLeafSymlink: false,
   });
   if (!opened.ok) {
@@ -492,11 +495,9 @@ async function* readEvents(
       `event-log: refusing to read ${fullPath}: ${opened.reason} (code ${opened.code})`,
     );
   }
-  const stream = createReadStream(fullPath, { fd: opened.fd, encoding: "utf8" });
-  const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
   let lineNumber = 0;
   try {
-    for await (const raw of rl) {
+    for await (const raw of readLines(opened.fd, name)) {
       lineNumber += 1;
       if (raw === "") continue;
       let parsed: Event;
@@ -512,9 +513,13 @@ async function* readEvents(
       if (opts.until !== undefined && parsed.ts > opts.until) continue;
       yield parsed;
     }
+  } catch (err) {
+    if (!(err instanceof RegularFileError)) throw err;
+    throw new RuntimeError(
+      `event-log: refusing to read ${fullPath}: ${err.message} (code ${err.code})`,
+    );
   } finally {
-    rl.close();
-    stream.close();
+    closeSync(opened.fd);
   }
 }
 

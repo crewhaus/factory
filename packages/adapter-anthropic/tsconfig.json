@@ -7,7 +7,9 @@
   "references": [
     { "path": "../errors" },
     { "path": "../recovery-engine" },
-    { "path": "../token-budget" }
+    { "path": "../run-context" },
+    { "path": "../token-budget" },
+    { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]
 }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   APPROVALS_RELDIR,
   ApprovalGateError,
@@ -527,3 +527,37 @@ describe("evaluateProtectedEnvGate", () => {
     );
   });
 });
+
+test.skipIf(process.platform === "win32")(
+  "a named pipe for the environments or the approvals is refused at once",
+  () => {
+    const paths = [
+      join(root, ENVIRONMENTS_CONFIG_RELPATH),
+      join(root, APPROVALS_RELDIR, approvalsFileName("s", "prod")),
+    ];
+    for (const path of paths) {
+      mkdirSync(dirname(path), { recursive: true });
+      expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
+    }
+    const script = join(root, "probe.ts");
+    writeFileSync(
+      script,
+      `import { loadEnvironmentsConfig, readApprovals } from ${JSON.stringify(join(import.meta.dir, "approval-gate.ts"))};
+const said = (call) => { try { call(); return "answered"; } catch (err) { return err.name + ": " + err.message; } };
+const root = ${JSON.stringify(root)};
+console.log(JSON.stringify([said(() => loadEnvironmentsConfig(root)), said(() => readApprovals(root, "s", "prod"))]));
+`,
+    );
+    const child = Bun.spawnSync({
+      cmd: [process.execPath, script],
+      env: { ...process.env },
+      timeout: 10_000,
+    });
+    expect(child.exitCode).toBe(0);
+    for (const said of JSON.parse(child.stdout.toString()) as string[]) {
+      expect(said).toContain("ApprovalGateError");
+      expect(said).toContain("not a regular file");
+    }
+  },
+  20_000, // a child process, bounded by its own deadline
+);

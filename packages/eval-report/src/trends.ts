@@ -16,7 +16,7 @@
  */
 import { type RunIndexEntry, baselineKeyFor, lineageOfEntry } from "./history";
 import { escapeHtml, shell } from "./render";
-import { type Walk, breakBoundaries, segmentSeries } from "./segments";
+import { type Walk, breakBoundaries, runsById, segmentSeries } from "./segments";
 
 /** One run on a trend line. */
 export type TrendPoint = {
@@ -179,7 +179,8 @@ export function segmentTrends(
   series: ReadonlyArray<TrendSeries>,
   entries: ReadonlyArray<RunIndexEntry>,
 ): Walk[] {
-  return series.map((s) => segmentSeries(s, entries));
+  const byId = runsById(entries);
+  return series.map((s) => segmentSeries(s, byId));
 }
 
 /** One line per cut: `<label>: instrument changed at <runId> (<field>: a → b) — deltas are per segment`. */

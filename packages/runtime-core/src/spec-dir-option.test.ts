@@ -4,9 +4,11 @@
  * ledger) is on the runtime-state floor for the run
  * and for every loop it starts, and a spec in the working directory adds no
  * root (the list the loop hands its tools is the same element for element).
+ * `RunChatLoopOptions.specFile`: the trees a harness starts from are on the same
+ * floor when that spec lies at the working directory, whatever it is called.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderAdapter, ProviderRequest } from "@crewhaus/adapter-anthropic";
@@ -113,7 +115,12 @@ interface Seen {
  * One single-turn loop in `cwd` that calls `Write <path>` and then the probe,
  * under `alwaysAllow *`, so only the floor can refuse the Write.
  */
-async function runOnce(cwd: string, path: string, specDir: string | undefined): Promise<Seen> {
+async function runOnce(
+  cwd: string,
+  path: string,
+  specDir: string | undefined,
+  specFile?: string,
+): Promise<Seen> {
   const seen: Seen = { decisions: [], written: [], bridgeRoots: [], scopeRoots: [] };
   const write = buildTool({
     name: "Write",
@@ -175,6 +182,7 @@ async function runOnce(cwd: string, path: string, specDir: string | undefined): 
       spinner: false,
       stdout: () => {},
       ...(specDir !== undefined ? { specDir } : {}),
+      ...(specFile !== undefined ? { specFile } : {}),
     });
   } finally {
     process.chdir(home);
@@ -234,5 +242,28 @@ describe("a run's specDir option", () => {
     expect(lists[1]).toEqual(lists[0]);
     expect(lists[2]).toEqual(lists[0]);
     // Three full loops, slow by construction on a loaded runner.
+  }, 20_000);
+});
+
+describe("a run's specFile option", () => {
+  test("a Write to dist is refused beside the spec the run was started from, in the loops it starts too", async () => {
+    const cwd = tempDir("crewhaus-spec-file-cwd-");
+    const specFile = join(cwd, "agent.yaml");
+    writeFileSync(specFile, "name: h\ntarget: cli\n");
+    const target = join(cwd, "dist", "x");
+
+    const guarded = await runOnce(cwd, target, undefined, specFile);
+    expect(guarded.decisions).toEqual(["deny"]);
+    expect(guarded.written).toEqual([]);
+    expect(guarded.bridgeRoots[0]).toContain(join(cwd, "dist"));
+    // What a loop started inside this run computes for itself.
+    expect(guarded.scopeRoots[0]).toContain(join(cwd, "dist"));
+
+    // A run that names no spec file, so the refusal above comes from that file alone.
+    const open = await runOnce(cwd, target, undefined);
+    expect(open.decisions).toEqual(["allow"]);
+    expect(open.written).toEqual([target]);
+    expect(open.scopeRoots[0]).not.toContain(join(cwd, "dist"));
+    // Two full loops, slow by construction on a loaded runner.
   }, 20_000);
 });

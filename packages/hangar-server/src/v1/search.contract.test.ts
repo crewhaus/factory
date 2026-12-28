@@ -9,11 +9,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { append, appendTouchedRow, runsLedger } from "@crewhaus/control-records";
+import { append, appendTouchedRow, controlPaths, runsLedger } from "@crewhaus/control-records";
 import { recordRunSensitivity } from "@crewhaus/control-service";
+import { HarnessRead } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { RUN_PROVIDER } from "../search-providers";
 import { _resetKnowledgePassesForTest, knowledgePass } from "./knowledge-index-sweep";
 
 type Hit = {
@@ -335,6 +337,92 @@ describe("what a reader may not see", () => {
       ]);
     }
   });
+
+  test("a run is not named by a conversation that is kept from its reader, before and after a pass", async () => {
+    const name = canary("keptname");
+    const [marked, noted] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+    const h = await home.harness("search-names", {
+      sessions: [session(marked, name), session(noted, name), session(SESSION, "plain talk")],
+    });
+    const created = await openWorkStore(h.dir).create(
+      { title: "Tidy the ledger", kind: "fix", goal: "Tidy." },
+      { by: home.owner, via: "home", role: "person" },
+    );
+    if (!created.ok) throw new Error("no work item");
+    const [first, second, third, own, worked] = Array.from({ length: 5 }, () => mintRunId()) as [
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    runRow(h.dir, first, { session: marked });
+    runRow(h.dir, second, { session: marked });
+    runRow(h.dir, third, { session: noted });
+    runRow(h.dir, own, { session: SESSION });
+    runRow(h.dir, worked, { session: noted, workItem: created.item.id });
+    const pass = () =>
+      knowledgePass({
+        hangarRoot: home.t.hangarRoot,
+        harnesses: [h],
+        now: Date.now(),
+        warn: () => {},
+      });
+    const ask = (q: string) => find({ q, harness: h.id, limit: 100 });
+    await pass();
+    expect((await ask(name)).items.length).toBeGreaterThan(0);
+    expect(
+      await recordRunSensitivity(h.dir, first, {
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      }),
+    ).toEqual({ ok: true });
+    const touched = await appendTouchedRow(h.dir, {
+      at: "2026-12-01T00:00:00.000Z",
+      session: noted,
+      grant: mintId("pgr"),
+      rev: 1,
+      slot: "person",
+      purpose: "support",
+      domains: ["work"],
+      claims: 1,
+    });
+    expect(touched).toBe(true);
+    // The row alone makes the runs' rows old.
+    const file = controlPaths(h.dir).peopleTouchedFile;
+    const marks = RUN_PROVIDER.marks?.(new HarnessRead({ harnessDir: h.dir, hrn: h.id }));
+    expect(marks?.[file]).toMatch(/^\d+:/);
+    for (const when of ["before the next pass", "after it"]) {
+      const none = await ask(name);
+      expect([when, none.total, JSON.stringify(none.facets)]).toEqual([
+        when,
+        0,
+        '{"kind":{},"harness":{},"status":{}}',
+      ]);
+      for (const q of [first, second, third, own, "running", `running ${name}`]) {
+        expect([when, q, everywhere(await ask(q)).includes(name)]).toEqual([when, q, false]);
+      }
+      // The marked run is not found; the others are, by id and state.
+      const runs = async (q: string) =>
+        (await ask(q)).items.filter((hit) => hit.kind === "run").map((hit) => hit.ref);
+      expect([when, (await runs(second)).length]).toEqual([when, 1]);
+      const byState = await runs("running");
+      expect([when, byState.length]).toEqual([when, 4]);
+      const titles = new Map(
+        (await ask("running")).items.map((hit) => [hit.ref.split("/").at(-1), hit.title]),
+      );
+      expect([when, titles.get(second)]).toEqual([when, `Run ${second.slice(-6)} · running`]);
+      expect([when, titles.get(own)]).toEqual([when, "plain talk"]);
+      if (when === "before the next pass") {
+        // The name in the query changes no place: it is not one of the words the runs have.
+        const kept = (refs: readonly string[]) => refs.filter((ref) => !ref.endsWith(own));
+        expect(kept(await runs(`running ${name}`))).toEqual(kept(byState));
+        expect((await pass()).built).toEqual([h.id]);
+      } else {
+        // A work item's title is the harness's own, and stays.
+        expect(titles.get(worked)).toBe("Tidy the ledger");
+      }
+    }
+  }, 30_000);
 });
 
 test("a query is bounded, and one that is refused is not repeated back", async () => {

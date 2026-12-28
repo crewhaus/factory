@@ -354,7 +354,7 @@ describe("auto-accept counts only a person's own words", () => {
         },
       ],
       ["synthetic", { kind: "user_message", payload: { content: SAID, synthetic: true } }],
-      // A loop's own seed, or a direct chat: no door a person's input came through.
+      // A later loop's seed, or a direct chat: no door a person's input came through.
       ["no source", { kind: "user_message", payload: { content: SAID } }],
       ["crew", { kind: "user_message", payload: { content: SAID, source: "crew" } }],
       ["workflow", { kind: "user_message", payload: { content: SAID, source: "workflow" } }],
@@ -708,6 +708,46 @@ describe("auto-accept counts only a person's own words", () => {
     );
     expect(await stateOf(dir, quoted(`session:${said.session}#2`))).toBe("open");
   });
+
+  test("a reply resumed after an approval never counts; the message it answers counts from the run that first took it", async () => {
+    const dir = harness();
+    const line: AppendEvent = {
+      kind: "user_message",
+      payload: { content: SAID, source: "channel" },
+    };
+    for (const [who, senderRef, first] of [
+      ["unlinked", `sd_${"0123456789abcdef".repeat(2)}`, "proposed"],
+      ["linked", mintId("prn"), "open"],
+    ] as const) {
+      for (const via of ["slack", "home"] as const) {
+        const at = async (what: string, ref: string) =>
+          `${who} ${via} ${what}: ${await stateOf(dir, quoted(ref))}`;
+        const said = (state: string, what: string) => `${who} ${via} ${what}: ${state}`;
+        const parked = await personSaid(dir, { trigger: slack(senderRef), events: [line] });
+        const resumed = await personSaid(dir, {
+          trigger: { kind: "approval-resume", via },
+          fields: { continues: parked.run },
+          session: parked.session,
+          events: [line],
+          line: 2,
+        });
+        // The same session's next message, from a linked member: the session, the line
+        // numbers and the text are right.
+        const next = await personSaid(dir, {
+          trigger: slack(),
+          session: parked.session,
+          events: [line],
+          line: 3,
+        });
+        const again = await personSaid(dir, { fields: { attemptOf: resumed.run } });
+        expect(await at("parked", parked.ref)).toBe(said(first, "parked"));
+        expect(await at("resumed", resumed.ref)).toBe(said("proposed", "resumed"));
+        expect(await at("next", next.ref)).toBe(said("open", "next"));
+        expect(await at("again", again.ref)).toBe(said("proposed", "again"));
+      }
+    }
+    // 16 proposals, each reading the ledger whole; CI runners are far slower than a laptop.
+  }, 20_000);
 
   test("a message with any block that is not plain text, or with no text, never counts", async () => {
     const dir = harness();

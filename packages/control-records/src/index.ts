@@ -19,6 +19,7 @@ export {
   type AppendAnswer,
   type AppendClaimAnswer,
   type CasAnswer,
+  type CasMove,
   type CasPrecondition,
   type ClaimContent,
   type ClaimList,
@@ -27,18 +28,23 @@ export {
   type FoldAnswer,
   type FoldGap,
   type FoldedObject,
+  type AppendAllAnswer,
   type LedgerRecord,
   type LockedAppend,
   type PublishAnswer,
   append,
+  appendAllLocked,
   appendClaim,
   appendClaimLocked,
   casAppend,
+  casAppendEachLocked,
   casAppendLocked,
   foldStates,
+  ledgerAppendRefusal,
   publishClaim,
   readClaim,
   withLedgerLock,
+  withdrawClaimLocked,
   expireClaim,
   expireClaimHeldBy,
   listClaims,
@@ -46,16 +52,30 @@ export {
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
+  type PeopleUse,
+  type StartedSubAgent,
+  type TouchedConversation,
+  type RowlessId,
+  type RunStart,
+  type RunStarters,
+  type SessionRoots,
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
+  appendTouchedChildren,
   appendTouchedRow,
+  holdsPeopleRecords,
+  readTouchedConversation,
   readTouchedSessions,
+  runStartersIn,
+  startedByNothing,
+  subAgentsStartedBy,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
 export { appendRecord, openRecordFd, readAt, readRecordFile, withControlLock } from "./io";
 export { CHUNK_BYTES } from "./lines";
+export { joinRow, keepNewest, takeOut } from "./rows";
 export {
   type RetainedSegments,
   _setRollBytesForTest,
@@ -94,6 +114,7 @@ export {
 export {
   type GapEdge,
   type ResumeAnswer,
+  type TornEnd,
   type ResumeCaps,
   type ResumeItem,
   type ResumeSources,
@@ -102,6 +123,7 @@ export {
   positionsAtEnd,
   resume,
   snapshotAt,
+  sourcesBehind,
 } from "./cursor";
 export {
   CHANNEL_CONVERSATION_LABEL,

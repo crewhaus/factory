@@ -100,6 +100,20 @@ describe("field names survive the masker", () => {
   });
 });
 
+describe("the notification settings' secrets", () => {
+  test("every field the notifications operations mark secret is masked by its name alone", () => {
+    const marked = OPERATIONS.filter((op) => op.id.startsWith("notifications.")).flatMap(
+      (op) => op.secretFields ?? [],
+    );
+    expect(marked.length).toBeGreaterThan(0);
+    expect(marked.filter((name) => !isCredentialKey(name))).toEqual([]);
+    // What is answered about them survives the masker.
+    for (const name of ["webhookSigned", "webhookProblem", "smtpLogin", "smtpProblem"]) {
+      expect(`${name} ${isCredentialKey(name)}`).toBe(`${name} false`);
+    }
+  });
+});
+
 describe("the walk sees a planted defect", () => {
   test("a credential-shaped field is reported, at any depth", () => {
     const planted = {

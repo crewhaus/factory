@@ -58,7 +58,7 @@ function pinned(latest: RunIndexEntry, base = row("run_base", 0.8, "2026-01-01T0
   const dir = evalsDirOf(harness());
   appendRunIndex(base, dir);
   appendRunIndex(latest, dir);
-  const pin = pinRun(base, base.ts, dir);
+  const pin = pinRun(base, base.ts, dir, { clearedPin: "replace" });
   if (!pin.ok) throw new Error("the baseline must be pinnable");
   return dir;
 }
@@ -118,7 +118,8 @@ describe("evalHealth", () => {
     appendRunIndex(older, dir);
     appendRunIndex(resumed, dir);
     appendRunIndex(row("run_a", 0.6, NEXT), dir);
-    if (!pinRun(resumed, resumed.ts, dir).ok) throw new Error("must pin");
+    if (!pinRun(resumed, resumed.ts, dir, { clearedPin: "replace" }).ok)
+      throw new Error("must pin");
     expect(evalHealth(dir, SPEC).state).toBe("regressed");
   });
 
@@ -330,5 +331,106 @@ describe("a sample's page and its run's table say the same thing", () => {
     const view = evalSampleView(dir, RUN, "s1");
     expect(view?.verdict).toBeNull();
     expect(typeof view?.note).toBe("string");
+  }, 20_000); // loads the whole eval runner
+});
+
+describe("the criterion behind each of a case's checks", () => {
+  const RUN = "run_00000000000000f2";
+  /** One titled criterion, one without a title that observes, and a check no criterion binds. */
+  const CHECKS = `graders:
+  - name: exact
+    type: exact_match
+  - name: cites
+    type: regex
+    pattern: "yes"
+  - name: loose
+    type: regex
+    pattern: "."
+criteria:
+  - id: answers-exact
+    title: Answers match
+    measured_by: [exact]
+  - id: cites-source
+    mode: observe
+    measured_by: [cites]
+`;
+  const checksFile = (dir: string): string => join(dir, "eval", "graders.yaml");
+  /** A harness whose one case failed, graded by {@link CHECKS} through the real runner. */
+  async function graded(opts: { readonly recorded?: boolean } = {}): Promise<string> {
+    const dir = harness();
+    mkdirSync(join(dir, "eval"));
+    writeFileSync(checksFile(dir), CHECKS);
+    await runCorpusEval(
+      dir,
+      { s1: "fail" },
+      { runId: RUN, ...(opts.recorded === false ? {} : { graders: CHECKS }) },
+    );
+    return dir;
+  }
+  const criteriaOf = (dir: string) =>
+    evalSampleView(dir, RUN, "s1", { mayEditCriteria: true })?.criteria;
+  const NOT_TOLD = "so Home can't say which criterion each one measured.";
+  /** No binding, nothing to change, and a reason that names no path and quotes no parser. */
+  const untold = (state: string, note: string) => ({ state, note, mayEdit: false, bindings: [] });
+
+  test("is told from the checks as they are now, when they are the run's", async () => {
+    const dir = await graded();
+    expect(criteriaOf(dir)).toEqual({
+      state: "current",
+      note: "",
+      mayEdit: true,
+      bindings: [
+        { grader: "exact", id: "answers-exact", title: "Answers match" },
+        { grader: "cites", id: "cites-source", title: "cites-source" },
+      ],
+    });
+    expect(evalSampleView(dir, RUN, "s1")?.criteria.mayEdit).toBe(false);
+    // Naming a plain criterion again measures nothing else, so it is still told, as it reads now.
+    writeFileSync(checksFile(dir), CHECKS.replace("title: Answers match", "title: Exact answers"));
+    expect(criteriaOf(dir)?.bindings[0]?.title).toBe("Exact answers");
+  }, 20_000); // loads the whole eval runner
+
+  test("is not told once the checks measure something else", async () => {
+    const dir = await graded();
+    writeFileSync(checksFile(dir), CHECKS.replace("    mode: observe\n", ""));
+    expect(criteriaOf(dir)).toEqual(
+      untold(
+        "changed",
+        `The checks changed since this run, ${NOT_TOLD} Run the checks again to see.`,
+      ),
+    );
+  }, 20_000); // loads the whole eval runner
+
+  test("is not told for a run that did not record which checks it used", async () => {
+    const dir = await graded({ recorded: false });
+    expect(criteriaOf(dir)).toEqual(
+      untold(
+        "unrecorded",
+        `This run didn't record which version of the checks it used, ${NOT_TOLD}`,
+      ),
+    );
+  }, 20_000); // loads the whole eval runner
+
+  test("is not told when the checks can't be read: gone, not parsing, or no regular file", async () => {
+    const dir = await graded();
+    const unreadable = untold("unreadable", `Couldn't read the checks, ${NOT_TOLD}`);
+    writeFileSync(checksFile(dir), "graders: [");
+    expect(criteriaOf(dir)).toEqual(unreadable);
+    rmSync(checksFile(dir));
+    expect(criteriaOf(dir)).toEqual(unreadable);
+    if (process.platform !== "win32") {
+      // Nothing ever writes to it: a read that waited for a writer would never return.
+      const made = Bun.spawnSync(["mkfifo", checksFile(dir)]);
+      expect(made.exitCode).toBe(0);
+      expect(criteriaOf(dir)).toEqual(unreadable);
+    }
+  }, 20_000); // loads the whole eval runner
+
+  test("is not told when the run's own results can't be read", async () => {
+    const dir = await graded();
+    writeFileSync(join(evalsDirOf(dir), RUN, "results.json"), "{ torn");
+    expect(criteriaOf(dir)).toEqual(
+      untold("unreadable", `Couldn't read this run's results, ${NOT_TOLD}`),
+    );
   }, 20_000); // loads the whole eval runner
 });

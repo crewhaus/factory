@@ -20,6 +20,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -228,6 +229,37 @@ describe("approvals inbox", () => {
       const seen = await store.get("SendMessage", "hash-1");
       expect(seen?.decision).toBe("deny");
       expect(seen?.decidedVia).toBe("home");
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("a decision on a file that can't be read is refused with 409, naming it by its place", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const dir = inboxHarness(t, "inbox-unreadable");
+      const id = await register(t, dir);
+      const log = join(dir, ".crewhaus", "sessions", "approvals.jsonl");
+      const asked = readFileSync(log, "utf8");
+      const url = `/api/h/${id}/approvals/appr_00000000000000b1`;
+      for (const verb of ["grant", "deny"]) {
+        rmSync(log, { recursive: true });
+        // A folder at its name, then a file past the limit.
+        if (verb === "grant") mkdirSync(log);
+        else {
+          writeFileSync(log, "");
+          truncateSync(log, 2 ** 31);
+        }
+        const refused = await t.api(`${url}/${verb}`, { method: "POST", body: "{}" });
+        expect(refused.status).toBe(409);
+        const said = String(refused.body["error"]);
+        expect(said).toStartWith("the approvals can't be read, so nothing was decided: ");
+        expect(said).toContain("approvals.jsonl");
+        expect(said).not.toContain(dir);
+      }
+      rmSync(log, { recursive: true });
+      writeFileSync(log, asked);
+      expect((await t.api(`${url}/grant`, { method: "POST", body: "{}" })).status).toBe(200);
     } finally {
       await t.stop();
     }
@@ -464,6 +496,44 @@ describe("review queue", () => {
       expect(res.status).toBe(200);
       expect(res.body["alreadyResolved"]).toBe(true);
       expect([readFileSync(session, "utf8"), readFileSync(queue, "utf8")]).toEqual(before);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("a verdict its session can't take leaves the item open, and the next one is recorded", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const dir = inboxHarness(t, "review-no-session");
+      const id = await register(t, dir);
+      const item = "rev_rater_disagreement_sess_00000000000000aa_t1";
+      const session = join(dir, ".crewhaus", "sessions", "sess_00000000000000aa.jsonl");
+      const queue = join(dir, ".crewhaus", "review", "queue.jsonl");
+      const was = readFileSync(session, "utf8");
+      const asked = readFileSync(queue, "utf8");
+      const decide = () =>
+        t.api(`/api/h/${id}/review/${item}`, {
+          method: "POST",
+          body: JSON.stringify({ verdict: "up" }),
+        });
+      rmSync(session);
+      mkdirSync(session);
+      for (const answer of [await decide(), await decide()]) {
+        expect(answer.status).toBe(409);
+        expect(String(answer.body["error"])).toContain("sess_00000000000000aa.jsonl");
+        expect(JSON.stringify(answer.body)).not.toContain(dir);
+      }
+      expect(readFileSync(queue, "utf8")).toBe(asked);
+      const items = (await t.api("/api/review?all=1")).body["items"] as Array<{
+        id: string;
+        status: string;
+      }>;
+      expect(items.find((i) => i.id === item)?.status).toBe("open");
+      rmSync(session, { recursive: true });
+      writeFileSync(session, was);
+      const done = await decide();
+      expect(done.status).toBe(200);
+      expect(done.body["adjudicated"]).toBe(true);
     } finally {
       await t.stop();
     }

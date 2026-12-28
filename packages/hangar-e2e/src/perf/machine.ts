@@ -3,6 +3,7 @@
  * command exists everywhere, and a host without them says so: the fingerprint
  * holds "unknown", never a guess.
  */
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 
 export const UNKNOWN = "unknown";
 
@@ -47,12 +48,8 @@ export function parseMachine(
 }
 
 function output(argv: readonly string[]): string | undefined {
-  try {
-    const result = Bun.spawnSync([...argv], { stdout: "pipe", stderr: "ignore" });
-    return result.exitCode === 0 ? result.stdout.toString() : undefined;
-  } catch {
-    return undefined;
-  }
+  const ran = runToEnd({ cmd: argv, timeoutMs: Number.POSITIVE_INFINITY, maxOutputBytes: 1 << 20 });
+  return ran.exitCode === 0 && !ran.truncated ? ran.stdout : undefined;
 }
 
 /** This machine's fingerprint. */

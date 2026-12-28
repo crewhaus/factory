@@ -5,10 +5,9 @@
  */
 import { closeSync } from "node:fs";
 import { type CursorPosition, encodeCursor } from "@crewhaus/control-contract";
-import { openRecordFd } from "./io";
 import { endOfLastCompleteLine, tailAt } from "./lines";
 import type { RecordSource } from "./paths";
-import { isSingleFile, retainedSegments, segmentRel } from "./segments";
+import { isSingleFile, openSegment, retainedSegments } from "./segments";
 
 /**
  * One or two positions, ascending, in the codec's shape: what a vector holds for one
@@ -47,7 +46,7 @@ export function endPositions(source: RecordSource): readonly CursorPosition[] {
   const newest = retained.segs.slice(-2);
   if (newest.length === 0) return [firstPosition(source, retained.watermark)];
   return newest.map((seg) => {
-    const opened = openRecordFd(source.root, segmentRel(source.records, seg));
+    const opened = openSegment(source, seg);
     if (!opened.ok) return { seg, off: 0, tail: "" };
     try {
       const off = endOfLastCompleteLine(opened.fd, opened.stats.size);

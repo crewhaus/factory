@@ -339,6 +339,44 @@ describe("crewhaus review (CLI)", () => {
     expect(done.stdout).toContain("review queue is clear");
   }, 60_000);
 
+  test("a verdict at the terminal that its session can't take leaves the item open", async () => {
+    const id = "rev_rater_disagreement_x_t2";
+    enqueueReviewEntries(cwd, [
+      entry(id, { kind: "rater_disagreement", sourceRef: { sessionId: SESSION, turn: 2 } }),
+    ]);
+    const queue = readFileSync(reviewQueuePath(cwd), "utf8");
+    const sessions = join(cwd, ".crewhaus", "sessions");
+    const log = join(sessions, `${SESSION}.jsonl`);
+    const oneTurn = `${JSON.stringify({ kind: "user_message", payload: { content: "q1" } })}\n`;
+    for (const [make, says] of [
+      // A folder where the session's log belongs, and a log that has no second turn.
+      [() => mkdirSync(log), `review item ${id}: the session's log can't take a rating: `],
+      [() => writeFileSync(log, oneTurn), "turn 2 not found"],
+    ] as const) {
+      rmSync(sessions, { recursive: true, force: true });
+      mkdirSync(sessions, { recursive: true });
+      make();
+      let shown = "";
+      const next = Bun.spawn([process.execPath, CLI_PATH, "review", "next"], {
+        cwd,
+        env: { PATH: process.env["PATH"] ?? "" },
+        terminal: {
+          cols: 200,
+          rows: 50,
+          data(terminal, bytes) {
+            const before = shown.includes("[s]kip?");
+            shown += new TextDecoder().decode(bytes);
+            if (!before && shown.includes("[s]kip?")) terminal.write("u\n");
+          },
+        },
+      });
+      expect(await next.exited).toBe(1);
+      expect(shown).toContain(says);
+      expect(readFileSync(reviewQueuePath(cwd), "utf8")).toBe(queue);
+      expect(existsSync(join(cwd, ".crewhaus", "run", "control", "claims"))).toBe(false);
+    }
+  }, 60_000);
+
   test("distill feeder end-to-end: a 2-rater split enqueues a rater_disagreement item", async () => {
     // A session with two turns: turn 1 rated up by one rater (distills), turn
     // 2 split up/down by two raters (withheld → review queue).

@@ -1579,7 +1579,8 @@ describe("url, command and id values", () => {
     // Nor does one that is read from none give any back.
     const untold = Array.from({ length: 50 }, (_, i) => `shut/'a'/${i}*`);
     expect(anywhere([...untold, ...each])).toEqual([...untold, ...each.slice(68)]);
-  });
+    // Slow by construction: thousands of patterns, in calls past the most that are counted for one.
+  }, 20_000);
 
   test("a link as the last name leads anywhere once not each directory in front of it is told", () => {
     const nest = (depth: number) => {
@@ -1618,7 +1619,8 @@ describe("url, command and id values", () => {
         count < 1_024 ? "/w/inner/" : "anywhere",
       ]);
     }
-  });
+    // Slow by construction: two calls with as many patterns as are counted for one.
+  }, 20_000);
 
   // Slow by construction: each call reads thousands of patterns, up to the limit.
   test("the patterns of one call look up so many names, and those after them may lie anywhere", () => {

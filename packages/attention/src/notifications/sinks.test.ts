@@ -22,6 +22,7 @@ import {
   record,
   ruleOn,
   tickInput,
+  unchanged,
 } from "../__test__/notify";
 import { type OutgoingNotice, defaultSenders, osArgvFor } from "./sinks";
 import { createTickState, runNotificationsTick } from "./task";
@@ -63,6 +64,7 @@ describe("Home's webhook", () => {
       {
         hangarRoot: hangar,
         senders: defaultSenders({ platform: "linux", spawnArgv: async () => ({ ok: true }) }),
+        refresh: unchanged,
         gather: async (now) =>
           tickInput({
             home: home({
@@ -141,6 +143,7 @@ describe("Home's webhook", () => {
       {
         hangarRoot: hangar,
         senders: defaultSenders({ platform: "linux", spawnArgv: async () => ({ ok: true }) }),
+        refresh: unchanged,
         gather: async (now) =>
           tickInput({
             home: home({ rules: ruleOn("approval-parked", ["webhook"]), webhookUrl: url }),
@@ -179,6 +182,7 @@ describe("email", () => {
       {
         hangarRoot: hangar,
         senders: defaultSenders({ platform: "linux", spawnArgv: async () => ({ ok: true }) }),
+        refresh: unchanged,
         gather: async (now) =>
           tickInput({
             home: home({ smtp: settings }),

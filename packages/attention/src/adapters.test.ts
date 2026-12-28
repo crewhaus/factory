@@ -10,6 +10,7 @@ import { mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { type AttentionItem, isId, mintId, parseRef } from "@crewhaus/control-contract";
 import { append, decisionsLedger } from "@crewhaus/control-records";
+import { enqueueReviewEntries, entriesFromQuarantine } from "@crewhaus/feedback-distill";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
 import {
   DAY,
@@ -26,7 +27,7 @@ import {
   testFacts,
   treeState,
 } from "./__test__/fleet";
-import { assembleInbox, foldHarness } from "./fold";
+import { assembleInbox, foldHarness, foldModel, harnessAttention } from "./fold";
 import { idOfItem } from "./overlays";
 
 const HRN = "hrn_0123456789abcdef";
@@ -310,6 +311,67 @@ describe("decisions, review entries and Advisor findings", () => {
     expect(inboxOf(dir, { content: true }).items[0]?.body).toEqual({
       excerpt: "the sample asked about refunds",
     });
+  });
+
+  test("an entry that quotes a conversation kept from the reader has no excerpt, and says so", () => {
+    const dir = harnessDir(root(), "review-kept");
+    const [kept, shown] = [`sess_${"1".repeat(16)}`, `sess_${"2".repeat(16)}`] as const;
+    const mined = (id: string, sessionId?: string) => ({
+      id,
+      input: `mined ${id}`,
+      ...(sessionId !== undefined ? { metadata: { sessionId } } : {}),
+    });
+    enqueueReviewEntries(
+      dir,
+      entriesFromQuarantine([mined("s3", kept), mined("s4", shown), mined("s5")], {
+        dataset: "cases",
+        ts: iso(NOW - MIN),
+      }),
+    );
+    enqueueReviewEntries(
+      dir,
+      [kept, shown, "not a session"].map((sessionId, i) => ({
+        schemaVersion: 1,
+        id: `rev_rater_disagreement_${i}`,
+        kind: "rater_disagreement",
+        sourceRef: { sessionId, turn: 1 },
+        ts: iso(NOW - MIN),
+        status: "open",
+        context: `quoted ${i}`,
+      })),
+    );
+    const asked: (string | undefined)[] = [];
+    const read = (content: boolean) => {
+      const { model } = foldModel(dir, testFacts());
+      const ctx = {
+        harness: HRN,
+        dir,
+        now: NOW,
+        content,
+        freshness: { asOf: iso(NOW), mode: "direct-fold" as const },
+        sessionShown: (session: string | undefined) => {
+          asked.push(session);
+          return session === shown;
+        },
+      };
+      const { items } = assembleInbox([harnessAttention(model, ctx, { facts: testFacts() })], NOW);
+      return Object.fromEntries(
+        items.map((item) => [item.source.id.slice(-1), [item.body, item.bodyWithheld]]),
+      );
+    };
+    expect(read(true)).toEqual({
+      0: [undefined, true],
+      1: [{ excerpt: "quoted 1" }, undefined],
+      2: [{ excerpt: "quoted 2" }, undefined],
+      3: [undefined, true],
+      4: [{ excerpt: "mined s4" }, undefined],
+      // A mined case quotes a conversation whether or not it says which.
+      5: [undefined, true],
+    });
+    expect(asked).toEqual([kept, shown, undefined, kept, shown]);
+    const withheld = [undefined, true];
+    expect(Object.values(read(false))).toEqual(Array.from({ length: 6 }, () => withheld));
+    expect(asked).toHaveLength(5);
   });
 
   test("Advisor findings map by their id's family; pending approvals are left out", () => {

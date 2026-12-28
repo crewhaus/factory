@@ -121,6 +121,21 @@ export const TEXT_READINGS: ReadonlyArray<Reading> = [
   readFlags,
 ];
 
+/**
+ * What `maskText` hides in a URL beyond that: a password that holds a bracket, unless all of it is
+ * a variable's name, and the rest of a path segment or a query value that begins as an opaque token.
+ */
+const BRACKETS_IN_A_PASSWORD =
+  /([a-z]:\/\/(?:\$\{[A-Za-z_][\w.]*\}|[^\s"'`<>()[\]{},\\/?#:]*):)(?!\$\{[A-Za-z_][\w.]*\}@)[^\s"'`<>\\/?#]*(?=@)/gi;
+const OPAQUE = String.raw`[A-Za-z0-9_-]{32,}(?![^\s"'\`<>()[\]{},\\+/=&;?#\u0080-\uffff])`;
+const OPAQUE_SEGMENT = new RegExp(String.raw`(/)${OPAQUE}[^\s"'\`<>()[\]{},\\/?#]*`, "g");
+const OPAQUE_VALUE = new RegExp(String.raw`(=)${OPAQUE}[^\s"'\`<>()[\]{},\\#&;]*`, "g");
+export const URL_READINGS: ReadonlyArray<Reading> = [
+  (text) => text.replace(BRACKETS_IN_A_PASSWORD, afterGroup),
+  (text) => text.replace(OPAQUE_SEGMENT, afterGroup),
+  (text) => text.replace(OPAQUE_VALUE, afterGroup),
+];
+
 /** `text` after each reading in turn. */
 export const inTurn = (text: string, readings: ReadonlyArray<Reading>): string =>
   readings.reduce((read, reading) => reading(read), text);

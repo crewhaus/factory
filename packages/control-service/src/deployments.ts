@@ -10,7 +10,6 @@
  * deployment-controller's.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { loadAccessSnapshot } from "@crewhaus/access-control";
 import type { CommandReceipt, DeployQuorumSubject } from "@crewhaus/control-contract";
@@ -44,11 +43,14 @@ import {
   loadEnvChain,
   mergedSpawnEnv,
   readBundleStamp,
+  readEnvFileText,
+  readSpecText,
   resolveBundle,
   resolvedEntryOf,
   verifyActiveBuild,
 } from "@crewhaus/harness-supervisor";
 import { bundleDigest, sameRevision, specRevision } from "@crewhaus/ir/policy";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { ActivationGate } from "./executor";
 import type { Reconciliation } from "./executor";
 import type { OutcomeCode } from "./refusal";
@@ -81,12 +83,7 @@ export const GATES_NOT_RUN = "not-run";
 function specNameOf(harnessDir: string): string | undefined {
   const path = findSpecPath(harnessDir);
   if (path === undefined) return undefined;
-  try {
-    const match = /^name:[ \t]*["']?([^"'\s#]+)/m.exec(readFileSync(path, "utf8"));
-    return match?.[1];
-  } catch {
-    return undefined;
-  }
+  return /^name:[ \t]*["']?([^"'\s#]+)/m.exec(readSpecText(path) ?? "")?.[1];
 }
 
 /** Why a protected environment refuses a build that names no spec revision. */
@@ -172,14 +169,11 @@ async function envChainOf(
   const parts: string[] = [];
   for (const ref of chain.refs) {
     if (!ref.present) continue;
-    let bytes: Buffer;
-    try {
-      bytes = readFileSync(ref.path);
-    } catch {
-      continue;
-    }
+    const file = readEnvFileText(ref.path);
+    if (file.kind !== "read") continue;
     files.push(ref.declaredAs);
-    parts.push(ref.declaredAs, createHash("sha256").update(bytes).digest("hex"));
+    // The file's own bytes, never its decoded text: the digest names what is on disk.
+    parts.push(ref.declaredAs, createHash("sha256").update(file.bytes).digest("hex"));
   }
   return { files, digest: await keyedDigest(key, "env-chain", parts) };
 }
@@ -511,7 +505,7 @@ export async function supersedeEarlier(
 /** The stamp `crewhaus compile` writes into a bundle's manifest, when there is one. */
 function compiledWithOf(bundleDir: string): string | undefined {
   try {
-    const manifest = JSON.parse(readFileSync(`${bundleDir}/package.json`, "utf8")) as {
+    const manifest = JSON.parse(readRegularText(`${bundleDir}/package.json`, RECORD_MAX_BYTES)) as {
       crewhaus?: { compiledWith?: unknown };
     };
     const value = manifest.crewhaus?.compiledWith;
@@ -531,8 +525,10 @@ export const ROOT_BUNDLE_UNRECORDED_MESSAGE =
  */
 function bootInputsOfSpec(harnessDir: string, specPath: string | undefined): string[] | undefined {
   if (specPath === undefined) return [];
+  const text = readSpecText(specPath);
+  if (text === undefined) return undefined;
   try {
-    const parsed: unknown = Bun.YAML.parse(readFileSync(specPath, "utf8"));
+    const parsed: unknown = Bun.YAML.parse(text);
     return bootInputsOf(harnessDir, parsed);
   } catch {
     return undefined;
@@ -569,12 +565,8 @@ function currentBuildRecord(
   if (!Array.isArray(files)) return { message: `the build can't be read: ${files.unreadable}` };
   const [link] = linkEntriesOf(files);
   if (link !== undefined) return { message: buildLinkMessage(link) };
-  let saved: string | undefined;
-  try {
-    saved = specPath === undefined ? undefined : specRevision(readFileSync(specPath, "utf8"));
-  } catch {
-    saved = undefined;
-  }
+  const specText = specPath === undefined ? undefined : readSpecText(specPath);
+  const saved = specText === undefined ? undefined : specRevision(specText);
   const stamped = readBundleStamp(bundle.bundleDir)?.specHash;
   const specHash = sameRevision(stamped, saved) ? saved : undefined;
   const compiledWith = compiledWithOf(bundle.bundleDir);

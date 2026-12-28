@@ -1051,7 +1051,7 @@ describe("the live loop — an honest action turn on the cli stream passes as it
         expect(run.stdout).not.toContain("✗");
       }
     }
-  });
+  }, 20_000); // slow by construction: a whole run for each wording
 
   test("the booking turn: a figure the reader and the call both carry is no claim — halt does not stop it (I10)", async () => {
     const scripts: Parameters<typeof scriptedModel>[0] = [

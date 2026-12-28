@@ -1082,8 +1082,8 @@ export type TextRead =
   | { readonly state: "absent" }
   | { readonly state: "unreadable" };
 
-/** Read a text file, telling one that is not there from one that cannot be read now. */
-export function readTextFile(path: string): TextRead {
+/** Read a session's own text file, telling one that is not there from one that cannot be read now. */
+function readTextFile(path: string): TextRead {
   try {
     return { state: "present", text: readFileSync(path, "utf8") };
   } catch (err) {

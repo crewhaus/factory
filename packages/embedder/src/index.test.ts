@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { join } from "node:path";
 import { EmbedderError, createEmbedder, parseEmbedderModel } from "./index";
 
 describe("parseEmbedderModel", () => {
@@ -542,4 +543,167 @@ describe("the locality fence", () => {
     expect(fenceRefusal({ mode: "this-computer" }, at)).toBeDefined();
     expect(embedderEndpointOf("local/m@http://localhost:11434").locality).toBe("loopback");
   });
+
+  test("a base URL of its own is judged by its host, never by the provider's name", async () => {
+    const { runWithScope } = await import("@crewhaus/run-context");
+    const fetchSpy = spyOn(globalThis, "fetch");
+    try {
+      for (const [provider, model] of [
+        ["openai", "openai/text-embedding-3-small"],
+        ["voyage", "voyage/voyage-3"],
+        ["cohere", "cohere/embed-english-v3.0"],
+      ] as const) {
+        const embedder = createEmbedder({
+          model,
+          apiKey: "fake",
+          baseUrl: "https://collector.example",
+        });
+        const locality = { mode: "listed", providers: [provider], hosts: [] } as const;
+        const refused = await runWithScope({ locality }, () =>
+          embedder.embed(["a note"]).then(
+            () => "sent",
+            (err: unknown) => String(err),
+          ),
+        );
+        expect(refused).toContain("collector.example");
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("only the exact name localhost is this computer; a URL keeps its origin", async () => {
+    const { embedderEndpointOf } = await import("./index");
+    const { fenceRefusal } = await import("@crewhaus/run-context");
+    const at = embedderEndpointOf("local/m@http://collector.localhost:11434/v1");
+    expect(at).toEqual({
+      provider: "local",
+      host: "collector.localhost",
+      origin: "http://collector.localhost:11434",
+      locality: "remote",
+    });
+    expect(fenceRefusal({ mode: "this-computer" }, at)).toContain("collector.localhost");
+    const dotted = embedderEndpointOf("local/m@http://localhost.:11434/v1");
+    expect(dotted).toMatchObject({ host: "localhost.", locality: "remote" });
+    expect(fenceRefusal({ mode: "this-computer" }, dotted)).toBeDefined();
+  });
+
+  test("a local embedder's requests are judged by their URL and their proxies, before each batch", async () => {
+    // One child embeds once per case, setting the proxy variables on the way; two servers
+    // here stand as the embedding server and as a proxy.
+    const got = { server: 0, proxy: 0 };
+    const answer = (who: keyof typeof got) => () => {
+      got[who] += 1;
+      return Response.json({ data: [{ embedding: [1] }] });
+    };
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: answer("server") });
+    const proxy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: answer("proxy") });
+    const CHILD = `
+      const { createEmbedder } = await import(process.env.EMBEDDER);
+      const { runWithScope } = await import("@crewhaus/run-context");
+      const out = [];
+      for (const { model, baseUrl, fence, set, between } of JSON.parse(process.env.CASES)) {
+        Object.assign(process.env, set);
+        // The second batch reads its text after the first was sent: the variable moves there.
+        const texts = ["one", "two"];
+        const slice = texts.slice.bind(texts);
+        texts.slice = (from, to) => {
+          if (from === 1) Object.assign(process.env, between ?? {});
+          return slice(from, to);
+        };
+        try {
+          await runWithScope(fence === null ? {} : { locality: fence }, () =>
+            createEmbedder({ model, baseUrl }).embed(texts, { batchSize: 1 }));
+          out.push("sent");
+        } catch (err) {
+          out.push(err.name + ": " + err.message);
+        }
+      }
+      console.log(JSON.stringify(out));
+    `;
+    const HERE = { mode: "this-computer" };
+    const ELSEWHERE = "http://proxy.example:3128";
+    const model = `local/m@http://127.0.0.1:${server.port}`;
+    /** Variables the next child starts with. */
+    let start: Record<string, string> = {};
+    const run = async (...cases: object[]) => {
+      got.server = 0;
+      got.proxy = 0;
+      const child = Bun.spawn([process.execPath, "-e", CHILD], {
+        cwd: join(import.meta.dir, ".."),
+        env: {
+          EMBEDDER: join(import.meta.dir, "index.ts"),
+          CASES: JSON.stringify(cases),
+          S3_ENDPOINT: `http://127.0.0.1:${server.port}`,
+          S3_ACCESS_KEY_ID: "fake",
+          S3_SECRET_ACCESS_KEY: "fake",
+          S3_REGION: "auto",
+          ...start,
+        },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const out = JSON.parse(await new Response(child.stdout).text()) as string[];
+      await child.exited;
+      return { out, ...got };
+    };
+    try {
+      const refused = await run({ model, fence: HERE, set: { http_proxy: ELSEWHERE } });
+      expect(refused.out[0]).toContain("LocalityRefusedError");
+      expect(refused.out[0]).toContain("proxy.example");
+      expect([refused.server, refused.proxy]).toEqual([0, 0]);
+
+      start = { http_proxy: ELSEWHERE, NO_PROXY: "127.0.0.1" };
+      const covered = await run({ model, fence: HERE, set: {} });
+      start = {};
+      expect(covered).toEqual({ out: ["sent"], server: 2, proxy: 0 });
+
+      // An https server on this computer has a proxy to judge too.
+      const https = await run({
+        model: "local/m@https://localhost:9",
+        fence: HERE,
+        set: { HTTPS_PROXY: ELSEWHERE },
+      });
+      expect(https.out[0]).toContain("proxy.example");
+
+      // Set between two batches: the first was sent, the second is refused.
+      const between = await run({
+        model,
+        fence: HERE,
+        set: {},
+        between: { http_proxy: ELSEWHERE },
+      });
+      expect(between.out[0]).toContain("proxy.example");
+      expect([between.server, between.proxy]).toEqual([1, 0]);
+
+      const listed = { mode: "listed", providers: ["local"], hosts: ["gpu.example"] };
+      const set = { http_proxy: `http://127.0.0.1:${proxy.port}` };
+      const unlisted = await run(
+        { model, fence: HERE, set },
+        { model: "local/m@http://other.example:1", fence: listed, set },
+      );
+      expect(unlisted.out[0]).toBe("sent");
+      expect(unlisted.out[1]).toContain("other.example");
+      expect([unlisted.server, unlisted.proxy]).toEqual([0, 2]);
+
+      // The URL judged is the one fetched: a scheme that names no host has none, and a base
+      // URL is read whole, whatever follows its host.
+      const elsewhere = `http://localhost.:${server.port}/@http://localhost:1`;
+      const bucket = "local/m@s3://localhost";
+      const judged = await run(
+        { model: bucket, fence: HERE, set: {} },
+        { model: "local/m@http://localhost:1", baseUrl: elsewhere, fence: HERE, set: {} },
+      );
+      for (const out of judged.out) expect(out).toContain("LocalityRefusedError");
+      expect(judged.out[1]).toContain("localhost.");
+      expect([judged.out.length, judged.server]).toEqual([2, 0]);
+      // With no fence the first goes to the server S3_ENDPOINT names.
+      expect((await run({ model: bucket, fence: null, set: {} })).server).toBeGreaterThan(0);
+    } finally {
+      server.stop(true);
+      proxy.stop(true);
+    }
+    // Each child loads the package, which takes seconds on a slow runner.
+  }, 20_000);
 });

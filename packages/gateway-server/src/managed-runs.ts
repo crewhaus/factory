@@ -1,6 +1,6 @@
 /**
  * `@crewhaus/gateway-server/managed-runs`: a managed daemon's `crewhaus.v1`
- * run handler, its run records, and the two checks its boot makes.
+ * run handler, its run records, and the checks its boot makes.
  *
  * Runs are recorded before they execute. `runs.create` and `runs.continue`
  * mint a canonical run id (`run_` and 26 characters), win the claim
@@ -40,6 +40,21 @@
  * claims it. An input with no row past {@link ORPHAN_INPUT_GRACE_MS} is removed
  * and never looked at again.
  *
+ * Scheduled runs ({@link ManagedRuns.runScheduled}). A turn a schedule lane
+ * starts for a tenant is recorded like the rest, `running` before the turn and
+ * its ending after it, with the tenant and, as its trigger, the lane that
+ * started it. It is counted while it runs, and its tenant's `runs.cancel`
+ * stops it.
+ *
+ * Admission. The daemon reads none of Home's access records, so it cannot ask
+ * whether whoever queued a run may still start it. Home asks, and then admits
+ * the run ({@link admitManagedRun}): a run of Home's tenant that a command
+ * queued (its row carries `cmd`) starts only once the claim `admit/<run>` names
+ * that run and that command. Until then it stays `queued`, looked at again on
+ * every pass, and its queue limit still applies. While an admitted run waits,
+ * Home asks again once a minute, and cancels it on a no. A run of any other
+ * tenant, and one no command queued, needs no admission.
+ *
  * The handler is branded (`MANAGED_RUN_HANDLER`), so the gateway hands it the
  * verdict on the run input it classified at "api", and the handler records a
  * refused input before it answers; kept input arrives tagged in the run's
@@ -72,6 +87,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { AuditLog } from "@crewhaus/audit-log";
 import { boundaryRuleIds } from "@crewhaus/boundary-classifier";
 import {
+  APPROVAL_ID_RE,
   CANONICAL_RUN_ID_RE,
   EXECUTION_RUN_ID_RE,
   RECEIPT_VIA,
@@ -86,6 +102,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type LeaseProbe,
+  type Ledger,
   type LedgerRecord,
   type RunSensitivityMarks,
   append,
@@ -104,7 +121,7 @@ import {
   subjectRefOf,
 } from "@crewhaus/control-records";
 import type { BudgetStore } from "@crewhaus/durable-state";
-import { formatRunFailure, isRunFailedError } from "@crewhaus/errors";
+import { type FailureReport, formatRunFailure, isRunFailedError } from "@crewhaus/errors";
 import { ErrorCode } from "@crewhaus/gateway-protocol";
 import type { ControlPlane } from "@crewhaus/gateway-protocol/control";
 import {
@@ -124,16 +141,19 @@ import {
   runWithScope,
   withInboundContent,
 } from "@crewhaus/run-context";
-import { type Tenant, buildTenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
+import { type Tenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
 import {
   GatewayCodedError,
+  HOME_RUN_TENANT,
   MANAGED_RUN_HANDLER,
   MANAGED_RUN_PLANE,
   type ManagedRunPlane,
+  isReservedTenantName,
 } from "./coded";
 import { estimateRunUsage } from "./estimate";
 import type { ResolveRunEvents, RunHandler, RunInputVerdict, UsageDelta } from "./index";
 import { classifyManagedInput } from "./managed-classify";
+import { createTenantNames } from "./tenant-names";
 
 export {
   GatewayCodedError,
@@ -144,6 +164,9 @@ export {
 
 /** What started a run this module records. */
 const API_TRIGGER: Trigger = Object.freeze({ kind: "api" });
+
+/** What started a scheduled run whose scope names no lane. */
+const SCHEDULE_TRIGGER: Trigger = Object.freeze({ kind: "schedule" });
 
 /**
  * What started a run: the API, for a work item when it serves one, through the door its
@@ -292,6 +315,23 @@ export type ManagedRuns = {
    * never rejects.
    */
   claimQueued(): Promise<void>;
+  /**
+   * Run one scheduled turn in its tenant's scope (`withTenant`) and answer its
+   * reply, recorded with the tenant, the session and the lane whose scope it is
+   * called in. A turn that throws ends its run and rejects with the same error.
+   */
+  runScheduled(args: ScheduledRunArgs): Promise<string>;
+};
+
+/** One scheduled turn of a tenant, as {@link ManagedRuns.runScheduled} takes it. */
+export type ScheduledRunArgs = {
+  readonly tenant: Tenant;
+  readonly sessionId: string;
+  /**
+   * The turn: hand `runContext` to the loop, so cancel and the lane's scope reach it, and
+   * `log`, the tenant's audit log, as its audit sinks.
+   */
+  readonly turn: (runContext: RunContext, log: AuditLog) => Promise<string>;
 };
 
 /** How a run this module records ended. */
@@ -365,6 +405,37 @@ function endingOf(err: unknown, ctx: RunContext): Ending {
       : undefined;
   if (failureClass === "approval_pending") return { state: "waiting-for-approval" };
   return { state: "failed", failureClass: failureClass ?? "unknown" };
+}
+
+/** `value` as one word of a POSIX command line. */
+function shellWord(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * `report` as the daemon's own log shows it. A parked approval's `Fix:` is the
+ * one command that decides it: run from the harness's folder, whose approver
+ * list and rules apply, on the session folder its tenant's requests are kept
+ * under. `--always` is named only where the report offers it. Every other
+ * report is answered as it is. The command names paths of this server, so it is
+ * for the operator's log only, never for the report a tenant's client can be sent.
+ */
+export function reportForLog(
+  report: FailureReport,
+  tenant: Tenant,
+  harnessDir: string = process.cwd(),
+): FailureReport {
+  if (report.class !== "approval_pending") return report;
+  // The report ends with the id of the request the run is parked as.
+  const last = /\bparked as approval (\S+?)\.?$/.exec(report.detail)?.[1];
+  const id = last !== undefined && APPROVAL_ID_RE.test(last) ? last : "<the approval id above>";
+  const always = report.remediation?.includes("--always")
+    ? "; `--always` on a grant also makes a standing rule for this call, if one can name it, for every tenant"
+    : "";
+  return {
+    ...report,
+    remediation: `decide it for tenant ${tenant.id} (grant or deny${always}) with: cd ${shellWord(resolve(harnessDir))} && CREWHAUS_SESSION_DIR=${shellWord(tenant.sessionRoot)} crewhaus approvals grant ${id}`,
+  };
 }
 
 function holderOf(record: LedgerRecord): Holder | undefined {
@@ -474,6 +545,8 @@ export type QueueManagedRunOptions = {
   readonly by: string;
   /** The credential (`crd_…`) it was queued with, written on its `queued` row beside `by`. */
   readonly byCredential?: string;
+  /** The sign-in session (`crd_…`) it was queued from, written on its `queued` row beside `by`. */
+  readonly bySession?: string;
   /**
    * Who the run serves, as a verified source named them. Kept in the input
    * file only, which the follower removes once it has read it.
@@ -515,7 +588,9 @@ export type QueueManagedRunAnswer =
  * `.crewhaus/run/control/inputs/<run>.json` (`0600`, created exclusively, inside
  * the harness on disk), then its `queued` row, with the tenant and who queued
  * it, goes on the run ledger. The daemon's follower claims and runs it, and
- * removes the file once it has read it. The one writer of queued managed runs.
+ * removes the file once it has read it; one a command queues for Home's tenant
+ * waits for its admission first ({@link admitManagedRun}). The one writer of
+ * queued managed runs.
  */
 export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAnswer {
   const env = opts.env ?? process.env;
@@ -526,6 +601,9 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     validateTenantId(opts.tenant);
   } catch (err) {
     return { ok: false, reason: (err as Error).message };
+  }
+  if (isReservedTenantName(opts.tenant) && opts.tenant !== HOME_RUN_TENANT) {
+    return { ok: false, reason: `tenant id ${JSON.stringify(opts.tenant)} is reserved` };
   }
   if (!isStoredActor(opts.by)) {
     return {
@@ -548,6 +626,9 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
   }
   if (opts.byCredential !== undefined && !isId("crd", opts.byCredential)) {
     return { ok: false, reason: "byCredential must be a credential id (crd_…)" };
+  }
+  if (opts.bySession !== undefined && !isId("crd", opts.bySession)) {
+    return { ok: false, reason: "bySession must be a sign-in session id (crd_…)" };
   }
   if (opts.workItem !== undefined && !isId("wi", opts.workItem)) {
     return { ok: false, reason: "workItem must be a work item id (wi_…)" };
@@ -600,6 +681,7 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     tenant: opts.tenant,
     by: opts.by,
     ...(opts.byCredential !== undefined ? { byCredential: opts.byCredential } : {}),
+    ...(opts.bySession !== undefined ? { bySession: opts.bySession } : {}),
     ...(opts.deployment !== undefined ? { deployment: opts.deployment } : {}),
     ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     ...(opts.attemptOf !== undefined ? { attemptOf: opts.attemptOf } : {}),
@@ -614,6 +696,52 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
   return { ok: true, runId };
 }
 
+export type AdmitManagedRunOptions = {
+  readonly harnessDir: string;
+  /** The queued run to admit. */
+  readonly runId: string;
+  /** The command receipt (`cmd_…`) that queued it, as its `queued` row names it. */
+  readonly cmd: string;
+};
+
+export type AdmitManagedRunAnswer =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+/** The claim that admits a queued run. */
+const admissionOf = (runId: string): string => `admit/${runId}`;
+
+/** Whether a queued run is admitted, by an admission that names this run and this command. */
+function isAdmitted(ledger: Ledger, runId: string, cmd: string): boolean {
+  const read = readClaim(ledger, admissionOf(runId));
+  return read.ok && read.content.record["run"] === runId && read.content.record["cmd"] === cmd;
+}
+
+/**
+ * Let a managed daemon start a run a command queued for Home's tenant: publish the claim
+ * `admit/<run>`, naming the run and the command. Home calls it once it has asked, with the
+ * run's row on the ledger, whether whoever queued the run may still start it. A run already
+ * admitted for the same command is admitted; an admission that names another is not one.
+ * The one writer of admissions.
+ */
+export function admitManagedRun(opts: AdmitManagedRunOptions): AdmitManagedRunAnswer {
+  if (!CANONICAL_RUN_ID_RE.test(opts.runId)) {
+    return { ok: false, reason: "an admission names a crewhaus run id: run_ and 26 characters" };
+  }
+  if (!isId("cmd", opts.cmd)) {
+    return { ok: false, reason: "an admission names a command receipt id (cmd_…)" };
+  }
+  const ledger = runsLedger(opts.harnessDir);
+  const published = publishClaim(ledger, admissionOf(opts.runId), {
+    run: opts.runId,
+    cmd: opts.cmd,
+  });
+  if (published.ok) return { ok: true };
+  return published.code === "exists" && isAdmitted(ledger, opts.runId, opts.cmd)
+    ? { ok: true }
+    : { ok: false, reason: published.reason };
+}
+
 /**
  * The managed daemon's runs: the handler the gateway calls, the bus resolver
  * `runs.subscribe` reads, and the queued-run follower. See the module docblock.
@@ -625,6 +753,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
   const probe = opts.probe ?? defaultLeaseProbe;
   const warnLine = opts.log ?? ((line: string) => process.stderr.write(`${line}\n`));
   const ledgerOn = env["CREWHAUS_RUN_LEDGER"] !== "0";
+  const tenantNamed = createTenantNames(opts);
   const ledger = runsLedger(harnessDir);
   const host = hostname();
   const replicaId = replicaIdFrom(env, host);
@@ -683,13 +812,15 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
       readonly workItem?: string;
       readonly via?: ReceiptVia;
       readonly kind?: "retry";
+      /** What started the run, on its first and last row. Absent, what the fields above say. */
+      readonly trigger?: Trigger;
     },
   ): RunRows {
     const running = append(ledger, {
       id: runId,
       state: "running",
       at: stamp(),
-      trigger: triggerFor(fields.workItem, fields.via, fields.kind),
+      trigger: fields.trigger ?? triggerFor(fields.workItem, fields.via, fields.kind),
       session: fields.session,
       ...(fields.resumeScope !== undefined ? { resumeScope: fields.resumeScope } : {}),
       ...(fields.workItem !== undefined ? { workItem: fields.workItem } : {}),
@@ -717,7 +848,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
           id: runId,
           state: ending.state,
           at: stamp(),
-          trigger: fields.kind === "retry" ? { kind: "retry" } : API_TRIGGER,
+          trigger: fields.trigger ?? (fields.kind === "retry" ? { kind: "retry" } : API_TRIGGER),
           tenant: tenantId,
           ...("failureClass" in ending ? { failureClass: ending.failureClass } : {}),
           ...(subjectRef !== undefined ? { subjectRef } : {}),
@@ -735,7 +866,11 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
   function claimAndStart(
     runId: string,
     tenantId: string,
-    fields: { readonly session: string; readonly resumeScope: string | undefined },
+    fields: {
+      readonly session: string;
+      readonly resumeScope: string | undefined;
+      readonly trigger?: Trigger;
+    },
     clientNamed: boolean,
   ): RunRows | "taken" {
     if (!ledgerOn) return NO_ROWS;
@@ -879,7 +1014,8 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
         // A classified failure renders its report on the daemon's stderr; the
         // daemon keeps serving, and the caller gets the error.
         if (isRunFailedError(err)) {
-          process.stderr.write(`${formatRunFailure(err.report, { prefix: "[managed]" })}\n`);
+          const report = reportForLog(err.report, plan.tenant, harnessDir);
+          process.stderr.write(`${formatRunFailure(report, { prefix: "[managed]" })}\n`);
         }
         await plan.rows.end(endingOf(err, runContext), plan.subject);
         throw err;
@@ -1134,11 +1270,12 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
       // A holder on another replica is never probed: a pid means nothing across
       // pid namespaces.
       if (!reusedPid && !holderProvablyDead(judged, probe, replicaId)) continue;
+      const trigger = object.record["trigger"];
       const written = append(ledger, {
         id: object.id,
         state: "interrupted",
         at: stamp(),
-        trigger: API_TRIGGER,
+        trigger: typeof trigger === "object" && trigger !== null ? trigger : API_TRIGGER,
         tenant: object.record["tenant"],
         by: "sys:reconcile",
       });
@@ -1146,11 +1283,23 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     }
   }
 
-  function tenantNamed(id: string): Tenant {
-    return (
-      opts.tenantOverrides?.[id] ??
-      buildTenant(id, opts.tenantsRoot !== undefined ? { tenantsRoot: opts.tenantsRoot } : {})
+  /**
+   * The tenant a queued run's row names, told apart as a token's is
+   * (`./tenant-names`), or `undefined` when the id names none.
+   */
+  function tenantFor(id: string): Tenant | undefined {
+    let reason: string;
+    try {
+      const named = tenantNamed(id);
+      if (named.ok) return named.tenant;
+      reason = named.reason;
+    } catch {
+      reason = "is not a tenant id";
+    }
+    warnLine(
+      `[managed] a queued run was not started: its tenant id ${JSON.stringify(id)} ${reason}`,
     );
+    return undefined;
   }
 
   /** Run one queued run whose claim this process won. Never rejects. */
@@ -1182,10 +1331,8 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
         ...(kind !== undefined ? { kind } : {}),
       });
       const subject = input?.subject;
-      let tenant: Tenant;
-      try {
-        tenant = tenantNamed(tenantId);
-      } catch {
+      const tenant = tenantFor(tenantId);
+      if (tenant === undefined) {
         await rows.end({ state: "failed", failureClass: "config" }, subject);
         return;
       }
@@ -1254,6 +1401,55 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
       }
     } catch (err) {
       warnLine(`[managed] queued run ${runId} ended with an error: ${(err as Error).message}`);
+    } finally {
+      live.delete(runId);
+    }
+  }
+
+  /** Run one scheduled turn in its tenant's scope, whatever scope it is called in. */
+  async function runScheduled(args: ScheduledRunArgs): Promise<string> {
+    return withTenant(args.tenant, () => scheduledTurn(args));
+  }
+
+  /**
+   * One scheduled turn: its context takes the lane's trigger and resume scope, so a grant
+   * decided for the lane reaches its next run, and its rows carry them. The reply is the
+   * caller's to report; its spend is counted by `budget.period`. While intake is closed no
+   * row is written, and the loop refuses the turn itself.
+   */
+  async function scheduledTurn(args: ScheduledRunArgs): Promise<string> {
+    const { tenant, sessionId, turn } = args;
+    const runContext = createRunContext({ runId: mintRunId(), sessionId });
+    const { runId } = runContext;
+    const run: LiveRun = { tenantId: tenant.id, cancelled: false, ctx: runContext };
+    live.set(runId, run);
+    try {
+      const started =
+        intakeVerdict(harnessDir).state === "closed"
+          ? NO_ROWS
+          : claimAndStart(
+              runId,
+              tenant.id,
+              {
+                session: sessionId,
+                resumeScope: runContext.resumeScope ?? sessionScope(sessionId),
+                trigger: runContext.trigger ?? SCHEDULE_TRIGGER,
+              },
+              false,
+            );
+      const rows = started === "taken" ? NO_ROWS : started;
+      let reply: string;
+      try {
+        reply = await turn(runContext, await opts.getAuditLog(tenant));
+      } catch (err) {
+        await rows.end(endingOf(err, runContext), undefined);
+        throw err;
+      }
+      await rows.end(
+        isCancelReason(runContext.abortSignal) ? { state: "cancelled" } : { state: "succeeded" },
+        undefined,
+      );
+      return reply;
     } finally {
       live.delete(runId);
     }
@@ -1363,6 +1559,12 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
         expireQueued(id, object.record);
         continue;
       }
+      // Home's own run waits until Home admits it: not settled, so the next pass looks
+      // again, and its queue limit above still ends it.
+      const cmd = object.record["cmd"];
+      if (tenantId === HOME_RUN_TENANT && typeof cmd === "string" && !isAdmitted(ledger, id, cmd)) {
+        continue;
+      }
       if (intakeVerdict(harnessDir).state === "closed") break;
       if (opts.intakeGate?.().paused === true) break;
       const claimed = publishClaim(ledger, `run/${id}`, holderRecord());
@@ -1441,6 +1643,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     handler,
     resolveRunEvents,
     claimQueued: () => claimQueued().catch(() => undefined),
+    runScheduled,
     async start(): Promise<void> {
       if (started) return;
       started = true;
@@ -1553,4 +1756,17 @@ export function checkTenantsRoot(opts: {
   return shared
     ? "[managed] this spec declares a tool that works on files, so CREWHAUS_TENANTS_ROOT must neither be the harness directory nor contain it; set it to an absolute path such as /home/you/.crewhaus/tenants/<harness>."
     : undefined;
+}
+
+/**
+ * The refusal message when `CREWHAUS_FEDERATION_DEPLOYMENT_ID` is a reserved
+ * tenant id (`RESERVED_TENANT_IDS`) in any letter case, else `undefined`. The
+ * id is asked about whether or not the rest of the federation is configured.
+ */
+export function checkFederationDeploymentId(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const id = env["CREWHAUS_FEDERATION_DEPLOYMENT_ID"];
+  if (id === undefined || !isReservedTenantName(id)) return undefined;
+  return `[managed] CREWHAUS_FEDERATION_DEPLOYMENT_ID is ${JSON.stringify(id)}, a name reserved for the runs Home starts; give this deployment another id.`;
 }

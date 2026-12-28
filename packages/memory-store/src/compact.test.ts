@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
 import { purge } from "./erasure";
-import { _setCompactSeamsForTest, createMemoryStore } from "./index";
+import { MEMORY_FILE_MAX_BYTES, _setCompactSeamsForTest, createMemoryStore } from "./index";
 
 let tmp: string;
 
@@ -39,6 +39,14 @@ function liveLines(path: string): string[] {
     .split("\n")
     .filter((l) => l !== "");
 }
+
+test("a memory file larger than is read of it is not compacted, and the refusal says so", async () => {
+  const store = createMemoryStore({ specName: "large", rootDir: tmp });
+  await store.remember("a fact");
+  truncateSync(store.path(), MEMORY_FILE_MAX_BYTES + 1);
+  await expect(store.compact()).rejects.toThrow("so it was not read");
+  expect(statSync(store.path()).size).toBe(MEMORY_FILE_MAX_BYTES + 1);
+});
 
 describe("compaction under concurrency", () => {
   test("a remember made after the snapshot, before the lock, survives", async () => {

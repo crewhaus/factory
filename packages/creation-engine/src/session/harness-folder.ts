@@ -14,7 +14,6 @@ import {
   type Dirent,
   existsSync,
   lstatSync,
-  readFileSync,
   readdirSync,
   realpathSync,
   rmdirSync,
@@ -33,6 +32,11 @@ import {
   foldStates,
   withLedgerLock,
 } from "@crewhaus/control-records";
+import {
+  LOG_MAX_BYTES,
+  readRegularFile,
+  readRegularText,
+} from "@crewhaus/tool-safety/regular-file";
 import { isBelow, isUnder } from "../contained";
 import { type ResourceRow, digestOf, isHeld, readResources } from "./store";
 
@@ -41,11 +45,8 @@ export const SETUP_WRITERS = ["home.creation", "cli.create"] as const;
 
 /** The digest of a plain file's bytes, or `undefined` when it is not one this can read. */
 export function fileDigest(path: string): string | undefined {
-  try {
-    return lstatSync(path).isFile() ? digestOf(readFileSync(path)) : undefined;
-  } catch {
-    return undefined;
-  }
+  const read = readRegularFile(path, LOG_MAX_BYTES, { followLinks: false });
+  return read.kind === "read" ? digestOf(read.bytes) : undefined;
 }
 
 /** Whether anything has this name, a link that leads nowhere too. Nothing is below a file. */
@@ -198,7 +199,7 @@ function objectsOf(ledger: Ledger): readonly FoldedObject[] | undefined {
 function linesOf(path: string): Record<string, unknown>[] | undefined {
   if (!isThere(path)) return [];
   try {
-    const rows = readFileSync(path, "utf8")
+    const rows = readRegularText(path, LOG_MAX_BYTES)
       .split("\n")
       .filter((line) => line.trim() !== "")
       .map((line) => JSON.parse(line) as unknown);

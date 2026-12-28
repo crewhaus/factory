@@ -59,17 +59,7 @@
  * pulled copy from the harness that retracted it, and only that copy.
  */
 import { createHash } from "node:crypto";
-import {
-  constants,
-  closeSync,
-  existsSync,
-  fstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
 import {
@@ -79,6 +69,11 @@ import {
   isMemorySpecName,
   isMemoryTombstone,
 } from "@crewhaus/memory-store";
+import {
+  LOG_MAX_BYTES,
+  RECORD_MAX_BYTES,
+  readRegularFile,
+} from "@crewhaus/tool-safety/regular-file";
 import { type SecretMatch, hasHighEntropyToken, jwtMatches, pemBlockMatches } from "./secret-scan";
 
 /** Thrown for operational failures. The CLI routes the message through
@@ -486,7 +481,7 @@ function readRawMemoryFile(path: string): RawMemory[] {
  */
 export function harnessSpecName(harnessDir: string): string | undefined {
   for (const file of ["crewhaus.yaml", "crewhaus.yml"]) {
-    const text = readRegularText(join(harnessDir, file));
+    const text = specTextAt(join(harnessDir, file));
     if (text === undefined) continue;
     const m = /^name:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s#]+))[ \t]*(?:#.*)?$/m.exec(text);
     const name = m === null ? undefined : (m[1] ?? m[2] ?? m[3]);
@@ -495,21 +490,10 @@ export function harnessSpecName(harnessDir: string): string | undefined {
   return undefined;
 }
 
-/** A file's text, or `undefined` when there is none to read: a named pipe or a device too. */
-function readRegularText(path: string): string | undefined {
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-  } catch {
-    return undefined;
-  }
-  try {
-    return fstatSync(fd).isFile() ? readFileSync(fd, "utf-8") : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    closeSync(fd);
-  }
+/** A spec's text, or `undefined` when there is none to read: a named pipe or a device too. */
+function specTextAt(path: string): string | undefined {
+  const read = readRegularFile(path, RECORD_MAX_BYTES);
+  return read.kind === "read" ? read.text : undefined;
 }
 
 /** The refusal for a pull into a harness whose spec names no memory store. */
@@ -665,12 +649,21 @@ export function validateRetraction(
   };
 }
 
-/** Read the shared retractions. Missing → []. A malformed line is skipped with a warning. */
+/**
+ * Read the shared retractions. Missing → []. A malformed line is skipped with a warning. A
+ * file that is there and can't be read throws {@link KnowledgeSyncError}, at once: an erasure
+ * and a pull go on only when they know what was retracted.
+ */
 export function readRetractions(sharedDir: string): Retraction[] {
-  const path = join(sharedDir, SHARED_RETRACTIONS_FILE);
-  if (!existsSync(path)) return [];
+  const file = readRegularFile(join(sharedDir, SHARED_RETRACTIONS_FILE), LOG_MAX_BYTES);
+  if (file.kind === "absent") return [];
+  if (file.kind === "unreadable") {
+    throw new KnowledgeSyncError(
+      `the shared retractions can't be read: ${SHARED_RETRACTIONS_FILE} has to be a regular, readable file of at most ${LOG_MAX_BYTES / (1024 * 1024)} MiB`,
+    );
+  }
   const out: Retraction[] = [];
-  for (const line of readFileSync(path, "utf-8").split("\n")) {
+  for (const line of file.text.split("\n")) {
     if (line.trim() === "") continue;
     let parsed: unknown;
     try {

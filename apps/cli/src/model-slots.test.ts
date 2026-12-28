@@ -16,7 +16,7 @@ import {
   modelDataPath,
   primarySlot,
 } from "@crewhaus/ir/slots";
-import { modelEndpointOf } from "@crewhaus/model-router";
+import { OPENAI_COMPAT_HOSTS, modelEndpointOf } from "@crewhaus/model-router";
 import { parseSpec } from "@crewhaus/spec";
 import { humanOwnedReason } from "@crewhaus/spec-patch";
 import { auditModelSlots, formatModelsExplain } from "./models-cli";
@@ -476,6 +476,7 @@ agent:
       label: "sub_agents.peer.federation.url",
       provider: "federation",
       host: "peer.example",
+      origin: "https://peer.example",
       locality: "remote",
     });
     expect(manifest.entries).toContainEqual({
@@ -536,8 +537,7 @@ test("the IR's data path and the router agree on where each model string goes", 
     "vertex/claude-sonnet-4-5",
     "vertex/gemini-2.5-pro",
     "azure/my-deployment",
-    "groq/llama-3.3-70b",
-    "together/qwen3-coder",
+    ...Object.keys(OPENAI_COMPAT_HOSTS).map((name) => `${name}/some-model`),
     "local/qwen3",
     "local/qwen3@http://localhost:11434/v1",
     "local/qwen3@http://[::1]:8080/v1",
@@ -552,8 +552,7 @@ test("the IR's data path and the router agree on where each model string goes", 
       router.locality,
       router.fixed === true,
     ]);
-    if (router.locality === "loopback" || ir.host !== undefined) {
-      expect([model, ir.host]).toEqual([model, router.host]);
-    }
+    // A grant is checked against the first and a run against the second: the same host.
+    expect([model, ir.host]).toEqual([model, router.host]);
   }
 });

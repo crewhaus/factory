@@ -4,12 +4,14 @@
  * On this computer it reaches the running Home: on macOS and Linux Home's own key goes
  * only over Home's own socket, and on Windows over loopback only to a running Home at a
  * loopback IP address. Otherwise it sends nothing and says why. With
- * `--server <url>`, or `CREWHAUS_SERVER` when no `--server` is given, it uses the personal
- * token `crewhaus login` kept for that Home; plain http to another computer needs
- * `--allow-http`. Paths are built from the operation table Home publishes, so the CLI keeps
+ * `--server <url>`, or `CREWHAUS_SERVER` when no `--server` is given (refused when a
+ * dotenv file in the folder defines it, and never used in a command Home runs as a job), it
+ * uses the personal token `crewhaus login` kept for that Home; plain http to another computer
+ * needs `--allow-http`. Paths are built from the operation table Home publishes, so the CLI keeps
  * no route map. It prints the answer as Home sent it (a masked field stays masked), with
- * every display control escaped (`./printable`), and exits 0 on success, or with the
- * control band's code for the error Home named.
+ * every display control escaped (`./printable`), and exits 0 on success, with the receipt's
+ * own exit when Home did not carry the command out, 54 when what answered is not a Home
+ * (`./home-answer`), or with the control band's code for the error Home named.
  *
  * An operation that writes (any method but GET) is refused before anything is sent, on
  * either way to Home, when an agent's tool started the command (`CREWHAUS_AGENT_TOOL`) or
@@ -19,15 +21,31 @@
  */
 import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
-import { createClient } from "@crewhaus/control-contract/http";
-import { resolveHangarRoot } from "@crewhaus/harness-registry";
+import {
+  EXIT_FOR_ERROR,
+  OPERATIONS,
+  type OperationRow,
+  PROTOCOL_ID,
+} from "@crewhaus/control-contract";
+import { type CallAnswer, createClient } from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import {
+  type NotHomesAnswer,
+  isReceiptState,
+  notAHome,
+  notHomesAnswer,
+  receiptExit,
+} from "./home-answer";
 import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
 import {
+  type CommandFolder,
   type SecretsStore,
+  envServerOf,
+  homeJobRefusalOf,
   localTransport,
+  remoteFetch,
   remoteHomeOf,
+  signInRootOf,
   writeMarkerRefusal,
 } from "./remote-homes";
 import type { CliFamily } from "./verbs";
@@ -54,7 +72,8 @@ export const CLI_FAMILY = {
   },
 } as const satisfies CliFamily;
 
-export type ApiDeps = {
+/** The folder's dotenv files choose neither Home, nor its directories, nor the way there. */
+export type ApiDeps = CommandFolder & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof fetch;
   readonly secrets?: SecretsStore;
@@ -162,7 +181,7 @@ export async function runApiCommand(
       exitCode: EXIT_FOR_ERROR.invalid,
     };
   }
-  const op = OPERATIONS.find((row) => row.id === parsed.operation);
+  const op: OperationRow | undefined = OPERATIONS.find((row) => row.id === parsed.operation);
   if (op === undefined) {
     // Every operation id holds a dot: a word without one is a sub-verb this family lacks.
     if (!parsed.operation.includes(".")) {
@@ -218,20 +237,34 @@ export async function runApiCommand(
       };
     }
   }
-  const hangarRoot = resolveHangarRoot(env);
+  const folder: CommandFolder = {
+    ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
+    ...(deps.readFile !== undefined ? { readFile: deps.readFile } : {}),
+  };
+  // Home's own key and every kept sign-in are under one directory, on either way to Home.
+  const root = signInRootOf({ env, command: "crewhaus api", ...folder });
+  if ("line" in root) return { lines: exitLines([root.line], false), exitCode: root.exitCode };
+  const { hangarRoot } = root;
+  const job = parsed.server === undefined ? homeJobRefusalOf({ env, ...folder }) : undefined;
+  if (job !== undefined) {
+    return { lines: exitLines([`api: ${job.line}`], false), exitCode: job.exitCode };
+  }
   const fetchImpl = deps.fetch ?? fetch;
   let transport: {
     baseUrl: string;
     token?: string;
     fetch: (input: string, init?: RequestInit) => Promise<Response>;
   };
-  const server = parsed.server ?? (env["CREWHAUS_SERVER"] || undefined);
+  /** The Home elsewhere that is asked, when it is not this computer's. */
+  let origin: string | undefined;
+  const server = parsed.server ?? envServerOf(env);
   if (server !== undefined) {
     const remote = await remoteHomeOf({
       server: parsed.server,
       allowHttp: parsed.allowHttp,
       env,
       hangarRoot,
+      ...folder,
       ...(deps.secrets !== undefined ? { secrets: deps.secrets } : {}),
     });
     if ("line" in remote) {
@@ -240,13 +273,15 @@ export async function runApiCommand(
     if (remote.note !== undefined) {
       (deps.note ?? ((line) => process.stderr.write(`${line}\n`)))(printable(remote.note));
     }
+    origin = remote.origin;
     transport = {
-      baseUrl: remote.origin,
+      baseUrl: origin,
       token: remote.token,
-      fetch: (i, init) => fetchImpl(i, init),
+      fetch: remoteFetch(fetchImpl),
     };
   } else {
     const local = localTransport(hangarRoot, fetchImpl, {
+      ...folder,
       ...(deps.isPidAlive !== undefined ? { isPidAlive: deps.isPidAlive } : {}),
       ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
       ...(deps.processStartMs !== undefined ? { processStartMs: deps.processStartMs } : {}),
@@ -268,18 +303,36 @@ export async function runApiCommand(
     ...(transport.token !== undefined ? { token: transport.token } : {}),
     fetch: transport.fetch,
   });
-  const answer = await client.call(op.id, {
-    params: parsed.params,
-    query: parsed.query,
-    ...(body !== undefined ? { body } : {}),
-    ...(file !== undefined ? { file } : {}),
+  const notHomes = (refusal: NotHomesAnswer): ApiResult => ({
+    lines: parsed.json
+      ? [jsonSafe(JSON.stringify({ error: refusal }))]
+      : exitLines([refusal.message], false),
+    exitCode: EXIT_FOR_ERROR[refusal.code],
   });
+  // The table is read first. What answers it without Home's protocol gets no request.
+  const table = await client.discover();
+  if (table.ok && table.protocol !== PROTOCOL_ID) return notHomes(notAHome(origin));
+  const answer: CallAnswer = table.ok
+    ? await client.call(op.id, {
+        params: parsed.params,
+        query: parsed.query,
+        ...(body !== undefined ? { body } : {}),
+        ...(file !== undefined ? { file } : {}),
+      })
+    : table;
   // What Home sent is printed with its display controls escaped: as indented JSON, or one
   // compact line under --json; a refusal's words line by line.
   if (answer.ok) {
+    const refusal = notHomesAnswer(op, answer, {
+      ...(origin !== undefined ? { origin } : {}),
+      params: parsed.params,
+      query: parsed.query,
+    });
+    if (refusal !== undefined) return notHomes(refusal);
+    const receipt = (answer.body as { readonly receipt?: unknown }).receipt;
     return {
       lines: [parsed.json ? jsonSafe(JSON.stringify(answer.body)) : jsonOut(answer.body)],
-      exitCode: 0,
+      exitCode: op.receipt !== "none" && isReceiptState(receipt) ? receiptExit(receipt) : 0,
     };
   }
   const error = answer.error;

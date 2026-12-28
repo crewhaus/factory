@@ -135,7 +135,7 @@ describe("a run's sensitivity marks and served fields", () => {
     const keys = Object.keys(shapeOf("run"));
     for (const mark of marks) expect(keys).toContain(mark);
     expect([...RUN_SERVED_FIELDS].sort()).toEqual(keys.filter((k) => !marks.includes(k)).sort());
-    for (const bookkeeping of ["byCredential", "claim", "gen", "repaired"]) {
+    for (const bookkeeping of ["byCredential", "bySession", "claim", "gen", "repaired"]) {
       expect(RUN_SERVED_FIELDS).not.toContain(bookkeeping);
     }
     for (const field of RUN_START_FIELDS) expect(RUN_SERVED_FIELDS).toContain(field);

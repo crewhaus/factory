@@ -362,16 +362,10 @@ describe("Access", () => {
     expect(removalSummary(row, done)).toBe(
       "Ana is signed out everywhere and has no access now. 2 queued runs cancelled. 1 run is still running.",
     );
+    // The command that removes them, only for a removal that did not go through.
     for (const answer of [
-      removed({
-        state: "succeeded",
-        effects: [{ kind: "access", status: "failed", observed: "sign-in" }],
-      }),
-      removed({
-        state: "succeeded",
-        effects: [{ kind: "harness", ref: "hrn_x", status: "unknown" }],
-      }),
       removed({ state: "rejected", effects: [] }),
+      removed({ state: "unknown", effects: [] }),
       { ok: false, status: 409, error: { message: "That is the Home's owner." } },
       undefined,
     ]) {
@@ -379,6 +373,77 @@ describe("Access", () => {
       expect(said).not.toContain("signed out everywhere");
       expect(said).toContain("crewhaus access revoke --member prn_a");
     }
+  });
+
+  test("once they are gone, what Home still settles or could not look at is said, with no command to remove them again", () => {
+    const row = { id: "prn_a", name: "Ana" };
+    const said = (...effects: unknown[]) =>
+      removalSummary(row, removed({ state: "succeeded", effects }));
+    const gone = "Ana is signed out everywhere and has no access now.";
+    const settling = "Home is still settling what they left.";
+    for (const effect of [
+      { kind: "harness", ref: "hrn_x", status: "unknown" },
+      { kind: "run", ref: "hrn_x/run/run_9", status: "failed" },
+      { kind: "command", ref: "cmd_1", status: "failed" },
+    ]) {
+      expect(said(effect)).toBe(`${gone} ${settling}`);
+    }
+    const unread = { kind: "harness", status: "unknown", note: "running-runs" };
+    expect(said({ ...unread, ref: "hrn_x" })).toBe(
+      `${gone} ${settling} Couldn't check which of their runs are still running on hrn_x.`,
+    );
+    expect(said(unread)).toBe(
+      `${gone} ${settling} Couldn't check which of their runs are still running.`,
+    );
+    const away = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        kind: "harness",
+        ref: `hrn_${i}`,
+        status: "unknown",
+        note: "folder-away",
+      }));
+    expect(said(...away(1))).toBe(
+      `${gone} Couldn't look at a harness whose folder is not there: hrn_0.`,
+    );
+    expect(said(...away(5))).toBe(
+      `${gone} Couldn't look at 5 harnesses whose folders are not there: hrn_0, hrn_1, hrn_2, and 2 more.`,
+    );
+    expect(said({ kind: "decision", ref: "apr_1", status: "failed" })).toBe(
+      `${gone} 1 approval they gave couldn't be asked again.`,
+    );
+    expect(said({ kind: "access", status: "failed", observed: "sign-in" })).toBe(
+      "Ana has no access now. Their sign-ins couldn't be recorded as ended; they are refused all the same.",
+    );
+  });
+
+  test("a run that could not be stopped leaves the access gone, and is named with the command that asks Home to stop it", () => {
+    const row = { id: "prn_a", name: "Ana" };
+    const left = (n: number, observed = "executor-offline") =>
+      Array.from({ length: n }, (_, i) => ({
+        kind: "run",
+        ref: `hrn_x/run/run_${i}`,
+        status: "failed",
+        note: "not-stopped",
+        observed,
+      }));
+    const summary = (effects: unknown[], runningRuns = effects.length) =>
+      removalSummary(row, removed({ state: "succeeded", effects }, { runningRuns }));
+    expect(summary(left(1))).toBe(
+      "Ana is signed out everywhere and has no access now. 1 running run couldn't be stopped. To ask Home to stop it, in a terminal: crewhaus runs cancel run_0 --harness hrn_x --server <home>",
+    );
+    expect(summary(left(5))).toContain(
+      "5 running runs couldn't be stopped. To ask Home to stop them,",
+    );
+    expect(summary(left(5))).toContain("crewhaus runs cancel run_2 --harness hrn_x");
+    expect(summary(left(5))).toEndWith("; and 2 more");
+    expect(summary(left(1), 3)).toContain("now. 2 runs are still running. 1 running run couldn't");
+    // Home has just asked these, so it is not named as something to do.
+    expect(summary(left(1, "failed"))).toBe(
+      "Ana is signed out everywhere and has no access now. 1 running run couldn't be stopped. Home asked, and still running: run_0 on hrn_x.",
+    );
+    const both = summary([...left(4, "failed"), ...left(1)]);
+    expect(both).toContain("run_2 on hrn_x, and 1 more. To ask Home to stop it, in a terminal:");
+    for (const text of [both, summary(left(5))]) expect(text).not.toContain("access revoke");
   });
 
   test("what removing someone would settle, in words", () => {

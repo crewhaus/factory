@@ -9,14 +9,17 @@
  *
  * **What is about a person is not indexed**: a run marked `people`, one whose marks Home cannot
  * vouch for, the sessions and decisions that name one, and a decision that is marked itself.
- * So nothing a reader may not see has a part in how their hits are ranked or counted. A mark
- * newer than the index is kept by the reader's own check (`v1/search.ts`).
+ * So nothing a reader may not see has a part in how their hits are ranked or counted. The name
+ * of a conversation that is not indexed titles no run either: its row has the title of its
+ * work item, or its id and state alone. A mark newer than the index is kept by the reader's
+ * own check (`v1/search.ts`).
  */
 import { relative, sep } from "node:path";
 import { effectiveDecisionState } from "@crewhaus/control-contract";
 import {
   type RecordSource,
   actionDecisionState,
+  controlPaths,
   decisionsLedger,
   deployQuorumState,
   readActionDecisions,
@@ -83,7 +86,7 @@ function runsOf(read: HarnessRead): readonly (readonly [string, RunEntry])[] {
 
 /** What a reader released for no one's records may see: what an index may hold. */
 function marksOf(read: HarnessRead): PeopleMarks {
-  return peopleMarksOf(depsOf(read), undefined, read.hrn, read.dir);
+  return peopleMarksOf(depsOf(read), undefined, read.hrn, read.dir, read);
 }
 
 /** Without Home's root no read model is found under it, and the records are folded. */
@@ -104,7 +107,7 @@ export function runCounts(
   let marks: PeopleMarks | undefined;
   return (run) => {
     marks ??= peopleMarksOf({ hangarRoot, now: () => now }, undefined, harness.id, harness.dir);
-    return marks.shown(run);
+    return marks.listed(run);
   };
 }
 
@@ -134,14 +137,21 @@ function workTitles(read: HarnessRead): (id: string) => string | undefined {
 
 export const RUN_PROVIDER: SearchProvider = {
   kind: "run",
-  marks: (read) => ledgerMarks(read, runsLedger(read.dir)),
+  // A conversation that used profile notes takes its name off the rows of its runs.
+  marks(read) {
+    const { peopleTouchedFile } = controlPaths(read.dir);
+    return {
+      ...ledgerMarks(read, runsLedger(read.dir)),
+      [peopleTouchedFile]: read.sourceMark(peopleTouchedFile),
+    };
+  },
   async list(read, ctx) {
     const marks = marksOf(read);
     const names = new Map<string, string | undefined>();
     const titles = workTitles(read);
     const rows: (SearchRow & { readonly at: string })[] = [];
     for (const [id, entry] of runsOf(read)) {
-      if (entry.partial === true || !marks.shown(id)) continue;
+      if (entry.partial === true || !marks.listed(id)) continue;
       const state = text(entry.row["state"]);
       if (state === undefined) continue;
       const trigger = (entry.row["trigger"] ?? {}) as Readonly<Record<string, unknown>>;
@@ -165,10 +175,11 @@ export const RUN_PROVIDER: SearchProvider = {
       const start = entries.get(row.ref.slice(row.ref.lastIndexOf("/") + 1))?.start ?? {};
       const work = text(start["workItem"]);
       const session = text(start["session"]);
-      const title =
-        (session !== undefined ? sessionNameOf(read, names, session) : undefined) ??
-        (work !== undefined ? titles(work) : undefined);
-      return title === undefined ? row : { ...row, contentTitle: title };
+      const named = session !== undefined && marks.session(session, false) === undefined;
+      const name = named ? sessionNameOf(read, names, session) : undefined;
+      if (name !== undefined) return { ...row, contentTitle: name };
+      const title = work !== undefined ? titles(work) : undefined;
+      return title === undefined ? row : { ...row, contentTitle: title, ownTitle: true as const };
     });
   },
 };
@@ -218,7 +229,7 @@ export const DECISION_PROVIDER: SearchProvider = {
       if ((record as { readonly sensitivity?: unknown }).sensitivity === PEOPLE_SENSITIVITY) {
         continue;
       }
-      if (text(runId) !== undefined && !marks.shown(runId)) continue;
+      if (text(runId) !== undefined && !marks.listed(runId)) continue;
       if (text(sessionId) !== undefined && withheld(sessionId, false)) continue;
       out.push(
         rowOf({

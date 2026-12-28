@@ -13,6 +13,7 @@
  * containing a space, a quote or a `;` is an argument rather than a command.
  * Nothing in this package builds a shell line.
  */
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 
 export type RunResult = {
   readonly code: number;
@@ -33,6 +34,12 @@ export const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const DRAIN_GRACE_MS = 500;
 
 export type RunOptions = {
+  /**
+   * The agent's tool that starts the program: `CREWHAUS_AGENT_TOOL` in the
+   * child, with an empty `CREWHAUS_SERVER` (`agentChildEnv`). A marker, not a
+   * boundary.
+   */
+  readonly agentTool: string;
   readonly cwd: string;
   readonly timeoutMs: number;
   readonly maxOutputBytes?: number;
@@ -110,7 +117,7 @@ export async function runProcess(
       // Passed explicitly rather than inherited: Bun resolves the
       // executable against the env it is HANDED, and a caller that has
       // adjusted PATH since the process started expects the new one.
-      env: { ...process.env },
+      env: agentChildEnv(process.env, options.agentTool),
       // The runtime aborts the turn by firing this signal; Bun forwards it
       // to the child, so a cancelled turn does not leave a process behind.
       ...(options.signal !== undefined ? { signal: options.signal } : {}),

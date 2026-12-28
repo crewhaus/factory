@@ -1854,6 +1854,34 @@ describe("builders", () => {
     }
   });
 
+  test.skipIf(process.platform === "win32")(
+    "graders: a file that is there and was not read is said to be, and is never replaced",
+    async () => {
+      const t = boot();
+      try {
+        const dir = specHarness(t, "graders-unread");
+        const id = await register(t, dir);
+        const path = join(dir, "eval", "graders.yaml");
+        mkdirSync(path, { recursive: true });
+        const seen = await t.api(`/api/h/${id}/builders/graders`);
+        expect(seen.body["present"]).toBe(true);
+        expect(String(seen.body["note"])).toContain("was not read");
+        const refused = await t.api(
+          `/api/h/${id}/builders/graders`,
+          post({
+            yaml: "graders:\n  - name: cites\n    type: contains\n    substring: http\n",
+            confirmName: "spec-edit-fixture",
+            expectedRev: seen.body["hash"],
+          }),
+        );
+        expect(refused.status).toBe(409);
+        expect(String(refused.body["error"])).toContain("so it is not replaced");
+      } finally {
+        await t.stop();
+      }
+    },
+  );
+
   test("graders: the YAML pane writes, and a body with neither form says what it takes", async () => {
     const t = boot();
     try {
@@ -2526,6 +2554,34 @@ describe("maskedPlaceholderPaths", () => {
   test("with no file yet, any placeholder is refused", () => {
     expect(maskedPlaceholderPaths(undefined, `a: "${R}"\n`)).toEqual([["a"]]);
     expect(maskedPlaceholderPaths("a: [unclosed\n", `a: "${R}"\n`)).toEqual([["a"]]);
+  });
+
+  test("a comment that holds a placeholder the file's comments do not is refused, at the root", () => {
+    const hidden = `# ${R}`;
+    for (const [before, after] of [
+      ["# apiKey: x\nn: 1\n", `# apiKey: "${R}"\nn: 2\n`],
+      ["n: 1 # apiKey: x\n", `n: 1 # apiKey: "${R}"\n`],
+      ["n: 1\n", "n: 1 # was «HELPER_TOKEN»\n"],
+      // As many as before, and another one of them.
+      [`${hidden}\n# apiKey: x\nn: 1\n`, `# apiKey: "${R}"\nn: 1\n`],
+      [`${hidden}\nn: 1\n`, `${hidden}\n${hidden}\nn: 1\n`],
+      // The file has it in a value.
+      [`a: "${R}"\n`, `a: "${R}" ${hidden}\n`],
+      // Comments that can't be told from the values.
+      ["n: 1 # apiKey: x\n", `n: 1 ${" ".repeat(300)}# apiKey: "${R}"\n`],
+    ] as const) {
+      expect([after, maskedPlaceholderPaths(before, after)]).toEqual([after, [[]]]);
+    }
+    expect(maskedPlaceholderPaths(undefined, `n: 1 ${hidden}\n`)).toEqual([[]]);
+    const kept = `${hidden}\nn: 1 # see «HELPER_TOKEN» here\n`;
+    for (const [before, after] of [
+      [kept, kept.replace("n: 1", "m:\n  n: 2")],
+      [kept, "n: 1\n"],
+      [`a: [unclosed ${hidden}\n`, `a: [] ${hidden}\n`],
+      ["n: 1\n", "n: 1 # ***bold***\n"],
+    ] as const) {
+      expect([after, maskedPlaceholderPaths(before, after)]).toEqual([after, []]);
+    }
   });
 
   test("*** is never a placeholder, and text that is not YAML answers nothing", () => {

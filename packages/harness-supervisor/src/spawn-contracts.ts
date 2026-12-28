@@ -30,7 +30,7 @@
  *   - only the interpreter launch can resume a session; the compiled bundle
  *     cannot, and the Run controls must say so rather than pretend.
  */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   CANONICAL_RUN_ID_RE,
@@ -38,6 +38,7 @@ import {
   GRAPH_RUN_ID_RE,
 } from "@crewhaus/control-contract";
 import { readDeployments } from "@crewhaus/control-records";
+import { ENV_FILE_MAX_BYTES, readEnvFileText, readRegularFile } from "./env-read";
 import { isReservedEnvName } from "./job-kinds";
 import { readManagerSettings } from "./manager-settings";
 import type { EnvOverride, RunClass, RunKind } from "./types";
@@ -190,15 +191,19 @@ export function resolveBundle(harnessRoot: string, target: string): BundleLocati
 /** The `name` `crewhaus compile` stamps into a manifest it wrote. */
 const COMPILED_MANIFEST_NAME = "crewhaus-compiled-bundle";
 
+/** The largest root manifest read to ask whether compile wrote it. */
+const ROOT_MANIFEST_MAX_BYTES = 1024 * 1024;
+
 /** Whether `crewhaus compile` put a bundle at the harness root. */
 export function rootBundleCompiled(harnessRoot: string): boolean {
-  try {
-    const manifest = JSON.parse(readFileSync(join(harnessRoot, "package.json"), "utf8")) as {
-      name?: unknown;
-    };
-    if (manifest.name === COMPILED_MANIFEST_NAME) return true;
-  } catch {
-    // No manifest, or not ours: the records decide.
+  const file = readRegularFile(join(harnessRoot, "package.json"), ROOT_MANIFEST_MAX_BYTES);
+  if (file.kind === "read") {
+    try {
+      const manifest = JSON.parse(file.text) as { name?: unknown };
+      if (manifest.name === COMPILED_MANIFEST_NAME) return true;
+    } catch {
+      // Not ours: the records decide.
+    }
   }
   const read = readDeployments(harnessRoot);
   if (read.state !== "present") return false;
@@ -397,7 +402,17 @@ export type EnvFileRef = {
    *  file that is not there is REPORTED, never silently skipped: that is
    *  the whole failure mode of the `.env → ../.env` symlink it replaces. */
   readonly present: boolean;
+  /** True for a shared file left unread because the list is past what a chain reads
+   *  ({@link SHARED_ENV_FILES_MAX}, {@link SHARED_ENV_BYTES_MAX}). */
+  readonly pastLimit?: boolean;
 };
+
+/** The most `manager.envFiles` entries one chain reads, from the start of the list. */
+export const SHARED_ENV_FILES_MAX = 32;
+
+/** The most the shared files of one chain may hold together to be read. A file listed
+ *  twice is read, and counted, once. The harness's own files are outside this limit. */
+export const SHARED_ENV_BYTES_MAX = 4 * ENV_FILE_MAX_BYTES;
 
 export type EnvChain = {
   readonly vars: Record<string, string>;
@@ -448,55 +463,107 @@ export type LoadEnvChainOptions = {
  * live there), so an entry may point outside the harness — which is the
  * point, `../.env` is the motivating case — and every entry is reported so
  * "what does this daemon actually read" is answerable without guessing.
+ *
+ * Each file is read only when it is a regular file of at most `ENV_FILE_MAX_BYTES`, links
+ * followed, and the read never waits. Anything else at a chain name is a ref with
+ * `present: false` and supplies nothing. A file is read once however often it is listed, and
+ * the shared files are bounded together: entries past `SHARED_ENV_FILES_MAX`, and a file that
+ * would take them past `SHARED_ENV_BYTES_MAX`, are refs with `pastLimit` too.
  */
 export function loadEnvChain(harnessRoot: string, options: LoadEnvChainOptions = {}): EnvChain {
   const vars: Record<string, string> = {};
   const files: string[] = [];
   const refs: EnvFileRef[] = [];
 
-  const read = (declaredAs: string, path: string, scope: EnvFileRef["scope"]): void => {
-    if (!existsSync(path)) {
-      // A shared file is DECLARED, so its absence is a fact worth carrying.
-      // A local chain file is optional by construction — most harnesses have
-      // no `.env.local` — so an absent one is simply not part of the chain.
-      if (scope === "shared") refs.push({ declaredAs, path, scope, present: false });
-      return;
+  // Each path is read once, so a repeated entry costs nothing and the mode and the chain
+  // are decided from the same bytes.
+  const known = new Map<string, ChainFile>();
+  const open = (path: string, maxBytes: number): ChainFile => {
+    const before = known.get(path);
+    if (before !== undefined) return before;
+    const file = readRegularFile(path, maxBytes);
+    if (file.kind === "unreadable") {
+      // Past what is left of the shared limit: not remembered, since it may be read elsewhere.
+      if (file.why === "too-large" && maxBytes < ENV_FILE_MAX_BYTES) return "past-limit";
+      known.set(path, "unread");
+      return "unread";
     }
-    try {
-      Object.assign(vars, parseEnvText(readFileSync(path, "utf8")));
-      files.push(declaredAs);
-      refs.push({ declaredAs, path, scope, present: true });
-    } catch {
-      // Unreadable env file — presence degrades, never throws.
-      refs.push({ declaredAs, path, scope, present: false });
-    }
+    const answer =
+      file.kind === "absent"
+        ? "absent"
+        : { vars: parseEnvText(file.text), bytes: file.bytes.length };
+    known.set(path, answer);
+    return answer;
   };
 
-  const shared = options.sharedFiles ?? readManagerSettings(harnessRoot).envFiles;
-  for (const declared of shared) {
-    read(declared, isAbsolute(declared) ? declared : resolve(harnessRoot, declared), "shared");
+  const declared = options.sharedFiles ?? readManagerSettings(harnessRoot).envFiles;
+  const shared = declared.map((declaredAs) => ({
+    declaredAs,
+    path: isAbsolute(declaredAs) ? declaredAs : resolve(harnessRoot, declaredAs),
+    scope: "shared" as const,
+  }));
+  const within = shared.slice(0, SHARED_ENV_FILES_MAX);
+  // Later entries win, so a file listed twice counts where it is listed last.
+  const lastAt = new Map(within.map(({ path }, index) => [path, index]));
+  let left = SHARED_ENV_BYTES_MAX;
+  within.forEach((entry, index) => {
+    const repeated = known.has(entry.path);
+    const file = open(entry.path, Math.min(ENV_FILE_MAX_BYTES, left));
+    if (typeof file === "string") {
+      // A shared file is DECLARED, so its absence is a fact worth carrying.
+      const pastLimit = file === "past-limit";
+      refs.push({ ...entry, present: false, ...(pastLimit ? { pastLimit } : {}) });
+      return;
+    }
+    if (!repeated) left -= file.bytes;
+    if (lastAt.get(entry.path) === index) Object.assign(vars, file.vars);
+    files.push(entry.declaredAs);
+    refs.push({ ...entry, present: true });
+  });
+  for (const entry of shared.slice(SHARED_ENV_FILES_MAX)) {
+    refs.push({ ...entry, present: false, pastLimit: true });
   }
-  const mode = envModeOf(options.nodeEnv ?? nodeEnvOfFiles(harnessRoot, vars));
-  for (const name of envFilenamesFor(mode)) read(name, join(harnessRoot, name), "harness");
+
+  const own = (name: string): ChainFile => open(join(harnessRoot, name), ENV_FILE_MAX_BYTES);
+  const mode = envModeOf(options.nodeEnv ?? nodeEnvOfFiles(vars, own));
+  for (const name of envFilenamesFor(mode)) {
+    const file = own(name);
+    // A local chain file is optional by construction — most harnesses have no
+    // `.env.local` — so an absent one is simply not part of the chain. One that is
+    // there and was not read is reported: presence degrades, never throws.
+    if (file === "absent") continue;
+    const ref = { declaredAs: name, path: join(harnessRoot, name), scope: "harness" as const };
+    if (typeof file === "string") {
+      refs.push({ ...ref, present: false });
+      continue;
+    }
+    Object.assign(vars, file.vars);
+    files.push(name);
+    refs.push({ ...ref, present: true });
+  }
   return { vars, files, refs };
 }
+
+/** One chain file's read: what it assigns and its size, or why it supplies nothing. */
+type ChainFile =
+  | { readonly vars: Readonly<Record<string, string>>; readonly bytes: number }
+  | "absent"
+  | "unread"
+  | "past-limit";
 
 /** The `NODE_ENV` the shared files (already folded into `shared`), `.env` and `.env.local`
  *  set, later winning; undefined when none sets it. */
 function nodeEnvOfFiles(
-  harnessRoot: string,
   shared: Readonly<Record<string, string>>,
+  own: (name: string) => ChainFile,
 ): string | undefined {
   let nodeEnv = shared["NODE_ENV"];
   for (const name of ENV_FILENAMES) {
-    const path = join(harnessRoot, name);
-    if (!existsSync(path)) continue;
-    try {
-      const value = parseEnvText(readFileSync(path, "utf8"))["NODE_ENV"];
-      if (value !== undefined) nodeEnv = value;
-    } catch {
-      // Unreadable: it sets nothing, as the chain itself reports.
-    }
+    const file = own(name);
+    // A file that is not read sets nothing, as the chain itself reports.
+    if (typeof file === "string") continue;
+    const value = file.vars["NODE_ENV"];
+    if (value !== undefined) nodeEnv = value;
   }
   return nodeEnv;
 }
@@ -552,6 +619,12 @@ export type SpawnEnv = {
    * environment and its caller.
    */
   readonly dropped: readonly string[];
+  /**
+   * One of the env files Bun loads is there, in the harness or in the manager's directory,
+   * and was not read, so every loader setting except `PATH` was left out. Setting one in the
+   * manager's environment changes nothing until that file can be read.
+   */
+  readonly loaderFileUnread: boolean;
 };
 
 /**
@@ -649,32 +722,43 @@ export function dotenvAssignedNames(text: string): Set<string> {
   return names;
 }
 
+/** What {@link loaderKeysInEnvFiles} found. */
+export type LoaderKeysFound = {
+  /** The loader settings the files that were read assign, as the platform compares names. */
+  readonly names: ReadonlySet<string>;
+  /** Whether a file is there and was not read, so any loader setting may be assigned in it. */
+  readonly unread: boolean;
+};
+
 /**
  * The loader settings any of Bun's env files in `dirs` assigns, by name, whatever the value
  * and whichever mode would read the file. A caller leaves each one out by name, whatever
  * value it holds. On Windows (`platform`, `process.platform` when omitted) the names are
  * upper-cased, so every spelling of one setting is one name.
+ *
+ * `unread` fails closed: it is true when anything at one of those names is there and is not a
+ * readable regular file within the cap, a directory named `.env` (a Python virtualenv's
+ * usual name) included. What such a file assigns is unknown, so a caller counts every loader
+ * setting except `PATH` as assigned.
  */
 export function loaderKeysInEnvFiles(
   dirs: readonly string[],
   platform: NodeJS.Platform = process.platform,
-): Set<string> {
+): LoaderKeysFound {
   const compared = envNameOn(platform);
-  const found = new Set<string>();
+  const names = new Set<string>();
+  let unread = false;
   for (const dir of new Set(dirs)) {
     for (const name of BUN_DOTENV_FILES) {
-      let text: string;
-      try {
-        text = readFileSync(join(dir, name), "utf8");
-      } catch {
-        continue;
-      }
-      for (const key of dotenvAssignedNames(text)) {
-        if (isLoaderEnvKey(key, platform)) found.add(compared(key));
+      const file = readEnvFileText(join(dir, name));
+      if (file.kind === "unreadable") unread = true;
+      if (file.kind !== "read") continue;
+      for (const key of dotenvAssignedNames(file.text)) {
+        if (isLoaderEnvKey(key, platform)) names.add(compared(key));
       }
     }
   }
-  return found;
+  return { names, unread };
 }
 
 /**
@@ -717,7 +801,8 @@ export function buildSpawnEnv(input: SpawnEnvInput): SpawnEnv {
     Object.entries(chain.vars).some(([ck, cv]) => cv === v && compared(ck) === compared(k));
   // A loader setting any of Bun's env files in the harness or the manager's directory
   // assigns is left out by name, whatever its value. `PATH` is the one exception: the child
-  // always runs with the manager's `PATH`.
+  // always runs with the manager's `PATH`. While one of those files is there and can't be
+  // read, every loader setting counts as assigned.
   const fromFiles = loaderKeysInEnvFiles(
     [input.harnessRoot, input.managerCwd ?? process.cwd()],
     platform,
@@ -726,7 +811,11 @@ export function buildSpawnEnv(input: SpawnEnvInput): SpawnEnv {
     if (typeof v !== "string") continue;
     const name = compared(k);
     const loader = isLoaderEnvKey(k, platform);
-    if (loader && name !== "PATH" && (fromFiles.has(name) || chainHolds(k, v))) {
+    if (
+      loader &&
+      name !== "PATH" &&
+      (fromFiles.unread || fromFiles.names.has(name) || chainHolds(k, v))
+    ) {
       dropped.add(k);
       continue;
     }
@@ -762,6 +851,7 @@ export function buildSpawnEnv(input: SpawnEnvInput): SpawnEnv {
     envFileRefs: chain.refs,
     overrides,
     dropped: [...dropped].sort(),
+    loaderFileUnread: fromFiles.unread,
   };
 }
 

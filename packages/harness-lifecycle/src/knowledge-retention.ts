@@ -79,11 +79,10 @@ type MarkersRead = {
 
 /** The markers file, whole, or `undefined` when it is not there. */
 function readMarkers(root: string, rel: string): MarkersRead | undefined | "big" {
-  const opened = openRecordFd(root, rel);
-  if (!opened.ok) return undefined;
+  const opened = openRecordFd(root, rel, MARKERS_MAX_BYTES);
+  if (!opened.ok) return opened.code === "too-large" ? "big" : undefined;
   try {
     const { size, dev, ino } = opened.stats;
-    if (size > MARKERS_MAX_BYTES) return "big";
     const bytes = Buffer.alloc(size);
     readAt(opened.fd, bytes, size, 0);
     return { bytes, text: bytes.toString("utf8"), size, dev, ino };

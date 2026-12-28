@@ -70,4 +70,5 @@ export {
   isRootRefusal,
   normalizeNote,
   openVault,
+  unitedReach,
 } from "./vault";

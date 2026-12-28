@@ -11,6 +11,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { APPROVAL_ID_PATTERN, SESSION_ID_PATTERN } from "../packages/control-contract/src/index";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 
 const ROOT = join(import.meta.dir, "..");
 
@@ -62,13 +63,28 @@ function isExcluded(file: string): boolean {
 }
 
 function grepHits(): Hit[] {
-  const grep = Bun.spawnSync(
-    ["git", "grep", "--untracked", "-a", "-n", "-E", "sess_\\[|appr_\\[", "--", "packages", "apps"],
-    { cwd: ROOT },
-  );
-  expect(grep.exitCode).toBe(0);
-  return new TextDecoder()
-    .decode(grep.stdout)
+  const grep = runToEnd({
+    cmd: [
+      "git",
+      "grep",
+      "--untracked",
+      "-a",
+      "-n",
+      "-E",
+      "sess_\\[|appr_\\[",
+      "--",
+      "packages",
+      "apps",
+    ],
+    cwd: ROOT,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
+  });
+  expect({ exitCode: grep.exitCode, truncated: grep.truncated }).toEqual({
+    exitCode: 0,
+    truncated: false,
+  });
+  return grep.stdout
     .split("\n")
     .filter((line) => line !== "")
     .map((row) => {

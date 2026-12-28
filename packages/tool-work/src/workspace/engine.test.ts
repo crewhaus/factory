@@ -1238,8 +1238,8 @@ describe("the owner's agreement line: the project's checks run on this computer"
     expect(checkPlaceFor(docker, true)).toBe("sandbox");
     expect(checkPlaceFor(none, true)).toBe("this-computer");
     expect(checkPlaceFor(none, false)).toBeUndefined();
-    expect(checkRunnerFor(none, false)).toBeUndefined();
-    expect(typeof checkRunnerFor(none, true)).toBe("function");
+    expect(checkRunnerFor(none, false, undefined)).toBeUndefined();
+    expect(typeof checkRunnerFor(none, true, undefined)).toBe("function");
   });
 
   test(
@@ -1307,7 +1307,10 @@ describe("the owner's agreement line: the project's checks run on this computer"
     const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
     try {
       const secretName = "HARNESS_API_TO" + "KEN";
-      const run = localCheckRunner({ PATH: process.env["PATH"], [secretName]: "s3cret" });
+      const run = localCheckRunner(
+        { PATH: process.env["PATH"], [secretName]: "s3cret" },
+        { agentTool: undefined },
+      );
       const answer = await run({
         argv: ["env"],
         image: "unused",
@@ -1331,6 +1334,37 @@ describe("the owner's agreement line: the project's checks run on this computer"
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a check an agent's tool asked for carries the tool's name and no remote Home; another carries neither", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+    try {
+      const env = { PATH: process.env["PATH"], CREWHAUS_SERVER: "https://home.example" };
+      const names = async (run: ReturnType<typeof localCheckRunner>, argv: readonly string[]) => {
+        const answer = await run({ argv, image: "unused", worktree: dir, timeoutMs: 15_000 });
+        if (!answer.ran) throw new Error(answer.reason);
+        return answer.output;
+      };
+      // Read with `env`, in a folder without a `.env`: neither name is there.
+      const homes = await names(localCheckRunner(env, { agentTool: undefined }), ["env"]);
+      expect(homes).toContain("CI=1");
+      expect(homes).not.toContain("CREWHAUS_AGENT_TOOL");
+      expect(homes).not.toContain("CREWHAUS_SERVER");
+      // Read by a Bun program, in a folder whose `.env` sets both.
+      writeFileSync(
+        join(dir, ".env"),
+        "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n",
+      );
+      const print =
+        "console.log(JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]))";
+      const asked = localCheckRunner(env, { agentTool: "WorkspaceCheck" });
+      expect(await names(asked, [process.execPath, "-e", print])).toContain(
+        '["WorkspaceCheck",""]',
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // Real child processes; CI starts one far slower than a laptop.
+  }, 20_000);
 
   /**
    * Whether process `pid` is gone, asked a bounded number of times while init reaps it. Only a
@@ -1360,7 +1394,10 @@ describe("the owner's agreement line: the project's checks run on this computer"
     async () => {
       const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
       try {
-        const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+        const run = localCheckRunner(
+          { PATH: process.env["PATH"] },
+          { agentTool: undefined, graceMs: 50 },
+        );
         // Without the group kill, this answer waits for the 60 s sleep (past bun's deadline).
         const answer = await run({
           argv: ["sh", "-c", "sleep 60 & echo $!; wait"],
@@ -1379,7 +1416,10 @@ describe("the owner's agreement line: the project's checks run on this computer"
   test.skipIf(!POSIX)("a check that ignores SIGTERM is killed after the grace", async () => {
     const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
     try {
-      const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+      const run = localCheckRunner(
+        { PATH: process.env["PATH"] },
+        { agentTool: undefined, graceMs: 50 },
+      );
       const answer = await run({
         argv: ["sh", "-c", "trap '' TERM; echo $$; while :; do sleep 1; done"],
         image: "unused",
@@ -1398,7 +1438,10 @@ describe("the owner's agreement line: the project's checks run on this computer"
     async () => {
       const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
       try {
-        const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+        const run = localCheckRunner(
+          { PATH: process.env["PATH"] },
+          { agentTool: undefined, graceMs: 50 },
+        );
         const answer = await run({
           argv: ["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!; echo $HOME"],
           image: "unused",
@@ -1421,7 +1464,10 @@ describe("the owner's agreement line: the project's checks run on this computer"
     async () => {
       const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
       try {
-        const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+        const run = localCheckRunner(
+          { PATH: process.env["PATH"] },
+          { agentTool: undefined, graceMs: 50 },
+        );
         const controller = new AbortController();
         const marker = join(dir, "pids");
         // The shell and its background child, written whole: the marker appears only by rename.

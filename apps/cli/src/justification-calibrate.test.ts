@@ -9,6 +9,7 @@ import {
   preflightJustification,
   proposeThreshold,
   renderCalibrationLines,
+  renderPreflightLines,
 } from "./justification-calibrate";
 
 /** A durable justification audit record envelope. */
@@ -269,5 +270,104 @@ describe("renderCalibrationLines", () => {
     expect(lines).toContain("proposed confidence threshold");
     expect(lines).toContain("Bash");
     expect(lines).toContain("PER-TOOL proxy");
+  });
+});
+
+describe("a record whose text is sealed", () => {
+  const seal = { sealed: { alg: "A256GCM", kid: "k1", iv: "aXY=", ct: "Y3Q=" } };
+  const sealedRec = (field: unknown = seal): unknown => ({
+    kind: "permission_justification_evaluated",
+    payload: {
+      toolName: "Fetch",
+      justification: field,
+      verdict: "deny",
+      reason: field,
+      judgeModel: "rule-based",
+      confidence: 0.3,
+    },
+  });
+  const plain = [auditRec("Fetch", "allow", 0.8), auditRec("Fetch", "allow", 0.9)];
+
+  test("is kept without its text, whether or not there was a key to seal it with", () => {
+    for (const field of [seal, { sealed: null }]) {
+      expect(extractJustificationRecords([sealedRec(field)])).toEqual([
+        {
+          toolName: "Fetch",
+          sealed: true,
+          verdict: "deny",
+          judgeModel: "rule-based",
+          confidence: 0.3,
+        },
+      ]);
+    }
+    // Any other shape is still no record.
+    expect(extractJustificationRecords([sealedRec({ text: "x" }), sealedRec(7)])).toEqual([]);
+  });
+
+  test("calibrate counts its verdict, and says how many are sealed", () => {
+    const records = extractJustificationRecords([...plain, sealedRec()]);
+    const result = calibrateJustification(records, new Map());
+    expect(result).toMatchObject({ evaluated: 3, allowed: 2, denied: 1, sealed: 1 });
+    const lines = renderCalibrationLines(result);
+    expect(lines).toContain("1 justification(s) are sealed: only their verdicts are counted");
+    expect(lines.join("\n")).not.toContain("[object Object]");
+  });
+
+  test("preflight does not replay it, and says so", async () => {
+    const judged: string[] = [];
+    const judge: JustificationJudge = ({ justification }) => {
+      judged.push(justification);
+      return { allow: true, reason: "yes", judgeModel: "test" };
+    };
+    const records = extractJustificationRecords([...plain, sealedRec(), sealedRec()]);
+    const result = await preflightJustification(records, "goal", judge);
+    expect(result).toEqual({
+      sampled: 2,
+      wouldAllow: 2,
+      wouldDeny: 0,
+      flips: [],
+      degraded: false,
+      sealed: 2,
+    });
+    expect(judged).toHaveLength(2);
+    expect(renderPreflightLines(result)).toContain(
+      "2 justification(s) are sealed and were not replayed",
+    );
+  });
+
+  test("with none, neither result nor text says a word of it", async () => {
+    const records = extractJustificationRecords(plain);
+    const calibration = calibrateJustification(records, new Map());
+    const preflight = await preflightJustification(records, "goal");
+    expect(Object.keys(calibration)).toEqual([
+      "evaluated",
+      "allowed",
+      "denied",
+      "denyRate",
+      "perTool",
+      "allowAgreementRate",
+      "estimatedFalseBlockRate",
+      "proposedThreshold",
+      "highDisagreementTools",
+    ]);
+    expect(Object.keys(preflight)).toEqual([
+      "sampled",
+      "wouldAllow",
+      "wouldDeny",
+      "flips",
+      "degraded",
+    ]);
+    const text = [...renderCalibrationLines(calibration), ...renderPreflightLines(preflight)];
+    expect(text.map((line) => line.trim().split(/[:( ]/)[0])).toEqual([
+      "2",
+      "allow-agreement",
+      "estimated",
+      "proposed",
+      "•",
+      "~",
+      "preflight",
+      "↔",
+      "↔",
+    ]);
   });
 });

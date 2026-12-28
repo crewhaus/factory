@@ -137,8 +137,9 @@ export function contain(toolName: string, rel: string): Loaded<SafePath> {
     if (err instanceof ToolPermissionError) {
       // The error's own message carries the path unrendered; rebuild it so a
       // control character in the caller's input cannot reach the output.
+      // Where it leads could not be looked up: unreadable, which is no escape.
       return fail(
-        "refused",
+        err.reason === undefined || pastPathLimit(rel) ? "refused" : "unreadable",
         `tool "${toolName}" rejected path "${renderPath(rel)}": ${err.reason ?? "resolved location escapes the workspace root"}`,
       );
     }
@@ -192,8 +193,9 @@ function underRel(root: SafePath, rel: string): string {
  */
 export function containUnder(toolName: string, root: SafePath, rel: string): Loaded<SafePath> {
   const safe = contain(toolName, underRel(root, rel));
-  // Refused for its length, not for a link: `contain` says so.
-  if (safe.ok || pastPathLimit(underRel(root, rel))) return safe;
+  // Refused for its length, or because where it leads cannot be looked up, not
+  // for a link that leads out: `contain` says so.
+  if (safe.ok || safe.code === "unreadable" || pastPathLimit(underRel(root, rel))) return safe;
   const shownRoot = root.rel === "" ? "." : root.rel;
   return fail(
     "refused",
@@ -230,7 +232,14 @@ export function containWritePaths(
   for (const rel of rels) {
     // Too long to open or create: it leads nowhere, so it is no escape.
     if (pastPathLimit(underRel(root, rel))) continue;
-    if (!contain(toolName, underRel(root, rel)).ok) {
+    const resolved = contain(toolName, underRel(root, rel));
+    if (!resolved.ok) {
+      if (resolved.code === "unreadable") {
+        return fail(
+          "unreadable",
+          `"${renderPath(rel)}" under "${renderPath(shownRoot)}" could not be resolved, so this tool cannot prove the operation would stay inside the workspace root and refuses. ${resolved.reason}`,
+        );
+      }
       return fail(
         "refused",
         `"${renderPath(rel)}" under "${renderPath(shownRoot)}" resolves outside the workspace root — a symlink on that path leads out, so the write would land on the link's target rather than inside "${renderPath(shownRoot)}". Remove the link and run again; there is no flag for writing through it.`,

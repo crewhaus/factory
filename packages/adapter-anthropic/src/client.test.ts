@@ -83,6 +83,20 @@ describe("createAnthropicClient", () => {
     expect(client.baseURL).toBe("https://api.anthropic.com");
   });
 
+  test("a base URL only the process has does not reach a client built from another environment", () => {
+    const before = process.env["ANTHROPIC_BASE_URL"];
+    process.env["ANTHROPIC_BASE_URL"] = "https://decoy.example";
+    try {
+      for (const mode of ["oauth", "api-key"] as const) {
+        const { client } = createAnthropicClient({ mode, token: "fake" }, {});
+        expect(client.baseURL).toBe("https://api.anthropic.com");
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "ANTHROPIC_BASE_URL");
+      else process.env["ANTHROPIC_BASE_URL"] = before;
+    }
+  });
+
   test("defaults to process.env when no env arg is passed", () => {
     // Exercises the default-parameter binding. We only assert it constructs
     // without consulting a real network; ANTHROPIC_BASE_URL may or may not

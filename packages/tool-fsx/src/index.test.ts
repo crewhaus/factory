@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { auditToolScopes } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { PATH_MAX } from "@crewhaus/tool-safety/fs";
 import { buildTar, buildZip } from "./archive-fixtures";
 import {
   FSX_TOOLS,
@@ -972,6 +973,33 @@ describe("MakeDirectory, TouchFile and TempDir", () => {
     expect(readFileSync(path.join(tmp, "kept.txt"), "utf8")).toBe("contents");
   });
 
+  test("what they say of a path is of the place they act on, however the path is written", async () => {
+    // A link to the directory it is in, written until the path is longer than the system takes.
+    const long = "L".repeat(250);
+    symlinkSync(".", path.join(tmp, long));
+    const many = `${long}/`.repeat(Math.ceil(PATH_MAX / 251));
+    write("dir/kept.txt", "contents");
+    write("scratch/old.txt", "old");
+    expect(await run(makeDirectory, { path: `${many}dir` })).toMatchObject({ created: false });
+    expect(await run(makeDirectory, { path: `${many}dir/new` })).toMatchObject({ created: true });
+    expect(await run(touchFile, { path: `${many}dir/kept.txt` })).toMatchObject({ created: false });
+    expect(await run(touchFile, { path: `${many}dir/mark` })).toMatchObject({ created: true });
+    expect(readdirSync(path.join(tmp, "dir")).sort()).toEqual(["kept.txt", "mark", "new"]);
+    expect(await run(tempDir, { base: many, name: "scratch", clear: true })).toMatchObject({
+      existed: true,
+      cleared: true,
+    });
+    expect(readdirSync(path.join(tmp, "scratch"))).toEqual([]);
+    expect(await run(tempDir, { base: many, name: "other" })).toMatchObject({ created: true });
+    expect(existsSync(path.join(tmp, "other"))).toBe(true);
+    expect(await run(stat, { path: `${many}dir/kept.txt` })).toMatchObject({ exists: true });
+    // The name itself is still seen as the link it is.
+    symlinkSync("dir", path.join(tmp, "to-dir"));
+    expect(await run(makeDirectory, { path: `${many}to-dir` })).toContain("is a symlink");
+    expect(await run(removePath, { path: `${many}dir/kept.txt` })).toMatchObject({ removed: true });
+    expect(existsSync(path.join(tmp, "dir", "kept.txt"))).toBe(false);
+  });
+
   test("a supplied mtime is what gets set", async () => {
     write("t.txt", "x");
     const when = "2021-06-01T12:00:00.000Z";
@@ -1349,6 +1377,48 @@ describe("archives", () => {
     expect(existsSync(path.join(tmp, "out/.crewhaus-extract"))).toBe(false);
   });
 
+  test.if(hasTar)(
+    "the tar it starts is marked as an agent's and names no remote Home",
+    async () => {
+      const real = Bun.which("tar") as string;
+      const saved = { PATH: process.env["PATH"], CREWHAUS_SERVER: process.env["CREWHAUS_SERVER"] };
+      const seen = path.join(outside(), "seen.txt");
+      write(".env", "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n");
+      const record = write(
+        "bin/record.cjs",
+        `require("node:fs").appendFileSync(${JSON.stringify(seen)}, JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]) + "\\n");\n`,
+      );
+      const shim = write(
+        "bin/tar",
+        `#!/bin/sh\n${JSON.stringify(process.execPath)} ${JSON.stringify(record)}\nexec ${JSON.stringify(real)} "$@"\n`,
+      );
+      chmodSync(shim, 0o755);
+      write("payload/a.txt", "aaa");
+      try {
+        process.env["PATH"] = `${path.join(tmp, "bin")}:${saved.PATH ?? ""}`;
+        for (const [n, parent] of [undefined, "https://other.example"].entries()) {
+          if (parent === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+          else process.env["CREWHAUS_SERVER"] = parent;
+          const archive = `b${n}.tar`;
+          const made = await run(archiveCreate, { source: "payload", output: archive });
+          expect(made.created).toBe(true);
+          const out = await run(archiveExtract, { archive, destination: `out${n}` });
+          expect(out.extracted).toBe(true);
+          const pairs = readFileSync(seen, "utf8").trim().split("\n");
+          expect([...new Set(pairs)]).toEqual(['["ArchiveCreate",""]', '["ArchiveExtract",""]']);
+          rmSync(seen);
+        }
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) Reflect.deleteProperty(process.env, name);
+          else process.env[name] = value;
+        }
+      }
+      // Real child processes; CI starts one far slower than a laptop.
+    },
+    20_000,
+  );
+
   test.if(hasTar)("an existing output is refused, and dryRun changes nothing", async () => {
     write("payload/a.txt", "aaa");
     await run(archiveCreate, { source: "payload", output: "bundle.tar" });
@@ -1559,7 +1629,11 @@ describe("spawning", () => {
     // The schema having a `timeout` field proves nothing about whether it is
     // enforced; this runs a process that would outlive the test suite.
     const started = Date.now();
-    const result = await runProcess(["sleep", "60"], { cwd: tmp, timeoutMs: 400 });
+    const result = await runProcess(["sleep", "60"], {
+      agentTool: "ArchiveCreate",
+      cwd: tmp,
+      timeoutMs: 400,
+    });
     const elapsed = Date.now() - started;
     expect(result.timedOut).toBe(true);
     expect(result.code).not.toBe(0);
@@ -1568,7 +1642,11 @@ describe("spawning", () => {
   });
 
   test("a missing executable is reported rather than thrown", async () => {
-    const result = await runProcess(["crewhaus-no-such-binary"], { cwd: tmp, timeoutMs: 5000 });
+    const result = await runProcess(["crewhaus-no-such-binary"], {
+      agentTool: "ArchiveCreate",
+      cwd: tmp,
+      timeoutMs: 5000,
+    });
     expect(result.missing).toBe(true);
     expect(result.timedOut).toBe(false);
     expect(describeFailure(["crewhaus-no-such-binary"], result)).toContain("is not installed");
@@ -1578,6 +1656,7 @@ describe("spawning", () => {
     const controller = new AbortController();
     const started = Date.now();
     const pending = runProcess(["sleep", "60"], {
+      agentTool: "ArchiveCreate",
       cwd: tmp,
       timeoutMs: 30_000,
       signal: controller.signal,

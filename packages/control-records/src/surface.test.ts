@@ -28,6 +28,8 @@ const NAMED_PACKAGES = new Set([
   "@crewhaus/control-contract",
   "@crewhaus/infra-utils",
   "@crewhaus/tool-safety/fs",
+  // The limits on what is read of one file: a module on Node's built-ins alone.
+  "@crewhaus/tool-safety/regular-file",
 ]);
 const REFUSED_BUILTINS = new Set([
   "node:child_process",
@@ -52,7 +54,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(33);
+    expect(SOURCES.length).toBe(34);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -123,6 +125,7 @@ describe("what the package exports", () => {
         "CACHE_INDEX_DIR",
         "agreementRevisionsFileOf",
         "appendAgreementRevision",
+        "appendAllLocked",
         "CHUNK_BYTES",
         "DEPLOY_QUORUM_TTL_MS",
         "attentionActionsLedger",
@@ -175,6 +178,7 @@ describe("what the package exports", () => {
         "appendDelegationLog",
         "appendPreparingRun",
         "appendRecord",
+        "appendTouchedChildren",
         "appendTouchedRow",
         "claimedLog",
         "clearWorkspaceBindings",
@@ -204,11 +208,16 @@ describe("what the package exports", () => {
         "eventIdOf",
         "lineDigestOf",
         "sourcePathOf",
+        "sourcesBehind",
         "positionsAtEndChecked",
         "settleUnstartedRun",
         "assertRunnable",
         "casAppend",
+        "casAppendEachLocked",
         "casAppendLocked",
+        "joinRow",
+        "keepNewest",
+        "takeOut",
         "changeAdoptionOf",
         "changeAdoptionState",
         "controlPaths",
@@ -225,6 +234,7 @@ describe("what the package exports", () => {
         "foldStates",
         "harnessLedger",
         "holderProvablyDead",
+        "holdsPeopleRecords",
         "holdsConnectionGrant",
         "parseProcBtime",
         "parseProcStartTime",
@@ -242,6 +252,7 @@ describe("what the package exports", () => {
         "SEGMENT_UNREADABLE",
         "WORKSPACE_BINDINGS_FILE",
         "keyedDigest",
+        "ledgerAppendRefusal",
         "operatorVerdict",
         "proposalOf",
         "proposalState",
@@ -258,7 +269,11 @@ describe("what the package exports", () => {
         "readProposals",
         "readStandingRules",
         "readTail",
+        "readTouchedConversation",
         "readTouchedSessions",
+        "runStartersIn",
+        "startedByNothing",
+        "subAgentsStartedBy",
         "refreshOperatorRecord",
         "registerIntakeRoot",
         "resume",
@@ -275,6 +290,7 @@ describe("what the package exports", () => {
         "touchedUndetermined",
         "unregisterIntakeRoot",
         "withLedgerLock",
+        "withdrawClaimLocked",
         "withMutatingLease",
         "writeHarnessIdentity",
         "writeHeartbeat",

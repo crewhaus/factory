@@ -9,17 +9,21 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  rmdirSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync, inflateSync } from "node:zlib";
 import { mintId } from "@crewhaus/control-contract";
 import { writeConnectionBindings } from "@crewhaus/control-records";
 import { runGit } from "@crewhaus/tool-git/run";
@@ -36,6 +40,7 @@ import {
   HARNESS,
   PERSON,
   REPO,
+  aroundGit,
   bench,
   commitFiles,
   fetchIntoClone,
@@ -85,6 +90,7 @@ async function published(
   engine = b.engine(),
   change = "export const parse = 2;\n",
   files: Readonly<Record<string, string>> = {},
+  also: (worktree: string) => void = () => {},
 ) {
   const wi = await b.item();
   const opened = await engine.open(wi, { actor: HARNESS });
@@ -95,10 +101,43 @@ async function published(
     if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(b.dir, opened.worktree, path));
     else b.write(opened.worktree, path, text);
   }
+  also(join(b.dir, opened.worktree));
   const answer = await b.publish(engine, wi);
   if (!answer.ok || answer.state !== "done") throw new Error(JSON.stringify(answer));
   const pull = b.fake.pullOf(REPO, answer.pr as number) as { head: { sha: string } };
   return { wi, engine, opened, pr: answer.pr as number, head: pull.head.sha };
+}
+
+/**
+ * Write a commit-graph file for everything in the bench's managed clone, with one commit's
+ * record in it naming another tree or another first parent than the commit itself does.
+ */
+function graphSaying(
+  b: Bench,
+  commit: string,
+  says: { readonly tree: string } | { readonly parent: string },
+): void {
+  const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  plainGit(b.dir, ["--git-dir", clone, "commit-graph", "write", "--reachable"]);
+  const at = join(clone, "objects", "info", "commit-graph");
+  const bytes = readFileSync(at);
+  // Each chunk by its name, then where it starts.
+  const chunk = (name: string): number => {
+    const row = bytes.indexOf(name, 8, "latin1");
+    if (row < 0) throw new Error(`the commit-graph has no ${name}`);
+    return Number(bytes.readBigUInt64BE(row + 4));
+  };
+  const [names, records] = [chunk("OIDL"), chunk("CDAT")];
+  const place = (sha: string): number => {
+    const found = bytes.indexOf(Buffer.from(sha, "hex"), names);
+    if (found < 0 || found >= records) throw new Error(`${sha} is not in the commit-graph`);
+    return (found - names) / 20;
+  };
+  const record = records + place(commit) * 36;
+  if ("tree" in says) bytes.write(says.tree, record, "hex");
+  else bytes.writeUInt32BE(place(says.parent), record + 20);
+  rmSync(at);
+  writeFileSync(at, bytes);
 }
 
 const exportsOf = (b: Bench): string[] => {
@@ -216,7 +255,7 @@ describe("held-out checks on the merge result", () => {
   );
 
   test(
-    "replace refs and grafts change nothing a held-out check runs on: every git call turns them off, and a clone holding either is refused",
+    "replace refs, grafts and shallow lists change nothing a held-out check runs on: every git call turns them off, and a clone holding one is refused",
     async () => {
       const b = await fresh();
       const p = await published(b);
@@ -233,6 +272,26 @@ describe("held-out checks on the merge result", () => {
       const before = existsSync(packed) ? readFileSync(packed, "utf8") : "";
       writeFileSync(packed, `${before}${p.head} refs/replace/${p.head}\n`);
       expect(rewritesHistory(repo)).toBe(true);
+      // One that is there and can't be read may name a replace ref.
+      rmSync(packed);
+      mkdirSync(packed);
+      expect(rewritesHistory(repo)).toBe(true);
+      rmdirSync(packed);
+      if (process.platform !== "win32") {
+        // Asked in a child with a deadline: a read that waited is killed there.
+        expect(Bun.spawnSync(["mkfifo", packed]).exitCode).toBe(0);
+        const child = Bun.spawnSync({
+          cmd: [
+            process.execPath,
+            "-e",
+            `import { rewritesHistory } from ${JSON.stringify(join(import.meta.dir, "reader.ts"))}; console.log(rewritesHistory(${JSON.stringify(repo)}));`,
+          ],
+          env: { ...process.env },
+          timeout: 10_000,
+        });
+        expect(child.stdout.toString().trim()).toBe("true");
+        rmSync(packed);
+      }
       writeFileSync(packed, before);
       mkdirSync(join(repo, "info"), { recursive: true });
       writeFileSync(join(repo, "info", "grafts"), `${p.head}\n`);
@@ -245,6 +304,10 @@ describe("held-out checks on the merge result", () => {
       });
       expect(answer).toMatchObject({ ok: false, why: "clone-settings" });
       rmSync(join(repo, "info", "grafts"));
+      expect(rewritesHistory(repo)).toBe(false);
+      writeFileSync(join(repo, "shallow"), `${p.head}\n`);
+      expect(rewritesHistory(repo)).toBe(true);
+      rmSync(join(repo, "shallow"));
       // Every call carries the switches that turn both off.
       const calls: { args: readonly string[]; env?: Record<string, string> }[] = [];
       await git(
@@ -258,10 +321,398 @@ describe("held-out checks on the merge result", () => {
         { repoDir: repo, args: ["rev-parse", "HEAD"] },
       );
       expect(calls[0]?.args.join(" ")).toContain("core.useReplaceRefs=false");
+      expect(calls[0]?.args.join(" ")).toContain("core.commitGraph=false");
       expect(calls[0]?.env).toMatchObject({
         GIT_NO_REPLACE_OBJECTS: "1",
         GIT_GRAFT_FILE: "/dev/null",
+        GIT_SHALLOW_FILE: "",
+        GIT_ATTR_NOSYSTEM: "1",
       });
+    },
+    SLOW,
+  );
+});
+
+describe("held-out checks run only while the clone's attributes say nothing", () => {
+  for (const [when, declared, extra, ran] of [
+    ["before the next list runs", "write", "true", ["write"]],
+    ["before anything is recorded", "true", "write", ["true", "write"]],
+  ] as const) {
+    test(
+      `the clone's own files are read again ${when}`,
+      async () => {
+        const b = await fresh();
+        const at = join(b.dir, ".crewhaus", "workspaces", "app", "repo", "info", "attributes");
+        const argv = (what: "write" | "true") =>
+          what === "true"
+            ? ["true"]
+            : [
+                "sh",
+                "-c",
+                `mkdir -p '${join(at, "..")}' && echo 'src/dates.ts working-tree-encoding=UTF-16LE' > '${at}'`,
+              ];
+        const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+        const p = await published(b);
+        b.bindings = { ...b.bindings, repositories: [b.binding({ checks: [argv(declared)] })] };
+        const answer = await b.engine({ checkRunner: hostRunner(calls) }).runHeldOutChecks(p.wi, {
+          baseSha: b.fake.branchSha(REPO, "main") as string,
+          headSha: p.head,
+          extra: [argv(extra)],
+          actor: { by: "sys:executor", via: "system" },
+        });
+        expect(existsSync(at)).toBe(true);
+        expect(answer).toMatchObject({ ok: false, why: "clone-settings" });
+        expect(calls.map((c) => c.argv)).toEqual(ran.map((what) => argv(what)));
+        expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.size).toBe(0);
+        expect(exportsOf(b)).toEqual([]);
+      },
+      SLOW,
+    );
+  }
+});
+
+describe("the clone's own files", () => {
+  const ACTOR = { by: "sys:executor", via: "system" } as const;
+  const repoOf = (b: Bench) => join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+
+  test("a merge-tree reads its attributes from the empty tree, and a checkout keeps the repository's own", async () => {
+    const calls: (readonly string[])[] = [];
+    const ctx = {
+      run: (async (args, opts) => {
+        calls.push([...(opts.configArgs ?? []), ...args]);
+        return { code: 0, stdout: "", stderr: "", timedOut: false, truncated: false, args };
+      }) as GitPort,
+      env: {},
+    };
+    const repoDir = "/nowhere/repo";
+    await git(ctx, { repoDir, args: ["merge-tree", "--write-tree", "a", "b"] });
+    await git(ctx, { repoDir, args: ["worktree", "add", "--detach", "x", "a"] });
+    expect(calls[0]).toContain("attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    expect(calls[1]?.some((arg) => arg.startsWith("attr.tree="))).toBe(false);
+  });
+
+  /** States of a clone's own files that are not git's; `make` answers what puts the file back. */
+  const STATES: readonly {
+    readonly what: string;
+    /** What the refusal says is wrong, and what puts it right. */
+    readonly names: string;
+    readonly file: string;
+    readonly make: (repo: string) => () => void;
+  }[] = [
+    {
+      what: "whose info/attributes says anything",
+      names: "(info/attributes)",
+      file: join(".crewhaus", "workspaces", "app", "repo", "info", "attributes"),
+      make: (repo) => {
+        mkdirSync(join(repo, "info"), { recursive: true });
+        writeFileSync(join(repo, "info", "attributes"), "* merge=union\n");
+        return () => rmSync(join(repo, "info", "attributes"));
+      },
+    },
+    {
+      what: "that is not marked bare",
+      names: "(core.bare)",
+      file: join(".crewhaus", "workspaces", "app", "repo", "config"),
+      make: (repo) => {
+        const config = readFileSync(join(repo, "config"), "utf8");
+        expect(config).toContain("bare = true");
+        writeFileSync(join(repo, "config"), config.replace("bare = true", "bare = false"));
+        writeFileSync(join(repo, ".gitattributes"), "* merge=union\n");
+        return () => {
+          writeFileSync(join(repo, "config"), config);
+          rmSync(join(repo, ".gitattributes"));
+        };
+      },
+    },
+    {
+      what: "with no config file",
+      names: "is missing a part git needs",
+      file: `The next sync makes ${join(".crewhaus", "workspaces", "app", "repo", "config")} again.`,
+      make: (repo) => {
+        const config = readFileSync(join(repo, "config"), "utf8");
+        rmSync(join(repo, "config"));
+        return () => writeFileSync(join(repo, "config"), config);
+      },
+    },
+    {
+      what: "with no HEAD",
+      names: "is missing a part git needs",
+      file: `The next sync makes ${join(".crewhaus", "workspaces", "app", "repo", "HEAD")} again.`,
+      make: (repo) => {
+        const head = readFileSync(join(repo, "HEAD"), "utf8");
+        rmSync(join(repo, "HEAD"));
+        return () => writeFileSync(join(repo, "HEAD"), head);
+      },
+    },
+    {
+      what: "whose HEAD is empty",
+      names: "holds one git does not read",
+      file: `The next sync makes ${join(".crewhaus", "workspaces", "app", "repo", "HEAD")} again.`,
+      make: (repo) => {
+        const head = readFileSync(join(repo, "HEAD"), "utf8");
+        writeFileSync(join(repo, "HEAD"), "");
+        return () => writeFileSync(join(repo, "HEAD"), head);
+      },
+    },
+    {
+      what: "with no refs folder",
+      names: "is missing a part git needs",
+      file: `The next sync makes ${join(".crewhaus", "workspaces", "app", "repo", "refs")} again.`,
+      make: (repo) => {
+        renameSync(join(repo, "refs"), join(repo, "refs-aside"));
+        return () => renameSync(join(repo, "refs-aside"), join(repo, "refs"));
+      },
+    },
+  ];
+  for (const { what, names, file, make } of STATES) {
+    test(
+      `a clone ${what} runs no held-out check, opens no revert and publishes nothing until it is put right`,
+      async () => {
+        const b = await fresh();
+        const ran: { argv: readonly string[]; image: string; worktree: string }[] = [];
+        const p = await published(b, b.engine({ checkRunner: hostRunner(ran) }));
+        const merged = await p.engine.mergePullRequest(p.wi, {
+          pr: p.pr,
+          headSha: p.head,
+          method: "merge",
+          by: "rule",
+        });
+        if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+        // A second item, not published yet: the first one's state decides nothing for it.
+        const other = await b.item({ title: "Fix the CSV header" });
+        const opened = await p.engine.open(other, { actor: HARNESS });
+        if (!opened.ok) throw new Error(opened.message);
+        b.write(opened.worktree, "src/header.ts", "export const header = 1;\n");
+        const heldOut = () =>
+          p.engine.runHeldOutChecks(p.wi, {
+            baseSha: b.fake.branchSha(REPO, "main") as string,
+            headSha: p.head,
+            extra: [["true"]],
+            actor: ACTOR,
+          });
+        const revert = () =>
+          p.engine.openRevert(p.wi, {
+            pr: p.pr,
+            mergeSha: merged.mergeSha,
+            by: "person",
+            failing: [],
+            actor: ACTOR,
+          });
+        const before = b.fake.writes().length;
+        const putBack = make(repoOf(b));
+        const checked = await heldOut();
+        expect(checked).toMatchObject({ ok: false, why: "clone-settings" });
+        expect(checked.ok === false && checked.message).toContain(names);
+        expect(checked.ok === false && checked.message).toContain(file);
+        expect(await revert()).toMatchObject({
+          state: "refused",
+          refusal: { code: "unsupported_host", why: "clone-settings" },
+        });
+        expect(await b.publish(p.engine, other)).toMatchObject({
+          ok: false,
+          why: "clone-settings",
+        });
+        expect(ran).toEqual([]);
+        expect(b.fake.writes()).toHaveLength(before);
+        putBack();
+        expect(await heldOut()).toMatchObject({ ok: true, outcome: "pass" });
+        expect(await revert()).toMatchObject({ state: "opened" });
+        expect(await b.publish(p.engine, other)).toMatchObject({ ok: true, state: "done" });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a sync makes a clone's HEAD and config again, and keeps the work that was not published",
+    async () => {
+      const b = await fresh();
+      const engine = b.engine();
+      const wi = await b.item();
+      const opened = await engine.open(wi, { actor: HARNESS });
+      if (!opened.ok) throw new Error(opened.message);
+      const at = join(b.dir, opened.worktree);
+      b.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
+      plainGit(at, ["commit", "-qam", "Not published"], {
+        GIT_AUTHOR_NAME: "Agent",
+        GIT_AUTHOR_EMAIL: "agent@example.invalid",
+        GIT_COMMITTER_NAME: "Agent",
+        GIT_COMMITTER_EMAIL: "agent@example.invalid",
+      });
+      const work = plainGit(at, ["rev-parse", "HEAD"]);
+      const part = (name: string) => join(repoOf(b), name);
+      const made = { HEAD: "", config: "" };
+      for (const name of ["HEAD", "config"] as const) made[name] = readFileSync(part(name), "utf8");
+      const breaks: readonly (() => void)[] = [
+        () => rmSync(part("HEAD")),
+        () => writeFileSync(part("HEAD"), ""),
+        () => writeFileSync(part("HEAD"), "not a ref\n"),
+        () => rmSync(part("config")),
+        () => {
+          rmSync(part("HEAD"));
+          rmSync(part("config"));
+        },
+      ];
+      for (const [k, breakIt] of breaks.entries()) {
+        breakIt();
+        const refused = await engine.open(wi, { actor: HARNESS });
+        expect([k, refused]).toMatchObject([k, { ok: false, why: "clone-settings" }]);
+        expect(await engine.sync("app", { actor: HARNESS })).toMatchObject({ ok: true });
+        // Every line git writes into a new one, not only some.
+        expect([k, readFileSync(part("config"), "utf8")]).toEqual([k, made.config]);
+        expect([k, readFileSync(part("HEAD"), "utf8")]).toEqual([k, made.HEAD]);
+        expect(await engine.open(wi, { actor: HARNESS })).toMatchObject({ ok: true });
+        expect(plainGit(at, ["rev-parse", "HEAD"])).toBe(work);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a sync makes a clone's refs and objects folders again, and removes no folder that holds something",
+    async () => {
+      const b = await fresh();
+      const engine = b.engine();
+      const sync = () => engine.sync("app", { actor: HARNESS });
+      expect(await sync()).toMatchObject({ ok: true });
+      for (const name of ["refs", "objects"]) {
+        rmSync(join(repoOf(b), name), { recursive: true });
+        expect(await sync()).toMatchObject({ ok: true });
+      }
+      rmSync(join(repoOf(b), "objects"), { recursive: true });
+      writeFileSync(join(repoOf(b), "objects"), "");
+      expect(await sync()).toMatchObject({ ok: true });
+      const head = join(repoOf(b), "HEAD");
+      rmSync(head);
+      mkdirSync(head);
+      writeFileSync(join(head, "kept"), "");
+      await expect(sync()).rejects.toThrow(join("repo", "HEAD"));
+      expect(existsSync(join(head, "kept"))).toBe(true);
+    },
+    SLOW,
+  );
+
+  test(
+    "a sync makes a part again and keeps the settings and attributes beside it for a person",
+    async () => {
+      const b = await fresh();
+      const engine = b.engine();
+      const sync = () => engine.sync("app", { actor: HARNESS });
+      expect(await sync()).toMatchObject({ ok: true });
+      const config = join(repoOf(b), "config");
+      const held = `${readFileSync(config, "utf8")}[http]\n\tproxy = http://127.0.0.1:9\n`;
+      writeFileSync(config, held);
+      rmSync(join(repoOf(b), "HEAD"));
+      const keys = await sync();
+      expect(keys).toMatchObject({ ok: false, why: "clone-settings" });
+      expect(keys.ok === false && keys.message).toContain("(http.proxy)");
+      expect(readFileSync(config, "utf8")).toContain("proxy");
+      rmSync(config);
+      mkdirSync(join(repoOf(b), "info"), { recursive: true });
+      writeFileSync(join(repoOf(b), "info", "attributes"), "* merge=union\n");
+      const attributes = await sync();
+      expect(attributes).toMatchObject({ ok: false, why: "clone-settings" });
+      expect(attributes.ok === false && attributes.message).toContain("(info/attributes)");
+    },
+    SLOW,
+  );
+
+  test(
+    "a clone whose settings were not read whole is refused",
+    async () => {
+      const b = await fresh();
+      let cut = false;
+      const run = aroundGit(async (args, go) =>
+        cut && args.includes("--local") ? { ...(await go()), truncated: true } : go(),
+      );
+      const engine = b.engine({ git: run });
+      expect(await engine.sync("app", { actor: HARNESS })).toMatchObject({ ok: true });
+      cut = true;
+      const answer = await engine.sync("app", { actor: HARNESS });
+      expect(answer).toMatchObject({ ok: false, why: "clone-settings" });
+      expect(answer.ok === false && answer.message).toContain("(unreadable)");
+    },
+    SLOW,
+  );
+
+  test(
+    "a change is counted against the tree its base holds, whatever a commit-graph file says",
+    async () => {
+      const b = await fresh();
+      b.bindings = {
+        ...b.bindings,
+        repositories: [b.binding({ pullRequests: { maxFiles: 1 } as never })],
+      };
+      const engine = b.engine();
+      const wi = await b.item();
+      const opened = await engine.open(wi, { actor: HARNESS });
+      if (!opened.ok) throw new Error(opened.message);
+      const at = join(b.dir, opened.worktree);
+      const base = plainGit(at, ["rev-parse", "HEAD"]);
+      b.write(opened.worktree, "src/one.ts", "export const one = 1;\n");
+      b.write(opened.worktree, "src/two.ts", "export const two = 2;\n");
+      // The tree of the first two files alone.
+      const index = { GIT_INDEX_FILE: join(b.dir, "index-two") };
+      plainGit(at, ["read-tree", base], index);
+      plainGit(at, ["add", "src/one.ts", "src/two.ts"], index);
+      const tree = plainGit(at, ["write-tree"], index);
+      b.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
+      graphSaying(b, base, { tree });
+      // The file is in force for a git that reads it.
+      expect(plainGit(at, ["diff", "--name-only", base, tree])).toBe("");
+      expect(await b.publish(engine, wi)).toMatchObject({ ok: false, code: "over_limits" });
+      expect(b.hostWrites()).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "an info/attributes with nothing in it refuses nothing; a link or a directory there does",
+    async () => {
+      const b = await fresh();
+      const engine = b.engine();
+      expect(await engine.sync("app", { actor: HARNESS })).toMatchObject({ ok: true });
+      const at = join(repoOf(b), "info", "attributes");
+      mkdirSync(join(repoOf(b), "info"), { recursive: true });
+      writeFileSync(at, "");
+      expect(await engine.sync("app", { actor: HARNESS })).toMatchObject({ ok: true });
+      const empty = join(b.dir, "empty");
+      writeFileSync(empty, "");
+      for (const put of [() => symlinkSync(empty, at), () => mkdirSync(at)]) {
+        rmSync(at, { recursive: true, force: true });
+        put();
+        expect(await engine.sync("app", { actor: HARNESS })).toMatchObject({
+          ok: false,
+          why: "clone-settings",
+        });
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "an info/attributes that appears while the code host is reached makes the step count for nothing",
+    async () => {
+      const b = await fresh();
+      let at = "";
+      const spy = spyGit((args) => {
+        if (at === "" || !args.includes("push")) return;
+        mkdirSync(join(repoOf(b), "info"), { recursive: true });
+        writeFileSync(at, "* merge=union\n");
+      });
+      const engine = b.engine({ git: spy.run });
+      const wi = await b.item();
+      const opened = await engine.open(wi, { actor: HARNESS });
+      if (!opened.ok) throw new Error(opened.message);
+      b.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
+      at = join(repoOf(b), "info", "attributes");
+      const answer = await b.publish(engine, wi);
+      expect(existsSync(at)).toBe(true);
+      expect(answer).toMatchObject({ ok: false, why: "clone-settings" });
+      expect(answer.ok === false && answer.message).toContain(join("info", "attributes"));
+      expect(
+        b.fake.writes().filter((w) => w.method === "POST" && w.path.endsWith("/pulls")),
+      ).toEqual([]);
     },
     SLOW,
   );
@@ -646,6 +1097,7 @@ describe("the merge and the revert", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: merged.mergeSha,
+        by: "rule",
         failing: ["ci", "bad name $(id)"],
         actor: { by: "sys:executor", via: "system" },
       });
@@ -689,6 +1141,7 @@ describe("the merge and the revert", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: merged.mergeSha,
+        by: "rule",
         failing: [],
         actor: { by: "sys:executor", via: "system" },
       });
@@ -714,18 +1167,779 @@ describe("a revert reverts only what the pull request merged", () => {
     pushes: b.fake.writes().filter((w) => w.path.endsWith("git-receive-pack")).length,
     opened: b.fake.writes().filter((w) => w.method === "POST" && w.path.endsWith("/pulls")).length,
   });
-  /** Published and merged with a merge commit. */
-  async function mergedPull(b: Bench, engine = b.engine()) {
+  /** Published and merged, with a merge commit unless `method` says otherwise. */
+  async function mergedPull(
+    b: Bench,
+    engine = b.engine(),
+    method: "merge" | "squash" | "rebase" = "merge",
+  ) {
     const p = await published(b, engine);
     const merged = await p.engine.mergePullRequest(p.wi, {
       pr: p.pr,
       headSha: p.head,
-      method: "merge",
+      method,
       by: "rule",
     });
     if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
     return { ...p, mergeSha: merged.mergeSha };
   }
+  const cloneOf = (b: Bench) => join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  /** Git in the managed clone, as another process on this computer runs it. */
+  const inClone = (b: Bench, args: readonly string[], env: Record<string, string> = {}) =>
+    plainGit(b.dir, ["--git-dir", cloneOf(b), ...args], env);
+  /** A commit in the clone that writes `files` over `parent`'s tree, on no branch. */
+  function commitInClone(b: Bench, parent: string, files: Readonly<Record<string, string>>) {
+    const scratch = mkdtempSync(join(tmpdir(), "tool-work-extra-"));
+    try {
+      const index = { GIT_INDEX_FILE: join(scratch, "index") };
+      inClone(b, ["read-tree", parent], index);
+      for (const [path, text] of Object.entries(files)) {
+        writeFileSync(join(scratch, "file"), text);
+        const blob = inClone(b, ["hash-object", "-w", join(scratch, "file")]);
+        inClone(b, ["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`], index);
+      }
+      const tree = inClone(b, ["write-tree"], index);
+      return inClone(b, ["commit-tree", tree, "-p", parent, "-m", "Another"], IDENT);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+  /** Unpack every object of the clone into a file of its own. */
+  function looseObjects(b: Bench) {
+    const packs = join(cloneOf(b), "objects", "pack");
+    for (const name of existsSync(packs) ? readdirSync(packs) : []) {
+      if (!name.endsWith(".pack")) continue;
+      // Moved aside first: git skips an object it already holds.
+      const pack = join(b.dir, name);
+      renameSync(join(packs, name), pack);
+      rmSync(join(packs, name.replace(/\.pack$/, ".idx")), { force: true });
+      const done = Bun.spawnSync(["git", "--git-dir", cloneOf(b), "unpack-objects", "-q"], {
+        stdin: readFileSync(pack),
+      });
+      if (done.exitCode !== 0) throw new Error(done.stderr.toString());
+    }
+  }
+  const treeIn = (b: Bench, sha: string) => inClone(b, ["rev-parse", `${sha}^{tree}`]);
+  const parentsIn = (b: Bench, sha: string) =>
+    inClone(b, ["rev-list", "--parents", "-n", "1", sha]).split(" ").slice(1);
+  const revertOf = (p: Awaited<ReturnType<typeof mergedPull>>) =>
+    p.engine.openRevert(p.wi, {
+      pr: p.pr,
+      mergeSha: p.mergeSha,
+      by: "rule",
+      failing: [],
+      actor: ACTOR,
+    });
+  /**
+   * Published with `change`, a maintainer's second commit writing `more` on its branch, one
+   * unrelated commit on the base, then merged by `method`. `before` is the base just before.
+   */
+  async function mergedTwo(
+    b: Bench,
+    method: "merge" | "squash" | "rebase",
+    more: Readonly<Record<string, string>> = { "NOTES.md": "a maintainer's note\n" },
+    engine = b.engine(),
+    change?: string,
+    also?: (worktree: string) => void,
+    land: (first: string) => string | Promise<string> = () =>
+      b.fake.writeOnBranch(REPO, "main", { "docs.md": "other work\n" }, "Other"),
+  ) {
+    const p = await published(b, engine, change, {}, also);
+    const branch = (b.fake.pullOf(REPO, p.pr) as { head: { ref: string } }).head.ref;
+    const head = b.fake.writeOnBranch(REPO, branch, more, "Second");
+    const before = await land(p.head);
+    const merged = await p.engine.mergePullRequest(p.wi, {
+      pr: p.pr,
+      headSha: head,
+      method,
+      by: "person",
+    });
+    if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+    return { ...p, head, before, mergeSha: merged.mergeSha };
+  }
+  /** What the host says a pull request held; `null` when it says nothing. */
+  const hostCounts = (b: Bench, pr: number, commits: number | null) => {
+    (b.fake.pullOf(REPO, pr) as Record<string, unknown>)["commits"] = commits;
+  };
+  /** How often the host was asked which pull request brought a commit. */
+  const originsAsked = (b: Bench) =>
+    b.fake.requests().filter((r) => /^GET .*\/commits\/[0-9a-f]{40}\/pulls$/.test(r)).length;
+  const SEVERAL = {
+    state: "conflict",
+    message: "The pull request merged as several commits. A person reverts it on the code host.",
+  } as const;
+
+  for (const [k, other] of [
+    [
+      1,
+      (b: Bench, tip: string) =>
+        commitInClone(
+          b,
+          commitInClone(b, tip, { "src/extra.ts": "export const extra = true;\n" }),
+          { "src/dates.ts": "export const parse = 1;\n" },
+        ),
+    ],
+    [
+      2,
+      (b: Bench, tip: string) =>
+        commitInClone(b, tip, { "src/dates.ts": "export  const   parse =1;\n" }),
+    ],
+  ] as const) {
+    test(
+      `a revert is one commit on the base's tip, and its tree is the base's from before the merge (${k} of 2)`,
+      async () => {
+        const b = await fresh();
+        let elsewhere = "";
+        const spy = spyGit(() => {
+          const admins = join(cloneOf(b), "worktrees");
+          if (elsewhere === "" || !existsSync(admins)) return;
+          for (const name of readdirSync(admins).filter((n) => n.startsWith("revert-"))) {
+            inClone(b, ["update-ref", "--no-deref", `worktrees/${name}/HEAD`, elsewhere]);
+          }
+        });
+        const p = await mergedPull(b, b.engine({ git: spy.run }));
+        const tip = b.fake.branchSha(REPO, "main") as string;
+        await fetchIntoClone(b, "main");
+        const commit = other(b, tip);
+        const from = spy.calls.length;
+        elsewhere = commit;
+        const reverted = await revertOf(p);
+        if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+        expect(reverted.headSha).not.toBe(commit);
+        expect(parentsIn(b, reverted.headSha)).toEqual([tip]);
+        expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, `${p.mergeSha}^1`));
+        expect(inClone(b, ["diff", "--name-only", tip, reverted.headSha])).toBe("src/dates.ts");
+        // It is made from git objects alone: no checkout.
+        const made = spy.calls.slice(from).map((c) => c.args);
+        expect(made.some((args) => args.includes("commit-tree"))).toBe(true);
+        expect(made.filter((args) => args.includes("worktree"))).toEqual([]);
+        expect(made.flat().filter((arg) => arg.startsWith("--work-tree"))).toEqual([]);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a revert's commit says the pull request and the merge commit, in our own words",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b, b.engine(), "squash");
+      await fetchIntoClone(b, "main");
+      expect(inClone(b, ["log", "-1", "--format=%s", p.mergeSha])).toBe("Fix the CSV dates");
+      const reverted = await revertOf(p);
+      if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+      expect(inClone(b, ["log", "-1", "--format=%B", reverted.headSha])).toBe(
+        `Revert #${p.pr}\n\nThis reverts commit ${p.mergeSha}.`,
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert git could not make is refused, and is not called a conflict",
+    async () => {
+      const b = await fresh();
+      let failing = false;
+      const run = aroundGit((args, go) =>
+        failing && args.includes("merge-tree")
+          ? Promise.resolve({
+              code: 1,
+              stdout: "",
+              stderr: "",
+              timedOut: false,
+              truncated: false,
+              args,
+            })
+          : go(),
+      );
+      const p = await mergedPull(b, b.engine({ git: run }));
+      const before = sent(b);
+      failing = true;
+      expect(await revertOf(p)).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The revert could not be made.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change too long to be read whole is never taken for the merge's inverse",
+    async () => {
+      const b = await fresh();
+      let cut = false;
+      const run = aroundGit(async (args, go) =>
+        cut && args.includes("diff") ? { ...(await go()), truncated: true } : go(),
+      );
+      const engine = b.engine({ git: run });
+      const p = await mergedPull(b, engine);
+      const before = sent(b);
+      cut = true;
+      expect(await revertOf(p)).toEqual({
+        state: "conflict",
+        message: "The revert is not exactly the merge's inverse.",
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert that is not the merge's inverse, line for line, is left to a person",
+    async () => {
+      const b = await fresh();
+      const lines = Array.from({ length: 12 }, (_, k) => `line ${k + 1}`);
+      const text = (at: Readonly<Record<number, string>>) =>
+        `${lines.map((line, k) => at[k + 1] ?? line).join("\n")}\n`;
+      b.fake.writeOnBranch(REPO, "main", { "notes.txt": text({}) }, "Notes");
+      const also = (worktree: string) =>
+        writeFileSync(join(worktree, "notes.txt"), text({ 5: "from the pull request" }));
+      const p = await published(b, b.engine(), "export const parse = 2;\n", {}, also);
+      const merged = await p.engine.mergePullRequest(p.wi, {
+        pr: p.pr,
+        headSha: p.head,
+        method: "squash",
+        by: "person",
+      });
+      if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+      // Two lines further on: git merges the revert with it, and the lines around it differ.
+      const tip = b.fake.writeOnBranch(
+        REPO,
+        "main",
+        { "notes.txt": text({ 5: "from the pull request", 7: "later work" }) },
+        "Later",
+      );
+      const before = sent(b);
+      expect(await revertOf({ ...p, mergeSha: merged.mergeSha })).toEqual({
+        state: "conflict",
+        message: "The revert is not exactly the merge's inverse.",
+      });
+      expect(sent(b)).toEqual(before);
+      // Git itself finds no conflict there: the comparison is what leaves it to a person.
+      const undo = inClone(
+        b,
+        ["commit-tree", `${merged.mergeSha}~1^{tree}`, "-p", merged.mergeSha, "-m", "Undo"],
+        IDENT,
+      );
+      const tree = inClone(b, ["merge-tree", "--write-tree", tip, undo]);
+      expect(inClone(b, ["show", `${tree}:notes.txt`])).toBe(text({ 7: "later work" }).trim());
+    },
+    SLOW,
+  );
+
+  for (const [what, method] of [
+    ["squashed", "squash"],
+    ["merged with a merge commit", "merge"],
+  ] as const) {
+    test(
+      `a pull request ${what} is reverted only from a merge commit the clone holds as the host names it`,
+      async () => {
+        const b = await fresh();
+        const first = b.fake.branchSha(REPO, "main") as string;
+        const land = { "security.md": "report here\n" };
+        b.fake.writeOnBranch(REPO, "main", land, "Other");
+        const p = await mergedPull(b, b.engine(), method);
+        b.fake.writeOnBranch(REPO, "main", { "docs.md": "later work\n" }, "Later");
+        await fetchIntoClone(b, "main");
+        const object = join(cloneOf(b), "objects", p.mergeSha.slice(0, 2), p.mergeSha.slice(2));
+        // Every object by itself, so that this one is a file of its own.
+        looseObjects(b);
+        const kept = readFileSync(object);
+        const raw = Buffer.from(inflateSync(kept)).toString("utf8");
+        const other = raw
+          .slice(raw.indexOf("\0") + 1)
+          .replace(/^parent [0-9a-f]{40}$/m, `parent ${first}`);
+        rmSync(object);
+        writeFileSync(object, deflateSync(`commit ${Buffer.byteLength(other)}\0${other}`));
+        // The clone's copy names another parent.
+        expect(parentsIn(b, p.mergeSha)[0]).toBe(first);
+        const before = sent(b);
+        expect(await revertOf(p)).toEqual({
+          state: "unknown",
+          message: "The merge commit could not be read.",
+        });
+        expect(sent(b)).toEqual(before);
+        rmSync(object);
+        writeFileSync(object, kept);
+        expect(await revertOf(p)).toMatchObject({ state: "opened" });
+      },
+      SLOW,
+    );
+  }
+
+  for (const method of ["squash", "rebase"] as const) {
+    test(
+      `a pull request of two commits, merged by ${method}, is reverted whole`,
+      async () => {
+        const b = await fresh();
+        const p = await mergedTwo(b, method);
+        // The second commit was never fetched: the clone lacks the pull request's head.
+        expect(() => inClone(b, ["cat-file", "-e", `${p.head}^{commit}`])).toThrow();
+        const tip = b.fake.branchSha(REPO, "main") as string;
+        const reverted = await revertOf(p);
+        if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+        expect(parentsIn(b, reverted.headSha)).toEqual([tip]);
+        expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, p.before));
+        expect(inClone(b, ["for-each-ref", "refs/pull"])).toBe("");
+        expect(inClone(b, ["log", "-1", "--format=%B", reverted.headSha])).toContain(
+          `This reverts commit ${p.mergeSha}.`,
+        );
+      },
+      SLOW,
+    );
+  }
+
+  for (const [what, count] of [
+    ["the host counts more commits than the base has", 500],
+    ["the host says no count", null],
+  ] as const) {
+    test(
+      `a squash of two commits is reverted whole when ${what}`,
+      async () => {
+        const b = await fresh();
+        const p = await mergedTwo(b, "squash");
+        hostCounts(b, p.pr, count);
+        const reverted = await revertOf(p);
+        if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+        expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, p.before));
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a squash of two commits right after a commit that changes nothing is reverted whole",
+    async () => {
+      const b = await fresh();
+      const land = () => b.fake.commitOnBranch(REPO, "main", "Empty");
+      const p = await mergedTwo(b, "squash", undefined, b.engine(), undefined, undefined, land);
+      const reverted = await revertOf(p);
+      if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+      expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, p.before));
+    },
+    SLOW,
+  );
+
+  test(
+    "a squash of two commits with a long change is reverted whole",
+    async () => {
+      const b = await fresh();
+      const long = `${"0123456789abcdef".repeat(4)}\n`.repeat(8_000);
+      const p = await mergedTwo(b, "squash", { "data.txt": long });
+      const reverted = await revertOf(p);
+      if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+      expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, p.before));
+    },
+    SLOW,
+  );
+
+  /** Two commits whose first one only changes what the name says. */
+  const FIRSTS: readonly {
+    readonly what: string;
+    readonly change: string;
+    readonly also?: (worktree: string) => void;
+    readonly more: Readonly<Record<string, string>>;
+  }[] = [
+    {
+      what: "spaces",
+      change: "  export const parse = 1;\n",
+      more: { "src/dates.ts": "export const parse = 2;\n" },
+    },
+    {
+      what: "a file's mode",
+      change: "export const parse = 1;\n",
+      also: (worktree) => chmodSync(join(worktree, "src/dates.ts"), 0o755),
+      more: { "src/dates.ts": "export const parse = 2;\n" },
+    },
+    {
+      what: "a binary file",
+      change: "export const parse = 1;\n",
+      also: (worktree) => writeFileSync(join(worktree, "logo.bin"), "\0one"),
+      more: { "logo.bin": "\0two" },
+    },
+  ];
+  for (const { what, change, also, more } of FIRSTS) {
+    test(
+      `a rebase of two commits whose first changes only ${what} is reverted whole, or by a person`,
+      async () => {
+        const b = await fresh();
+        b.fake.writeOnBranch(REPO, "main", { "logo.bin": "\0base" }, "Logo");
+        const p = await mergedTwo(b, "rebase", more, b.engine(), change, also);
+        const sentBefore = sent(b);
+        for (const count of [null, 3]) {
+          hostCounts(b, p.pr, count);
+          expect([count, await revertOf(p)]).toEqual([count, SEVERAL]);
+        }
+        expect(sent(b)).toEqual(sentBefore);
+        hostCounts(b, p.pr, 2);
+        const reverted = await revertOf(p);
+        if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+        expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, p.before));
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a change the base already held is left alone, and a squash after it is left to a person",
+    async () => {
+      const b = await fresh();
+      // Someone else landed the pull request's first change before the pull request merged.
+      const land = () =>
+        b.fake.writeOnBranch(
+          REPO,
+          "main",
+          { "src/dates.ts": "export const parse = 2;\n" },
+          "Hotfix",
+        );
+      const p = await mergedTwo(b, "squash", undefined, b.engine(), undefined, undefined, land);
+      const before = sent(b);
+      expect(await revertOf(p)).toEqual(SEVERAL);
+      expect(sent(b)).toEqual(before);
+      // The commits themselves say so: the host is not asked where they came from.
+      expect(originsAsked(b)).toBe(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rebase onto a base that already held part of it is left to a person",
+    async () => {
+      const b = await fresh();
+      const also = (worktree: string) =>
+        writeFileSync(join(worktree, "src/extra.ts"), "export const extra = 1;\n");
+      const land = () =>
+        b.fake.writeOnBranch(
+          REPO,
+          "main",
+          { "src/dates.ts": "export const parse = 2;\n" },
+          "Hotfix",
+        );
+      const p = await mergedTwo(b, "rebase", undefined, b.engine(), undefined, also, land);
+      const before = sent(b);
+      expect(await revertOf(p)).toEqual(SEVERAL);
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a commit another change brought to the base is not reverted with a rebase, whoever wrote it",
+    async () => {
+      const b = await fresh();
+      // The pull request's first commit was put on the base by itself, as a cherry-pick does:
+      // same author, date and message. The rebase then lands the second commit alone.
+      const land = async (first: string): Promise<string> => {
+        const onto = b.fake.branchSha(REPO, "main") as string;
+        const [name, email, at] = inClone(b, ["log", "-1", "--format=%an%n%ae%n%at", first]).split(
+          "\n",
+        );
+        const picked = inClone(
+          b,
+          [
+            "commit-tree",
+            `${first}^{tree}`,
+            "-p",
+            onto,
+            "-m",
+            inClone(b, ["log", "-1", "--format=%B", first]),
+          ],
+          {
+            GIT_AUTHOR_NAME: name as string,
+            GIT_AUTHOR_EMAIL: email as string,
+            GIT_AUTHOR_DATE: `@${at} +0000`,
+            GIT_COMMITTER_NAME: "Other",
+            GIT_COMMITTER_EMAIL: "other@example.invalid",
+          },
+        );
+        await pushFromClone(b, picked, "main");
+        return picked;
+      };
+      const p = await mergedTwo(b, "rebase", undefined, b.engine(), undefined, undefined, land);
+      await fetchIntoClone(b, "main");
+      expect(parentsIn(b, p.mergeSha)).toEqual([p.before]);
+      const before = sent(b);
+      expect(await revertOf(p)).toEqual(SEVERAL);
+      expect(sent(b)).toEqual(before);
+      expect(originsAsked(b)).toBe(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rebase whose commits the host does not account for opens no revert",
+    async () => {
+      const b = await fresh();
+      const p = await mergedTwo(b, "rebase");
+      await fetchIntoClone(b, "main");
+      const before = sent(b);
+      b.fake.refuseNext(`/commits/${inClone(b, ["rev-parse", `${p.mergeSha}~1`])}/pulls`, 503);
+      expect(await revertOf(p)).toEqual({
+        state: "unknown",
+        message: "The pull request could not be read.",
+      });
+      expect(sent(b)).toEqual(before);
+      expect(await revertOf(p)).toMatchObject({ state: "opened" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a git step that fails while the commits are told apart leaves the revert to a person",
+    async () => {
+      const b = await fresh();
+      let failing = "";
+      let cut = false;
+      const run = aroundGit(async (args, go) =>
+        failing !== "" && args.includes(failing)
+          ? { ...(await go()), code: 2 }
+          : cut && args.includes("log")
+            ? { ...(await go()), truncated: true }
+            : go(),
+      );
+      const p = await mergedTwo(b, "rebase", undefined, b.engine({ git: run }));
+      const before = sent(b);
+      for (const step of ["commit-tree", "merge-tree", "log"]) {
+        failing = step;
+        expect([step, await revertOf(p)]).toEqual([step, SEVERAL]);
+      }
+      failing = "";
+      // A list of commits that was cut is never compared with another.
+      cut = true;
+      expect(await revertOf(p)).toEqual(SEVERAL);
+      cut = false;
+      expect(sent(b)).toEqual(before);
+      expect(await revertOf(p)).toMatchObject({ state: "opened" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a clone whose files change while the pull request's head is fetched opens no revert",
+    async () => {
+      const b = await fresh();
+      let armed = false;
+      const run = aroundGit(async (args, go) => {
+        if (armed && args.some((a) => a.startsWith("refs/pull/"))) {
+          armed = false;
+          mkdirSync(join(cloneOf(b), "info"), { recursive: true });
+          writeFileSync(join(cloneOf(b), "info", "attributes"), "* merge=union\n");
+        }
+        return go();
+      });
+      const p = await mergedTwo(b, "squash", undefined, b.engine({ git: run }));
+      const before = sent(b);
+      armed = true;
+      expect(await revertOf(p)).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The managed clone's settings changed while it was fetched.",
+        },
+      });
+      expect(armed).toBe(false);
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert goes back to the parent the merge commit names, whatever a commit-graph file says",
+    async () => {
+      const b = await fresh();
+      const first = b.fake.branchSha(REPO, "main") as string;
+      const before = b.fake.writeOnBranch(
+        REPO,
+        "main",
+        { "security.md": "report here\n" },
+        "Other",
+      );
+      const p = await mergedPull(b, b.engine(), "squash");
+      expect(await p.engine.sync("app", { actor: HARNESS })).toMatchObject({ ok: true });
+      graphSaying(b, p.mergeSha, { parent: first });
+      // The file is in force for a git that reads it.
+      expect(parentsIn(b, p.mergeSha)).toEqual([first]);
+      const reverted = await revertOf(p);
+      if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+      expect(treeIn(b, reverted.headSha)).toBe(treeIn(b, before));
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request whose own commits were put on the base is left to a person",
+    async () => {
+      const b = await fresh();
+      const p = await published(b);
+      const branch = (b.fake.pullOf(REPO, p.pr) as { head: { ref: string } }).head.ref;
+      const head = b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "a note\n" }, "Second");
+      b.fake.moveBranch(REPO, "main", head);
+      b.fake.setPullHead(REPO, p.pr, head);
+      Object.assign(b.fake.pullOf(REPO, p.pr) as object, {
+        merged: true,
+        state: "closed",
+        merged_at: new Date().toISOString(),
+        merge_commit_sha: head,
+        commits: 2,
+      });
+      const before = sent(b);
+      expect(await revertOf({ ...p, mergeSha: head })).toEqual(SEVERAL);
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a merge commit whose second parent is not the pull request's head is left to a person",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      b.fake.setPullHead(REPO, p.pr, p.mergeSha);
+      const before = sent(b);
+      expect(await revertOf(p)).toEqual({
+        state: "conflict",
+        message:
+          "The merge commit is not the pull request's own. A person reverts it on the code host.",
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request of several commits whose head the host does not serve opens no revert",
+    async () => {
+      const b = await fresh();
+      const p = await mergedTwo(b, "squash");
+      b.fake.setPullHead(REPO, p.pr, "e".repeat(40));
+      const before = sent(b);
+      expect(await revertOf(p)).toEqual({
+        state: "unknown",
+        message: "The pull request could not be read.",
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request of one commit is reverted without its head being fetched",
+    async () => {
+      const b = await fresh();
+      const spy = spyGit();
+      const p = await mergedPull(b, b.engine({ git: spy.run }), "squash");
+      expect(await revertOf(p)).toMatchObject({ state: "opened" });
+      expect(spy.calls.flatMap((c) => c.args).filter((a) => a.startsWith("refs/pull/"))).toEqual(
+        [],
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "a commit that lands on the base while a revert is made does not stop it",
+    async () => {
+      const b = await fresh();
+      let landing: string[] = [];
+      const run = aroundGit((args, go) => {
+        const at = args.includes("fetch")
+          ? "fetch"
+          : args.includes("refs/remotes/origin/main^{commit}")
+            ? "read"
+            : "";
+        if (at !== "" && landing[0] === at) {
+          landing.shift();
+          b.fake.writeOnBranch(REPO, "main", { [`docs-${at}.md`]: "other work\n" }, "Other");
+        }
+        return go();
+      });
+      const p = await mergedPull(b, b.engine({ git: run }));
+      const tip = b.fake.branchSha(REPO, "main") as string;
+      landing = ["fetch", "read"];
+      const reverted = await revertOf(p);
+      expect(landing).toEqual([]);
+      if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+      expect(parentsIn(b, reverted.headSha)).toEqual([tip]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a base tip that the clone does not hold after the fetch opens no revert",
+    async () => {
+      const b = await fresh();
+      let back = "";
+      const run = aroundGit((args, go) => {
+        if (back !== "" && args.includes("fetch")) {
+          b.fake.moveBranch(REPO, "main", back);
+          back = "";
+        }
+        return go();
+      });
+      const start = b.fake.branchSha(REPO, "main") as string;
+      const p = await mergedPull(b, b.engine({ git: run }));
+      const before = sent(b);
+      back = start;
+      expect(await revertOf(p)).toEqual({
+        state: "unknown",
+        message: "The base could not be read.",
+      });
+      expect(back).toBe("");
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a new revert pull request is answered only at the head that was verified",
+    async () => {
+      const b = await fresh();
+      let armed = false;
+      const run = aroundGit(async (args, go) => {
+        const done = await go();
+        const to = args.at(-1)?.split(":refs/heads/")[1];
+        if (armed && args.includes("push") && to !== undefined) {
+          armed = false;
+          b.fake.writeOnBranch(REPO, to, { "NOTES.md": "later\n" }, "Later");
+        }
+        return done;
+      });
+      const p = await mergedPull(b, b.engine({ git: run }));
+      armed = true;
+      expect(await revertOf(p)).toEqual({
+        state: "conflict",
+        message: `crewhaus/revert-${p.mergeSha.slice(0, 10)}'s pull request is at another commit.`,
+      });
+      expect(armed).toBe(false);
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request that merged into another base is not reverted",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      (b.fake.pullOf(REPO, p.pr) as { base: { ref: string } }).base.ref = "release";
+      const before = sent(b);
+      expect(await revertOf(p)).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The pull request is not this item's on the base.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
 
   test(
     "a revert is opened only for the pull request's own merge commit",
@@ -733,10 +1947,11 @@ describe("a revert reverts only what the pull request merged", () => {
       const b = await fresh();
       const p = await mergedPull(b);
       const before = sent(b);
-      // The head is a commit of the clone, and its inverse applies to the base's tip.
+      // Only the pull request's own merge commit is reverted.
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.head,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -773,6 +1988,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -802,6 +2018,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -832,6 +2049,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -849,6 +2067,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const first = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -860,6 +2079,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const again = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -886,6 +2106,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -917,6 +2138,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -951,6 +2173,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -980,6 +2203,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await mine.engine.openRevert(mine.wi, {
         pr: theirs.pr,
         mergeSha: merged.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -1006,6 +2230,7 @@ describe("a revert reverts only what the pull request merged", () => {
       const reverted = await p.engine.openRevert(p.wi, {
         pr: p.pr,
         mergeSha: p.mergeSha,
+        by: "rule",
         failing: [],
         actor: ACTOR,
       });
@@ -1022,15 +2247,12 @@ describe("a revert reverts only what the pull request merged", () => {
     "a revert is made only on the base tip the host reports",
     async () => {
       const b = await fresh();
-      const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
-      const g = (args: string[], env: Record<string, string> = {}) =>
-        plainGit(b.dir, ["--git-dir", clone, ...args], env);
       let planted = "";
       // Another process that shares the clone's refs points its base at another commit
       // while the base is read.
       const run: GitPort = (args, opts) => {
         if (planted !== "" && args.includes("refs/remotes/origin/main^{commit}")) {
-          g(["update-ref", "refs/remotes/origin/main", planted]);
+          inClone(b, ["update-ref", "refs/remotes/origin/main", planted]);
           planted = "";
         }
         return runGit(args, opts);
@@ -1038,31 +2260,18 @@ describe("a revert reverts only what the pull request merged", () => {
       const p = await mergedPull(b, b.engine({ git: run }));
       await fetchIntoClone(b, "main");
       // A commit on the merged base that the host does not hold.
-      const scratch = mkdtempSync(join(tmpdir(), "tool-work-extra-"));
-      let extra: string;
-      try {
-        writeFileSync(join(scratch, "extra.ts"), "export const extra = true;\n");
-        const blob = g(["hash-object", "-w", join(scratch, "extra.ts")]);
-        const index = { GIT_INDEX_FILE: join(scratch, "index") };
-        g(["read-tree", p.mergeSha], index);
-        g(["update-index", "--add", "--cacheinfo", `100644,${blob},src/extra.ts`], index);
-        const tree = g(["write-tree"], index);
-        extra = g(["commit-tree", tree, "-p", p.mergeSha, "-m", "Extra"], IDENT);
-      } finally {
-        rmSync(scratch, { recursive: true, force: true });
-      }
-      const before = sent(b);
-      planted = extra;
-      const reverted = await p.engine.openRevert(p.wi, {
-        pr: p.pr,
-        mergeSha: p.mergeSha,
-        failing: [],
-        actor: ACTOR,
+      const extra = commitInClone(b, p.mergeSha, {
+        "src/extra.ts": "export const extra = true;\n",
       });
+      planted = extra;
+      const reverted = await revertOf(p);
       // The base was read while it was being moved.
       expect(planted).toBe("");
-      expect(reverted).toEqual({ state: "unknown", message: "The base could not be read." });
-      expect(sent(b)).toEqual(before);
+      if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
+      expect(parentsIn(b, reverted.headSha)).toEqual([b.fake.branchSha(REPO, "main") as string]);
+      expect(inClone(b, ["ls-tree", "-r", "--name-only", reverted.headSha])).toBe(
+        "README.md\nsrc/dates.ts",
+      );
     },
     SLOW,
   );
@@ -1281,6 +2490,29 @@ describe("an over-limits grant", () => {
   );
 });
 
+describe("what a revert pull request says", () => {
+  const said = (by: "rule" | "person", failing: readonly string[]) =>
+    revertBody({ wi: "wi_x", pr: 7, mergeSha: "a".repeat(40), by, failing });
+
+  test("a rule's rollback says the base's checks failed, and which", () => {
+    expect(said("rule", ["ci"]).split("\n")[0]).toBe(
+      "Reverts #7 (`aaaaaaaaaaaa`): the base's checks failed on the merge commit (`ci`).",
+    );
+    expect(said("rule", []).split("\n")[0]).toBe(
+      "Reverts #7 (`aaaaaaaaaaaa`): the base's checks failed on the merge commit.",
+    );
+  });
+
+  test("a person's revert says it came from Home, and nothing of checks or a rule", () => {
+    for (const failing of [[], ["ci"]]) {
+      const body = said("person", failing);
+      expect(body.split("\n")[0]).toBe("Reverts #7 (`aaaaaaaaaaaa`), from CrewHaus Home.");
+      expect(body).not.toMatch(/checks failed|rule|`ci`/);
+      expect(body).toContain("wi_x");
+    }
+  });
+});
+
 describe("Home's address in what a code host publishes", () => {
   test("only a public https origin is named; a loopback, private or shared address never is", () => {
     for (const url of [
@@ -1303,7 +2535,7 @@ describe("Home's address in what a code host publishes", () => {
       const link = publicHomeLink(url, "hrn_0123456789abcdef", "wi_x");
       expect(link).toBeUndefined();
       expect(
-        revertBody({ wi: "wi_x", pr: 1, mergeSha: "a".repeat(40), failing: [] }),
+        revertBody({ wi: "wi_x", pr: 1, mergeSha: "a".repeat(40), by: "rule", failing: [] }),
       ).not.toContain(url);
       expect(mergeComment({ by: "rule" })).not.toContain(url);
     }

@@ -30,7 +30,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { KNOWN_SUNSETS, findSunset } from "@crewhaus/cost-tracker";
-import { resolveBundle } from "@crewhaus/harness-supervisor";
+import { namedFromInside, resolveBundle } from "@crewhaus/harness-supervisor";
 import {
   ROUTE_FREEZE_FILE,
   ROUTING_PRIORS_FILE,
@@ -42,6 +42,7 @@ import {
 import { bundleFreshness } from "./bundle-freshness";
 import { SAFE_SEGMENT_RE, SESSION_JSONL_RE } from "./constants";
 import { foldHarnessCosts } from "./costs";
+import { harnessDirOf } from "./creds-ops";
 import { absent, found, num, readJsonAt, safeContain, str } from "./evals-ops";
 import { HttpError } from "./http";
 import { readJsonlCapped, readTextCapped } from "./jsonl";
@@ -301,23 +302,34 @@ export type ArmRow = {
   readonly shadow: boolean;
 };
 
-/** The scoreboard, or an honest empty read. Never creates the store. */
-export function readArms(ctx: M3Context): { rows: ArmRow[]; path: string | null } {
+/** The most of a scoreboard that Home reads for one view, so that other requests get their turn. */
+export const ARMS_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Said where the scoreboard is there and was not read, instead of "nothing recorded yet". */
+export const ARMS_UNREAD = `the routing scoreboard (${STATE_DIR}/${ROUTING_SUBDIR}/${ARMS_FILE}) was not read, so no arm is shown: it has to be a regular, readable file of at most ${ARMS_MAX_BYTES / (1024 * 1024)} MiB`;
+
+/** The scoreboard, or an honest empty read: `unread` when it is there and could not be read.
+ *  Never creates the store. */
+export function readArms(ctx: M3Context): {
+  rows: ArmRow[];
+  path: string | null;
+  unread: boolean;
+} {
   const armsPath = safeContain(ctx, [STATE_DIR, ROUTING_SUBDIR, ARMS_FILE]);
   const root = safeContain(ctx, [STATE_DIR]);
   if (armsPath === undefined || root === undefined || !existsSync(armsPath)) {
-    return { rows: [], path: armsPath ?? null };
+    return { rows: [], path: armsPath ?? null, unread: false };
   }
   let snapshot: ReturnType<ReturnType<typeof openScoreboard>["snapshot"]>;
   try {
-    snapshot = openScoreboard(root).snapshot();
+    snapshot = openScoreboard(root, { maxBytes: ARMS_MAX_BYTES }).snapshot();
   } catch (err) {
     ctx.warn(
       `hangar-server: routing scoreboard unreadable at ${armsPath}: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );
-    return { rows: [], path: armsPath };
+    return { rows: [], path: armsPath, unread: true };
   }
   const rows = snapshot.map((a) => ({
     band: a.routeKey,
@@ -331,7 +343,7 @@ export function readArms(ctx: M3Context): { rows: ArmRow[]; path: string | null 
     ungraded: a.ungraded,
     shadow: isObserveOnlyLane(a.routeKey),
   }));
-  return { rows, path: armsPath };
+  return { rows, path: armsPath, unread: false };
 }
 
 /** One leaderboard row: an arm plus its standing inside its own bucket. */
@@ -406,7 +418,9 @@ function readPriors(ctx: M3Context): {
   }
   const raw = readRoutingPriorsRaw(root);
   if (raw === undefined) return { present: false, error: null, arms: null };
-  if (!raw.ok) return { present: true, error: raw.error, arms: null };
+  if (!raw.ok) {
+    return { present: true, error: namedFromInside(harnessDirOf(ctx), raw.error), arms: null };
+  }
   const armsBlock = asRecord((raw.raw as { arms?: unknown } | null)?.arms);
   return {
     present: true,
@@ -514,7 +528,7 @@ export const modelsOverview: M3Handler = (ctx) => {
   const pools = readPoolViews(yamlText);
   const pool = readPoolView(yamlText);
   const costs = foldHarnessCosts(dir, ctx.now());
-  const { rows, path } = readArms(ctx);
+  const { rows, path, unread } = readArms(ctx);
   const leaderboard = buildLeaderboard(rows);
   const spend = {
     totalUsdMicros: costs.totalUsdMicros,
@@ -529,9 +543,11 @@ export const modelsOverview: M3Handler = (ctx) => {
   const note =
     registry.length === 0 && !pool.declared
       ? "no models: registry and no model_pool anywhere in the spec — this harness serves one declared model"
-      : rows.length === 0 && pool.declared
-        ? "a pool is declared but no arm has been observed yet — run the harness to accumulate learning"
-        : null;
+      : unread
+        ? ARMS_UNREAD
+        : rows.length === 0 && pool.declared
+          ? "a pool is declared but no arm has been observed yet — run the harness to accumulate learning"
+          : null;
   return {
     ...found(note, "crewhaus models list"),
     registry,
@@ -617,11 +633,13 @@ export const modelRoutes: M3Handler = (ctx) => {
 /** `GET /api/h/:id/models/arms` — the learned scoreboard, read-only. */
 export const modelArms: M3Handler = (ctx) => {
   requireDir(ctx);
-  const { rows, path } = readArms(ctx);
+  const { rows, path, unread } = readArms(ctx);
   const base =
     rows.length === 0
       ? absent(
-          "no routing arms recorded yet — a pooled run accumulates them in .crewhaus/routing/arms.jsonl",
+          unread
+            ? ARMS_UNREAD
+            : "no routing arms recorded yet — a pooled run accumulates them in .crewhaus/routing/arms.jsonl",
           "crewhaus route status",
         )
       : found(
@@ -641,13 +659,15 @@ export const modelArms: M3Handler = (ctx) => {
 /** `GET /api/h/:id/models/leaderboard` — arms ranked inside each band. */
 export const modelLeaderboard: M3Handler = (ctx) => {
   requireDir(ctx);
-  const { rows } = readArms(ctx);
+  const { rows, unread } = readArms(ctx);
   const leaderboard = buildLeaderboard(rows);
   const best = leaderboard.filter((r) => r.best);
   if (leaderboard.length === 0) {
     return {
       ...absent(
-        "nothing to rank yet — the leaderboard is the scoreboard grouped by routing band",
+        unread
+          ? ARMS_UNREAD
+          : "nothing to rank yet — the leaderboard is the scoreboard grouped by routing band",
         "crewhaus route status",
       ),
       leaderboard,

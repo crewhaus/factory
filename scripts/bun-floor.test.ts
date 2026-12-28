@@ -17,6 +17,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BUN_FLOOR, bunVersionParts, checkBunVersion } from "../apps/cli/src/bun-floor";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 
 const ROOT = dirname(import.meta.dir);
 const FLOOR = bunVersionParts(BUN_FLOOR) as [number, number, number];
@@ -33,11 +34,17 @@ function meetsFloor(version: string): boolean {
 }
 
 function trackedFiles(pattern: string): string[] {
-  const out = Bun.spawnSync(["git", "ls-files", "-z", pattern], { cwd: ROOT });
-  return out.stdout
-    .toString()
-    .split("\0")
-    .filter((f) => f !== "");
+  const out = runToEnd({
+    cmd: ["git", "ls-files", "-z", pattern],
+    cwd: ROOT,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
+  });
+  // An empty list would let the guard pass.
+  if (out.exitCode !== 0 || out.truncated) {
+    throw new Error(`git ls-files: ${out.spawnError ?? out.stderr}`);
+  }
+  return out.stdout.split("\0").filter((f) => f !== "");
 }
 
 describe("the Bun floor is stated once and held everywhere", () => {

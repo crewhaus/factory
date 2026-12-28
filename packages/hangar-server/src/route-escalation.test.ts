@@ -14,6 +14,7 @@ import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
 import { mintId } from "@crewhaus/control-contract";
 import { append, foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
+import { appendBaselineMove, appendBaselineMoveOutcome } from "@crewhaus/eval-report";
 import { mergedSpawnEnv } from "@crewhaus/harness-supervisor";
 import { foldReadOnly } from "@crewhaus/session-store";
 import { parseSpec } from "@crewhaus/spec";
@@ -740,11 +741,11 @@ describe("handlers that escalate by what is asked", () => {
       400,
       "This computer: only the owner of the machine running Home",
     ]);
-    // Asking for what is already set changes nothing, and is answered.
+    // Naming one of Home's fields takes managing Home's settings, whatever its value.
     const same = await call(h, viewer.headers, "PUT", "/api/notifications", {
       mutedGroups: owners["mutedGroups"],
     });
-    expect(same.status).toBe(200);
+    expect([same.status, same.body["needs"]]).toEqual([403, "home.settings.manage"]);
     const owned = await call(h, h.owner, "PUT", "/api/notifications", {
       webhookUrl: "https://hooks.example.test/x",
       mutedGroups: ["prod"],
@@ -779,8 +780,7 @@ describe("handlers that escalate by what is asked", () => {
     expect(
       probesIn((await call(h, memberB.headers, "GET", "/api/notifications")).body, both),
     ).toEqual([]);
-    // Each person's list is their own now, so B's member's clear leaves the owner's whole:
-    // both entries stay, where a shared queue once kept only what B's member could not read.
+    // Each person's list is their own: clearing B's member's list leaves the owner's entries.
     expect(probesIn((await call(h, h.owner, "GET", "/api/notifications")).body, both)).toEqual(
       both,
     );
@@ -1478,6 +1478,52 @@ describe("a baseline pin that changes a protected criterion", () => {
       "rejected/forbidden",
     ]);
   });
+
+  test("a service credential never re-anchors a baseline an agent's tool cleared; a maintainer does", async () => {
+    const h = await home();
+    const service = await h.service(["h.read", "h.quality.edit"]);
+    const maintainer = await h.member("maintainer");
+    const evalsDir = seedIndex(h, [
+      [OLD, "d1"],
+      [SAME, "d1"],
+    ]);
+    // Neither row lists a protected criterion, and the two were graded differently.
+    const index = join(evalsDir, "index.jsonl");
+    const rows = readFileSync(index, "utf8")
+      .trim()
+      .split("\n")
+      .map((line, i) => {
+        const { protectedCriteria: _, ...rest } = JSON.parse(line);
+        return JSON.stringify({ ...rest, gradersHash: `g${i}` });
+      });
+    writeFileSync(index, `${rows.join("\n")}\n`);
+    writeFileSync(join(evalsDir, "baselines.json"), "{}\n");
+    const ts = new Date().toISOString();
+    const move = appendBaselineMove(evalsDir, {
+      v: 1,
+      ts,
+      lineage: "escalation-fixture::smoke",
+      from: OLD,
+      to: null,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    appendBaselineMoveOutcome(evalsDir, { move: move.digest, landed: true, ts });
+    const pins = pinsOf(evalsDir);
+    const route = `/api/h/${h.id}/evals/baseline`;
+    const refused = await call(h, service.headers, "POST", route, { runId: SAME });
+    expect(refused.status).toBe(409);
+    expect(String(refused.body["error"])).toContain("cleared by the tool");
+    expect(pinsOf(evalsDir)).toBe(pins);
+    const pinned = await call(h, maintainer.headers, "POST", route, { runId: SAME });
+    expect(pinned.status).toBe(200);
+    expect(pinned.body["baseline"]).toMatchObject({
+      runId: SAME,
+      rebaselined: { from: OLD, reason: "manual" },
+    });
+    // It starts a Home and signs two callers in.
+  }, 20_000);
 
   test("a pin that changes no protected criterion needs only the quality permission", async () => {
     const h = await home();

@@ -109,7 +109,7 @@
  * back through the spec write path above.
  */
 import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-registry";
-import type { JobRecord } from "@crewhaus/harness-supervisor";
+import type { EnvFileRef, JobRecord } from "@crewhaus/harness-supervisor";
 import type { PortChecker } from "@crewhaus/preflight";
 import { type CallerVerdict, TAB_ONLY_MESSAGE, permissionMessage } from "./access";
 import { noteNeed } from "./command-context";
@@ -150,6 +150,9 @@ export type M3Context = {
    *  the same layering preflight and spawns see. Values, so a handler can
    *  READ a signing secret server-side; never serialize one. */
   readonly env: Readonly<Record<string, string | undefined>>;
+  /** The env files `env` was merged from, as a start's preflight lists them: the ones that
+   *  supplied nothing too. Empty on a fleet-wide route. */
+  readonly envFileRefs: readonly EnvFileRef[];
   /** Injected clock (epoch ms) — handlers must not call `Date.now()`. */
   readonly now: () => number;
   /** The display label Home was started with; never a recorded actor. */

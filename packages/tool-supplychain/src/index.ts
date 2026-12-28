@@ -22,11 +22,12 @@
  * you whether the vulnerable code is reachable from this project, and neither
  * can this tool, so nothing it returns is named as though it could.
  */
-import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { LOCKFILE_NAMES, type LockEcosystem, parseLockfileDetailed } from "@crewhaus/tool-code";
+import { probeKind } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import { type CvssRating, severityRank } from "./lib/cvss";
 import { type Coordinate, affectedFor } from "./lib/osv";
@@ -98,6 +99,11 @@ function resolveInside(toolName: string, rel: string): Resolved<string> {
   }
 }
 
+/** Where a discovered path may be read; `reason` is why its place could not be looked up. */
+type Contained =
+  | { readonly ok: true; readonly real: string }
+  | { readonly ok: false; readonly reason: string | undefined };
+
 /**
  * A path the tool DISCOVERED still has to clear the boundary.
  *
@@ -106,14 +112,15 @@ function resolveInside(toolName: string, rel: string): Resolved<string> {
  * workspace was refused when named directly and read when reached through the
  * enclosing directory — the same file, two answers. Reading it is not
  * academic: the lockfile path parses the contents and posts the package names
- * to OSV, so an out-of-workspace file leaves the machine.
+ * to OSV, so an out-of-workspace file leaves the machine. The read is of the
+ * place this answers with, never of the path it was asked about.
  */
-function contained(toolName: string, abs: string): boolean {
+function contained(toolName: string, abs: string): Contained {
   try {
-    resolveSafe(toolName, path.relative(workspaceRoot(), abs));
-    return true;
+    const { real } = resolveSafe(toolName, path.relative(workspaceRoot(), abs));
+    return { ok: true, real };
   } catch (err) {
-    if (err instanceof ToolPermissionError) return false;
+    if (err instanceof ToolPermissionError) return { ok: false, reason: err.reason };
     throw err;
   }
 }
@@ -127,14 +134,10 @@ function readTextFile(abs: string, maxBytes: number): string | undefined {
   }
 }
 
-/** True when the NAME is there, dangling link included — see paths.ts. */
-function nameExists(abs: string): boolean {
-  try {
-    lstatSync(abs);
-    return true;
-  } catch {
-    return false;
-  }
+/** True when nothing has this name. A link that leads to nothing has it, and so does what cannot be looked at. */
+function isAbsent(abs: string): boolean {
+  const probe = probeKind(abs);
+  return !probe.ok && (probe.code === "not-found" || probe.code === "not-directory");
 }
 
 const capped = <T>(items: readonly T[], limit: number): { items: T[]; truncated: boolean } => ({
@@ -218,13 +221,20 @@ function readCoordinates(dirAbs: string, dirLabel: string): LockRead {
   const lockfiles: string[] = [];
   const notes: string[] = [];
   const refused: string[] = [];
+  const outside: string[] = [];
   for (const name of LOCKFILES) {
     const abs = path.join(dirAbs, name);
-    if (nameExists(abs) && !contained("DependencyAudit", abs)) {
+    // Only a name that is not there is passed over: one that cannot be looked
+    // at is not read, and the note says so.
+    if (isAbsent(abs)) continue;
+    const within = contained("DependencyAudit", abs);
+    if (!within.ok) {
       refused.push(name);
+      if (within.reason === undefined) outside.push(name);
+      else notes.push(`${name} was NOT read: ${within.reason} — its packages were not audited`);
       continue;
     }
-    const text = readTextFile(abs, LIMITS.lockBytes);
+    const text = readTextFile(within.real, LIMITS.lockBytes);
     if (text === undefined) continue;
     // The filename-to-reader mapping lives in tool-code and only there, so a
     // format cannot end up half-added — read by one package and invisible to
@@ -249,9 +259,9 @@ function readCoordinates(dirAbs: string, dirLabel: string): LockRead {
       // Absent, which is the ordinary case and not worth a note.
     }
   }
-  if (refused.length > 0) {
+  if (outside.length > 0) {
     notes.push(
-      `${refused.join(", ")} resolves outside the workspace root (a symlink out of it), so it was NOT read — its packages were not audited`,
+      `${outside.join(", ")} resolves outside the workspace root (a symlink out of it), so it was NOT read — its packages were not audited`,
     );
   }
   return { coordinates, lockfiles, notes, refused };
@@ -527,17 +537,18 @@ const WORKFLOW_EXT = /\.ya?ml$/i;
 function workflowFilesIn(
   dirAbs: string,
   dirLabel: string,
-): { files: Array<{ rel: string; abs: string }>; refused: string[] } {
+): { files: Array<{ rel: string; abs: string }>; refused: string[]; unreadable: string[] } {
   // GitHub itself reads only the top level of .github/workflows — a file in a
   // subdirectory there is not a workflow — so recursing would audit files the
   // runner never executes and report findings nobody can act on.
   const out: Array<{ rel: string; abs: string }> = [];
   const refused: string[] = [];
+  const unreadable: string[] = [];
   let entries: string[];
   try {
     entries = readdirSync(dirAbs);
   } catch {
-    return { files: out, refused };
+    return { files: out, refused, unreadable };
   }
   for (const name of entries.sort()) {
     if (!WORKFLOW_EXT.test(name)) continue;
@@ -547,19 +558,20 @@ function workflowFilesIn(
     // `isFile()`. The same file is refused when the caller names it in
     // `path`; it has to be refused here too, or the boundary is only a
     // boundary for people who type the path out.
-    if (!contained("CiWorkflowAudit", abs)) {
-      refused.push(rel);
+    const within = contained("CiWorkflowAudit", abs);
+    if (!within.ok) {
+      (within.reason === undefined ? refused : unreadable).push(rel);
       continue;
     }
     try {
-      if (!statSync(abs).isFile()) continue;
+      if (!statSync(within.real).isFile()) continue;
     } catch {
       continue;
     }
-    out.push({ rel, abs });
+    out.push({ rel, abs: within.real });
     if (out.length >= LIMITS.workflowFiles) break;
   }
-  return { files: out, refused };
+  return { files: out, refused, unreadable };
 }
 
 const BAND_OF_SEVERITY: Record<Severity, Band> = {
@@ -614,12 +626,20 @@ export const ciWorkflowAudit: RegisteredTool = buildTool({
     }
     const scan = isDirectory
       ? workflowFilesIn(resolved.value, given)
-      : { files: [{ rel: given, abs: resolved.value }], refused: [] as string[] };
+      : {
+          files: [{ rel: given, abs: resolved.value }],
+          refused: [] as string[],
+          unreadable: [] as string[],
+        };
     const files = scan.files;
     if (files.length === 0) {
       return `CiWorkflowAudit found no readable .yml or .yaml file in "${given}", so nothing was audited.${
         scan.refused.length > 0
           ? ` ${scan.refused.length} file(s) were refused for resolving outside the workspace root: ${scan.refused.join(", ")}.`
+          : ""
+      }${
+        scan.unreadable.length > 0
+          ? ` ${scan.unreadable.length} file(s) could not be looked up: ${scan.unreadable.join(", ")}.`
           : ""
       }`;
     }
@@ -629,7 +649,7 @@ export const ciWorkflowAudit: RegisteredTool = buildTool({
     const findings: Finding[] = [];
     const warnings: Array<Record<string, unknown>> = [];
     const inventory: Array<Record<string, unknown>> = [];
-    const unreadable: string[] = [];
+    const unreadable: string[] = [...scan.unreadable];
     let jobCount = 0;
     let stepCount = 0;
     let pinnedCount = 0;
@@ -700,7 +720,7 @@ export const ciWorkflowAudit: RegisteredTool = buildTool({
 
     return json({
       files: files.map((f) => f.rel),
-      workflows: files.length - unreadable.length,
+      workflows: files.length + scan.unreadable.length - unreadable.length,
       jobs: jobCount,
       steps: stepCount,
       actionReferences: referenceCount,
