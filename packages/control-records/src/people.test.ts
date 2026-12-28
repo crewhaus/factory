@@ -67,6 +67,7 @@ describe("readTouchedSessions", () => {
       runs: [],
       unread: 0,
       truncated: false,
+      lastUsed: new Map(),
     });
     touched(root, [row(S1)]);
     const seeded = snapshotTree(root);
@@ -206,7 +207,13 @@ describe("one touched rule", () => {
     // A line no harness without people records writes: were the logs read, it would count.
     projected(root, S1);
     const read = readTouchedSessions(root);
-    expect(read).toEqual({ sessions: [], runs: [], unread: 0, truncated: false });
+    expect(read).toEqual({
+      sessions: [],
+      runs: [],
+      unread: 0,
+      truncated: false,
+      lastUsed: new Map(),
+    });
     expect(touchedUndetermined(read)).toBe(false);
   }, 20_000); // writes 4097 files
 
@@ -260,6 +267,80 @@ describe("one touched rule", () => {
     const read = readTouchedSessions(root);
     expect(read.truncated).toBe(true);
     expect(touchedUndetermined(read)).toBe(true);
+  });
+
+  test("each conversation is dated by the newest of its rows and its runs, in either order", () => {
+    const [early, middle, late] = [18, 20, 25].map((day) => `2026-11-${day}T00:00:00.000Z`) as [
+      string,
+      string,
+      string,
+    ];
+    // The ledger is read newest first, so each order of its rows is one of these.
+    for (const [first, last, rows, newest] of [
+      [middle, late, [early, middle], late],
+      [late, middle, [middle, early], late],
+      [early, middle, [late, early], late],
+      [early, middle, [early, late], late],
+    ] as const) {
+      const root = tempDir();
+      const [run, childRun] = [mintId("run"), mintId("run")];
+      touched(root, [
+        ...rows.map((at) => row(S1, { run, at })),
+        row(S2, { at: late }),
+        row(UNTOUCHED, { grant: OTHER_GRANT }),
+      ]);
+      const runs = runsLedger(root);
+      append(runs, { id: run, state: "running", session: S1, at: first });
+      // A run's last row does not name its conversation.
+      append(runs, { id: run, state: "succeeded", at: last });
+      append(runs, { id: childRun, state: "running", session: CHILD, parent: run, at: middle });
+      const read = readTouchedSessions(root, { grants: [GRANT] });
+      expect(read.sessions).toEqual([S1, S2, CHILD]);
+      // One with a row alone has no time: a row is no sign that nothing came later.
+      expect(read.lastUsed).toEqual(
+        new Map([
+          [S1, Date.parse(newest)],
+          [CHILD, Date.parse(middle)],
+        ]),
+      );
+    }
+  });
+
+  test("a sub-agent's conversation is dated by the newest line that starts it", () => {
+    const root = tempDir();
+    touched(root, [row(S1)]);
+    const sessions = join(root, ".crewhaus", "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const start = (child: string, ts: unknown) =>
+      `${JSON.stringify({ ts, kind: "sub_agent_start", payload: { childSessionId: child } })}\n`;
+    writeFileSync(
+      join(sessions, `${S1}.jsonl`),
+      start(CHILD, 2000) + start(CHILD, 1000) + start(S2, "soon"),
+    );
+    writeFileSync(join(sessions, `${CHILD}.jsonl`), start(GRANDCHILD, 3000));
+    const read = readTouchedSessions(root);
+    expect(read.sessions).toEqual([S1, S2, CHILD, GRANDCHILD].sort());
+    expect(read.lastUsed).toEqual(
+      new Map([
+        [CHILD, 2000],
+        [GRANDCHILD, 3000],
+      ]),
+    );
+  });
+
+  test("what conversations known already started is found with them, and their runs", () => {
+    const root = tempDir();
+    const run = mintId("run");
+    append(runsLedger(root), { id: run, state: "running", session: S1 });
+    const sessions = join(root, ".crewhaus", "sessions");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, `${S1}.jsonl`),
+      `${JSON.stringify({ kind: "sub_agent_start", payload: { childSessionId: CHILD } })}\n`,
+    );
+    expect(readTouchedSessions(root, { grants: [GRANT] }).sessions).toEqual([]);
+    const known = readTouchedSessions(root, { grants: [GRANT], sessions: [S1, "sess_../x"] });
+    expect([known.sessions, known.runs]).toEqual([[S1, CHILD], [run]]);
   });
 
   test("a chain inside the cap is not truncated", () => {

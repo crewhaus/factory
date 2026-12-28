@@ -391,17 +391,31 @@ describe("what a CLI head's erasure acts through", () => {
     roots.push(base);
     const dir = join(base, "alpha");
     mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
-    expect(harnessSessionRoot(dir)).toBe(join(dir, ".crewhaus", "sessions"));
+    expect(harnessSessionRoot(dir, {})).toBe(join(dir, ".crewhaus", "sessions"));
     writeFileSync(join(dir, ".env"), "CREWHAUS_SESSION_DIR=data/sessions\n");
-    expect(harnessSessionRoot(dir)).toBe(join(dir, "data", "sessions"));
+    expect(harnessSessionRoot(dir, {})).toBe(join(dir, "data", "sessions"));
+    // This process's own variable wins over the files, as it does for a start from here.
+    expect(harnessSessionRoot(dir, { CREWHAUS_SESSION_DIR: join(dir, "own") })).toBe(
+      join(dir, "own"),
+    );
+    expect(
+      harnessSessionRoot(dir, { CREWHAUS_SESSION_DIR: join(base, "elsewhere") }),
+    ).toBeUndefined();
+    const ports = erasurePortsFor({
+      env: { CREWHAUS_SESSION_DIR: join(base, "elsewhere") },
+      hangarRoot: "/nowhere",
+      now: () => 0,
+      openRegistry: () => ({ list: () => [] }) as never,
+    });
+    expect(ports.sessionRootOf?.(dir)).toBeUndefined();
     // One that points out of the folder is never read, and neither is the default then.
     writeFileSync(join(dir, ".env"), `CREWHAUS_SESSION_DIR=${join(base, "elsewhere")}\n`);
-    expect(harnessSessionRoot(dir)).toBeUndefined();
+    expect(harnessSessionRoot(dir, {})).toBeUndefined();
     // A default root that is a link out of the folder is never read either.
     rmSync(join(dir, ".env"));
     rmSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
     mkdirSync(join(base, "victim"), { recursive: true });
     symlinkSync(join(base, "victim"), join(dir, ".crewhaus", "sessions"));
-    expect(harnessSessionRoot(dir)).toBeUndefined();
+    expect(harnessSessionRoot(dir, {})).toBeUndefined();
   });
 });

@@ -1278,6 +1278,7 @@ export {
   evictSessionApprovals,
   expireOpenApprovals,
   generateApprovalId,
+  holdsApprovalsOf,
   openApprovalsIn,
   parseDeferUntil,
   supersedeErasedApprovals,

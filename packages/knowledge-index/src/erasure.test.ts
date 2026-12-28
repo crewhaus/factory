@@ -1116,8 +1116,8 @@ describe("the receipt", () => {
       "working-memory",
       "trash",
       "shared-store",
-      "facts",
       "pulled-copies",
+      "facts",
       "index",
     ]);
     expect(done.receipt.effects.at(-1)).toEqual({
@@ -1206,9 +1206,16 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     closed.push(locked);
     const answer = await executeErasure(grant);
     if (!answer.ok) throw new Error(answer.reason);
-    expect(answer.failed).toEqual(["pulled-copies"]);
+    // The facts stay with it: only they lead to the copy that is left.
+    expect(answer.failed).toEqual(["pulled-copies", "facts"]);
     expect(answer.receipt.effects.find((e) => e.kind === "pulled-copies")?.status).toBe("failed");
     expect(holding(third, PERSON)).toEqual([]);
+    expect(holding(s.dir, PERSON)).not.toEqual([]);
+    chmodSync(locked, 0o700);
+    const again = await executeErasure(grantOf(await planErasure(request)));
+    if (!again.ok) throw new Error(again.reason);
+    expect(again.failed).toEqual([]);
+    expect(holding(s.other, PERSON)).toEqual([]);
   },
 );
 

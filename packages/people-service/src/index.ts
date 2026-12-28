@@ -19,12 +19,22 @@ export {
   type ReceiptSettlement,
   type ReceiptsPort,
   type Refused,
+  type RequestsUnchecked,
+  type RequestsWithdrawn,
   type ReviewInput,
   SAVED_KEY_ROTATION,
   type StoredClaim,
   createPeopleAdmin,
   currentNotes,
 } from "./admin";
+export {
+  ErasureStoppedError,
+  GrantsUnreadError,
+  type HarnessesLeft,
+  ProfileNotChangedError,
+  type RebuildInputs,
+  changeProfile,
+} from "./grants";
 export {
   CUSTODIAN_WITHHELD,
   PERSON_PERMISSIONS,
