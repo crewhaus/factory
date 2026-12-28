@@ -10,7 +10,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type AttentionItem, mintId, mintRunId } from "@crewhaus/control-contract";
-import { type Ledger, append, decisionsLedger, runsLedger } from "@crewhaus/control-records";
+import {
+  type Ledger,
+  append,
+  decisionsLedger,
+  publishClaim,
+  runsLedger,
+} from "@crewhaus/control-records";
+import { approvalsLedger } from "@crewhaus/session-store";
 import {
   DAY,
   HOUR,
@@ -26,6 +33,7 @@ import {
   tempRoot,
   testFacts,
 } from "./__test__/fleet";
+import { readApprovalsSection } from "./adapters/approvals";
 import { decisionFactOf } from "./adapters/decisions";
 import { REVIEW_ENTRY_ID_RE } from "./adapters/review";
 import { assembleInbox, foldHarness } from "./fold";
@@ -33,6 +41,7 @@ import { KEY_SHAPE_RE, attIdOf } from "./ids";
 import { twinOf } from "./items";
 import { metricsOf } from "./metrics";
 import { idOfItem } from "./overlays";
+import { DEFAULT_READER } from "./read";
 import { sentenceOf } from "./sentences";
 
 const HRN = "hrn_0123456789abcdef";
@@ -82,6 +91,45 @@ function everyString(value: unknown, out: string[] = []): string[] {
   }
   return out;
 }
+
+describe("a request whose claim is there and whose line is not", () => {
+  const sessionsOf = (dir: string) => join(dir, ".crewhaus", "sessions");
+  test("reads as its claim says at once, with the file as it was", async () => {
+    const dir = harnessDir(root(), "claimed");
+    await park(dir, { tool: "Bash" });
+    const facts = testFacts();
+    const read = (prev?: ReturnType<typeof readApprovalsSection>) =>
+      readApprovalsSection(dir, facts, DEFAULT_READER, prev);
+    let last = read();
+    expect(read(last)).toBe(last);
+    const file = join(sessionsOf(dir), "approvals.jsonl");
+    const before = readFileSync(file, "utf8");
+    const [asked] = last.facts;
+    const at = iso(NOW);
+    const claims: [string, Record<string, unknown>][] = [
+      ["fallback", { outcome: "pause-lane" }],
+      ["decision", { choice: "grant", decidedAt: at }],
+      ["consume", { consumedAt: at, consumedByRun: mintRunId() }],
+      [
+        "supersede",
+        { supersededBy: "appr_00000000000000d1", reason: "decided-in-error", parkedAt: at },
+      ],
+    ];
+    for (const [kind, record] of claims) {
+      const made = publishClaim(approvalsLedger(sessionsOf(dir)), `${kind}/${asked?.id}`, record);
+      expect(made.ok).toBe(true);
+      const next = read(last);
+      expect(next).not.toBe(last);
+      last = next;
+    }
+    expect(last.facts.map((f) => [f.id, f.decision, f.supersededBy !== undefined])).toEqual([
+      [asked?.id as string, "grant", true],
+      ["appr_00000000000000d1", undefined, false],
+    ]);
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(read(last)).toBe(last);
+  });
+});
 
 describe("planted ids", () => {
   test("a request, a review entry and a delegation request with forged ids become nothing a shell runs", async () => {

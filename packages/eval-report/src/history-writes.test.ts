@@ -33,6 +33,7 @@ import {
   type RunIndexEntry,
   appendRunIndex,
   baselineKey,
+  changeBaselines,
   clearBaseline,
   latestRunIndexEntries,
   lookupBaseline,
@@ -375,5 +376,63 @@ describe("a baselines.json that does not parse is named with the parser's words,
       jsonSyntaxProblem(new SyntaxError(`Unexpected token 's', "secretword" is not valid JSON`)),
     ).toBe("Unexpected token 's'");
     expect(jsonSyntaxProblem("not an error")).toBe("a syntax error");
+  });
+});
+
+describe("baselines.json is written only over what was read", () => {
+  const smoke = baselineKey("concierge", "smoke");
+  const full = baselineKey("concierge", "full");
+  const fullPin = pin("run_b", { datasetName: "full" });
+
+  test("another writer's pin, made while this change was prepared, is kept", () => {
+    for (const start of [undefined, "run_a"]) {
+      const { evalsDir } = layout();
+      if (start !== undefined) setBaseline(pin(start), evalsDir);
+      let applied = 0;
+      const wrote = changeBaselines(evalsDir, (pins) => {
+        applied += 1;
+        if (applied === 1) setBaseline(fullPin, evalsDir);
+        pins[smoke] = pin("run_c");
+        return true;
+      });
+      expect([wrote, applied]).toEqual([true, 2]);
+      expect(readBaselines(evalsDir)).toEqual({ [full]: fullPin, [smoke]: pin("run_c") });
+      expect(readdirSync(evalsDir)).toEqual([BASELINES_FILENAME]);
+    }
+  });
+
+  test("a file that never holds still is left as it is, after a few tries", () => {
+    const { evalsDir } = layout();
+    let applied = 0;
+    const err = refusal(() =>
+      changeBaselines(evalsDir, (pins) => {
+        applied += 1;
+        setBaseline(pin(`run_${applied}`, { datasetName: "full" }), evalsDir);
+        pins[smoke] = pin("run_c");
+        return true;
+      }),
+    );
+    expect([err.refusal, applied]).toEqual(["changed", 5]);
+    expect(Object.keys(readBaselines(evalsDir))).toEqual([full]);
+    expect(readdirSync(evalsDir)).toEqual([BASELINES_FILENAME]);
+  });
+
+  test("a set and a clear that name a pin change nothing when it is another, or gone", () => {
+    const { evalsDir } = layout();
+    const path = join(evalsDir, BASELINES_FILENAME);
+    setBaseline(pin("run_p"), evalsDir);
+    const before = readFileSync(path, "utf8");
+    // Another run, and the same run pinned at another time.
+    for (const over of [pin("run_a"), pin("run_p", { ts: "2026-07-02T00:00:00.000Z" })]) {
+      expect(setBaseline(pin("run_c"), evalsDir, over)).toBe(false);
+      expect(clearBaseline(smoke, evalsDir, over)).toBe(false);
+    }
+    expect(setBaseline(pin("run_c"), evalsDir, null)).toBe(false);
+    expect(setBaseline(fullPin, evalsDir, fullPin)).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(setBaseline(fullPin, evalsDir, null)).toBe(true);
+    expect(setBaseline(pin("run_c"), evalsDir, pin("run_p"))).toBe(true);
+    expect(clearBaseline(smoke, evalsDir, pin("run_c"))).toBe(true);
+    expect(readBaselines(evalsDir)).toEqual({ [full]: fullPin });
   });
 });

@@ -139,6 +139,13 @@ export async function focusVisibleFinding(page: Page): Promise<A11yFinding | und
   return focusStyleFinding(style);
 }
 
+/** Report if the focus of whatever holds it now cannot be seen, or if nothing holds it. */
+export async function focusedFinding(page: Page): Promise<A11yFinding | undefined> {
+  const style = await readFocusStyle(page);
+  if (style === null) return { rule: "focus-undetermined", detail: "nothing holds focus" };
+  return focusStyleFinding(style);
+}
+
 /** The focus indicator of whatever holds focus now, or null for nothing. */
 async function readFocusStyle(page: Page): Promise<FocusStyle | null> {
   return await page.evaluate((): FocusStyle | null => {
@@ -221,7 +228,7 @@ export function trapVerdict(
 }
 
 /** How many Tab stops the page has: a negative tabindex is none, a radio group one. */
-async function countTabStops(page: Page): Promise<number> {
+export async function countTabStops(page: Page): Promise<number> {
   return await page.evaluate((selector) => {
     const groups = new Set<string>();
     let count = 0;

@@ -9,6 +9,7 @@
  *   approvals.d/claims/decision/appr_….json  the first decision, created exclusively
  *   approvals.d/claims/supersede/appr_….json the one supersede of a record
  *   approvals.d/claims/consume/appr_….json   the one spend of a grant
+ *   approvals.d/claims/fallback/appr_….json  the agreement's one deferral, or its pause
  *   approvals.d/decisions/NNNNNN.jsonl       the decision log, segmented by size
  *   approvals.d/keys/digest.key              the key its digests are made with (0600)
  *
@@ -231,17 +232,18 @@ export async function decisionLogLine(
 const LOG_SCAN_PAGE = 512;
 
 /**
- * Whether the log holds a line `match` accepts, in segment `fromSeg` or later. It
- * reads newest first and stops at the first segment below `fromSeg`, so a repair
- * reads only the segments a claim's line can be in. A segment it cannot read counts
- * as holding nothing, so the line is written again: a repeated line is harmless,
- * and a missing one is not.
+ * Every event the log holds in segment `fromSeg` or later, as `nameOf` names it and its request.
+ * It reads newest first and stops at the first segment below `fromSeg`, so a repair reads
+ * only the segments a claim's line can be in, and reads them once for all it repairs. A
+ * segment it cannot read counts as holding nothing, so the line is written again: a
+ * repeated line is harmless, and a missing one is not.
  */
-export function logHasLine(
+export function logEventsSince(
   ledger: Ledger,
   fromSeg: number,
-  match: (line: Readonly<Record<string, unknown>>) => boolean,
-): boolean {
+  nameOf: (event: unknown, request: unknown) => string,
+): Set<string> {
+  const events = new Set<string>();
   let before: CursorPosition | undefined;
   for (;;) {
     const page = readPage(ledger, {
@@ -249,10 +251,10 @@ export function logHasLine(
       ...(before !== undefined ? { before } : {}),
     });
     for (const item of page.items) {
-      if (item.at.seg < fromSeg) return false;
-      if (match(item.record)) return true;
+      if (item.at.seg < fromSeg) return events;
+      events.add(nameOf(item.record["event"], item.record["decision"]));
     }
-    if (page.next === undefined) return false;
+    if (page.next === undefined) return events;
     before = page.next;
   }
 }

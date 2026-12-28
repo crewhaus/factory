@@ -248,6 +248,13 @@ const CLASSIFICATION_MARKERS = [
 ] as const;
 
 /**
+ * The template literal that builds the block a person's profile notes are put in front of a
+ * model in, as it stands in source (the line break escaped). The boundary site and the drift
+ * signal below both look for it; a doc comment that names the tag does not match.
+ */
+const PEOPLE_BLOCK_TEMPLATE = "`<people_context>\\n";
+
+/**
  * One canonical boundary site the six-site check (Pillar 3) audits: a source
  * file that ingests cross-trust content and must reference `classifyBoundary`
  * (and, for the reply paths, `tagContent`). 0.6.0 §10.1 added the anchored
@@ -415,9 +422,7 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
     name: "runtime-core-people-context",
     path: "packages/runtime-core/src/people-seam.ts",
     requireTag: true,
-    // The template literal that builds the block; the bare tag also appears in
-    // doc comments.
-    anchor: "`<people_context>\\n",
+    anchor: PEOPLE_BLOCK_TEMPLATE,
     window: 4000,
   },
 ];
@@ -601,7 +606,7 @@ const DRIFT_SIGNALS: ReadonlyArray<DriftSignal> = [
     symbol: "people-context-ingress",
     origin: "people",
     description: "builds the block that puts a person's profile notes in front of a model",
-    contentNeedle: "<people_context>",
+    contentNeedle: PEOPLE_BLOCK_TEMPLATE,
   },
 ];
 

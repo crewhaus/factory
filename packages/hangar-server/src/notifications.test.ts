@@ -12,10 +12,13 @@
  * so the server cases further down pin that on purpose.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintRunId } from "@crewhaus/control-contract";
+import { append, runsLedger } from "@crewhaus/control-records";
 import { EXIT_CODES } from "@crewhaus/errors";
+import { appendRunLedger, newRunId, patchRunLedger } from "@crewhaus/harness-supervisor";
 import { makeFixtureHarness } from "./fixture";
 import {
   DEFAULT_QUIET_HOURS,
@@ -515,6 +518,182 @@ describe("GET/PUT /api/notifications", () => {
     }
   }, 20_000);
 
+  test("a supervised run that failed is one entry: its exit and its own ledger's row are one cause", async () => {
+    // Both ledgers as their writers leave them: the supervisor's names the execution it
+    // started, the harness's gives the run its own id and names that execution once.
+    const now = Date.now();
+    const at = (ago: number): string => new Date(now - ago).toISOString();
+    const t = bootTestServer({ now: () => now });
+    try {
+      const dir = join(t.harnessesRoot, "failed");
+      makeFixtureHarness(dir, { specName: "failed" });
+      const failRun = (ago: number): string => {
+        const execution = newRunId();
+        appendRunLedger(dir, {
+          runId: execution,
+          kind: "daemon",
+          argv: ["bun", "daemon.ts"],
+          startedAt: at(ago + 60_000),
+          logFile: `logs/${execution}.log`,
+        });
+        patchRunLedger(dir, { runId: execution, endedAt: at(ago), exitCode: EXIT_CODES.auth });
+        const id = mintRunId({ now: now - ago - 60_000 });
+        for (const row of [
+          { state: "running", at: at(ago + 60_000), execution },
+          { state: "failed", at: at(ago), failureClass: "auth" },
+        ]) {
+          const written = append(runsLedger(dir), { id, trigger: { kind: "daemon" }, ...row });
+          if (!written.ok) throw new Error(written.reason);
+        }
+        return execution;
+      };
+      const executions = [failRun(60_000), failRun(180_000)];
+      const added = await t.api("/api/harnesses", {
+        method: "POST",
+        body: JSON.stringify({ dir }),
+      });
+      const harness = (added.body["entry"] as { id: string }).id;
+      const put = await t.api("/api/notifications", {
+        method: "PUT",
+        body: JSON.stringify({ rules: [{ kind: "exit-30", enabled: true, sinks: ["in-app"] }] }),
+      });
+      expect(put.status).toBe(200);
+      await t.server.scheduler.tick();
+      const inApp = (await t.api("/api/notifications")).body["inApp"] as Array<{
+        kind: string;
+        ref: string;
+      }>;
+      expect(inApp.map((d) => d.kind)).toEqual(["exit-30"]);
+      expect(inApp[0]?.ref).toMatch(/^att_[0-9a-z]{26}$/);
+      // Both exits are there to be told, under ids that are in neither of the runs' rows' own.
+      const runs = (await t.api(`/api/h/${harness}/runs`)).body["runs"] as Array<{
+        runId: string;
+        exitCode: number;
+      }>;
+      expect(runs.map((r) => [r.runId, r.exitCode]).sort()).toEqual(
+        executions.map((id) => [id, EXIT_CODES.auth]).sort(),
+      );
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("one harness's own run ledger, whatever it holds, keeps no other harness's notice back", async () => {
+    const now = Date.now();
+    const at = (ago: number): string => new Date(now - ago).toISOString();
+    const t = bootTestServer({ now: () => now });
+    try {
+      const added: string[] = [];
+      for (const name of ["odd", "plain"]) {
+        const dir = join(t.harnessesRoot, name);
+        makeFixtureHarness(dir, { specName: name });
+        const execution = newRunId();
+        appendRunLedger(dir, {
+          runId: execution,
+          kind: "daemon",
+          argv: ["bun", "daemon.ts"],
+          startedAt: at(600_000),
+          logFile: `logs/${execution}.log`,
+        });
+        patchRunLedger(dir, { runId: execution, endedAt: at(300_000), exitCode: EXIT_CODES.auth });
+        // A time is text. This one is none, and cannot even be made into text.
+        const time = name === "odd" ? { toString: 1 } : at(300_000);
+        patchRunLedger(dir, { runId: execution, endedAt: time as unknown as string });
+        const answer = await t.api("/api/harnesses", {
+          method: "POST",
+          body: JSON.stringify({ dir }),
+        });
+        added.push((answer.body["entry"] as { id: string }).id);
+      }
+      const put = await t.api("/api/notifications", {
+        method: "PUT",
+        body: JSON.stringify({ rules: [{ kind: "exit-30", enabled: true, sinks: ["in-app"] }] }),
+      });
+      expect(put.status).toBe(200);
+      await t.server.scheduler.tick();
+      const inApp = (await t.api("/api/notifications")).body["inApp"] as Array<{
+        harnessId: string;
+      }>;
+      expect(inApp.map((d) => d.harnessId).sort()).toEqual(added.sort());
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("what one tick could not read of a harness is not over, and keeps no other harness's back", async () => {
+    let clock = Date.now();
+    const t = bootTestServer({ now: () => clock });
+    try {
+      const dirs: string[] = [];
+      const ids: string[] = [];
+      const openIncident = (dir: string, n: number): void => {
+        mkdirSync(join(dir, ".crewhaus", "incidents"), { recursive: true });
+        writeFileSync(join(dir, ".crewhaus", "incidents", `inc_${n}.json`), "{}\n");
+      };
+      for (const name of ["odd", "plain"]) {
+        const dir = join(t.harnessesRoot, name);
+        // A variable its spec names and nothing sets: its credential probe fails.
+        makeFixtureHarness(dir, { specName: name, specExtra: "# needs $NOTIFY_TEST_UNSET_NAME\n" });
+        openIncident(dir, 1);
+        const answer = await t.api("/api/harnesses", {
+          method: "POST",
+          body: JSON.stringify({ dir }),
+        });
+        dirs.push(dir);
+        ids.push((answer.body["entry"] as { id: string }).id);
+      }
+      const [odd, plain] = dirs as [string, string];
+      const put = await t.api("/api/notifications", {
+        method: "PUT",
+        body: JSON.stringify({
+          rules: ["incident-opened", "credential-probe-failed"].map((kind) => ({
+            kind,
+            enabled: true,
+            sinks: ["in-app"],
+          })),
+        }),
+      });
+      expect(put.status).toBe(200);
+      const tick = async (): Promise<Record<string, number>> => {
+        clock += 10_000;
+        await t.server.scheduler.tick();
+        const inApp = (await t.api("/api/notifications")).body["inApp"] as Array<{
+          harnessId: string;
+        }>;
+        const of = (id: string | undefined) => inApp.filter((d) => d.harnessId === id).length;
+        return { odd: of(ids[0]), plain: of(ids[1]) };
+      };
+      expect(await tick()).toEqual({ odd: 2, plain: 2 });
+      let told = 2;
+      const move = (from: string, put?: string) => {
+        renameSync(from, `${from}.kept`);
+        if (put !== undefined) writeFileSync(from, put);
+        return () => {
+          rmSync(from, { force: true });
+          renameSync(`${from}.kept`, from);
+        };
+      };
+      for (const away of [
+        () => move(odd),
+        () => move(join(odd, "crewhaus.yaml"), ""),
+        () => move(join(odd, ".crewhaus", "incidents"), ""),
+      ]) {
+        const back = away();
+        openIncident(plain, told);
+        told += 1;
+        expect(await tick()).toEqual({ odd: 2, plain: told });
+        back();
+        expect(await tick()).toEqual({ odd: 2, plain: told });
+      }
+      // Each time was said once, by the harness's id.
+      const said = t.warnings.filter((w) => w.includes("not everything about"));
+      expect(said).toHaveLength(3);
+      expect(said.every((w) => w.includes(ids[0] as string))).toBe(true);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
   test("a sink the manager cannot deliver on suppresses — and starts working the moment it can", async () => {
     const t = bootTestServer({ now: () => NOW });
     try {
@@ -619,7 +798,7 @@ describe("GET/PUT /api/notifications", () => {
         body: JSON.stringify({ webhookUrl: "https://user:pw@hooks.example.test/x" }),
       });
       expect(bad.status).toBe(400);
-      expect(String(bad.body["error"])).toContain("must not embed credentials");
+      expect(String(bad.body["error"])).toContain("must not carry a name or password");
       expect((await t.api("/api/notifications")).body["webhookUrl"]).toBeNull();
 
       const wrongScheme = await t.api("/api/notifications", {

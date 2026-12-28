@@ -12,16 +12,24 @@
 import { withMutatingLease } from "@crewhaus/control-records";
 import { applyDueFallbacks, hasDueFallback } from "@crewhaus/control-service";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
-import { containedSessionRoot } from "@crewhaus/session-store";
+import { closedSessionRoot, containedSessionRoot } from "@crewhaus/session-store";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 
-/** The harness's session root, as its environment files name it, when it lies inside. */
-function rootOf(dir: string): string | undefined {
+/**
+ * Where a pass looks: the harness's session root, as its environment files name it, when it lies
+ * inside, and why it can't be opened when it can't.
+ */
+function whereOf(dir: string): { readonly rootDir?: string; readonly closed?: string } {
   try {
-    return containedSessionRoot(dir, readHarnessEnvFiles(dir).vars);
+    const { vars } = readHarnessEnvFiles(dir);
+    const [rootDir, closed] = [containedSessionRoot(dir, vars), closedSessionRoot(dir, vars)];
+    return {
+      ...(rootDir !== undefined ? { rootDir } : {}),
+      ...(closed !== undefined ? { closed } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -30,9 +38,8 @@ export const DECISION_FALLBACKS_SWEEP: Sweep<HomePorts> = {
   everyMs: 60_000,
   run: async ({ home, now, warn }) => {
     for (const harness of home.liveHarnesses()) {
-      const rootDir = rootOf(harness.dir);
       const at = now;
-      const where = rootDir !== undefined ? { rootDir } : {};
+      const where = whereOf(harness.dir);
       // The same lock-free read a pass starts with: nothing due, no pass.
       if (!hasDueFallback(harness.dir, { now: at, ...where })) continue;
       try {

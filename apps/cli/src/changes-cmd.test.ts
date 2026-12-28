@@ -384,17 +384,21 @@ describe("what a changes writer records on its way past", () => {
 describe("a changes writer receipts the baseline moves an agent's tool recorded", () => {
   test("one receipt per move, as sys:runtime, and none on the next pass", async () => {
     const { dir, env } = harness();
-    const { appendBaselineMove } = await import("@crewhaus/eval-report");
+    const { appendBaselineMove, appendBaselineMoveOutcome } = await import("@crewhaus/eval-report");
     put(dir, ".crewhaus/evals/baselines.json", "{}");
-    appendBaselineMove(join(dir, ".crewhaus", "evals"), {
+    const evals = join(dir, ".crewhaus", "evals");
+    const ts = new Date().toISOString();
+    const move = appendBaselineMove(evals, {
       v: 1,
-      ts: new Date().toISOString(),
+      ts,
       lineage: "shop::smoke",
       from: "run_00000000000000d1",
       to: null,
       reason: "reset",
       cmd: "EvalBaselinePin",
     });
+    if (!move.ok) throw new Error(move.reason);
+    appendBaselineMoveOutcome(evals, { move: move.digest, landed: true, ts });
     await runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env });
     const pins = () => receipts(dir).filter((r) => r["kind"] === "quality.baselines.pin");
     expect(pins().map((r) => [r["actor"], r["state"], r["via"]])).toEqual([
@@ -402,6 +406,30 @@ describe("a changes writer receipts the baseline moves an agent's tool recorded"
     ]);
     await runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env });
     expect(pins()).toHaveLength(1);
+  });
+
+  test("a move with no outcome is decided by the command's own clock", async () => {
+    const { dir, env } = harness();
+    const { appendBaselineMove, readBaselineMoveReceipts } = await import("@crewhaus/eval-report");
+    put(dir, ".crewhaus/evals/baselines.json", "{}");
+    const evals = join(dir, ".crewhaus", "evals");
+    const at = Date.now();
+    const move = appendBaselineMove(evals, {
+      v: 1,
+      ts: new Date(at).toISOString(),
+      lineage: "shop::smoke",
+      from: "run_00000000000000d1",
+      to: "run_00000000000000d2",
+      reason: "manual",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    const pass = (now: number) =>
+      runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env, now: () => now });
+    await pass(at);
+    expect(readBaselineMoveReceipts(evals).receipts.size).toBe(0);
+    await pass(at + 60 * 60_000);
+    expect(readBaselineMoveReceipts(evals).receipts.get(move.digest)?.landed).toBe(false);
   });
 });
 

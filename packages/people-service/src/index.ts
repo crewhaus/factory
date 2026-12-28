@@ -8,6 +8,7 @@ export {
   type Done,
   type ExportBuilt,
   type ExportOptions,
+  type GrantRevoked,
   type HarnessDataPathEntry,
   NOT_FOUND,
   type PeopleAdmin,
