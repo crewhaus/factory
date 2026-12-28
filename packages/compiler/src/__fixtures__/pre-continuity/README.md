@@ -438,3 +438,11 @@ deployment id: before the signing secret is resolved, the daemon asks
 about `CREWHAUS_FEDERATION_DEPLOYMENT_ID`, prints its answer and exits 21. The
 import name, those five lines and the federated turn's options are the whole
 delta. Nothing else in the bundle moves.
+
+**Federated runs delta — `managed.daemon.ts` only.** An authorized federated call
+is run and recorded by managed-runs: the emitted `dispatch` calls
+`managedRuns.runFederated` with the tenant and the payload, and mints no id and
+enters no scope of its own. `createRunContext` is no longer imported. `authorize`
+is `federationPeerGate` from `@crewhaus/gateway-server`, and `proxySecret` is
+`CREWHAUS_FEDERATION_PROXY_SECRET`; the comment above them says what a TLS
+terminator sends. Nothing else in the bundle moves.
