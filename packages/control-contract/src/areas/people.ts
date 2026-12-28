@@ -105,8 +105,12 @@ export const AUDIENCE_WHO_MAX = 200;
 
 /**
  * What an erasure leaves behind, by code. The vault's own; then a copy kept with its
- * people records and a harness that could not be read; then what the knowledge erasure
- * reports for each harness the person used a profile in.
+ * people records, a harness that could not be read, and conversations that are not where
+ * their harness keeps its own now (`conversations-elsewhere`), or also lie in its default
+ * folder while it keeps them in another (`conversations-in-default`), or used a profile
+ * under a grant the vault has no record of, so whose they are can't be told
+ * (`conversations-no-record`); then what the knowledge erasure reports for each harness the
+ * person used a profile in.
  */
 export const ERASURE_RESIDUE = deepFreeze([
   "downloaded-export",
@@ -116,6 +120,9 @@ export const ERASURE_RESIDUE = deepFreeze([
   "included-backup",
   "included-archive",
   "unread-harness",
+  "conversations-elsewhere",
+  "conversations-in-default",
+  "conversations-no-record",
   "usage-lines",
   "thredz",
   "shared-retraction",
@@ -352,6 +359,8 @@ export type ErasureResidue = {
   readonly hrn?: string;
   /** Another harness it names, by name, never a path. */
   readonly harness?: string;
+  /** The conversations that are not where their harness keeps its own, by id (`sess_…`). */
+  readonly sessions?: readonly string[];
 };
 
 export type ErasureCounts = {

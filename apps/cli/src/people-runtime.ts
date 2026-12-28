@@ -9,27 +9,39 @@
  * naming the receipt, or, once the profile's row is gone, a row naming its person: a
  * resumed run finishes the first run's mark, under the first run's receipt.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lower } from "@crewhaus/compiler";
 import { isId, parseRef } from "@crewhaus/control-contract";
-import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
+import {
+  type TouchedSessions,
+  readTouchedSessions,
+  touchedUndetermined,
+} from "@crewhaus/control-records";
 import { type AreaRuntime, NEEDS_DECISION, outcomeOf } from "@crewhaus/control-service";
 import type { Redactor } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
-import { mergedSpawnEnv, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import { mergedSpawnEnv } from "@crewhaus/harness-supervisor";
 import { dataPathManifest } from "@crewhaus/ir/slots";
 import { withBootInputs } from "@crewhaus/model-service/slots";
-import type { HarnessDataPathEntry } from "@crewhaus/people-service";
+import type {
+  HarnessDataPathEntry,
+  RequestsUnchecked,
+  RequestsWithdrawn,
+} from "@crewhaus/people-service";
 import {
   type ErasureHarnessRow,
+  type HarnessesLeft,
   type PersonErasurePorts,
   RunNotCancelledError,
   finishFromMark,
+  harnessPresent,
+  leftEffects,
+  logsNotIn,
 } from "@crewhaus/people-service/erasure";
 import type { Vault } from "@crewhaus/people/vault";
 import {
-  RequestsNotEndedError,
+  DEFAULT_TTL_DAYS,
   closedSessionRoot,
   openApprovalsIn,
   resolveHarnessSessionRoot,
@@ -81,12 +93,16 @@ function harnessesOf(opts: PeopleRuntimeOptions): readonly ErasureHarnessRow[] {
 }
 
 /**
- * The harness's session root from its own environment files, when it lies inside its
+ * The harness's session root in the environment a start from its folder gets (its
+ * environment files under `env`, this process's own variables), when it lies inside its
  * folder; `undefined` when it does not, or when an override was set that points out of it
  * (the conversations are then somewhere this erasure must not reach).
  */
-export function harnessSessionRoot(dir: string): string | undefined {
-  const answer = resolveHarnessSessionRoot(dir, readHarnessEnvFiles(dir).vars);
+export function harnessSessionRoot(
+  dir: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const answer = resolveHarnessSessionRoot(dir, mergedSpawnEnv(env, dir).env);
   return answer.contained && !answer.overrideIgnored ? answer.root : undefined;
 }
 
@@ -112,7 +128,7 @@ export function erasurePortsFor(
   return {
     harnesses,
     hangarRoot: opts.hangarRoot,
-    sessionRootOf: harnessSessionRoot,
+    sessionRootOf: (dir) => harnessSessionRoot(dir, opts.env),
     redact: opts.redact ?? lazyProductionRedactor(),
     async cancelRun(hrn, run) {
       const dir = dirOf(hrn);
@@ -136,7 +152,7 @@ export function erasurePortsFor(
     },
     async supersede(hrn, decisions) {
       const dir = dirOf(hrn);
-      const root = harnessSessionRoot(dir);
+      const root = harnessSessionRoot(dir, opts.env);
       if (root === undefined) {
         throw new Error(`the conversations of ${hrn} are kept outside its folder`);
       }
@@ -146,55 +162,71 @@ export function erasurePortsFor(
   };
 }
 
+const MS_PER_DAY = 86_400_000;
+
+/**
+ * The conversations a grant touched that should have a log in `root` and don't. The session
+ * store lets a conversation, and a request that waits in it, go once nothing has used it for
+ * {@link DEFAULT_TTL_DAYS} days, so one last used longer ago than that is not missing. One
+ * whose last use no record tells is.
+ */
+function missingFrom(root: string, touched: TouchedSessions, nowMs: number): readonly string[] {
+  const kept = nowMs - DEFAULT_TTL_DAYS * MS_PER_DAY;
+  return logsNotIn(root, touched.sessions).filter((id) => {
+    const lastUsed = touched.lastUsed.get(id);
+    return lastUsed === undefined || lastUsed >= kept;
+  });
+}
+
 /**
  * Withdraw the open requests in the conversations one grant touched on one harness,
- * superseded `people-grant-revoked`. Requests that can't be looked at are never taken for none: it
- * throws when the harness is not registered here (its folder may still be there, and the harness at
- * work), when its folder is not there, can't be opened or keeps its conversations elsewhere, and,
- * once those it finds are withdrawn, when a part of what names the conversations could not be read.
+ * superseded `people-grant-revoked`. Answers how many it withdrew and, when it could not
+ * look at all of them, why: a harness not registered here or not in its folder, a session
+ * root outside the folder or one that can't be opened, records that can't be read whole, a
+ * conversation used lately that has no log in the session root (its requests may be somewhere
+ * else; what is found is withdrawn in both cases), or an approvals file that can't be read.
+ * It throws when a request could not be withdrawn, which keeps no other one open.
  */
 export function grantRevocationFor(
   opts: PeopleRuntimeOptions,
-): (hrn: string, pgr: string) => Promise<number> {
+): (hrn: string, pgr: string) => Promise<RequestsWithdrawn> {
+  const none = (unchecked: RequestsUnchecked): RequestsWithdrawn => ({ withdrawn: 0, unchecked });
+  /** What `read` answers, or `undefined` when it throws. */
+  const orNothing = <T>(read: () => T): T | undefined => {
+    try {
+      return read();
+    } catch {
+      return undefined;
+    }
+  };
   return async (hrn, pgr) => {
-    const dir = harnessesOf(opts).find((h) => h.hrn === hrn)?.dir;
-    if (dir === undefined) {
-      throw new Error(
-        `the harness ${hrn} is not registered here, so its requests could not be looked at; register its folder again (crewhaus harness add <dir>)`,
-      );
-    }
-    if (!existsSync(dir)) {
-      throw new Error(
-        `the folder of the harness ${hrn} is not there, so its requests could not be looked at`,
-      );
-    }
-    const root = harnessSessionRoot(dir);
+    const dir = orNothing(() => harnessesOf(opts).find((h) => h.hrn === hrn)?.dir);
+    // The records of a harness that is not there read as none, so that is asked first.
+    if (dir === undefined || !harnessPresent(dir)) return none("harness-unknown");
+    const root = orNothing(() => harnessSessionRoot(dir, opts.env));
     if (root === undefined) {
-      const closed = closedSessionRoot(dir, readHarnessEnvFiles(dir).vars);
-      const why = closed ?? `the conversations of ${hrn} are kept outside its folder`;
-      throw new Error(`${why}, so its requests could not be looked at`);
+      const problem = orNothing(() => closedSessionRoot(dir, mergedSpawnEnv(opts.env, dir).env));
+      return { ...none("sessions-elsewhere"), ...(problem !== undefined ? { problem } : {}) };
     }
-    const touched = readTouchedSessions(dir, { grants: [pgr], sessionRoot: root });
-    const open =
-      touched.sessions.length > 0 ? openApprovalsIn(root, touched.sessions, opts.now()) : [];
-    const { superseded, owed } =
-      open.length > 0
-        ? await supersedeErasedApprovals(
-            root,
-            open,
-            () => new Date(opts.now()),
-            "people-grant-revoked",
-          )
-        : { superseded: [], owed: undefined };
-    if (touchedUndetermined(touched)) {
-      throw new RequestsNotEndedError(
-        `a part of what names the conversations of ${hrn} could not be read, so not every request could be looked at`,
-        [],
-        superseded,
-        owed,
-      );
-    }
-    return superseded.length;
+    const touched = orNothing(() => readTouchedSessions(dir, { grants: [pgr], sessionRoot: root }));
+    if (touched === undefined) return none("records-unread");
+    const answer = (withdrawn: number): RequestsWithdrawn => {
+      if (touchedUndetermined(touched)) return { withdrawn, unchecked: "records-unread" };
+      return missingFrom(root, touched, opts.now()).length === 0
+        ? { withdrawn }
+        : { withdrawn, unchecked: "conversations-missing" };
+    };
+    if (touched.sessions.length === 0) return answer(0);
+    const open = orNothing(() => openApprovalsIn(root, touched.sessions, opts.now()));
+    if (open === undefined) return none("approvals-unread");
+    if (open.length === 0) return answer(0);
+    const done = await supersedeErasedApprovals(
+      root,
+      open,
+      () => new Date(opts.now()),
+      "people-grant-revoked",
+    );
+    return answer(done.superseded.length);
   };
 }
 
@@ -243,12 +275,14 @@ function personOf(target: string | undefined): string | undefined {
 
 /**
  * The people area for a CLI head. `vault` opens the vault (with this machine's custody), or
- * answers `undefined` when it cannot; `ports` are the erasure's ports.
+ * answers `undefined` when it cannot; `ports` are the erasure's ports; `onLeft` is told what
+ * an erasure finished here left undone in the harnesses, beside its receipt.
  */
 export function peopleRuntime(deps: {
   readonly vault: () => Vault | undefined;
   readonly ports: () => Omit<PersonErasurePorts, "vault" | "actor" | "now">;
   readonly now: () => number;
+  readonly onLeft?: (person: string, left: HarnessesLeft) => void;
 }): AreaRuntime {
   /**
    * Whether this receipt's erasure is done: `erasures.jsonl` names it, or the profile's row
@@ -286,15 +320,19 @@ export function peopleRuntime(deps: {
             },
           };
         }
-        await finishFromMark(
+        const left = await finishFromMark(
           { ...deps.ports(), vault, actor: receipt.actor, now: deps.now },
           person,
           mark,
         );
         await vault.write(async (w) => w.eraseMarked(person));
+        deps.onLeft?.(person, left);
         return {
           state: "succeeded",
-          effects: [{ kind: "vault", ref: receipt.target ?? "", status: "done" }],
+          effects: [
+            { kind: "vault", ref: receipt.target ?? "", status: "done" },
+            ...leftEffects(left),
+          ],
         };
       },
     },

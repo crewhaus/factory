@@ -1285,6 +1285,7 @@ export {
   evictSessionApprovals,
   expireOpenApprovals,
   generateApprovalId,
+  holdsApprovalsOf,
   openApprovalsIn,
   openApprovalsOf,
   parseDeferUntil,
