@@ -18,6 +18,27 @@
  * completed by the next writer that takes the lock: it writes the log line if the
  * log lacks it (`outcome: "repaired"`) and the rendezvous line. Reads never repair.
  *
+ * A CLAIM IS THE ACT. Every reader folds the claims in, so what a claim settled holds
+ * from then on, also while no line can be written (a log file that is closed or damaged).
+ * Such lines are owed: the act answers what it did, says why in `owed`, and the next writer
+ * that can adds them. Lines that are owed never keep another act from its claim. What no
+ * reader takes from a claim (a park, a deferral, an expiry, a sweep, an eviction) is its
+ * line, and the act is refused while a line can't be written or is owed: the lines of one
+ * request keep their order, and a rewrite of the file never stands in for a line the
+ * decision log lacks. An act needs room for the lock and its claim, both files: without it,
+ * it fails and changes nothing.
+ *
+ * ONE REQUEST'S TROUBLE IS ITS OWN. A claim that is there and can't be read is not taken for
+ * none: its request is not decided, put off or spent until it can be. It may be ended, unless the
+ * claim that can't be read is the one that ends it: then every act on it names that claim.
+ * A record whose lines can't be made is named once on stderr and its lines stay owed. The request
+ * asked in its place holds the same, so its line is owed too, and an act that is a line of one of
+ * the two is refused. Neither holds back another request.
+ *
+ * ENDING. An id that is to be ended stands for what was asked in its place as well: what ends
+ * several requests follows each `supersededBy` to the last one, and claims all of them before
+ * the first line.
+ *
  * `persist` and the TTL sweep take the same lock, so a compaction can no longer drop
  * a line appended while it ran.
  *
@@ -27,7 +48,8 @@
  * lock, then creates `approvals.d/claims/consume/<appr>.json` exclusively: one caller
  * spends it, across processes and after a lock steal. A refusal leaves the grant
  * unspent and logs why; one that retires the grant (its revisions moved, or its
- * decider lost the right) supersedes it and parks the request asked in its place.
+ * decider lost the right) supersedes it and parks the request asked in its place. After
+ * its claim a spend looks once more: a grant that was ended meanwhile is not spent.
  */
 import { randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, readSync } from "node:fs";
@@ -55,11 +77,13 @@ import {
 import {
   type ClaimContent,
   type Ledger,
+  type LedgerRecord,
   type LockedAppend,
   ensureDigestKey,
   publishClaim,
   readClaim,
   withLedgerLock,
+  withdrawClaimLocked,
 } from "@crewhaus/control-records";
 import { RuntimeError } from "@crewhaus/errors";
 import {
@@ -82,6 +106,7 @@ import {
   type ClaimsRead,
   type ConsumeClaim,
   type DecisionClaim,
+  NO_CLAIMS,
   type ReadConsumeClaim,
   type ReadDecisionClaim,
   type ReadSupersedeClaim,
@@ -91,22 +116,26 @@ import {
   applySupersedeClaim,
   approvalIsExpired,
   approvalsFilePath,
+  askedByClaims,
+  claimedChoices,
   foldApprovalRecords,
   foldWithClaims,
   isPendingApprovalShape,
   parseConsumeClaim,
   parseDecisionClaim,
+  parseFallbackClaim,
   parseSupersedeClaim,
   readApprovalsFile,
   wasWithdrawn,
 } from "./fold";
+import { type Rebind, freshRequest } from "./fresh";
 import {
   APPROVALS_DIGEST_KEY_FILE,
   APPROVALS_DIRNAME,
   type LogLineFields,
   approvalsLedger,
   decisionLogLine,
-  logHasLine,
+  logEventsSince,
   placesDigestOf,
   sealBinding,
   storedLocalActor,
@@ -174,6 +203,8 @@ export type DecideAnswer = {
   /** On `already-decided`: the record as the first decision left it. */
   readonly winner?: PendingApproval;
   readonly reason?: string;
+  /** Why a line of this act is still to be written, when one is. The act holds. */
+  readonly owed?: string;
 };
 
 export type SupersedeRequest = {
@@ -189,10 +220,12 @@ export type SupersedeRequest = {
 export type SupersedeAnswer = {
   readonly outcome: "superseded" | "already-decided" | "stale" | "forbidden" | "not-found";
   readonly record: PendingApproval | null;
-  /** The fresh pending request parked in its place. */
+  /** The fresh pending request asked in its place. */
   readonly fresh?: PendingApproval;
   readonly winner?: PendingApproval;
   readonly reason?: string;
+  /** Why a line of this act is still to be written, when one is. The act holds. */
+  readonly owed?: string;
 };
 
 export type DeferRequest = {
@@ -227,7 +260,33 @@ export type FallbackAnswer = {
   readonly outcome: "applied" | "not-due" | "already-decided" | "expired" | "not-found";
   readonly applied?: IfUnanswered;
   readonly record: PendingApproval | null;
+  /** Why a line of this act is still to be written, when one is. The act holds. */
+  readonly owed?: string;
 };
+
+/** Which requests an act ended. */
+export type EndsAnswer = {
+  /** Every request this act ended: each one's claim is taken. */
+  readonly superseded: string[];
+  /** Why their lines are still to be written, when they are. The requests are ended. */
+  readonly owed?: string;
+};
+
+/**
+ * Some of the requests an act was to end are still open (`open`), because their claim can't be
+ * made or read. Every other one was ended: `superseded` names them.
+ */
+export class RequestsNotEndedError extends RuntimeError {
+  constructor(
+    message: string,
+    readonly open: readonly string[],
+    readonly superseded: readonly string[],
+    /** Why lines of the ended ones are still to be written, when they are. */
+    readonly owed?: string,
+  ) {
+    super(message);
+  }
+}
 
 /** The lifecycle steps a file-backed approvals store adds to `PendingApprovalStore`. */
 export interface ApprovalDecisions {
@@ -272,12 +331,12 @@ export interface ApprovalDecisions {
   applyFallback(id: string, request: FallbackRequest): Promise<FallbackAnswer>;
   /**
    * Withdraw the requests the named runs wait on, because they were cancelled:
-   * superseded `run-cancelled`, with nothing asked in their place.
+   * superseded `run-cancelled`, with nothing asked in their place. A request of these runs that
+   * was asked again stands for the one asked in its place, whichever run that is bound to. One
+   * that can't be ended keeps no other one open: it throws {@link RequestsNotEndedError} at the
+   * end.
    */
-  supersedeRun(
-    runIds: readonly string[],
-    request: SupersedeRunRequest,
-  ): Promise<{ readonly superseded: string[] }>;
+  supersedeRun(runIds: readonly string[], request: SupersedeRunRequest): Promise<EndsAnswer>;
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +425,8 @@ function isSettled(record: PendingApproval): boolean {
   );
 }
 
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 function refusal(op: string, what: string, failure: SafeFsFailure): RuntimeError {
   return new RuntimeError(
     `session-store: refusing to ${op} ${what} at ${failure.path}: ${failure.reason} (code ${failure.code})`,
@@ -443,12 +504,33 @@ type Touch = {
   log(record: PendingApproval, fields: LogLineFields): Promise<void>;
   /** Append to the rendezvous file, or throw. */
   rendezvous(record: PendingApproval): void;
+  /** Whether the log holds this event of a request, from segment `fromSeg` on. */
+  logged(event: LogLineFields["event"], id: string, fromSeg: number): boolean;
+  /**
+   * Write the lines of what a claim of request `id` has settled. Once one can't be written it is
+   * owed, and so is every later one of this touch, so that none is written before one it follows.
+   * Lines that can't be made from this request's record are the trouble of this request alone.
+   */
+  settle(id: string, write: () => Promise<void>): Promise<void>;
+  /** Why the first line that is owed could not be written, once there is one. */
+  owed: string | undefined;
+  /** The requests whose lines can't be made from their records, and why. */
+  readonly unmade: Map<string, string>;
+  /** The records as the file alone says them. */
+  filed(): ReadonlyMap<string, PendingApproval>;
 };
+
+/** A line, or the key its digests need, that can't be written or read now. */
+class LineError extends RuntimeError {}
+
+/** The claim of one request can't be made or read: the trouble of this request, and of no other. */
+export class RequestClaimError extends RuntimeError {}
 
 const decidedFact = (id: string, choice: string): string => `decided\0${id}\0${choice}`;
 const supersededFact = (id: string, by: string): string => `superseded\0${id}\0${by}`;
 const parkedFact = (id: string): string => `parked\0${id}`;
 const consumedFact = (id: string): string => `consumed\0${id}`;
+const loggedEvent = (event: unknown, id: unknown): string => `${event}\0${id}`;
 
 function factsOf(objects: readonly unknown[]): Set<string> {
   const facts = new Set<string>();
@@ -481,7 +563,7 @@ function openTouch(rootDir: string, ledger: Ledger, lockedAppend: LockedAppend):
   const key = (): Promise<CryptoKey> => {
     keyed ??= ensureDigestKey(ledger.root, { file: APPROVALS_DIGEST_KEY_FILE }).then((answer) => {
       if (answer.state !== "present") {
-        throw new RuntimeError(
+        throw new LineError(
           `session-store: the approvals digest key cannot be read: ${answer.reason}`,
         );
       }
@@ -490,17 +572,42 @@ function openTouch(rootDir: string, ledger: Ledger, lockedAppend: LockedAppend):
     return keyed;
   };
   const abs = approvalsFilePath(rootDir);
-  return {
+  const notWritten = (what: string, failure: SafeFsFailure): LineError =>
+    new LineError(refusal("append to", what, failure).message);
+  /** What the log held when a repair first looked. */
+  let scanned: { readonly fromSeg: number; readonly events: Set<string> } | undefined;
+  const touch: Touch = {
     ledger,
     order: folded.records.map((r) => r.id),
     records,
     claims,
     facts,
+    owed: undefined,
+    unmade: new Map(),
+    filed() {
+      const lined = foldApprovalRecords(objects, { claimed: claimedChoices(claims) }).records;
+      return new Map(lined.map((r) => [r.id, r] as const));
+    },
     key,
     async log(record, fields) {
       const line = await decisionLogLine(await key(), record, fields);
       const written = lockedAppend(line);
-      if (!written.ok) throw refusal("append to", "the decision log", written);
+      if (!written.ok) throw notWritten("the decision log", written);
+    },
+    logged(event, id, fromSeg) {
+      if (scanned === undefined || fromSeg < scanned.fromSeg) {
+        scanned = { fromSeg, events: logEventsSince(ledger, fromSeg, loggedEvent) };
+      }
+      return scanned.events.has(loggedEvent(event, id));
+    },
+    async settle(id, write) {
+      if (touch.owed !== undefined || touch.unmade.has(id)) return;
+      try {
+        await write();
+      } catch (err) {
+        if (err instanceof LineError) touch.owed = err.message;
+        else touch.unmade.set(id, messageOf(err));
+      }
     },
     rendezvous(record) {
       const seal = endsInNewline(abs) === false ? "\n" : "";
@@ -510,7 +617,7 @@ function openTouch(rootDir: string, ledger: Ledger, lockedAppend: LockedAppend):
         `${seal}${JSON.stringify(record)}\n`,
         { mode: 0o600 },
       );
-      if (!written.ok) throw refusal("append to", "the approvals log", written);
+      if (!written.ok) throw notWritten("the approvals log", written);
       facts.add(parkedFact(record.id));
       if (record.decision !== undefined) facts.add(decidedFact(record.id, record.decision));
       if (record.supersededBy !== undefined) {
@@ -519,6 +626,7 @@ function openTouch(rootDir: string, ledger: Ledger, lockedAppend: LockedAppend):
       if (record.consumedAt !== undefined) facts.add(consumedFact(record.id));
     },
   };
+  return touch;
 }
 
 /**
@@ -531,180 +639,318 @@ async function locked<T>(rootDir: string, fn: (touch: Touch) => Promise<T>): Pro
   approvalsFilePath(root);
   mkdirSync(root, { recursive: true });
   const ledger = approvalsLedger(root);
-  const answer = await withLedgerLock(ledger, async (lockedAppend) => ({
-    value: await fn(openTouch(root, ledger, lockedAppend)),
-  }));
+  const answer = await withLedgerLock(ledger, async (lockedAppend) => {
+    const touch = openTouch(root, ledger, lockedAppend);
+    try {
+      return { value: await fn(touch) };
+    } finally {
+      sayOwed(root, touch.owed);
+      sayUnmade(root, touch.unmade);
+    }
+  });
   if (!("value" in answer)) throw refusal("lock", "the approvals log", answer);
   return answer.value;
 }
 
-/** What a spend that retired a grant knows now, so the request asked in its place is bound to it. */
-type Rebind = {
-  readonly runId: string;
-  readonly starter?: RunStarter;
-  readonly deploymentId?: string;
-  readonly specHash?: string;
-  readonly resourceRevision?: string;
-  readonly places: ReadonlyArray<ApprovalPlace>;
+/** Why each session root's lines are owed, as it was last said. */
+const saidOwed = new Map<string, string>();
+
+/** Say once that lines are owed, and why: again for another reason, or once they had been written. */
+function sayOwed(root: string, owed: string | undefined): void {
+  if (owed === undefined) {
+    saidOwed.delete(root);
+    return;
+  }
+  if (saidOwed.get(root) === owed) return;
+  saidOwed.set(root, owed);
+  console.error(`session-store: a decided request holds, but its lines are still owed: ${owed}`);
+}
+
+/** The requests of each session root whose lines were said not to be makeable. */
+const saidUnmade = new Set<string>();
+
+/** Say once of each request that its lines can't be made from its record, and why. */
+function sayUnmade(root: string, unmade: ReadonlyMap<string, string>): void {
+  for (const [id, why] of unmade) {
+    const said = `${root}\0${id}`;
+    if (saidUnmade.has(said)) continue;
+    saidUnmade.add(said);
+    console.error(
+      `session-store: the lines of the request ${JSON.stringify(id)} can't be made from its record: ${why}`,
+    );
+  }
+}
+
+/** The claims of one request, as a writer read them. */
+type RequestClaims = {
+  readonly decision?: ReadDecisionClaim | undefined;
+  readonly consume?: ReadConsumeClaim | undefined;
+  readonly supersede?: ReadSupersedeClaim | undefined;
 };
 
-/** The binding of a request asked in place of one whose grant was refused at the spend. */
-function reboundBinding(record: PendingApproval, rebind: Rebind): ApprovalToPersist["binding"] {
-  const old: unknown = record.binding;
-  if (typeof old !== "object" || old === null) return undefined;
-  const { resumeScope, sessionId, workItem } = old as Partial<Record<string, unknown>>;
-  if (typeof resumeScope !== "string" || typeof sessionId !== "string") return undefined;
-  const bound = typeof rebind.resourceRevision === "string" && rebind.resourceRevision !== "";
-  return {
-    runId: rebind.runId,
-    resumeScope,
-    sessionId,
-    ...(typeof workItem === "string" ? { workItem } : {}),
-    ...(rebind.starter !== undefined ? { starter: rebind.starter } : {}),
-    ...(rebind.deploymentId !== undefined ? { deploymentId: rebind.deploymentId } : {}),
-    ...(rebind.specHash !== undefined ? { specHash: rebind.specHash } : {}),
-    ...(bound ? { resourceRevision: rebind.resourceRevision } : {}),
-    resourceRevisionBound: bound,
-  };
-}
-
 /**
- * The fresh request a supersede parks in place of `record`. It keeps the record's
- * class and its binding, so a request asked again is never easier to grant, nor
- * bound to less, than the one it replaces. With `rebind` (a grant refused at the
- * spend) it is bound to what the spend found instead: the spending run, the
- * revisions it runs under and where the call lands now, since a copy of the old
- * revisions would be refused again on every grant of the replacement. The caller
- * seals the binding.
+ * Complete a request whose claims are there and whose lines are not: every line the decision log
+ * lacks, then one line in the file that holds all of it, so that the file never says what the log
+ * lacks. A supersede claim's replacement is parked last.
  */
-function freshRequest(
-  record: PendingApproval,
-  id: string,
-  at: string,
-  rebind?: Rebind,
-): ApprovalToPersist {
-  const places = rebind !== undefined ? rebind.places : record.places;
-  const binding = rebind !== undefined ? reboundBinding(record, rebind) : record.binding;
-  return {
-    id,
-    toolName: record.toolName,
-    inputHash: record.inputHash,
-    ...(record.input !== undefined ? { input: record.input } : {}),
-    ...(places !== undefined ? { places } : {}),
-    supersedes: {
-      id: record.id,
-      ...(record.decision !== undefined ? { decision: record.decision } : {}),
-      ...(record.places !== undefined ? { places: record.places } : {}),
-    },
-    runId: rebind !== undefined ? rebind.runId : record.runId,
-    sessionId: record.sessionId,
-    surface: record.surface,
-    createdAt: at,
-    ...(record.requiredClass !== undefined ? { requiredClass: record.requiredClass } : {}),
-    ...(binding !== undefined ? { binding } : {}),
-  };
-}
+async function repairRequest(touch: Touch, id: string, by: RequestClaims): Promise<void> {
+  const { decision, consume, supersede } = by;
+  let record = touch.records.get(id);
+  if (record === undefined) return;
+  if (decision !== undefined) record = applyDecisionClaim(record, decision.claim);
+  if (consume !== undefined) record = applyConsumeClaim(record, consume.claim);
+  if (supersede !== undefined) record = applySupersedeClaim(record, supersede.claim);
+  touch.records.set(id, record);
 
-/** Complete a decision whose claim exists and whose decided line the file lacks. */
-async function repairDecision(touch: Touch, id: string, read: ReadDecisionClaim): Promise<void> {
-  const current = touch.records.get(id);
-  if (current === undefined) return;
-  const decided = applyDecisionClaim(current, read.claim);
-  touch.records.set(id, decided);
-  if (touch.facts.has(decidedFact(id, read.claim.choice))) return;
-  const logged = logHasLine(
-    touch.ledger,
-    read.content.seg,
-    (line) => line["event"] === "decide" && line["decision"] === id,
-  );
-  if (!logged) {
-    await touch.log(decided, {
-      event: "decide",
-      at: read.claim.decidedAt,
-      surface: read.claim.decidedVia ?? "legacy",
-      ...(read.claim.decidedByPrincipal !== undefined ? { by: read.claim.decidedByPrincipal } : {}),
-      choice: read.claim.choice,
-      outcome: "repaired",
+  const lacking: { readonly seg: number; readonly line: LogLineFields }[] = [];
+  if (decision !== undefined && !touch.facts.has(decidedFact(id, decision.claim.choice))) {
+    const { claim, content } = decision;
+    const policy = claim.resolvedBy === "policy" ? claim.appliedBy : undefined;
+    const decider = policy ?? claim.decidedByPrincipal;
+    lacking.push({
+      seg: content.seg,
+      line: {
+        event: "decide",
+        at: claim.decidedAt,
+        surface: claim.decidedVia ?? (policy !== undefined ? record.surface : "legacy"),
+        ...(decider !== undefined ? { by: decider } : {}),
+        choice: claim.choice,
+        outcome: "repaired",
+        ...(policy !== undefined ? { resolvedBy: "policy", appliedBy: policy } : {}),
+      },
     });
   }
-  touch.rendezvous(decided);
-}
-
-/** Complete a supersede whose claim exists and whose lines the file lacks, fresh park included. */
-async function repairSupersede(touch: Touch, id: string, read: ReadSupersedeClaim): Promise<void> {
-  const current = touch.records.get(id);
-  if (current === undefined) return;
-  const { supersededBy, reason, parkedAt } = read.claim;
-  const superseded = applySupersedeClaim(current, read.claim);
-  touch.records.set(id, superseded);
-  if (!touch.facts.has(supersededFact(id, supersededBy))) {
-    const logged = logHasLine(
-      touch.ledger,
-      read.content.seg,
-      (line) => line["event"] === "supersede" && line["decision"] === id,
-    );
-    if (!logged) {
-      await touch.log(superseded, {
-        event: "supersede",
-        at: read.content.at,
-        surface: "legacy",
-        reason,
-        outcome: "repaired",
+  // Only a grant is spent.
+  if (consume !== undefined && record.consumedAt !== undefined) {
+    if (!touch.facts.has(consumedFact(id))) {
+      const at = consume.claim.consumedAt;
+      const { surface } = record;
+      lacking.push({
+        seg: consume.content.seg,
+        line: { event: "consume", at, surface, outcome: "repaired" },
       });
     }
-    touch.rendezvous(superseded);
   }
+  if (supersede !== undefined) {
+    const { claim, content } = supersede;
+    if (!touch.facts.has(supersededFact(id, claim.supersededBy))) {
+      const { reason, byPrincipal, via } = claim;
+      lacking.push({
+        seg: content.seg,
+        line: {
+          event: "supersede",
+          at: content.at,
+          surface: via ?? "legacy",
+          ...(byPrincipal !== undefined ? { by: byPrincipal } : {}),
+          reason,
+          outcome: "repaired",
+        },
+      });
+    }
+  }
+  if (lacking.length > 0) {
+    const whole = record;
+    await touch.settle(id, async () => {
+      for (const { seg, line } of lacking) {
+        if (!touch.logged(line.event, id, seg)) await touch.log(whole, line);
+      }
+      touch.rendezvous(whole);
+    });
+  }
+
   // A request withdrawn because its run was cancelled is replaced by nothing:
   // `supersededBy` names the run, not a request to park.
-  if (wasWithdrawn(superseded)) return;
-  if (!touch.facts.has(parkedFact(supersededBy))) {
-    const fresh = await sealed(touch, freshRequest(superseded, supersededBy, parkedAt));
-    const logged = logHasLine(
-      touch.ledger,
-      read.content.seg,
-      (line) => line["event"] === "park" && line["decision"] === supersededBy,
-    );
-    if (!logged) {
+  if (supersede === undefined || wasWithdrawn(record)) return;
+  const { supersededBy, parkedAt } = supersede.claim;
+  if (touch.facts.has(parkedFact(supersededBy))) return;
+  const asked = freshRequest(record, supersededBy, parkedAt);
+  // Its own lines, though made of what it copies: when they can't be made, it is not parked.
+  await touch.settle(supersededBy, async () => {
+    const fresh = await sealed(touch, asked);
+    if (!touch.logged("park", supersededBy, supersede.content.seg)) {
       await touch.log(fresh, { event: "park", at: parkedAt, surface: fresh.surface });
     }
     touch.rendezvous(fresh);
     touch.records.set(supersededBy, fresh);
-  }
+  });
 }
 
-/** Complete a spend whose consume claim exists and whose lines the file or the log lacks. */
-async function repairConsume(touch: Touch, id: string, read: ReadConsumeClaim): Promise<void> {
-  const current = touch.records.get(id);
-  if (current === undefined || current.decision !== "grant") return;
-  const consumed = applyConsumeClaim(current, read.claim);
-  touch.records.set(id, consumed);
-  if (touch.facts.has(consumedFact(id))) return;
-  const logged = logHasLine(
-    touch.ledger,
-    read.content.seg,
-    (line) => line["event"] === "consume" && line["decision"] === id,
-  );
-  if (!logged) {
-    await touch.log(consumed, {
-      event: "consume",
-      at: read.claim.consumedAt,
-      surface: consumed.surface,
-      outcome: "repaired",
+/**
+ * Every repair the claims call for. Runs first in every locked operation, and keeps none from
+ * going on: a line that can't be written now stays owed, with its claim applied to the fold.
+ */
+async function repairAll(touch: Touch): Promise<void> {
+  const { decisions, consumes, supersedes } = touch.claims;
+  for (const id of [...touch.order]) {
+    await repairRequest(touch, id, {
+      decision: decisions.get(id),
+      consume: consumes.get(id),
+      supersede: supersedes.get(id),
     });
   }
-  touch.rendezvous(consumed);
 }
 
-/** Every repair the claims call for. Runs first in every locked operation. */
-async function repairAll(touch: Touch): Promise<void> {
-  for (const id of [...touch.order]) {
-    const decision = touch.claims.decisions.get(id);
-    if (decision !== undefined) await repairDecision(touch, id, decision);
-    const supersede = touch.claims.supersedes.get(id);
-    if (supersede !== undefined) await repairSupersede(touch, id, supersede);
-    const consume = touch.claims.consumes.get(id);
-    if (consume !== undefined) await repairConsume(touch, id, consume);
+/**
+ * Add the lines a session root's approvals still lack. It throws when the approvals can't be opened
+ * or locked at all, and for no single request.
+ *
+ * First consumer: the control service's pass over what is due, before its first request.
+ */
+export async function writeOwedLines(rootDir: string): Promise<void> {
+  await locked(rootDir, repairAll);
+}
+
+/** Refuse an act that is its line while a line is owed. */
+function requireNoneOwed(touch: Touch): void {
+  if (touch.owed !== undefined) throw new LineError(touch.owed);
+}
+
+/**
+ * Refuse to write a line of request `id` while one it has to follow is missing: any that is owed,
+ * or one of its own that can't be made from its record. So no request gets into the file without
+ * its `park` line in the log and its seal.
+ */
+function requireLinesOf(touch: Touch, id: string): void {
+  requireNoneOwed(touch);
+  const why = touch.unmade.get(id);
+  if (why !== undefined) {
+    throw new RuntimeError(`session-store: the lines of ${id} can't be made: ${why}`);
   }
+}
+
+/** {@link repairAll} for an act that is its line: it is refused while a line is owed. */
+async function repairFirst(touch: Touch): Promise<void> {
+  await repairAll(touch);
+  requireNoneOwed(touch);
+}
+
+/**
+ * Nothing is decided, put off or spent on a request one of whose claims is there and can't be read:
+ * what it settled is not known. It is the trouble of this request alone.
+ */
+function requireReadable(touch: Touch, id: string): void {
+  const fault = touch.claims.faults.find((each) => each.id === id);
+  if (fault === undefined) return;
+  throw new RequestClaimError(`session-store: a claim of ${id} can't be read: ${fault.reason}`);
+}
+
+/** Publish a claim: whether this act made it, or another had. A throw when it can't be made. */
+function claimed(touch: Touch, claim: string, content: LedgerRecord): boolean {
+  const published = publishClaim(touch.ledger, claim, content, { recordsLater: true });
+  if (!published.ok && published.code !== "exists") {
+    throw new RequestClaimError(refusal("claim", claim.replace("/", " "), published).message);
+  }
+  return published.ok;
+}
+
+const claimUnread = (claim: string, failure: SafeFsFailure): RequestClaimError =>
+  new RequestClaimError(refusal("read", `the claim ${claim}`, failure).message);
+
+/** `owed`, for the answer of an act on these requests whose lines are still to be written. */
+function owedBy(touch: Touch, ...ids: readonly string[]): { readonly owed?: string } {
+  const unmade = ids.find((id) => touch.unmade.has(id));
+  const owed = touch.owed ?? (unmade === undefined ? undefined : touch.unmade.get(unmade));
+  return owed === undefined ? {} : { owed };
+}
+
+/**
+ * End these requests, each by its supersede claim, and then write the lines. An id stands for what
+ * was asked in its place as well, whoever superseded it and whenever, so each one is followed to
+ * the last. Every one that can be ended is, before the first line: one that can't be claimed keeps
+ * no other one open, and is named at the end ({@link RequestsNotEndedError}).
+ */
+async function endEach(
+  touch: Touch,
+  named: readonly string[],
+  isOpen: (record: PendingApproval) => boolean,
+  claimOf: () => SupersedeClaim,
+): Promise<EndsAnswer> {
+  const seam = seams;
+  const mine: { readonly id: string; readonly claim: SupersedeClaim }[] = [];
+  const theirs: { readonly id: string; readonly by: RequestClaims }[] = [];
+  const open: string[] = [];
+  let why = "";
+  const ids = new Set(named);
+  // A set takes what is added while it is walked, each once.
+  for (const id of ids) {
+    let record = touch.records.get(id);
+    if (record === undefined) continue;
+    if (isOpen(record)) {
+      const name = `supersede/${id}`;
+      const claim = claimOf();
+      try {
+        if (claimed(touch, name, claim)) {
+          mine.push({ id, claim });
+          touch.records.set(id, applySupersedeClaim(record, claim));
+          continue;
+        }
+        const winner = winnerClaim(touch, name, parseSupersedeClaim);
+        record = applySupersedeClaim(record, winner.claim);
+        touch.records.set(id, record);
+        theirs.push({ id, by: { supersede: winner } }, ...askedSince(touch, record, winner));
+      } catch (err) {
+        if (!(err instanceof RequestClaimError)) throw err;
+        open.push(id);
+        why ||= err.message;
+        continue;
+      }
+    }
+    if (record.supersededBy !== undefined && !wasWithdrawn(record)) ids.add(record.supersededBy);
+  }
+  if (mine.length > 0) await seam.afterClaim?.();
+  for (const { id, by } of theirs) await repairRequest(touch, id, by);
+  for (const { id, claim } of mine) {
+    // A repair just before may have written the record it was asked with.
+    const ended = applySupersedeClaim(touch.records.get(id) as PendingApproval, claim);
+    touch.records.set(id, ended);
+    await touch.settle(id, async () => {
+      const { parkedAt: at, reason, via } = claim;
+      await touch.log(ended, { event: "supersede", at, surface: via ?? "system", reason });
+      touch.rendezvous(ended);
+    });
+  }
+  const superseded = mine.map(({ id }) => id);
+  const { owed } = owedBy(touch, ...superseded);
+  if (open.length > 0) throw new RequestsNotEndedError(why, open, superseded, owed);
+  return { superseded, ...(owed !== undefined ? { owed } : {}) };
+}
+
+/**
+ * Take into the touch what a supersede claim made since the fold asks in the place of `record`,
+ * and what was asked in the place of that; answers the claims whose lines each of them may lack.
+ */
+function askedSince(
+  touch: Touch,
+  record: PendingApproval,
+  winner: ReadSupersedeClaim,
+): { readonly id: string; readonly by: RequestClaims }[] {
+  const held = new Set(touch.records.keys());
+  const claims = { ...NO_CLAIMS, supersedes: new Map([[record.id, winner]]) };
+  const asked = askedByClaims(touch.ledger.root, held, [record], claims);
+  return asked.records.map((fresh) => {
+    const { id } = fresh;
+    touch.records.set(id, fresh);
+    const read = asked.claims.find(
+      (each) => each.decisions.has(id) || each.consumes.has(id) || each.supersedes.has(id),
+    );
+    const by = {
+      decision: read?.decisions.get(id),
+      consume: read?.consumes.get(id),
+      supersede: read?.supersedes.get(id),
+    };
+    return { id, by };
+  });
+}
+
+/** Complete what ended request `id` meanwhile: the request asked in its place, if there is one. */
+async function endedBy(
+  touch: Touch,
+  id: string,
+  winner: ReadSupersedeClaim,
+): Promise<PendingApproval | undefined> {
+  await repairRequest(touch, id, { supersede: winner });
+  if (wasWithdrawn({ supersededReason: winner.claim.reason })) return undefined;
+  return touch.records.get(winner.claim.supersededBy);
 }
 
 /** A claim another writer published first, read whole, or a throw: a winner must be known. */
@@ -714,12 +960,23 @@ function winnerClaim<T>(
   parse: (record: Readonly<Record<string, unknown>>) => T | string,
 ): { readonly content: ClaimContent; readonly claim: T } {
   const answer = readClaim(touch.ledger, claim);
-  if (!answer.ok) throw refusal("read", `the claim ${claim}`, answer);
+  if (!answer.ok) throw claimUnread(claim, answer);
   const parsed = parse(answer.content.record);
   if (typeof parsed === "string") {
-    throw new RuntimeError(`session-store: the claim ${claim} is not readable: ${parsed}`);
+    throw new RequestClaimError(`session-store: the claim ${claim} is not readable: ${parsed}`);
   }
   return { content: answer.content, claim: parsed };
+}
+
+/** A claim that may have been published since the fold: `undefined` only when it is not there. */
+function lateClaim<T>(
+  touch: Touch,
+  claim: string,
+  parse: (record: Readonly<Record<string, unknown>>) => T | string,
+): { readonly content: ClaimContent; readonly claim: T } | undefined {
+  const answer = readClaim(touch.ledger, claim);
+  if (!answer.ok && answer.code === "not-found") return undefined;
+  return winnerClaim(touch, claim, parse);
 }
 
 async function storedActor(
@@ -788,9 +1045,10 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
       validateId(approval.id);
       const seam = seams;
       await locked(rootDir, async (touch) => {
-        await repairAll(touch);
+        await repairFirst(touch);
         await seam.afterFold?.();
         const existing = touch.records.get(approval.id);
+        requireReadable(touch, approval.id);
         // An undecided line adds nothing to a request already decided or withdrawn.
         if (
           existing !== undefined &&
@@ -799,6 +1057,7 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         ) {
           return;
         }
+        requireLinesOf(touch, approval.id);
         const at = now().toISOString();
         const record = await sealed(touch, approval);
         if (existing === undefined) {
@@ -829,6 +1088,7 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         if (record === undefined) return { outcome: "not-found", record: null };
         const verdict = await authorize({ op: "decide", record, requiredClass: classOf(record) });
         if (!verdict.ok) return { outcome: "forbidden", record, reason: verdict.reason };
+        requireReadable(touch, id);
         const nowMs = now().getTime();
         const state = effectiveDecisionState(record, null, nowMs).state;
         if (request.expect !== undefined && state !== request.expect) {
@@ -847,12 +1107,10 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           ...(request.via !== undefined ? { decidedVia: request.via } : {}),
           ...(request.always === true && request.choice === "grant" ? { always: true } : {}),
         };
-        const published = publishClaim(touch.ledger, `decision/${id}`, claim);
-        if (!published.ok) {
-          if (published.code !== "exists") throw refusal("claim", `decision ${id}`, published);
+        if (!claimed(touch, `decision/${id}`, claim)) {
           // A writer that stole the lock decided first: complete its lines, then say so.
           const winner = winnerClaim(touch, `decision/${id}`, parseDecisionClaim);
-          await repairDecision(touch, id, winner);
+          await repairRequest(touch, id, { decision: winner });
           const decided = touch.records.get(id) ?? applyDecisionClaim(record, winner.claim);
           return { outcome: "already-decided", record: decided, winner: decided };
         }
@@ -861,16 +1119,18 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           ...applyDecisionClaim(record, claim),
           ...(request.actor.display !== undefined ? { decidedBy: request.actor.display } : {}),
         };
-        await touch.log(decided, {
-          event: "decide",
-          at: claim.decidedAt,
-          surface: request.via ?? "legacy",
-          ...(by !== undefined ? { by } : {}),
-          choice: request.choice,
-        });
-        touch.rendezvous(decided);
         touch.records.set(id, decided);
-        return { outcome: "decided", record: decided };
+        await touch.settle(id, async () => {
+          await touch.log(decided, {
+            event: "decide",
+            at: claim.decidedAt,
+            surface: request.via ?? "legacy",
+            ...(by !== undefined ? { by } : {}),
+            choice: request.choice,
+          });
+          touch.rendezvous(decided);
+        });
+        return { outcome: "decided", record: decided, ...owedBy(touch, id) };
       });
     },
 
@@ -910,38 +1170,47 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           return { outcome: "stale", record, reason: "the request is expired" };
         }
 
-        const by = await storedActor(touch, request.actor, verdict);
+        // Without the key the line lacks who: the request is ended all the same.
+        const by = await storedActor(touch, request.actor, verdict).catch((err: unknown) => {
+          if (err instanceof LineError) return undefined;
+          throw err;
+        });
+        const surface = request.via ?? "legacy";
         const parkedAt = now().toISOString();
         const claim: SupersedeClaim = {
           supersededBy: generateApprovalId(),
           reason,
           parkedAt,
-          ...(by !== undefined && isId("prn", by) ? { byPrincipal: by } : {}),
+          ...(by !== undefined ? { byPrincipal: by } : {}),
+          via: surface,
         };
-        const published = publishClaim(touch.ledger, `supersede/${id}`, claim);
-        if (!published.ok) {
-          if (published.code !== "exists") throw refusal("claim", `supersede ${id}`, published);
+        if (!claimed(touch, `supersede/${id}`, claim)) {
           const winner = winnerClaim(touch, `supersede/${id}`, parseSupersedeClaim);
-          await repairSupersede(touch, id, winner);
+          await repairRequest(touch, id, { supersede: winner });
           const settled = touch.records.get(id) ?? applySupersedeClaim(record, winner.claim);
           return { outcome: "already-decided", record: settled, winner: settled };
         }
         await seam.afterClaim?.();
         const superseded = applySupersedeClaim(record, claim);
-        await touch.log(superseded, {
-          event: "supersede",
-          at: parkedAt,
-          surface: request.via ?? "legacy",
-          ...(by !== undefined ? { by } : {}),
-          reason,
-        });
-        touch.rendezvous(superseded);
         touch.records.set(id, superseded);
-        const fresh = await sealed(touch, freshRequest(superseded, claim.supersededBy, parkedAt));
-        await touch.log(fresh, { event: "park", at: parkedAt, surface: fresh.surface });
-        touch.rendezvous(fresh);
+        // Asked from the claim on, whether or not its line can be written now.
+        const asked = freshRequest(superseded, claim.supersededBy, parkedAt);
+        let fresh = asked as PendingApproval;
+        await touch.settle(id, async () => {
+          fresh = await sealed(touch, asked);
+          await touch.log(superseded, {
+            event: "supersede",
+            at: parkedAt,
+            surface,
+            ...(by !== undefined ? { by } : {}),
+            reason,
+          });
+          touch.rendezvous(superseded);
+          await touch.log(fresh, { event: "park", at: parkedAt, surface: fresh.surface });
+          touch.rendezvous(fresh);
+        });
         touch.records.set(fresh.id, fresh);
-        return { outcome: "superseded", record: superseded, fresh };
+        return { outcome: "superseded", record: superseded, fresh, ...owedBy(touch, id) };
       });
     },
 
@@ -963,21 +1232,22 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
       const untilIso = new Date(until).toISOString();
       const seam = seams;
       return locked(rootDir, async (touch): Promise<DeferAnswer> => {
-        await repairAll(touch);
+        await repairFirst(touch);
         await seam.afterFold?.();
         const record = touch.records.get(id);
         if (record === undefined) return { outcome: "not-found", record: null };
         const verdict = await authorize({ op: "defer", record, requiredClass: "operator" });
         if (!verdict.ok) return { outcome: "forbidden", record, reason: verdict.reason };
+        requireReadable(touch, id);
         if (touch.claims.decisions.has(id) || isSettled(record)) {
           return { outcome: "already-decided", record, winner: record };
         }
         if (expiredAt(record, now().getTime())) return { outcome: "expired", record };
+        requireLinesOf(touch, id);
         // No claim decides a deferral. One a lock stealer published since the fold wins.
-        const late = readClaim(touch.ledger, `decision/${id}`);
-        if (late.ok) {
-          const parsed = parseDecisionClaim(late.content.record);
-          const winner = typeof parsed === "string" ? record : applyDecisionClaim(record, parsed);
+        const late = lateClaim(touch, `decision/${id}`, parseDecisionClaim);
+        if (late !== undefined) {
+          const winner = applyDecisionClaim(record, late.claim);
           return { outcome: "already-decided", record: winner, winner };
         }
         const by = await storedActor(touch, request.actor, verdict);
@@ -1012,6 +1282,7 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         if (touch.claims.decisions.has(id) || isSettled(record) || record.expiredAt !== undefined) {
           return { outcome: "already-decided", record };
         }
+        requireReadable(touch, id);
         const nowMs = now().getTime();
         const at = now().toISOString();
         const state = effectiveDecisionState(record, null, nowMs);
@@ -1019,7 +1290,6 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           return { outcome: "not-due", record };
         }
         const fallback = state.fallback;
-        const prior = readClaim(touch.ledger, `fallback/${id}`);
         if (fallback === "deny" || fallback === "continue-independent") {
           const claim: DecisionClaim = {
             choice: "deny",
@@ -1027,11 +1297,9 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
             resolvedBy: "policy",
             appliedBy: request.appliedBy,
           };
-          const published = publishClaim(touch.ledger, `decision/${id}`, claim);
-          if (!published.ok) {
-            if (published.code !== "exists") throw refusal("claim", `decision ${id}`, published);
+          if (!claimed(touch, `decision/${id}`, claim)) {
             const winner = winnerClaim(touch, `decision/${id}`, parseDecisionClaim);
-            await repairDecision(touch, id, winner);
+            await repairRequest(touch, id, { decision: winner });
             return {
               outcome: "already-decided",
               record: touch.records.get(id) ?? applyDecisionClaim(record, winner.claim),
@@ -1039,22 +1307,49 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           }
           await seam.afterClaim?.();
           const decided = applyDecisionClaim(record, claim);
-          await touch.log(decided, {
-            event: "decide",
-            at,
-            surface: record.surface,
-            by: request.appliedBy,
-            choice: "deny",
-            resolvedBy: "policy",
-            appliedBy: request.appliedBy,
-          });
-          touch.rendezvous(decided);
           touch.records.set(id, decided);
-          return { outcome: "applied", applied: fallback, record: decided };
+          await touch.settle(id, async () => {
+            await touch.log(decided, {
+              event: "decide",
+              at,
+              surface: record.surface,
+              by: request.appliedBy,
+              choice: "deny",
+              resolvedBy: "policy",
+              appliedBy: request.appliedBy,
+            });
+            touch.rendezvous(decided);
+          });
+          return { outcome: "applied", applied: fallback, record: decided, ...owedBy(touch, id) };
         }
         if (fallback === "defer") {
+          requireLinesOf(touch, id);
           // One policy deferral: past the moved deadline it expires, never a second fallback.
-          if (prior.ok) {
+          // One that is there and can't be read may have run out: nobody decides past it unread.
+          const prior = lateClaim(touch, `fallback/${id}`, parseFallbackClaim);
+          if (prior !== undefined && prior.claim.until === undefined) {
+            throw new RequestClaimError(`session-store: the claim fallback/${id} holds no time`);
+          }
+          const putOff = async (untilIso: string): Promise<FallbackAnswer> => {
+            const deferred: PendingApproval = { ...record, deferredUntil: untilIso };
+            await touch.log(deferred, {
+              event: "defer",
+              at,
+              surface: record.surface,
+              by: request.appliedBy,
+              reason: "policy-fallback",
+              until: untilIso,
+              resolvedBy: "policy",
+              appliedBy: request.appliedBy,
+            });
+            touch.rendezvous(deferred);
+            touch.records.set(id, deferred);
+            return { outcome: "applied", applied: "defer", record: deferred };
+          };
+          const until = prior?.claim.until;
+          // Claimed, and its line is missing: the line is written, and the request waits on.
+          if (until !== undefined && Date.parse(until) > nowMs) return putOff(until);
+          if (until !== undefined) {
             const ended: PendingApproval = { ...record, expiredAt: at };
             await touch.log(record, {
               event: "expire",
@@ -1075,39 +1370,16 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           const untilIso = new Date(
             Math.max(deadline, nowMs) + Math.max(length, 60_000),
           ).toISOString();
-          const published = publishClaim(touch.ledger, `fallback/${id}`, {
-            outcome: "defer",
-            at,
-            until: untilIso,
-            appliedBy: request.appliedBy,
-          });
-          if (!published.ok) {
-            if (published.code !== "exists") throw refusal("claim", `fallback ${id}`, published);
+          const { appliedBy } = request;
+          const claim = { outcome: "defer", at, until: untilIso, appliedBy };
+          if (!claimed(touch, `fallback/${id}`, claim)) {
             return { outcome: "already-decided", record };
           }
-          const deferred: PendingApproval = { ...record, deferredUntil: untilIso };
-          await touch.log(deferred, {
-            event: "defer",
-            at,
-            surface: record.surface,
-            by: request.appliedBy,
-            reason: "policy-fallback",
-            until: untilIso,
-            resolvedBy: "policy",
-            appliedBy: request.appliedBy,
-          });
-          touch.rendezvous(deferred);
-          touch.records.set(id, deferred);
-          return { outcome: "applied", applied: "defer", record: deferred };
+          return putOff(untilIso);
         }
         // pause-lane: the request waits; the caller pauses the harness, once.
-        const published = publishClaim(touch.ledger, `fallback/${id}`, {
-          outcome: "pause-lane",
-          at,
-          appliedBy: request.appliedBy,
-        });
-        if (!published.ok) {
-          if (published.code !== "exists") throw refusal("claim", `fallback ${id}`, published);
+        const { appliedBy } = request;
+        if (!claimed(touch, `fallback/${id}`, { outcome: "pause-lane", at, appliedBy })) {
           return { outcome: "already-decided", record };
         }
         return { outcome: "applied", applied: "pause-lane", record };
@@ -1123,6 +1395,7 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         await seam.afterFold?.();
         const record = touch.records.get(id);
         if (record === undefined) return { outcome: "not-found", record: null };
+        requireReadable(touch, id);
         const nowMs = now().getTime();
         const at = now().toISOString();
         const surface = request.surface ?? record.surface;
@@ -1130,6 +1403,7 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           reason: VerifyReason,
           fresh?: PendingApproval,
         ): Promise<ConsumeAnswer> => {
+          requireLinesOf(touch, id);
           await touch.log(record, { event: "refuse", at, surface, reason });
           return {
             outcome: "refused",
@@ -1164,21 +1438,17 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           // read) leaves the grant as it is. One that cannot retires it, unless no
           // run waits on an answer, so nothing new reaches the inbox.
           if (reason === undefined || request.reask === false) return refused(verdict.reason);
+          requireLinesOf(touch, id);
           const claim: SupersedeClaim = {
             supersededBy: generateApprovalId(),
             reason,
             parkedAt: at,
+            via: surface,
           };
-          const published = publishClaim(touch.ledger, `supersede/${id}`, claim);
-          if (!published.ok) {
-            if (published.code !== "exists") throw refusal("claim", `supersede ${id}`, published);
+          if (!claimed(touch, `supersede/${id}`, claim)) {
             // Another writer retired it first: complete its lines, and hand back its request.
             const winner = winnerClaim(touch, `supersede/${id}`, parseSupersedeClaim);
-            await repairSupersede(touch, id, winner);
-            const asked = wasWithdrawn({ supersededReason: winner.claim.reason })
-              ? undefined
-              : touch.records.get(winner.claim.supersededBy);
-            return refused(verdict.reason, asked);
+            return refused(verdict.reason, await endedBy(touch, id, winner));
           }
           await seam.afterClaim?.();
           const superseded = applySupersedeClaim(record, claim);
@@ -1205,20 +1475,36 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
           return { outcome: "refused", reason: verdict.reason, record: superseded, fresh };
         }
         const claim: ConsumeClaim = { consumedAt: at, consumedByRun: request.runId };
-        const published = publishClaim(touch.ledger, `consume/${id}`, claim);
-        if (!published.ok) {
-          if (published.code !== "exists") throw refusal("claim", `consume ${id}`, published);
+        if (!claimed(touch, `consume/${id}`, claim)) {
           // A writer that stole the lock spent it first: complete its lines, then say so.
           const winner = winnerClaim(touch, `consume/${id}`, parseConsumeClaim);
-          await repairConsume(touch, id, winner);
+          await repairRequest(touch, id, { consume: winner });
           return refused("consumed");
         }
         await seam.afterClaim?.();
+        // Whoever ends a request claims it, and a spend looks for that after its own claim: ended
+        // in between, the grant is not spent, and the claim that spent nothing is taken back.
+        let ended: ReadSupersedeClaim | "unread" | undefined;
+        try {
+          ended = lateClaim(touch, `supersede/${id}`, parseSupersedeClaim);
+        } catch (err) {
+          if (!(err instanceof RequestClaimError)) throw err;
+          ended = "unread";
+        }
+        if (ended !== undefined) {
+          withdrawClaimLocked(touch.ledger, `consume/${id}`);
+          return refused(
+            "superseded",
+            ended === "unread" ? undefined : await endedBy(touch, id, ended),
+          );
+        }
         const consumed = applyConsumeClaim(record, claim);
-        await touch.log(consumed, { event: "consume", at, surface });
-        touch.rendezvous(consumed);
         touch.records.set(id, consumed);
-        return { outcome: "consumed", record: consumed };
+        await touch.settle(id, async () => {
+          await touch.log(consumed, { event: "consume", at, surface });
+          touch.rendezvous(consumed);
+        });
+        return { outcome: "consumed", record: consumed, ...owedBy(touch, id) };
       });
     },
 
@@ -1243,40 +1529,15 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         await repairAll(touch);
         await seam.afterFold?.();
         const nowMs = now().getTime();
-        const at = now().toISOString();
-        const superseded: string[] = [];
-        for (const id of [...touch.order]) {
-          const record = touch.records.get(id);
-          if (record === undefined || !runs.has(boundRunOf(record))) continue;
-          // Pending, or granted and unspent: what a cancelled run was waiting on.
-          if (record.supersededBy !== undefined || record.consumedAt !== undefined) continue;
-          if (record.decision !== undefined && record.decision !== "grant") continue;
-          if (expiredAt(record, nowMs)) continue;
-          const claim: SupersedeClaim = {
-            supersededBy: by,
-            reason: "run-cancelled",
-            parkedAt: at,
-          };
-          const published = publishClaim(touch.ledger, `supersede/${id}`, claim);
-          if (!published.ok) {
-            if (published.code !== "exists") throw refusal("claim", `supersede ${id}`, published);
-            const winner = winnerClaim(touch, `supersede/${id}`, parseSupersedeClaim);
-            await repairSupersede(touch, id, winner);
-            continue;
-          }
-          await seam.afterClaim?.();
-          const withdrawn = applySupersedeClaim(record, claim);
-          await touch.log(withdrawn, {
-            event: "supersede",
-            at,
-            surface: request.via ?? "system",
-            reason: "run-cancelled",
-          });
-          touch.rendezvous(withdrawn);
-          touch.records.set(id, withdrawn);
-          superseded.push(id);
-        }
-        return { superseded };
+        const parkedAt = now().toISOString();
+        const via = request.via ?? "system";
+        const claim: SupersedeClaim = { supersededBy: by, reason: "run-cancelled", parkedAt, via };
+        const open = (record: PendingApproval) => isWaitedOn(record, cutoffMs(), nowMs);
+        // Those that have ended already are named too: one asked again stands for the next.
+        const theirs = lockedOrder(touch).filter((id) =>
+          runs.has(boundRunOf(touch.records.get(id) as PendingApproval)),
+        );
+        return endEach(touch, theirs, open, () => claim);
       });
     },
   };
@@ -1292,6 +1553,40 @@ function boundRunOf(record: PendingApproval): string {
   return record.runId;
 }
 
+/** Pending, or granted and unspent, and not ended by its deadline or its age. */
+function isWaitedOn(record: PendingApproval, cutoffMs: number, nowMs: number): boolean {
+  return isOpen(record, nowMs) && !approvalIsExpired(record, cutoffMs);
+}
+
+/**
+ * What these runs still wait on: the ids `supersedeRun` would withdraw. A read: it takes no lock
+ * and writes nothing; a root with no approvals file has none.
+ *
+ * First consumer: the control service's cancel of a run that was cancelled before.
+ */
+export function openApprovalsOf(
+  rootDir: string,
+  runIds: readonly string[],
+  nowMs: number,
+  ttlDays: number,
+): readonly string[] {
+  const runs = new Set(runIds);
+  const cutoffMs = nowMs - ttlDays * MS_PER_DAY;
+  // Read whole: what was asked in the place of a request of theirs can be bound to another run.
+  const records = new Map(foldedRecords(rootDir).map((record) => [record.id, record] as const));
+  const ids = new Set<string>();
+  for (const [id, record] of records) if (runs.has(boundRunOf(record))) ids.add(id);
+  // A set takes what is added while it is walked, each once.
+  for (const id of ids) {
+    const record = records.get(id);
+    if (record?.supersededBy !== undefined && !wasWithdrawn(record)) ids.add(record.supersededBy);
+  }
+  return [...ids].filter((id) => {
+    const record = records.get(id);
+    return record !== undefined && isWaitedOn(record, cutoffMs, nowMs);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // The TTL sweep
 // ---------------------------------------------------------------------------
@@ -1300,6 +1595,60 @@ function boundRunOf(record: PendingApproval): string {
 function expiresBeforeEviction(record: PendingApproval): boolean {
   if (record.supersededBy !== undefined || record.consumedAt !== undefined) return false;
   return record.decision === undefined || record.decision === "grant";
+}
+
+/**
+ * The line of a request that a rewrite of the file ends or drops. When it can't be made from the
+ * record, the request is named on stderr instead, and is ended or dropped all the same: a damaged
+ * record is not kept for its damage.
+ */
+async function lastLine(
+  touch: Touch,
+  record: PendingApproval,
+  event: "expire" | "evict",
+  at: string,
+  reason: string,
+): Promise<void> {
+  try {
+    await touch.log(record, { event, at, surface: record.surface, reason });
+  } catch (err) {
+    if (err instanceof LineError) throw err;
+    touch.unmade.set(record.id, messageOf(err));
+  }
+}
+
+/**
+ * The lines of a rewritten file. A request whose lines can't be made is written as the file alone
+ * says it, so that what its claims settled is still seen to lack its lines. One the file holds no
+ * line of is left out: the claim of the request it replaces says that it is there, and the next
+ * writer parks it. Only when it is ended here is it written, since the file alone says that.
+ */
+function rewritten(touch: Touch, records: readonly PendingApproval[]): string[] {
+  const filed = touch.unmade.size === 0 ? undefined : touch.filed();
+  return records.flatMap((record) => {
+    const { id, expiredAt } = record;
+    if (!touch.unmade.has(id)) return [lineOf(record)];
+    const lined = filed?.get(id);
+    if (expiredAt === undefined) return lined === undefined ? [] : [lineOf(lined)];
+    return [lineOf({ ...(lined ?? record), expiredAt })];
+  });
+}
+
+/** A record as a line. What of it can't be written as JSON is left out. */
+function lineOf(record: PendingApproval): string {
+  try {
+    return JSON.stringify(record);
+  } catch {
+    const kept = Object.entries(record).filter(([, value]) => {
+      try {
+        JSON.stringify(value);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    return JSON.stringify(Object.fromEntries(kept));
+  }
 }
 
 /**
@@ -1327,28 +1676,32 @@ export async function sweepApprovals(
   }
   const seam = seams;
   return locked(rootDir, async (touch) => {
-    await repairAll(touch);
+    await repairFirst(touch);
     await seam.afterFold?.();
     const live: PendingApproval[] = [];
     const evicted: PendingApproval[] = [];
-    for (const id of touch.order) {
+    const gone = new Set<string | undefined>();
+    // In this order a request comes after the one it replaces.
+    for (const id of lockedOrder(touch)) {
       const record = touch.records.get(id);
       if (record === undefined) continue;
-      (approvalIsExpired(record, cutoffMs) ? evicted : live).push(record);
+      // With no line of its own, a request is there only as long as the one it replaces.
+      const unlined = touch.unmade.has(id) && !touch.facts.has(parkedFact(id));
+      if (approvalIsExpired(record, cutoffMs) || (unlined && gone.has(record.supersedes?.id))) {
+        evicted.push(record);
+        gone.add(id);
+      } else live.push(record);
     }
-    // Repairs can park a fresh request that the file did not hold yet.
-    const inFile = new Set(touch.order);
-    for (const [id, record] of touch.records) if (!inFile.has(id)) live.push(record);
     const at = now().toISOString();
     for (const record of evicted) {
       if (expiresBeforeEviction(record)) {
-        await touch.log(record, { event: "expire", at, surface: record.surface, reason: "ttl" });
+        await lastLine(touch, record, "expire", at, "ttl");
       }
-      await touch.log(record, { event: "evict", at, surface: record.surface, reason: "ttl" });
+      await lastLine(touch, record, "evict", at, "ttl");
     }
     try {
       await seam.beforeRewrite?.();
-      const body = live.map((a) => JSON.stringify(a)).join("\n");
+      const body = rewritten(touch, live).join("\n");
       const abs = approvalsFilePath(rootDir);
       const written = writeFileSafe(
         dirname(abs),
@@ -1398,7 +1751,7 @@ export async function expireOpenApprovals(
   if (foldApprovalRecords(first.objects).records.length === 0) return { expired: [] };
   const seam = seams;
   return locked(rootDir, async (touch) => {
-    await repairAll(touch);
+    await repairFirst(touch);
     await seam.afterFold?.();
     const nowMs = options.now().getTime();
     const at = options.now().toISOString();
@@ -1414,12 +1767,7 @@ export async function expireOpenApprovals(
         kept.push(record);
         continue;
       }
-      await touch.log(record, {
-        event: "expire",
-        at,
-        surface: record.surface,
-        reason: options.reason,
-      });
+      await lastLine(touch, record, "expire", at, options.reason);
       const ended: PendingApproval = { ...record, expiredAt: at };
       touch.records.set(id, ended);
       kept.push(ended);
@@ -1431,7 +1779,7 @@ export async function expireOpenApprovals(
     const written = writeFileSafe(
       dirname(abs),
       basename(abs),
-      `${kept.map((a) => JSON.stringify(a)).join("\n")}\n`,
+      `${rewritten(touch, kept).join("\n")}\n`,
       { overwrite: true, mode: 0o600 },
     );
     if (!written.ok) throw refusal("write", "the approvals log", written);
@@ -1443,9 +1791,12 @@ export async function expireOpenApprovals(
 // A person's erasure
 // ---------------------------------------------------------------------------
 
-/** Whether a request is still open: pending, or granted and unspent, and not ended. */
+/**
+ * Whether a request is still open: pending, or granted and unspent, and not ended. A line whose id
+ * is no approval's id is no request: nothing decides or spends it.
+ */
 function isOpen(record: PendingApproval, nowMs: number): boolean {
-  if (!expiresBeforeEviction(record)) return false;
+  if (!APPROVAL_ID_RE.test(record.id) || !expiresBeforeEviction(record)) return false;
   return effectiveDecisionState(record, null, nowMs).state !== "expired";
 }
 
@@ -1460,6 +1811,18 @@ export function openApprovalsIn(
   sessionIds: readonly string[],
   nowMs: number,
 ): readonly string[] {
+  const sessions = new Set(sessionIds);
+  return foldedRecords(rootDir, (record) => sessions.has(record.sessionId))
+    .filter((record) => isOpen(record, nowMs))
+    .map((record) => record.id)
+    .sort();
+}
+
+/** The records of a root as every reader folds them, or those `select` names. A read. */
+function foldedRecords(
+  rootDir: string,
+  select?: (record: PendingApproval) => boolean,
+): PendingApproval[] {
   const read = readApprovalsFile(rootDir);
   if (read.state === "absent") return [];
   if (read.state === "unreadable") {
@@ -1467,11 +1830,8 @@ export function openApprovalsIn(
       `session-store: refusing to read the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
     );
   }
-  const sessions = new Set(sessionIds);
-  return foldWithClaims(rootDir, read.objects, { select: (a) => sessions.has(a.sessionId) })
-    .records.filter((record) => sessions.has(record.sessionId) && isOpen(record, nowMs))
-    .map((record) => record.id)
-    .sort();
+  if (select === undefined) return foldWithClaims(rootDir, read.objects).records;
+  return foldWithClaims(rootDir, read.objects, { select }).records.filter(select);
 }
 
 /**
@@ -1487,8 +1847,10 @@ function lockedOrder(touch: Touch): string[] {
  * each one still pending, or granted and unspent, is superseded `people-erased` (the
  * person is being erased) or `people-grant-revoked` (the grant their conversation used
  * was revoked) with a content-free decision-log line, and nothing is asked in its place.
- * Idempotent: a request already ended, or gone, is left as it is. Answers the ids it
- * withdrew.
+ * What was asked in the place of one of them meanwhile is withdrawn with it. Idempotent: a
+ * request already ended, or gone, is left as it is. One that can't be ended
+ * keeps no other one open: it throws {@link RequestsNotEndedError} at the end. Answers the
+ * ids it withdrew.
  *
  * Consumers: the person erasure and a grant's revocation, through their supersede ports.
  */
@@ -1497,41 +1859,21 @@ export async function supersedeErasedApprovals(
   ids: readonly string[],
   now: () => Date,
   reason: "people-erased" | "people-grant-revoked" = "people-erased",
-): Promise<{ readonly superseded: readonly string[] }> {
+): Promise<EndsAnswer> {
   if (readApprovalsFile(rootDir).state === "absent") return { superseded: [] };
   const wanted = new Set(ids);
   return locked(rootDir, async (touch) => {
     await repairAll(touch);
     const nowMs = now().getTime();
-    const at = now().toISOString();
-    const superseded: string[] = [];
-    for (const id of lockedOrder(touch)) {
-      const record = touch.records.get(id);
-      if (record === undefined || !wanted.has(id) || !isOpen(record, nowMs)) continue;
-      const claim: SupersedeClaim = {
-        supersededBy: generateApprovalId(),
-        reason,
-        parkedAt: at,
-      };
-      const published = publishClaim(touch.ledger, `supersede/${id}`, claim);
-      if (!published.ok) {
-        if (published.code !== "exists") throw refusal("claim", `supersede ${id}`, published);
-        const winner = winnerClaim(touch, `supersede/${id}`, parseSupersedeClaim);
-        await repairSupersede(touch, id, winner);
-        continue;
-      }
-      const withdrawn = applySupersedeClaim(record, claim);
-      await touch.log(withdrawn, {
-        event: "supersede",
-        at,
-        surface: "system",
-        reason,
-      });
-      touch.rendezvous(withdrawn);
-      touch.records.set(id, withdrawn);
-      superseded.push(id);
-    }
-    return { superseded };
+    const parkedAt = now().toISOString();
+    const claimOf = (): SupersedeClaim => ({
+      supersededBy: generateApprovalId(),
+      reason,
+      parkedAt,
+      via: "system",
+    });
+    const named = lockedOrder(touch).filter((id) => wanted.has(id));
+    return endEach(touch, named, (record) => isOpen(record, nowMs), claimOf);
   });
 }
 
@@ -1575,13 +1917,13 @@ export async function evictSessionApprovals(
     );
   }
   return locked(rootDir, async (touch) => {
-    await repairAll(touch);
+    await repairFirst(touch);
     const at = now().toISOString();
     const evicted: string[] = [];
     for (const id of lockedOrder(touch)) {
       const record = touch.records.get(id);
       if (record === undefined || !sessions.has(record.sessionId)) continue;
-      await touch.log(record, { event: "evict", at, surface: record.surface, reason: "erased" });
+      await lastLine(touch, record, "evict", at, "erased");
       evicted.push(id);
     }
     // Every line of these conversations goes; every other line is kept as it was written.

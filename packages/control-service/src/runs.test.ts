@@ -8,6 +8,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -36,6 +37,7 @@ import {
   publishClaim,
   readClaim,
   runsLedger,
+  segmentRel,
 } from "@crewhaus/control-records";
 import type { ControlClient } from "@crewhaus/gateway-protocol/control-client";
 import type { ApiRunInput, StartResult } from "@crewhaus/harness-supervisor";
@@ -1426,7 +1428,7 @@ describe("whoever asked for a run is asked about again where it starts", () => {
 });
 
 describe("cancelling a parked job run with no daemon", () => {
-  test("with its sessions folder outside the harness, the run is cancelled and the folder is unchanged", async () => {
+  test("with its sessions folder outside the harness, the run is cancelled, the folder is unchanged and the answer says it was not looked at", async () => {
     const r = rig();
     const { runId, approval } = await parkedRun(r);
     const moved = linkSessionsOut(r);
@@ -1441,16 +1443,215 @@ describe("cancelling a parked job run with no daemon", () => {
     });
     const done = await submit(r, "runs.cancel", runId, plan);
     expect(done.receipt?.state).toBe("succeeded");
-    expect(done.receipt?.effects).toContainEqual({
-      kind: "decisions",
-      status: "done",
-      observed: "0 withdrawn",
-    });
+    expect(done.receipt?.effects?.filter((e) => e.kind === "decisions")).toEqual([
+      { kind: "decisions", status: "unknown", observed: "the requests could not be looked at" },
+    ]);
+    expect((done.value as { problem?: string }).problem).toContain("could not be looked at");
     expect(statesOf(r.harness, runId).at(-1)).toBe("cancelled");
     expect([...treeBytes(moved)]).toEqual(before);
     const still = foldReadOnly(moved).records.find((record) => record.id === approval.id);
     expect(still?.supersededBy).toBeUndefined();
     expect(still?.decision).toBeUndefined();
+  });
+
+  const OTHER_RUN = mintRunId();
+  const cancelled = async (r: ReturnType<typeof rig>, runId: string) => {
+    const of = { harnessDir: r.harness, harness: HRN, target: "workflow", runId, home: {} };
+    return submit(r, "runs.cancel", runId, await runAdapterFor("workflow").cancelRun(of));
+  };
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "while its own rows take no line it stays parked with what it waits on, and is cancelled later",
+    async () => {
+      const r = rig();
+      const { runId, approval } = await parkedRun(r);
+      const rows = join(r.harness, segmentRel(runsLedger(r.harness).records, 1));
+      chmodSync(rows, 0o400);
+      const refused = await cancelled(r, runId).finally(() => chmodSync(rows, 0o600));
+      expect(refused.receipt).toMatchObject({ state: "failed", outcome: { code: "unavailable" } });
+      expect(statesOf(r.harness, runId).at(-1)).toBe("waiting-for-approval");
+      expect(approvalOf(r, approval.id)?.supersededBy).toBeUndefined();
+      expect((await cancelled(r, runId)).receipt?.state).toBe("succeeded");
+      expect(approvalOf(r, approval.id)?.supersededBy).toBe(runId);
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "what it waits on is withdrawn with it, also while the approvals take no line",
+    async () => {
+      const r = rig();
+      const { runId, approval } = await parkedRun(r);
+      const file = join(sessionRoot(r), "approvals.jsonl");
+      chmodSync(file, 0o400);
+      const done = await cancelled(r, runId).finally(() => chmodSync(file, 0o600));
+      expect(done.receipt?.state).toBe("succeeded");
+      expect(statesOf(r.harness, runId).at(-1)).toBe("cancelled");
+      expect(approvalOf(r, approval.id)?.supersededBy).toBe(runId);
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
+    ["locked", "approvals.d", 0o500],
+    ["opened", ".", 0],
+  ] as const)(
+    "while the approvals can't be %s it stays parked, and is cancelled later",
+    async (_, place, mode) => {
+      const r = rig();
+      const { runId, approval } = await parkedRun(r);
+      const folder = join(sessionRoot(r), place);
+      chmodSync(folder, mode);
+      const refused = await cancelled(r, runId).finally(() => chmodSync(folder, 0o700));
+      expect(refused.receipt).toMatchObject({ state: "failed", outcome: { code: "unavailable" } });
+      expect((refused.value as { problem?: string }).problem).toContain("can't be withdrawn");
+      expect(statesOf(r.harness, runId).at(-1)).toBe("waiting-for-approval");
+      expect((await cancelled(r, runId)).receipt?.state).toBe("succeeded");
+      expect(approvalOf(r, approval.id)?.supersededBy).toBe(runId);
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "while no claim can be made the run is cancelled, and a second cancel withdraws what is left",
+    async () => {
+      const r = rig();
+      const before = mintRunId();
+      const { runId, approval } = await parkedRun(
+        r,
+        { continues: before },
+        { continues: OTHER_RUN },
+      );
+      const also = { createdAt: new Date().toISOString() };
+      const others = [
+        await park(r.harness, "Bash", { command: "pwd" }, { ...also, runId }),
+        await park(r.harness, "Bash", { command: "id" }, { ...also, runId: OTHER_RUN }),
+        await park(r.harness, "Bash", { command: "df" }, { ...also, runId: before }),
+      ];
+      const claims = join(sessionRoot(r), "approvals.d", "claims");
+      mkdirSync(claims, { recursive: true });
+      chmodSync(claims, 0o500);
+      const all = [approval.id, ...others.map(({ id }) => id)];
+      const first = await cancelled(r, runId).finally(() => chmodSync(claims, 0o700));
+      expect(first.receipt?.effects).toContainEqual({
+        kind: "decisions",
+        status: "failed",
+        observed: "4 still open",
+      });
+      expect((first.value as { problem?: string }).problem).toContain("cancel the run again");
+      expect(statesOf(r.harness, runId).at(-1)).toBe("cancelled");
+      for (const id of all) expect(approvalOf(r, id)?.supersededBy).toBeUndefined();
+
+      const rows = runRows(r.harness, runId).length;
+      const second = await cancelled(r, runId);
+      expect(second.receipt).toMatchObject({
+        state: "succeeded",
+        effects: expect.arrayContaining([
+          { kind: "decisions", status: "done", observed: "4 withdrawn" },
+        ]),
+      });
+      for (const id of all) expect(approvalOf(r, id)?.supersededBy).toBe(runId);
+      expect(runRows(r.harness, runId)).toHaveLength(rows);
+      // With nothing left it is answered as any run that has ended.
+      expect((await cancelled(r, runId)).refusal).toBe("conflict run_ended");
+    },
+  );
+
+  test("a second cancel closes a parked run that a cancelled run left behind", async () => {
+    const r = rig();
+    const { runId, child, approval } = await parkedRun(r);
+    plant(r.harness, { id: runId, state: "cancelled" });
+    const store = createPendingApprovalStore({ rootDir: sessionRoot(r) });
+    const done = await store.supersedeRun?.([runId, child], { reason: "run-cancelled" });
+    expect(done?.superseded).toEqual([approval.id]);
+    expect((await cancelled(r, runId)).receipt?.state).toBe("succeeded");
+    expect(statesOf(r.harness, child).at(-1)).toBe("cancelled");
+    expect((await cancelled(r, runId)).refusal).toBe("conflict run_ended");
+  });
+
+  test("a cancel that was cut off is reconciled as done only when nothing of the run is left open", async () => {
+    const r = rig();
+    const { runId, approval } = await parkedRun(r);
+    const [first, second] = [mintId("cmd"), mintId("cmd")];
+    const seen = (id: string, run = runId) =>
+      reconcileRunCancel({ id, target: runRefOf(HRN, run) } as CommandReceipt, {
+        harnessDir: r.harness,
+        probe: fakeProbe(),
+        now: () => NOW,
+      });
+    expect(seen(first)).toBe("not-done");
+    // The first one's row is there, and a request is still open.
+    plant(r.harness, { id: runId, state: "cancelled", cmd: first });
+    expect(seen(first)).toBe("unknown");
+    expect(seen(second)).toBe("not-done");
+    expect((await cancelled(r, runId)).receipt?.state).toBe("succeeded");
+    expect(approvalOf(r, approval.id)?.supersededBy).toBe(runId);
+    for (const id of [first, second]) expect(seen(id)).toBe("done");
+    // What can't be looked at is not said to be done.
+    writeFileSync(join(r.harness, ".env"), `CREWHAUS_SESSION_DIR=${tempDir("elsewhere-")}\n`);
+    for (const id of [first, second]) expect(seen(id)).toBe("unknown");
+    // A run of a tenant keeps its requests there: its row says it all.
+    const theirs = mintRunId();
+    plant(r.harness, { id: theirs, state: "queued", tenant: "acme" });
+    plant(r.harness, { id: theirs, state: "cancelled", tenant: "acme" });
+    expect(seen(second, theirs)).toBe("done");
+  });
+
+  test("a harness whose own files keep its sessions elsewhere is told that nothing was looked at", async () => {
+    const r = rig();
+    const { runId } = await parkedRun(r);
+    writeFileSync(join(r.harness, ".env"), `CREWHAUS_SESSION_DIR=${tempDir("elsewhere-")}\n`);
+    const done = await cancelled(r, runId);
+    expect(done.receipt?.effects).toContainEqual({
+      kind: "decisions",
+      status: "unknown",
+      observed: "the requests could not be looked at",
+    });
+    expect(statesOf(r.harness, runId).at(-1)).toBe("cancelled");
+    // Nobody looked, so nobody says that nothing is left.
+    expect((await cancelled(r, runId)).receipt).toMatchObject({
+      state: "succeeded",
+      effects: expect.arrayContaining([expect.objectContaining({ status: "unknown" })]),
+    });
+  });
+
+  test("a run that was stopped, and left a request, is no cancel's to call undone, and is cancelled again", async () => {
+    const r = rig();
+    const { runId, approval } = await parkedRun(r);
+    // Its own process writes the row, which names no command.
+    plant(r.harness, { id: runId, state: "cancelled" });
+    const seen = (id: string) =>
+      reconcileRunCancel({ id, target: runRefOf(HRN, runId) } as CommandReceipt, {
+        harnessDir: r.harness,
+        probe: fakeProbe(),
+        now: () => NOW,
+      });
+    expect(seen(mintId("cmd"))).toBe("unknown");
+    expect((await cancelled(r, runId)).receipt?.state).toBe("succeeded");
+    expect(approvalOf(r, approval.id)?.supersededBy).toBe(runId);
+    expect(seen(mintId("cmd"))).toBe("done");
+  });
+
+  test("a request of it that can't be withdrawn is named, and the run and the others end", async () => {
+    const r = rig();
+    const { runId, approval } = await parkedRun(r);
+    const also = { runId, createdAt: new Date().toISOString() };
+    const other = await park(r.harness, "Bash", { command: "pwd" }, also);
+    const claims = join(sessionRoot(r), "approvals.d", "claims", "supersede");
+    mkdirSync(join(claims, `${approval.id}.json`), { recursive: true });
+    const done = await cancelled(r, runId);
+    expect(done.receipt).toMatchObject({
+      state: "succeeded",
+      effects: expect.arrayContaining([
+        { kind: "decisions", status: "done", observed: "1 withdrawn" },
+        { kind: "decisions", status: "failed", observed: "1 still open" },
+      ]),
+    });
+    expect((done.value as { problem?: string }).problem).toContain(approval.id);
+    expect(statesOf(r.harness, runId).at(-1)).toBe("cancelled");
+    expect(approvalOf(r, approval.id)?.supersededBy).toBeUndefined();
+    expect(approvalOf(r, other.id)?.supersededBy).toBe(runId);
   });
 
   test("its request is withdrawn naming the run, its last row is cancelled, its input is gone, and nothing re-drives it", async () => {

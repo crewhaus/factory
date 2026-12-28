@@ -10,6 +10,7 @@ import { spawnBounded, readResponseBounded, decodeBody, fetchRaw, readFileBounde
 import { openForRead, joinRel, writeFileSafe, appendContained, walkContained, copyTreeSafe, checkRelocatedLinks } from "@crewhaus/tool-safety/fs";
 import { resolveCredentialEnv, checkEnvReveal, redactKnownSecrets, redactUrlCredentials } from "@crewhaus/tool-safety/env";
 import { readRegularFile, readRegularText, readRegularHead, readRegularTail, readLines, appendRegularFile, writeRegularFile, replaceFile } from "@crewhaus/tool-safety/regular-file";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 ```
 
 `./regular-file` is for a manager, not a tool: Home, the CLI and the packages they read a harness through use it for a harness's own records, spec and env files. It opens the path once, without waiting, and takes the kind, the size and the bytes from that descriptor, so a pipe, a socket or a device is refused at once and a file past the limit is never answered in part. A log of any size goes through `readLines(fd, name)`, which takes an open file, holds one line at a time and refuses a line past `LINE_MAX_BYTES` (64 MiB). Its writes go the same way: `appendRegularFile` and `writeRegularFile` write only into a regular file and leave anything else as it was, and `replaceFile` puts a whole new file in the path's place. A tool that reads or writes a path for a model uses `./fs` or `./streams`, which also contain the path.
@@ -148,6 +149,25 @@ Two hooks serve a caller whose child is only a client of the process doing the w
 **When the host goes away.** A child in its own group does not get the terminal's Ctrl-C. So while a command runs, its group is killed if the host exits (`process.exit`, or the event loop ending), and on SIGINT, SIGTERM or SIGHUP when nothing else in the process listens for that signal; the host then dies of the signal as it would have. A host with its own handler keeps its policy, a `process.once` handler included: the listener is prepended, so it counts the host's handler before the once-wrapper removes itself. A signal the host was started ignoring (`nohup` for SIGHUP, a shell's background job for SIGINT) is never listened for, because a listener would replace the ignore and removing it leaves the default: the host keeps ignoring it. Adopters must pass `ctx.signal`, so a turn aborted by the first Ctrl-C kills the group. `setHostExitCleanup(false)` turns the hooks off.
 
 `addHostExitHook(fn)` registers synchronous work for those same moments, run after the groups are killed. It is for a child that is only a client: killing a `docker` CLI leaves its container running, and the timeout that would have stopped it lived in the host, so `@crewhaus/sandbox` runs `docker kill` from a hook (and starts `docker rm -f` without waiting for it). The hook must be bounded (`Bun.spawnSync` with a `timeout`). It returns a function that unregisters the hook.
+
+### `runToEnd({ cmd, cwd?, env?, stdin?, timeoutMs, maxOutputBytes })`
+
+For a caller that has to stay synchronous, from `@crewhaus/tool-safety/run-to-end`. On macOS, Bun 1.3.14 can lose all output of a program started with `Bun.spawnSync`, or with `spawnSync` or `execFileSync` of `node:child_process`, while the machine is busy. The answer is then exit code 0 and an empty text. `runToEnd` sends the output to files without a name instead (mode 0600, unlinked before the program starts) and reads them back when the program has ended. On Windows it reads pipes.
+
+Use `spawnBounded` for whatever can be awaited. Use `runToEnd` where nothing can be awaited, and for a program that may ask the person at the terminal, such as `git push` for a passphrase: a child of `spawnBounded` has a session of its own and can't open `/dev/tty`.
+
+- The answer holds `exitCode` (null when signalled), `signal`, `timedOut`, `stdout` and `stderr` as text, `truncated`, and `spawnError` with `spawnErrorCode` when the program never started. It throws only a `RangeError` for a bad limit.
+- The command is started once, never again.
+- At `timeoutMs` the program is killed with SIGKILL. `Infinity` means no limit.
+- `maxOutputBytes` bounds what is read into memory of each stream, not what the program writes to the disk.
+- It returns when the program itself has ended. A background process it left is neither waited for nor killed.
+- On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what it had printed there before, and can lose more when it goes on printing through both. `truncated` does not say so.
+- On Linux, a Bun program that prints 2 MiB or more with one `writeFileSync(1, text)` comes back with zero bytes in front of the text, as many as the text is long. Bun 1.3.14 makes room for the text first, and the text then lands behind it.
+- `spawnErrorCode` is `ENOENT` for a program that is not installed, for a script whose interpreter is gone, and for a `cwd` that does not exist.
+- When no file for the output can be made, the program is not started. `spawnError` says why, and `spawnErrorCode` stays absent, so a missing temp folder never reads as a missing program.
+- Left out, `env` is `process.env` as it is at the call.
+
+`scripts/sync-output.test.ts` fails when shipped source reads the output of a synchronous start any other way.
 
 ### `readResponseBounded(res, { maxBytes, signal?, idleTimeoutMs? })`, `decodeBody` and `fetchRaw`
 

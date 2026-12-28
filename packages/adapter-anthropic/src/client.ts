@@ -7,9 +7,9 @@
  * billing instead of the API workspace.
  */
 
-import { execFileSync } from "node:child_process";
 import Anthropic from "@anthropic-ai/sdk";
 import { ProviderAuthError } from "@crewhaus/errors";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import type { ResolvedAuth } from "./auth.js";
 
 /**
@@ -37,18 +37,19 @@ const FALLBACK_CLAUDE_CLI_VERSION = "2.1.92";
 let warnedAboutCliFallback = false;
 
 /**
- * Indirection over `child_process.execFileSync` so the detection logic can
- * be unit-tested without spawning a real process. Only the success/throw
+ * Indirection over `runToEnd` so the detection logic can be unit-tested
+ * without spawning a real process. Only the success/throw
  * behaviour and the returned string matter to the caller.
  */
 export type ClaudeVersionProbe = (file: string, args: readonly string[]) => string;
 
-const defaultVersionProbe: ClaudeVersionProbe = (file, args) =>
-  execFileSync(file, [...args], {
-    encoding: "utf-8",
-    timeout: 1000,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
+const defaultVersionProbe: ClaudeVersionProbe = (file, args) => {
+  const ran = runToEnd({ cmd: [file, ...args], timeoutMs: 1000, maxOutputBytes: 64 * 1024 });
+  if (ran.exitCode !== 0 || ran.truncated) {
+    throw new Error(ran.spawnError ?? `${file} gave no answer`);
+  }
+  return ran.stdout;
+};
 
 /**
  * Probe the locally installed `claude` CLI for its version string so the

@@ -4,6 +4,7 @@ import {
   type HostProbeAnswer,
   PMSET_ARGV,
   SUSPEND_ARGV,
+  defaultHostProbeExec,
   readHostFacts,
 } from "./host-facts";
 
@@ -65,4 +66,24 @@ describe("this computer's facts", () => {
     });
     expect(readHostFacts({ platform: "win32", exec: silent.exec })).toEqual({ platform: "win32" });
   });
+});
+
+describe("a probe through a real program", () => {
+  const answer = (source: string, timeoutMs = 60_000): HostProbeAnswer =>
+    defaultHostProbeExec([process.execPath, "-e", source], timeoutMs);
+
+  test("its exit code comes with what it printed, also when that is not 0", () => {
+    // `systemctl is-enabled` prints its states and exits 1.
+    expect(answer('console.log("masked"); process.exit(1);')).toEqual({
+      code: 1,
+      stdout: "masked\n",
+    });
+  }, 20_000); // slow by construction: a Bun is started
+
+  test("one that never started, ran out of time or printed too much has no answer", () => {
+    expect(defaultHostProbeExec([], 2_000)).toBeUndefined();
+    expect(defaultHostProbeExec(["crewhaus-no-such-program"], 2_000)).toBeUndefined();
+    expect(answer("setTimeout(() => {}, 60_000)", 200)).toBeUndefined();
+    expect(answer('console.log("x".repeat(2 ** 20 + 1))')).toBeUndefined();
+  }, 20_000); // slow by construction: a Bun is started, twice
 });

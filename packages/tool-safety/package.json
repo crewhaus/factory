@@ -11,7 +11,8 @@
     "./streams": "./src/streams/index.ts",
     "./fs": "./src/fs/index.ts",
     "./env": "./src/env/index.ts",
-    "./regular-file": "./src/streams/regular-file.ts"
+    "./regular-file": "./src/streams/regular-file.ts",
+    "./run-to-end": "./src/streams/run-to-end.ts"
   },
   "scripts": {
     "test": "bun test src"

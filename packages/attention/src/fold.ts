@@ -10,6 +10,7 @@
  *
  * Reads never mutate: nothing here writes, creates or compacts a file.
  */
+import { constants, accessSync } from "node:fs";
 import {
   ATTENTION_BANDS,
   type AttentionFreshness,
@@ -24,6 +25,7 @@ import {
   readHarnessIdentity,
   resume,
   runsLedger,
+  sourcesBehind,
 } from "@crewhaus/control-records";
 import { advisorItems } from "./adapters/advisor";
 import { approvalBodies, approvalItems, readApprovalsSection } from "./adapters/approvals";
@@ -177,16 +179,23 @@ export function harnessAttention(
     ...(options.advisor === undefined ? { advisorUnchecked: true as const } : {}),
     decisions,
     freshness: ctx.freshness,
+    ...((ctx.runsBehind ?? ctx.freshness.stale === true) ? { runsBehind: true as const } : {}),
     overlays: model.overlays,
     ...(ctx.viewer !== undefined ? { viewer: ctx.viewer } : {}),
   };
 }
 
-/** Whether a resume stopped at its caps on some source. */
-function hitCaps(items: readonly ResumeItem[], maxLines: number): boolean {
-  const per = new Map<string, number>();
-  for (const item of items) per.set(item.source, (per.get(item.source) ?? 0) + 1);
-  return [...per.values()].some((n) => n >= maxLines);
+/**
+ * Whether a harness's folder can be listed and entered. One that cannot looks like a harness
+ * with no records, so a read of it says `stale`: nothing it does not show is over.
+ */
+export function folderReadable(harnessDir: string): boolean {
+  try {
+    accessSync(harnessDir, constants.R_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The model of one harness folded from the start, in memory, under the read caps. */
@@ -194,12 +203,19 @@ export function foldModel(
   harnessDir: string,
   facts: HarnessFacts,
   reader: AttentionReader = DEFAULT_READER,
-): { readonly model: AttentionModel; readonly stale: boolean } {
-  const answer = resume(modelSources(harnessDir), undefined, READ_CAPS);
+): { readonly model: AttentionModel; readonly stale: boolean; readonly runsBehind: boolean } {
+  const sources = modelSources(harnessDir);
+  const answer = resume(sources, undefined, READ_CAPS);
   let model = emptyModel();
   for (const item of answer.items) model = foldModelLine(model, item);
   model = refreshModel(model, harnessDir, facts, reader);
-  return { model, stale: hitCaps(answer.items, READ_CAPS.maxLines) };
+  const shut = !folderReadable(harnessDir);
+  return {
+    model,
+    // It stopped at a cap, or at a file or folder it could not open.
+    stale: answer.stopped || shut,
+    runsBehind: shut || sourcesBehind(sources, answer).includes("runs"),
+  };
 }
 
 export type FoldHarnessOptions = {
@@ -222,7 +238,7 @@ export function foldHarness(
   options: FoldHarnessOptions,
 ): HarnessAttention {
   const reader = options.reader ?? DEFAULT_READER;
-  const { model, stale } = foldModel(harnessDir, facts, reader);
+  const { model, stale, runsBehind } = foldModel(harnessDir, facts, reader);
   const freshness: AttentionFreshness = {
     asOf: new Date(now).toISOString(),
     mode: "direct-fold",
@@ -237,6 +253,7 @@ export function foldHarness(
       now,
       content: options.content ?? false,
       freshness,
+      runsBehind,
       ...(options.viewer !== undefined ? { viewer: options.viewer } : {}),
     },
     { facts, reader, ...(advisor !== undefined ? { advisor } : {}) },

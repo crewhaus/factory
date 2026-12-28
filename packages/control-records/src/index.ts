@@ -40,9 +40,11 @@ export {
   casAppendEachLocked,
   casAppendLocked,
   foldStates,
+  ledgerAppendRefusal,
   publishClaim,
   readClaim,
   withLedgerLock,
+  withdrawClaimLocked,
   expireClaim,
   expireClaimHeldBy,
   listClaims,
@@ -50,6 +52,9 @@ export {
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
+  type PeopleUse,
+  type StartedSubAgent,
+  type TouchedConversation,
   type RowlessId,
   type RunStart,
   type RunStarters,
@@ -57,11 +62,14 @@ export {
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
+  appendTouchedChildren,
   appendTouchedRow,
   holdsPeopleRecords,
+  readTouchedConversation,
   readTouchedSessions,
   runStartersIn,
   startedByNothing,
+  subAgentsStartedBy,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
@@ -115,6 +123,7 @@ export {
   positionsAtEnd,
   resume,
   snapshotAt,
+  sourcesBehind,
 } from "./cursor";
 export {
   CHANNEL_CONVERSATION_LABEL,

@@ -711,6 +711,25 @@ describe("a job that carries a command starts only while its submitter may still
     ]);
   });
 
+  for (const lost of ["h.run.submit", "h.decision.resolve"]) {
+    test(`a pending job that needs two permissions never runs once ${lost} alone is lost, and its receipt names it`, async () => {
+      const s = setup(1);
+      const first = await submitJob(s);
+      const second = await submitNeeding(s, ["h.decision.resolve", "h.run.submit"]);
+      s.authority.refuses.add(lost);
+      s.runner.finish(first.job.jobId);
+      await s.queue.idle();
+      await settled(s);
+      expect(s.runner.started).toEqual([first.job.jobId]);
+      expect(jobRowsOf(s, second.jobId).at(-1)?.["state"]).toBe("cancelled");
+      expect(statesOf(s, second.receiptId)).toEqual(["accepted", "rejected"]);
+      const outcome = stateOf(s, second.receiptId)?.outcome as
+        | { code?: string; needs?: string }
+        | undefined;
+      expect([outcome?.code, outcome?.needs]).toEqual(["forbidden", lost]);
+    });
+  }
+
   test("the same job runs while every permission its submit needed still holds", async () => {
     const s = setup(1);
     const first = await submitJob(s);

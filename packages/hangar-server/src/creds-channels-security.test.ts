@@ -1027,6 +1027,54 @@ describe("security", () => {
     }
   });
 
+  test("a record whose text is sealed says so in its place, and is counted", async () => {
+    const t = boot();
+    try {
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "sealed"), {
+        specName: "sealed-harness",
+        model: "claude-opus-5",
+      });
+      const payload = { toolName: "Fetch", verdict: "deny", judgeModel: "rule-based" };
+      const seal = { sealed: { alg: "A256GCM", kid: "k1", iv: "aXY=", ct: "Y3Q=" } };
+      const kind = "permission_justification_evaluated";
+      writeAuditChain(dir, [
+        { kind, payload: { ...payload, justification: "read the changelog", reason: "no intent" } },
+        { kind, payload: { ...payload, justification: seal, reason: seal } },
+        {
+          kind,
+          payload: { ...payload, justification: { sealed: null }, reason: { sealed: null } },
+        },
+      ]);
+      const added = await t.api("/api/harnesses", {
+        method: "POST",
+        body: JSON.stringify({ dir }),
+      });
+      const id = (added.body["entry"] as { id: string }).id;
+      const { body } = await t.api(`/api/h/${id}/security/justification`);
+      const rows = body["records"] as Array<Record<string, unknown>>;
+      expect(rows.map((row) => [row["justification"], row["reason"], row["sealed"]])).toEqual([
+        ["read the changelog", "no intent", undefined],
+        ["sealed", "sealed", true],
+        ["sealed", "sealed", true],
+      ]);
+      expect(body["sealedRecords"]).toBe(2);
+      expect(body["byTool"]).toEqual([{ toolName: "Fetch", allow: 0, deny: 3 }]);
+      const preflight = await t.api(`/api/h/${id}/security/justification/preflight`, {
+        method: "POST",
+        body: JSON.stringify({ tool: "Fetch" }),
+      });
+      expect(preflight.body["history"]).toMatchObject({
+        evaluations: 3,
+        denials: 3,
+        sealedRecords: 2,
+        recentReasons: ["no intent", "sealed", "sealed"],
+      });
+      expect(JSON.stringify([body, preflight.body])).not.toContain("[object Object]");
+    } finally {
+      await t.stop();
+    }
+  });
+
   test("the SLO panel converts seconds to the declared millisecond target", async () => {
     const t = boot();
     try {

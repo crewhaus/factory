@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { type PersonGrantCreateRequest, mintId } from "@crewhaus/control-contract";
 import { harnessKeys, openJson, packAad, readHarnessKey } from "@crewhaus/people/vault";
 import type { GrantRecord } from "@crewhaus/people/vault";
+import { RequestsNotEndedError } from "@crewhaus/session-store";
 import type { HarnessDataPathEntry, PeopleAdmin } from "./admin";
 import type { StoredClaim } from "./admin";
 import { type Pack, selectNotes } from "./grants";
@@ -447,7 +448,7 @@ describe("revocation", () => {
       now: f.clock.now,
       supersedeForGrant: async (h, pgr) => {
         withdrawn.push(`${h}/${pgr}`);
-        return 2;
+        return withdrawn.length === 1 ? 2 : 0;
       },
     });
     const made = ok(
@@ -474,6 +475,68 @@ describe("revocation", () => {
     expect(f.receiptsNow().map((r) => r.kind)).toEqual(
       expect.arrayContaining(["people.grants.create", "people.grants.revoke"]),
     );
+  });
+
+  test("a request that could not be withdrawn is named, and revoking again withdraws it", async () => {
+    const f = await fixture();
+    const psn = await profile(f.admin);
+    const hrn = await harnessId();
+    const { createPeopleAdmin } = await import("./admin");
+    const open = "appr_00000000000000c1";
+    const answers: (() => number)[] = [
+      () => {
+        throw new RequestsNotEndedError("its claim can't be made", [open], ["appr_x", "appr_y"]);
+      },
+      () => {
+        throw new Error("the approvals can't be locked");
+      },
+      () => {
+        throw new RequestsNotEndedError("a part could not be read", [], ["appr_x"]);
+      },
+      () => 1,
+      () => 0,
+    ];
+    const admin = createPeopleAdmin({
+      harnessDataPath: () => [],
+      vault: f.vault,
+      receipts: f.receipts,
+      actor: f.owner,
+      now: f.clock.now,
+      supersedeForGrant: async () => (answers.shift() as () => number)(),
+    });
+    const { grant } = ok(
+      await admin.createGrant(psn, {
+        harness: hrn,
+        slot: "asker",
+        purposes: ["communication"],
+        processing: { mode: "this-computer" },
+      }),
+    );
+    expect(ok(await admin.revokeGrant(grant))).toEqual({
+      grant,
+      withdrawn: 2,
+      problem: `${open}: its claim can't be made`,
+    });
+    const effects = f.receiptsNow().at(-1)?.effects;
+    expect(effects).toContainEqual(
+      expect.objectContaining({ kind: "decisions", status: "failed" }),
+    );
+    const [view] = ok(await admin.listGrants(psn));
+    expect(view).toMatchObject({ state: "revoked", rev: 2 });
+    expect(ok(await admin.revokeGrant(grant))).toMatchObject({
+      withdrawn: 0,
+      problem: "the approvals can't be locked",
+    });
+    // None is named when it is not known which: only why.
+    expect(ok(await admin.revokeGrant(grant))).toEqual({
+      grant,
+      withdrawn: 1,
+      problem: "a part could not be read",
+    });
+    expect(ok(await admin.revokeGrant(grant))).toEqual({ grant, withdrawn: 1 });
+    expect(await admin.revokeGrant(grant)).toMatchObject({ ok: false, reason: "revoked" });
+    expect(answers).toEqual([]);
+    expect(ok(await admin.listGrants(psn))[0]).toMatchObject({ state: "revoked", rev: 2 });
   });
 
   test("a grant past its date reads expired, and the read writes nothing", async () => {

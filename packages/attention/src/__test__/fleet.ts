@@ -140,6 +140,9 @@ export function run(
     readonly state: "succeeded" | "failed";
     readonly failureClass?: string;
     readonly session?: string;
+    readonly deployment?: string;
+    /** The execution that ran it (`run_` and 16 hex): only the row a run starts with names it. */
+    readonly execution?: string;
   },
 ): string {
   const id = mintRunId({ now: opts.at });
@@ -152,6 +155,8 @@ export function run(
     at: iso(opts.at - 1000),
     trigger,
     session,
+    ...(opts.deployment !== undefined ? { deployment: opts.deployment } : {}),
+    ...(opts.execution !== undefined ? { execution: opts.execution } : {}),
   });
   if (!started.ok) throw new Error(started.reason);
   const ended = append(ledger, {
@@ -204,7 +209,11 @@ function parseEnv(text: string): Record<string, string> {
   return out;
 }
 
-/** A facts port over a harness's own `.env`, with `processEnv` standing for the process. */
+/**
+ * A facts port over a harness's own `.env`, with `processEnv` standing for the process. Its
+ * `envNameSource` asks the process first, as the helper of that name does, so a lookup that
+ * should not ask it shows.
+ */
 export function testFacts(
   processEnv: Readonly<Record<string, string>> = {},
   snapshots: ReadonlyMap<string, AdvisorSnapshot> = new Map(),
@@ -217,6 +226,9 @@ export function testFacts(
     },
     envNameSource(dir: string, name: string) {
       if (processEnv[name] !== undefined) return "process" as const;
+      return facts.envNameFile(dir, name);
+    },
+    envNameFile(dir: string, name: string) {
       const file = join(dir, ".env");
       if (!existsSync(file)) return undefined;
       return Object.hasOwn(parseEnv(readFileSync(file, "utf8")), name)
