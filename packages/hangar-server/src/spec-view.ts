@@ -19,6 +19,7 @@
  * badges unreachable for every valid spec. Each badge therefore carries the
  * parent block it may nest under, and the scan looks in both places.
  */
+import { join } from "node:path";
 import { type SpecHeader, readSpecHeader } from "@crewhaus/harness-inventory";
 import { readBundleStamp, resolveBundle } from "@crewhaus/harness-supervisor";
 import { type SupportStatus, featureSupport } from "@crewhaus/ir/support";
@@ -162,11 +163,25 @@ export function badgeSupport(
   };
 }
 
-/** The crewhaus version stamped on the harness's compiled bundle, or undefined (no build). */
+/** A release as `crewhaus compile` stamps one: three short numbers and a short suffix. */
+const RELEASE_STAMP_RE = /^v?\d{1,6}\.\d{1,6}\.\d{1,6}(?:[-+][0-9A-Za-z.-]{1,40})?$/;
+
+/** What a stamp that names no release reads as: no version, in words of Home's own. */
+export const NO_RELEASE = "(version unknown)";
+
+/**
+ * The crewhaus version stamped on the harness's compiled bundle, or undefined (no build).
+ * Home's one reader of it. The stamp is a file of the harness, so it counts only when the
+ * bundle's entry and manifest are both inside the harness, through every link, and what it
+ * says is quoted only when it is a release; any other text reads {@link NO_RELEASE}.
+ */
 export function bundleCompiledWith(harnessDir: string, target: string): string | undefined {
   const location = resolveBundle(harnessDir, target);
   if (location === undefined) return undefined;
-  return readBundleStamp(location.bundleDir)?.compiledWith;
+  const files = [location.entryPath, join(location.bundleDir, "package.json")];
+  if (files.some((file) => resolveContained(harnessDir, file) === undefined)) return undefined;
+  const stamped = readBundleStamp(location.bundleDir)?.compiledWith;
+  return stamped === undefined || RELEASE_STAMP_RE.test(stamped) ? stamped : NO_RELEASE;
 }
 
 /**

@@ -2934,7 +2934,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       }
       const sampleId = tail[1] as string;
       if (!SAFE_SEGMENT_RE.test(sampleId)) throw new HttpError(400, "invalid sample id");
-      const view = evalSampleView(dir, runId, sampleId);
+      const view = evalSampleView(dir, runId, sampleId, {
+        mayEditCriteria: requestAllows("h.quality.edit", entry.id),
+      });
       if (view === undefined) throw new HttpError(404, "no such sample");
       return jsonMasked(view);
     }
