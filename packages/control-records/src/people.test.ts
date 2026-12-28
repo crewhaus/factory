@@ -24,8 +24,9 @@ import {
   subAgentsStartedBy,
   touchedUndetermined,
 } from "./people";
-import { removeTempDirs, snapshotTree, tempDir } from "./test-helpers";
+import { removeTempDirs, snapshotTree, tempDir, tempFileCount } from "./test-helpers";
 
+// A test that writes thousands of files removes them itself, inside its own time limit.
 afterAll(removeTempDirs);
 
 const GRANT = mintId("pgr");
@@ -496,37 +497,41 @@ test("the cap on logs read for sub-agents counts the logs that are there, each o
   const ids = Array.from({ length: 4098 }, (_, n) => `sess_${n.toString(16).padStart(16, "0")}`);
   const [first, [found = "", ...theirs]] = [ids.slice(0, 2049), ids.slice(2049)];
   const root = tempDir();
-  touched(
-    root,
-    first.map((each) => row(each)),
-  );
-  // The second folder is there and empty at first.
-  const [now, old] = [tempDir(), tempDir()];
-  const read = () => readTouchedSessions(root, { sessionRoot: [now, old] });
-  const log = (session: string, lines: readonly unknown[] = [], dir = now) =>
-    writeFileSync(
-      join(dir, `${session}.jsonl`),
-      lines.map((each) => `${JSON.stringify(each)}\n`).join(""),
+  try {
+    touched(
+      root,
+      first.map((each) => row(each)),
     );
-  for (const each of first) log(each);
-  // One started a sub-agent, whose run started another conversation, which only a row tells:
-  // it is found once the logs were asked, and its own log in a second round.
-  const run = mintId("run");
-  const ts = Date.parse("2026-11-20T01:00:00.000Z");
-  const child = `sess_${"f".repeat(16)}`;
-  log(ids[0] as string, [{ kind: "sub_agent_start", payload: { childSessionId: child } }]);
-  log(child, [{ kind: "run_stamp", ts, payload: { run } }]);
-  append(runsLedger(root), { id: mintId("run"), state: "running", session: found, parent: run });
-  log(found);
-  expect([read().sessions.length, read().truncated]).toEqual([2051, false]);
-  log(
-    found,
-    theirs.map((childSessionId) => ({ kind: "sub_agent_start", payload: { childSessionId } })),
-  );
-  // In the other folder, so that neither holds more logs than the cap.
-  for (const each of theirs) log(each, [], old);
-  expect(read().truncated).toBe(true);
-}, 20_000); // writes 4099 files
+    // The second folder is there and empty at first.
+    const [now, old] = [tempDir(), tempDir()];
+    const read = () => readTouchedSessions(root, { sessionRoot: [now, old] });
+    const log = (session: string, lines: readonly unknown[] = [], dir = now) =>
+      writeFileSync(
+        join(dir, `${session}.jsonl`),
+        lines.map((each) => `${JSON.stringify(each)}\n`).join(""),
+      );
+    for (const each of first) log(each);
+    // One started a sub-agent, whose run started another conversation, which only a row tells:
+    // it is found once the logs were asked, and its own log in a second round.
+    const run = mintId("run");
+    const ts = Date.parse("2026-11-20T01:00:00.000Z");
+    const child = `sess_${"f".repeat(16)}`;
+    log(ids[0] as string, [{ kind: "sub_agent_start", payload: { childSessionId: child } }]);
+    log(child, [{ kind: "run_stamp", ts, payload: { run } }]);
+    append(runsLedger(root), { id: mintId("run"), state: "running", session: found, parent: run });
+    log(found);
+    expect([read().sessions.length, read().truncated]).toEqual([2051, false]);
+    log(
+      found,
+      theirs.map((childSessionId) => ({ kind: "sub_agent_start", payload: { childSessionId } })),
+    );
+    // In the other folder, so that neither holds more logs than the cap.
+    for (const each of theirs) log(each, [], old);
+    expect(read().truncated).toBe(true);
+  } finally {
+    removeTempDirs();
+  }
+}, 20_000); // writes and removes 4099 files
 
 test("a use that no row tells of is not hidden by a later one that a row does tell of", () => {
   const root = tempDir();
@@ -675,15 +680,19 @@ describe("one touched rule", () => {
     const dir = join(root, ".crewhaus", "sessions");
     mkdirSync(dir, { recursive: true });
     const line = `${JSON.stringify({ kind: "user_message", payload: { text: "hi" } })}\n`;
-    for (let i = 0; i < 4097; i += 1) {
-      writeFileSync(join(dir, `sess_${i.toString(16).padStart(16, "0")}.jsonl`), line);
+    try {
+      for (let i = 0; i < 4097; i += 1) {
+        writeFileSync(join(dir, `sess_${i.toString(16).padStart(16, "0")}.jsonl`), line);
+      }
+      // A line no harness without people records writes: were the logs read, it would count.
+      projected(root, S1);
+      const read = readTouchedSessions(root);
+      expect(read).toEqual({ sessions: [], runs: [], rowless: [], unread: 0, truncated: false });
+      expect(touchedUndetermined(read)).toBe(false);
+    } finally {
+      removeTempDirs();
     }
-    // A line no harness without people records writes: were the logs read, it would count.
-    projected(root, S1);
-    const read = readTouchedSessions(root);
-    expect(read).toEqual({ sessions: [], runs: [], rowless: [], unread: 0, truncated: false });
-    expect(touchedUndetermined(read)).toBe(false);
-  }, 20_000); // writes 4097 files
+  }, 20_000); // writes and removes 4097 files
 
   test("with people records, the same harness's logs are read", () => {
     const root = tempDir();
@@ -872,11 +881,15 @@ describe("runStartersIn: who started each run and each child conversation", () =
       false,
     ]);
     const dir = tempDir();
-    for (let i = 0; i < 4097; i += 1) {
-      writeFileSync(join(dir, `sess_${i.toString(16).padStart(16, "0")}.jsonl`), "");
+    try {
+      for (let i = 0; i < 4097; i += 1) {
+        writeFileSync(join(dir, `sess_${i.toString(16).padStart(16, "0")}.jsonl`), "");
+      }
+      expect(runStartersIn(dir).truncated).toBe(true);
+    } finally {
+      removeTempDirs();
     }
-    expect(runStartersIn(dir).truncated).toBe(true);
-  }, 20_000); // writes 4097 files
+  }, 20_000); // writes and removes 4097 files
 });
 
 /** One conversation's log under a harness's own session root. */
@@ -1117,4 +1130,9 @@ describe("appendTouchedChildren", () => {
     expect(await appendTouchedChildren(held, [use], [child])).toBe(false);
     expect(existsSync(join(held, controlPaths(held).peopleTouchedFile))).toBe(false);
   });
+});
+
+// Last in the file: the hook at the top has bun's five seconds for all that is left here.
+test("the tests that write thousands of files leave none of them to the file's last hook", () => {
+  expect(tempFileCount()).toBeLessThan(1_000);
 });
