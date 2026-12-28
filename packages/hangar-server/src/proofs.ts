@@ -281,13 +281,31 @@ export function proofCliTwin(
 /**
  * Every bundle `runId` persisted, across `harnesses`. `runId` must already
  * satisfy {@link isProofRunId} — the route checks it and answers 400 first.
+ *
+ * `withheld` says which harness's bundles are kept from the reader. It is asked once per
+ * harness, when a bundle file for the id is there and before one is opened; the view then
+ * holds nothing of that harness, not a file it would have skipped. The view does not say
+ * so: the caller, who was asked, does.
  */
-export function proofView(harnesses: readonly ProofHarness[], runId: string): ProofView {
+export function proofView(
+  harnesses: readonly ProofHarness[],
+  runId: string,
+  withheld: (harness: ProofHarness) => boolean = () => false,
+): ProofView {
   if (!isProofRunId(runId)) throw new Error(`invalid run id "${runId}"`);
   const bundles: ProofBundleRow[] = [];
   const skipped: ProofSkip[] = [];
   const notRead: Array<{ harnessId: string; root: string }> = [];
   let truncated = false;
+  const asked = new Map<string, boolean>();
+  const kept = (harness: ProofHarness): boolean => {
+    let answer = asked.get(harness.id);
+    if (answer === undefined) {
+      answer = withheld(harness);
+      asked.set(harness.id, answer);
+    }
+    return answer;
+  };
 
   /** One proofs directory (`base` = harness-relative segments of it), one tenant or none. */
   const scan = (harness: ProofHarness, base: readonly string[], tenant?: string): void => {
@@ -311,6 +329,7 @@ export function proofView(harnesses: readonly ProofHarness[], runId: string): Pr
       for (const file of files) {
         const turn = TURN_FILE_RE.exec(file);
         if (turn === null) continue;
+        if (kept(harness)) return;
         const rel = [...base, spec, runId, file].join("/");
         const skip = (reason: string): void => {
           skipped.push({ harnessId: harness.id, path: rel, reason });
@@ -392,12 +411,13 @@ export function proofView(harnesses: readonly ProofHarness[], runId: string): Pr
     };
     const path = resolveInside(harness.dir, segments);
     if (path === undefined) {
-      skip("resolves outside the harness directory");
+      if (!kept(harness)) skip("resolves outside the harness directory");
       return;
     }
     let modifiedMs: number;
     try {
       const stat = lstatSync(path);
+      if (kept(harness)) return;
       if (!stat.isFile()) {
         skip("not a regular file");
         return;
@@ -471,11 +491,12 @@ export function proofView(harnesses: readonly ProofHarness[], runId: string): Pr
       (a.tenant ?? "").localeCompare(b.tenant ?? "") ||
       a.pass - b.pass,
   );
+  const named = notRead.filter(({ harnessId }) => asked.get(harnessId) !== true);
   return {
     runId,
     bundles,
     skipped,
     truncated,
-    ...(notRead.length > 0 ? { tenantRootsNotRead: notRead } : {}),
+    ...(named.length > 0 ? { tenantRootsNotRead: named } : {}),
   };
 }

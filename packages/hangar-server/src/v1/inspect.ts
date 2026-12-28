@@ -71,7 +71,7 @@ import {
   timelineAll,
 } from "@crewhaus/run-inspect";
 import { readHarnessEnvFiles } from "../env-file";
-import { runShownOf, sessionWithheld } from "../people-marks";
+import { runListedOf, sessionWithheld } from "../people-marks";
 import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
@@ -190,7 +190,7 @@ function sessionShownOf(
   entry: HangarHarnessEntry,
   dir: string,
 ): (run: string) => boolean {
-  return runShownOf(ctx.deps, ctx.access, entry.id, dir);
+  return runListedOf(ctx.deps, ctx.access, entry.id, dir);
 }
 
 const NO_ACCESS: InspectGap = { reason: "no-access" };

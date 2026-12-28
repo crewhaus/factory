@@ -17,9 +17,9 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { mintScopedToken } from "@crewhaus/access-control";
-import { OPERATIONS, mintRunId } from "@crewhaus/control-contract";
+import { OPERATIONS, mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, foldStates, runsLedger } from "@crewhaus/control-records";
-import { commandsLedgerOf } from "@crewhaus/control-service";
+import { commandsLedgerOf, recordRunSensitivity } from "@crewhaus/control-service";
 import { gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
 import { appendBaselineMove, appendBaselineMoveOutcome } from "@crewhaus/eval-report";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
@@ -246,6 +246,51 @@ describe("a run's proof evidence", () => {
     expect(res.body["present"]).toBe(true);
     const claims = res.body["claims"] as Array<Record<string, unknown>>;
     expect(claims.map((c) => [c["text"], c["rung"]])).toEqual([[CLAIM, "cited"]]);
+  });
+
+  test("a marked run's proof is refused to a reader it is not released to, whatever it would have said", async () => {
+    const session = "sess_0123456789abcde0";
+    for (const [name, rows, spec] of [
+      ["proof-marked", { session }, "provability:\n  level: cited"],
+      ["proof-marked-sessionless", {}, "provability:\n  level: cited"],
+      ["proof-marked-unmeasured", { session }, undefined],
+    ] as const) {
+      const g = await home.harness(name, spec !== undefined ? { specExtra: spec } : {});
+      const at = new Date(Date.now() - 60_000).toISOString();
+      const run = plantRun(g.dir, [{ state: "running", at, ...rows }]);
+      const path = `/api/v1/runs/${run}/proof?harness=${g.id}`;
+      expect([name, (await home.call("GET", path)).status]).toEqual([name, 200]);
+      const peopleProjection = [`home/person/${mintId("psn")}`];
+      expect(await recordRunSensitivity(g.dir, run, { peopleProjection })).toEqual({ ok: true });
+      const refused = await home.call("GET", path);
+      const error = refused.body["error"] as Record<string, unknown>;
+      expect([name, refused.status, error["reason"]]).toEqual([name, 403, "people_withheld"]);
+      // Who may not read content hears that first.
+      const reader = await home.service(`no-content-${name}`, [g.id], {
+        permissions: ["home.read"],
+      });
+      const without = await home.call("GET", path, { secret: reader.secret });
+      expect([
+        name,
+        without.status,
+        (without.body["error"] as Record<string, unknown>)["needs"],
+      ]).toEqual([name, 403, "h.read.content"]);
+    }
+  }, 20_000);
+
+  test("a run of a conversation another run marked is refused with it", async () => {
+    const g = await home.harness("proof-shared", { specExtra: "provability:\n  level: cited" });
+    const session = "sess_0123456789abcde1";
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const plain = plantRun(g.dir, [{ state: "running", at, session }]);
+    const marked = plantRun(g.dir, [{ state: "running", at, session }]);
+    const peopleProjection = [`home/person/${mintId("psn")}`];
+    expect(await recordRunSensitivity(g.dir, marked, { peopleProjection })).toEqual({ ok: true });
+    const res = await home.call("GET", `/api/v1/runs/${plain}/proof?harness=${g.id}`);
+    expect([res.status, (res.body["error"] as Record<string, unknown>)["reason"]]).toEqual([
+      403,
+      "people_withheld",
+    ]);
   });
 
   test("a run with no session on any row, or none that is a session id, has no proof evidence yet", async () => {

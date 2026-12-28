@@ -1,9 +1,11 @@
+import { sep } from "node:path";
 import type { FileKind } from "../streams/file";
 
 /**
  * Why a contained filesystem operation refused or failed.
  *
- * Every refusal names the path AS THE CALLER GAVE IT and the reason. It never
+ * Every refusal names the path AS THE CALLER GAVE IT ({@link quote} writes a
+ * relative one with `/`) and the reason. It never
  * names where an escaping path resolved to, and never quotes what is there:
  * a tool result is a transcript, a trace and usually an eval report, and "it
  * points at /home/u/.ssh/id_ed25519" is itself the leak.
@@ -50,9 +52,14 @@ export type SafeFsFailure = {
   readonly conflicts?: readonly string[];
 };
 
-/** A path quoted for a message: JSON-escaped, so a newline cannot forge a line. */
-export function quote(given: string): string {
-  return JSON.stringify(given);
+/**
+ * A path quoted for a message: JSON-escaped, so a newline cannot forge a line. A relative one is
+ * written with `/` on every system, so that a place inside a root reads the same everywhere.
+ * `separator` is what the system writes its paths with.
+ */
+export function quote(given: string, separator: string = sep): string {
+  const relative = separator === "\\" && !isAbsolutePath(given);
+  return JSON.stringify(relative ? given.replaceAll("\\", "/") : given);
 }
 
 export function fail(

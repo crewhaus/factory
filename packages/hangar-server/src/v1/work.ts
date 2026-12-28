@@ -33,7 +33,13 @@ import {
   mintRunId,
   parseRef,
 } from "@crewhaus/control-contract";
-import { keepNewest, readOperatorRecord, readPage, runsLedger } from "@crewhaus/control-records";
+import {
+  keepNewest,
+  movedSince,
+  readOperatorRecord,
+  readPage,
+  runsLedger,
+} from "@crewhaus/control-records";
 import {
   type Projection,
   type WorkCaller,
@@ -193,6 +199,9 @@ const list: V1Handler = async (ctx) => {
   };
 };
 
+/** The states of a command that has not ended. */
+const UNENDED: ReadonlySet<string> = new Set(["accepted", "running"]);
+
 /** The harness's job receipts that are queued or running, newest first, from its commands ledger. */
 function jobsOf(dir: string): readonly WorkJob[] {
   const ledger = commandsLedgerOf(dir);
@@ -209,8 +218,14 @@ function jobsOf(dir: string): readonly WorkJob[] {
     if (page.next === undefined || read >= 5000) break;
     before = page.next;
   }
+  const unended = [...newest].filter(([, row]) => UNENDED.has(String(row["state"])));
+  const moved = movedSince(
+    ledger,
+    unended.map(([id, row]) => [id, Number.isSafeInteger(row["gen"]) ? (row["gen"] as number) : 0]),
+  );
   const out: WorkJob[] = [];
-  for (const [id, row] of newest) {
+  for (const [id, line] of unended) {
+    const row = moved.get(id) ?? line;
     const state = String(row["state"]);
     const effects = Array.isArray(row["effects"]) ? (row["effects"] as unknown[]) : [];
     const job = effects.some(

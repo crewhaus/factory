@@ -10,7 +10,7 @@ import {
   type Ledger,
   type LedgerRecord,
   type PageGap,
-  foldStates,
+  foldStanding,
   readPage,
 } from "@crewhaus/control-records";
 
@@ -40,7 +40,7 @@ export type ObjectPageOptions<T> = {
  * First consumers: `commands.list`, and the control API's deployment list.
  */
 export function pageObjects<T>(ledger: Ledger, options: ObjectPageOptions<T>): ObjectPage<T> {
-  const fold = foldStates(ledger);
+  const fold = foldStanding(ledger);
   const current = (id: string, line: LedgerRecord): LedgerRecord =>
     fold.ok ? (fold.objects.get(id)?.record ?? line) : line;
   const items: T[] = [];

@@ -1657,6 +1657,7 @@
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/grader-safety-classifiers": "workspace:*",
         "@crewhaus/harness-lifecycle": "workspace:*",
+        "@crewhaus/harness-supervisor": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/pii-redactor": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
@@ -2743,6 +2744,7 @@
       },
       "devDependencies": {
         "@crewhaus/durable-execution": "workspace:*",
+        "@crewhaus/federation-protocol": "workspace:*",
         "@crewhaus/gateway-server": "workspace:*",
       },
     },

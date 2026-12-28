@@ -9,10 +9,11 @@
  *
  * Refused before anything starts: a run that is not waiting, or not at the pause named, one
  * that was already decided,
- * a harness with no build or one too old, a harness that takes no new work, and a command
- * an agent's tool started. A refusal writes nothing.
+ * a harness with no build or one too old, a harness that takes no new work, a command
+ * an agent's tool started, and one Home runs for someone it did not decide is the owner,
+ * unless it is the job Home queued for this decision. A refusal writes nothing.
  *
- * As a job Home queued, it acts for whoever submitted the command that job carries out: the
+ * As that job, it acts for whoever submitted the command that job carries out: the
  * resume and the run it starts name that person, the credential and the sign-in session they
  * came through, so the start is checked for them and a revocation of theirs reaches the run.
  */
@@ -46,9 +47,15 @@ import {
   withdrawQueued,
 } from "@crewhaus/control-service";
 import type { StartResult } from "@crewhaus/harness-supervisor";
-import { HOME_JOB_COMMAND_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_ENV,
+  RUNS_RESUME_JOB_KIND,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import type { ResolvedHarness } from "./daemon-cmd";
+import { homeLeaseOf } from "./mutating-lease";
+import { notAPerson } from "./owner-check";
 import { printable } from "./printable";
 
 /** A decision's most bytes: it is one argument of the build's command line. */
@@ -88,6 +95,24 @@ export function graphDecisionProblem(decision: string | undefined): string | und
   if (decision.includes("\u0000") || Buffer.byteLength(decision, "utf8") > GRAPH_DECISION_MAX_BYTES)
     return "a decision is text of at most 4 KiB";
   return undefined;
+}
+
+/**
+ * Why a command does not decide a paused run in `harnessDir`, or `undefined` when it may: a
+ * person decides one, so a command Home runs for someone it did not decide is the owner does
+ * not ({@link notAPerson}). The one that does is the job Home queues for a decision a person
+ * made ({@link RUNS_RESUME_JOB_KIND}): the lease Home holds for it now ({@link homeLeaseOf})
+ * records that kind and the receipt this command carries out.
+ */
+function notDeciding(env: GraphResumeDeps["env"], harnessDir: string): string | undefined {
+  const reason = notAPerson(env);
+  if (reason === undefined) return undefined;
+  const lease = homeLeaseOf(harnessDir, env);
+  const queued =
+    lease?.kind === RUNS_RESUME_JOB_KIND &&
+    lease.cmd !== undefined &&
+    lease.cmd === env[HOME_JOB_COMMAND_ENV];
+  return queued ? undefined : reason;
 }
 
 /** Who a resume is submitted as, and what they came through. */
@@ -214,6 +239,8 @@ export async function startGraphResume(
     return refuse("invalid", "--checkpoint names a pause: ckpt_ and 16 hex");
   }
   const harness = deps.resolve(request.harness);
+  const notDecided = notDeciding(deps.env, harness.dir);
+  if (notDecided !== undefined) return refuse("forbidden", notDecided);
   if (harness.target !== "graph") {
     return refuse("unsupported", `${harness.dir} is a ${harness.target} harness, not a graph`);
   }

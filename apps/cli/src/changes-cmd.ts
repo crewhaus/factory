@@ -14,11 +14,11 @@
  * harness's own ledger and takes the harness's mutating lease; a refusal exits with the
  * core's exit band. Deciding is `crewhaus approvals grant|deny <dec_>`. Inside a command
  * Home runs as a job, a live check, an adoption and a rollback act only at the class Home
- * decided for the person who asked (`CREWHAUS_HOME_JOB_DECIDER`), never as the local user
- * the command runs as. Factored out of
- * the entry file `index.ts`; side-effect-free on import, each verb returns lines and an
- * exit code, and bad arguments throw plain `Error`s that `index.ts` routes through
- * `die()`.
+ * decided at the job's start for the person who asked, as the mutating lease Home holds for
+ * that job records it, and only while Home holds it; never as the local user the command
+ * runs as. Factored out of the entry file `index.ts`; side-effect-free on import, each verb
+ * returns lines and an exit code, and bad arguments throw plain `Error`s that `index.ts`
+ * routes through `die()`.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -40,7 +40,12 @@ import {
 import { type ControlService, currentLocalIdentity, outcomeOf } from "@crewhaus/control-service";
 import { parseRegistryRef } from "@crewhaus/dataset-ops/datasets";
 import { createFileBackedRegistry, latestVersion } from "@crewhaus/dataset-registry";
-import { HOME_JOB_DECIDER_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_DECIDER_ENV,
+  HOME_JOB_ENV,
+  QUALITY_CHANGE_JOB_KIND,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import {
   type CheckPlan,
   adoptChange,
@@ -66,7 +71,7 @@ import {
 } from "@crewhaus/quality-service";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
-import { holdCliMutatingLease, holdsCliMutatingLease } from "./mutating-lease";
+import { holdCliMutatingLease, holdsCliMutatingLease, homeLeaseOf } from "./mutating-lease";
 import { OPTIMIZE_RUN_ID, readOptimizeCandidate } from "./optimize-proposal";
 import { exitLines, jsonOut } from "./printable";
 import { localStoredActor, qualityControl, withQualityReceipt } from "./quality-receipts";
@@ -227,21 +232,34 @@ function sessionOf(options: ChangesCommandOptions): Session {
 }
 
 /**
- * Inside a command Home runs as a job, the class Home decided for the person who asked:
- * `owner`, `maintainer`, or `none` for any other value of `CREWHAUS_HOME_JOB_DECIDER`.
- * `undefined` outside a Home job.
+ * Inside a command Home runs as a job, the class Home decided at the job's start for the
+ * person who asked, `owner` or `maintainer`, read from the lease Home holds for that job now
+ * ({@link homeLeaseOf}): one taken for a job on a change, for the receipt this command
+ * carries out (`CREWHAUS_HOME_JOB_COMMAND`), that records the class this command is told
+ * (`CREWHAUS_HOME_JOB_DECIDER`). For anything else it is `none`. `undefined` outside a Home
+ * job. The lease is read at each call.
+ *
+ * A guardrail, not a boundary: code that can write the harness's control directory can
+ * write a lease too.
  */
 function homeJobClass(session: Session): "owner" | "maintainer" | "none" | undefined {
   const job = session.env[HOME_JOB_ENV];
   if (job === undefined || job === "") return undefined;
   const decided = session.env[HOME_JOB_DECIDER_ENV];
-  return decided === "owner" || decided === "maintainer" ? decided : "none";
+  if (decided !== "owner" && decided !== "maintainer") return "none";
+  const lease = homeLeaseOf(session.harnessDir, session.env);
+  const forThis =
+    lease?.kind === QUALITY_CHANGE_JOB_KIND &&
+    lease.cmd !== undefined &&
+    lease.cmd === session.env[HOME_JOB_COMMAND_ENV];
+  return forThis && lease.decider === decided ? decided : "none";
 }
 
 /**
  * Whether the local user may decide at `requiredClass` here, now. Inside a Home job, only
- * the class Home decided counts (`owner` holds both classes): no list and no local
- * identity is read there.
+ * the class Home decided counts, under the lease Home holds for that job
+ * ({@link homeJobClass}; `owner` holds both classes): no list and no local identity is read
+ * there, also when the class does not count.
  */
 function localMayDecide(session: Session, requiredClass: "maintainer" | "owner"): boolean {
   const decided = homeJobClass(session);
@@ -467,8 +485,15 @@ function settleOf(ok: boolean, code?: string) {
       };
 }
 
+/** How a receipted change verb ended; `exitCode` when it is not a rejected receipt's own. */
+type ChangeDone = { ok: boolean; lines: string[]; exitCode?: number };
+
+/** The exit of an act refused because its class no longer counted when it was asked again. */
+const refusedExit = (code: string): { exitCode?: number } =>
+  code === "not-authorized" ? { exitCode: EXIT_FOR_ERROR.forbidden } : {};
+
 function receiptLines(
-  answer: Awaited<ReturnType<typeof withQualityReceipt<{ ok: boolean; lines: string[] }>>>,
+  answer: Awaited<ReturnType<typeof withQualityReceipt<ChangeDone>>>,
 ): ChangesCommandResult {
   if (!answer.ok) return { lines: [`not done — ${answer.reason}`], exitCode: answer.exitCode };
   const value = answer.value;
@@ -479,7 +504,7 @@ function receiptLines(
     ? { lines: [...value.lines, `Done (${answer.receipt.id})`], exitCode: 0 }
     : {
         lines: [...value.lines, `Not done (${answer.receipt.id})`],
-        exitCode: EXIT_FOR_REJECTED_RECEIPT,
+        exitCode: value.exitCode ?? EXIT_FOR_REJECTED_RECEIPT,
       };
 }
 
@@ -547,7 +572,7 @@ async function proposeVerb(
   await holdCliMutatingLease(session.harnessDir, "changes propose", { env: session.env });
   await observe(session);
   const actor = await localStoredActor(session.harnessDir, session.control);
-  const answer = await withQualityReceipt<{ ok: boolean; lines: string[] }>(
+  const answer = await withQualityReceipt<ChangeDone>(
     {
       harnessDir: session.harnessDir,
       kind: "quality.changes.create",
@@ -678,7 +703,14 @@ async function checkVerb(session: Session, argv: readonly string[]): Promise<Cha
     actor,
     via: "cli",
     now: session.now,
-    ...(live ? { live: { confirmedBy: actor } } : {}),
+    ...(live
+      ? {
+          live: { confirmedBy: actor },
+          // Asked again right before the check starts: Home's lease may have ended since.
+          mayDecide: (requiredClass: "maintainer" | "owner") =>
+            localMayDecide(session, requiredClass),
+        }
+      : {}),
   };
   const plan = await planCheck(options);
   if (!("kind" in plan)) {
@@ -715,7 +747,7 @@ async function checkVerb(session: Session, argv: readonly string[]): Promise<Cha
   }
   await holdCliMutatingLease(session.harnessDir, "changes check", { env: session.env });
   await observe(session);
-  const answer = await withQualityReceipt<{ ok: boolean; lines: string[] }>(
+  const answer = await withQualityReceipt<ChangeDone>(
     {
       harnessDir: session.harnessDir,
       kind: "quality.changes.check",
@@ -729,7 +761,7 @@ async function checkVerb(session: Session, argv: readonly string[]): Promise<Cha
       if (!checked.ok) {
         return {
           settle: settleOf(false, checked.code),
-          value: { ok: false, lines: [checked.reason] },
+          value: { ok: false, lines: [checked.reason], ...refusedExit(checked.code) },
         };
       }
       const v = checked.verdict;
@@ -771,7 +803,7 @@ async function adoptVerb(session: Session, argv: readonly string[]): Promise<Cha
     { kind: "local", identity: currentLocalIdentity() },
     session.harnessDir,
   ).principal;
-  const answer = await withQualityReceipt<{ ok: boolean; lines: string[] }>(
+  const answer = await withQualityReceipt<ChangeDone>(
     {
       harnessDir: session.harnessDir,
       kind: "quality.changes.adopt",
@@ -830,7 +862,7 @@ async function endVerb(
   }
   await observe(session);
   const actor = await localStoredActor(session.harnessDir, session.control);
-  const answer = await withQualityReceipt<{ ok: boolean; lines: string[] }>(
+  const answer = await withQualityReceipt<ChangeDone>(
     {
       harnessDir: session.harnessDir,
       kind: verb === "decline" ? "quality.changes.decline" : "quality.changes.withdraw",
@@ -876,7 +908,7 @@ async function rollbackVerb(
     { kind: "local", identity: currentLocalIdentity() },
     session.harnessDir,
   ).principal;
-  const answer = await withQualityReceipt<{ ok: boolean; lines: string[] }>(
+  const answer = await withQualityReceipt<ChangeDone>(
     {
       harnessDir: session.harnessDir,
       kind: "quality.changes.rollback",
@@ -892,6 +924,13 @@ async function rollbackVerb(
         expect,
         actor,
         writerActor: { kind: "person", ...(principal !== undefined ? { by: principal } : {}) },
+        // Inside a Home job, asked again right before the write: its lease may have ended.
+        ...(homeJobClass(session) !== undefined
+          ? {
+              mayDecide: (requiredClass: "maintainer" | "owner") =>
+                localMayDecide(session, requiredClass),
+            }
+          : {}),
         ...(session.register !== undefined ? { register: session.register } : {}),
         cmd: receipt.id,
         via: "cli",
@@ -900,7 +939,10 @@ async function rollbackVerb(
       if (rolled.ok)
         return { settle: settleOf(true), value: { ok: true, lines: [...rolled.lines] } };
       const lines = [rolled.reason, ...(rolled.diff ?? []).map((d) => `  ${d.kind} ${d.path}`)];
-      return { settle: settleOf(false, rolled.code), value: { ok: false, lines } };
+      return {
+        settle: settleOf(false, rolled.code),
+        value: { ok: false, lines, ...refusedExit(rolled.code) },
+      };
     },
   );
   return receiptLines(answer);

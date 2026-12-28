@@ -526,10 +526,29 @@ describe("emitManaged — a scheduled turn runs in its tenant's scope", () => {
     expect(daemonOf({})).not.toContain("reportForLog");
   });
 
-  test("a federated turn runs in its tenant's scope too, with that tenant's audit log", () => {
-    expect(daemonOf({})).toMatch(
-      /const fedLog = await gateway\.getAuditLog\(fedTenant\);\s+const reply = await withTenant\(fedTenant, \(\) =>\s+runOneTurn\(\{[^}]*extraOptions: \{\s+runContext: fedRunContext,\s+justificationAuditSink: fedLog,\s+egressAuditSink: fedLog,\s+\},/,
-    );
+  test("a federated call is run by managed-runs, for the tenant it is dispatched to", () => {
+    const daemon = daemonOf({});
+    expect(
+      countOf(
+        daemon,
+        `const reply = await managedRuns.runFederated({
+            tenant: fedTenant,
+            input: ctx.envelope.payload,
+          });
+          return { reply };`,
+      ),
+    ).toBe(1);
+    expect(countOf(daemon, "runFederated(")).toBe(1);
+    // Who may call is the library's gate, with and without `feedback:`.
+    for (const over of [{}, { feedback: {} } as Partial<IrManagedV0>]) {
+      expect(daemonOf(over)).toMatch(
+        /import \{ createGatewayServer,.* federationPeerGate,.* \} from "@crewhaus\/gateway-server";/,
+      );
+    }
+    expect(countOf(daemon, "authorize: federationPeerGate({")).toBe(1);
+    expect(countOf(daemon, "        proxySecret: FED_PROXY_SECRET,")).toBe(1);
+    // The one turn a daemon with no schedule holds is managed-runs' `executeTurn`.
+    expect(countOf(daemon, "runOneTurn(")).toBe(1);
   });
 });
 
@@ -1384,7 +1403,8 @@ describe("emitManaged — runs.subscribe per-run bus registry (contract item 3)"
 
   test("the per-run bus registry and the run handler are managed-runs', handed to the gateway", () => {
     const daemon = daemonOf();
-    expect(daemon).toContain('import { createRunContext } from "@crewhaus/run-context";');
+    // Each run's context is managed-runs' too.
+    expect(daemon).not.toContain("createRunContext");
     expect(daemon).not.toContain("RUN_BUSES");
     expect(daemon).not.toContain("registerRunBus");
     expect(daemon).toContain("  resolveRunEvents: managedRuns.resolveRunEvents,");
@@ -1396,8 +1416,9 @@ describe("emitManaged — runs.subscribe per-run bus registry (contract item 3)"
     const daemon = daemonOf();
     expect(daemon).not.toContain("Math.random().toString(36)");
     expect(daemon).not.toContain("const runId =");
-    // The federated dispatch keeps its own child family.
-    expect(daemon).toContain('runId: `fedrun_${randomBytes(4).toString("hex")}`,');
+    // A federated call's run and session are ids of this deployment too.
+    expect(daemon).not.toContain("fedrun_");
+    expect(daemon).not.toContain("fedsess_");
   });
 
   test("the daemon serves no method of its own beyond the turn", () => {

@@ -39,7 +39,7 @@ import {
   type LedgerRecord,
   appendClaim,
   casAppend,
-  foldStates,
+  foldStanding,
   readClaim,
   withLedgerLock,
 } from "@crewhaus/control-records";
@@ -299,7 +299,7 @@ export function createCommands(core: ControlCore): CommandsInternals {
     typeof choice === "object" && "root" in choice ? choice : ledgerFor(choice, core.hangarRoot);
 
   const get = (choice: LedgerChoice | Ledger, id: string): CommandReceipt | undefined => {
-    const fold = foldStates(ledgerOf(choice));
+    const fold = foldStanding(ledgerOf(choice));
     if (!fold.ok) return undefined;
     const found = fold.objects.get(id);
     return found === undefined ? undefined : receiptOf(found.record);
@@ -313,8 +313,11 @@ export function createCommands(core: ControlCore): CommandsInternals {
     try {
       const answer = await casAppend(ledger, next.id, from, next as unknown as LedgerRecord);
       if (!answer.ok) {
-        core.warn(`control-service: ${next.id} could not move to ${next.state}: ${answer.reason}`);
-        return undefined;
+        core.warn(
+          `control-service: ${next.id} ${answer.claimed === true ? "moved to" : "could not move to"} ${next.state}${answer.claimed === true ? ", and its line is missing" : ""}: ${answer.reason}`,
+        );
+        // A move that is claimed is made, and by this call: its line follows when it can be written.
+        return answer.claimed === true ? next : undefined;
       }
       return answer.applied
         ? next

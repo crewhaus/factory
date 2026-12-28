@@ -54,7 +54,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(34);
+    expect(SOURCES.length).toBe(35);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -190,6 +190,7 @@ describe("what the package exports", () => {
         "delegationsLedger",
         "isDelegationTerms",
         "openActionDecision",
+        "openActionDecisionLocked",
         "openClaims",
         "readActionDecisions",
         "readDelegationLog",
@@ -214,6 +215,8 @@ describe("what the package exports", () => {
         "assertRunnable",
         "casAppend",
         "casAppendEachLocked",
+        "casAppendForLine",
+        "casAppendForLineLocked",
         "casAppendLocked",
         "joinRow",
         "keepNewest",
@@ -231,6 +234,7 @@ describe("what the package exports", () => {
         "ensureDigestKey",
         "expireClaim",
         "expireClaimHeldBy",
+        "foldStanding",
         "foldStates",
         "harnessLedger",
         "holderProvablyDead",
@@ -253,10 +257,15 @@ describe("what the package exports", () => {
         "WORKSPACE_BINDINGS_FILE",
         "keyedDigest",
         "ledgerAppendRefusal",
+        "moveRefusal",
+        "movedSince",
+        "lockProblem",
+        "namedFromInside",
         "operatorVerdict",
         "proposalOf",
         "proposalState",
         "publishClaim",
+        "publishForLine",
         "readApproverProjection",
         "readChangeAdoptions",
         "readClaim",
@@ -271,6 +280,8 @@ describe("what the package exports", () => {
         "readTail",
         "readTouchedConversation",
         "readTouchedSessions",
+        "runStartersIn",
+        "startedByNothing",
         "subAgentsStartedBy",
         "refreshOperatorRecord",
         "registerIntakeRoot",
@@ -288,7 +299,9 @@ describe("what the package exports", () => {
         "touchedUndetermined",
         "unregisterIntakeRoot",
         "withLedgerLock",
+        "withLedgerLockOrRefusal",
         "withdrawClaimLocked",
+        "writeOwedMoves",
         "withMutatingLease",
         "writeHarnessIdentity",
         "writeHeartbeat",

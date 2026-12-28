@@ -1035,10 +1035,11 @@ ${renderScheduleWakeHandlers({ schedule, laneVar: "__scheduleLane", indent: "   
  * Item 2 (G31) — the A2A federation peer surface for the generated daemon.
  * Emits the `federation` config the daemon hands to `createGatewayServer`,
  * env-gated at RUNTIME (unset federation env ⇒ `undefined` ⇒ the well-known +
- * inbound routes answer 404, behaviour-preserving). `tenantFieldFed` threads
- * the memory-fabric tenant into the inbound dispatch's `runOneTurn` exactly as
- * the gateway handler does. The whole block is always emitted so any managed
- * deployment can be turned into a peer purely by setting env — no recompile.
+ * inbound routes answer 404, behaviour-preserving). An inbound call runs
+ * through `managedRuns.runFederated`, so it is run and recorded as an API run
+ * is, through the same `executeTurn`. The whole block is always emitted so any
+ * managed deployment can be turned into a peer purely by setting env — no
+ * recompile.
  */
 function renderFederation(ir: IrManagedV0): { block: string; field: string } {
   const firstLine = ir.agent.instructions.split(/\r?\n/, 1)[0]?.trim() ?? "";
@@ -1048,7 +1049,6 @@ function renderFederation(ir: IrManagedV0): { block: string; field: string } {
         ? `${firstLine.slice(0, 197)}...`
         : firstLine
       : `${ir.name} — a managed CrewHaus agent.`;
-  const tenantFieldFed = memoryFabric(ir).wired ? ", tenant: fedTenant" : "";
   const block = `
 // Item 2 (G31) — A2A federation peer surface. This deployment serves
 // GET /.well-known/agent-card.json (a real A2A Agent Card), GET
@@ -1060,11 +1060,16 @@ function renderFederation(ir: IrManagedV0): { block: string; field: string } {
 // the federation routes answer 404. Inbound calls are gated by
 // CREWHAUS_FEDERATION_ALLOWED_PEERS (comma-separated peer deployment ids); an
 // empty/unset allowlist DENIES every inbound call — an explicit allowlist is
-// required to accept a remote peer. mTLS termination (the transport-level
-// authentication floor) is the operator's responsibility (Bun tls / a proxy).
+// required to accept a remote peer. A peer is known by its client certificate:
+// the TLS terminator in front of this daemon verifies it and sends its subject
+// in x-crewhaus-peer-subject, beside CREWHAUS_FEDERATION_PROXY_SECRET (at least
+// 16 characters) in x-crewhaus-proxy-secret, replacing what the caller sent
+// under both names. The certificate's common name is the peer's deployment id.
+// An unset secret, like an empty allowlist, denies every inbound call.
 const FED_DEPLOYMENT_ID = process.env.CREWHAUS_FEDERATION_DEPLOYMENT_ID;
 const FED_ENDPOINT = process.env.CREWHAUS_FEDERATION_ENDPOINT;
 const FED_FINGERPRINT = process.env.CREWHAUS_FEDERATION_FINGERPRINT;
+const FED_PROXY_SECRET = process.env.CREWHAUS_FEDERATION_PROXY_SECRET || undefined;
 const FED_ALLOWED_PEERS = (process.env.CREWHAUS_FEDERATION_ALLOWED_PEERS ?? "")
   .split(",")
   .map((s) => s.trim())
@@ -1079,38 +1084,26 @@ const federation: GatewayFederationConfig | undefined =
           publicKeyFingerprint: FED_FINGERPRINT,
           supportedShapes: ["managed"],
         },
-        // App-level peer gate. mTLS authenticated *who*; this decides *whether*
-        // the peer is allowlisted. Authentication ≠ authorization.
-        authorize: (ctx) => {
-          const from = ctx.envelope.federation.from.deployment;
-          return FED_ALLOWED_PEERS.includes(from)
-            ? { ok: true }
-            : { ok: false, reason: \`peer "\${from}" not in CREWHAUS_FEDERATION_ALLOWED_PEERS\` };
-        },
+        proxySecret: FED_PROXY_SECRET,
+        // App-level peer gate. The certificate says *who* calls; this decides
+        // *whether* the peer is allowlisted. Authentication ≠ authorization.
+        authorize: federationPeerGate({
+          deploymentId: FED_DEPLOYMENT_ID,
+          endpoint: FED_ENDPOINT,
+          allowedPeers: FED_ALLOWED_PEERS,
+        }),
         // Dispatch an authorized inbound call onto a local run under the first
         // declared tenant (a real deployment maps peers→tenants). The
-        // gateway-server has already validated + classified the payload.
+        // gateway-server has already validated + classified the payload;
+        // managed-runs runs and records the call as it does an API run.
         dispatch: async (ctx) => {
           const fedTenant =
             Object.values(tenantOverrides)[0] ??
             buildTenant(FED_DEPLOYMENT_ID, { tenantsRoot: TENANTS_ROOT });
-          const fedRunContext = createRunContext({
-            runId: \`fedrun_\${randomBytes(4).toString("hex")}\`,
-            sessionId: \`fedsess_\${randomBytes(6).toString("hex")}\`,
+          const reply = await managedRuns.runFederated({
+            tenant: fedTenant,
+            input: ctx.envelope.payload,
           });
-          const fedLog = await gateway.getAuditLog(fedTenant);
-          const reply = await withTenant(fedTenant, () =>
-            runOneTurn({
-              tenantId: fedTenant.id,
-              sessionId: fedRunContext.sessionId,
-              input: ctx.envelope.payload${tenantFieldFed},
-              extraOptions: {
-                runContext: fedRunContext,
-                justificationAuditSink: fedLog,
-                egressAuditSink: fedLog,
-              },
-            }),
-          );
           return { reply };
         },
       }
@@ -1250,8 +1243,8 @@ const DREAM_STEP = createDreamJanitorStep(${memoryFabric(ir).fragmentJson}, {
   // GatewayServerError rides the existing gateway-server import so the emitted
   // module never names one specifier twice.
   const gatewayServerImport = feedbackOn
-    ? 'import { createGatewayServer, GatewayServerError, type GatewayFederationConfig } from "@crewhaus/gateway-server";'
-    : 'import { createGatewayServer, type GatewayFederationConfig } from "@crewhaus/gateway-server";';
+    ? 'import { createGatewayServer, GatewayServerError, federationPeerGate, type GatewayFederationConfig } from "@crewhaus/gateway-server";'
+    : 'import { createGatewayServer, federationPeerGate, type GatewayFederationConfig } from "@crewhaus/gateway-server";';
   const distillImport = distillOn
     ? 'import { createDistillJanitorStep } from "@crewhaus/feedback-distill";\nimport { createFileBackedRegistry } from "@crewhaus/dataset-registry";\n'
     : "";
@@ -1491,8 +1484,7 @@ import { openAuditLog } from "@crewhaus/audit-log";
 ${renderControlImports({
   drainSweep: true,
   logSafe: ir.schedule !== undefined || ir.scheduleLanes !== undefined,
-})}import { createRunContext } from "@crewhaus/run-context";
-${dreamImport}${distillImport}${feedbackImport}import { createJanitor } from "@crewhaus/runtime-core";
+})}${dreamImport}${distillImport}${feedbackImport}import { createJanitor } from "@crewhaus/runtime-core";
 import { buildTenant, withTenant, type Tenant } from "@crewhaus/tenancy";
 import { runOneTurn } from "./agent.ts";
 ${proofResult.importLine}

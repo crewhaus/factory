@@ -72,7 +72,13 @@ import {
   parseId,
   parseRef,
 } from "@crewhaus/control-contract";
-import { type ApproverRead, type Ledger, foldStates, runsLedger } from "@crewhaus/control-records";
+import {
+  type ApproverRead,
+  type Ledger,
+  foldStanding,
+  foldStates,
+  runsLedger,
+} from "@crewhaus/control-records";
 import { readHarnessEnvFiles, removeApiRunInput } from "@crewhaus/harness-supervisor";
 import {
   type PendingApproval,
@@ -423,7 +429,7 @@ function runRowsOf(dir: string): RunRow[] | { readonly reason: string } {
 
 /** The receipts of a ledger at their current state, or why they cannot be read. */
 function receiptsOf(ledger: Ledger): CommandReceipt[] | { readonly reason: string } {
-  const fold = foldStates(ledger);
+  const fold = foldStanding(ledger);
   if (!fold.ok) return fold.code === "not-found" ? [] : { reason: fold.reason };
   return [...fold.objects.values()].map((object) => receiptOf(object.record));
 }

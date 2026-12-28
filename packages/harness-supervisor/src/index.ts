@@ -301,6 +301,7 @@ export {
   shellQuote,
   SPEC_FILENAMES,
   SpawnPlanError,
+  stampEnv,
 } from "./spawn-contracts";
 
 export type { AllocateRequest, PortClaim, PortLedger, PortProbe, PortRole } from "./ports";

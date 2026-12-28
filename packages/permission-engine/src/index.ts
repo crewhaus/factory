@@ -47,7 +47,7 @@
  * §Policy engine.
  */
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   type LedgerRead,
   type StandingRuleRow,
@@ -69,6 +69,7 @@ import {
   matchesPattern,
 } from "@crewhaus/tool-permission-matcher";
 import {
+  appendRefusal,
   foldedName,
   isCredentialFileName,
   namesGitDirectory,
@@ -1512,6 +1513,30 @@ export function writeSettingsFile(dir: string, root: Readonly<Record<string, unk
     throw new PermissionConfigError(`cannot write settings file ${path}: ${written.reason}`);
   }
   return path;
+}
+
+/**
+ * Why {@link writeSettingsFile} could not replace the settings file now, or `undefined`: its folder
+ * takes no new file. Nothing is written. The file is named by its place in the harness.
+ *
+ * First consumer: control-service, before an owner's yes to a standing rule is recorded.
+ */
+export function settingsWriteRefusal(dir: string): string | undefined {
+  const state = join(dir, ".crewhaus");
+  let [root, folder] = isSymlink(state) ? [state, ""] : [dir, ".crewhaus"];
+  try {
+    // A link inside the root is written where it leads.
+    if (isSymlink(settingsFilePath(dir))) {
+      root = realpathSync(root);
+      folder = relative(root, dirname(realpathSync(settingsFilePath(dir))));
+    }
+  } catch {
+    // A link that leads nowhere is refused by the write itself.
+  }
+  const refused = appendRefusal(root, join(folder, "settings.json.new"));
+  return refused === undefined
+    ? undefined
+    : `${SETTINGS_RELATIVE_PATH} can't be replaced (${refused.code})`;
 }
 
 /** The settings root with `permissions.rules` replaced, every other key kept. */

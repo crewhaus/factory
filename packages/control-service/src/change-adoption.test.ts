@@ -4,6 +4,8 @@
  * wins, and a standing-rule request keeps its owner-only path.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { chmodSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   type ChangeAdoptionRow,
@@ -12,6 +14,7 @@ import {
   decisionsLedger,
   readChangeAdoptions,
   readProposals,
+  segmentRel,
 } from "@crewhaus/control-records";
 import type { DecisionActor } from "./decisions";
 import { NOW, plantProjection, removeTempDirs, rig } from "./test-helpers";
@@ -82,6 +85,36 @@ describe("a change-adoption decision", () => {
     const read = readChangeAdoptions(r.harness);
     expect(read.state === "present" && read.rows[0]?.state).toBe("granted");
   });
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "while the decisions can take no line, or can't be locked, the answer says so, and the next one decides",
+    async () => {
+      for (const [closed, mode] of [
+        ["decisions/000001.jsonl", 0o400],
+        ["", 0o500],
+      ] as const) {
+        const r = governed();
+        const dec = await openAdoption(r.harness, "maintainer");
+        const decide = (choice: "grant" | "deny") =>
+          r.service.decisions.resolve({
+            harnessDir: r.harness,
+            ref: dec.id,
+            choice,
+            actor: as(r.maintainer),
+            via: "cli",
+          });
+        const path = join(r.harness, ".crewhaus", "run", "control", closed);
+        const was = statSync(path).mode;
+        chmodSync(path, mode);
+        const refused = await decide("grant").finally(() => chmodSync(path, was));
+        expect([refused.outcome, refused.adoption?.state]).toEqual(["unavailable", "pending"]);
+        expect(refused.reason).toContain("nothing was changed");
+        expect(refused.reason).not.toContain(r.harness);
+        expect((await decide("deny")).adoption?.state).toBe("denied");
+      }
+    },
+  );
 
   test("an operator is refused, with the class it needs", async () => {
     const r = governed();

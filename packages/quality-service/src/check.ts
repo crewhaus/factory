@@ -257,6 +257,11 @@ export type CheckOptions = {
   readonly runners: CheckRunners;
   /** A live check, confirmed by this stored actor (a maintainer or above). */
   readonly live?: { readonly confirmedBy: string };
+  /**
+   * Whether the person who confirmed a live check may still decide, asked right before the
+   * check records anything. Without it the confirmation stands.
+   */
+  readonly mayDecide?: (requiredClass: "maintainer" | "owner") => boolean;
   /** Who asks, as a stored actor. */
   readonly actor: string;
   readonly cmd?: string;
@@ -284,6 +289,7 @@ export type CheckAnswer =
         | "base-moved"
         | "binding-changed"
         | "unsupported"
+        | "not-authorized"
         | "failed"
         | "unavailable";
       readonly reason: string;
@@ -684,6 +690,19 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
   if (!loaded.ok) return { ok: false, code: loaded.code, reason: loaded.reason, row };
   const { patch, baseText, candidateText, specYaml, gradersYaml } = loaded.inputs;
 
+  /** Why a live check nobody may confirm any more is not run, asked before each first write. */
+  const unconfirmed = (): CheckAnswer | undefined =>
+    opts.live !== undefined && opts.mayDecide?.("maintainer") === false
+      ? {
+          ok: false,
+          code: "not-authorized",
+          reason: "a live check needs a maintainer or the owner of this harness",
+          row,
+        }
+      : undefined;
+  const early = unconfirmed();
+  if (early !== undefined) return early;
+
   // The file the change edits must still be the one it was proposed against.
   const onDisk = readHarnessText(harnessDir, patch.kind === "spec" ? patch.spec : patch.graders);
   if (
@@ -750,6 +769,8 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
     return { ok: false, code: "needs-live", reason: HOLDOUT_NEEDS_LIVE_REASON, row };
   }
 
+  const late = unconfirmed();
+  if (late !== undefined) return late;
   const checking = await moveChange(harnessDir, row.state, {
     ...row,
     state: "checking",
