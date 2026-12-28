@@ -26,10 +26,12 @@ export {
 export {
   type MergeCeiling,
   type MergeItem,
+  type MergeRecords,
   activeMergeCeiling,
   createMergeAction,
   homeMergeEngine,
   mergeItemOf,
+  mergeRecordsOf,
   mergeRevisionOf,
   mergeViewOf,
   type WorkMergeFacts,
@@ -219,6 +221,7 @@ export {
 export {
   type Commands,
   type InlineEffect,
+  type SubmitterCheck,
   type ReplayLookup,
   type SettleAnswer,
   type SubmitAnswer,
@@ -346,6 +349,8 @@ export {
 } from "./refusal";
 export {
   API_RUN_BUSY_MESSAGES,
+  API_RUN_NOT_ALLOWED_MESSAGE,
+  START_PERMISSION,
   type ApiRunCapacity,
   type CreateRunRequest,
   HOME_RUN_TENANT,
@@ -357,6 +362,7 @@ export {
   type RunAdapter,
   type RunAdapterShape,
   type RunCreateValue,
+  type RunCreator,
   type RunEffectAnswer,
   type RunHome,
   type RunPlan,
@@ -378,18 +384,23 @@ export {
   cancelQueuedRun,
 } from "./runs";
 export {
+  type ContinuedRun,
   type PlannedRerun,
   RERUN_INPUT_MAX_BYTES,
+  RERUN_LEDGER_LINES,
   RETRYABLE_STATES,
   type RerunInput,
   type RerunMode,
   type RerunOptions,
   type RetryClaim,
   claimRetry,
+  continuedRunOf,
+  inheritedMarksOf,
   newestRunState,
   planRerun,
   rerunInputOf,
   runRowsOf,
+  wholeRunPage,
 } from "./rerun";
 export { type RetryRequest, type RetryValue, planRetry } from "./retry";
 export {
@@ -398,11 +409,13 @@ export {
   availabilityOf,
 } from "./availability";
 export {
+  type QueuePassHome,
   type RetryOnceCandidate,
   expireQueuedRuns,
   retryOnceCandidates,
 } from "./recovery";
 export {
+  type AuthorizeHow,
   type ControlDeps,
   type ControlService,
   type WireOptions,
@@ -416,6 +429,7 @@ export {
 } from "./verdict";
 export {
   type CatchUpAnswer,
+  type RegisteredRow,
   type RevocationHarness,
   type RevocationPreview,
   type RevocationSettledCounts,
@@ -425,7 +439,18 @@ export {
   type SweepAnswer,
   type SweepOptions,
   type SweepSelection,
+  NOT_STOPPED_FAILED,
+  NOT_STOPPED_NO_RECEIPT,
+  NOT_STOPPED_OFFLINE,
+  type NotStoppedReason,
+  type NotStoppedRun,
+  SWEEP_NOT_MADE,
+  harnessesAway,
+  harnessesToSweep,
+  runsNotChecked,
+  runsNotStopped,
   settledCounts,
+  sweepWasMade,
 } from "./revocation";
 export {
   APPROVAL_LOG_EVENTS,
@@ -480,12 +505,23 @@ export {
   readHomeProjection,
   readModel,
   readProjection,
+  type GoneLinks,
+  type RunLineage,
+  type RunLinks,
+  RUN_CLOCK_AHEAD_MS,
+  RUN_GAP_SKEW_MS,
+  RUN_LINKS_MAX,
+  type RunMarksOptions,
   executionPeopleOf,
+  mayMissRunsOf,
+  namesNoRun,
   runKnownOf,
+  runLineageOf,
   runMarksOf,
   runNamesExecutionOf,
   servedOverview,
   servedRunRow,
+  wholeRunsRead,
 } from "./projector";
 export {
   GITHUB_LEASES_REVOKER,

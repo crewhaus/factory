@@ -24,17 +24,18 @@ export function cliAuthorizeActor(
 ): NonNullable<ControlDeps["authorizeActor"]> {
   return homeAuthorizeActor({
     hangarRoot: options.hangarRoot,
-    // Read per question. A registry that cannot be read puts the harness in no group,
-    // which can only narrow what a grant covers.
+    // Read per question. While the list of harnesses cannot be read, which groups the
+    // harness is in is said not to be known.
     groupsOf: (hrn) => {
       try {
         return (
           openHangarRegistry({ ...(options.env !== undefined ? { env: options.env } : {}) }).get(
             hrn,
+            { unreadable: "throw" },
           )?.groups ?? []
         );
       } catch {
-        return [];
+        return undefined;
       }
     },
     now: options.now ?? Date.now,

@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
  * rather than quietly depend on api.osv.dev being up, on this machine having
  * egress, and on somebody else's rate limit.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCKFILE_NAMES } from "@crewhaus/tool-code";
 import { _resetFetchConfig, _setDnsLookup, registerFetchConfig } from "@crewhaus/tool-fetch";
+import { PATH_MAX } from "@crewhaus/tool-safety/fs";
 import { SUPPLYCHAIN_TOOLS, ciWorkflowAudit, dependencyAudit } from "./index";
 import { _setFetch } from "./net";
 
@@ -503,6 +504,36 @@ describe("DependencyAudit — saying no", () => {
     }
   });
 
+  test.skipIf(process.platform === "win32")(
+    "a lockfile at the longest path the system takes is not passed over",
+    async () => {
+      // One byte more than the system opens, so nothing there can be read.
+      // Measured where it lands: the temp folder may itself be behind a link.
+      const real = realpathSync(workspace);
+      const room = PATH_MAX - Buffer.byteLength(join(real, "/package-lock.json"));
+      let deep = "";
+      while (room - deep.length > 240) deep += `/${"d".repeat(200)}`;
+      deep += `/${"e".repeat(room - deep.length - 1)}`;
+      mkdirSync(join(workspace, deep), { recursive: true });
+      expect(Buffer.byteLength(join(real, deep, "package-lock.json"))).toBe(PATH_MAX);
+      mountOsv({});
+      const said = String(await dependencyAudit.execute({ cwd: deep.slice(1) } as never));
+      expect(said).toContain("package-lock.json was NOT read");
+      expect(said).toContain("longer than the system takes");
+    },
+  );
+
+  test("a lockfile that cannot be looked up is named with why, and is not passed over", async () => {
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync("package-lock.json", join(workspace, "package-lock.json"));
+    writeBunLock({ lodash: "4.17.21" });
+    mountOsv({});
+    const notes = (await call(dependencyAudit, {}))["notes"] as string[];
+    expect(notes.filter((n) => n.startsWith("package-lock.json was NOT read"))).toHaveLength(1);
+    expect(notes.join(" ")).toContain("cannot be looked up");
+    expect(notes.join(" ")).not.toContain("resolves outside");
+  });
+
   test("an ecosystem filter that matches nothing says nothing was queried", async () => {
     writeBunLock({ lodash: "4.17.15" });
     const message = await raw(dependencyAudit, { ecosystems: ["cargo"] });
@@ -800,6 +831,16 @@ describe("CiWorkflowAudit", () => {
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  test("a workflow file that cannot be looked up is listed as unreadable", async () => {
+    const { symlinkSync } = await import("node:fs");
+    writeWorkflow("risky.yml", RISKY);
+    symlinkSync("loop.yml", join(workspace, ".github/workflows/loop.yml"));
+    const result = await call(ciWorkflowAudit, {});
+    expect(JSON.stringify(result["unreadableFiles"])).toContain("loop.yml");
+    expect(result["workflows"]).toBe(1);
+    expect(result["refusedFiles"]).toBeUndefined();
   });
 
   test("only the requested rules run, and the result says which", async () => {

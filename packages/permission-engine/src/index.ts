@@ -46,7 +46,7 @@
  * References: claude-code/utils/permissions/ (24 files); AI-Harness-Systems
  * §Policy engine.
  */
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import {
   type LedgerRead,
@@ -74,6 +74,7 @@ import {
   namesGitDirectory,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import { z } from "zod";
 
 export type PermissionMode = "default" | "plan" | "auto" | "bypass";
@@ -1359,7 +1360,7 @@ export function settingsFilePath(dir: string): string {
 function readSettingsRoot(path: string): Record<string, unknown> | undefined {
   let raw: string;
   try {
-    raw = readFileSync(path, "utf8");
+    raw = readRegularText(path, RECORD_MAX_BYTES);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new PermissionConfigError(`cannot read settings file ${path}`, err);
@@ -1573,11 +1574,21 @@ export function removeSettingsRule(
   dir: string,
   rule: { readonly type: RuleType; readonly pattern: string },
 ): { readonly removed: boolean; readonly path: string } {
+  return removeSettingsRules(dir, { type: rule.type, patterns: new Set([rule.pattern]) });
+}
+
+/** {@link removeSettingsRule} for every pattern of a set, in one write. */
+export function removeSettingsRules(
+  dir: string,
+  rules: { readonly type: RuleType; readonly patterns: ReadonlySet<string> },
+): { readonly removed: boolean; readonly path: string } {
   const path = settingsFilePath(dir);
   const root = readSettingsRoot(path);
   if (root === undefined) return { removed: false, path };
   const existing = parsePermissionsConfig(root["permissions"], "settings");
-  const kept = existing.rules.filter((r) => !(r.type === rule.type && r.pattern === rule.pattern));
+  const kept = existing.rules.filter(
+    (r) => !(r.type === rules.type && rules.patterns.has(r.pattern)),
+  );
   if (kept.length === existing.rules.length) return { removed: false, path };
   writeSettingsFile(dir, withRules(root, kept));
   return { removed: true, path };

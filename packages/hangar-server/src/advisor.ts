@@ -36,7 +36,7 @@
  * never writes (reads never mutate — the trend is folded from durable
  * sources rather than from snapshots a read would have to persist).
  */
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { advisorItems, readAdvisorSnapshot } from "@crewhaus/attention";
 import { type ActionLine, type AdvisorLedgerLine, appendAction } from "@crewhaus/attention/act";
 import { type AttentionItem, isStoredActor } from "@crewhaus/control-contract";
@@ -59,6 +59,7 @@ import {
   deriveAdvisorItems as deriveWith,
 } from "@crewhaus/harness-advice/advisor";
 import { PORTS_NOT_CHECKED, runPreflight } from "@crewhaus/preflight";
+import { appendRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { foldApprovals, statusOf } from "./approvals";
 import { currentCommand } from "./command-context";
 import { foldHarnessCosts } from "./costs";
@@ -84,10 +85,11 @@ import {
 } from "./evals-ops";
 import { type HealthPreflightItem, cadenceToMs, declaredBudgetUsd, dreamOverdue } from "./health";
 import { HttpError } from "./http";
-import { readJsonlCapped } from "./jsonl";
+import { appendJsonLine, makeLogFolder, readJsonlCapped, requireAppendable } from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { requirePermission, requireString } from "./m3";
 import {
+  ARMS_UNREAD,
   type ArmRow,
   buildLeaderboard,
   foldRouteStats,
@@ -281,12 +283,14 @@ function ledgerLine(
   };
 }
 
-function appendAdvisorLine(ctx: M3Context, file: string, record: unknown): void {
+function advisorLog(ctx: M3Context, file: string): string {
   // ctx.contain (throwing form): a write path must never be best-effort.
-  const dir = ctx.contain([...ADVISOR_SEGMENTS]);
-  mkdirSync(dir, { recursive: true });
-  const path = ctx.contain([...ADVISOR_SEGMENTS, file]);
-  appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  makeLogFolder(ctx.contain([...ADVISOR_SEGMENTS, file]));
+  return ctx.contain([...ADVISOR_SEGMENTS, file]);
+}
+
+function appendAdvisorLine(ctx: M3Context, file: string, record: unknown): void {
+  appendJsonLine(advisorLog(ctx, file), record);
 }
 
 // ---------------------------------------------------------------------------
@@ -347,6 +351,7 @@ async function gatherInputs(ctx: M3Context, dir: string): Promise<AdvisorInputs>
     const report = await runPreflight({
       harnessDir: dir,
       env: merged.env,
+      envFiles: merged.envFileRefs,
       ...(ctx.checkPort !== undefined ? { checkPort: ctx.checkPort } : {}),
     });
     preflight = { items: report.items };
@@ -540,12 +545,14 @@ export const advisorAct: M3Handler = async (ctx) => {
   const comment = typeof ctx.body["comment"] === "string" ? (ctx.body["comment"] as string) : null;
   let job: unknown = null;
   let jobId: string | undefined;
-  if (item.action?.kind === "job" && item.action.jobKind !== null) {
-    const argv = ADVISOR_JOB_ARGV[item.action.jobKind];
+  const jobKind = item.action?.kind === "job" ? item.action.jobKind : null;
+  // Acting queues the item's job: the caller needs that job's own permission too.
+  if (jobKind !== null) requirePermission(ctx, ADVISOR_JOB_PERMISSIONS[jobKind] ?? "h.job.run");
+  requireAppendable(advisorLog(ctx, "decisions.jsonl"));
+  if (jobKind !== null) {
+    const argv = ADVISOR_JOB_ARGV[jobKind];
     if (argv === undefined) throw new HttpError(500, "advisor action names an unknown job kind");
-    // Acting queues the item's job: the caller needs that job's own permission too.
-    requirePermission(ctx, ADVISOR_JOB_PERMISSIONS[item.action.jobKind] ?? "h.job.run");
-    const record = ctx.submitJob(item.action.jobKind, argv);
+    const record = ctx.submitJob(jobKind, argv);
     job = record;
     jobId = (record as { jobId?: string }).jobId;
   }
@@ -585,6 +592,7 @@ export const advisorDismiss: M3Handler = async (ctx) => {
   requireDir(ctx);
   const itemId = ctx.params["itemId"] as string;
   const reason = requireString(ctx.body, "reason");
+  requireAppendable(advisorLog(ctx, "decisions.jsonl"));
   const evidenceRev = await recordAction(ctx, itemId, {
     event: "dismissed",
     state: "resolved",
@@ -610,6 +618,7 @@ export const advisorDismiss: M3Handler = async (ctx) => {
 export const advisorReopen: M3Handler = async (ctx) => {
   requireDir(ctx);
   const itemId = ctx.params["itemId"] as string;
+  requireAppendable(advisorLog(ctx, "decisions.jsonl"));
   const evidenceRev = await recordAction(ctx, itemId, { event: "reopened", state: "open" });
   const decision = ledgerLine(ctx, {
     itemId,
@@ -863,7 +872,7 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
       const yamlText = readSpecYaml(dir);
       const pool = readPoolView(yamlText);
       const pools = readPoolViews(yamlText);
-      const arms = readArms(ctx).rows;
+      const { rows: arms, unread } = readArms(ctx);
       const leaderboard = buildLeaderboard(arms);
       const best = leaderboard.filter((r) => r.best);
       const stats = foldRouteStats(dir);
@@ -874,8 +883,9 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
         leaderboard,
         best,
         routeStats: stats,
-        finding:
-          !pool.declared && arms.length === 0
+        finding: unread
+          ? ARMS_UNREAD
+          : !pool.declared && arms.length === 0
             ? "no model_pool declared anywhere and no recorded arms — this harness routes nothing"
             : arms.length === 0
               ? "a pool is declared but nothing has been observed yet — run the harness to accumulate arms"
@@ -966,10 +976,11 @@ export const advisorReportRun: M3Handler = (ctx) => {
     by: ctx.principal,
     body,
   };
-  const reportsDir = ctx.contain([...ADVISOR_SEGMENTS, "reports"]);
-  mkdirSync(reportsDir, { recursive: true });
-  const path = ctx.contain([...ADVISOR_SEGMENTS, "reports", `${reportId}.json`]);
-  appendFileSync(path, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  const place = [...ADVISOR_SEGMENTS, "reports", `${reportId}.json`];
+  makeLogFolder(ctx.contain(place));
+  const path = ctx.contain(place);
+  requireAppendable(path);
+  appendRegularFile(path, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
   return {
     ...found("generated and saved — re-read it any time from the reports list", null),
     report: record,
@@ -1125,6 +1136,7 @@ export const advisorIssueSubmit: M3Handler = (ctx) => {
     const offer = launchOffers(dir, ctx.entry?.target)[kind];
     if (!offer.offered) throw new HttpError(409, offer.note ?? "this job cannot run here");
   }
+  requireAppendable(advisorLog(ctx, "issues.jsonl"));
   if (kind !== "note") {
     const argv = ADVISOR_JOB_ARGV[kind];
     if (argv === undefined) throw new HttpError(500, "issue kind names an unknown job kind");
@@ -1294,6 +1306,7 @@ export async function advisorSweepItems(
     query: new URLSearchParams(),
     body: {},
     env: home.env,
+    envFileRefs: [],
     now: home.now,
     operator: home.operator,
     principal: "sys:attention-advisor",

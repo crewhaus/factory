@@ -12,7 +12,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type HarnessCommandResult, runHarnessCommand } from "./harness-cmd";
+import {
+  type RunIndexEntry,
+  appendBaselineMove,
+  appendBaselineMoveOutcome,
+  appendRunIndex,
+  baselineKeyFor,
+  lineageOfEntry,
+} from "@crewhaus/eval-report";
+import { type HarnessCommandResult, readEvalHealth, runHarnessCommand } from "./harness-cmd";
 
 let root: string;
 let regRoot: string;
@@ -195,6 +203,53 @@ describe("harness show", () => {
       envFiles: Array<{ declaredAs: string; scope: string }>;
     };
     expect(json.envFiles.map((r) => r.declaredAs)).toEqual(["../.env", ".env"]);
+  });
+
+  test("an env file that can't be read: show and preflight say so, and what it leaves out", async () => {
+    const dir = seedHarness("unread", "unread");
+    mkdirSync(join(dir, ".env"));
+    await run(["add", dir]);
+    const before = process.env["NODE_OPTIONS"];
+    process.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    try {
+      const shown = (await run(["show", dir])).lines.join("\n");
+      expect(shown).toContain(".env  [NOT READ: only a regular, readable file of at most 1 MiB");
+      for (const text of [shown, (await run(["preflight", dir])).lines.join("\n")]) {
+        expect(text).toMatch(/left out of a supervised start: .*NODE_OPTIONS.*can't be read/);
+        expect(text).not.toContain("taken only from the manager's own environment");
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "NODE_OPTIONS");
+      else process.env["NODE_OPTIONS"] = before;
+    }
+  });
+
+  test("one in the directory crewhaus runs from counts the same, in the text and in --json", async () => {
+    const dir = seedHarness("fine", "fine");
+    await run(["add", dir]);
+    const from = join(root, "manager");
+    mkdirSync(join(from, ".env"), { recursive: true });
+    const before = { cwd: process.cwd(), options: process.env["NODE_OPTIONS"] };
+    process.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+    process.chdir(from);
+    try {
+      for (const verb of ["show", "preflight"]) {
+        const text = (await run([verb, dir])).lines.join("\n");
+        expect(text).toMatch(/left out of a supervised start: .*NODE_OPTIONS.*can't be read/);
+        const json = JSON.parse((await run([verb, dir, "--json"])).lines.join("\n"));
+        expect(json.loaderFileUnread).toBe(true);
+        expect(json.droppedEnv).toContain("NODE_OPTIONS");
+      }
+      process.chdir(before.cwd);
+      const json = JSON.parse((await run(["show", dir, "--json"])).lines.join("\n"));
+      expect(json.loaderFileUnread).toBe(false);
+    } finally {
+      process.chdir(before.cwd);
+      if (before.options === undefined) Reflect.deleteProperty(process.env, "NODE_OPTIONS");
+      else process.env["NODE_OPTIONS"] = before.options;
+    }
   });
 
   test("names the operator hooks a supervised start will run", async () => {
@@ -601,5 +656,59 @@ describe("harness capabilities", () => {
 
   test("a directory with no spec is refused", async () => {
     await expect(run(["capabilities", join(root, "nowhere")])).rejects.toThrow("no crewhaus.yaml");
+  });
+});
+
+describe("eval health with no live pin", () => {
+  const row = (runId: string, passRate: number, more: Partial<RunIndexEntry> = {}) =>
+    ({
+      runId,
+      specName: "shop",
+      specHash: "h",
+      datasetName: "smoke",
+      datasetHash: "d",
+      passRate,
+      meanScore: passRate,
+      sampleCount: 2,
+      ts: `2026-11-0${runId.length}T00:00:00.000Z`,
+      outDir: `/abs/${runId}`,
+      ...more,
+    }) satisfies RunIndexEntry;
+
+  test("a lineage is measured against what an agent's tool cleared, on its own arm", () => {
+    for (const arm of [{}, { armId: "fast", routing: "candidate:$fast" as const }]) {
+      const evals = join(root, `evals-${Object.keys(arm).length}`);
+      const first = row("r1", 1, arm);
+      appendRunIndex(first, evals);
+      appendRunIndex(row("r22", 0, arm), evals);
+      expect(readEvalHealth(evals, "shop")).toEqual({
+        healthy: true,
+        note: "2 run(s), no baseline pinned",
+      });
+      const ts = "2026-11-05T00:00:00.000Z";
+      const move = appendBaselineMove(evals, {
+        v: 1,
+        ts,
+        lineage: baselineKeyFor(lineageOfEntry(first)),
+        from: "r1",
+        to: null,
+        reason: "reset",
+        cmd: "EvalBaselinePin",
+      });
+      if (!move.ok) throw new Error(move.reason);
+      appendBaselineMoveOutcome(evals, { move: move.digest, landed: true, ts });
+      const name = "armId" in arm ? "smoke#fast" : "smoke";
+      expect(readEvalHealth(evals, "shop")).toEqual({
+        healthy: false,
+        note: `below baseline: ${name} 0% < baseline 100%`,
+      });
+      // What it is held to cannot be told: said, and never shown as healthy.
+      writeFileSync(join(evals, "baseline-moves.jsonl"), "{ not json\n");
+      expect(readEvalHealth(evals, "shop")).toEqual({
+        healthy: false,
+        note: `cannot tell what ${name} is held to (baseline-moves.jsonl could not be read whole)`,
+        state: "not_measured",
+      });
+    }
   });
 });

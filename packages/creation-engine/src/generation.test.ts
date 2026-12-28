@@ -15,16 +15,23 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import * as classifier from "@crewhaus/boundary-classifier";
+import { lower } from "@crewhaus/compiler";
 import { agreementRevisionsFileOf } from "@crewhaus/control-records";
 import { SampleSchema } from "@crewhaus/eval-dataset";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { policyRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
 import { applySpecEdits } from "@crewhaus/spec-patch";
 import { clearPostCommitHooks, commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { parse as parseYaml } from "yaml";
 import { projectAgreement } from "./agreement";
-import { agreementRowsOf, registerAgreementRevisionsHook } from "./agreement-revisions";
+import {
+  agreementRowsOf,
+  policyRevisionOfText,
+  recordAgreementRevision,
+  registerAgreementRevisionsHook,
+} from "./agreement-revisions";
 import { type ApprovalRef, approvalEdits } from "./approval";
 import { agreementCommitPort } from "./approval-port";
 import {
@@ -1244,6 +1251,33 @@ describe("agreement revisions", () => {
       { expectedRev: specRev(after), writer: "cli.spec", actor: { kind: "process" } },
     );
     expect(readFileSync(file, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  test("the policy revision named is the one a compile of the spec there records", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "agreement-revision-")));
+    try {
+      mkdirSync(join(dir, "data", "eval"), { recursive: true });
+      symlinkSync(join("data", "eval"), join(dir, "eval"));
+      const specFile = join(dir, "crewhaus.yaml");
+      const text =
+        "name: s\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\ntools: [write]\npermissions: {authority: {preset: prepare}}\n";
+      writeFileSync(specFile, text);
+      const compiled = policyRevision(lower(parseSpec(text), { specFile }));
+      const event = {
+        specDir: dir,
+        paths: ["permissions.authority.preset"],
+        toRev: `sha256:${"1".repeat(64)}`,
+        actor: { by: "app:home:ada" },
+      } as unknown as Parameters<typeof recordAgreementRevision>[0];
+      expect(recordAgreementRevision(event)).toBe(true);
+      const [row] = readFileSync(join(dir, agreementRevisionsFileOf(dir)), "utf8")
+        .trim()
+        .split("\n");
+      expect(JSON.parse(row ?? "").policyRevision).toBe(compiled);
+      expect(policyRevisionOfText(text, undefined)).not.toBe(compiled);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("names a changed setting's row as the agreement view does", () => {

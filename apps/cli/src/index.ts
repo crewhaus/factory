@@ -283,6 +283,7 @@ import {
 // the gate's `provability` skill joins the run's skill discovery (§11).
 import { mergeGateTools, provabilitySkills } from "@crewhaus/evaluation-service";
 import { openEventLog } from "@crewhaus/event-log";
+import { ratingRefusal } from "@crewhaus/feedback-distill/adjudicate";
 // Item 14 — `crewhaus advise` rule library (session-JSONL aggregation +
 // threshold rules + suggestions.json/report.html builders), in a
 // side-effect-free module so it is unit-testable (this entry file runs an
@@ -1351,7 +1352,7 @@ import {
   runStagedOptimize,
   writeBackStagedResult,
 } from "./optimize-stages";
-import { ownerCheck } from "./owner-check";
+import { notAPerson, ownerCheck } from "./owner-check";
 import { recordRetainedCopy } from "./people-retained";
 import { leftOutLine, withoutTouched } from "./people-touched";
 import { guardsOverridden, overrideNote } from "./permissions-override";
@@ -10979,9 +10980,12 @@ async function runEvalSubcommand(args: ParsedArgs, hooks: EvalRunHooks = {}): Pr
 
   // Run-history: append to the index, diff/gate against the pinned baseline,
   // and promote per policy (see packages/eval-ops/src/eval-history.ts).
+  const asker = notAPerson(process.env);
   const finish = await finishEvalRun({
     summary,
     specName: ir.name,
+    // What an agent's tool cleared is re-anchored only by a person.
+    ...(asker !== undefined ? { notAPerson: asker } : {}),
     // Stable spec identity for baseline-collision detection: the resolved
     // source path survives instruction edits (so an edited spec keeps its
     // lineage) yet differs across distinct spec files that share a `name:`.
@@ -12955,6 +12959,8 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
         pin: (receipt) =>
           pinRun(found, new Date().toISOString(), undefined, {
             cmd: "crewhaus eval-report baseline set",
+            // Only a person's pin replaces one an agent's tool cleared.
+            clearedPin: notAPerson(process.env) === undefined ? "replace" : "hold",
             ownerCheck: () => ownerCheck(process.cwd(), undefined, process.env),
             protectedChanges: "from-results",
             ...(receipt !== undefined ? { receipt } : {}),
@@ -12963,7 +12969,11 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
       if (!pinned.ok) die(`eval-report baseline set: ${pinned.refusal.reason}`);
       if (pinned.pin.rebaselined !== undefined) {
         process.stdout.write(
-          `${printable(`[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`)}\n`,
+          `${printable(
+            pinned.instrumentCompared === false
+              ? `[eval-report] the run it replaces (${pinned.pin.rebaselined.from ?? "none"}) cannot be read to compare instruments — this pin records a manual re-anchor`
+              : `[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`,
+          )}\n`,
         );
       }
       const armLabel =
@@ -16066,7 +16076,7 @@ function specGuardRules(cwd: string): {
     return { rules: BUILTIN_DEFAULT_RULES, label: "the spec" };
   }
   try {
-    const ir = lower(parseSpec(readFileSync(specPath, "utf-8"))) as {
+    const ir = lower(parseSpec(readFileSync(specPath, "utf-8")), { specFile: specPath }) as {
       readonly permissions?: {
         readonly rules?: ReadonlyArray<{
           type: "alwaysAllow" | "alwaysDeny" | "alwaysAsk";
@@ -16199,6 +16209,15 @@ function resolveTurn(args: ParsedArgs, turns: ReadonlyArray<DerivedTurn>): numbe
   return n;
 }
 
+/** The turn of `session` that a rating's flags name, or the command ends saying what is wrong. */
+function ratedTurn(session: string, args: ParsedArgs): number {
+  if (!SESSION_ID_REGEX.test(session))
+    die(`invalid --session "${session}" — expected sess_<16 hex>`);
+  const turns = deriveTurns(readSessionEvents(session));
+  if (turns.length === 0) die(`session ${session} has no user turns to rate`);
+  return resolveTurn(args, turns);
+}
+
 /** Shared capture path for `rate` and `feedback`: validate the session, derive
  *  turns, build a FeedbackRecord, and append it as a `user_feedback` event. */
 async function captureFeedback(
@@ -16217,11 +16236,7 @@ async function captureFeedback(
 ): Promise<void> {
   const session = args.flags["session"];
   if (typeof session !== "string") die("missing --session <id>");
-  if (!SESSION_ID_REGEX.test(session))
-    die(`invalid --session "${session}" — expected sess_<16 hex>`);
-  const turns = deriveTurns(readSessionEvents(session));
-  if (turns.length === 0) die(`session ${session} has no user turns to rate`);
-  const turnNumber = resolveTurn(args, turns);
+  const turnNumber = ratedTurn(session, args);
 
   let record: FeedbackRecord;
   try {
@@ -16485,6 +16500,14 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
       process.stdout.write("  → skipped (still open)\n");
       return;
     }
+    const refusal = ratingRefusal(join(root, SESSIONS_SUBDIR), ref.sessionId as string);
+    if (refusal !== undefined) die(`review item ${item.id}: ${refusal}`);
+    // The turn too: a claim that no rating follows would hold the item for a while.
+    const rated: ParsedArgs = {
+      flags: { session: ref.sessionId as string, turn: String(ref.turn) },
+      positional: [],
+    };
+    ratedTurn(ref.sessionId as string, rated);
     // Claimed first, so of two verdicts on one item only the first records a rating.
     const actor = await localReviewActor(root);
     const at = new Date().toISOString();
@@ -16499,14 +16522,10 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     }
     // Route through the SAME capture machinery `crewhaus rate` uses, marked
     // as a B19 adjudication so the disagreement closes at the source too.
-    await captureFeedback(
-      {
-        flags: { session: ref.sessionId as string, turn: String(ref.turn) },
-        positional: [],
-      },
-      "cli",
-      { thumbs: verdict as "up" | "down", adjudicate: true },
-    );
+    await captureFeedback(rated, "cli", {
+      thumbs: verdict as "up" | "down",
+      adjudicate: true,
+    });
     resolveReviewEntry(root, item.id, `adjudicated: thumbs ${verdict}`, at, actor, {
       claimed: true,
     });
@@ -17353,6 +17372,7 @@ async function runSessions(args: ParsedArgs): Promise<void> {
   const ids = listSessionIds(sessionsDir);
   if (ids.length === 0) die(`no sessions found under ${sessionsDir}`);
   let indexed = 0;
+  const leftOut: string[] = [];
   for (const id of ids) {
     const logPath = join(sessionsDir, `${id}.jsonl`);
     if (beforeMs !== undefined) {
@@ -17362,9 +17382,17 @@ async function runSessions(args: ParsedArgs): Promise<void> {
       } catch {}
       if (mtimeMs >= beforeMs) continue;
     }
-    if (summarizeSessionIntoIndex(id, logPath, indexDir) !== undefined) indexed += 1;
+    try {
+      if (summarizeSessionIntoIndex(id, logPath, indexDir) !== undefined) indexed += 1;
+    } catch (err) {
+      // The other sessions are summarized all the same.
+      leftOut.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   process.stdout.write(`[sessions] summarized ${indexed} session(s) into ${indexDir}\n`);
+  if (leftOut.length > 0) {
+    die(`${leftOut.length} session(s) could not be summarized:\n  ${leftOut.join("\n  ")}`);
+  }
 }
 
 /**
@@ -21710,8 +21738,9 @@ async function runAuditVerify(args: ParsedArgs): Promise<void> {
         "  --anchor file:<path>   also cross-check the append-only file anchor\n" +
         "                         store at <path> (mirror of the tail written\n" +
         "                         when the log was opened with a FileAnchorStore)\n" +
-        "  Exit code: 0 intact; 1 on any tamper finding, or when a requested\n" +
-        "  --anchor store held no anchor to cross-check.\n",
+        "  Exit code: 0 intact; 1 on any tamper finding, when a file could not be\n" +
+        "  read to its end, or when a requested --anchor store held no anchor to\n" +
+        "  cross-check.\n",
     );
     return;
   }
@@ -21732,12 +21761,19 @@ async function runAuditVerify(args: ParsedArgs): Promise<void> {
   // verify() defaults logId to the rootDir it is given; the CLI passes the
   // resolved absolute dir, matching openAuditLog's default logId for logs
   // opened at the same absolute root (e.g. the run path's justification sink).
-  const result = await auditLog.verify(
-    auditDir,
-    anchorChoice !== undefined
-      ? { anchorStore: new auditLog.FileAnchorStore(resolve(anchorChoice.path)) }
-      : {},
-  );
+  let result: Awaited<ReturnType<typeof auditLog.verify>>;
+  try {
+    result = await auditLog.verify(
+      auditDir,
+      anchorChoice !== undefined
+        ? { anchorStore: new auditLog.FileAnchorStore(resolve(anchorChoice.path)) }
+        : {},
+    );
+  } catch (err) {
+    // A file that could not be read to its end is no finding: nothing was verified.
+    if (err instanceof auditLog.AuditLogError) die(`audit verify: ${err.message}`);
+    throw err;
+  }
 
   process.stdout.write(`audit verify: ${auditDir}\n`);
   const summary = summarizeVerifyResult(result, {

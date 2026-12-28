@@ -27,6 +27,7 @@ import {
   isAdjudicable,
   isReviewVerdict,
 } from "@crewhaus/feedback-distill/adjudicate";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { maskText } from "./mask";
 import { resolveInside } from "./safety";
 import { reachableSessionRoot } from "./sessions";
@@ -114,14 +115,16 @@ export type { AdjudicateResult };
  * records the verdict on the item. The sessions folder is the one Home reads, inside the
  * harness.
  */
-export function adjudicateReview(
+export async function adjudicateReview(
   args: Omit<AdjudicateRequest, "sessionRoot">,
 ): Promise<AdjudicateResult> {
-  return adjudicateReviewEntry({
+  const answer = await adjudicateReviewEntry({
     ...args,
     sessionRoot: (dir) => {
       const reach = reachableSessionRoot(dir);
       return reach.reachable ? { root: reach.root } : { note: reach.note };
     },
   });
+  if (answer.outcome !== "rejected") return answer;
+  return { ...answer, reason: namedFromInside(args.harnessDir, answer.reason) };
 }

@@ -1,4 +1,4 @@
-import { constants, closeSync, existsSync, openSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, statSync } from "node:fs";
 /**
  * How Home reads a harness's eval history and pinned baselines: each file contained to
  * the evals directory on its own (links resolved), read only when it is a regular file,
@@ -16,7 +16,7 @@ import {
   parseBaselines,
   parseRunIndex,
 } from "@crewhaus/eval-report";
-import { readTextCapped, readTextTail } from "./jsonl";
+import { READ_FLAGS, readTextCapped, readTextTail } from "./jsonl";
 import { resolveContained } from "./safety";
 
 /** The most of an eval index a read folds (its newest lines). */
@@ -51,7 +51,7 @@ function readEvalFile(
   if (!regular) throw new ReportError(`${name} is not a regular file`);
   try {
     // Opened without waiting: proven readable here, read below by the shared readers.
-    closeSync(openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)));
+    closeSync(openSync(path, READ_FLAGS));
   } catch {
     throw new ReportError(`${name} is not readable`);
   }

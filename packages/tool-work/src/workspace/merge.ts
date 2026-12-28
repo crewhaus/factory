@@ -7,23 +7,29 @@
  * - {@link MergeOps.runHeldOutChecks} merges the base and the head in the managed clone
  *   (`git merge-tree --write-tree`), makes that tree a commit with a fixed identity and
  *   date, and runs the declared checks and then the held-out ones, each list in a
- *   throwaway export of exactly that commit of its own, never in the agent's worktree. A
- *   change that edits what decides how a check judges it (see `merge-judge.ts`) fails
- *   without anything run. The
- *   clone's objects are shared with the agent's worktree, so every git call turns replace
- *   refs and grafts off, and a clone that holds either is refused before any call. Each
- *   export is removed afterwards, and a check that changed its git link or left a git
- *   directory in it fails. One
- *   workspace line records the results for that `{baseSha, headSha}` and that exact check
- *   list; with no check to run, nothing is recorded and nothing passes.
+ *   throwaway export of exactly that commit of its own, never in the agent's worktree. The
+ *   clone's own files are read again before each export and before the results are
+ *   recorded: once its `info/attributes` says anything, its configuration holds a key that
+ *   is not one git writes or does not say it is bare, or a part git needs is missing, no
+ *   further check runs and nothing is recorded. A change that edits what decides how a
+ *   check judges it (see `merge-judge.ts`) fails without anything run. The clone's objects are shared with the
+ *   agent's worktree, so every git call turns replace refs, grafts and shallow lists off,
+ *   and a clone that holds one is refused before any call. Each export is removed
+ *   afterwards, and a check that changed its git link or left a git directory in it fails.
+ *   One workspace line records the results for that `{baseSha, headSha}` and that exact
+ *   check list; with no check to run, nothing is recorded and nothing passes.
  * - {@link MergeOps.mergePullRequest} asks the host to merge at exactly `headSha` (the
  *   host's own `sha` check), and comments once from a closed template.
- * - {@link MergeOps.openRevert} makes the revert of a merge commit from the base, checks
- *   that it is exactly the merge's inverse, pushes it under a lease to a branch of its own
- *   and opens its pull request, with a body that names the work item and the failing checks.
+ * - {@link MergeOps.openRevert} reverts the whole merged pull request: one commit on the
+ *   base's tip as the host reports it, made from git objects alone, with no checkout. It
+ *   goes on only when the clone holds the merge commit and that tip, each as the commit its
+ *   name says. It compares the revert with the merge's inverse, pushes it under a lease to
+ *   a branch of its own and opens its pull request, with a body that names the work item
+ *   and who asked. A pull request whose commits on the base cannot be told apart is left to
+ *   a person.
  */
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   type CallCtx,
@@ -35,10 +41,12 @@ import {
   findPullByHead,
   getPull,
   mergePull,
+  pullsOfCommit,
   withPullsCall,
 } from "@crewhaus/tool-codehost/pulls";
 import type { GitRun } from "@crewhaus/tool-git/run";
 import { ensureDirContained } from "@crewhaus/tool-safety/fs";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import {
   type FoldedWorkspace,
   type WorkspaceLine,
@@ -53,7 +61,7 @@ import {
   checkName,
   runDeclaredChecks,
 } from "./checks";
-import { type GitCall, type NetworkGit, SHA_RE } from "./git";
+import { DIFF_MAX_CHARS, type GitCall, type NetworkGit, SHA_RE, exactPatch } from "./git";
 import { judgeEdited } from "./merge-judge";
 import { mergeComment, revertBody, revertTitle } from "./pr-body";
 import { appendWorkspace, removeContainedDir, writeCheckFile } from "./records";
@@ -184,6 +192,8 @@ export type MergeOps = {
     input: {
       readonly pr: number;
       readonly mergeSha: string;
+      /** Whose revert it is, for the pull request's text: a rule's rollback, or a person's. */
+      readonly by: "rule" | "person";
       readonly failing: readonly string[];
       readonly actor: MergeActor;
       readonly signal?: AbortSignal;
@@ -274,7 +284,7 @@ export function createMergeOps(port: MergePort): MergeOps {
     return { ws, binding, repoDir: port.repoDirOf(binding) };
   }
 
-  /** The commit is in the clone, as a commit. */
+  /** The clone holds the commit, and what it holds hashes to that name: git checks it here. */
   const present = async (repoDir: string, sha: string): Promise<boolean> =>
     (await port.sha({ repoDir }, sha)) === sha;
 
@@ -482,6 +492,9 @@ export function createMergeOps(port: MergePort): MergeOps {
       const name = `${headSha.slice(0, 12)}-${randomBytes(4).toString("hex")}`;
       const exportDir = join(parent.real, name);
       const exportRel = join(bindingDirOf(binding.name), "held-out", name);
+      // The clone's own files are read before each export.
+      const still = await port.entryGuard(repoDir, binding);
+      if (still !== undefined) return still;
       try {
         const added = await port.step({
           repoDir,
@@ -547,6 +560,9 @@ export function createMergeOps(port: MergePort): MergeOps {
       }
     }
     if (why === "sandbox-failed") return { ok: true, outcome: "not-run", results, checkSet, why };
+    // Results count only when the clone's keys, attributes and parts read as they did at first.
+    const after = await port.entryGuard(repoDir, binding);
+    if (after !== undefined) return after;
     await recordResults(
       wi,
       ws,
@@ -700,8 +716,6 @@ export function createMergeOps(port: MergePort): MergeOps {
     if (guarded !== undefined) return refused(guarded);
     const host = await port.hostFor(binding, signal, "propose");
     if (isRefusal(host)) return refused(host);
-    const tip = await port.fetchBase(binding, repoDir, host, signal);
-    if (isRefusal(tip)) return refused(tip);
     const call = {
       apiBase: host.api,
       token: host.token,
@@ -735,14 +749,19 @@ export function createMergeOps(port: MergePort): MergeOps {
         message: "The pull request did not merge at this commit.",
       });
     }
-    // The base's tip is the one the host reports: every step below uses that commit.
+    // The base's tip is the commit the host reports, read before the base is fetched, so what
+    // lands meanwhile sits on top of it. Every step below uses that commit by its SHA.
     let hostTip: Awaited<ReturnType<typeof branchTip>>;
     try {
       hostTip = await withPullsCall(call, (c) => branchTip(c, host.repo, binding.base));
     } catch {
       return { state: "unknown", message: "The base could not be read." };
     }
-    if (!hostTip.ok || hostTip.sha !== tip) {
+    if (!hostTip.ok) return { state: "unknown", message: "The base could not be read." };
+    const tip = hostTip.sha;
+    const fetched = await port.fetchBase(binding, repoDir, host, signal);
+    if (isRefusal(fetched)) return refused(fetched);
+    if (!(await present(repoDir, tip))) {
       return { state: "unknown", message: "The base could not be read." };
     }
     const onBase = await port.step({
@@ -756,6 +775,10 @@ export function createMergeOps(port: MergePort): MergeOps {
         message: "The merge commit is not on the base.",
       });
     }
+    // Its parents say what is reverted, so they are read from that very commit.
+    if (!(await present(repoDir, mergeSha))) {
+      return { state: "unknown", message: "The merge commit could not be read." };
+    }
     const branch = `${binding.branchPrefix}revert-${mergeSha.slice(0, 10)}`;
     const parents = (
       await port.step({ repoDir, args: ["rev-list", "--parents", "-n", "1", mergeSha] })
@@ -763,72 +786,213 @@ export function createMergeOps(port: MergePort): MergeOps {
       .trim()
       .split(/\s+/)
       .slice(1);
-    const first = parents[0];
-    if (first === undefined || !SHA_RE.test(first)) {
+    const parent = parents[0];
+    if (parent === undefined || !SHA_RE.test(parent)) {
       return refused({
         ok: false,
         code: "unsupported_host",
         message: "The merge commit has no parent to revert to.",
       });
     }
-    // The revert, made on a throwaway checkout of the base tip.
-    const parent = ensureDirContained(harnessDir, join(bindingDirOf(binding.name), "held-out"), {
-      mode: 0o700,
-    });
-    if (!parent.ok) return refused({ ok: false, code: "unsupported_host", message: parent.reason });
-    const name = `revert-${mergeSha.slice(0, 10)}-${randomBytes(4).toString("hex")}`;
-    const dir = join(parent.real, name);
-    const rel = join(bindingDirOf(binding.name), "held-out", name);
-    let revertSha: string | undefined;
-    try {
-      const added = await port.step({
-        repoDir,
-        args: ["worktree", "add", "--quiet", "--detach", dir, tip],
-      });
-      if (added.code !== 0) {
-        return refused({
-          ok: false,
-          code: "unsupported_host",
-          message: "The base could not be checked out.",
-        });
-      }
-      const at = { repoDir, worktree: dir };
-      const reverted = await port.step({
-        ...at,
-        args: ["revert", "--no-edit", ...(parents.length > 1 ? ["-m", "1"] : []), mergeSha],
-        identity: "crewhaus",
-      });
-      if (reverted.code !== 0) {
-        await port.step({ ...at, args: ["revert", "--abort"] });
-        return { state: "conflict", message: "The revert conflicts with the base." };
-      }
-      revertSha = await port.sha(at, "HEAD");
-    } finally {
-      await port.step({ repoDir, args: ["worktree", "remove", "--force", dir] });
-      removeContainedDir(harnessDir, rel);
-      await port.step({ repoDir, args: ["worktree", "prune"] });
-    }
-    if (revertSha === undefined) {
-      return refused({
-        ok: false,
-        code: "unsupported_host",
-        message: "The revert could not be read.",
-      });
-    }
-    // The revert is exactly the merge's inverse, by its patch: nothing else rides along.
+    /**
+     * One change, as {@link exactPatch} reads it: `undefined` when it is empty, is too long
+     * to read whole, or git could not say. Only two changes that were read are ever equal.
+     */
     const patchOf = async (from: string, to: string): Promise<string | undefined> => {
       const diff = await port.step({
         repoDir,
-        args: ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", from, to],
+        args: [
+          "diff",
+          "--no-color",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-renames",
+          "--full-index",
+          from,
+          to,
+        ],
+        maxOutputChars: DIFF_MAX_CHARS,
       });
-      if (diff.code !== 0) return undefined;
-      if (diff.stdout === "") return "";
-      const id = await port.step({ repoDir, args: ["patch-id", "--stable"], stdin: diff.stdout });
-      return id.code === 0 ? (id.stdout.trim().split(/\s+/)[0] ?? undefined) : undefined;
+      return diff.code !== 0 || diff.truncated || diff.stdout === ""
+        ? undefined
+        : exactPatch(diff.stdout);
     };
+    const treeOf = async (sha: string): Promise<string | undefined> => {
+      const tree = await port.step({
+        repoDir,
+        args: ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`],
+      });
+      const out = tree.stdout.trim();
+      return tree.code === 0 && SHA_RE.test(out) ? out : undefined;
+    };
+
+    /** A commit in the clone that holds `of`'s tree, on `on` when one is named; on no branch. */
+    const holding = async (of: string, on?: string): Promise<string | undefined> => {
+      const made = await port.step({
+        repoDir,
+        args: ["commit-tree", `${of}^{tree}`, ...(on !== undefined ? ["-p", on] : []), "-F", "-"],
+        stdin: "Undo\n",
+        identity: "crewhaus",
+      });
+      const out = made.stdout.trim();
+      return made.code === 0 && SHA_RE.test(out) ? out : undefined;
+    };
+    /**
+     * The tree of `merge` with everything between `from` and `head` taken out again:
+     * `undefined` when that conflicts or git could not say.
+     */
+    const treeWithout = async (
+      merge: string,
+      from: string,
+      head: string,
+    ): Promise<string | undefined> => {
+      const whole = await holding(head);
+      const taken = whole === undefined ? undefined : await holding(merge, whole);
+      const undone = whole === undefined ? undefined : await holding(from, whole);
+      if (taken === undefined || undone === undefined) return undefined;
+      const done = await port.step({
+        repoDir,
+        args: ["merge-tree", "--write-tree", "--no-messages", taken, undone],
+      });
+      const tree = done.stdout.split("\n")[0]?.trim() ?? "";
+      return done.code === 0 && SHA_RE.test(tree) ? tree : undefined;
+    };
+    /**
+     * Who wrote each commit after `from` up to `to`, when, and with what message: what a
+     * rebase keeps. `undefined` when it was not read whole or there is none.
+     */
+    const authorship = async (from: string, to: string): Promise<string | undefined> => {
+      const log = await port.step({
+        repoDir,
+        args: ["log", "-z", "--no-color", "--format=%an%n%ae%n%at%n%B", `${from}..${to}`],
+      });
+      if (log.code !== 0 || log.truncated || log.stdout === "") return undefined;
+      return log.stdout
+        .split("\0")
+        .map((commit) => commit.trimEnd())
+        .join("\0");
+    };
+
+    /**
+     * The commit the base goes back to, for a merge commit with one parent and a pull
+     * request that did not hold exactly one commit. Everything the pull request holds is
+     * taken out of the merge commit, and what is left is compared, as a whole tree, with
+     * the base one commit back (it was squashed) and as many commits back as the host
+     * counts (it was rebased). Commits that were rebased are the pull request's own: they
+     * keep its authors, dates and messages, and the host says the oldest came with it. Any
+     * doubt is a conflict.
+     */
+    const firstOfSeveral = async (): Promise<string | RevertAnswer> => {
+      const several: RevertAnswer = {
+        state: "conflict",
+        message:
+          "The pull request merged as several commits. A person reverts it on the code host.",
+      };
+      const unread: RevertAnswer = {
+        state: "unknown",
+        message: "The pull request could not be read.",
+      };
+      const head = merged.headSha;
+      if (!SHA_RE.test(head)) return unread;
+      if (!(await present(repoDir, head))) {
+        // By value: with no destination in the refspec, no ref of the clone is written.
+        const got = await port.step({
+          repoDir,
+          network: host,
+          args: [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            host.url,
+            `refs/pull/${input.pr}/head`,
+          ],
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (got.steered === true) {
+          return refused({
+            ok: false,
+            code: "unsupported_host",
+            message: "The managed clone's settings changed while it was fetched.",
+          });
+        }
+        if (!(await present(repoDir, head))) return unread;
+      }
+      // The branch itself was put on the base: its commits are not told from the base's own.
+      const within = await port.step({
+        repoDir,
+        args: ["merge-base", "--is-ancestor", head, mergeSha],
+      });
+      if (within.code !== 1) return several;
+      const met = await port.step({ repoDir, args: ["merge-base", parent, head] });
+      const from = met.stdout.split("\n")[0]?.trim() ?? "";
+      if (met.code !== 0 || !SHA_RE.test(from)) return several;
+      const without = await treeWithout(mergeSha, from, head);
+      if (without === undefined) return several;
+      if (without === (await treeOf(parent))) return parent;
+      const { commits } = merged;
+      if (commits === undefined || commits < 2) return several;
+      const start = await port.sha({ repoDir }, `${mergeSha}~${commits}`);
+      const oldest = await port.sha({ repoDir }, `${mergeSha}~${commits - 1}`);
+      if (start === undefined || oldest === undefined) return several;
+      if (without !== (await treeOf(start))) return several;
+      const own = await authorship(from, head);
+      if (own === undefined || own !== (await authorship(start, mergeSha))) return several;
+      let cameWith: Awaited<ReturnType<typeof pullsOfCommit>>;
+      try {
+        cameWith = await withPullsCall(call, (c) => pullsOfCommit(c, host.repo, oldest));
+      } catch {
+        return unread;
+      }
+      if (!cameWith.ok) return unread;
+      return cameWith.numbers.includes(input.pr) ? start : several;
+    };
+
+    let first = parent;
+    if (parents.length > 1) {
+      if (parents.length !== 2 || parents[1] !== merged.headSha) {
+        return {
+          state: "conflict",
+          message:
+            "The merge commit is not the pull request's own. A person reverts it on the code host.",
+        };
+      }
+    } else if (merged.commits !== 1) {
+      const found = await firstOfSeveral();
+      if (typeof found !== "string") return found;
+      first = found;
+    }
+    // The revert, made from git objects alone: a commit that puts the first tree back on the
+    // merge, merged with the base's tip, and the result as one commit on that tip.
+    const unmade = refused({
+      ok: false,
+      code: "unsupported_host",
+      message: "The revert could not be made.",
+    });
+    const undoSha = await holding(first, mergeSha);
+    if (undoSha === undefined) return unmade;
+    const result = await port.step({
+      repoDir,
+      args: ["merge-tree", "--write-tree", "--no-messages", tip, undoSha],
+    });
+    const tree = result.stdout.split("\n")[0]?.trim() ?? "";
+    // A conflict still names the tree git wrote; an exit 1 with none is git failing.
+    if (!SHA_RE.test(tree) || (result.code !== 0 && result.code !== 1)) return unmade;
+    if (result.code === 1) {
+      return { state: "conflict", message: "The revert conflicts with the base." };
+    }
+    const committed = await port.step({
+      repoDir,
+      args: ["commit-tree", tree, "-p", tip, "-F", "-"],
+      stdin: `${revertTitle(input.pr)}\n\nThis reverts commit ${mergeSha}.\n`,
+      identity: "crewhaus",
+    });
+    const revertSha = committed.stdout.trim();
+    if (committed.code !== 0 || !SHA_RE.test(revertSha)) return unmade;
+    // Before it is pushed, the revert is compared with the merge's inverse, by its patch.
     const inverse = await patchOf(mergeSha, first);
-    const made = await patchOf(`${revertSha}^`, revertSha);
-    if (inverse === undefined || made === undefined || inverse !== made || made === "") {
+    if (inverse === undefined || inverse !== (await patchOf(tip, revertSha))) {
       return { state: "conflict", message: "The revert is not exactly the merge's inverse." };
     }
     const values = [host.token];
@@ -836,6 +1000,7 @@ export function createMergeOps(port: MergePort): MergeOps {
       wi,
       pr: input.pr,
       mergeSha,
+      by: input.by,
       failing: input.failing,
       ...(port.homeLink?.(wi) !== undefined ? { homeLink: port.homeLink?.(wi) as string } : {}),
     });
@@ -860,14 +1025,6 @@ export function createMergeOps(port: MergePort): MergeOps {
       return { state: "unknown", message: "The code host could not be read before the push." };
     }
     const remoteSha = remote.stdout.trim().split(/\s+/)[0] ?? "";
-    const treeOf = async (sha: string): Promise<string | undefined> => {
-      const tree = await port.step({
-        repoDir,
-        args: ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`],
-      });
-      const out = tree.stdout.trim();
-      return tree.code === 0 && SHA_RE.test(out) ? out : undefined;
-    };
     /**
      * The branch already holds exactly this revert: one commit whose only parent is the
      * base's tip and whose tree is the revert's.
@@ -952,9 +1109,7 @@ export function createMergeOps(port: MergePort): MergeOps {
 /** A worktree's `.git` link, as text; `undefined` when it is not a plain file. */
 function readLink(dir: string): string | undefined {
   try {
-    const path = join(dir, ".git");
-    if (!lstatSync(path).isFile()) return undefined;
-    return readFileSync(path, "utf8");
+    return readRegularText(join(dir, ".git"), RECORD_MAX_BYTES, { followLinks: false });
   } catch {
     return undefined;
   }

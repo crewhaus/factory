@@ -3,8 +3,12 @@
  * passes, so a command the CLI dispatches from its receipt is checked as Home checks it.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ensureAccessSetUp, localActorOf, openAccess } from "@crewhaus/access-control";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { cliAuthorizeActor } from "./control-authority";
 
 const SRC = import.meta.dir;
 
@@ -59,4 +63,41 @@ describe("every CLI head checks a recovered command's actor", () => {
     ].join("\n");
     expect(wireCalls(planted).map((call) => call.checked)).toEqual([false, true]);
   });
+});
+
+test("a role on a group: a no for a start while the list of harnesses cannot be read, and undecided for who asks to be told", async () => {
+  const root = mkdtempSync(join(tmpdir(), "crewhaus-cli-authority-"));
+  try {
+    const hangarRoot = join(root, "hangar");
+    const env = { CREWHAUS_REGISTRY_ROOT: root, CREWHAUS_WATCHME_ROOT: join(root, "watchme") };
+    const setUp = await ensureAccessSetUp(hangarRoot, {
+      localActor: localActorOf({ username: "olive", hostname: "test-host" }),
+    });
+    if (!setUp.ok) throw new Error(setUp.reason);
+    const granted = await openAccess(hangarRoot).grant(
+      { principal: setUp.result.owner },
+      { member: "Ana", create: true, role: "operator", scope: "group:team" },
+    );
+    if (!granted.ok) throw new Error(granted.reason);
+    const dir = join(root, "bot");
+    mkdirSync(dir);
+    const registry = openHangarRegistry({ env });
+    const { id } = registry.upsert({ dir, specName: "bot", target: "cli", groups: ["team"] });
+    const authorizeActor = cliAuthorizeActor({ hangarRoot, env });
+    const ask = (how?: { readonly unknownGroups: "undecided" }) =>
+      authorizeActor(
+        granted.result.principal,
+        "h.run.submit",
+        `home/harness/${id}`,
+        undefined,
+        undefined,
+        how,
+      );
+    const both = () => [ask(), ask({ unknownGroups: "undecided" })];
+    expect(both()).toEqual([true, true]);
+    writeFileSync(registry.path, "{ not json");
+    expect(both()).toEqual([false, undefined]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

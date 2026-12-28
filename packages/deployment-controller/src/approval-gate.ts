@@ -47,9 +47,10 @@
  * `governance_approval` record so a scheduled promotion that was blocked is
  * evidenced too.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
+import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 
 /** Thrown for malformed config / approvals files. The CLI routes the message
  *  through `die()`; tests assert on `.message`. */
@@ -88,7 +89,7 @@ export function loadEnvironmentsConfig(rootDir: string): EnvironmentsConfig {
   if (!existsSync(path)) return { environments: {}, fromFile: false };
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
+    parsed = JSON.parse(readRegularText(path, RECORD_MAX_BYTES));
   } catch (err) {
     throw new ApprovalGateError(
       `${ENVIRONMENTS_CONFIG_RELPATH} is not valid JSON: ${(err as Error).message}`,
@@ -162,7 +163,7 @@ export function readApprovals(rootDir: string, specName: string, env: string): A
   if (!existsSync(path)) return [];
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
+    parsed = JSON.parse(readRegularText(path, RECORD_MAX_BYTES));
   } catch (err) {
     throw new ApprovalGateError(
       `approvals file ${path} is not valid JSON: ${(err as Error).message}`,

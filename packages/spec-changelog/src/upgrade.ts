@@ -1,3 +1,4 @@
+import { yamlFaultWords } from "@crewhaus/errors";
 import { type MigrationEngine, type SpecObject, findModelPools } from "@crewhaus/migration-engine";
 import { migrateSpecYaml } from "@crewhaus/migration-runner";
 import { type SpecDiffEntry, diffSpecYaml, specHasPath } from "@crewhaus/spec-patch";
@@ -391,7 +392,7 @@ export function planUpgrade(
       action: "validate-fail",
       fromVersion: 0,
       toVersion,
-      error: `spec is not parseable YAML: ${(err as Error).message}`,
+      error: `spec is not parseable YAML: ${yamlFaultWords(err)}`,
     };
   }
   const fromVersion = (parsed?.version ?? 0) | 0;

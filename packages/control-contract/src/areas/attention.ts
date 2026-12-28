@@ -482,7 +482,7 @@ export type AttentionCause = {
 export type AttentionFreshness = {
   readonly asOf: string;
   readonly mode: "projection" | "direct-fold";
-  /** The read stopped at its caps: the answer is behind the records. */
+  /** The read stopped at its caps, or could not open the records: the answer is behind them. */
   readonly stale?: boolean;
   /** What this read could not do, in plain words (messages unreadable, say). */
   readonly note?: string;
@@ -961,24 +961,33 @@ export type NotificationSettings = {
   readonly webhookUrl: string | null;
   readonly webhookSet: boolean;
   readonly webhookSigned: boolean;
+  /**
+   * Why Home's webhook posts nothing, or null: Home keeps its URL but does not use it, or its
+   * signing secret cannot be read. Never the URL, and only whoever manages Home's settings is
+   * told what is wrong with it.
+   */
+  readonly webhookProblem: string | null;
   readonly smtp: NotificationSmtp | null;
   readonly smtpSet: boolean;
   readonly smtpLogin: boolean;
+  /** Why Home mails nothing while the mail server's password cannot be read, or null. */
+  readonly smtpProblem: string | null;
 };
 
 /**
- * `notifications.settings.put`: Home's shared block. `webhookSigning` and `smtpPass` (the
- * mail server's password) are secrets: kept in Home's folder, never answered, never in a
- * receipt's fingerprint. A secret of at least 16 bytes is kept as given; null removes it.
+ * `notifications.settings.put`: Home's shared block. `webhookSigningSecret` and
+ * `smtpPassword` (the mail server's) are secrets: kept in Home's folder, never answered,
+ * never in a receipt's fingerprint. A signing secret of at least 16 bytes is kept as given;
+ * null removes either.
  */
 export type NotificationSettingsPut = {
   readonly rules?: readonly NotificationRuleRow[];
   readonly quietHours?: NotificationHomeQuiet;
   readonly mutedGroups?: readonly string[];
   readonly webhookUrl?: string | null;
-  readonly webhookSigning?: string | null;
+  readonly webhookSigningSecret?: string | null;
   readonly smtp?: NotificationSmtp | null;
-  readonly smtpPass?: string | null;
+  readonly smtpPassword?: string | null;
 };
 
 const NOTIFY_PUT_TWIN_REASON =
@@ -1316,11 +1325,14 @@ export const ATTENTION_MODULE = {
       permission: "home.settings.manage",
       request: "notificationSettingsPut",
       response: "commandAccepted",
-      secretFields: ["webhookSigning", "smtpPass"],
+      secretFields: ["webhookSigningSecret", "smtpPassword"],
       modelBound: {
         webhookUrl: { none: true, reason: "Where Home posts its notices; no model reads it." },
-        webhookSigning: { none: true, reason: "Signs Home's webhook posts; no model reads it." },
-        smtpPass: { none: true, reason: "Signs in to the mail server; no model reads it." },
+        webhookSigningSecret: {
+          none: true,
+          reason: "Signs Home's webhook posts; no model reads it.",
+        },
+        smtpPassword: { none: true, reason: "Signs in to the mail server; no model reads it." },
       },
       cliTwin: null,
       noTwinReason: NOTIFY_SETTINGS_TWIN_REASON,

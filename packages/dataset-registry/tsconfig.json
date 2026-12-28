@@ -4,6 +4,10 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../errors" }, { "path": "../eval-dataset" }],
+  "references": [
+    { "path": "../errors" },
+    { "path": "../eval-dataset" },
+    { "path": "../tool-safety" }
+  ],
   "include": ["src/**/*"]
 }

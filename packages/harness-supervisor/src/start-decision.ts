@@ -13,7 +13,6 @@
  *     spec (`crewhaus run`, `serve --mcp`) runs it only while it is the active
  *     deployment's spec.
  */
-import { readFileSync } from "node:fs";
 import { assertRunnable, readDeployments, readOperatorRecord } from "@crewhaus/control-records";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
 import {
@@ -23,6 +22,7 @@ import {
   launchedEntryOf,
   verifyActiveBuild,
 } from "./active-build";
+import { readSpecText } from "./env-read";
 import type { GateDecision, GateOptions } from "./gate";
 import type { PrepareRunner } from "./prepare";
 import type { SpawnPlan } from "./spawn-contracts";
@@ -168,11 +168,7 @@ export function automaticSpecRefusal(
     typeof artifact === "object" && artifact !== null
       ? (artifact as { readonly specHash?: unknown }).specHash
       : undefined;
-  let saved: string | undefined;
-  try {
-    saved = specPath === undefined ? undefined : specRevision(readFileSync(specPath, "utf8"));
-  } catch {
-    saved = undefined;
-  }
+  const text = specPath === undefined ? undefined : readSpecText(specPath);
+  const saved = text === undefined ? undefined : specRevision(text);
   return sameRevision(saved, active) ? undefined : SPEC_NOT_ACTIVE_MESSAGE;
 }

@@ -359,7 +359,7 @@ describe("a remote tool's definition is screened before the model sees it", () =
     }
     expect(entries.length).toBeGreaterThan(500);
     expect(touched).toEqual([]);
-  });
+  }, 20_000); // slow by construction: screens every builtin tool's description
 });
 
 describe("a remote tool's definition is size-capped", () => {

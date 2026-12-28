@@ -49,8 +49,8 @@ import {
   readHeldOutUses,
   verifySplitHashes,
 } from "@crewhaus/dataset-registry";
-import { readRunIndexLatest } from "@crewhaus/eval-report";
 import { MAX_JSONL_LINES } from "./constants";
+import { readEvalIndexLatest } from "./eval-files";
 import {
   absent,
   asObject,
@@ -367,9 +367,9 @@ export const datasetStatus: M3Handler = async (ctx) => {
     };
   }
   const evalsDir = safeContain(ctx, [".crewhaus", "evals"]);
-  let index: ReturnType<typeof readRunIndexLatest> = [];
+  let index: ReturnType<typeof readEvalIndexLatest> = [];
   try {
-    index = evalsDir === undefined ? [] : readRunIndexLatest(evalsDir);
+    index = evalsDir === undefined ? [] : readEvalIndexLatest(evalsDir);
   } catch {
     index = [];
   }

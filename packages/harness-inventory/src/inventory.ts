@@ -47,20 +47,12 @@
  * harness dir, the convention every subcommand resolves state from) and
  * aggregates exit codes.
  */
-import {
-  constants,
-  closeSync,
-  existsSync,
-  fstatSync,
-  openSync,
-  readSync,
-  readdirSync,
-  statSync,
-} from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { EXIT_CODES, type FailureClass } from "@crewhaus/errors";
 import { extractFeedbackRecords, mergeFeedback } from "@crewhaus/feedback-distill";
 import type { Manifest } from "@crewhaus/spec-registry";
+import { readRegularFile, readRegularHead } from "@crewhaus/tool-safety/regular-file";
 
 /** The spec file that roots a standalone harness. */
 export const HARNESS_SPEC_FILENAME = "crewhaus.yaml";
@@ -292,25 +284,10 @@ const MAX_JSONL_BYTES = 8 * 1024 * 1024;
  * harness's row, never buffer whole into memory or abort the fleet build.
  */
 function readJsonlObjectsCapped(path: string): unknown[] {
-  let text: string;
-  let byteTruncated = false;
-  try {
-    const size = statSync(path).size;
-    const fd = openSync(path, "r");
-    try {
-      const take = Math.min(size, MAX_JSONL_BYTES);
-      const buf = Buffer.alloc(take);
-      const read = readSync(fd, buf, 0, take, 0);
-      text = buf.subarray(0, read).toString("utf-8");
-      byteTruncated = size > MAX_JSONL_BYTES;
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return []; // unreadable — degrade this file, don't abort the row
-  }
-  let lines = text.split("\n");
-  if (byteTruncated) lines = lines.slice(0, -1); // the cut tore the last line
+  const head = readRegularHead(path, MAX_JSONL_BYTES);
+  if (head === undefined) return []; // unreadable — degrade this file, don't abort the row
+  let lines = head.text.split("\n");
+  if (head.truncated) lines = lines.slice(0, -1); // the cut tore the last line
   const out: unknown[] = [];
   let seen = 0;
   for (const line of lines) {
@@ -400,34 +377,10 @@ export type BuildInventoryDeps = {
 /** The most of a spec file the inventory reads for its header. */
 const SPEC_MAX_BYTES = 1024 * 1024;
 
-/**
- * A file's text, or `undefined` when it is missing, is not a regular file or is larger
- * than `maxBytes`. The open never waits: a named pipe, a socket or a device reads as
- * `undefined` at once.
- */
-function readRegularText(path: string, maxBytes: number): string | undefined {
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-  } catch {
-    return undefined;
-  }
-  try {
-    const stats = fstatSync(fd);
-    if (!stats.isFile() || stats.size > maxBytes) return undefined;
-    const buf = Buffer.alloc(stats.size);
-    let read = 0;
-    while (read < stats.size) {
-      const got = readSync(fd, buf, read, stats.size - read, read);
-      if (got === 0) break;
-      read += got;
-    }
-    return buf.subarray(0, read).toString("utf8");
-  } catch {
-    return undefined;
-  } finally {
-    closeSync(fd);
-  }
+/** A file's text, or `undefined` when there is no regular file of at most `maxBytes` there. */
+function readSpecHead(path: string, maxBytes: number): string | undefined {
+  const read = readRegularFile(path, maxBytes);
+  return read.kind === "read" ? read.text : undefined;
 }
 
 /**
@@ -442,7 +395,7 @@ export async function buildHarnessInventory(
 ): Promise<HarnessInventory> {
   let header: SpecHeader = {};
   let specUnreadable = false;
-  const specText = readRegularText(harness.specPath, SPEC_MAX_BYTES);
+  const specText = readSpecHead(harness.specPath, SPEC_MAX_BYTES);
   if (specText === undefined) {
     specUnreadable = true;
   } else {

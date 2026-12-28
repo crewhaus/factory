@@ -20,6 +20,7 @@ import {
   casAppend,
   clearWorkspaceBindings,
   deploymentsLedger,
+  foldStates,
   openActionDecision,
   readActionDecisions,
   readDelegationLog,
@@ -28,15 +29,16 @@ import {
 } from "@crewhaus/control-records";
 import type { ApproverRead } from "@crewhaus/control-records";
 import { foldReadOnly } from "@crewhaus/session-store";
-import { readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
+import { readAttempts, readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../tool-work/src/workspace/bindings";
-import { appendOutcome } from "../../tool-work/src/workspace/records";
+import { appendAttempt, appendOutcome } from "../../tool-work/src/workspace/records";
 // The tool-work package's own test set-up: a harness and a fake host with a real git half.
 import {
   type Bench,
   HARNESS,
   REPO,
   TOKEN_VARIABLE,
+  aroundGit,
   bench,
   commitFiles,
   fetchIntoClone,
@@ -241,6 +243,11 @@ const mergeRows = (dir: string) => {
 const events = (dir: string) => {
   const read = readDelegationLog(dir);
   return read.state === "present" ? read.lines.map((l) => l.event) : [];
+};
+/** Every command receipt the harness holds. */
+const receiptsOf = (dir: string): readonly Readonly<Record<string, unknown>>[] => {
+  const fold = foldStates(commandsLedgerOf(dir));
+  return fold.ok ? [...fold.objects.values()].map((o) => o.record as never) : [];
 };
 const apply = (t: Steward) =>
   t.r.service.delegations.apply(t.harness, { appliedBy: "sys:scheduler" });
@@ -575,6 +582,77 @@ describe("every other gate fails closed", () => {
   );
 });
 
+/**
+ * The steward's pull request merged on the host under a rule, with its watch open and a
+ * merge receipt that names `observed`.
+ */
+async function watchedWithReceiptNaming(t: Steward, observed: string): Promise<void> {
+  const rule = ruleOf(await enable(t));
+  await t.raise();
+  const row = mergeRows(t.b.dir).find((r) => r.subject.ref.endsWith(t.wi));
+  if (row === undefined) throw new Error("no decision");
+  const resolved = await t.r.service.decisions.resolveDelegated({
+    harnessDir: t.b.dir,
+    ref: row.id,
+    delegation: { rule, revision: 1 },
+    appliedBy: "sys:scheduler",
+  });
+  expect(resolved.outcome).toBe("decided");
+  // A receipt that names another commit.
+  const cmd = mintId("cmd");
+  plantReceipt(commandsLedgerOf(t.b.dir), {
+    id: cmd,
+    kind: "work.merge",
+    target: `${HRN}/decision/${row.id}`,
+    actor: "sys:executor",
+    via: "system",
+    state: "succeeded",
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+    authority: { kind: "delegation", rule, revision: 1 },
+    retry: { retryable: true, safety: "reconcile-first" },
+    effects: [{ kind: "work.merge", ref: `${HRN}/work/${t.wi}`, status: "done", observed }],
+  } as never);
+  const plan = { kind: "revert", binding: "app", pr: t.pr, base: "main", method: "squash" };
+  for (const event of ["planned", "decided"] as const) {
+    await appendDelegationLog(t.b.dir, {
+      v: 1,
+      at: new Date().toISOString(),
+      event,
+      rule,
+      revision: 1,
+      decision: row.id,
+      subject: row.subject,
+      ...(event === "planned" ? { plan } : { cmd }),
+      appliedBy: "sys:scheduler",
+    });
+  }
+  const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+  });
+  expect(merged.status).toBe(200);
+  await apply(t);
+  const lines = readDelegationLog(t.b.dir);
+  const evs = lines.state === "present" ? lines.lines.map((l) => [l.event, l.cmd]) : [];
+  expect(evs.filter(([e]) => e === "watch-started")).toEqual([["watch-started", cmd]]);
+}
+
+/** A second item, published from the same harness to the same base, its head's checks passed. */
+async function publishSecond(t: Steward): Promise<number> {
+  const engine = t.b.engine({ bindings: () => t.b.bindings });
+  const wi = await t.b.item({ title: "Fix the CSV header" });
+  const opened = await engine.open(wi, { actor: HARNESS });
+  if (!opened.ok) throw new Error(opened.message);
+  t.b.write(opened.worktree, "src/header.ts", "export const header = 1;\n");
+  const second = await t.b.publish(engine, wi);
+  if (!second.ok) throw new Error(second.message);
+  const pr = second.pr as number;
+  const head = (t.b.fake.pullOf(REPO, pr)?.["head"] as { sha: string }).sha;
+  t.b.fake.addCheckRun(REPO, head, { status: "completed", conclusion: "success" });
+  return pr;
+}
+
 describe("a revision is checked where it is merged", () => {
   test(
     "the base moves after the held-out checks: re-checked on the new base, never merged on the old verdict",
@@ -619,16 +697,7 @@ describe("a revision is checked where it is merged", () => {
     async () => {
       const t = await steward();
       ruleOf(await enable(t));
-      // A second item, published from the same harness to the same base.
-      const engine = t.b.engine({ bindings: () => t.b.bindings });
-      const wi2 = await t.b.item({ title: "Fix the CSV header" });
-      const opened = await engine.open(wi2, { actor: HARNESS });
-      if (!opened.ok) throw new Error(opened.message);
-      t.b.write(opened.worktree, "src/header.ts", "export const header = 1;\n");
-      const second = await t.b.publish(engine, wi2);
-      if (!second.ok) throw new Error(second.message);
-      const head2 = (t.b.fake.pullOf(REPO, second.pr as number)?.["head"] as { sha: string }).sha;
-      t.b.fake.addCheckRun(REPO, head2, { status: "completed", conclusion: "success" });
+      await publishSecond(t);
       await t.raise();
       await apply(t);
       expect(merges(t)).toHaveLength(1);
@@ -640,6 +709,88 @@ describe("a revision is checked where it is merged", () => {
       expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
       const first = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
       t.b.fake.addCheckRun(REPO, first, { status: "completed", conclusion: "success" });
+      await apply(t);
+      expect(merges(t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+});
+
+describe("an earlier merge is waited for at the commit the host merged it at", () => {
+  test(
+    "a second merge waits for the checks on that commit, and while the host does not name it",
+    async () => {
+      const t = await steward();
+      await publishSecond(t);
+      // The receipt names the pull request's head, whose checks passed.
+      await watchedWithReceiptNaming(t, t.head);
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(1);
+      expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
+      const first = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      t.b.fake.addCheckRun(REPO, first, { status: "completed", conclusion: "success" });
+      // The host does not answer for the earlier pull request, once.
+      t.b.fake.refuseNext(`/pulls/${t.pr}`, 503);
+      await apply(t);
+      expect(merges(t)).toHaveLength(1);
+      expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
+      await apply(t);
+      expect(merges(t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+});
+
+describe("an earlier merge is waited for by the pull request its rule merged", () => {
+  /** The first item's pull request merged under a rule, a second one waiting behind it. */
+  async function waiting(): Promise<{ t: Steward; first: string }> {
+    const t = await steward();
+    ruleOf(await enable(t));
+    await publishSecond(t);
+    await t.raise();
+    await apply(t);
+    expect(merges(t)).toHaveLength(1);
+    await t.raise();
+    return { t, first: t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string };
+  }
+  const passed = { status: "completed", conclusion: "success" } as const;
+
+  test(
+    "its checks are read beside a newer publish of the same item",
+    async () => {
+      const { t, first } = await waiting();
+      const newest = readAttempts(t.b.dir).get(t.wi)?.at(-1);
+      if (newest === undefined) throw new Error("no attempt");
+      const { pr: _pr, ...rest } = newest;
+      const attempt = newest.attempt + 1;
+      await appendAttempt(t.b.dir, {
+        ...rest,
+        id: `${t.wi}:${attempt}`,
+        attempt,
+        state: "started",
+      });
+      await apply(t);
+      expect(merges(t)).toHaveLength(1);
+      expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
+      t.b.fake.addCheckRun(REPO, first, passed);
+      await apply(t);
+      expect(merges(t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+
+  test(
+    "one the host puts on another branch keeps the next merge waiting",
+    async () => {
+      const { t, first } = await waiting();
+      t.b.fake.addCheckRun(REPO, first, passed);
+      const earlier = t.b.fake.pullOf(REPO, t.pr) as { base: { ref: string } };
+      earlier.base.ref = "release";
+      await apply(t);
+      expect(merges(t)).toHaveLength(1);
+      expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
+      earlier.base.ref = "main";
       await apply(t);
       expect(merges(t)).toHaveLength(2);
     },
@@ -736,7 +887,12 @@ describe("a regression rolls the merge back", () => {
       const revert = t.b.fake.pullOf(REPO, t.pr + 1);
       expect(revert).toMatchObject({ merged: true, title: `Revert #${t.pr}` });
       expect(String(revert?.["body"])).toContain(t.wi);
-      expect(String(revert?.["body"])).toContain("`ci`");
+      expect(String(revert?.["body"]).split("\n")[0]).toBe(
+        `Reverts #${t.pr} (\`${mergeSha.slice(0, 12)}\`): the base's checks failed on the merge commit (\`ci\`).`,
+      );
+      expect(t.b.fake.commentsOn(REPO, t.pr + 1)).toEqual([
+        "Merged under a delegation rule set in CrewHaus Home.\n",
+      ]);
       expect(t.b.fake.branchSha(REPO, "main")).not.toBe(before);
       expect(readDelegations(t.b.dir)).toMatchObject({
         rows: expect.arrayContaining([
@@ -839,63 +995,134 @@ describe("a regression rolls the merge back", () => {
     "a watch reverts only the commit the host merged the pull request at",
     async () => {
       const t = await steward();
-      const rule = ruleOf(await enable(t));
-      await t.raise();
-      const [row] = mergeRows(t.b.dir);
-      if (row === undefined) throw new Error("no decision");
-      const resolved = await t.r.service.decisions.resolveDelegated({
-        harnessDir: t.b.dir,
-        ref: row.id,
-        delegation: { rule, revision: 1 },
-        appliedBy: "sys:scheduler",
-      });
-      expect(resolved.outcome).toBe("decided");
-      // A finished merge whose receipt names the pull request's head as the merge commit.
-      const cmd = mintId("cmd");
-      plantReceipt(commandsLedgerOf(t.b.dir), {
-        id: cmd,
-        kind: "work.merge",
-        target: `${HRN}/decision/${row.id}`,
-        actor: "sys:executor",
-        via: "system",
-        state: "succeeded",
-        startedAt: new Date(Date.now() - 60_000).toISOString(),
-        authority: { kind: "delegation", rule, revision: 1 },
-        retry: { retryable: true, safety: "reconcile-first" },
-        effects: [
-          { kind: "work.merge", ref: `${HRN}/work/${t.wi}`, status: "done", observed: t.head },
-        ],
-      } as never);
-      const plan = { kind: "revert", binding: "app", pr: t.pr, base: "main", method: "squash" };
-      for (const event of ["planned", "decided"] as const) {
-        await appendDelegationLog(t.b.dir, {
-          v: 1,
-          at: new Date().toISOString(),
-          event,
-          rule,
-          revision: 1,
-          decision: row.id,
-          subject: row.subject,
-          ...(event === "planned" ? { plan } : { cmd }),
-          appliedBy: "sys:scheduler",
-        });
-      }
-      const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
-        method: "PUT",
-        headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
-      });
-      expect(merged.status).toBe(200);
-      await apply(t);
-      const lines = readDelegationLog(t.b.dir);
-      const evs = lines.state === "present" ? lines.lines.map((l) => [l.event, l.cmd]) : [];
-      expect(evs.filter(([e]) => e === "watch-started")).toEqual([["watch-started", cmd]]);
+      await watchedWithReceiptNaming(t, t.head);
       const opened = posts(t).length;
       expect(merges(t)).toHaveLength(1);
+      // A failing check on the pull request's head says nothing of the base.
       t.b.fake.addCheckRun(REPO, t.head, { status: "completed", conclusion: "failure" });
-      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
       expect(posts(t)).toHaveLength(opened);
       expect(merges(t)).toHaveLength(1);
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({
+        merged: true,
+        head: { ref: `crewhaus/revert-${mergeSha.slice(0, 10)}` },
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "a watch the host does not answer stays open, and rolls back once it does",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      const opened = posts(t).length;
+      t.b.fake.refuseNext(`/pulls/${t.pr}`, 503);
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+      expect(posts(t)).toHaveLength(opened);
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+    },
+    SLOW,
+  );
+
+  for (const [what, change, settled] of [
+    [
+      "does not answer for the pull request",
+      (t: Steward) => t.b.fake.refuseNext(`/pulls/${t.pr}`, 503),
+      { state: "unknown", outcome: { code: "unavailable" } },
+    ],
+    [
+      "puts the pull request on another branch",
+      (t: Steward) => {
+        (t.b.fake.pullOf(REPO, t.pr) as { base: { ref: string } }).base.ref = "release";
+      },
+      { state: "failed", outcome: { code: "conflict" } },
+    ],
+  ] as const) {
+    test(
+      `a rollback opens nothing when the host ${what} once it started`,
+      async () => {
+        const t = await steward();
+        const { mergeSha } = await mergedUnderRule(t);
+        t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+        const opened = posts(t).length;
+        const from = t.b.fake.requests().length;
+        let changed = false;
+        // The watch read the merge commit's checks to the end; the rollback asks next.
+        const git = aroundGit((args, run) => {
+          const read = t.b.fake.requests().slice(from);
+          if (!changed && read.some((r) => r.endsWith(`/commits/${mergeSha}/status`))) {
+            changed = true;
+            change(t);
+          }
+          return run();
+        });
+        Object.assign(t.deps.engine as object, { git });
+        await apply(t);
+        expect(changed).toBe(true);
+        const reverts = [...receiptsOf(t.b.dir)].filter((r) => r["kind"] === "work.revert");
+        expect(reverts).toHaveLength(1);
+        expect(reverts[0]).toMatchObject(settled);
+        expect(posts(t)).toHaveLength(opened);
+      },
+      SLOW,
+    );
+  }
+
+  for (const state of ["started", "done"] as const) {
+    test(
+      `a watch follows the pull request its rule merged, beside a newer publish that is ${state}`,
+      async () => {
+        const t = await steward();
+        const { mergeSha } = await mergedUnderRule(t);
+        const newest = readAttempts(t.b.dir).get(t.wi)?.at(-1);
+        if (newest === undefined) throw new Error("no attempt");
+        const { pr: _pr, ...rest } = newest;
+        const attempt = newest.attempt + 1;
+        const next = { ...rest, id: `${t.wi}:${attempt}`, attempt };
+        await appendAttempt(t.b.dir, { ...next, state: "started" });
+        if (state === "done") {
+          await appendAttempt(t.b.dir, { ...next, state: "pushed" });
+          await appendAttempt(t.b.dir, { ...next, state: "done", pr: t.pr + 50 });
+        }
+        expect(readAttempts(t.b.dir).get(t.wi)?.at(-1)).toMatchObject({ attempt, state });
+        t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+        expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+        expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({
+          title: `Revert #${t.pr}`,
+          head: { ref: `crewhaus/revert-${mergeSha.slice(0, 10)}` },
+        });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a commit that lands on the base during a rollback does not stop it",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      let landing: string[] = ["fetch", "refs/remotes/origin/main^{commit}"];
+      const git = aroundGit((args, run) => {
+        if (landing[0] !== undefined && args.includes(landing[0])) {
+          landing = landing.slice(1);
+          t.b.fake.writeOnBranch(
+            REPO,
+            "main",
+            { [`docs-${landing.length}.md`]: "other work\n" },
+            "Other",
+          );
+        }
+        return run();
+      });
+      Object.assign(t.deps.engine as object, { git });
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(landing).toEqual([]);
     },
     SLOW,
   );
@@ -919,21 +1146,23 @@ describe("a regression rolls the merge back", () => {
   );
 
   test(
-    "a revert merges only once every check on its head is read: the 101st fails it",
+    "a failing check on a revert's head, the 101st read, ends the revert at once",
     async () => {
       const t = await steward();
       const { mergeSha } = await mergedUnderRule(t);
       t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
-      let fired = false;
+      let waits = 0;
       t.hooks.onSleep = () => {
-        if (fired) return;
-        fired = true;
+        waits += 1;
+        if (waits > 1) return;
         const head = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { sha: string }).sha;
         for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
           t.b.fake.addCheckRun(REPO, head, run);
         }
       };
       expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      // The failing read ends it, not the time limit.
+      expect(waits).toBe(1);
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
       expect(merges(t)).toHaveLength(1);
     },
@@ -1192,11 +1421,11 @@ describe("a person's revert", () => {
   const posts = (t: Steward) =>
     t.b.fake.requests().filter((r) => r.startsWith("POST ") && r.endsWith("/pulls"));
   /** Merged on the code host by a person there, with a real merge commit. */
-  const mergedOnHost = async (t: Steward) => {
+  const mergedOnHost = async (t: Steward, sha = t.head, method = "squash") => {
     const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
       method: "PUT",
       headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
-      body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+      body: JSON.stringify({ sha, merge_method: method }),
     });
     expect(merged.status).toBe(200);
   };
@@ -1226,7 +1455,105 @@ describe("a person's revert", () => {
       await mergedOnHost(t);
       const answer = await revert(t, OWNER);
       expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
-      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: true });
+      const pull = t.b.fake.pullOf(REPO, t.pr + 1);
+      expect(pull).toMatchObject({ merged: true });
+      // What the host reads says a person asked for it.
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      expect(t.b.fake.commentsOn(REPO, t.pr + 1)).toEqual(["Merged from CrewHaus Home.\n"]);
+      expect(String(pull?.["body"]).split("\n")[0]).toBe(
+        `Reverts #${t.pr} (\`${mergeSha.slice(0, 12)}\`), from CrewHaus Home.`,
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "a person's revert of a pull request of two commits, merged by rebase, undoes both",
+    async () => {
+      const t = await steward();
+      const branch = (t.b.fake.pullOf(REPO, t.pr)?.["head"] as { ref: string }).ref;
+      const head = t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "a note\n" }, "Second");
+      const before = t.b.fake.branchSha(REPO, "main") as string;
+      await mergedOnHost(t, head, "rebase");
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      await fetchIntoClone(t.b, "main");
+      const clone = join(t.b.dir, ".crewhaus/workspaces/app/repo");
+      const tree = (sha: string) => gitIn(clone, ["rev-parse", `${sha}^{tree}`]);
+      expect(tree(t.b.fake.branchSha(REPO, "main") as string)).toBe(tree(before));
+    },
+    SLOW,
+  );
+
+  for (const [what, set, merged, code] of [
+    ["did not merge", () => undefined, false, "conflict"],
+    [
+      "merged into another branch",
+      (t: Steward) => {
+        (t.b.fake.pullOf(REPO, t.pr) as { base: { ref: string } }).base.ref = "release";
+      },
+      true,
+      "conflict",
+    ],
+    [
+      "is not answered for by the host",
+      (t: Steward) => t.b.fake.refuseNext(`/pulls/${t.pr}`, 503),
+      true,
+      "unavailable",
+    ],
+    [
+      "merged at a commit the host does not name",
+      (t: Steward) => {
+        Reflect.deleteProperty(t.b.fake.pullOf(REPO, t.pr) as object, "merge_commit_sha");
+      },
+      true,
+      "unavailable",
+    ],
+  ] as const) {
+    test(
+      `a person's revert of a pull request that ${what} opens nothing, and says ${code}`,
+      async () => {
+        const t = await steward();
+        if (merged) await mergedOnHost(t);
+        set(t);
+        const opened = posts(t).length;
+        const asked = merges(t).length;
+        const answer = await revert(t);
+        expect(answer).toMatchObject({
+          ok: true,
+          receipt: { state: "failed", outcome: { code } },
+        });
+        // No revert was tried: the receipt names none.
+        const effects = answer.ok ? (answer.receipt.effects ?? []) : [];
+        expect(effects.filter((e) => e.kind === "work.revert")).toEqual([]);
+        expect(posts(t)).toHaveLength(opened);
+        expect(merges(t)).toHaveLength(asked);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a person's revert that conflicts with the base says so, and names the revert it tried",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      t.b.fake.writeOnBranch(
+        REPO,
+        "main",
+        { "src/dates.ts": "export const parse = 9;\n" },
+        "Later",
+      );
+      const opened = posts(t).length;
+      const answer = await revert(t);
+      expect(answer).toMatchObject({
+        ok: true,
+        receipt: { state: "failed", outcome: { code: "conflict" } },
+      });
+      expect(answer.ok && answer.receipt.effects).toMatchObject([
+        { kind: "work.revert", status: "failed" },
+      ]);
+      expect(posts(t)).toHaveLength(opened);
     },
     SLOW,
   );

@@ -100,6 +100,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isLoopbackAddress } from "@crewhaus/access-control";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
+import { ENV_FILE_MAX_BYTES } from "@crewhaus/harness-supervisor";
 import { type DirIdentity, openForReadSync } from "@crewhaus/tool-safety/fs";
 import { currentCommand } from "./command-context";
 import { parseEnvText } from "./env-file";
@@ -470,9 +471,14 @@ type FileRead =
  * directory: `root` is the one the opener looked in, and it has to be `dir`. With `links`
  * refused, a file that is a link, or has a second name, is not read.
  */
-function readInside(dir: DirIdentity, name: string, links: "allow" | "refuse"): FileRead {
+function readInside(
+  dir: DirIdentity,
+  name: string,
+  links: "allow" | "refuse",
+  maxBytes: number,
+): FileRead {
   const read = openForReadSync(dir.real, name, {
-    maxBytes: SPEC_FILE_MAX_BYTES,
+    maxBytes,
     followLeafSymlink: links === "allow",
     hardLinks: links,
   });
@@ -494,23 +500,24 @@ function readOwnSpec(ctx: SessionContext, dir: DirIdentity): string | undefined 
   } catch {
     return undefined;
   }
-  return readInside(dir, "crewhaus.yaml", "allow").text || undefined;
+  return readInside(dir, "crewhaus.yaml", "allow", SPEC_FILE_MAX_BYTES).text || undefined;
 }
 
 /**
  * The harness's own `.env` and `.env.local`, values included: read to answer "does this
  * harness carry the key ITSELF", never to serialize anything. Each is read only as a regular
- * file found from the harness's own directory. A link of either kind is not read, wherever it
- * leads, and the file that was opened is the one that is checked. The later file wins, so while
- * it is there and can't be read, what the earlier one says does not count. Nothing counts when
- * the harness's directory is no longer `dir`, the one it was when its spec was read.
+ * file found from the harness's own directory, and only when it is no larger than an env file
+ * a start reads. A link of either kind is not read, wherever it leads, and the file that was
+ * opened is the one that is checked. The later file wins, so while it is there and can't be
+ * read, what the earlier one says does not count. Nothing counts when the harness's directory
+ * is no longer `dir`, the one it was when its spec was read.
  */
 function readOwnEnv(ctx: SessionContext, dir: DirIdentity | undefined): OwnEnv {
   if (dir === undefined) return { vars: {} };
   let vars: Record<string, string> = {};
   let unread: UnreadFile | undefined;
   for (const name of [".env", ".env.local"] as const) {
-    const read = readInside(dir, name, "refuse");
+    const read = readInside(dir, name, "refuse", ENV_FILE_MAX_BYTES);
     if (read.text !== undefined) Object.assign(vars, parseEnvText(read.text));
     else if (!read.absent) {
       unread = { name, link: read.link };

@@ -30,7 +30,7 @@
  * References: `claude-code/utils/sessionStorage.ts`, `agent-framework/_sessions.py`.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
 import {
@@ -57,8 +57,10 @@ import {
   openForReadSync,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import {
   type ApprovalDecisions,
+  type EndsAnswer,
   allowSingleOwner,
   createApprovalWriter,
   sweepApprovals,
@@ -734,17 +736,23 @@ export function summarizeSessionIntoIndex(
 
 /**
  * A session log's text, or undefined when there is none. A link, FIFO or
- * directory at the name is refused (thrown), never read.
+ * directory at the name is refused (thrown), never read, and so is a log of
+ * more than {@link LOG_MAX_BYTES}.
  */
 function readSessionLog(logPath: string): string | undefined {
   const abs = resolve(logPath);
-  const opened = openForReadFd(dirname(abs), basename(abs), { followLeafSymlink: false });
+  const opened = openForReadFd(dirname(abs), basename(abs), {
+    maxBytes: LOG_MAX_BYTES,
+    followLeafSymlink: false,
+  });
   if (!opened.ok) {
     if (opened.code === "not-found") return undefined;
     throw refusal("read", "the session log", abs, opened);
   }
   try {
-    return readFileSync(opened.fd, "utf-8");
+    // As it was at the open: what is added meanwhile is never read in part.
+    const { size } = opened.stats;
+    return readFrom(opened.fd, 0, size, size).toString("utf8");
   } finally {
     closeSync(opened.fd);
   }
@@ -989,7 +997,12 @@ export type ConsumeRequest = {
 };
 
 export type ConsumeAnswer =
-  | { readonly outcome: "consumed"; readonly record: PendingApproval }
+  | {
+      readonly outcome: "consumed";
+      readonly record: PendingApproval;
+      /** Why a line of the spend is still to be written, when one is. The grant is spent. */
+      readonly owed?: string;
+    }
   | {
       readonly outcome: "refused";
       readonly reason: VerifyReason;
@@ -1067,12 +1080,10 @@ export interface PendingApprovalStore {
    * Withdraw what the runs named were waiting on, when they are cancelled: every
    * request bound to one of them that is pending, or granted and unspent, is
    * superseded `run-cancelled`, naming the first canonical run id. Nothing is
-   * asked in its place. Optional, like `consume`.
+   * asked in its place. One that can't be ended keeps no other one open: the call
+   * throws `RequestsNotEndedError` at the end. Optional, like `consume`.
    */
-  supersedeRun?(
-    runIds: readonly string[],
-    request: SupersedeRunRequest,
-  ): Promise<{ readonly superseded: string[] }>;
+  supersedeRun?(runIds: readonly string[], request: SupersedeRunRequest): Promise<EndsAnswer>;
 }
 
 export { DEFAULT_APPROVALS_FILENAME } from "./approvals/log";
@@ -1262,8 +1273,11 @@ export {
   type DeferAnswer,
   type DeferRequest,
   DEFER_REASONS,
+  type EndsAnswer,
   type FallbackAnswer,
   type FallbackRequest,
+  RequestClaimError,
+  RequestsNotEndedError,
   SUPERSEDE_REASONS,
   type SupersedeAnswer,
   type SupersedeRequest,
@@ -1272,8 +1286,10 @@ export {
   expireOpenApprovals,
   generateApprovalId,
   openApprovalsIn,
+  openApprovalsOf,
   parseDeferUntil,
   supersedeErasedApprovals,
+  writeOwedLines,
 } from "./approvals/decide";
 export {
   type ApprovalFold,
@@ -1313,6 +1329,7 @@ export {
 export {
   type HarnessSessionRoot,
   SESSION_DIR_ENV,
+  closedSessionRoot,
   containedSessionRoot,
   resolveHarnessSessionRoot,
 } from "./approvals/root";

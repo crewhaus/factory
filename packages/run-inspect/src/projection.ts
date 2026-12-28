@@ -12,7 +12,7 @@
  * the state says it was capped.
  */
 import { CANONICAL_RUN_ID_RE, SESSION_ID_RE } from "@crewhaus/control-contract";
-import type { ResumeItem } from "@crewhaus/control-records";
+import { type ResumeItem, keepNewest } from "@crewhaus/control-records";
 import type { RunRow } from "./load";
 
 /** As many runs as Home's run read model keeps. */
@@ -107,20 +107,21 @@ export function emptyInspectModel(): InspectModel {
   return { runs: {}, children: {}, byWork: {}, bySession: {} };
 }
 
-/** Add `run` to the list under `key`, once. */
+/** Add `run` to the list under `key`. A run is under one key of a map, set once. */
 function listed(map: Record<string, string[]>, key: string, run: string): void {
   const list = Object.hasOwn(map, key) ? (map[key] as string[]) : [];
-  if (!list.includes(run)) list.push(run);
+  list.push(run);
   map[key] = list;
 }
 
-/** Drop `run` from every list, for a run pushed out at the cap. */
-function unlisted(map: Record<string, string[]>, run: string): void {
-  for (const [key, list] of Object.entries(map)) {
-    const kept = list.filter((id) => id !== run);
-    if (kept.length === 0) delete map[key];
-    else if (kept.length !== list.length) map[key] = kept;
-  }
+/** Drop `run`, pushed out at the cap, from the list under its `key`. */
+function unlisted(map: Record<string, string[]>, key: string | undefined, run: string): void {
+  if (key === undefined || !Object.hasOwn(map, key)) return;
+  const list = map[key] as string[];
+  // The oldest run of all: the first of its list.
+  const at = list.indexOf(run);
+  if (at >= 0) list.splice(at, 1);
+  if (list.length === 0) delete map[key];
 }
 
 /** Fold one run-ledger item into the model, in place. */
@@ -133,22 +134,19 @@ export function foldInspectModel(state: InspectModel, item: ResumeItem): Inspect
   let skeleton = Object.hasOwn(state.runs, id) ? state.runs[id] : undefined;
   const trigger = triggerSkeletonOf(row["trigger"]);
   if (skeleton === undefined) {
-    const ids = Object.keys(state.runs);
-    if (ids.length >= INSPECT_MODEL_MAX) {
-      const oldest = ids[0] as string;
-      delete state.runs[oldest];
-      unlisted(state.children, oldest);
-      unlisted(state.byWork, oldest);
-      unlisted(state.bySession, oldest);
-      state.truncated = true;
-    }
     // The first row's trigger: the one a summary reads when the newest row has none.
     skeleton = { state: runState };
     if (trigger !== undefined) {
       const { kind, ...first } = trigger;
       Object.assign(skeleton, { trigger: kind, ...first });
     }
-    state.runs[id] = skeleton;
+    const oldest = keepNewest(state.runs, id, skeleton, INSPECT_MODEL_MAX);
+    if (oldest !== undefined) {
+      unlisted(state.children, oldest.value.parent, oldest.id);
+      unlisted(state.byWork, oldest.value.workItem, oldest.id);
+      unlisted(state.bySession, oldest.value.session, oldest.id);
+      state.truncated = true;
+    }
   } else if (trigger !== undefined) {
     skeleton.newestTrigger = trigger;
   } else {

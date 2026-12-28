@@ -19,6 +19,17 @@
  * accepted, so a refusal writes nothing. The plan's effect runs once the receipt is
  * written, and settles it.
  *
+ * A start asks again whether the person who asked for it may still start it (`h.run.submit`,
+ * through exactly the credential and the sign-in session they came through), after the run's
+ * row is written and before anything starts. A job is asked about again when its turn comes
+ * and once its preparation is done, right before it is spawned. A run refused there is
+ * cancelled (`authority-revoked`) and its command settles `rejected` (`forbidden`); one
+ * whose check cannot be decided is refused too when its command names a credential or a
+ * session. A managed run starts in its daemon, which reads none of Home's access records:
+ * Home asks once and admits it (`admitManagedRun`), and the daemon's follower starts no run
+ * of Home's that Home did not admit. While it waits, a revocation's sweep cancels it, and
+ * its queue limit is never later than the end of the access it was queued with.
+ *
  * Cancelling a run withdraws what it waits on. A parked job run that nothing holds (its
  * process ends when it parks) is cancelled here, with no daemon and no Home running: under
  * the run ledger's lock, while it is still parked, every request bound to it, to the
@@ -65,6 +76,7 @@ import {
   controlPaths,
   foldStates,
   intakeVerdict,
+  ledgerAppendRefusal,
   publishClaim,
   readPage,
   runMarkFieldsOf,
@@ -72,7 +84,11 @@ import {
   withLedgerLock,
 } from "@crewhaus/control-records";
 import type { ControlClient, ControlTarget } from "@crewhaus/gateway-protocol/control-client";
-import { HOME_RUN_TENANT, queueManagedRun } from "@crewhaus/gateway-server/managed-runs";
+import {
+  HOME_RUN_TENANT,
+  admitManagedRun,
+  queueManagedRun,
+} from "@crewhaus/gateway-server/managed-runs";
 import {
   type ApiRunInput,
   type StartResult,
@@ -81,8 +97,17 @@ import {
   removeApiRunInput,
   resolveBundle,
 } from "@crewhaus/harness-supervisor";
-import { containedSessionRoot, createPendingApprovalStore } from "@crewhaus/session-store";
+import {
+  DEFAULT_TTL_DAYS,
+  RequestsNotEndedError,
+  closedSessionRoot,
+  containedSessionRoot,
+  createPendingApprovalStore,
+  openApprovalsOf,
+  resolveHarnessSessionRoot,
+} from "@crewhaus/session-store";
 import { type WorkActor, openWorkStore } from "@crewhaus/tool-work/work-items";
+import type { SubmitterCheck } from "./commands";
 import type { ReconcileContext, Reconciler, Reconciliation, Settlement } from "./executor";
 import { type Outcome, outcomeOf } from "./refusal";
 
@@ -145,18 +170,41 @@ export const API_RUN_BUSY_MESSAGES: Readonly<Record<"harness" | "home", string>>
 /** What a planned effect returns: how the command ended, and what the caller is answered. */
 export type RunEffectAnswer<T> = { readonly settle: Settlement; readonly value: T };
 
-/** A planned run operation: refused, or an effect to run once its receipt is written. */
+/**
+ * A planned run operation: refused, or an effect to run once its receipt is written. The
+ * effect takes the check of who submitted it: one that starts a run asks it where it starts.
+ */
 export type RunPlan<T> =
   | { readonly ok: false; readonly refusal: RunRefusal }
   | {
       readonly ok: true;
-      readonly effect: (receipt: CommandReceipt) => Promise<RunEffectAnswer<T>>;
+      readonly effect: (
+        receipt: CommandReceipt,
+        check: SubmitterCheck,
+      ) => Promise<RunEffectAnswer<T>>;
     };
+
+/** What a start is answered when whoever asked for the run may not start it, or that cannot be told. */
+export const API_RUN_NOT_ALLOWED_MESSAGE =
+  "Whoever asked for this run may not start it now, or that could not be checked.";
+
+/** What every run is started under, whichever command asked for it. */
+export const START_PERMISSION = "h.run.submit";
 
 /** What the head lends a run operation. Every part is optional; one that is missing refuses. */
 export type RunHome = {
-  /** Start one job for an API run through the head's supervisor (its plan passes `apiRun`). */
-  readonly startRunJob?: (harnessDir: string, apiRun: ApiRunInput) => Promise<StartResult>;
+  /**
+   * Start one job for an API run through the head's supervisor (its plan passes `apiRun`).
+   * `mayStart` says whether whoever asked for the run may still start it: a head asks it
+   * when the start's turn comes, before it prepares or spawns anything, hands it to its
+   * supervisor, which asks again once the preparation is done, and refuses the start on
+   * `false`.
+   */
+  readonly startRunJob?: (
+    harnessDir: string,
+    apiRun: ApiRunInput,
+    mayStart: () => boolean,
+  ) => Promise<StartResult>;
   /** Stop the job process that holds a run, when this head holds it. `false`: it does not. */
   readonly stopRunJob?: (harnessDir: string, runId: string) => Promise<boolean>;
   /** The client the head reaches a daemon's control plane with. */
@@ -221,7 +269,10 @@ export type CreateRunRequest = {
   readonly triggerKind?: "retry";
   /** What to do when the run is interrupted (`retry-once`), on its `queued` row. */
   readonly onInterrupt?: "ask" | "retry-once";
-  /** When a run still queued then is cancelled instead of started (ISO), on its `queued` row. */
+  /**
+   * When a run still queued then is cancelled instead of started (ISO), on its `queued` row.
+   * A managed run's is brought forward to the end of the access it is queued with.
+   */
   readonly queuedUntil?: string;
   /**
    * What the run is marked with from its first row on: on its `queued` row, so no reader
@@ -389,6 +440,118 @@ export function runRowOf(harnessDir: string, runId: string): RunRow | undefined 
   if (!fold.ok) return undefined;
   const found = fold.objects.get(runId);
   return found === undefined ? undefined : ({ ...found.record, id: runId } as RunRow);
+}
+
+/** Whether a run has ended, read now; a run whose rows cannot be read has not. */
+export function runEnded(harnessDir: string, runId: string): boolean {
+  return TERMINAL.has(String(runRowOf(harnessDir, runId)?.["state"]));
+}
+
+/** Who asked for a run, and the credential and sign-in session they came through. */
+export type RunCreator = {
+  readonly by: string;
+  readonly byCredential?: string;
+  readonly bySession?: string;
+  /**
+   * The row names a credential or a session by something that is no id of one: what they came
+   * through is not known, so whether it still holds cannot be decided.
+   */
+  readonly unreadable?: true;
+};
+
+/** The creator a row names, when it names one. The one reader of `by` and what is beside it. */
+export function creatorOf(row: Readonly<Record<string, unknown>>): RunCreator | undefined {
+  const { by, byCredential, bySession } = row;
+  if (typeof by !== "string") return undefined;
+  const isRef = (value: unknown): value is string =>
+    typeof value === "string" && isId("crd", value);
+  const damaged = [byCredential, bySession].some((ref) => ref !== undefined && !isRef(ref));
+  return {
+    by,
+    ...(isRef(byCredential) ? { byCredential } : {}),
+    ...(isRef(bySession) ? { bySession } : {}),
+    ...(damaged ? { unreadable: true as const } : {}),
+  };
+}
+
+/** How a resume that started nothing ended. */
+const NOT_RESUMED: ReadonlySet<string> = new Set(["rejected", "failed", "cancelled"]);
+
+/**
+ * Who last resumed each of these runs of one harness, from its command receipts: the newest
+ * `runs.resume` that was not refused. A run's own rows name only who asked for it.
+ *
+ * First consumer: the revocation sweep.
+ */
+export function runResumersOf(
+  harness: string,
+  runIds: ReadonlySet<string>,
+  receipts: readonly CommandReceipt[],
+): ReadonlyMap<string, RunCreator> {
+  const newest = new Map<string, CommandReceipt>();
+  for (const receipt of receipts) {
+    if (receipt.kind !== "runs.resume" || NOT_RESUMED.has(receipt.state)) continue;
+    const ref = parseRef(receipt.target);
+    if ("error" in ref || ref.kind !== "run" || ref.scope !== harness || !runIds.has(ref.id)) {
+      continue;
+    }
+    const known = newest.get(ref.id);
+    if (known === undefined || Date.parse(known.acceptedAt) <= Date.parse(receipt.acceptedAt)) {
+      newest.set(ref.id, receipt);
+    }
+  }
+  return new Map(
+    [...newest].map(([id, receipt]) => [
+      id,
+      {
+        by: receipt.actor,
+        ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
+        ...(receipt.sessionRef !== undefined ? { bySession: receipt.sessionRef } : {}),
+      },
+    ]),
+  );
+}
+
+/**
+ * Who asked for each of these runs, from the row each entered with: its oldest `queued` or
+ * `running` one. The rows a run writes as it goes on name nobody, so its newest row does not
+ * say. Read to the start of the ledger; `whole` is `false` when part of it could not be
+ * read, and a run whose first row is there may then be missing.
+ *
+ * First consumer: the revocation sweep.
+ */
+export function runCreatorsOf(
+  harnessDir: string,
+  runIds: ReadonlySet<string>,
+): { readonly creators: ReadonlyMap<string, RunCreator>; readonly whole: boolean } {
+  const ledger = runsLedger(harnessDir);
+  const entered = new Map<string, LedgerRecord>();
+  let whole = true;
+  let before: CursorPosition | undefined;
+  for (;;) {
+    let page: ReturnType<typeof readPage>;
+    try {
+      page = readPage(ledger, { limit: 1000, ...(before !== undefined ? { before } : {}) });
+    } catch {
+      whole = false;
+      break;
+    }
+    if (page.gaps.length > 0) whole = false;
+    for (const { record } of page.items) {
+      const id = record["id"];
+      if (typeof id !== "string" || !runIds.has(id)) continue;
+      // Newest first: the last one kept is the oldest.
+      if (record["state"] === "queued" || record["state"] === "running") entered.set(id, record);
+    }
+    if (page.next === undefined) break;
+    before = page.next;
+  }
+  const creators = new Map<string, RunCreator>();
+  for (const [id, record] of entered) {
+    const creator = creatorOf(record);
+    if (creator !== undefined) creators.set(id, creator);
+  }
+  return { creators, whole };
 }
 
 /** The run's ref, `<hrn>/run/<id>`. */
@@ -585,6 +748,60 @@ function runningOutcome(runId: string): Outcome {
   return outcome as unknown as Outcome;
 }
 
+/**
+ * Refuse the start of a run this command just queued, because whoever asked for it may not
+ * start it, or that could not be decided for a command that names a credential or a
+ * session. The run is cancelled through its own claim (`authority-revoked`), so nothing
+ * starts it later, and its input goes. A run somebody holds by then is stopped the way a
+ * cancel stops it; one that could not be stopped is said on the receipt (`not-stopped`), and
+ * so is one whose claim or `cancelled` row could not be written (`failed`): it was not
+ * started, and stays queued until it is cancelled or its queue limit passes.
+ * The command settles `rejected`, `forbidden`, as a dispatched one does.
+ */
+async function refuseStart(
+  req: CreateRunRequest,
+  shape: "job" | "managed",
+  receipt: CommandReceipt,
+): Promise<RunEffectAnswer<RunCreateValue>> {
+  const row = runRowOf(req.harnessDir, req.runId) ?? {
+    id: req.runId,
+    ...(shape === "managed" ? { tenant: HOME_RUN_TENANT } : {}),
+  };
+  const cancelled = cancelQueuedRun(
+    req.harnessDir,
+    row,
+    { by: "sys:reconcile", cmd: receipt.id, reason: "authority-revoked" },
+    new Date((req.home.now ?? Date.now)()).toISOString(),
+  );
+  const ended = (): boolean => runEnded(req.harnessDir, req.runId);
+  const ref = runRefOf(req.harness, req.runId);
+  let left = false;
+  if (cancelled.kind === "already-started" && !ended()) {
+    left = true;
+    try {
+      const plan = await cancelPlan(req, shape);
+      const stopped = plan.ok ? await plan.effect(receipt, () => true) : undefined;
+      left = stopped?.settle.state !== "succeeded" && !ended();
+    } catch {
+      // Said below: the run may still be going.
+    }
+  }
+  removeApiRunInput(req.harnessDir, req.runId);
+  return {
+    settle: {
+      state: "rejected",
+      outcome: outcomeOf("forbidden"),
+      ...(cancelled.kind === "failed"
+        ? { effects: [{ kind: "run", ref, status: "failed" as const }] }
+        : {}),
+      ...(left
+        ? { effects: [{ kind: "run", ref, status: "failed" as const, note: "not-stopped" }] }
+        : {}),
+    },
+    value: { problem: API_RUN_NOT_ALLOWED_MESSAGE, warnings: [] },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // The job adapter: cli, crew, workflow, graph
 // ---------------------------------------------------------------------------
@@ -664,8 +881,9 @@ const jobRunAdapter: RunAdapter = {
     const startRunJob = req.home.startRunJob;
     return {
       ok: true,
-      async effect(receipt) {
+      async effect(receipt, check) {
         const cli = req.target === "cli";
+        const mayStart = (): boolean => check(START_PERMISSION);
         const item = await workItemFor(req, planned.work, receipt);
         if ("problem" in item) {
           return {
@@ -706,6 +924,7 @@ const jobRunAdapter: RunAdapter = {
           ...(item.wi !== undefined ? { workItem: item.wi } : {}),
           by: receipt.actor,
           ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
+          ...(receipt.sessionRef !== undefined ? { bySession: receipt.sessionRef } : {}),
           cmd: receipt.id,
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
           ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
@@ -720,15 +939,23 @@ const jobRunAdapter: RunAdapter = {
             value: { problem: `the queued row could not be written: ${queued.code}`, warnings: [] },
           };
         }
+        // Asked once the row is on the ledger: a revocation's sweep either finds the row, or
+        // changed the access records before this looks at them.
+        if (!mayStart()) return refuseStart(req, "job", receipt);
         let started: StartResult;
         try {
-          started = await startRunJob(req.harnessDir, {
-            runId: req.runId,
-            ...(cli ? { inputFile: written.path } : { stdinFile: written.path }),
-          });
+          started = await startRunJob(
+            req.harnessDir,
+            {
+              runId: req.runId,
+              ...(cli ? { inputFile: written.path } : { stdinFile: written.path }),
+            },
+            mayStart,
+          );
         } catch (err) {
           started = { ok: false, reason: "plan-failed", stage: "spawn", error: err as Error };
         }
+        if (!started.ok && !mayStart()) return refuseStart(req, "job", receipt);
         if (!started.ok) {
           withdrawQueued(req.harnessDir, req.runId, receipt);
           return {
@@ -782,15 +1009,15 @@ const jobRunAdapter: RunAdapter = {
         { verb: `crewhaus runs resume ${req.runId}` },
       );
     }
-    const children = childRunsOf(req.harnessDir, req.runId);
-    if (children === undefined) {
+    const family = runFamilyOf(req.harnessDir, req.runId);
+    if (family === undefined) {
       return refused(
         "unavailable",
         "records_unreadable",
         "The run records could not be read whole, so nothing was resumed.",
       );
     }
-    const pending = await pendingFor(req.harnessDir, familyOf(row, children));
+    const pending = await pendingFor(req.harnessDir, familyOf(req.runId, family));
     if (pending === undefined) {
       return refused(
         "conflict",
@@ -817,18 +1044,27 @@ const jobRunAdapter: RunAdapter = {
     const inputs = join(req.harnessDir, controlPaths(req.harnessDir).inputsDir);
     const cli = req.target === "cli";
     const file = join(inputs, cli ? `${req.runId}.json` : `${req.runId}.txt`);
+    // Refused, the run stays parked as it is: what it waited on, and its input, are kept.
+    const notAllowed = (): RunEffectAnswer<RunActionValue> => ({
+      settle: { state: "rejected", outcome: outcomeOf("forbidden") },
+      value: { run: req.runId, problem: API_RUN_NOT_ALLOWED_MESSAGE },
+    });
     return {
       ok: true,
-      async effect() {
+      async effect(_receipt, check) {
+        const mayStart = (): boolean => check(START_PERMISSION);
+        if (!mayStart()) return notAllowed();
         let started: StartResult;
         try {
-          started = await startRunJob(req.harnessDir, {
-            runId: req.runId,
-            ...(cli ? { inputFile: file } : { stdinFile: file }),
-          });
+          started = await startRunJob(
+            req.harnessDir,
+            { runId: req.runId, ...(cli ? { inputFile: file } : { stdinFile: file }) },
+            mayStart,
+          );
         } catch (err) {
           started = { ok: false, reason: "plan-failed", stage: "spawn", error: err as Error };
         }
+        if (!started.ok && !mayStart()) return notAllowed();
         if (!started.ok) {
           return {
             settle: { state: "failed", outcome: outcomeOf("unavailable") },
@@ -873,6 +1109,9 @@ function startedByApi(harnessDir: string, row: RunRow, cli: boolean): boolean {
 /** A top-level run a root started: its id, and the run it continues when it names one. */
 type ChildRun = { readonly id: string; readonly continues?: string };
 
+/** What a root run's rows say of the runs it belongs with. */
+type RunFamily = { readonly continues?: string; readonly children: ChildRun[] };
+
 /**
  * The top-level runs `rootId` started: each run whose `running` row names it as
  * `parent`, newest first, with the run each continues. A job's loops run under their own
@@ -881,8 +1120,14 @@ type ChildRun = { readonly id: string; readonly continues?: string };
  * read decides a withdrawal, so a gap is never skipped).
  */
 export function childRunsOf(harnessDir: string, rootId: string): ChildRun[] | undefined {
+  return runFamilyOf(harnessDir, rootId)?.children;
+}
+
+/** {@link childRunsOf}, and the run `rootId` continues, as any of its rows names it. */
+function runFamilyOf(harnessDir: string, rootId: string): RunFamily | undefined {
   const ledger = runsLedger(harnessDir);
   const out: ChildRun[] = [];
+  let parked: string | undefined;
   const seen = new Set<string>();
   let before: CursorPosition | undefined;
   for (;;) {
@@ -895,6 +1140,7 @@ export function childRunsOf(harnessDir: string, rootId: string): ChildRun[] | un
     if (page.gaps.length > 0) return undefined;
     for (const { record } of page.items) {
       const id = record["id"];
+      if (id === rootId) parked ??= continuesOf(record as RunRow);
       if (record["state"] !== "running" || record["parent"] !== rootId) continue;
       if (typeof id !== "string" || id === rootId || seen.has(id)) continue;
       seen.add(id);
@@ -904,7 +1150,9 @@ export function childRunsOf(harnessDir: string, rootId: string): ChildRun[] | un
         ...(typeof continues === "string" && continues !== "" ? { continues } : {}),
       });
     }
-    if (page.next === undefined) return out;
+    if (page.next === undefined) {
+      return { ...(parked !== undefined ? { continues: parked } : {}), children: out };
+    }
     before = page.next;
   }
 }
@@ -914,10 +1162,10 @@ export function childRunsOf(harnessDir: string, rootId: string): ChildRun[] | un
  * continues, each top-level run it started and the run each of those continues. The run
  * comes first, so a withdrawal names it.
  */
-function familyOf(row: RunRow, children: readonly ChildRun[]): string[] {
+function familyOf(runId: string, { continues, children }: RunFamily): string[] {
   const ids = [
-    row.id,
-    continuesOf(row),
+    runId,
+    continues,
     ...children.flatMap((child) => [child.id, child.continues]),
   ].filter((id): id is string => id !== undefined);
   return [...new Set(ids)];
@@ -965,12 +1213,19 @@ async function cancelPlan(
   if (row === undefined)
     return refused("not_found", "run_unknown", "This harness has no such run.");
   const state = String(row["state"]);
+  const at = (): string => new Date((req.home.now ?? Date.now)()).toISOString();
+  const tenant = typeof row["tenant"] === "string" ? row["tenant"] : undefined;
+  // A cancel is made again until nothing of the run is left open.
+  if (state === "cancelled" && shape === "job" && tenant === undefined) {
+    // What could not be looked at is not taken for nothing: the cancel then says why.
+    if (leftOpen(req.harnessDir, req.runId) !== false) {
+      return { ok: true, effect: (receipt) => cancelParked(req, receipt, at, "cancelled") };
+    }
+  }
   if (TERMINAL.has(state)) {
     return refused("conflict", "run_ended", `This run is ${state}; there is nothing to cancel.`);
   }
   const ledger = runsLedger(req.harnessDir);
-  const at = (): string => new Date((req.home.now ?? Date.now)()).toISOString();
-  const tenant = typeof row["tenant"] === "string" ? row["tenant"] : undefined;
 
   if (state === "queued") {
     return {
@@ -1025,7 +1280,7 @@ async function cancelPlan(
         },
       );
     }
-    return { ok: true, effect: (receipt) => cancelParked(req, receipt, at) };
+    return { ok: true, effect: (receipt) => cancelParked(req, receipt, at, state) };
   }
 
   // Preparing or running: whoever holds the run stops it.
@@ -1084,6 +1339,61 @@ async function cancelPlan(
   };
 }
 
+type Withdrawal = {
+  /** How many requests were withdrawn. */
+  readonly count: number;
+  /** Those that could not be, and why. */
+  readonly open: readonly string[];
+  readonly why?: string;
+  /** Requests may be kept where this head can't look: outside the harness. */
+  readonly unseen: boolean;
+};
+
+/** Whether the harness's own files keep its sessions, and so its approvals, outside it. */
+function sessionsOutside(harnessDir: string): boolean {
+  const at = resolveHarnessSessionRoot(harnessDir, readHarnessEnvFiles(harnessDir).vars);
+  return !at.contained || at.overrideIgnored;
+}
+
+/**
+ * Withdraw what these runs wait on. Approvals that can't be read or locked at all are an error:
+ * nothing is known to be withdrawn.
+ */
+async function withdrawnWith(harnessDir: string, runs: readonly string[]): Promise<Withdrawal> {
+  const closed = closedSessionRoot(harnessDir, readHarnessEnvFiles(harnessDir).vars);
+  if (closed !== undefined) throw new Error(closed);
+  const unseen = sessionsOutside(harnessDir);
+  try {
+    const store = approvalStoreOf(harnessDir);
+    const done = await store?.supersedeRun?.(runs, { reason: "run-cancelled", via: "system" });
+    return { count: done?.superseded.length ?? 0, open: [], unseen };
+  } catch (err) {
+    if (!(err instanceof RequestsNotEndedError)) throw err;
+    return { count: err.superseded.length, open: err.open, why: err.message, unseen };
+  }
+}
+
+/**
+ * Whether a cancelled run left something open: a request of its family, or a run it started that
+ * is still parked. `undefined` when that can't be read or looked at.
+ */
+function leftOpen(harnessDir: string, runId: string): boolean | undefined {
+  const family = runFamilyOf(harnessDir, runId);
+  const fold = foldStates(runsLedger(harnessDir));
+  if (family === undefined || !fold.ok) return undefined;
+  const parked = (run: ChildRun) => fold.objects.get(run.id)?.state === "waiting-for-approval";
+  if (family.children.some(parked)) return true;
+  if (sessionsOutside(harnessDir)) return undefined;
+  const root = containedSessionRoot(harnessDir, readHarnessEnvFiles(harnessDir).vars);
+  if (root === undefined) return undefined;
+  try {
+    const ids = familyOf(runId, family);
+    return openApprovalsOf(root, ids, Date.now(), DEFAULT_TTL_DAYS).length > 0;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Cancel a parked job run that nothing holds. Under the run ledger's lock, with the run
  * folded again there, and only while it is still parked: withdraw every request bound
@@ -1092,36 +1402,49 @@ async function cancelPlan(
  * (`supersedeRun`, the run first so it names the run); then append `cancelled` to it by
  * compare-and-set, and to each of its top-level runs still parked, so neither it nor any
  * of them, nor their sessions, is resumed; then remove its input file. A run that moved
- * meanwhile (a resume holds it) is left as it is, and nothing is withdrawn.
+ * meanwhile (a resume holds it) is left as it is, and nothing is withdrawn, as while the
+ * run ledger can take no line or the approvals can't be read or locked. One request that
+ * can't be withdrawn doesn't keep the run from being cancelled: the answer names it. Nor do
+ * approvals kept outside the harness: the answer says that they could not be looked at.
+ *
+ * `from` is the state it is cancelled from. A run that is `cancelled` and left something open
+ * is taken through the same steps, but for its own row.
  */
 async function cancelParked(
   req: RunTargetRequest,
   receipt: CommandReceipt,
   at: () => string,
+  from: "waiting-for-approval" | "cancelled",
 ): Promise<RunEffectAnswer<RunActionValue>> {
   const ledger = runsLedger(req.harnessDir);
+  const again = from === "cancelled";
   const answer = await withLedgerLock(ledger, async () => {
     const fold = foldStates(ledger);
     if (!fold.ok) return { kind: "failed" as const, reason: fold.reason };
     const current = fold.objects.get(req.runId);
-    if (current?.state !== "waiting-for-approval") {
+    if (current?.state !== from) {
       return { kind: "moved" as const, state: current?.state ?? "absent" };
     }
-    const children = childRunsOf(req.harnessDir, req.runId);
-    if (children === undefined) {
+    const family = runFamilyOf(req.harnessDir, req.runId);
+    if (family === undefined) {
       return {
         kind: "failed" as const,
         reason: "the run records could not be read whole; nothing was withdrawn",
       };
     }
-    if (!canTransition("run", "waiting-for-approval", "cancelled")) {
+    if (!again && !canTransition("run", from, "cancelled")) {
       return { kind: "failed" as const, reason: "the run machine refuses the move" };
     }
-    const record = { ...current.record, id: req.runId } as RunRow;
-    const withdrawn = await approvalStoreOf(req.harnessDir)?.supersedeRun?.(
-      familyOf(record, children),
-      { reason: "run-cancelled", via: "system" },
-    );
+    // What a run waits on is withdrawn only with the run.
+    const closed = again ? undefined : ledgerAppendRefusal(ledger);
+    if (closed !== undefined) return { kind: "failed" as const, reason: closed.reason };
+    let requests: Withdrawal;
+    try {
+      requests = await withdrawnWith(req.harnessDir, familyOf(req.runId, family));
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      return { kind: "failed" as const, reason: `what it waits on can't be withdrawn: ${why}` };
+    }
     const cancelledRow = (id: string, trigger: unknown): LedgerRecord =>
       ({
         id,
@@ -1131,30 +1454,43 @@ async function cancelParked(
         by: receipt.actor,
         cmd: receipt.id,
       }) as LedgerRecord;
-    const moved = await casAppendLocked(
-      ledger,
-      req.runId,
-      "waiting-for-approval",
-      cancelledRow(req.runId, current.record["trigger"]),
-    );
-    if (!moved.ok) return { kind: "failed" as const, reason: moved.reason };
-    if (!moved.applied) return { kind: "moved" as const, state: "changed" };
+    if (!again) {
+      const moved = await casAppendLocked(
+        ledger,
+        req.runId,
+        from,
+        cancelledRow(req.runId, current.record["trigger"]),
+      );
+      if (!moved.ok) return { kind: "failed" as const, reason: moved.reason };
+      if (!moved.applied) return { kind: "moved" as const, state: "changed" };
+    }
     const problems: string[] = [];
-    for (const child of children) {
+    if (requests.why !== undefined) {
+      const named = requests.open.join(", ");
+      problems.push(`${named} could not be withdrawn (cancel the run again): ${requests.why}`);
+    }
+    if (requests.unseen) {
+      problems.push(
+        "this harness keeps its sessions outside its folder, so what the run waits on could not be looked at",
+      );
+    }
+    for (const child of family.children) {
       const folded = fold.objects.get(child.id);
       if (folded?.state !== "waiting-for-approval") continue;
-      const closed = await casAppendLocked(
+      const ended = await casAppendLocked(
         ledger,
         child.id,
         "waiting-for-approval",
         cancelledRow(child.id, folded.record["trigger"]),
       );
-      if (!closed.ok) problems.push(`${child.id}: ${closed.reason}`);
+      if (!ended.ok) problems.push(`the run ${child.id} could not be closed: ${ended.reason}`);
     }
     removeApiRunInput(req.harnessDir, req.runId);
     return {
       kind: "cancelled" as const,
-      withdrawn: withdrawn?.superseded.length ?? 0,
+      withdrawn: requests.count,
+      open: requests.open.length,
+      unseen: requests.unseen,
       problems,
     };
   });
@@ -1175,15 +1511,39 @@ async function cancelParked(
       state: "succeeded",
       effects: [
         runEffect(req.harness, req.runId, "cancelled"),
-        { kind: "decisions", status: "done", observed: `${answer.withdrawn} withdrawn` },
+        ...(answer.withdrawn > 0 || !answer.unseen
+          ? [
+              {
+                kind: "decisions",
+                status: "done",
+                observed: `${answer.withdrawn} withdrawn`,
+              } as const,
+            ]
+          : []),
+        ...(answer.unseen
+          ? [
+              {
+                kind: "decisions",
+                status: "unknown",
+                observed: "the requests could not be looked at",
+              } as const,
+            ]
+          : []),
+        ...(answer.open > 0
+          ? [
+              {
+                kind: "decisions",
+                status: "failed",
+                observed: `${answer.open} still open`,
+              } as const,
+            ]
+          : []),
       ],
     },
     value: {
       run: req.runId,
       state: "cancelled",
-      ...(answer.problems.length > 0
-        ? { problem: `some of its runs could not be closed: ${answer.problems.join("; ")}` }
-        : {}),
+      ...(answer.problems.length > 0 ? { problem: answer.problems.join("; ") } : {}),
     },
   };
 }
@@ -1191,6 +1551,19 @@ async function cancelParked(
 // ---------------------------------------------------------------------------
 // The managed adapter
 // ---------------------------------------------------------------------------
+
+/**
+ * Until when a managed run may wait: the limit asked for, and never past the last moment the
+ * access it is queued with holds by its own date. The daemon that starts it can ask nothing,
+ * and both the daemon and Home cancel a run that waited past this.
+ */
+function managedQueueLimit(asked: string | undefined, check: SubmitterCheck): string | undefined {
+  const ends = check.until?.(START_PERMISSION);
+  if (ends === undefined) return asked;
+  const last = ends - 1;
+  const limit = asked === undefined ? Number.NaN : Date.parse(asked);
+  return limit <= last ? asked : new Date(last).toISOString();
+}
 
 const managedRunAdapter: RunAdapter = {
   shape: "managed",
@@ -1231,7 +1604,7 @@ const managedRunAdapter: RunAdapter = {
     if ("refusal" in marks) return { ok: false, refusal: marks.refusal };
     return {
       ok: true,
-      async effect(receipt) {
+      async effect(receipt, check) {
         const item = await workItemFor(req, planned.work, receipt);
         if ("problem" in item) {
           return {
@@ -1239,6 +1612,7 @@ const managedRunAdapter: RunAdapter = {
             value: { problem: item.problem, warnings: [] },
           };
         }
+        const queuedUntil = managedQueueLimit(req.queuedUntil, check);
         const queued = queueManagedRun({
           harnessDir: req.harnessDir,
           runId: req.runId,
@@ -1246,6 +1620,7 @@ const managedRunAdapter: RunAdapter = {
           input: req.input,
           by: receipt.actor,
           ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
+          ...(receipt.sessionRef !== undefined ? { bySession: receipt.sessionRef } : {}),
           cmd: receipt.id,
           via: receipt.via,
           ...(req.subject !== undefined ? { subject: req.subject } : {}),
@@ -1253,7 +1628,7 @@ const managedRunAdapter: RunAdapter = {
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
           ...(req.triggerKind !== undefined ? { triggerKind: req.triggerKind } : {}),
           ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
-          ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
+          ...(queuedUntil !== undefined ? { queuedUntil } : {}),
           ...(Object.keys(marks.fields).length > 0 ? { marks: marks.fields } : {}),
           ...(req.home.now !== undefined ? { now: req.home.now } : {}),
         });
@@ -1261,6 +1636,21 @@ const managedRunAdapter: RunAdapter = {
           return {
             settle: { state: "failed", outcome: outcomeOf("unavailable") },
             value: { problem: queued.reason, warnings: [] },
+          };
+        }
+        // Asked once the row is on the ledger, as for a job. The daemon cannot ask, so it
+        // starts the run only once this admits it.
+        if (!check(START_PERMISSION)) return refuseStart(req, "managed", receipt);
+        const admitted = admitManagedRun({
+          harnessDir: req.harnessDir,
+          runId: req.runId,
+          cmd: receipt.id,
+        });
+        if (!admitted.ok) {
+          withdrawQueued(req.harnessDir, req.runId, receipt);
+          return {
+            settle: { state: "failed", outcome: outcomeOf("unavailable") },
+            value: { problem: `the run could not be admitted: ${admitted.reason}`, warnings: [] },
           };
         }
         const warnings: string[] = [...(await linkWork(req, item.wi, receipt))];
@@ -1365,12 +1755,24 @@ export function reconcileRunCreate(receipt: CommandReceipt, ctx: ReconcileContex
   return named === undefined ? "unknown" : named ? "done" : "not-done";
 }
 
-/** `runs.cancel`: the run's newest row says whether it ended cancelled. */
+/**
+ * `runs.cancel`: done when the run's newest row says it ended cancelled and nothing of it is left
+ * open. With something left, the cancel whose row that is did a part (`unknown`), and one made
+ * after it did not finish what it was made for (`not-done`). The row of a run that was stopped is
+ * written by its own process and names no cancel, so whose it is can't be told (`unknown`).
+ */
 export function reconcileRunCancel(receipt: CommandReceipt, ctx: ReconcileContext): Reconciliation {
   const runId = runOfReceipt(receipt);
   if (ctx.harnessDir === undefined || runId === undefined) return "unknown";
-  const state = runRowOf(ctx.harnessDir, runId)?.["state"];
-  if (state === "cancelled") return "done";
+  const row = runRowOf(ctx.harnessDir, runId);
+  const state = row?.["state"];
+  if (state === "cancelled") {
+    // A tenant's requests are its own, and no cancel here withdraws them.
+    const left = row?.["tenant"] !== undefined ? false : leftOpen(ctx.harnessDir, runId);
+    if (left === false) return "done";
+    const cmd = row?.["cmd"];
+    return left === undefined || cmd === undefined || cmd === receipt.id ? "unknown" : "not-done";
+  }
   if (state === "queued" || state === "waiting-for-approval" || TERMINAL.has(String(state))) {
     return "not-done";
   }

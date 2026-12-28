@@ -28,23 +28,28 @@
  */
 import {
   constants,
-  appendFileSync,
+  accessSync,
   closeSync,
   existsSync,
-  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
-import { openRecordFd, readAt, readPage, readRecordFile } from "@crewhaus/control-records";
+import { joinRow, openRecordFd, readAt, readPage, readRecordFile } from "@crewhaus/control-records";
 import { isDeletePending, waitOutDelete } from "@crewhaus/infra-utils";
+import {
+  LOG_MAX_BYTES,
+  RECORD_MAX_BYTES,
+  appendRegularFile,
+  openRegularForAppend,
+  readRegularText,
+  replaceFile,
+} from "@crewhaus/tool-safety/regular-file";
 import { readHarnessRecordText } from "./contained-read";
 import { MANAGER_SETTINGS_MAX_BYTES } from "./manager-settings";
 import { type LeaseProbe, PUMP_LEASE_PROBE, pumpLeaseBreakable } from "./trace-pump";
@@ -158,18 +163,10 @@ function defaultRandomHex(): string {
 // The runfile
 // ---------------------------------------------------------------------------
 
-function atomicWrite(path: string, text: string, mode: number): void {
-  // Same-directory tmp + rename: a reader either sees the old file or the
-  // new one, never a half-written one.
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, { mode });
-  renameSync(tmp, path);
-}
-
 /** Write `daemon.json` atomically, 0600. */
 export function writeRunfile(harnessDir: string, runfile: DaemonRunfile): void {
   ensureRunDir(harnessDir);
-  atomicWrite(
+  replaceFile(
     join(runDir(harnessDir), RUNFILE_NAME),
     `${JSON.stringify(runfile, null, 2)}\n`,
     0o600,
@@ -297,7 +294,7 @@ export function readSupervisionRecord(harnessDir: string): SupervisionRead {
 /** Write the restart window atomically (tmp + rename, 0600). */
 export function writeSupervisionRecord(harnessDir: string, restarts: readonly number[]): void {
   ensureRunDir(harnessDir);
-  atomicWrite(
+  replaceFile(
     join(runDir(harnessDir), SUPERVISION_FILE_NAME),
     `${JSON.stringify({ v: 1, restarts: [...restarts] })}\n`,
     0o600,
@@ -413,7 +410,7 @@ export function readStartLock(harnessDir: string): StartLock | undefined {
 function lookAtStartLock(harnessDir: string): StartLock | undefined {
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(startLockPath(harnessDir), "utf8"));
+    raw = JSON.parse(readRegularText(startLockPath(harnessDir), RECORD_MAX_BYTES));
   } catch (err) {
     if (isDeletePending(err)) throw err;
     return undefined;
@@ -504,20 +501,48 @@ export function startLockIsStale(
 // The run ledger
 // ---------------------------------------------------------------------------
 
-/** Append the opening record for a run. */
+const LEDGER_OPEN = { mode: 0o600 } as const;
+
+function runLedgerPath(harnessDir: string): string {
+  return join(runDir(harnessDir), RUN_LEDGER_NAME);
+}
+
+/** Append the opening record for a run. Throws where the ledger is no regular file. */
 export function appendRunLedger(harnessDir: string, entry: RunLedgerEntry): void {
   ensureRunDir(harnessDir);
-  appendFileSync(join(runDir(harnessDir), RUN_LEDGER_NAME), `${JSON.stringify(entry)}\n`, {
-    mode: 0o600,
-  });
+  appendRegularFile(runLedgerPath(harnessDir), `${JSON.stringify(entry)}\n`, LEDGER_OPEN);
+}
+
+/**
+ * Throws now what {@link appendRunLedger} would throw later: asked before a run's process is
+ * started. The ledger is made when there is none.
+ */
+export function requireRunLedger(harnessDir: string): void {
+  ensureRunDir(harnessDir);
+  closeSync(openRegularForAppend(runLedgerPath(harnessDir), LEDGER_OPEN));
+}
+
+/**
+ * Throws when a new run could not have its files, its start's lock and what it prints among them:
+ * asked before the run it replaces is stopped.
+ */
+export function requireRunLog(harnessDir: string): void {
+  ensureRunDir(harnessDir);
+  for (const dir of [runDir(harnessDir), logsDir(harnessDir)]) {
+    accessSync(dir, constants.W_OK | constants.X_OK);
+  }
+  // Anything else in the lock's place is taken for one that was left behind, and removed.
+  if (lstatSync(startLockPath(harnessDir), { throwIfNoEntry: false })?.isDirectory() === true) {
+    throw new Error(
+      `${startLockPath(harnessDir)} is a folder, and a start locks with a file there`,
+    );
+  }
 }
 
 /** Append a closing/annotating patch for an existing run. */
 export function patchRunLedger(harnessDir: string, patch: RunLedgerPatch): void {
   ensureRunDir(harnessDir);
-  appendFileSync(join(runDir(harnessDir), RUN_LEDGER_NAME), `${JSON.stringify(patch)}\n`, {
-    mode: 0o600,
-  });
+  appendRegularFile(runLedgerPath(harnessDir), `${JSON.stringify(patch)}\n`, LEDGER_OPEN);
 }
 
 /** How much of the run ledger one read takes at a time. */
@@ -537,7 +562,8 @@ function readLedgerText(
   harnessDir: string,
   maxBytes: number,
 ): { readonly text: string; readonly truncated: boolean } {
-  const opened = openRecordFd(harnessDir, join(runDir(harnessDir), RUN_LEDGER_NAME), true);
+  const path = runLedgerPath(harnessDir);
+  const opened = openRecordFd(harnessDir, path, "in-parts", true);
   if (!opened.ok) return { text: "", truncated: false };
   try {
     const size = opened.stats.size;
@@ -594,28 +620,34 @@ export function readRunLedger(harnessDir: string): RunLedgerEntry[] {
 /**
  * The whole run ledger, folded as {@link foldLedgerText} folds it, read a chunk at a time
  * so no more than one chunk and one line are held as text; `undefined` when it cannot be
- * read whole (it is not a regular file inside the harness, or a read fails).
+ * read whole (it is not a regular file inside the harness, it holds more than
+ * {@link LOG_MAX_BYTES}, or a read fails).
  */
 function foldWholeLedger(harnessDir: string): RunLedgerEntry[] | undefined {
-  const opened = openRecordFd(harnessDir, join(runDir(harnessDir), RUN_LEDGER_NAME), true);
+  const path = runLedgerPath(harnessDir);
+  const opened = openRecordFd(harnessDir, path, LOG_MAX_BYTES, true);
   if (!opened.ok) return undefined;
   const fold = createLedgerFold();
   try {
     const size = opened.stats.size;
     const decoder = new TextDecoder();
     const chunk = new Uint8Array(LEDGER_CHUNK_BYTES);
-    let pending = "";
+    // The pieces of a line that runs over several chunks, joined once it has ended.
+    let pieces: string[] = [];
     for (let at = 0; at < size; ) {
       const got = readAt(opened.fd, chunk, Math.min(chunk.length, size - at), at);
       if (got === 0) break;
       at += got;
-      pending += decoder.decode(chunk.subarray(0, got), { stream: true });
-      const nl = pending.lastIndexOf("\n");
-      if (nl === -1) continue;
-      fold.lines(pending.slice(0, nl));
-      pending = pending.slice(nl + 1);
+      const text = decoder.decode(chunk.subarray(0, got), { stream: true });
+      const nl = text.lastIndexOf("\n");
+      if (nl === -1) {
+        pieces.push(text);
+        continue;
+      }
+      fold.lines(pieces.join("") + text.slice(0, nl));
+      pieces = [text.slice(nl + 1)];
     }
-    fold.lines(pending + decoder.decode());
+    fold.lines(pieces.join("") + decoder.decode());
     return fold.entries();
   } catch {
     return undefined;
@@ -635,7 +667,8 @@ function createLedgerFold(): {
   lines(text: string): void;
   entries(): RunLedgerEntry[];
 } {
-  const byId = new Map<string, RunLedgerEntry>();
+  // One object per run, which each of its rows adds to.
+  const byId = new Map<string, Record<string, unknown>>();
   return {
     lines(text) {
       for (const line of text.split("\n")) {
@@ -650,14 +683,16 @@ function createLedgerFold(): {
         const rec = obj as Record<string, unknown>;
         const runId = rec["runId"];
         if (typeof runId !== "string" || runId === "") continue;
-        const prior = byId.get(runId);
-        byId.set(runId, {
-          ...(prior ?? ({ runId } as RunLedgerEntry)),
-          ...(rec as object),
-        } as RunLedgerEntry);
+        let known = byId.get(runId);
+        if (known === undefined) {
+          known = Object.create(null) as Record<string, unknown>;
+          known["runId"] = runId;
+          byId.set(runId, known);
+        }
+        joinRow(known, rec);
       }
     },
-    entries: () => [...byId.values()],
+    entries: () => [...byId.values()].map((known) => ({ ...known }) as RunLedgerEntry),
   };
 }
 
@@ -778,27 +813,27 @@ export function pruneRuns(
     (a, b) => (ledgerOrder.get(a) ?? -1) - (ledgerOrder.get(b) ?? -1),
   );
   const protectedIds = new Set(keepRunIds);
-  const evict: string[] = [];
+  const evict = new Set<string>();
   // Count cap: everything beyond the newest `policy.runs`.
   const overflow = Math.max(0, ordered.length - policy.runs);
   for (let i = 0; i < overflow; i++) {
     const id = ordered[i];
-    if (id !== undefined && !protectedIds.has(id)) evict.push(id);
+    if (id !== undefined && !protectedIds.has(id)) evict.add(id);
   }
   // Byte cap: keep dropping from the oldest retained end.
   let retainedBytes = ordered
-    .filter((id) => !evict.includes(id))
+    .filter((id) => !evict.has(id))
     .reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0);
   for (const id of ordered) {
     if (retainedBytes <= policy.bytes) break;
-    if (evict.includes(id) || protectedIds.has(id)) continue;
-    evict.push(id);
+    if (evict.has(id) || protectedIds.has(id)) continue;
+    evict.add(id);
     retainedBytes -= sizes.get(id) ?? 0;
   }
 
   // What is removed is on record first: a reader that finds a run's files gone can say
   // retention removed them. A marker that cannot be written removes nothing.
-  if (evict.length > 0 && !recordPruned(harnessDir, evict, now())) {
+  if (evict.size > 0 && !recordPruned(harnessDir, [...evict], now())) {
     return { removedRuns: [], removedBytes: 0, compactedLedger: false };
   }
   let removedBytes = 0;
@@ -829,18 +864,17 @@ export function pruneRuns(
   // The ledger is rewritten from all of it: a ledger larger than one read is folded whole,
   // a chunk at a time, never from the part a read takes.
   const whole =
-    evict.length === 0 ? undefined : ledgerView.truncated ? foldWholeLedger(harnessDir) : ledger;
+    evict.size === 0 ? undefined : ledgerView.truncated ? foldWholeLedger(harnessDir) : ledger;
   if (whole !== undefined && whole.length > policy.runs * LEDGER_COMPACT_FACTOR) {
-    const evicted = new Set(evict);
-    const kept = whole.filter((e) => !evicted.has(e.runId));
-    atomicWrite(
-      join(runDir(harnessDir), RUN_LEDGER_NAME),
+    const kept = whole.filter((e) => !evict.has(e.runId));
+    replaceFile(
+      runLedgerPath(harnessDir),
       kept.map((e) => `${JSON.stringify(e)}\n`).join(""),
       0o600,
     );
     compactedLedger = true;
   }
-  return { removedRuns: evict, removedBytes, compactedLedger };
+  return { removedRuns: [...evict], removedBytes, compactedLedger };
 }
 
 type PruneSeams = { readonly beforeUnlink?: (path: string) => void };
@@ -857,29 +891,13 @@ export function _setPruneSeamsForTest(next: PruneSeams | undefined): void {
  * `false` when it could not be written.
  */
 function recordPruned(harnessDir: string, runs: readonly string[], at: number): boolean {
-  let fd: number | undefined;
   try {
     ensureRunDir(harnessDir);
-    const flag = (name: string): number =>
-      (constants as Record<string, number | undefined>)[name] ?? 0;
-    // A FIFO at the name fails at once (no reader) or opens and is refused below: never waited on.
-    fd = openSync(
-      prunedRunsPath(harnessDir),
-      constants.O_WRONLY |
-        constants.O_APPEND |
-        constants.O_CREAT |
-        flag("O_NOFOLLOW") |
-        flag("O_NONBLOCK"),
-      0o600,
-    );
-    if (!fstatSync(fd).isFile()) return false;
     const line = `${JSON.stringify({ v: 1, at: new Date(at).toISOString(), runs })}\n`;
-    writeSync(fd, line);
+    appendRegularFile(prunedRunsPath(harnessDir), line, { mode: 0o600, followLinks: false });
     return true;
   } catch {
     return false;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
   }
 }
 

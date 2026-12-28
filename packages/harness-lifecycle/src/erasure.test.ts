@@ -221,3 +221,32 @@ describe("an erased retraction", () => {
     expect((await store.list()).map((i) => i.status)).toEqual(["superseded"]);
   });
 });
+
+test.skipIf(process.platform === "win32")(
+  "a named pipe for the retractions: an erasure is refused at once, and the memories are kept",
+  () => {
+    const memory = shared("Acme pays on the 5th.");
+    write(memory);
+    const before = raw("memories.jsonl");
+    expect(Bun.spawnSync(["mkfifo", join(dir, "retractions.jsonl")]).exitCode).toBe(0);
+    const script = join(dir, "probe.ts");
+    writeFileSync(
+      script,
+      `import { eraseShared } from ${JSON.stringify(join(import.meta.dir, "erasure.ts"))};
+const [dir, hash, grant] = ${JSON.stringify([dir, memory.contentHash, grantFor([memory.contentHash])])};
+console.log(await eraseShared(dir, [hash], grant).then(() => "erased", (err) => err.name + ": " + err.message));
+`,
+    );
+    const child = Bun.spawnSync({
+      cmd: [process.execPath, script],
+      env: { ...process.env },
+      timeout: 10_000,
+    });
+    expect(child.exitCode).toBe(0);
+    expect(child.stdout.toString()).toContain(
+      "KnowledgeSyncError: the shared retractions can't be read",
+    );
+    expect(raw("memories.jsonl")).toBe(before);
+  },
+  20_000, // a child process, bounded by its own deadline
+);

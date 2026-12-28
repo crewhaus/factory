@@ -385,6 +385,7 @@ export function wikiSourcesRequired(dir: string): boolean {
 
 /** A store refusal, classified. Every one is a STATE the editor renders. */
 function writeRefusal(
+  ctx: M3Context,
   err: unknown,
   slug: string,
   current: ArticleRead | null,
@@ -405,7 +406,7 @@ function writeRefusal(
     code: "wiki_store_refused",
     slug,
     current,
-    note: describeFailure(err),
+    note: describeFailure(ctx, err),
   };
 }
 
@@ -509,7 +510,7 @@ export const wikiWrite: M3Handler = async (ctx) => {
           : `version ${result.version} written; version ${current.version} is frozen under versions/${slug}/ and verified was reset (a new version is a new claim)`,
     };
   } catch (err) {
-    return writeRefusal(err, slug, current);
+    return writeRefusal(ctx, err, slug, current);
   }
 };
 
@@ -768,12 +769,12 @@ export const wikiSignals: M3Handler = async (ctx) => {
       expectedVersion !== undefined ? { expectedVersion } : {},
     );
   } catch (err) {
-    if (err instanceof WikiVersionConflictError) return writeRefusal(err, slug, current);
+    if (err instanceof WikiVersionConflictError) return writeRefusal(ctx, err, slug, current);
     return {
       ok: false,
       code: "signals_refused",
       slug,
-      note: describeFailure(err),
+      note: describeFailure(ctx, err),
     };
   }
   const after = readArticleFile(
@@ -842,7 +843,7 @@ export const wikiArchive: M3Handler = async (ctx) => {
         : "restored to published",
     };
   } catch (err) {
-    return writeRefusal(err, slug, current);
+    return writeRefusal(ctx, err, slug, current);
   }
 };
 

@@ -3,10 +3,24 @@
  * symlink planted inside the tree from walking a read out of it.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isSafePathSegment, resolveContained, resolveInside } from "./containment";
+import {
+  cutRoot,
+  isSafePathSegment,
+  namedFromInside,
+  resolveContained,
+  resolveInside,
+} from "./containment";
 
 const scratch: string[] = [];
 afterEach(() => {
@@ -86,6 +100,49 @@ describe("resolveContained", () => {
     expect(resolveContained(root, join(sibling, "file.txt"))).toBeUndefined();
     expect(resolveContained(root, root)).toBe(root);
     expect(resolveContained(workspace, join(sibling, "file.txt"))).toBe(join(sibling, "file.txt"));
+  });
+});
+
+describe("namedFromInside", () => {
+  test("names each file of the root by its path inside it, and leaves the rest", () => {
+    const { root, outside } = layout();
+    const file = join(root, "sub", "ok.txt");
+    expect(namedFromInside(root, `${file} is a directory, open '${file}'`)).toBe(
+      "sub/ok.txt is a directory, open 'sub/ok.txt'",
+    );
+    // Neither the root itself, nor a file outside it, nor one whose name only starts the same.
+    for (const text of [`in ${root}`, `${outside} is missing`, `${root}-old/x`, "plain"]) {
+      expect(namedFromInside(root, text)).toBe(text);
+    }
+    expect(namedFromInside(`${root}/`, file)).toBe("sub/ok.txt");
+  });
+
+  test("a Windows path is written the same way, plain or quoted, and one outside stays as it is", () => {
+    const root = "C:\\Users\\me\\my harness";
+    const file = `${root}\\dist\\a b\\daemon.ts`;
+    const other = "D:\\x\\y.ts";
+    for (const [text, named] of [
+      [`${file} is a directory`, "dist/a b/daemon.ts is a directory"],
+      [`open '${file}': EBUSY`, "open 'dist/a b/daemon.ts': EBUSY"],
+      [`${JSON.stringify(file)} is too large`, '"dist/a b/daemon.ts" is too large'],
+      [`rename '${file}' -> '${other}'`, `rename 'dist/a b/daemon.ts' -> '${other}'`],
+      [`${other} or ${file}`, `${other} or dist/a b/daemon.ts`],
+      [`${root}-old\\x and ${root}`, `${root}-old\\x and ${root}`],
+    ] as const) {
+      expect(cutRoot(root, text, "\\")).toBe(named);
+    }
+    // Elsewhere `\\` is a character of a name like any other.
+    expect(cutRoot("/h", "/h/a\\b", "/")).toBe("a\\b");
+  });
+
+  test.skipIf(process.platform === "win32")("by either name of a root behind a link", () => {
+    const { workspace, root } = layout();
+    // The real name ends in the link's: neither may be cut out of the other.
+    const inner = join(realpathSync(workspace), "real", root);
+    mkdirSync(join(inner, ".."), { recursive: true });
+    renameSync(root, inner);
+    symlinkSync(inner, root);
+    expect(namedFromInside(root, `${join(inner, "a")} ${join(root, "b")}`)).toBe("a b");
   });
 });
 

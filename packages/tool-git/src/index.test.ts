@@ -13,6 +13,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1655,6 +1656,46 @@ describe("GitApplyPatch", () => {
     expect(fine.applied).toBe(true);
   });
 
+  test("a place that cannot be looked up is refused with that reason", async () => {
+    const add = (name: string, mode: string, text: string): string =>
+      [
+        `diff --git a/${name} b/${name}`,
+        `new file mode ${mode}`,
+        "--- /dev/null",
+        `+++ b/${name}`,
+        "@@ -0,0 +1 @@",
+        `+${text}`,
+        "\\ No newline at end of file",
+        "",
+      ].join("\n");
+    symlinkSync("round", join(repo, "round"));
+    const roots = [join(repo, ".crewhaus", "sessions")];
+    for (const bridge of [{ protectedRoots: roots }, { credentialRoots: [join(repo, ".env")] }]) {
+      const apply = async (patch: string): Promise<{ applied: boolean; reason: string }> =>
+        JSON.parse(String(await gitApplyPatch.execute({ cwd: "repo", patch }, { bridge })));
+      const link = await apply(add("l2", "120000", "round"));
+      expect(link.applied).toBe(false);
+      expect(link.reason).toMatch(/link l2( in the diff)?: its links loop/);
+      expect(link.reason).not.toMatch(/credential|own record/);
+      expect(lstatExists(join(repo, "l2"))).toBe(false);
+      expect((await apply(add("l3", "120000", "README.md"))).applied).toBe(true);
+      rmSync(join(repo, "l3"));
+    }
+    if (process.getuid?.() === 0) return; // root may search every directory
+    mkdirSync(join(repo, "closed"));
+    chmodSync(join(repo, "closed"), 0o000);
+    try {
+      const patch = add("closed/new.txt", "100644", "x");
+      const ctx = { bridge: { protectedRoots: roots } };
+      const out = JSON.parse(String(await gitApplyPatch.execute({ cwd: "repo", patch }, ctx)));
+      expect(out.applied).toBe(false);
+      expect(out.reason).toContain("the patch's closed/new.txt: a directory on the way");
+      expect(out.reason).not.toContain("own record");
+    } finally {
+      chmodSync(join(repo, "closed"), 0o755);
+    }
+  });
+
   test("a patch reaching outside the working tree is refused by git itself", async () => {
     const escaping = [
       "diff --git a/../escape.txt b/../escape.txt",
@@ -2183,22 +2224,6 @@ describe("boundedness", () => {
 });
 
 /**
- * Regression — the DANGLING-symlink variant of the containment check.
- *
- * `resolveInsideRoot` used to probe for the deepest existing ancestor with
- * `existsSync`, which FOLLOWS symlinks. A link whose target does not exist
- * answers false, so the walk stepped past it, treated it as a plain missing
- * leaf, and re-appended the name to the realpath'd root — where it passed
- * containment. `git worktree add` is handed that path, and "the leaf does not
- * exist yet" is the NORMAL case for it, which is what made this resolver the
- * one most likely to act on the mistake.
- *
- * This copy of the resolver lives in `git-run.ts` rather than the `paths.ts`
- * the other packages use, which is why the repo-wide drift guard in
- * `apps/cli/src/tool-registry.test.ts` skipped it and the unsafe probe
- * survived here after being fixed everywhere else.
- */
-/**
  * Final review (0.7.1): a pathspec is a glob to git, where `*` crosses `/`,
  * while a permission rule reads the same value as the literal path it
  * spells. `secret*` met no `alwaysDeny GitDiff(secrets/**)` and diffed,
@@ -2343,6 +2368,13 @@ describe("a caller's pathspec is literal, never a glob", () => {
   });
 });
 
+/**
+ * A link that leads to nothing yet is followed as any other link is: where it
+ * leads has to lie inside the workspace. `git worktree add` is handed the path
+ * `resolveInsideRoot` answers with, and a leaf that does not exist yet is the
+ * normal case for it. The table in `scripts/one-path-walk.test.ts` holds this
+ * resolver to the same answers as every other package's.
+ */
 describe("containment of a dangling symlink", () => {
   test("a worktree path that is a dangling symlink out of the workspace is refused", async () => {
     const outside = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-git-outside-")));

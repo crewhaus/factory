@@ -207,8 +207,8 @@ export const APPROVAL_GONE =
 /**
  * Why tool approval `ref`, in the store at `rootDir`, does not stand as a grant a standing
  * rule may be made from, or `undefined` when it does: the store reads, the record is in
- * it, it was granted, and it was neither superseded nor ended. The store is read whole
- * and never rewritten.
+ * it, every claim of it can be read, it was granted, and it was neither superseded nor
+ * ended. The store is read whole and never rewritten.
  */
 export function approvalStillStands(rootDir: string, ref: string): string | undefined {
   let folded: ReturnType<typeof foldReadOnly>;
@@ -218,6 +218,7 @@ export function approvalStillStands(rootDir: string, ref: string): string | unde
     return APPROVAL_GONE;
   }
   if (folded.state === "unreadable") return APPROVAL_GONE;
+  if (folded.faults.some((fault) => fault.id === ref)) return APPROVAL_GONE;
   const record = folded.records.find((r) => r.id === ref);
   if (record === undefined || record.supersededBy !== undefined) return APPROVAL_GONE;
   if (record.expiredAt !== undefined || record.decision !== "grant") return APPROVAL_GONE;
@@ -242,6 +243,15 @@ export async function resolveToolApproval(
   const { harnessDir, who } = request;
   const root = request.rootDir;
   const always = request.always === true;
+  const folded = foldReadOnly(root);
+  if (folded.state === "unreadable") {
+    return {
+      outcome: "unavailable",
+      record: null,
+      reason: `the approvals can't be read, so nothing was decided: ${folded.reason}`,
+    };
+  }
+  const found = folded.records.find((r) => r.id === request.ref);
   let owner = false;
   let rule: { readonly tool: string; readonly pattern: string; readonly days: number } | undefined;
   if (always) {
@@ -258,13 +268,7 @@ export async function resolveToolApproval(
     const days = request.days ?? DEFAULT_RULE_DAYS;
     const daysProblem = ruleDaysProblem(days);
     if (daysProblem !== undefined) return { outcome: "invalid", record: null, reason: daysProblem };
-    const folded = foldReadOnly(root);
-    if (folded.state === "unreadable") {
-      throw new Error(
-        `control-service: the approvals under ${root} cannot be read: ${folded.reason}`,
-      );
-    }
-    const record = folded.records.find((r) => r.id === request.ref);
+    const record = found;
     if (record === undefined) return { outcome: "not-found", record: null };
     owner = mayManage(harnessDir, who, judged);
     if (request.pattern !== undefined) {
@@ -309,7 +313,9 @@ export async function resolveToolApproval(
   }
 
   // A request past its deadline gets the agreement's fallback first (#517).
-  await applyDueBeforeAct(request.ref, { harnessDir, rootDir: root }, deps.now());
+  if (found !== undefined) {
+    await applyDueBeforeAct(request.ref, { harnessDir, rootDir: root, record: found }, deps.now());
+  }
   const store = createPendingApprovalStore({
     rootDir: root,
     ...(request.ttlDays !== undefined ? { ttlDays: request.ttlDays } : {}),

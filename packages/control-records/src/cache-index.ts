@@ -25,7 +25,7 @@ import {
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import { decodeStrict, parseObject, readRecordFile, refusal } from "./io";
-import { type LedgerRecord, withLedgerLock } from "./ledger";
+import { type LedgerRecord, appendAllLocked, withLedgerLock } from "./ledger";
 import type { Ledger } from "./paths";
 import { type DropAnswer, dropSegmentsBefore } from "./retention";
 import { listSegments, segmentRel } from "./segments";
@@ -231,7 +231,7 @@ export async function appendFleetChanges(
   changes: readonly LedgerRecord[],
 ): Promise<FleetAppend> {
   const ledger = fleetChangesLedger(hangarRoot);
-  const answer = await withLedgerLock<FleetAppend>(ledger, (lockedAppend) => {
+  const answer = await withLedgerLock<FleetAppend>(ledger, async () => {
     const read = readFleetState(hangarRoot);
     if (read.state === "unreadable") {
       return refusal("io-error", join(CACHE_INDEX_DIR, FLEET_FILE), read.reason);
@@ -239,12 +239,13 @@ export async function appendFleetChanges(
     const epoch = read.state === "present" ? read.fleet.epoch : mintEpoch();
     let seq = Math.max(read.state === "present" ? read.fleet.seq : 0, lastLoggedSeq(ledger, epoch));
     const start = seq;
-    for (const change of changes) {
+    const lines = changes.map((change, i) => {
       const { seq: _seq, epoch: _epoch, id: _id, ...fields } = change;
-      const written = lockedAppend({ seq: seq + 1, epoch, ...fields });
-      if (!written.ok) return written;
-      seq += 1;
-    }
+      return { seq: start + 1 + i, epoch, ...fields };
+    });
+    const { appended, refused } = await appendAllLocked(ledger, lines);
+    if (refused !== undefined) return refused;
+    seq += appended;
     if (read.state === "present" && seq === read.fleet.seq) {
       return { ok: true, epoch, seq, appended: 0 };
     }

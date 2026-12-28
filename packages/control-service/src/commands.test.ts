@@ -17,6 +17,7 @@ import { isCredentialKey } from "@crewhaus/spec-patch";
 import { IDEMPOTENCY_TTL_MS } from "./idempotency";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import {
+  HOST,
   IDENTITY,
   NOW,
   deferred,
@@ -336,6 +337,7 @@ describe("idempotency", () => {
 
 describe("what a receipt holds", () => {
   const CANARY = "canary-7f3a1c";
+  const RETRY = "idem-canary-5d2e9b";
 
   test("no argument, input or secret reaches the ledger or its claims", async () => {
     const { service, harness } = rig();
@@ -348,7 +350,7 @@ describe("what a receipt holds", () => {
         via: "home",
         body: { key: "API", value: secret, note: CANARY },
         secretFields: ["value"],
-        idempotency: "k-1",
+        idempotency: RETRY,
       },
       async () => ({ settle: { state: "succeeded" }, value: undefined }),
     );
@@ -356,11 +358,17 @@ describe("what a receipt holds", () => {
       ([path]) => !path.endsWith("digest.key"),
     );
     expect(bytes.length).toBeGreaterThanOrEqual(3);
-    for (const [, text] of bytes) {
+    // The person's name as a word of its own, alone in a field or inside a longer text: an id
+    // can hold its letters, but never apart. This computer's name, which a receipt does hold,
+    // may be the same word, so it is taken out first.
+    const person = /\bsam\b/;
+    expect(localActorOf(IDENTITY)).toMatch(person);
+    for (const [, raw] of bytes) {
+      const text = raw.replaceAll(`"host":${JSON.stringify(HOST)}`, "");
       expect(text).not.toContain(CANARY);
       expect(text).not.toContain(secret);
-      expect(text).not.toContain("k-1");
-      expect(text).not.toContain("sam");
+      expect(text).not.toContain(RETRY);
+      expect(text).not.toMatch(person);
     }
   });
 
@@ -760,6 +768,31 @@ describe("the actor is the caller, and is checked again before a command runs", 
     );
     expect(r.supervisor.calls).toEqual([]);
   });
+
+  for (const through of ["credentialRef", "sessionRef"] as const) {
+    test(`a recovered receipt whose ${through} is allowed when first asked and undecided at its dispatch is left accepted, and nothing runs`, async () => {
+      let asked = 0;
+      const r = rig({
+        authorizeActor: () => {
+          asked += 1;
+          return asked === 1 ? true : undefined;
+        },
+      });
+      const ledger = commandsLedgerOf(r.harness);
+      const id = "cmd_01jc00000000000000000000b3";
+      plantReceipt(ledger, {
+        id,
+        actor: "prn_01jc000000000000000000000d",
+        [through]: "crd_01jc000000000000000000000d",
+      });
+      const before = rowsOf(ledger).length;
+      await r.service.commands.recover({ harness: r.harness });
+      expect(asked).toBe(2);
+      expect(rowsOf(ledger)).toHaveLength(before);
+      expect(r.service.commands.get(ledger, id)?.state).toBe("accepted");
+      expect(r.supervisor.calls).toEqual([]);
+    });
+  }
 
   test("two principals with one idempotency key get two receipts", async () => {
     const { service, harness } = rig({ authorizeActor: () => true });

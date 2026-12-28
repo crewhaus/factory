@@ -1,8 +1,16 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { type CursorSources, decodeCursor, encodeCursor } from "@crewhaus/control-contract";
-import { advanceVector, positionsAtEnd, positionsAtEndChecked, resume, snapshotAt } from "./cursor";
+import {
+  advanceVector,
+  positionsAtEnd,
+  positionsAtEndChecked,
+  resume,
+  snapshotAt,
+  sourcesBehind,
+} from "./cursor";
 import { _setIoTapForTest } from "./io";
 import { append } from "./ledger";
 import { _setRollBytesForTest, segmentRel } from "./segments";
@@ -48,11 +56,22 @@ describe("resume", () => {
     expect(first.items.map((i) => i.kind === "line" && i.record["n"])).toEqual([1, 2]);
     expect(first.waiting).toBe(true);
     expect(first.next.runs?.[0]?.off).toBe(head.length);
+    // Where it begins, and that every line there was is read.
+    expect(first.torn).toEqual([
+      { source: "runs", seg: 1, off: head.length, end: head.length + '{"n":3'.length },
+    ]);
+    expect(first.stopped).toBe(false);
 
     plant(path, `${head}${jsonLine({ n: 3 })}`);
     const second = resume({ runs }, first.next, CAPS);
     expect(second.items.map((i) => i.kind === "line" && i.record["n"])).toEqual([3]);
-    expect(second.waiting).toBe(false);
+    expect([second.waiting, second.torn]).toEqual([false, []]);
+    // A cap ends a read before its source does.
+    expect(resume({ runs }, undefined, { ...CAPS, maxLines: 2 }).stopped).toBe(true);
+    expect(resume({ runs }, undefined, { ...CAPS, maxBytes: head.length }).stopped).toBe(true);
+    // An absent file ends in no line, and stops nothing.
+    const absent = resume({ runs: runsLedger(tempDir()) }, undefined, CAPS);
+    expect([absent.waiting, absent.torn, absent.stopped]).toEqual([true, [], false]);
 
     const third = resume({ runs }, second.next, CAPS);
     expect(third.items).toEqual([]);
@@ -614,6 +633,24 @@ describe("positionsAtEnd", () => {
     append(runs, { n: 3 }); // a new segment
     expect(positionsAtEnd({ runs, deployments }, again)).toBe(false);
     expect(positionsAtEnd({ runs }, {})).toBe(false);
+  });
+});
+
+describe("sourcesBehind", () => {
+  test("names the sources a cap or a folder that cannot be listed cut short, and no other", () => {
+    const root = tempDir();
+    const sources = { runs: runsLedger(root), deployments: deploymentsLedger(root) };
+    for (const n of [1, 2, 3]) append(sources.runs, { n });
+    append(sources.deployments, { d: 1 });
+    expect(sourcesBehind(sources, resume(sources, undefined, CAPS))).toEqual([]);
+    const capped = resume(sources, undefined, { ...CAPS, maxLines: 2 });
+    expect(sourcesBehind(sources, capped)).toEqual(["runs"]);
+    // The next read goes on from there, and is behind in nothing.
+    expect(sourcesBehind(sources, resume(sources, capped.next, CAPS))).toEqual([]);
+    const folder = dirname(segmentPath(sources.runs, 1));
+    renameSync(folder, `${folder}.kept`);
+    writeFileSync(folder, "");
+    expect(sourcesBehind(sources, resume(sources, undefined, CAPS))).toEqual(["runs"]);
   });
 });
 

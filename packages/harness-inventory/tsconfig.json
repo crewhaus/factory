@@ -7,7 +7,8 @@
   "references": [
     { "path": "../errors" },
     { "path": "../feedback-distill" },
-    { "path": "../spec-registry" }
+    { "path": "../spec-registry" },
+    { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]
 }

@@ -5,7 +5,12 @@
  * same (`verb`, never a manufactured one), what to do (`remedy`) and the object's present
  * state on a conflict (`current`). The legacy routes keep their own `{error}`.
  */
-import { ERROR_CODES, type ErrorCode } from "@crewhaus/control-contract";
+import {
+  ERROR_CODES,
+  type ErrorCode,
+  PROTOCOL_HEADER,
+  PROTOCOL_ID,
+} from "@crewhaus/control-contract";
 import { json } from "../http";
 
 export type V1ErrorInput = {
@@ -67,9 +72,18 @@ export function v1ErrorHeaders(input: V1ErrorInput): Record<string, string> {
   };
 }
 
+/** The header a v1 answer names its protocol in, by which a client knows a Home answered. */
+export function protocolHeaders(): Record<string, string> {
+  return { [PROTOCOL_HEADER]: PROTOCOL_ID };
+}
+
 /** An error answer in the v1 envelope. */
 export function v1Error(input: V1ErrorInput, headers: Record<string, string> = {}): Response {
-  return json(v1ErrorBody(input), input.status, { ...v1ErrorHeaders(input), ...headers });
+  return json(v1ErrorBody(input), input.status, {
+    ...protocolHeaders(),
+    ...v1ErrorHeaders(input),
+    ...headers,
+  });
 }
 
 /** A handler's way to stop with a v1 error: the router answers it in the envelope. */

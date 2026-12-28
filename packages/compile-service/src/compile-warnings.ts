@@ -69,6 +69,8 @@
 // it does not read changes nothing a person relies on. ask-mode-eval-entry-only
 // too: on pipeline the REPL asks a person at its prompt, the runtime's default,
 // and the eval entry `--with-eval-harness` builds reads the setting.
+// authority-setup-not-followed too: the build asks for more than its agreement lists, never
+// for less, and how many files a directory holds can change between two builds.
 export const INFORMATIONAL_COMPILE_WARNING_CODES: readonly string[] = [
   "channel-reactions-join",
   "channel-plugins-at-start",
@@ -90,6 +92,7 @@ export const INFORMATIONAL_COMPILE_WARNING_CODES: readonly string[] = [
   "compaction-curate-knobs-unused",
   "ask-mode-eval-entry-only",
   "model-price-overrides-table",
+  "authority-setup-not-followed",
 ];
 
 /** Lays codes out comma-separated, one help line per ~72 columns. */

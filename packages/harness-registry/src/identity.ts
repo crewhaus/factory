@@ -3,8 +3,9 @@
  * as `@crewhaus/control-records`' writer (a test in the control service holds the two
  * paths equal); this package only reads it, and stays free of that dependency.
  */
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
+import { readRegularText } from "@crewhaus/tool-safety/regular-file";
 import { HARNESS_ID_RE } from "./doc.js";
 
 /** Where `harness.json` lives, relative to the harness directory. */
@@ -25,12 +26,10 @@ export type HarnessIdentityFile = { readonly id: string; readonly slug?: string 
 export function readHarnessIdentityFile(dir: string): HarnessIdentityFile | undefined {
   const path = join(dir, HARNESS_IDENTITY_REL);
   try {
-    if (!lstatSync(path).isFile()) return undefined;
     const root = realpathSync(dir);
     const rel = relative(root, realpathSync(path));
     if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-    const text = readFileSync(path, "utf8");
-    if (text.length > IDENTITY_MAX_BYTES) return undefined;
+    const text = readRegularText(path, IDENTITY_MAX_BYTES, { followLinks: false });
     const parsed = JSON.parse(text) as { v?: unknown; id?: unknown; slug?: unknown };
     if (parsed.v !== 1 || typeof parsed.id !== "string" || !HARNESS_ID_RE.test(parsed.id)) {
       return undefined;

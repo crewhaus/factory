@@ -15,6 +15,9 @@
  * started) and does not run. A receipt that names a credential or a session runs only when
  * that check answers yes: at submit, an answer that cannot be decided settles it `rejected`
  * (`forbidden`); in recovery, it is left `accepted` for a head that can decide.
+ *
+ * An inline effect runs at once, and is handed the same check ({@link SubmitterCheck}): one
+ * that starts work asks it where the work starts.
  */
 import { mkdirSync } from "node:fs";
 import {
@@ -135,10 +138,26 @@ function authorityIsValid(authority: unknown): authority is ReceiptAuthority {
   );
 }
 
-/** An inline effect: what it returns to the caller, and how the command ended. A missing
- *  `settle` leaves the receipt `accepted`, for work a job carries on. */
+/**
+ * Whether whoever submitted a command may still do it, asked by its effect as it starts
+ * something: `true` while the receipt's re-check (`actorVerdict`) allows it, or cannot be
+ * decided for a receipt that names no credential and no session. `needed` asks about that
+ * permission in place of the kind's. `until` says when that yes ends by a date their access
+ * already carries (epoch milliseconds): for work that starts where nothing can ask again.
+ */
+export type SubmitterCheck = {
+  (needed?: string): boolean;
+  readonly until?: (needed?: string) => number | undefined;
+};
+
+/**
+ * An inline effect: what it returns to the caller, and how the command ended. A missing
+ * `settle` leaves the receipt `accepted`, for work a job carries on. It is handed the check
+ * of its own submitter, so an effect that starts work asks again right where it starts it.
+ */
 export type InlineEffect<T> = (
   receipt: CommandReceipt,
+  check: SubmitterCheck,
 ) => Promise<{ readonly settle?: Settlement; readonly value: T }>;
 
 export type SubmitAnswer<T> =
@@ -569,7 +588,14 @@ export function createCommands(core: ControlCore): CommandsInternals {
       const startedAt = iso(core.now());
       let outcome: { readonly settle?: Settlement; readonly value: T };
       try {
-        outcome = await effect(accepted);
+        const check: SubmitterCheck = Object.assign(
+          (needed?: string): boolean => {
+            const verdict = core.actorVerdict(accepted, needed);
+            return verdict === "allowed" || (verdict === "undecided" && !isCredentialed(accepted));
+          },
+          { until: (needed?: string) => core.actorUntil(accepted, needed) },
+        );
+        outcome = await effect(accepted, check);
       } catch (err) {
         await move(
           ledger,

@@ -144,6 +144,19 @@ describe("changing", () => {
     expect(onDisk()).toBe(SPEC);
   });
 
+  test("a hidden comment is never written back over the one it hides", async () => {
+    const text = `${SPEC.trimEnd()}\n# apiKey: ${["plain", "Zq7w"].join("-")}\n`;
+    writeFileSync(file, text);
+    // The one thing this view hides is the comment.
+    const shown = SPEC.trimEnd().concat('\n# apiKey: "[redacted]"\n').replace("2048", "4096");
+    const sent = await commit({ expectedRev: await rev(), replace: shown, confirmName: "edited" });
+    expect([sent.status, JSON.stringify(sent.body).includes("A comment holds")]).toEqual([
+      422,
+      true,
+    ]);
+    expect(onDisk()).toBe(text);
+  });
+
   test("replacing the whole spec asks for its name, and then writes it", async () => {
     const next = SPEC.replace("2048", "4096");
     const unnamed = await commit({ expectedRev: await rev(), replace: next });

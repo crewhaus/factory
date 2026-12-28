@@ -8,7 +8,8 @@
  * `@crewhaus/hangar-server`, which still re-exports it for one release, so
  * that `crewhaus daemon` reaches it without depending on the HTTP server.
  */
-import { readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { readEnvFileText } from "./env-read";
 import {
   type EnvFileRef,
   buildSpawnEnv,
@@ -88,13 +89,8 @@ export function envNameSource(
   for (let i = refs.length - 1; i >= 0; i--) {
     const ref = refs[i] as EnvFileRef;
     if (!ref.present) continue;
-    let text: string;
-    try {
-      text = readFileSync(ref.path, "utf8");
-    } catch {
-      continue;
-    }
-    if (!dotenvAssignedNames(text).has(name)) continue;
+    const file = readEnvFileText(ref.path);
+    if (file.kind !== "read" || !dotenvAssignedNames(file.text).has(name)) continue;
     try {
       return { file: realpathSync(ref.path) };
     } catch {
@@ -106,18 +102,25 @@ export function envNameSource(
 
 /**
  * What a reader of a harness's records asks of its env chain, as one object: the folded
- * names and values (the sessions folder may be relocated there) and where a name is set.
- * Home and `crewhaus inbox` both build the attention fold's facts with it, so the two
- * group failed runs by the same credential source.
+ * names and values (the sessions folder may be relocated there), where a spawn would take a
+ * name from (`envNameSource`), and the chain file that assigns it whatever the process
+ * environment holds (`envNameFile`). Home and `crewhaus inbox` both build the attention
+ * fold's facts with it and group failed runs by `envNameFile`, so each gives a failed
+ * credential the same id.
  */
 export function harnessEnvFacts(
   processEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): {
   envVars(dir: string): Readonly<Record<string, string | undefined>>;
   envNameSource(dir: string, name: string): { readonly file: string } | "process" | undefined;
+  envNameFile(dir: string, name: string): { readonly file: string } | undefined;
 } {
   return {
     envVars: (dir) => readHarnessEnvFiles(dir).vars,
     envNameSource: (dir, name) => envNameSource(dir, name, processEnv),
+    envNameFile: (dir, name) => {
+      const source = envNameSource(dir, name, {});
+      return source === "process" ? undefined : source;
+    },
   };
 }

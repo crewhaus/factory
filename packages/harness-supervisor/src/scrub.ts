@@ -12,12 +12,17 @@
  * harness's own `.env` chain (or the merged spawn env) defines is replaced
  * by `«NAME»`, so the operator still learns WHICH variable the log was
  * talking about. A value with invisible characters inside it (the set
- * `./unseen` names) is the same value, and is replaced the same way.
+ * `./unseen` names) is the same value, and is replaced the same way. So is
+ * one that JSON wrote with escapes, and one with other line ends
+ * (`./escaped-values`).
  *
  * Shape-based masking (`sk-…`-looking strings that are in no env file) is a
  * separate concern owned by the serving layer; {@link composeScrubbers}
  * chains the two without either knowing about the other.
  */
+import { REDACTED_VALUE, isCredentialKey } from "@crewhaus/ir/redact";
+import { escapedValues } from "./escaped-values";
+import { defineOwn, maskedKeys } from "./masked-keys";
 import { holdsUnseen, withoutUnseen } from "./unseen";
 
 /** Rewrites one chunk of captured output. */
@@ -100,6 +105,11 @@ function replaceValues(text: string, pairs: readonly ScrubPair[]): string {
  * it is written, over the whole text. The values are looked for in the whole
  * text, never once per line, so a text of many short lines costs no more
  * searches than one long line.
+ *
+ * A value that JSON writes with an escape (a line break, a quote, a `/`) is
+ * found so too, up to three JSON texts deep, and a value of several lines
+ * whatever its line ends are ({@link escapedValues}). That comes first: the
+ * lines of such a value may be values of their own, and the longer one wins.
  */
 export function createEnvScrubber(
   vars: Readonly<Record<string, string | undefined>>,
@@ -144,8 +154,10 @@ export function createEnvScrubber(
   );
   const inLine = pairs.filter(({ value }) => !value.includes("\n"));
   const bareInLine = bare.filter(({ value }) => !value.includes("\n"));
+  const hideEscaped = escapedValues(pairs);
 
-  return (text: string): string => {
+  return (given: string): string => {
+    const text = hideEscaped(given);
     const bareText = withoutUnseen(text);
     if (allAsWritten && bareText === text) return replaceValues(text, pairs);
     const first = replaceValues(text, acrossLines);
@@ -217,20 +229,30 @@ export function composeScrubbers(...scrubbers: readonly Scrubber[]): Scrubber {
 export const noopScrubber: Scrubber = (text) => text;
 
 /**
- * Apply a scrubber to every string inside a parsed TraceEvent (keys are
- * structural and left alone; values at any depth are scrubbed). A provider
- * error carrying a key lands in an event payload just as easily as in prose,
- * so the durable event file gets the same treatment as the console.
+ * Apply a scrubber to every string inside a parsed TraceEvent, at any depth,
+ * its keys included. A provider error carrying a key lands in an event payload
+ * just as easily as in prose, and a tool may count by value, so the durable
+ * event file gets the same treatment as the console. A field's name stays unless
+ * a secret is in it, and no two keys become one: see {@link maskedKeys}. When a
+ * credential's name is itself some variable's value (`AUTH_HEADER=x-api-key`), what
+ * stands under it is replaced here: its new name no longer says what it holds.
  */
 export function scrubDeep(value: unknown, scrub: Scrubber): unknown {
-  if (typeof value === "string") return scrub(value);
-  if (Array.isArray(value)) return value.map((v) => scrubDeep(v, scrub));
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubDeep(v, scrub);
+  const names = maskedKeys(scrub);
+  const walk = (item: unknown): unknown => {
+    if (typeof item === "string") return scrub(item);
+    if (Array.isArray(item)) return item.map(walk);
+    if (typeof item === "object" && item !== null) {
+      const out: Record<string, unknown> = {};
+      const nameOf = names(item, out);
+      for (const [key, under] of Object.entries(item)) {
+        const name = nameOf(key);
+        const isHidden = name !== key && under !== null && isCredentialKey(withoutUnseen(key));
+        defineOwn(out, name, isHidden ? REDACTED_VALUE : walk(under));
+      }
+      return out;
     }
-    return out;
-  }
-  return value;
+    return item;
+  };
+  return walk(value);
 }

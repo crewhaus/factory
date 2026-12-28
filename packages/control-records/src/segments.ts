@@ -10,8 +10,14 @@
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type SafeFsFailure, ensureDirContained, resolveContained } from "@crewhaus/tool-safety/fs";
-import { decodeStrict, ioFailure, parseObject, readRecordFile, refusal } from "./io";
+import {
+  type ContainedFd,
+  type SafeFsFailure,
+  ensureDirContained,
+  resolveContained,
+} from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
+import { decodeStrict, ioFailure, openRecordFd, parseObject, readRecordFile, refusal } from "./io";
 import type { Ledger, RecordSource, RecordsAt } from "./paths";
 
 /** A segment past this many bytes rolls. */
@@ -55,6 +61,15 @@ export function isSingleFile(records: RecordsAt): records is { readonly file: st
  */
 export function segmentRel(records: RecordsAt, seg: number): string {
   return isSingleFile(records) ? records.file : join(records.dir, segmentName(seg));
+}
+
+/**
+ * Open one segment for reading ({@link openRecordFd}). One larger than
+ * {@link LOG_MAX_BYTES} is refused as a whole: a reader may go through all of it, and no
+ * writer comes near that size. The caller must `closeSync(fd)`.
+ */
+export function openSegment(source: RecordSource, seg: number): ContainedFd {
+  return openRecordFd(source.root, segmentRel(source.records, seg), LOG_MAX_BYTES);
 }
 
 export type SegmentList = { readonly ok: true; readonly segs: readonly number[] };

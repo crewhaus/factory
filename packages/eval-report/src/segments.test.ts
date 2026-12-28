@@ -25,6 +25,34 @@ const row = (runId: string, day: number, extra: Partial<RunIndexEntry> = {}): Ru
   ...extra,
 });
 
+describe("the series of one index", () => {
+  test("read its runs once between them, however many they are", () => {
+    // An index with a series of its own for each run.
+    const reads = (runs: number): number => {
+      let count = 0;
+      const entries = Array.from({ length: runs }, (_, i) => {
+        const entry = row(`r${i}`, 1, { specName: `s${i}` });
+        return Object.defineProperty(entry, "runId", {
+          enumerable: true,
+          get() {
+            count += 1;
+            return `r${i}`;
+          },
+        });
+      });
+      const series = buildTrends(entries);
+      expect(series).toHaveLength(runs);
+      count = 0;
+      const walks = segmentTrends(series, entries);
+      expect(walks.map((walk) => walk.segments[0]?.runCount)).toEqual(series.map(() => 1));
+      return count;
+    };
+    const few = reads(20);
+    expect(few).toBeGreaterThan(0);
+    expect(reads(200)).toBe(10 * few);
+  });
+});
+
 describe("segmentSeries", () => {
   test("cuts on each instrument field and on the dataset, against the last known value", () => {
     for (const field of [

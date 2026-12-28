@@ -5,10 +5,11 @@
  * message marker that keeps runtime-injected user messages out of the rule
  * and classifier inputs, and the request-copy directive strip.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderFeatures } from "@crewhaus/adapter-anthropic";
 import type { RouteSignals } from "@crewhaus/model-plan";
+import { withoutProxyVariables } from "@crewhaus/run-context/testing";
 import {
   type PreRouteArm,
   type PreRouteContext,
@@ -530,6 +531,13 @@ describe("synthetic marker + directive strip", () => {
 });
 
 describe("preRoute — a conversation limited to this computer", () => {
+  // The local arm is judged by its proxies too: keep the shell's own out of these tests.
+  let putBack = (): void => {};
+  beforeAll(() => {
+    putBack = withoutProxyVariables();
+  });
+  afterAll(() => putBack());
+
   const LOCAL: PreRouteArm = {
     armId: "local",
     modelString: "local/qwen3@http://localhost:11434/v1",

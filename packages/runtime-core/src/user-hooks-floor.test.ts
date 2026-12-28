@@ -1136,10 +1136,31 @@ describe("the floor reads a declared path field where the path lands", () => {
     }
   });
 
+  test("the floor holds for a path of many links", () => {
+    const at = layout();
+    const { base, ws, hangar, roots } = at;
+    // A link to the directory it is in, written many times over.
+    const name = "L".repeat(250);
+    symlinkSync(".", join(ws, name));
+    const front = `${name}/`.repeat(Math.ceil(PATH_MAX / name.length));
+    symlinkSync(base, join(ws, "up"));
+    symlinkSync(base, join(ws, "(up)"));
+    symlinkSync(hangar, join(ws, "ho"));
+    for (const [args, input, says] of [
+      [[{ field: "file", kind: "path" }], { file: `${front}ho/new.json` }, NAMES],
+      [walked, { dir: `${front}up` }, WALKS],
+      [within, { base: `${front}lnk`, dir: ".." }, WALKS],
+      [pattern, { pattern: `${front}ho/kept*` }, NAMES],
+      [pattern, { pattern: `${front}up/*/*` }, WALKS],
+      [pattern, { pattern: `${front}(up)/*/*` }, WALKS],
+    ] as const) {
+      refused(says, ws, [...args], input, emptyRuleSet, { protectedRoots: roots });
+    }
+  });
+
   test("a link as a pattern's last name is refused however many directories stand in front of it", () => {
     const { base, ws, roots } = layout();
     const opts = { protectedRoots: roots };
-    const why = ["no rule can allow that"];
     let nest = "nest";
     // A pattern is read from at most sixteen directories: these come to fewer, as many and more.
     for (let depth = 1; depth <= 18; depth++) {
@@ -1147,7 +1168,7 @@ describe("the floor reads a declared path field where the path lands", () => {
       mkdirSync(join(ws, nest), { recursive: true });
       symlinkSync(base, join(ws, nest, "(up)"));
       mkdirSync(join(ws, nest, "(in)"));
-      refused(why, ws, pattern, { pattern: `${nest}/(up)` }, allow("*"), opts);
+      refused(WALKS, ws, pattern, { pattern: `${nest}/(up)` }, allow("*"), opts);
       if (depth < 14) {
         const inside = { pattern: `${nest}/(in)` };
         expect(decide(ws, pattern, inside, allow("*"), opts).decision).toBe("allow");
@@ -1165,7 +1186,7 @@ describe("the floor reads a declared path field where the path lands", () => {
     // Each of these is read from one directory more, and together from as many as one call may be.
     const others = Array.from({ length: 1_024 }, (_, i) => `to-many/(d${i % 40})/x${i}*`);
     const up = { patterns: [...others, "many/(up)"] };
-    refused(["no rule can allow that"], ws, patterns, up, allow("*"), opts);
+    refused(WALKS, ws, patterns, up, allow("*"), opts);
     const inside = { patterns: [...others, "many/(d1)"] };
     expect(decide(ws, patterns, inside, allow("*"), opts).decision).toBe("allow");
   }, 60_000);

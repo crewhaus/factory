@@ -538,6 +538,86 @@ describe("a merge through the API, as a delegated merge makes it", () => {
     expect(((await tip.json()) as { commit: { sha: string } }).commit.sha).toBe(sha);
   });
 
+  test("a pull request's head is a ref git serves, at its branch while open and as merged after", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const { head } = await opened(fake);
+    const work = tempDir();
+    const at = async () =>
+      (await git(work, "ls-remote", fake.gitUrl("acme/widgets"), "refs/pull/1/head")).split(
+        /\s/,
+      )[0];
+    expect(await at()).toBe(head);
+    const later = fake.writeOnBranch("acme/widgets", "b", { "c.txt": "c\n" }, "more");
+    expect(await at()).toBe(later);
+    await git(work, "init", "--quiet", ".");
+    await git(work, "fetch", "--quiet", fake.gitUrl("acme/widgets"), "refs/pull/1/head");
+    expect((await git(work, "rev-parse", "FETCH_HEAD")).trim()).toBe(later);
+    fake.mergePull("acme/widgets", 1);
+    fake.writeOnBranch("acme/widgets", "b", { "d.txt": "d\n" }, "after the merge");
+    expect(await at()).toBe(later);
+  }, 20_000); // several real git children
+
+  test("one pull request says how many commits it holds, open and merged; a list does not", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    await opened(fake);
+    const commits = async () =>
+      ((await (await api(fake, "GET", "/repos/acme/widgets/pulls/1")).json()) as Pull).commits;
+    type Pull = { commits?: number };
+    expect(await commits()).toBe(1);
+    const head = fake.writeOnBranch("acme/widgets", "b", { "c.txt": "c\n" }, "more");
+    expect(await commits()).toBe(2);
+    const merged = await api(fake, "PUT", "/repos/acme/widgets/pulls/1/merge", {
+      sha: head,
+      merge_method: "squash",
+    });
+    expect(merged.status).toBe(200);
+    expect(await commits()).toBe(2);
+    const list = await api(fake, "GET", "/repos/acme/widgets/pulls?state=all");
+    expect(((await list.json()) as Pull[]).map((pull) => "commits" in pull)).toEqual([false]);
+    (fake.pullOf("acme/widgets", 1) as Pull).commits = 9;
+    expect(await commits()).toBe(9);
+  }, 20_000); // several real git children
+
+  test("a rebase puts each commit on the base by itself, and records the last", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    await opened(fake);
+    const head = fake.writeOnBranch("acme/widgets", "b", { "c.txt": "c\n" }, "more");
+    const base = fake.writeOnBranch("acme/widgets", "main", { "z.txt": "z\n" }, "other work");
+    const merged = await api(fake, "PUT", "/repos/acme/widgets/pulls/1/merge", {
+      sha: head,
+      merge_method: "rebase",
+    });
+    expect(merged.status).toBe(200);
+    const { sha } = (await merged.json()) as { sha: string };
+    expect(fake.branchSha("acme/widgets", "main")).toBe(sha);
+    expect(fake.pullOf("acme/widgets", 1)).toMatchObject({ merge_commit_sha: sha });
+    const work = tempDir();
+    await git(work, "init", "--quiet", ".");
+    await git(work, "fetch", "--quiet", fake.gitUrl("acme/widgets"), "main");
+    const log = await git(work, "log", "--format=%s|%cn", `${base}..FETCH_HEAD`);
+    expect(log.trim().split("\n")).toEqual(["more|GitHub", "change|GitHub"]);
+    // Each keeps who wrote it and when.
+    const [own, base1] = ["refs/heads/b:own", "refs/heads/main:main"];
+    const url = fake.gitUrl("acme/widgets");
+    await git(work, "fetch", "--quiet", "--no-write-fetch-head", url, own, base1);
+    const wrote = (range: string) => git(work, "log", "--format=%an|%ae|%at|%B", range);
+    expect(await wrote(`${base}..main`)).toBe(await wrote(`${base}~1..own`));
+    // The host names the pull request for each commit it brought, and for no other.
+    for (const [commit, numbers] of [
+      [sha, [1]],
+      [(await git(work, "rev-parse", "main~1")).trim(), [1]],
+      [base, []],
+    ] as const) {
+      const pulls = await api(fake, "GET", `/repos/acme/widgets/commits/${commit}/pulls`);
+      expect(((await pulls.json()) as { number: number }[]).map((p) => p.number)).toEqual([
+        ...numbers,
+      ]);
+    }
+    expect((await git(work, "rev-parse", "FETCH_HEAD~2")).trim()).toBe(base);
+    const names = await git(work, "ls-tree", "--name-only", "FETCH_HEAD");
+    expect(names.trim().split("\n")).toEqual(["a.txt", "b.txt", "c.txt", "z.txt"]);
+  }, 20_000); // several real git children
+
   test("a head that moved is a 409, and a pull request that is not clean is a 405", async () => {
     const fake = start({ repos: ["acme/widgets"] });
     const { head } = await opened(fake);

@@ -13,8 +13,9 @@
  * - **email**: Home's mail server, to the one address a person gave for themselves.
  * - **slack**: a sender Home is handed; absent, Slack is unavailable.
  *
- * What leaves Home is a closed template: a kind word, a harness name, counts, ids, the
- * reason, a time and a link to Home that needs sign-in and carries no credential.
+ * What leaves Home is a closed template: a kind word, a harness's registry slug or its id,
+ * counts, ids of a known form, the reason, a time and a link to Home that needs sign-in and
+ * carries no credential.
  */
 import { spawn } from "node:child_process";
 import { standardSignature } from "@crewhaus/tool-notify/sign";

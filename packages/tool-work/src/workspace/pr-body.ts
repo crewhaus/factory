@@ -100,12 +100,14 @@ export function pullBody(input: PullBodyInput): string {
   return `${out.join("\n")}\n`;
 }
 
-/** What a revert pull request says: the pull request it reverts and why, by id and name. */
+/** What a revert pull request says: the pull request it reverts and who asked, by id and name. */
 export type RevertBodyInput = {
   readonly wi: string;
   readonly pr: number;
   readonly mergeSha: string;
-  /** The names of the base's checks that failed on the merge commit. */
+  /** Whose revert it is: a rule's rollback, after the base's checks failed, or a person's. */
+  readonly by: "rule" | "person";
+  /** The names of the base's checks that failed on the merge commit, for a rule's rollback. */
   readonly failing: readonly string[];
   /** Home's page for the item, only when Home's address is public. */
   readonly homeLink?: string;
@@ -119,11 +121,14 @@ export function revertTitle(pr: number): string {
   return `Revert #${pr}`;
 }
 
-/** A revert pull request's body: closed text, ids and the failing checks' names. */
+/** A revert pull request's body: closed text, ids and, for a rule's, the failing checks' names. */
 export function revertBody(input: RevertBodyInput): string {
   const names = input.failing.filter((n) => CHECK_NAME_RE.test(n)).slice(0, 10);
+  const reverts = `Reverts #${input.pr} (\`${input.mergeSha.slice(0, 12)}\`)`;
   const out = [
-    `Reverts #${input.pr} (\`${input.mergeSha.slice(0, 12)}\`): the base's checks failed on the merge commit${names.length > 0 ? ` (${names.map((n) => `\`${n}\``).join(", ")})` : ""}.`,
+    input.by === "person"
+      ? `${reverts}, from CrewHaus Home.`
+      : `${reverts}: the base's checks failed on the merge commit${names.length > 0 ? ` (${names.map((n) => `\`${n}\``).join(", ")})` : ""}.`,
     "",
     "---",
     "",

@@ -2,10 +2,10 @@
  * The command lines that merge, push, release, publish or promote (#514, #517), and the
  * programs that run another command.
  *
- * A draft class's listed command prefixes run on their own, and none of them runs one of
- * these families, directly or through a program that runs another command: the spec
- * refuses such a prefix, the agreement writes no allow for it, and the growth proposals
- * never offer one.
+ * A draft class's listed command prefixes run on their own. A prefix that starts with one
+ * of these families, or with one of the runners below and does not name the program it
+ * runs, is refused: the spec refuses it, the agreement writes no allow for it, and the
+ * growth proposals never offer it.
  *
  * DATA ONLY, like `./builtins.ts`.
  */
@@ -26,18 +26,68 @@ export const SHIP_COMMAND_FAMILIES: readonly (readonly string[])[] = Object.free
   Object.freeze(["crewhaus", "work", "revert"]),
 ]);
 
-const SHIP_PROGRAMS: ReadonlySet<string> = new Set(SHIP_COMMAND_FAMILIES.map((f) => f[0] ?? ""));
+/** The programs that start a ship family, each once. */
+export const SHIP_PROGRAM_NAMES: readonly string[] = Object.freeze([
+  ...new Set(SHIP_COMMAND_FAMILIES.map((f) => f[0] ?? "")),
+]);
+
+const SHIP_PROGRAMS: ReadonlySet<string> = new Set(SHIP_PROGRAM_NAMES);
+
+/** Each ship program with the words that end one of its families (`gh`: merge, release, api). */
+const SHIP_VERBS: ReadonlyMap<string, readonly string[]> = new Map(
+  SHIP_PROGRAM_NAMES.map((name) => [
+    name,
+    SHIP_COMMAND_FAMILIES.filter((f) => f[0] === name).map((f) => f[f.length - 1] ?? ""),
+  ]),
+);
+
+/** The GNU runners that Homebrew installs with a `g` in front (`gtimeout`). */
+const G_NAMED: ReadonlySet<string> = new Set([
+  "genv",
+  "gtimeout",
+  "gtime",
+  "gnice",
+  "gnohup",
+  "gstdbuf",
+  "gchroot",
+  "gxargs",
+]);
 
 /**
  * A program word as a command names it: quotes taken out, its last path part, without a
  * Windows suffix, and without a package version or tag (`npm@10`, `@scope/cli@latest`), so
- * a ship program run at any version is the ship program.
+ * a ship program run at any version is the ship program. A GNU runner under its `g` name is
+ * that runner.
  */
 function programOf(word: string): string {
   const base = unquoted(word).split(/[\\/]/).pop() ?? word;
   const named = base.replace(/\.(?:exe|cmd|bat|ps1)$/i, "").toLowerCase();
   const at = named.indexOf("@", 1);
-  return at > 0 ? named.slice(0, at) : named;
+  const program = at > 0 ? named.slice(0, at) : named;
+  return G_NAMED.has(program) ? program.slice(1) : program;
+}
+
+/** The npm commands read here, by every full name npm knows them under. */
+const NPM_COMMANDS: readonly (readonly [string, string])[] = [
+  ["exec", "exec"],
+  ["publish", "publish"],
+  ["explore", "explore"],
+  ["run-script", "run"],
+  ["rum", "run"],
+  ["urn", "run"],
+];
+
+/**
+ * The word after a program, as that program reads it, in lower case. npm takes the start of
+ * a command's name for the command (`npm publis`), and `runScript` for `run-script`. One
+ * letter alone names none of these but `x`.
+ */
+function verbOf(program: string, word: string): string {
+  if (program === "npm" && word.length > 1) {
+    const typed = word.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+    for (const [name, command] of NPM_COMMANDS) if (name.startsWith(typed)) return command;
+  }
+  return word.toLowerCase();
 }
 
 /** A word as a shell reads it once its quotes are taken out (`"git"` is `git`). */
@@ -57,9 +107,10 @@ function wordsOf(prefix: string): string[] {
 /**
  * The ship family a command prefix covers, as the words a person reads (`"git push"`), or
  * `undefined` when it covers none. A prefix covers a family when one of the two word lists
- * starts with the other (`git`, `git push`, `git push origin`), or when it names a ship
+ * starts with the other (`git`, `git push`, `git push origin`), when it names a ship
  * program followed by an option, which can come before any verb (`git -C .`, `npm
- * --registry x`).
+ * --registry x`), or when a ship program's verb stands further on (`yarn workspace web
+ * publish`, `git subtree push`).
  */
 export function shipCommandFamilyOf(prefix: string): string | undefined {
   const words = wordsOf(prefix);
@@ -70,6 +121,7 @@ export function shipCommandFamilyOf(prefix: string): string | undefined {
   const second = words[1];
   if (second?.startsWith("-") === true) return `${program} with an option before its command`;
   const own = [program, ...words.slice(1).map((w) => w.toLowerCase())];
+  if (second !== undefined) own[1] = verbOf(program, second);
   for (const family of SHIP_COMMAND_FAMILIES) {
     if (family[0] !== program) continue;
     const n = Math.min(family.length, own.length);
@@ -82,14 +134,17 @@ export function shipCommandFamilyOf(prefix: string): string | undefined {
     }
     if (same) return family.join(" ");
   }
-  return undefined;
+  const verb = SHIP_VERBS.get(program)?.find((v) => own.includes(v, 1));
+  return verb === undefined ? undefined : `${program} with ${verb} after its command`;
 }
 
 /**
  * The programs that run another command they are given, as one word: the wrappers and
  * shells the permission matcher reads a command through, and the other programs that run
  * the command their arguments name (a package runner, a scheduler, an environment loader,
- * another user's shell). A test in `@crewhaus/permission-engine` holds every wrapper and
+ * another user's shell). A name here counts where a program stands: at the start of a
+ * prefix, where a runner's own words end, or right after `run`, `exec` or `x` (`vitest
+ * watch` names no `watch`). A test in `@crewhaus/permission-engine` holds every wrapper and
  * shell the matcher knows among them.
  */
 export const COMMAND_WRAPPER_PROGRAMS: readonly string[] = Object.freeze([
@@ -125,14 +180,22 @@ export const COMMAND_WRAPPER_PROGRAMS: readonly string[] = Object.freeze([
   "pwsh",
   "powershell",
   "cmd",
+  "eval",
   // Package runners and environment loaders.
   "npx",
   "bunx",
   "uvx",
+  "pnpx",
+  "corepack",
   "cross-env",
   "dotenv",
   "env-cmd",
+  // Programs that run several commands.
+  "concurrently",
+  "npm-run-all",
+  "parallel",
   // Other programs that run the command they are given.
+  "arch",
   "watch",
   "flock",
   "ionice",
@@ -149,56 +212,252 @@ export const COMMAND_WRAPPER_PROGRAMS: readonly string[] = Object.freeze([
 
 const WRAPPER_PROGRAMS: ReadonlySet<string> = new Set(COMMAND_WRAPPER_PROGRAMS);
 
-/** The programs whose second word makes them run another command (`bun x`, `pnpm dlx`). */
+/**
+ * The programs whose second word makes them run another command (`bun x`, `pnpm dlx`), or
+ * one of their own commands in another place or by another name (`yarn workspace web
+ * publish`, `git rebase --exec`). A word is read by {@link verbOf}.
+ */
 const WRAPPER_VERBS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
   bun: new Set(["x", "run"]),
-  npm: new Set(["exec", "x"]),
-  pnpm: new Set(["dlx", "exec"]),
-  yarn: new Set(["dlx", "exec", "run"]),
+  npm: new Set(["exec", "x", "explore"]),
+  pnpm: new Set(["dlx", "exec", "recursive", "multi", "m"]),
+  yarn: new Set(["dlx", "exec", "run", "workspace", "workspaces"]),
+  git: new Set([
+    "submodule",
+    "bisect",
+    "rebase",
+    "subtree",
+    "filter-branch",
+    "for-each-repo",
+    "difftool",
+  ]),
   uv: new Set(["run"]),
   pipx: new Set(["run"]),
+  pipenv: new Set(["run"]),
   poetry: new Set(["run"]),
   pdm: new Set(["run"]),
   hatch: new Set(["run"]),
   rye: new Set(["run"]),
   conda: new Set(["run"]),
   pixi: new Set(["run", "exec"]),
+  // Version managers and development environments.
+  volta: new Set(["run"]),
+  mise: new Set(["exec", "x"]),
+  asdf: new Set(["exec"]),
+  fnm: new Set(["exec"]),
+  direnv: new Set(["exec"]),
+  nix: new Set(["run", "shell", "develop"]),
+  devbox: new Set(["run"]),
+  foreman: new Set(["run"]),
+  // Secret and environment loaders.
+  doppler: new Set(["run"]),
+  op: new Set(["run"]),
+  dotenvx: new Set(["run"]),
+  infisical: new Set(["run"]),
+  chamber: new Set(["exec"]),
 });
 
 /**
- * A word that is no program of its own: an option (`-c`, `--yes`), an assignment
- * (`FOO=1`) or a number (a `timeout` or `nice` value).
+ * The runners that take one word of their own before the program they run: a lock file, a
+ * directory, a priority, a CPU mask, a duration. That word names no program, so the one
+ * after it has to.
  */
-const isArgumentWord = (word: string): boolean =>
-  word.startsWith("-") || word.includes("=") || /^[0-9]/.test(word);
+const OWN_WORD_FIRST: ReadonlySet<string> = new Set([
+  "flock",
+  "chroot",
+  "chrt",
+  "taskset",
+  "timeout",
+  "direnv exec",
+]);
 
 /**
- * The program a command prefix names that runs another command, as the words a person
- * reads (`"npx"`, `"bun x"`), when its next word does not fix a plain program: the next
- * word is missing, an option, an assignment or a number, or names a program that runs
- * another command or one a ship family starts with (`npx npm`, `sudo git`, `env FOO=1`,
- * `bash -c`, `time bun`). `undefined` for a prefix whose program runs no other command, or
- * whose next word is another program (`npx tsc`, `time make`).
+ * The runners after which no plain word fixes the program they run. Each is here for one of
+ * these reasons:
+ *
+ * - its next word is, or can be, something else: a tool, a service, a package, a file, a
+ *   user whose shell reads the rest, a switch;
+ * - its words are handed to a shell as one line, or each can be a command of its own;
+ * - the command comes in a later option, or after words that say where to run it.
+ */
+const NEVER_NAMES_PROGRAM: ReadonlySet<string> = new Set([
+  "mise exec",
+  "mise x",
+  "chamber exec",
+  "nix run",
+  "nix shell",
+  "nix develop",
+  "env-cmd",
+  "su",
+  "runuser",
+  "script",
+  "cmd",
+  "powershell",
+  "eval",
+  "watch",
+  "devbox run",
+  "concurrently",
+  "npm-run-all",
+  "parallel",
+  "npm explore",
+  "pnpm recursive",
+  "pnpm multi",
+  "pnpm m",
+  "yarn workspace",
+  "yarn workspaces",
+  "git submodule",
+  "git bisect",
+  "git rebase",
+  "git subtree",
+  "git filter-branch",
+  "git for-each-repo",
+  "git difftool",
+]);
+
+/**
+ * The ship programs that run a project's program or script by its name alone (`yarn
+ * concurrently`), so their second word stands where a program stands.
+ */
+const RUNS_SECOND_WORD: ReadonlySet<string> = new Set(["bun", "pnpm", "yarn"]);
+
+/** The words that, after any program, announce a command. */
+const RUN_WORDS: ReadonlySet<string> = new Set(["run", "exec", "x", "run-script"]);
+
+/**
+ * The commands that end in a run word and are whole as they stand. A name joins only when
+ * its `run` can start no other command: a test runner's `run` that takes test files and
+ * options.
+ */
+const COMPLETE_RUN_COMMANDS: ReadonlySet<string> = new Set(["vitest run", "cypress run"]);
+
+/** The most words a ship family has. */
+const LONGEST_FAMILY = Math.max(...SHIP_COMMAND_FAMILIES.map((f) => f.length));
+
+/** A word that is an option (`-c`, `--yes`) or an assignment (`FOO=1`). */
+const isOptionOrAssignment = (word: string): boolean => word.startsWith("-") || word.includes("=");
+
+/** A word that is no program of its own: an option, an assignment or a number. */
+const isArgumentWord = (word: string): boolean => isOptionOrAssignment(word) || /^[0-9]/.test(word);
+
+/**
+ * Whether one of a line's words announces a command (`run`, `exec`, `x`), in any letter
+ * case. A prefix cut off in front of such a word leads to whatever command follows it.
+ */
+export const holdsRunWord = (words: readonly string[]): boolean =>
+  words.some((w) => RUN_WORDS.has(unquoted(w).toLowerCase()));
+
+/**
+ * What a command prefix starts with, as the words a person reads, when it can run a command
+ * it does not name; `undefined` for a prefix none of these rules refuses. A prefix is
+ * refused when, in this order:
+ *
+ * 1. its first word is an option or an assignment (`FOO=1 make`);
+ * 2. its program has a verb that runs another command, and the verb can still come (`uv`,
+ *    `uv --quiet`);
+ * 3. it starts with one of the runners above and fixes no plain program after it
+ *    ({@link fixesPlainProgram}): `npx`, `npx npm`, `sudo git`, `env FOO=1`, `bash -c`,
+ *    `direnv exec .`, `mise exec node@20`, `yarn workspace web`, `yarn concurrently`;
+ * 4. a later word is `--`, or a ship family starts at it (`sometool git push`), or it is the
+ *    ship verb of a ship program before it (`sometool git subtree push`);
+ * 5. after its program, `run`, `exec` or `x` is followed by nothing, by an option, an
+ *    assignment or a number, or by another runner, whatever the program (`sometool run`,
+ *    `sometool run --quiet`, `bundle exec bash`). A project's script named like a runner
+ *    reads the same (`npm run watch`).
+ *
+ * `npx tsc`, `time make` and `vitest watch` name their program and answer `undefined`.
  */
 export function commandWrapperOf(prefix: string): string | undefined {
   const words = wordsOf(prefix);
-  const width = wrapperWidth(words);
-  if (width === 0) return undefined;
-  const wrapper = [programOf(words[0] ?? ""), ...words.slice(1, width)].join(" ");
-  const next = words[width];
-  if (next === undefined || isArgumentWord(next)) return wrapper;
-  const program = programOf(next);
-  if (SHIP_PROGRAMS.has(program) || wrapperWidth(words.slice(width)) > 0) return wrapper;
+  const first = words[0];
+  if (first === undefined) return undefined;
+  if (isOptionOrAssignment(first)) return first;
+  if (awaitsRunnerVerb(words)) return programOf(first);
+  const runner = runnerOf(words);
+  if (runner !== undefined && !fixesPlainProgram(words, runner)) return runner.name;
+  if (runner === undefined && runsRunnerByName(words)) return words.slice(0, 2).join(" ");
+  const shipVerbs = new Set<string>();
+  for (const [i, word] of words.entries()) {
+    if (i > 0) {
+      // As many words as the longest family has: a whole command line is read once.
+      const here = words.slice(i, i + LONGEST_FAMILY).join(" ");
+      if (
+        word === "--" ||
+        shipVerbs.has(word.toLowerCase()) ||
+        shipCommandFamilyOf(here) !== undefined
+      ) {
+        return runner?.name ?? words.slice(0, i + 1).join(" ");
+      }
+    }
+    for (const verb of SHIP_VERBS.get(programOf(word)) ?? []) shipVerbs.add(verb);
+  }
+  for (const [i, word] of words.entries()) {
+    if (i === 0 || !RUN_WORDS.has(runWordOf(words, i, word))) continue;
+    const next = words[i + 1];
+    const named = next !== undefined && !isArgumentWord(next);
+    // As many words as `startsRunner` reads: a whole command line is read once.
+    if (named && !startsRunner(words.slice(i + 1, i + 4))) continue;
+    if (!COMPLETE_RUN_COMMANDS.has(words.slice(0, i + 1).join(" "))) return words.join(" ");
+  }
   return undefined;
 }
 
-/** How many words of `words` name a program that runs another command: 0, 1 or 2. */
-function wrapperWidth(words: readonly string[]): number {
-  const first = words[0];
-  if (first === undefined) return 0;
-  const program = programOf(first);
-  if (WRAPPER_PROGRAMS.has(program)) return 1;
-  const second = words[1]?.toLowerCase();
-  const verbs = WRAPPER_VERBS[program];
-  return verbs !== undefined && second !== undefined && verbs.has(second) ? 2 : 0;
+/** The word at `i`, as the program reads it when it stands right after the program. */
+const runWordOf = (words: readonly string[], i: number, word: string): string =>
+  i === 1 ? verbOf(programOf(words[0] ?? ""), word) : word.toLowerCase();
+
+/** A program that runs another command: its words, and how many of the line's they are. */
+type Runner = { readonly name: string; readonly width: number };
+
+/** The program that runs another command `words` start with, or `undefined`. */
+function runnerOf(words: readonly string[]): Runner | undefined {
+  const program = programOf(words[0] ?? "");
+  if (WRAPPER_PROGRAMS.has(program)) return { name: program, width: 1 };
+  if (words[1] === undefined) return undefined;
+  const verb = verbOf(program, words[1]);
+  return runnerVerbsOf(program)?.has(verb) === true
+    ? { name: `${program} ${verb}`, width: 2 }
+    : undefined;
+}
+
+/**
+ * Whether the words after a runner fix a plain program: past the runner's own word, when it
+ * takes one, stands a program that is no runner and starts no ship family. An option, an
+ * assignment or a number on the way fixes none.
+ */
+function fixesPlainProgram(words: readonly string[], runner: Runner): boolean {
+  if (NEVER_NAMES_PROGRAM.has(runner.name)) return false;
+  const at = runner.width + (OWN_WORD_FIRST.has(runner.name) ? 1 : 0);
+  const program = words[at];
+  if (program === undefined || words.slice(runner.width, at + 1).some(isArgumentWord)) return false;
+  return !SHIP_PROGRAMS.has(programOf(program)) && !startsRunner(words.slice(at));
+}
+
+/**
+ * Whether `words` start with a runner, with a program whose runner verb can still come, or
+ * with a ship program that runs one of these by its name. Reads three words at most.
+ */
+const startsRunner = (words: readonly string[]): boolean =>
+  startsOwnRunner(words) || runsRunnerByName(words);
+
+/** {@link startsRunner} for the program the words start with, and no other. */
+const startsOwnRunner = (words: readonly string[]): boolean =>
+  runnerOf(words) !== undefined || awaitsRunnerVerb(words);
+
+/** Whether `words` start with a ship program and the name of a runner it runs (`yarn watch`). */
+const runsRunnerByName = (words: readonly string[]): boolean =>
+  RUNS_SECOND_WORD.has(programOf(words[0] ?? "")) && startsOwnRunner(words.slice(1));
+
+/**
+ * Whether `words` name a program with a runner verb that can still come: the program alone,
+ * or followed by an option. A ship program is {@link shipCommandFamilyOf}'s to refuse.
+ */
+function awaitsRunnerVerb(words: readonly string[]): boolean {
+  const program = programOf(words[0] ?? "");
+  if (SHIP_PROGRAMS.has(program) || runnerVerbsOf(program) === undefined) return false;
+  return words[1] === undefined || words[1].startsWith("-");
+}
+
+/** A program's runner verbs. Own properties only: a prefix's word can be `constructor`. */
+function runnerVerbsOf(program: string): ReadonlySet<string> | undefined {
+  return Object.hasOwn(WRAPPER_VERBS, program) ? WRAPPER_VERBS[program] : undefined;
 }

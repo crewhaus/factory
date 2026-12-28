@@ -13,6 +13,12 @@
  * |            | `GOOGLE_CLOUD_LOCATION` defaults to `us-central1`. No API    |
  * |            | key is required — auth flows through Application Default     |
  * |            | Credentials / the service account in the environment.        |
+ * |            | With an API key, `GOOGLE_GENAI_USE_ENTERPRISE=true` uses     |
+ * |            | Vertex AI with that key.                                     |
+ *
+ * The mode and the base URL (the service's own, or `GOOGLE_GEMINI_BASE_URL` /
+ * `GOOGLE_VERTEX_BASE_URL`) come from run-context's `googleEndpointOf`, the answer
+ * a locality fence checks, and are passed to the client.
  *
  * Features:
  *   - `caching: "automatic"` — Gemini's implicit caching. The API caches
@@ -41,6 +47,7 @@ import type {
   StreamEvent,
 } from "@crewhaus/adapter-anthropic";
 import { AdapterError, ProviderAuthError } from "@crewhaus/errors";
+import { googleEndpointOf } from "@crewhaus/run-context/hosts";
 import { estimateTokens as tokenBudgetEstimate } from "@crewhaus/token-budget";
 import { GoogleGenAI } from "@google/genai";
 import { translateGeminiStream } from "./stream.js";
@@ -107,14 +114,11 @@ export function createGeminiAdapter(
 ): GeminiAdapter {
   const apiKey = nonEmpty(env["GEMINI_API_KEY"]) ?? nonEmpty(env["GOOGLE_API_KEY"]);
   const project = nonEmpty(env["GOOGLE_CLOUD_PROJECT"]);
-  const location = nonEmpty(env["GOOGLE_CLOUD_LOCATION"]);
-  const vertexFlag = (env["GOOGLE_GENAI_USE_VERTEXAI"] ?? "").toLowerCase();
-  const vertexForced = opts.vertexai === true || vertexFlag === "true" || vertexFlag === "1";
-  // Without the explicit flag, a project + location pair (and no API
-  // key) is an unambiguous Vertex AI setup — infer it.
-  const vertexInferred = apiKey === undefined && project !== undefined && location !== undefined;
+  const to = googleEndpointOf(opts.vertexai === true ? "gemini-vertex" : "gemini", env);
+  // A region no host can be told for leaves the base URL to the SDK.
+  const httpOptions = to.baseUrl !== undefined ? { httpOptions: { baseUrl: to.baseUrl } } : {};
 
-  if (vertexForced || vertexInferred) {
+  if (to.mode === "vertex" && to.auth === "project") {
     if (project === undefined) {
       // Only reachable when the flag/option forced Vertex mode —
       // inference requires a project. Without one the SDK throws an
@@ -130,7 +134,8 @@ export function createGeminiAdapter(
       client: new GoogleGenAI({
         vertexai: true,
         project,
-        location: location ?? "us-central1",
+        ...(to.region !== undefined ? { location: to.region } : {}),
+        ...httpOptions,
       }),
     });
   }
@@ -143,7 +148,9 @@ export function createGeminiAdapter(
         "GOOGLE_CLOUD_LOCATION) with Application Default Credentials",
     );
   }
-  return new GeminiAdapter({ client: new GoogleGenAI({ apiKey }) });
+  return new GeminiAdapter({
+    client: new GoogleGenAI({ vertexai: to.mode === "vertex", apiKey, ...httpOptions }),
+  });
 }
 
 function nonEmpty(value: string | undefined): string | undefined {

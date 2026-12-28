@@ -206,7 +206,9 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
   readonly workspaceCheck: RegisteredTool;
   readonly workspacePublish: RegisteredTool;
 } {
-  const engineOf = (): { readonly engine: WorkspaceEngine; readonly dir: string } => {
+  const engineOf = (
+    agentTool: string,
+  ): { readonly engine: WorkspaceEngine; readonly dir: string } => {
     assertHarnessTenant();
     const dir = resolve(deps.harnessDir ?? process.cwd());
     assertHarnessCwd(dir);
@@ -220,6 +222,7 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
       ...(deps.now !== undefined ? { now: deps.now } : {}),
       ...(deps.checkRunner !== undefined ? { checkRunner: deps.checkRunner } : {}),
       ...deps.engine,
+      agentTool,
     });
     return { engine, dir };
   };
@@ -237,7 +240,7 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
     ioCapability: "network",
     operativeArgs: [{ field: "work", kind: "id" }],
     execute: async (input, ctx) => {
-      const { engine } = engineOf();
+      const { engine } = engineOf("WorkspaceOpen");
       const wi = workIdOf(input.work);
       const answer = await engine.open(wi, {
         actor: actorOf(runContextOf(ctx)),
@@ -265,7 +268,7 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
     ioCapability: "process",
     operativeArgs: [{ field: "work", kind: "id" }],
     execute: async (input, ctx) => {
-      const { engine, dir } = engineOf();
+      const { engine, dir } = engineOf("WorkspaceCheck");
       const wi = workIdOf(input.work);
       const answer = await engine.check(wi, {
         actor: actorOf(runContextOf(ctx)),
@@ -296,7 +299,7 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
     ioCapability: "network",
     operativeArgs: [{ field: "work", kind: "id" }],
     execute: async (input, ctx) => {
-      const { engine, dir } = engineOf();
+      const { engine, dir } = engineOf("WorkspacePublish");
       const rc = runContextOf(ctx);
       const wi = workIdOf(input.work);
       const approvals = approvalsOf(ctx);

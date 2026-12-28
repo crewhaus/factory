@@ -1030,6 +1030,23 @@ test("DeployRollback under a tenant labels a global pin as one, rather than as t
   expect(JSON.parse(readFileSync(overlayPath(), "utf8"))).toEqual({ prod: "v1" });
 });
 
+test("a version name no disk holds keeps no other version from being pinned", async () => {
+  await seed("name: demo\nv: 1\n");
+  const manifest = JSON.parse(readFileSync(manifestPath(), "utf8")) as { versions: string[] };
+  manifest.versions.push("B".repeat(300));
+  writeFileSync(manifestPath(), JSON.stringify(manifest));
+  const shown = JSON.stringify(await call(deployInspect, { name: "demo" }));
+  expect(shown).toContain('"v1"');
+  expect(shown).not.toContain("could not be resolved");
+  const rolled = await call(deployRollback, {
+    name: "demo",
+    env: "prod",
+    toVersion: "v1",
+    dryRun: false,
+  });
+  expect(String(rolled["reason"] ?? "")).not.toContain("could not be resolved");
+});
+
 test("a manifest's own strings reach the result bounded and printable, like a caller's do", async () => {
   await seed("name: demo\nv: 1\n");
   writeFileSync(path.join(tmp, "spec.yaml"), "name: demo\nv: 2\n");
@@ -1393,4 +1410,63 @@ test("SpecPin with those roots registers elsewhere, and DeployInspect only reads
     String(await deployInspect.execute(REGISTRY as never, FLOOR_CTX as never)),
   ) as Json;
   expect(inspected["status"]).not.toBe("refused");
+});
+
+/** Whether the disk under the temp directory opens one entry under another letter case. */
+const FOLDS_CASE = ((): boolean => {
+  const dir = mkdtempSync(path.join(tmpdir(), "crewhaus-case-"));
+  try {
+    writeFileSync(path.join(dir, "a"), "");
+    return existsSync(path.join(dir, "A"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
+test.skipIf(!FOLDS_CASE)(
+  "a reserved root is known in another letter case, before it is there too (skipped where the disk tells case apart)",
+  async () => {
+    writeFileSync(path.join(tmp, "spec.yaml"), "name: demo\n");
+    const roots = [
+      ".CREWHAUS/specs/_tenants",
+      ".crewhaus/SPECS/_tenants",
+      ".crewhaus/specs/_TENANTS",
+      ".CREWHAUS/specs/_hidden",
+    ];
+    const refuseAll = async (): Promise<void> => {
+      const before = existsSync(path.join(tmp, ROOT_REL))
+        ? readdirSync(path.join(tmp, ROOT_REL))
+        : undefined;
+      for (const registryDir of roots) {
+        for (const [tool, input] of [
+          [specPin, { name: "acme", specFile: "spec.yaml", env: "prod", registryDir }],
+          [deployRollback, { name: "acme", env: "prod", toVersion: "v1", registryDir }],
+        ] as const) {
+          const r = await call(tool, { ...input, dryRun: false });
+          expect({ registryDir, status: r["status"] }).toEqual({ registryDir, status: "refused" });
+          expect(String(r["reason"])).toContain("is not written to");
+        }
+      }
+      expect(
+        existsSync(path.join(tmp, ROOT_REL)) ? readdirSync(path.join(tmp, ROOT_REL)) : undefined,
+      ).toEqual(before);
+    };
+    // No registry yet, so nothing on the disk says how it is spelled.
+    await refuseAll();
+    await seed("name: demo\n");
+    await refuseAll();
+  },
+);
+
+test("a pinned version that cannot be looked up says so, and not that it lies outside", async () => {
+  await seed("name: demo\n");
+  const [version] = versionsOnDisk();
+  const file = versionFilename(version as string);
+  rmSync(path.join(specDir(), file));
+  symlinkSync(file, path.join(specDir(), file));
+  const r = await call(deployInspect, { name: "demo" });
+  const spec = (at(r, "specs", "shown") as Json[])[0];
+  expect(spec).toMatchObject({ present: "unknown", code: "unreadable" });
+  expect(String(spec?.["reason"])).toContain("its links loop");
+  expect(String(spec?.["reason"])).not.toContain("outside the workspace");
 });

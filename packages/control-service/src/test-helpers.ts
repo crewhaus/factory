@@ -14,7 +14,13 @@ import {
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
+import {
+  type AccessChange,
+  type AccessHandle,
+  ensureAccessSetUp,
+  localActorOf,
+  openAccess,
+} from "@crewhaus/access-control";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import { type ApproverRead, type LeaseProbe, type Ledger, append } from "@crewhaus/control-records";
 import type { HarnessSupervisor, StartResult, StopResult } from "@crewhaus/harness-supervisor";
@@ -25,6 +31,8 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import type { AreaRuntime, AuditSinkFor } from "./executor";
+import { homeAuthorizeActor } from "./queued-authority";
+import type { RevocationHarness } from "./revocation";
 import { type ControlDeps, type ControlService, wireControl } from "./wire";
 
 const roots: string[] = [];
@@ -289,6 +297,134 @@ export async function setUpOwner(
   const done = await ensureAccessSetUp(hangarRoot, { localActor: localActorOf(identity) });
   if (!done.ok) throw new Error(done.reason);
   return done.result.owner;
+}
+
+type AuthorizeActor = NonNullable<ControlDeps["authorizeActor"]>;
+
+/** A Home with real access records and one registered harness. */
+export type AccessHome = {
+  readonly r: Rig;
+  readonly access: AccessHandle;
+  readonly owner: string;
+  readonly harnesses: RevocationHarness[];
+  readonly harness: RevocationHarness;
+};
+
+/** The id {@link accessHome} registers its harness under. */
+export const ACCESS_HRN = "hrn_0123456789abcdef";
+
+/**
+ * A Home with access records, one registered harness and the authority check Home passes;
+ * `authorize` may answer some of its questions itself.
+ */
+export async function accessHome(
+  options: {
+    readonly extra?: number;
+    readonly target?: string;
+    readonly authorize?: (real: AuthorizeActor) => AuthorizeActor;
+    /** Whether the list of harnesses can be read now. */
+    readonly listed?: () => boolean;
+    /** Whether the groups a harness is in can be told now; by default, while the list can be read. */
+    readonly grouped?: () => boolean;
+    /** The groups the harness is in. */
+    readonly groups?: readonly string[];
+  } = {},
+): Promise<AccessHome> {
+  const hangarRoot = tempDir("control-service-access-");
+  const harnesses: RevocationHarness[] = [];
+  const setUp = await ensureAccessSetUp(hangarRoot, {
+    localActor: localActorOf(IDENTITY),
+    now: () => NOW,
+  });
+  if (!setUp.ok) throw new Error(setUp.reason);
+  const access = openAccess(hangarRoot, {
+    now: () => NOW,
+    harnesses: () => harnesses.map((h) => ({ id: h.id, dir: h.dir, groups: h.groups })),
+  });
+  const listed = options.listed ?? (() => true);
+  const grouped = options.grouped ?? listed;
+  const real = homeAuthorizeActor({
+    hangarRoot,
+    groupsOf: (hrn) =>
+      grouped() ? (harnesses.find((h) => h.id === hrn)?.groups ?? []) : undefined,
+    now: () => NOW,
+  });
+  const r = rig({
+    hangarRoot,
+    mode: "server",
+    authorizeActor: options.authorize?.(real) ?? real,
+    registeredHarnesses: () => {
+      if (!listed()) throw new Error("the list cannot be read");
+      return harnesses;
+    },
+  });
+  const harness: RevocationHarness = {
+    id: ACCESS_HRN,
+    dir: r.harness,
+    groups: options.groups ?? [],
+    target: options.target ?? "cli",
+  };
+  harnesses.push(harness);
+  for (let i = 0; i < (options.extra ?? 0); i++) {
+    const dir = tempDir("control-service-extra-");
+    harnesses.push({ id: `hrn_${(i + 1).toString(16).padStart(16, "0")}`, dir, groups: [] });
+  }
+  return { r, access, owner: setUp.result.owner, harnesses, harness };
+}
+
+/** What an access change answered, or its refusal thrown. */
+export function ok<T>(answer: { ok: true; result: T } | { ok: false; reason: string }): T {
+  if (!answer.ok) throw new Error(answer.reason);
+  return answer.result;
+}
+
+/** Add a member with one grant. */
+export async function addMember(
+  h: AccessHome,
+  name: string,
+  role = "operator",
+  scope = `harness:${ACCESS_HRN}`,
+) {
+  return ok(
+    await h.access.grant({ principal: h.owner }, { member: name, create: true, role, scope }),
+  );
+}
+
+/**
+ * Sign a principal in from a device, as their browser does: the session its commands name.
+ * `revoke` signs the device out, and `signOut` ends that one session; neither moves the
+ * access revision.
+ */
+export function signIn(h: AccessHome, principal: string) {
+  const [device, session] = [mintId("dev"), mintId("crd")];
+  const at = new Date(NOW).toISOString();
+  const line = (file: string, row: Record<string, unknown>) =>
+    appendFileSync(
+      join(h.r.hangarRoot, "access", file),
+      `${JSON.stringify({ principal, at, by: principal, ...row })}\n`,
+    );
+  const deviceJwk = { kty: "EC", crv: "P-256", x: "A".repeat(43), y: "A".repeat(43) };
+  const row = {
+    id: session,
+    device,
+    sha256: "a".repeat(64),
+    expiresAt: new Date(NOW + 1_000).toISOString(),
+  };
+  line("devices.jsonl", { id: device, state: "active", deviceJwk });
+  line("sessions.jsonl", { ...row, state: "active" });
+  return {
+    session,
+    revoke: () => line("devices.jsonl", { id: device, state: "revoked", revokedAt: at, deviceJwk }),
+    signOut: () =>
+      line("sessions.jsonl", { ...row, state: "ended", endedAt: at, reason: "signed-out" }),
+  };
+}
+
+/** Remove a member or a service; the changes that made. */
+export async function removeMember(h: AccessHome, who: string): Promise<readonly AccessChange[]> {
+  const done = await h.access.removeMember({ principal: h.owner }, who);
+  if (!done.ok) throw new Error(done.reason);
+  return done.changes;
 }
 
 /**

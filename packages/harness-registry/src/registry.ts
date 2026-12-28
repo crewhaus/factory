@@ -51,6 +51,7 @@ import {
   EMPTY_DOC,
   HARNESS_ID_RE,
   REGISTRY_FILENAME,
+  asRecord,
   fingerprintPath,
   isWellFormedHome,
   mintHarnessId,
@@ -141,13 +142,16 @@ export class HarnessHeldError extends Error {
   }
 }
 
-/** Whether nothing at all is at `path`; a link that leads nowhere is something. */
-function nothingAt(path: string): boolean {
-  try {
-    lstatSync(path);
-    return false;
-  } catch (err) {
-    return (err as { code?: unknown }).code === "ENOENT";
+/**
+ * The list of harnesses is there and does not say which ones it holds: it could not be read,
+ * or it is not a list. Thrown to a reader that asked to be told
+ * ({@link ReadOptions.unreadable}), and by every write but `upsert` that would put a new list
+ * in its place: a person may be able to repair it.
+ */
+export class RegistryUnreadableError extends Error {
+  override readonly name = "RegistryUnreadableError";
+  constructor(readonly path: string) {
+    super(`harness-registry: ${path} cannot be read as a list of harnesses`);
   }
 }
 
@@ -208,7 +212,16 @@ export type UpsertFields = {
   readonly notes?: string;
 };
 
-export type ListOptions = {
+export type ReadOptions = {
+  /**
+   * What a list that is there and cannot be read answers: nothing registered (the default),
+   * or a thrown {@link RegistryUnreadableError}, for a reader whose next step must tell the
+   * two apart. No file at all is an empty list either way.
+   */
+  readonly unreadable?: "empty" | "throw";
+};
+
+export type ListOptions = ReadOptions & {
   /** Include entries whose dir is currently missing (default true — a
    *  vanished harness is surfaced with `missingSince`, never hidden). */
   readonly includeMissing?: boolean;
@@ -261,15 +274,13 @@ export type HangarRegistry = {
   /** True when `CREWHAUS_NO_REGISTRY` disabled all writes. */
   readonly disabled: boolean;
   /** All entries, missing-dir state freshly stamped (and persisted, along
-   *  with any pending v1 lift, unless writes are disabled). A file that
-   *  cannot be read whole answers the rows it still gives and is left as it
-   *  is ({@link HangarRegistry.unreadable}). An unwritable
+   *  with any pending v1 lift, unless writes are disabled). An unwritable
    *  registry root degrades to the computed, un-persisted view (reported
    *  via `onWarn`) — a read surface never fails on a persist error. */
   list(opts?: ListOptions): HangarHarnessEntry[];
   /** Look up by absolute dir (or a link to it) or `hrn_` id; liveness is recomputed for
    *  the returned entry but nothing is persisted. */
-  get(dirOrId: string): HangarHarnessEntry | undefined;
+  get(dirOrId: string, opts?: ReadOptions): HangarHarnessEntry | undefined;
   /** Upsert keyed by absolute dir; a link to a listed directory refreshes its row. New
    *  entries mint a stable id; refreshes keep `registeredAt`/`origin` and the user-managed
    *  fields (groups/tags/pinned/notes), refresh `lastSeen` and any descriptive fields
@@ -293,15 +304,6 @@ export type HangarRegistry = {
    *  row for every reader. Best-effort: a list that cannot be written warns, and one that
    *  cannot be read is left as it is, with a warning. */
   noteHome(hangarRoot: string): void;
-  /**
-   * The registry file's path while it cannot be read whole: it is no list, a row of it names
-   * no folder, or something else is in its place. `undefined` when all of it was read, and
-   * when there is no file. What it still lists is true; what it does not list may be there.
-   * Reads only.
-   *
-   * First consumers: `crewhaus repo` and `crewhaus retire`, and Home's own of both.
-   */
-  unreadable(): string | undefined;
   /** Point an entry at a new dir (same id), clearing `missingSince`.
    *  Throws if `newDir` is already registered to a different entry. */
   relocate(id: string, newDir: string): HangarHarnessEntry | undefined;
@@ -332,7 +334,9 @@ export type HangarRegistry = {
     stamp: { readonly at: string; readonly by: string; readonly cmd: string },
   ): HangarHarnessEntry | undefined;
   listGroups(): GroupDef[];
-  /** Idempotent by name; new groups append at the end of the order. */
+  /** Idempotent by name; new groups append at the end of the order. Throws
+   *  {@link RegistryUnreadableError}, as {@link addScanRoot} does, rather than replace a list
+   *  that cannot be read. */
   addGroup(def: { readonly name: string; readonly color?: string }): GroupDef;
   /** Rename and/or recolor; a rename rewrites entry membership too.
    *  Throws when renaming onto an existing group. */
@@ -374,7 +378,8 @@ export type HangarRegistry = {
   adoptionSince(): string | undefined;
   /** One-time merge of the legacy watchme registry (idempotent — safe to
    *  call every boot; already-registered dirs are left untouched). Imported
-   *  entries get origin `import` / originDetail `watchme`. */
+   *  entries get origin `import` / originDetail `watchme`. A list that cannot be read is
+   *  left as it is, with a warning. */
   seedFromWatchme(): { imported: number };
 };
 
@@ -390,15 +395,25 @@ export function resolveRegistryRoot(
 
 const MAX_WRITE_ATTEMPTS = 5;
 
+/** Whether a link stands at `path` and what it leads to is not there. */
+function leadsNowhere(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink() && !existsSync(path);
+  } catch {
+    return false;
+  }
+}
+
 type ReadState = {
   readonly doc: HangarRegistryDoc;
   /** File existed on disk. */
   readonly existed: boolean;
-  /** Something is there and could not be read whole: not the same as no file, and a person
-   *  may be able to repair it. */
-  readonly damaged: boolean;
   /** File parsed to a JSON object (a heal can preserve its content). */
   readonly healable: boolean;
+  /** The document says which harnesses are registered: no file, or an object holding a
+   *  `harnesses` array. Anything else is there and cannot be read as a list, and a person may
+   *  be able to repair it. */
+  readonly listed: boolean;
   /** Persisting the normalized doc would change the schema (v1 lift or
    *  minted ids). */
   readonly lifted: boolean;
@@ -519,21 +534,23 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       parsed = JSON.parse(text) as unknown;
       healable = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
     } catch (err) {
-      absent = !existed && (err as { code?: unknown }).code === "ENOENT" && nothingAt(path);
+      // A link whose target is away is a list that is there and cannot be read now.
+      absent =
+        !existed &&
+        (err as { code?: unknown }).code === "ENOENT" &&
+        !leadsNowhere(path) &&
+        !leadsNowhere(root);
       // Missing file → empty registry; unreadable/garbage file → empty view,
       // healed wholesale by the next write (watchme posture — never healed
       // by a read, in case the content is hand-recoverable).
       parsed = undefined;
     }
-    const { doc, lifted, dropped } = healable
+    const { doc, lifted } = healable
       ? normalizeDoc(parsed, { nowIso: nowIso(), mint })
-      : { doc: EMPTY_DOC, lifted: false, dropped: 0 };
-    const rows = healable ? (parsed as { readonly harnesses?: unknown }).harnesses : [];
-    const damaged = healable
-      ? dropped > 0 || (rows !== undefined && !Array.isArray(rows))
-      : !absent;
+      : { doc: EMPTY_DOC, lifted: false };
     afterRead?.();
-    return { doc, existed, damaged, healable, lifted, fp };
+    const listed = absent || (healable && Array.isArray(asRecord(parsed)?.["harnesses"]));
+    return { doc, existed, healable, listed, lifted, fp };
   };
 
   const writeDoc = (doc: HangarRegistryDoc): void => {
@@ -563,7 +580,12 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
    *  — mirroring the disabled path — instead of failing a semantic read. */
   const mutate = <T>(
     fn: Mutation<T>,
-    mutateOpts: { readonly degradeOnWriteError?: boolean; readonly stampIso?: string } = {},
+    mutateOpts: {
+      readonly degradeOnWriteError?: boolean;
+      readonly stampIso?: string;
+      /** This write may put a new list in the place of one that cannot be read. */
+      readonly replacesUnreadable?: boolean;
+    } = {},
   ): { result: T; wrote: boolean } => {
     if (disabled) {
       const out = fn(read());
@@ -589,9 +611,16 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
         return false;
       }
     };
+    const applied = (state: ReadState): MutationOutcome<T> => {
+      const out = fn(state);
+      if (out.write && !state.listed && mutateOpts.replacesUnreadable !== true) {
+        throw new RegistryUnreadableError(path);
+      }
+      return out;
+    };
     for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
       const state = read();
-      const out = fn(state);
+      const out = applied(state);
       if (!out.write) return { result: out.result, wrote: false };
       if (fingerprintPath(path) !== state.fp) {
         sleepSync(1 + attempt * 2);
@@ -602,7 +631,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     // Contention exhausted the retries: land last-writer-wins on a final
     // fresh read (still merge-based, so only same-instant races can lose).
     const state = read();
-    const out = fn(state);
+    const out = applied(state);
     if (!out.write) return { result: out.result, wrote: false };
     return { result: out.result, wrote: tryWrite(out.doc) };
   };
@@ -660,11 +689,16 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
 
   // ---- API ----------------------------------------------------------------
 
+  const refuseUnlisted = (state: ReadState, readOpts: ReadOptions): void => {
+    if (readOpts.unreadable === "throw" && !state.listed) throw new RegistryUnreadableError(path);
+  };
+
   const list = (listOpts: ListOptions = {}): HangarHarnessEntry[] => {
     const includeMissing = listOpts.includeMissing !== false;
     const stampIso = nowIso();
     const { result } = mutate<HangarHarnessEntry[]>(
       (state) => {
+        refuseUnlisted(state, listOpts);
         let stampsChanged = false;
         const entries = state.doc.harnesses.map((entry) => {
           const alive = existsSync(entry.dir);
@@ -679,11 +713,10 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
           return entry;
         });
         // Persist when stamps moved, or to heal a pre-v2 / id-less document.
-        // A registry that has never been written is NOT created by a read, and one that
-        // cannot be read whole is not rewritten by one: what it still holds would be lost.
+        // A registry that has never been written is NOT created by a read, and one that holds
+        // no list is left for the next write.
         const write =
-          !state.damaged &&
-          (stampsChanged || (state.existed && state.healable && state.lifted));
+          stampsChanged || (state.existed && state.healable && state.listed && state.lifted);
         return { doc: { ...state.doc, harnesses: entries }, result: entries, write };
         // degrade: list() is semantically a READ — an unwritable registry root
         // (root-owned ~/.crewhaus, read-only home fs, disk full) must not take
@@ -695,8 +728,10 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     return includeMissing ? sorted : sorted.filter((e) => e.missingSince === null);
   };
 
-  const get = (dirOrId: string): HangarHarnessEntry | undefined => {
-    const entry = findEntry(read().doc, dirOrId);
+  const get = (dirOrId: string, readOpts: ReadOptions = {}): HangarHarnessEntry | undefined => {
+    const state = read();
+    refuseUnlisted(state, readOpts);
+    const entry = findEntry(state.doc, dirOrId);
     if (entry === undefined) return undefined;
     const alive = existsSync(entry.dir);
     if (!alive && entry.missingSince === null) return { ...entry, missingSince: nowIso() };
@@ -789,7 +824,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
           write: true,
         };
       },
-      { stampIso },
+      { stampIso, replacesUnreadable: true },
     );
     if (wrote && rekeyed !== undefined) {
       recordIdMap({ at: stampIso, from: rekeyed.from, to: rekeyed.to, dir: result.dir });
@@ -903,17 +938,15 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
 
   const homes = (): readonly string[] => homesOf(read().doc);
 
-  const unreadable = (): string | undefined => (read().damaged ? path : undefined);
-
   const noteHome = (hangarRoot: string): void => {
     const at = resolve(hangarRoot);
     if (at === defaultHome) return;
-    let damaged = false;
+    let unlisted = false;
     mutate<undefined>(
       (state) => {
         // Nobody asked for this write, so it never replaces a list a person could repair.
-        damaged = state.damaged;
-        if (damaged) return { doc: state.doc, result: undefined, write: false };
+        unlisted = !state.listed;
+        if (unlisted) return { doc: state.doc, result: undefined, write: false };
         const noted = Array.isArray(state.doc.homeRoots) ? state.doc.homeRoots : [];
         return noted.includes(at)
           ? { doc: state.doc, result: undefined, write: false }
@@ -921,12 +954,13 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       },
       { degradeOnWriteError: true },
     );
-    if (damaged) {
-      onWarn(
-        `harness-registry: ${path} cannot be read, so it was left as it is. Repair it, or move it away to start a new list.`,
-      );
-    }
+    if (unlisted) warnLeft();
   };
+
+  const warnLeft = (): void =>
+    onWarn(
+      `harness-registry: ${path} cannot be read, so it was left as it is. Repair it, or move it away to start a new list.`,
+    );
 
   const relocate = (id: string, newDir: string): HangarHarnessEntry | undefined => {
     const dir = resolve(newDir);
@@ -1182,9 +1216,10 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       return { imported: 0 };
     }
     if (source.length === 0) return { imported: 0 };
+    let unlisted = false;
     const { result } = mutate<number>((state) => {
-      // Home's start asks for this, not a person: a list they could repair stays as it is.
-      if (state.damaged) return { doc: state.doc, result: 0, write: false };
+      unlisted = !state.listed;
+      if (unlisted) return { doc: state.doc, result: 0, write: false };
       const have = new Set(state.doc.harnesses.map((e) => e.dir));
       const taken = new Set(state.doc.harnesses.map((e) => e.id));
       const added: HangarHarnessEntry[] = [];
@@ -1221,6 +1256,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
         write: true,
       };
     });
+    if (unlisted) warnLeft();
     return { imported: result };
   };
 
@@ -1234,7 +1270,6 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     heldBy,
     homes,
     noteHome,
-    unreadable,
     relocate,
     setGroups: (dirOrId, groups) => patchEntry(dirOrId, (e) => ({ ...e, groups: [...groups] })),
     setGroupOrder: (dirOrId, group, order) =>

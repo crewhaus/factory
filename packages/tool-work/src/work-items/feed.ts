@@ -226,7 +226,9 @@ function runsWithoutItems(harnessDir: string, linked: ReadonlySet<string>): Work
     const trigger = object.record["trigger"] as { readonly kind?: unknown } | undefined;
     const kind = typeof trigger?.kind === "string" ? trigger.kind : "unknown";
     if (HIDDEN_TRIGGERS.has(kind)) continue;
-    groups.set(kind, [...(groups.get(kind) ?? []), id]);
+    const group = groups.get(kind) ?? [];
+    group.push(id);
+    groups.set(kind, group);
   }
   return [...groups.entries()].map(([kind, runs]) => ({
     kind: "runs",

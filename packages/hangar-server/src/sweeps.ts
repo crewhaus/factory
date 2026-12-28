@@ -6,6 +6,7 @@ import {
   type ControlService,
   type HomeProjection,
   type Projection,
+  type RunCreator,
   commandsLedgerOf,
   endExpiredRules,
   expireIdempotencyClaims,
@@ -116,14 +117,29 @@ export type HomePorts = {
     readonly AdvisorItem[]
   >;
   /**
-   * Retry an interrupted run once, as the person who queued it: `started` when a run
+   * Retry an interrupted run once, as the person who queued it, through the credential and
+   * the sign-in session they queued it through: `started` when a run
    * started, `refused` when they no longer hold `h.run.submit` (the run's one retry is then
    * claimed as skipped), `skipped` otherwise. Absent: no run is retried on its own.
    */
   retryOnce?(
     harness: { readonly id: string; readonly dir: string },
-    run: { readonly runId: string; readonly by: string; readonly credential?: string },
+    run: {
+      readonly runId: string;
+      readonly by: string;
+      readonly credential?: string;
+      readonly session?: string;
+    },
   ): Promise<"started" | "refused" | "skipped">;
+  /**
+   * Whether whoever asked for a queued run may still start it on this harness, through what
+   * they came through; `undefined` when that cannot be decided. Absent: nobody waiting is
+   * asked about.
+   */
+  mayStart?(
+    harness: { readonly id: string; readonly dir: string },
+    asker: RunCreator,
+  ): boolean | undefined;
   /** This computer's facts, probed now (`readHostFacts`). Absent: Home does not probe. */
   hostFacts?(): HostFacts;
   /** Give up the place a start holds for a queued run (its pending job). */

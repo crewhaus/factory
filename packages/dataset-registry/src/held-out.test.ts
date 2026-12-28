@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -229,6 +230,17 @@ describe("readHeldOutUses is a read", () => {
     report = readHeldOutUses(root, "cases", "v1");
     expect(report.legacyReleases).toEqual([]);
     expect(countHeldOutUses(report, "test", "release")).toBe(1);
+  });
+
+  test("a record that is there and can't be read is said, never counted as no releases", async () => {
+    await seed();
+    expect(readHeldOutUses(root, "cases", "v1").note).toBeUndefined();
+    const record = join(root, "cases", "v1.json");
+    rmSync(record);
+    mkdirSync(record);
+    expect(readHeldOutUses(root, "cases", "v1").note).toContain("record could not be read");
+    rmSync(record, { recursive: true });
+    expect(readHeldOutUses(root, "cases", "v1").note).toBeUndefined();
   });
 
   test("a torn last line is skipped, never thrown, and the file is byte-identical after", async () => {

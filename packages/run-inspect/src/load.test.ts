@@ -106,6 +106,29 @@ describe("the run's lines", () => {
   });
 });
 
+describe("the run that goes on from a paused one", () => {
+  const waits = (rows: ReadonlyArray<Record<string, unknown>>) => {
+    const [paused, next] = [runId(1), runId(2)];
+    const { dir } = harnessWith({
+      rows: [
+        { id: paused, state: "running" },
+        { id: paused, state: "waiting-for-approval" },
+        ...rows.map((row) => ({ id: next, continues: paused, ...row })),
+      ],
+    });
+    const answer = loadRun({ harnessDir: dir, ref: paused, envVars: {}, now: NOW });
+    return foldSummary(loaded(answer)).status.value?.state;
+  };
+
+  test("gives it its end, unless it was cancelled before anything started it", () => {
+    const [queued, cancelled] = [{ state: "queued" }, { state: "cancelled" }];
+    const started = { state: "preparing", execution: "run_00000000000000a1" };
+    expect(waits([queued, cancelled])).toBe("waiting-for-approval");
+    expect(waits([queued, started, cancelled])).toBe("cancelled");
+    expect(waits([queued, started, { state: "succeeded" }])).toBe("succeeded");
+  });
+});
+
 describe("reading starts at the run's first byte", () => {
   test("a run read by its id reads nothing below its sessionAt: a torn or foreign line there is never seen", () => {
     const b = new LogBuilder();

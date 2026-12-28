@@ -182,6 +182,7 @@ export {
   type EvalRunView,
   type EvalSampleView,
   type EvalsView,
+  type SampleCriteria,
 } from "./evals";
 export {
   dreamView,

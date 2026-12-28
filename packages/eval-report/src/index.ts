@@ -166,7 +166,6 @@ export {
   routingColumnsFromSummary,
   runIndexEntryFromSummary,
   setBaseline,
-  writeBaselines,
 } from "./history";
 // What an agent's tool records about each pin it moved or cleared, and the
 // receipts written for those records afterwards.
@@ -175,10 +174,15 @@ export {
   BASELINE_MOVE_REASONS,
   BASELINE_MOVE_RECEIPTS_FILENAME,
   type BaselineMove,
+  type BaselineMoveOutcome,
   type BaselineMoveReceipt,
+  type BaselineMoveReceiptsRead,
   type BaselineMovesRead,
+  type RecordedBaselineMove,
   appendBaselineMove,
+  appendBaselineMoveOutcome,
   appendBaselineMoveReceipt,
+  isBaselineMoveId,
   baselineMoveDigest,
   baselineMoveOf,
   readBaselineMoveReceipts,
@@ -187,11 +191,17 @@ export {
 // The one way a run becomes a baseline: every pin path refuses the same runs
 // for the same reasons, through these.
 export {
+  type ClearedPin,
   type MeasurementProblem,
   type PinOptions,
   type PinOutcome,
   type PinOwnerCheck,
   type PinRefusal,
+  type PinRunOptions,
+  clearedPinOf,
+  clearedPinRefusal,
+  heldBecause,
+  recordedLineages,
   manualRebaseline,
   reanchorRefusal,
   sameInstrumentRefusal,
@@ -261,5 +271,6 @@ export {
   type Walk,
   breakBoundaries,
   segmentRuns,
+  runsById,
   segmentSeries,
 } from "./segments";

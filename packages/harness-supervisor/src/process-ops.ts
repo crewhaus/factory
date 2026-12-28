@@ -5,7 +5,8 @@
  *
  * POSIX  — detached process groups, `SIGTERM`/`SIGKILL` to the GROUP
  *          (`kill(-pgid)`), start time from `/proc/<pid>/stat` field 22 on
- *          Linux and `ps -p <pid> -o lstart=` elsewhere.
+ *          Linux and `ps -p <pid> -o lstart=` elsewhere. On Linux
+ *          {@link processMark} also names a process without any clock.
  * Windows — `CREATE_NEW_PROCESS_GROUP` (what Node's `detached: true` maps
  *          to), `taskkill /PID <pid> /T` for the tree, and PowerShell
  *          `Get-Process` `StartTime` for the start-time probe. Best-effort
@@ -25,8 +26,13 @@
  */
 import { type SpawnSyncOptions, spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, readFileSync } from "node:fs";
 import { parseProcBtime, parseProcStartTime, parsePsLstart } from "@crewhaus/control-records";
+import {
+  openRegularFileNoWait,
+  openRegularForAppend,
+  regularFileError,
+} from "@crewhaus/tool-safety/regular-file";
 
 /** A handle on a spawned child. Deliberately narrower than Node's
  *  `ChildProcess`: the supervisor only ever needs these few things. */
@@ -210,14 +216,18 @@ function nodeSpawnAdapter(req: SpawnRequest, windowsHide: boolean): SpawnedProce
   // The child reads this one; opened read-only and handed over the same way
   // the log fd is, so a detached run keeps its input after we exit.
   let inFd: number | undefined;
-  if (req.stdinFile !== undefined) inFd = openSync(req.stdinFile, "r");
+  if (req.stdinFile !== undefined) {
+    const input = openRegularFileNoWait(req.stdinFile);
+    if (input.kind !== "open") throw regularFileError(req.stdinFile, input);
+    inFd = input.fd;
+  }
   let stdio: Array<"pipe" | "ignore" | number>;
   if (req.stdio.mode === "pipe") {
     stdio = [inFd ?? "pipe", "pipe", "pipe"];
   } else {
     // Append + create, 0600: two runs never truncate each other's log, and
     // the fd survives the manager because the CHILD holds it.
-    fd = openSync(req.stdio.path, "a", 0o600);
+    fd = openRegularForAppend(req.stdio.path, { mode: 0o600 });
     stdio = [inFd ?? "ignore", fd, fd];
   }
   const child = nodeSpawn(cmd, args, {
@@ -417,4 +427,43 @@ export function createWindowsProcessOps(opts: WindowsProcessOpsOptions = {}): Pr
 /** The adapter for the current platform. */
 export function createProcessOps(platform: string = process.platform): ProcessOps {
   return platform === "win32" ? createWindowsProcessOps() : createPosixProcessOps({ platform });
+}
+
+// ---------------------------------------------------------------------------
+// A process's mark (Linux)
+// ---------------------------------------------------------------------------
+
+/**
+ * One process launch, named without a clock: the boot it runs in, and how many ticks after
+ * that boot it started. Both stay the same for as long as the process runs, however the
+ * computer's time is set, and no other process has the same pid with the same mark.
+ */
+export type ProcessMark = {
+  readonly bootId: string;
+  readonly startTicks: number;
+};
+
+const BOOT_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * The mark of a running process: both values, or `undefined` when either cannot be told,
+ * which says nothing about the process. Linux only: no other system is asked.
+ */
+export function processMark(
+  pid: number,
+  opts: {
+    readonly platform?: string;
+    /** Reads a small text file, returning undefined when absent (default: the real one). */
+    readonly readText?: (path: string) => string | undefined;
+  } = {},
+): ProcessMark | undefined {
+  if ((opts.platform ?? process.platform) !== "linux") return undefined;
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  const readText = opts.readText ?? readTextSafe;
+  const bootId = readText("/proc/sys/kernel/random/boot_id")?.trim();
+  const stat = readText(`/proc/${pid}/stat`);
+  if (bootId === undefined || !BOOT_ID_RE.test(bootId) || stat === undefined) return undefined;
+  // From a boot at 0 and with 1,000 ticks a second, the start in ms is the tick count itself.
+  const startTicks = parseProcStartTime(stat, 0, 1000);
+  return startTicks === undefined ? undefined : { bootId, startTicks };
 }

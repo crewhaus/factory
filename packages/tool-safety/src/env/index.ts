@@ -24,7 +24,10 @@
  * - {@link withoutCredentials}: a child process's environment without the
  *   variables that hold a credential, for a child that runs code the
  *   workspace supplies.
+ * - {@link agentChildEnv}: that environment, finished, marked as started by an
+ *   agent's tool and naming no remote Home. A marker, not a boundary.
  */
+export { agentChildEnv } from "./agent-child";
 export { type CredentialFreeEnv, withoutCredentials } from "./child";
 export {
   type CredentialEnvOptions,

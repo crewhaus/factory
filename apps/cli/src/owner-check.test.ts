@@ -17,6 +17,7 @@ import { BASELINES_FILENAME, type RunIndexEntry, pinRun } from "@crewhaus/eval-r
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { INTAKE_PAUSE_IGNORED_ENV } from "@crewhaus/runtime-core";
 import { upsertEnvVar as upsertServiceEnvVar } from "@crewhaus/service-setup";
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 import {
   governedHome,
   governedTmp,
@@ -34,7 +35,7 @@ import {
   homeOwnerCheck,
   ownerCheck,
 } from "./owner-check";
-import { SERVER_ENV } from "./remote-homes";
+import { SERVER_ENV, envServerOf, writeMarkerRefusal } from "./remote-homes";
 
 afterAll(removeGovernedDirs);
 
@@ -203,6 +204,14 @@ describe("the names CrewHaus sets for the commands it starts are one set", () =>
     }
   });
 
+  test("the names an agent's tool sets on what it starts are the ones these commands read", () => {
+    expect(agentChildEnv({}, "Lint")).toEqual({ [AGENT_TOOL_ENV]: "Lint", [SERVER_ENV]: "" });
+    expect(writeMarkerRefusal(agentChildEnv({}, "Lint"))).toContain("started by an agent's tool");
+    expect(envServerOf(agentChildEnv({ [SERVER_ENV]: "https://home.example" }, "Lint"))).toBe(
+      undefined,
+    );
+  });
+
   test("crewhaus services setup's writer refuses every name in the set, in any letter case", () => {
     const dir = mkdtempSync(join(tmpdir(), "owner-check-reserved-"));
     try {
@@ -359,12 +368,15 @@ describe("ownerCheck on a governed harness: only its owner, as the Home that wro
       outDir: join(evalsDir, runId),
     });
     const cmd = "crewhaus eval-report baseline set";
-    expect(pinRun(row("run_a", "d1"), "t1", evalsDir, { cmd }).ok).toBe(true);
+    expect(pinRun(row("run_a", "d1"), "t1", evalsDir, { cmd, clearedPin: "replace" }).ok).toBe(
+      true,
+    );
     const file = join(evalsDir, BASELINES_FILENAME);
     const before = readFileSync(file, "utf8");
     const pinAs = (identity: LocalIdentity) =>
       pinRun(row("run_b", "d2"), "t2", evalsDir, {
         cmd,
+        clearedPin: "replace",
         ownerCheck: () => ownerCheck(g.harness, undefined, g.env, { identity }),
       });
     const refused = pinAs(STRANGER);

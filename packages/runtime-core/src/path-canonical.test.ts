@@ -905,6 +905,39 @@ describe("a path with a `..` after a name is also read where the OS lands it", (
     ]);
   });
 
+  test("a path of many links is read where it lands", () => {
+    // A link to the directory it is in, written many times over.
+    const name = "L".repeat(250);
+    symlinkSync(".", path.join(root, name));
+    const front = `${name}/`.repeat(Math.ceil(PATH_MAX / name.length));
+    for (const platform of ["darwin", "linux"] as const) {
+      onPlatform(platform, () => {
+        for (const [rest, place, decided] of [
+          ["lnk", `${base}/inner`, "ask"],
+          ["lnk/new.json", `${base}/inner/new.json`, "ask"],
+          ["src/new.json", `${root}/src/new.json`, "allow"],
+        ] as const) {
+          const read = at(front + rest);
+          const said = read
+            .flatMap((v) => [...v.canonical, ...(v.spellings ?? [])])
+            .includes(place);
+          expect({ platform, rest, said }).toEqual({ platform, rest, said: true });
+          expect({ rest, decided: decide(front + rest, "Write(**)") }).toEqual({ rest, decided });
+        }
+      });
+    }
+  });
+
+  test("a path inside, longer than the system takes, may lie anywhere, and its place says so", () => {
+    const long = `src/${"a/".repeat(Math.ceil(MAX_PATH_CHARS / 2))}x`;
+    const asWritten = path.join(root, long);
+    expect(asWritten.length).toBeGreaterThan(MAX_PATH_CHARS);
+    const rec = placeRecordingCanonicalizer(root);
+    expect(rec.canonicalizePath(long)).toEqual([nowhere(long, asWritten)]);
+    expect(rec.places()).toEqual([{ path: long, at: [`anywhere:${asWritten}`] }]);
+    expect(decide(long, "Write(**)")).toBe("ask");
+  });
+
   test("a path nothing opens says so; one that may open somewhere this cannot tell may lie anywhere", () => {
     symlinkSync("loop", path.join(root, "loop"));
     const deep = path.relative(root, linkTooDeep(root));

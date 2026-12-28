@@ -16,6 +16,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSandbox, resolveSandboxBackend, sandboxAvailableFromEnv } from "@crewhaus/sandbox";
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 import type { RepositoryBinding } from "./bindings";
 
 /** Why checks cannot run here, with what to do about it. */
@@ -158,11 +159,14 @@ function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
  * same timeout and output cap as the sandbox. At the timeout, or on abort, the whole group
  * gets SIGTERM and, `graceMs` later, SIGKILL, and the answer returns then whatever still
  * holds its output open. When the check exits, whatever it left running in its group is
- * killed, as the sandbox's container is torn down.
+ * killed, as the sandbox's container is torn down. A check an agent's tool asked for
+ * (`agentTool`) also carries the tool's name in `CREWHAUS_AGENT_TOOL` and an empty
+ * `CREWHAUS_SERVER`: a marker, not a boundary. Whoever makes a runner says which it is,
+ * `undefined` for a check no agent's tool asked for.
  */
 export function localCheckRunner(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  options: { readonly graceMs?: number } = {},
+  env: Readonly<Record<string, string | undefined>>,
+  options: { readonly agentTool: string | undefined; readonly graceMs?: number },
 ): CheckRunner {
   const graceMs = options.graceMs ?? LOCAL_KILL_GRACE_MS;
   return async (input) => {
@@ -174,8 +178,10 @@ export function localCheckRunner(
       if (value !== undefined) kept[key] = value;
     }
     kept["HOME"] = home;
+    const childEnv =
+      options.agentTool === undefined ? kept : agentChildEnv(kept, options.agentTool);
     try {
-      return await runHere(input, worktree, kept, graceMs);
+      return await runHere(input, worktree, childEnv, graceMs);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -293,14 +299,20 @@ export function checkPlaceFor(
   return localChecks ? "this-computer" : undefined;
 }
 
-/** The runner for {@link checkPlaceFor}'s answer, or `undefined` for nowhere. */
+/**
+ * The runner for {@link checkPlaceFor}'s answer, or `undefined` for nowhere. `agentTool` is
+ * the agent's tool that asked, named to a check that runs on this computer; `undefined` when
+ * none did.
+ */
 export function checkRunnerFor(
   env: Readonly<Record<string, string | undefined>>,
   localChecks: boolean,
+  agentTool: string | undefined,
 ): CheckRunner | undefined {
   const place = checkPlaceFor(env, localChecks);
   if (place === "sandbox") return sandboxCheckRunner(env);
-  return place === "this-computer" ? localCheckRunner(env) : undefined;
+  if (place !== "this-computer") return undefined;
+  return localCheckRunner(env, { agentTool });
 }
 
 function firstLine(text: string): string {

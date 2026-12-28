@@ -236,6 +236,8 @@ const receipts = (dir: string): Record<string, unknown>[] => {
     .map((text) => JSON.parse(text) as Record<string, unknown>);
 };
 
+// Each of these seeds a harness, and what holds copies of its facts, on disk:
+// the limit is only a guard against a hang.
 describe("what may be erased", () => {
   test("an item that isn't marked as personal data is refused, in these words", async () => {
     const { request, ids, dir } = await scene();
@@ -255,7 +257,7 @@ describe("what may be erased", () => {
       expect(answer).toMatchObject({ ok: false, code: "refused-items" });
     }
     expect(snapshot(dir)).toEqual(before);
-  });
+  }, 20_000);
 
   test("one refused item refuses the rest, and an item that isn't here is said to be missing", async () => {
     const { request, ids, second } = await scene();
@@ -276,7 +278,7 @@ describe("what may be erased", () => {
     }
     const nothing = await planErasure({ ...request, items: [] });
     expect(authorizeErasure(nothing, allowed)).toMatchObject({ ok: false, code: "nothing" });
-  });
+  }, 20_000);
 
   test("the mark covers the whole correction chain, whichever end carries it", async () => {
     const { request, first, second, captured } = await scene();
@@ -289,9 +291,11 @@ describe("what may be erased", () => {
     const scope = plan.scopes.find((s) => s.store === "memory");
     expect([...(scope?.targets ?? [])].sort()).toEqual([first, second].sort());
     expect(JSON.stringify(plan.scopes)).not.toContain(captured);
-  });
+  }, 20_000);
 });
 
+// Each of these seeds a harness, and what holds copies of its facts, on disk:
+// the limit is only a guard against a hang.
 describe("a dry run", () => {
   test("lists every copy by where it is, and what would stay", async () => {
     const { request, build, home, dir, sharedDir } = await scene();
@@ -323,7 +327,7 @@ describe("a dry run", () => {
     ]);
     expect(plan.harnesses).toEqual([dir, request.harnesses?.[1]?.dir as string]);
     expect(Shard.open(home, HRN, dir)).toBeDefined();
-  });
+  }, 20_000);
 
   test("without the sources, only the fact and its copies", async () => {
     const { request } = await scene();
@@ -334,7 +338,7 @@ describe("a dry run", () => {
       "fact-archive",
       "pulled-copies",
     ]);
-  });
+  }, 20_000);
 
   test("writes nothing: not in the harness, the other harnesses, the shared store or Home", async () => {
     const { request, build, root, home } = await scene();
@@ -344,7 +348,7 @@ describe("a dry run", () => {
     authorizeErasure(plan, { ...allowed, confirmName: "wrong" });
     authorizeErasure(plan, allowed);
     expect([snapshot(root), snapshot(home)]).toEqual(before);
-  });
+  }, 20_000);
 
   test("names what it can't reach: Thredz, the harness that shared it, notes that quote it", async () => {
     const { other, request, dir, pulledId } = await scene();
@@ -371,7 +375,7 @@ describe("a dry run", () => {
     });
     expect(there.refusals).toEqual([]);
     expect(there.residue.map((r) => r.code)).toContain("origin-harness");
-  });
+  }, 20_000);
 
   test("names a place a copy may be that it could not read, and a customer's own notes", async () => {
     const s = await scene();
@@ -408,7 +412,7 @@ describe("a dry run", () => {
       records: { a: { result: `near-duplicate: "${CAPTURED} pays late"` } },
     });
     expect(await codes(request)).toContain("dream-reports");
-  });
+  }, 20_000);
 });
 
 /** A personal fact in a harness nested two folders below the root knowledge sync ran from. */
@@ -769,6 +773,8 @@ describe("a copy is matched by what it says", () => {
   });
 });
 
+// Each of these seeds a harness, and what holds copies of its facts, on disk:
+// the limit is only a guard against a hang.
 describe("who may", () => {
   test("one harness they may not manage refuses the whole call, and nothing is written", async () => {
     const { request, dir, other, root, home } = await scene();
@@ -788,7 +794,7 @@ describe("who may", () => {
       expect(answer).not.toHaveProperty("grant");
     }
     expect([snapshot(root), snapshot(home)]).toEqual(before);
-  });
+  }, 20_000);
 
   test("the typed name is the harness's, exactly", async () => {
     const { request } = await scene();
@@ -800,7 +806,7 @@ describe("who may", () => {
       });
     }
     expect(authorizeErasure(plan, allowed).ok).toBe(true);
-  });
+  }, 20_000);
 
   test("a plan or a grant that was not made here is refused", async () => {
     const { request, root } = await scene();
@@ -815,14 +821,14 @@ describe("who may", () => {
       expect(await executeErasure(copied)).toMatchObject({ ok: false, code: "unknown-grant" });
     }
     expect(snapshot(root)).toEqual(before);
-  });
+  }, 20_000);
 
   test("a grant runs once", async () => {
     const { request } = await scene();
     const grant = grantOf(await planErasure(request));
     expect((await executeErasure(grant)).ok).toBe(true);
     expect(await executeErasure(grant)).toMatchObject({ ok: false, code: "unknown-grant" });
-  });
+  }, 20_000);
 });
 
 describe("a store that changed since the dry run", () => {
@@ -1010,6 +1016,8 @@ describe("after it ran", () => {
   });
 });
 
+// Each of these seeds a harness, and what holds copies of its facts, on disk:
+// the limit is only a guard against a hang.
 describe("the receipt", () => {
   test("holds counts and codes: no id, slug, hash, name or text", async () => {
     const s = await scene();
@@ -1066,7 +1074,7 @@ describe("the receipt", () => {
     const key = await ensureDigestKey(s.dir);
     if (key.state !== "present") throw new Error(key.reason);
     expect(receipt.by).toBe(await storedLocalActor(key.hmac, actor));
-  });
+  }, 20_000);
 
   test("names the command it was carried out for, when there is one", async () => {
     const s = await scene();
@@ -1074,7 +1082,7 @@ describe("the receipt", () => {
     const { receipt } = await run(s.request, { cmd });
     expect(receipt.cmd).toBe(cmd);
     expect(receipts(s.dir)).toMatchObject([{ cmd }]);
-  });
+  }, 20_000);
 
   test("a principal is named as it is, and nobody is nobody", async () => {
     const named = await scene();
@@ -1083,7 +1091,7 @@ describe("the receipt", () => {
     ).toBe("prn_x");
     const unnamed = await scene();
     expect("by" in (await run(unnamed.request)).receipt).toBe(false);
-  });
+  }, 20_000);
 
   test("is 0600 in 0700 directories", async () => {
     const s = await scene();
@@ -1091,7 +1099,7 @@ describe("the receipt", () => {
     const at = join(s.dir, controlPaths(s.dir).knowledgeErasuresDir);
     expect(statSync(at).mode & 0o777).toBe(0o700);
     for (const name of readdirSync(at)) expect(statSync(join(at, name)).mode & 0o777).toBe(0o600);
-  });
+  }, 20_000);
 
   test("one effect per store, and the index effect: done when the pass ran, pending until it does", async () => {
     const built = await scene();
@@ -1136,7 +1144,7 @@ describe("the receipt", () => {
     ] as const) {
       expect(Shard.open(pending.home, hrn, at)).toBeUndefined();
     }
-  });
+  }, 20_000);
 
   test("a pass that fails leaves the effect pending and the erasure done", async () => {
     const s = await scene();
@@ -1148,14 +1156,14 @@ describe("the receipt", () => {
     });
     expect(done.receipt.effects.at(-1)?.status).toBe("unknown");
     expect(holding(s.home, PERSON)).toEqual([]);
-  });
+  }, 20_000);
 
   test("a harness with no id has no index to speak of", async () => {
     const s = await scene();
     const { hrn: _hrn, ...request } = s.request;
     const { receipt } = await run({ ...request, harnesses: [] });
     expect(receipt.effects.at(-1)).toMatchObject({ kind: "index", status: "skipped" });
-  });
+  }, 20_000);
 
   // Root ignores the directory's mode.
   test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -1176,6 +1184,7 @@ describe("the receipt", () => {
       });
       expect((await memories(s.dir).list()).map((i) => i.entry.id)).not.toContain(s.second);
     },
+    20_000,
   );
 });
 
@@ -1233,12 +1242,14 @@ describe("a grant names what each store may erase", () => {
   });
 });
 
+// Each of these seeds a harness, and what holds copies of its facts, on disk:
+// the limit is only a guard against a hang.
 describe("the rest of the door", () => {
   test("a fact id names its item where one store holds it, and nothing where two do", async () => {
     const s = await scene();
     expect(await factItemId({ dir: s.dir }, s.first)).toBe(`facts~bot~-~${s.first}`);
     expect(await factItemId({ dir: s.dir }, "mem_ffffffffffffffff")).toBeUndefined();
-  });
+  }, 20_000);
 
   test("usage lines stay, and name no one: a keyed digest of where the item was", async () => {
     const s = await scene();
@@ -1267,7 +1278,7 @@ describe("the rest of the door", () => {
     expect(holding(s.dir, digest)).toEqual([
       `${controlPaths(s.dir).knowledgeUsageDir}/000001.jsonl`,
     ]);
-  });
+  }, 20_000);
 
   test("a shared store given by name is the one erased from", async () => {
     const s = await scene();
@@ -1279,7 +1290,7 @@ describe("the rest of the door", () => {
     await run({ ...s.request, sharedDirs: [elsewhere] });
     expect(holding(elsewhere, PERSON)).toEqual([]);
     expect(holding(s.sharedDir, PERSON)).toEqual(["memories.jsonl"]);
-  });
+  }, 20_000);
 
   test("an index built after the erasure lists none of it", async () => {
     const s = await scene();
@@ -1303,7 +1314,7 @@ describe("the rest of the door", () => {
         `facts~bot~-~${s.second}`,
       ),
     ).toBeUndefined();
-  });
+  }, 20_000);
 });
 
 describe("copies a push rewrote, and copies other harnesses keep", () => {

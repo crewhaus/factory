@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readManagerBlock, readManagerSettings } from "./manager-settings";
+import {
+  MANAGER_SETTINGS_MAX_BYTES,
+  readManagerBlock,
+  readManagerSettings,
+} from "./manager-settings";
 
 const roots: string[] = [];
 function harnessWith(settings: string | undefined): string {
@@ -34,6 +38,16 @@ describe("readManagerSettings", () => {
     // Read on the spawn path: a typo in a human-owned file must not be the
     // reason a fleet cannot start.
     expect(readManagerSettings(harnessWith("{ not json")).envFiles).toEqual([]);
+  });
+
+  test("a file larger than is read of it reads as no declarations", () => {
+    const dir = harnessWith(JSON.stringify({ manager: { envFiles: ["../.env"] } }));
+    const file = join(dir, ".crewhaus", "settings.json");
+    // Blanks to its end: nothing but its size is wrong with it.
+    appendFileSync(file, " ".repeat(MANAGER_SETTINGS_MAX_BYTES - statSync(file).size));
+    expect(readManagerSettings(dir).envFiles).toEqual(["../.env"]);
+    appendFileSync(file, " ");
+    expect(readManagerSettings(dir).envFiles).toEqual([]);
   });
 
   test("a `manager` key of the wrong type is ignored", () => {

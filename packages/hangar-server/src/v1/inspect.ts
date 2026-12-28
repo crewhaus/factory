@@ -181,8 +181,9 @@ function located(ctx: V1Context): {
 }
 
 /**
- * Which of a harness's runs this caller may see the sessions of: a run marked `people` (or
- * one whose marks cannot be read) only when the people domain releases it.
+ * Which of a harness's runs this caller may see the sessions of: a run that reads `people`
+ * only when the people domain releases every marked run of its lineage; one the runs model
+ * cannot vouch for, never.
  */
 function sessionShownOf(
   ctx: V1Context,

@@ -39,7 +39,7 @@
  */
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveSafe } from "../paths";
+import { ToolPermissionError, resolveSafe } from "../paths";
 import { readWorkspaceText } from "./read";
 import { type Resolved, refuse } from "./refs";
 import { SECRETS_DIR } from "./resolve";
@@ -93,8 +93,15 @@ export function readJournal(toolName: string): {
   let real: string;
   try {
     real = resolveSafe(toolName, JOURNAL_PATH).real;
-  } catch {
-    return { journal: EMPTY, unreadable: "the journal path escapes the workspace root" };
+  } catch (err) {
+    const why = err instanceof ToolPermissionError ? err.reason : undefined;
+    return {
+      journal: EMPTY,
+      unreadable:
+        why === undefined
+          ? "the journal path escapes the workspace root"
+          : `the journal path could not be resolved: ${why}`,
+    };
   }
   let text: string;
   try {

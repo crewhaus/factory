@@ -579,8 +579,7 @@ describe("SystemInfo", () => {
     useRunner({});
     const result = await call<SystemResult>(systemInfo, { sections: ["battery"] });
     // No system battery, which IS a measurement: the directory listed.
-    expect(result["battery"]).toEqual({ present: false });
-    expect(JSON.stringify(result)).not.toContain("12");
+    expect(result as unknown).toEqual({ battery: { present: false }, unknown: [] });
   });
 
   test("macOS: a battery a charge limiter holds is not reported as charging", async () => {

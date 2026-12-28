@@ -21,8 +21,8 @@
  * `session-store`'s pattern.
  *
  * A pause: a run waiting for a person's decision says so in its
- * `_meta.json` (`pendingHitl`: the checkpoint, the node and the prompt its
- * spec gives), and a new checkpoint or a resume clears it. A pause is
+ * `_meta.json` (`pendingHitl`: the checkpoint, the node, the prompt its
+ * spec gives and the run it was written in), and a new checkpoint or a resume clears it. A pause is
  * resumed once: `claimResume` publishes `_resume-<checkpointId>.claim`
  * exclusively, so of two resumes one gets it. Once a run has recorded a
  * pause (`recordsPauses`), it is resumed only at the pause it says it waits
@@ -85,6 +85,9 @@ export type PendingHitl = {
   /** The question, as the spec's author wrote it (`hitl:`). */
   readonly prompt: string;
   readonly at: string;
+  /** The run it was written in (`run_…`), and the root run its process was started for. */
+  readonly run?: string;
+  readonly root?: string;
 };
 
 /**
@@ -513,6 +516,8 @@ export function createCheckpointStore(opts: CreateCheckpointStoreOptions = {}): 
                 nodeName: pending.nodeName,
                 prompt: pending.prompt,
                 at: now().toISOString(),
+                ...(pending.run !== undefined ? { run: pending.run } : {}),
+                ...(pending.root !== undefined ? { root: pending.root } : {}),
               },
             },
       );

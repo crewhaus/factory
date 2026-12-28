@@ -8,7 +8,8 @@
  *   Readers tolerate torn/corrupt lines (skip, never throw) so a crashed
  *   append can't take down every future `history` listing.
  * - `baselines.json` — map of `<specName>::<datasetName>` → the pinned
- *   baseline run for that key. Written atomically as a whole (small file).
+ *   baseline run for that key. Written atomically as a whole (small file), by
+ *   {@link changeBaselines} alone.
  *
  * Both are WRITTEN only as regular files at their own names, inside the
  * workspace (see {@link historyRoot}). A symbolic link, FIFO or device where
@@ -40,12 +41,13 @@ import {
   sampleSkipped,
 } from "@crewhaus/eval-runner";
 import {
+  SafeFsError,
   type SafeFsFailure,
   appendContained,
+  beginAtomicWrite,
   joinRel,
   openForReadSync,
   probeKind,
-  writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import { ReportError } from "./errors";
 import { jsonSyntaxProblem } from "./json-problem";
@@ -847,13 +849,19 @@ export function parseBaselines(text: string): BaselinesFile | undefined {
 /** Most bytes a read-modify-write of `baselines.json` loads. */
 const BASELINES_MAX_BYTES = 64 * 1024 * 1024;
 
+/** How often a change of `baselines.json` starts over when the file changed under it. */
+const BASELINES_CHANGE_TRIES = 5;
+
 /**
- * The current map, for a read-modify-write: `{}` when there is no file, a
- * {@link HistoryWriteError} for a link or special file at the name, a
- * ReportError for a file that is not a JSON object (writing over it would
- * destroy pins this call never named).
+ * The current map, for a read-modify-write, and the text it was read from: `{}`
+ * and no text when there is no file, a {@link HistoryWriteError} for a link or
+ * special file at the name, a ReportError for a file that is not a JSON object
+ * (writing over it would destroy pins this call never named).
  */
-function baselinesForUpdate(evalsDir: string): BaselinesFile {
+function baselinesForUpdate(evalsDir: string): {
+  readonly pins: BaselinesFile;
+  readonly text: string | undefined;
+} {
   requireRegularOrAbsent(evalsDir, BASELINES_FILENAME);
   const { root, rel } = historyRoot(evalsDir);
   const read = openForReadSync(root, joinRel(rel, BASELINES_FILENAME), {
@@ -861,7 +869,7 @@ function baselinesForUpdate(evalsDir: string): BaselinesFile {
     followLeafSymlink: false,
   });
   if (!read.ok) {
-    if (read.code === "not-found") return {};
+    if (read.code === "not-found") return { pins: {}, text: undefined };
     throw new HistoryWriteError(BASELINES_FILENAME, read);
   }
   if (read.truncated) {
@@ -885,7 +893,7 @@ function baselinesForUpdate(evalsDir: string): BaselinesFile {
       `${BASELINES_FILENAME} is not a JSON object map of pins — refusing to write over it`,
     );
   }
-  return json as BaselinesFile;
+  return { pins: json as BaselinesFile, text: read.text };
 }
 
 /**
@@ -898,29 +906,68 @@ export function pinnedUnder(
   key: string,
   evalsDir: string = DEFAULT_EVALS_DIR,
 ): BaselineEntry | undefined {
-  const baselines = baselinesForUpdate(evalsDir);
-  return Object.hasOwn(baselines, key) ? baselines[key] : undefined;
+  return ownPin(baselinesForUpdate(evalsDir).pins, key);
+}
+
+function ownPin(pins: BaselinesFile, key: string): BaselineEntry | undefined {
+  return Object.hasOwn(pins, key) ? pins[key] : undefined;
+}
+
+/** The pin a change means: the run and the time of the one that was seen, `null` for none. */
+export type PinSeen = Pick<BaselineEntry, "runId" | "ts"> | null;
+
+/** Whether `live` is the pin that was seen. */
+export function isPinSeen(live: BaselineEntry | undefined, seen: PinSeen): boolean {
+  return live?.runId === seen?.runId && live?.ts === seen?.ts;
 }
 
 /**
- * Replace `baselines.json` with `baselines`, in the format every writer uses
- * (two-space JSON, trailing newline), through an exclusively created temp in
- * the same directory renamed into place. A link or special file at the name
- * is refused, and the replaced file keeps its permission bits.
+ * The one way `baselines.json` changes. The map is read, `change` edits it in
+ * place (or answers false: nothing is written, and this answers false), and it
+ * is written only while the file is still what was read. When it is not, the
+ * new file is read and `change` is applied to that, a few times at most; then a
+ * {@link HistoryWriteError} (`changed`), with nothing written.
+ *
+ * There is no lock: another writer's change that lands between the last look
+ * and the rename is lost. A lineage an agent's tool moved or cleared is then
+ * still held to a run (`clearedPinOf` in `./pin`).
+ *
+ * The format is every writer's (two-space JSON, trailing newline), through an
+ * exclusively created temp in the same directory renamed into place. A link or
+ * special file at the name is refused, and the replaced file keeps its
+ * permission bits.
  */
-export function writeBaselines(
-  baselines: BaselinesFile,
-  evalsDir: string = DEFAULT_EVALS_DIR,
-): void {
-  requireRegularOrAbsent(evalsDir, BASELINES_FILENAME);
-  const { root, rel } = historyRoot(evalsDir);
-  const written = writeFileSafe(
-    root,
-    joinRel(rel, BASELINES_FILENAME),
-    `${JSON.stringify(baselines, null, 2)}\n`,
-    { overwrite: true, createParents: true },
-  );
-  if (!written.ok) throw new HistoryWriteError(BASELINES_FILENAME, written);
+export function changeBaselines(
+  evalsDir: string,
+  change: (pins: BaselinesFile) => boolean,
+): boolean {
+  for (let tries = 0; tries < BASELINES_CHANGE_TRIES; tries += 1) {
+    const { pins, text } = baselinesForUpdate(evalsDir);
+    if (!change(pins)) return false;
+    const { root, rel } = historyRoot(evalsDir);
+    const begun = beginAtomicWrite(root, joinRel(rel, BASELINES_FILENAME), {
+      overwrite: true,
+      createParents: true,
+    });
+    if (!begun.ok) throw new HistoryWriteError(BASELINES_FILENAME, begun);
+    try {
+      begun.writer.write(`${JSON.stringify(pins, null, 2)}\n`);
+      if (baselinesForUpdate(evalsDir).text !== text) continue;
+      const written = begun.writer.commit();
+      if (!written.ok) throw new HistoryWriteError(BASELINES_FILENAME, written);
+      return true;
+    } catch (err) {
+      if (!(err instanceof SafeFsError)) throw err;
+      throw new HistoryWriteError(BASELINES_FILENAME, { code: err.code, reason: err.message });
+    } finally {
+      // Removes the temp unless it was put in place.
+      begun.writer.abort();
+    }
+  }
+  throw new HistoryWriteError(BASELINES_FILENAME, {
+    code: "changed",
+    reason: `"${BASELINES_FILENAME}" kept changing while it was being written; nothing was written`,
+  });
 }
 
 /** The pinned baseline for a (spec, dataset) key, or undefined if none.
@@ -937,22 +984,38 @@ export function getBaseline(
  * Pin (or re-pin) the baseline for the entry's lineage: the legacy
  * `spec::dataset` key when the entry carries no routing (every pre-0.6.0 pin,
  * byte-identical), the V2 per-arm key otherwise.
+ *
+ * `over` names the pin this one replaces: with another there now, or none,
+ * nothing is written and the answer is false.
  */
-export function setBaseline(entry: BaselineEntry, evalsDir: string = DEFAULT_EVALS_DIR): void {
-  const baselines = baselinesForUpdate(evalsDir);
-  baselines[baselineKeyFor(lineageOfEntry(entry))] = entry;
-  writeBaselines(baselines, evalsDir);
+export function setBaseline(
+  entry: BaselineEntry,
+  evalsDir: string = DEFAULT_EVALS_DIR,
+  over?: PinSeen,
+): boolean {
+  const key = baselineKeyFor(lineageOfEntry(entry));
+  return changeBaselines(evalsDir, (pins) => {
+    if (over !== undefined && !isPinSeen(ownPin(pins, key), over)) return false;
+    pins[key] = entry;
+    return true;
+  });
 }
 
 /**
  * Remove the pin stored under `key`. Returns false, writing nothing, when no
- * pin is stored there. The same refusals as {@link setBaseline}.
+ * pin is stored there or, with `over`, when it is another than the one named.
+ * The same refusals as {@link setBaseline}.
  */
-export function clearBaseline(key: string, evalsDir: string = DEFAULT_EVALS_DIR): boolean {
+export function clearBaseline(
+  key: string,
+  evalsDir: string = DEFAULT_EVALS_DIR,
+  over?: PinSeen,
+): boolean {
   if (!existsSync(evalsDir)) return false;
-  const baselines = baselinesForUpdate(evalsDir);
-  if (!Object.hasOwn(baselines, key)) return false;
-  delete baselines[key];
-  writeBaselines(baselines, evalsDir);
-  return true;
+  return changeBaselines(evalsDir, (pins) => {
+    if (!Object.hasOwn(pins, key)) return false;
+    if (over !== undefined && !isPinSeen(ownPin(pins, key), over)) return false;
+    delete pins[key];
+    return true;
+  });
 }

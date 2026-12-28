@@ -30,7 +30,10 @@ afterAll(() => {
   for (const dir of TMP_ROOTS) rmSync(dir, { recursive: true, force: true });
 });
 
-async function runCli(args: ReadonlyArray<string>, cwd: string): Promise<{ exitCode: number }> {
+async function runCli(
+  args: ReadonlyArray<string>,
+  cwd: string,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([process.execPath, CLI_PATH, ...args], {
     cwd,
     env: { PATH: process.env["PATH"] ?? "" },
@@ -38,7 +41,12 @@ async function runCli(args: ReadonlyArray<string>, cwd: string): Promise<{ exitC
     stdout: "pipe",
     stderr: "pipe",
   });
-  return { exitCode: await proc.exited };
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
 }
 
 function writeSession(root: string, id: string): void {
@@ -91,6 +99,19 @@ describe("crewhaus sessions summarize (#57)", () => {
     expect(summary.toolsUsed).toEqual(["Bash"]);
     expect(summary.outcome).toBe("listed 3 files");
     expect(summary.ratings.positive).toBe(1);
+  }, 20_000);
+
+  test("a session that can't be read is named, and every other one is summarized", async () => {
+    const root = newTempRoot();
+    writeSession(root, S);
+    const odd = "sess_00000000000000a0";
+    mkdirSync(join(root, ".crewhaus", "sessions", `${odd}.jsonl`));
+    const result = await runCli(["sessions", "summarize"], root);
+    expect(result.stdout).toContain("[sessions] summarized 1 session(s)");
+    expect(existsSync(join(root, ".crewhaus", "sessions-index", `${S}.json`))).toBe(true);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("1 session(s) could not be summarized:");
+    expect(result.stderr).toContain(`  ${odd}: `);
   }, 20_000);
 
   test("--evicted: indexes the session BEFORE unlinking it", async () => {

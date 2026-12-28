@@ -10,6 +10,7 @@ import {
   parseProcStartTime,
   parsePsLstart,
   parseWindowsStartTime,
+  processMark,
   startTimesMatch,
 } from "./process-ops";
 import { START_TIME_TOLERANCE_MS } from "./types";
@@ -238,6 +239,77 @@ describe("createProcessOps", () => {
     expect(createProcessOps("darwin").platform).toBe("posix");
     expect(createProcessOps("linux").platform).toBe("posix");
   });
+});
+
+describe("processMark", () => {
+  const BOOT_ID = "0f8c3c1e-5b7a-4a9e-9c55-2b7d1e6f0a13";
+  const stat = (ticks: string) => `4242 (my (weird) proc) S ${"0 ".repeat(18)}${ticks} 0 0\n`;
+  const read =
+    (files: { stat?: string; bootId?: string }) =>
+    (path: string): string | undefined =>
+      path === "/proc/4242/stat"
+        ? files.stat
+        : path === "/proc/sys/kernel/random/boot_id"
+          ? files.bootId
+          : undefined;
+  const markOf = (files: { stat?: string; bootId?: string }, platform = "linux", pid = 4242) =>
+    processMark(pid, { platform, readText: read(files) });
+  const whole = { stat: stat("123456"), bootId: `${BOOT_ID}\n` };
+
+  test("is the boot's id and field 22 as it is, past a command name with spaces and parentheses", () => {
+    expect(markOf(whole)).toEqual({ bootId: BOOT_ID, startTicks: 123_456 });
+    // A tick count is kept whole, a computer up for years included.
+    for (const ticks of [1, 7, 999, 12_345_678_901]) {
+      expect(markOf({ ...whole, stat: stat(String(ticks)) })?.startTicks).toBe(ticks);
+    }
+  });
+
+  test("either half missing or malformed is no mark", () => {
+    for (const files of [
+      { bootId: BOOT_ID },
+      { stat: whole.stat },
+      { ...whole, bootId: "" },
+      { ...whole, bootId: "not-a-boot-id" },
+      { ...whole, bootId: `${BOOT_ID}0` },
+      { ...whole, stat: "" },
+      { ...whole, stat: "4242 (x) S 1" },
+      { ...whole, stat: stat("soon") },
+    ]) {
+      expect([files, markOf(files)]).toEqual([files, undefined]);
+    }
+  });
+
+  test("no other system, and no pid that is not one, is asked", () => {
+    let reads = 0;
+    const readText = (path: string) => {
+      reads++;
+      return read(whole)(path);
+    };
+    for (const platform of ["darwin", "win32", "freebsd"]) {
+      expect(processMark(4242, { platform, readText })).toBeUndefined();
+    }
+    for (const pid of [0, -1, 1.5, Number.NaN]) {
+      expect(processMark(pid, { platform: "linux", readText })).toBeUndefined();
+    }
+    expect(reads).toBe(0);
+  });
+
+  test.if(process.platform === "linux")(
+    "on Linux: the same each time for one process, and one boot for two",
+    () => {
+      const own = processMark(process.pid);
+      expect(own?.startTicks).toBeGreaterThan(0);
+      expect(processMark(process.pid)).toEqual(own as NonNullable<typeof own>);
+      const child = Bun.spawn(["sleep", "30"], { stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        const its = processMark(child.pid);
+        expect(its?.bootId).toBe(own?.bootId as string);
+        expect(its?.startTicks).toBeGreaterThanOrEqual(own?.startTicks as number);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    },
+  );
 });
 
 describe("a probe that does not answer is not a death", () => {

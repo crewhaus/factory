@@ -48,6 +48,27 @@ describe("envChainItems", () => {
     ]);
   });
 
+  test("a harness's own file that was not read warns, and says what an env file must be", () => {
+    const items = envChainItems([shared(true), { ...local, present: false }]);
+    expect(items.map((i) => [i.id, i.level])).toEqual([
+      ["env.file.0", "info"],
+      ["env.file-unreadable.1", "warn"],
+    ]);
+    expect(items[1]?.message).toContain(".env was not read");
+    expect(items[1]?.remediation).toContain("regular, readable file of at most 1 MiB");
+  });
+
+  test("shared files past what a chain reads are one warning, however many", () => {
+    const past = { ...shared(false), pastLimit: true };
+    const items = envChainItems([shared(true), ...Array(500).fill(past), local]);
+    expect(items.map((i) => [i.id, i.level])).toEqual([
+      ["env.file.0", "info"],
+      ["env.shared-past-limit", "warn"],
+      ["env.file.501", "info"],
+    ]);
+    expect(items[1]?.message).toContain("and 497 more");
+  });
+
   test("ids are stable and unique across the chain", () => {
     const ids = envChainItems([shared(false), local]).map((i) => i.id);
     expect(ids).toEqual(["env.shared-missing.0", "env.file.1"]);

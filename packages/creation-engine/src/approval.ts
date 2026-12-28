@@ -8,6 +8,7 @@
 import { join } from "node:path";
 import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
 import { parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
+import { RECORD_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 import {
   type AgreementRow,
   type AgreementRowId,
@@ -15,7 +16,7 @@ import {
   projectAgreement,
   withValues,
 } from "./agreement";
-import { digestOf, readApprovalSnapshot, readTextFile } from "./session/store";
+import { digestOf, readApprovalSnapshot } from "./session/store";
 
 /** The rows as they were chosen, with the spec they were chosen for. */
 export type ApprovalSnapshot = {
@@ -151,15 +152,18 @@ export function approvalEdits(
 /** The spec's file in a harness's folder. */
 const SPEC_FILE = "crewhaus.yaml";
 
-/** {@link approvalEdits} against the spec in `harnessDir` as it is on disk now. */
+/**
+ * {@link approvalEdits} against the spec in `harnessDir` as it is on disk now. The spec is
+ * read as every view reads it: a regular file within the limit, and never waiting for one.
+ */
 export function approvalEditsFor(
   root: string,
   ref: Pick<ApprovalRef, "crs" | "specRev" | "rowsDigest">,
   harnessDir: string,
 ): ApprovalRead & { readonly yaml?: string } {
-  const spec = readTextFile(join(harnessDir, SPEC_FILE));
-  if (spec.state === "absent") return { state: "stale", reason: "The harness's spec is gone." };
-  if (spec.state === "unreadable") {
+  const spec = readRegularFile(join(harnessDir, SPEC_FILE), RECORD_MAX_BYTES);
+  if (spec.kind === "absent") return { state: "stale", reason: "The harness's spec is gone." };
+  if (spec.kind === "unreadable") {
     return { state: "unwritable", reason: "The harness's spec cannot be read now." };
   }
   return { ...approvalEdits(root, ref, spec.text), yaml: spec.text };

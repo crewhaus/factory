@@ -221,7 +221,7 @@ export const channelRunSweep: RunSweep = async (harnessDir, ctx) => {
     const holder = holderOf(row);
     return holder !== undefined && executorDead(holder, ctx.probe, ctx.host, ctx.hostBootedAt);
   };
-  const at = new Date(ctx.now).toISOString();
+  const at = () => new Date(ctx.now).toISOString();
   let closed = 0;
   for (const [id, row] of newestRunRows(ledger)) {
     if (!left(row)) continue;

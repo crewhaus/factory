@@ -5,13 +5,10 @@
  * Bun (1.3.14, the floor) keeps only (argument count mod 65,536) of the
  * arguments to `path.join` and `path.resolve`, `posix` and `win32` alike, and
  * says nothing: `path.join("/r", ...names)` with 65,535 names is ".", with
- * 65,536 it is "/r", with 65,537 it is "/r/a". 0.7.1's permission gate
- * (runtime-core path-canonical.ts) and the 40 other copies of
- * `resolveLocation` (the tool packages and crawler) joined the names below a
- * path's deepest existing ancestor that way, one argument per name, so a path
- * 65,536 names below an existing file came back as that file. StateImport's
- * `statePath` and tool-deploy's `_tenants` probe did the same with a count
- * the caller chose. Each now joins the names into one string first.
+ * 65,536 it is "/r", with 65,537 it is "/r/a". So names below a path's deepest
+ * existing ancestor (runtime-core's path-canonical.ts, tool-safety's walk), a
+ * state entry's (StateImport's `statePath`) and a registry root's (tool-deploy's
+ * `_tenants` probe) are joined into one string first, whatever their count.
  *
  * The guard parses every non-test source, one file at a time, and fails on a
  * spread (or `.apply`, `.call` or `Reflect.apply`) into node:path's join or
@@ -1128,7 +1125,7 @@ describe("the guard sees every way of spelling the call", () => {
  * win32, on seeded lists below the boundary. Every base is non-empty, as at
  * every site (win32's UNC handling looks at the first non-empty argument).
  *
- * - ONE STRING (`resolveLocation`'s walk, plugin-export, the `_tenants`
+ * - ONE STRING (a walk's missing tail, plugin-export, the `_tenants`
  *   probe): `join(b, list.join(sep))`. The concatenation `join` normalises is
  *   the same apart from runs of separators where an empty name was, which
  *   normalising collapses, except at the very end: a trailing empty name

@@ -12,6 +12,8 @@
  * Signals are derived from what Home already knows about each harness. A waiting request
  * is no longer one of them: requests are inbox items, one notice per request.
  */
+import { createHash } from "node:crypto";
+import { HARNESS_ID_RE, classifyRunId } from "@crewhaus/control-contract";
 
 /** The rule kinds, in the order the settings screen lists them. */
 export const NOTIFICATION_KINDS = [
@@ -45,6 +47,25 @@ export const KIND_LABELS: Readonly<Record<NotificationKind, string>> = {
   "crash-looping": "a daemon is crash-looping",
   "credential-probe-failed": "a credential probe failed",
 };
+
+/** The words for what several runs fail for: they stand for every failure until it is over. */
+export const CAUSE_LABELS: Readonly<Partial<Record<NotificationKind, string>>> = {
+  "exit-30": "runs are failing: the provider rejected the credentials",
+  "exit-31": "runs are failing: the provider account needs funding",
+  "exit-33": "runs are failing: a budget ran out",
+};
+
+/**
+ * What a notice says of a harness whose run ledger has stayed unreadable: its failed runs
+ * cannot be told, so this is. It is no rule kind of its own: it goes under the rules of
+ * failed runs, and names no run and no cause.
+ */
+export const RUNS_UNREADABLE = "runs-unreadable";
+export const RUNS_UNREADABLE_LABEL =
+  "its run records cannot be read, so failed runs there are not told";
+
+/** The rule kinds a failed run can fall under. */
+export const FAILED_RUN_KINDS: readonly NotificationKind[] = ["exit-30", "exit-31", "exit-33"];
 
 export type NotificationRule = {
   readonly kind: NotificationKind;
@@ -194,6 +215,11 @@ export type HarnessSignal = {
   readonly budgetUsedRatio: number | null;
   /** True when a variable the spec names is not set. */
   readonly credentialProbeFailed: boolean;
+  /**
+   * The kinds this harness could not be asked about this time: that none is named here does
+   * not say that such a condition is over.
+   */
+  readonly unread?: readonly NotificationKind[];
 };
 
 export type NotificationEvent = {
@@ -203,9 +229,21 @@ export type NotificationEvent = {
   readonly groups: readonly string[];
   /** Stable per-occurrence key: the dedupe unit. */
   readonly key: string;
+  /** For a kind keyed on a condition: the condition, whatever its count is now. */
+  readonly stateKey?: string;
+  /** How much of it there is now, for a condition that is told again when that rises. */
+  readonly count?: number;
   readonly label: string;
-  /** Pointer for the deep link (`run_...`, a dream spec name). */
+  /**
+   * What it points at: a run id of a form Home mints, or the harness id. `null` leaves it to
+   * the reader, which uses the harness id.
+   */
   readonly ref: string | null;
+  /**
+   * The run whose exit it is, to find the group that holds it. The id can be any text: it
+   * goes into no notice, row, claim or label.
+   */
+  readonly exit?: { readonly runId: string; readonly endedAt: string | null };
 };
 
 /** Exit codes that are their own kind. */
@@ -215,10 +253,18 @@ const NOTIFIED_EXITS: Readonly<Record<number, NotificationKind>> = {
   33: "exit-33",
 };
 
+/** The same kinds by the failure class a run's own ledger row gives. */
+export const FAILURE_KINDS: Readonly<Record<string, NotificationKind>> = {
+  auth: "exit-30",
+  billing: "exit-31",
+  crewhaus_budget: "exit-33",
+};
+
 /**
  * The kinds keyed on a condition rather than on one occurrence: while the condition
- * holds its notices are deduplicated, and after it clears, the next time it holds is told
- * again.
+ * holds its notices are deduplicated, and each time it holds again is told anew. Within one
+ * such time, open incidents and the tenth of a budget that is spent are told again when they
+ * rise.
  */
 export const STATE_KEYED_KINDS: ReadonlySet<NotificationKind> = new Set([
   "eval-gate-failed",
@@ -229,7 +275,31 @@ export const STATE_KEYED_KINDS: ReadonlySet<NotificationKind> = new Set([
   "credential-probe-failed",
 ]);
 
-/** Turn a fleet snapshot into events. Pure; order is stable. */
+/** What a condition's key names: `<what>:<harness>[:<state>]`; `undefined` for any other key. */
+export function conditionOf(
+  key: string,
+): { readonly what: string; readonly harness: string } | undefined {
+  const [what, harness] = key.split(":");
+  return what !== undefined && harness !== undefined && HARNESS_ID_RE.test(harness)
+    ? { what, harness }
+    : undefined;
+}
+
+/** The run-id forms whose length is bounded: the ones a notice carries as they are. */
+const isBoundedRunId = (id: string): boolean => {
+  const { family } = classifyRunId(id);
+  return family !== "unknown" && family !== "federation";
+};
+
+/** A short digest that tells two of a harness's own names apart without carrying either. */
+const digestOf = (text: string): string =>
+  createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+
+/**
+ * Turn a fleet snapshot into events. Pure; order is stable. A key and a ref hold only Home's
+ * own words, ids of a known form, and digests: a run id that is not one, and a dream's name,
+ * appear only as a digest in the key, with the harness id as the ref.
+ */
 export function deriveEvents(signals: readonly HarnessSignal[]): readonly NotificationEvent[] {
   const events: NotificationEvent[] = [];
   const push = (
@@ -238,15 +308,24 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
     keySuffix: string,
     label: string,
     ref: string | null,
+    counted?: { readonly state: string; readonly count: number },
+    exit?: NotificationEvent["exit"],
   ): void => {
+    const key = `${kind}:${s.harnessId}:${keySuffix}`;
     events.push({
       kind,
       harnessId: s.harnessId,
       specName: s.specName,
       groups: s.groups,
-      key: `${kind}:${s.harnessId}:${keySuffix}`,
+      key,
+      ...(counted !== undefined
+        ? { stateKey: `${kind}:${s.harnessId}:${counted.state}`, count: counted.count }
+        : STATE_KEYED_KINDS.has(kind)
+          ? { stateKey: key }
+          : {}),
       label,
       ref,
+      ...(exit !== undefined ? { exit } : {}),
     });
   };
 
@@ -254,7 +333,16 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
     for (const exit of s.recentExits) {
       const kind = NOTIFIED_EXITS[exit.exitCode];
       if (kind === undefined) continue;
-      push(s, kind, exit.runId, `${s.specName}: run exited ${exit.exitCode}`, exit.runId);
+      const known = isBoundedRunId(exit.runId);
+      push(
+        s,
+        kind,
+        known ? exit.runId : digestOf(exit.runId),
+        `${s.specName}: run exited ${exit.exitCode}`,
+        known ? exit.runId : s.harnessId,
+        undefined,
+        { runId: exit.runId, endedAt: exit.endedAt },
+      );
     }
     if (s.evalHealthy === false) {
       push(s, "eval-gate-failed", "latest", `${s.specName}: eval gate failed`, null);
@@ -266,20 +354,23 @@ export function deriveEvents(signals: readonly HarnessSignal[]): readonly Notifi
         String(s.openIncidents),
         `${s.specName}: ${s.openIncidents} open incident${s.openIncidents === 1 ? "" : "s"}`,
         null,
+        { state: "open", count: s.openIncidents },
       );
     }
-    for (const specName of s.overdueDreams) {
-      push(s, "dream-overdue", specName, `${s.specName}: dream "${specName}" is overdue`, specName);
+    for (const lane of s.overdueDreams) {
+      push(s, "dream-overdue", digestOf(lane), `${s.specName}: a dream is overdue`, s.harnessId);
     }
     if (s.budgetUsedRatio !== null && s.budgetUsedRatio >= 0.8) {
       const pct = Math.round(s.budgetUsedRatio * 100);
       // Keyed by decile, so creeping from 81% to 89% does not re-notify, but 90% does.
+      const decile = Math.floor(pct / 10);
       push(
         s,
         "budget-80",
-        `d${Math.floor(pct / 10)}`,
+        `d${decile}`,
         `${s.specName}: ${pct}% of this period's budget used`,
         null,
+        { state: "period", count: decile },
       );
     }
     if (s.procState === "crash-looping") {

@@ -4,7 +4,16 @@
  * clear of what the index already holds.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   CACHE_INDEX_DIR,
@@ -19,6 +28,8 @@ import {
   writeNudgeMarker,
 } from "./cache-index";
 import { resume } from "./cursor";
+import { _setIoTapForTest } from "./io";
+import { _setRollBytesForTest, listSegments, segmentRel } from "./segments";
 import { removeTempDirs, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -55,6 +66,64 @@ describe("the fleet change log", () => {
       state: "present",
       fleet: { v: 1, epoch: first.epoch, seq: 3 },
     });
+  });
+
+  test("many changes go down in a few writes, and other work gets its turn between them", async () => {
+    const root = tempDir();
+    const changes = Array.from({ length: 12_000 }, (_, i) => ({ type: "run", ref: `ref-${i}` }));
+    // How many turns other work had had at each open.
+    const opens: number[] = [];
+    let turns = 0;
+    let busy = true;
+    const turn = (): void => {
+      turns += 1;
+      if (busy) setImmediate(turn);
+    };
+    _setIoTapForTest({
+      open: () => {
+        opens.push(turns);
+      },
+    });
+    setImmediate(turn);
+    const first = await appendFleetChanges(root, changes).finally(() => {
+      busy = false;
+      _setIoTapForTest(undefined);
+    });
+    if (!first.ok) throw new Error(first.reason);
+    expect(first).toMatchObject({ seq: 12_000, appended: 12_000 });
+    // Some 700 KB: three blocks, and before each but the first a look at the log's end.
+    expect(opens.length).toBeLessThan(10);
+    expect(new Set(opens.slice(-2)).size).toBe(2);
+    const lines = resume({ runs: fleetChangesLedger(root) }, undefined, {
+      maxLines: 20_000,
+      maxBytes: 8 * 1024 * 1024,
+    }).items.map((item) => (item.kind === "line" ? [item.record["seq"], item.record["ref"]] : 0));
+    expect(lines).toEqual(changes.map(({ ref }, i) => [i + 1, ref]));
+    // A log that went past its size between two blocks goes on in the next file.
+    _setRollBytesForTest(1024);
+    const second = await appendFleetChanges(root, changes).finally(() =>
+      _setRollBytesForTest(undefined),
+    );
+    expect(second).toMatchObject({ ok: true, seq: 24_000, appended: 12_000 });
+    const listed = listSegments(fleetChangesLedger(root));
+    expect(listed.ok && listed.segs.length).toBeGreaterThanOrEqual(3);
+  }, 20_000);
+
+  test("a change after a line that was cut off is on a line of its own", async () => {
+    const root = tempDir();
+    await appendFleetChanges(root, [{ type: "a" }]);
+    const ledger = fleetChangesLedger(root);
+    const file = join(ledger.root, segmentRel(ledger.records, 1));
+    appendFileSync(file, '{"seq":2,"ty');
+    const next = await appendFleetChanges(root, [{ type: "b" }, { type: "c" }]);
+    expect(next).toMatchObject({ ok: true, appended: 2 });
+    const [first, cut, ...rest] = readFileSync(file, "utf8").trimEnd().split("\n");
+    expect(cut).toBe('{"seq":2,"ty');
+    expect([first, ...rest].map((line) => JSON.parse(line as string).type)).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
   });
 
   test("lines landed after a stale fleet.json are never numbered twice", async () => {

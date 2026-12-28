@@ -532,7 +532,7 @@ describe("a run whose records name a person's", () => {
 describe("a run marked people is named without its session wherever another read lists it", () => {
   const person = () => `home/person/${mintId("psn")}`;
 
-  test("an unmarked parent's summary names its marked child, without the child's session", async () => {
+  test("a run whose child is marked is withheld as the child is, and neither names a session", async () => {
     const own = await home.harness("inspect-people-child");
     const at = new Date(AT).toISOString();
     const [parent, child] = [mintRunId(), mintRunId()];
@@ -553,19 +553,22 @@ describe("a run marked people is named without its session wherever another read
     expect(await recordRunSensitivity(own.dir, child, { peopleProjection: [person()] })).toEqual({
       ok: true,
     });
-    // The child is listed from the inspection read model, which a projector pass writes.
+    // A run's children are listed from the inspection read model, which a projector pass writes.
     await projectOnce({
       hangarRoot: home.t.hangarRoot,
       harnesses: [own],
       projections: projectionsOf(HOME_AREAS).map((row) => row.projection),
       now: Date.now(),
     });
-    const res = await home.call("GET", `/api/v1/runs/${parent}/inspect`);
-    expect(res.status).toBe(200);
-    const children = res.body["children"] as Array<Record<string, unknown>>;
-    expect(children.map((c) => c["run"])).toContain(child);
-    for (const each of children) expect(each["session"]).toBeUndefined();
-    expect(JSON.stringify(res.body)).not.toContain(childSession);
+    for (const run of [parent, child]) {
+      const res = await home.call("GET", `/api/v1/runs/${run}/inspect`);
+      expect([res.status, errorOf(res.body)?.["reason"]]).toEqual([403, "people_withheld"]);
+      const got = await home.call("GET", `/api/v1/runs/${run}`);
+      expect([got.status, got.body["id"]]).toEqual([200, run]);
+      for (const session of [parentSession, childSession]) {
+        expect(JSON.stringify([res.body, got.body])).not.toContain(session);
+      }
+    }
   }, 20_000); // a projector pass and a read
 
   test("a work item's list names its marked run, without the run's session", async () => {

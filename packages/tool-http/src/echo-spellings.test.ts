@@ -153,7 +153,7 @@ describe("an echo escaped character by character is scrubbed (C050)", () => {
       const body = JSON.parse(out).body as string;
       expect(visiblePieces(body)).toEqual([]);
       expect(body).toContain("<redacted>");
-    });
+    }, 20_000); // the first one also pays for the client's start
   }
 
   test("text around the escaped echo is kept", async () => {

@@ -11,8 +11,10 @@ import { isTestOnly } from "../../../scripts/test-only";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
 
-test("no non-test code outside eval-report writes a pin, and four known paths pin a run", () => {
+test("no non-test code outside eval-report writes a pin, one clears it, and four known paths pin a run", () => {
   const setters: string[] = [];
+  const clearers: string[] = [];
+  const writers: string[] = [];
   const pinners: string[] = [];
   let scanned = 0;
   for (const raw of new Glob("{packages,apps}/*/src/**/*.ts").scanSync({ cwd: ROOT })) {
@@ -20,13 +22,18 @@ test("no non-test code outside eval-report writes a pin, and four known paths pi
     const rel = raw.split(sep).join("/");
     if (rel.endsWith(".test.ts") || rel.endsWith(".d.ts") || isTestOnly(rel)) continue;
     scanned += 1;
-    if (rel.startsWith("packages/eval-report/")) continue;
     const text = readFileSync(join(ROOT, rel), "utf8");
+    // Every change of baselines.json goes through the one function that compares first.
+    if (text.includes("changeBaselines(")) writers.push(rel);
+    if (rel.startsWith("packages/eval-report/")) continue;
+    if (text.includes("clearBaseline(")) clearers.push(rel);
     if (text.includes("setBaseline(")) setters.push(rel);
     if (text.includes("pinRun(")) pinners.push(rel);
   }
   expect(scanned).toBeGreaterThan(100);
   expect(setters).toEqual([]);
+  expect(writers).toEqual(["packages/eval-report/src/history.ts"]);
+  expect(clearers).toEqual(["packages/tool-evalops/src/lib/pin.ts"]);
   expect(pinners.sort()).toEqual([
     "apps/cli/src/index.ts",
     "packages/eval-ops/src/eval-history.ts",

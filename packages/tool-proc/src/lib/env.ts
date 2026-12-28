@@ -14,10 +14,12 @@
  *
  * The floor every child gets: `PATH` and `HOME` from the parent, `LC_ALL`,
  * `LANG` and `TZ` pinned, and, when a tool names itself (`agentTool`),
- * `CREWHAUS_AGENT_TOOL` set to that tool's name, after what the caller asked to
- * forward or set, so a call cannot clear it. It marks a tool's child; it is not
- * a boundary.
+ * `CREWHAUS_AGENT_TOOL` set to that tool's name and `CREWHAUS_SERVER` set
+ * empty, after what the caller asked to forward or set, so a call cannot change
+ * them. Empty, not left out: Bun fills a missing name from the `.env` of the
+ * folder a program starts in. It marks a tool's child; it is not a boundary.
  */
+import { agentChildEnv } from "@crewhaus/tool-safety/env";
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -42,7 +44,7 @@ export function buildSpawnEnv(
   options: {
     readonly forward?: readonly string[];
     readonly set?: Readonly<Record<string, string>>;
-    /** The agent tool that starts the child: `CREWHAUS_AGENT_TOOL`, set last. */
+    /** The agent tool that starts the child: `agentChildEnv`, laid last. */
     readonly agentTool?: string;
   } = {},
 ): SpawnEnvResult {
@@ -77,10 +79,11 @@ export function buildSpawnEnv(
     }
     out.set(name, value);
   }
-  if (options.agentTool !== undefined) out.set("CREWHAUS_AGENT_TOOL", options.agentTool);
+  const asked: Record<string, string> = Object.fromEntries(out);
+  const laid = options.agentTool === undefined ? asked : agentChildEnv(asked, options.agentTool);
 
   const env: Record<string, string> = {};
-  for (const name of [...out.keys()].sort()) env[name] = out.get(name) as string;
+  for (const name of Object.keys(laid).sort()) env[name] = laid[name] as string;
   return { env, missing, invalid };
 }
 

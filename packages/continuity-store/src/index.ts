@@ -43,7 +43,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, yamlFaultWords } from "@crewhaus/errors";
 import { type Tenant, assertSamePath, currentTenantContext } from "@crewhaus/tenancy";
 import { openForRead, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import YAML from "yaml";
@@ -713,7 +713,9 @@ function parsePlanFile(raw: string, path: string): PlanRecord {
   try {
     fm = YAML.parse(fmMatch[1] as string);
   } catch (err) {
-    throw new ContinuityStoreError(`continuity-store: ${path} has malformed frontmatter`, err);
+    throw new ContinuityStoreError(
+      `continuity-store: ${path} has malformed frontmatter: ${yamlFaultWords(err)}`,
+    );
   }
   if (typeof fm !== "object" || fm === null) {
     throw new ContinuityStoreError(`continuity-store: ${path} frontmatter is not a mapping`);
@@ -1102,7 +1104,9 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
     try {
       parsed = YAML.parse(raw);
     } catch (err) {
-      throw new ContinuityStoreError(`continuity-store: ${goalsPath} is malformed YAML`, err);
+      throw new ContinuityStoreError(
+        `continuity-store: ${goalsPath} is malformed YAML: ${yamlFaultWords(err)}`,
+      );
     }
     const list = (parsed as { goals?: unknown } | null)?.goals;
     if (!Array.isArray(list)) return [];

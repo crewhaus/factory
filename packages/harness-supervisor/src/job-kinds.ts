@@ -315,8 +315,9 @@ export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
 
 /**
  * The name that sends a twinned `crewhaus` command to a remote Home (the CLI's
- * `SERVER_ENV`). Only a person's own shell names it: a harness's env files never do, and
- * an agent's tool leaves it out of the commands it runs.
+ * `SERVER_ENV`). A command that would use it stops when a `.env` file in the folder it
+ * starts in defines it, and a supervised start never takes it from the harness's env files.
+ * An agent's tool that hands a program this process's environment hands it an empty one.
  */
 export const REMOTE_SERVER_ENV = "CREWHAUS_SERVER";
 

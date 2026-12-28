@@ -58,7 +58,7 @@
  * only be about their own subject. Each handler's docblock carries the write
  * covenant it honours.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname as osHostname, uptime, userInfo } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import {
@@ -90,6 +90,7 @@ import {
   applyOperatorControl,
   claimRetry,
   currentLocalIdentity,
+  harnessesToSweep,
   homeAuthorizeActor,
   isServiceActor,
   planRetry,
@@ -98,7 +99,6 @@ import {
   withOwnStartTime,
 } from "@crewhaus/control-service";
 import { agreementCommitPort, registerAgreementRevisionsHook } from "@crewhaus/creation-engine";
-import { readRunIndex } from "@crewhaus/eval-report";
 import type { GithubPorts, GithubServer } from "@crewhaus/github-app";
 import {
   type BuildInventoryDeps,
@@ -113,6 +113,7 @@ import {
   type HangarHarnessEntry,
   type HangarRegistry,
   HarnessHeldError,
+  RegistryUnreadableError,
   openHangarRegistry,
   runsOwnCode,
 } from "@crewhaus/harness-registry";
@@ -129,6 +130,7 @@ import {
   createProcessOps,
   isUnforceable,
   isWorkspaceJob,
+  namedFromInside,
   observeRunfile,
   readHarnessEnvFiles,
   readHostFacts,
@@ -184,8 +186,7 @@ import {
   refusedDecisionMessage,
   resolveApproval,
 } from "./approvals";
-import { mayMoveBars } from "./bars";
-import { budgetUsedRatio } from "./budget";
+import { isPerson, mayMoveBars } from "./bars";
 import { bundleFreshness } from "./bundle-freshness";
 import { connectionEventsProjection } from "./connection-events";
 import {
@@ -207,6 +208,7 @@ import { foldHarnessCosts } from "./costs";
 import { SHELL_HEADERS } from "./csp";
 import { deploymentsView } from "./deployments";
 import { mergedSpawnEnv } from "./env-file";
+import { readEvalIndex } from "./eval-files";
 import { evalJobOptions, launchOffers } from "./eval-inputs";
 import {
   type EvalHealth,
@@ -227,6 +229,7 @@ import {
   runGroup,
 } from "./group-ops";
 import { harnessPathOf, isWithin, realOr } from "./harness-paths";
+import { createHarnessSignals } from "./harness-signals";
 import {
   type HealthPreflightItem,
   type HealthResult,
@@ -238,6 +241,7 @@ import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
 import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
+import { readJsonCapped } from "./jsonl";
 import { thredzArticlesIndexed } from "./knowledge-backends";
 import { homeObserver } from "./knowledge-observe";
 import { withSuccessor } from "./legacy-successors";
@@ -263,8 +267,8 @@ import {
   wikiArticle,
   wikiView,
 } from "./memory";
-import { createHomeNotifications, mineOf } from "./notification-ports";
-import { type HarnessSignal, type NotificationSinks, sendersFromSinks } from "./notifications";
+import { createHomeNotifications, holdsWebhook, mineOf } from "./notification-ports";
+import { type NotificationSinks, sendersFromSinks } from "./notifications";
 import { type OmniIndex, createOmniIndex, harnessOwnerLookup, searchHome } from "./omnibox";
 import {
   DEMOS_DIR_ENV,
@@ -349,6 +353,7 @@ import {
 import {
   type SettingsStore,
   isReadOnlyRefused,
+  notificationsProblem,
   openSettingsStore,
   readOnlyExempt,
   readOnlyRefusal,
@@ -385,7 +390,6 @@ import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { indexedNow } from "./v1/knowledge-index-sweep";
 import { createV1Router, daemonStateOf } from "./v1/router";
-import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
 
@@ -795,7 +799,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   // receipt, and the runs it retries on someone's behalf.
   const authorizeActor = homeAuthorizeActor({
     hangarRoot,
-    groupsOf: (hrn) => registry.get(hrn)?.groups ?? [],
+    groupsOf: (hrn) => {
+      try {
+        return registry.get(hrn, { unreadable: "throw" })?.groups ?? [];
+      } catch {
+        return undefined;
+      }
+    },
     now,
     domains: homeAccess.domains,
   });
@@ -880,12 +890,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       authorizeActor,
       // A job's command is checked against its route's permission before the job starts.
       permissionOf: legacyKindPermission,
-      // What a revocation sweeps: every live registered harness, with its groups and shape.
-      registeredHarnesses: () =>
-        registry
-          .list()
-          .filter((e) => e.missingSince === null && existsSync(e.dir))
-          .map((e) => ({ id: e.id, dir: e.dir, groups: e.groups, target: e.target })),
+      // What a revocation sweeps: every registered harness, with its groups and shape.
+      registeredHarnesses: () => harnessesToSweep(registry.list({ unreadable: "throw" })),
       domains: homeAccess.domains,
       // An owner's approval of a creator's settings is one commit to the harness's spec.
       agreements: agreementCommitPort({
@@ -1224,21 +1230,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const inventoryDeps: BuildInventoryDeps = {
     readManifest: (specName, registryRoot) => {
       if (!SAFE_SEGMENT_RE.test(specName)) return Promise.resolve(undefined);
-      try {
-        const parsed: unknown = JSON.parse(
-          readFileSync(join(registryRoot, specName, "manifest.json"), "utf8"),
-        );
-        if (isRecord(parsed) && Array.isArray(parsed["versions"]) && isRecord(parsed["pins"])) {
-          return Promise.resolve(parsed as { versions: string[]; pins: Record<string, string> });
-        }
-      } catch {
-        // unregistered spec — absence, not error
+      const parsed = readJsonCapped(join(registryRoot, specName, "manifest.json"));
+      if (isRecord(parsed) && Array.isArray(parsed["versions"]) && isRecord(parsed["pins"])) {
+        return Promise.resolve(parsed as { versions: string[]; pins: Record<string, string> });
       }
+      // unregistered spec — absence, not error
       return Promise.resolve(undefined);
     },
     readEvalIndex: (evalsDir) => {
       try {
-        return readRunIndex(evalsDir);
+        return readEvalIndex(evalsDir);
       } catch {
         return [];
       }
@@ -1348,7 +1349,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return { healthy: state !== "regressed", note, state };
     });
     const merged = mergedSpawnEnv(env, dir, entry.target);
-    const report = await runPreflight({ harnessDir: dir, env: merged.env });
+    const report = await runPreflight({
+      harnessDir: dir,
+      env: merged.env,
+      envFiles: merged.envFileRefs,
+    });
     const counts = { blocking: 0, warn: 0, info: 0 };
     for (const item of report.items) counts[item.level] += 1;
     const yamlText = readSpecFile(join(dir, "crewhaus.yaml")) ?? "";
@@ -1500,7 +1505,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     let preflight: { items: readonly HealthPreflightItem[] } | null = null;
     try {
       const merged = mergedSpawnEnv(env, dir, entry.target);
-      const report = await runPreflight({ harnessDir: dir, env: merged.env });
+      const report = await runPreflight({
+        harnessDir: dir,
+        env: merged.env,
+        envFiles: merged.envFileRefs,
+      });
       preflight = { items: report.items };
     } catch (err) {
       onWarn(
@@ -1539,54 +1548,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     });
   };
 
-  /**
-   * The notification snapshot (HM-183). Cheap by construction — the same
-   * folds the Library row already does, plus the run ledger's recent
-   * terminal exits. No transcript is opened and no preflight is run here:
-   * the credential-probe signal comes from the CHEAP half (a spec `$VAR`
-   * the merged env does not hold), because a fleet-wide preflight on every
-   * badge poll would be the most expensive thing this manager does.
-   */
-  const fleetSignals = (): readonly HarnessSignal[] =>
-    visibleEntries()
-      .filter((e) => e.missingSince === null && existsSync(e.dir))
-      .map((entry) => {
-        const dir = entry.dir;
-        const yamlText = readYamlSafe(dir);
-        const view = specView(dir, env);
-        const cadence = cadenceToMs(declaredCadences(yamlText).dream ?? null);
-        const overdueDreams = dreamStates(dir)
-          .map((row) => ({
-            specName: row.specName,
-            ...dreamOverdue(
-              cadence,
-              (row.state ?? null) as { lastRunAt?: unknown; lastOutcome?: unknown } | null,
-              now(),
-            ),
-          }))
-          .filter((d) => d.neverRan || (d.windows !== null && d.windows > 2))
-          .map((d) => d.specName);
-        return {
-          harnessId: entry.id,
-          specName: view.specName,
-          groups: entry.groups,
-          // An unreadable count raises nothing: the signal's count is a number.
-          pendingApprovals: pendingApprovalsOf(dir) ?? 0,
-          procState: processes.peek(dir)?.snapshot().state ?? null,
-          evalHealthy: evalHealthyFlag(evalHealth(join(dir, ".crewhaus", "evals"), view.specName)),
-          openIncidents: countOpenIncidents(dir),
-          overdueDreams,
-          recentExits: runsView(dir, 20)
-            .runs.filter((r) => typeof r.exitCode === "number")
-            .map((r) => ({
-              runId: r.runId,
-              exitCode: r.exitCode as number,
-              endedAt: r.endedAt ?? null,
-            })),
-          budgetUsedRatio: budgetUsedRatio(dir, yamlText, now()),
-          credentialProbeFailed: view.envRefs.some((r) => !r.set),
-        } satisfies HarnessSignal;
-      });
+  /** The fleet's conditions for a notifications tick, one harness that cannot be read included. */
+  const signalsOf = createHarnessSignals({
+    env,
+    now,
+    procStateOf: (dir) => processes.peek(dir)?.snapshot().state ?? null,
+    onWarn,
+  });
 
   /** Home's address, for the link a notice carries; known once Home listens. */
   let notifyOrigin = "http://127.0.0.1";
@@ -1608,7 +1576,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         return { ...h, groups: h.groups ?? [], ...(slug !== undefined ? { slug } : {}) };
       });
     },
-    signals: () => fleetSignals(),
+    signals: () => signalsOf(visibleEntries()),
     attentionOf: (harness, at) => harnessAttentionOf(hangarRoot, harness, harness.dir, at, false),
     access: () => signIn.snapshot(),
     domains: homeAccess.domains,
@@ -1670,8 +1638,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const caller = access?.caller ?? requestCaller();
     const manages = requestAllows("home.settings.manage");
     const person = notifications.personOf(caller, manages);
-    const canRead = (harness: string): boolean => visibleToRequest(harness);
-    const list = notifications.inApp(person, canRead);
+    const reader = {
+      canRead: (harness: string): boolean => visibleToRequest(harness),
+      seesPeople: (ref: string): boolean => access?.peopleAllowed({ ref }) ?? false,
+    };
+    const list = notifications.inApp(person, reader);
     const inApp = list.entries;
     return {
       rules: current.rules,
@@ -1679,13 +1650,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       mutedGroups: current.mutedGroups,
       /** Only whoever manages Home's settings sees where the webhook posts. */
       webhookUrl: manages ? current.webhookUrl : null,
-      webhookSet: current.webhookUrl !== null,
+      webhookSet: holdsWebhook(current),
       /** Where a notice can reach this caller now, and why not. */
       sinkAvailability: notifications.sinkRows(person),
       /** What reached the caller in the last minute, newest first: the toast list. */
-      delivered: notifications.recent(person, canRead, manages),
+      delivered: notifications.recent(person, reader, manages),
       /** What the last tick held or did not send to the caller, with the reason. */
-      suppressed: notifications.suppressed(person, canRead, manages),
+      suppressed: notifications.suppressed(person, reader, manages),
       /** The caller's own list, newest first, with their preferences as they stand now. */
       inApp,
       badge: inApp.length,
@@ -1978,7 +1949,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
 
   /** One member's refusal, as one line — the same vocabulary the per-harness
    *  routes use, flattened so a sweep's summary reads as a list. */
-  function groupRefusalMessage(result: StartResult & { readonly ok: false }): string {
+  function groupRefusalMessage(dir: string, result: StartResult & { readonly ok: false }): string {
     switch (result.reason) {
       case "disabled":
         return result.message;
@@ -1991,7 +1962,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       case "build-not-active":
         return result.message;
       case "plan-failed":
-        return result.error.message;
+        return namedFromInside(dir, result.error.message);
     }
   }
 
@@ -2089,7 +2060,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           {
             ok: false,
             reason: "plan-failed",
-            message: result.error.message,
+            message: namedFromInside(entry.dir, result.error.message),
             // The UI turns a remedy into a button, not an error toast.
             remedy: result.error instanceof SpawnPlanError ? result.error.remedy : null,
             ...kept,
@@ -2206,6 +2177,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const body =
       route.method === "POST" || route.method === "PUT" ? await readBody(req) : ({} as const);
     const dir = harnessDir;
+    const spawnEnv = dir === null ? undefined : mergedSpawnEnv(env, dir);
     /** The registered harnesses inside this one, real dirs resolved once per request. */
     let nested: Array<{ readonly id: string; readonly real: string }> | undefined;
     const context: M3Context = {
@@ -2219,7 +2191,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // Harness `.env` layered over the manager's env — the same picture
       // preflight and spawns see. Values, because a handler may need to sign
       // a synthetic inbound server-side; never serialize one.
-      env: dir === null ? env : mergedSpawnEnv(env, dir).env,
+      env: spawnEnv?.env ?? env,
+      envFileRefs: spawnEnv?.envFileRefs ?? [],
       now,
       operator,
       principal: requestCaller().principal,
@@ -2717,6 +2690,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           runId,
           nowIso: new Date(now()).toISOString(),
           ...(typeof confirmName === "string" ? { confirmName } : {}),
+          person: isPerson(currentRequestAccess()),
           // A pin that changes a protected criterion is the owner's move: a person holding
           // the security edit permission on this harness, never a token; outside a request
           // nothing is allowed.
@@ -2834,7 +2808,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "preflight" && tail.length === 0) {
       const dir = liveDirOr404(entry);
       const merged = mergedSpawnEnv(env, dir);
-      const report = await runPreflight({ harnessDir: dir, env: merged.env });
+      const report = await runPreflight({
+        harnessDir: dir,
+        env: merged.env,
+        envFiles: merged.envFileRefs,
+      });
       // maskDeep: a preflight lint may quote a literal it found in the spec
       // (e.g. the pasted-credential MCP lint) — mask before serializing.
       return jsonMasked({ report, envFiles: merged.envFiles });
@@ -2897,12 +2875,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // ours), containment-checked, and masked like every other payload.
       const indexPath = resolveInside(dir, [".crewhaus", "sessions-index", `${sess}.json`]);
       if (indexPath === undefined) throw new HttpError(404, "no session recorded yet");
-      try {
-        const summary: unknown = JSON.parse(readFileSync(indexPath, "utf8"));
-        return jsonMasked({ id: sess, evicted: true, summary });
-      } catch {
-        throw new HttpError(404, "no session recorded yet");
-      }
+      const summary = readJsonCapped(indexPath);
+      if (summary === undefined) throw new HttpError(404, "no session recorded yet");
+      return jsonMasked({ id: sess, evicted: true, summary });
     }
     if (head === "evals" && tail.length === 0) {
       return jsonMasked(evalsView(liveDirOr404(entry)));
@@ -2920,7 +2895,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       }
       const sampleId = tail[1] as string;
       if (!SAFE_SEGMENT_RE.test(sampleId)) throw new HttpError(400, "invalid sample id");
-      const view = evalSampleView(dir, runId, sampleId);
+      const view = evalSampleView(dir, runId, sampleId, {
+        mayEditCriteria: requestAllows("h.quality.edit", entry.id),
+      });
       if (view === undefined) throw new HttpError(404, "no such sample");
       return jsonMasked(view);
     }
@@ -3089,7 +3066,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           if (group === undefined) throw new HttpError(404, "no such group");
           return json({ group });
         } catch (err) {
-          if (err instanceof HttpError) throw err;
+          if (err instanceof HttpError || err instanceof RegistryUnreadableError) throw err;
           throw new HttpError(409, err instanceof Error ? err.message : String(err));
         }
       }
@@ -3165,7 +3142,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           }
           return {
             ok: false,
-            message: groupRefusalMessage(started),
+            message: groupRefusalMessage(entry.dir, started),
             reason: started.reason,
             // A restart refused before it stopped anything: the member keeps running.
             ...(started.kept === true ? { running: true } : {}),
@@ -3336,14 +3313,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       if (method === "PUT") {
         const body = await readBody(req);
         // The top-level fields are Home's, one block shared by everyone (the rules, quiet
-        // hours, muted groups and the webhook): changing any of them is managing Home's
-        // settings. `mine` is the caller's own preferences, and writes only their file.
-        const current = settings.get().notifications as Readonly<Record<string, unknown>>;
+        // hours, muted groups and the webhook): naming any of them, whatever its value, is
+        // managing Home's settings. `mine` is the caller's own preferences, and writes only
+        // their file.
         const homeFields = HOME_NOTIFICATION_FIELDS.filter((field) => Object.hasOwn(body, field));
-        const changes = homeFields.some(
-          (field) => JSON.stringify(body[field]) !== JSON.stringify(current[field]),
-        );
-        if (changes && !requestAllows("home.settings.manage")) {
+        if (homeFields.length > 0 && !requestAllows("home.settings.manage")) {
           throw forbiddenOn("home.settings.manage");
         }
         const person = notifications.personOf(
@@ -3351,25 +3325,22 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           requestAllows("home.settings.manage"),
         );
         const mine = body["mine"];
+        // Everything is checked, and what can still be refused is written first, so that a
+        // refused write changes nothing of Home's block.
+        const block = Object.fromEntries(homeFields.map((field) => [field, body[field]]));
+        const refusal = notificationsProblem(block);
+        if (refusal !== undefined) throw new HttpError(400, refusal);
         if (mine !== undefined) {
-          const readOnly = notifications.readOnlyRefusal(requestCaller());
-          if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+          const refused = notifications.personRefusal(requestCaller());
+          if (refused !== undefined) throw new HttpError(refused.status, refused.message);
           const problem = notifications.mineProblem(person, mine);
           if (problem !== undefined) throw new HttpError(400, problem);
-        }
-        if (homeFields.length > 0) {
-          try {
-            settings.update({
-              notifications: Object.fromEntries(homeFields.map((field) => [field, body[field]])),
-            });
-          } catch (err) {
-            throw new HttpError(400, err instanceof Error ? err.message : String(err));
-          }
         }
         if (mine !== undefined) {
           const written = notifications.writeMine(person, mine as Record<string, unknown>);
           if (!written.ok) throw new HttpError(written.status ?? 500, written.reason);
         }
+        if (homeFields.length > 0) settings.update({ notifications: block });
         // A write to the rules: one notifications tick runs before the answer, so the
         // screen shows what the rules just saved deliver.
         await scheduler.runNow("notifications");
@@ -3381,12 +3352,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "notifications" && rest[0] === "clear" && rest.length === 1) {
       if (method !== "POST") throw new HttpError(405, "method not allowed");
       // Each person's list is their own: a caller clears theirs, and nobody else's.
-      const readOnly = notifications.readOnlyRefusal(requestCaller());
-      if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+      const refused = notifications.personRefusal(requestCaller());
+      if (refused !== undefined) throw new HttpError(refused.status, refused.message);
       const cleared = notifications.clear(
         notifications.personOf(requestCaller(), requestAllows("home.settings.manage")),
       );
-      if (!cleared.ok) throw new HttpError(500, cleared.reason);
+      if (!cleared.ok) throw new HttpError(cleared.status ?? 500, cleared.reason);
       return json({ ok: true, badge: 0 });
     }
 
@@ -4074,7 +4045,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const access = requestAccessFor(caller, view);
       return await withRequestAccess(access, async () => {
         try {
-          const answered = await withReceipt(req, segs, () => api(req, url, segs.slice(1)));
+          const answered = await withReceipt(req, segs, () => handled(req, url, segs.slice(1)));
           const response = withSuccessor(answered, matched.row, matched.params);
           return matched.row.qualifiers.includes("filtered")
             ? await peopleExit(response, access)
@@ -4096,6 +4067,21 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     return serveStatic(req, pathname);
   };
 
+  /** A route's answer. A change that would replace an unreadable list of harnesses is a 409. */
+  async function handled(req: Request, url: URL, segs: string[]): Promise<Response> {
+    try {
+      return await api(req, url, segs);
+    } catch (err) {
+      if (!(err instanceof RegistryUnreadableError)) throw err;
+      // Its message names the file, which only this computer's console is told.
+      onWarn(`hangar-server: ${err.message}`);
+      throw new HttpError(
+        409,
+        "Home's list of harnesses cannot be read, so it was left as it is. Someone who manages this Home can repair it.",
+      );
+    }
+  }
+
   // ---- Home's tick: the composed sweeps, while Home runs --------------------
   /** What Home lends a run it starts on its own (a retry): the same parts a request's run gets. */
   const recoveryRunHome = async (entry: HangarHarnessEntry): Promise<RunHome> => {
@@ -4103,8 +4089,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     return {
       ...(processes.startApiRun !== undefined
         ? {
-            startRunJob: (_dir: string, apiRun: ApiRunInput) =>
-              (processes.startApiRun as NonNullable<typeof processes.startApiRun>)(entry, apiRun),
+            startRunJob: (_dir: string, apiRun: ApiRunInput, mayStart: () => boolean) =>
+              (processes.startApiRun as NonNullable<typeof processes.startApiRun>)(
+                entry,
+                apiRun,
+                mayStart,
+              ),
           }
         : {}),
       ...(processes.stopApiRun !== undefined
@@ -4146,6 +4136,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       submit: (request, effect) => controlService.commands.submit(request, effect),
     },
     revocations: { catchUp: () => controlService.revocations.catchUp() },
+    mayStart: (harness, asker) => controlService.revocations.mayStart(harness.id, asker),
     notifications: { ports: notifications.ports, state: notifications.state },
     delegations: controlService.delegations,
     submitMerge: (request, effect) => controlService.commands.submit(request, effect),
@@ -4181,7 +4172,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           run.by,
           "h.run.submit",
           `home/harness/${harness.id}`,
-          ...(run.credential !== undefined ? [run.credential] : []),
+          run.credential,
+          run.session,
         );
         if (allowed === undefined) return "skipped";
         if (allowed === false) {
@@ -4189,7 +4181,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           return "refused";
         }
       }
-      const marks = marksToInherit({ hangarRoot, now }, harness.id, harness.dir, run.runId);
       const plan = await planRetry({
         harnessDir: harness.dir,
         harness: harness.id,
@@ -4200,7 +4191,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         now: now(),
         home: await recoveryRunHome(entry),
         automatic: true,
-        ...(marks !== undefined ? { marks } : {}),
       });
       if (!plan.ok) {
         // Nothing a later pass would change: the run's one retry is spent, as skipped.
@@ -4217,6 +4207,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           via: "home",
           actor: run.by,
           ...(run.credential !== undefined ? { credentialRef: run.credential } : {}),
+          ...(run.session !== undefined ? { sessionRef: run.session } : {}),
         },
         plan.effect,
       );
@@ -4482,9 +4473,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     stop: async () => {
       if (stopped) return;
       stopped = true;
-      // The tick first, before any listener or supervisor goes: a sweep in flight ends.
+      // The tick first, before any listener or supervisor goes: a sweep in flight ends, no
+      // notice starts after, and the ones on their way out get a short while to finish.
       scheduler.stop();
+      const sendsEnded = notifications.stopSending();
       await scheduler.idle();
+      await sendsEnded;
       await ingressServer?.stop(true);
       await ingress?.idle();
       // Release timers and subscriptions; the CHILDREN are deliberately left

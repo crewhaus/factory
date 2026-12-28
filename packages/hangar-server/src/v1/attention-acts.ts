@@ -43,6 +43,7 @@ import {
 } from "@crewhaus/control-contract";
 import { intakeRefusal, outcomeOf, runBundleRefusal } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { RUNS_RESUME_JOB_KIND, runsResumeArgv } from "@crewhaus/harness-supervisor/job-kinds";
 import { permissionMessage } from "../access";
 import { ADVISOR_JOB_ARGV, ADVISOR_JOB_PERMISSIONS } from "../advisor";
@@ -74,13 +75,13 @@ const MISSING = (): V1Error =>
     message: "No item has that ref here.",
   });
 
-/** A refused act as the API's error. */
-function errorOf(refusal: ActRefusal, receipt?: unknown): V1Error {
+/** An act refused in the harness at `dir` as the API's error, its files named from inside it. */
+function errorOf(dir: string, refusal: ActRefusal, receipt?: unknown): V1Error {
   return new V1Error({
     status: ERROR_CODES[refusal.code].statuses[0] as number,
     code: refusal.code,
     reason: refusal.reason,
-    message: refusal.message,
+    message: namedFromInside(dir, refusal.message),
     ...(refusal.current !== undefined ? { current: refusal.current } : {}),
     ...(refusal.verb !== undefined ? { verb: refusal.verb } : {}),
     ...(refusal.needs !== undefined ? { needs: refusal.needs } : {}),
@@ -381,7 +382,7 @@ async function carriedOut(
     },
     depsOf(ctx, entry),
   );
-  if (!planned.ok) throw errorOf(planned);
+  if (!planned.ok) throw errorOf(dir, planned);
   const held = decides(event, item);
   const submitted = await submitCommand<ActAnswer>(ctx, {
     ...command,
@@ -393,7 +394,7 @@ async function carriedOut(
       ),
   });
   const answer = submitted.value;
-  if (answer !== undefined && !answer.ok) throw errorOf(answer, submitted.receipt);
+  if (answer !== undefined && !answer.ok) throw errorOf(dir, answer, submitted.receipt);
   return acceptedAnswer(
     submitted,
     answerOf(item.ref, answer?.state ?? item.state, {

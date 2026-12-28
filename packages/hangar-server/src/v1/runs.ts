@@ -17,10 +17,11 @@
  * newest row that carries each. A run marked `people` is served without its `session` and
  * `resumeScope` unless the people domain releases it.
  *
- * A run's mark is sticky and is read from all of its rows: from the rows a lookup read
- * when they reach the start of its ledger, else from the runs read model, which keeps
- * every mark a run's rows carried. When neither can vouch for every row (a model behind
- * its records, or one past its cap), the run is read as marked `people`.
+ * A run's mark is sticky, and is the most sensitive of its lineage's: its own rows', and
+ * those of the runs it came from (control-service `runLineageOf`), read from the runs read
+ * model, which keeps every mark a run's rows carried. A run the model cannot vouch for (it
+ * is behind its records, or let go of one) is read as marked `people`, and is released to
+ * no one: a marked run is released only with every marked run of its lineage.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -33,7 +34,6 @@ import {
   type ErrorCode,
   type EventSensitivity,
   QUEUE_FOR_DEFAULT,
-  RUN_SENSITIVITY_FIELDS,
   RUN_SERVED_FIELDS,
   RUN_SERVED_SUBFIELDS,
   RUN_START_FIELDS,
@@ -47,20 +47,23 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
-  RUN_MARK_REFS_MAX,
   type RecordSource,
   type RunSensitivityMarks,
+  holdsPeopleRecords,
   readPage,
   runsLedger,
 } from "@crewhaus/control-records";
 import {
+  API_RUN_NOT_ALLOWED_MESSAGE,
   type ModelRead,
   RUNS_PROJECTION,
   type RunEntry,
   type RunHome,
+  type RunLineage,
   type RunPlan,
   type RunRefusal,
   type RunsState,
+  START_PERMISSION,
   caughtUpModel,
   harnessesOfRun,
   isRunLedgerId,
@@ -69,8 +72,9 @@ import {
   planRetry,
   readModel,
   runAdapterFor,
-  runMarksOf,
+  runLineageOf,
   runRefOf,
+  wholeRunPage,
 } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { RUN_LEDGER_NAME, readPrunedRuns, runEventsPath } from "@crewhaus/harness-supervisor";
@@ -189,16 +193,29 @@ export function servedRun(
   return { ...out, harness };
 }
 
-/** Whether the people domain releases a people-marked run's own fields to this caller. */
-function peopleReleasedFor(ctx: V1Context, harness: string, run: string): boolean {
-  return ctx.access.peopleAllowed({ ref: runRefOf(harness, run), sensitivity: "people" });
+/**
+ * Whether this caller is released for a run that reads `people`: for every marked run of its
+ * lineage. One the runs read model cannot vouch for is released to no one. Built once per
+ * request, whatever number of runs it is asked about.
+ */
+function peopleReleasedFor(
+  ctx: V1Context,
+  harness: string,
+  lineage: RunLineage,
+): (run: string) => boolean {
+  return lineage.releasedTo((each) =>
+    ctx.access.peopleAllowed({ ref: runRefOf(harness, each), sensitivity: "people" }),
+  );
 }
 
 /** A run served to this caller, people rule applied. */
-function servedFor(ctx: V1Context, from: ServedFrom, harness: string): Record<string, unknown> {
+function servedFor(
+  from: ServedFrom,
+  harness: string,
+  released: (run: string) => boolean,
+): Record<string, unknown> {
   const id = String(own(from.row, "id"));
-  const released = from.marked === "people" ? peopleReleasedFor(ctx, harness, id) : true;
-  return servedRun(from, harness, released);
+  return servedRun(from, harness, from.marked !== "people" || released(id));
 }
 
 /** What a run is served from, its mark raised to `mark`. */
@@ -218,16 +235,20 @@ export type RunFound = {
   readonly byCredential?: string;
 };
 
-/** A run's rows in one harness's newest lines, newest first, and whether they are all. */
+/**
+ * A run's rows in one harness's newest lines, newest first, and whether they are all
+ * (control-service `wholeRunPage`).
+ */
 export function rowsWindow(
   dir: string,
   runId: string,
 ): { readonly rows: LedgerRecord[]; readonly whole: boolean } {
   try {
-    const page = readPage(runsLedger(dir), { limit: RUN_LOOKUP_LINES });
+    const ledger = runsLedger(dir);
+    const page = readPage(ledger, { limit: RUN_LOOKUP_LINES });
     return {
       rows: page.items.map((item) => item.record).filter((record) => record["id"] === runId),
-      whole: page.next === undefined,
+      whole: wholeRunPage(ledger, page),
     };
   } catch {
     return { rows: [], whole: false };
@@ -239,9 +260,27 @@ export function rowsIn(dir: string, runId: string): LedgerRecord[] {
   return rowsWindow(dir, runId).rows;
 }
 
+/** What one read of a harness's runs model says of its runs' marks ({@link runLineageOf}). */
+export function lineageOfRead(dir: string, read: ModelRead<RunsState> | undefined): RunLineage {
+  return runLineageOf(read, { peopleHeld: holdsPeopleRecords(dir) });
+}
+
+/** A harness's runs read model as of now; `undefined` when it cannot be read. */
+export function runsReadOf(
+  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
+  hrn: string,
+  dir: string,
+): ModelRead<RunsState> | undefined {
+  try {
+    return readModel<RunsState>(deps.hangarRoot, hrn, dir, RUNS_PROJECTION, deps.now());
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * The marks a harness's runs read model vouches for, read once: a run's class, or
- * `undefined` when the model cannot say (read as `people` by every caller).
+ * The classes a harness's runs read model vouches for, read once: a run's, its lineage
+ * followed, or `undefined` when the model cannot say (read as `people` by every caller).
  */
 export function modelMarksOf(
   deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
@@ -249,33 +288,32 @@ export function modelMarksOf(
   dir: string,
   read?: ModelRead<RunsState>,
 ): (id: string) => EventSensitivity | undefined {
-  if (read !== undefined) return runMarksOf(read);
-  try {
-    return runMarksOf(readModel<RunsState>(deps.hangarRoot, hrn, dir, RUNS_PROJECTION, deps.now()));
-  } catch {
-    return () => undefined;
-  }
+  return lineageOfRead(dir, read ?? runsReadOf(deps, hrn, dir)).classOf;
 }
 
 /**
- * A found run's sensitivity from all of its rows: its rows' own marks when the lookup read
- * the whole ledger, else those raised by the runs read model's sticky mark; `people` when
- * the model cannot vouch for every row.
+ * A found run's sensitivity: what its rows say, raised by the class of its lineage;
+ * `people` when the runs read model cannot vouch for that. The rows a lookup read never
+ * settle it alone: a mark may be on the run this one came from.
  */
-export function runMarkOf(
-  deps: V1Context["deps"],
-  found: RunFound,
-  runId: string,
-): EventSensitivity {
-  const rows = runSensitivityOf(found.rows);
-  if (rows === "people" || found.whole) return rows;
-  return moreSensitive(rows, modelMarksOf(deps, found.entry.id, found.dir)(runId) ?? "people");
+function runMarkOf(found: RunFound, runId: string, lineage: RunLineage): EventSensitivity {
+  return moreSensitive(runSensitivityOf(found.rows), lineage.classOf(runId) ?? "people");
 }
 
-/** Whether a found run is marked `people` and the people domain keeps it from this caller. */
-export function peopleWithheld(ctx: V1Context, found: RunFound, runId: string): boolean {
-  if (runMarkOf(ctx.deps, found, runId) !== "people") return false;
-  return !peopleReleasedFor(ctx, found.entry.id, runId);
+/** A found run's lineage, from one read of its harness's runs model. */
+function lineageOfFound(ctx: V1Context, found: Pick<RunFound, "entry" | "dir">): RunLineage {
+  return lineageOfRead(found.dir, runsReadOf(ctx.deps, found.entry.id, found.dir));
+}
+
+/** Whether a found run reads `people` and the people domain keeps it from this caller. */
+export function peopleWithheld(
+  ctx: V1Context,
+  found: RunFound,
+  runId: string,
+  lineage: RunLineage = lineageOfFound(ctx, found),
+): boolean {
+  if (runMarkOf(found, runId, lineage) !== "people") return false;
+  return !peopleReleasedFor(ctx, found.entry.id, lineage)(runId);
 }
 
 /** The refusal for a run whose records name a person's, to a caller they are not released to. */
@@ -287,73 +325,6 @@ export function peopleRefused(): V1Error {
     message: "This run read a person's records, and they are not released to you.",
     details: { hidden: ["people"] },
   });
-}
-
-/**
- * The marks a run started again from `source` carries from its first row on: the refs of
- * every mark the source's rows carry when they are read whole. When they are not, and the
- * runs read model says the source is marked, or cannot vouch for it, the new run is marked
- * `people` with the source run's own ref beside the refs that were read (a ref that names
- * the run it was inherited from). `undefined` when the source carries no mark.
- *
- * First consumers: `runs.create` with `from`, `runs.retry`, and Home's automatic retry.
- */
-export function inheritedMarksOf(
-  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
-  harness: string,
-  dir: string,
-  source: string,
-  read: { readonly rows: readonly LedgerRecord[]; readonly whole: boolean },
-): RunSensitivityMarks | undefined {
-  const refs: Record<string, Set<string>> = {};
-  for (const row of read.rows) {
-    for (const field of Object.keys(RUN_SENSITIVITY_FIELDS)) {
-      const value = row[field];
-      if (!Array.isArray(value)) continue;
-      const set = refs[field] ?? new Set<string>();
-      for (const ref of value) if (typeof ref === "string") set.add(ref);
-      refs[field] = set;
-    }
-  }
-  if (!read.whole) {
-    const mark = modelMarksOf(deps, harness, dir)(source);
-    // The field that carries a class, as the contract's table names it.
-    const fieldOf = (sensitivity: string): string | undefined =>
-      Object.entries(RUN_SENSITIVITY_FIELDS).find(([, of]) => of === sensitivity)?.[0];
-    const carried = mark === undefined || mark === "people" ? "people" : mark;
-    const field = fieldOf(carried);
-    if (field !== undefined && (carried === "people" || refs[field] === undefined)) {
-      const set = refs[field] ?? new Set<string>();
-      set.add(runRefOf(harness, source));
-      refs[field] = set;
-    }
-  }
-  const out: Record<string, string[]> = {};
-  for (const [field, set] of Object.entries(refs)) {
-    const sorted = [...set].sort();
-    // More refs than a row holds: the run's own ref stands for the rest.
-    out[field] =
-      sorted.length <= RUN_MARK_REFS_MAX
-        ? sorted
-        : [...sorted.slice(0, RUN_MARK_REFS_MAX - 1), runRefOf(harness, source)];
-  }
-  return Object.keys(out).length > 0 ? (out as RunSensitivityMarks) : undefined;
-}
-
-/**
- * {@link inheritedMarksOf} for a run about to be started again, from the rows a rerun plan
- * read when they reach the start of the ledger, else from the run's rows among the
- * ledger's newest lines.
- */
-export function marksToInherit(
-  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
-  harness: string,
-  dir: string,
-  source: string,
-  planned?: { readonly rows: readonly LedgerRecord[]; readonly whole: boolean },
-): RunSensitivityMarks | undefined {
-  const read = planned?.whole === true ? planned : rowsWindow(dir, source);
-  return inheritedMarksOf(deps, harness, dir, source, read);
 }
 
 /** Who asked for a run, and with which credential: both from the row it entered with. */
@@ -548,7 +519,7 @@ export async function homeFor(ctx: V1Context, entry: HangarHarnessEntry): Promis
   const apiRunCapacity = deps.apiRunCapacity;
   return {
     ...(startRunJob !== undefined
-      ? { startRunJob: (_dir: string, apiRun) => startRunJob(entry, apiRun) }
+      ? { startRunJob: (_dir, apiRun, mayStart) => startRunJob(entry, apiRun, mayStart) }
       : {}),
     ...(stopRunJob !== undefined
       ? { stopRunJob: (_dir: string, runId: string) => stopRunJob(entry, runId) }
@@ -633,19 +604,23 @@ const list: V1Handler = async (ctx) => {
   // Each listed run as it stands now, from the run read model or the whole ledger: never
   // from this page's lines alone.
   const newest = newestRowsOf(ctx, entry.id, dir, entries);
+  const released = peopleReleasedFor(ctx, entry.id, newest.lineage);
   // A retry's link (`attemptOf`) is written on its queued row only: every listed run
   // carries it whatever row it stands at now, from whichever row read names it.
   const items = entries.map((e) => {
     const from =
       newest.rows.get(e.id) ??
-      markedAs(servedFromRows([e.record]) ?? { row: e.record }, newest.markOf(e.id));
+      markedAs(
+        servedFromRows([e.record]) ?? { row: e.record },
+        newest.lineage.classOf(e.id) ?? "people",
+      );
     const link = links.get(e.id);
     return servedFor(
-      ctx,
       typeof link === "string" && from.row["attemptOf"] === undefined
         ? { ...from, row: { ...from.row, attemptOf: link } }
         : from,
       entry.id,
+      released,
     );
   });
   const verb = `crewhaus runs list --harness ${entry.id}`;
@@ -699,15 +674,15 @@ function newestRowsOf(
   readonly freshness: "projection" | "direct-fold";
   /** The read model's own catch-up stopped at its caps. */
   readonly stale: boolean;
-  /** A run's mark as a model that has seen all of its rows says it; else `people`. */
-  readonly markOf: (id: string) => EventSensitivity;
+  /** What the read model says of each run's marks. */
+  readonly lineage: RunLineage;
 } {
   const rows = new Map<string, ServedFrom>();
   const model = caughtUpModel(ctx.deps.hangarRoot, hrn, dir, RUNS_PROJECTION, ctx.deps.now());
-  // Each run's mark from a model that has seen all of its rows; `people` when none can say.
-  const marks = modelMarksOf(ctx.deps, hrn, dir, model);
+  // Each run's class from a model that has seen every row; `people` when none can say.
+  const lineage = lineageOfRead(dir, model ?? runsReadOf(ctx.deps, hrn, dir));
   const marked = (id: string, from: ServedFrom): ServedFrom =>
-    markedAs(from, marks(id) ?? "people");
+    markedAs(from, lineage.classOf(id) ?? "people");
   const wanted = new Set<string>();
   for (const { id } of entries) {
     const kept: RunEntry | undefined =
@@ -725,7 +700,7 @@ function newestRowsOf(
       const from = servedFromRows(list);
       if (from !== undefined) rows.set(id, marked(id, from));
     }
-    return { rows, capped, freshness, stale, markOf: (id: string) => marks(id) ?? "people" };
+    return { rows, capped, freshness, stale, lineage };
   };
   if (wanted.size === 0 || oldest === undefined) return settle(false);
   const ledger = runsLedger(dir);
@@ -759,8 +734,13 @@ const get: V1Handler = async (ctx) => {
   const found = runOf(ctx);
   const from = servedFromRows(found.rows);
   if (from === undefined) throw notFound();
-  const served = markedAs(from, runMarkOf(ctx.deps, found, found.runId));
-  return { status: 200, body: servedFor(ctx, served, found.entry.id), scrubDir: found.dir };
+  const lineage = lineageOfFound(ctx, found);
+  const served = markedAs(from, runMarkOf(found, found.runId, lineage));
+  return {
+    status: 200,
+    body: servedFor(served, found.entry.id, peopleReleasedFor(ctx, found.entry.id, lineage)),
+    scrubDir: found.dir,
+  };
 };
 
 /** Where a run opens in Home, absolute: the owner's address, else the request's own origin. */
@@ -775,10 +755,11 @@ const result: V1Handler = async (ctx) => {
   if (newest === undefined) throw notFound();
   const state = String(newest["state"]);
   const ref = runRefOf(found.entry.id, found.runId);
-  const sensitivity = runMarkOf(ctx.deps, found, found.runId);
+  const lineage = lineageOfFound(ctx, found);
+  const sensitivity = runMarkOf(found, found.runId, lineage);
   const base = { run: found.runId, state, sensitivity, inspectionUrl: inspectionUrlOf(ctx, ref) };
   if (!TERMINAL.has(state)) return { status: 200, body: base, scrubDir: found.dir };
-  if (sensitivity === "people" && !ctx.access.peopleAllowed({ ref, sensitivity })) {
+  if (sensitivity === "people" && !peopleReleasedFor(ctx, found.entry.id, lineage)(found.runId)) {
     return { status: 200, body: { ...base, hidden: ["people"] }, scrubDir: found.dir };
   }
   const session = found.rows
@@ -833,23 +814,30 @@ function createInputOf(
   const from = ctx.body["from"];
   if (typeof from !== "string") return { input: String(ctx.body["input"]) };
   requireContentForFrom(ctx, entry);
-  // A run that read a person's records is started again only by whom it is released to.
+  // A run that read a person's records is started again only by whom it is released to. One
+  // read of the runs model decides that, and what the new run is marked with.
   const source = findRun(ctx.deps, from, entry.id);
-  if (source !== undefined && peopleWithheld(ctx, source, from)) throw peopleRefused();
+  const runs = runsReadOf(ctx.deps, entry.id, dir);
+  const lineage = lineageOfRead(dir, runs);
+  if (source !== undefined && peopleWithheld(ctx, source, from, lineage)) throw peopleRefused();
   const rerun = planRerun(dir, from, {
     mode: "create-from",
     harness: entry.id,
     envVars: readHarnessEnvFiles(dir).vars,
     now: ctx.deps.now(),
+    ...(runs !== undefined ? { runs } : {}),
   });
   if (!rerun.ok)
     throw rerun.refusal.code === "not_found" ? notFound() : refusalError(rerun.refusal);
   // Decided again from the rows the plan read, which reach further back: nothing is
   // written yet.
   const planned = { entry, dir, rows: rerun.rows, whole: rerun.whole };
-  if (source === undefined && peopleWithheld(ctx, planned, from)) throw peopleRefused();
-  const marks = marksToInherit(ctx.deps, entry.id, dir, from, rerun);
-  return { input: rerun.input, attemptOf: from, ...(marks !== undefined ? { marks } : {}) };
+  if (source === undefined && peopleWithheld(ctx, planned, from, lineage)) throw peopleRefused();
+  return {
+    input: rerun.input,
+    attemptOf: from,
+    ...(rerun.marks !== undefined ? { marks: rerun.marks } : {}),
+  };
 }
 
 /** The queued row's `queuedUntil` for a queued run: `queueFor` (24h by default) from now. */
@@ -859,6 +847,22 @@ function queuedUntilOf(ctx: V1Context, admission: "reject" | "queue"): string | 
     typeof ctx.body["queueFor"] === "string" ? ctx.body["queueFor"] : QUEUE_FOR_DEFAULT;
   const ms = queueForMs(queueFor);
   return Number.isFinite(ms) ? new Date(ctx.deps.now() + ms).toISOString() : undefined;
+}
+
+/**
+ * A start its own check refused, or a repeat of one: 403, naming the permission it needed
+ * and the receipt. Any other receipt passes.
+ */
+function requireStartAllowed(receipt: CommandReceipt): void {
+  if (receipt.state !== "rejected" || receipt.outcome?.code !== "forbidden") return;
+  throw new V1Error({
+    status: 403,
+    code: "forbidden",
+    reason: "permission",
+    needs: START_PERMISSION,
+    message: API_RUN_NOT_ALLOWED_MESSAGE,
+    details: { receipt: receipt.id },
+  });
 }
 
 const create: V1Handler = async (ctx) => {
@@ -885,7 +889,10 @@ const create: V1Handler = async (ctx) => {
   const command = { target: `home/harness/${entry.id}`, ledger: { harness: dir } } as const;
   // A retry is answered with the run it started, whatever would be refused now.
   const replay = await replayedCommand(ctx, command);
-  if (replay !== undefined) return createdReplay(replay, entry, dir);
+  if (replay !== undefined) {
+    requireStartAllowed(replay.receipt);
+    return createdReplay(replay, entry, dir);
+  }
   const { input, attemptOf, marks } = createInputOf(ctx, entry, dir);
   const runId = mintRunId();
   const onInterrupt = ctx.body["onInterrupt"] === "retry-once" ? "retry-once" : undefined;
@@ -908,8 +915,9 @@ const create: V1Handler = async (ctx) => {
   if (!plan.ok) throw refusalError(plan.refusal);
   const submitted = await submitCommand(ctx, {
     ...command,
-    effect: async (receipt) => plan.effect(receipt),
+    effect: async (receipt, check) => plan.effect(receipt, check),
   });
+  requireStartAllowed(submitted.receipt);
   if (submitted.replayed) return createdReplay(submitted, entry, dir);
   const value = submitted.value;
   if (value?.run === undefined) {
@@ -924,7 +932,7 @@ const create: V1Handler = async (ctx) => {
   return {
     status: 202,
     body: {
-      run: servedFor(ctx, { row: value.run as LedgerRecord }, entry.id),
+      run: servedRun({ row: value.run as LedgerRecord }, entry.id, false),
       receipt: submitted.receipt,
       ...(value.warnings.length > 0 ? { warnings: value.warnings } : {}),
     },
@@ -1001,7 +1009,7 @@ function runCommand(kind: "runs.cancel" | "runs.resume"): V1Handler {
     if (!plan.ok) throw refusalError(plan.refusal);
     const submitted = await submitCommand(ctx, {
       ...command,
-      effect: async (receipt) => plan.effect(receipt),
+      effect: async (receipt, check) => plan.effect(receipt, check),
     });
     return acceptedAnswer(submitted, {}, dir);
   };
@@ -1030,10 +1038,14 @@ export const retryHandler: V1Handler = async (ctx) => {
     ledger: { harness: dir },
   } as const;
   const replay = await replayedCommand(ctx, command);
-  if (replay !== undefined) return createdReplay(replay, found.entry, dir);
-  // A run that read a person's records is retried only by whom it is released to.
-  if (peopleWithheld(ctx, found, found.runId)) throw peopleRefused();
-  const marks = marksToInherit(ctx.deps, found.entry.id, dir, found.runId, found);
+  if (replay !== undefined) {
+    requireStartAllowed(replay.receipt);
+    return createdReplay(replay, found.entry, dir);
+  }
+  // A run that read a person's records is retried only by whom it is released to. The plan
+  // marks the new run from the same read.
+  const runs = runsReadOf(ctx.deps, found.entry.id, dir);
+  if (peopleWithheld(ctx, found, found.runId, lineageOfRead(dir, runs))) throw peopleRefused();
   const expect = typeof ctx.body["expect"] === "string" ? ctx.body["expect"] : undefined;
   const runId = mintRunId();
   const plan = await planRetry({
@@ -1046,15 +1058,17 @@ export const retryHandler: V1Handler = async (ctx) => {
     now: ctx.deps.now(),
     home: await homeFor(ctx, found.entry),
     ...(expect !== undefined ? { expect } : {}),
-    ...(marks !== undefined ? { marks } : {}),
+    ...(runs !== undefined ? { runs } : {}),
   });
   if (!plan.ok) {
     throw plan.refusal.code === "not_found" ? notFound() : refusalError(plan.refusal);
   }
   const submitted = await submitCommand(ctx, {
     ...command,
-    effect: async (receipt) => plan.effect(receipt),
+    effect: async (receipt, check) => plan.effect(receipt, check),
   });
+  // Before the claim's own refusal below: this run was not retried by anyone.
+  requireStartAllowed(submitted.receipt);
   if (submitted.replayed) return createdReplay(submitted, found.entry, dir);
   const value = submitted.value;
   if (value?.attempt !== undefined || submitted.receipt.state === "rejected") {
@@ -1079,7 +1093,7 @@ export const retryHandler: V1Handler = async (ctx) => {
   return {
     status: 202,
     body: {
-      run: servedFor(ctx, { row: value.run as LedgerRecord }, found.entry.id),
+      run: servedRun({ row: value.run as LedgerRecord }, found.entry.id, false),
       receipt: submitted.receipt,
       ...(value.warnings.length > 0 ? { warnings: value.warnings } : {}),
     },

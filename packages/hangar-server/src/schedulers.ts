@@ -26,10 +26,11 @@
  * `.crewhaus/dream/<spec>/state.json`, which records the last consolidation
  * even when no daemon is running.
  */
-import { readFileSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { SAFE_SEGMENT_RE } from "./constants";
 import type { ControlStatusBody, ControlTimerReport } from "./control-client";
+import { readJsonCapped } from "./jsonl";
 import { maskDeep } from "./mask";
 import { resolveInside } from "./safety";
 import { keyedScalar } from "./spec-lines";
@@ -300,11 +301,9 @@ export function dreamStates(harnessDir: string): DreamLaneState[] {
     if (!SAFE_SEGMENT_RE.test(name)) continue;
     const path = resolveInside(harnessDir, [".crewhaus", "dream", name, "state.json"]);
     if (path === undefined) continue;
-    try {
-      out.push({ specName: name, state: maskDeep(JSON.parse(readFileSync(path, "utf8"))) });
-    } catch {
-      // absent/torn state — the lane still renders its cadence
-    }
+    const state = readJsonCapped(path);
+    // absent/torn state — the lane still renders its cadence
+    if (state !== undefined) out.push({ specName: name, state: maskDeep(state) });
   }
   return out;
 }

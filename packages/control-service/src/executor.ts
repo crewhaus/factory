@@ -332,6 +332,18 @@ export type AreaRuntime = {
 /** An executor stamp, with `probed: false` when the probe could not say when it started. */
 export type ExecutorStamp = ReceiptExecutor & { readonly probed?: false };
 
+/** Whether an executor stamp names the same head as `b`, field by field. */
+export function sameExecutor(a: unknown, b: ExecutorStamp): boolean {
+  if (typeof a !== "object" || a === null) return false;
+  const stamp = a as Partial<ExecutorStamp>;
+  return (
+    stamp.pid === b.pid &&
+    stamp.startedAt === b.startedAt &&
+    stamp.host === b.host &&
+    stamp.head === b.head
+  );
+}
+
 /**
  * Whether the process that owned a receipt is gone, by the mutating lease's own rule, or
  * because it started before the machine last booted, whatever its pid answers now.

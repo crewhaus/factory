@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
@@ -41,9 +42,12 @@ import { createMemoryStore } from "@crewhaus/memory-store";
 import {
   APPROVALS_DIGEST_KEY_FILE,
   createPendingApprovalStore,
+  foldReadOnly,
   hashApprovalInput,
+  supersedeErasedApprovals,
 } from "@crewhaus/session-store";
 import { isCredentialKey } from "@crewhaus/spec-patch";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { createPeopleAdmin } from "./admin";
 import { type ErasureHarnessRow, RunNotCancelledError } from "./erasure";
@@ -244,7 +248,11 @@ async function fleet(onStep?: (step: string) => void, vaultStep?: (step: string)
   const ports: {
     harnesses: () => readonly ErasureHarnessRow[];
     cancelRun: (hrn: string, id: string) => Promise<void>;
-    supersede: (hrn: string, decision: string, reason: "people-erased") => Promise<void>;
+    supersede: (
+      hrn: string,
+      decisions: readonly string[],
+      reason: "people-erased",
+    ) => Promise<void>;
     sessionRootOf?: (dir: string) => string | undefined;
     hangarRoot: string;
     mayManage: () => boolean;
@@ -255,8 +263,8 @@ async function fleet(onStep?: (step: string) => void, vaultStep?: (step: string)
       calls.cancel.push(`${hrn}/${id}`);
       append(runsLedger(dirA), { id, state: "cancelled", session: S1 });
     },
-    supersede: async (hrn: string, decision: string, reason: "people-erased") => {
-      calls.supersede.push(`${hrn}/${decision}/${reason}`);
+    supersede: async (hrn: string, decisions: readonly string[], reason: "people-erased") => {
+      calls.supersede.push(`${hrn}/${[...decisions].sort().join("+")}/${reason}`);
     },
     hangarRoot: f.hangarRoot,
     mayManage: () => true,
@@ -403,9 +411,9 @@ describe("erasing a person", () => {
     expect(done.residue).toEqual(plan.residue);
     await expectErased(s);
     expect(s.calls.cancel).toEqual([`${s.A}/${s.run}`]);
-    expect(s.calls.supersede.sort()).toEqual(
-      [`${s.A}/${s.pending.id}/people-erased`, `${s.A}/${s.granted.id}/people-erased`].sort(),
-    );
+    // One call names all that is open in a harness.
+    const both = [s.pending.id, s.granted.id].sort().join("+");
+    expect(s.calls.supersede).toEqual([`${s.A}/${both}/people-erased`]);
     // Both of A's digest keys were replaced.
     expect(
       readFileSync(join(s.dirA, ".crewhaus", "run", "control", "keys", "digest.key"), "utf8"),
@@ -423,6 +431,26 @@ describe("erasing a person", () => {
     const receipt = s.receiptsNow().find((r) => r.kind === "people.erasure.run");
     expect(receipt?.state).toBe("succeeded");
     expect(receipt?.id).toBe(row?.cmd);
+  }, 30_000);
+
+  test("a request that can't be ended keeps no other one open, and the erasure ends it when run again", async () => {
+    const s = await fleet();
+    s.ports.supersede = async (_, decisions, reason) => {
+      await supersedeErasedApprovals(s.sessions, decisions, () => new Date(), reason);
+    };
+    const plan = ok(await s.admin.planErasure(s.sam));
+    const blocked = join(s.sessions, "approvals.d", "claims", "supersede", `${s.pending.id}.json`);
+    mkdirSync(blocked, { recursive: true });
+    const run = s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" });
+    await expect(run).rejects.toThrow(s.pending.id);
+    const reasonOf = (id: string) =>
+      foldReadOnly(s.sessions).records.find((r) => r.id === id)?.supersededReason;
+    expect([reasonOf(s.pending.id), reasonOf(s.granted.id)]).toEqual([undefined, "people-erased"]);
+    rmSync(blocked, { recursive: true });
+    const again = ok(await s.admin.planErasure(s.sam));
+    expect(again.resuming).toBe(true);
+    ok(await s.admin.runErasure(s.sam, { nonce: again.nonce, confirm: "Sam" }));
+    await expectErased(s);
   }, 30_000);
 
   test("a fact captured in the conversation after the dry run refuses the run, erasing nothing", async () => {
@@ -560,6 +588,42 @@ describe("an erasure that cannot reach a harness", () => {
     );
     expect(s.vault.row(s.sam)?.state).toBe("active");
     expect(existsSync(join(s.vaultRoot, "grants", `${s.grant}.json`))).toBe(true);
+  }, 30_000);
+
+  test("records of who was where that can't be read stop the run, on the first try and on a later one", async () => {
+    let stop = false;
+    const s = await fleet((step) => {
+      if (stop && step === "grants") {
+        stop = false;
+        throw new Error("stopped after grants");
+      }
+    });
+    const touched = join(s.crewhaus, "run", "control", "people", "touched.jsonl");
+    const size = statSync(touched).size;
+    // Past the limit: a regular file that is not read, and that may name the person.
+    truncateSync(touched, LOG_MAX_BYTES + 1);
+    const plan = ok(await s.admin.planErasure(s.sam));
+    expect(plan.residue).toContainEqual({ code: "unread-harness", hrn: s.A });
+    expect(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).toEqual(
+      expect.objectContaining({ ok: false, reason: "unreadable" }),
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("active");
+    truncateSync(touched, size);
+    const readable = ok(await s.admin.planErasure(s.sam));
+    stop = true;
+    await expect(
+      s.admin.runErasure(s.sam, { nonce: readable.nonce, confirm: "Sam" }),
+    ).rejects.toThrow("stopped after grants");
+    // A later try goes by the mark, and stops where it would have to read this file.
+    truncateSync(touched, LOG_MAX_BYTES + 1);
+    expect(ok(await s.admin.planErasure(s.sam)).resuming).toBe(true);
+    await expect(s.admin.runErasure(s.sam, { nonce: "", confirm: "" })).rejects.toThrow(
+      /part of what the harness \S+ keeps could not be read, so it was not erased/,
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("erasing");
+    truncateSync(touched, size);
+    ok(await s.admin.runErasure(s.sam, { nonce: "", confirm: "" }));
+    await expectErased(s);
   }, 30_000);
 
   test("a session root linked out of the harness is never acted through", async () => {

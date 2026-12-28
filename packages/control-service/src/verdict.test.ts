@@ -121,5 +121,6 @@ describe("receiptVerdict", () => {
 
 test("the session a receipt names is never hidden by the masker: sessionRef holds no secret", () => {
   expect(isCredentialKey("sessionRef")).toBe(false);
+  expect(isCredentialKey("bySession")).toBe(false);
   expect(isCredentialKey("credentialRef")).toBe(false);
 });

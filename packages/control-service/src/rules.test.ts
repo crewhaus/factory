@@ -5,7 +5,7 @@
  * from a decision are read and ended under that same lock.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
@@ -15,9 +15,11 @@ import {
   standingRulesLedger,
   withLedgerLock,
 } from "@crewhaus/control-records";
+import { readSpecText } from "@crewhaus/harness-supervisor";
+import { specRevision } from "@crewhaus/ir/policy";
 import { appendSettingsRule } from "@crewhaus/permission-engine";
 import { generateApprovalId } from "@crewhaus/session-store";
-import { createStandingRule, endDerivedRules, endExpiredRules } from "./rules";
+import { SPEC_MAX_BYTES, createStandingRule, endDerivedRules, endExpiredRules } from "./rules";
 import { NOW, removeTempDirs, settingsOf, tempDir, treeBytes } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -46,6 +48,86 @@ function allows(harnessDir: string): readonly string[] {
     .filter((rule) => rule.type === "alwaysAllow")
     .map((rule) => rule.pattern);
 }
+
+describe("the spec revision a rule records", () => {
+  const SPEC = "name: demo\ntarget: cli\n";
+
+  test("is read up to the size every other reader of a spec stops at", () => {
+    const spec = join(tempDir(), "crewhaus.yaml");
+    writeFileSync(spec, SPEC);
+    truncateSync(spec, SPEC_MAX_BYTES);
+    expect(readSpecText(spec)?.length).toBe(SPEC_MAX_BYTES);
+    truncateSync(spec, SPEC_MAX_BYTES + 1);
+    expect(readSpecText(spec)).toBeUndefined();
+  }, 20_000); // reads a 16 MiB file
+
+  const revisionOf = (harness: string): string | undefined => {
+    const read = readStandingRules(harness);
+    if (read.state !== "present") throw new Error(read.state);
+    return read.rows.at(-1)?.policyRevision;
+  };
+
+  test("is the saved spec's, a spec that is a link included, and none past the size limit", async () => {
+    const harness = tempDir();
+    const spec = join(harness, "crewhaus.yaml");
+    writeFileSync(spec, `\uFEFF${SPEC}`);
+    await ruleEnding(harness, "Write(a.txt)", NOW + HOUR);
+    expect(revisionOf(harness)).toBe(specRevision(`\uFEFF${SPEC}`));
+
+    if (process.platform !== "win32") {
+      const elsewhere = join(tempDir(), "spec.yaml");
+      writeFileSync(elsewhere, SPEC);
+      rmSync(spec);
+      symlinkSync(elsewhere, spec);
+      await ruleEnding(harness, "Write(b.txt)", NOW + HOUR);
+      expect(revisionOf(harness)).toBe(specRevision(SPEC));
+      rmSync(spec);
+    }
+
+    writeFileSync(spec, `${SPEC}#${"x".repeat(16 * 1024 * 1024)}\n`);
+    await ruleEnding(harness, "Write(c.txt)", NOW + HOUR);
+    expect(revisionOf(harness)).toBeUndefined();
+  }, 20_000); // writes a 16 MiB file
+
+  // The write runs in a child with a deadline: one that waited is killed and fails here.
+  test.skipIf(process.platform === "win32")(
+    "is none for a spec that is a named pipe, and the rule is made",
+    () => {
+      const harness = tempDir();
+      const made = Bun.spawnSync({
+        cmd: ["mkfifo", join(harness, "crewhaus.yaml")],
+        env: { ...process.env },
+      });
+      expect(made.exitCode).toBe(0);
+      const script = join(tempDir(), "probe.ts");
+      writeFileSync(
+        script,
+        `import { createStandingRule } from ${JSON.stringify(join(import.meta.dir, "rules.ts"))};
+const made = await createStandingRule({
+  harnessDir: ${JSON.stringify(harness)},
+  tool: "Write",
+  pattern: "Write(a.txt)",
+  createdBy: ${JSON.stringify(ACTOR)},
+  reason: "approval",
+  expiresAt: ${JSON.stringify(new Date(NOW + HOUR).toISOString())},
+  now: ${NOW},
+});
+console.log(JSON.stringify(made.ok));
+process.exit(0);
+`,
+      );
+      const child = Bun.spawnSync({
+        cmd: [process.execPath, script],
+        env: { ...process.env },
+        timeout: 10_000,
+      });
+      expect(child.exitCode).toBe(0);
+      expect(child.stdout.toString().trim()).toBe("true");
+      expect(revisionOf(harness)).toBeUndefined();
+    },
+    20_000, // a child process, bounded by its own deadline
+  );
+});
 
 describe("endExpiredRules", () => {
   test("a rule past its end is ended and its settings entry removed; a live one stays", async () => {

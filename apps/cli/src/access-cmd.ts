@@ -51,10 +51,20 @@ import {
 import { type ReceiptEffect, isId } from "@crewhaus/control-contract";
 import {
   type ControlService,
+  NOT_STOPPED_FAILED,
+  NOT_STOPPED_NO_RECEIPT,
+  NOT_STOPPED_OFFLINE,
+  type NotStoppedReason,
+  type NotStoppedRun,
   type RevocationPreview,
   type RevocationSettledCounts,
   type RunHome,
+  SWEEP_NOT_MADE,
+  harnessesAway,
+  runsNotChecked,
+  runsNotStopped,
   settledCounts,
+  sweepWasMade,
 } from "@crewhaus/control-service";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
 import { systemClock } from "@crewhaus/harness-supervisor";
@@ -638,7 +648,8 @@ const plural = (n: number, one: string, many: string): string => (n === 1 ? one 
 
 /**
  * What a revocation settled, or would settle, in words: one line per kind of thing, none
- * for nothing. Pure.
+ * for nothing. With `stopRunning`, `runningRuns` are the ones a preview would ask to stop;
+ * what a revocation did not stop has lines of its own ({@link notStoppedLines}). Pure.
  *
  * First consumer: `access revoke`, after the change and with `--dry-run`.
  */
@@ -648,6 +659,7 @@ export function revocationLines(
     readonly deviceRequests?: number;
   },
   mode: "done" | "preview",
+  stopRunning = false,
 ): string[] {
   const done = mode === "done";
   const lines: string[] = [];
@@ -673,7 +685,10 @@ export function revocationLines(
     const s = counts.stoppedRuns;
     lines.push(`Asked ${s} running ${plural(s, "run", "runs")} to stop.`);
   }
-  if (counts.runningRuns > 0) {
+  if (counts.runningRuns > 0 && stopRunning) {
+    const r = counts.runningRuns;
+    lines.push(`Would ask ${r} running ${plural(r, "run", "runs")} to stop.`);
+  } else if (counts.runningRuns > 0) {
     const r = counts.runningRuns;
     lines.push(
       `Still running: ${r} ${plural(r, "run", "runs")}. Add --stop-running to stop ${plural(r, "it", "them")}.`,
@@ -694,6 +709,78 @@ export function revocationLines(
   return lines;
 }
 
+/**
+ * The harnesses whose folder is not there, so nothing in them was looked at. Pure.
+ *
+ * First consumer: `access revoke`.
+ */
+export function awayLines(harnesses: readonly string[]): string[] {
+  const n = harnesses.length;
+  if (n === 0) return [];
+  const more = n > NOT_STOPPED_SHOWN ? ` and ${n - NOT_STOPPED_SHOWN} more` : "";
+  return [
+    `Couldn't look at ${n} ${plural(n, "harness", "harnesses")}, ${plural(n, "its folder is", "their folders are")} not there: ${harnesses.slice(0, NOT_STOPPED_SHOWN).join(", ")}${more}.`,
+    `Home looks at the runs that wait there once ${plural(n, "it is", "they are")} back.`,
+  ];
+}
+
+/** Why runs that were to be stopped were not, in words. */
+const NOT_STOPPED_WORDS: Readonly<Record<NotStoppedReason, (many: boolean) => string>> = {
+  [NOT_STOPPED_NO_RECEIPT]: () =>
+    "a stop needs a record in Home's command history, and none could be written",
+  [NOT_STOPPED_OFFLINE]: (many) => `this command can't reach what runs ${many ? "them" : "it"}`,
+  [NOT_STOPPED_FAILED]: () => "the stop didn't go through",
+};
+
+/** The most runs named under one reason, and the most harnesses not looked at. */
+const NOT_STOPPED_SHOWN = 10;
+
+/**
+ * The runs `--stop-running` did not stop: one line per reason, then for each the command that
+ * asks Home to stop it. Home stops what it started or what a daemon of the harness holds; a
+ * run it cannot stop is answered so. Pure.
+ *
+ * First consumer: `access revoke --stop-running`.
+ */
+export function notStoppedLines(runs: readonly NotStoppedRun[]): string[] {
+  return (Object.keys(NOT_STOPPED_WORDS) as NotStoppedReason[]).flatMap((why) => {
+    const those = runs.filter((run) => run.why === why);
+    const n = those.length;
+    if (n === 0) return [];
+    return [
+      `Couldn't stop ${n} running ${plural(n, "run", "runs")}: ${NOT_STOPPED_WORDS[why](n > 1)}.`,
+      ...those
+        .slice(0, NOT_STOPPED_SHOWN)
+        .map(
+          ({ run, harness }) =>
+            `  crewhaus runs cancel ${run} --harness ${harness} --server <home>`,
+        ),
+      ...(n > NOT_STOPPED_SHOWN ? [`  and ${n - NOT_STOPPED_SHOWN} more`] : []),
+    ];
+  });
+}
+
+/**
+ * What `--stop-running` could not even look at: every harness whose running runs could not
+ * be told, or, with `harnesses` absent, all of them. Home stops no running run when it
+ * settles the rest later, so the command that asks it to stop one is given. Pure.
+ *
+ * First consumer: `access revoke --stop-running`.
+ */
+export function notCheckedLines(harnesses: readonly string[] | undefined): string[] {
+  const n = harnesses?.length ?? 0;
+  if (harnesses !== undefined && n === 0) return [];
+  const where = harnesses === undefined ? "" : ` on ${n} ${plural(n, "harness", "harnesses")}`;
+  return [
+    `Couldn't check which runs are still running${where}. Ask Home to stop each that shouldn't be:`,
+    ...(harnesses ?? ["<harness>"])
+      .slice(0, NOT_STOPPED_SHOWN)
+      .map((harness) => `  crewhaus runs cancel <run> --harness ${harness} --server <home>`),
+    ...(n > NOT_STOPPED_SHOWN ? [`  and ${n - NOT_STOPPED_SHOWN} more`] : []),
+    ...(n > 0 ? ["Home settles what waits there when it next runs."] : []),
+  ];
+}
+
 /** `prn_…` or a member's display name, as a principal id; `undefined` when none matches one. */
 function principalNamed(session: Session, ref: string): string | undefined {
   if (isId("prn", ref)) return ref;
@@ -706,7 +793,7 @@ function principalNamed(session: Session, ref: string): string | undefined {
   return matches.length === 1 ? matches[0]?.id : undefined;
 }
 
-function previewLines(preview: RevocationPreview): string[] {
+function previewLines(preview: RevocationPreview, stopRunning: boolean): string[] {
   const lines = revocationLines(
     {
       queuedRuns: preview.queuedRuns,
@@ -719,6 +806,7 @@ function previewLines(preview: RevocationPreview): string[] {
       unknown: preview.unknown.length,
     },
     "preview",
+    stopRunning,
   );
   return [
     "Nothing was changed. Revoking this would:",
@@ -780,7 +868,7 @@ async function revokeVerb(
     }
     const preview = await control().revocations.preview(target, acting.principal);
     if ("refused" in preview) return { lines: [...acting.lines, preview.refused], exitCode: 1 };
-    return { lines: [...acting.lines, ...previewLines(preview)], exitCode: 0 };
+    return { lines: [...acting.lines, ...previewLines(preview, stopRunning)], exitCode: 0 };
   }
   const target: RevocationTarget =
     member !== undefined
@@ -818,20 +906,22 @@ async function revokeVerb(
         ...(stopRunning ? { body: { stopRunning: true } } : {}),
       },
       async (receipt) => {
-        const swept = await svc.revocations.sweep(
-          { changes: done.changes },
-          { ...sweepOptions, receipt },
-        );
-        return {
-          settle: { state: "succeeded" as const, effects: [...swept.effects] },
-          value: swept.effects,
-        };
+        let left: readonly ReceiptEffect[];
+        try {
+          left = (
+            await svc.revocations.sweep({ changes: done.changes }, { ...sweepOptions, receipt })
+          ).effects;
+        } catch {
+          // The access is gone all the same; the record says that what it left was not looked at.
+          left = SWEEP_NOT_MADE;
+        }
+        return { settle: { state: "succeeded" as const, effects: [...left] }, value: left };
       },
     );
     if (submitted.ok) {
       recorded = true;
-      settledHere = true;
       effects = (!submitted.replayed ? submitted.value : undefined) ?? submitted.receipt.effects;
+      settledHere = sweepWasMade(effects);
     }
   } catch {
     // Settled below without a receipt, or by Home.
@@ -844,14 +934,44 @@ async function revokeVerb(
       // Home settles it: its catch-up sweeps whenever the access records move.
     }
   }
+  const later = stopRunning
+    ? "what it left waiting is settled when Home next runs."
+    : "what it left is settled when Home next runs.";
   const unrecorded = recorded
-    ? []
+    ? settledHere
+      ? []
+      : [`Couldn't look at the harnesses; ${later}`]
     : [
         settledHere
           ? "Couldn't write the record of this revocation in Home's command history."
-          : "Couldn't write the record of this revocation; what it left is settled when Home next runs.",
+          : `Couldn't write the record of this revocation; ${later}`,
       ];
-  const settled = [...revocationLines(settledCounts(effects), "done"), ...unrecorded];
+  // What `--stop-running` did not stop has lines of its own, and is no plain success.
+  const notStopped = runsNotStopped(effects);
+  // Neither is a harness whose running runs it could not tell, nor a sweep that never ran.
+  const notChecked = !stopRunning ? [] : settledHere ? runsNotChecked(effects) : undefined;
+  const left = notStopped.length > 0 || notChecked === undefined || notChecked.length > 0;
+  // One whose folder is not there may be gone for good: it is named, and the exit stays.
+  const away = harnessesAway(effects);
+  const counts = settledCounts(settledHere ? effects : []);
+  const settled = [
+    ...revocationLines(
+      {
+        ...counts,
+        runningRuns: counts.runningRuns - notStopped.length,
+        unknown: counts.unknown - away.length - (notChecked?.length ?? 0),
+      },
+      "done",
+    ),
+    ...notStoppedLines(notStopped),
+    ...notCheckedLines(notChecked),
+    ...awayLines(away),
+    ...unrecorded,
+  ];
+  const ended = (lines: readonly string[]): AccessCommandResult => {
+    const result = finish(session, done, lines);
+    return left ? { ...result, exitCode: 1 } : result;
+  };
   if (done.result.kind === "remove") {
     const removed = done.result.removed;
     const { grants, tokens, links, invites, devices, sessions } = removed.revoked;
@@ -867,7 +987,7 @@ async function revokeVerb(
         : devices + sessions > 0
           ? ["They're signed out everywhere."]
           : [];
-    return finish(session, done, [
+    return ended([
       ...acting.lines,
       `Removed ${member}: ${parts.join(", ")} revoked, and their name and linked accounts erased.`,
       ...signedOut,
@@ -881,7 +1001,7 @@ async function revokeVerb(
       : result.kind === "invite"
         ? "Withdrew the invite. Its link no longer works."
         : `Revoked the token ${result.token.prefixHint ?? "chs_"}….`;
-  return finish(session, done, [...acting.lines, line, ...settled]);
+  return ended([...acting.lines, line, ...settled]);
 }
 
 async function linkVerb(session: Session, argv: readonly string[]): Promise<AccessCommandResult> {

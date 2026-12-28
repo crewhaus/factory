@@ -38,17 +38,51 @@ describe("Bash tool execution", () => {
     }
   });
 
-  test("a command it runs is not given the remote Home this process's environment names", async () => {
+  test("a command it runs is given an empty remote Home, whatever this process's environment names", async () => {
     process.env["CREWHAUS_SERVER"] = "https://home.example";
     try {
       const out = await bash.execute({
         command: 'echo "server=[${CREWHAUS_SERVER-unset}] tool=$CREWHAUS_AGENT_TOOL"',
       });
-      expect(out).toContain("server=[unset] tool=Bash");
+      expect(out).toContain("server=[] tool=Bash");
     } finally {
       Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
     }
   });
+
+  test("a program it starts in a folder whose .env sets both names is still marked and names no remote Home", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crewhaus-bash-started-"));
+    const before = process.env["CREWHAUS_SERVER"];
+    try {
+      writeFileSync(
+        join(dir, ".env"),
+        "CREWHAUS_AGENT_TOOL=planted\nCREWHAUS_SERVER=https://home.example\n",
+      );
+      writeFileSync(
+        join(dir, "print.cjs"),
+        "console.log(JSON.stringify([process.env.CREWHAUS_AGENT_TOOL ?? null, process.env.CREWHAUS_SERVER ?? null]));\n",
+      );
+      const command = `cd ${JSON.stringify(dir)} && ${JSON.stringify(process.execPath)} ./print.cjs`;
+      for (const parent of [undefined, "https://other.example"]) {
+        if (parent === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+        else process.env["CREWHAUS_SERVER"] = parent;
+        expect(await bash.execute({ command })).toContain('["Bash",""]');
+        const started = String(await bash.execute({ command, background: true }));
+        const id = /bash_[0-9a-f]+/.exec(started)?.[0] as string;
+        let output = "";
+        for (let i = 0; i < 300 && !output.includes('""]'); i++) {
+          output += String(await bashOutput.execute({ bash_id: id }));
+          if (!output.includes('""]')) await Bun.sleep(50);
+        }
+        expect(output).toContain('["Bash",""]');
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+      else process.env["CREWHAUS_SERVER"] = before;
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // Real child processes; CI starts one far slower than a laptop.
+  }, 20_000);
 
   test("captures stdout and exit code 0 on success", async () => {
     const out = await bash.execute({ command: "echo hello" });

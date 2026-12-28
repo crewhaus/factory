@@ -29,6 +29,7 @@ import {
   type ApprovalActionAdapter,
   type ApprovalInteraction,
   type DecisionWatch,
+  NOT_DECIDED_HERE,
   createApprovalActions,
   linkAnswer,
 } from "./approval-actions";
@@ -257,6 +258,44 @@ describe("who clicked", () => {
     await drain();
     expect(r.answers).toEqual([linkAnswer(undefined)]);
     expect(decisionFiles(r.root)).toEqual([]);
+  });
+
+  test.each([
+    ["at the click", false],
+    ["after the card was looked at", true],
+  ])("a file that can't be read %s: answered, and nothing is decided", async (_when, later) => {
+    const r = rig();
+    plantProjection(r.dir, r.owner, [], [{ external: SUBJECT, principal: r.owner }]);
+    const p = await park(r.runtime, "Write", { path: "a.md" });
+    const log = join(r.root, "approvals.jsonl");
+    const spoil = () => {
+      rmSync(log);
+      mkdirSync(log);
+    };
+    if (later) {
+      const { get } = r.bridge;
+      r.bridge.get = async (id) => {
+        const record = await get(id);
+        spoil();
+        return record;
+      };
+    } else spoil();
+    const said: string[] = [];
+    const write = spyOn(process.stderr, "write").mockImplementation((text) => {
+      said.push(String(text));
+      return true;
+    });
+    try {
+      expect((await r.actions.handle(click(p.id, "deny"), r.adapter)).status).toBe(200);
+      await drain();
+    } finally {
+      write.mockRestore();
+    }
+    expect(r.answers).toEqual([NOT_DECIDED_HERE]);
+    expect(said.join("")).toContain("approval decision error: ");
+    expect(decisionFiles(r.root)).toEqual([]);
+    expect(r.acks).toEqual([]);
+    expect(r.resumed).toEqual([]);
   });
 
   test("a linked operator decides an operator request, recorded as the member", async () => {

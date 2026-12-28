@@ -1,11 +1,18 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, readFileSync, readdirSync, statSync, truncateSync } from "node:fs";
 import { join } from "node:path";
 import { appendContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { resume, snapshotAt } from "./cursor";
-import { append } from "./ledger";
+import { append, appendClaim, casAppend, foldStates } from "./ledger";
 import { _setRetentionSeamsForTest, dropSegmentsBefore } from "./retention";
-import { _setRollBytesForTest, appendTarget, segmentRel, watermarkRel } from "./segments";
+import {
+  _setRollBytesForTest,
+  appendTarget,
+  openSegment,
+  segmentRel,
+  watermarkRel,
+} from "./segments";
 import { readPage } from "./tail";
 import {
   deploymentsLedger,
@@ -28,6 +35,60 @@ afterAll(removeTempDirs);
 function lineNumbers(answer: ReturnType<typeof resume>): unknown[] {
   return answer.items.flatMap((i) => (i.kind === "line" ? [i.record["n"]] : []));
 }
+
+describe("a segment past the size that is read of one", () => {
+  /** A ledger of one segment: a record, then nothing more up to `size` bytes. */
+  function grownTo(size: number): ReturnType<typeof runsLedger> {
+    const ledger = runsLedger(tempDir());
+    expect(append(ledger, { id: "run_a", state: "queued", n: 1 }).ok).toBe(true);
+    truncateSync(segmentPath(ledger, 1), size);
+    return ledger;
+  }
+
+  test("a segment at the limit is opened, and one byte more is refused by name", () => {
+    const at = openSegment(grownTo(LOG_MAX_BYTES), 1);
+    if (!at.ok) throw new Error(at.reason);
+    closeSync(at.fd);
+    const past = grownTo(LOG_MAX_BYTES + 1);
+    const rel = segmentRel(past.records, 1);
+    expect(openSegment(past, 1)).toEqual({
+      ok: false,
+      code: "too-large",
+      path: rel,
+      reason: `${JSON.stringify(rel)} is larger than the 256 MiB that are read of it`,
+    });
+  });
+
+  test("no reader goes through it: each says that it was not read", async () => {
+    const runs = grownTo(LOG_MAX_BYTES + 1);
+    const told = expect.stringContaining("is larger than the 256 MiB that are read of it");
+    expect(foldStates(runs)).toMatchObject({ ok: false, code: "too-large", reason: told });
+    expect(readPage(runs, { limit: 5 })).toMatchObject({
+      items: [],
+      gaps: [{ seg: 1, off: 0, reason: "unreadable", bytes: 0, detail: told }],
+    });
+    expect(resume({ runs }, undefined, CAPS).items).toEqual([
+      expect.objectContaining({ kind: "gap", reason: "unreadable", detail: told }),
+    ]);
+    expect(snapshotAt({ runs })).toEqual({ runs: [{ seg: 1, off: 0, tail: "" }] });
+  });
+
+  test("a change that would be decided from it is not made", async () => {
+    const runs = grownTo(LOG_MAX_BYTES + 1);
+    const moved = await casAppend(runs, "run_a", "queued", { state: "running" });
+    expect(moved).toMatchObject({ ok: false, code: "too-large" });
+    expect(existsSync(segmentPath(runs, 2))).toBe(false);
+  });
+
+  test("a claim whose line can't be looked for in it is not repaired", async () => {
+    const runs = runsLedger(tempDir());
+    const once = { claim: "idem/one", record: { id: "x", n: 1 } };
+    expect(await appendClaim(runs, once)).toMatchObject({ ok: true, won: true });
+    truncateSync(segmentPath(runs, 1), LOG_MAX_BYTES + 1);
+    expect(await appendClaim(runs, once)).toMatchObject({ ok: false, code: "too-large" });
+    expect(existsSync(segmentPath(runs, 2))).toBe(false);
+  });
+});
 
 describe("rolling", () => {
   test("the first segment is 000001.jsonl", () => {

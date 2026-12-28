@@ -49,17 +49,34 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { CANONICAL_RUN_ID_RE, type Trigger } from "@crewhaus/control-contract";
-import { type LocalityFence, intersectFences } from "./hosts";
+import {
+  type FenceEndpoint,
+  type LocalityFence,
+  PROXY_VARIABLES,
+  type ProxyEnvironment,
+  fenceRefusal,
+  intersectFences,
+  withProxies,
+} from "./hosts";
 import type { TrustOrigin } from "./index";
 
 export {
   type FenceEndpoint,
+  type GoogleEndpoint,
+  type GoogleFamily,
   type LocalityFence,
+  type ProxyEnvironment,
+  type ProxyHop,
+  endpointLocality,
+  endpointOfUrl,
   fenceCovers,
   fenceRefusal,
+  googleEndpointOf,
   hostOfUrl,
   intersectFences,
   isLoopbackHost,
+  proxiesOf,
+  withProxies,
 } from "./hosts";
 
 /** Run input a library classified and kept, waiting for the run's first context. */
@@ -115,11 +132,111 @@ export type RunScope = {
    * that names its own gets what both allow ({@link intersectFences}).
    */
   readonly locality?: LocalityFence;
+  /**
+   * What a conversation that may use a person's profile notes holds its tools and
+   * sub-agents to. Read with {@link currentPeopleRule}, by the loop that armed it and by
+   * every loop it starts. A nested scope that names none keeps it; one that names its own
+   * is held to both.
+   */
+  readonly peopleRule?: PeopleRule;
 };
+
+/**
+ * The rule of a conversation that may use a person's profile notes. It holds functions and
+ * the ids they are asked about: never a note, a person or a heading.
+ */
+export type PeopleRule = {
+  /** Whether this conversation, or one it descends from, has used a profile. */
+  readonly touched: () => boolean;
+  /**
+   * What a call to an external tool is held to, asked at each call. `refuse`: it never
+   * runs, since the notes stay on this computer, or the resumed conversation was sent notes
+   * the run has not been sent again. `block`: the words of a note the run was sent block it
+   * (a note corrected since is recognized by its new words only). `warn`: they warn, since
+   * every grant the conversation used names the tool. `undefined`: no rule.
+   */
+  readonly externalTool: (toolName: string) => "refuse" | "block" | "warn" | undefined;
+  /**
+   * Record a sub-agent as part of the conversation, before anything of it is written.
+   * Answers false when it could not be recorded: the sub-agent is then not started.
+   */
+  readonly childStarts: (child: {
+    readonly session: string;
+    readonly run: string;
+  }) => Promise<boolean>;
+};
+
+/** The people rule the current scope arms, or `undefined` with none. */
+export function currentPeopleRule(): PeopleRule | undefined {
+  return ambient().getStore()?.run?.peopleRule;
+}
+
+/** How strict an answer of {@link PeopleRule.externalTool} is. */
+const STRICTNESS = { refuse: 3, block: 2, warn: 1 } as const;
+
+/**
+ * The rule that holds to both `outer` and `inner`: touched when either is, the stricter
+ * answer for a tool, and a sub-agent recorded by both.
+ */
+function bothRules(outer: PeopleRule | undefined, inner: PeopleRule): PeopleRule {
+  if (outer === undefined) return inner;
+  return {
+    touched: () => outer.touched() || inner.touched(),
+    externalTool: (toolName) => {
+      const answers = [outer.externalTool(toolName), inner.externalTool(toolName)] as const;
+      const [a, b] = answers.map((answer) => (answer === undefined ? 0 : STRICTNESS[answer]));
+      return (a ?? 0) >= (b ?? 0) ? answers[0] : answers[1];
+    },
+    childStarts: async (child) => {
+      const recorded = await outer.childStarts(child);
+      return (await inner.childStarts(child)) && recorded;
+    },
+  };
+}
 
 /** The locality fence the current scope arms, or `undefined` with none. */
 export function currentLocality(): LocalityFence | undefined {
   return ambient().getStore()?.run?.locality;
+}
+
+/** Where the values seen are kept, on `globalThis`. */
+export const PROXY_VALUES_KEY = Symbol.for("@crewhaus/run-context/proxy-values");
+
+/**
+ * What the proxy variables (`PROXY_VARIABLES`) may hold for this process's next request, for
+ * `withProxies` and `proxiesOf`: every value seen here since this module loaded, with one
+ * that is not set seen as empty. A runtime may keep a value that was replaced, emptied or
+ * removed from `process.env`, or not take up a new one, so a change made while the process
+ * runs only adds: a proxy that was set stays one a request may go through, and a bypass
+ * list counts only when it named the host from the start. Two copies of this package in one
+ * process share the values.
+ *
+ * They are read as this module loads and at each call, with the options the process was
+ * started with counted as `BUN_OPTIONS`. A value set and taken away again between two reads
+ * is not seen.
+ */
+export function proxyVariablesInEffect(): ProxyEnvironment {
+  const holder = globalThis as unknown as Record<symbol, Map<string, Set<string>> | undefined>;
+  const seen = holder[PROXY_VALUES_KEY] ?? new Map<string, Set<string>>();
+  holder[PROXY_VALUES_KEY] = seen;
+  for (const name of PROXY_VARIABLES) {
+    const values = seen.get(name) ?? new Set<string>();
+    seen.set(name, values.add(process.env[name] ?? ""));
+  }
+  seen.get("BUN_OPTIONS")?.add(process.execArgv.join(" "));
+  return Object.fromEntries([...seen].map(([name, values]) => [name, [...values]]));
+}
+proxyVariablesInEffect();
+
+/**
+ * Why the current scope's fence refuses a request to `endpoint` made now, or `undefined` when
+ * it allows it or there is none. The proxies are worked out here, on every call, from the
+ * variables in effect. The one check before a request is sent.
+ */
+export function requestRefusal(endpoint: FenceEndpoint): string | undefined {
+  const fence = currentLocality();
+  if (fence === undefined) return undefined;
+  return fenceRefusal(fence, withProxies(endpoint, proxyVariablesInEffect()));
 }
 
 /** Shared and mutable, like {@link InboundSlot}: the first context takes it. */
@@ -147,6 +264,7 @@ type RunFields = {
   readonly runId?: RunIdSlot;
   readonly redrives?: string;
   readonly locality?: LocalityFence;
+  readonly peopleRule?: PeopleRule;
 };
 
 type AmbientStore = { readonly inbound?: InboundSlot; readonly run?: RunFields };
@@ -207,6 +325,10 @@ export function runWithScope<T>(scope: RunScope, fn: () => T): T {
     // A nested fence only ever narrows the one around it.
     ...(scope.locality !== undefined
       ? { locality: intersectFences(outer?.locality, scope.locality) }
+      : {}),
+    // As does a nested rule: the one around it still holds.
+    ...(scope.peopleRule !== undefined
+      ? { peopleRule: bothRules(outer?.peopleRule, scope.peopleRule) }
       : {}),
     ...(scope.runId !== undefined
       ? {

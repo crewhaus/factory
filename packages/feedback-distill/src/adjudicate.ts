@@ -11,7 +11,8 @@
  * `pass`/`fail` on the entry itself.
  *
  * The entry's claim is taken first, before a rating or a line is written: of two verdicts on
- * one entry one is recorded, whichever surface each came from, and it says who and where.
+ * one entry one is recorded, whichever surface each came from, and it says who and where. A
+ * verdict that can't be recorded claims nothing.
  *
  * A subpath of its own, so the package's main entry (which a compiled daemon carries) stays
  * as it was. The caller says where the harness's sessions folder is, as it reads one.
@@ -19,6 +20,7 @@
 import { randomBytes } from "node:crypto";
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import { openEventLog } from "@crewhaus/event-log";
+import { appendRefusal } from "@crewhaus/tool-safety/fs";
 import { FEEDBACK_EVENT_KIND, buildFeedbackRecord } from "./feedback";
 import {
   type ReviewActor,
@@ -74,13 +76,31 @@ export type AdjudicateRequest = {
 };
 
 /**
+ * Why a session's log can take no rating, or `undefined` when it can. Asked before an entry is
+ * claimed, since a claim that nothing follows holds the entry for a while. Nothing is written, and
+ * a log that is not there yet is not made: its folder is asked whether it takes one.
+ *
+ * First consumers: {@link adjudicateReviewEntry} and `crewhaus review next`.
+ */
+export function ratingRefusal(sessionRoot: string, sessionId: string): string | undefined {
+  const refused = appendRefusal(sessionRoot, `${sessionId}.jsonl`);
+  return refused && `the session's log can't take a rating: ${refused.reason}`;
+}
+
+/**
  * Close one review entry with a verdict. Of two callers on one entry, one resolves it and
  * the other answers `already-resolved`, having written nothing.
  *
  * First consumers: Home's review route and its inbox, and `crewhaus inbox decide`.
  */
 export async function adjudicateReviewEntry(args: AdjudicateRequest): Promise<AdjudicateResult> {
-  const entry = readReviewQueue(args.harnessDir).find((e) => e.id === args.itemId);
+  let entry: ReviewQueueEntry | undefined;
+  try {
+    entry = readReviewQueue(args.harnessDir).find((e) => e.id === args.itemId);
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    return { outcome: "rejected", reason: `the review queue could not be read: ${why}` };
+  }
   if (entry === undefined) return { outcome: "not-found" };
   if (entry.status === "resolved") return { outcome: "already-resolved", entry };
 
@@ -102,6 +122,8 @@ export async function adjudicateReviewEntry(args: AdjudicateRequest): Promise<Ad
     }
     const reach = args.sessionRoot(args.harnessDir);
     if (!("root" in reach)) return { outcome: "rejected", reason: reach.note };
+    const refusal = ratingRefusal(reach.root, sessionId);
+    if (refusal !== undefined) return { outcome: "rejected", reason: refusal };
     let record: ReturnType<typeof buildFeedbackRecord>;
     try {
       record = buildFeedbackRecord({
