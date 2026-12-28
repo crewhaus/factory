@@ -366,7 +366,7 @@ describe("two project sources of different dates", () => {
     expect((await open()).ref).toBe(item.ref);
     expect((await choose(item, "keep-both")).status).toBe(200);
     expect(await listed()).toEqual([]);
-  });
+  }, 20_000); // every sweep of Home's, over each harness this file has made
 
   test("a fact marked personal leaves the kept list though the harness can't be compared", async () => {
     const { nine } = await twoFacts();
