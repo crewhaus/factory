@@ -1487,4 +1487,7 @@ export const ATTENTION_MODULE = {
     },
   ],
   permissions: [],
+  // The review queue quotes conversations, each entry one of its own: who may read a quote is
+  // decided per entry by the screens that serve it.
+  rawExclusions: [".crewhaus/review/"],
 } as const satisfies AreaModule;

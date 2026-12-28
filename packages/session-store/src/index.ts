@@ -1321,6 +1321,8 @@ export {
   type HarnessSessionRoot,
   SESSION_DIR_ENV,
   containedSessionRoot,
+  harnessSessionPlaces,
+  harnessSessionRoots,
   resolveHarnessSessionRoot,
 } from "./approvals/root";
 export {

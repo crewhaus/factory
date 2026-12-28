@@ -50,6 +50,7 @@ import { ensureDigestKey } from "@crewhaus/control-records";
 import { type LedgerChoice, outcomeOf } from "@crewhaus/control-service";
 import {
   type FactPlace,
+  HarnessRead,
   type ReadItem,
   type StoreAddress,
   articlePlace,
@@ -59,6 +60,7 @@ import {
   recordedFactId,
   retireLesson,
   workingPlaces,
+  writtenWithProfile,
 } from "@crewhaus/knowledge-index";
 import {
   type ErasurePlan,
@@ -78,6 +80,7 @@ import { pinSession } from "../actions";
 import { THREDZ_WIKI_NOTE, UNKNOWN_WIKI_NOTE } from "../knowledge-backends";
 import { countMaskMarks } from "../mask";
 import { resolveInside } from "../safety";
+import { mayPutBack } from "../search-gate";
 import { liveSpecName, wikiAuthorityOf } from "../store-layout";
 import { wikiSourcesRequired } from "../wiki-ops";
 import type { V1BodyAnswer, V1Context, V1Handler } from "./context";
@@ -539,12 +542,20 @@ const rollback: V1Handler = async (ctx) => {
         throw invalid("same_version", `This article is at version ${to} already.`);
       }
       const older = await store.getVersion(slug, to);
-      if (older === null) {
-        throw conflict("version_unknown", `There is no version ${to} of this article here.`);
-      }
+      const unknown = () =>
+        conflict("version_unknown", `There is no version ${to} of this article here.`);
+      if (older === null) throw unknown();
+      // One written in a conversation that used a person's profile is personal: it is in no
+      // history, and it is not taken back as a person's own text. Asked once more right before
+      // the write, from the records as they are then.
+      const mayTakeBack = (): void => {
+        if (writtenWithProfile(new HarnessRead(readOptions(ctx, at)), older)) throw unknown();
+      };
+      mayTakeBack();
       requireSources(at, older.body);
       return (receipt) =>
         atVersion(async () => {
+          mayTakeBack();
           const { version } = await store.write({
             slug,
             title: older.title,
@@ -795,9 +806,18 @@ const workingRestore: V1Handler = async (ctx) => {
     plan: async () => {
       const root = resolveInside(at.dir, [".crewhaus"]);
       if (root === undefined) throw notRestored(new TrashError("no trash here", "unknown"));
+      // A conversation this caller may not read has no working memory here, so a snapshot that
+      // holds some is not there for them, whatever else would refuse it. Asked once more right
+      // before anything moves, from the records as they are then.
+      const mayRestore = async (): Promise<void> => {
+        if (await mayPutBack(shownTo(ctx, at), root, stamp)) return;
+        throw notRestored(new TrashError("kept from this caller", "unknown"));
+      };
+      await mayRestore();
       await fromTrash(() => planRestore(stamp, root));
       return (receipt) =>
         fromTrash(async () => {
+          await mayRestore();
           const { restored } = await restoreFromTrash(stamp, root, {
             cmd: receipt.id,
             now: clock(ctx),

@@ -142,7 +142,7 @@ export function harnessAttention(
   decisions.push(...dec.decisions);
 
   const hasOpenReview = model.review.facts.some((fact) => fact.status === "open");
-  const reviews = ctx.content && hasOpenReview ? reviewBodies(ctx.dir, reader) : undefined;
+  const reviews = ctx.content && hasOpenReview ? reviewBodies(ctx, reader) : undefined;
   items.push(...reviewItems(model.review, ctx, reviews));
 
   const prompts = ctx.content ? checkpointBodies(ctx.dir, reader, model.checkpoints) : undefined;

@@ -16,8 +16,14 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
-import { acquireMutatingLease, controlPaths } from "@crewhaus/control-records";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
+import {
+  acquireMutatingLease,
+  append,
+  appendTouchedRow,
+  controlPaths,
+  runsLedger,
+} from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
 import {
   type JobRecord,
@@ -243,6 +249,104 @@ describe("process control", () => {
         readFileSync(join(dir, ".crewhaus", "run", "daemon.json"), "utf8"),
       );
       expect(runfile.controlPort).toBe(41234);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("a failure that names a touched run is left out, also where what was printed may be read", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    const CANARY = ["CANARY", "NOTE", "7731"].join("-");
+    try {
+      const dir = daemonHarness(t, "proc-failure-elsewhere");
+      const id = await register(t, dir);
+      const started = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+      const execution = started.body["runId"] as string;
+      const at = new Date(NOW).toISOString();
+      const trigger = { kind: "api" };
+      const ledger = runsLedger(dir);
+      const [plain, touched] = [mintRunId(), mintRunId()];
+      const session = "sess_00000000000009a1";
+      const rows = [
+        { id: plain, state: "running", at, trigger, session: "sess_00000000000009b2", execution },
+        { id: touched, state: "running", at, trigger, session, execution: mintRunId() },
+      ];
+      for (const row of rows) expect(append(ledger, row).ok).toBe(true);
+      const use = { at, session, run: touched, grant: mintId("pgr"), rev: 1, slot: "asker" };
+      const written = { ...use, purpose: "work", domains: [], claims: 0 };
+      expect(await appendTouchedRow(dir, written)).toBe(true);
+      const failed = { kind: "run_failed", runId: touched, detail: CANARY };
+      t.ops?.last()?.writeLog(`it stopped\n${JSON.stringify(failed)}\n`);
+      t.ops?.last()?.exit(1, null);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0)); // the exit handler
+      const { forensics } = (await t.api(`/api/h/${id}/proc`)).body as {
+        forensics: Record<string, unknown>;
+      };
+      expect(JSON.stringify(forensics)).toContain("it stopped");
+      expect(forensics["lastRunFailed"]).toBeUndefined();
+      expect(forensics["hidden"]).toEqual(["people"]);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("what a failed run printed goes with its conversation, in the process view and its feed", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    const CANARY = ["CANARY", "NOTE", "9918"].join("-");
+    const TOKEN = ["ghp", "Ab1".repeat(12)].join("_");
+    try {
+      const seen: unknown[] = [];
+      for (const touched of ["no", "yes", "late"] as const) {
+        const dir = daemonHarness(t, `proc-forensics-${touched}`);
+        const id = await register(t, dir);
+        const started = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+        const execution = started.body["runId"] as string;
+        const run = mintRunId();
+        const at = new Date(NOW).toISOString();
+        const session = "sess_00000000000009a1";
+        const trigger = { kind: "api" };
+        const row = { id: run, state: "running", at, trigger, session, execution };
+        expect(append(runsLedger(dir), row).ok).toBe(true);
+        const use = async (): Promise<void> => {
+          const used = { at, session, run, grant: mintId("pgr"), rev: 1, slot: "asker" };
+          const written = { ...used, purpose: "work", domains: [], claims: 0 };
+          expect(await appendTouchedRow(dir, written)).toBe(true);
+        };
+        if (touched === "yes") await use();
+        const failed = { kind: "run_failed", runId: run, detail: `${CANARY} ${TOKEN}` };
+        t.ops?.last()?.writeLog(`${CANARY} in the prose, ${TOKEN}\n${JSON.stringify(failed)}\n`);
+        t.ops?.last()?.exit(1, null);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0)); // the exit handler
+        const { forensics } = (await t.api(`/api/h/${id}/proc`)).body as {
+          forensics: Record<string, unknown>;
+        };
+        expect([forensics["runId"], forensics["exitCode"]]).toEqual([execution, 1]);
+        // The run that follows it: its feed's state frames carry what was kept of the one before.
+        const next = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+        const feed = await openRunFeed(t, id, next.body["runId"] as string);
+        await feed.until((text) => text.includes("event: replay"));
+        const before = feed.text().length;
+        // A feed that is open goes by the records as they are when it sends.
+        if (touched === "late") await use();
+        await t.api(`/api/h/${id}/proc/drain`, { method: "POST", body: "{}" });
+        await feed.until((text) => text.includes("event: done"));
+        const sent = feed.text().slice(before);
+        expect(sent).toContain('"forensics":{');
+        // Nobody is shown a credential's text, in the view or in the feed.
+        expect([JSON.stringify(forensics), feed.text()].filter((t) => t.includes(TOKEN))).toEqual(
+          [],
+        );
+        seen.push([
+          JSON.stringify(forensics).includes(CANARY),
+          sent.includes(CANARY),
+          forensics["hidden"],
+        ]);
+      }
+      expect(seen).toEqual([
+        [true, true, undefined],
+        [false, false, ["people"]],
+        [true, false, undefined],
+      ]);
     } finally {
       await t.stop();
     }

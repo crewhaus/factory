@@ -305,6 +305,12 @@ export type ItemContext = {
   readonly now: number;
   /** Bodies (tool input, review excerpts) only for a caller who may read the content. */
   readonly content: boolean;
+  /**
+   * Whether this caller may read what a conversation says, asked before one is quoted to a
+   * content reader; `undefined` is one whose id is not known, which could be any. Absent
+   * means shown.
+   */
+  readonly sessionShown?: (session: string | undefined) => boolean;
   readonly freshness: AttentionFreshness;
   /** The member reading, as a stored actor: their own snoozes hide an item from them. */
   readonly viewer?: string;

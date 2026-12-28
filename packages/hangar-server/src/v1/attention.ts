@@ -55,6 +55,7 @@ import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
 import { conflictTextOf } from "../knowledge-conflicts";
+import { sessionsShownOf } from "../people-marks";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
@@ -105,6 +106,7 @@ export function harnessAttentionOf(
   now: number,
   content: boolean,
   viewer?: string,
+  sessionShown?: (session: string | undefined) => boolean,
 ): HarnessAttention {
   const read = readModel(hangarRoot, entry.id, dir, ATTENTION_PROJECTION, now);
   const advisor = readAdvisorSnapshot(hangarRoot, entry.id);
@@ -117,6 +119,7 @@ export function harnessAttentionOf(
       content,
       freshness: { asOf: iso(now), mode: read.freshness, ...(read.stale ? { stale: true } : {}) },
       ...(viewer !== undefined ? { viewer } : {}),
+      ...(sessionShown !== undefined ? { sessionShown } : {}),
     },
     { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },
   );
@@ -189,6 +192,8 @@ async function perHarnessOf(
   now: number,
 ): Promise<HarnessAttention[]> {
   const actor = actorOf(ctx);
+  // What a review entry quotes goes with the conversation it is from.
+  const shown = sessionsShownOf(ctx.deps, ctx.access);
   return Promise.all(
     scope.harnesses.map(async ({ entry, dir }) => {
       // What a person hid from their own list is hidden from theirs alone: the harness's
@@ -203,6 +208,7 @@ async function perHarnessOf(
         now,
         ctx.access.canReadContent(entry.id),
         viewer,
+        (session) => shown({ id: entry.id, dir }, session),
       );
     }),
   );

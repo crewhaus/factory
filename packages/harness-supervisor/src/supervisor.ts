@@ -148,6 +148,8 @@ import {
 // ---------------------------------------------------------------------------
 
 export type RunForensics = {
+  /** The run these are of: a later one may be the supervisor's current run already. */
+  readonly runId: string;
   /** The run's last `run_failed` trace event, when one was seen — always
    *  better than a raw tail. */
   readonly lastRunFailed?: Record<string, unknown>;
@@ -787,6 +789,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     lastExit = classification;
     if (endedRunId !== undefined) {
       forensics = {
+        runId: endedRunId,
         ...(lastRunFailed !== undefined ? { lastRunFailed } : {}),
         tail: readLogTail(runLogPath(options.harnessDir, endedRunId), scrub),
         ...(classification.exitCode !== undefined ? { exitCode: classification.exitCode } : {}),
@@ -1805,7 +1808,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
           closeExecution(options.harnessDir, { execution: result.runfile.runId, now: clock.now }),
         );
       }
-      forensics = { tail: result.tail };
+      forensics = { runId: result.runfile.runId, tail: result.tail };
       lastExit = {
         disposition: "crash",
         title: `daemon is gone (${result.reason}) — the manager was not running when it exited`,

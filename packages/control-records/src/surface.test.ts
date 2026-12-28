@@ -267,6 +267,8 @@ describe("what the package exports", () => {
         "readStandingRules",
         "readTail",
         "readTouchedSessions",
+        "runStartersIn",
+        "startedByNothing",
         "refreshOperatorRecord",
         "registerIntakeRoot",
         "resume",

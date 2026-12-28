@@ -42,6 +42,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   lstatSync,
@@ -8324,6 +8325,168 @@ describe("the release notes name where a run's people mark decides what Home ser
       "`inspect/raw`",
       "`GET /api/h/:id/runs/:runId`",
       "`people_withheld`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("a conversation that used private profile notes is withheld with its runs, and a bullet names where", async () => {
+    const { append, appendTouchedRow, runsLedger } = await import(
+      "../packages/control-records/src/index"
+    );
+    const { mintId, mintRunId } = await import("../packages/control-contract/src/index");
+    const { systemAccess } = await import("../packages/hangar-server/src/access");
+    const { peopleMarksOf, sessionWithheld } = await import(
+      "../packages/hangar-server/src/people-marks"
+    );
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-notes-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-notes-root-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const [noted, plain] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+      const runs = [noted, plain].map((session) => {
+        const id = mintRunId();
+        const trigger = { kind: "api" };
+        expect(append(runsLedger(dir), { id, state: "running", at, trigger, session }).ok).toBe(
+          true,
+        );
+        return id;
+      });
+      const written = await appendTouchedRow(dir, {
+        at,
+        session: noted,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      });
+      expect(written).toBe(true);
+      const deps = { hangarRoot: root, now: () => Date.parse(at) };
+      const access = systemAccess("default-on");
+      const hrn = "hrn_0000000000000001";
+      expect(
+        [noted, plain].map((session) => sessionWithheld(deps, access, hrn, dir, session)),
+      ).toEqual([true, false]);
+      const marks = peopleMarksOf(deps, access, hrn, dir);
+      expect(runs.map((run) => [marks.shown(run), marks.listed(run)])).toEqual([
+        [false, true],
+        [true, true],
+      ]);
+      const { HarnessRead, writtenWithProfile } = await import(
+        "../packages/knowledge-index/src/index"
+      );
+      const read = new HarnessRead({ harnessDir: dir, hrn });
+      expect(
+        [noted, plain].map((sessionId) => writtenWithProfile(read, { createdBy: { sessionId } })),
+      ).toEqual([true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("used private profile notes, as its session page does").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`people_withheld`",
+      "for every caller for now",
+      "every conversation of that harness is withheld",
+      "`runs.create` with `from`",
+      "`runs.retry`",
+      "`crewhaus wiki rollback`",
+      "rows, ids, states and counts stay",
+      "A harness with no people records is unchanged",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("what a conversation left elsewhere is withheld with it, and a bullet names each door", async () => {
+    const { runStartersIn } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { reviewInbox } = await import("../packages/hangar-server/src/review");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-kept-with-")));
+    try {
+      const [session, child] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+      const [run, childRunId] = [mintRunId(), mintRunId()];
+      const sessions = join(dir, ".crewhaus", "sessions");
+      mkdirSync(sessions, { recursive: true });
+      writeFileSync(
+        join(sessions, `${session}.jsonl`),
+        [
+          { kind: "run_stamp", payload: { run } },
+          { kind: "sub_agent_start", payload: { childRunId, childSessionId: child } },
+        ]
+          .map((line) => `${JSON.stringify(line)}\n`)
+          .join(""),
+      );
+      expect(runStartersIn(sessions).starts.get(childRunId)).toEqual([{ run, session }]);
+      mkdirSync(join(dir, ".crewhaus", "review"), { recursive: true });
+      writeFileSync(
+        join(dir, ".crewhaus", "review", "queue.jsonl"),
+        `${JSON.stringify({
+          schemaVersion: 1,
+          id: "rev_rater_disagreement_1",
+          kind: "rater_disagreement",
+          sourceRef: { sessionId: session, turn: 1 },
+          ts: "2026-11-20T00:00:00.000Z",
+          status: "open",
+          context: "what they said",
+        })}\n`,
+      );
+      const { items } = reviewInbox([{ id: "hrn_0000000000000001", dir, specName: "x" }], {
+        sessionShown: () => false,
+      });
+      expect(items.map((item) => [item.context, item.contextWithheld, item.adjudicable])).toEqual([
+        [null, true, true],
+      ]);
+      const { exclusionFor } = await import("../packages/hangar-server/src/inspect");
+      expect(exclusionFor([".crewhaus", "review", "queue.jsonl"])?.path).toBe(".crewhaus/review/");
+      // More run rows than one read takes, with nothing saved of them: Home is behind.
+      const { append, runsLedger } = await import("../packages/control-records/src/index");
+      const { READ_CAPS } = await import("../packages/control-service/src/projector");
+      const { systemAccess } = await import("../packages/hangar-server/src/access");
+      const { peopleMarksOf, sessionsShownOf } = await import(
+        "../packages/hangar-server/src/people-marks"
+      );
+      const at = "2026-11-20T00:00:00.000Z";
+      const deps = { hangarRoot: join(dir, "home"), now: () => Date.parse(at) };
+      const hrn = "hrn_0000000000000001";
+      const access = systemAccess("default-on");
+      const served = () => [
+        peopleMarksOf(deps, access, hrn, dir).proof(session) === undefined,
+        sessionsShownOf(deps, access)({ id: hrn, dir }, session),
+      ];
+      expect(append(runsLedger(dir), { id: run, state: "running", at, session }).ok).toBe(true);
+      expect(served()).toEqual([true, true]);
+      const more = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at }),
+      );
+      appendFileSync(
+        join(dir, ".crewhaus", "run", "control", "runs", "000001.jsonl"),
+        `${more.join("\n")}\n`,
+      );
+      expect(served()).toEqual([false, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("saved tool results and review excerpts are withheld").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`GET /api/runs/:id/proof`",
+      "`quality.proof.get`",
+      "`inspect/raw`",
+      "`GET /api/review`",
+      "in the answer to a verdict on it",
+      "`inspect/raw` does not open `.crewhaus/review/`",
+      "search row leaves out such a conversation's name",
+      "for as long as Home has not caught up with a harness's run records",
     ]) {
       expect(bullet).toContain(word);
     }
