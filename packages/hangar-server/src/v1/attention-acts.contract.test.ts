@@ -46,7 +46,7 @@ import { bootTestServer } from "../testkit";
 type Schema = { safeParse(value: unknown): { success: boolean } };
 const schemaOf = (id: string) => (SCHEMAS as unknown as Readonly<Record<string, Schema>>)[id];
 
-const SAID = "please refund jane example";
+const SAID = "please refund julia example";
 const AGO = (ms: number) => new Date(Date.now() - ms).toISOString();
 const AHEAD = (ms: number) => new Date(Date.now() + ms).toISOString();
 const DAY = 86_400_000;
@@ -812,7 +812,8 @@ describe("attention.* on the harness's stream", () => {
       expect(data["harness"]).toBe(h.id);
     }
     const all = JSON.stringify(seen);
-    for (const plant of [SAID, "jane", "SendMessage", maintainer.principal, mintId("prn")]) {
+    // An id never holds i, l, o or u, so it can't spell this word.
+    for (const plant of [SAID, "julia", "SendMessage", maintainer.principal, mintId("prn")]) {
       expect(all.includes(plant)).toBe(false);
     }
   }, 20_000);
