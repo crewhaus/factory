@@ -28,7 +28,7 @@
  * control-service or access-control: cancelling a run and withdrawing a request are ports.
  */
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
+import { closeSync, lstatSync, rmSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   ERASURE_RESIDUE,
@@ -76,7 +76,12 @@ import {
   openApprovalsIn,
 } from "@crewhaus/session-store";
 import { purgeSessions, sessionFilesOf } from "@crewhaus/session-store/erasure";
-import { openForReadFd, relativeToPlace, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import {
+  openForReadFd,
+  placeOnDisk,
+  relativeToPlace,
+  writeFileSafe,
+} from "@crewhaus/tool-safety/fs";
 import { LOG_MAX_BYTES, readFrom } from "@crewhaus/tool-safety/regular-file";
 import {
   GrantsUnreadError,
@@ -311,17 +316,22 @@ function withElsewhere(
  * folder has moved.
  */
 export function rootDigestOf(dir: string, sessionRoot: string): string {
-  // Where each really is, letter case included, for as far as it is there.
   const [home, place] = [realOr(dir), realOr(sessionRoot)];
   const rel = relativeToPlace(home, place) ?? relative(home, place);
   return sha256(rel.split(sep).join("/"));
 }
 
+/**
+ * Where `path` really is: links followed, and each folder that is there named as the disk
+ * names it, letter case included. A path that can't be looked up is only made absolute.
+ */
 function realOr(path: string): string {
+  const abs = resolve(path);
   try {
-    return realpathSync(path);
+    const { at, named } = placeOnDisk(abs);
+    return named ?? at;
   } catch {
-    return resolve(path);
+    return abs;
   }
 }
 

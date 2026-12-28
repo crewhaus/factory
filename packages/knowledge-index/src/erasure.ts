@@ -215,9 +215,10 @@ type Step = {
   readonly run: (grant: ErasureGrant) => Promise<number>;
 };
 
+/** Where `path` really is, as the disk spells it: only `native` gives that on Windows. */
 function realOr(path: string): string {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return resolve(path);
   }

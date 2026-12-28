@@ -1986,6 +1986,25 @@ describe("an erasure and where a harness keeps its conversations", () => {
     expect(s.vault.row(sam.person)).toBeUndefined();
   }, 20_000); // a grant's keys, and an erasure run four times
 
+  test("begun and finished with the place in another letter case, it is one place", async () => {
+    for (const usual of [false, true]) {
+      const { s, sam, data, log: movedLog } = await moved();
+      if (usual) renameSync(data, s.sessions);
+      const [place, cased] = usual
+        ? [s.sessions, join(s.dir, ".CREWHAUS", "Sessions")]
+        : [data, join(s.dir, "DATA", "Sessions")];
+      if (!existsSync(cased)) return; // a disk that tells the two apart
+      const log = usual ? join(place, `${S1}.jsonl`) : movedLog;
+      s.place.sessions = place;
+      const admin = s.adminOver(s.vault, stopOnce("grants"));
+      await expect(s.erase(admin, sam.person)).rejects.toThrow("stopped after grants");
+      s.place.sessions = cased;
+      expect(existsSync(log)).toBe(true);
+      expect(elsewhereIn(ok(await s.erase(admin, sam.person)).residue)).toEqual([]);
+      expect(existsSync(log)).toBe(false);
+    }
+  }, 30_000); // two vaults, each with a grant and an erasure run twice
+
   test("a conversation that is not where it looks is named among what stays", async () => {
     const { s, sam, log } = await moved();
     // The default folder is there and empty, as a start from another shell leaves it.
@@ -2237,7 +2256,13 @@ describe("an erasure and where a harness keeps its conversations", () => {
     expect(rootDigestOf(s.dir, s.sessions)).not.toBe(digest);
     // Another letter case, on a disk that takes it for the same folder.
     const cased = join(s.dir, "DATA", "Sessions");
-    if (existsSync(cased)) expect(rootDigestOf(s.dir, cased)).toBe(digest);
+    const foldsCase = existsSync(cased);
+    if (foldsCase) {
+      expect(rootDigestOf(s.dir, cased)).toBe(digest);
+      // What is there is named as the disk names it, also above a folder that is not.
+      const none = rootDigestOf(s.dir, join(s.dir, "data", "none"));
+      expect(rootDigestOf(s.dir, join(s.dir, "DATA", "none"))).toBe(none);
+    }
     // One that is not there yet has its place too, also when a link leads to it.
     expect(existsSync(s.sessions)).toBe(false);
     const linked = join(`${s.dir}-link`, ".crewhaus", "sessions");
