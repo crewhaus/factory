@@ -12,6 +12,10 @@
  *   - CLOUD_ML_REGION              (or GOOGLE_CLOUD_LOCATION) — defaults
  *                                  to "us-east5", the widest Claude
  *                                  availability on Vertex
+ *   - ANTHROPIC_VERTEX_BASE_URL    — replaces the region's own base URL
+ *
+ * The region and the base URL come from run-context's `googleEndpointOf`, the
+ * answer a locality fence checks, and are passed to the client.
  *
  * Auth flows through Application Default Credentials / the ambient
  * service account — no API key. OAuth subscription billing does not
@@ -25,6 +29,7 @@
 
 import type Anthropic from "@anthropic-ai/sdk";
 import { ConfigError, ProviderAuthError } from "@crewhaus/errors";
+import { googleEndpointOf } from "@crewhaus/run-context/hosts";
 import { AnthropicAdapter } from "./adapter.js";
 
 export async function createAnthropicVertexAdapter(
@@ -46,8 +51,13 @@ export async function createAnthropicVertexAdapter(
       "vertex/claude-* model strings require ANTHROPIC_VERTEX_PROJECT_ID (or GOOGLE_CLOUD_PROJECT); auth flows through Application Default Credentials",
     );
   }
-  const region = env["CLOUD_ML_REGION"] ?? env["GOOGLE_CLOUD_LOCATION"] ?? "us-east5";
-  const client = new mod.AnthropicVertex({ projectId, region });
+  const { region, baseUrl } = googleEndpointOf("claude-vertex", env);
+  const client = new mod.AnthropicVertex({
+    projectId,
+    ...(region !== undefined ? { region } : {}),
+    // A region no host can be told for leaves the base URL to the SDK.
+    ...(baseUrl !== undefined ? { baseURL: baseUrl } : {}),
+  });
   // AnthropicVertex eagerly starts ADC discovery at construction and
   // stores the promise unawaited. Without ambient credentials that
   // rejection would surface as a process-level unhandled rejection

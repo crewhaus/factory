@@ -1,16 +1,24 @@
 /**
  * Revoking access through Home settles what it left. A member's job queued from a browser
  * session ends with the device that session was issued to, and a sign-out of their own does
- * not end it. Removing a member ends every way they are signed in, a tab-only LAN session
+ * not end it; so does a run they started from one. Removing a member ends every way they are signed in, a tab-only LAN session
  * among them, and the answer counts only what its one receipt shows. The preview writes
  * nothing.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { openAccess } from "@crewhaus/access-control";
-import type { Ledger } from "@crewhaus/control-records";
-import { commandsLedgerOf } from "@crewhaus/control-service";
+import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
+import { type Ledger, readClaim, runsLedger } from "@crewhaus/control-records";
+import { SWEPT_FILE, commandsLedgerOf } from "@crewhaus/control-service";
 import type { JobRecord, JobRunner } from "@crewhaus/harness-supervisor";
 import { acceptInvite, acceptInviteTabOnly, bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
@@ -126,6 +134,191 @@ describe("a job a member queued from a browser session", () => {
     expect(q.runner.started.filter((job) => job === q.memberJob)).toHaveLength(1);
     q.runner.release(q.memberJob);
   }, 20_000);
+});
+
+describe("a run a member started from a browser session", () => {
+  type Child = NonNullable<V1Home["t"]["ops"]>["children"][number];
+  const isHook = (child: Child) => child.request.argv[0] === "/usr/bin/false";
+  const isJob = (child: Child) => child.request.argv[1] === "run";
+
+  /** A member's `runs.create` from their browser, waiting behind the owner's start. */
+  async function waitingFromSession() {
+    const h = await v1Home();
+    homes.push(h);
+    const { id, dir } = await h.harness("revoked-run");
+    const bin = join(dir, "node_modules", ".bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "crewhaus"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(bin, "crewhaus"), 0o755);
+    // A hook every start runs first: the owner's holds the harness's turn until it exits.
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({ manager: { hooks: { preSpawn: ["/usr/bin/false"] } } }),
+    );
+    const member = await acceptInvite(h.t.fetchRaw, await invite(h, "operator"), "Ana");
+    const principal = String(member.answer["principal"]);
+    const children = () => h.t.ops?.children ?? [];
+    const create = (secret?: string) =>
+      h.call("POST", `/api/v1/harnesses/${id}/runs`, {
+        body: { input: "x" },
+        ...(secret !== undefined ? { secret } : {}),
+      });
+    const owners = create();
+    expect(await until(() => children().some(isHook))).toBe(true);
+    const theirs = create(member.session);
+    const queued = () =>
+      rowsOf(runsLedger(dir)).find((row) => row["state"] === "queued" && row["by"] === principal);
+    expect(await until(() => queued() !== undefined)).toBe(true);
+    const row = queued() as Record<string, unknown>;
+    const receipt = rowsOf(commandsLedgerOf(dir)).find((each) => each["id"] === row["cmd"]);
+    // Its receipt and its row name the session it came through, one and the same.
+    expect(receipt?.["kind"]).toBe("runs.create");
+    expect(receipt?.["sessionRef"]).toMatch(/^crd_/);
+    expect(row["bySession"]).toBe(receipt?.["sessionRef"]);
+    const rows = () => rowsOf(runsLedger(dir)).filter((each) => each["id"] === row["id"]);
+    return {
+      h,
+      member,
+      principal,
+      owners,
+      theirs,
+      children,
+      rows,
+      receiptId: receipt?.["id"],
+      dir,
+    };
+  }
+
+  test("ends with its device: the revocation cancels it, nothing is spawned for it, and its create answers 403", async () => {
+    const q = await waitingFromSession();
+    const revoked = await q.h.call("POST", `/api/v1/access/devices/${q.member.device}/revoke`, {
+      body: {},
+    });
+    expect(revoked.status).toBe(200);
+    // Cancelled there and then, by who revoked the device, while the owner's still holds the turn.
+    expect(q.rows().at(-1)).toMatchObject({
+      state: "cancelled",
+      reason: "authority-revoked",
+      by: q.h.owner,
+    });
+    q.children().find(isHook)?.exit(0);
+    expect((await q.owners).status).toBe(202);
+    const refused = await q.theirs;
+    expect(refused.status).toBe(403);
+    expect(refused.body["error"]).toMatchObject({
+      code: "forbidden",
+      reason: "permission",
+      needs: "h.run.submit",
+      details: { receipt: q.receiptId },
+    });
+    const last = rowsOf(commandsLedgerOf(q.dir))
+      .filter((row) => row["id"] === q.receiptId)
+      .at(-1);
+    expect([last?.["state"], (last?.["outcome"] as { code?: string })?.code]).toEqual([
+      "rejected",
+      "forbidden",
+    ]);
+    expect(q.children().filter(isHook)).toHaveLength(1);
+    expect(q.children().filter(isJob)).toHaveLength(1);
+  }, 20_000);
+
+  test("signing out of it themselves does not end it: it runs once its turn comes", async () => {
+    const q = await waitingFromSession();
+    const out = await q.h.call("POST", "/api/v1/auth/sign-out", {
+      body: {},
+      secret: q.member.session,
+    });
+    expect(out.status).toBe(200);
+    expect(q.rows().at(-1)?.["state"]).toBe("queued");
+    q.children().find(isHook)?.exit(0);
+    expect((await q.owners).status).toBe(202);
+    expect(await until(() => q.children().filter(isHook).length === 2)).toBe(true);
+    q.children().filter(isHook)[1]?.exit(0);
+    expect((await q.theirs).status).toBe(202);
+    expect(q.children().filter(isJob)).toHaveLength(2);
+  }, 20_000);
+});
+
+describe("a managed run a member queued from a browser session", () => {
+  /** Admitted by Home, waiting for a daemon that is not running. */
+  async function admittedFromSession() {
+    const h = await v1Home();
+    homes.push(h);
+    const { id, dir } = await h.harness("revoked-managed", { target: "managed" });
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "daemon.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const member = await acceptInvite(h.t.fetchRaw, await invite(h, "operator"), "Ana");
+    const created = await h.call("POST", `/api/v1/harnesses/${id}/runs`, {
+      body: { input: "x", admission: "queue" },
+      secret: member.session,
+    });
+    expect(created.status).toBe(202);
+    const row = rowsOf(runsLedger(dir)).at(-1) as Record<string, unknown>;
+    expect(row["bySession"]).toMatch(/^crd_/);
+    const run = String(row["id"]);
+    expect(readClaim(runsLedger(dir), `admit/${run}`).ok).toBe(true);
+    const last = () =>
+      rowsOf(runsLedger(dir))
+        .filter((each) => each["id"] === run)
+        .at(-1);
+    return { h, dir, member, run, last };
+  }
+
+  for (const [name, between] of [
+    ["", async () => undefined],
+    [
+      ", also when someone else's access changed since",
+      async (h: V1Home) => {
+        const other = await acceptInvite(h.t.fetchRaw, await invite(h, "operator"), "Bob");
+        return async () => {
+          const gone = await h.call(
+            "POST",
+            `/api/v1/access/members/${String(other.answer["principal"])}/remove`,
+            { body: {} },
+          );
+          expect(gone.status).toBe(200);
+        };
+      },
+    ],
+  ] as const) {
+    test(`a revoked device's run that could not be cancelled is cancelled by the next catch-up${name}`, async () => {
+      const q = await admittedFromSession();
+      const change = await between(q.h);
+      await q.h.t.server.controlService.revocations.catchUp();
+      expect(q.last()?.["state"]).toBe("queued");
+      // A file where the run claims' folder goes: nothing can take the run's claim.
+      const claims = join(q.dir, ".crewhaus", "run", "control", "claims", "run");
+      writeFileSync(claims, "not a folder\n");
+      const revoked = await q.h.call("POST", `/api/v1/access/devices/${q.member.device}/revoke`, {
+        body: {},
+      });
+      expect(revoked.status).toBe(200);
+      expect((revoked.body["receipt"] as { effects: unknown[] }).effects).toContainEqual(
+        expect.objectContaining({ kind: "run", status: "failed" }),
+      );
+      expect(q.last()?.["state"]).toBe("queued");
+      // On disk the records are past the last finished pass: a Home that restarts here sweeps too.
+      const read = loadAccessSnapshot(q.h.t.hangarRoot);
+      const mark = JSON.parse(readFileSync(join(q.h.t.hangarRoot, SWEPT_FILE), "utf8"));
+      expect(read.state === "present" && read.snapshot.epoch).toBeGreaterThan(mark.accessRev);
+      await change?.();
+      rmSync(claims);
+      await q.h.t.server.controlService.revocations.catchUp();
+      expect(q.last()).toMatchObject({
+        state: "cancelled",
+        reason: "authority-revoked",
+        by: "sys:reconcile",
+      });
+    }, 20_000);
+  }
 });
 
 describe("removing a member through Home", () => {

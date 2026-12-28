@@ -144,6 +144,11 @@ describe("the checker", () => {
       ["crewhaus access members extra", "takes no arguments"],
       ["crewhaus access grant --member <m>", "needs --role"],
       ["crewhaus access unlink", "needs an argument"],
+      // Against another Home: only what an operation's twin names, with a Home to name.
+      ["crewhaus access members --server <home>", "does not run against another Home"],
+      ["crewhaus runs cancel <run> --drain --server <home>", "does not run against another Home"],
+      ["crewhaus runs cancel <run> --server", "--server needs a value"],
+      ["crewhaus run crewhaus.yaml --server <home>", "unknown flag"],
     ];
     for (const [line, reason] of refused) {
       expect(`${line} ⇒ ${checkLine(inv, line) ?? "runs"}`).toContain(reason);
@@ -166,6 +171,7 @@ describe("the checker", () => {
       "crewhaus access mint --service s --permission a --permission b",
       "crewhaus memory list --spec fabric  # a comment",
       "crewhaus approvals",
+      "crewhaus runs cancel <run> --harness <harness> --server <home>",
       "cp -R <starter-dir> <dir> && crewhaus harness add <dir>",
       "crewhaus dream crewhaus.yaml",
       "crewhaus security corpus check",

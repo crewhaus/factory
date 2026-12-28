@@ -12,7 +12,7 @@
  */
 import { statSync } from "node:fs";
 import * as path from "node:path";
-import { protectedRootHolding, protectedWriteRefusal } from "@crewhaus/tool-safety/fs";
+import { keptPlaces, placesOverlap, protectedWriteRefusal } from "@crewhaus/tool-safety/fs";
 import { MAX_PATH_CHARS, type SafePath, ToolPermissionError, resolveSafe } from "../paths";
 
 /** Compact JSON — the reader is a model, and every byte is context. */
@@ -94,8 +94,9 @@ export function contain(toolName: string, rel: string): Loaded<SafePath> {
     if (err instanceof ToolPermissionError) {
       // The error's own message carries the path unrendered; rebuild it so a
       // control character in the caller's input cannot reach the output.
+      // Where it leads could not be looked up: unreadable, which is no escape.
       return fail(
-        "refused",
+        err.reason === undefined || pastPathLimit(rel) ? "refused" : "unreadable",
         `tool "${toolName}" rejected path "${renderPath(rel)}": ${err.reason ?? "resolved location escapes the workspace root"}`,
       );
     }
@@ -136,18 +137,25 @@ export function containWritePaths(
   protectedRoots: readonly string[] = [],
 ): Failure | undefined {
   const shownRoot = root.rel === "" ? "." : root.rel;
+  const kept = keptPlaces(protectedRoots);
   for (const rel of rels) {
     const under = root.rel === "" ? rel : `${root.rel}/${rel}`;
     // Too long to open or create: it leads nowhere, so it is no escape.
     if (pastPathLimit(under)) continue;
     const resolved = contain(toolName, under);
     if (!resolved.ok) {
+      if (resolved.code === "unreadable") {
+        return fail(
+          "unreadable",
+          `"${renderPath(rel)}" under "${renderPath(shownRoot)}" could not be resolved, so this tool cannot prove the operation would stay inside the workspace root and refuses. ${resolved.reason}`,
+        );
+      }
       return fail(
         "refused",
         `"${renderPath(rel)}" under "${renderPath(shownRoot)}" resolves outside the workspace root — a symlink on that path leads out, so the write would land on the link's target rather than inside "${renderPath(shownRoot)}". Remove the link and run again; there is no flag for writing through it.`,
       );
     }
-    if (protectedRootHolding(resolved.value.real, protectedRoots) !== undefined) {
+    if (kept.holding(resolved.value.real) !== undefined) {
       return fail(
         "refused",
         protectedWriteRefusal(toolName, `"${renderPath(rel)}" under "${renderPath(shownRoot)}"`),
@@ -185,9 +193,9 @@ export function isInside(parent: string, candidate: string): boolean {
   return c === p || c.startsWith(`${p}${path.sep}`);
 }
 
-/** True when either absolute path contains the other, or they are equal. */
+/** True when either path contains the other, or they are one place, however each is spelled. */
 export function overlaps(a: string, b: string): boolean {
-  return isInside(a, b) || isInside(b, a);
+  return placesOverlap(path.resolve(a), path.resolve(b));
 }
 
 /** Epoch ms → ISO, or `undefined` when there is nothing to render. */

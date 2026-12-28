@@ -323,8 +323,10 @@ async function observe(session: Session): Promise<void> {
       interruptedCheck: () => holdsCliMutatingLease(session.harnessDir, session.env),
     });
     // The baseline moves an agent's tool recorded get their receipts.
-    await reconcileBaselineMoves(session.harnessDir, (request, effect) =>
-      session.control.commands.submit(request, effect),
+    await reconcileBaselineMoves(
+      session.harnessDir,
+      (request, effect) => session.control.commands.submit(request, effect),
+      { now: session.now },
     );
   } catch {
     // Observation never stops the verb a person asked for.

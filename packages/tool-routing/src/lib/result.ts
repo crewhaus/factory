@@ -12,9 +12,9 @@
  * an operator set after an incident. So every read here carries its own
  * reason, and `[]` never stands in for "could not tell".
  */
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import * as path from "node:path";
-import { protectedRootHolding, protectedWriteRefusal } from "@crewhaus/tool-safety/fs";
+import { keptPlaces, protectedWriteRefusal } from "@crewhaus/tool-safety/fs";
 import { MAX_PATH_CHARS, type SafePath, ToolPermissionError, resolveSafe } from "../paths";
 
 /** Compact JSON — the reader is a model, and every byte is context. */
@@ -69,43 +69,6 @@ export function refusal(tool: string, code: FailCode, reason: string, extra = {}
 }
 
 /**
- * Why `resolveSafe` refused — an ESCAPE, or a path it could not resolve.
- *
- * `paths.ts` is a verbatim copy of `@crewhaus/tool-pkg`'s and fails closed:
- * every error inside its symlink walk becomes one `ToolPermissionError`
- * saying the location "escapes the workspace root". Failing closed is right —
- * a path whose real location cannot be determined has not been proven
- * contained, so the call must still stop. Saying it ESCAPED is not: a name
- * this process cannot `realpath` (mode 0, an ELOOP chain, a component that is
- * not a directory) has not been shown to lead anywhere, and reporting it as
- * an escape sends the reader hunting for a symlink that is not there.
- *
- * So the refusal is classified after the fact, on the failure path only, by
- * asking the filesystem where the resolution actually stopped. A path that
- * resolves cleanly and was rejected anyway is an ESCAPE; one whose walk dies
- * on EACCES / ELOOP / ENOTDIR is UNREADABLE. `resolveSafe` remains the
- * authority on whether the call proceeds — this only decides what the result
- * says about it.
- */
-function containmentFailure(abs: string): FailCode {
-  let probe = abs;
-  for (;;) {
-    try {
-      realpathSync(probe);
-      return "refused";
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT") return "unreadable";
-      // A leaf that does not exist yet is normal — every write validates a
-      // destination before making it — so ask the parent where it stopped.
-      const parent = path.dirname(probe);
-      if (parent === probe) return "refused";
-      probe = parent;
-    }
-  }
-}
-
-/**
  * True when `rel` resolves to a path longer than any path can be
  * ({@link MAX_PATH_CHARS}). It cannot be opened or created, so it leads
  * nowhere and is no escape; `contain` refuses it, naming the length and the
@@ -135,20 +98,23 @@ export function contain(toolName: string, rel: string): Loaded<SafePath> {
       // The error's own message carries the path unrendered; rebuild it so a
       // control character in the caller's input cannot reach the output.
       const shown = renderPath(rel);
-      // Refused for another reason (a path longer than any can be): say that,
-      // and do not walk it to classify an escape it is not.
-      if (err.reason !== undefined) {
+      if (err.reason === undefined) {
+        return fail(
+          "refused",
+          `tool "${toolName}" rejected path "${shown}": resolved location escapes the workspace root`,
+        );
+      }
+      if (pastPathLimit(rel)) {
         return fail("refused", `tool "${toolName}" rejected path "${shown}": ${err.reason}`);
       }
-      return containmentFailure(path.resolve(process.cwd(), rel)) === "unreadable"
-        ? fail(
-            "unreadable",
-            `tool "${toolName}" could not resolve path "${shown}", so it cannot prove the location is inside the workspace root and refuses. That is not an absent path and not an escape — it is a path this process could not resolve.`,
-          )
-        : fail(
-            "refused",
-            `tool "${toolName}" rejected path "${shown}": resolved location escapes the workspace root`,
-          );
+      // Where it leads could not be looked up (a directory that may not be
+      // searched, a loop of links, a name too long). The call still stops, but
+      // saying it escaped would send the reader hunting for a link that is
+      // not there.
+      return fail(
+        "unreadable",
+        `tool "${toolName}" could not resolve path "${shown}", so it cannot prove the location is inside the workspace root and refuses. That is not an absent path and not an escape — it is a path this process could not resolve: ${err.reason}.`,
+      );
     }
     throw err;
   }
@@ -185,13 +151,14 @@ export function containWritePaths(
   protectedRoots: readonly string[] = [],
 ): Failure | undefined {
   const shownRoot = root.rel === "" ? "." : root.rel;
+  const kept = keptPlaces(protectedRoots);
   for (const rel of rels) {
     const under = root.rel === "" ? rel : `${root.rel}/${rel}`;
     // Too long to open or create: it leads nowhere, so it is no escape.
     if (pastPathLimit(under)) continue;
     const resolved = contain(toolName, under);
     if (resolved.ok) {
-      if (protectedRootHolding(resolved.value.real, protectedRoots) === undefined) continue;
+      if (kept.holding(resolved.value.real) === undefined) continue;
       return fail(
         "refused",
         protectedWriteRefusal(toolName, `"${renderPath(rel)}" under "${renderPath(shownRoot)}"`),

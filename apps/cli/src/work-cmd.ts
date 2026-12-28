@@ -415,6 +415,8 @@ export function mergeOutcomeLine(
     receipt.effects?.find((e) => e.kind === "work.revert" && e.status === "failed")?.observed,
   );
   const code = receipt.outcome?.code;
+  // A revert that was tried names itself among the effects; without one there was no merge to undo.
+  const tried = receipt.effects?.some((e) => e.kind === "work.revert") === true;
   return receipt.state === "succeeded"
     ? verb === "merge"
       ? `${wi} merged${done?.observed !== undefined ? ` as ${done.observed.slice(0, 12)}` : ""}`
@@ -426,7 +428,9 @@ export function mergeOutcomeLine(
         : code === "conflict"
           ? verb === "merge"
             ? "work merge: not merged: the pull request changed after it was checked; the new commit gets its own decision"
-            : "work revert: not reverted: the revert conflicts with newer work on the base; a person finishes it on the code host"
+            : tried
+              ? "work revert: not reverted: it can't be undone cleanly from here; a person finishes it on the code host"
+              : "work revert: not reverted: the code host doesn't show this pull request merged into its base"
           : code === "precondition_failed" && verb === "merge"
             ? "work merge: not merged: the code host would not merge it; its branch rules or checks are not met"
             : code === "forbidden"

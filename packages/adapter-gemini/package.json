@@ -14,6 +14,7 @@
   "dependencies": {
     "@crewhaus/adapter-anthropic": "workspace:*",
     "@crewhaus/errors": "workspace:*",
+    "@crewhaus/run-context": "workspace:*",
     "@crewhaus/token-budget": "workspace:*",
     "@crewhaus/tool-schema-sanitizer": "workspace:*",
     "@google/genai": "^1.6.0"

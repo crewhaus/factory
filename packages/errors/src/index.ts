@@ -7,6 +7,8 @@
  * its full cause chain via `toJSON()` for the logging layer.
  */
 
+export { yamlFaultWords } from "./yaml-fault";
+
 export type ErrorCode =
   | "spec_parse"
   | "compiler"

@@ -39,7 +39,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { classifyBoundary } from "@crewhaus/boundary-classifier";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, yamlFaultWords } from "@crewhaus/errors";
 import { type RunContext, tagContent } from "@crewhaus/run-context";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { openForRead, openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
@@ -178,7 +178,7 @@ export function parseSkillFile(content: string): { frontmatter: SkillFrontmatter
   try {
     parsed = parseYaml(fmRaw);
   } catch (err) {
-    throw new SkillParseError(`SKILL.md frontmatter is not valid YAML: ${(err as Error).message}`);
+    throw new SkillParseError(`SKILL.md frontmatter is not valid YAML: ${yamlFaultWords(err)}`);
   }
   const fmSchema = z.object({
     name: z.string().min(1),

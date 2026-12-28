@@ -1298,7 +1298,7 @@ export const cronDelete: RegisteredTool = buildTool({
     const removedFiles: string[] = [];
     const warnedAboutLinks: string[] = [];
     for (const unlink of plan.unlinks) {
-      // Containment, with the resolver copied verbatim from tool-pkg: the
+      // Containment, with the resolver every tool package uses: the
       // path came from a directory this tool scanned, and this proves the
       // thing about to be deleted is still inside that directory — a symlink
       // in LaunchAgents pointing at ~/.ssh is refused here rather than

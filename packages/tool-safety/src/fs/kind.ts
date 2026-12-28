@@ -1,6 +1,7 @@
-import { type Stats, lstatSync, statSync } from "node:fs";
+import { type Stats, statSync } from "node:fs";
 import { type FileKind, fileKind } from "../streams/file";
 import { SafeFsError, type SafeFsFailure, fromErrno, notRegular } from "./failure";
+import { lstatEntry } from "./resolve";
 
 /**
  * What a path is, asked without opening it.
@@ -27,7 +28,7 @@ export function probeKind(
 ): KindProbe {
   const given = options.given ?? absPath;
   try {
-    const stats = options.followSymlinks === true ? statSync(absPath) : lstatSync(absPath);
+    const stats = options.followSymlinks === true ? statSync(absPath) : lstatEntry(absPath);
     return { ok: true, kind: fileKind(stats), stats };
   } catch (err) {
     return fromErrno(given, err, "examined");

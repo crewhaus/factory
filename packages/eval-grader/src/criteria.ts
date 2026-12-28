@@ -24,7 +24,7 @@
  * other case reads skipped for them, with no call made.
  */
 import { z } from "zod";
-import { GraderError } from "./errors";
+import { GraderError, GradersRuleError } from "./errors";
 import type { GraderSpec, GradersConfig } from "./graders-config";
 import { stableDigest } from "./graders-hash";
 
@@ -99,7 +99,8 @@ export type CompiledCriterion = {
 
 /**
  * The rules a criteria block must meet beyond its schema. Each refusal names
- * the criterion. Throws {@link GraderError}.
+ * the criterion. Throws {@link GradersRuleError}, or {@link GraderError} where the
+ * refusal quotes a scope's own key.
  */
 export function checkCriteria(config: GradersConfig): void {
   const criteria = config.criteria ?? [];
@@ -108,7 +109,7 @@ export function checkCriteria(config: GradersConfig): void {
     // A criterion binds graders by name, so in a file with criteria each
     // name is one grader.
     if (criteria.length > 0 && graderNames.has(g.name)) {
-      throw new GraderError(`invalid graders config: grader "${g.name}" is declared twice`);
+      throw new GradersRuleError(`invalid graders config: grader "${g.name}" is declared twice`);
     }
     graderNames.add(g.name);
   }
@@ -116,25 +117,25 @@ export function checkCriteria(config: GradersConfig): void {
   const boundBy = new Map<string, string>();
   for (const c of criteria) {
     if (ids.has(c.id)) {
-      throw new GraderError(`invalid graders config: criterion "${c.id}" is declared twice`);
+      throw new GradersRuleError(`invalid graders config: criterion "${c.id}" is declared twice`);
     }
     ids.add(c.id);
     const own = new Set<string>();
     for (const name of c.measured_by) {
       if (!graderNames.has(name)) {
-        throw new GraderError(
+        throw new GradersRuleError(
           `invalid graders config: criterion "${c.id}" is measured by "${name}", which is no grader in this file`,
         );
       }
       if (own.has(name)) {
-        throw new GraderError(
+        throw new GradersRuleError(
           `invalid graders config: criterion "${c.id}" names grader "${name}" twice in measured_by`,
         );
       }
       own.add(name);
       const other = boundBy.get(name);
       if (other !== undefined) {
-        throw new GraderError(
+        throw new GradersRuleError(
           `invalid graders config: grader "${name}" is bound by criteria "${other}" and "${c.id}" — a grader measures at most one criterion`,
         );
       }
@@ -143,7 +144,7 @@ export function checkCriteria(config: GradersConfig): void {
     if (c.scope !== undefined) {
       for (const [key, values] of Object.entries(c.scope.metadata)) {
         if (key === "") {
-          throw new GraderError(
+          throw new GradersRuleError(
             `invalid graders config: criterion "${c.id}" scopes on an empty metadata key`,
           );
         }

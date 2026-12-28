@@ -1529,14 +1529,21 @@ async function revokeVerb(session: Session, argv: readonly string[]): Promise<Pe
   if ("done" in opened) return opened.done;
   const answer = await opened.admin.revokeGrant(pgr);
   if (!answer.ok) return answerLines(answer);
+  const { withdrawn, problem } = answer.value;
   return {
     lines: [
       "Revoked. The harness can't read these notes any more.",
-      ...(answer.value.withdrawn > 0
-        ? [`${answer.value.withdrawn} waiting request(s) from those conversations were withdrawn.`]
+      ...(withdrawn > 0
+        ? [`${withdrawn} waiting request(s) from those conversations were withdrawn.`]
+        : []),
+      ...(problem !== undefined
+        ? [
+            `Not every waiting request could be withdrawn: ${problem}`,
+            "Run the same command again once that is fixed.",
+          ]
         : []),
     ],
-    exitCode: 0,
+    exitCode: problem !== undefined ? 1 : 0,
   };
 }
 

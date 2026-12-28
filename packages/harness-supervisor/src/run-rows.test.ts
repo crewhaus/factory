@@ -25,10 +25,21 @@ import {
   readPage,
 } from "@crewhaus/control-records";
 import type { ProcessOps, SpawnRequest } from "./process-ops";
-import { RUN_LEDGER_DIR, closeExecution, openApiRoot, runLedgerFor } from "./run-rows";
+import {
+  API_START_NOT_ALLOWED,
+  RUN_LEDGER_DIR,
+  closeExecution,
+  openApiRoot,
+  runLedgerFor,
+} from "./run-rows";
 import { writeRunfile } from "./runfiles";
 import { GRAPH_RESUME_CHECKPOINT_ENV, buildSpawnPlan } from "./spawn-contracts";
-import { type HarnessSupervisor, type StartResult, createHarnessSupervisor } from "./supervisor";
+import {
+  type HarnessSupervisor,
+  type StartResult,
+  type SupervisorOptions,
+  createHarnessSupervisor,
+} from "./supervisor";
 import { type FakeProcessOps, createFakeClock, createFakeProcessOps } from "./testkit";
 import { RUNFILE_VERSION } from "./types";
 
@@ -431,6 +442,7 @@ describe("a run the control API queued", () => {
     state: string,
     prepare?: (dir: string, runId: string) => void,
     onSpawn?: (dir: string) => void,
+    more: Partial<SupervisorOptions> = {},
   ) {
     const dir = tempHarness("workflow");
     const queued = queueApiRun(dir, state);
@@ -454,6 +466,7 @@ describe("a run the control API queued", () => {
         buildSpawnPlan({ harnessDir: dir, target: "workflow", processEnv: {}, apiRun: queued }),
       managerVersion: "0.9.0-test",
       warn: () => undefined,
+      ...more,
     });
     const result = await sup.start();
     return { dir, ...queued, ops, sup, spawned, result };
@@ -492,6 +505,46 @@ describe("a run the control API queued", () => {
     expect(new Set(rowsAt(dir).map((row) => row["id"]))).toEqual(new Set([runId]));
     expect(inputsOf(dir)).toEqual([]);
     r.sup.close();
+  });
+
+  test("whoever asked for it is asked about after the last hook, before anything is activated, and again right before the spawn", async () => {
+    for (const [answers, admitted] of [
+      [[false], 0],
+      [[true, false], 1],
+    ] as const) {
+      const left = [...answers];
+      const order: string[] = [];
+      const step = (name: string) => async () => {
+        order.push(name);
+        return { ok: true as const, replan: false, notes: [] };
+      };
+      const r = await startOn("queued", undefined, undefined, {
+        prepare: () => ({
+          configured: { compile: false, compileMode: false, hooks: ["preSpawn"] },
+          prepare: step("prepare"),
+          preSpawn: step("preSpawn"),
+        }),
+        admit: async () => {
+          order.push("admit");
+          return { ok: true };
+        },
+        mayStart: () => {
+          order.push("ask");
+          return left.shift() ?? false;
+        },
+      });
+      expect(order).toEqual([
+        "prepare",
+        "preSpawn",
+        "ask",
+        ...(admitted === 1 ? ["admit", "ask"] : []),
+      ]);
+      expect(r.result).toMatchObject({ ok: false, reason: "plan-failed" });
+      expect(r.spawned).toHaveLength(0);
+      expect(statesOf(rowsAt(r.dir), r.runId)).toEqual(["queued"]);
+      expect(r.sup.snapshot().state).toBe("stopped");
+      r.sup.close();
+    }
   });
 
   test("a run whose newest row is running is refused before the spawn", async () => {
@@ -640,6 +693,47 @@ describe("a run the control API queued", () => {
       "no graph pause",
     );
   });
+});
+
+describe("an API root whose asker is asked about again", () => {
+  const AT = "2026-11-18T00:00:00.000Z";
+  const root = (runId: string, mayStart: () => boolean) => ({
+    id: runId,
+    execution: `run_${"a".repeat(16)}`,
+    at: AT,
+    holder: { pid: process.pid, host: "test-host" },
+    mayStart,
+  });
+
+  for (const [state, before] of [
+    ["queued", ["queued"]],
+    ["waiting-for-approval", ["queued", "running", "waiting-for-approval"]],
+  ] as const) {
+    test(`from ${state}: refused, the run stays as it is; allowed, it is held`, async () => {
+      const dir = tempHarness("workflow");
+      const runId = mintRunId();
+      for (const each of before) plant(dir, { id: runId, state: each, trigger: { kind: "api" } });
+      const rows = rowsAt(dir).length;
+      expect(
+        await openApiRoot(
+          dir,
+          root(runId, () => false),
+        ),
+      ).toEqual({
+        ok: false,
+        reason: API_START_NOT_ALLOWED,
+      });
+      expect(rowsAt(dir)).toHaveLength(rows);
+      // No claim was taken either: the same start, once allowed, holds it.
+      expect(
+        await openApiRoot(
+          dir,
+          root(runId, () => true),
+        ),
+      ).toEqual({ ok: true });
+      expect(rowsAt(dir).at(-1)?.["state"]).toBe("preparing");
+    });
+  }
 });
 
 describe("an API root for a work item", () => {

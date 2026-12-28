@@ -8,7 +8,8 @@ import { Database } from "bun:sqlite";
  * their own hit count, because a scan that silently matched nothing is a green
  * test that proves nothing.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   existsSync,
   lstatSync,
@@ -20,8 +21,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { statementParse } from "@crewhaus/tool-money";
 import type { ZodTypeAny } from "zod";
@@ -55,6 +57,48 @@ afterEach(() => {
   rmSync(workspace, { recursive: true, force: true });
   _setClock(Date.now);
 });
+
+/**
+ * The files of `names` this process opened while `run` ran, in order. An open of one of
+ * `pipes` is noted and then refused, so a reader that opens a pipe can't stop the run.
+ */
+async function opensDuring(
+  names: readonly string[],
+  pipes: readonly string[],
+  run: () => Promise<void>,
+): Promise<string[]> {
+  const opened: string[] = [];
+  const note = (path: unknown): void => {
+    const name = basename(String(path));
+    if (names.includes(name) || pipes.includes(name)) opened.push(name);
+    if (pipes.includes(name)) throw new Error(`the pipe ${name} was opened`);
+  };
+  const { openSync } = fs;
+  const { open } = fsPromises;
+  const spies = [
+    spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof openSync>) => {
+      note(args[0]);
+      return openSync(...args);
+    }) as typeof openSync),
+    spyOn(fsPromises, "open").mockImplementation((async (...args: Parameters<typeof open>) => {
+      note(args[0]);
+      return await open(...args);
+    }) as typeof open),
+  ];
+  try {
+    await run();
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+  return opened;
+}
+
+/** What a call that must be refused said, or that it was not. */
+const refusal = (call: Promise<string>): Promise<string> =>
+  call.then(
+    () => "not refused",
+    (err: Error) => err.message,
+  );
 
 type Tool = (typeof LEDGER_TOOLS)[number];
 
@@ -654,38 +698,35 @@ describe("LedgerReconcile", () => {
   });
 
   test("a FIFO statement or template is refused without being opened (C092's harm, by a new path)", async () => {
-    // With no writer, opening a FIFO blocks for ever, and these reads were
-    // synchronous: the whole process stopped. A writer is kept waiting on
-    // each pipe so the test stays bounded even against that code — an open
-    // would complete, and the writer would exit.
-    const writers: Array<ReturnType<typeof Bun.spawn>> = [];
-    const pipe = (name: string) => {
-      const fifo = join(workspace, name);
-      expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-      writers.push(
-        Bun.spawn(["sh", "-c", `printf x > '${fifo}'`], { stdout: "ignore", stderr: "ignore" }),
-      );
-    };
-    pipe("statement.csv");
-    pipe("t.md");
-    try {
-      await Bun.sleep(100);
-      await expect(
-        raw(ledgerReconcile, {
-          left: { kind: "statement", file: "statement.csv" },
-          right: { kind: "lines", lines: [] },
-        }),
-      ).rejects.toThrow('"statement.csv" is a fifo, not a regular file');
-      await expect(
-        raw(invoiceRender, invoiceInput({ templateFile: "t.md", outputs: ["markdown"] })),
-      ).rejects.toThrow('"t.md" is a fifo, not a regular file');
-      await Bun.sleep(200);
-      // Both still blocked in their opens: nothing opened either pipe.
-      expect(writers.map((w) => w.exitCode)).toEqual([null, null]);
-    } finally {
-      for (const w of writers) w.kill("SIGKILL");
-      await Promise.all(writers.map((w) => w.exited));
+    // With no writer, opening a FIFO can block for ever, and the whole process with it. The
+    // opens are counted: none of a pipe, and one of each ordinary file, which shows that
+    // the count sees these tools' readers.
+    for (const name of ["statement.csv", "t.md"]) {
+      expect(Bun.spawnSync(["mkfifo", join(workspace, name)]).exitCode).toBe(0);
     }
+    writeFileSync(join(workspace, "plain.csv"), "Date,Amount\n2026-01-05,1.00\n");
+    writeFileSync(join(workspace, "plain.md"), "An invoice.\n");
+    const reconcile = (file: string) =>
+      raw(ledgerReconcile, {
+        left: { kind: "statement", file },
+        right: { kind: "lines", lines: [] },
+        currency: "USD",
+      });
+    const render = (templateFile: string) =>
+      raw(invoiceRender, invoiceInput({ templateFile, outputs: ["markdown"] }));
+    const said: string[] = [];
+    const opened = await opensDuring(
+      ["plain.csv", "plain.md"],
+      ["statement.csv", "t.md"],
+      async () => {
+        said.push(await refusal(reconcile("statement.csv")), await refusal(render("t.md")));
+        await reconcile("plain.csv");
+        await render("plain.md");
+      },
+    );
+    expect(opened).toEqual(["plain.csv", "plain.md"]);
+    expect(said[0]).toContain('"statement.csv" is a fifo, not a regular file');
+    expect(said[1]).toContain('"t.md" is a fifo, not a regular file');
   }, 10_000);
 
   test("a template file past the inline template's limit is refused", async () => {

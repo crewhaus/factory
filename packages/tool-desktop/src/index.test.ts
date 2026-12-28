@@ -24,8 +24,10 @@
  * identically on macOS and on the Linux CI box rather than inheriting whoever
  * ran it.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { isAbsolute, sep } from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, sep } from "node:path";
 import {
   LPSTAT_STDOUT,
   PS_CAFFEINATE_STDOUT,
@@ -51,8 +53,8 @@ import {
   windowList,
 } from "./index";
 import { POWERSHELL_FLAGS, osascriptProgramText, registeredPowerShellSources } from "./lib/escape";
-import { type HostFs, type PathFacts, _setFs } from "./lib/fsseam";
-import { extensionOf } from "./lib/open";
+import { fs, type HostFs, type PathFacts, _setFs } from "./lib/fsseam";
+import { extensionOf, refusePath } from "./lib/open";
 import { type RunRequest, type RunResult, _resetRunSeams, _setDetacher, _setRunner } from "./run";
 
 type Recorded = { argv: readonly string[]; env?: Readonly<Record<string, string>>; stdin?: string };
@@ -69,6 +71,7 @@ const OK: RunResult = { code: 0, stdout: "", stderr: "", timedOut: false, missin
 function memoryFs(stat: (p: string) => PathFacts | undefined): HostFs {
   return {
     stat,
+    diskName: (p) => p,
     readText: (p) => files.get(p),
     writeTextAtomic: (p, text) => {
       files.set(p, text);
@@ -1410,4 +1413,64 @@ test("a hold refuses when it cannot tell whether the last holder is still runnin
   console.log(`HOLD_AFTER_EXPIRY ${JSON.stringify(fresh)}`);
   expect(fresh["outcome"]).toBe("held");
   expect(detachSeen.length).toBe(1);
+});
+
+// ---------------------------------------------------------------------------
+// OpenExternal reads a type from the name the disk holds
+// ---------------------------------------------------------------------------
+
+describe("OpenExternal and the spellings of one name", () => {
+  const back = process.cwd();
+  let dir: string;
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-open-")));
+    process.chdir(dir);
+    _setFs(undefined);
+    for (const name of ["note.fileloc", "note.sh", "plain.txt"]) writeFileSync(join(dir, name), "");
+  });
+  afterEach(() => {
+    process.chdir(back);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const open = async (target: string): Promise<Record<string, unknown>> =>
+    JSON.parse(String(await openExternal.execute({ target, dryRun: true } as never)));
+
+  // One name to a disk that folds names, another to `toLowerCase`.
+  const RESPELLED = [
+    ["note.\uFB01leloc", "fileloc"],
+    ["note.\u017Fh", "sh"],
+    ["NOTE.SH", "sh"],
+  ] as const;
+
+  test("a spelling the disk opens as a refused type is refused (each skipped where the disk does not)", async () => {
+    expect((await open("plain.txt"))["outcome"]).toBe("dryRun");
+    let asked = 0;
+    for (const [name, type] of RESPELLED) {
+      if (!existsSync(join(dir, name))) continue;
+      asked++;
+      const out = await open(name);
+      expect({ name, outcome: out["outcome"] }).toEqual({ name, outcome: "refused" });
+      expect(String(out["reason"])).toContain(`".${type}"`);
+    }
+    if (asked === 0) console.log("OpenExternal respellings: skipped, this disk tells them apart");
+  });
+
+  test("the written name is read folded, whatever the disk says of it", () => {
+    for (const [name, type] of RESPELLED) {
+      expect(refusePath(join(dir, name), PLAIN_FILE)).toContain(`".${type}"`);
+    }
+  });
+
+  test("the disk's own name is asked of the system, not repeated as written", () => {
+    const shouted = join(dir, "NOTE.FILELOC");
+    const asked = existsSync(shouted) ? shouted : join(dir, "note.fileloc");
+    expect(fs().diskName(asked)?.endsWith(`${sep}note.fileloc`)).toBe(true);
+  });
+
+  test("a name the disk cannot give is not opened", async () => {
+    _setFs({ ...memoryFs(() => PLAIN_FILE), diskName: () => undefined });
+    expect(await open("plain.txt")).toMatchObject({ outcome: "refused" });
+    _setFs({ ...memoryFs(() => PLAIN_FILE), diskName: () => join(dir, "note.fileloc") });
+    expect(String((await open("plain.txt"))["reason"])).toContain('".fileloc"');
+  });
 });

@@ -810,7 +810,7 @@ describe("every job route carries what it checked into the job's start-time chec
         readModule(h.module, MODULES.get(h.module) as string).units.has(h.fn);
       expect(`${h.route}: ${found}`).toBe(`${h.route}: true`);
     }
-  });
+  }, 20_000); // slow by construction: reads and walks the server's own sources
 
   test("the routes that queue a job are found from their code, and all but the reviewed read-only checks are job rows", () => {
     expect(JOB_ROWS).toHaveLength(36);
@@ -974,6 +974,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/project.ts callerOf",
         "v1/project.ts connectionViews",
         "v1/project.ts usageGet",
+        "v1/quality.ts agreementGet",
         "v1/quality.ts create",
         "v1/quality.ts proofGet",
         "v1/runs.ts create",

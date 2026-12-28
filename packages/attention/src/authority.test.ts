@@ -3,11 +3,11 @@
  * the snapshot Home's sweep keeps, and the two owner producers that read it.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type AttentionItem, mintId } from "@crewhaus/control-contract";
-import { writeIndexRecord } from "@crewhaus/control-records";
+import { casAppend, deploymentsLedger, writeIndexRecord } from "@crewhaus/control-records";
 import { createDecisions } from "@crewhaus/control-service";
 import type { PendingApproval } from "@crewhaus/session-store";
 import { harnessDir, tempRoot, testFacts, withMembers } from "./__test__/fleet";
@@ -23,6 +23,7 @@ import {
   type AuthoritySnapshot,
   authoritySnapshotRecord,
   authoritySnapshotRel,
+  gatherAuthority,
   parseAuthoritySnapshot,
   readAuthoritySnapshot,
 } from "./authority-snapshot";
@@ -245,6 +246,64 @@ describe("keeping the setting", () => {
 });
 
 describe("the snapshot in Home's index", () => {
+  test("a settings allow that covers a file the active agreement asks about is a conflict", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "authority-gather-"));
+    try {
+      const id = mintId("dep");
+      const row = {
+        id,
+        harness: "hrn_0123456789abcdef",
+        artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts", bootInputs: [] },
+        policyRevision: `sha256:${"2".repeat(64)}`,
+        decisionPolicy: {
+          classOf: {},
+          raises: {},
+          classPolicy: {},
+          allow: ["Write(**)"],
+          ask: ["Write(data/eval/graders.yaml)"],
+          setupFiles: ["data/eval/graders.yaml"],
+        },
+      };
+      await casAppend(deploymentsLedger(dir), id, null, { ...row, state: "prepared" });
+      await casAppend(deploymentsLedger(dir), id, "prepared", {
+        ...row,
+        state: "active",
+        activatedAt: at(NOW),
+      });
+      mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+      const settle = (...patterns: string[]) =>
+        writeFileSync(
+          join(dir, ".crewhaus", "settings.json"),
+          JSON.stringify({
+            permissions: { rules: patterns.map((pattern) => ({ type: "alwaysAllow", pattern })) },
+          }),
+        );
+      settle("Write(data/**)", "Write(src/**)");
+      expect(gatherAuthority(dir).conflicts).toEqual([
+        {
+          setting: "Write(data/**)",
+          agreement: "Write(data/eval/graders.yaml)",
+          class: "govern",
+          policyRevision: row.policyRevision,
+        },
+      ]);
+      // A setting written as an absolute path is read at the harness's real directory.
+      const absolute = `Write(${realpathSync(dir)}/data/**)`;
+      settle(absolute, `Write(${realpathSync(dir)}-other/data/**)`);
+      const alias = join(mkdtempSync(join(tmpdir(), "authority-gather-alias-")), "h");
+      symlinkSync(dir, alias);
+      try {
+        for (const at of [dir, alias]) {
+          expect(gatherAuthority(at).conflicts.map((c) => c.setting)).toEqual([absolute]);
+        }
+      } finally {
+        rmSync(dirname(alias), { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("round-trips through its record, and a malformed row is dropped", () => {
     const record = authoritySnapshotRecord(SNAPSHOT.at, SNAPSHOT);
     expect(parseAuthoritySnapshot(JSON.parse(JSON.stringify(record)))).toEqual(SNAPSHOT);

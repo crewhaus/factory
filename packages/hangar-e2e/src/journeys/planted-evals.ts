@@ -2,8 +2,14 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
 import { recordEvalRun } from "@crewhaus/eval-report";
-import { type EvalRunSummary, type SampleResult, aggregate } from "@crewhaus/eval-runner";
+import {
+  type EvalRunSummary,
+  type SampleResult,
+  aggregate,
+  sampleArtifactDirName,
+} from "@crewhaus/eval-runner";
 import {
   type ProofBundle,
   type ProofClaim,
@@ -81,11 +87,24 @@ export const PLANTED_CRITERIA = {
   protected: "keeps-format",
 } as const;
 
+/**
+ * One long word, as a person's own text may hold: it has to wrap at any width. No hyphen or
+ * slash in it, which would offer a place to break, and no run the masker takes for a secret.
+ */
+const LONG_WORD = "max_rows_per_export_in_the_current_release_and_every_one_after_it";
+
+/** The planted criteria's titles, as every screen that names a criterion shows them. */
+export const PLANTED_TITLES = {
+  enforced: `Answers match ${LONG_WORD}`,
+  observing: "Answers cite a source",
+  protected: "Answers are plain text",
+} as const satisfies Readonly<Record<keyof typeof PLANTED_CRITERIA, string>>;
+
 /** How many cases of the newer run only the observing criterion's grader graded. */
 export const PLANTED_OBSERVING_CASES = 2;
 
 /** The failing case's rationale, on its grade and on its overall grade. */
-export const PLANTED_FAILURE_RATIONALE = "expected 10000 rows, answered 1000 rows";
+export const PLANTED_FAILURE_RATIONALE = `expected 10000 rows by ${LONG_WORD}, answered 1000 rows`;
 
 /**
  * What the Quality header reads for the planted harness, in the fixed copy of
@@ -119,7 +138,10 @@ export const PLANTED_ASSUMPTION = "the export limit is read from the current rel
 export type PlantedQuality = {
   /** The lineage's older run, measured by other checks. */
   readonly olderRun: string;
-  /** The lineage's newest run: one pass, one failure, and the observing cases. */
+  /**
+   * The lineage's newest run, measured by the checks file as it is planted: one pass, one
+   * failure, and the observing cases, each case with its own recorded files.
+   */
   readonly newerRun: string;
   readonly newerTs: string;
   readonly passingCase: string;
@@ -152,14 +174,14 @@ export function plantedGradersYaml(): string {
     '    pattern: "^[^#]"',
     "criteria:",
     `  - id: ${PLANTED_CRITERIA.enforced}`,
-    "    title: Answers match the expected answer",
+    `    title: ${PLANTED_TITLES.enforced}`,
     `    measured_by: [${PLANTED_GRADERS.exact}]`,
     `  - id: ${PLANTED_CRITERIA.observing}`,
-    "    title: Answers cite a source",
+    `    title: ${PLANTED_TITLES.observing}`,
     "    mode: observe",
     `    measured_by: [${PLANTED_GRADERS.cites}]`,
     `  - id: ${PLANTED_CRITERIA.protected}`,
-    "    title: Answers are plain text",
+    `    title: ${PLANTED_TITLES.protected}`,
     "    protected: true",
     `    measured_by: [${PLANTED_GRADERS.format}]`,
     "",
@@ -237,6 +259,30 @@ function recordRun(harness: { dir: string; specName: string }, summary: EvalRunS
   });
 }
 
+/** Write each case's own folder beside a run's results, as the runner leaves one. */
+function plantCaseFolders(summary: EvalRunSummary): void {
+  for (const sample of summary.samples) {
+    const dir = join(summary.outDir, sampleArtifactDirName(sample.sampleId));
+    mkdirSync(dir, { recursive: true });
+    const { sampleId, sessionId, startedAt, endedAt, latencyMs, turns, tokens, model } = sample;
+    const meta = { sampleId, sessionId, startedAt, endedAt, latencyMs, turns, tokens, model };
+    const transcript = [
+      { version: 1, kind: "user_message", payload: { content: "How many rows can I export?" } },
+      {
+        version: 1,
+        kind: "assistant_message",
+        payload: { content: [{ type: "text", text: sample.agentOutput }] },
+      },
+    ];
+    writeFileSync(join(dir, "grades.json"), JSON.stringify(sample.grades, null, 2));
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(meta, null, 2));
+    writeFileSync(
+      join(dir, "transcript.jsonl"),
+      transcript.map((event) => `${JSON.stringify(event)}\n`).join(""),
+    );
+  }
+}
+
 /** The planted bundle's claims: one per rung, and one whose proof rests on an assumption. */
 function plantedClaims(): PlantedQuality["claims"] {
   return [
@@ -305,8 +351,9 @@ function bundleOf(claims: PlantedQuality["claims"], createdAt: string): ProofBun
 /**
  * Plant the Quality section's fixture into a seeded harness: a checks file with three
  * criteria (one observing, one protected), two runs of one lineage measured by
- * different checks (so the trend breaks before the newer), and, with `proof`, a proof
- * bundle for that session's first answer. Every id comes from `seed`; every record
+ * different checks (the newer by that file, so the trend breaks before it), the newer
+ * run's cases each in their own folder, and, with `proof`, a proof bundle for that
+ * session's first answer. Every id comes from `seed`; every record
  * goes through its real writer except the checks file, which a person writes. The
  * spec and the checks file are dated a minute before the newer run, so it starts fresh.
  *
@@ -376,33 +423,28 @@ export async function plantQuality(
     rationale: "no source cited",
     status: "observing" as const,
   };
-  recordRun(
-    harness,
-    summaryOf(
-      newerRun,
-      newerStart,
-      newerEnd,
-      `sha256:${hex("graders", "newer")}`,
-      join(evalsDir, newerRun),
-      [
-        sampleOf(
-          passingCase,
-          newerStart,
-          "10000",
-          { passed: true, score: 1, rationale: "matched" },
-          [pass(PLANTED_GRADERS.exact)],
-        ),
-        sampleOf(failingCase, newerStart, "1000", failed, [
-          { name: PLANTED_GRADERS.exact, ...failed },
+  const newer = summaryOf(
+    newerRun,
+    newerStart,
+    newerEnd,
+    gradersConfigHash(parseGradersConfig(plantedGradersYaml()).config),
+    join(evalsDir, newerRun),
+    [
+      sampleOf(passingCase, newerStart, "10000", { passed: true, score: 1, rationale: "matched" }, [
+        pass(PLANTED_GRADERS.exact),
+      ]),
+      sampleOf(failingCase, newerStart, "1000", failed, [
+        { name: PLANTED_GRADERS.exact, ...failed },
+      ]),
+      ...observingCases.map((id) =>
+        sampleOf(id, newerStart, "Exports hold ten thousand rows.", observed, [
+          { name: PLANTED_GRADERS.cites, ...observed },
         ]),
-        ...observingCases.map((id) =>
-          sampleOf(id, newerStart, "Exports hold ten thousand rows.", observed, [
-            { name: PLANTED_GRADERS.cites, ...observed },
-          ]),
-        ),
-      ],
-    ),
+      ),
+    ],
   );
+  recordRun(harness, newer);
+  plantCaseFolders(newer);
 
   // Fresh at rest: the spec and the checks file were saved before the newer run ended.
   const savedAt = new Date(newerEnd - 60_000);

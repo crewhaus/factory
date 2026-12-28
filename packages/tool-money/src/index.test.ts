@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 /**
  * Every tool this package registers, through its own `execute`.
  *
@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
  * since a money tool that guesses is worse than one that stops.
  */
 import { createHmac } from "node:crypto";
+import * as fs from "node:fs";
 import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { withoutGiveUp } from "./__test__/without-give-up";
 import {
   MONEY_TOOLS,
@@ -43,6 +45,48 @@ async function call<T = Record<string, unknown>>(
 ): Promise<T> {
   return JSON.parse(await raw(tool, input)) as T;
 }
+
+/**
+ * The files of `names` this process opened while `run` ran, in order. An open of one of
+ * `pipes` is noted and then refused, so a reader that opens a pipe can't stop the run.
+ */
+async function opensDuring(
+  names: readonly string[],
+  pipes: readonly string[],
+  run: () => Promise<void>,
+): Promise<string[]> {
+  const opened: string[] = [];
+  const note = (path: unknown): void => {
+    const name = basename(String(path));
+    if (names.includes(name) || pipes.includes(name)) opened.push(name);
+    if (pipes.includes(name)) throw new Error(`the pipe ${name} was opened`);
+  };
+  const { openSync } = fs;
+  const { open } = fsPromises;
+  const spies = [
+    spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof openSync>) => {
+      note(args[0]);
+      return openSync(...args);
+    }) as typeof openSync),
+    spyOn(fsPromises, "open").mockImplementation((async (...args: Parameters<typeof open>) => {
+      note(args[0]);
+      return await open(...args);
+    }) as typeof open),
+  ];
+  try {
+    await run();
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+  return opened;
+}
+
+/** What a call that must be refused said, or that it was not. */
+const refusal = (call: Promise<string>): Promise<string> =>
+  call.then(
+    () => "not refused",
+    (err: Error) => err.message,
+  );
 
 beforeEach(() => {
   workspace = mkdtempSync(join(tmpdir(), "crewhaus-money-"));
@@ -466,28 +510,18 @@ describe("StatementParse", () => {
   });
 
   test("a FIFO is refused without being opened, so the harness does not stall", async () => {
-    // With no writer, opening a FIFO blocks for ever, and the read was
-    // synchronous: the whole process stopped. A writer is kept waiting on
-    // the pipe here so the test stays bounded even against that code — an
-    // open would complete, and the writer would exit.
-    const fifo = join(workspace, "statement.ofx");
-    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-    const writer = Bun.spawn(["sh", "-c", `printf x > '${fifo}'`], {
-      stdout: "ignore",
-      stderr: "ignore",
+    // With no writer, opening a FIFO can block for ever, and the whole process with it. The
+    // opens are counted: none of the pipe, and one of an ordinary file, which shows that
+    // the count sees this tool's reader.
+    expect(Bun.spawnSync(["mkfifo", join(workspace, "statement.ofx")]).exitCode).toBe(0);
+    writeFileSync(join(workspace, "plain.csv"), "date,amount\n2024-01-01,1.00\n");
+    let said = "";
+    const opened = await opensDuring(["plain.csv"], ["statement.ofx"], async () => {
+      said = await refusal(raw(statementParse, { file: "statement.ofx" }));
+      await raw(statementParse, { file: "plain.csv" });
     });
-    try {
-      await Bun.sleep(100);
-      await expect(raw(statementParse, { file: "statement.ofx" })).rejects.toThrow(
-        '"statement.ofx" is a fifo, not a regular file',
-      );
-      await Bun.sleep(200);
-      // Still blocked in its open: nothing opened the pipe.
-      expect(writer.exitCode).toBeNull();
-    } finally {
-      writer.kill("SIGKILL");
-      await writer.exited;
-    }
+    expect(opened).toEqual(["plain.csv"]);
+    expect(said).toContain('"statement.ofx" is a fifo, not a regular file');
   }, 10_000);
 
   test("a file past the byte limit is refused, not cut short", async () => {

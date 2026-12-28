@@ -27,13 +27,14 @@ import * as nodePath from "node:path";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
+  type KeptPlaces,
+  type PlacedPath,
   credentialRootsOf,
   heldFileRefusal,
-  isHeldFile,
-  protectedRootBeneath,
-  protectedRootHolding,
+  keptPlaces,
   protectedRootsOf,
   protectedWriteRefusal,
+  unplacedRefusal,
 } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import { blameIgnoreRevs } from "./blame-ignore";
@@ -880,25 +881,33 @@ const linesOf = (stdout: string): string[] =>
     .filter((line) => line !== "");
 
 /**
- * The first of `names`, relative to the repository's top, that lands on a root.
- * A name lies in a root or above one only if its directory does, so each
- * directory is asked once and a long list costs its directories.
+ * Why `tool` may not change the first of `names`, relative to the repository's
+ * top, that lands on a root or whose place cannot be looked up; undefined when
+ * it may change them all. A name lies in a root or above one only if its
+ * directory does, so each directory is asked once and a long list costs its
+ * directories.
  */
-function protectedAmong(
+function changeRefusal(
+  tool: string,
   repo: Repo,
   names: readonly string[],
   roots: readonly string[],
 ): string | undefined {
-  const landsOnRoot = (at: string): boolean =>
-    protectedRootHolding(at, roots) !== undefined || protectedRootBeneath(at, roots) !== undefined;
+  const kept = keptPlaces(roots);
+  const landsOnRoot = (at: PlacedPath): boolean =>
+    kept.holding(at) !== undefined || kept.beneath(at) !== undefined;
   const dirs = new Map<string, boolean>();
-  return names.find((name) => {
-    const at = nodePath.resolve(repo.root, name);
-    const dir = nodePath.dirname(at);
-    const near = dirs.get(dir) ?? landsOnRoot(dir);
+  for (const name of names) {
+    const abs = nodePath.resolve(repo.root, name);
+    const dir = nodePath.dirname(abs);
+    const near = dirs.get(dir) ?? landsOnRoot(kept.placed(dir));
     dirs.set(dir, near);
-    return near && landsOnRoot(at);
-  });
+    if (!near) continue;
+    const at = kept.placed(abs);
+    if (!at.known) return unplacedRefusal(tool, `the change to ${name}`, abs);
+    if (landsOnRoot(at)) return protectedWriteRefusal(tool, `the change to ${name}`);
+  }
+  return undefined;
 }
 
 /**
@@ -1314,8 +1323,8 @@ export const gitSwitch: RegisteredTool = buildTool({
       if (listed === undefined) {
         return protectedWriteRefusal("GitSwitch", "a switch whose changes could not be listed");
       }
-      const hit = protectedAmong(repo, listed.names, roots);
-      if (hit !== undefined) return protectedWriteRefusal("GitSwitch", `the change to ${hit}`);
+      const refusedChange = changeRefusal("GitSwitch", repo, listed.names, roots);
+      if (refusedChange !== undefined) return refusedChange;
       nameFound = listed.targets.length > 0;
       // Only a plain switch can go on to guess. With a name that resolves to nothing
       // git fails this form too, so nothing is lost by stopping here.
@@ -1470,8 +1479,8 @@ export const gitStashPush: RegisteredTool = buildTool({
       if (names === undefined) {
         return protectedWriteRefusal("GitStashPush", "a stash whose changes could not be listed");
       }
-      const hit = protectedAmong(repo, names, roots);
-      if (hit !== undefined) return protectedWriteRefusal("GitStashPush", `the change to ${hit}`);
+      const refusedChange = changeRefusal("GitStashPush", repo, names, roots);
+      if (refusedChange !== undefined) return refusedChange;
     }
     const run = await repo.run([
       "stash",
@@ -1525,8 +1534,8 @@ export const gitStashPop: RegisteredTool = buildTool({
       if (listed === undefined) {
         return protectedWriteRefusal("GitStashPop", "a stash whose changes could not be listed");
       }
-      const hit = protectedAmong(repo, listed.names, roots);
-      if (hit !== undefined) return protectedWriteRefusal("GitStashPop", `the change to ${hit}`);
+      const refusedChange = changeRefusal("GitStashPop", repo, listed.names, roots);
+      if (refusedChange !== undefined) return refusedChange;
       configArgs = listed.configArgs;
     }
     const run = await repo.run(
@@ -1641,44 +1650,48 @@ function linkTarget(
 }
 
 /**
- * The first symbolic link a diff creates that leads to a file a run keeps from
- * its tools, or to a directory holding one in `held`, as the link's own path, or
- * undefined.
+ * Why a run that keeps files from its tools refuses a symbolic link a diff
+ * creates: one leads to such a file, or to a directory holding one in `held`,
+ * or where it leads cannot be looked up. Undefined when none does.
  */
-function linkOntoHeld(
+function linkOntoHeldRefusal(
   patchText: string,
   repo: { readonly cwd: string },
   strip: number,
-  held: readonly string[],
+  held: KeptPlaces,
 ): string | undefined {
   for (const link of symlinksCreatedByPatch(patchText, strip)) {
     if (link.target === "") continue; // a rename with no hunk keeps the target
-    const target = linkTarget(link, repo);
-    if (isHeldFile(target, held) || protectedRootBeneath(target, held) !== undefined) {
-      return link.path;
+    const target = held.placed(linkTarget(link, repo));
+    const what = `the symbolic link ${link.path} in the diff`;
+    if (!target.known) return unplacedRefusal("GitApplyPatch", what, target.abs);
+    if (held.holdsFile(target) || held.beneath(target) !== undefined) {
+      return heldFileRefusal("GitApplyPatch", what);
     }
   }
   return undefined;
 }
 
 /**
- * The first symbolic link a patch creates whose target lies in one of the run's
- * protected roots, or `undefined`. A later write through it would land in the
- * run's own record while naming a path outside it. The link's location is read
- * from the repository's top and from cwd alike, as the names above are.
+ * Why a symbolic link a patch creates may not be: its target lies in one of the
+ * run's protected roots, or cannot be looked up. A later write through it would
+ * land in the run's own record while naming a path outside it. The link's
+ * location is read from the repository's top and from cwd alike, as the names
+ * above are.
  */
-function symlinkIntoProtectedRoot(
+function linkIntoRootRefusal(
   patchText: string,
-  repo: { readonly root: string; readonly cwd: string },
+  bases: readonly string[],
   strip: number,
-  roots: readonly string[],
+  kept: KeptPlaces,
 ): string | undefined {
   for (const link of symlinksCreatedByPatch(patchText, strip)) {
     if (link.target === "") continue;
-    for (const base of [repo.root, repo.cwd]) {
-      const parent = nodePath.dirname(nodePath.resolve(base, link.path));
-      const target = nodePath.resolve(realOrUndefined(parent) ?? parent, link.target);
-      if (protectedRootHolding(target, roots) !== undefined) return link.path;
+    const what = `the patch's link ${link.path}`;
+    for (const base of bases) {
+      const target = kept.placed(linkTarget(link, { cwd: base }));
+      if (!target.known) return unplacedRefusal("GitApplyPatch", what, target.abs);
+      if (kept.holding(target) !== undefined) return protectedWriteRefusal("GitApplyPatch", what);
     }
   }
   return undefined;
@@ -1779,9 +1792,9 @@ export const gitApplyPatch: RegisteredTool = buildTool({
     // A run that keeps files from its tools holds the same names to its list,
     // for each name the diff reads from too: a copy's or a rename's source.
     const roots = protectedRootsOf(ctx);
-    const held = credentialRootsOf(ctx);
-    if (roots.length > 0 || held.length > 0) {
-      const named: string[] = [];
+    const heldRoots = credentialRootsOf(ctx);
+    if (roots.length > 0 || heldRoots.length > 0) {
+      const named = new Set<string>();
       for (const reverse of [false, true]) {
         const listed = await repo.run(
           ["apply", "--numstat", "-z", ...(reverse ? ["-R"] : []), ...strip, "-"],
@@ -1804,61 +1817,41 @@ export const gitApplyPatch: RegisteredTool = buildTool({
               "GitApplyPatch: the patch names more files than could be checked against the run's own record (session logs, spilled tool results, proof bundles) or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory). Nothing was applied. Apply it in smaller patches.",
           });
         }
-        named.push(...numstatPaths(listed.stdout));
+        for (const name of numstatPaths(listed.stdout)) named.add(name);
       }
-      const hit = named.find((name) =>
-        [repo.root, repo.cwd].some((base) => {
-          // A name above a root decides what the root is, so it counts as one
-          // inside it.
-          const at = nodePath.resolve(base, name);
-          return (
-            protectedRootHolding(at, roots) !== undefined ||
-            protectedRootBeneath(at, roots) !== undefined
-          );
-        }),
+      // The roots are looked up once, and so is each name, however many the patch has.
+      const [kept, held] = [keptPlaces(roots), keptPlaces(heldRoots)];
+      const bases = [...new Set([repo.root, repo.cwd])];
+      const places = [...named].flatMap((name) =>
+        bases.map((base) => ({ name, at: kept.placed(nodePath.resolve(base, name)) })),
+      );
+      const refuseNamed = (reason: string): string =>
+        json({ applied: false, checkedOnly, wouldApply: false, reason });
+      const lost = places.find(({ at }) => !at.known);
+      if (lost !== undefined) {
+        return refuseNamed(
+          unplacedRefusal("GitApplyPatch", `the patch's ${lost.name}`, lost.at.abs),
+        );
+      }
+      // A name above a root decides what the root is, so it counts as one inside it.
+      const hit = places.find(
+        ({ at }) => kept.holding(at) !== undefined || kept.beneath(at) !== undefined,
       );
       if (hit !== undefined) {
-        return json({
-          applied: false,
-          checkedOnly,
-          wouldApply: false,
-          reason: protectedWriteRefusal("GitApplyPatch", `the patch's ${hit}`),
-        });
+        return refuseNamed(protectedWriteRefusal("GitApplyPatch", `the patch's ${hit.name}`));
       }
       // A link a run keeps from its tools is named as such, before the floor's
       // own reading of where a link leads.
-      const onto =
-        held.length === 0 ? undefined : linkOntoHeld(input.patch, repo, input.strip ?? 1, held);
-      if (onto !== undefined) {
-        return json({
-          applied: false,
-          checkedOnly,
-          wouldApply: false,
-          reason: heldFileRefusal("GitApplyPatch", `the symbolic link ${onto} in the diff`),
-        });
-      }
-      const linked = symlinkIntoProtectedRoot(input.patch, repo, input.strip ?? 1, roots);
-      if (linked !== undefined) {
-        return json({
-          applied: false,
-          checkedOnly,
-          wouldApply: false,
-          reason: protectedWriteRefusal("GitApplyPatch", `the patch's link ${linked}`),
-        });
-      }
-      const heldName =
-        held.length === 0
+      const link =
+        (heldRoots.length === 0
           ? undefined
-          : named.find((name) =>
-              [repo.root, repo.cwd].some((base) => isHeldFile(nodePath.resolve(base, name), held)),
-            );
+          : linkOntoHeldRefusal(input.patch, repo, input.strip ?? 1, held)) ??
+        linkIntoRootRefusal(input.patch, bases, input.strip ?? 1, kept);
+      if (link !== undefined) return refuseNamed(link);
+      const heldName =
+        heldRoots.length === 0 ? undefined : places.find(({ at }) => held.holdsFile(at));
       if (heldName !== undefined) {
-        return json({
-          applied: false,
-          checkedOnly,
-          wouldApply: false,
-          reason: heldFileRefusal("GitApplyPatch", `the diff's ${heldName}`),
-        });
+        return refuseNamed(heldFileRefusal("GitApplyPatch", `the diff's ${heldName.name}`));
       }
     }
 
@@ -1979,8 +1972,8 @@ export const gitCherryPick: RegisteredTool = buildTool({
       if (ours === undefined) return refused;
       const listed = await replayNames(p, ours, steps);
       if (listed === undefined) return refused;
-      const hit = protectedAmong(repo, listed.names, roots);
-      if (hit !== undefined) return protectedWriteRefusal("GitCherryPick", `the change to ${hit}`);
+      const refusedChange = changeRefusal("GitCherryPick", repo, listed.names, roots);
+      if (refusedChange !== undefined) return refusedChange;
       configArgs = listed.configArgs;
     }
     const run = await repo.run(

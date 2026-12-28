@@ -142,7 +142,7 @@ function contain(
     if (err instanceof ToolPermissionError) {
       return {
         ok: false,
-        message: `refused path "${given}": it resolves outside the workspace root`,
+        message: `refused path "${given}": ${err.reason ?? "it resolves outside the workspace root"}`,
       };
     }
     return { ok: false, message: `refused path "${given}": ${String(err)}` };

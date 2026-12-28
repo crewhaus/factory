@@ -1,21 +1,19 @@
-import { type Dirent, type Stats, lstatSync, readdirSync, readlinkSync } from "node:fs";
+import { type Dirent, type Stats, lstatSync, readdirSync } from "node:fs";
 import * as path from "node:path";
-import {
-  type SafeFsFailure,
-  escapes,
-  fail,
-  fromErrno,
-  quote,
-  requireLimit,
-  unresolvable,
-} from "./failure";
+import { type SafeFsFailure, escapes, fail, fromErrno, quote, requireLimit } from "./failure";
 import {
   type Overlay,
+  type Placed,
   type PlannedEntry,
   isWithin,
+  lstatEntry,
+  notPlaced,
   physicalFrom,
-  physicalPath,
+  physicalFromIn,
+  physicalIn,
   prepareRoot,
+  readLinkText,
+  resolveIn,
   toPosix,
 } from "./resolve";
 import { lexicalIn } from "./write";
@@ -89,13 +87,16 @@ function movedTree(srcTop: string, dstTop: string): Overlay {
     const from = path.join(srcTop, path.relative(dstTop, p));
     let entry: PlannedEntry | undefined;
     try {
-      const st = lstatSync(from);
+      const st = lstatEntry(from);
       entry = st.isSymbolicLink()
-        ? { kind: "symlink", text: readlinkSync(from) }
+        ? { kind: "symlink", text: readLinkText(from) }
         : st.isDirectory()
           ? { kind: "directory" }
           : { kind: "file" };
-    } catch {
+    } catch (err) {
+      // What cannot be looked at is not "nothing there": the walk stops on it.
+      const code = (err as { code?: unknown }).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
       entry = undefined;
     }
     memo.set(p, entry);
@@ -142,19 +143,12 @@ export function checkRelocatedLinks(
       `${quote(src)} names the workspace root, which cannot be moved`,
     );
   }
-  let srcTop: string;
-  try {
-    srcTop = path.join(
-      physicalPath(path.dirname(sLex.abs), { known: sLex.known }),
-      path.basename(sLex.abs),
-    );
-  } catch (err) {
-    return unresolvable(src, err);
-  }
-  if (!isWithin(sRoot.physical, srcTop)) return escapes(src);
+  const srcAt = resolveIn(sRoot, src, { followLeaf: false });
+  if (!srcAt.ok) return srcAt;
+  const srcTop = srcAt.real;
   let top: Stats;
   try {
-    top = lstatSync(srcTop);
+    top = lstatEntry(srcTop);
   } catch (err) {
     return fromErrno(src, err, "moved");
   }
@@ -170,16 +164,14 @@ export function checkRelocatedLinks(
       `${quote(dst)} names the workspace root; move to a path below it`,
     );
   }
-  let dstTop: string;
+  let dstAt: Placed;
   try {
-    dstTop = path.join(
-      physicalPath(path.dirname(dLex.abs), { known: dLex.known }),
-      path.basename(dLex.abs),
-    );
+    dstAt = physicalIn(dRoot.physical, path.dirname(dLex.abs), { known: dLex.known });
   } catch (err) {
-    return unresolvable(dst, err);
+    return notPlaced(dRoot, dst, err, "its directory");
   }
-  if (!isWithin(dRoot.physical, dstTop)) return escapes(dst, "its directory");
+  if (!dstAt.inside) return escapes(dst, "its directory");
+  const dstTop = path.join(dstAt.at, path.basename(dLex.abs));
   if (isWithin(srcTop, dstTop)) {
     return fail(
       "overlaps-source",
@@ -209,19 +201,19 @@ export function checkRelocatedLinks(
     }
     let text: string;
     try {
-      text = readlinkSync(srcReal);
+      text = readLinkText(srcReal);
     } catch (err) {
       return fromErrno(join(srcRel, rel), err, "read");
     }
     const placed = rel === "" ? dstTop : path.join(dstTop, rel);
-    let target: string;
+    let to: Placed;
     try {
-      target = physicalFrom(path.dirname(placed), text, { overlay });
+      to = physicalFromIn(dRoot.physical, path.dirname(placed), text, { overlay });
     } catch (err) {
-      return unresolvable(join(srcRel, rel), err);
+      return notPlaced(dRoot, join(srcRel, rel), err);
     }
-    if (isWithin(dRoot.physical, target)) return undefined;
-    if (keepUnchanged && landsNowAt(srcReal, text, target)) {
+    if (to.inside) return undefined;
+    if (keepUnchanged && landsNowAt(srcReal, text, to.at)) {
       outsideLinks.push(join(dstRel, rel));
       return undefined;
     }

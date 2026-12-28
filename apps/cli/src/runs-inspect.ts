@@ -44,6 +44,7 @@ import {
   foldTimeline,
   foldWhy,
   loadRun,
+  maskTree,
   terminalSafe,
 } from "@crewhaus/run-inspect";
 import { REDACTED_VALUE, isCredentialKey, maskText } from "@crewhaus/spec-patch";
@@ -74,34 +75,31 @@ function refused(answer: InspectRefusal): RunsOutput {
 }
 
 /**
- * A view as it may leave this process: made ready for the masker (invisible characters out;
+ * A value as it may leave this process: made ready for the masker (invisible characters out;
  * a JSON text's credential-named values, the value after a credential flag in an argument
- * list, and what the masker finds in the text only without its layout replaced), then the
- * harness's env values scrubbed, what `maskText` finds in every string masked, and every
- * value under a credential's key name replaced.
+ * list, and what the masker finds in the text only without its layout replaced), then what
+ * `maskText` finds in every string, a key too, masked, and every value under a credential's key
+ * name replaced. `scrub` replaces the values of the harness's own variables first. With
+ * `keepsUnseen`, a string keeps its invisible characters unless something in it is hidden, for a
+ * command that prints them as escapes.
  */
-export function maskedView(view: unknown, harnessDir: string): unknown {
-  const scrub = harnessScrubber(harnessDir);
-  const mask = (text: string): string => maskText(scrub(text));
-  const ready = beforeMask(view, {
+export function maskedValue(
+  value: unknown,
+  given: { readonly scrub?: (text: string) => string; readonly keepsUnseen?: boolean } = {},
+): unknown {
+  const { scrub = (text) => text, keepsUnseen = false } = given;
+  const options = {
     isSecretName: isCredentialKey,
     redacted: REDACTED_VALUE,
-    mask,
-  });
-  const walk = (value: unknown, underKey: boolean): unknown => {
-    if (typeof value === "string") return underKey ? REDACTED_VALUE : mask(value);
-    if (Array.isArray(value)) return value.map((item) => walk(item, underKey));
-    if (typeof value === "object" && value !== null) {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [
-          key,
-          walk(item, underKey || isCredentialKey(key)),
-        ]),
-      );
-    }
-    return underKey && value !== null && value !== undefined ? REDACTED_VALUE : value;
+    mask: (text: string): string => maskText(scrub(text)),
+    keepsUnseen,
   };
-  return walk(ready, false);
+  return maskTree(beforeMask(value, options), options);
+}
+
+/** A view as it may leave this process: a {@link maskedValue}, the harness's env values scrubbed. */
+export function maskedView(view: unknown, harnessDir: string): unknown {
+  return maskedValue(view, { scrub: harnessScrubber(harnessDir) });
 }
 
 /** The longest piece of content a view prints, in characters. */

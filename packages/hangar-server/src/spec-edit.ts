@@ -85,12 +85,14 @@ import {
   isBoundedTree,
   isCredentialKey,
   isOptimizable,
+  placedYaml,
   protectedBarChange,
   securityChangesBetween,
   specHasPath,
   surfaceFor,
   surfaceMatchesFrom,
   withPatchApplied,
+  yamlFault,
 } from "@crewhaus/spec-patch";
 import {
   type CommitFailure,
@@ -116,7 +118,7 @@ import {
   requirePermission,
   requireTypedConfirm,
 } from "./m3";
-import { maskDeep, maskSpecYaml, maskText } from "./mask";
+import { maskDeep, maskDiagnostic, maskSpecYaml, maskText } from "./mask";
 import { resolveContained } from "./safety";
 import { type ChildTimer, type SpawnChild, validateInHarness } from "./spec-validator-child";
 
@@ -154,10 +156,6 @@ function refusal(
  *  not when there is not, and the verb that would create it. */
 function base(present: boolean, note: string | null, verb: string | null): Record<string, unknown> {
   return { present, note, verb };
-}
-
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -292,10 +290,21 @@ function rowsOf(
     message: string;
     code?: string | null;
   }>,
+  ownText?: string,
 ): SpecIssueRow[] {
+  // A harness's own version of the schema, asked about `ownText`, may repeat what its parser said, which
+  // quotes the text. What is wrong with it is asked once, whatever the number of rows. This Home's own
+  // schema says it in fixed words.
+  let fault: string | undefined;
+  const messageOf = ({ code, message }: { code?: string | null; message: string }): string => {
+    const isFault = code === "yaml_syntax" || message.startsWith("invalid YAML");
+    if (ownText === undefined || !isFault) return maskDiagnostic(message);
+    fault ??= yamlFault(ownText) ?? "it can't be read";
+    return `invalid YAML: ${fault}`;
+  };
   return issues.map((issue) => ({
     path: issue.path.map((p) => String(p)),
-    message: maskText(issue.message),
+    message: messageOf(issue),
     ...(typeof issue.code === "string" ? { code: issue.code } : {}),
   }));
 }
@@ -341,7 +350,7 @@ async function managerCheck(
       issues = rowsOf(result.issues);
       version = result.schema.version;
     } catch (err) {
-      issues = [{ path: [], message: maskText(errText(err)), code: "parser_failed" }];
+      issues = [{ path: [], message: maskDiagnostic(err), code: "parser_failed" }];
     }
   }
   if (op === "issues") return { source: "manager", version, note, issues };
@@ -351,7 +360,7 @@ async function managerCheck(
     if (!endless) parsed = parseSpec(yamlText);
     else parseError = ENDLESS_SETTINGS_ISSUE.message;
   } catch (err) {
-    parseError = errText(err);
+    parseError = maskDiagnostic(err);
   }
   return {
     source: "manager",
@@ -409,7 +418,7 @@ export async function checkSpec(
     source: "harness",
     version,
     note: null,
-    issues: rowsOf(answer.issues),
+    issues: rowsOf(answer.issues, yamlText),
     ...(answer.schema !== undefined ? { schema: answer.schema } : {}),
     ...(answer.parsed !== undefined && answer.parsed !== null ? { parsed: answer.parsed } : {}),
     ...(op === "schema" && (answer.parsed === undefined || answer.parsed === null)
@@ -873,8 +882,11 @@ const MAX_PLACEHOLDER_NODES = 200_000;
 /** Nothing at this path in the current file. */
 const ABSENT: unique symbol = Symbol("absent");
 
-/** Where a placeholder sits: in a mapping's key (`key`) or in a string value (`value`). */
-type PlaceholderHit = { readonly path: string[]; readonly kind: "key" | "value" | "budget" };
+/** Where a placeholder sits: in a mapping's key (`key`), in a string value (`value`) or in a comment. */
+type PlaceholderHit = {
+  readonly path: string[];
+  readonly kind: "key" | "value" | "comment" | "budget";
+};
 
 /** Whether a text holds `[redacted]`, or a `«NAME»` token of a placeholder's shape. */
 function holdsPlaceholder(text: string): boolean {
@@ -888,6 +900,24 @@ function parsedTree(text: string): { tree: unknown } | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * How often each comment that holds a placeholder stands in a text. Of one whose comments can't be told
+ * from its values, each line that has a `#` counts from there on.
+ */
+function maskedComments(text: string): Map<string, number> {
+  const found = new Map<string, number>();
+  if (!holdsPlaceholder(text)) return found;
+  const comments =
+    placedYaml(text)?.comments.map(({ start, end }) => text.slice(start, end)) ??
+    text.match(/#.*/g) ??
+    [];
+  for (const comment of comments) {
+    const said = comment.trimEnd();
+    if (holdsPlaceholder(said)) found.set(said, (found.get(said) ?? 0) + 1);
+  }
+  return found;
 }
 
 function placeholderHits(before: string | undefined, after: string): PlaceholderHit[] {
@@ -935,6 +965,10 @@ function placeholderHits(before: string | undefined, after: string): Placeholder
       }
     }
   }
+  // A comment has no path, so it is known by what it says, as often as the file says it.
+  const known = maskedComments(before ?? "");
+  const isNew = [...maskedComments(after)].some(([said, times]) => times > (known.get(said) ?? 0));
+  if (isNew) hits.push({ path: [], kind: "comment" });
   return hits;
 }
 
@@ -945,7 +979,8 @@ function placeholderHits(before: string | undefined, after: string): Placeholder
  * variable's name or a spec credential key), in a string value or in a mapping's
  * key, at any depth. The text's shape alone decides, never what an
  * environment holds. Text the file already holds at that exact path (sequence
- * indexes included) is kept. `***` is never a placeholder here: prose and globs
+ * indexes included) is kept. A comment that holds one and is none of the file's
+ * comments answers the root path. `***` is never a placeholder here: prose and globs
  * use it, and neither is a guillemet span of any other shape (`«x y»`).
  *
  * Pure, and never throws. An `after` that is not YAML answers `[]` (the
@@ -983,6 +1018,14 @@ function placeholderIssue(hit: PlaceholderHit): EditIssueRow {
       path: [],
       message:
         "This spec is too large to check for hidden values here. Edit crewhaus.yaml instead.",
+      code: PLACEHOLDER_ISSUE_CODE,
+    };
+  }
+  if (hit.kind === "comment") {
+    return {
+      path: [],
+      message:
+        "A comment holds the placeholder for a hidden value. Type what it said, or take the comment out.",
       code: PLACEHOLDER_ISSUE_CODE,
     };
   }
@@ -1582,7 +1625,7 @@ export function previewSpecEdits(
       ok: false,
       entries: [],
       diff: "",
-      error: maskText(errText(err)),
+      error: maskDiagnostic(err),
       yaml: null,
       stage: "apply",
     };
@@ -2139,7 +2182,7 @@ export async function specSchemaView(view: SpecView): Promise<Record<string, unk
         `this schema has no definition for target "${file.target}" — showing the whole spec union`;
     }
   } catch (err) {
-    schemaNote = maskText(errText(err));
+    schemaNote = maskDiagnostic(err);
   }
 
   let effective: EffectiveRow[] = [];
@@ -2354,7 +2397,7 @@ export const specVersionDiff: M3Handler = (ctx) => {
   try {
     entries = diffEntries(left, right);
   } catch (err) {
-    note = maskText(errText(err));
+    note = maskDiagnostic(err);
   }
   return {
     ...base(
@@ -2678,7 +2721,7 @@ export async function specDraftView(
     try {
       diff = renderDiff(diffEntries(file.text, draft.text));
     } catch (err) {
-      diff = maskText(errText(err));
+      diff = maskDiagnostic(err);
     }
   } else if (Array.isArray(draft.edits)) {
     edits = draft.edits.map(maskDraftEdit);

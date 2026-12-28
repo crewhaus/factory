@@ -12,10 +12,13 @@
  */
 import { type DataPathEntry, type DataPathManifest, modelDataPath } from "@crewhaus/ir/slots";
 import {
+  type FenceEndpoint,
   type LocalityFence,
+  endpointLocality,
+  endpointOfUrl,
   fenceRefusal,
-  hostOfUrl,
-  isLoopbackHost,
+  googleEndpointOf,
+  withProxies,
 } from "@crewhaus/run-context/hosts";
 
 /** A harness's posture (`people.processing`) or a grant's own rule. */
@@ -74,33 +77,36 @@ export type BootDataPathInputs = {
   readonly env?: Readonly<Record<string, string | undefined>>;
 };
 
-/** The environment variable that moves each provider's endpoint, with the provider it moves. */
+/**
+ * The environment variable that moves each provider's endpoint, with the provider it moves;
+ * of two for one provider, the later row wins. Gemini and Vertex AI are `googleEndpointOf`'s.
+ */
 const BASE_URL_OVERRIDES: ReadonlyArray<readonly [provider: string, name: string]> = [
   ["anthropic", "ANTHROPIC_BASE_URL"],
   ["openai", "OPENAI_BASE_URL"],
   ["azure", "AZURE_OPENAI_ENDPOINT"],
-  ["gemini", "GOOGLE_GEMINI_BASE_URL"],
-  ["vertex", "GOOGLE_VERTEX_BASE_URL"],
-  ["vertex", "ANTHROPIC_VERTEX_BASE_URL"],
   ["bedrock", "AWS_ENDPOINT_URL"],
   ["bedrock", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"],
 ];
 
-function moved(entry: DataPathEntry, url: string): DataPathEntry {
-  const host = hostOfUrl(url);
-  const { fixed: _fixed, host: _host, ...rest } = entry;
+/** `entry` at `at`, with nothing of where it was before. */
+function movedTo(entry: DataPathEntry, at: FenceEndpoint): DataPathEntry {
   return {
-    ...rest,
-    ...(host !== undefined ? { host } : {}),
-    locality: host !== undefined && isLoopbackHost(host) ? "loopback" : "remote",
+    kind: entry.kind,
+    label: entry.label,
+    ...(entry.family !== undefined ? { family: entry.family } : {}),
+    ...at,
+    locality: endpointLocality(at),
   };
 }
 
 /**
  * `manifest` as a booting harness sees it: a `--model` override replaces
  * the agent's model slots (a pool, tiers and failovers are dropped with it),
- * the injection classifier's model is added, and a base-URL override in the
- * environment moves its provider's entries to the URL's host.
+ * the injection classifier's model is added, a base-URL override in the
+ * environment moves its provider's entries to the URL's host, a Gemini or
+ * Vertex AI entry goes where the environment sends its own client, and every
+ * entry carries the proxies its requests are judged by (`proxiesOf`).
  */
 export function withBootInputs(
   manifest: DataPathManifest,
@@ -119,8 +125,13 @@ export function withBootInputs(
     const url = env[name];
     if (url === undefined || url === "") continue;
     entries = entries.map((e) =>
-      e.kind === "model" && e.provider === provider ? moved(e, url) : e,
+      e.kind === "model" && e.family === undefined && e.provider === provider
+        ? movedTo(e, { provider, ...endpointOfUrl(url) })
+        : e,
     );
   }
-  return { entries };
+  entries = entries.map((e) =>
+    e.family !== undefined ? movedTo(e, googleEndpointOf(e.family, env).at) : e,
+  );
+  return { entries: entries.map((e) => withProxies(e, env)) };
 }

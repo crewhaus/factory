@@ -20,6 +20,7 @@
     "@crewhaus/harness-lifecycle": "workspace:*",
     "@crewhaus/knowledge-index": "workspace:*",
     "@crewhaus/people": "workspace:*",
+    "@crewhaus/run-context": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"

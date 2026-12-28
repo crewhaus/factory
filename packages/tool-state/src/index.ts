@@ -51,12 +51,10 @@ import {
   credentialRootsOf,
   gitDirectoryWriteRefusal,
   heldFileRefusal,
-  isHeldFile,
-  landsInGitDirectory,
-  protectedRootBeneath,
-  protectedRootHolding,
+  keptPlaces,
   protectedRootsOf,
   protectedWriteRefusal,
+  samePlace,
 } from "@crewhaus/tool-safety/fs";
 import { z } from "zod";
 import {
@@ -112,6 +110,7 @@ import {
   describeIoError,
   errorCode,
   fileSize,
+  keptForCall,
   listNames,
   readBytes,
   readJsonFile,
@@ -120,6 +119,7 @@ import {
   removeFile,
   removeTree,
   sha256,
+  stateEntry,
   statePath,
   stateRoot,
   walkFiles,
@@ -427,17 +427,17 @@ export const kvSet: RegisteredTool = stateTool({
     }
 
     const root = stateRoot("KvSet", input.stateDir, protectedRootsOf(ctx));
-    const abs = statePath(
+    const { entry, at } = stateEntry(
       "KvSet",
       root,
       KV_DIR,
       encodeSegment(input.namespace),
       `${encodeSegment(input.key)}.json`,
     );
-    const rel = relativeToRoot(root, abs);
+    const rel = relativeToRoot(root, entry);
 
-    const locked = await withLock(`${abs}.lock`, () => {
-      const existing = loadRecord(abs, rel);
+    const locked = await withLock(`${entry}.lock`, () => {
+      const existing = loadRecord(at(), rel);
       if (existing.kind === "broken") return existing.message;
       const current = existing.kind === "missing" ? undefined : existing.record.version;
       const conflict = casConflict(current, input.expectedVersion);
@@ -458,7 +458,7 @@ export const kvSet: RegisteredTool = stateTool({
           : {}),
         ...(now.ms !== undefined ? { updatedAt: formatInstant(now.ms) } : {}),
       };
-      const bytes = writeJsonAtomic(abs, record);
+      const bytes = writeJsonAtomic(entry, record);
       return json({
         stored: true,
         namespace: input.namespace,
@@ -571,22 +571,22 @@ export const kvDelete: RegisteredTool = stateTool({
     if (badKey !== undefined) return badKey;
 
     const root = stateRoot("KvDelete", input.stateDir, protectedRootsOf(ctx));
-    const abs = statePath(
+    const { entry, at } = stateEntry(
       "KvDelete",
       root,
       KV_DIR,
       encodeSegment(input.namespace),
       `${encodeSegment(input.key)}.json`,
     );
-    const rel = relativeToRoot(root, abs);
+    const rel = relativeToRoot(root, entry);
 
-    const locked = await withLock(`${abs}.lock`, () => {
-      const existing = loadRecord(abs, rel);
+    const locked = await withLock(`${entry}.lock`, () => {
+      const existing = loadRecord(at(), rel);
       if (existing.kind === "broken") {
         // A corrupt record can still be deleted — that is half the point of a
         // delete — but not under a version check it cannot satisfy.
         if (input.expectedVersion !== undefined) return existing.message;
-        return json({ deleted: removeFile(abs), existed: true, corrupt: true });
+        return json({ deleted: removeFile(entry), existed: true, corrupt: true });
       }
       if (existing.kind === "missing") {
         const conflict = casConflict(undefined, input.expectedVersion);
@@ -599,7 +599,7 @@ export const kvDelete: RegisteredTool = stateTool({
       if (conflict !== undefined) {
         return json({ deleted: false, conflict: true, reason: conflict, currentVersion: version });
       }
-      return json({ deleted: removeFile(abs), existed: true, version });
+      return json({ deleted: removeFile(entry), existed: true, version });
     });
     return locked.ok ? locked.value : locked.reason;
   },
@@ -732,16 +732,16 @@ export const counterIncrement: RegisteredTool = stateTool({
     const by = input.by ?? 1;
 
     const root = stateRoot("CounterIncrement", input.stateDir, protectedRootsOf(ctx));
-    const abs = statePath(
+    const { entry, at } = stateEntry(
       "CounterIncrement",
       root,
       COUNTER_DIR,
       `${encodeSegment(input.name)}.json`,
     );
-    const rel = relativeToRoot(root, abs);
+    const rel = relativeToRoot(root, entry);
 
-    const locked = await withLock(`${abs}.lock`, () => {
-      const outcome = readJsonFile(abs, SMALL_FILE_BYTES);
+    const locked = await withLock(`${entry}.lock`, () => {
+      const outcome = readJsonFile(at(), SMALL_FILE_BYTES);
       if (outcome.kind === "corrupt") return corruptMessage(rel, outcome.reason);
       let previous = 0;
       let version = 0;
@@ -767,7 +767,7 @@ export const counterIncrement: RegisteredTool = stateTool({
         version: version + 1,
         ...(now.ms !== undefined ? { updatedAt: formatInstant(now.ms) } : {}),
       };
-      writeJsonAtomic(abs, record);
+      writeJsonAtomic(entry, record);
       return json({
         applied: true,
         name: input.name,
@@ -918,7 +918,7 @@ export const checkpointSave: RegisteredTool = stateTool({
         return json({ saved: false, conflict: true, reason: conflict, latestVersion: latest ?? 0 });
       }
       const version = (latest ?? 0) + 1;
-      const abs = statePath(
+      const { entry } = stateEntry(
         "CheckpointSave",
         root,
         CHECKPOINT_DIR,
@@ -932,21 +932,21 @@ export const checkpointSave: RegisteredTool = stateTool({
         ...(now.ms !== undefined ? { savedAt: formatInstant(now.ms) } : {}),
         data: input.data,
       })}\n`;
-      if (!createExclusive(abs, line)) {
+      if (!createExclusive(entry, line)) {
         return `checkpoint "${input.name}" version ${version} already exists — another writer got there first; re-read with CheckpointList and retry`;
       }
       const pruned: number[] = [];
       if (input.keep !== undefined) {
         const all = [...versions, version];
         for (const old of all.slice(0, Math.max(0, all.length - input.keep))) {
-          const oldAbs = statePath(
+          const { entry: oldEntry } = stateEntry(
             "CheckpointSave",
             root,
             CHECKPOINT_DIR,
             folder,
             versionFileName(old),
           );
-          if (removeFile(oldAbs)) pruned.push(old);
+          if (removeFile(oldEntry)) pruned.push(old);
         }
       }
       return json({
@@ -1373,11 +1373,16 @@ export const noteWrite: RegisteredTool = stateTool({
     if (now.error !== undefined) return now.error;
 
     const root = stateRoot("NoteWrite", input.stateDir, protectedRootsOf(ctx));
-    const abs = statePath("NoteWrite", root, NOTE_DIR, `${encodeSegment(input.id)}.json`);
-    const rel = relativeToRoot(root, abs);
+    const { entry, at } = stateEntry(
+      "NoteWrite",
+      root,
+      NOTE_DIR,
+      `${encodeSegment(input.id)}.json`,
+    );
+    const rel = relativeToRoot(root, entry);
 
-    const locked = await withLock(`${abs}.lock`, () => {
-      const outcome = readJsonFile(abs, MAX_VALUE_BYTES * 2);
+    const locked = await withLock(`${entry}.lock`, () => {
+      const outcome = readJsonFile(at(), MAX_VALUE_BYTES * 2);
       if (outcome.kind === "corrupt" && input.ifAbsent === true) {
         return corruptMessage(rel, outcome.reason);
       }
@@ -1399,7 +1404,7 @@ export const noteWrite: RegisteredTool = stateTool({
       // would produce a file this package could never read again.
       const tooLarge = sizeGuard("text", record);
       if (tooLarge !== undefined) return tooLarge;
-      const bytes = writeJsonAtomic(abs, record);
+      const bytes = writeJsonAtomic(entry, record);
       return json({
         written: true,
         id: input.id,
@@ -1569,7 +1574,7 @@ export const indexBuild: RegisteredTool = stateTool({
       }
       if (seen.has(safe.rel)) continue;
       seen.add(safe.rel);
-      const outcome = readTextFile(safe.abs, MAX_INDEXED_FILE_BYTES);
+      const outcome = readTextFile(safe.real, MAX_INDEXED_FILE_BYTES);
       if (outcome.kind === "missing") {
         skipped.push({ path: safe.rel, reason: "no such file" });
         continue;
@@ -1593,7 +1598,12 @@ export const indexBuild: RegisteredTool = stateTool({
 
     const index = buildIndex(docs);
     const root = stateRoot("IndexBuild", input.stateDir, protectedRootsOf(ctx));
-    const abs = statePath("IndexBuild", root, INDEX_DIR, `${encodeSegment(input.name)}.json`);
+    const { entry } = stateEntry(
+      "IndexBuild",
+      root,
+      INDEX_DIR,
+      `${encodeSegment(input.name)}.json`,
+    );
     // Serialise first and check the size: `IndexSearch` reads with a cap, so
     // an index written over it would be built successfully and then be
     // unreadable forever. Better to refuse the build and say how to shrink it.
@@ -1606,7 +1616,7 @@ export const indexBuild: RegisteredTool = stateTool({
     if (buffer.byteLength > MAX_FILE_BYTES) {
       return `the index would be ${buffer.byteLength} bytes, over the ${MAX_FILE_BYTES} limit IndexSearch can read — build it over fewer or smaller files, or split it into several named indexes`;
     }
-    const bytes = writeBuffer(abs, buffer);
+    const bytes = writeBuffer(entry, buffer);
 
     return json({
       name: input.name,
@@ -1678,14 +1688,15 @@ export const indexSearch: RegisteredTool = stateTool({
       ...(input.minScore !== undefined ? { minScore: input.minScore } : {}),
     });
     const snippetChars = input.snippetChars ?? 0;
-    const held = credentialRootsOf(ctx);
+    const heldRoots = credentialRootsOf(ctx);
+    const held = keptPlaces(heldRoots);
 
     const hits = result.hits.map((hit) => {
       let state: "current" | "changed" | "missing" = "current";
       let text: string | undefined;
       try {
         const safe = resolveSafe("IndexSearch", hit.id);
-        if (held.length > 0 && isHeldFile(safe.abs, held)) {
+        if (heldRoots.length > 0 && held.holdsFile(safe.abs)) {
           return {
             path: hit.id,
             score: hit.score,
@@ -1693,13 +1704,13 @@ export const indexSearch: RegisteredTool = stateTool({
             file: "missing" as const,
           };
         }
-        const stats = statSync(safe.abs);
+        const stats = statSync(safe.real);
         const sizeChanged = hit.entry.bytes !== undefined && hit.entry.bytes !== stats.size;
         const timeChanged =
           hit.entry.mtimeMs !== undefined && hit.entry.mtimeMs !== Math.round(stats.mtimeMs);
         if (sizeChanged || timeChanged) state = "changed";
         if (snippetChars > 0) {
-          const read = readTextFile(safe.abs, MAX_INDEXED_FILE_BYTES);
+          const read = readTextFile(safe.real, MAX_INDEXED_FILE_BYTES);
           if (read.kind === "ok") text = snippet(read.value, result.terms, snippetChars);
         }
       } catch {
@@ -1747,12 +1758,12 @@ export const indexSearch: RegisteredTool = stateTool({
  * directory, and the import is refused rather than allowed to delete it.
  */
 function replaceRefusal(root: SafePath): string | undefined {
-  if (root.abs === workspaceRoot()) {
+  if (samePlace(root.real, workspaceRoot())) {
     return "StateImport will not replace the workspace root — point `stateDir` at a state directory (the default is '.crewhaus/state')";
   }
   let entries: string[];
   try {
-    entries = readdirSync(root.abs, { withFileTypes: true })
+    entries = readdirSync(root.real, { withFileTypes: true })
       .filter((entry) => !(entry.isDirectory() && STATE_DIRS.has(entry.name)))
       .map((entry) => entry.name);
   } catch (err) {
@@ -1781,15 +1792,16 @@ export const stateExport: RegisteredTool = stateTool({
   concurrencySafe: true,
   execute: async (input, ctx) => {
     const root = stateRoot("StateExport", input.stateDir);
-    const { files, truncated } = walkFiles(root.abs, MAX_EXPORT_FILES);
+    const { files, truncated } = walkFiles(root.real, MAX_EXPORT_FILES);
     const asked = files.filter(
       (file) => input.prefix === undefined || file.path.startsWith(input.prefix),
     );
     // A run that keeps files from its tools gets a document without them, and
     // the count of what it left out: a refusal would give it no document at all.
-    const held = credentialRootsOf(ctx);
+    const heldRoots = credentialRootsOf(ctx);
+    const held = keptPlaces(heldRoots);
     const selected =
-      held.length === 0 ? asked : asked.filter((file) => !isHeldFile(file.abs, held));
+      heldRoots.length === 0 ? asked : asked.filter((file) => !held.holdsFile(file.abs));
     const heldBack = asked.length - selected.length;
     const totalBytes = selected.reduce((sum, file) => sum + file.bytes, 0);
     if (totalBytes > MAX_EXPORT_BYTES) {
@@ -1887,46 +1899,59 @@ export const stateImport: RegisteredTool = stateTool({
     // forged fetch grounds any text. Refused in every mode, before anything
     // is written, as CopyPath and MovePath refuse.
     const protectedRoots = protectedRootsOf(ctx);
-    const held = credentialRootsOf(ctx);
-    if (
-      mode === "replace" &&
-      protectedRoots.length > 0 &&
-      protectedRootBeneath(root.abs, protectedRoots) !== undefined
-    ) {
+    const heldRoots = credentialRootsOf(ctx);
+    // Looked up once: a document can hold thousands of entries.
+    const kept = keptForCall(protectedRoots);
+    const held = keptPlaces(heldRoots);
+    if (mode === "replace" && kept.beneath(root.abs) !== undefined) {
       return protectedWriteRefusal("StateImport", `replacing ${root.rel}`);
     }
 
     // Validate every path BEFORE writing anything, so a document with one bad
     // entry cannot leave the state directory half-replaced.
-    const planned: Array<{ path: string; target: string; body: Buffer }> = [];
+    const planned: Array<{ path: string; entry: string; body: Buffer }> = [];
     const refused: Array<{ path: string; reason: string }> = [];
+    const taken = new Map<string, string>();
     let plannedBytes = 0;
     for (const file of input.document.files) {
       if (entryNameEscapes(file.path)) {
         refused.push({ path: file.path, reason: "path segment would escape the state directory" });
         continue;
       }
-      const segments = file.path.split("/");
-      let target: string;
+      let entry: string;
       try {
-        target = statePath("StateImport", root, ...segments);
+        ({ entry } = stateEntry("StateImport", root, ...file.path.split("/")));
       } catch (err) {
         if (err instanceof ToolPermissionError) {
-          refused.push({ path: file.path, reason: "resolves outside the state directory" });
+          refused.push({
+            path: file.path,
+            reason: err.reason ?? "resolves outside the state directory",
+          });
           continue;
         }
         throw err;
       }
-      if (protectedRoots.length > 0 && protectedRootHolding(target, protectedRoots) !== undefined) {
+      // Asked of the entry by the name the document gives it, which counts where
+      // that leads, and by its own directory's: git reads a `.git` that is a link
+      // as its directory, wherever that link leads.
+      const both = [...new Set([path.join(root.abs, file.path), entry])].map(kept.placed);
+      if (both.some((at) => kept.holding(at) !== undefined)) {
         return protectedWriteRefusal("StateImport", `importing ${file.path}`);
       }
       // Read with the state directory in front: `config` imported to `.git` has
       // no such name of its own, and neither does an entry behind a link.
-      if (protectedRoots.length > 0 && landsInGitDirectory(target)) {
+      if (protectedRoots.length > 0 && both.some(kept.inGitDirectory)) {
         return gitDirectoryWriteRefusal("StateImport", `importing ${file.path}`);
       }
-      if (held.length > 0 && isHeldFile(target, held)) {
+      if (heldRoots.length > 0 && both.some(held.holdsFile)) {
         return heldFileRefusal("StateImport", `importing ${file.path}`);
+      }
+      // Two names of the document can lead to one file through a directory that
+      // is a link. `replace` takes the links away first, so there they are two.
+      const other = mode === "merge" ? taken.get(entry) : undefined;
+      if (other !== undefined && other !== file.path) {
+        refused.push({ path: file.path, reason: `is the same file as "${other}"` });
+        continue;
       }
       const body =
         file.encoding === "utf8"
@@ -1940,7 +1965,8 @@ export const stateImport: RegisteredTool = stateTool({
         continue;
       }
       plannedBytes += body.byteLength;
-      planned.push({ path: file.path, target, body });
+      taken.set(entry, file.path);
+      planned.push({ path: file.path, entry, body });
     }
     planned.sort((a, b) => compareStrings(a.path, b.path));
 
@@ -1952,11 +1978,17 @@ export const stateImport: RegisteredTool = stateTool({
       // `replace` empties the directory rather than removing it, so a state
       // directory that is itself a mount point or the process's cwd survives.
       if (mode === "replace") {
-        for (const name of listNames(root.abs, "dir")) removeTree(path.join(root.abs, name));
-        for (const name of listNames(root.abs, "file")) removeFile(path.join(root.abs, name));
+        for (const name of listNames(root.real, "dir")) removeTree(path.join(root.real, name));
+        for (const name of listNames(root.real, "file")) removeFile(path.join(root.real, name));
       }
       for (const file of planned) {
-        writeBuffer(file.target, file.body);
+        // The links the entries were placed through went with the old tree, so
+        // each is placed again, in the directory it is now in.
+        const entry =
+          mode === "replace"
+            ? stateEntry("StateImport", root, ...file.path.split("/")).entry
+            : file.entry;
+        writeBuffer(entry, file.body);
         written += 1;
       }
     }
@@ -2004,17 +2036,17 @@ export const dedupeMark: RegisteredTool = stateTool({
     if (now.error !== undefined) return now.error;
 
     const root = stateRoot("DedupeMark", input.stateDir, protectedRootsOf(ctx));
-    const abs = statePath(
+    const { entry, at } = stateEntry(
       "DedupeMark",
       root,
       DEDUPE_DIR,
       encodeSegment(input.scope),
       `${encodeSegment(input.id)}.json`,
     );
-    const rel = relativeToRoot(root, abs);
+    const rel = relativeToRoot(root, entry);
 
     if (input.peek === true) {
-      const existing = readJsonFile(abs, SMALL_FILE_BYTES);
+      const existing = readJsonFile(at(), SMALL_FILE_BYTES);
       if (existing.kind === "corrupt") return corruptMessage(rel, existing.reason);
       return json({
         scope: input.scope,
@@ -2035,10 +2067,10 @@ export const dedupeMark: RegisteredTool = stateTool({
       ...(now.ms !== undefined ? { at: formatInstant(now.ms) } : {}),
       ...(input.note !== undefined ? { note: input.note } : {}),
     };
-    if (createExclusive(abs, `${JSON.stringify(record)}\n`)) {
+    if (createExclusive(entry, `${JSON.stringify(record)}\n`)) {
       return json({ scope: input.scope, id: input.id, alreadySeen: false, marked: true });
     }
-    const existing = readJsonFile(abs, SMALL_FILE_BYTES);
+    const existing = readJsonFile(at(), SMALL_FILE_BYTES);
     if (existing.kind === "corrupt") return corruptMessage(rel, existing.reason);
     return json({
       scope: input.scope,

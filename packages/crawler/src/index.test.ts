@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type {
   Citation,
   CitationTracker,
@@ -1264,24 +1264,10 @@ describe("createCrawler — DNS-rebinding pin", () => {
 });
 
 /**
- * Regression — the DANGLING-symlink hole in the crawler's own copy of the
- * path resolver.
- *
  * The crawler checks a `file://` path against a LIST of allowed roots rather
- * than one workspace root, so it carries its own copy of the resolver that
- * the tool packages share — and it was the last copy still probing the walk
- * with `existsSync`. `existsSync` FOLLOWS symlinks, so a link whose target is
- * missing answers false: the walk stepped past it, treated it as a plain
- * missing leaf, and re-appended the name to the realpath'd parent, where it
- * passed the root check. What made this copy easy to miss is that it is not
- * a `tool-*` package, so neither the repo-wide sweep nor the drift guard in
- * `apps/cli/src/tool-registry.test.ts` looked at it.
- *
- * These are refusals, not escapes: the read that follows fails anyway
- * because a dangling link has nothing behind it. What the fix buys is that
- * the path is refused at the boundary rather than admitted and then failing
- * incidentally — which is what the crawler's callers rely on, and what
- * closes the window if the target is created between the check and the read.
+ * than one workspace root. Where the path lands is the walk the tool packages
+ * share: a link whose target does not exist yet is followed as any other, and
+ * a refusal is the root check's, not the failed read that would follow it.
  */
 describe("createCrawler — dangling-symlink containment", () => {
   test("a dangling symlink leading outside the roots is refused", async () => {
@@ -1324,6 +1310,60 @@ describe("createCrawler — dangling-symlink containment", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("a path whose place cannot be looked up is refused with why", async () => {
+    const root = newRoot();
+    try {
+      symlinkSync("loop.txt", join(root, "loop.txt"));
+      const crawler = createCrawler({
+        tracker: createCitationTracker({ rootDir: root }),
+        config: { allowedFileRoots: [root] },
+      });
+      await expect(crawler.fetch(`file://${join(root, "loop.txt")}`)).rejects.toThrow(
+        /failed to resolve real path of .*: its links loop or chain too deeply to follow/,
+      );
+      await expect(crawler.fetch(`file://${join(root, "n".repeat(300))}`)).rejects.toThrow(
+        /is longer than the system takes/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a root written in another letter case is read where the disk opens it", async () => {
+    const root = newRoot();
+    try {
+      writeFileSync(join(root, "page.txt"), "from the root");
+      const written = join(dirname(root), basename(root).toUpperCase());
+      const crawler = createCrawler({
+        tracker: createCitationTracker({ rootDir: root }),
+        config: { allowedFileRoots: [written] },
+      });
+      const read = crawler.fetch(`file://${join(written, "page.txt")}`);
+      if (existsSync(written)) expect((await read).content).toContain("from the root");
+      else await expect(read).rejects.toThrow(/failed to read/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a link from one root into another is read", async () => {
+    const root = newRoot();
+    const second = newRoot();
+    try {
+      writeFileSync(join(second, "page.txt"), "from the second root");
+      symlinkSync(join(second, "page.txt"), join(root, "page.txt"));
+      const crawler = createCrawler({
+        tracker: createCitationTracker({ rootDir: root }),
+        config: { allowedFileRoots: [root, second] },
+      });
+      const read = await crawler.fetch(`file://${join(root, "page.txt")}`);
+      expect(read.content).toContain("from the second root");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(second, { recursive: true, force: true });
     }
   });
 

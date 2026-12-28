@@ -30,21 +30,16 @@ afterAll(() => {
   if (tmp !== "") rmSync(tmp, { recursive: true, force: true });
 });
 
-function countingStream(chunks: number, chunkBytes: number) {
-  const counter = { pulled: 0 };
+/** A body that sends `chunks` chunks and never ends: a server that reads to the end never answers. */
+function endlessBody(chunks: number, chunkBytes: number): ReadableStream<Uint8Array> {
   let sent = 0;
-  const stream = new ReadableStream<Uint8Array>({
+  return new ReadableStream<Uint8Array>({
     pull(controller) {
-      if (sent === chunks) {
-        controller.close();
-        return;
-      }
+      if (sent === chunks) return new Promise<void>(() => {});
       sent++;
-      counter.pulled += chunkBytes;
       controller.enqueue(new Uint8Array(chunkBytes).fill(0x7b));
     },
   });
-  return { stream, counter };
 }
 
 async function withServer(
@@ -145,21 +140,35 @@ describe("POST /federation reads a body only when federation is on, and only so 
         expect(bad.status).toBe(400);
         expect(await bad.json()).toEqual({ error: "request body must be JSON" });
         const chunkBytes = 64 * 1024;
-        const chunks = (FEDERATION_MAX_BODY_BYTES / chunkBytes) * 4;
-        const { stream, counter } = countingStream(chunks, chunkBytes);
-        const res = await fetch(`${base}/federation`, {
-          method: "POST",
-          body: stream,
-          duplex: "half",
-        } as RequestInit);
-        expect(res.status).toBe(413);
+        // One chunk past the limit, and the body stays open: the answer can only come
+        // from a server that stopped reading there.
+        const request = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const answer = await Promise.race([
+            fetch(`${base}/federation`, {
+              method: "POST",
+              body: endlessBody(FEDERATION_MAX_BODY_BYTES / chunkBytes + 1, chunkBytes),
+              duplex: "half",
+              signal: request.signal,
+            } as RequestInit).then(
+              (res) => res.status,
+              (err: Error) => `no answer while the body was open: ${err.message}`,
+            ),
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => resolve("no answer while the body was open"), 15_000);
+            }),
+          ]);
+          expect(answer).toBe(413);
+        } finally {
+          clearTimeout(timer);
+          request.abort();
+        }
         expect(dispatched).toBe(0);
         expect(authorized).toBe(0);
-        // The client may have written ahead of the read, but not the whole body.
-        expect(counter.pulled).toBeLessThan(chunks * chunkBytes);
       },
     );
-  }, 20_000); // streams 4 MiB through a real socket; slow on a loaded CI runner
+  }, 20_000); // streams 1 MiB through a real socket; slow on a loaded CI runner
 });
 
 function envelope(payload: string): string {

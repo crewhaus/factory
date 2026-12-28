@@ -9,7 +9,6 @@
 import type { Page } from "playwright";
 import { ariaSnapshot } from "../a11y/aria";
 import type { A11yFinding } from "../a11y/finding";
-import { TOURED_TEMPLATES } from "../a11y/gate";
 import { reducedMotionFindings } from "../a11y/reduced-motion";
 import { reflowFinding } from "../a11y/reflow";
 import { textSpacingFindings } from "../a11y/text-spacing";
@@ -23,6 +22,8 @@ import {
   pressOnPage,
   pressSpecSave,
   resetOverlays,
+  touredReady,
+  touredScreens,
   waitFor,
 } from "./a11y-states";
 import type { Journey } from "./journey";
@@ -310,9 +311,11 @@ export const a11yFloor: Journey = {
       label: "a11y-floor-reflow",
       viewport: { width: 320, height: 800 },
     });
-    for (const template of TOURED_TEMPLATES) {
-      await freshVisit(narrow, routeFor(template, world.harness));
-      note(out, `${template} at 320`, [await reflowFinding(narrow.page)]);
+    const toured = touredScreens(world);
+    for (const screen of toured) {
+      await freshVisit(narrow, screen.route);
+      await touredReady(narrow.page, screen);
+      note(out, `${screen.name} at 320`, [await reflowFinding(narrow.page)]);
     }
     // The shell's Menu, open, reflows too.
     await freshVisit(narrow, HOME_ROUTE);
@@ -352,11 +355,12 @@ export const a11yFloor: Journey = {
     await mockRefusals(session.page, id);
     // Spacing is written onto every node: a reload before each screen starts
     // it from the page as served, where a visit would keep the spaced shell.
-    for (const template of TOURED_TEMPLATES) {
-      await freshVisit(session, routeFor(template, world.harness));
+    for (const screen of toured) {
+      await freshVisit(session, screen.route);
       await session.page.reload();
-      await settle(session.page, template);
-      note(out, `${template} text spacing`, await textSpacingFindings(session.page));
+      await settle(session.page, screen.route);
+      await touredReady(session.page, screen);
+      note(out, `${screen.name} text spacing`, await textSpacingFindings(session.page));
     }
     await session.page.reload();
     await settle(session.page, "a reload");

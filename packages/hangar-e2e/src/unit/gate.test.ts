@@ -122,10 +122,11 @@ describe("the gate is every route", () => {
     }
   });
 
-  test("the toured screens are sixteen of them, each a route the gate holds", () => {
-    // Spend, Access, a harness's Setup › Access and Connections › Hosts joined the twelve.
-    expect(TOURED_TEMPLATES.length).toBe(16);
-    expect(new Set(TOURED_TEMPLATES).size).toBe(16);
+  test("the toured screens are eighteen of them, each a route the gate holds", () => {
+    // Spend, Access, a harness's Setup › Access and Connections › Hosts joined the twelve,
+    // then a harness's Quality and its Criteria.
+    expect(TOURED_TEMPLATES.length).toBe(18);
+    expect(new Set(TOURED_TEMPLATES).size).toBe(18);
     for (const template of TOURED_TEMPLATES) {
       expect(`${template}:${GATED.includes(template)}`).toBe(`${template}:true`);
     }

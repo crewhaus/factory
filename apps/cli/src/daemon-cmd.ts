@@ -64,6 +64,7 @@ import {
   applyOperatorControl,
   availabilityOf,
   currentLocalIdentity,
+  harnessesToSweep,
   recordDesired,
   settleStart,
   settleStop,
@@ -371,6 +372,8 @@ export function supervisorFor(
     readonly briefFile?: string;
     readonly apiRun?: ApiRunInput;
     readonly pauseIgnored?: boolean;
+    /** For an API run: whether whoever asked for it may still start it. */
+    readonly mayStart?: () => boolean;
   } = {},
   head: StartHead = "cli-direct",
 ): HarnessSupervisor {
@@ -438,6 +441,7 @@ export function supervisorFor(
         ...(opts.clock !== undefined ? { now: opts.clock.now } : {}),
       });
     },
+    ...(run.mayStart !== undefined ? { mayStart: run.mayStart } : {}),
     clock: opts.clock ?? systemClock,
     managerVersion: cliVersion() ?? "0.0.0",
     // A person's start and stop are written down for the recovery that runs after a reboot.
@@ -638,24 +642,14 @@ export function directControl(opts: DaemonCommandOptions): ControlService {
         now: (opts.clock ?? systemClock).now,
       }),
       agreements: cliAgreementPort(resolveHangarRoot(env)),
-      // A revocation settles what it left on every registered harness whose directory is
-      // there. `get` and `list` of a read-only registry persist nothing.
-      registeredHarnesses: () => {
-        let entries: readonly HangarHarnessEntry[] = [];
-        try {
-          entries = openHangarRegistry({ env: { ...env, CREWHAUS_NO_REGISTRY: "1" } }).list();
-        } catch {
-          entries = [];
-        }
-        return entries
-          .filter((entry) => entry.missingSince === null && existsSync(entry.dir))
-          .map((entry) => ({
-            id: entry.id,
-            dir: entry.dir,
-            groups: entry.groups,
-            target: entry.target,
-          }));
-      },
+      // A revocation settles what it left on every registered harness. `list` of a read-only
+      // registry persists nothing; a list that cannot be read throws, and is no empty one.
+      registeredHarnesses: () =>
+        harnessesToSweep(
+          openHangarRegistry({ env: { ...env, CREWHAUS_NO_REGISTRY: "1" } }).list({
+            unreadable: "throw",
+          }),
+        ),
     },
     { mode: "direct" },
   );

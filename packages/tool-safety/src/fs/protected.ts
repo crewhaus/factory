@@ -21,67 +21,34 @@
  *
  * Every root is given as the runtime spells it — absolute, absolute with
  * links followed, workspace-relative — and a path is compared as resolved
- * and with links followed as far as it exists, so a link on the way
- * neither hides a root nor invents one. Each name is compared by
+ * and where it lands (this package's one walk, a link to nothing followed
+ * too), so a link on the way neither hides a root nor invents one. A path
+ * whose place cannot be looked up counts as held: these answer for a write, or
+ * for a read of a credential, and what cannot be told is not let through.
+ * Each name is compared by
  * {@link foldedName} on every volume: a tool is not told how the volume it
  * writes to compares names, and refusing a name that folds to a root's costs
  * nothing.
+ *
+ * {@link keptPlaces} looks the roots up once and answers for many paths; the
+ * functions that take a list of roots ask it for one.
  *
  * A repository's git directory is held by name, not by root: it may lie
  * anywhere in the workspace. {@link namesGitDirectory} reads a path's names,
  * and {@link landsInGitDirectory} also reads where its links lead.
  */
 import { realpathSync } from "node:fs";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  normalize,
-  parse,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { basename, dirname, join, normalize, parse, relative, resolve, sep } from "node:path";
+import { unresolvedReason } from "./failure";
+import { foldedName, isWithin } from "./names";
+import { type PhysicalOptions, placeOnDisk, resolveContained } from "./resolve";
 
-/** Code points HFS+ leaves out when it compares two names. */
-const IGNORED_BY_HFS = /[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/g;
-const NOT_ASCII = /[\u0080-\uFFFF]/;
+export { foldedName } from "./names";
 
-/**
- * One name as a filesystem that does not tell names apart compares it, so a
- * root is found under the spellings that open it, including a name that does
- * not exist yet (there is no stored spelling to read): Unicode normal form C,
- * the full case fold APFS uses (`ſ` is `s`, `ß` is `ss`, `ﬁ` is `fi`), without
- * the code points HFS+ ignores, the stream Windows reads after a `:` or the
- * dots and spaces it trims from a name's end. A name that is only dots and
- * spaces is kept as written, and so is one that would fold to nothing, `.` or
- * `..`: it is a name, and a path must not climb out of a root through it. This
- * only ever widens what the floor catches. One pass over the string: a name
- * can be model-written and long.
- */
-export function foldedName(name: string): string {
-  const stream = name.indexOf(":");
-  const bare = stream > 0 ? name.slice(0, stream) : name;
-  let end = bare.length;
-  while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
-  const trimmed = end === 0 ? name : bare.slice(0, end);
-  if (!NOT_ASCII.test(trimmed)) return trimmed.toLowerCase();
-  const folded = trimmed
-    .replace(IGNORED_BY_HFS, "")
-    .normalize("NFC")
-    .toLowerCase()
-    .toUpperCase()
-    .toLowerCase()
-    .replaceAll("\u03C2", "\u03C3")
-    .normalize("NFC");
-  return folded === "" || folded === "." || folded === ".." ? name : folded;
-}
-
-/** An absolute path with each name folded ({@link foldedName}); its root is kept as it is. */
+/** An absolute path with each name folded ({@link foldedName}); a drive's letter in one case. */
 function foldedPath(path: string): string {
   const { root } = parse(path);
-  return `${root}${path.slice(root.length).split(sep).map(foldedName).join(sep)}`;
+  return `${root.toLowerCase()}${path.slice(root.length).split(sep).map(foldedName).join(sep)}`;
 }
 
 /** One list of roots on a tool call's bridge, or none when the run declares none. */
@@ -117,69 +84,194 @@ function foldsToCredentialName(path: string): boolean {
   return isCredentialFileName(foldedName(basename(path)));
 }
 
-/** `path` with every link on its existing part followed; itself when nothing of it exists. */
-function followed(path: string): string {
-  const rest: string[] = [];
-  let head = path;
-  for (let depth = 0; depth < 256; depth += 1) {
-    try {
-      const real = realpathSync(head);
-      return rest.reduceRight((built, name) => join(built, name), real);
-    } catch {
-      const parent = dirname(head);
-      if (parent === head) return path;
-      rest.push(basename(head));
-      head = parent;
+type OnDisk = ReturnType<typeof placeOnDisk>;
+
+/** One spelling of a path, and that spelling folded for a comparison. */
+type Spelling = { readonly text: string; readonly folded: string };
+
+const spelling = (text: string): Spelling => ({ text, folded: foldedPath(text) });
+
+/** Is `inner` `outer` or inside it, each name compared by {@link foldedName}? */
+const within = (inner: Spelling, outer: Spelling): boolean => isWithin(outer.folded, inner.folded);
+
+/** A path as {@link KeptPlaces} compares it, looked up once for all its questions. */
+export type PlacedPath = {
+  /** The absolute path asked about. */
+  readonly abs: string;
+  /** Could where it leads be looked up? What cannot be told counts as held. */
+  readonly known: boolean;
+  /** Where it lands, as {@link placeOnDisk} says it. */
+  readonly place: OnDisk | undefined;
+  /** As resolved, where it lands, and the system's own name for that place. */
+  readonly spelled: readonly Spelling[];
+};
+
+/** Answers about one set of roots, each root looked up once, when first asked about. */
+export type KeptPlaces = {
+  /** `path` looked up, for more than one question about it. */
+  readonly placed: (path: string) => PlacedPath;
+  /** {@link protectedRootHolding} */
+  readonly holding: (path: string | PlacedPath) => string | undefined;
+  /** {@link protectedRootBeneath} */
+  readonly beneath: (dir: string | PlacedPath) => string | undefined;
+  /** {@link protectedRootsBeneath} */
+  readonly allBeneath: (
+    dir: string | PlacedPath,
+  ) => Array<{ readonly root: string; readonly rel: string }>;
+  /** {@link protectedRootLinkedInto} */
+  readonly linkedInto: (path: string, landsAt: string | PlacedPath) => string | undefined;
+  /** {@link isHeldFile} */
+  readonly holdsFile: (path: string | PlacedPath) => boolean;
+  /** {@link landsInGitDirectory} */
+  readonly inGitDirectory: (path: string | PlacedPath) => boolean;
+};
+
+/**
+ * What `roots` hold, for a call that asks about many paths: the roots are
+ * looked up once and every path is compared with that, so the work is the roots
+ * and the paths, not one times the other. Make one for a call and let it go: a
+ * link made on the way to a root later is not seen.
+ */
+export function keptPlaces(roots: readonly string[], cwd: string = process.cwd()): KeptPlaces {
+  const here = resolve(cwd);
+  let physical: string | undefined | null = null;
+  /** A walk below the working directory starts there, not at the top. */
+  const from = (abs: string): PhysicalOptions => {
+    if (physical === null) {
+      try {
+        physical = realpathSync(here);
+      } catch {
+        physical = undefined;
+      }
     }
-  }
-  return path;
-}
+    if (physical === undefined) return {};
+    if (isWithin(here, abs)) return { known: { lexical: here, physical } };
+    return isWithin(physical, abs) ? { known: { lexical: physical, physical } } : {};
+  };
+  const lookUp = (abs: string): OnDisk | undefined => {
+    try {
+      return placeOnDisk(abs, from(abs));
+    } catch {
+      return undefined;
+    }
+  };
+  const placed = (path: string): PlacedPath => {
+    const abs = resolve(here, path);
+    const place = lookUp(abs);
+    const texts = [abs, place?.at, place?.named].filter((p): p is string => p !== undefined);
+    return {
+      abs,
+      known: place !== undefined,
+      place,
+      spelled: [...new Set(texts)].map(spelling),
+    };
+  };
+  const asked = (path: string | PlacedPath): PlacedPath =>
+    typeof path === "string" ? placed(path) : path;
 
-/** Is `inner` `outer` or inside it (both absolute, each name compared by {@link foldedName})? */
-function within(inner: string, outer: string): boolean {
-  const rel = relative(foldedPath(outer), foldedPath(inner));
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
+  const found = new Map<string, PlacedPath>();
+  /** A root as compared: by the name written alone when nothing can look it up. */
+  const rootAt = (root: string): PlacedPath => {
+    const before = found.get(root);
+    if (before !== undefined) return before;
+    const now = placed(root);
+    found.set(root, now);
+    return now;
+  };
+  const first = (at: PlacedPath, holds: (root: PlacedPath) => boolean): string | undefined =>
+    at.known ? roots.find((root) => holds(rootAt(root))) : roots[0];
+  let ownPlace: PlacedPath | undefined;
 
-/** Each spelling of `path` compared: as resolved, and with its links followed. */
-function spellings(path: string, cwd: string): string[] {
-  const abs = resolve(cwd, path);
-  const real = followed(abs);
-  return real === abs ? [abs] : [abs, real];
+  const holding: KeptPlaces["holding"] = (path) => {
+    if (roots.length === 0) return undefined;
+    const at = asked(path);
+    return first(at, ({ spelled }) => at.spelled.some((p) => spelled.some((r) => within(p, r))));
+  };
+
+  return {
+    placed,
+    holding,
+    beneath: (dir) => {
+      if (roots.length === 0) return undefined;
+      const at = asked(dir);
+      return first(at, ({ spelled }) => at.spelled.some((d) => spelled.some((r) => within(r, d))));
+    },
+    allBeneath: (dir) => {
+      if (roots.length === 0) return [];
+      const at = asked(dir);
+      if (!at.known) return roots.map((root) => ({ root, rel: "" }));
+      return roots.flatMap((root) => {
+        const { spelled } = rootAt(root);
+        for (const d of at.spelled) {
+          const r = spelled.find((one) => within(one, d));
+          if (r === undefined) continue;
+          // The root's own names below `dir`, as `dir` may spell its part another way.
+          const below = relative(d.folded, r.folded);
+          const names = below === "" ? 0 : below.split(sep).length;
+          return [{ root, rel: names === 0 ? "" : r.text.split(sep).slice(-names).join(sep) }];
+        }
+        return [];
+      });
+    },
+    linkedInto: (path, landsAt) => {
+      if (roots.length === 0) return undefined;
+      const lands = asked(landsAt);
+      if (!lands.known) return roots[0];
+      const named = spelling(resolve(here, path));
+      const stays = roots.some((root) => {
+        const { abs, place } = rootAt(root);
+        if (place === undefined || !within(named, spelling(abs))) return false;
+        const at = spelling(place.at);
+        return lands.spelled.some((p) => within(p, at));
+      });
+      return stays ? undefined : holding(lands);
+    },
+    holdsFile: (path) => {
+      const at = asked(path);
+      return (
+        !at.known ||
+        at.spelled.some(({ text }) => foldsToCredentialName(text)) ||
+        holding(at) !== undefined
+      );
+    },
+    inGitDirectory: (path) => {
+      const at = asked(path);
+      if (namesGitDirectory(relative(here, at.abs))) return true;
+      ownPlace ??= placed(here);
+      const [own, place] = [ownPlace.place, at.place];
+      if (own === undefined || place === undefined) return true;
+      return (
+        namesGitDirectory(relative(own.at, place.at)) ||
+        namesGitDirectory(relative(own.named ?? own.at, place.named ?? place.at))
+      );
+    },
+  };
 }
 
 /**
  * The protected root `path` lies in (or is), or `undefined`: a write there
- * writes the run's own record.
+ * writes the run's own record. A path whose place cannot be looked up may lie
+ * in any, so it is held by the first.
  */
 export function protectedRootHolding(
   path: string,
   roots: readonly string[],
   cwd: string = process.cwd(),
 ): string | undefined {
-  const mine = spellings(path, cwd);
-  for (const root of roots) {
-    const theirs = spellings(root, cwd);
-    if (mine.some((p) => theirs.some((r) => within(p, r)))) return root;
-  }
-  return undefined;
+  return keptPlaces(roots, cwd).holding(path);
 }
 
 /**
  * Whether `path` is a file a run keeps from its tools: by its last name, written
- * or where its links lead, or inside one of `held` (`credentialRootsOf`).
+ * or where its links lead, or inside one of `held` (`credentialRootsOf`). One
+ * whose place cannot be looked up is.
  */
 export function isHeldFile(
   path: string,
   held: readonly string[],
   cwd: string = process.cwd(),
 ): boolean {
-  const abs = resolve(cwd, path);
-  return (
-    foldsToCredentialName(abs) ||
-    foldsToCredentialName(followed(abs)) ||
-    protectedRootHolding(abs, held, cwd) !== undefined
-  );
+  return keptPlaces(held, cwd).holdsFile(path);
 }
 
 /**
@@ -194,9 +286,11 @@ export function heldInTree(
   cwd: string = process.cwd(),
 ): (rel: string) => boolean {
   if (held.length === 0) return () => false;
-  if (protectedRootHolding(dir, held, cwd) !== undefined) return () => true;
+  const kept = keptPlaces(held, cwd);
+  const at = kept.placed(dir);
+  if (kept.holding(at) !== undefined) return () => true;
   const folded = (rel: string): string => normalize(rel).split(sep).map(foldedName).join(sep);
-  const below = protectedRootsBeneath(dir, held, cwd).map(({ rel }) => folded(rel));
+  const below = kept.allBeneath(at).map(({ rel }) => folded(rel));
   return (rel) => {
     const key = folded(rel);
     return (
@@ -219,63 +313,35 @@ export function protectedRootLinkedInto(
   roots: readonly string[],
   cwd: string = process.cwd(),
 ): string | undefined {
-  const named = resolve(cwd, path);
-  for (const root of roots) {
-    const abs = resolve(cwd, root);
-    if (within(named, abs) && within(landsAt, followed(abs))) return undefined;
-  }
-  for (const root of roots) {
-    if (spellings(root, cwd).some((r) => within(landsAt, r))) return root;
-  }
-  return undefined;
+  return keptPlaces(roots, cwd).linkedInto(path, landsAt);
 }
 
 /**
  * The protected root that lies in `dir` (or is it), or `undefined`: what is
  * written beneath `dir` may land in it, and removing or replacing `dir`
- * removes it.
+ * removes it. A `dir` whose place cannot be looked up may hold any.
  */
 export function protectedRootBeneath(
   dir: string,
   roots: readonly string[],
   cwd: string = process.cwd(),
 ): string | undefined {
-  const mine = spellings(dir, cwd);
-  for (const root of roots) {
-    const theirs = spellings(root, cwd);
-    if (mine.some((d) => theirs.some((r) => within(r, d)))) return root;
-  }
-  return undefined;
+  return keptPlaces(roots, cwd).beneath(dir);
 }
 
 /**
  * Every protected root that lies in `dir` (or is it), each with its path
  * below `dir` (`""` for `dir` itself), measured between spellings that
  * agree — `dir` as resolved against a root as resolved, or both with links
- * followed — so a root reached only through a link is still placed.
+ * followed — so a root reached only through a link is still placed. A `dir`
+ * whose place cannot be looked up is given every root, as `dir` itself.
  */
 export function protectedRootsBeneath(
   dir: string,
   roots: readonly string[],
   cwd: string = process.cwd(),
 ): Array<{ readonly root: string; readonly rel: string }> {
-  const mine = spellings(dir, cwd);
-  const out: Array<{ readonly root: string; readonly rel: string }> = [];
-  for (const root of roots) {
-    const theirs = spellings(root, cwd);
-    let rel: string | undefined;
-    for (const d of mine) {
-      for (const r of theirs) {
-        if (rel === undefined && within(r, d)) {
-          // The root's own names below `dir`, as `dir` may spell its part another way.
-          const below = relative(foldedPath(d), foldedPath(r));
-          rel = below === "" ? "" : r.split(sep).slice(-below.split(sep).length).join(sep);
-        }
-      }
-    }
-    if (rel !== undefined) out.push({ root, rel });
-  }
-  return out;
+  return keptPlaces(roots, cwd).allBeneath(dir);
 }
 
 /**
@@ -284,18 +350,21 @@ export function protectedRootsBeneath(
  * holds. `store` keeps its place by name, and with the directories above it
  * followed, so an operator's link at `.crewhaus` changes nothing. A link at the
  * store itself leaves where it leads among the roots, so that link cannot make
- * another root the tool's store.
+ * another root the tool's store. A store whose directory cannot be looked up is
+ * left out by its name alone.
  */
 export function rootsBesideStore(
   store: string,
   roots: readonly string[],
   cwd: string = process.cwd(),
 ): string[] {
+  const { placed } = keptPlaces([], cwd);
   const named = resolve(cwd, store);
-  const landsAt = join(followed(dirname(named)), basename(named));
+  const dir = placed(dirname(named)).place?.at;
+  const landsAt = dir === undefined ? named : join(dir, basename(named));
   return roots.filter((root) => {
-    const abs = resolve(cwd, root);
-    return abs !== named && abs !== landsAt && followed(abs) !== landsAt;
+    const { abs, place } = placed(root);
+    return abs !== named && abs !== landsAt && place?.at !== landsAt;
   });
 }
 
@@ -315,16 +384,11 @@ export function namesGitDirectory(path: string): boolean {
 
 /**
  * Does `path` lie under a name git treats as its own directory, read from the
- * workspace `cwd` both as resolved and with every link on its existing part
- * followed?
+ * workspace `cwd` both as resolved and where it lands? A path whose place
+ * cannot be looked up may lie under one, so it does.
  */
 export function landsInGitDirectory(path: string, cwd: string = process.cwd()): boolean {
-  const root = resolve(cwd);
-  const abs = resolve(root, path);
-  return (
-    namesGitDirectory(relative(root, abs)) ||
-    namesGitDirectory(relative(followed(root), followed(abs)))
-  );
+  return keptPlaces([], cwd).inGitDirectory(path);
 }
 
 /** The refusal a tool returns for a write into a repository's git directory. */
@@ -340,4 +404,20 @@ export function protectedWriteRefusal(tool: string, what: string): string {
 /** The refusal a tool returns for an input that names a file a run keeps from its tools. */
 export function heldFileRefusal(tool: string, what: string): string {
   return `${tool}: refused — ${what} names a credential file this run keeps from its tools. Nothing was written.`;
+}
+
+/**
+ * The refusal for a path whose place could not be looked up ({@link PlacedPath}'s
+ * `known`): the reason, not the root or file it may be. For a place outside
+ * `cwd` it says only that.
+ */
+export function unplacedRefusal(
+  tool: string,
+  what: string,
+  path: string,
+  cwd: string = process.cwd(),
+): string {
+  const at = resolveContained(cwd, path);
+  const reason = at.ok ? "it changed while it was looked up" : unresolvedReason(at);
+  return `${tool}: refused — ${what}: ${reason ?? "it leads outside the workspace"}. Nothing was written.`;
 }

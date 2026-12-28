@@ -109,8 +109,9 @@ export function contain(toolName: string, rel: string): Loaded<SafePath> {
     if (err instanceof ToolPermissionError) {
       // The error's own message carries the path unrendered; rebuild it so a
       // control character in the caller's input cannot reach the output.
+      // Where it leads could not be looked up: unreadable, which is no escape.
       return fail(
-        "refused",
+        err.reason === undefined || pastPathLimit(rel) ? "refused" : "unreadable",
         `tool "${toolName}" rejected path "${renderPath(rel)}": ${err.reason ?? "resolved location escapes the workspace root"}`,
       );
     }

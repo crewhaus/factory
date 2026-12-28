@@ -241,6 +241,10 @@ describe("SecretLookup", () => {
   });
 
   test("a path that escapes the workspace is refused, not read", async () => {
+    symlinkSync("round", join(workspace, "round"));
+    const loop = await call(secretLookup, { refs: ["file:round"] });
+    expect(JSON.stringify(loop)).toContain("its links loop");
+    expect(JSON.stringify(loop)).not.toContain("outside the workspace");
     const result = await call(secretLookup, { refs: ["file:../../../etc/passwd"] });
     expect(result.results[0].status).toBe("error");
     expect(result.results[0].reason).toContain("outside the workspace root");

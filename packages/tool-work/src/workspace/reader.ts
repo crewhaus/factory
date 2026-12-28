@@ -162,7 +162,7 @@ export function managedCloneProblem(harnessDir: string, repoDir: string): string
     return `${problem}: it holds a link leading outside the harness.`;
   }
   if (rewritesHistory(real)) {
-    return `${problem}: it holds replace refs or grafts, which change what its commits hold.`;
+    return `${problem}: it holds replace refs, grafts or a shallow list, which change what its commits hold.`;
   }
   return undefined;
 }
@@ -172,15 +172,18 @@ const REPLACE_WALK_MAX = 10_000;
 
 /**
  * Whether a git directory says a commit holds something other than what it names: a grafts
- * file, or any replace ref, loose, packed or in a reftable. Every git call turns both off;
- * a clone that holds either is refused before any call anyway. `true` when it cannot tell.
+ * file, a list of shallow commits, or any replace ref, loose, packed or in a reftable. Every
+ * git call turns them off; a clone that holds one is refused before any call anyway. `true`
+ * when it cannot tell.
  */
 export function rewritesHistory(gitDir: string): boolean {
-  try {
-    lstatSync(join(gitDir, "info", "grafts"));
-    return true;
-  } catch {
-    // No grafts file.
+  for (const file of [join(gitDir, "info", "grafts"), join(gitDir, "shallow")]) {
+    try {
+      lstatSync(file);
+      return true;
+    } catch {
+      // It is not there.
+    }
   }
   const stack = [join(gitDir, "refs", "replace")];
   let seen = 0;
