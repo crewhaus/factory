@@ -427,7 +427,7 @@ export function mergeOutcomeLine(
         ? `work revert: revert pull request #${opened} was opened but couldn't merge; finish it on the code host`
         : code === "conflict"
           ? verb === "merge"
-            ? "work merge: not merged: the pull request changed after it was checked; the new commit gets its own decision"
+            ? "work merge: not merged: the pull request changed after this was asked; the new commit gets its own decision"
             : tried
               ? "work revert: not reverted: it can't be undone cleanly from here; a person finishes it on the code host"
               : "work revert: not reverted: the code host doesn't show this pull request merged into its base"

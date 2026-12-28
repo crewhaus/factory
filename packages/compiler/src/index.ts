@@ -2215,6 +2215,11 @@ export const CF_WORKER_ENFORCED_KEYS: ReadonlyArray<CfWorkerEnforcedKey> = Objec
     how: MERGE_CEILING_HOW,
   },
   {
+    path: "permissions.delegation.merge.may_change",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
     path: "permissions.delegation.merge.protected_paths",
     enforcedBy: "construction",
     how: MERGE_CEILING_HOW,

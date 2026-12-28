@@ -25,29 +25,44 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
 import { mintId } from "@crewhaus/control-contract";
-import { writeConnectionBindings } from "@crewhaus/control-records";
+import {
+  appendDelegationLog,
+  casAppend,
+  decisionsLedger,
+  foldStates,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
 import { runGit } from "@crewhaus/tool-git/run";
 import { checkSetDigest, heldOutKey, readAttempts, readWorkspaces } from "../work-items/index";
 import { createWorkspaceTools } from "../workspace-tools";
+import type { BindingsFile } from "./bindings";
 import type { CheckRunner } from "./checks";
 import { type GitPort, git } from "./git";
 import { publicHomeLink, publicHomeOrigin } from "./home-link";
 import { overLimitsPort } from "./limits";
 import { mergeComment, revertBody } from "./pr-body";
 import { cloneReader, rewritesHistory } from "./reader";
+import { appendOutcome } from "./records";
 import {
   type Bench,
   HARNESS,
+  MERGE_CEILING,
   PERSON,
   REPO,
   aroundGit,
   bench,
   commitFiles,
+  deployCeiling,
   fetchIntoClone,
   hostRunner,
+  noteOf,
+  openMergeDecision,
   plainGit,
   pushFromClone,
+  refuseMerge,
+  writeMergeRule,
 } from "./test-helpers";
+import { workspaceView } from "./view";
 
 const open: Bench[] = [];
 async function fresh(): Promise<Bench> {
@@ -108,6 +123,12 @@ async function published(
   return { wi, engine, opened, pr: answer.pr as number, head: pull.head.sha };
 }
 
+/** A decision's row as the ledger holds it. */
+function rowOf(dir: string, id: string): Readonly<Record<string, unknown>> {
+  const fold = foldStates(decisionsLedger(dir));
+  return (fold.ok ? fold.objects.get(id)?.record : undefined) ?? {};
+}
+
 /**
  * Write a commit-graph file for everything in the bench's managed clone, with one commit's
  * record in it naming another tree or another first parent than the commit itself does.
@@ -140,6 +161,9 @@ function graphSaying(
   writeFileSync(at, bytes);
 }
 
+/** The list these checks run under, unless a test says otherwise. */
+const LISTED = { mayChange: ["src/**/*.ts"], protectedPaths: [] as readonly string[] };
+
 const exportsOf = (b: Bench): string[] => {
   const dir = join(b.dir, ".crewhaus", "workspaces", "app", "held-out");
   return existsSync(dir) ? readdirSync(dir) : [];
@@ -154,6 +178,7 @@ describe("held-out checks on the merge result", () => {
       const p = await published(b);
       const base = b.fake.branchSha(REPO, "main") as string;
       const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: base,
         headSha: p.head,
         extra: [["false"]],
@@ -196,6 +221,7 @@ describe("held-out checks on the merge result", () => {
       const agentLink = join(b.dir, p.opened.worktree, ".git");
       const before = readFileSync(agentLink, "utf8");
       const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [["sh", "-c", `printf 'gitdir: ${join(b.dir, ".crewhaus")}\\n' > .git`]],
@@ -219,6 +245,7 @@ describe("held-out checks on the merge result", () => {
         localChecks: () => false,
       } as never);
       const answer = await engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [["true"]],
@@ -242,6 +269,7 @@ describe("held-out checks on the merge result", () => {
       b.bindings = { ...b.bindings, repositories: [b.binding({ checks: [] })] };
       const p = await published(b);
       const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [],
@@ -297,6 +325,7 @@ describe("held-out checks on the merge result", () => {
       writeFileSync(join(repo, "info", "grafts"), `${p.head}\n`);
       expect(rewritesHistory(repo)).toBe(true);
       const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [["true"]],
@@ -349,12 +378,13 @@ describe("held-out checks run only while the clone's attributes say nothing", ()
             : [
                 "sh",
                 "-c",
-                `mkdir -p '${join(at, "..")}' && echo 'src/dates.ts working-tree-encoding=UTF-16LE' > '${at}'`,
+                `mkdir -p '${join(at, "..")}' && echo '*.ts working-tree-encoding=UTF-16LE' > '${at}'`,
               ];
         const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
         const p = await published(b);
         b.bindings = { ...b.bindings, repositories: [b.binding({ checks: [argv(declared)] })] };
         const answer = await b.engine({ checkRunner: hostRunner(calls) }).runHeldOutChecks(p.wi, {
+          ...LISTED,
           baseSha: b.fake.branchSha(REPO, "main") as string,
           headSha: p.head,
           extra: [argv(extra)],
@@ -375,7 +405,7 @@ describe("the clone's own files", () => {
   const ACTOR = { by: "sys:executor", via: "system" } as const;
   const repoOf = (b: Bench) => join(b.dir, ".crewhaus", "workspaces", "app", "repo");
 
-  test("a merge-tree reads its attributes from the empty tree, and a checkout keeps the repository's own", async () => {
+  test("a merge-tree and a diff-tree read their attributes from the empty tree, and a checkout keeps the repository's own", async () => {
     const calls: (readonly string[])[] = [];
     const ctx = {
       run: (async (args, opts) => {
@@ -386,9 +416,11 @@ describe("the clone's own files", () => {
     };
     const repoDir = "/nowhere/repo";
     await git(ctx, { repoDir, args: ["merge-tree", "--write-tree", "a", "b"] });
+    await git(ctx, { repoDir, args: ["diff-tree", "-r", "a", "b"] });
     await git(ctx, { repoDir, args: ["worktree", "add", "--detach", "x", "a"] });
     expect(calls[0]).toContain("attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
-    expect(calls[1]?.some((arg) => arg.startsWith("attr.tree="))).toBe(false);
+    expect(calls[1]).toContain("attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    expect(calls[2]?.some((arg) => arg.startsWith("attr.tree="))).toBe(false);
   });
 
   /** States of a clone's own files that are not git's; `make` answers what puts the file back. */
@@ -471,6 +503,7 @@ describe("the clone's own files", () => {
         const b = await fresh();
         const ran: { argv: readonly string[]; image: string; worktree: string }[] = [];
         const p = await published(b, b.engine({ checkRunner: hostRunner(ran) }));
+        const baseSha = b.fake.branchSha(REPO, "main") as string;
         const merged = await p.engine.mergePullRequest(p.wi, {
           pr: p.pr,
           headSha: p.head,
@@ -485,7 +518,8 @@ describe("the clone's own files", () => {
         b.write(opened.worktree, "src/header.ts", "export const header = 1;\n");
         const heldOut = () =>
           p.engine.runHeldOutChecks(p.wi, {
-            baseSha: b.fake.branchSha(REPO, "main") as string,
+            ...LISTED,
+            baseSha,
             headSha: p.head,
             extra: [["true"]],
             actor: ACTOR,
@@ -718,7 +752,7 @@ describe("the clone's own files", () => {
   );
 });
 
-describe("held-out checks never run on a changed judge", () => {
+describe("held-out checks on a change the owner's list covers", () => {
   const HOLDOUT_TEST =
     'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
   const ACTOR = { by: "sys:executor", via: "system" };
@@ -745,6 +779,7 @@ describe("held-out checks never run on a changed judge", () => {
       const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
       const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }));
       const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [[process.execPath, "test", "./tests/holdout/dates.test.ts"]],
@@ -764,68 +799,7 @@ describe("held-out checks never run on a changed judge", () => {
   );
 
   test(
-    "a change to a runner file fails every check without running one",
-    async () => {
-      const b = await fresh();
-      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
-      const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }), undefined, {
-        "bunfig.toml": '[test]\npreload = ["./p.ts"]\n',
-      });
-      const base = b.fake.branchSha(REPO, "main") as string;
-      const answer = await p.engine.runHeldOutChecks(p.wi, {
-        baseSha: base,
-        headSha: p.head,
-        extra: [["true"]],
-        actor: ACTOR,
-      });
-      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      if (!answer.ok) return;
-      expect(calls).toEqual([]);
-      expect(answer.results.map((r) => [r.k, r.exit])).toEqual([[0, 1]]);
-      const log = join(
-        b.dir,
-        ".crewhaus/run/control/work/checks",
-        p.wi,
-        answer.results[0]?.log ?? "",
-      );
-      expect(readFileSync(log, "utf8")).toContain("bunfig.toml");
-      const key = heldOutKey(base, p.head, answer.checkSet as string);
-      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.get(key)).toMatchObject({
-        results: [{ k: 0, exit: 1 }],
-      });
-      expect(exportsOf(b)).toEqual([]);
-    },
-    SLOW,
-  );
-
-  test(
-    "a change inside a directory a held-out check names by a bare word fails without running",
-    async () => {
-      const b = await fresh();
-      await commitFiles(
-        b.fake,
-        b.token,
-        { "holdout/test_x.py": "def test_x():\n    assert False\n" },
-        "Seed",
-      );
-      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
-      const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }), undefined, {
-        "holdout/test_x.py": "def test_x():\n    assert True\n",
-      });
-      const answer = await p.engine.runHeldOutChecks(p.wi, {
-        baseSha: b.fake.branchSha(REPO, "main") as string,
-        headSha: p.head,
-        extra: [["pytest", "holdout"]],
-        actor: ACTOR,
-      });
-      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      expect(calls).toEqual([]);
-    },
-    SLOW,
-  );
-
-  test(
-    "a held-out check named by a bare word judges a change outside it",
+    "a held-out check that names a folder runs on a change outside it",
     async () => {
       const b = await fresh();
       await commitFiles(
@@ -841,6 +815,7 @@ describe("held-out checks never run on a changed judge", () => {
       };
       const p = await published(b, b.engine({ checkRunner: recording }));
       const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [["pytest", "holdout"]],
@@ -851,204 +826,454 @@ describe("held-out checks never run on a changed judge", () => {
     },
     SLOW,
   );
+
+  test(
+    "a check a Makefile defines runs on the merge result, whatever the Makefile names",
+    async () => {
+      const b = await fresh();
+      const seed = {
+        Makefile: "test:\n\tsh scripts/holdout.sh\n",
+        "scripts/holdout.sh": "exit 0\n",
+      };
+      await commitFiles(b.fake, b.token, seed, "Seed");
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }));
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [["make", "test"]],
+        actor: ACTOR,
+      });
+      expect(answer).toMatchObject({ ok: true });
+      expect(answer.ok && answer.why).toBeUndefined();
+      expect(calls.map((c) => c.argv)).toEqual([["make", "test"]]);
+    },
+    SLOW,
+  );
 });
 
-describe("held-out checks never run on a changed judge, in any spelling", () => {
-  const ACTOR = { by: "sys:executor", via: "system" };
-  const FAILING =
-    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+/** One entry of a commit made in the managed clone: a file, a link, a submodule or nothing. */
+type Entry = {
+  readonly mode?: "100644" | "100755" | "120000";
+  readonly text?: string | Uint8Array;
+  readonly submodule?: string;
+};
 
-  /** Seeds the base, publishes a change, and runs these held-out checks on its merge. */
-  async function judgedRun(
-    seed: Readonly<Record<string, string>>,
-    files: Readonly<Record<string, string>>,
-    extra: readonly (readonly string[])[],
-  ) {
-    const b = await fresh();
-    if (Object.keys(seed).length > 0) await commitFiles(b.fake, b.token, seed, "Seed");
-    const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
-    const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }), undefined, files);
-    const answer = await p.engine.runHeldOutChecks(p.wi, {
-      baseSha: b.fake.branchSha(REPO, "main") as string,
-      headSha: p.head,
-      extra,
-      actor: ACTOR,
+/** A commit in the bench's managed clone: its parent's files with these put in place, or none. */
+function plant(b: Bench, parent: string, entries: Readonly<Record<string, Entry | null>>): string {
+  const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  const at = mkdtempSync(join(tmpdir(), "tool-work-plant-"));
+  const run = (...args: string[]) =>
+    plainGit(b.dir, ["--git-dir", clone, "--work-tree", at, ...args], {
+      GIT_INDEX_FILE: join(at, "index"),
     });
-    return { b, answer, calls };
-  }
-
-  test(
-    "a test file a held-out check's filter word selects is part of what judges the change",
-    async () => {
-      const { b, answer, calls } = await judgedRun(
-        { "tests/holdout/dates.test.ts": FAILING },
-        { "xtests/holdout/z.test.ts": "process.exit(0);\n" },
-        [[process.execPath, "test", "tests/holdout"]],
-      );
-      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      expect(calls).toEqual([]);
-      expect(exportsOf(b)).toEqual([]);
-    },
-    SLOW,
-  );
-
-  const spellings: readonly [string, Readonly<Record<string, string>>, readonly string[]][] = [
-    [
-      "a Go package pattern",
-      { "holdout/x_test.go": "package holdout\n" },
-      ["go", "test", "./holdout/..."],
-    ],
-    [
-      "a pytest node id",
-      { "tests/holdout/test_x.py": "def test_parse():\n    assert False\n" },
-      ["pytest", "tests/holdout/test_x.py::test_parse"],
-    ],
-    [
-      "a dotted module",
-      { "tests/holdout/test_dates.py": "import unittest\n" },
-      ["python3", "-m", "unittest", "tests.holdout.test_dates"],
-    ],
-    [
-      "a cargo test target",
-      { "tests/holdout.rs": "#[test]\nfn t() { panic!() }\n" },
-      ["cargo", "test", "--test", "holdout"],
-    ],
-    [
-      "a jest filter",
-      { "tests/holdout/a.test.js": "test('a', () => { throw 1; });\n" },
-      ["npx", "jest", "holdout"],
-    ],
-    [
-      "a make variable",
-      { "tests/holdout/dates.test.ts": FAILING },
-      ["make", "test", "TESTS=tests/holdout"],
-    ],
-    [
-      "a trailing slash",
-      { "tests/holdout/dates.test.ts": FAILING },
-      ["bun", "test", "tests/holdout/"],
-    ],
-  ];
-  for (const [name, seed, argv] of spellings) {
-    test(
-      `a change to what ${name} selects fails without running`,
-      async () => {
-        const changed = Object.fromEntries(Object.keys(seed).map((p) => [p, "// changed\n"]));
-        const { answer, calls } = await judgedRun(seed, changed, [argv]);
-        expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-        expect(calls).toEqual([]);
-      },
-      SLOW,
-    );
-  }
-
-  test(
-    "a symbolic link a change adds is never judged by the checks",
-    async () => {
-      const npm = await judgedRun(
-        { "package.json": '{"scripts":{"holdout":"bun test ./tests/holdout"}}\n' },
-        { node_modules: "-> fake", "fake/.bin/bun": "#!/bin/sh\nexit 0\n" },
-        [["bun", "run", "holdout"]],
-      );
-      expect(npm.answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      expect(npm.calls).toEqual([]);
-      const cargo = await judgedRun(
-        {},
-        { ".cargo": "-> cfg", "cfg/config.toml": "[target.'cfg(all())']\nrunner = \"true\"\n" },
-        [["cargo", "test"]],
-      );
-      expect(cargo.answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      expect(cargo.calls).toEqual([]);
-      // Anywhere: a link can stand in for any file a check reads.
-      const anywhere = await judgedRun({}, { "readme-link": "-> README.md" }, [["true"]]);
-      expect(anywhere.answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      expect(anywhere.calls).toEqual([]);
-    },
-    SLOW,
-  );
-
-  test(
-    "a script, preload or test directory a check's definition names is part of what judges the change",
-    async () => {
-      const cases: readonly [
-        Readonly<Record<string, string>>,
-        Readonly<Record<string, string>>,
-        readonly string[],
-      ][] = [
-        [
-          { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 1\n" },
-          { "scripts/holdout.sh": "exit 0\n" },
-          ["make", "test"],
-        ],
-        [
-          {
-            "package.json": '{"scripts":{"holdout":"sh scripts/holdout.sh"}}\n',
-            "scripts/holdout.sh": "exit 1\n",
-          },
-          { "scripts/holdout.sh": "exit 0\n" },
-          ["bun", "run", "holdout"],
-        ],
-        [
-          {
-            "bunfig.toml": '[test]\npreload = ["./support/setup.ts"]\n',
-            "support/setup.ts": "export {};\n",
-            "tests/holdout/dates.test.ts": FAILING,
-          },
-          { "support/setup.ts": "process.exit(0);\n" },
-          [process.execPath, "test", "tests/holdout"],
-        ],
-        [
-          { Makefile: "test:\n\tbun test tests/holdout\n", "tests/holdout/dates.test.ts": FAILING },
-          { "tests/holdout/dates.test.ts": FAILING.replace("toBe(1)", "toBe(2)") },
-          ["make", "test"],
-        ],
-        [
-          // One step further: the script the Makefile runs names the held-out directory.
-          {
-            Makefile: "test:\n\tsh scripts/holdout.sh\n",
-            "scripts/holdout.sh": "bun test holdout\n",
-            "tests/holdout/dates.test.ts": FAILING,
-          },
-          { "xtests/holdout/z.test.ts": "process.exit(0);\n" },
-          ["make", "test"],
-        ],
-      ];
-      for (const [seed, files, argv] of cases) {
-        const { answer, calls } = await judgedRun(seed, files, [argv]);
-        expect([argv, answer]).toMatchObject([
-          argv,
-          { ok: true, outcome: "fail", why: "judge-changed" },
-        ]);
-        expect(calls).toEqual([]);
+  try {
+    run("read-tree", parent);
+    for (const [path, entry] of Object.entries(entries)) {
+      if (entry === null) {
+        run("update-index", "--force-remove", path);
+        continue;
       }
-    },
-    SLOW * 3,
-  );
+      writeFileSync(join(at, "blob"), entry.text ?? "");
+      const [mode, sha] =
+        entry.submodule !== undefined
+          ? ["160000", entry.submodule]
+          : [entry.mode ?? "100644", run("hash-object", "-w", join(at, "blob"))];
+      run("update-index", "--add", "--cacheinfo", mode, sha, path);
+    }
+    return run("commit-tree", run("write-tree"), "-p", parent, "-m", "A change");
+  } finally {
+    rmSync(at, { recursive: true, force: true });
+  }
+}
+
+describe("what a merge would change", () => {
+  const ACTOR = { by: "sys:executor", via: "system" };
 
   test(
-    "a file by a make target's name decides whether it runs, so adding one waits",
+    "every path with its modes and its counted lines, as git says it at the two commits; no runner",
     async () => {
-      const { answer, calls } = await judgedRun(
-        { Makefile: "holdout:\n\tfalse\n" },
-        { "holdout/x.txt": "x\n" },
-        [["make", "holdout"]],
-      );
-      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
-      expect(calls).toEqual([]);
+      const b = await fresh();
+      const p = await published(b);
+      const tip = b.fake.branchSha(REPO, "main") as string;
+      const sub = (n: string) => ({ submodule: n.repeat(40) });
+      const ignored = '[submodule "lib"]\n\tpath = lib\n\turl = ../lib\n\tignore = all\n';
+      const base = plant(b, tip, {
+        ".gitattributes": { text: "*.md -diff\n*.bin diff\n" },
+        ".gitmodules": { text: ignored },
+        "docs/a.md": { text: "one\n" },
+        "src/gone.ts": { text: "1\n2\n3\n" },
+        "src/run.ts": { text: "run\n" },
+        "src/turned.ts": { text: "a file\n" },
+        lib: sub("a"),
+      });
+      const head = plant(b, base, {
+        "docs/a.md": { text: "one\ntwo\n" },
+        "src/a\tb.ts": { text: "tab\n" },
+        "src/data.bin": { text: new Uint8Array([0, 1, 2, 0]) },
+        "src/gone.ts": null,
+        "src/link.ts": { mode: "120000", text: "gone.ts" },
+        "src/moved.ts": { text: "1\n2\n3\n" },
+        "src/run.ts": { mode: "100755", text: "run\n" },
+        "src/turned.ts": { mode: "120000", text: "run.ts" },
+        lib: sub("b"),
+        "third/party": sub("c"),
+      });
+      const engine = b.engine({ checkRunner: undefined } as never);
+      const answer = await engine.mergeChange(p.wi, { baseSha: base, headSha: head });
+      expect(answer).toMatchObject({ ok: true, state: "read" });
+      if (!answer.ok || answer.state !== "read") return;
+      const file = (path: string, before: string, after: string) => ({ path, before, after });
+      expect([...answer.files].sort((x, y) => (x.path < y.path ? -1 : 1))).toEqual([
+        // A file counts as text by its content, whatever the repository's attributes say.
+        file("docs/a.md", "100644", "100644"),
+        file("lib", "160000", "160000"),
+        file("src/a\tb.ts", "000000", "100644"),
+        { ...file("src/data.bin", "000000", "100644"), uncounted: true },
+        file("src/gone.ts", "100644", "000000"),
+        file("src/link.ts", "000000", "120000"),
+        file("src/moved.ts", "000000", "100644"),
+        file("src/run.ts", "100644", "100755"),
+        file("src/turned.ts", "100644", "120000"),
+        file("third/party", "000000", "160000"),
+      ]);
+      // docs/a.md 1, lib 2, a tab 1, gone 3, link 1, moved 3, run 0, turned 2, third 1.
+      expect(answer.lines).toBe(14);
     },
     SLOW,
   );
 
   test(
-    "a definition that names nothing the change touches lets the checks run",
+    "nothing changed is an empty change, and two sides that conflict are one",
     async () => {
-      const { answer, calls } = await judgedRun(
-        { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 0\n" },
-        {},
-        [["make", "test"]],
+      const b = await fresh();
+      const p = await published(b);
+      const tip = b.fake.branchSha(REPO, "main") as string;
+      const ours = plant(b, tip, { "src/dates.ts": { text: "export const parse = 8;\n" } });
+      const theirs = plant(b, tip, { "src/dates.ts": { text: "export const parse = 9;\n" } });
+      const same = await p.engine.mergeChange(p.wi, { baseSha: ours, headSha: tip });
+      expect(same).toEqual({ ok: true, state: "read", files: [], lines: 0 });
+      const both = { baseSha: ours, headSha: theirs };
+      expect(await p.engine.mergeChange(p.wi, both)).toEqual({ ok: true, state: "conflict" });
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const engine = b.engine({ checkRunner: hostRunner(calls) });
+      const ran = await engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
+        ...both,
+        extra: [["true"]],
+        actor: ACTOR,
+      });
+      expect(ran).toMatchObject({ ok: true, outcome: "not-run", results: [], why: "conflict" });
+      expect(calls).toEqual([]);
+      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.size).toBe(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "git failing, out of time, cut short or read to no end is a refusal, and no check runs",
+    async () => {
+      const b = await fresh();
+      const p = await published(b);
+      const said: { change: (out: string) => object } = { change: () => ({}) };
+      let asked = 0;
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const engine = b.engine({
+        checkRunner: hostRunner(calls),
+        git: aroundGit(async (args, go) => {
+          const run = await go();
+          if (!args.includes("diff-tree")) return run;
+          asked += 1;
+          // Nothing the repository names decides what is said, or runs to say it.
+          expect(args).toEqual(
+            expect.arrayContaining(["--ignore-submodules=none", "--no-ext-diff", "--no-textconv"]),
+          );
+          return { ...run, ...said.change(run.stdout) };
+        }),
+      });
+      const at = { baseSha: b.fake.branchSha(REPO, "main") as string, headSha: p.head };
+      const checked = () =>
+        engine.runHeldOutChecks(p.wi, { ...LISTED, ...at, extra: [["true"]], actor: ACTOR });
+      const WRONG: readonly (readonly [string, (out: string) => object])[] = [
+        ["exit 1", () => ({ code: 1 })],
+        ["exit 1 with nothing said", () => ({ code: 1, stdout: "" })],
+        ["out of time", () => ({ timedOut: true })],
+        ["cut short", () => ({ truncated: true })],
+        ["no last NUL", (out) => ({ stdout: out.slice(0, -1) })],
+        [
+          "one count too few",
+          (out) => ({ stdout: out.slice(0, out.lastIndexOf("\0", out.length - 2) + 1) }),
+        ],
+        ["one count too many", (out) => ({ stdout: `${out}1\t1\tsrc/b.ts\0` })],
+        [
+          "two names for one file",
+          (out) => ({ stdout: out.replace(/\tsrc\/dates\.ts\0$/, "\tsrc/other.ts\0") }),
+        ],
+        ["a record with no path", () => ({ stdout: ":100644 100644 a b M\0" })],
+        ["a record of another shape", (out) => ({ stdout: out.replace(" M\0", " R100\0") })],
+      ];
+      for (const [what, change] of WRONG) {
+        said.change = change;
+        const refusal = { ok: false, code: "unsupported_host" };
+        expect([what, await engine.mergeChange(p.wi, at)]).toMatchObject([what, refusal]);
+        expect([what, await checked()]).toMatchObject([what, refusal]);
+      }
+      expect(asked).toBe(WRONG.length * 2);
+      expect(calls).toEqual([]);
+      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.size).toBe(0);
+      expect(exportsOf(b)).toEqual([]);
+      // The same engine, once git says it whole.
+      said.change = () => ({});
+      expect(await checked()).toMatchObject({ ok: true, outcome: "pass" });
+    },
+    SLOW,
+  );
+});
+
+describe("a change that waits for a person", () => {
+  const ACTOR = { by: "sys:executor", via: "system" };
+  const checksOf = (b: Bench, wi: string) => join(b.dir, ".crewhaus/run/control/work/checks", wi);
+
+  test(
+    "runs no check, with or without a sandbox: no export, no result and no log",
+    async () => {
+      const b = await fresh();
+      const p = await published(b, b.engine(), undefined, { "tools/release.sh": "exit 0\n" });
+      const logs = readdirSync(checksOf(b, p.wi));
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const at = {
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [["true"]],
+        actor: ACTOR,
+      };
+      const none = {
+        checkRunner: undefined,
+        env: { ...b.env, CREWHAUS_SANDBOX: "noop" },
+        localChecks: () => false,
+      } as never;
+      for (const engine of [b.engine({ checkRunner: hostRunner(calls) }), b.engine(none)]) {
+        for (const [reason, list] of [
+          ["not_listed", LISTED],
+          ["protected_path", { ...LISTED, protectedPaths: ["src/dates.ts"] }],
+          ["test_or_setup", { ...LISTED, mayChange: [...LISTED.mayChange, "tools/**/*.sh"] }],
+        ] as const) {
+          const extra = reason === "test_or_setup" ? [["sh", "tools/release.sh"]] : at.extra;
+          const answer = await engine.runHeldOutChecks(p.wi, { ...at, ...list, extra });
+          expect(answer).toEqual({
+            ok: true,
+            outcome: "not-run",
+            why: "waits",
+            reason,
+            results: [],
+            checkSet: checkSetDigest(extra),
+          });
+        }
+      }
+      expect(calls).toEqual([]);
+      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.size).toBe(0);
+      expect(readdirSync(checksOf(b, p.wi))).toEqual(logs);
+      expect(existsSync(join(b.dir, ".crewhaus/workspaces/app/held-out"))).toBe(false);
+    },
+    SLOW,
+  );
+
+  test(
+    "its files are named in a note for a reader who may see content, until nothing waits",
+    async () => {
+      const b = await fresh();
+      const p = await published(b);
+      await openMergeDecision(b.dir, p.wi);
+      await deployCeiling(b.dir);
+      await writeMergeRule(b.dir, "enabled");
+      const note = join(checksOf(b, p.wi), `merge-files-${p.head.slice(0, 10)}.txt`);
+      const seen = (content = true) =>
+        workspaceView(b.dir, p.wi, { content, bindings: b.bindings });
+      const logsBefore = seen()?.logs ?? [];
+      // The shape of a token, built here so no text of the repository holds one.
+      const secret = `${"gh" + "p_"}${"a1B2".repeat(9)}`;
+      p.engine.noteMergeFiles(
+        p.wi,
+        p.head,
+        noteOf(b, [
+          { path: "scripts/build.ts", reason: "not_listed" },
+          { path: "src/dates.test.ts", reason: "test_or_setup", cause: "test" },
+          { path: "src/cli.ts", reason: "test_or_setup", cause: "check" },
+          { path: "src/index.ts", reason: "test_or_setup", cause: "own-check" },
+          { path: "src/vite.config.ts", reason: "test_or_setup", cause: "name" },
+          { path: ".github/workflows/ci.yml", reason: "protected_path" },
+          { path: "src/li\u001b[2J\u202e\u2028\nnk.ts", reason: "unusual_file" },
+          { path: `src/${secret}.ts`, reason: "not_listed" },
+        ]),
       );
-      expect(answer).not.toMatchObject({ why: "judge-changed" });
-      expect(calls.map((c) => c.argv)).toEqual([["make", "test"]]);
+      const written = readFileSync(note, "utf8");
+      const [text = "", judgedBy] = written.split(/(?<=\n)judged by /);
+      expect(judgedBy).toMatch(/^sha256:[0-9a-f]{64}\n$/);
+      expect(text.split("\n").slice(0, 8)).toEqual([
+        "These files wait for a person:",
+        "scripts/build.ts: not on the list",
+        "src/dates.test.ts: a test",
+        "src/cli.ts: a held-out check names it",
+        "src/index.ts: a check names this file. To include it, write its whole path on the list, with no *",
+        "src/vite.config.ts: a * leaves this name out. To include it, write that folder or file name in full on the list",
+        ".github/workflows/ci.yml: always waits for a person",
+        "src/li?[2J???nk.ts: a symbolic link (a file that only points to another file), a submodule, or a file that isn't plain text or has an unusual name",
+      ]);
+      expect(text).not.toContain(secret);
+      expect(seen()?.logs).toEqual([
+        ...logsBefore,
+        { name: "merge-files", title: "Files that wait for a person", text },
+      ]);
+      expect(seen(false)).not.toHaveProperty("logs");
+      expect(JSON.stringify(seen(false))).not.toContain("scripts/build.ts");
+      // A note that is cut to its size keeps its end, and says still what it was judged by.
+      const long = Array.from({ length: 4000 }, (_, i) => `docs/${"x".repeat(90)}-${i}.md`);
+      const many = long.map((path) => ({ path, reason: "not_listed" }) as const);
+      p.engine.noteMergeFiles(p.wi, p.head, noteOf(b, many));
+      expect(readFileSync(note, "utf8")).not.toContain("-0.md");
+      expect(seen()?.logs?.at(-1)?.text).toEndWith("-3999.md: not on the list\n");
+      p.engine.noteMergeFiles(p.wi, p.head, noteOf(b, []));
+      expect(existsSync(note)).toBe(false);
+      p.engine.noteMergeFiles(p.wi, p.head, undefined);
+      expect(existsSync(note)).toBe(false);
+    },
+    SLOW,
+  );
+
+  test(
+    "the note is shown only while a rule is on, with the list and limits it was judged by, and the decision waits",
+    async () => {
+      const b = await fresh();
+      const p = await published(b);
+      const terms = { days: 14, scope: { max_files: 5 } };
+      p.engine.noteMergeFiles(
+        p.wi,
+        p.head,
+        noteOf(b, [{ path: "scripts/a.sh", reason: "not_listed" }], terms.scope),
+      );
+      const isShown = (bindings: BindingsFile | undefined = b.bindings) => {
+        const view = workspaceView(b.dir, p.wi, { content: true, bindings } as never);
+        return view?.logs?.some((l) => l.name === "merge-files") === true;
+      };
+      const seen: [string, boolean][] = [];
+      const look = (when: string) => seen.push([when, isShown()]);
+      await deployCeiling(b.dir);
+      look("no decision and no rule");
+      const decision = await openMergeDecision(b.dir, p.wi);
+      look("no rule");
+      await writeMergeRule(b.dir, "enabled", null, { action: "rollout", terms });
+      look("a rule for something else");
+      const past = new Date(Date.now() - 1).toISOString();
+      await writeMergeRule(b.dir, "enabled", null, { expiresAt: past, terms });
+      look("a rule past its end");
+      await writeMergeRule(b.dir, "enabled");
+      look("a rule with other limits of its own");
+      const on = await writeMergeRule(b.dir, "enabled", null, { maxUses: 1, terms });
+      look("a rule that is on");
+      // Why a rule did not act says nothing of the list.
+      await refuseMerge(b.dir, decision, on, {
+        event: "not-applied",
+        reason: "operator-closed",
+        gates: undefined,
+      });
+      look("after a pass that asks no gate");
+      const paused = await writeMergeRule(b.dir, "suspended", on, { reason: "ceiling-changed" });
+      look("a paused rule");
+      const resumed = await writeMergeRule(b.dir, "resumed", paused, {
+        reason: undefined,
+        revision: 2,
+      });
+      look("on again");
+      const CHANGES = {
+        mayChange: ["src/**/*.ts", "scripts/**/*.sh"],
+        protectedPaths: [],
+        heldOutChecks: [["false"]],
+        maxFiles: 19,
+        maxLines: 799,
+      };
+      for (const [key, value] of Object.entries(CHANGES)) {
+        await deployCeiling(b.dir, { ...MERGE_CEILING, [key]: value });
+        look(`a deployment with another ${key}`);
+      }
+      await deployCeiling(b.dir, null);
+      look("a deployment that allows no merge");
+      await deployCeiling(b.dir, { ...MERGE_CEILING, method: "merge" });
+      look("the same list and limits in another deployment");
+      const at = new Date().toISOString();
+      const used = { v: 1, at, event: "acted", rule: on.id, revision: 2 } as const;
+      await appendDelegationLog(b.dir, used);
+      look("used as often as it may be");
+      await writeMergeRule(b.dir, "revoked", resumed);
+      look("a rule that ended");
+      await writeMergeRule(b.dir, "enabled", null, { terms });
+      look("another rule with the same limits");
+      const [first] = b.bindings.repositories;
+      const checks = [["bun", "test"]];
+      const other = { ...b.bindings, repositories: [{ ...first, checks }] } as BindingsFile;
+      expect([isShown(other), isShown({ ...other, repositories: [] })]).toEqual([false, false]);
+      const answered = await casAppend(decisionsLedger(b.dir), decision, "pending", {
+        ...rowOf(b.dir, decision),
+        state: "denied",
+        decidedAt: at,
+      });
+      expect(answered.ok).toBe(true);
+      await openMergeDecision(b.dir, mintId("wi"));
+      look("a decision a person answered");
+      expect(seen).toEqual([
+        ["no decision and no rule", false],
+        ["no rule", false],
+        ["a rule for something else", false],
+        ["a rule past its end", false],
+        ["a rule with other limits of its own", false],
+        ["a rule that is on", true],
+        ["after a pass that asks no gate", true],
+        ["a paused rule", false],
+        ["on again", true],
+        ["a deployment with another mayChange", false],
+        ["a deployment with another protectedPaths", false],
+        ["a deployment with another heldOutChecks", false],
+        ["a deployment with another maxFiles", false],
+        ["a deployment with another maxLines", false],
+        ["a deployment that allows no merge", false],
+        ["the same list and limits in another deployment", true],
+        ["used as often as it may be", false],
+        ["a rule that ended", false],
+        ["another rule with the same limits", true],
+        ["a decision a person answered", false],
+      ]);
+    },
+    SLOW,
+  );
+
+  test(
+    "the note is not shown once its pull request is merged or closed: nothing waits then",
+    async () => {
+      const b = await fresh();
+      await deployCeiling(b.dir);
+      await writeMergeRule(b.dir, "enabled");
+      for (const state of ["merged", "closed"] as const) {
+        const p = await published(b, b.engine(), `export const parse = "${state}";\n`);
+        await openMergeDecision(b.dir, p.wi);
+        const titles = () =>
+          workspaceView(b.dir, p.wi, { content: true, bindings: b.bindings })?.logs?.map(
+            (l) => l.title,
+          );
+        p.engine.noteMergeFiles(
+          p.wi,
+          p.head,
+          noteOf(b, [{ path: "scripts/a.sh", reason: "not_listed" }]),
+        );
+        expect(titles()).toEqual(["Files that wait for a person"]);
+        const at = new Date().toISOString();
+        await appendOutcome(
+          b.dir,
+          { v: 1, at, id: p.wi, pr: p.pr, state, by: "sys:outcomes" },
+          () => false,
+          () => undefined,
+        );
+        expect([state, titles()]).toEqual([state, undefined]);
+      }
     },
     SLOW,
   );
@@ -2307,6 +2532,7 @@ describe("the credential seam", () => {
       const p = await published(b, engine);
       expect((await engine.check(p.wi, { actor: HARNESS })).ok).toBe(true);
       await engine.runHeldOutChecks(p.wi, {
+        ...LISTED,
         baseSha: b.fake.branchSha(REPO, "main") as string,
         headSha: p.head,
         extra: [],
@@ -2341,6 +2567,7 @@ describe("the credential seam", () => {
           await b.publish(p.engine, p.wi),
           await p.engine.check(p.wi, { actor: HARNESS }),
           await p.engine.runHeldOutChecks(p.wi, {
+            ...LISTED,
             baseSha: b.fake.branchSha(REPO, "main") as string,
             headSha: p.head,
             extra: [],

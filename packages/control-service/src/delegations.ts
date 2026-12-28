@@ -2574,8 +2574,8 @@ function executorAnswered(lines: readonly DelegationLogLine[], decision: string)
 
 /**
  * Whether a refusal says nothing a line already said: the last refusal for this decision
- * under this rule is the same, with the same verdicts. A decision waiting on a gate is
- * not logged again every pass.
+ * under this rule is the same, with the same verdicts for the same reasons. A decision
+ * waiting on a gate is not logged again every pass.
  */
 function repeats(
   lines: readonly DelegationLogLine[],
@@ -2589,7 +2589,7 @@ function repeats(
       line.rule,
       line.revision,
       line.reason ?? "",
-      (line.gates ?? []).map((g) => [g.gate, g.outcome, g.boundTo]),
+      (line.gates ?? []).map((g) => [g.gate, g.outcome, g.reason ?? "", g.boundTo]),
     ]);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i] as DelegationLogLine;

@@ -292,6 +292,7 @@ export {
   type OpenClaim,
   appendDelegationLog,
   claimedLog,
+  commitRefOf,
   logComplete,
   SEGMENT_UNREADABLE,
   createDelegationReader,
@@ -303,6 +304,7 @@ export {
   openClaims,
   readDelegationLog,
   readDelegations,
+  refusingGateOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";

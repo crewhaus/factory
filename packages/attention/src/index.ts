@@ -37,7 +37,7 @@ export {
   checkpointKeyOf,
   pauseOf,
 } from "./adapters/checkpoints";
-export { MINTED_DECISION_KINDS, decisionKindOf } from "./adapters/decisions";
+export { MINTED_DECISION_KINDS, decisionKindOf, mergeWhyText } from "./adapters/decisions";
 export { REVIEW_QUEUE_REL } from "./adapters/review";
 export { FAILURES_MAX, PROVIDER_LIMIT_WINDOW_MS, newestEpisode } from "./adapters/runs";
 export {

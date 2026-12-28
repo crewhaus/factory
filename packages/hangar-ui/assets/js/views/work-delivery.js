@@ -351,21 +351,51 @@ const MERGE_GATE_WORDS = Object.freeze({
   held_out: "the held-out checks did not pass",
   one_at_a_time: "an earlier merge is still waiting for its checks",
 });
-const MERGE_REASON_WORDS = Object.freeze({
+export const MERGE_REASON_WORDS = Object.freeze({
   checks_failed: "checks failed",
   checks_missing: "no checks ran",
-  protected_path: "it changes a protected path",
+  not_listed: "it changes a file that isn't on the rule's list",
+  protected_path: "it changes a file that always waits for a person",
+  test_or_setup: "it changes a test, a setup file or a file its checks use",
+  unusual_file:
+    "it changes a symbolic link, a submodule, or a file that isn't plain text or has an unusual name",
   review_required: "a review is required",
   over_limit: "it is too large",
   stale: "the base or the branch moved",
   no_evidence: "nothing to check it against",
 });
 
+/** Why the scope gate refuses a change its rule does not cover: a person may still merge it. */
+const NOT_COVERED = Object.freeze([
+  "not_listed",
+  "protected_path",
+  "test_or_setup",
+  "unusual_file",
+  "over_limit",
+]);
+
+/** Why a gate refused, in words, and on which base: `null` when there is nothing to say. */
+function mergeReasonWords(said) {
+  const why = [
+    MERGE_REASON_WORDS[said?.reason],
+    said?.earlierBase === true ? "on an earlier base" : undefined,
+  ].filter((part) => part !== undefined);
+  return why.length === 0 ? null : why.join(", ");
+}
+
+/** A gate that kept a rule from merging, in words; `null` when it is none this page knows. */
+function mergeGateWords(said) {
+  const gate = MERGE_GATE_WORDS[said?.gate];
+  if (gate === undefined) return null;
+  const why = mergeReasonWords(said);
+  return why === null ? gate : `${gate} (${why})`;
+}
+
 /** The words a merge says. */
 export const MERGE_COPY = Object.freeze({
   ready: "Ready to merge",
   needsDecision: "Needs your decision",
-  readyDetail: "Its checks and its acceptance check passed for this exact commit.",
+  readyDetail: "Its acceptance check passed for this exact commit.",
   merge: "Merge…",
   mergeAnyway: "Merge anyway…",
   revert: "Revert…",
@@ -373,7 +403,7 @@ export const MERGE_COPY = Object.freeze({
   merged: "Merged.",
   reverted: "Reverted.",
   unconfirmed: "GitHub hasn't confirmed it yet. Home checks before anything is tried again.",
-  changed: "The pull request changed after it was checked. The new commit gets its own decision.",
+  changed: "The pull request changed after this was asked. The new commit gets its own decision.",
   hostRefused: "GitHub wouldn't merge it: its branch rules or checks aren't met.",
   revertConflict: "This can't be undone cleanly from here. A person finishes it on GitHub.",
   revertNotMerged: "Not reverted: GitHub doesn't show this pull request merged into its base.",
@@ -478,10 +508,18 @@ export function mergeModel(workspace, item, can, hrn) {
     : null;
   const revertedPr = Number.isSafeInteger(merge.revertPr) ? merge.revertPr : null;
   if (merge.state === "ready") {
-    const gate = MERGE_GATE_WORDS[merge.notMerged?.gate];
-    const reason = MERGE_REASON_WORDS[merge.notMerged?.reason];
-    const failed = gate !== undefined;
-    const why = failed ? `${gate}${reason !== undefined ? ` (${reason})` : ""}` : null;
+    const { notMerged } = merge;
+    // A held-out check that failed comes first, then the gate that stops the rule.
+    const gates = [mergeGateWords(notMerged), mergeGateWords(notMerged?.also)];
+    const failed = gates[0] !== null;
+    const why = gates.filter((words) => words !== null).join(", and ");
+    const notCovered = notMerged?.gate === "scope" && NOT_COVERED.includes(notMerged?.reason);
+    // Only a record that every check of Home's own passed on it says that it was checked, and
+    // only one that none ran says that.
+    const checked = notMerged?.checked === true;
+    const unchecked =
+      checked || notMerged?.ran === true ? "" : "Home did not run its own checks on it. ";
+    const commit = checked ? "at the commit that was checked" : "at exactly this commit";
     return {
       word: failed ? MERGE_COPY.needsDecision : MERGE_COPY.ready,
       tone: failed ? "warn" : "info",
@@ -491,13 +529,19 @@ export function mergeModel(workspace, item, can, hrn) {
             label: failed ? MERGE_COPY.mergeAnyway : MERGE_COPY.merge,
             op: "work.merge",
             twin: mergeTwin(wi, hrn),
-            confirm: {
-              title: failed ? "Merge without a passing check" : "Merge this pull request",
-              lead: failed
-                ? `A check did not pass: ${why}. Merging now merges it into ${base} anyway, at the commit that was checked.`
-                : `This merges it into ${base}, at exactly the commit that was checked.`,
-              action: failed ? "Merge anyway" : "Merge",
-            },
+            confirm: notCovered
+              ? {
+                  title: "Merge this pull request yourself",
+                  lead: `The merge rule doesn't cover it: ${mergeReasonWords(notMerged)}. ${unchecked}Merging now merges it into ${base}, ${commit}.`,
+                  action: "Merge anyway",
+                }
+              : {
+                  title: failed ? "Merge without a passing check" : "Merge this pull request",
+                  lead: failed
+                    ? `A check did not pass: ${why}. ${unchecked}Merging now merges it into ${base} anyway, ${commit}.`
+                    : `This merges it into ${base}, at exactly this commit.`,
+                  action: failed ? "Merge anyway" : "Merge",
+                },
           }
         : null,
       pullUrl,
@@ -612,7 +656,11 @@ export function workspaceModel(workspace, hrn) {
     hidden: Array.isArray(workspace.hidden) && workspace.hidden.includes("content"),
     reasons: typeof workspace.reasons === "string" ? workspace.reasons : null,
     logs: Array.isArray(workspace.logs)
-      ? workspace.logs.map((l) => ({ name: String(l?.name ?? ""), text: String(l?.text ?? "") }))
+      ? workspace.logs.map((l) => ({
+          name: String(l?.name ?? ""),
+          title: typeof l?.title === "string" ? l.title : `Output of ${String(l?.name ?? "")}`,
+          text: String(l?.text ?? ""),
+        }))
       : [],
     twin: workspaceTwin(String(workspace.work ?? ""), hrn),
   };
@@ -846,7 +894,7 @@ export function deliverySections({ delivered, publish, merge = null, workspace, 
         workspace.unran !== null ? el("p", { class: "muted", text: workspace.unran }) : null,
         workspace.hidden ? el("p", { class: "muted", text: DELIVERY_COPY.hiddenLogs }) : null,
         workspace.reasons !== null ? foldedProse(DELIVERY_COPY.why, workspace.reasons) : null,
-        ...workspace.logs.map((l) => foldedLog(`Output of ${l.name}`, l.text)),
+        ...workspace.logs.map((l) => foldedLog(l.title, l.text)),
         twinLine(workspace.twin),
       ]),
     );

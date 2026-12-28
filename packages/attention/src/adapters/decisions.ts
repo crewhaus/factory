@@ -24,9 +24,16 @@ import {
   SPEC_NAME_RE,
   SPEC_REVISION_RE,
   SPEC_VERSION_RE,
+  type WorkNotMerged,
   isId,
 } from "@crewhaus/control-contract";
-import { readDelegationLog, readDeployments } from "@crewhaus/control-records";
+import {
+  type ActionDecisionRow,
+  readActionDecisions,
+  readDelegationLog,
+  readDeployments,
+  refusingGateOf,
+} from "@crewhaus/control-records";
 import { attIdOf } from "../ids";
 import { classOf, decideChoice, draftItem, msOf, timeOf, twinOf, viaOf } from "../items";
 import { effectiveAttentionState } from "../lifecycle";
@@ -329,22 +336,27 @@ const DELEGATIONS_PREVIEW = {
   argv: ["delegations", "preview", "{delegationAction}", "--harness", "{hrn}"],
 } as const;
 
-/** The pull request and the repository a merge decision is about, from the harness's records. */
-function mergeParams(
+type MergeItemFacts = ReturnType<NonNullable<HarnessFacts["mergeItem"]>>;
+
+/** The pull request a merge decision is about, from the harness's records. */
+function mergeItemFacts(
   dir: string,
   fact: DecisionFact,
   facts: Pick<HarnessFacts, "mergeItem"> | undefined,
-): Readonly<Record<string, string | number>> {
-  if (fact.subject === undefined) return {};
+): MergeItemFacts {
+  if (fact.kind !== "merge" || fact.subject === undefined) return undefined;
   try {
-    const item = facts?.mergeItem?.(dir, fact.subject);
-    return item === undefined || !Number.isSafeInteger(item.pr) || !BINDING_RE.test(item.binding)
-      ? {}
-      : { pr: item.pr, binding: item.binding };
+    return facts?.mergeItem?.(dir, fact.subject);
   } catch {
-    return {};
+    return undefined;
   }
 }
+
+/** The pull request and the repository a merge decision is about, as its title prints them. */
+const mergeParams = (item: MergeItemFacts): Readonly<Record<string, string | number>> =>
+  item === undefined || !Number.isSafeInteger(item.pr) || !BINDING_RE.test(item.binding)
+    ? {}
+    : { pr: item.pr, binding: item.binding };
 
 const BINDING_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
@@ -371,30 +383,37 @@ function shipDecisionClass(dir: string): DecisionClass {
   }
 }
 
-/**
- * Why a rule did not merge it yet: the newest line that refused it, by the first gate that
- * did not pass and that gate's closed reason. `undefined` when no rule tried.
- */
+/** What a harness's records say of its merges: the application log, and its decisions' rows. */
+type MergeRecords = {
+  readonly lines: readonly DelegationLogLine[];
+  readonly rows: readonly ActionDecisionRow[];
+};
+
+/** Why a rule did not merge it yet, as the Work card says it too; `undefined` when nothing did. */
 function notMergedWhy(
-  _dir: string,
   decision: string,
-  lines: readonly DelegationLogLine[],
+  head: string | undefined,
+  { lines, rows }: MergeRecords,
 ): AttentionText | undefined {
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i] as DelegationLogLine;
-    if (line.decision !== decision) continue;
-    if (line.event !== "refused" && line.event !== "not-applied") continue;
-    const failed = (line.gates ?? []).find((g) => g.outcome !== "pass");
-    if (failed === undefined) return undefined;
-    return {
-      template: "why.merge-not-applied",
-      params: {
-        gate: failed.gate,
-        ...(failed.reason !== undefined ? { reason: failed.reason } : {}),
-      },
-    };
-  }
-  return undefined;
+  const row = rows.find((r) => r.id === decision);
+  const said = row === undefined ? undefined : refusingGateOf(lines, row, head);
+  return said === undefined ? undefined : mergeWhyText(said);
+}
+
+/** Why a rule did not merge a pull request, as a closed text. */
+export function mergeWhyText(said: WorkNotMerged): AttentionText {
+  const { also } = said;
+  return {
+    template: "why.merge-not-applied",
+    params: {
+      gate: said.gate,
+      ...(said.reason !== undefined ? { reason: said.reason } : {}),
+      ...(said.earlierBase === true ? { base: "earlier" } : {}),
+      ...(also !== undefined ? { alsoGate: also.gate } : {}),
+      ...(also?.reason !== undefined ? { alsoReason: also.reason } : {}),
+      ...(also?.earlierBase === true ? { alsoBase: "earlier" } : {}),
+    },
+  };
 }
 
 /** The items of one harness's `dec_` decisions, open and (settled) from the last 30 days. */
@@ -405,13 +424,17 @@ export function decisionItems(
 ): { readonly items: Drafted[]; readonly decisions: MetricDecision[] } {
   const items: Drafted[] = [];
   const decisions: MetricDecision[] = [];
-  // The application log, read once and only when a merge decision asks why it waits.
-  let lines: readonly DelegationLogLine[] | undefined;
-  const log = (): readonly DelegationLogLine[] => {
-    if (lines !== undefined) return lines;
-    const read = readDelegationLog(ctx.dir, { maxLines: 2000 });
-    lines = read.state === "present" ? read.lines : [];
-    return lines;
+  // The merges' records, read once and only when a merge decision asks why it waits.
+  let records: MergeRecords | undefined;
+  const merges = (): MergeRecords => {
+    if (records !== undefined) return records;
+    const log = readDelegationLog(ctx.dir, { maxLines: 2000 });
+    const rows = readActionDecisions(ctx.dir);
+    records = {
+      lines: log.state === "present" ? log.lines : [],
+      rows: rows.state === "present" ? rows.rows : [],
+    };
+    return records;
   };
   // So is the class the agreement asks for a merge.
   let ship: DecisionClass | undefined;
@@ -457,6 +480,7 @@ export function decisionItems(
             : own;
     const delegation = fact.kind === "standing-rule-proposal" && fact.ruleKind === "delegate";
     const quorum = fact.quorum;
+    const mergeItem = mergeItemFacts(ctx.dir, fact, facts);
     const title: AttentionText =
       quorum !== undefined
         ? {
@@ -486,7 +510,7 @@ export function decisionItems(
                 params: fact.chg !== undefined ? { change: fact.chg } : {},
               }
             : fact.kind === "merge"
-              ? { template: "merge-ready.pending", params: mergeParams(ctx.dir, fact, facts) }
+              ? { template: "merge-ready.pending", params: mergeParams(mergeItem) }
               : { template: "decision.pending", params: { decisionKind: fact.kind } };
     items.push(
       draftItem({
@@ -499,7 +523,9 @@ export function decisionItems(
         whyNow:
           quorum !== undefined
             ? { template: ready ? "why.deploy-approved" : "why.deploy-blocked", params: {} }
-            : ((fact.kind === "merge" ? notMergedWhy(ctx.dir, fact.id, log()) : undefined) ?? {
+            : ((fact.kind === "merge"
+                ? notMergedWhy(fact.id, mergeItem?.head, merges())
+                : undefined) ?? {
                 template: "why.decision-open",
                 params: { decisionKind: fact.kind },
               }),

@@ -1,4 +1,4 @@
-import { BUILTIN_PROTECTED_PATHS, judgePathsOf } from "@crewhaus/ir/delegation";
+import { mergeListProblems } from "@crewhaus/ir/delegation";
 import { z } from "zod";
 import type { Spec } from "../index";
 import type { SpecAddIssue } from "./delta-090";
@@ -12,26 +12,13 @@ export const MERGE_WATCH_MIN_MS = 60 * 60 * 1000;
 export const MERGE_WATCH_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 export const MERGE_WATCH_DEFAULT_MS = 24 * 60 * 60 * 1000;
 
+const MAY_CHANGE_MAX = 64;
 const PROTECTED_PATHS_MAX = 32;
 const HELD_OUT_CHECKS_MAX = 8;
 const HELD_OUT_WORDS_MAX = 16;
 
-/**
- * A path glob relative to the repository root: `*`, `**`, `?`, `{a,b}` and `[...]` are
- * globs, and nothing else a shell or a URL reads. No leading `/` and no `..` part.
- */
-export const PROTECTED_PATH_RE = /^[A-Za-z0-9._*?{}[\],!@+=-][A-Za-z0-9._*?/{}[\],!@+=-]{0,199}$/;
-
-const protectedPath = z
-  .string()
-  .regex(
-    PROTECTED_PATH_RE,
-    "permissions.delegation.merge.protected_paths holds path globs relative to the repository, such as test/**",
-  )
-  .refine(
-    (glob) => !glob.split("/").includes(".."),
-    "permissions.delegation.merge.protected_paths never climbs out of the repository (..)",
-  );
+const MAY_CHANGE_IS_A_LIST =
+  'permissions.delegation.merge.may_change is a list, one line for each kind of file, such as "src/**/*.ts".';
 
 const heldOutCheck = checkArgv.refine(
   (argv) => argv.length <= HELD_OUT_WORDS_MAX,
@@ -41,10 +28,12 @@ const heldOutCheck = checkArgv.refine(
 /**
  * `permissions.delegation.merge:` — the most a rule that merges this harness's own pull
  * requests may cover (#514, #517): the repositories (bindings that open pull requests ready
- * for review), the merge method, the size limits, the paths a merged change may never touch
- * (added to the built-in list of CI, ownership and CrewHaus files), the checks Home runs
- * itself on the merge result before it merges, and how long the base's checks are watched
- * afterwards.
+ * for review), the files a merge may add, change, rename or remove (`may_change`, required and
+ * without a default: a change to any other file waits for a person), the files and folders on
+ * that list that still wait (`protected_paths`, beside the ones that always do), the merge
+ * method, the size limits, the checks Home runs itself on the merge result before it merges,
+ * and how long the base's checks are watched afterwards. What an entry of either list may say
+ * is `mergeListProblems`' to answer (`@crewhaus/ir`, `merge-list.ts`).
  */
 const mergeMember = z
   .object({
@@ -62,6 +51,23 @@ const mergeMember = z
       .refine(
         (list) => new Set(list).size === list.length,
         "permissions.delegation.merge.repositories names each binding once",
+      ),
+    may_change: z
+      .array(z.string({ invalid_type_error: MAY_CHANGE_IS_A_LIST }), {
+        required_error:
+          'permissions.delegation.merge.may_change is required: list the files a merge may change, such as "src/**/*.ts". A change to any other file waits for a person.',
+        invalid_type_error: MAY_CHANGE_IS_A_LIST,
+      })
+      .min(
+        1,
+        'permissions.delegation.merge.may_change lists at least one entry, such as "src/**/*.ts".',
+      )
+      .max(
+        MAY_CHANGE_MAX,
+        `permissions.delegation.merge.may_change lists at most ${MAY_CHANGE_MAX} entries. Use * for a group of files, such as "docs/**/*.md".`,
+      )
+      .describe(
+        "the files a merge may change, such as src/**/*.ts; a change to any other file waits for a person",
       ),
     method: z
       .enum(MERGE_METHODS, {
@@ -84,13 +90,13 @@ const mergeMember = z
       .optional()
       .describe("the most changed lines a merged change may have (default: the binding's)"),
     protected_paths: z
-      .array(protectedPath)
+      .array(z.string())
       .max(
         PROTECTED_PATHS_MAX,
-        `permissions.delegation.merge.protected_paths lists at most ${PROTECTED_PATHS_MAX} globs`,
+        `permissions.delegation.merge.protected_paths lists at most ${PROTECTED_PATHS_MAX} files or folders`,
       )
       .optional()
-      .describe("paths a merged change never touches, added to the built-in list"),
+      .describe("files and folders on that list that still wait for a person, such as src/billing"),
     held_out_checks: z
       .array(heldOutCheck)
       .max(
@@ -150,9 +156,9 @@ function mergeOf(data: Spec): MergeMember | undefined {
  * The cross-field checks of `permissions.delegation.merge`: each repository it names is a
  * declared binding on a code host, whose pull requests open ready for review, and its
  * limits are within that binding's. Held-out checks run under each binding's own
- * `check_timeout`, so they have no timeout of their own. A held-out check whose program Home
- * cannot tell the definition files of (`judgePathsOf`) needs `protected_paths` to name
- * them: the owner names them, and this check only sees that a glob of their own is there.
+ * `check_timeout`, so they have no timeout of their own. Each entry of `may_change` and
+ * `protected_paths` is a path the merge can be judged by, and one that could never apply is
+ * refused, with what to do about it.
  */
 export function delegationIssues(data: Spec, custom: SpecAddIssue): void {
   const merge = mergeOf(data);
@@ -213,16 +219,14 @@ export function delegationIssues(data: Spec, custom: SpecAddIssue): void {
       );
     }
   });
-  const heldOut = merge.held_out_checks ?? [];
-  const ownPaths = (merge.protected_paths ?? []).some(
-    (glob) => !BUILTIN_PROTECTED_PATHS.includes(glob),
-  );
-  if (!ownPaths) {
-    for (const i of judgePathsOf({ checks: [], heldOut }).unknown) {
-      custom(
-        [...at, "held_out_checks", i],
-        `permissions.delegation.merge.held_out_checks[${i}] runs ${heldOut[i]?.[0] ?? ""}, and Home cannot tell which files define it. List them in permissions.delegation.merge.protected_paths, or run the check through make, just, a package script, pytest, cargo or go.`,
-      );
-    }
-  }
+  const heldOutChecks = merge.held_out_checks ?? [];
+  const protectedPaths = merge.protected_paths ?? [];
+  // A list past its own limit says so above; its entries are read once it is within it.
+  const isWithin =
+    merge.may_change.length <= MAY_CHANGE_MAX &&
+    protectedPaths.length <= PROTECTED_PATHS_MAX &&
+    heldOutChecks.length <= HELD_OUT_CHECKS_MAX;
+  if (!isWithin) return;
+  const list = { mayChange: merge.may_change, protectedPaths, heldOutChecks };
+  for (const { key, index, says } of mergeListProblems(list)) custom([...at, key, index], says);
 }

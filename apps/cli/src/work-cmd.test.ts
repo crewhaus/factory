@@ -434,7 +434,7 @@ describe("what work merge and work revert say", () => {
         ...(code !== undefined ? { outcome: { code, message: "refused" } } : {}),
       } as never);
     expect(of("merge", "failed", "conflict")).toContain(
-      "the pull request changed after it was checked",
+      "the pull request changed after this was asked",
     );
     expect(of("merge", "failed", "precondition_failed")).toContain(
       "the code host would not merge it",

@@ -144,11 +144,11 @@ lane. `schedule-catchup.present.digests.json` pins channel, managed and batch in
 `catch_up` compiles to the same bytes, so no other digest moves.
 
 **Delegated merges — new pins only.** `permissions.delegation.merge` lowers inside the ceiling as `merge:
-{heldOutChecks, maxFiles, maxLines, method, protectedPaths, repositories, watchMs}`, keys sorted, the built-in
-protected paths first, then each path a binding's `checks` or a `held_out_checks` argv names, then the spec's own;
-`delegation-merge.present.ir.json` pins a cli spec's lowered permissions. No emitter reads the ceiling, so no
-digest moves. On voice, onchain and onchain-game a declared ceiling now says that no delegated action reaches the
-shape (an `accepted-but-unwired` warning), and emits the same files.
+{heldOutChecks, maxFiles, maxLines, mayChange, method, protectedPaths, repositories, watchMs}`, keys sorted:
+`mayChange` is the spec's `may_change` as written, in NFC, and `protectedPaths` are the built-in ones, then the
+spec's own, each once. `delegation-merge.present.ir.json` pins a cli spec's lowered permissions. No emitter reads
+the ceiling, so no digest moves. On voice, onchain and onchain-game a declared ceiling now says that no delegated
+action reaches the shape (an `accepted-but-unwired` warning), and emits the same files.
 
 **A person's merge and revert are ship commands.** `crewhaus work merge` and `crewhaus work revert` join the
 ship commands a command tool always asks before running, so an agreement over `Bash` or `RunCommand` appends
@@ -180,10 +180,3 @@ spec file named other than `crewhaus.yaml` also carries those files in `decision
 approvals literal prints them. Moved: the cli spec's `agent.ts` in `authority.present.digests.json` and its
 lowered rules and `ask` list in `authority.present.ir.json`. The corpus declares no exam, MCP server or spec
 name, so `setupFiles` moves no pin; the nine shapes' agreement pins and every other digest stay as they were.
-
-**What judges a delegated merge is protected.** A ceiling's `merge.protectedPaths` lists, after the built-in
-paths, the files that define how each check runs (by its program, and the runner configuration whenever
-`held_out_checks` is set), then every path a check's words select, each with its `/**` form and the two
-forms that match any path holding the word, and a make target's own name, then the spec's own.
-`delegation-merge.present.ir.json` moves with them. No emitter reads the ceiling, so no emitted byte or digest
-moves.

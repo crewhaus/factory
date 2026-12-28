@@ -9,17 +9,24 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
-import { mintId } from "@crewhaus/control-contract";
+import { type DelegationLogLine, mintId } from "@crewhaus/control-contract";
 import {
+  type DelegationRuleRow,
   appendConnection,
+  appendDelegationLog,
+  casAppend,
   connectionLineFrom,
   connectionSubjectDigest,
+  delegationsLedger,
+  deploymentsLedger,
   foldConnections,
+  openActionDecision,
   writeConnectionBindings,
 } from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
@@ -37,7 +44,9 @@ import {
   createWorkspaceEngine,
 } from "./engine";
 import type { GitPort } from "./git";
+import type { MergeFilesNote } from "./merge";
 import type { PublishText } from "./pr-body";
+import { type MergeJudge, mergeJudgeDigest } from "./records";
 
 export const REPO = "acme/app";
 export const PERSON: WorkActor = { by: mintId("prn"), via: "home", role: "person" };
@@ -127,6 +136,143 @@ export function aroundGit(
   return (args, opts) => act(args, () => runGit(args, opts));
 }
 
+/** The lists and limits a test's deployment allows merges by. */
+export const MERGE_CEILING = {
+  repositories: ["app"],
+  method: "squash",
+  maxFiles: 20,
+  maxLines: 800,
+  mayChange: ["src/**/*.ts"],
+  protectedPaths: ["src/billing"],
+  heldOutChecks: [["true"]],
+  watchMs: 86_400_000,
+};
+
+/** A note of these files, judged by {@link MERGE_CEILING} and a rule with this scope. */
+export const noteOf = (
+  b: Bench,
+  files: MergeFilesNote["files"],
+  scope?: MergeJudge["scope"],
+): MergeFilesNote => ({
+  files,
+  judgedBy: mergeJudgeDigest({
+    ceiling: MERGE_CEILING,
+    checks: b.bindings.repositories[0]?.checks ?? [],
+    scope,
+  }),
+});
+
+let deployed = 0;
+/** Make this the merge ceiling of the harness's active deployment; `null` allows no merge. */
+export async function deployCeiling(
+  harnessDir: string,
+  merge: Readonly<Record<string, unknown>> | null = MERGE_CEILING,
+): Promise<void> {
+  deployed += 1;
+  const id = mintId("dep", { now: Date.now() + deployed });
+  const row = {
+    id,
+    harness: "hrn_0123456789abcdef",
+    artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts" },
+    policyRevision: `sha256:${"b".repeat(64)}`,
+    ...(merge !== null ? { delegation: { maxDays: 30, merge } } : {}),
+  };
+  const ledger = deploymentsLedger(harnessDir);
+  await casAppend(ledger, id, null, { ...row, state: "prepared" });
+  const at = new Date().toISOString();
+  const done = await casAppend(ledger, id, "prepared", {
+    ...row,
+    state: "active",
+    activatedAt: at,
+  });
+  if (!done.ok) throw new Error("the deployment was not written");
+}
+
+/** Write a harness's merge rule in this state, over the state it was in. */
+export async function writeMergeRule(
+  harnessDir: string,
+  state: DelegationRuleRow["state"],
+  before: DelegationRuleRow | null = null,
+  over: Partial<DelegationRuleRow> = {},
+): Promise<DelegationRuleRow> {
+  const now = Date.now();
+  const row: DelegationRuleRow = {
+    v: 1,
+    id: mintId("rule"),
+    kind: "delegate",
+    action: "merge",
+    revision: 1,
+    scope: { harness: "hrn_0123456789abcdef" },
+    terms: { days: 14 },
+    termsDigest: "a".repeat(64),
+    ceilingDigest: `sha256:${"b".repeat(64)}`,
+    policyRevision: `sha256:${"b".repeat(64)}`,
+    consequencesDigest: "a".repeat(64),
+    expiresAt: new Date(now + 14 * 86_400_000).toISOString(),
+    owner: PERSON.by,
+    by: PERSON.by,
+    cmd: mintId("cmd"),
+    ...before,
+    at: new Date(now).toISOString(),
+    state,
+    ...over,
+  };
+  const done = await casAppend(
+    delegationsLedger(harnessDir),
+    row.id,
+    before?.state ?? null,
+    row as never,
+  );
+  if (!done.ok) throw new Error(`the rule was not written: ${JSON.stringify(done)}`);
+  return row;
+}
+
+/**
+ * Log that this rule did not merge an item, as a pass does: by default the scope gate refused it
+ * for a file off the list.
+ */
+export async function refuseMerge(
+  harnessDir: string,
+  decision: string,
+  rule: DelegationRuleRow,
+  over: Partial<DelegationLogLine> = {},
+  scope: { readonly outcome: "pass" | "fail" | "unknown"; readonly reason?: string } = {
+    outcome: "fail",
+    reason: "not_listed",
+  },
+): Promise<void> {
+  const at = new Date().toISOString();
+  const boundTo = `sha256:${"c".repeat(64)}`;
+  const written = await appendDelegationLog(harnessDir, {
+    v: 1,
+    at,
+    event: "refused",
+    rule: rule.id,
+    revision: rule.revision,
+    decision,
+    reason: "gates-refused",
+    gates: [{ gate: "scope", ...scope, boundTo, evidence: [], at, freshUntil: at }],
+    ...over,
+  } as DelegationLogLine);
+  if (!written.ok) throw new Error("the line was not written");
+}
+
+/** Open an item's merge decision, as Home does once its pull request can merge; answers its id. */
+export async function openMergeDecision(harnessDir: string, wi: string): Promise<string> {
+  const opened = await openActionDecision(harnessDir, {
+    kind: "merge",
+    subject: {
+      ref: `hrn_0123456789abcdef/work/${wi}`,
+      revision: `sha256:${"c".repeat(64)}`,
+    },
+    requiredClass: "owner",
+    proposedBy: "sys:outcomes",
+    now: Date.now(),
+  });
+  if (!opened.ok) throw new Error(opened.reason);
+  return opened.row.id;
+}
+
 /**
  * What a branch on the fake host holds past `main`: the whole patch of every commit, and the
  * number of files each commit touches. Read from a clone of its own.
@@ -152,7 +298,10 @@ export async function hostHistory(
   }
 }
 
-/** Commit files to a branch of the fake's repository, from a clone of its own. */
+/**
+ * Commit files to a branch of the fake's repository, from a clone of its own; a text `-> target`
+ * is a symbolic link to `target`.
+ */
 export async function commitFiles(
   fake: FakeGitHub,
   token: string,
@@ -171,7 +320,8 @@ export async function commitFiles(
     }
     for (const [path, text] of Object.entries(files)) {
       mkdirSync(dirname(join(at, path)), { recursive: true });
-      writeFileSync(join(at, path), text);
+      if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(at, path));
+      else writeFileSync(join(at, path), text);
     }
     plainGit(at, ["add", "-A"]);
     plainGit(at, ["commit", "-q", "-m", message]);

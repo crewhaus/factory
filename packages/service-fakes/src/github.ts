@@ -104,6 +104,8 @@ export type FakeGitHub = FakeService & {
   ): string;
   /** What a pull request's `mergeable_state` reads as; `clean` for an open one by default. */
   setMergeableState(fullName: string, number: number, state: string): void;
+  /** A file the pull request's list names from now on, beside the ones git says it changes. */
+  listFile(fullName: string, number: number, filename: string): void;
   /** The head SHA a pull request reports from now on, whatever its branch holds. */
   setPullHead(fullName: string, number: number, sha: string): void;
   /** Point a branch at a commit, as a force-push would. */
@@ -436,6 +438,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     const from = bareGit(repo, ["merge-base", base, head]) ?? base;
     // NUL-separated, so a name is listed as it is (UTF-8, unquoted), as the API lists it.
     const out = bareGit(repo, ["diff", "--numstat", "-z", "--no-renames", from, head]) ?? "";
+    const listed = (pull["listed"] as string[] | undefined) ?? [];
     return out
       .split("\0")
       .filter((line) => line !== "")
@@ -446,7 +449,8 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
           additions: Number.parseInt(added ?? "0", 10) || 0,
           deletions: Number.parseInt(deleted ?? "0", 10) || 0,
         };
-      });
+      })
+      .concat(listed.map((filename) => ({ filename, additions: 1, deletions: 0 })));
   };
 
   /** A commit on `branch` that writes `files` over its parent's tree. */
@@ -1028,6 +1032,11 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       const pull = repos.get(fullName)?.pulls.get(number);
       if (pull === undefined) throw new Error(`no pull ${fullName}#${number}`);
       pull["mergeable_state"] = state;
+    },
+    listFile: (fullName, number, filename) => {
+      const pull = repos.get(fullName)?.pulls.get(number);
+      if (pull === undefined) throw new Error(`no pull ${fullName}#${number}`);
+      pull["listed"] = [...((pull["listed"] as string[] | undefined) ?? []), filename];
     },
     setPullHead: (fullName, number, sha) => {
       const pull = repos.get(fullName)?.pulls.get(number);

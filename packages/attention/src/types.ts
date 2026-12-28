@@ -37,13 +37,13 @@ export type HarnessFacts = {
   /** What the harness knows that disagrees, as Home last found it; absent before. */
   knowledgeConflicts?(dir: string): ConflictSnapshot | undefined;
   /**
-   * The pull request a merge decision's work item opened, and its repository binding, from
-   * the harness's own records; `undefined` when they do not say.
+   * The pull request a merge decision's work item opened, the commit it was published at, and
+   * its repository binding, from the harness's own records; `undefined` when they do not say.
    */
   mergeItem?(
     dir: string,
     ref: string,
-  ): { readonly pr: number; readonly binding: string } | undefined;
+  ): { readonly pr: number; readonly binding: string; readonly head: string } | undefined;
 };
 
 /**
