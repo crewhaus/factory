@@ -14,6 +14,8 @@
  * - {@link samePlace} / {@link placeKey} / {@link placesOverlap} /
  *   {@link relativeToPlace}: whether two paths lead to the same entry, or one
  *   beneath the other, however each is spelled.
+ * - {@link placeOnDisk}: where a path lands, spelled as the disk spells it, for a
+ *   text that has to stand for the place.
  * - {@link openForRead}: at most N bytes of a contained regular file.
  * - {@link writeFileSafe} / {@link beginAtomicWrite}: temp + rename, never
  *   through a link, permission bits kept on overwrite.
@@ -55,12 +57,14 @@
  *   {@link heldFileRefusal} is the refusal.
  *
  * Every refusal is a {@link SafeFsFailure} naming the caller's path and the
- * reason, never where an escaping path led or what is there.
+ * reason, never where an escaping path led or what is there. {@link quotePath}
+ * is how it writes that path, for a caller's own refusals.
  */
 export {
   type SafeFsCode,
   type SafeFsFailure,
   SafeFsError,
+  quote as quotePath,
   unresolvedReason,
 } from "./failure";
 export { type FileKind, fileKind } from "../streams/file";
@@ -82,6 +86,7 @@ export {
   lstatEntry,
   physicalPath,
   physicalPlace,
+  placeOnDisk,
   placesOverlap,
   relativeToPlace,
   resolveAmong,

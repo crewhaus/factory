@@ -23,12 +23,12 @@
   },
   "managed-cron": {
     "agent.ts": "1385df3f2d18c5b902d3ba57f8079fbe317facd1b3a73a3bef2324425f0452c6",
-    "daemon.ts": "93d0891d9ec8400a765cb5cb366ca2b4e98a37f8a5a56897d52b9108df800eb0",
+    "daemon.ts": "56e7cc6cd11ff675230017116fa3f8146644c480b71d68af4831139a594e61b1",
     "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
   },
   "managed-interval": {
     "agent.ts": "1385df3f2d18c5b902d3ba57f8079fbe317facd1b3a73a3bef2324425f0452c6",
-    "daemon.ts": "f1a1f9b3928827aa852c9295fa050ba0f80dc2149c1b8b442e4a40de95e3e542",
+    "daemon.ts": "566352c4194b95b130bde18a136df79ef2c2c8bec890a9476e56c57b872501a5",
     "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
   }
 }

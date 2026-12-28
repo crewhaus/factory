@@ -423,11 +423,11 @@ describe.skipIf(process.platform === "win32")("a named pipe at a file a harness 
          console.log(JSON.stringify({
            ok: started.ok,
            ran: ops.last()?.request.argv.includes("run"),
-           stamped: Object.keys(env).filter((name) => name.includes("DEPLOYMENT")),
+           deployment: env["CREWHAUS_DEPLOYMENT_ID"] ?? null,
          }));
          process.exit(0);`,
       ),
-    ).toEqual({ ok: true, ran: true, stamped: [] });
+    ).toEqual({ ok: true, ran: true, deployment: "" });
   }, 20_000); // a child process, bounded by its own deadline
 
   test("the root manifest: a root entry is no bundle compile wrote", () => {

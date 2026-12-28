@@ -73,16 +73,18 @@ import { dirname, join } from "node:path";
 import {
   CANONICAL_RUN_ID_RE,
   type CapabilityName,
+  type CursorPosition,
   effectiveDecisionState,
   isLaneId,
 } from "@crewhaus/control-contract";
 import {
   type IntakeVerdict,
   type OperatorRead,
+  RUN_ROW_PAGE_LINES,
   assertRunnable,
   intakeVerdict,
-  newestRunRows,
   readOperatorRecord,
+  readPage,
   refreshOperatorRecord,
   registerIntakeRoot,
   runsLedger,
@@ -331,6 +333,9 @@ export type ControlPlaneOptions = {
   };
 };
 
+/** How many of the run ledger's newest lines {@link ControlPlane.lastTickAt} looks through. */
+const LAST_TICK_LINES = 4_096;
+
 export interface ControlPlane {
   readonly counters: ControlCounters;
   /**
@@ -340,7 +345,8 @@ export interface ControlPlane {
   lane(opts: ControlLaneOptions): ControlLaneHandle;
   /**
    * When lane `lane` last ran, in epoch ms: the newest run row with that lane's trigger
-   * among the run ledger's newest lines, or `undefined` when none is there. A read.
+   * among the run ledger's newest 4,096 lines, or `undefined` when none is there. A read,
+   * and no more of the ledger than it takes to find that row.
    */
   lastTickAt(lane: string): number | undefined;
   /** Register a read-only timer row (janitor, dream) for `/status`. */
@@ -1292,11 +1298,23 @@ export function createControlPlane(opts: ControlPlaneOptions): ControlPlane {
     counters,
     lastTickAt(lane: string): number | undefined {
       try {
-        for (const row of newestRunRows(runsLedger(cwd)).values()) {
-          const trigger = row["trigger"] as { lane?: unknown } | undefined;
-          if (trigger?.lane !== lane) continue;
-          const at = Date.parse(String(row["at"]));
-          return Number.isFinite(at) ? at : undefined;
+        const ledger = runsLedger(cwd);
+        let before: CursorPosition | undefined;
+        for (let read = 0; read < LAST_TICK_LINES; read += RUN_ROW_PAGE_LINES) {
+          const page = readPage(ledger, {
+            limit: RUN_ROW_PAGE_LINES,
+            ...(before !== undefined ? { before } : {}),
+          });
+          for (const { record: row } of page.items) {
+            // A row with no state is a mark on a run, not a turn of it.
+            if (typeof row["state"] !== "string") continue;
+            const trigger = row["trigger"] as { lane?: unknown } | null | undefined;
+            if (trigger?.lane !== lane) continue;
+            const at = Date.parse(String(row["at"]));
+            return Number.isFinite(at) ? at : undefined;
+          }
+          if (page.next === undefined) return undefined;
+          before = page.next;
         }
       } catch {
         // An unreadable ledger knows no last tick.

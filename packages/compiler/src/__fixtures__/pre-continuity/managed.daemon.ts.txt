@@ -3,11 +3,10 @@
 // Source spec: "pin-managed" (target: managed, ir version: 0)
 import { loadRetentionConfig } from "@crewhaus/data-retention-engine";
 import { createBudgetStore } from "@crewhaus/durable-state";
-import { createGatewayServer, type GatewayFederationConfig } from "@crewhaus/gateway-server";
-import { createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";
+import { createGatewayServer, federationPeerGate, type GatewayFederationConfig } from "@crewhaus/gateway-server";
+import { checkFederationDeploymentId, createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";
 import { openAuditLog } from "@crewhaus/audit-log";
 import { createControlPlane, runDrainSweep } from "@crewhaus/gateway-protocol/control";
-import { createRunContext } from "@crewhaus/run-context";
 import { createJanitor } from "@crewhaus/runtime-core";
 import { buildTenant, withTenant, type Tenant } from "@crewhaus/tenancy";
 import { runOneTurn } from "./agent.ts";
@@ -15,6 +14,11 @@ import { runOneTurn } from "./agent.ts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 const TENANTS_ROOT = process.env.CREWHAUS_TENANTS_ROOT ?? "/tmp/crewhaus-tenants";
+const __federationRefusal = checkFederationDeploymentId(process.env);
+if (__federationRefusal !== undefined) {
+  console.error(__federationRefusal);
+  process.exit(21);
+}
 const PORT = Number(process.env.PORT ?? 3000);
 // Bind every interface unless told otherwise. gateway.listen defaults to
 // 127.0.0.1 — right for a library, wrong here: this is the daemon's only
@@ -157,11 +161,16 @@ function readIntakeGate(): { paused: boolean; reason?: string } {
 // the federation routes answer 404. Inbound calls are gated by
 // CREWHAUS_FEDERATION_ALLOWED_PEERS (comma-separated peer deployment ids); an
 // empty/unset allowlist DENIES every inbound call — an explicit allowlist is
-// required to accept a remote peer. mTLS termination (the transport-level
-// authentication floor) is the operator's responsibility (Bun tls / a proxy).
+// required to accept a remote peer. A peer is known by its client certificate:
+// the TLS terminator in front of this daemon verifies it and sends its subject
+// in x-crewhaus-peer-subject, beside CREWHAUS_FEDERATION_PROXY_SECRET (at least
+// 16 characters) in x-crewhaus-proxy-secret, replacing what the caller sent
+// under both names. The certificate's common name is the peer's deployment id.
+// An unset secret, like an empty allowlist, denies every inbound call.
 const FED_DEPLOYMENT_ID = process.env.CREWHAUS_FEDERATION_DEPLOYMENT_ID;
 const FED_ENDPOINT = process.env.CREWHAUS_FEDERATION_ENDPOINT;
 const FED_FINGERPRINT = process.env.CREWHAUS_FEDERATION_FINGERPRINT;
+const FED_PROXY_SECRET = process.env.CREWHAUS_FEDERATION_PROXY_SECRET || undefined;
 const FED_ALLOWED_PEERS = (process.env.CREWHAUS_FEDERATION_ALLOWED_PEERS ?? "")
   .split(",")
   .map((s) => s.trim())
@@ -176,33 +185,26 @@ const federation: GatewayFederationConfig | undefined =
           publicKeyFingerprint: FED_FINGERPRINT,
           supportedShapes: ["managed"],
         },
-        // App-level peer gate. mTLS authenticated *who*; this decides *whether*
-        // the peer is allowlisted. Authentication ≠ authorization.
-        authorize: (ctx) => {
-          const from = ctx.envelope.federation.from.deployment;
-          return FED_ALLOWED_PEERS.includes(from)
-            ? { ok: true }
-            : { ok: false, reason: `peer "${from}" not in CREWHAUS_FEDERATION_ALLOWED_PEERS` };
-        },
+        proxySecret: FED_PROXY_SECRET,
+        // App-level peer gate. The certificate says *who* calls; this decides
+        // *whether* the peer is allowlisted. Authentication ≠ authorization.
+        authorize: federationPeerGate({
+          deploymentId: FED_DEPLOYMENT_ID,
+          endpoint: FED_ENDPOINT,
+          allowedPeers: FED_ALLOWED_PEERS,
+        }),
         // Dispatch an authorized inbound call onto a local run under the first
         // declared tenant (a real deployment maps peers→tenants). The
-        // gateway-server has already validated + classified the payload.
+        // gateway-server has already validated + classified the payload;
+        // managed-runs runs and records the call as it does an API run.
         dispatch: async (ctx) => {
           const fedTenant =
             Object.values(tenantOverrides)[0] ??
             buildTenant(FED_DEPLOYMENT_ID, { tenantsRoot: TENANTS_ROOT });
-          const fedRunContext = createRunContext({
-            runId: `fedrun_${randomBytes(4).toString("hex")}`,
-            sessionId: `fedsess_${randomBytes(6).toString("hex")}`,
+          const reply = await managedRuns.runFederated({
+            tenant: fedTenant,
+            input: ctx.envelope.payload,
           });
-          const reply = await withTenant(fedTenant, () =>
-            runOneTurn({
-              tenantId: fedTenant.id,
-              sessionId: fedRunContext.sessionId,
-              input: ctx.envelope.payload,
-              extraOptions: { runContext: fedRunContext },
-            }),
-          );
           return { reply };
         },
       }

@@ -1266,6 +1266,7 @@ export {
   type ApprovalAuthorizer,
   type ApprovalDecisions,
   type ApprovalOp,
+  ApprovalsUnavailableError,
   type AuthorizeAnswer,
   type AuthorizeRequest,
   type DecideAnswer,
@@ -1285,6 +1286,7 @@ export {
   evictSessionApprovals,
   expireOpenApprovals,
   generateApprovalId,
+  holdsApprovalsOf,
   openApprovalsIn,
   openApprovalsOf,
   parseDeferUntil,
@@ -1331,6 +1333,8 @@ export {
   SESSION_DIR_ENV,
   closedSessionRoot,
   containedSessionRoot,
+  harnessSessionPlaces,
+  harnessSessionRoots,
   resolveHarnessSessionRoot,
 } from "./approvals/root";
 export {

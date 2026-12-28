@@ -17,11 +17,11 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { mintScopedToken } from "@crewhaus/access-control";
-import { OPERATIONS, mintRunId } from "@crewhaus/control-contract";
+import { OPERATIONS, mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, foldStates, runsLedger } from "@crewhaus/control-records";
-import { commandsLedgerOf } from "@crewhaus/control-service";
+import { commandsLedgerOf, recordRunSensitivity } from "@crewhaus/control-service";
 import { gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
-import { appendBaselineMove } from "@crewhaus/eval-report";
+import { appendBaselineMove, appendBaselineMoveOutcome } from "@crewhaus/eval-report";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
 import { SUPPORT_MANIFEST } from "@crewhaus/ir/support";
 import { CRITERIA_APPLY_CMD, createChange, gradersRevision } from "@crewhaus/quality-service";
@@ -246,6 +246,51 @@ describe("a run's proof evidence", () => {
     expect(res.body["present"]).toBe(true);
     const claims = res.body["claims"] as Array<Record<string, unknown>>;
     expect(claims.map((c) => [c["text"], c["rung"]])).toEqual([[CLAIM, "cited"]]);
+  });
+
+  test("a marked run's proof is refused to a reader it is not released to, whatever it would have said", async () => {
+    const session = "sess_0123456789abcde0";
+    for (const [name, rows, spec] of [
+      ["proof-marked", { session }, "provability:\n  level: cited"],
+      ["proof-marked-sessionless", {}, "provability:\n  level: cited"],
+      ["proof-marked-unmeasured", { session }, undefined],
+    ] as const) {
+      const g = await home.harness(name, spec !== undefined ? { specExtra: spec } : {});
+      const at = new Date(Date.now() - 60_000).toISOString();
+      const run = plantRun(g.dir, [{ state: "running", at, ...rows }]);
+      const path = `/api/v1/runs/${run}/proof?harness=${g.id}`;
+      expect([name, (await home.call("GET", path)).status]).toEqual([name, 200]);
+      const peopleProjection = [`home/person/${mintId("psn")}`];
+      expect(await recordRunSensitivity(g.dir, run, { peopleProjection })).toEqual({ ok: true });
+      const refused = await home.call("GET", path);
+      const error = refused.body["error"] as Record<string, unknown>;
+      expect([name, refused.status, error["reason"]]).toEqual([name, 403, "people_withheld"]);
+      // Who may not read content hears that first.
+      const reader = await home.service(`no-content-${name}`, [g.id], {
+        permissions: ["home.read"],
+      });
+      const without = await home.call("GET", path, { secret: reader.secret });
+      expect([
+        name,
+        without.status,
+        (without.body["error"] as Record<string, unknown>)["needs"],
+      ]).toEqual([name, 403, "h.read.content"]);
+    }
+  }, 20_000);
+
+  test("a run of a conversation another run marked is refused with it", async () => {
+    const g = await home.harness("proof-shared", { specExtra: "provability:\n  level: cited" });
+    const session = "sess_0123456789abcde1";
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const plain = plantRun(g.dir, [{ state: "running", at, session }]);
+    const marked = plantRun(g.dir, [{ state: "running", at, session }]);
+    const peopleProjection = [`home/person/${mintId("psn")}`];
+    expect(await recordRunSensitivity(g.dir, marked, { peopleProjection })).toEqual({ ok: true });
+    const res = await home.call("GET", `/api/v1/runs/${plain}/proof?harness=${g.id}`);
+    expect([res.status, (res.body["error"] as Record<string, unknown>)["reason"]]).toEqual([
+      403,
+      "people_withheld",
+    ]);
   });
 
   test("a run with no session on any row, or none that is a session id, has no proof evidence yet", async () => {
@@ -700,9 +745,17 @@ describe("who may act on a change over the API", () => {
 describe("a pin over v1 that changes a protected criterion", () => {
   const OLD = "run_00000000000000e1";
   const SAME = "run_00000000000000e3";
+  const NEXT = "run_00000000000000e4";
 
   /** The eval index: one row per run, each measured with protected criterion `dates`. */
-  function seedIndex(dir: string, specName: string, runs: readonly string[]): string {
+  function seedIndex(
+    dir: string,
+    specName: string,
+    runs: readonly string[],
+    columns: (runId: string) => Record<string, unknown> = () => ({
+      protectedCriteria: [{ id: "dates", digest: "d1" }],
+    }),
+  ): string {
     const evals = join(dir, ".crewhaus", "evals");
     mkdirSync(evals, { recursive: true });
     const lines = runs.map((runId) =>
@@ -715,7 +768,7 @@ describe("a pin over v1 that changes a protected criterion", () => {
         passRate: 1,
         meanScore: 1,
         sampleCount: 2,
-        protectedCriteria: [{ id: "dates", digest: "d1" }],
+        ...columns(runId),
         ts: "2026-11-01T00:00:00.000Z",
         outDir: join(evals, runId),
       }),
@@ -848,6 +901,109 @@ describe("a pin over v1 that changes a protected criterion", () => {
     expect(pinned.status).toBe(200);
     expect(receipts(g.dir, "quality.baselines.pin")).toHaveLength(2);
     expect(JSON.parse(pinsOf(evals))["pin-owner::smoke"]["runId"]).toBe(SAME);
+  });
+
+  /** What an agent's tool leaves behind when it clears the pin on run `OLD`. */
+  function toolClear(evals: string, lineage: string): void {
+    const ts = new Date().toISOString();
+    const move = appendBaselineMove(evals, {
+      v: 1,
+      ts,
+      lineage,
+      from: OLD,
+      to: null,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    writeFileSync(join(evals, "baselines.json"), "{}\n");
+    appendBaselineMoveOutcome(evals, { move: move.digest, landed: true, ts });
+  }
+  /** The pin receipts a person's request wrote: the clear's own is the runtime's. */
+  const byPeople = (dir: string) =>
+    receipts(dir, "quality.baselines.pin").filter((r) => r["actor"] !== "sys:runtime");
+
+  test("after a tool's clear, a pin that drops a protected-scope case of the cleared run is the owner's", async () => {
+    const g = await home.harness("pin-cleared");
+    const evals = seedIndex(g.dir, "pin-cleared", [OLD, SAME]);
+    seedResults(evals, OLD, ["a", "b"]);
+    seedResults(evals, SAME, ["a"]);
+    toolClear(evals, "pin-cleared::smoke");
+    const pins = pinsOf(evals);
+    const refused = await home.call("POST", `${Q(g.id)}/baselines`, {
+      secret: mia.secret,
+      body: { evalrun: SAME },
+    });
+    expect(refused.status).toBe(403);
+    expect(errorOf(refused)["needs"]).toBe("h.spec.edit.security");
+    expect(pinsOf(evals)).toBe(pins);
+    expect(byPeople(g.dir)).toEqual([]);
+    const asked = await home.call("POST", `${Q(g.id)}/baselines`, { body: { evalrun: SAME } });
+    expect([asked.status, errorOf(asked)["reason"]]).toEqual([409, "needs_owner"]);
+    expect(byPeople(g.dir)).toEqual([]);
+    const pinned = await home.call("POST", `${Q(g.id)}/baselines`, {
+      body: { evalrun: SAME, confirmName: "pin-cleared" },
+    });
+    expect(pinned.status).toBe(200);
+    expect(byPeople(g.dir)).toHaveLength(1);
+    expect(JSON.parse(pinsOf(evals))["pin-cleared::smoke"]).toMatchObject({
+      runId: SAME,
+      rebaselined: { from: OLD, reason: "manual", protectedChange: true },
+    });
+  });
+
+  test("after a tool's clear whose run has no index row, its results are still compared before a pin", async () => {
+    const g = await home.harness("pin-no-row");
+    const evals = seedIndex(g.dir, "pin-no-row", [SAME]);
+    seedResults(evals, OLD, ["a", "b"]);
+    seedResults(evals, SAME, ["a"]);
+    toolClear(evals, "pin-no-row::smoke");
+    const refused = await home.call("POST", `${Q(g.id)}/baselines`, {
+      secret: mia.secret,
+      body: { evalrun: SAME },
+    });
+    expect(refused.status).toBe(403);
+    expect(byPeople(g.dir)).toEqual([]);
+  });
+
+  test("after a tool's clear, a service credential pins only a run measured like the cleared one", async () => {
+    const g = await home.harness("pin-automation");
+    const evals = seedIndex(g.dir, "pin-automation", [OLD, SAME, NEXT], (runId) => ({
+      gradersHash: runId === SAME ? "g2" : "g1",
+    }));
+    toolClear(evals, "pin-automation::smoke");
+    const pins = pinsOf(evals);
+    const service = await home.service("automation", [g.id], {
+      permissions: ["h.read", "h.quality.edit"],
+    });
+    const pinOf = (evalrun: string) =>
+      home.call("POST", `${Q(g.id)}/baselines`, { secret: service.secret, body: { evalrun } });
+    const refused = await pinOf(SAME);
+    expect([refused.status, errorOf(refused)["reason"]]).toEqual([409, "pin_refused"]);
+    expect(String(errorOf(refused)["message"])).toContain("cleared by the tool");
+    expect(pinsOf(evals)).toBe(pins);
+    // Decided before anything is recorded: the refusal has no receipt.
+    expect(byPeople(g.dir)).toEqual([]);
+    expect((await pinOf(NEXT)).status).toBe(200);
+    expect(JSON.parse(pinsOf(evals))["pin-automation::smoke"]["runId"]).toBe(NEXT);
+  });
+
+  test("after a tool's clear, a maintainer's pin of a run measured differently is recorded as manual", async () => {
+    const g = await home.harness("pin-manual");
+    const evals = seedIndex(g.dir, "pin-manual", [OLD, SAME], (runId) => ({
+      gradersHash: runId === OLD ? "g1" : "g2",
+    }));
+    toolClear(evals, "pin-manual::smoke");
+    const pinned = await home.call("POST", `${Q(g.id)}/baselines`, {
+      secret: mia.secret,
+      body: { evalrun: SAME },
+    });
+    expect(pinned.status).toBe(200);
+    expect(byPeople(g.dir)).toHaveLength(1);
+    expect(JSON.parse(pinsOf(evals))["pin-manual::smoke"]).toMatchObject({
+      runId: SAME,
+      rebaselined: { from: OLD, reason: "manual" },
+    });
   });
 });
 

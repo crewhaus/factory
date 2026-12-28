@@ -6,10 +6,11 @@
  * items of their kinds.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { type AttentionItem, isId, mintId, parseRef } from "@crewhaus/control-contract";
-import { append, decisionsLedger } from "@crewhaus/control-records";
+import { append, casAppend, decisionsLedger, segmentRel } from "@crewhaus/control-records";
+import { enqueueReviewEntries, entriesFromQuarantine } from "@crewhaus/feedback-distill";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
 import {
   DAY,
@@ -26,8 +27,9 @@ import {
   testFacts,
   treeState,
 } from "./__test__/fleet";
-import { assembleInbox, foldHarness } from "./fold";
+import { assembleInbox, foldHarness, foldModel, harnessAttention } from "./fold";
 import { idOfItem } from "./overlays";
+import type { DecisionFact } from "./types";
 
 const HRN = "hrn_0123456789abcdef";
 const OTHER = "hrn_fedcba9876543210";
@@ -227,6 +229,46 @@ describe("decisions, review entries and Advisor findings", () => {
     expect(inboxOf(dir).items).toEqual([]);
   });
 
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a decision that is made is not waited on, also while its line is missing",
+    async () => {
+      const dir = harnessDir(root(), "claimed");
+      const ledger = decisionsLedger(dir);
+      const id = mintId("dec", { now: NOW - HOUR });
+      const row = {
+        kind: "merge",
+        actionClass: "ship",
+        createdAt: iso(NOW - HOUR),
+        expiresAt: iso(NOW + DAY),
+        requiredClass: "maintainer",
+        subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: `sha256:${"a".repeat(64)}` },
+        proposedBy: "sys:executor",
+        state: "pending",
+      };
+      await casAppend(ledger, id, null, row);
+      const saved = foldModel(dir, testFacts()).model;
+      expect(inboxOf(dir).items).toHaveLength(1);
+      const file = join(dir, segmentRel(ledger.records, 1));
+      chmodSync(file, 0o400);
+      const denied = { ...row, state: "denied", decision: "deny", decidedAt: iso(NOW) };
+      const cas = await casAppend(ledger, id, "pending", denied);
+      chmodSync(file, 0o600);
+      expect(cas).toMatchObject({ ok: false, claimed: true });
+      expect(inboxOf(dir).items).toEqual([]);
+      expect(inboxOf(dir, { state: "all" }).items.map((item) => item.state)).toEqual(["resolved"]);
+      // A model saved before the decision was made, and one saved without its generation.
+      const { gen: _gen, ...old } = saved.decisions[id] as DecisionFact;
+      for (const fact of [saved.decisions[id] as DecisionFact, old]) {
+        const model = { ...saved, decisions: { [id]: fact } };
+        const freshness = { asOf: iso(NOW), mode: "projection" } as const;
+        const ctx = { harness: HRN, dir, now: NOW, content: false, freshness };
+        const read = harnessAttention(model, ctx, { facts: testFacts() });
+        expect(assembleInbox([read], NOW).items).toEqual([]);
+      }
+    },
+  );
+
   test("a protected environment's quorum is a maintainer's, and waits for its move once approved", () => {
     const dir = harnessDir(root(), "quorum");
     const subject = {
@@ -310,6 +352,67 @@ describe("decisions, review entries and Advisor findings", () => {
     expect(inboxOf(dir, { content: true }).items[0]?.body).toEqual({
       excerpt: "the sample asked about refunds",
     });
+  });
+
+  test("an entry that quotes a conversation kept from the reader has no excerpt, and says so", () => {
+    const dir = harnessDir(root(), "review-kept");
+    const [kept, shown] = [`sess_${"1".repeat(16)}`, `sess_${"2".repeat(16)}`] as const;
+    const mined = (id: string, sessionId?: string) => ({
+      id,
+      input: `mined ${id}`,
+      ...(sessionId !== undefined ? { metadata: { sessionId } } : {}),
+    });
+    enqueueReviewEntries(
+      dir,
+      entriesFromQuarantine([mined("s3", kept), mined("s4", shown), mined("s5")], {
+        dataset: "cases",
+        ts: iso(NOW - MIN),
+      }),
+    );
+    enqueueReviewEntries(
+      dir,
+      [kept, shown, "not a session"].map((sessionId, i) => ({
+        schemaVersion: 1,
+        id: `rev_rater_disagreement_${i}`,
+        kind: "rater_disagreement",
+        sourceRef: { sessionId, turn: 1 },
+        ts: iso(NOW - MIN),
+        status: "open",
+        context: `quoted ${i}`,
+      })),
+    );
+    const asked: (string | undefined)[] = [];
+    const read = (content: boolean) => {
+      const { model } = foldModel(dir, testFacts());
+      const ctx = {
+        harness: HRN,
+        dir,
+        now: NOW,
+        content,
+        freshness: { asOf: iso(NOW), mode: "direct-fold" as const },
+        sessionShown: (session: string | undefined) => {
+          asked.push(session);
+          return session === shown;
+        },
+      };
+      const { items } = assembleInbox([harnessAttention(model, ctx, { facts: testFacts() })], NOW);
+      return Object.fromEntries(
+        items.map((item) => [item.source.id.slice(-1), [item.body, item.bodyWithheld]]),
+      );
+    };
+    expect(read(true)).toEqual({
+      0: [undefined, true],
+      1: [{ excerpt: "quoted 1" }, undefined],
+      2: [{ excerpt: "quoted 2" }, undefined],
+      3: [undefined, true],
+      4: [{ excerpt: "mined s4" }, undefined],
+      // A mined case quotes a conversation whether or not it says which.
+      5: [undefined, true],
+    });
+    expect(asked).toEqual([kept, shown, undefined, kept, shown]);
+    const withheld = [undefined, true];
+    expect(Object.values(read(false))).toEqual(Array.from({ length: 6 }, () => withheld));
+    expect(asked).toHaveLength(5);
   });
 
   test("Advisor findings map by their id's family; pending approvals are left out", () => {

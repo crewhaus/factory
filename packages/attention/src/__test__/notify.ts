@@ -150,6 +150,18 @@ export function foldAll(dirs: readonly string[], now: number, content = false): 
   );
 }
 
+/** `n` harnesses read whole that nothing is wrong with: no item, and no group for any run. */
+export function readWhole(n: number): HarnessAttention[] {
+  return H.slice(0, n).map((harness) => ({
+    harness,
+    items: [],
+    groups: [],
+    decisions: [],
+    freshness: { asOf: iso(NOW), mode: "projection" },
+    overlays: {},
+  }));
+}
+
 /** Every item across these harnesses, open and settled. */
 export function itemsOf(dirs: readonly string[], now: number): AttentionItem[] {
   return [...assembleInbox(foldAll(dirs, now), now, { state: "all" }).all];

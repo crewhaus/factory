@@ -32,6 +32,7 @@
  */
 import { createHash } from "node:crypto";
 import {
+  type CommandReceipt,
   type DecisionClass,
   type DelegationLogLine,
   type DelegationSubject,
@@ -56,9 +57,11 @@ import {
   type LedgerRecord,
   actionDecisionState,
   casAppend,
+  casAppendForLine,
   createApproverReader,
   decisionsLedger,
-  foldStates,
+  foldStanding,
+  moveRefusal,
   openActionDecision,
   readActionDecisions,
   readApproverProjection,
@@ -96,7 +99,9 @@ import {
 } from "@crewhaus/tool-work/workspace";
 import { activeAgreement, higherClass, shipDecisionClass } from "./agreement";
 import type { Commands } from "./commands";
+import { receiptOf } from "./commands";
 import {
+  UNANSWERED_MS,
   activeCeiling,
   delegatedExecutor,
   delegatedRollbackExecutor,
@@ -116,6 +121,7 @@ import type {
 } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
 import { outcomeOf } from "./refusal";
+import { isSpent, notSpent } from "./unwritten";
 
 /** The actor Home's merge steps record. */
 const MERGE_ACTOR: WorkActor = { by: "sys:executor", via: "system", role: "system" };
@@ -1050,14 +1056,12 @@ export function createMergeAction(deps: MergeDeps = {}): {
     if (facts.pull.mergeableState !== "clean") {
       return { state: "rejected", outcome: outcomeOf("precondition_failed") };
     }
-    const consumed = await casAppend(decisionsLedger(harnessDir), row.id, "granted", {
+    const consumed = await casAppendForLine(decisionsLedger(harnessDir), row.id, "granted", {
       ...row,
       state: "consumed",
       consumedAt: new Date(now).toISOString(),
     } as unknown as LedgerRecord);
-    if (!consumed.ok || !consumed.applied) {
-      return { state: "rejected", outcome: outcomeOf("already_decided") };
-    }
+    if (!isSpent(consumed)) return notSpent(consumed, "work.merge", row.subject.ref);
     return runMerge(ctx, row, "person");
   };
 
@@ -1336,8 +1340,68 @@ async function settleOnHost(
     supersededAt: new Date(now).toISOString(),
     supersededReason: reason,
   } as unknown as LedgerRecord);
-  return cas.ok && cas.applied;
+  return isSpent(cas);
 }
+
+/**
+ * The receipts of the commands that merged, or tried to, on one decision's grant, each as its newest
+ * move leaves it.
+ */
+function mergeReceiptsOf(harnessDir: string): (target: string) => readonly CommandReceipt[] {
+  let byTarget: Map<string, CommandReceipt[]> | undefined;
+  return (target) => {
+    if (byTarget === undefined) {
+      byTarget = new Map();
+      const fold = foldStanding(commandsLedgerOf(harnessDir));
+      for (const { record } of fold.ok ? fold.objects.values() : []) {
+        if (record["kind"] !== "work.merge") continue;
+        const receipt = receiptOf(record);
+        if (receipt === undefined) continue;
+        const same = byTarget.get(receipt.target);
+        if (same === undefined) byTarget.set(receipt.target, [receipt]);
+        else same.push(receipt);
+      }
+    }
+    return byTarget.get(target) ?? [];
+  };
+}
+
+/** Whether a merge ended without spending its grant, since that could not be written down. */
+const keptGrant = (receipt: CommandReceipt): boolean =>
+  receipt.outcome?.code === "unavailable" &&
+  receipt.effects?.some((e) => e.kind === "work.merge" && e.status === "failed") === true;
+
+/** Whether a command did not say in time how it ended: it may have ended without a record of that. */
+const saidNothing = (receipt: CommandReceipt, now: number): boolean =>
+  (receipt.state === "accepted" || receipt.state === "running") &&
+  now - Date.parse(receipt.startedAt ?? receipt.acceptedAt) >= UNANSWERED_MS;
+
+/** Whether recovery ended a command that was stopped, after it looked: no merge was made. */
+const foundUndone = (receipt: CommandReceipt): boolean =>
+  receipt.state === "failed" &&
+  (receipt.outcome === undefined || receipt.outcome.code === "interrupted");
+
+/** Whether a hand-over came to nothing, asked while its grant is unspent: it goes again. */
+const goesAgain = (receipt: CommandReceipt, now: number): boolean =>
+  keptGrant(receipt) ||
+  saidNothing(receipt, now) ||
+  foundUndone(receipt) ||
+  receipt.outcome?.code === "interrupted";
+
+/**
+ * Whether a spent grant made no merge, asked while the code host shows its pull request open and
+ * unmerged: every command on it ended or said nothing in time, none may have merged, and one was
+ * turned down by the code host, was stopped, or said nothing.
+ */
+const madeNoMerge = (receipts: readonly CommandReceipt[], now: number): boolean =>
+  receipts.every((r) => r.state === "failed" || r.state === "rejected" || saidNothing(r, now)) &&
+  receipts.some(
+    (r) =>
+      saidNothing(r, now) ||
+      foundUndone(r) ||
+      (!keptGrant(r) &&
+        (r.outcome?.code === "precondition_failed" || r.outcome?.code === "unavailable")),
+  );
 
 /**
  * Raise one merge decision per pull request this harness opened that may be merged, and
@@ -1372,6 +1436,7 @@ export async function raiseMergeDecisions(
   }
   const engine = homeMergeEngine(harnessDir, deps);
   const outcomes = readOutcomes(harnessDir);
+  const receiptsOf = mergeReceiptsOf(harnessDir);
   // The items share one read of the records, and it is made again after anything that waited.
   let records = mergeRecordsOf(harnessDir);
   const waited = <T>(answer: Promise<T>): Promise<T> =>
@@ -1384,7 +1449,9 @@ export async function raiseMergeDecisions(
     const mine = rowsOf.get(ref) ?? [];
     const pending = mine.filter((r) => actionDecisionState(r, now) === "pending");
     if (item === undefined || !ceiling.repositories.includes(item.binding.name)) continue;
-    // A person's grant goes to the executor once: the same idempotency key replays it.
+    // A person's grant goes to the executor once: the same idempotency key replays it. It waits
+    // here until it can be spent, and one that could not be spent after all goes again, also when its
+    // command could not say so: the spend is what one of them wins.
     if (deps.submit !== undefined) {
       for (const row of mine) {
         const target = `${harnessId}/decision/${row.id}`;
@@ -1392,6 +1459,8 @@ export async function raiseMergeDecisions(
         if (!isPersonGrant(row, now) || personGrantOf(harnessDir, target, now) === undefined) {
           continue;
         }
+        if ((await moveRefusal(decisionsLedger(harnessDir), row.id)) !== undefined) break;
+        const kept = receiptsOf(target).filter((r) => goesAgain(r, now)).length;
         const answer = await waited(
           deps.submit({
             kind: "work.merge",
@@ -1399,7 +1468,7 @@ export async function raiseMergeDecisions(
             target,
             ledger: { harness: harnessDir },
             via: "system",
-            idempotency: `merge-${row.id}`,
+            idempotency: kept === 0 ? `merge-${row.id}` : `merge-${row.id}-${kept + 1}`,
           }),
         );
         if (answer.ok && !answer.replayed) counts.submitted += 1;
@@ -1443,6 +1512,14 @@ export async function raiseMergeDecisions(
         counts.superseded += 1;
         counts.raised += 1;
       }
+      continue;
+    }
+    // Spent on a merge the code host did not make, and not asked again yet: asked again now.
+    const last = mine.filter((r) => r.subject.revision === facts.revision).at(-1);
+    const tried = last?.state === "consumed" ? receiptsOf(`${harnessId}/decision/${last.id}`) : [];
+    if (last !== undefined && madeNoMerge(tried, now)) {
+      const asked = await waited(reask(harnessDir, last, "re-asked", facts.revision, now));
+      if (asked !== undefined) counts.raised += 1;
       continue;
     }
     // In flight or already decided for this revision: nothing new.
@@ -1633,7 +1710,7 @@ function mergedByReceipt(
   harnessId: string,
   decision: string,
 ): string | undefined {
-  const fold = foldStates(commandsLedgerOf(harnessDir));
+  const fold = foldStanding(commandsLedgerOf(harnessDir));
   if (!fold.ok) return undefined;
   for (const { record } of fold.objects.values()) {
     if (record["kind"] !== "work.merge" || record["state"] !== "succeeded") continue;
@@ -1652,7 +1729,7 @@ function mergedByReceipt(
 function revertPrOf(harnessDir: string, harnessId: string, wi: string): number | undefined {
   const ref = `${harnessId}/work/${wi}`;
   let found: number | undefined;
-  const fold = foldStates(commandsLedgerOf(harnessDir));
+  const fold = foldStanding(commandsLedgerOf(harnessDir));
   if (!fold.ok) return undefined;
   for (const { record } of fold.objects.values()) {
     if (record["kind"] !== "work.revert") continue;

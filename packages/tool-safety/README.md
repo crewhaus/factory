@@ -10,6 +10,7 @@ import { spawnBounded, readResponseBounded, decodeBody, fetchRaw, readFileBounde
 import { openForRead, joinRel, writeFileSafe, appendContained, walkContained, copyTreeSafe, checkRelocatedLinks } from "@crewhaus/tool-safety/fs";
 import { resolveCredentialEnv, checkEnvReveal, redactKnownSecrets, redactUrlCredentials } from "@crewhaus/tool-safety/env";
 import { readRegularFile, readRegularText, readRegularHead, readRegularTail, readLines, appendRegularFile, writeRegularFile, replaceFile } from "@crewhaus/tool-safety/regular-file";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 ```
 
 `./regular-file` is for a manager, not a tool: Home, the CLI and the packages they read a harness through use it for a harness's own records, spec and env files. It opens the path once, without waiting, and takes the kind, the size and the bytes from that descriptor, so a pipe, a socket or a device is refused at once and a file past the limit is never answered in part. A log of any size goes through `readLines(fd, name)`, which takes an open file, holds one line at a time and refuses a line past `LINE_MAX_BYTES` (64 MiB). Its writes go the same way: `appendRegularFile` and `writeRegularFile` write only into a regular file and leave anything else as it was, and `replaceFile` puts a whole new file in the path's place. A tool that reads or writes a path for a model uses `./fs` or `./streams`, which also contain the path.
@@ -149,6 +150,25 @@ Two hooks serve a caller whose child is only a client of the process doing the w
 
 `addHostExitHook(fn)` registers synchronous work for those same moments, run after the groups are killed. It is for a child that is only a client: killing a `docker` CLI leaves its container running, and the timeout that would have stopped it lived in the host, so `@crewhaus/sandbox` runs `docker kill` from a hook (and starts `docker rm -f` without waiting for it). The hook must be bounded (`Bun.spawnSync` with a `timeout`). It returns a function that unregisters the hook.
 
+### `runToEnd({ cmd, cwd?, env?, stdin?, timeoutMs, maxOutputBytes })`
+
+For a caller that has to stay synchronous, from `@crewhaus/tool-safety/run-to-end`. On macOS, Bun 1.3.14 can lose all output of a program started with `Bun.spawnSync`, or with `spawnSync` or `execFileSync` of `node:child_process`, while the machine is busy. The answer is then exit code 0 and an empty text. `runToEnd` sends the output to files without a name instead (mode 0600, unlinked before the program starts) and reads them back when the program has ended. On Windows it reads pipes.
+
+Use `spawnBounded` for whatever can be awaited. Use `runToEnd` where nothing can be awaited, and for a program that may ask the person at the terminal, such as `git push` for a passphrase: a child of `spawnBounded` has a session of its own and can't open `/dev/tty`.
+
+- The answer holds `exitCode` (null when signalled), `signal`, `timedOut`, `stdout` and `stderr` as text, `truncated`, and `spawnError` with `spawnErrorCode` when the program never started. It throws only a `RangeError` for a bad limit.
+- The command is started once, never again.
+- At `timeoutMs` the program is killed with SIGKILL. `Infinity` means no limit.
+- `maxOutputBytes` bounds what is read into memory of each stream, not what the program writes to the disk.
+- It returns when the program itself has ended. A background process it left is neither waited for nor killed.
+- On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what it had printed there before, and can lose more when it goes on printing through both. `truncated` does not say so.
+- On Linux, a Bun program that prints 2 MiB or more with one `writeFileSync(1, text)` comes back with zero bytes in front of the text, as many as the text is long. Bun 1.3.14 makes room for the text first, and the text then lands behind it.
+- `spawnErrorCode` is `ENOENT` for a program that is not installed, for a script whose interpreter is gone, and for a `cwd` that does not exist.
+- When no file for the output can be made, the program is not started. `spawnError` says why, and `spawnErrorCode` stays absent, so a missing temp folder never reads as a missing program.
+- Left out, `env` is `process.env` as it is at the call.
+
+`scripts/sync-output.test.ts` fails when shipped source reads the output of a synchronous start any other way.
+
 ### `readResponseBounded(res, { maxBytes, signal?, idleTimeoutMs? })`, `decodeBody` and `fetchRaw`
 
 Measured on Bun 1.3.14: unless a request passes `decompress: false`, `fetch` inflates a gzip, deflate, br or zstd body in native code before JavaScript sees a byte. A 65 KB gzip body put 273 MB on the heap before the first `read()` returned. Bun also **keeps** the `Content-Encoding` header, and it keeps `Content-Length` at the compressed size, so the response gives no sign it was decoded.
@@ -182,7 +202,7 @@ The result's `bytes` is a view of the buffer the file was read into, not a copy,
 
 Each tool package's `resolveSafe` asks `resolveContained` about the path the caller NAMED. The audit's defects were in everything after that: `package.json` joined onto a contained directory and read through a planted link, `baselines.json` written through a dangling one, a temp name like `<golden>.tmp-<pid>` that a link was already waiting at, and a copy that wrote through a symlinked directory under its destination. Every function here takes a root and a path relative to it (or absolute inside it). Each one resolves the path the way the kernel does, links included, and requires the place it physically lands to be inside the root's realpath.
 
-Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `reason` names the caller's path and why (`escapes-root`, `is-symlink`, `not-regular-file` with its `kind`, `exists`, `changed` …). It never names where an escaping path led or what is there, because a tool result is also a transcript, a trace and an eval report.
+Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `reason` names the caller's path, a relative one with `/` on every system (`quotePath` writes it so for a caller's own refusals), and why (`escapes-root`, `is-symlink`, `not-regular-file` with its `kind`, `exists`, `changed` …). It never names where an escaping path led or what is there, because a tool result is also a transcript, a trace and an eval report.
 
 ### Resolving: `resolveContained(root, path, { followLeaf? })`
 
@@ -190,7 +210,7 @@ The path is resolved one component at a time. After a link, `..` climbs from the
 
 Every tool package's `resolveSafe` asks this walk where a path lands; none keeps one of its own (`scripts/one-path-walk.test.ts`). A place that cannot be looked up is a refusal with its own code: `path-too-long` for a path or a name longer than the system takes, `permission-denied` for a directory that may not be searched, `is-symlink` for a loop of links, `unreadable-link` for a link whose text is not UTF-8. The reason is given for a place inside the root only; anything beyond it is `escapes-root`. `unresolvedReason(failure)` is that reason as a clause for a message, and undefined for a path that lies outside. `resolveAmong(roots, abs)` asks for a place inside one root of several, and `physicalPlace(abs)` is the same walk with no root to stay inside. `diskName(abs)` is the system's own name for what is there, links followed.
 
-Open `real`, not `abs`: it is the place that was checked. It keeps the names as they were written, and a disk that folds case opens one file under many spellings. `spelling: "disk"` spells what is there below the root as the disk does, on Windows by the system's own answer (a short name stays as asked), which a decision by a name or an extension needs; the tool packages' `resolveSafe` asks for it. Compare two places with `samePlace(a, b)`, key a Map or a Set with `placeKey(p)`, and ask `placesOverlap(a, b)` or `relativeToPlace(dir, p)` whether one lies in the other. They go by device and inode, not by text. Only the part of a path that is there is compared with a root: the names below it were never looked up, so they decide nothing.
+Open `real`, not `abs`: it is the place that was checked. It keeps the names as they were written, and a disk that folds case opens one file under many spellings. `spelling: "disk"` spells what is there below the root as the disk does, on Windows by the system's own answer (a short name stays as asked), which a decision by a name or an extension needs; the tool packages' `resolveSafe` asks for it. `placeOnDisk(abs)` gives that spelling with no root to stay inside (`at`), and the system's own name for the place where that is another one (`named`): take these for a text or a digest that has to stand for a place, not plain `realpathSync`, which on Windows repeats the names as they were asked. Compare two places with `samePlace(a, b)`, key a Map or a Set with `placeKey(p)`, and ask `placesOverlap(a, b)` or `relativeToPlace(dir, p)` whether one lies in the other. They go by device and inode, not by text. Only the part of a path that is there is compared with a root: the names below it were never looked up, so they decide nothing.
 
 ### Reading: `openForRead(root, path, { maxBytes, position?, followLeafSymlink?, hardLinks? })`, `openForReadSync` and `openForReadFd`
 
@@ -304,7 +324,7 @@ One heuristic for "this name holds a credential": KEY, TOKEN, SECRET, PASSWORD, 
 
 ### `agentChildEnv(env, tool)`
 
-A tool that starts a program the project chooses (a linter, a test suite, a git hook, the agent's own command) passes the finished environment through this, last. The copy it returns has `CREWHAUS_AGENT_TOOL` set to the tool's name and `CREWHAUS_SERVER` set to an empty string, in every spelling `env` already had. `crewhaus` reads the first to refuse what a person decides, and an empty second means it acts on this computer. Both are set rather than removed, because Bun fills a missing name from the `.env` files of the folder a program starts in. It is a marker, not a boundary: a program can change either name for what it starts itself. `scripts/agent-started-programs.test.ts` lists every file in the tool packages that starts a process, and how each one marks it or why it needs no marker.
+A tool that starts a program the project chooses (a linter, a test suite, a git hook, the agent's own command) passes the finished environment through this, last. The copy it returns has `CREWHAUS_AGENT_TOOL` set to the tool's name, and `CREWHAUS_SERVER` and `CREWHAUS_LEASE_REF` set to an empty string, in every spelling `env` already had. `crewhaus` reads the first to refuse what a person decides; an empty `CREWHAUS_SERVER` means it acts on this computer, and an empty `CREWHAUS_LEASE_REF` that it runs under no lease of Home's. They are set rather than removed, because Bun fills a missing name from the `.env` files of the folder a program starts in. It is a marker, not a boundary: a program can change any of them for what it starts itself. `scripts/agent-started-programs.test.ts` lists every file in the tool packages that starts a process, and how each one marks it or why it needs no marker.
 
 ### Redaction
 

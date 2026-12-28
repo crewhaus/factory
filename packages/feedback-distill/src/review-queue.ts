@@ -39,6 +39,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import { controlPaths, harnessLedger, publishClaim, readClaim } from "@crewhaus/control-records";
 import {
   LOG_MAX_BYTES,
@@ -68,6 +69,13 @@ export type ReviewSourceRef = {
   dataset?: string;
 };
 
+/**
+ * The conversation an entry's `context` quotes, where `sourceRef` does not name it. Kept
+ * beside the reference, never in it: the entry's id is made of `sourceRef`, and one that
+ * names a session's turn there is an entry a rating settles.
+ */
+export type ReviewOrigin = { sessionId: string };
+
 export type ReviewStatus = "open" | "resolved";
 
 export type ReviewQueueEntry = {
@@ -76,6 +84,8 @@ export type ReviewQueueEntry = {
   id: string;
   kind: ReviewKind;
   sourceRef: ReviewSourceRef;
+  /** Set by a feeder whose `context` quotes a conversation `sourceRef` does not name. */
+  origin?: ReviewOrigin;
   /** ISO 8601 — when the item was enqueued. */
   ts: string;
   status: ReviewStatus;
@@ -345,16 +355,40 @@ function makeEntry(
   sourceRef: ReviewSourceRef,
   ts: string,
   context?: string,
+  origin?: ReviewOrigin,
 ): ReviewQueueEntry {
   return {
     schemaVersion: REVIEW_QUEUE_SCHEMA_VERSION,
     id: reviewEntryId(kind, sourceRef),
     kind,
     sourceRef,
+    ...(origin !== undefined ? { origin } : {}),
     ts,
     status: "open",
     ...(context !== undefined ? { context } : {}),
   };
+}
+
+const sessionIdOf = (value: unknown): string | undefined => {
+  const id = (value as { sessionId?: unknown } | null | undefined)?.sessionId;
+  return typeof id === "string" && SESSION_ID_RE.test(id) ? id : undefined;
+};
+
+/**
+ * The conversation an entry's `context` quotes: its own (`sourceRef`), else the one its feeder
+ * recorded (`origin`). `undefined` when it quotes none. `{}` when it quotes one that is not
+ * named: a mined case always quotes what a person wrote, so a reader that may not read every
+ * conversation here withholds its text. The entry is a line of a file, so nothing in it is
+ * taken for the shape its type says.
+ *
+ * First consumers: Home's review queue and the attention list, for the text they quote.
+ */
+export function quotedConversationOf(
+  entry: Pick<ReviewQueueEntry, "kind" | "sourceRef" | "origin">,
+): { readonly session?: string } | undefined {
+  const session = sessionIdOf(entry.sourceRef) ?? sessionIdOf(entry.origin);
+  if (session !== undefined) return { session };
+  return entry.kind === "quarantine" ? {} : undefined;
 }
 
 /**
@@ -428,7 +462,8 @@ export function entriesFromRaterTies(
  * Mine feeder (B20): one `quarantine` POINTER per staged candidate, keyed on
  * (dataset, sampleId). The quarantine JSONL stays the payload store — the
  * queue only points at it (never duplicates the sample), with the redacted
- * input excerpt + signal as display context.
+ * input excerpt + signal as display context, and the conversation that excerpt is
+ * from as the entry's `origin`.
  */
 export function entriesFromQuarantine(
   samples: ReadonlyArray<{ id: string; input: string; metadata?: Record<string, unknown> }>,
@@ -437,11 +472,13 @@ export function entriesFromQuarantine(
   return samples.map((s) => {
     const signal = typeof s.metadata?.["signal"] === "string" ? `[${s.metadata["signal"]}] ` : "";
     const excerpt = s.input.length > 80 ? `${s.input.slice(0, 80)}…` : s.input;
+    const sessionId = sessionIdOf(s.metadata);
     return makeEntry(
       "quarantine",
       { dataset: opts.dataset, sampleId: s.id },
       opts.ts,
       `${signal}${excerpt}`,
+      sessionId !== undefined ? { sessionId } : undefined,
     );
   });
 }

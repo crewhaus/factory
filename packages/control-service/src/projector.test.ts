@@ -6,6 +6,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -22,6 +23,7 @@ import {
   type OperatorRead,
   _setRollBytesForTest,
   append,
+  casAppend,
   controlPaths,
   decisionsLedger,
   deploymentsLedger,
@@ -34,6 +36,7 @@ import {
   recordRunSensitivity,
   resume,
   runsLedger,
+  segmentRel,
   writeHeartbeat,
 } from "@crewhaus/control-records";
 import { approvalsLedger } from "@crewhaus/session-store";
@@ -50,6 +53,7 @@ import {
   OVERVIEW_PROJECTION,
   type OverviewState,
   PROJECTION_FILE_V,
+  type Projection,
   RUNS_PROJECTION,
   RUN_CLOCK_AHEAD_MS,
   RUN_GAP_SKEW_MS,
@@ -73,6 +77,7 @@ import {
   runLineageOf,
   runMarksOf,
   servedOverview,
+  standingOverview,
   wholeRunsRead,
 } from "./projector";
 import { IDENTITY, fakeProbe, removeTempDirs, tempDir } from "./test-helpers";
@@ -288,6 +293,44 @@ describe("the core folds", () => {
     expect("gen" in (runs.file.state.runs[a]?.row ?? {})).toBe(false);
     expect(harnessesOfRun(root, a)).toEqual([h.id]);
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "the row says which build is active and what is open as the newest moves say, before their lines",
+    async () => {
+      const root = tempDir();
+      const h = harness();
+      const builds = deploymentsLedger(h.dir);
+      const decisions = decisionsLedger(h.dir);
+      const [before, after] = [mintId("dep"), mintId("dep")];
+      const [open, decided] = [mintId("dec"), mintId("dec")];
+      for (const id of [before, after]) {
+        await casAppend(builds, id, null, { state: "prepared", artifact: { specHash: id } });
+      }
+      await casAppend(builds, before, "prepared", { state: "active", activatedAt: AT });
+      for (const id of [open, decided]) await casAppend(decisions, id, null, { state: "pending" });
+      const saved = () => directFold(OVERVIEW_PROJECTION, h.dir, NOW).state as OverviewState;
+      const row = (state: OverviewState) => {
+        const { activeDeployment, deployedSpecHash, openDecisions } = servedOverview(
+          standingOverview(state, h.dir),
+        );
+        return [activeDeployment, deployedSpecHash, openDecisions];
+      };
+      const first = saved();
+      expect(standingOverview(first, h.dir)).toBe(first);
+      expect(row(first)).toEqual([before, before, 2]);
+      const files = [builds, decisions].map((l) => join(h.dir, segmentRel(l.records, 1)));
+      for (const file of files) chmodSync(file, 0o400);
+      await casAppend(builds, after, "prepared", { state: "active", activatedAt: AT });
+      await casAppend(builds, before, "active", { state: "superseded" });
+      await casAppend(decisions, decided, "pending", { state: "denied" });
+      for (const file of files) chmodSync(file, 0o600);
+      expect(servedOverview(saved())["activeDeployment"]).toBe(before);
+      expect(row(saved())).toEqual([after, after, 1]);
+      expect(Object.keys(standingOverview(first, h.dir).open)).toEqual([open]);
+      expect(Object.keys(first.open)).toHaveLength(2);
+    },
+  );
 
   test("a retry's attemptOf stays on its run's row after the run moves on", () => {
     const root = tempDir();
@@ -1968,6 +2011,31 @@ describe("a run ledger line that could not be read", () => {
     if (again.state !== "present") throw new Error(again.state);
     expect(again.file.state.gapThrough).toBeDefined();
     expect(runMarksOf(readOf(again.file.state))(last)).toBe("people");
+  });
+
+  test("a read model says which of its sources it is behind, saved or folded on the spot", async () => {
+    const { h } = plantedLedger();
+    const both: Projection<{ lines: number }> = {
+      name: "both",
+      empty: () => ({ lines: 0 }),
+      fold: (state) => ({ lines: state.lines + 1 }),
+      sources: (dir) => ({ runs: runsLedger(dir), decisions: decisionsLedger(dir) }),
+    };
+    const root = tempDir();
+    const read = (caps?: typeof CAPS) => {
+      const { freshness, stale, behind } = readModel(root, h.id, h.dir, both, NOW, caps);
+      return [freshness, stale, behind];
+    };
+    const decisions = join(h.dir, controlPaths(h.dir).decisionsDir);
+    for (const freshness of ["direct-fold", "projection"]) {
+      expect(read()).toEqual([freshness, false, undefined]);
+      writeFileSync(decisions, "");
+      expect(read()).toEqual([freshness, true, ["decisions"]]);
+      rmSync(decisions);
+      await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW, projections: [both] });
+    }
+    rmSync(join(root, CACHE_INDEX_DIR), { recursive: true });
+    expect(read({ ...CAPS, maxLines: 1 })).toEqual(["direct-fold", true, ["runs"]]);
   });
 
   test("a whole read folds every segment, ends at a torn last line, and says when it could not", () => {

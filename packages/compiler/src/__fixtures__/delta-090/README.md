@@ -187,3 +187,21 @@ paths, the files that define how each check runs (by its program, and the runner
 forms that match any path holding the word, and a make target's own name, then the spec's own.
 `delegation-merge.present.ir.json` moves with them. No emitter reads the ceiling, so no emitted byte or digest
 moves.
+
+**A managed daemon's own id and its scheduled turns — `managed`'s `daemon.ts` only.** The boot refuses a reserved
+deployment id: `checkFederationDeploymentId(process.env)` runs before the signing secret is resolved and exits 21.
+Each scheduled turn runs inside its tenant's scope (`withTenant`) and is recorded by managed-runs
+(`managedRuns.runScheduled`), on the single lane and on every named lane; the report of a parked one names the
+command that decides it (`reportForLog`). Moved for the boot check and the federated turn's options: every managed
+`daemon.ts`, in `absent-corpus.digests.json`, `authority.present.digests.json` and
+`repositories.present.digests.json`. Moved for all of it: `schedule-object.digests.json` (managed-cron and
+managed-interval), `schedule-lanes.present.digests.json` (managed-lanes) and `schedule-catchup.present.digests.json`
+(both managed entries). No `agent.ts` and no other shape moves.
+
+**A federated call to a managed daemon — `managed`'s `daemon.ts` only.** An authorized federated call is run and
+recorded by managed-runs: the emitted `dispatch` calls `managedRuns.runFederated` with the tenant and the payload, and
+`createRunContext` is no longer imported. `authorize` is `federationPeerGate`, and `proxySecret` is
+`CREWHAUS_FEDERATION_PROXY_SECRET`. Moved: every managed `daemon.ts`, in `absent-corpus.digests.json`,
+`authority.present.digests.json`, `repositories.present.digests.json`, `schedule-object.digests.json`,
+`schedule-lanes.present.digests.json` and `schedule-catchup.present.digests.json`. No `agent.ts` and no other shape
+moves.

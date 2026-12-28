@@ -129,7 +129,12 @@ export type AuditKind =
   // (`actionDigest` as on `egress_decision` above, present while the session
   // root has its approvals digest key).
   // Stored verbatim because the justification IS the audit artifact;
-  // redacting it would defeat the purpose. (`runtime-core` declares a minimal
+  // redacting it would defeat the purpose. The exception is a conversation that
+  // used a person's profile notes: there `justification` and `reason` are each
+  //   { sealed: { alg: "A256GCM", kid, iv, ct } }
+  // under a key the person's erasure destroys, or `{ sealed: null }` when there
+  // was no key to seal with. The chain hashes the record as written, so it
+  // verifies the same before and after an erasure. (`runtime-core` declares a minimal
   // structural `JustificationAuditSink` rather than importing this package, to
   // avoid a dependency cycle; this `AuditLog` satisfies that seam.)
   | "permission_justification_evaluated"

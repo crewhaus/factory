@@ -104,7 +104,8 @@ export const HARNESS_LOADED_DIRS: readonly string[] = Object.freeze([
 
 /**
  * A carried entry that covers every path in the spec's directory. The compiler carries it
- * when the harness's own setup holds more links than it follows, or a name it cannot read:
+ * when the harness's own setup holds more links than it follows, or a name it cannot read, and
+ * when a link makes a directory of the setup the spec's directory itself or one that holds it:
  * every tool that names the path it writes asks then, in a work item's checkout too, and a
  * command line asks where it names the setup or a file carried by name.
  */

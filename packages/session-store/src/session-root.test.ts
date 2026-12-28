@@ -5,13 +5,23 @@
  * only when it lies inside the harness once every link is followed.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   SESSION_DIR_ENV,
   closedSessionRoot,
   containedSessionRoot,
   foldReadOnly,
+  harnessSessionPlaces,
+  harnessSessionRoots,
   resolveHarnessSessionRoot,
 } from "./index";
 import { removeTempRoots, tempRoot } from "./test-helpers";
@@ -224,6 +234,94 @@ describe("a session root inside another harness nested in this one", () => {
       // `.crewhaus` is `p/.crewhaus/state`.
       expect(resolveHarnessSessionRoot(p, {}).contained).toBe(true);
       expect(containedSessionRoot(p, {})).toBe(join(p, ".crewhaus", "sessions"));
+    },
+  );
+});
+
+describe("harnessSessionRoots: every folder that holds a harness's session logs", () => {
+  const MOVED = { [SESSION_DIR_ENV]: "state/sessions" };
+  const usualOf = (dir: string) => join(dir, ".crewhaus", "sessions");
+  const movedOf = (dir: string) => join(dir, "state", "sessions");
+  const make = (path: string) => mkdirSync(path, { recursive: true });
+
+  test("the one its environment files name and the usual one, each where something is", () => {
+    const { dir } = harness();
+    expect(harnessSessionRoots(dir, {})).toEqual([]);
+    expect(harnessSessionRoots(dir, MOVED)).toEqual([]);
+    make(usualOf(dir));
+    expect(harnessSessionRoots(dir, {})).toEqual([usualOf(dir)]);
+    expect(harnessSessionRoots(dir, MOVED)).toEqual([usualOf(dir)]);
+    make(movedOf(dir));
+    expect(harnessSessionRoots(dir, {})).toEqual([usualOf(dir)]);
+    expect(harnessSessionRoots(dir, MOVED)).toEqual([movedOf(dir), usualOf(dir)]);
+    // Whatever is there, these are the places.
+    expect(harnessSessionPlaces(dir, MOVED)).toEqual([movedOf(dir), usualOf(dir)]);
+    expect(harnessSessionPlaces(dir, {})).toEqual([usualOf(dir)]);
+    // Two names of one folder are one.
+    expect(
+      harnessSessionRoots(dir, { [SESSION_DIR_ENV]: ".crewhaus/../.crewhaus/sessions/" }),
+    ).toEqual([usualOf(dir)]);
+    rmSync(movedOf(dir), { recursive: true });
+    symlinkSync(usualOf(dir), movedOf(dir), "junction");
+    expect(harnessSessionRoots(dir, MOVED)).toEqual([movedOf(dir)]);
+  });
+
+  test("one that is there and leads out, or is no folder, leaves the whole unsaid", () => {
+    for (const at of [usualOf, movedOf]) {
+      const { dir, sibling } = harness();
+      make(usualOf(dir));
+      make(movedOf(dir));
+      expect(harnessSessionRoots(dir, MOVED)).toHaveLength(2);
+      rmSync(at(dir), { recursive: true });
+      expect(harnessSessionRoots(dir, MOVED)).toHaveLength(1);
+      writeFileSync(at(dir), "");
+      expect(harnessSessionRoots(dir, MOVED)).toBeUndefined();
+      rmSync(at(dir));
+      symlinkSync(sibling, at(dir), "junction");
+      expect(harnessSessionRoots(dir, MOVED)).toBeUndefined();
+      // Where it led is gone; what was written there is not known.
+      renameSync(sibling, `${sibling}-away`);
+      expect(harnessSessionRoots(dir, MOVED)).toBeUndefined();
+    }
+  });
+
+  test("so does a folder named outside the harness, whether or not it is there", () => {
+    const { dir, sibling } = harness();
+    make(usualOf(dir));
+    for (const override of [sibling, join(sibling, "nothing-here")]) {
+      expect(harnessSessionRoots(dir, { [SESSION_DIR_ENV]: override })).toBeUndefined();
+    }
+  });
+
+  test("and another harness's folder nested in this one", () => {
+    const { dir } = harness();
+    make(join(dir, "inner", ".crewhaus", "sessions"));
+    const vars = { [SESSION_DIR_ENV]: "inner/.crewhaus/sessions" };
+    expect(harnessSessionRoots(dir, vars)).toBeUndefined();
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "and one that can't be opened, or whose folder can't be",
+    () => {
+      for (const [closed, mode] of [
+        [usualOf, 0o000],
+        [usualOf, 0o600],
+        [movedOf, 0o300],
+        [(dir: string) => join(dir, ".crewhaus"), 0o000],
+        [(dir: string) => join(dir, ".crewhaus"), 0o600],
+        [(dir: string) => join(dir, "state"), 0o000],
+      ] as const) {
+        const { dir } = harness();
+        make(usualOf(dir));
+        make(movedOf(dir));
+        chmodSync(closed(dir), mode);
+        try {
+          expect(harnessSessionRoots(dir, MOVED)).toBeUndefined();
+        } finally {
+          chmodSync(closed(dir), 0o700);
+        }
+        expect(harnessSessionRoots(dir, MOVED)).toHaveLength(2);
+      }
     },
   );
 });

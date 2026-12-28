@@ -38,6 +38,8 @@ import {
 } from "@crewhaus/eval-grader";
 import {
   type RunIndexEntry,
+  baselineKey,
+  clearedPinOf,
   getBaseline,
   hashDatasetFile,
   readRunIndexLatest,
@@ -801,9 +803,16 @@ async function previewVerb(
     .map((s) => ({ id: s.sampleId, from: verdictOf(before.get(s.sampleId)), to: verdictOf(s) }))
     .filter((c) => c.from !== c.to);
   let comparable: boolean | undefined;
+  let untold = false;
   if (spec.name !== undefined) {
     try {
-      const pin = getBaseline(spec.name, loaded.name, session.evalsDir);
+      let pin = getBaseline(spec.name, loaded.name, session.evalsDir);
+      if (pin === undefined) {
+        // With no live pin, the next run is held to what an agent's tool cleared.
+        const held = clearedPinOf(session.evalsDir, baselineKey(spec.name, loaded.name));
+        untold = held.state === "unknown";
+        if (held.state === "cleared") pin = held.pin;
+      }
       if (pin?.gradersHash !== undefined) comparable = pin.gradersHash === edited.gradersHash;
     } catch {
       comparable = undefined;
@@ -815,8 +824,9 @@ async function previewVerb(
     gradersHash: edited.gradersHash,
     judgeCalls,
     changes,
-    nextGate:
-      comparable === undefined
+    nextGate: untold
+      ? "baseline not known"
+      : comparable === undefined
         ? "no baseline to compare"
         : comparable
           ? "comparable"
@@ -831,11 +841,13 @@ async function previewVerb(
   if (changes.length === 0) lines.push("no case changes its verdict");
   for (const c of changes) lines.push(`  ${c.id}: ${c.from} → ${c.to}`);
   lines.push(
-    comparable === false
-      ? "the next `crewhaus eval --gate` reads not comparable (the graders changed); `--regrade-baseline` gates it on the baseline's answers"
-      : comparable === true
-        ? "the next `crewhaus eval --gate` compares as before"
-        : "no pinned baseline to compare against yet",
+    untold
+      ? "the next `crewhaus eval --gate` fails: what this lineage is held to cannot be read; re-anchor it with `crewhaus eval --rebaseline --reason <code>`"
+      : comparable === false
+        ? "the next `crewhaus eval --gate` reads not comparable (the graders changed); `--regrade-baseline` gates it on the baseline's answers"
+        : comparable === true
+          ? "the next `crewhaus eval --gate` compares as before"
+          : "no pinned baseline to compare against yet",
   );
   return { lines, exitCode: 0 };
 }

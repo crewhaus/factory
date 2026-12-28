@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -246,6 +247,41 @@ describe("retire's own steps", () => {
     );
     expect(await reconcileRetire(s.receipt, ctx)).toBe("unknown");
   });
+
+  // A folder's mode stops no one on Windows, and root reads whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a standing rule whose claims can't be read fails the step by name, and the others are revoked",
+    async () => {
+      const s = setUp();
+      const ids: string[] = [];
+      for (const pattern of ["Write(a.txt)", "Write(b.txt)"]) {
+        const made = await createStandingRule({
+          harnessDir: s.harness,
+          tool: "Write",
+          pattern,
+          createdBy: ACTOR,
+          reason: "approval",
+          expiresAt: new Date(NOW + 86_400_000).toISOString(),
+          now: NOW,
+        } as never);
+        if (!made.ok) throw new Error(made.reason);
+        ids.push(made.rule.id);
+      }
+      const held = join(s.harness, ".crewhaus/run/control/claims/gen", ids[0] as string);
+      chmodSync(held, 0);
+      const step = await s.steps.revokeStandingRules().finally(() => chmodSync(held, 0o700));
+      expect(step.ok).toBe(false);
+      expect(JSON.stringify(step)).toContain(`${ids[0]}: this rule was not stopped`);
+      expect(s.steps.effects()).toEqual([
+        { kind: "retire.rules", status: "failed", observed: "1 revoked" },
+      ]);
+      const rules = readStandingRules(s.harness);
+      expect(rules.state === "present" ? rules.rows.map((r) => r.state) : []).toEqual([
+        "active",
+        "revoked",
+      ]);
+    },
+  );
 
   test("a queued run whose claim another process holds is left queued, and the step fails", async () => {
     const s = setUp();

@@ -78,7 +78,11 @@ no higher class than the decision's, the file is still the revision the check re
 the one the check measured with, the person adopting still holds the decision's class, and a
 change with no held-out check is adopted only with `withoutHoldout`. An instrument that cannot be
 determined is a refusal. A refusal leaves the grant unspent; a write that fails after the grant is
-used closes the change (`superseded`) so it can be proposed again. A change to a protected bar, the intent, a security surface or
+used closes the change (`superseded`) so it can be proposed again. While the decision or the change's
+own record can take no line, nothing is adopted and the grant is kept; content that was written and
+whose change could not be recorded as adopted is finished by adopting it again, only when what is in place
+is what was proposed: the file, or a dataset version that holds every case whole. A change whose case the
+dataset holds with other content is not adopted, and its grant is kept. A change to a protected bar, the intent, a security surface or
 spending needs the owner; any other a maintainer. Adopting never activates:
 `crewhaus deploy activate` does, and the next writer records the activation and starts the watch.
 `rollbackChange` restores the recorded base, refusing with the diff when the file moved since.

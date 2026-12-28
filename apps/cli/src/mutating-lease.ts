@@ -12,16 +12,25 @@
  *     Home started under its own lease;
  *   - this process already holds it for the harness (an eval suite's entries).
  *
+ * The name is for the job's own command: the command line takes it at its start
+ * ({@link takeLeaseRef}), so what the command starts finds it empty. One exception: the
+ * compile and the hooks that prepare a run a job of Home's starts are told the lease they
+ * run under, or that compile would wait for its own job to end.
+ *
  * Side-effect free on import, like every `*-cmd.ts` module.
  */
 import { existsSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import {
   type HeldLease,
   type LeaseHolder,
   type LeaseOptions,
+  type LeaseProbe,
+  type LeaseRecord,
   acquireMutatingLease,
+  holderProvablyDead,
   readMutatingLease,
 } from "@crewhaus/control-records";
 import { createProcessOps } from "@crewhaus/harness-supervisor";
@@ -39,6 +48,28 @@ export type CliLeaseOptions = LeaseOptions & {
 export type CliLeaseAnswer<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly exitCode: number; readonly lines: readonly string[] };
+
+/** The lease this process was started under, once {@link takeLeaseRef} took its name. */
+let taken: string | undefined;
+
+/**
+ * Take the lease's name out of this process's environment and keep it for this process: a
+ * program given that environment, an agent's tool's and the harness's own included, finds the
+ * name empty. Only the compile and the hooks that prepare a run started by a job of Home's are
+ * told it again (`supervisorFor` in `./daemon-cmd`). Called once, before the command line runs anything.
+ */
+export function takeLeaseRef(env: Record<string, string | undefined> = process.env): void {
+  const ref = env[LEASE_REF_ENV];
+  if (ref === undefined || ref === "") return;
+  taken = ref;
+  // Emptied, not removed: Bun fills a name that is absent from the folder's env files.
+  env[LEASE_REF_ENV] = "";
+}
+
+/** The lease a command was started under, as `env` names it or this process took it. */
+function leaseRefOf(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  return env[LEASE_REF_ENV] || taken;
+}
 
 /** Leases this process holds, by harness directory. */
 const held = new Map<string, HeldLease>();
@@ -70,8 +101,8 @@ function runsWithoutLease(
 ): boolean {
   if (!existsSync(join(harnessDir, ".crewhaus", "run"))) return true;
   if (held.has(harnessDir)) return true;
-  const ref = env[LEASE_REF_ENV];
-  if (ref === undefined || ref === "") return false;
+  const ref = leaseRefOf(env);
+  if (ref === undefined) return false;
   const current = readMutatingLease(harnessDir);
   return current.state === "present" && current.lease.leaseRef === ref;
 }
@@ -150,8 +181,9 @@ export async function holdCliMutatingLease(
   (options.exit ?? ((code: number) => process.exit(code)))(LEASE_BUSY_EXIT);
 }
 
-/** Test seam: release and forget every lease this process holds. */
+/** Test seam: release and forget every lease this process holds, and the one it took. */
 export function _releaseHeldLeasesForTest(): void {
+  taken = undefined;
   for (const lease of held.values()) lease.release();
   held.clear();
 }
@@ -165,8 +197,29 @@ export function holdsCliMutatingLease(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
   if (held.has(harnessDir)) return true;
-  const ref = env[LEASE_REF_ENV];
-  if (ref === undefined || ref === "") return false;
+  const ref = leaseRefOf(env);
+  if (ref === undefined) return false;
   const current = readMutatingLease(harnessDir);
   return current.state === "present" && current.lease.leaseRef === ref;
+}
+
+/**
+ * The lease Home holds on the harness now for the job this command is, or `undefined`:
+ * `CREWHAUS_LEASE_REF` names the lease that holds it, Home's server took that lease, and its
+ * holder is not provably gone. An absent or unreadable lease is none. Read at each call. The
+ * record says what Home decided of the job: its kind, its receipt and its class.
+ */
+export function homeLeaseOf(
+  harnessDir: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  probe: LeaseProbe = createProcessOps(),
+): LeaseRecord | undefined {
+  const ref = leaseRefOf(env);
+  if (ref === undefined) return undefined;
+  const current = readMutatingLease(harnessDir);
+  if (current.state !== "present") return undefined;
+  const { leaseRef, head, pid, startedAt, host } = current.lease;
+  if (leaseRef !== ref || head !== "server") return undefined;
+  const holder = { pid, host, ...(startedAt !== undefined ? { startedAtMs: startedAt } : {}) };
+  return holderProvablyDead(holder, probe, hostname()) ? undefined : current.lease;
 }

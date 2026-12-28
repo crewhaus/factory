@@ -814,7 +814,7 @@ const __memEmbedder = createEmbedder({ model: ${escapeJsonString(memEmbedderMode
       : "";
   const permissionsField = renderManagedPermissions(ir, fabric.wired);
   // Loop contract 0.4 (G11) — the pending-approval store, built PER TURN and
-  // never at module scope: every turn runs inside the request's `withTenant`,
+  // never at module scope: every turn runs inside its tenant's `withTenant`,
   // and `resolveSessionRootDir` reads the ACTIVE tenant's rebased root. A
   // module-scope store would resolve once, outside any tenant scope, and pool
   // every tenant's parks — records that echo the raw tool input — into the
@@ -875,7 +875,9 @@ ${memBlock}${approvalsBoot}  return await runChatLoop({
  * and for each named lane alike: one fresh-session turn per declared tenant
  * with that lane's prompt, logged under the lane's id. The single lane's id is
  * the emitter constant `schedule`; a named lane's id is bound once as a JSON
- * string literal and reaches every log line only through that binding.
+ * string literal and reaches every log line only through that binding. Each
+ * turn runs inside its tenant's scope, as every other turn of this shape does,
+ * and managed-runs records it.
  */
 function scheduleTickBody(
   ir: IrManagedV0,
@@ -883,7 +885,7 @@ function scheduleTickBody(
   instructionsVar: string,
   tickVar: string,
 ): string {
-  const wakeTenant = memoryFabric(ir).wired ? "\n        tenant: __tenant," : "";
+  const wakeTenant = memoryFabric(ir).wired ? "\n            tenant: __tenant," : "";
   // `laneId` sits inside emitted template literals; `prefix` is an expression.
   const laneId = "fixed" in lane ? lane.fixed : "${__laneId}";
   const prefix = "fixed" in lane ? `"[${lane.fixed}]"` : "`[${__laneId}]`";
@@ -895,11 +897,19 @@ for (const __tenantId of Object.keys(TENANT_OVERRIDES)) {
   if (__tenant === undefined) continue;
   const __sessionId = \`sess_\${randomBytes(8).toString("hex")}\`;
   try {
-    const __reply = await runOneTurn({
-      tenantId: __tenantId,
-      sessionId: __sessionId,
-      input: ${instructionsVar},${wakeTenant.replace("\n        ", "\n      ")}
-    });
+    const __reply = await withTenant(__tenant, () =>
+      managedRuns.runScheduled({
+        tenant: __tenant,
+        sessionId: __sessionId,
+        turn: (runContext, log) =>
+          runOneTurn({
+            tenantId: __tenantId,
+            sessionId: __sessionId,
+            input: ${instructionsVar},${wakeTenant}
+            extraOptions: { runContext, justificationAuditSink: log, egressAuditSink: log },
+          }),
+      }),
+    );
     __control.counters.turns++;
     // The tenant turn's output is UNTRUSTED text on a stream the manager's log
     // pump parses for the control-port announcement — flattened to one bounded
@@ -910,7 +920,9 @@ for (const __tenantId of Object.keys(TENANT_OVERRIDES)) {
     // A dead provider account / classified failure for one tenant must not
     // stop the scheduler; render its report and keep ticking.
     if (isRunFailedError(__err)) {
-      process.stderr.write(\`\${formatRunFailure(__err.report, { prefix: ${prefix} })}\\n\`);
+      // A parked turn's report names the command that decides it for this tenant.
+      const __report = reportForLog(__err.report, __tenant);
+      process.stderr.write(\`\${formatRunFailure(__report, { prefix: ${prefix} })}\\n\`);
     } else {
       process.stderr.write(
         \`[${laneId}] tenant \${__tenantId} tick #\${__tickNo} error: \${(__err as Error).message}\\n\`,
@@ -1023,10 +1035,11 @@ ${renderScheduleWakeHandlers({ schedule, laneVar: "__scheduleLane", indent: "   
  * Item 2 (G31) — the A2A federation peer surface for the generated daemon.
  * Emits the `federation` config the daemon hands to `createGatewayServer`,
  * env-gated at RUNTIME (unset federation env ⇒ `undefined` ⇒ the well-known +
- * inbound routes answer 404, behaviour-preserving). `tenantFieldFed` threads
- * the memory-fabric tenant into the inbound dispatch's `runOneTurn` exactly as
- * the gateway handler does. The whole block is always emitted so any managed
- * deployment can be turned into a peer purely by setting env — no recompile.
+ * inbound routes answer 404, behaviour-preserving). An inbound call runs
+ * through `managedRuns.runFederated`, so it is run and recorded as an API run
+ * is, through the same `executeTurn`. The whole block is always emitted so any
+ * managed deployment can be turned into a peer purely by setting env — no
+ * recompile.
  */
 function renderFederation(ir: IrManagedV0): { block: string; field: string } {
   const firstLine = ir.agent.instructions.split(/\r?\n/, 1)[0]?.trim() ?? "";
@@ -1036,7 +1049,6 @@ function renderFederation(ir: IrManagedV0): { block: string; field: string } {
         ? `${firstLine.slice(0, 197)}...`
         : firstLine
       : `${ir.name} — a managed CrewHaus agent.`;
-  const tenantFieldFed = memoryFabric(ir).wired ? ", tenant: fedTenant" : "";
   const block = `
 // Item 2 (G31) — A2A federation peer surface. This deployment serves
 // GET /.well-known/agent-card.json (a real A2A Agent Card), GET
@@ -1048,11 +1060,16 @@ function renderFederation(ir: IrManagedV0): { block: string; field: string } {
 // the federation routes answer 404. Inbound calls are gated by
 // CREWHAUS_FEDERATION_ALLOWED_PEERS (comma-separated peer deployment ids); an
 // empty/unset allowlist DENIES every inbound call — an explicit allowlist is
-// required to accept a remote peer. mTLS termination (the transport-level
-// authentication floor) is the operator's responsibility (Bun tls / a proxy).
+// required to accept a remote peer. A peer is known by its client certificate:
+// the TLS terminator in front of this daemon verifies it and sends its subject
+// in x-crewhaus-peer-subject, beside CREWHAUS_FEDERATION_PROXY_SECRET (at least
+// 16 characters) in x-crewhaus-proxy-secret, replacing what the caller sent
+// under both names. The certificate's common name is the peer's deployment id.
+// An unset secret, like an empty allowlist, denies every inbound call.
 const FED_DEPLOYMENT_ID = process.env.CREWHAUS_FEDERATION_DEPLOYMENT_ID;
 const FED_ENDPOINT = process.env.CREWHAUS_FEDERATION_ENDPOINT;
 const FED_FINGERPRINT = process.env.CREWHAUS_FEDERATION_FINGERPRINT;
+const FED_PROXY_SECRET = process.env.CREWHAUS_FEDERATION_PROXY_SECRET || undefined;
 const FED_ALLOWED_PEERS = (process.env.CREWHAUS_FEDERATION_ALLOWED_PEERS ?? "")
   .split(",")
   .map((s) => s.trim())
@@ -1067,33 +1084,26 @@ const federation: GatewayFederationConfig | undefined =
           publicKeyFingerprint: FED_FINGERPRINT,
           supportedShapes: ["managed"],
         },
-        // App-level peer gate. mTLS authenticated *who*; this decides *whether*
-        // the peer is allowlisted. Authentication ≠ authorization.
-        authorize: (ctx) => {
-          const from = ctx.envelope.federation.from.deployment;
-          return FED_ALLOWED_PEERS.includes(from)
-            ? { ok: true }
-            : { ok: false, reason: \`peer "\${from}" not in CREWHAUS_FEDERATION_ALLOWED_PEERS\` };
-        },
+        proxySecret: FED_PROXY_SECRET,
+        // App-level peer gate. The certificate says *who* calls; this decides
+        // *whether* the peer is allowlisted. Authentication ≠ authorization.
+        authorize: federationPeerGate({
+          deploymentId: FED_DEPLOYMENT_ID,
+          endpoint: FED_ENDPOINT,
+          allowedPeers: FED_ALLOWED_PEERS,
+        }),
         // Dispatch an authorized inbound call onto a local run under the first
         // declared tenant (a real deployment maps peers→tenants). The
-        // gateway-server has already validated + classified the payload.
+        // gateway-server has already validated + classified the payload;
+        // managed-runs runs and records the call as it does an API run.
         dispatch: async (ctx) => {
           const fedTenant =
             Object.values(tenantOverrides)[0] ??
             buildTenant(FED_DEPLOYMENT_ID, { tenantsRoot: TENANTS_ROOT });
-          const fedRunContext = createRunContext({
-            runId: \`fedrun_\${randomBytes(4).toString("hex")}\`,
-            sessionId: \`fedsess_\${randomBytes(6).toString("hex")}\`,
+          const reply = await managedRuns.runFederated({
+            tenant: fedTenant,
+            input: ctx.envelope.payload,
           });
-          const reply = await withTenant(fedTenant, () =>
-            runOneTurn({
-              tenantId: fedTenant.id,
-              sessionId: fedRunContext.sessionId,
-              input: ctx.envelope.payload${tenantFieldFed},
-              extraOptions: { runContext: fedRunContext },
-            }),
-          );
           return { reply };
         },
       }
@@ -1233,8 +1243,8 @@ const DREAM_STEP = createDreamJanitorStep(${memoryFabric(ir).fragmentJson}, {
   // GatewayServerError rides the existing gateway-server import so the emitted
   // module never names one specifier twice.
   const gatewayServerImport = feedbackOn
-    ? 'import { createGatewayServer, GatewayServerError, type GatewayFederationConfig } from "@crewhaus/gateway-server";'
-    : 'import { createGatewayServer, type GatewayFederationConfig } from "@crewhaus/gateway-server";';
+    ? 'import { createGatewayServer, GatewayServerError, federationPeerGate, type GatewayFederationConfig } from "@crewhaus/gateway-server";'
+    : 'import { createGatewayServer, federationPeerGate, type GatewayFederationConfig } from "@crewhaus/gateway-server";';
   const distillImport = distillOn
     ? 'import { createDistillJanitorStep } from "@crewhaus/feedback-distill";\nimport { createFileBackedRegistry } from "@crewhaus/dataset-registry";\n'
     : "";
@@ -1427,9 +1437,19 @@ if (__rootRefusal !== undefined) {
   process.exit(21);
 }`
     : "";
-  const managedRunsImport = `import { ${
+  // A deployment id reserved for Home's own runs ends the boot too (exit 21),
+  // whatever the spec declares.
+  const federationIdCheck = `
+const __federationRefusal = checkFederationDeploymentId(process.env);
+if (__federationRefusal !== undefined) {
+  console.error(__federationRefusal);
+  process.exit(21);
+}`;
+  const managedRunsImport = `import { checkFederationDeploymentId, ${
     pathToolDeclared ? "checkTenantsRoot, " : ""
-  }createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";`;
+  }createManagedRuns, ${
+    ir.schedule !== undefined || ir.scheduleLanes !== undefined ? "reportForLog, " : ""
+  }resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";`;
   const fsImports = feedbackOn
     ? "appendFileSync, existsSync, mkdirSync, readFileSync"
     : "readFileSync";
@@ -1464,14 +1484,13 @@ import { openAuditLog } from "@crewhaus/audit-log";
 ${renderControlImports({
   drainSweep: true,
   logSafe: ir.schedule !== undefined || ir.scheduleLanes !== undefined,
-})}import { createRunContext } from "@crewhaus/run-context";
-${dreamImport}${distillImport}${feedbackImport}import { createJanitor } from "@crewhaus/runtime-core";
+})}${dreamImport}${distillImport}${feedbackImport}import { createJanitor } from "@crewhaus/runtime-core";
 import { buildTenant, withTenant, type Tenant } from "@crewhaus/tenancy";
 import { runOneTurn } from "./agent.ts";
 ${proofResult.importLine}
 import { randomBytes } from "node:crypto";
 import { ${fsImports} } from "node:fs";
-${renderObservabilityEnv(ir)}const TENANTS_ROOT = process.env.CREWHAUS_TENANTS_ROOT ?? "/tmp/crewhaus-tenants";${tenantsRootWarning}${tenantsRootPlacement}
+${renderObservabilityEnv(ir)}const TENANTS_ROOT = process.env.CREWHAUS_TENANTS_ROOT ?? "/tmp/crewhaus-tenants";${tenantsRootWarning}${tenantsRootPlacement}${federationIdCheck}
 const PORT = Number(process.env.PORT ?? 3000);
 // Bind every interface unless told otherwise. gateway.listen defaults to
 // 127.0.0.1 — right for a library, wrong here: this is the daemon's only

@@ -66,11 +66,14 @@ function parsed(text: string, where: string): KeyRead {
     : { state: "present", key };
 }
 
-/** First 16 hex of sha256 of the vault root's real path: two vaults never share a name. */
+/**
+ * First 16 hex of sha256 of the vault root's real path: two vaults never share a name, and
+ * one has the same name however its root is spelled (only `native` tells that on Windows).
+ */
 async function rootDigest(root: string): Promise<string> {
   let real = root;
   try {
-    real = realpathSync(root);
+    real = realpathSync.native(root);
   } catch {
     // Not created yet: its resolved name stands in.
   }

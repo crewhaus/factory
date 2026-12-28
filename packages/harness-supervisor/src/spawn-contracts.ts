@@ -39,7 +39,7 @@ import {
 } from "@crewhaus/control-contract";
 import { readDeployments } from "@crewhaus/control-records";
 import { ENV_FILE_MAX_BYTES, readEnvFileText, readRegularFile } from "./env-read";
-import { isReservedEnvName } from "./job-kinds";
+import { homeSpawnEnv, isReservedEnvName } from "./job-kinds";
 import { readManagerSettings } from "./manager-settings";
 import type { EnvOverride, RunClass, RunKind } from "./types";
 
@@ -615,8 +615,9 @@ export type SpawnEnv = {
   /**
    * Names the env files set and the spawn left out, names only: loader settings, and the
    * names CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES`,
-   * `@crewhaus/harness-supervisor/job-kinds`), which a spawn takes only from the manager's
-   * environment and its caller.
+   * `@crewhaus/harness-supervisor/job-kinds`), which a spawn leaves out of what it takes
+   * from the env files. A Home job and an API run ({@link SpawnPlanInput.apiRun}) carry
+   * every one of those names from their caller, laid over everything else.
    */
   readonly dropped: readonly string[];
   /**
@@ -759,6 +760,22 @@ export function loaderKeysInEnvFiles(
     }
   }
   return { names, unread };
+}
+
+/**
+ * `env` with every name of `stamps` taken from `stamps` alone. On Windows (`platform`,
+ * `process.platform` when omitted), where names that differ only in letter case are one
+ * name, every other spelling of a stamped name is left out.
+ */
+export function stampEnv(
+  env: Readonly<Record<string, string>>,
+  stamps: Readonly<Record<string, string>>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  const compared = envNameOn(platform);
+  const stamped = new Set(Object.keys(stamps).map(compared));
+  const rest = Object.entries(env).filter(([name]) => !stamped.has(compared(name)));
+  return { ...Object.fromEntries(rest), ...stamps };
 }
 
 /**
@@ -1113,6 +1130,9 @@ export function buildSpawnPlan(input: SpawnPlanInput): SpawnPlan {
     // The pause the person decided: the build's engine resumes there, or refuses.
     else extra[GRAPH_RESUME_CHECKPOINT_ENV] = resume.ckpt;
     extra["CREWHAUS_RUN_ID"] = apiRun.runId;
+    // Told by the manager alone, like a Home job: it acts for nobody Home decided, holds no
+    // lease and carries out no receipt.
+    Object.assign(extra, homeSpawnEnv({}, undefined, input.processEnv));
   }
   const { env, envFiles, envFileRefs, overrides } = buildSpawnEnv({
     harnessRoot,

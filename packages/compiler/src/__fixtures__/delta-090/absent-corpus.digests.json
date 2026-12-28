@@ -34,7 +34,7 @@
   },
   "managed": {
     "agent.ts": "1385df3f2d18c5b902d3ba57f8079fbe317facd1b3a73a3bef2324425f0452c6",
-    "daemon.ts": "ee4bcbf513025fd7e0b7a4007e002f26a4906d18629c6fad19adc1c3b444cb8e",
+    "daemon.ts": "e9c91c1f053be362e37091949bc5ee6fee3cb36c0cf8be5b127a84b9100250fc",
     "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
   },
   "onchain": {

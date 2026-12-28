@@ -4,8 +4,8 @@
  * and runs no agent: nothing here loads a runtime, a harness's tools, its memory or its
  * skills. A person never types it; `crewhaus create discover` does the same work.
  *
- * Only Home's job runner starts it, so it refuses without the marker Home sets, and first of
- * all when an agent's tool started it.
+ * It runs only as a job Home queued: it refuses unless Home names both the job and the command
+ * the job carries out, and first of all when an agent's tool started it.
  */
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, isId } from "@crewhaus/control-contract";
@@ -68,7 +68,8 @@ export async function runCreateJob(
   const env = deps.env ?? process.env;
   const byTool = agentToolRefusal("_job", env);
   if (byTool !== undefined) return byTool;
-  if (env[HOME_JOB_ENV] !== "1") {
+  const cmd = env[HOME_JOB_COMMAND_ENV];
+  if (env[HOME_JOB_ENV] !== "1" || cmd === undefined || !isId("cmd", cmd)) {
     return {
       lines: ["create _job: Home runs this for you; use `crewhaus create discover <session>`"],
       exitCode: 1,
@@ -80,7 +81,6 @@ export async function runCreateJob(
     return { lines: ["create _job: the job is not one Home starts"], exitCode: 1 };
   }
   const hangarRoot = resolveHangarRoot(env);
-  const cmd = env[HOME_JOB_COMMAND_ENV];
   let answer: JobAnswer;
   try {
     const complete =
@@ -90,7 +90,7 @@ export async function runCreateJob(
     answer = await runCreationJob(join(hangarRoot, "creation"), crs, step, {
       ...creationDeps(hangarRoot, crs, env),
       ...(complete !== undefined ? { complete } : {}),
-      ...(isId("cmd", cmd) ? { cmd: cmd as string } : {}),
+      cmd,
       homeJob: true,
     });
   } catch (err) {

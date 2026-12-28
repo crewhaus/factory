@@ -80,7 +80,6 @@ export {
   SECURITY_SETTINGS_PATHS,
   type SupersedeRequest,
   createDecisions,
-  governedAncestorOf,
   governedAncestorsOf,
   harnessForSessionRoot,
   isHarnessOwner,
@@ -425,8 +424,10 @@ export {
 } from "./availability";
 export {
   type QueuePassHome,
+  type RetryActor,
   type RetryOnceCandidate,
   expireQueuedRuns,
+  retryActorOf,
   retryOnceCandidates,
 } from "./recovery";
 export {
@@ -535,6 +536,7 @@ export {
   runMarksOf,
   runNamesExecutionOf,
   servedOverview,
+  standingOverview,
   servedRunRow,
   wholeRunsRead,
 } from "./projector";

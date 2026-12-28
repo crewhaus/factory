@@ -609,8 +609,18 @@ export function plantProjection(
 }
 
 /** Park a tool approval in the harness's default session root. */
-export async function park(
+export function park(
   harness: string,
+  toolName: string,
+  input: unknown,
+  overrides: Partial<PendingApproval> = {},
+): Promise<PendingApproval> {
+  return parkAt(join(harness, ".crewhaus", "sessions"), toolName, input, overrides);
+}
+
+/** The same in the store at `rootDir`, such as a managed tenant's session folder. */
+export async function parkAt(
+  rootDir: string,
   toolName: string,
   input: unknown,
   overrides: Partial<PendingApproval> = {},
@@ -626,10 +636,7 @@ export async function park(
     createdAt: new Date(NOW).toISOString(),
     ...overrides,
   };
-  const store = createPendingApprovalStore({
-    rootDir: join(harness, ".crewhaus", "sessions"),
-    now: () => new Date(NOW),
-  });
+  const store = createPendingApprovalStore({ rootDir, now: () => new Date(NOW) });
   await store.persist(record);
   return record;
 }

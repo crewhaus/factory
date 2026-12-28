@@ -26,10 +26,10 @@ export type HarnessFacts = {
   /** The env chain's folded names and values (the session root may be relocated there). */
   envVars(dir: string): Readonly<Record<string, string | undefined>>;
   /**
-   * Where a name is set: the real path of the last chain file that assigns it, `process`
-   * when the process environment supplies it (it wins over the chain), or `undefined`.
+   * The real path of the last file of the env chain that assigns a name, or `undefined` when
+   * none does, whatever the process environment holds.
    */
-  envNameSource(dir: string, name: string): { readonly file: string } | "process" | undefined;
+  envNameFile(dir: string, name: string): { readonly file: string } | undefined;
   /** The Advisor's findings as Home last gathered them; absent before its first check. */
   advisorSnapshot?(dir: string): AdvisorSnapshot | undefined;
   /** The agreement's conflicts and proposals as Home last gathered them; absent before. */
@@ -108,6 +108,8 @@ export type DecisionFact = {
   readonly id: string;
   readonly kind: string;
   readonly state: string;
+  /** Which of the decision's moves this is; absent from a fact saved before it was kept. */
+  readonly gen?: number;
   readonly createdAt: string;
   readonly expiresAt?: string;
   readonly requiredClass?: DecisionClass;
@@ -174,6 +176,8 @@ export type ItemOverlay = {
   /** Until when each member hid it from themselves. */
   readonly snoozes?: Readonly<Record<string, string>>;
   readonly anomalies?: number;
+  /** Which of the item's actions was folded last; absent from one saved before it was kept. */
+  readonly gen?: number;
 };
 
 /** One run, its newest row, with the session its first row named. */
@@ -185,6 +189,8 @@ export type RunFact = {
   readonly session?: string;
   readonly deployment?: string;
   readonly specHash?: string;
+  /** The execution that ran it, as the row it started with names it: `run_` and 16 hex. */
+  readonly execution?: string;
 };
 
 /** Which failure-message cluster a session's failure of one class fell in. */
@@ -231,8 +237,17 @@ export const RUNS_KEPT = 2_000;
 // One harness's answer
 // ---------------------------------------------------------------------------
 
-/** Where an item's runs came from, with their times, before groups are merged. */
-export type GroupRun = { readonly id: string; readonly at: string; readonly harness: string };
+/**
+ * Where an item's runs came from, with their times, before groups are merged. How each failed
+ * and the execution that ran it are for the delivery planner, and are not served.
+ */
+export type GroupRun = {
+  readonly id: string;
+  readonly at: string;
+  readonly harness: string;
+  readonly failureClass?: string;
+  readonly execution?: string;
+};
 
 /** Runs failing for one cause, before the groups of several harnesses are merged. */
 export type GroupDraft = {
@@ -242,6 +257,13 @@ export type GroupDraft = {
   readonly params: Readonly<Record<string, string | number>>;
   readonly titleTemplate: string;
   readonly runs: readonly GroupRun[];
+  /**
+   * Runs of this cause that `runs` leaves out, such as those that failed before the newest
+   * success. The delivery planner alone reads them: no item names or counts them.
+   */
+  readonly earlier?: readonly GroupRun[];
+  /** The group is about people: only a reader who may see such items hears of it. */
+  readonly sensitivity?: "people";
   /** The newest success after these failures, when one cleared them. */
   readonly clearedAt?: string;
   /** An item this one replaced (a newer spec failing the same way). */
@@ -292,6 +314,11 @@ export type HarnessAttention = {
   readonly advisorUnchecked?: true;
   readonly decisions: readonly MetricDecision[];
   readonly freshness: AttentionFreshness;
+  /**
+   * Its run ledger was not read to its end: a run that failed, or one that succeeded since,
+   * may be missing here. `freshness.stale` says as much of any of its ledgers.
+   */
+  readonly runsBehind?: true;
   /** What people did about its items, for the groups several harnesses share. */
   readonly overlays: Readonly<Record<string, ItemOverlay>>;
   /** The member reading, whose own snoozes hide an item. */
@@ -305,7 +332,18 @@ export type ItemContext = {
   readonly now: number;
   /** Bodies (tool input, review excerpts) only for a caller who may read the content. */
   readonly content: boolean;
+  /**
+   * Whether this caller may read what a conversation says, asked before one is quoted to a
+   * content reader; `undefined` is one whose id is not known, which could be any. Absent
+   * means shown.
+   */
+  readonly sessionShown?: (session: string | undefined) => boolean;
   readonly freshness: AttentionFreshness;
+  /**
+   * Whether the read of its run ledger ended before the ledger did; a caller that does not
+   * know leaves it out, and a read that is stale then counts as one.
+   */
+  readonly runsBehind?: boolean;
   /** The member reading, as a stored actor: their own snoozes hide an item from them. */
   readonly viewer?: string;
 };

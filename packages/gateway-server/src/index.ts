@@ -3,8 +3,11 @@
  * `@crewhaus/gateway-protocol` over JSON-over-HTTP.
  *
  * Auth: HS256 JWT bearer tokens. Token claims must include
- * `tenant_id`, an `iat` not in the future, and an `exp` in the future.
- * A reserved tenant id (`RESERVED_TENANT_IDS`) is refused, in any letter case.
+ * `tenant_id`, an `iat` not in the future, and an `exp` in the future; a
+ * `sub`, when present, is a non-empty string.
+ * A reserved tenant id (`RESERVED_TENANT_IDS`) is refused, in any letter case,
+ * and a token spells a tenant's id as that tenant's is spelled
+ * (`./tenant-names`).
  * The signing secret is verified against `opts.jwtSecret`. Tokens are
  * NEVER minted by the daemon — they're issued by an external IDP and
  * the daemon only verifies. (For the smoke test we mint with the same
@@ -64,15 +67,23 @@ import {
   DEFAULT_WEBHOOK_MAX_BYTES,
   readRequestBodyCapped,
 } from "@crewhaus/gateway-protocol/body-limit";
-import { withInboundContent } from "@crewhaus/run-context";
-import { type Tenant, buildTenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
+import { sanitizeControlText } from "@crewhaus/gateway-protocol/control";
+import { type InboundContent, withInboundContent } from "@crewhaus/run-context";
+import { type Tenant, validateTenantId, withTenant } from "@crewhaus/tenancy";
 import {
   GatewayCodedError,
-  RESERVED_TENANT_IDS,
   clientRunIdsOf,
   isManagedRunHandler,
+  isReservedTenantName,
 } from "./coded";
 import { estimateRunUsage } from "./estimate";
+import {
+  FEDERATION_DENIED,
+  FEDERATION_PROXY_SECRET_MIN,
+  federationFailureText,
+  verifiedPeerSubject,
+} from "./federation-peer";
+import { createTenantNames } from "./tenant-names";
 
 export {
   GatewayCodedError,
@@ -81,6 +92,12 @@ export {
   RESERVED_TENANT_IDS,
   isManagedRunHandler,
 } from "./coded";
+export {
+  FEDERATION_PEER_SUBJECT_HEADER,
+  FEDERATION_PROXY_SECRET_HEADER,
+  type FederationPeerGateOptions,
+  federationPeerGate,
+} from "./federation-peer";
 
 export class GatewayServerError extends CrewhausError {
   override readonly name = "GatewayServerError";
@@ -181,8 +198,12 @@ export function verifyJwt(token: string, secret: string, now: () => number = Dat
     throw new GatewayServerError("JWT missing tenant_id claim");
   }
   validateTenantId(claims.tenant_id);
-  if (RESERVED_TENANT_IDS.has(claims.tenant_id.toLowerCase()))
+  if (isReservedTenantName(claims.tenant_id))
     throw new GatewayServerError("JWT tenant_id is reserved");
+  // Whoever reads `sub` (the handler, the audit rows, a run's subject) reads a name.
+  const sub: unknown = claims.sub;
+  if (sub !== undefined && (typeof sub !== "string" || sub === ""))
+    throw new GatewayServerError("JWT malformed sub claim");
   const nowMs = now();
   // `exp` is mandatory — an absent (or non-numeric) `exp` must not mean
   // "never expires" (CWE-613).
@@ -292,18 +313,25 @@ const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 export type FederationInboundContext = {
   readonly envelope: FederationEnvelope;
   /**
-   * The peer's presented TLS client-cert subject, when the TLS terminator
-   * exposed it. Undefined under the in-process `handleFederation` path and
-   * whenever TLS termination happens ahead of the daemon (reverse proxy).
+   * The subject of the client certificate the TLS terminator verified: from its
+   * header, sent with the shared `proxySecret`, or as `handleFederation` was
+   * handed it. Undefined when neither said one.
    */
   readonly peerCertSubject?: string;
 };
 
-/** Runs the local agent for an authorized inbound call; returns its reply. */
+/**
+ * Runs the local agent for an authorized inbound call; returns its reply. The payload was
+ * classified at TrustOrigin "federation" and kept, and the call is made inside its
+ * `withInboundContent` scope: the first `RunContext` created in it takes the payload into
+ * its lineage at that origin, with the warning when the check gave one. What it throws is
+ * written to the daemon's log; the peer reads a fixed sentence about how the run ended.
+ */
 export type FederationInboundDispatch = (
   ctx: FederationInboundContext,
 ) => Promise<{ readonly reply: string }>;
 
+/** A refusal's `reason` goes to the daemon's log; the peer reads "federation denied". */
 export type FederationAuthorizeResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
@@ -311,8 +339,8 @@ export type FederationAuthorizeResult =
 /**
  * App-level peer gate, consulted AFTER envelope validation and BEFORE the
  * inbound-payload classifier + dispatch. Default (omitted): accept any
- * well-formed envelope — production wires an allowlist by
- * `envelope.federation.from.deployment` and/or a `peerCertSubject` match.
+ * well-formed envelope — production wires `federationPeerGate`: an allowlist of
+ * deployments, each matched to its `peerCertSubject`.
  */
 export type FederationAuthorize = (ctx: FederationInboundContext) => FederationAuthorizeResult;
 
@@ -332,6 +360,14 @@ export type GatewayFederationConfig = {
   };
   readonly dispatch: FederationInboundDispatch;
   readonly authorize?: FederationAuthorize;
+  /**
+   * The secret the TLS terminator shares with this server, at least 16
+   * characters. A `POST /federation` request that carries it in
+   * `x-crewhaus-proxy-secret` hands `authorize` the certificate subject in
+   * `x-crewhaus-peer-subject` as its `peerCertSubject`; without it, a request
+   * has none.
+   */
+  readonly proxySecret?: string | undefined;
   /**
    * Most bytes of a `POST /federation` body the server reads, as a
    * non-negative integer. Default {@link FEDERATION_MAX_BODY_BYTES} (1 MiB);
@@ -690,6 +726,11 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       `federation.maxBodyBytes must be a non-negative integer, got ${String(fedMaxBodyBytes)}`,
     );
   }
+  if (fed?.proxySecret !== undefined && fed.proxySecret.length < FEDERATION_PROXY_SECRET_MIN) {
+    throw new RangeError(
+      `federation.proxySecret must have at least ${FEDERATION_PROXY_SECRET_MIN} characters`,
+    );
+  }
   const fedBase = fed !== undefined ? fed.identity.endpoint.replace(/\/+$/, "") : "";
   const fedAgentCard: A2AAgentCard | undefined =
     fed !== undefined
@@ -718,10 +759,13 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
    * Handle one inbound `POST /federation` call. Pipeline: decode + strict
    * version-check the envelope → app-level `authorize` → Pillar 3 classify the
    * payload at origin "federation" (a malicious verdict REFUSES rather than
-   * running the local agent on an injection) → `dispatch` to the local run →
-   * map the reply onto A2A message semantics. Returns the raw `{status, body}`
-   * so both the HTTP route and the in-process `handleFederation` method share
-   * one implementation.
+   * running the local agent on an injection) → `dispatch` to the local run,
+   * inside run-context's inbound scope, which tags the kept payload into the
+   * run's first context at "federation" → map the reply onto A2A message
+   * semantics. A refusal or a failure answers a fixed sentence, and its reason
+   * is one line of the daemon's log. Returns the raw `{status, body}` so both
+   * the HTTP route and the in-process `handleFederation` method share one
+   * implementation.
    */
   async function handleFederationInbound(
     body: unknown,
@@ -745,7 +789,8 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
     // cert-subject match). Authentication ≠ authorization ≠ classification.
     const auth = fed.authorize ? fed.authorize(ctx) : { ok: true as const };
     if (!auth.ok) {
-      return { status: 403, body: JSON.stringify({ error: `federation denied: ${auth.reason}` }) };
+      logFederation("refused", auth.reason);
+      return { status: 403, body: JSON.stringify({ error: FEDERATION_DENIED }) };
     }
     // Pillar 3 boundary site — the inbound payload is untrusted external
     // content (origin "federation"). Classify BEFORE it reaches the local run;
@@ -764,11 +809,25 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
         ),
       };
     }
+    const inbound: InboundContent = {
+      content: envelope.payload,
+      origin: "federation",
+      door: "federation",
+      ...(boundary.action === "warn"
+        ? {
+            warning: {
+              rules: boundaryRuleIds(boundary.verdict),
+              score: boundary.verdict.score,
+            },
+          }
+        : {}),
+    };
     let reply: string;
     try {
-      reply = (await fed.dispatch(ctx)).reply;
+      reply = (await withInboundContent([inbound], () => fed.dispatch(ctx))).reply;
     } catch (err) {
-      return { status: 500, body: JSON.stringify({ error: (err as Error).message }) };
+      logFederation("failed", err instanceof Error ? err.message : String(err));
+      return { status: 500, body: JSON.stringify({ error: federationFailureText(err) }) };
     }
     // Map the completed local run's reply onto A2A message semantics (role
     // "agent", one text part) beside the router-compatible `reply` string.
@@ -778,12 +837,17 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
     };
   }
 
-  function tenantFor(claims: JwtClaims): Tenant {
-    const override = opts.tenantOverrides?.[claims.tenant_id];
-    if (override !== undefined) return override;
-    return buildTenant(claims.tenant_id, {
-      ...(opts.tenantsRoot !== undefined ? { tenantsRoot: opts.tenantsRoot } : {}),
-    });
+  const tenantNamed = createTenantNames(opts);
+
+  /**
+   * What a bearer this gateway admits says, and the tenant it names: the claims
+   * `verifyJwt` answers, with a `tenant_id` spelled as that tenant's id is.
+   */
+  function admitted(bearer: string): { readonly claims: JwtClaims; readonly tenant: Tenant } {
+    const claims = verifyJwt(bearer, opts.jwtSecret, now);
+    const named = tenantNamed(claims.tenant_id);
+    if (!named.ok) throw new GatewayServerError(`JWT tenant_id ${named.reason}`);
+    return { claims, tenant: named.tenant };
   }
 
   async function getAuditLog(tenant: Tenant): Promise<AuditLog> {
@@ -803,7 +867,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       return errorResponse(encodeError("?", ErrorCode.Unauthorized, "missing bearer token"));
     }
     try {
-      verifyJwt(bearer, opts.jwtSecret, now);
+      admitted(bearer);
       return undefined;
     } catch (err) {
       return errorResponse(errorEnvelopeFor(err, "?"));
@@ -816,8 +880,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       if (typeof bearer !== "string" || bearer === "") {
         return encodeError("?", ErrorCode.Unauthorized, "missing bearer token");
       }
-      const claims = verifyJwt(bearer, opts.jwtSecret, now);
-      const tenant = tenantFor(claims);
+      const { claims, tenant } = admitted(bearer);
       const decoded = decodeRequest(envelope, { clientRunIds: clientRunIdsOf(opts.handler) });
       id = decoded.id;
       // New work enters only while the operator record admits it: refused here,
@@ -947,7 +1010,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
 
   /**
    * Open a `runs.subscribe` SSE stream. Runs the SAME admission as
-   * `handleEnvelope` (bearer → `verifyJwt` → `tenantFor` → `decodeRequest`) but
+   * `handleEnvelope` (bearer → `admitted` → `decodeRequest`) but
    * DEVIATES after admission: no budget reservation (a long-lived read-only
    * stream carries no token cost and must not pin a reservation for its whole
    * lifetime) and no intake-gate shedding (observability must stay reachable
@@ -965,8 +1028,7 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
       if (typeof bearer !== "string" || bearer === "") {
         return errorResponse(encodeError("?", ErrorCode.Unauthorized, "missing bearer token"));
       }
-      const claims = verifyJwt(bearer, opts.jwtSecret, now);
-      const tenant = tenantFor(claims);
+      const { claims, tenant } = admitted(bearer);
       const decoded = decodeRequest(envelope, { clientRunIds: clientRunIdsOf(opts.handler) });
       id = decoded.id;
       if (decoded.method !== "runs.subscribe") {
@@ -1051,10 +1113,12 @@ export function createGatewayServer(opts: CreateGatewayServerOptions): GatewaySe
             } catch {
               return Response.json({ error: "request body must be JSON" }, { status: 400 });
             }
-            // The presented TLS client-cert subject is not surfaced by Bun's
-            // fetch handler; a TLS terminator ahead of the daemon supplies it
-            // (follow-up). Undefined here ⇒ `authorize` gates on the envelope.
-            const out = await handleFederationInbound(fbody, undefined);
+            // The TLS terminator ahead of the daemon verified the caller's
+            // certificate and says whose it is.
+            const out = await handleFederationInbound(
+              fbody,
+              verifiedPeerSubject(req.headers, fed.proxySecret),
+            );
             return new Response(out.body, {
               status: out.status,
               headers: { "content-type": "application/json" },
@@ -1215,6 +1279,11 @@ function errorEnvelopeFor(err: unknown, id: string): ResponseEnvelopeT {
   }
   const msg = err instanceof Error ? err.message : String(err);
   return encodeError(id, ErrorCode.InternalError, msg);
+}
+
+/** One line of the daemon's log about a federated call: what the peer is not told. */
+function logFederation(what: "refused" | "failed", reason: string): void {
+  process.stderr.write(`[gateway] federated call ${what}: ${sanitizeControlText(reason, 2_000)}\n`);
 }
 
 /** Render an error `ResponseEnvelope` as a JSON Response with the mapped status. */

@@ -16,11 +16,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EVENT_TAXONOMY, isId } from "@crewhaus/control-contract";
+import { EVENT_TAXONOMY, isId, mintId } from "@crewhaus/control-contract";
 import type { PluginGrantSet } from "@crewhaus/control-contract";
-import { foldStates } from "@crewhaus/control-records";
+import { foldStates, segmentRel } from "@crewhaus/control-records";
 import { findSpecPath } from "@crewhaus/harness-supervisor";
 import { PLUGIN_INTEGRATION_EVENT_FAMILIES } from "@crewhaus/plugin-sdk";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import { MAX_TEXT_BYTES } from "./constants";
 import {
   type GrantableHarness,
@@ -245,6 +246,63 @@ describe("the ledger", () => {
     expect(again.id).not.toBe(first.id);
     expect(isId("pgt", again.id)).toBe(true);
     expect(liveGrantOf(grants(), "notes-pane")?.id).toBe(again.id);
+  });
+});
+
+// Root writes a file whatever its mode says.
+describe.skipIf(process.getuid?.() === 0)("while the grants can take no line", () => {
+  const segment = () => join(hangarRoot, segmentRel(pluginGrantsLedger(hangarRoot).records, 1));
+  const by = { by: "prn_owner", cmd: mintId("cmd") };
+  const widened = { ...FULL, tools: ["Read", "Bash"], expect: 1 };
+
+  test("a wider grant is not made, then or by whoever writes next, and a revoke ends what is live", async () => {
+    const plugin = install(V1);
+    expect((await grantPlugin(hangarRoot, { row: plugin, grant: FULL, ...by })).ok).toBe(true);
+    chmodSync(segment(), 0o400);
+    const refused = await grantPlugin(hangarRoot, { row: plugin, grant: widened, ...by });
+    chmodSync(segment(), 0o600);
+    expect(refused).toMatchObject({ ok: false, code: "io" });
+    expect(liveGrantOf(grants(), V1.name)).toMatchObject({ gen: 1, row: { tools: ["Read"] } });
+    chmodSync(segment(), 0o400);
+    const revoked = await revokePlugin(hangarRoot, { plugin: V1.name, ...by });
+    // It ends whatever happens to its line, and says that it stands.
+    expect(revoked).toMatchObject({ ok: false, code: "io" });
+    expect((revoked as { reason: string }).reason).toContain("that stands");
+    expect(liveGrantOf(grants(), V1.name)).toBeUndefined();
+    chmodSync(segment(), 0o600);
+    expect(liveGrantOf(grants(), V1.name)).toBeUndefined();
+  });
+
+  test("a wider grant that is claimed is the live one, and a revoke ends it", async () => {
+    const plugin = install(V1);
+    await grantPlugin(hangarRoot, { row: plugin, grant: FULL, ...by });
+    _setLedgerSeamsForTest({ afterClaim: () => chmodSync(segment(), 0o400) });
+    await grantPlugin(hangarRoot, { row: plugin, grant: widened, ...by }).finally(() => {
+      _setLedgerSeamsForTest(undefined);
+      chmodSync(segment(), 0o600);
+    });
+    expect(liveGrantOf(grants(), V1.name)).toMatchObject({
+      gen: 2,
+      row: { tools: ["Read", "Bash"] },
+    });
+    expect(await revokePlugin(hangarRoot, { plugin: V1.name, ...by })).toMatchObject({
+      ok: true,
+      gen: 3,
+    });
+    expect(liveGrantOf(grants(), V1.name)).toBeUndefined();
+  });
+
+  test("a grant whose newest move can't be read serves nothing, and is not called absent", async () => {
+    const plugin = install(V1);
+    const made = await grantPlugin(hangarRoot, { row: plugin, grant: FULL, ...by });
+    if (!made.ok) throw new Error(made.code);
+    const claims = join(hangarRoot, pluginGrantsLedger(hangarRoot).claims, "gen", made.id);
+    writeFileSync(join(claims, "2.json"), "{");
+    expect(readPluginGrants(hangarRoot)).toMatchObject({ ok: false });
+    expect(await revokePlugin(hangarRoot, { plugin: V1.name, ...by })).toMatchObject({
+      ok: false,
+      code: "io",
+    });
   });
 });
 

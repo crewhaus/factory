@@ -163,7 +163,12 @@ import { createLogger } from "@crewhaus/logging";
 import { memoryFragmentFromIr, wireMemory } from "@crewhaus/memory-service";
 import { wireModels } from "@crewhaus/model-service";
 import { matchNamedFailure } from "@crewhaus/recovery-engine";
-import { openPeriodSpendMeter, runChatLoop } from "@crewhaus/runtime-core";
+import {
+  openPeriodSpendMeter,
+  runChatLoop,
+  runSpecDirScope,
+  runSpecFileScope,
+} from "@crewhaus/runtime-core";
 import { createSkillTool } from "@crewhaus/skills-registry";
 import { currentTenantContext } from "@crewhaus/tenancy";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
@@ -1151,7 +1156,7 @@ export async function runEval(args: RunEvalArgs): Promise<EvalRunSummary> {
       }
     : undefined;
 
-  const baseInvoker =
+  const specInvoker =
     opts.regrade?.invoker ??
     opts.invoker ??
     (await defaultInvoker(
@@ -1167,6 +1172,7 @@ export async function runEval(args: RunEvalArgs): Promise<EvalRunSummary> {
         : undefined,
       periodMeter,
     ));
+  const baseInvoker = withSpecScopes(specInvoker, opts);
   const invoker =
     sampleTimeoutMs !== undefined ? withSampleTimeout(baseInvoker, sampleTimeoutMs) : baseInvoker;
 
@@ -1968,6 +1974,22 @@ function calibrationForPair(
 }
 
 /**
+ * `invoker` with each sample inside the scopes that name the eval's spec to the
+ * runtime-state floor: `specDir` for the spec's own record, `specFile` for the
+ * trees its harness starts from. Around whichever invoker the eval uses, so every
+ * agent a sample starts is on the same floor. An option that is absent leaves the
+ * scope the eval itself runs in.
+ */
+function withSpecScopes(
+  invoker: AgentInvoker,
+  { specDir, specFile }: Pick<RunEvalOptions, "specDir" | "specFile">,
+): AgentInvoker {
+  const inFile: AgentInvoker =
+    specFile === undefined ? invoker : (req) => runSpecFileScope.run(specFile, () => invoker(req));
+  return specDir === undefined ? inFile : (req) => runSpecDirScope.run(specDir, () => inFile(req));
+}
+
+/**
  * NEW-HUNT-3 — per-sample wall-clock watchdog around the agent invocation.
  * Invoker-agnostic (default runChatLoop wrapper, target-eval bundles, test
  * stubs alike): when the invocation outlives `timeoutMs` the wrapped call
@@ -2278,8 +2300,6 @@ export async function defaultInvoker(
         sessionTarget: wired.sessionTarget,
         runContext: req.runContext,
         sessionRootDir: req.sessionRootDir,
-        // The spec's own record is on the floor of every agent a sample starts.
-        ...(opts.specDir !== undefined ? { specDir: opts.specDir } : {}),
         singleTurn: true,
         // B14 — a multi-turn sample's `history` seeds the conversation
         // VERBATIM: the chat loop logs each seeded message straight into the

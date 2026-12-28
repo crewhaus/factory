@@ -17,6 +17,7 @@ import { HARNESS_ID_RE, mintId, parseRef } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
   casAppend,
+  casAppendForLine,
   deploymentsLedger,
   ensureDigestKey,
   keyedDigest,
@@ -24,6 +25,7 @@ import {
   readDigestKey,
   readHarnessIdentity,
   writeHarnessIdentity,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
 import type { Acknowledgement } from "@crewhaus/creation-engine/gates";
 import { evaluateProtectedEnvGate } from "@crewhaus/deployment-controller/approval-gate";
@@ -59,6 +61,7 @@ import { bundleDigest, sameRevision, specRevision } from "@crewhaus/ir/policy";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { ActivationGate, GateLine, Reconciliation } from "./executor";
 import type { OutcomeCode } from "./refusal";
+import { isSpent } from "./unwritten";
 
 /**
  * Whether a stored actor is a service principal in this Home's access records. A record
@@ -527,6 +530,7 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       message: "only the harness's owner may accept an activation without its evidence",
     };
   }
+  await writeOwedMoves(deploymentsLedger(request.harnessDir));
   const read = readDeployments(request.harnessDir);
   if (read.state === "unreadable") {
     return {
@@ -543,6 +547,12 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       code: "not_found",
       message: `no deployment ${request.dep} in this harness`,
     };
+  }
+  // Active, and an earlier one is too: its activation stopped between its two moves. Asked for
+  // again, it is finished.
+  const active = read.state === "present" ? read : undefined;
+  if (active?.active?.["id"] === request.dep && active.activeGens.length > 1) {
+    return finishActivation(request.harnessDir, prepared, now());
   }
   if (prepared["state"] !== "prepared") {
     return {
@@ -672,15 +682,18 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
   Reflect.deleteProperty(next, "gen");
   Reflect.deleteProperty(next, "claim");
   const ledger = deploymentsLedger(request.harnessDir);
-  const moved = await casAppend(ledger, request.dep, "prepared", next, {
+  const moved = await casAppendForLine(ledger, request.dep, "prepared", next, {
     inState: "active",
     exactly: read.state === "present" ? read.activeGens : [],
   });
-  if (request.gates !== GATES_NOT_RUN && (!moved.ok || !moved.applied)) {
+  if (request.gates !== GATES_NOT_RUN && !isSpent(moved)) {
     await putActiveInPlace(request.harnessDir).catch(() => undefined);
   }
-  if (!moved.ok) return { ok: false, code: "unavailable", message: moved.reason };
-  if (!moved.applied && moved.precondition === "changed") {
+  if (!moved.ok && moved.claimed !== true) {
+    const why = `nothing was activated, since it can't be written down now: ${moved.reason}`;
+    return { ok: false, code: "unavailable", message: why };
+  }
+  if (moved.ok && !moved.applied && moved.precondition === "changed") {
     return {
       ok: false,
       code: "conflict",
@@ -688,7 +701,7 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       ...(moved.current !== null ? { current: moved.current } : {}),
     };
   }
-  if (!moved.applied) {
+  if (moved.ok && !moved.applied) {
     return {
       ok: false,
       code: "conflict",
@@ -696,26 +709,29 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       ...(moved.current !== null ? { current: moved.current } : {}),
     };
   }
-  const superseded = await supersedeEarlier(
-    request.harnessDir,
-    request.dep,
-    String(next["activatedAt"]),
-  );
-  const activatedHash = (prepared["artifact"] as { specHash?: unknown } | undefined)?.specHash;
+  // One that is claimed is active: every reader sees it, and the next writer adds its line.
+  return finishActivation(request.harnessDir, moved.ok ? moved.record : next, now());
+}
+
+/** What follows from an activation that is made: the earlier one ends, and its quorum's question. */
+async function finishActivation(
+  harnessDir: string,
+  record: LedgerRecord,
+  now: number,
+): Promise<ActivationAnswer> {
+  const dep = String(record["id"]);
+  const superseded = await supersedeEarlier(harnessDir, dep, String(record["activatedAt"]));
+  const environment = environmentOf(record);
+  const activatedHash = (record["artifact"] as { specHash?: unknown } | undefined)?.specHash;
   if (environment !== undefined && typeof activatedHash === "string") {
     // The quorum's question is answered: it stops waiting. The activation stands either way.
     await settleQuorumDecision(
-      request.harnessDir,
-      {
-        spec: specNameOf(request.harnessDir) ?? "",
-        environment,
-        version: request.dep,
-        specHash: activatedHash,
-      },
-      { now: now() },
+      harnessDir,
+      { spec: specNameOf(harnessDir) ?? "", environment, version: dep, specHash: activatedHash },
+      { now },
     ).catch(() => false);
   }
-  return { ok: true, record: moved.record, superseded };
+  return { ok: true, record, superseded };
 }
 
 /** A record's `environment`, when it names one. */
@@ -756,7 +772,7 @@ export async function supersedeEarlier(
     if (!activatedBefore({ at, id }, mine)) continue;
     const rest: LedgerRecord = { ...record, state: "superseded" };
     const answer = await casAppend(ledger, id, "active", rest);
-    if (answer.ok && answer.applied) superseded.push(id);
+    if (isSpent(answer)) superseded.push(id);
   }
   return superseded;
 }

@@ -23,12 +23,12 @@
   },
   "managed-catchup-lanes": {
     "agent.ts": "1385df3f2d18c5b902d3ba57f8079fbe317facd1b3a73a3bef2324425f0452c6",
-    "daemon.ts": "76e884a07c29bc1453110ed1e3e644936894362c7e36d6b22f87849b900ca190",
+    "daemon.ts": "96c73ce873344bada563824fd60213cb994572016dd29d68e9ecf12a3417e422",
     "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
   },
   "managed-catchup-object": {
     "agent.ts": "1385df3f2d18c5b902d3ba57f8079fbe317facd1b3a73a3bef2324425f0452c6",
-    "daemon.ts": "3fdefc57be33ecc3454cc692444fba4e199fea869935084ee1d549df5d7e458d",
+    "daemon.ts": "c797243dff794babe368ff23485bc2d11445effa51848fd4ac4506b500bfe953",
     "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
   }
 }

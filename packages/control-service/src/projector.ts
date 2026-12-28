@@ -22,6 +22,7 @@ import { join } from "node:path";
 import {
   APPROVAL_ID_RE,
   CANONICAL_RUN_ID_RE,
+  type CursorSource,
   type CursorSources,
   DEPLOYMENT_ID_RE,
   EVENT_TAXONOMY,
@@ -57,6 +58,7 @@ import {
   homeProjectionRel,
   keepFleetSegments,
   keepNewest,
+  movedSince,
   positionsAtEnd,
   positionsAtEndChecked,
   projectionRel,
@@ -65,6 +67,7 @@ import {
   resume,
   runsLedger,
   sourcePathOf,
+  sourcesBehind,
   takeNudgeMarkers,
   takeOut,
   writeIndexRecord,
@@ -1496,14 +1499,22 @@ export function runNamesExecutionOf(
 /** One run as the overview keeps it: its state, the line that set it, and its people mark. */
 export type OverviewRun = { state: string; eid?: string; people?: true };
 
+/** One build as the overview keeps it; `gen` says which of its moves was folded last. */
+export type OverviewDeployment = {
+  state: string;
+  specHash?: string;
+  activatedAt?: string;
+  gen?: number;
+};
+
 export type OverviewState = {
   /** Each run's newest state, by id, oldest-seen first. */
   runStates: Record<string, OverviewRun>;
   lastRun?: { id: string; state: string; at?: string };
   /** Each deployment's state and spec hash, by id. */
-  deployments: Record<string, { state: string; specHash?: string; activatedAt?: string }>;
+  deployments: Record<string, OverviewDeployment>;
   /** Open decisions, tool approvals and `dec_` ones, by id, with the line that opened each. */
-  open: Record<string, { eid?: string }>;
+  open: Record<string, { eid?: string; gen?: number }>;
   operatorState: OperatorState;
   heartbeatAt?: string;
   contact: "fresh" | "stale" | "none";
@@ -1589,16 +1600,7 @@ export const OVERVIEW_PROJECTION: Projection<OverviewState> = {
         }
         const prior = ownOf(state.deployments, id);
         if (!legalMove("deployment", prior?.state, to)) return state;
-        const artifact = record["artifact"] as { specHash?: unknown } | undefined;
-        const specHash =
-          typeof artifact?.specHash === "string" ? artifact.specHash : prior?.specHash;
-        const activatedAt =
-          typeof record["activatedAt"] === "string" ? record["activatedAt"] : prior?.activatedAt;
-        state.deployments[id] = {
-          state: to,
-          ...(specHash !== undefined ? { specHash } : {}),
-          ...(activatedAt !== undefined ? { activatedAt } : {}),
-        };
+        state.deployments[id] = overviewDeploymentOf(record, to, prior);
         return state;
       }
       case "decisions": {
@@ -1607,7 +1609,7 @@ export const OVERVIEW_PROJECTION: Projection<OverviewState> = {
         if (!isId("dec", id) || typeof to !== "string") return state;
         if (to === "pending") {
           if (!Object.hasOwn(state.open, id as string)) {
-            state.open[id as string] = eid !== undefined ? { eid } : {};
+            state.open[id as string] = { ...(eid !== undefined ? { eid } : {}), ...genOf(record) };
           }
         } else delete state.open[id as string];
         return state;
@@ -1662,6 +1664,62 @@ export const CORE_PROJECTIONS: readonly Projection<unknown>[] = [
   OVERVIEW_PROJECTION as Projection<unknown>,
   RUNS_PROJECTION as Projection<unknown>,
 ];
+
+const genOf = (record: LedgerRecord): { gen?: number } => {
+  const gen = record["gen"];
+  return Number.isSafeInteger(gen) ? { gen: gen as number } : {};
+};
+
+function overviewDeploymentOf(
+  record: LedgerRecord,
+  state: string,
+  prior: OverviewDeployment | undefined,
+): OverviewDeployment {
+  const artifact = record["artifact"] as { specHash?: unknown } | undefined;
+  const specHash = typeof artifact?.specHash === "string" ? artifact.specHash : prior?.specHash;
+  const activatedAt =
+    typeof record["activatedAt"] === "string" ? record["activatedAt"] : prior?.activatedAt;
+  return {
+    state,
+    ...(specHash !== undefined ? { specHash } : {}),
+    ...(activatedAt !== undefined ? { activatedAt } : {}),
+    ...genOf(record),
+  };
+}
+
+/**
+ * An overview with its builds and open decisions as their newest moves leave them, also while a
+ * move has no line yet: the lines are all a projection is folded from. Answers `state` itself when
+ * none has moved since.
+ *
+ * First consumer: Home's overview row of a harness.
+ */
+export function standingOverview(state: OverviewState, harnessDir: string): OverviewState {
+  const builds = movedSince(
+    deploymentsLedger(harnessDir),
+    Object.entries(state.deployments)
+      .filter(
+        ([, build]) => !(MACHINES.deployment.terminal as readonly string[]).includes(build.state),
+      )
+      .map(([id, build]) => [id, build.gen ?? 0]),
+  );
+  const decided = movedSince(
+    decisionsLedger(harnessDir),
+    Object.entries(state.open)
+      .filter(([id]) => isId("dec", id))
+      .map(([id, open]) => [id, open.gen ?? 0]),
+  );
+  if (builds.size + decided.size === 0) return state;
+  const deployments: OverviewState["deployments"] = idMap(state.deployments);
+  for (const [id, record] of builds) {
+    const to = record["state"];
+    if (typeof to !== "string") continue;
+    deployments[id] = overviewDeploymentOf(record, to, ownOf(state.deployments, id));
+  }
+  const open: OverviewState["open"] = idMap(state.open);
+  for (const [id, record] of decided) if (record["state"] !== "pending") delete open[id];
+  return { ...state, deployments, open };
+}
 
 /** What an overview projection serves on a harness's row. */
 export function servedOverview(state: OverviewState): Record<string, unknown> {
@@ -1775,6 +1833,8 @@ export type ModelRead<S> = {
   readonly freshness: "projection" | "direct-fold";
   /** The fold stopped at its caps: the answer is behind the records. */
   readonly stale: boolean;
+  /** Which sources it is behind: those whose read stopped before their end. */
+  readonly behind?: readonly CursorSource[];
   /**
    * A source ends in a line with no newline. It is part of no state: the next read finds it
    * whole, or, once a later append has closed it, a line that cannot be read.
@@ -1792,15 +1852,20 @@ function needsRebuild(answer: ResumeAnswer): boolean {
 }
 
 /**
- * Whether a resume stopped at its caps: some source read as many lines as it may, or its
- * read ended before its source did (a byte cap, or a file that could not be opened). A row
- * that lands while the others are read is a later one: the answer has every row there was.
+ * The sources a resume stopped short in: one that read as many lines as it may, or whose read
+ * ended before the source did (a byte cap, or a file that could not be opened). A row that
+ * lands while the others are read is a later one: the answer has every row there was.
  */
-function hitCaps(answer: ResumeAnswer, caps: ResumeCaps, sources: ResumeSources): boolean {
-  const per = new Map<string, number>();
+function hitCaps(
+  answer: ResumeAnswer,
+  caps: ResumeCaps,
+  sources: ResumeSources,
+): Pick<ModelRead<unknown>, "stale" | "behind"> {
+  const per = new Map<CursorSource, number>();
   for (const item of answer.items) per.set(item.source, (per.get(item.source) ?? 0) + 1);
-  if ([...per.values()].some((count) => count >= caps.maxLines)) return true;
-  return answer.stopped && !positionsAtEnd(sources, answer.next);
+  const full = [...per].filter(([, count]) => count >= caps.maxLines).map(([source]) => source);
+  const behind = [...new Set([...full, ...sourcesBehind(sources, answer)])];
+  return behind.length > 0 ? { stale: true, behind } : { stale: false };
 }
 
 /** Whether a vector has read into a segment past `end`'s. */
@@ -1869,7 +1934,7 @@ export function directFold<S>(
   return {
     state,
     freshness: "direct-fold",
-    stale: hitCaps(answer, caps, sources),
+    ...hitCaps(answer, caps, sources),
     ...(endsTorn(answer) ? { torn: true as const } : {}),
   };
 }
@@ -1945,17 +2010,17 @@ export function caughtUpModel<S>(
   if (saved.state !== "present") return undefined;
   const sources = projection.sources(harnessDir);
   let state = structuredClone(saved.file.state);
-  let stale = false;
+  let short: ReturnType<typeof hitCaps> = { stale: false };
   let torn = false;
   if (!positionsAtEnd(sources, saved.file.cursor)) {
     const answer = resume(sources, saved.file.cursor, caps);
     if (needsRebuild(answer)) return undefined;
     state = foldAll(projection, state, itemsOf(answer, saved.file.cursor), now);
-    stale = hitCaps(answer, caps, sources);
+    short = hitCaps(answer, caps, sources);
     torn = endsTorn(answer);
   }
   if (projection.refresh !== undefined) state = projection.refresh(state, harnessDir, now);
-  return { state, freshness: "projection", stale, ...(torn ? { torn: true as const } : {}) };
+  return { state, freshness: "projection", ...short, ...(torn ? { torn: true as const } : {}) };
 }
 
 // ---------------------------------------------------------------------------

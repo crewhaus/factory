@@ -1,5 +1,5 @@
 /**
- * The two pieces the gateway and `./managed-runs` share, in a module of their
+ * What the gateway and `./managed-runs` share, in a module of their
  * own so `./managed-runs` never loads the server to use them.
  */
 import { CrewhausError } from "@crewhaus/errors";
@@ -49,6 +49,11 @@ export const HOME_RUN_TENANT = "home";
 /** Tenant ids no client token may carry, in any letter case: they belong to Home's own runs. */
 export const RESERVED_TENANT_IDS: ReadonlySet<string> = new Set([HOME_RUN_TENANT]);
 
+/** Whether `id` is one of {@link RESERVED_TENANT_IDS}, in any letter case. */
+export function isReservedTenantName(id: string): boolean {
+  return RESERVED_TENANT_IDS.has(id.toLowerCase());
+}
+
 /** Whether `handler` carries {@link MANAGED_RUN_HANDLER}. */
 export function isManagedRunHandler(handler: unknown): boolean {
   return (
@@ -71,5 +76,13 @@ export class GatewayCodedError extends CrewhausError {
     super("config", message);
     this.wireCode = wireCode;
     this.data = data;
+  }
+}
+
+/** A run its tenant cancelled, which therefore has no reply. Told by its `name`. */
+export class RunCancelledError extends CrewhausError {
+  override readonly name = "RunCancelledError";
+  constructor(runId: string) {
+    super("config", `run ${runId} was cancelled`);
   }
 }

@@ -14,7 +14,7 @@ import type {
   DismissReason,
   ReceiptVia,
 } from "@crewhaus/control-contract";
-import { attentionActionsLedger, casAppend, foldStates } from "@crewhaus/control-records";
+import { attentionActionsLedger, casAppendForLine, foldStates } from "@crewhaus/control-records";
 import { appendContained, ensureDirContained } from "@crewhaus/tool-safety/fs";
 import { decidesItself, idOfItem } from "../overlays";
 import type { ActRefusal } from "./types";
@@ -67,13 +67,13 @@ export async function appendAction(
   const ledger = attentionActionsLedger(dir);
   const id = idOfItem(item);
   const round = roundOf(item);
+  const fold = foldStates(ledger);
+  if (!fold.ok && fold.code !== "not-found") return unavailable(fold.reason);
+  let from = fold.ok ? (fold.objects.get(id)?.state ?? null) : null;
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-    const fold = foldStates(ledger);
-    if (!fold.ok && fold.code !== "not-found") return unavailable(fold.reason);
-    const current = fold.ok ? fold.objects.get(id) : undefined;
-    let cas: Awaited<ReturnType<typeof casAppend>>;
+    let cas: Awaited<ReturnType<typeof casAppendForLine>>;
     try {
-      cas = await casAppend(ledger, id, current?.state ?? null, {
+      cas = await casAppendForLine(ledger, id, from, {
         v: 1,
         id,
         ...line,
@@ -82,8 +82,14 @@ export async function appendAction(
     } catch (err) {
       return unavailable(err instanceof Error ? err.message : String(err));
     }
-    if (!cas.ok) return unavailable(cas.reason);
+    // One that is claimed is recorded, and its line follows. A first action no line names is not read.
+    if (!cas.ok) {
+      return cas.claimed === true && from !== null ? undefined : unavailable(cas.reason);
+    }
     if (cas.applied) return undefined;
+    // Another act was first, or one whose line is still missing: this one follows it.
+    const now = cas.current?.["state"];
+    from = typeof now === "string" ? now : null;
   }
   return unavailable("other acts on it kept landing first");
 }

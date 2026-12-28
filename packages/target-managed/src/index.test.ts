@@ -444,7 +444,7 @@ describe("emitManaged — named schedule lanes (#514)", () => {
     }
     expect(daemon).toContain('const __laneId = "schedule:discovery";');
     expect(daemon).toContain('const __laneId = "schedule:weekly-report";');
-    expect(count("formatRunFailure(__err.report, { prefix: `[${__laneId}]` })")).toBe(2);
+    expect(count("formatRunFailure(__report, { prefix: `[${__laneId}]` })")).toBe(2);
   });
 
   test("arming stays behind CREWHAUS_SCHEDULE, and each lane fans out per tenant", () => {
@@ -471,6 +471,84 @@ describe("emitManaged — named schedule lanes (#514)", () => {
     const plain = emitManaged(ir).files.find((f) => f.path === "daemon.ts")?.content ?? "";
     expect(plain).not.toContain("__scheduleLanes");
     expect(plain).not.toContain("armScheduleLanes");
+  });
+});
+
+describe("emitManaged — a scheduled turn runs in its tenant's scope", () => {
+  const daemonOf = (over: Partial<IrManagedV0>): string =>
+    emitManaged({ ...ir, ...over }).files.find((f) => f.path === "daemon.ts")?.content ?? "";
+  /** The wrap, up to the turn it holds. */
+  const WRAPPED =
+    /await withTenant\(__tenant, \(\) =>\s+managedRuns\.runScheduled\(\{\s+tenant: __tenant,\s+sessionId: __sessionId,\s+turn: \(runContext, log\) =>\s+runOneTurn\(\{/g;
+  const countOf = (text: string, needle: RegExp | string): number => text.split(needle).length - 1;
+
+  test("the single lane and every named lane hold their turn inside withTenant, through managed-runs", () => {
+    const lanes: Array<[Partial<IrManagedV0>, number]> = [
+      [{ schedule: { kind: "interval", everyMs: 60_000 } }, 1],
+      [
+        {
+          scheduleLanes: [
+            { name: "discovery", kind: "interval", everyMs: 60_000 },
+            { name: "weekly", kind: "interval", everyMs: 120_000 },
+          ],
+        },
+        2,
+      ],
+    ];
+    const plain = countOf(daemonOf({}), "runOneTurn(");
+    expect(plain).toBeGreaterThan(0);
+    for (const [over, turns] of lanes) {
+      for (const memory of [{}, { continuity: { plan: true } } as Partial<IrManagedV0>]) {
+        const daemon = daemonOf({ ...over, ...memory });
+        expect(countOf(daemon, WRAPPED)).toBe(turns);
+        // No other turn is emitted for a lane.
+        expect(countOf(daemon, "runOneTurn(") - plain).toBe(turns);
+        expect(
+          countOf(
+            daemon,
+            "extraOptions: { runContext, justificationAuditSink: log, egressAuditSink: log },",
+          ),
+        ).toBe(turns);
+        // A failed turn's report is written as the daemon's log shows it, and no other way.
+        expect(countOf(daemon, "const __report = reportForLog(__err.report, __tenant);")).toBe(
+          turns,
+        );
+        expect(countOf(daemon, "formatRunFailure(__report, { prefix: ")).toBe(turns);
+        expect(daemon).not.toContain("formatRunFailure(__err.report");
+        expect(daemon).toContain("createManagedRuns, reportForLog, resolveGatewaySecret }");
+        expect(() => new Bun.Transpiler({ loader: "ts" }).transformSync(daemon)).not.toThrow();
+      }
+    }
+  });
+
+  test("a spec with no schedule emits no scheduled run", () => {
+    expect(daemonOf({})).not.toContain("runScheduled");
+    expect(daemonOf({})).not.toContain("reportForLog");
+  });
+
+  test("a federated call is run by managed-runs, for the tenant it is dispatched to", () => {
+    const daemon = daemonOf({});
+    expect(
+      countOf(
+        daemon,
+        `const reply = await managedRuns.runFederated({
+            tenant: fedTenant,
+            input: ctx.envelope.payload,
+          });
+          return { reply };`,
+      ),
+    ).toBe(1);
+    expect(countOf(daemon, "runFederated(")).toBe(1);
+    // Who may call is the library's gate, with and without `feedback:`.
+    for (const over of [{}, { feedback: {} } as Partial<IrManagedV0>]) {
+      expect(daemonOf(over)).toMatch(
+        /import \{ createGatewayServer,.* federationPeerGate,.* \} from "@crewhaus\/gateway-server";/,
+      );
+    }
+    expect(countOf(daemon, "authorize: federationPeerGate({")).toBe(1);
+    expect(countOf(daemon, "        proxySecret: FED_PROXY_SECRET,")).toBe(1);
+    // The one turn a daemon with no schedule holds is managed-runs' `executeTurn`.
+    expect(countOf(daemon, "runOneTurn(")).toBe(1);
   });
 });
 
@@ -692,7 +770,7 @@ describe("emitManaged — a generated signing secret", () => {
     expect(daemon.indexOf("resolveGatewaySecret(", resolved + 1)).toBe(-1);
     expect(resolved).toBeLessThan(daemon.indexOf("await gateway.listen(PORT, HOST);"));
     expect(daemon).toContain(
-      'import { createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";',
+      'import { checkFederationDeploymentId, createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";',
     );
     // The bootstrap itself is the library's: no file is written from here.
     expect(daemon).not.toContain("writeFileSync");
@@ -716,6 +794,23 @@ describe("emitManaged — a generated signing secret", () => {
   });
 });
 
+describe("emitManaged — the deployment's own id", () => {
+  test("every bundle asks whether it is reserved before the secret is resolved, and ends the boot with exit 21", () => {
+    const over: Array<Partial<IrManagedV0>> = [{}, { tools: ["read"] }];
+    for (const each of over) {
+      const daemon =
+        emitManaged({ ...ir, ...each }).files.find((f) => f.path === "daemon.ts")?.content ?? "";
+      const check = daemon.indexOf(
+        "const __federationRefusal = checkFederationDeploymentId(process.env);\nif (__federationRefusal !== undefined) {\n  console.error(__federationRefusal);\n  process.exit(21);\n}",
+      );
+      const secret = daemon.indexOf("const JWT_SECRET =");
+      expect(check).toBeGreaterThan(-1);
+      expect(secret).toBeGreaterThan(-1);
+      expect(check).toBeLessThan(secret);
+    }
+  });
+});
+
 describe("emitManaged — where the tenants root belongs", () => {
   const CHECK =
     "const __rootRefusal = checkTenantsRoot({ cwd: process.cwd(), tenantsRoot: TENANTS_ROOT });";
@@ -736,7 +831,7 @@ describe("emitManaged — where the tenants root belongs", () => {
       "if (__rootRefusal !== undefined) {\n  console.error(__rootRefusal);\n  process.exit(21);\n}",
     );
     expect(daemon).toContain(
-      'import { checkTenantsRoot, createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";',
+      'import { checkFederationDeploymentId, checkTenantsRoot, createManagedRuns, resolveGatewaySecret } from "@crewhaus/gateway-server/managed-runs";',
     );
     // Before the secret is resolved, and before anything listens.
     expect(daemon.indexOf(CHECK)).toBeLessThan(daemon.indexOf("const JWT_SECRET ="));
@@ -1308,7 +1403,8 @@ describe("emitManaged — runs.subscribe per-run bus registry (contract item 3)"
 
   test("the per-run bus registry and the run handler are managed-runs', handed to the gateway", () => {
     const daemon = daemonOf();
-    expect(daemon).toContain('import { createRunContext } from "@crewhaus/run-context";');
+    // Each run's context is managed-runs' too.
+    expect(daemon).not.toContain("createRunContext");
     expect(daemon).not.toContain("RUN_BUSES");
     expect(daemon).not.toContain("registerRunBus");
     expect(daemon).toContain("  resolveRunEvents: managedRuns.resolveRunEvents,");
@@ -1320,8 +1416,9 @@ describe("emitManaged — runs.subscribe per-run bus registry (contract item 3)"
     const daemon = daemonOf();
     expect(daemon).not.toContain("Math.random().toString(36)");
     expect(daemon).not.toContain("const runId =");
-    // The federated dispatch keeps its own child family.
-    expect(daemon).toContain('runId: `fedrun_${randomBytes(4).toString("hex")}`,');
+    // A federated call's run and session are ids of this deployment too.
+    expect(daemon).not.toContain("fedrun_");
+    expect(daemon).not.toContain("fedsess_");
   });
 
   test("the daemon serves no method of its own beyond the turn", () => {

@@ -90,6 +90,22 @@ describe("the JSON-RPC plane checks the bearer before it reads the body", () => 
     });
   });
 
+  test("a tenant named in another letter case: 401 the same way", async () => {
+    await withServer({}, async (base, handled) => {
+      const token = signJwt({ tenant_id: "Tenant-A" }, SECRET);
+      const res = await fetch(base, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: "{not json",
+      });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({
+        error: { code: "unauthorized", message: expect.stringMatching(/letter case/) },
+      });
+      expect(handled.count).toBe(0);
+    });
+  });
+
   test("a valid bearer still gets its body read and parsed (the control)", async () => {
     await withServer({}, async (base) => {
       const token = signJwt({ tenant_id: "tenant-a" }, SECRET);
@@ -230,7 +246,7 @@ describe("federation.maxBodyBytes sets how much of a POST /federation body is re
     await withServer({ federation: federationWith(counts, 2 * 1024 * 1024) }, async (base) => {
       const res = await fetch(`${base}/federation`, { method: "POST", body: large });
       expect(res.status).toBe(403);
-      expect(await res.json()).toEqual({ error: "federation denied: not allowlisted" });
+      expect(await res.json()).toEqual({ error: "federation denied" });
       expect(counts).toEqual({ authorized: 1, dispatched: 0 });
     });
   }, 20_000); // sends 1.5 MiB through a real socket; slow on a loaded CI runner

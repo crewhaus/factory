@@ -1,0 +1,144 @@
+/**
+ * What Home's notifications ask of a harness: each kind by itself, so records that are there
+ * and cannot be read make their own kind unknown and no other, of this harness or of another;
+ * a harness whose folder is away or shut is unknown as a whole; and what cannot be read is
+ * said once for as long as it lasts.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type HarnessSignal, STATE_KEYED_KINDS } from "@crewhaus/attention/notifications";
+import { controlPaths } from "@crewhaus/control-records";
+import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { makeFixtureHarness } from "./fixture";
+import { createHarnessSignals } from "./harness-signals";
+
+const made: string[] = [];
+afterEach(() => {
+  while (made.length > 0) rmSync(made.pop() as string, { recursive: true, force: true });
+});
+/** Modes hold neither on Windows nor for root. */
+const modesHold = process.platform !== "win32" && process.getuid?.() !== 0;
+const NOW = Date.parse("2026-11-10T12:00:00.000Z");
+const ALL = [...STATE_KEYED_KINDS].sort();
+
+function fixture(states: Readonly<Record<string, string>> = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "harness-signals-")));
+  made.push(root);
+  const entries = ["one", "two"].map((name, i) => {
+    const dir = makeFixtureHarness(join(root, name), { specName: name });
+    const incidents = join(dir, ".crewhaus", "incidents");
+    mkdirSync(incidents, { recursive: true });
+    writeFileSync(join(incidents, "inc_1.json"), "{}\n");
+    const id = `hrn_00000000000000a${i + 1}`;
+    return { id, dir, specName: name, groups: [], missingSince: null } as unknown;
+  }) as readonly HangarHarnessEntry[];
+  const warnings: string[] = [];
+  const signals = createHarnessSignals({
+    env: {},
+    now: () => NOW,
+    procStateOf: (dir) => states[dir.slice(root.length + 1)] ?? null,
+    onWarn: (message) => warnings.push(message),
+  });
+  const [one] = entries as [HangarHarnessEntry];
+  const read = () => signals(entries) as readonly [HarnessSignal, HarnessSignal];
+  return { entries, one, warnings, signals, read };
+}
+
+describe("the signals of a harness", () => {
+  test("say nothing is unknown while everything can be read, also where there are no records", () => {
+    const { read, warnings } = fixture({ one: "crash-looping" });
+    expect(read().map((s) => [s.openIncidents, s.procState, s.unread])).toEqual([
+      [1, "crash-looping", undefined],
+      [1, null, undefined],
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  test("name the one kind whose records cannot be read, and warn once while that lasts", () => {
+    const { one, read, warnings } = fixture({ one: "crash-looping" });
+    const records = join(one.dir, ".crewhaus");
+    const places: ReadonlyArray<readonly [string, string]> = [
+      ["incident-opened", join(records, "incidents")],
+      ["dream-overdue", join(records, "dream")],
+      ["eval-gate-failed", join(records, "evals")],
+      ["budget-80", join(one.dir, controlPaths(one.dir).budgetDir)],
+    ];
+    for (const [i, [kind, at]] of places.entries()) {
+      mkdirSync(at, { recursive: true });
+      renameSync(at, `${at}.kept`);
+      // A link to itself: it is there, and nobody can open it.
+      symlinkSync(at, at);
+      for (const _tick of [1, 2]) {
+        const [first, second] = read();
+        expect([kind, first.unread]).toEqual([kind, [kind as never]]);
+        expect(first.procState).toBe("crash-looping");
+        expect([second.unread, second.openIncidents]).toEqual([undefined, 1]);
+      }
+      expect(warnings.filter((w) => w.includes(kind))).toHaveLength(1);
+      expect(warnings).toHaveLength(i + 1);
+      rmSync(at);
+      renameSync(`${at}.kept`, at);
+      expect(read()[0].unread).toBeUndefined();
+    }
+  });
+
+  test("one read that breaks off is that kind's alone", () => {
+    const { one, read, warnings } = fixture();
+    const at = join(one.dir, ".crewhaus", "incidents");
+    renameSync(at, `${at}.kept`);
+    writeFileSync(at, "");
+    const [first, second] = read();
+    expect([first.unread, first.openIncidents]).toEqual([["incident-opened"], 0]);
+    expect([second.unread, second.openIncidents]).toEqual([undefined, 1]);
+    expect(warnings).toEqual([expect.stringContaining(one.id)]);
+  });
+
+  test("without its spec, only what the spec says is unknown", () => {
+    const { one, read } = fixture({ one: "crash-looping" });
+    writeFileSync(join(one.dir, "crewhaus.yaml"), "");
+    const [first] = read();
+    expect([...(first.unread ?? [])].sort()).toEqual([
+      "budget-80",
+      "credential-probe-failed",
+      "dream-overdue",
+      "eval-gate-failed",
+    ]);
+    expect([first.openIncidents, first.procState]).toEqual([1, "crash-looping"]);
+  });
+
+  test("are all unknown for a harness whose folder is away, which still has its row", () => {
+    const { one, entries, signals, read } = fixture({ one: "crash-looping" });
+    renameSync(one.dir, `${one.dir}.away`);
+    const [first, second] = read();
+    expect([...(first.unread ?? [])].sort()).toEqual(ALL);
+    expect([first.harnessId, first.openIncidents, second.openIncidents]).toEqual([one.id, 0, 1]);
+    // What Home's own process says of it needs no folder.
+    expect(first.procState).toBe("crash-looping");
+    renameSync(`${one.dir}.away`, one.dir);
+    expect(read()[0].unread).toBeUndefined();
+    // Marked away in the registry, it is until the registry has seen it again.
+    const marked = entries.map((e, i) => (i === 0 ? { ...e, missingSince: "2026-11-10" } : e));
+    expect([...(signals(marked)[0]?.unread ?? [])].sort()).toEqual(ALL);
+  });
+
+  test.if(modesHold)("are all unknown for a harness whose folder cannot be opened", () => {
+    const { one, read } = fixture();
+    chmodSync(one.dir, 0o000);
+    try {
+      expect([...(read()[0].unread ?? [])].sort()).toEqual(ALL);
+    } finally {
+      chmodSync(one.dir, 0o700);
+    }
+  });
+});

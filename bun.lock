@@ -274,6 +274,7 @@
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/run-context": "workspace:*",
         "@crewhaus/token-budget": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
       },
       "devDependencies": {
         "@crewhaus/recovery-engine": "workspace:*",
@@ -1450,6 +1451,7 @@
         "@crewhaus/run-context": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/tool-project": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "@crewhaus/tool-work": "workspace:*",
         "@crewhaus/wiki-store": "workspace:*",
         "axe-core": "4.14.0",
@@ -1667,6 +1669,7 @@
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/grader-safety-classifiers": "workspace:*",
         "@crewhaus/harness-lifecycle": "workspace:*",
+        "@crewhaus/harness-supervisor": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/pii-redactor": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
@@ -2342,6 +2345,9 @@
     "packages/service-fakes": {
       "name": "service-fakes",
       "version": "0.0.0",
+      "dependencies": {
+        "@crewhaus/tool-safety": "workspace:*",
+      },
     },
     "packages/service-setup": {
       "name": "@crewhaus/service-setup",
@@ -2750,6 +2756,7 @@
       },
       "devDependencies": {
         "@crewhaus/durable-execution": "workspace:*",
+        "@crewhaus/federation-protocol": "workspace:*",
         "@crewhaus/gateway-server": "workspace:*",
       },
     },

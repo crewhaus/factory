@@ -1182,7 +1182,8 @@ describe("the owner's approval", () => {
 
   test("records ids and digests, and writes exactly what was chosen", async () => {
     const { root, ref, yaml, got } = await generated("approve");
-    expect(JSON.stringify(ref)).not.toContain("acme");
+    expect(JSON.stringify(ref)).not.toContain("acme/");
+    expect(JSON.stringify(ref)).not.toContain("widgets");
     expect(ref.rows).toEqual(["preset", "publish", "checks", "intent"]);
     const read = approvalEdits(root, ref, yaml);
     if (read.state !== "ready") throw new Error(read.state);

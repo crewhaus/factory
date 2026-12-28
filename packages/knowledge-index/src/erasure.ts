@@ -215,9 +215,10 @@ type Step = {
   readonly run: (grant: ErasureGrant) => Promise<number>;
 };
 
+/** Where `path` really is, as the disk spells it: only `native` gives that on Windows. */
 function realOr(path: string): string {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return resolve(path);
   }
@@ -1139,7 +1140,8 @@ const NOT_LOOKED_IN = "part of it could not be looked in, so a copy may still be
  * Run an erasure. It plans once more and refuses when anything moved since the dry run; then
  * each store's purge runs under the grant, and one that fails leaves the others done and says
  * so. A store that could not be looked in whole counts as failed: what may be left in it is not
- * erased. A grant runs once.
+ * erased. The facts go last, and stay when a copy made of them that was found could not be
+ * deleted: nothing else leads to it. A grant runs once.
  */
 export async function executeErasure(
   grant: ErasureGrant,
@@ -1160,7 +1162,14 @@ export async function executeErasure(
   const counts: Record<string, number> = {};
   /** Each store's outcome: what is wrong, or `undefined` when it was erased. */
   const outcome = new Map<string, string | undefined>();
-  for (const step of inv.steps) {
+  const isFacts = ({ store }: { readonly store: string }): boolean => store === "facts";
+  const copiesLeft = (): boolean =>
+    ["pulled-copies", "shared-store"].some((store) => outcome.get(store) !== undefined);
+  for (const step of [...inv.steps.filter((s) => !isFacts(s)), ...inv.steps.filter(isFacts)]) {
+    if (isFacts(step) && copiesLeft()) {
+      outcome.set(step.store, NOT_ERASED);
+      continue;
+    }
     try {
       counts[step.store] = (counts[step.store] ?? 0) + (await step.run(grant));
       if (!outcome.has(step.store)) outcome.set(step.store, undefined);

@@ -42,6 +42,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   lstatSync,
@@ -63,6 +64,7 @@ import { assertOutDirNotLinked, writeBundleFile } from "../apps/cli/src/bundle-w
 import { emitCfWorkerBundle } from "../apps/cli/src/cf-worker-emit";
 import { directControl, runDaemonCommand } from "../apps/cli/src/daemon-cmd";
 import { LEASE_BUSY_EXIT } from "../apps/cli/src/mutating-lease";
+import { prepareBridgedCandidate } from "../apps/cli/src/optimize-stages";
 import {
   SERVE_TOKEN_FILE,
   resolveServeBind,
@@ -136,10 +138,13 @@ import {
 } from "../packages/gateway-protocol/src/control";
 import {
   FEDERATION_MAX_BODY_BYTES,
+  type JwtClaims,
   createGatewayServer,
   signJwt,
+  verifyJwt,
 } from "../packages/gateway-server/src/index";
 import {
+  checkFederationDeploymentId,
   checkTenantsRoot,
   createManagedRuns,
   resolveGatewaySecret,
@@ -238,7 +243,7 @@ import {
   applySpecEdits,
   validatePatch,
 } from "../packages/spec-patch/src/index";
-import { type Spec, parseSpec } from "../packages/spec/src/index";
+import { MANAGED_RESERVED_TENANT_IDS, type Spec, parseSpec } from "../packages/spec/src/index";
 import { emitCfWorkerCli } from "../packages/target-cf-worker-cli/src/index";
 import { emitCfWorkerGraph } from "../packages/target-cf-worker-graph/src/index";
 import { emitCfWorkerWorkflow } from "../packages/target-cf-worker-workflow/src/index";
@@ -267,6 +272,7 @@ import {
   LOG_MAX_BYTES,
   RECORD_MAX_BYTES,
 } from "../packages/tool-safety/src/streams/regular-file";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -422,12 +428,17 @@ function rootsDiffer(
 
 /** Workspace source files (tracked or new, never dist or a test) that contain `needle`. */
 function sourcesContaining(needle: string): string[] {
-  const out = Bun.spawnSync(
-    ["git", "grep", "-l", "-z", "--untracked", "-F", "-e", needle, "--", "packages", "apps"],
-    { cwd: ROOT },
-  );
+  const out = runToEnd({
+    cmd: ["git", "grep", "-l", "-z", "--untracked", "-F", "-e", needle, "--", "packages", "apps"],
+    cwd: ROOT,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
+  });
+  // 1 is "found nowhere". Any other failure is no answer.
+  if ((out.exitCode !== 0 && out.exitCode !== 1) || out.truncated) {
+    throw new Error(`git grep: ${out.spawnError ?? out.stderr}`);
+  }
   return out.stdout
-    .toString()
     .split("\0")
     .filter((f) => /\/src\/.+\.ts$/.test(f) && !/\.test\.ts$/.test(f) && !f.includes("/dist/"));
 }
@@ -857,6 +868,7 @@ describe("the release notes name every change a harness without provability: see
         mkdirSync(join(base, dir));
       }
       const elsewhere = join(base, "elsewhere.ts");
+      writeFileSync(elsewhere, "run();\n");
       const noSpec = relativeRoots(join(base, "plain"), elsewhere);
       expect(noSpec.length).toBeGreaterThan(0);
 
@@ -927,6 +939,109 @@ describe("the release notes name every change a harness without provability: see
     expect(argv).toContain("--compile");
     expect(argv).toContain("--no-compile-autoload-bunfig");
   });
+
+  test("the runtime-state floor: a harness whose spec has another name than the default is protected, and named", () => {
+    const floor = (
+      bullets.find((b) =>
+        b.includes("A harness's own files are protected whatever its spec file is called."),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-named-")));
+    const relativeRoots = (cwd: string, entry: string, specFile?: string): string[] =>
+      runtimeStateRoots(undefined, undefined, cwd, {}, entry, {
+        ...(specFile !== undefined ? { specFile } : {}),
+      })
+        .filter((root) => !isAbsolute(root))
+        .map((root) => root.split(sep).join("/"));
+    try {
+      const plain = join(base, "plain");
+      const harness = join(base, "harness");
+      mkdirSync(plain);
+      mkdirSync(join(harness, "dist"), { recursive: true });
+      const elsewhere = join(base, "elsewhere.ts");
+      writeFileSync(elsewhere, "run();\n");
+      const usual = relativeRoots(plain, elsewhere);
+      expect(usual.length).toBeGreaterThan(0);
+      const added = (roots: readonly string[]): string[] =>
+        roots.filter((root) => !usual.includes(root)).sort();
+
+      // The sets are written out here, not read from the code that makes them.
+      const yaml =
+        "name: h\ntarget: channel\nagent:\n  model: m\n  instructions: Answer.\nchannels:\n  slack:\n    botToken: $SLACK_BOT_TOKEN\n    signingSecret: $SLACK_SIGNING_SECRET\nrouting:\n  sessionKey: thread\n";
+      const specFile = join(harness, "agent.yaml");
+      writeFileSync(specFile, yaml);
+      for (const file of compile(yaml, { specFile }).files) {
+        writeFileSync(join(harness, "dist", file.path), file.content);
+      }
+      writeFileSync(join(harness, "dist", "package.json"), '{"name":"mine"}');
+      const compiled = added(relativeRoots(harness, join(harness, "dist", "daemon.ts")));
+      expect(compiled).toEqual([
+        "agent.yaml",
+        "build",
+        "crewhaus.yaml",
+        "crewhaus.yml",
+        "dist",
+        "jsconfig.json",
+        "node_modules",
+        "package.json",
+        "tsconfig.json",
+      ]);
+      for (const name of compiled) {
+        expect({ name, named: floor.includes(`\`${name}\``) }).toEqual({ name, named: true });
+      }
+
+      // Where the bundle stands at a project's root, the code files and lockfiles beside it
+      // are the harness's own, whoever wrote the `package.json` there.
+      const project = join(base, "project");
+      mkdirSync(project);
+      for (const file of compile(yaml, { specFile }).files) {
+        writeFileSync(join(project, file.path), file.content);
+      }
+      writeFileSync(join(project, "package.json"), '{"name":"mine"}');
+      writeFileSync(join(project, "util.ts"), "");
+      writeFileSync(join(project, "notes.md"), "");
+      const standing = added(relativeRoots(project, join(project, "daemon.ts")));
+      expect(standing).toEqual(
+        expect.arrayContaining(["agent.yaml", "bun.lock", "bun.lockb", "package.json", "util.ts"]),
+      );
+      expect(standing).not.toContain("notes.md");
+      expect(floor).toContain(
+        "the directory the bundle was written to, or, when that is the working directory, the code files and lockfiles at its top",
+      );
+      expect(floor).toContain("Compile into a directory of its own");
+
+      // An eval bridge holds what the harness it measures holds.
+      const bridged = join(base, "bridged");
+      mkdirSync(join(bridged, "dist", "eval"), { recursive: true });
+      writeFileSync(join(bridged, "crewhaus.yaml"), "name: h\ntarget: browser\n");
+      writeFileSync(
+        join(bridged, "dist", "eval", "agent.ts"),
+        '// Source spec: "h" (target: eval, ir version: 0, measures: browser)\n',
+      );
+      expect(added(relativeRoots(bridged, join(bridged, "dist", "eval", "agent.ts")))).toEqual([
+        "build",
+        "dist",
+        "node_modules",
+      ]);
+      expect(floor).toContain("holds what the harness it measures holds");
+
+      // A run started from the file, not compiled.
+      const started = added(relativeRoots(harness, elsewhere, specFile));
+      expect(started).toEqual(["build", "dist", "node_modules"]);
+      expect(floor).toContain(
+        "it is `dist`, `build` and `node_modules` in the working directory that holds the spec",
+      );
+      expect(floor).toContain("a multi-stage spec's `crewhaus optimize` included");
+      // So does a run whose own entry cannot be read, wherever that is.
+      expect(added(relativeRoots(plain, join(base, "gone.ts")))).toEqual(started);
+      expect(floor).toContain("whose own program file is gone or cannot be read");
+      expect(floor).toContain("`crewhaus run`");
+      expect(floor).toContain("`crewhaus serve --mcp`");
+      expect(floor).toContain("compiled again");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 20_000); // Compiles a channel spec.
 
   test("CompileBundle: another directory whose output directory holds a root is refused, and named", async () => {
     // The real tool, in a workspace of its own. A sibling with a `dist` of its
@@ -4253,7 +4368,7 @@ describe("the release notes name what the decision service changes for every har
     );
   });
 
-  test("in-process eval, optimize, serve and change-check runs name the spec's directory to the floor", async () => {
+  test("in-process eval, optimize, serve and change-check runs name the spec's directory and file to the floor", async () => {
     // Every eval the CLI runs in-process names the spec it loaded.
     const cli = readFileSync(join(ROOT, "apps", "cli", "src", "index.ts"), "utf8");
     const callOf = (text: string, at: number): string => {
@@ -4275,6 +4390,7 @@ describe("the release notes name what the decision service changes for every har
     }
     expect(calls).toHaveLength(9);
     expect(calls.filter((call) => !/\bspecDir: /.test(call))).toEqual([]);
+    expect(calls.filter((call) => !/\bspecFile: /.test(call))).toEqual([]);
     // `crewhaus serve --mcp` names the served spec's real directory on every turn.
     const serveAt = cli.indexOf("async function buildServeRuntime(");
     expect(serveAt).toBeGreaterThan(-1);
@@ -4297,13 +4413,13 @@ describe("the release notes name what the decision service changes for every har
     expect(serve).toContain("...commonOptions,\n    model,");
     const commonAt = serve.indexOf("const commonOptions = {");
     expect(commonAt).toBeGreaterThan(-1);
-    expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n/);
-    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec));");
+    expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n {4}specFile,\n/);
+    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);");
     // `crewhaus changes check` names the real directory of the spec the change targets.
     const quality = readFileSync(join(ROOT, "apps", "cli", "src", "quality-runners.ts"), "utf8");
     const qualityAt = quality.indexOf("runEvalCore({");
     expect(qualityAt).toBeGreaterThan(-1);
-    expect(callOf(quality, qualityAt)).toMatch(/\bspecDir,/);
+    expect(callOf(quality, qualityAt)).toMatch(/\bspecDir,\s+specFile,/);
     expect(quality).toContain(
       'const specDir = runSpecDirOf(resolve(opts.harnessDir, opts.spec ?? "crewhaus.yaml"));',
     );
@@ -4311,39 +4427,79 @@ describe("the release notes name what the decision service changes for every har
     const runnersAt = changes.indexOf("qualityRunners({");
     expect(runnersAt).toBeGreaterThan(-1);
     expect(callOf(changes, runnersAt)).toContain("spec: specRel,");
-    // The eval runner hands the directory to every sample's chat loop.
+    // The eval runner names both to every sample's agent, whichever invoker starts it: its
+    // own chat loop, and the compiled runtime `optimize` drives for a multi-stage spec.
     const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-spec-dir-")));
-    const seen: Array<Record<string, unknown>> = [];
+    const harness = join(root, "harness");
+    const other = join(root, "spec");
+    mkdirSync(harness);
+    mkdirSync(other);
+    const rootsSeen: Array<readonly string[]> = [];
+    const look = (): void => {
+      rootsSeen.push(runtimeStateRoots(undefined, undefined, harness, {}));
+    };
     try {
       const ir = lower(
         parseSpec("name: shop\ntarget: cli\nagent:\n  model: m\n  instructions: Answer.\n"),
       );
       if (ir.target !== "cli") throw new Error("expected a cli spec");
+      const workflow =
+        "name: flow\ntarget: workflow\nmodel: m\nsteps:\n  - name: draft\n    instructions: Answer.\n";
+      writeFileSync(join(harness, "agent.yaml"), workflow);
+      const bridged = await prepareBridgedCandidate({
+        patchedYaml: workflow,
+        specFile: join(harness, "agent.yaml"),
+        candidateDir: join(root, "candidate"),
+        // The compiled entry's own export, asked for its floor in place of a model.
+        importEntry: async () => ({
+          runForEval: async () => {
+            look();
+            return "an answer";
+          },
+        }),
+      });
       const { compiled } = parseGradersConfig(
         'graders:\n  - name: any\n    type: contains\n    substring: "a"\n',
       );
       async function* samples() {
         yield { id: "a", input: "q" };
       }
-      await runEval({
-        ir,
-        dataset: { name: "smoke", samples: samples() },
-        compiledGraders: compiled,
-        opts: {
-          outDir: join(root, "run"),
-          cwd: root,
-          specDir: join(root, "spec"),
-          retryErrors: false,
-          chatLoop: async (opts) => {
-            seen.push(opts as unknown as Record<string, unknown>);
-            return "an answer";
+      for (const [run, how] of [
+        [
+          "loop",
+          {
+            ir,
+            chatLoop: async () => {
+              look();
+              return "an answer";
+            },
           },
-        },
-      });
+        ],
+        ["bridge", { ir: bridged.ir as unknown as typeof ir, invoker: bridged.invoker as never }],
+      ] as const) {
+        const { ir: measured, ...seam } = how;
+        await runEval({
+          ir: measured,
+          dataset: { name: "smoke", samples: samples() },
+          compiledGraders: compiled,
+          opts: {
+            outDir: join(root, run),
+            cwd: root,
+            specDir: other,
+            specFile: join(harness, "agent.yaml"),
+            retryErrors: false,
+            ...seam,
+          },
+        });
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-    expect(seen.map((opts) => opts["specDir"])).toEqual([join(root, "spec")]);
+    const named = ["dist", "build", "node_modules", join(other, ".crewhaus", "run")];
+    expect(rootsSeen.map((roots) => named.filter((name) => roots.includes(name)))).toEqual([
+      named,
+      named,
+    ]);
     const bullet = bulletFor("keep a spec's records out of an").replace(/\s+/g, " ");
     expect(bullet).toContain("that directory's `.crewhaus/run` is on the runtime-state floor");
     expect(bullet).toContain("`crewhaus optimize`");
@@ -4779,7 +4935,8 @@ describe("the release notes name what held-out reads, canary steps, agent datase
       ) as Record<string, unknown>;
       expect(out["committed"]).toBe(true);
       const lines = readFileSync(join(evals, "baseline-moves.jsonl"), "utf8").trim().split("\n");
-      expect(lines).toHaveLength(1);
+      // The move, then how it ended.
+      expect(lines).toHaveLength(2);
       expect(JSON.parse(lines[0] as string)).toMatchObject({
         from: "run_a",
         to: null,
@@ -4801,7 +4958,7 @@ describe("the release notes name what held-out reads, canary steps, agent datase
         ),
       ) as Record<string, unknown>;
       expect(set["ok"]).toBe(false);
-      expect(String(set["error"])).toContain("cleared by this tool");
+      expect(String(set["error"])).toContain("cleared by the tool");
       expect(readFileSync(join(evals, "baselines.json"), "utf8")).toBe(before);
       // Home's Quality section lists the move.
       const { baselineMovesOf } = await import("../packages/hangar-server/src/v1/quality");
@@ -4819,6 +4976,95 @@ describe("the release notes name what held-out reads, canary steps, agent datase
     expect(bullet).toContain("measured like it");
     expect(bullet).toContain("recorded");
     expect(bullet).toContain("shown in Home's Quality section");
+  });
+
+  test("what an agent's tool cleared stays the baseline of a run that judges itself, as the bullet says", async () => {
+    const { evalBaselinePin } = await import("../packages/tool-evalops/src/index");
+    const { finishEvalRun } = await import("../packages/eval-ops/src/eval-history");
+    const cwd = process.cwd();
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-cleared-pin-")));
+    try {
+      process.chdir(ws);
+      const evals = join(ws, ".crewhaus", "evals");
+      const pins = () => readFileSync(join(evals, "baselines.json"), "utf8");
+      const lines: string[] = [];
+      const finish = (runId: string, gradersHash: string, rebaseline = false, passed = true) => {
+        const outDir = join(evals, runId);
+        const summary = {
+          runId,
+          startedAt: "2026-11-01T00:00:00.000Z",
+          endedAt: "2026-11-01T00:00:01.000Z",
+          samples: [
+            {
+              sampleId: "a",
+              grades: {
+                overall: { passed, score: passed ? 1 : 0, rationale: "" },
+                perGrader: [],
+              },
+            },
+          ],
+          aggregates: { passRate: passed ? 1 : 0, meanScore: 1, p95LatencyMs: 1, errorCount: 0 },
+          config: { specHash: "s", datasetName: "smoke", graderNames: [], gradersHash },
+          outDir,
+        } as unknown as EvalRunSummary;
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(join(outDir, "results.json"), JSON.stringify(summary));
+        return finishEvalRun({
+          summary,
+          specName: "shop",
+          datasetHash: "d",
+          outDir,
+          gateRequested: true,
+          promote: true,
+          evalsDir: evals,
+          write: (line) => lines.push(line),
+          warn: () => {},
+          ...(rebaseline
+            ? {
+                rebaseline: { reason: "instrument-changed", cmd: "crewhaus eval --rebaseline" },
+              }
+            : {}),
+        });
+      };
+      await finish("run_a", "g1");
+      expect(pins()).toContain('"runId": "run_a"');
+      const cleared = JSON.parse(
+        String(
+          await evalBaselinePin.execute(
+            { action: "clear", spec: "shop", dataset: "smoke", reason: "reset" } as never,
+            {} as never,
+          ),
+        ),
+      ) as Record<string, unknown>;
+      expect(cleared["committed"]).toBe(true);
+      const before = pins();
+      // A run that does worse fails the gate; one measured differently is not comparable.
+      expect((await finish("run_w", "g1", false, false)).gateReason).toContain("pass-rate");
+      expect(await finish("run_b", "g2")).toMatchObject({
+        gateFailed: true,
+        notComparable: "instrument",
+      });
+      expect(pins()).toBe(before);
+      expect(lines.join("\n")).toContain("the baseline run_a is not pinned (cleared by the tool)");
+      await finish("run_b", "g2", true);
+      expect(JSON.parse(pins())["shop::smoke"]).toMatchObject({
+        runId: "run_b",
+        rebaselined: { from: "run_a", reason: "instrument-changed" },
+      });
+    } finally {
+      process.chdir(cwd);
+      rmSync(ws, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("What an agent's tool cleared stays the baseline").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).toContain(
+      "until a run passes against it, the tool sets a run measured the same way, or a person sets a new one",
+    );
+    expect(bullet).toContain("a requested `--gate` fails");
+    expect(bullet).toContain("`crewhaus eval --rebaseline --reason <code>`");
+    expect(bullet).toContain("`crewhaus eval-report baseline set`");
   });
 
   test("a re-anchor writes its receipt first, and one whose receipt cannot be written keeps the baseline", async () => {
@@ -6341,6 +6587,114 @@ describe("the release notes name the tenant ids a managed daemon reserves", () =
         b.includes("refuses a client token whose `tenant_id`"),
       ) ?? "";
     expect(bullet).toContain("any letter case");
+    // The same ids are refused in a spec's tenants and as a deployment's own id.
+    expect([...MANAGED_RESERVED_TENANT_IDS].sort()).toEqual([...RESERVED_TENANT_IDS].sort());
+    for (const reserved of RESERVED_TENANT_IDS) {
+      for (const id of [reserved, reserved.toUpperCase()]) {
+        expect(() => parseSpec(managedSpec(id))).toThrow("is reserved");
+        expect(checkFederationDeploymentId({ CREWHAUS_FEDERATION_DEPLOYMENT_ID: id })).toContain(
+          "a name reserved",
+        );
+      }
+    }
+    expect(bullet).toContain("fails validation");
+    expect(bullet).toMatch(/\brenamed?\b/);
+    expect(bullet.replace(/\s+/g, " ")).toContain("not carried over");
+    expect(bullet).toContain("CREWHAUS_FEDERATION_DEPLOYMENT_ID");
+  });
+});
+
+/** A managed spec that declares these tenants. */
+function managedSpec(...ids: readonly string[]): string {
+  const tenants = ids.map(
+    (id) => `  - {id: ${id}, budget: {maxInputTokens: 1000, maxOutputTokens: 1000}}\n`,
+  );
+  return `name: tenants\ntarget: managed\nagent: {model: claude-sonnet-4-6, instructions: Answer.}\ntenants:\n${tenants.join("")}`;
+}
+
+describe("the release notes name what a managed daemon checks of a tenant and a token, and where scheduled turns run", () => {
+  const SECRET = ["default", "on", "tenants"].join("-");
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("tenant ids are told apart without letter case, in a spec and in a token", async () => {
+    expect(() => parseSpec(managedSpec("acme", "Acme"))).toThrow("letter case");
+    expect(() => parseSpec(managedSpec("acme", "acme"))).toThrow("declared twice");
+    expect(() => parseSpec(managedSpec("tenant-a", "tenant-b"))).not.toThrow();
+    const tenantsRoot = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-tenants-")));
+    try {
+      const { buildTenant } = await import("../packages/tenancy/src/index");
+      const server = createGatewayServer({
+        jwtSecret: SECRET,
+        tenantsRoot,
+        tenantOverrides: { acme: buildTenant("acme", { tenantsRoot }) },
+        handler: async () => ({ ok: true }),
+      });
+      const answerTo = (tenant_id: string): Promise<unknown> =>
+        server.handle({
+          bearer: signJwt({ tenant_id }, SECRET),
+          body: {
+            protocol: "crewhaus.v1",
+            id: "1",
+            method: "runs.create",
+            params: { spec: "s", input: "hi" },
+          },
+        });
+      expect(await answerTo("Acme")).toMatchObject({ error: { code: "unauthorized" } });
+      expect(await answerTo("acme")).toMatchObject({ result: { ok: true } });
+      // One the spec does not declare: as its folder is spelled.
+      mkdirSync(join(tenantsRoot, "Other"));
+      expect(await answerTo("other")).toMatchObject({ error: { code: "unauthorized" } });
+      expect(await answerTo("Other")).toMatchObject({ result: { ok: true } });
+    } finally {
+      rmSync(tenantsRoot, { recursive: true, force: true });
+    }
+    const bullet = bulletFor(
+      "Managed tenant ids are told apart without letter case, declared or not.",
+    );
+    expect(bullet).toContain("fails validation");
+    expect(bullet).toContain("401");
+    expect(bullet).toContain("CREWHAUS_TENANTS_ROOT");
+  });
+
+  test("a token's sub is a non-empty string or absent", () => {
+    const verify = (claims: Record<string, unknown>) =>
+      verifyJwt(signJwt(claims as unknown as JwtClaims, SECRET), SECRET);
+    expect(() => verify({ tenant_id: "acme", sub: ["alice"] })).toThrow("malformed sub");
+    expect(verify({ tenant_id: "acme", sub: "alice" }).sub).toBe("alice");
+    expect(verify({ tenant_id: "acme" }).sub).toBeUndefined();
+    expect(
+      bulletFor("A client token's `sub`, when present, must be a non-empty string."),
+    ).toContain("401");
+  });
+
+  test("a scheduled turn is emitted inside its tenant's scope, on the single lane and on named lanes", () => {
+    const schedules = [
+      "schedule: {kind: interval, every: 1h}\n",
+      "schedule:\n  - {name: nightly, kind: interval, every: 1h}\n",
+    ];
+    for (const schedule of schedules) {
+      const daemon = compile(`${managedSpec("acme")}${schedule}`, { readme: false }).files.find(
+        (file) => file.path === "daemon.ts",
+      )?.content;
+      expect(daemon ?? "").toMatch(
+        /await withTenant\(__tenant, \(\) =>\s+managedRuns\.runScheduled\(\{/,
+      );
+    }
+    const bullet = bulletFor(
+      "A managed deployment's scheduled turns run inside their tenant's scope.",
+    );
+    expect(bullet).toContain("from the harness's folder");
+    expect(bullet).toContain("CREWHAUS_SESSION_DIR=");
+    expect(bullet).toContain("crewhaus approvals grant");
+    expect(bullet).toContain("with `--always` it also makes a standing rule");
+    expect(bullet).toContain("covers every tenant of the harness");
+    expect(bullet).toContain("proof bundles");
+    expect(bullet).toContain("/tmp/crewhaus-tenants");
+    expect(bullet).toContain("carries only `.crewhaus/`, so back up a tenants root kept elsewhere");
   });
 });
 
@@ -7792,6 +8146,61 @@ describe("the permission rule checks do a bounded amount of work", () => {
   });
 });
 
+describe("the release notes name how a deny or ask reads a shell command", () => {
+  test("it fires on what any shell runs, an allow reads the line as written, and a bullet says so", async () => {
+    const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+    const { TOOL_FLAGS } = await import("../packages/tool-registry-manifest/src/flags");
+    const decide = (flag: string, tool: string, input: unknown, rules: RuleSet["yaml"]) =>
+      evaluate(
+        {
+          toolName: tool,
+          input,
+          operativeValues: operativeValuesOf(TOOL_FLAGS[flag]?.operativeArgs as never, input),
+          readOnly: false,
+          destructive: true,
+        },
+        "default",
+        { ...emptyRuleSet, yaml: rules },
+      );
+    const rulesFor = (tool: string, allow: string): RuleSet["yaml"] => [
+      { type: "alwaysDeny", pattern: `${tool}(**git push**)`, source: "yaml" },
+      { type: "alwaysDeny", pattern: `${tool}(**secret**)`, source: "yaml" },
+      { type: "alwaysAllow", pattern: `${tool}(${allow})`, source: "yaml" },
+    ];
+    const LINES = [
+      // A descriptor is closed in bash; `&` ends a command in dash.
+      ['bun test; >&- "git" push', "deny"],
+      ['bun test &>/dev/null "git" push', "deny"],
+      ['bun test > "sec"ret.txt', "deny"],
+      ["f=sec; bun test > ${f}ret.txt", "deny"],
+      // The program cannot be told from the text: no rule names one, and each fires.
+      ["source <(kubectl completion bash); bun test", "deny"],
+      ['bun test "$(a "$(b "$(c "$(d)")")")"', "deny"],
+      ["bun test > other.txt", "allow"],
+    ] as const;
+    expect(TOOL_FLAGS["bash"]?.operativeArgs).toBeDefined();
+    expect(TOOL_FLAGS["runCommand"]?.operativeArgs).toBeDefined();
+    for (const [line, decision] of LINES) {
+      const shell = decide("bash", "Bash", { command: line }, rulesFor("Bash", "bun test *"));
+      const argv = { argv: ["sh", "-c", line] };
+      const run = decide("runCommand", "RunCommand", argv, rulesFor("RunCommand", "sh **"));
+      expect({ line, shell, run }).toEqual({ line, shell: decision, run: decision });
+    }
+    // Dash runs the word after `&>` as a program, so no allow rests on the text alone.
+    const asks = decide("bash", "Bash", { command: "bun test &>log a" }, rulesFor("Bash", "bun *"));
+    expect(asks).toBe("ask");
+    const bullets = defaultOnBullets(changelog, LATER_HEADINGS).filter((b) =>
+      b.includes("A deny or ask rule on a shell command fires on what the shell runs"),
+    );
+    expect(bullets.length).toBe(1);
+    const bullet = bullets[0]?.replace(/\s+/g, " ") ?? "";
+    expect(bullet).toContain("A scoped allow rule reads the line as written");
+    expect(bullet).toContain(
+      "Where the program can't be told from the text, every deny and every ask fires;",
+    );
+  });
+});
+
 describe("the release notes name the agreement's default-on changes", () => {
   const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
   const bulletFor = (needle: string): string =>
@@ -8406,6 +8815,168 @@ describe("the release notes name where a run's people mark decides what Home ser
       "`inspect/raw`",
       "`GET /api/h/:id/runs/:runId`",
       "`people_withheld`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("a conversation that used private profile notes is withheld with its runs, and a bullet names where", async () => {
+    const { append, appendTouchedRow, runsLedger } = await import(
+      "../packages/control-records/src/index"
+    );
+    const { mintId, mintRunId } = await import("../packages/control-contract/src/index");
+    const { systemAccess } = await import("../packages/hangar-server/src/access");
+    const { peopleMarksOf, sessionWithheld } = await import(
+      "../packages/hangar-server/src/people-marks"
+    );
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-notes-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-notes-root-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const [noted, plain] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+      const runs = [noted, plain].map((session) => {
+        const id = mintRunId();
+        const trigger = { kind: "api" };
+        expect(append(runsLedger(dir), { id, state: "running", at, trigger, session }).ok).toBe(
+          true,
+        );
+        return id;
+      });
+      const written = await appendTouchedRow(dir, {
+        at,
+        session: noted,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      });
+      expect(written).toBe(true);
+      const deps = { hangarRoot: root, now: () => Date.parse(at) };
+      const access = systemAccess("default-on");
+      const hrn = "hrn_0000000000000001";
+      expect(
+        [noted, plain].map((session) => sessionWithheld(deps, access, hrn, dir, session)),
+      ).toEqual([true, false]);
+      const marks = peopleMarksOf(deps, access, hrn, dir);
+      expect(runs.map((run) => [marks.shown(run), marks.listed(run)])).toEqual([
+        [false, true],
+        [true, true],
+      ]);
+      const { HarnessRead, writtenWithProfile } = await import(
+        "../packages/knowledge-index/src/index"
+      );
+      const read = new HarnessRead({ harnessDir: dir, hrn });
+      expect(
+        [noted, plain].map((sessionId) => writtenWithProfile(read, { createdBy: { sessionId } })),
+      ).toEqual([true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("used private profile notes, as its session page does").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`people_withheld`",
+      "for every caller for now",
+      "every conversation of that harness is withheld",
+      "`runs.create` with `from`",
+      "`runs.retry`",
+      "`crewhaus wiki rollback`",
+      "rows, ids, states and counts stay",
+      "A harness with no people records is unchanged",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("what a conversation left elsewhere is withheld with it, and a bullet names each door", async () => {
+    const { runStartersIn } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { reviewInbox } = await import("../packages/hangar-server/src/review");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-kept-with-")));
+    try {
+      const [session, child] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+      const [run, childRunId] = [mintRunId(), mintRunId()];
+      const sessions = join(dir, ".crewhaus", "sessions");
+      mkdirSync(sessions, { recursive: true });
+      writeFileSync(
+        join(sessions, `${session}.jsonl`),
+        [
+          { kind: "run_stamp", payload: { run } },
+          { kind: "sub_agent_start", payload: { childRunId, childSessionId: child } },
+        ]
+          .map((line) => `${JSON.stringify(line)}\n`)
+          .join(""),
+      );
+      expect(runStartersIn(sessions).starts.get(childRunId)).toEqual([{ run, session }]);
+      mkdirSync(join(dir, ".crewhaus", "review"), { recursive: true });
+      writeFileSync(
+        join(dir, ".crewhaus", "review", "queue.jsonl"),
+        `${JSON.stringify({
+          schemaVersion: 1,
+          id: "rev_rater_disagreement_1",
+          kind: "rater_disagreement",
+          sourceRef: { sessionId: session, turn: 1 },
+          ts: "2026-11-20T00:00:00.000Z",
+          status: "open",
+          context: "what they said",
+        })}\n`,
+      );
+      const { items } = reviewInbox([{ id: "hrn_0000000000000001", dir, specName: "x" }], {
+        sessionShown: () => false,
+      });
+      expect(items.map((item) => [item.context, item.contextWithheld, item.adjudicable])).toEqual([
+        [null, true, true],
+      ]);
+      const { exclusionFor } = await import("../packages/hangar-server/src/inspect");
+      expect(exclusionFor([".crewhaus", "review", "queue.jsonl"])?.path).toBe(".crewhaus/review/");
+      // More run rows than one read takes, with nothing saved of them: Home is behind.
+      const { append, runsLedger } = await import("../packages/control-records/src/index");
+      const { READ_CAPS } = await import("../packages/control-service/src/projector");
+      const { systemAccess } = await import("../packages/hangar-server/src/access");
+      const { peopleMarksOf, sessionsShownOf } = await import(
+        "../packages/hangar-server/src/people-marks"
+      );
+      const at = "2026-11-20T00:00:00.000Z";
+      const deps = { hangarRoot: join(dir, "home"), now: () => Date.parse(at) };
+      const hrn = "hrn_0000000000000001";
+      const access = systemAccess("default-on");
+      const served = () => [
+        peopleMarksOf(deps, access, hrn, dir).proof(session) === undefined,
+        sessionsShownOf(deps, access)({ id: hrn, dir }, session),
+      ];
+      expect(append(runsLedger(dir), { id: run, state: "running", at, session }).ok).toBe(true);
+      expect(served()).toEqual([true, true]);
+      const more = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at }),
+      );
+      appendFileSync(
+        join(dir, ".crewhaus", "run", "control", "runs", "000001.jsonl"),
+        `${more.join("\n")}\n`,
+      );
+      expect(served()).toEqual([false, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("saved tool results and review excerpts are withheld").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`GET /api/runs/:id/proof`",
+      "`quality.proof.get`",
+      "`inspect/raw`",
+      "`GET /api/review`",
+      "in the answer to a verdict on it",
+      "`inspect/raw` does not open `.crewhaus/review/`",
+      "search row leaves out such a conversation's name",
+      "for as long as Home has not caught up with a harness's run records",
     ]) {
       expect(bullet).toContain(word);
     }
@@ -9054,4 +9625,363 @@ describe("the release notes name what a webhook notice about an overdue dream po
     expect(bullet).not.toBe("");
     expect(bullet).toContain("`ref` on an overdue dream's notice is the harness id");
   });
+});
+
+describe("the release notes say failed runs with one cause are one notice", () => {
+  test("two runs of one group are one webhook notice whose ref is their item, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, planNotices } = await import(
+      "../packages/attention/src/notifications/index"
+    );
+    const harness = "hrn_00000000000000a1";
+    const now = Date.parse("2026-11-10T12:00:00.000Z");
+    const at = (minutes: number): string => new Date(now - minutes * 60_000).toISOString();
+    const runs = [5, 9].map((minutes, i) => ({
+      id: `run_${String(i).padStart(26, "0")}`,
+      at: at(minutes),
+      harness,
+      failureClass: "auth",
+      execution: `run_${String(i).padStart(16, "0")}`,
+    }));
+    const input = {
+      now,
+      home: {
+        rules: DEFAULT_RULES.map((rule) =>
+          rule.kind === "exit-30" ? { ...rule, enabled: true, sinks: ["webhook"] } : rule,
+        ),
+        quietHours: DEFAULT_QUIET_HOURS,
+        mutedGroups: [],
+        webhookUrl: "https://hooks.example.test/home",
+      },
+      recipients: [],
+      records: new Map(),
+      harnesses: [{ id: harness, slug: "notes", groups: [] }],
+      attention: [
+        {
+          harness,
+          items: [],
+          groups: [
+            {
+              kind: "credential",
+              cause: {
+                id: `credential:anthropic:ANTHROPIC_API_KEY@${harness}`,
+                kind: "credential",
+                label: "anthropic ANTHROPIC_API_KEY",
+              },
+              params: { provider: "anthropic", envName: "ANTHROPIC_API_KEY" },
+              titleTemplate: "credential.failing",
+              runs,
+            },
+          ],
+          decisions: [],
+          freshness: { asOf: at(0), mode: "projection" },
+          overlays: {},
+        },
+      ],
+      signals: [
+        {
+          harnessId: harness,
+          specName: "notes",
+          groups: [],
+          procState: null,
+          evalHealthy: null,
+          openIncidents: 0,
+          overdueDreams: [],
+          recentExits: runs.map((run) => ({
+            runId: run.execution,
+            exitCode: 30,
+            endedAt: run.at,
+          })),
+          budgetUsedRatio: null,
+          credentialProbeFailed: false,
+        },
+      ],
+      reach: { os: false, webhook: true, email: false, slack: false },
+    } satisfies Parameters<typeof planNotices>[0];
+    // The same with no exit recorded by a supervisor of Home's: a run started in a terminal.
+    for (const signals of [input.signals, []]) {
+      const plan = planNotices({ ...input, signals });
+      expect(plan.notices.map((n) => [n.sink, n.kind, n.harness])).toEqual([
+        ["webhook", "exit-30", harness],
+      ]);
+      expect(plan.notices[0]?.ref).toMatch(/^att_[0-9a-z]{26}$/);
+    }
+    // With its run ledger unread for ten minutes, one notice says that and names no run.
+    const unread = planNotices({
+      ...input,
+      attention: input.attention.map((a) => ({ ...a, groups: [], runsBehind: true as const })),
+      remembered: {
+        episodes: new Map(),
+        heldSummaries: new Map(),
+        unreadSince: new Map([[harness, now - 10 * 60_000]]),
+      },
+    });
+    expect(unread.notices.map((n) => [n.sink, n.kind, n.ref])).toEqual([
+      ["webhook", "runs-unreadable", harness],
+    ]);
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Failed runs with one cause are one notice"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "one provider credential, its funding or a budget",
+      "they share one notice",
+      "its `ref` is the id of their item in Needs you (`att_…`)",
+      "also one started in a terminal and a failed turn of a daemon that keeps running",
+      "When another harness starts to fail for the same cause, that is another notice",
+      "after ten minutes one notice of the kind `runs-unreadable` says so",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("the release notes say incident and budget notices go when the number rises", () => {
+  test("3, 2, 3 open incidents, and tenths of a budget, are the first and the last, and a bullet says so", async () => {
+    const { DEFAULT_QUIET_HOURS, DEFAULT_RULES, createTickState, runNotificationsTick } =
+      await import("../packages/attention/src/notifications/index");
+    const harness = "hrn_00000000000000a1";
+    const now = Date.parse("2026-11-10T12:00:00.000Z");
+    for (const [kind, of] of [
+      ["incident-opened", (n: number) => ({ openIncidents: n })],
+      ["budget-80", (n: number) => ({ budgetUsedRatio: 0.6 + n / 10 })],
+    ] as const) {
+      const hangarRoot = mkdtempSync(join(tmpdir(), "default-on-rises-"));
+      try {
+        const posted: number[] = [];
+        const state = createTickState();
+        for (const [tick, count] of [3, 2, 3].entries()) {
+          const input = {
+            home: {
+              rules: DEFAULT_RULES.map((rule) =>
+                rule.kind === kind ? { ...rule, enabled: true, sinks: ["webhook" as const] } : rule,
+              ),
+              quietHours: DEFAULT_QUIET_HOURS,
+              mutedGroups: [],
+              webhookUrl: "https://hooks.example.test/home",
+            },
+            recipients: [],
+            records: new Map(),
+            harnesses: [{ id: harness, slug: "notes", groups: [] }],
+            attention: [],
+            signals: [
+              {
+                harnessId: harness,
+                specName: "notes",
+                groups: [],
+                procState: null,
+                evalHealthy: null,
+                openIncidents: 0,
+                overdueDreams: [],
+                recentExits: [],
+                budgetUsedRatio: null,
+                credentialProbeFailed: false,
+                ...of(count),
+              },
+            ],
+            reach: { os: false, webhook: true, email: false, slack: false },
+            link: "https://home.example.test/",
+            webhook: { url: "https://hooks.example.test/home" },
+          };
+          const at = now + tick * 60_000;
+          await runNotificationsTick(
+            {
+              hangarRoot,
+              gather: async () => input,
+              refresh: async () => ({ ...input, now: at }),
+              senders: {
+                webhook: async () => {
+                  posted.push(tick);
+                  return { ok: true };
+                },
+              },
+            },
+            state,
+            at,
+          );
+        }
+        expect([kind, posted]).toEqual([kind, [0, 2]]);
+      } finally {
+        rmSync(hangarRoot, { recursive: true, force: true });
+      }
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("Incident and budget notices go when the number rises"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "open incidents and the tenth of a budget that is spent are told when they rise",
+      "a fall sends nothing",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("the names CrewHaus reserves for itself are never written by the .env tools", () => {
+  test("a set of each is refused in upper and lower case, and the bullet names both tools", async () => {
+    const { parseEnvDoc, planUpsert } = await import("../packages/tool-secrets/src/lib/envfile");
+    const { RESERVED_ENV_NAMES } = await import("../packages/harness-supervisor/src/job-kinds");
+    expect(RESERVED_ENV_NAMES.size).toBeGreaterThan(0);
+    for (const name of RESERVED_ENV_NAMES) {
+      for (const key of [name, name.toLowerCase()]) {
+        const planned = planUpsert(parseEnvDoc(""), key, "1");
+        expect([key, planned.ok]).toEqual([key, false]);
+        expect(planned.ok ? "" : planned.message).toContain("is set by CrewHaus");
+      }
+    }
+    // An ordinary name is taken.
+    expect(planUpsert(parseEnvDoc(""), "LOG_LEVEL", "debug").ok).toBe(true);
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("the names CrewHaus reserves for"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of ["`EnvFileUpsert`", "`SecretRotate`", "in any letter case", "unset"]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("a run the API or `crewhaus runs` starts acts for nobody Home decided", () => {
+  test("the moves the bullet names refuse in such a run and not in a person's terminal", async () => {
+    const { buildSpawnPlan } = await import("../packages/harness-supervisor/src/spawn-contracts");
+    const { EXIT_FOR_ERROR, mintId, mintRunId } = await import(
+      "../packages/control-contract/src/index"
+    );
+    const { notAPerson } = await import("../apps/cli/src/owner-check");
+    const { writeMarkerRefusal } = await import("../apps/cli/src/remote-homes");
+    const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
+    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
+    const { runBudgetCommand } = await import("../apps/cli/src/budget-cmd");
+    const { runApprovalsCommand } = await import("../apps/cli/src/approvals-cmd");
+    const { runWorkCommand } = await import("../apps/cli/src/work-cmd");
+    const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
+    const { runInboxCommand } = await import("../apps/cli/src/inbox-cmd");
+    const { runCreateCommand } = await import("../apps/cli/src/create-cmd");
+    const { currentLocalIdentity } = await import("../packages/control-service/src/index");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
+    const dir = join(root, "h");
+    try {
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "crewhaus.yaml"),
+        "name: demo\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\nbudget:\n  usd: 5\n  period: {every: month, usd: 1}\n",
+      );
+      const base = {
+        harnessDir: dir,
+        target: "cli",
+        processEnv: {
+          PATH: "/bin",
+          CREWHAUS_HANGAR_ROOT: join(root, "hangar"),
+          CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+          CREWHAUS_NO_REGISTRY: "1",
+        },
+        crewhausBin: "/bin/crewhaus",
+      };
+      const apiRun = { runId: mintRunId(), inputFile: join(dir, "input.json") };
+      const inRun = buildSpawnPlan({ ...base, apiRun }).env;
+      const terminal = buildSpawnPlan(base).env;
+      expect(notAPerson(inRun)).toContain("the owner makes this change");
+      expect(notAPerson(terminal)).toBeUndefined();
+      expect(writeMarkerRefusal(inRun)).toContain("run by Home for someone it did not decide");
+      expect(writeMarkerRefusal(terminal)).toBeUndefined();
+      const chg = mintId("chg");
+      const rev = `sha256:${"a".repeat(64)}`;
+      const approvals = async (env: Record<string, string>, action: string, ref: string) => {
+        const { directControl } = await import("../apps/cli/src/daemon-cmd");
+        const identity = currentLocalIdentity();
+        const always = action === "grant" ? { always: true } : {};
+        const exitCode = await runApprovalsCommand(
+          { positional: [ref], flags: { dir, ...always } },
+          action,
+          {
+            env,
+            cwd: dir,
+            identity,
+            stdout: () => undefined,
+            stderr: () => undefined,
+            scopedSessionRoot: () => undefined,
+            isTTY: () => false,
+            ask: async () => "",
+            control: directControl({ env, identity }),
+            registryDirs: () => [],
+            harnessIdOf: () => undefined,
+          },
+        );
+        return { exitCode };
+      };
+      const rule = mintId("rule");
+      const moves: Record<
+        string,
+        (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
+      > = {
+        "changes adopt": (env) =>
+          runChangesCommand(["adopt", chg, "--expect", rev], { cwd: dir, env }),
+        "changes rollback": (env) =>
+          runChangesCommand(["rollback", chg, "--expect", rev], { cwd: dir, env }),
+        "changes check --live": (env) =>
+          runChangesCommand(["check", chg, "--live"], { cwd: dir, env }),
+        "delegations enable": (env) =>
+          runDelegationsCommand(["enable", "merge", "--harness", dir], { cwd: dir, env }),
+        "budget extend": (env) =>
+          runBudgetCommand(["extend", "--usd", "0", "--reason", "incident", "--harness", dir], {
+            cwd: dir,
+            env,
+          }),
+        "approvals grant --always": (env) => approvals(env, "grant", "appr_0000000000000000"),
+        "approvals revoke": (env) => approvals(env, "revoke", rule),
+        "approvals defer": (env) => approvals(env, "defer", mintId("dec")),
+        "inbox decide": (env) =>
+          runInboxCommand(["decide", `att_${"0".repeat(26)}`, "grant", "--harness", dir], {
+            cwd: dir,
+            env,
+          }),
+        "work merge": (env) =>
+          runWorkCommand(["merge", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "work revert": (env) =>
+          runWorkCommand(["revert", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "runs resume --decision": (env) =>
+          runRunsCommand(
+            ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
+            { cwd: dir, env },
+          ),
+        "create model set": (env) =>
+          runCreateCommand(["model", "set", "anthropic/claude-opus-4-7"], { cwd: dir, env }),
+      };
+      for (const [move, run] of Object.entries(moves)) {
+        expect([move, (await run(inRun)).exitCode]).toEqual([move, EXIT_FOR_ERROR.forbidden]);
+        const own = await run(terminal).catch(() => ({ exitCode: -1 }));
+        expect([move, own.exitCode === EXIT_FOR_ERROR.forbidden]).toEqual([move, false]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("These refuse inside a run"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "that the API or `crewhaus runs` starts",
+      "counts as a Home job",
+      "Re-anchoring a baseline",
+      "`crewhaus approvals grant`, `deny`, `supersede`, `defer` and `revoke`",
+      "`inbox decide`, `defer` and `undefer`",
+      "every change with `delegations` but `apply`",
+      "`budget extend`, `deploy approve`, `work merge` and `revert`",
+      "`runs resume --decision`",
+      "adopting, rolling back or live-checking a change",
+      "setting Home's model",
+      "removing a harness a setup made",
+      "erasing what a harness knows",
+      "in any other job Home runs too, its hooks included",
+      "`crewhaus api` or `--server`",
+      "in Home, or run the command itself in your own terminal",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  }, 20_000); // drives several commands, each through its own control service
 });

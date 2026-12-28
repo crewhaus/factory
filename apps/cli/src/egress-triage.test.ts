@@ -40,6 +40,22 @@ function cliSpec(security?: Record<string, unknown>): Spec {
 }
 
 describe("buildEgressTriageContext", () => {
+  test("a justification whose text is sealed counts like any other", () => {
+    const sealed = { sealed: { alg: "A256GCM", kid: "k", iv: "i", ct: "c" } };
+    const record = {
+      kind: "permission_justification_evaluated",
+      payload: {
+        toolName: "fetch",
+        justification: sealed,
+        reason: sealed,
+        verdict: "deny",
+        judgeModel: "rule-based",
+      },
+    };
+    const ctx = buildEgressTriageContext([record, justRecord("deny")]);
+    expect([ctx.ruleBasedDenials, ctx.ruleBasedEvaluated]).toEqual([2, 2]);
+  });
+
   test("clusters egress records per sink; tolerant of malformed/other kinds", () => {
     const ctx = buildEgressTriageContext([
       egressRecord("fetch", "warn", ["subagent"]),
