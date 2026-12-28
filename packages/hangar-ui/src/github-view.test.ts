@@ -1170,6 +1170,18 @@ describe("the page, used", () => {
     expect(first.textContent).toContain("crewhaus repo bind <name> <id>");
   });
 
+  test("every part, an act's result among them, is drawn where words wrap at any width", async () => {
+    const css = readFileSync(join(import.meta.dir, "..", "assets", "hangar.css"), "utf8");
+    expect(css).toContain("\n.github-page,\n.github-account {\n  overflow-wrap: anywhere;\n}");
+    const root = await open({ outcome: "installed" });
+    const page = root.childNodes.find((n) => n.className === "github-page") as FakeNode;
+    expect(root.childNodes).toEqual([page]);
+    expect(page.childNodes.length).toBeGreaterThan(3);
+    for (const id of ["github-result", "github-harnesses", "github-account"]) {
+      expect(page.contains(byId(id))).toBe(true);
+    }
+  });
+
   test("Disconnect waits for the name, then names all that was left and where to go", async () => {
     await open();
     await press("Disconnect");

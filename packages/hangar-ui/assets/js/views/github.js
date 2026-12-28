@@ -854,8 +854,10 @@ function headingFor(step, connection, view) {
   return RESULT_ID;
 }
 
-export async function renderGithub(root, ctx = {}) {
+export async function renderGithub(host, ctx = {}) {
   const signal = ctx.signal;
+  // Every part is drawn in here, so a name, a command or an address wraps wherever it stands.
+  const root = el("div", { class: "github-page" });
   const gone = () => signal?.aborted === true;
   const asked = askedOf(ctx.route?.query);
   /** What the page holds between two drawings: the form's draft, and the last result. */
@@ -869,7 +871,8 @@ export async function renderGithub(root, ctx = {}) {
     /** What the address asked for, until Home has answered it. */
     arriving: asked.back !== null || asked.app !== null,
   };
-  clear(root).appendChild(skeleton(4));
+  root.appendChild(skeleton(4));
+  clear(host).appendChild(root);
 
   const read = async () => {
     const flow = state.arriving ? asked.back?.ref : undefined;

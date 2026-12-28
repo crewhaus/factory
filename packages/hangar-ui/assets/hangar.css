@@ -3288,11 +3288,10 @@ dialog.inspector-full .modal-title {
   word-break: break-all;
 }
 
-/* GitHub: steps read down the page, and a name, a command or an address wraps in its card. */
-.github-card,
-.github-connect,
-.github-account,
-.github-harnesses {
+/* GitHub: steps read down the page, and a name, a command or an address wraps on every part
+   of it, and in the account's row where another page shows it. */
+.github-page,
+.github-account {
   overflow-wrap: anywhere;
 }
 /* An app's name is typed as it is shown, so its letters stay as they are. */

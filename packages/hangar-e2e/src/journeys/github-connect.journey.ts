@@ -147,7 +147,7 @@ export const githubConnect: Journey = {
     await stop(page, "an account linked");
     await session.visit("#/settings/account");
     await page.getByText("Linked as @sam on GitHub").waitFor({ timeout: 15_000 });
-    await axeClean(page, "Your account, with GitHub linked");
+    await stop(page, "linked, in Your account");
 
     // ---- Removed on GitHub, then disconnected ----------------------------------------------------
     await session.visit(PAGE);
@@ -175,11 +175,12 @@ export const githubConnect: Journey = {
         timeout: 15_000,
       });
       await focusSeen(page, result, "the result of the disconnect");
+      // Its last line is an address of GitHub's, longest for an organization's app.
+      await stop(page, `${name} disconnected`);
     }
     await page.getByRole("heading", { name: "Connect GitHub" }).waitFor();
     check((await page.locator(".github-card").count()) === 0, "an app is still listed");
     check(liveTokens(fake) === 0, "a token is still valid once its app is disconnected");
-    await stop(page, "disconnected");
 
     // ---- An address claims nothing by itself -------------------------------------------------------
     const crafted = await session.context.newPage();
@@ -388,6 +389,6 @@ async function plainPage(session: Session, home: Home, fake: Fake): Promise<void
     timeout: 15_000,
   });
   check(new URL(page.url()).pathname === "/oauth/github/manifest", `went to ${page.url()}`);
-  await axeClean(page, "the plain page");
+  await stop(page, "the plain page");
   noStrays(github);
 }
