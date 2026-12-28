@@ -10,9 +10,14 @@
  * on one line, its breaks as `\n`, is also the one with the breaks: which of the two a harness gets
  * depends on what started it.
  *
+ * A value may hold another, and one may stand in the text as it is while a piece of it is found only
+ * in a later reading. So each value is looked for in every reading, the text as it is included, and
+ * in each without its invisible characters, before anything is replaced.
+ *
  * A text is read once for each level, and each value is searched for once in each reading, however
  * long the text is.
  */
+import { withoutUnseen } from "./unseen";
 
 /** How many JSON texts may lie in one another. */
 const TEXT_DEPTH = 3;
@@ -36,8 +41,48 @@ function readingsOf(value: string): string[] {
   return [...new Set([value, broken].map((read) => read.replace(LINE_END_RE, "\n")))];
 }
 
-/** A text as it reads, and where the character at a place of it begins in the text it is read from. */
-type Reading = { readonly text: string; readonly at: (index: number) => number };
+/**
+ * A text as it reads. `at` is where the character at a place of it begins in the text it is read
+ * from, and `end` where the one before that place ends.
+ */
+type Reading = {
+  readonly text: string;
+  readonly at: (index: number) => number;
+  readonly end: (index: number) => number;
+};
+
+/**
+ * `text`, read from `from`. The runs say where in both each stretch of it begins: one of
+ * characters that are as they were, then one that something else was read as, and so on.
+ */
+function readingOf(
+  from: Reading,
+  text: string,
+  inReading: readonly number[],
+  inText: readonly number[],
+): Reading {
+  /** The last run that begins at `index` or before it. */
+  const runAt = (index: number): number => {
+    let low = 0;
+    let high = inReading.length;
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if ((inReading[middle] as number) <= index) low = middle;
+      else high = middle;
+    }
+    return low;
+  };
+  const inFrom = (run: number, index: number): number =>
+    (inText[run] as number) + index - (inReading[run] as number);
+  return {
+    text,
+    at: (index) => from.at(inFrom(runAt(index), index)),
+    end: (index) => {
+      const run = runAt(index - 1);
+      return from.end(run % 2 === 1 ? (inText[run + 1] as number) : inFrom(run, index));
+    },
+  };
+}
 
 /** `from` with each match of `pattern` read as the one character `says` answers for it. */
 function readWith(
@@ -48,7 +93,6 @@ function readWith(
   const { text } = from;
   let out = "";
   let read = 0;
-  // Where each run of characters that are as they were begins, in the reading and in the text.
   const inReading = [0];
   const inText = [0];
   const begins = (at: number): void => {
@@ -65,19 +109,24 @@ function readWith(
   }
   if (read === 0) return from;
   out += text.slice(read);
-  return {
-    text: out,
-    at: (index) => {
-      let low = 0;
-      let high = inReading.length;
-      while (high - low > 1) {
-        const middle = (low + high) >> 1;
-        if ((inReading[middle] as number) <= index) low = middle;
-        else high = middle;
-      }
-      return from.at((inText[low] as number) + index - (inReading[low] as number));
-    },
-  };
+  return readingOf(from, out, inReading, inText);
+}
+
+/** `from` without its invisible characters. */
+function readSeen(from: Reading): Reading {
+  const seen = withoutUnseen(from.text);
+  if (seen === from.text) return from;
+  const inReading = [0];
+  const inText = [0];
+  let read = 0;
+  for (let at = 0; at < seen.length; at += 1, read += 1) {
+    const before = read;
+    while (from.text.charCodeAt(read) !== seen.charCodeAt(at)) read += 1;
+    if (read === before) continue;
+    inReading.push(at, at);
+    inText.push(before, read);
+  }
+  return readingOf(from, seen, inReading, inText);
 }
 
 const readEscapes = (from: Reading): Reading =>
@@ -94,12 +143,17 @@ export type EscapedValue = { readonly value: string; readonly token: string };
 /**
  * A function that replaces each of `values` in a text where JSON wrote it with escapes, or where it
  * has other line ends, by its token. Of two that overlap the longer one is replaced, or both as one
- * when neither holds the other. A text with none of them comes back as it came.
+ * when neither holds the other. A text with none of them comes back as it came. `bare` are the
+ * values as they read without invisible characters.
  */
-export function escapedValues(values: ReadonlyArray<EscapedValue>): (text: string) => string {
-  const written = values.flatMap(({ value, token }) =>
-    readingsOf(value).map((read) => ({ value: read, token })),
-  );
+export function escapedValues(
+  values: ReadonlyArray<EscapedValue>,
+  bare: ReadonlyArray<EscapedValue> = values,
+): (text: string) => string {
+  const allOf = (of: ReadonlyArray<EscapedValue>): EscapedValue[] =>
+    of.flatMap(({ value, token }) => readingsOf(value).map((read) => ({ value: read, token })));
+  const written = allOf(values);
+  const seen = allOf(bare);
   const ofLines = written.filter(({ value }) => value.includes("\n"));
   if (written.length === 0) return (text) => text;
 
@@ -112,18 +166,24 @@ export function escapedValues(values: ReadonlyArray<EscapedValue>): (text: strin
       for (const { value, token } of pairs) {
         let at = reading.text.indexOf(value);
         while (at !== -1) {
-          found.push({ start: reading.at(at), end: reading.at(at + value.length), token });
+          found.push({ start: reading.at(at), end: reading.end(at + value.length), token });
           at = reading.text.indexOf(value, at + value.length);
         }
       }
     };
-    let reading: Reading = { text, at: (index) => index };
-    if (ofLines.length > 0) look(readLineEnds(reading), ofLines);
+    let reading: Reading = { text, at: (index) => index, end: (index) => index };
+    const lookIn = (pairs: typeof written): void => {
+      const lines = readLineEnds(reading);
+      look(lines, pairs);
+      const visible = escaped ? readSeen(lines) : lines;
+      if (visible !== lines) look(visible, seen);
+    };
+    lookIn(escaped ? written : ofLines);
     for (let depth = 1; escaped && depth <= TEXT_DEPTH; depth += 1) {
       const next = readEscapes(reading);
       if (next === reading) break;
       reading = next;
-      look(readLineEnds(reading), written);
+      lookIn(written);
     }
     if (found.length === 0) return text;
     // The longer of two that begin together comes first.

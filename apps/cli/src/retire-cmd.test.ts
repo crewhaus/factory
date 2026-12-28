@@ -245,6 +245,25 @@ describe("the state a retire keeps holds no people record", () => {
     expect(out.lines.join("\n")).toContain("left 1 people file(s) out of the archived state");
   });
 
+  test("a copy a rehearsal left is not in the archive, with or without the people records", async () => {
+    for (const includePeople of [false, true]) {
+      const s = setUp();
+      const state = seed(s.dir);
+      const key = join(state, "rehearsal-work", "rh_1", ".crewhaus", "run", "control", "keys");
+      mkdirSync(key, { recursive: true });
+      writeFileSync(join(key, "app.json"), "{}\n");
+      const out = await s.retire({ includePeople });
+      expect([includePeople, out.exitCode]).toEqual([includePeople, 0]);
+      const archived = join(s.root, "archive", "crewhaus-state");
+      expect(existsSync(join(archived, "sessions", `${ORDINARY}.jsonl`))).toBe(true);
+      expect([includePeople, existsSync(join(archived, "rehearsal-work"))]).toEqual([
+        includePeople,
+        false,
+      ]);
+      expect(out.lines.join("\n")).toContain("left 1 rehearsal's copy out of the archived state");
+    }
+  });
+
   test("with --include-people the record stays, a warning names it, and the vault lists the archive", async () => {
     const s = setUp();
     seed(s.dir);

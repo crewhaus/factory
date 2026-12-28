@@ -14,6 +14,7 @@
  * project's checks (when it has any) and the acceptance check pass. Merging
  * and deploying always ask; it delegates nothing.
  */
+import { createHash } from "node:crypto";
 import { yamlFaultWords } from "@crewhaus/errors";
 import {
   CLASS_ROWS,
@@ -24,10 +25,13 @@ import {
 } from "@crewhaus/permission-engine/authority";
 import {
   type SpecEdit,
+  UNBOUNDED_SPEC,
   escalationFor,
+  isBoundedTree,
   isCredentialKey,
   maskCredentialTokens,
   securityChangesBetween,
+  surfaceFor,
 } from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
 import {
@@ -39,7 +43,17 @@ import {
   toolWords,
   toolsGranted,
 } from "./agreement-words";
-import { type SpecPath, placesIn, toolListsIn, valueAt } from "./places";
+import { type SpecPath, placesIn, roleOfList, toolListsIn, valueAt } from "./places";
+import { reachOfList } from "./tool-reach";
+
+export {
+  type GrantedTool,
+  SHAPE_TOOLS,
+  TOOLS_OF_A_SHAPE,
+  type ToolReach,
+  toolByKey,
+  toolReach,
+} from "./tool-reach";
 
 /** The footer every agreement view shows. */
 export const AGREEMENT_FOOTER = "Saved as a draft. Nothing runs yet.";
@@ -86,6 +100,15 @@ export type AgreementRow = {
 type Doc = Record<string, unknown>;
 
 const isObject = (v: unknown): v is Doc => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * A spec's text as a document, by the reader the compiler uses: whoever judges a build reads
+ * what the build was made from. Empty for a text that holds no map; throws for one that is no
+ * YAML.
+ *
+ * First consumer: the check of a build before it is activated.
+ */
+export const specDocOf = (text: string): Doc => docOf(text);
 
 function docOf(spec: string | Doc): Doc {
   if (typeof spec !== "string") return spec;
@@ -271,10 +294,12 @@ export function consequences(row: Pick<AgreementRow, "id" | "value">, around: Ar
     case "schedule":
       return scheduleWords(v);
     case "tools":
-      // An object is a tool setting this view could not place: never "no tools".
-      return isObject(v)
-        ? "Its tools are kept exactly as the spec has them; see the details"
-        : toolWords(strings(v));
+      if (!isObject(v)) return toolWords(strings(v));
+      // Several lists, each with its own tools: what they grant together. One this view could
+      // not place is never "no tools".
+      return Object.keys(v).every((path) => LIST_PLACE.test(path)) && grantedIn(v).length > 0
+        ? toolWords(grantedIn(v))
+        : "Its tools are kept exactly as the spec has them; see the details";
     case "intent": {
       const purpose = isObject(v) ? v["purpose"] : undefined;
       return typeof purpose === "string"
@@ -286,6 +311,9 @@ export function consequences(row: Pick<AgreementRow, "id" | "value">, around: Ar
   }
 }
 
+/** Where a shape this view knows keeps a tool list: a step's, a node's, a role's or an agent's. */
+const LIST_PLACE = /^(?:(?:steps|nodes|roles)\.[^.]+\.|agent\.)?(?:sub_agents\.[^.]+\.)?tools$/;
+
 /** A setting as the spec has it, on one line, with anything that names a credential hidden. */
 function asWritten(path: string, value: unknown): string {
   const text =
@@ -296,6 +324,9 @@ function asWritten(path: string, value: unknown): string {
         );
   return `${path}: ${maskCredentialTokens(text)}`;
 }
+
+/** What a row kept as the spec has it is called: this, and the setting's own place. */
+const AS_WRITTEN = "as-written:";
 
 /** The settings behind a row's words, one line each; none for a setting that is absent. */
 function detailsOf(row: Pick<AgreementRow, "id" | "value" | "paths">): string[] {
@@ -311,6 +342,7 @@ function detailsOf(row: Pick<AgreementRow, "id" | "value" | "paths">): string[] 
     case "checks":
       return bindingsOf(value).map(([name, b]) => asWritten(`repositories.${name}`, b));
     default:
+      if (row.id.startsWith(AS_WRITTEN)) return [asWritten(row.id.slice(AS_WRITTEN.length), value)];
       return row.paths.slice(0, 1).map((path) => asWritten(path, value));
   }
 }
@@ -362,8 +394,9 @@ const dotted = (path: SpecPath): string => path.join(".");
 
 /**
  * The tools row, from every list the shape has. One list can be set here. Several (one per
- * step, node or role) are shown together and changed in the spec, and so is a list in a
- * shape the table does not know, which is shown where it was found.
+ * step, node or role) are changed in the spec, and so is a list in a shape the table does not
+ * know: the row's value is then each list where it is, so a tool that moves from one step to
+ * another is another value.
  */
 function toolsRow(doc: Doc): Undescribed {
   const places = placesIn(doc);
@@ -372,15 +405,16 @@ function toolsRow(doc: Doc): Undescribed {
     const value = Object.fromEntries(found.map((path) => [dotted(path), valueAt(doc, path)]));
     return row("tools", "Tools", { kind: "fixed" }, value, found.map(dotted), true);
   }
-  const lists = places.tools.map((path) => valueAt(doc, path)).filter(Array.isArray);
+  const lists = places.tools
+    .map((path) => [dotted(path), valueAt(doc, path)] as const)
+    .filter((entry): entry is readonly [string, unknown[]] => Array.isArray(entry[1]));
   const [only] = lists;
-  // Each list is read alone, so what one step leaves out never hides what another has.
   const value =
     only === undefined
       ? null
       : places.oneList
-        ? [...only]
-        : [...new Set(lists.flatMap((list) => toolsGranted(strings(list))))];
+        ? [...only[1]]
+        : Object.fromEntries(lists.map(([path, list]) => [path, [...list]]));
   const control: AgreementControl = { kind: places.oneList ? "list" : "fixed" };
   return row("tools", "Tools", control, value, places.tools.map(dotted), true);
 }
@@ -514,7 +548,9 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
           AS_WRITTEN_LABEL,
           { kind: "fixed" },
           sorted(rest),
-          ["permissions.authority.classes.draft"],
+          Object.keys(rest)
+            .sort()
+            .map((k) => `permissions.authority.classes.draft.${k}`),
           true,
         ),
       );
@@ -647,14 +683,167 @@ export function recommendedProjectAgreement(facts: ProjectAgreementFacts): SpecE
 const overlaps = (a: string, b: string): boolean =>
   a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
 
-/** Every setting two specs differ in that only an owner may change, as dotted paths. */
-function ownersChanges(before: Doc, after: Doc): string[] {
-  return [
-    ...securityChangesBetween(before, after),
-    ...escalationFor(before, after)
+/**
+ * Every setting two specs differ in that only an owner may change, as dotted paths. Throws
+ * for a text that cannot be read, so it is never taken for one unchanged.
+ *
+ * First consumers: {@link safeOwnerEdits}, and the check of a build before it is activated.
+ */
+export function ownersChanges(before: string | Doc, after: string | Doc): string[] {
+  const [was, now] = [docOf(before), docOf(after)];
+  const found = [
+    ...securityChangesBetween(was, now),
+    ...escalationFor(was, now)
       .filter((e) => e.needs === "h.spec.edit.security")
       .flatMap((e) => e.paths),
   ];
+  return [...new Set(found)];
+}
+
+/** The frozen text of an approval's rows: what its digest is taken over. */
+export const approvalSnapshotText = (snapshot: {
+  readonly v: 1;
+  readonly crs: string;
+  readonly specRev: string;
+  readonly rows: readonly { readonly id: string; readonly value: unknown }[];
+}): string => `${JSON.stringify(snapshot, null, 2)}\n`;
+
+/** Whether a dotted path is `at`, or lies in it. */
+const holds = (at: string, path: string): boolean => path === at || path.startsWith(`${at}.`);
+
+/**
+ * Which of these settings the owner's approvals do not cover. Each value that changed belongs
+ * to one row, the most specific that holds it, and that row has to be approved: a row above it
+ * says nothing of it, and a setting no row holds is covered by none. An approval counts as
+ * long as this spec gives each of its rows the very value that was approved: its digest is
+ * over those values, so one changed since is not the one the owner saw.
+ *
+ * First consumer: the check of a build before it is activated.
+ */
+export function changesOutside(
+  changes: readonly string[],
+  spec: string | Doc,
+  approvals: readonly {
+    readonly crs: string;
+    readonly specRev: string;
+    readonly rows: readonly string[];
+    readonly rowsDigest: string;
+  }[],
+): string[] {
+  const rows = projectAgreement(docOf(spec));
+  const approved = new Set(
+    approvals
+      .filter(({ crs, specRev, rows: ids, rowsDigest }) => {
+        const now = ids.map((id) => ({ id, value: rows.find((r) => r.id === id)?.value ?? null }));
+        const text = approvalSnapshotText({ v: 1, crs, specRev, rows: now });
+        return `sha256:${createHash("sha256").update(text).digest("hex")}` === rowsDigest;
+      })
+      .flatMap((approval) => approval.rows),
+  );
+  const places = rows
+    .flatMap((r) => r.paths.map((path) => ({ id: r.id, path })))
+    .sort((a, b) => b.path.length - a.path.length);
+  // A place that holds another changed one is named with it, and is no value of its own.
+  const values = changes.filter((path) => !changes.some((c) => c !== path && holds(path, c)));
+  return values.filter((path) => {
+    const own = places.find((place) => holds(place.path, path));
+    return own === undefined || !approved.has(own.id);
+  });
+}
+
+/**
+ * The most a first activation may spend, in dollars, before its owner is asked: enough to try
+ * a harness out. A period's own limit counts the same.
+ */
+export const PLAIN_BUDGET_USD = 25;
+
+/** The agreement that lets a harness do nothing on its own. */
+const isSafest = (authority: unknown): boolean =>
+  JSON.stringify(authority) === JSON.stringify({ preset: "observe" });
+
+/**
+ * What of one setting an owner decides is as safe as leaving it out, or `undefined` for none
+ * of it. These are the only exceptions: which one model answers, tools that only read or stay
+ * in the harness, a sub-agent that is held to its parent's rules or fewer, and permissions
+ * that let nothing through that would have asked.
+ */
+function plainPart(path: SpecPath, value: unknown): unknown {
+  const key = path.at(-1);
+  switch (key) {
+    case "model":
+      return typeof value === "string" ? value : undefined;
+    case "tools": {
+      if (!Array.isArray(value) || strings(value).length !== value.length) return undefined;
+      const { tools, unknown } = reachOfList(strings(value));
+      const isPlain =
+        (unknown.length === 0 || roleOfList(path) === "sub-agent") &&
+        !tools.some((tool) => tool.reachesOut) &&
+        !value.some((name) => String(name).startsWith("mcp__"));
+      return isPlain ? value : undefined;
+    }
+    case "inherit_bypass":
+      return value === false ? value : undefined;
+    case "permissions": {
+      if (value === "inherit" || value === "scoped") return value;
+      if (!isObject(value)) return undefined;
+      const { mode, authority } = value;
+      const kept = {
+        ...(mode === "default" || mode === "plan" ? { mode } : {}),
+        ...(isSafest(authority) ? { authority } : {}),
+      };
+      return Object.keys(kept).length > 0 || Object.keys(value).length === 0 ? kept : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The spec with every setting an owner decides left out but for its {@link plainPart}: what
+ * {@link ownersChanges} would call a change is found by the same table.
+ */
+function safestStart(node: unknown, path: readonly string[]): unknown {
+  if (Array.isArray(node)) return node.map((item, i) => safestStart(item, [...path, String(i)]));
+  if (!isObject(node)) return node;
+  return Object.fromEntries(
+    Object.entries(node).flatMap(([key, value]) => {
+      const surface = surfaceFor([...path, key]);
+      // A whole step, node or role is judged by what is in it.
+      if (surface === undefined || surface.exact === true) {
+        return [[key, safestStart(value, [...path, key])]];
+      }
+      const plain = plainPart([...path, key], value);
+      return plain === undefined ? [] : [[key, plain]];
+    }),
+  );
+}
+
+/** A budget no larger than what a first activation may spend, which stops when it is spent. */
+function plainBudget(budget: unknown): unknown {
+  if (!isObject(budget)) return budget;
+  const { on_exceed: _, ...rest } = budget;
+  const capped = (limit: Doc): Doc =>
+    typeof limit["usd"] === "number"
+      ? { ...limit, usd: Math.min(limit["usd"], PLAIN_BUDGET_USD) }
+      : limit;
+  const { period } = rest;
+  return { ...capped(rest), ...(isObject(period) ? { period: capped(period) } : {}) };
+}
+
+/**
+ * Every setting of a spec that only an owner decides, against the safest start: none of them
+ * set, and the observe preset. What a harness's first activation asks its owner for. It is
+ * found as a later change is ({@link ownersChanges}), so a setting that needs the owner then
+ * needs them now.
+ *
+ * First consumer: the check of a build before it is activated.
+ */
+export function ownersSettings(spec: string | Doc): string[] {
+  const doc = docOf(spec);
+  if (!isBoundedTree(doc)) throw new Error(UNBOUNDED_SPEC);
+  const start = safestStart(doc, []) as Doc;
+  const budget = plainBudget(doc["budget"]);
+  return ownersChanges({ ...start, ...(budget !== undefined ? { budget } : {}) }, doc);
 }
 
 /**
@@ -717,8 +906,7 @@ function besideSafeAgreement(doc: Doc): Doc {
   const permissions = doc["permissions"];
   if (!isObject(permissions)) return doc;
   const { authority, ...others } = permissions;
-  const safest = JSON.stringify(authority) === JSON.stringify({ preset: "observe" });
-  if (authority !== undefined && !safest) return doc;
+  if (authority !== undefined && !isSafest(authority)) return doc;
   const { permissions: _, ...rest } = doc;
   return Object.keys(others).length > 0 ? { ...rest, permissions: others } : rest;
 }

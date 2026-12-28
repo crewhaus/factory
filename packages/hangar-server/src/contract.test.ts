@@ -45,8 +45,10 @@ import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type Ledger, casAppend, deploymentsLedger, foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf, workspaceCommandsLedger } from "@crewhaus/control-service";
-import { buildDigest, resolveBundle } from "@crewhaus/harness-supervisor";
+import { resolveBundle } from "@crewhaus/harness-supervisor";
+import { specRevision } from "@crewhaus/ir/policy";
 import { specRev } from "@crewhaus/spec-patch/commit";
+import { READY_SPEC, keptReady } from "../../control-service/src/test-helpers";
 import { bearer, codeFrom, sealedJs, signInJs } from "./__test__/browser";
 import { runCorpusEval } from "./__test__/eval-corpus";
 import { EVAL_JOB_ARGV } from "./eval-inputs";
@@ -2296,14 +2298,10 @@ describe("UI route contract", () => {
       const bundle = resolveBundle(dir, "channel") ?? resolveBundle(dir, "cli");
       if (bundle === undefined) throw new Error("the contract harness has no bundle");
       const entry = relative(dir, bundle.entryPath).split("\\").join("/");
-      const plantPrepared = async (dep: string, specHash = `sha256:${"c".repeat(64)}`) => {
-        const taken = buildDigest(dir, { entry });
-        if ("unreadable" in taken) throw new Error(taken.unreadable);
-        await casAppend(deploymentsLedger(dir), dep, null, {
-          id: dep,
-          state: "prepared",
-          artifact: { digest: taken.digest, specHash, entry },
-        });
+      // A build with its evidence, whatever the spec of this harness is by now.
+      const plantPrepared = async (dep: string, specText = READY_SPEC) => {
+        writeFileSync(join(dir, ".env"), "ANTHROPIC_API_KEY=loopback-only\n");
+        await keptReady(dir, entry, { dep, specText });
       };
       const DEP_ONE = "dep_01m76e6f05hp514w9j4v3qymka";
       const DEP_TWO = "dep_01m76e6f05hp514w9j4v3qymkb";
@@ -2340,7 +2338,7 @@ describe("UI route contract", () => {
       mkdirSync(join(dir, ".crewhaus", "approvals"), { recursive: true });
       writeFileSync(
         join(dir, ".crewhaus", "approvals", `${specName}__prod.json`),
-        JSON.stringify([{ approver: "a", ts: "t", specHash: `sha256:${"c".repeat(64)}` }]),
+        JSON.stringify([{ approver: "a", ts: "t", specHash: specRevision(READY_SPEC) }]),
       );
       const intoProd = await drive(
         "deploymentActivate",
@@ -2349,7 +2347,7 @@ describe("UI route contract", () => {
       );
       expect(intoProd["ok"]).toBe(true);
       const DEP_THREE = "dep_01m76e6f05hp514w9j4v3qymkc";
-      await plantPrepared(DEP_THREE, `sha256:${"e".repeat(64)}`);
+      await plantPrepared(DEP_THREE, READY_SPEC.replace("Answer.", "Answer briefly."));
       const unnamed = await drive(
         "deploymentActivate",
         { id, dep: DEP_THREE },

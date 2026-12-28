@@ -85,7 +85,11 @@ const temp = (name: string): string => {
 afterAll(() => {
   for (const dir of ROOTS) rmSync(dir, { recursive: true, force: true });
 });
-afterEach(() => clearPostCommitHooks());
+afterEach(() => {
+  // Taken off by its own word too, so whatever runs next in this process can put it on again.
+  registerAgreementRevisionsHook()();
+  clearPostCommitHooks();
+});
 
 /** A Home's creation folder: the sessions live under it, and nothing a person picks does. */
 const home = (name: string): string => join(temp(name), "creation");
@@ -825,7 +829,7 @@ describe("generation", () => {
         expect(told).toContain(said);
         expect(told).toContain("Background material is in the knowledge folder.");
         expect(valueAt(spec, places?.tools[0] ?? [])).toContain("read");
-        expect(rowOf(yaml, "tools")).toContain("read");
+        expect(JSON.stringify(rowOf(yaml, "tools"))).toContain('"read"');
         expect(evals.examples.length).toBeGreaterThan(0);
       }
     }

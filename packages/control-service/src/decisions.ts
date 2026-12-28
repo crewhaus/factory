@@ -74,6 +74,7 @@ import {
   actionDecisionState,
   casAppend,
   changeAdoptionState,
+  createApproverReader,
   decisionsLedger,
   ensureDigestKey,
   proposalState,
@@ -173,6 +174,25 @@ export function principalOfActor(actor: DecisionActor, hangarRoot: string): Appr
   } catch {
     return {};
   }
+}
+
+/**
+ * Whether this person is the harness's owner, as an owner's own decision is judged
+ * ({@link mayApproveAgreement}): a service or a caller nobody can name never is.
+ *
+ * First consumers: Home's and the CLI's activation and rollback.
+ */
+export function isHarnessOwner(
+  harnessDir: string,
+  actor: DecisionActor,
+  judge: { readonly hangarRoot: string; readonly now?: () => number },
+): boolean {
+  const now = judge.now ?? (() => Date.now());
+  return mayApproveAgreement(harnessDir, principalOfActor(actor, judge.hangarRoot), actor, {
+    hangarRoot: judge.hangarRoot,
+    approvers: createApproverReader({ now }),
+    now,
+  });
 }
 
 /** What a request to the owner answers when its approval does not give the rule it asks for. */

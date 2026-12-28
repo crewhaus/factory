@@ -42,7 +42,7 @@ const LEGACY_SOURCE = `.crewhaus/${DEPLOYMENTS_FILENAME}`;
 const ACTIVATE_VERB = "crewhaus deploy activate";
 
 const EMPTY_NOTE =
-  "No deployments yet. Compile the harness to prepare one, then activate it (crewhaus deploy activate).";
+  "No deployments yet. Compile the harness to prepare one, rehearse it, then activate it (crewhaus deploy activate).";
 const LEGACY_NOTE =
   "Rows from .crewhaus/deployments.json were not recorded by crewhaus and are shown unverified.";
 

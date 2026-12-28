@@ -398,6 +398,19 @@ export type Deployment = {
    * Read only from the active deployment; absent, nothing can be delegated.
    */
   readonly delegation?: Readonly<Record<string, unknown>>;
+  /** How its gates stood when it was activated: every one passed, or the owner accepted some. */
+  readonly gates?: "passed" | "acknowledged" | "not-run";
+  readonly gateResults?: readonly {
+    readonly gate: string;
+    readonly result: string;
+    readonly code?: string;
+  }[];
+  /** The deployment whose build it runs again, for a rollback's. */
+  readonly restores?: string;
+  /** Whether a copy of its build is kept. */
+  readonly kept?: boolean;
+  /** How starting the build once ended, when that was asked for. */
+  readonly startCheck?: "passed" | "failed";
 };
 
 export type RetireStep = {

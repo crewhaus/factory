@@ -813,6 +813,21 @@ export const deployment = z
     activatedBy: storedActor.optional(),
     cmd: commandId.optional(),
     delegation: z.object({}).passthrough().optional(),
+    /** How its gates stood when it was activated, and each one's answer. */
+    gates: z.enum(["passed", "acknowledged", "not-run"]).optional(),
+    gateResults: z
+      .array(
+        z
+          .object({ gate: z.string(), result: z.string(), code: z.string().optional() })
+          .passthrough(),
+      )
+      .optional(),
+    /** The deployment whose build it runs again. */
+    restores: deploymentId.optional(),
+    /** Whether a copy of its build is kept. */
+    kept: z.boolean().optional(),
+    /** How starting it once ended, when that was asked for. */
+    startCheck: z.enum(["passed", "failed"]).optional(),
   })
   .passthrough();
 

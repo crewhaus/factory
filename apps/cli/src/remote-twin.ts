@@ -270,7 +270,7 @@ type LocalForm = {
   /** The operations that do the same, called with `crewhaus api`. */
   readonly ops: readonly string[];
   /** Whether a command line is this form, and so one Home's computer runs. */
-  readonly is: (args: FamilyArgs) => boolean;
+  readonly is: (args: FamilyArgs, create: typeof import("./create-cmd")) => boolean;
 };
 
 const ofSession = (args: FamilyArgs, words = 1): boolean =>
@@ -289,26 +289,32 @@ const LOCAL_FORMS: Readonly<Record<string, LocalForm>> = {
   },
   agree: {
     ops: ["creation.agreement.edit"],
-    is: (args) =>
-      ofSession(args) && (args.values.has("check") || args.booleans.has("checks-on-this-computer")),
+    is: (args) => ofSession(args),
   },
   cleanup: {
     ops: ["creation.cleanup"],
     is: (args) => ofSession(args) && (!args.booleans.has("yes") || args.values.has("only")),
   },
   // Which model Home asks is set on its own computer only.
-  model: { ops: [], is: () => true },
+  model: { ops: [], is: (args, create) => create.isModelLine(args) },
 };
 
 /** Whether the local verb takes this command line, by the flags the verb itself declares. */
 async function isLocalForm(form: LocalForm, words: readonly string[]): Promise<boolean> {
-  const { CLI_FAMILY } = await import("./create-cmd");
-  const verb = words[1] as keyof typeof CLI_FAMILY.sub;
+  const create = await import("./create-cmd");
+  const verb = words[1] as keyof typeof create.CLI_FAMILY.sub;
+  const { flags } = create.CLI_FAMILY.sub[verb];
   try {
-    return form.is(parseFamilyArgs(`create ${verb}`, words.slice(2), CLI_FAMILY.sub[verb].flags));
+    return form.is(parseFamilyArgs(`create ${verb}`, words.slice(2), flags), create);
   } catch {
     return false;
   }
+}
+
+/** The local verb's own usage, for a line it does not take. */
+async function localUsage(verb: string): Promise<readonly string[]> {
+  const { createUsage } = await import("./create-cmd");
+  return ["  Its usage on Home's computer:", ...createUsage(verb).map((line) => `    ${line}`)];
 }
 
 /**
@@ -354,16 +360,14 @@ async function noTwin(
   const near = nearRows(words);
   const elsewhere =
     form !== undefined && (await isLocalForm(form, words)) ? [...api(form.ops), ...here] : [];
+  // A line the local verb does not take is answered with what it takes there.
+  const mistyped =
+    form !== undefined && elsewhere.length === 0
+      ? [...api(form.ops), ...(await localUsage(verb as string))]
+      : undefined;
   if (near.length === 0) {
     // `create` has the forms above and its twins, and no other verb.
-    const lines =
-      form !== undefined
-        ? elsewhere.length > 0
-          ? elsewhere
-          : api(form.ops)
-        : noun === "create"
-          ? []
-          : here;
+    const lines = form !== undefined ? (mistyped ?? elsewhere) : noun === "create" ? [] : here;
     return { lines: [`${local} has no remote form.`, ...lines], code: "unsupported" };
   }
   // Only a row that runs there has a usage with --server to give.
@@ -371,7 +375,7 @@ async function noTwin(
   // A row no personal token may ask for has no `crewhaus api` call that works either.
   if (runs.length === 0 && !near.some((row) => Object.hasOwn(ON_HOMES_COMPUTER, row.permission))) {
     const why = [...new Set(near.map((row) => REMOTE_UNSUPPORTED[row.id]))].join("; ");
-    const ways = elsewhere.length > 0 ? elsewhere : api(near.map((row) => row.id));
+    const ways = elsewhere.length > 0 ? elsewhere : (mistyped ?? api(near.map((row) => row.id)));
     return { lines: [`${local} has no remote form: ${why}.`, ...ways], code: "unsupported" };
   }
   return {
@@ -401,11 +405,11 @@ function dirRefusal([noun, verb]: readonly string[], origin: string): readonly s
   if (noun !== "create") {
     return ["--dir names a folder on this computer; with --server name the harness by id"];
   }
+  const here = "--dir names a folder on this computer.";
+  if (verb !== "generate") return [here, "  Leave it out: only create generate makes a folder."];
   return [
-    "--dir names a folder on this computer.",
-    ...(verb === "generate"
-      ? ["  Leave it out and Home picks the folder, or name one there:"]
-      : []),
+    here,
+    "  Leave it out and Home picks the folder, or name one there:",
     `  try: crewhaus api creation.generate --server ${origin}`,
   ];
 }

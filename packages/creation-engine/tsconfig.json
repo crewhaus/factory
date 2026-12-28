@@ -84,6 +84,9 @@
       "path": "../tool-project"
     },
     {
+      "path": "../tool-registry-manifest"
+    },
+    {
       "path": "../tool-safety"
     },
     {

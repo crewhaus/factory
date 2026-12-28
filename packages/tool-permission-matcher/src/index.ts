@@ -2340,6 +2340,7 @@ export {
   type ShellWork,
   type WrapperChdir,
   type WrapperPath,
+  INTERPRETER_PROGRAMS,
   SHELL_PROGRAMS,
   WRAPPER_PROGRAMS,
   climbsAfterName,

@@ -9,7 +9,7 @@ import type { CreationOutcome, CreationStep } from "@crewhaus/control-contract";
 import { uniqueCommands } from "../agreement";
 import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
-import { afterAnswer, intentInOnePlace, withRequired } from "../last-word";
+import { afterAnswer, inAnotherRepository, intentInOnePlace, withRequired } from "../last-word";
 import { checkEdit, intentProblem, repositoryOf } from "../plan";
 import {
   type Classify,
@@ -97,6 +97,24 @@ function reopenDiscovery(root: string, crs: string, opts: StepMove): void {
   transition(root, crs, "discover", "pending", moveOf(opts));
 }
 
+/**
+ * Change what the session was given to read. While no answer names the project's repository,
+ * its one hosted source does, so what was agreed about the old one moves to the new one, as
+ * it does when the question is answered: the tray is written first, the agreement last.
+ */
+function changeTray<T>(root: string, crs: string, change: () => T): T {
+  if (readSession(root, crs).head.outcome !== "maintain-project") return change();
+  const { answers, ...before } = readDrafts(root, crs);
+  const from = repositoryOf(root, crs, answers);
+  const changed = change();
+  const to = repositoryOf(root, crs, answers);
+  if (from !== to) {
+    const agreement = inAnotherRepository(before.agreement, { from, to });
+    writeBeside(root, crs, before, { ...before, agreement });
+  }
+  return changed;
+}
+
 /** Add a repository, a folder or a link to the session. */
 export function addToTray(
   root: string,
@@ -106,7 +124,7 @@ export function addToTray(
 ): SourceRow {
   const command = { kind: "creation.sources.add", cmd: opts.cmd } as const;
   return underLease(root, crs, { what: "adding a source", command }, () => {
-    const row = addSource(root, crs, add, opts.now);
+    const row = changeTray(root, crs, () => addSource(root, crs, add, opts.now));
     finishStep(root, crs, "context", opts);
     if (row.read?.state !== "read") reopenDiscovery(root, crs, opts);
     return row;
@@ -138,7 +156,7 @@ export function leaveOut(
 ): SourceRow {
   const command = { kind: "creation.sources.exclude", cmd: opts.cmd } as const;
   return underLease(root, crs, { what: "leaving a source out", command }, () =>
-    excludeSource(root, crs, id),
+    changeTray(root, crs, () => excludeSource(root, crs, id)),
   );
 }
 

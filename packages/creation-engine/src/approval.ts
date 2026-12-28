@@ -13,6 +13,7 @@ import {
   type AgreementRow,
   type AgreementRowId,
   agreementToEdits,
+  approvalSnapshotText,
   projectAgreement,
   withValues,
 } from "./agreement";
@@ -48,7 +49,7 @@ export function approvalText(
     specRev: specRev(yaml),
     rows: pending.map((id) => ({ id, value: chosen.find((r) => r.id === id)?.value ?? null })),
   };
-  return `${JSON.stringify(snapshot, null, 2)}\n`;
+  return approvalSnapshotText(snapshot);
 }
 
 /** The snapshot a text holds, or `undefined` when it is not one. */

@@ -49,7 +49,7 @@ import {
   specFromTemplate,
   usableAnswers,
 } from "./catalog";
-import { placed } from "./last-word";
+import { intentInOnePlace, placed } from "./last-word";
 import { placesIn, valueAt } from "./places";
 import {
   type ScaffoldInfo,
@@ -323,6 +323,24 @@ function withKnowledge(yaml: string): string {
 
 const INTENT_LINES = ["serves", "outcomes", "excludes"] as const;
 
+/**
+ * What the person said it is for: the agreement's own line where it has one, which counts over
+ * an answer. A line no spec takes is left where it is, to be refused by its row's name.
+ */
+function agreedIntent(agreement: AgreementDraft, intent: IntentDraft): IntentDraft {
+  const said = intentInOnePlace({ agreement, intent }).intent as Readonly<Record<string, unknown>>;
+  const words = (value: unknown) => typeof value === "string";
+  const usable =
+    (said["purpose"] === undefined || words(said["purpose"])) &&
+    INTENT_LINES.every((field) => {
+      const lines = said[field];
+      return lines === undefined || (Array.isArray(lines) && lines.every(words));
+    });
+  return usable && intentProblem(said as IntentDraft) === undefined
+    ? (said as IntentDraft)
+    : intent;
+}
+
 /** Why this is not what a harness can be for, or `undefined`: the spec's own limits on each line. */
 export function intentProblem(intent: IntentDraft): string | undefined {
   if (
@@ -471,13 +489,14 @@ export function planGeneration(
   opts: { readonly owner: boolean; readonly drafts?: Drafts },
 ): GenerationPlan {
   const { head } = readSession(root, crs);
-  const { answers: given, agreement: kept, intent } = opts.drafts ?? readDrafts(root, crs);
-  const wrong = intentProblem(intent);
+  const { answers: given, agreement: kept, intent: drafted } = opts.drafts ?? readDrafts(root, crs);
+  const wrong = intentProblem(drafted);
   if (wrong !== undefined) throw new SettingError(wrong);
   const repo = head.outcome === "maintain-project" ? repositoryOf(root, crs, given) : undefined;
   // A repository added to the tray is named without an answer.
   const draft = placed(kept, repo);
   checkAgreement(draft);
+  const intent = agreedIntent(draft, drafted);
   const all: Answers = repo !== undefined ? { ...given, repo } : given;
   // Every answer in the form the spec takes, or the question whose answer it cannot take.
   const answers = head.outcome === null ? all : usableAnswers(head.outcome, all);

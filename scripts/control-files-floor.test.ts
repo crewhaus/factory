@@ -184,6 +184,8 @@ const GATE_DIRS = [
   // The recorded ratings and the few-shot pools.
   ".crewhaus/feedback",
   ".crewhaus/fewshot",
+  // The copies a harness's rehearsals run in.
+  ".crewhaus/rehearsal-work",
 ];
 const GATE_FILES = [
   ".crewhaus/environments.json",

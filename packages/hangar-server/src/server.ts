@@ -92,6 +92,7 @@ import {
   currentLocalIdentity,
   harnessesToSweep,
   homeAuthorizeActor,
+  isHarnessOwner,
   isServiceActor,
   planRetry,
   runRefOf,
@@ -189,6 +190,7 @@ import {
 import { mayMoveBars } from "./bars";
 import { budgetUsedRatio } from "./budget";
 import { bundleFreshness } from "./bundle-freshness";
+import { compileJobArgv } from "./compile-job";
 import { connectionEventsProjection } from "./connection-events";
 import {
   DEFAULT_HANGAR_PORT,
@@ -1933,6 +1935,15 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     };
   };
 
+  /** Whether the current request's caller is the owner of the harness in `dir`. */
+  const ownsHarness = (dir: string): boolean => {
+    const caller = currentRequestAccess()?.caller;
+    if (caller === undefined) return false;
+    const service = caller.via === "service" ? { service: true as const } : {};
+    const actor = { kind: "principal" as const, principal: caller.principal, ...service };
+    return isHarnessOwner(dir, actor, { hangarRoot, now: opts.now ?? (() => Date.now()) });
+  };
+
   /**
    * Activate a prepared build: the activation gates, then the records. A failed gate
    * answers 409 with the deployment as it stands.
@@ -1954,6 +1965,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       dep,
       actor,
       actorIsService: isServiceActor(hangarRoot, actor),
+      actorIsOwner: ownsHarness(liveDirOr404(entry)),
+      hangarRoot,
       cmd: command?.commandId ?? dep,
       gates: activationGates(AREA_RUNTIMES),
       ...(typeof environment === "string" && environment !== "" ? { environment } : {}),
@@ -1983,6 +1996,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         message: answer.message,
         current: answer.current ?? null,
         verb: answer.verb ?? null,
+        gates: answer.gates ?? [],
       },
     };
   };
@@ -2663,17 +2677,24 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         if (!requestAllows(needed, entry.id)) throw forbiddenOn(needed, entry.id);
         // The job starts only while its kind's permission still holds.
         noteNeed(needed);
-        let argv: string[];
+        let argv: readonly string[];
         try {
-          argv = jobArgv(
-            kind,
-            kind === "eval"
-              ? evalJobOptions(body, launchOffers(dir, entry.target))
-              : {
-                  ...(typeof body["dataset"] === "string" ? { dataset: body["dataset"] } : {}),
-                  ...(typeof body["graders"] === "string" ? { graders: body["graders"] } : {}),
-                },
-          );
+          argv =
+            kind === "compile"
+              ? compileJobArgv(dir)
+              : jobArgv(
+                  kind,
+                  kind === "eval"
+                    ? evalJobOptions(body, launchOffers(dir, entry.target))
+                    : {
+                        ...(typeof body["dataset"] === "string"
+                          ? { dataset: body["dataset"] }
+                          : {}),
+                        ...(typeof body["graders"] === "string"
+                          ? { graders: body["graders"] }
+                          : {}),
+                      },
+                );
         } catch (err) {
           if (err instanceof JobArgumentError) throw new HttpError(400, err.message);
           throw err;

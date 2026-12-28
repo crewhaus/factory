@@ -157,9 +157,12 @@ import { maskedPlaceholderPaths } from "../packages/hangar-server/src/spec-edit"
 import { createTestProcessOps } from "../packages/hangar-server/src/testkit";
 import { openHangarRegistry } from "../packages/harness-registry/src/index";
 import {
+  ARTIFACTS_DIR,
   BUILD_NOT_ACTIVE_MESSAGE,
   ENV_FILE_MAX_BYTES,
   EnvWriteError,
+  KEPT_OTHERS,
+  KEPT_PREPARED,
   LOADER_ENV_KEYS,
   RUN_EVENTS_REPLAY_MAX_BYTES,
   SHARED_ENV_BYTES_MAX,
@@ -172,8 +175,10 @@ import {
   createJobQueue,
   createMemoryJobStore,
   evaluateGate,
+  isSecretName,
   loadEnvChain,
   resolveBundle,
+  retainBuild,
   upsertEnvVar,
   verifyActiveBuild,
 } from "../packages/harness-supervisor/src/index";
@@ -1426,8 +1431,11 @@ describe("the release notes name every change a harness without provability: see
     // later, in a bullet of their own.
     const records = [".crewhaus/run/control/runs", ".crewhaus/run/control/inputs"];
     for (const root of records) expect(roots).toContain(root);
+    // So did the copies a harness's rehearsals run in.
+    const copies = ".crewhaus/rehearsal-work";
+    expect(roots).toContain(copies);
     const names = [
-      ...roots.filter((root) => !records.includes(root)),
+      ...roots.filter((root) => root !== copies && !records.includes(root)),
       ".npmrc",
       "StateExport",
       "Grep",
@@ -1448,6 +1456,10 @@ describe("the release notes name every change a harness without provability: see
       later.find((b) => b.includes("`.crewhaus/secrets`") && b.includes("`StateExport`")) ?? "";
     expect(bullet).not.toBe("");
     expect(names.filter((name) => !bullet.includes(name))).toEqual([]);
+    const copiesBullet = later.find((b) =>
+      b.replace(/\s+/g, " ").includes("a tool call that names a rehearsal's copy is refused"),
+    );
+    expect(copiesBullet).toContain(`\`${copies}\``);
     const recordsBullet =
       later.find((b) =>
         b.startsWith(
@@ -2887,6 +2899,76 @@ describe("the release notes name what saved-is-not-deployed changes for every ha
     expect(bullet).toContain("`manager.autoCompile`");
     expect(bullet).toContain("`crewhaus deploy activate`");
   });
+
+  test("a compile keeps its build, and a crash restart puts the active one back", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-kept-")));
+    try {
+      mkdirSync(join(dir, "dist"), { recursive: true });
+      writeFileSync(join(dir, "crewhaus.yaml"), "name: demo\ntarget: channel\n");
+      const entry = join(dir, "dist", "daemon.ts");
+      writeFileSync(entry, "// bundle\n");
+      const { digest } = activateBuildForTest(dir, "dist/daemon.ts");
+      const build = { entry: "dist/daemon.ts", bootInputs: [], shape: "channel" };
+      expect(await retainBuild(dir, build)).toEqual({ kept: true, digest });
+      const clock = createFakeClock();
+      const ops = createFakeProcessOps({ now: clock.now });
+      const supervised = createHarnessSupervisor({
+        harnessDir: dir,
+        target: "channel",
+        ops,
+        clock,
+        plan: () =>
+          buildSpawnPlan({
+            harnessDir: dir,
+            target: "channel",
+            processEnv: {},
+            ports: { port: 3000 },
+          }),
+      });
+      expect((await supervised.start()).ok).toBe(true);
+      writeFileSync(entry, "// a later compile\n");
+      ops.last()?.exit(EXIT_CODES.tool);
+      const running = async (children: number): Promise<void> => {
+        for (let i = 0; i < 400 && ops.children.length < children; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          clock.advance(30_000);
+        }
+      };
+      await running(2);
+      expect(ops.children).toHaveLength(2);
+      expect(readFileSync(entry, "utf8")).toBe("// bundle\n");
+      expect(ops.last()?.request.env?.["CREWHAUS_DEPLOYMENT_ID"]).toBe(
+        "dep_01testtesttesttesttesttest",
+      );
+      const kept = readdirSync(join(dir, ARTIFACTS_DIR)).filter((name) => name !== "lock");
+      expect(kept).toHaveLength(2);
+      supervised.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // The compile and the start that record a build both keep it, and an activation keeps the
+    // one it finds in place with no copy.
+    for (const [site, sites] of [
+      ["apps/cli/src/compile-record.ts", 1],
+      ["packages/control-service/src/deployments.ts", 2],
+    ] as const) {
+      expect({ site, sites: count(read(site), "await retainBuild(") }).toEqual({ site, sites });
+    }
+    const bullet = bulletFor("Compile keeps a copy of each build");
+    for (const name of [".env", ".env.production", ".npmrc"]) {
+      expect([name, isSecretName(name)]).toEqual([name, true]);
+    }
+    expect(bullet.replace(/\s+/g, " ")).toContain("is never part of a build");
+    expect(bullet).toContain("`.crewhaus/run/artifacts/`");
+    expect(KEPT_OTHERS).toBe(5);
+    expect(bullet).toContain("the five newest others");
+    expect(KEPT_PREPARED).toBe(20);
+    expect(bullet.replace(/\s+/g, " ")).toContain("the twenty newest that wait to be activated");
+    const restarts = bulletFor("Restarts run the build you activated");
+    for (const said of ["crash restart", "after a", "reboot", "kept copy is put back"]) {
+      expect(restarts.replace(/\s+/g, " ")).toContain(said);
+    }
+  }, 20_000);
 
   test("a protected environment's quorum guards every pin move and binds content", () => {
     const index = read("apps/cli/src/index.ts");

@@ -1032,6 +1032,9 @@ const INTERPRETERS: ReadonlyMap<string, string> = new Map([
   ["osascript", "e"],
 ]);
 
+/** The programs that run a file or a line they are handed, by name. */
+export const INTERPRETER_PROGRAMS: readonly string[] = Object.freeze([...INTERPRETERS.keys()]);
+
 /** Long options after which a runtime runs code written in its arguments (`node --eval`). */
 const INLINE_CODE_OPTIONS: ReadonlySet<string> = new Set(["--eval", "--print"]);
 

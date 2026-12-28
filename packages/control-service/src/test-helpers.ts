@@ -22,14 +22,30 @@ import {
   openAccess,
 } from "@crewhaus/access-control";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
-import { type ApproverRead, type LeaseProbe, type Ledger, append } from "@crewhaus/control-records";
-import type { HarnessSupervisor, StartResult, StopResult } from "@crewhaus/harness-supervisor";
+import {
+  type ApproverRead,
+  type LeaseProbe,
+  type Ledger,
+  type RehearsalRow,
+  append,
+  casAppend,
+  deploymentsLedger,
+  rehearsalsLedger,
+} from "@crewhaus/control-records";
+import {
+  type HarnessSupervisor,
+  type StartResult,
+  type StopResult,
+  retainBuild,
+} from "@crewhaus/harness-supervisor";
+import { specRevision } from "@crewhaus/ir/policy";
 import {
   type PendingApproval,
   createPendingApprovalStore,
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { REGISTRY_VERSION } from "@crewhaus/tool-registry-manifest";
 import type { AreaRuntime, AuditSinkFor } from "./executor";
 import { homeAuthorizeActor } from "./queued-authority";
 import type { RevocationHarness } from "./revocation";
@@ -45,6 +61,95 @@ export function tempDir(name = "control-service-"): string {
 
 export function removeTempDirs(): void {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
+}
+
+/** A spec every check passes: its key is in {@link readyBuild}'s environment file. */
+export const READY_SPEC =
+  "name: demo\ntarget: channel\nagent:\n  model: claude-sonnet-4-6\n  instructions: Answer.\nbudget:\n  usd: 5\n";
+
+export type ReadyBuild = {
+  readonly dep: string;
+  readonly digest: string;
+  readonly specText: string;
+};
+
+/**
+ * Compile-like: a build in `dist/` kept with its spec, prepared, and rehearsed, in a harness
+ * whose model key is set. Nothing stands between it and an activation. `over` is written over
+ * the prepared row; `rehearsal` is the state its rehearsal ended in, or `null` for none.
+ */
+export async function readyBuild(
+  dir: string,
+  opts: {
+    readonly dep?: string;
+    readonly line?: string;
+    readonly specText?: string;
+    readonly shape?: string;
+    readonly rehearsal?: RehearsalRow["state"] | null;
+    readonly over?: Readonly<Record<string, unknown>>;
+  } = {},
+): Promise<ReadyBuild> {
+  mkdirSync(join(dir, "dist"), { recursive: true });
+  writeFileSync(join(dir, "crewhaus.yaml"), opts.specText ?? READY_SPEC);
+  writeFileSync(join(dir, ".env"), "ANTHROPIC_API_KEY=loopback-only\n");
+  writeFileSync(join(dir, "dist", "daemon.ts"), `// ${opts.line ?? "bundle"}\n`);
+  return keptReady(dir, "dist/daemon.ts", opts);
+}
+
+/** The same for the build that is in the harness now, whatever its saved spec says. */
+export async function keptReady(
+  dir: string,
+  entry: string,
+  opts: Omit<NonNullable<Parameters<typeof readyBuild>[1]>, "line"> = {},
+): Promise<ReadyBuild> {
+  const { specText = READY_SPEC, shape = "channel", rehearsal = "completed" } = opts;
+  const build = {
+    entry,
+    bootInputs: [],
+    shape,
+    specHash: specRevision(specText),
+    compiledWith: REGISTRY_VERSION,
+  };
+  const kept = await retainBuild(dir, build, { specText });
+  if (!kept.kept) throw new Error(kept.reason);
+  const dep = opts.dep ?? mintId("dep");
+  const { digest } = kept;
+  const row = { id: dep, state: "prepared", artifact: { digest, ...build }, kept: true };
+  const added = await casAppend(deploymentsLedger(dir), dep, null, { ...row, ...opts.over });
+  if (!added.ok || !added.applied) throw new Error("the build was not recorded");
+  if (rehearsal !== null) plantRehearsal(dir, { deployment: dep, digest, state: rehearsal });
+  return { dep, digest, specText };
+}
+
+/** A rehearsal of a build, as it ended. */
+export function plantRehearsal(
+  dir: string,
+  of: {
+    readonly deployment: string;
+    readonly digest: string;
+    readonly state: RehearsalRow["state"];
+  },
+): string {
+  const id = mintId("rh");
+  const row = (state: RehearsalRow["state"]): RehearsalRow => ({
+    id,
+    state,
+    deployment: of.deployment,
+    artifactDigest: of.digest,
+    input: { kind: "case", ref: "rehearsal_01", inputDigest: of.digest },
+    effects: { captured: 0, local: 0 },
+    asks: 0,
+    code: "none",
+    cost: { usdMicros: 1000, unpriced: false },
+    holder: { pid: 1, host: HOST, startedAt: "2026-11-01T00:00:00.000Z", head: "cli" },
+    startedAt: "2026-11-01T00:00:00.000Z",
+  });
+  const states = of.state === "running" ? ["running" as const] : ["running" as const, of.state];
+  for (const state of states) {
+    const written = append(rehearsalsLedger(dir), row(state) as never);
+    if (!written.ok) throw new Error(written.reason);
+  }
+  return id;
 }
 
 /** Remove a link to a folder and nothing it leads to. Windows removes one with rmdir. */

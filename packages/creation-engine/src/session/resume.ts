@@ -266,7 +266,8 @@ export function madeItems(root: string, crs: string): readonly CleanupItem[] {
 function cleanable(root: string, crs: string): readonly CleanupItem[] {
   const rows = readResources(root, crs).filter((r) => HARNESS_KINDS.has(r.kind));
   const made = madeItems(root, crs);
-  if (!rows.some(isHeld)) return made;
+  // One it was only about to make is no harness it has.
+  if (!rows.some((r) => isHeld(r) && !notKnownMade(r))) return made;
   const left = rows.filter((r) => r.state === "released");
   return made.filter((item) => !left.some((r) => r.kind === item.kind && r.path === item.path));
 }

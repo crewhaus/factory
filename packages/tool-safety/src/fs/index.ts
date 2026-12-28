@@ -150,6 +150,7 @@ export {
   heldFileRefusal,
   heldInTree,
   isCredentialFileName,
+  isCredentialName,
   isHeldFile,
   keptPlaces,
   landsInGitDirectory,

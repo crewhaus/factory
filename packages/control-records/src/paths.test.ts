@@ -24,6 +24,8 @@ describe("the layout", () => {
       operatorFile: join(CONTROL, "operator.json"),
       approversFile: join(CONTROL, "approvers.json"),
       deploymentsFile: join(CONTROL, "deployments.jsonl"),
+      rehearsalsFile: join(CONTROL, "rehearsals.jsonl"),
+      rehearsalsDir: join(".crewhaus", "run", "rehearsals"),
       harnessIdentityFile: join(CONTROL, "harness.json"),
       heartbeatFile: join(".crewhaus", "run", "control-heartbeat.json"),
       standingRulesFile: join(CONTROL, "standing-rules.jsonl"),

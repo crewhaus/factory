@@ -145,22 +145,38 @@ function movedTo(agreement: AgreementDraft, from: string | undefined, to: string
     return withRows(agreement, { publish });
   }
   const { base: _, server: __, allow_private_target: ___, ...kept } = binding;
+  // One binding is about each repository: the project's takes the place of another for `to`.
+  const others = Object.entries(held as object).filter(
+    ([other, value]) => other === name || !isObject(value) || value["repo"] !== to,
+  );
   return withRows(agreement, {
-    checks: { ...(held as object), [name]: { ...kept, repo: to } },
+    checks: { ...Object.fromEntries(others), [name]: { ...kept, repo: to } },
     publish,
   });
 }
 
-/**
- * What was agreed about the project once the person says they do not know which repository:
- * no row names one, and the rows as they were wait for the next.
- */
-function takenBack(agreement: AgreementDraft, from: string | undefined): AgreementDraft {
-  const { checks: held, publish } = agreement.rows ?? {};
+/** The repository the project's own checks row names, if there is one. */
+function boundRepository(agreement: AgreementDraft, from: string | undefined): string | undefined {
+  const held = agreement.rows?.checks;
   const name = projectBinding(held, from);
   const bound = isObject(held) && name !== undefined ? held[name] : undefined;
-  const repo = from ?? (isObject(bound) ? (bound["repo"] as string | undefined) : undefined);
-  const left = movedPublish(publish, new Set([repo, isObject(bound) ? bound["repo"] : undefined]));
+  const repo = isObject(bound) ? bound["repo"] : undefined;
+  return typeof repo === "string" ? repo : undefined;
+}
+
+/**
+ * What was agreed about the project once the person says they do not know which repository:
+ * no row names one, and the rows as they were wait for the next. What waits already goes on
+ * the repository agreed to since, so everything that waits is about one repository.
+ */
+function takenBack(given: AgreementDraft, from: string | undefined): AgreementDraft {
+  const since = boundRepository(given, from);
+  const agreement =
+    since !== undefined && since !== given.unplaced?.repo ? placed(given, since) : given;
+  const { checks: held, publish } = agreement.rows ?? {};
+  const bound = boundRepository(agreement, from);
+  const repo = from ?? bound;
+  const left = movedPublish(publish, new Set([repo, bound]));
   const unplaced = {
     ...agreement.unplaced,
     ...(repo !== undefined ? { repo } : {}),
@@ -180,7 +196,8 @@ function takenBack(agreement: AgreementDraft, from: string | undefined): Agreeme
   );
 }
 
-const inAnotherRepository = (
+/** What was agreed, once the project is in another repository or in none. */
+export const inAnotherRepository = (
   agreement: AgreementDraft,
   { from, to }: RepositoryMove,
 ): AgreementDraft =>

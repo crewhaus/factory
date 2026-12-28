@@ -184,6 +184,7 @@ import {
   withGateTools,
   withProvabilityFloor,
 } from "./provability";
+import type { RehearsalSwitch } from "./rehearsal";
 import {
   type ResumeRouting,
   assertResumeCompatible,
@@ -2021,15 +2022,27 @@ type EvalRoutingWiring = {
   readonly specName: string;
 };
 
-async function defaultInvoker(
+/**
+ * The invoker every sample runs through when a caller brings none: the agent stack wired
+ * once, and one single-turn chat loop per request. `rehearsal` is the one switch in it: a
+ * rehearsal wraps the tools, answers the questions and keeps the memory in its own copy.
+ *
+ * Exported for `./rehearsal`; the package's callers use {@link runEval}.
+ */
+export async function defaultInvoker(
   ir: IrV0,
-  opts: RunEvalOptions,
+  opts: Pick<
+    RunEvalOptions,
+    "cwd" | "importToolPackage" | "chatLoop" | "concurrency" | "sampleTimeoutMs" | "specDir"
+  >,
   cassette: ToolCassette = { missPolicy: "error" },
   routing?: EvalRoutingWiring,
   /** The harness's period meter (opened once per eval), handed to every sample's loop. */
   periodMeter?: ReturnType<typeof openPeriodSpendMeter>,
+  rehearsal?: RehearsalSwitch,
 ): Promise<AgentInvoker> {
   const wired: SharedAgentDeps = await wireRunOnce(ir, {
+    ...(rehearsal !== undefined ? { shape: rehearsal.shape, commands: rehearsal.commands } : {}),
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
     ...(opts.importToolPackage !== undefined ? { importToolPackage: opts.importToolPackage } : {}),
   });
@@ -2129,15 +2142,20 @@ async function defaultInvoker(
       }
     }
     if (fabricOn) {
+      const memoryRoot = rehearsal?.memoryRoot ?? req.sessionRootDir;
       const memWired = await wireMemory(memoryFragmentFromIr(ir), {
         catalog: {
           register: (tool) => {
             tools.push(tool);
           },
         },
-        cwd: req.sessionRootDir,
+        cwd: memoryRoot,
         sessionRootDir: req.sessionRootDir,
-        homeDir: req.sessionRootDir,
+        homeDir: memoryRoot,
+        // A harness that keeps what each conversation knows apart: this is one of its own.
+        ...(rehearsal !== undefined && ir.continuity?.scope === "session"
+          ? { sessionScope: req.runContext.sessionId }
+          : {}),
         ...(sampleGateSkills.length > 0 ? { builtinSkills: sampleGateSkills } : {}),
       });
       memoryOpt = memWired.options.memory;
@@ -2190,6 +2208,7 @@ async function defaultInvoker(
         gate?.cassetteEffects,
       );
     }
+    if (rehearsal !== undefined) tools = rehearsal.wrap(tools);
     const sampleOut = fanOut ? createSampleOutputWriter({ label: req.sample.id }) : undefined;
     try {
       const agentOutput = await chatLoop({
@@ -2201,13 +2220,17 @@ async function defaultInvoker(
         skills,
         slashCommands,
         ...(wired.subAgents !== undefined && wired.spawnSubAgent !== undefined
-          ? { subAgents: wired.subAgents, spawnSubAgent: wired.spawnSubAgent }
+          ? {
+              subAgents: wired.subAgents,
+              spawnSubAgent: rehearsal?.spawn(wired.spawnSubAgent) ?? wired.spawnSubAgent,
+            }
           : {}),
         ...(memoryOpt !== undefined ? { memory: memoryOpt } : {}),
         ...(continuityOpt !== undefined ? { continuity: continuityOpt } : {}),
         ...(gate !== undefined ? { provability: gate.provability } : {}),
         permissionRules: wired.permissionRules,
         permissionMode: "auto",
+        ...(rehearsal !== undefined ? rehearsal.loop : {}),
         // A wired code-execution tool passes the sandbox floor exactly when
         // `crewhaus run` and the compiled bundle would let it (CREWHAUS_SANDBOX).
         ...(wired.sandboxAvailable !== undefined

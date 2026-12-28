@@ -53,7 +53,6 @@ import {
   runRowOf,
 } from "@crewhaus/control-service";
 import { sessionHolder } from "@crewhaus/creation-engine/session";
-import { readSpecHeader } from "@crewhaus/harness-inventory";
 import {
   type HangarHarnessEntry,
   type HangarRegistry,
@@ -118,12 +117,12 @@ import {
   workspaceJobEnv,
 } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PreflightItem, workspaceItems } from "@crewhaus/preflight";
+import { liveTarget } from "./compile-job";
 import { knownControlPort, parseControlPort } from "./control-client";
 import { mergedSpawnEnv } from "./env-file";
 import { HttpError } from "./http";
 import { currentCommand } from "./receipts";
 import { DEV_JOB_KIND, MCP_JOB_KIND } from "./runtime-ops";
-import { readSpecFile } from "./spec-read";
 
 /**
  * The job vocabulary — which jobs the M2 action faces submit, and the closed
@@ -383,19 +382,6 @@ export type ProcessLayer = {
   boot(): Promise<{ readonly adopted: number; readonly lost: number; readonly jobs: number }>;
   close(): void;
 };
-
-/** The `target:` the harness's spec declares right now, or undefined when the
- *  spec is absent/unreadable (the registry's cached row is then the answer). */
-function liveTarget(harnessDir: string): string | undefined {
-  try {
-    const text = readSpecFile(join(harnessDir, "crewhaus.yaml"));
-    if (text === undefined) return undefined;
-    const header = readSpecHeader(text);
-    return header.target !== undefined && header.target !== "" ? header.target : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * What holds a harness's mutating lease, in words. A CLI holder's kind is the verb it

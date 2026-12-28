@@ -45,6 +45,10 @@ export type ControlPaths = {
   readonly approversFile: string;
   /** The deployment records: compile's `prepared` rows and activation's moves. */
   readonly deploymentsFile: string;
+  /** The rehearsals of its builds: one row per move, no text, path or name. */
+  readonly rehearsalsFile: string;
+  /** What each rehearsal showed, one directory per rehearsal: masked, capped previews. */
+  readonly rehearsalsDir: string;
   /** The harness's portable identity, `{v, id, slug?, createdAt}`. */
   readonly harnessIdentityFile: string;
   /**
@@ -112,6 +116,8 @@ export function controlPaths(harnessDir: string): ControlPaths {
     operatorFile: join(controlDir, "operator.json"),
     approversFile: join(controlDir, "approvers.json"),
     deploymentsFile: join(controlDir, "deployments.jsonl"),
+    rehearsalsFile: join(controlDir, "rehearsals.jsonl"),
+    rehearsalsDir: join(runDir, "rehearsals"),
     harnessIdentityFile: join(controlDir, "harness.json"),
     heartbeatFile: join(runDir, "control-heartbeat.json"),
     standingRulesFile: join(controlDir, "standing-rules.jsonl"),
