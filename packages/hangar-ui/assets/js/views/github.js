@@ -11,9 +11,12 @@
  *   nothing: what is said comes from Home (`github.status?flow=`), which answers only the
  *   person who started the flow. When Home knows nothing of it, the page says only that you
  *   are back, and how things stand. Both then leave the address, so a reload repeats nothing.
+ *   Until Home has answered, the address stays and Retry asks for the result again.
  * - Every act shows its command, is read as done only from its receipt, and says what Home
- *   could not finish. After it the page reads its state again, and focus stays where the act
- *   was.
+ *   could not finish. After it the page reads its state again.
+ * - **A drawing changes only the parts that say something else now.** What is typed, chosen
+ *   or in focus in the others stays, and focus moves to an act's result only from the
+ *   control that was pressed, never from where a person has gone on to.
  *
  * The models are pure and exported for tests; the page builds DOM with `el` alone.
  */
@@ -191,6 +194,7 @@ export function installationModel(installation, app) {
 export function appState(app) {
   const installations = list(app?.installations);
   const every = (test) => installations.length > 0 && installations.every(test);
+  if (app?.recording === true) return { tone: "warn", word: "Almost ready" };
   if (app?.state === "creating") return { tone: "warn", word: "Not created yet" };
   if (app?.state === "failed") return { tone: "bad", word: "Not created" };
   if (app?.state !== "connected") return { tone: "warn", word: text(app?.state) || "Unknown" };
@@ -220,21 +224,27 @@ export function appModel(app, store) {
   const does = app?.access === "propose" ? "Read and open pull requests" : "Read only";
   const installations = list(app?.installations);
   const again =
-    app?.state === "creating" || app?.state === "failed"
-      ? {
-          line: `Not created on GitHub yet.${app.state === "creating" ? " Home removes this by itself." : ""}`,
-          // The choices it was started with, so nothing is asked twice.
-          choices: {
-            ...EMPTY_CHOICES,
-            where: text(app?.account) === "" ? "personal" : "organization",
-            org: text(app?.account),
-            elsewhere: host !== null && host !== "github.com",
-            host: host !== null && host !== "github.com" ? host : "",
-            access: app?.access === "propose" ? "propose" : "read",
-            issues: app?.issuesWrite === true,
-          },
+    app?.recording === true
+      ? // GitHub made it: starting again would make another one.
+        {
+          line: "Created on GitHub. Home finishes recording it within fifteen minutes.",
+          choices: null,
         }
-      : null;
+      : app?.state === "creating" || app?.state === "failed"
+        ? {
+            line: `Not created on GitHub yet.${app.state === "creating" ? " Home removes this by itself." : ""}`,
+            // The choices it was started with, so nothing is asked twice.
+            choices: {
+              ...EMPTY_CHOICES,
+              where: text(app?.account) === "" ? "personal" : "organization",
+              org: text(app?.account),
+              elsewhere: host !== null && host !== "github.com",
+              host: host !== null && host !== "github.com" ? host : "",
+              access: app?.access === "propose" ? "propose" : "read",
+              issues: app?.issuesWrite === true,
+            },
+          }
+        : null;
   return {
     connection,
     name: text(app?.name) || connection,
@@ -286,17 +296,44 @@ const WHY = Object.freeze({
   unreadable: "GitHub access can't be read.",
 });
 
-/** One harness and the repository it reaches, with until when, or why not now. Pure. */
+/** The same while access Home issued still stands: the harness holds no copy it can use. */
+const WHY_STANDING = Object.freeze({
+  absent: "Its copy of its GitHub access is missing.",
+  expired: "Its copy of its GitHub access has expired.",
+  unreadable: "Its copy of its GitHub access can't be read.",
+});
+
+/**
+ * One harness and the repository it reaches, with until when, or why not now. `stands` is
+ * until when access Home issued still counts though the harness cannot use it. Pure.
+ */
 export function boundModel(row, names) {
   const harness = text(row?.harness);
   const why = row?.why === null || row?.why === undefined ? null : text(row.why);
+  const until = typeof row?.leaseUntil === "string" ? row.leaseUntil : null;
+  const verb = text(row?.verb);
+  const renews = verb !== "" && verb === githubTwin("github.leases.refresh", { hrn: harness });
   return {
     harness,
     binding: text(row?.binding),
+    listed: names?.has(harness) === true,
     name: names?.get(harness) ?? harness,
     repo: text(row?.repo),
-    until: why === null && typeof row?.leaseUntil === "string" ? row.leaseUntil : null,
-    why: why === null ? null : (WHY[why] ?? "It has no GitHub access now."),
+    until: why === null ? until : null,
+    stands: why === null ? null : until,
+    why:
+      why === null
+        ? until === null
+          ? "How long its GitHub access lasts is not known."
+          : null
+        : until === null
+          ? (WHY[why] ?? "It has no GitHub access now.")
+          : (WHY_STANDING[why] ?? "It cannot use its GitHub access now."),
+    note: text(row?.note) === "" ? null : row.note,
+    /** Whether Home can issue its access again, where the harness is. */
+    renews,
+    /** The command that ends the access of a harness Home cannot renew it for. */
+    ends: verb !== "" && !renews ? verb : null,
   };
 }
 
@@ -364,13 +401,52 @@ export function connectBody(choices) {
   };
 }
 
+const CHOICES_KEPT = "hangar.github.choices";
+
+/** The choices kept for the way back, as this form holds them, or `null`. Pure. */
+export function choicesFrom(kept) {
+  let raw;
+  try {
+    raw = JSON.parse(text(kept));
+  } catch {
+    return null;
+  }
+  if (raw === null || typeof raw !== "object") return null;
+  return {
+    where: raw.where === "organization" ? "organization" : "personal",
+    org: text(raw.org),
+    elsewhere: raw.elsewhere === true,
+    host: text(raw.host),
+    access: raw.access === "propose" ? "propose" : "read",
+    issues: raw.issues === true,
+  };
+}
+
+/** This tab's storage, which outlives the trip to GitHub; a browser may refuse it. */
+function kept(use) {
+  try {
+    return use(window.sessionStorage) ?? null;
+  } catch {
+    return null;
+  }
+}
+const keepChoices = (choices) =>
+  kept((storage) => storage.setItem(CHOICES_KEPT, JSON.stringify(choices)));
+/** What was chosen before leaving for GitHub, once. */
+function takeChoices() {
+  const found = kept((storage) => storage.getItem(CHOICES_KEPT));
+  kept((storage) => storage.removeItem(CHOICES_KEPT));
+  return choicesFrom(found);
+}
+
 /**
- * The person's own GitHub account: linked, and as whom; or what linking it needs. `links` is
- * their answer of `access.links.list`, `apps` those of `github.status`, or `null` when it could
- * not be read. Pure.
+ * The person's own GitHub account: linked, and as whom; or what linking it needs. `meRead`
+ * says that Home answered who asks; `self` is their id, or undefined on a Home nobody signs in
+ * to, where every link is theirs. `links` is their answer of `access.links.list`, `apps` those
+ * of `github.status`, or `null` when it could not be read. Pure.
  */
-export function accountModel({ self, links, apps, mayConnect }) {
-  if (links?.ok !== true || !Array.isArray(links.body?.items)) {
+export function accountModel({ meRead, self, links, apps, mayConnect }) {
+  if (meRead !== true || links?.ok !== true || !Array.isArray(links.body?.items)) {
     return { state: "unread", line: "Your linked accounts couldn't be read." };
   }
   const mine = links.body.items.filter(
@@ -401,18 +477,46 @@ export function accountModel({ self, links, apps, mayConnect }) {
 // Small parts
 // ---------------------------------------------------------------------------
 
+/** The ids of the controls at work: one that is drawn again meanwhile is born at work. */
+const working = new Set();
+
 /**
  * Run `work` for one press. The button says it is at work with `aria-disabled`, never
  * `disabled`, so focus stays on it, and a second press does nothing.
  */
 async function pressed(control, work) {
   if (control.getAttribute("aria-disabled") === "true") return;
+  const { id } = control;
   control.setAttribute("aria-disabled", "true");
+  if (id !== "") working.add(id);
   try {
     await work();
   } finally {
+    working.delete(id);
     control.removeAttribute("aria-disabled");
+    if (id !== "") document.getElementById(id)?.removeAttribute("aria-disabled");
   }
+}
+
+/** Whether focus is on `control`, or on the one drawn in its place, or nowhere. */
+function focusFree(control) {
+  const active = document.activeElement;
+  return (
+    active === null ||
+    active === document.body ||
+    active === control ||
+    (control !== null && text(control?.id) !== "" && active.id === control.id)
+  );
+}
+
+/** Add or take one id among those that describe a control. */
+function describe(control, id, on) {
+  const others = text(control.getAttribute("aria-describedby"))
+    .split(" ")
+    .filter((word) => word !== "" && word !== id);
+  const ids = on ? [id, ...others] : others;
+  if (ids.length === 0) control.removeAttribute("aria-describedby");
+  else control.setAttribute("aria-describedby", ids.join(" "));
 }
 
 const sameAs = (command) =>
@@ -427,11 +531,11 @@ const noCommand = (reason) =>
   reason === "" ? null : el("p", { class: "muted small", text: reason });
 
 /** A link to a page elsewhere, or its words alone when the address is not one to follow. */
-function linkOut(address, label, className = null) {
+function linkOut(address, label, attrs = {}) {
   const href = safeHref(address);
   return href === null
     ? el("span", { text: label })
-    : el("a", { class: className, href, rel: "noopener noreferrer", text: label });
+    : el("a", { ...attrs, href, rel: "noopener noreferrer", text: label });
 }
 
 /** A sentence of Home's, with each https address in it as a link. */
@@ -459,21 +563,32 @@ const button = (label, work, attrs = {}) => {
     class: "btn",
     type: "button",
     text: label,
+    "aria-disabled": working.has(attrs.id) ? "true" : null,
     onClick: () => void pressed(control, work),
     ...attrs,
   });
   return control;
 };
 
-/** The line under a button for why it did nothing: shown, and said at once. */
-function refusalLine() {
-  const node = el("p", { class: "field-issue", hidden: true });
+/**
+ * The line under a button for why it did nothing: shown, tied to the button, and said at
+ * once. The next press clears it, so it never stands beside another answer.
+ */
+function refusalLine(control) {
+  const id = `${control.id}-why`;
+  const node = el("p", { class: "field-issue", id, hidden: true });
   return {
     node,
-    says: (message, control) => {
+    clear: () => {
+      node.textContent = "";
+      node.hidden = true;
+      describe(control, id, false);
+    },
+    says: (message) => {
       node.textContent = message;
       node.hidden = false;
-      control.focus();
+      describe(control, id, true);
+      if (focusFree(control)) control.focus();
       announce(message, { assertive: true });
     },
   };
@@ -548,13 +663,14 @@ const OWNER_ONLY =
 // ---------------------------------------------------------------------------
 
 /**
- * Start one flow and go where it leads: a fresh command for this press. Answers what to say
- * when the page stays where it is.
+ * Start one flow and go where it leads: a fresh command for this press. `leaving` runs right
+ * before the page is left. Answers what to say when the page stays where it is.
  */
-async function goToGithub(operation, opts) {
+async function goToGithub(operation, opts, leaving) {
   const answer = await createAction(operation, opts).run();
   const path = wasMade(answer) ? pathToGithub(answer) : null;
   if (path !== null) {
+    leaving?.();
     window.location.assign(path);
     return null;
   }
@@ -563,20 +679,21 @@ async function goToGithub(operation, opts) {
 
 /**
  * A button that goes to GitHub, with its own line for a refusal. `opts` answers what to send,
- * or `null` when a field needs another answer first.
+ * or `null` when a field needs another answer first. `attrs` holds its id.
  */
-function githubButton(label, operation, opts, signal, attrs = {}) {
-  const why = refusalLine();
+function githubButton(label, operation, opts, signal, attrs, leaving) {
   const control = button(
     label,
     async () => {
+      why.clear();
       const sends = opts();
       if (sends === null) return;
-      const refused = await goToGithub(operation, sends);
-      if (signal?.aborted !== true && refused !== null) why.says(refused, control);
+      const refused = await goToGithub(operation, sends, leaving);
+      if (signal?.aborted !== true && refused !== null) why.says(refused);
     },
     attrs,
   );
+  const why = refusalLine(control);
   return [control, why.node];
 }
 
@@ -584,42 +701,55 @@ function githubButton(label, operation, opts, signal, attrs = {}) {
 // Your GitHub account: here, and in Your account
 // ---------------------------------------------------------------------------
 
-/**
- * The person's own GitHub account: link it, or who it is linked to, with Unlink. `again`
- * draws whatever holds it afresh and moves focus there; `here` says it is on the GitHub page.
- * One function for that page and for Your account.
- */
-export async function githubAccount({ me, links, apps, signal, again, here = false }) {
-  const self = me?.ok === true ? me.body?.principal?.id : undefined;
-  const model = accountModel({
-    self,
+const accountOf = ({ me, links, apps }) =>
+  accountModel({
+    meRead: me?.ok === true,
+    self: me?.body?.principal?.id,
     links,
     apps,
     mayConnect: can(me, "home.settings.manage"),
   });
+
+const UNREAD = "Can't reach GitHub's connections right now.";
+const UNLINKED = "Your GitHub account is no longer linked";
+
+/**
+ * The person's own GitHub account: link it, or who it is linked to, with Unlink. `again`
+ * draws whatever holds it afresh, once the button it is given has unlinked; `here` says it is
+ * on the GitHub page. One function for that page and for Your account.
+ */
+export async function githubAccount({ me, links, apps, signal, again, here = false }) {
+  const model = accountOf({ me, links, apps });
   if (model.state === "linked") {
-    const why = refusalLine();
-    return el("div", { class: "github-account" }, [
-      ...model.links.map((link) => {
-        const unlink = button("Unlink", async () => {
-          const answer = await createAction("access.links.revoke", {
-            params: { lnk: link.id },
-            body: {},
-          }).run();
-          if (signal?.aborted === true) return;
-          if (!wasMade(answer))
-            return why.says(whyNotMade(answer) ?? "It is still linked.", unlink);
-          await again();
-          announce("Your GitHub account is no longer linked.");
-        });
+    return el(
+      "div",
+      { class: "github-account" },
+      model.links.map((link) => {
+        const unlink = button(
+          "Unlink",
+          async () => {
+            why.clear();
+            const answer = await createAction("access.links.revoke", {
+              params: { lnk: link.id },
+              body: {},
+            }).run();
+            if (signal?.aborted === true) return;
+            if (!wasMade(answer)) return why.says(whyNotMade(answer) ?? "It is still linked.");
+            const read = await again(unlink);
+            const unread = read?.seen === false;
+            announce(`${UNLINKED}.${unread ? ` ${UNREAD}` : ""}`, { assertive: unread });
+          },
+          { id: `github-unlink-${link.id}`, "aria-describedby": `github-linked-${link.id}` },
+        );
+        const why = refusalLine(unlink);
         return el("div", null, [
-          el("p", { text: link.line }),
+          el("p", { id: `github-linked-${link.id}`, text: link.line }),
           unlink,
+          why.node,
           sameAs(githubTwin("access.links.revoke", { lnk: link.id })),
         ]);
       }),
-      why.node,
-    ]);
+    );
   }
   if (model.state === "ready") {
     return el("div", { class: "github-account" }, [
@@ -627,7 +757,9 @@ export async function githubAccount({ me, links, apps, signal, again, here = fal
         class: "muted",
         text: "Link it so that Home knows which GitHub account is yours.",
       }),
-      ...githubButton("Link GitHub", "me.links.github.start", () => ({ body: {} }), signal),
+      ...githubButton("Link GitHub", "me.links.github.start", () => ({ body: {} }), signal, {
+        id: "github-link",
+      }),
       noCommand(await noTwinWords("me.links.github.start")),
     ]);
   }
@@ -639,15 +771,73 @@ export async function githubAccount({ me, links, apps, signal, again, here = fal
 }
 
 // ---------------------------------------------------------------------------
+// Drawing again, and where focus is
+// ---------------------------------------------------------------------------
+
+/**
+ * Make `nodes` the children of `root`, in order. One that is there already and stays in its
+ * order is never taken off the page, so what is typed or in focus in it stays as it is.
+ */
+function arrange(root, nodes) {
+  for (const child of [...root.childNodes]) if (!nodes.includes(child)) root.removeChild(child);
+  let at = root.firstChild;
+  for (const node of nodes) {
+    if (node === at) at = at.nextSibling;
+    else root.insertBefore(node, at);
+  }
+}
+
+/**
+ * Where focus is inside `root` before it is drawn again; `null` when it is free to move (it
+ * is on the pressed `control`, or nowhere) or is on another part of the console.
+ */
+function placeOf(root, control) {
+  const node = document.activeElement;
+  if (focusFree(control) || !root.contains(node)) return null;
+  const { selectionStart: start, selectionEnd: end } = node;
+  return { node, id: text(node.id), says: node.textContent, start, end };
+}
+
+/** Put focus back where it was: on the same control, or on the one drawn in its place. */
+function putBack(root, was) {
+  if (document.activeElement === was.node) return true;
+  const node = was.node.isConnected
+    ? was.node
+    : was.id !== ""
+      ? document.getElementById(was.id)
+      : [...root.querySelectorAll(was.node.tagName)].find((n) => n.textContent === was.says);
+  if (node === null || node === undefined) return false;
+  node.focus();
+  if (typeof was.start === "number") node.setSelectionRange?.(was.start, was.end);
+  return true;
+}
+
+/** Focus the first of `ids` that is on the page. */
+function focusFirst(ids) {
+  for (const id of ids) {
+    const node = document.getElementById(id);
+    if (node !== null) return node.focus();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The page
 // ---------------------------------------------------------------------------
 
 const cardId = (con) => `github-app-${con}`;
 const reposId = (con) => `github-repositories-${con}`;
+/** Beside an app's Disconnect button, where a disconnect that was not made is told. */
+const endsId = (con) => `github-ends-${con}`;
 const ACCOUNT_ID = "github-account";
 const CONNECT_ID = "github-connect";
+const WHERE_ID = "github-step-where";
 const CREATE_ID = "github-step-create";
+const HARNESSES_ID = "github-harnesses";
 const RESULT_ID = "github-result";
+const RETRY_ID = "github-retry";
+const NO_APP_ID = "github-no-app";
+
+const NO_APP = "This Home has no GitHub App with that id.";
 
 /** Where focus goes for a step, on the page as it is drawn: the heading of what it changed. */
 function headingFor(step, connection, view) {
@@ -667,15 +857,20 @@ export async function renderGithub(root, ctx = {}) {
   /** What the page holds between two drawings: the form's draft, and the last result. */
   const state = {
     choices: { ...EMPTY_CHOICES },
+    /** Counts the times the form was given its choices: each time it is drawn afresh. */
+    filled: 0,
     connecting: false,
     /** `{at, heading, lines}`: `at` is the id of the heading it is drawn under. */
     result: null,
+    /** What the address asked for, until Home has answered it. */
+    arriving: asked.back !== null || asked.app !== null,
   };
   clear(root).appendChild(skeleton(4));
 
-  const read = async (flow) => {
+  const read = async () => {
+    const flow = state.arriving ? asked.back?.ref : undefined;
     const [status, me, links, feed] = await Promise.all([
-      call("github.status", flow === undefined ? {} : { query: { flow } }),
+      call("github.status", typeof flow === "string" ? { query: { flow } } : {}),
       call("me.get"),
       call("access.links.list", { query: { limit: "500" } }),
       api.harnesses().catch(() => []),
@@ -684,26 +879,78 @@ export async function renderGithub(root, ctx = {}) {
   };
 
   let last;
-  /** Draw what was read, then put focus on `focusId` when it is there. */
-  const show = async (found, focusId) => {
+  let view = { apps: [] };
+  /** The parts on the page, by name: what each says, and its node. */
+  let drawn = new Map();
+  /** The field for each app's key: it holds the file a person chose, so it is drawn once. */
+  const keyFields = new Map();
+  let connect = null;
+
+  /**
+   * Draw what was read. Focus goes to the first of `to` that is on the page, unless the
+   * person has moved on from `from`, the control they pressed: then it stays with them.
+   */
+  const show = async (found, to = [], from = null) => {
     last = found;
-    await draw(found);
-    if (gone() || focusId === undefined) return;
-    document.getElementById(focusId)?.focus();
-  };
-  const again = async (focusId) => {
-    const fresh = await read();
-    if (!gone()) await show(fresh, focusId);
+    const parts = await partsOf(found);
+    if (gone()) return;
+    const was = placeOf(root, from);
+    const free = was === null && focusFree(from);
+    const next = new Map();
+    for (const { key, says, make } of parts) {
+      const sign = JSON.stringify(says);
+      const before = drawn.get(key);
+      next.set(key, before?.sign === sign ? before : { sign, node: make() });
+    }
+    drawn = next;
+    connect?.tell(view.apps.length === 0);
+    arrange(
+      root,
+      [...next.values()].map((part) => part.node),
+    );
+    const moves = was === null ? free : !putBack(root, was);
+    if (!moves || to.length === 0) return;
+    focusFirst([
+      ...to,
+      ...(state.result === null ? [] : [placeResult(state.result.at)]),
+      RETRY_ID,
+      ...view.apps.slice(0, 1).map((app) => cardId(app.connection)),
+      CONNECT_ID,
+      ACCOUNT_ID,
+      RESULT_ID,
+    ]);
   };
 
+  let reads = 0;
+  /**
+   * Read Home's state again and draw it, unless a later read is on its way. Answers whether it
+   * could be read, and whether what the address asked for was told.
+   */
+  const again = async (to, from) => {
+    reads += 1;
+    const turn = reads;
+    const found = await read();
+    if (gone()) return { seen: false, told: false };
+    const came = turn === reads ? arrive(found) : undefined;
+    if (turn === reads) await show(found, came?.to ?? to, from);
+    // After the shell has said the page's title, which it does as the page arrives.
+    if (came?.says !== undefined) later(came.says);
+    return { seen: found.status.ok, told: came?.says !== undefined };
+  };
+  const later = (words, opts) =>
+    setTimeout(() => {
+      if (!gone()) announce(words, opts);
+    }, 0);
+
   /** Run one command of the page and say what it came to, under the heading `at`. */
-  const act = async (operation, opts, { at, done, not, focusId }) => {
+  const act = async (operation, opts, { at, notAt = at, done, not, to, stays }) => {
+    const from = document.activeElement;
     const answer = await createAction(operation, opts).run();
     if (gone()) return;
     const made = wasMade(answer);
     const why = made ? undefined : whyNotMade(answer);
-    state.result = {
-      at,
+    const result = {
+      at: made ? at : notAt,
       heading: made ? done : not,
       lines: [
         ...(why === undefined ? [] : [why]),
@@ -711,26 +958,83 @@ export async function renderGithub(root, ctx = {}) {
         ...(text(answer.body?.next) !== "" ? [answer.body.next] : []),
       ],
     };
-    await again(made ? focusId : (opts.stays ?? focusId));
+    state.result = result;
+    const { seen } = await again(made ? [to] : [stays, to], from);
     if (gone()) return;
-    announce([`${state.result.heading}.`, ...state.result.lines].join(" "), { assertive: !made });
+    announce([`${result.heading}.`, ...result.lines, ...(seen ? [] : [UNREAD])].join(" "), {
+      assertive: !made || !seen,
+    });
   };
 
-  const resultAt = (id) => (state.result?.at === id ? resultBox(state.result) : null);
+  /**
+   * What the address asked for, once Home has answered: the result of a way back, in the step
+   * it changed, or one app's card. `undefined` while Home has not answered, so a later read
+   * asks again. Someone who may not read Home's apps is never told more about their own
+   * account than how it stands.
+   */
+  const arrive = ({ status }) => {
+    if (!state.arriving) return undefined;
+    const refused = status.status === 403 && asked.back?.step === "account";
+    if (!status.ok && !refused) return undefined;
+    state.arriving = false;
+    view = viewOf(status);
+    if (asked.back === null) {
+      return view.apps.some((a) => a.connection === asked.app)
+        ? { to: [cardId(asked.app)] }
+        : { to: [NO_APP_ID], says: NO_APP };
+    }
+    const result = status.body?.flow ?? null;
+    const back = backModel(asked.back, result);
+    let at = headingFor(back.step, back.connection, view);
+    if (back.step === "create") {
+      // GitHub made the app: what was chosen for it is done with. Otherwise it is asked once.
+      const chosen = takeChoices();
+      const made = back.known && ["app-created", "app-pending"].includes(result.outcome);
+      if (chosen !== null && !made) fill(chosen);
+      if (at === CREATE_ID) {
+        state.connecting = true;
+        if (chosen === null) at = WHERE_ID;
+      }
+    }
+    // What Home knows is said in the step it changed; the rest only that you are back.
+    state.result = {
+      at: back.known ? at : RESULT_ID,
+      heading: back.heading,
+      lines: back.lines,
+    };
+    // The address has done its part: a reload, or a copy of it, repeats nothing.
+    window.history?.replaceState?.(window.history.state, "", hrefFleet("connections", "github"));
+    return { to: [at], says: [`${back.heading}.`, ...back.lines].join(" ") };
+  };
+
+  /** Give the form these choices: it is drawn afresh with them. */
+  const fill = (choices) => {
+    state.choices = { ...choices };
+    state.filled += 1;
+  };
+
+  /** The headings a result can be told under, on the page as it is drawn now. */
+  let spots = new Set();
+  const placeResult = (at) => (spots.has(at) ? at : RESULT_ID);
+  const resultIn = (id) =>
+    state.result !== null && placeResult(state.result.at) === id ? state.result : null;
+  const resultAt = (id) => {
+    const result = resultIn(id);
+    return result === null ? null : resultBox(result);
+  };
 
   // ---- One app -----------------------------------------------------------
 
-  function appCard(card, me, keyWords) {
+  function appCard(card, { settings, checks, keyWords }) {
     const { connection: con, name } = card;
-    const settings = can(me, "home.settings.manage");
-    const checks = card.made && can(me, "home.registry.manage");
+    const described = { "aria-describedby": cardId(con) };
     const pick = (label, id) => [
       ...githubButton(
         label,
         "github.installations.start",
         () => ({ params: { con }, body: {} }),
         signal,
-        { class: "btn btn-primary", id },
+        { class: "btn btn-primary", id, ...described },
       ),
       sameAs(githubTwin("github.installations.start", { con })),
     ];
@@ -747,12 +1051,17 @@ export async function renderGithub(root, ctx = {}) {
         ? null
         : el("div", null, [
             el("p", { text: card.again.line }),
-            settings
-              ? button("Start again", () => {
-                  state.choices = { ...card.again.choices };
-                  state.connecting = true;
-                  return show(last, CREATE_ID);
-                })
+            settings && card.again.choices !== null
+              ? button(
+                  "Start again",
+                  () => {
+                    fill(card.again.choices);
+                    state.connecting = true;
+                    state.result = null;
+                    return show(last, [CREATE_ID], document.activeElement);
+                  },
+                  { id: `github-again-${con}`, ...described },
+                )
               : null,
           ]),
       card.keyMissing ? keyField(card, settings, keyWords) : null,
@@ -767,13 +1076,21 @@ export async function renderGithub(root, ctx = {}) {
               : []),
             ...repositories.installations.flatMap((i) => [
               el("p", { text: i.line }),
-              i.on === "open" ? el("p", null, [linkOut(i.page, i.label, "btn")]) : null,
+              i.on === "open"
+                ? el("p", null, [
+                    linkOut(i.page, i.label, {
+                      class: "btn",
+                      id: `github-open-${i.connection}`,
+                      ...described,
+                    }),
+                  ])
+                : null,
               ...(i.on === "pick" && settings
                 ? pick("Continue to GitHub", `github-pick-${i.connection}`)
                 : []),
             ]),
           ]),
-      checks
+      checks && card.made
         ? el("div", { class: "github-act" }, [
             button(
               "Check now",
@@ -785,10 +1102,11 @@ export async function renderGithub(root, ctx = {}) {
                     at: reposId(con),
                     done: "Home has read this app on GitHub again",
                     not: "Home could not read this app on GitHub",
-                    focusId: checkId,
+                    to: checkId,
+                    stays: checkId,
                   },
                 ),
-              { id: checkId, "aria-describedby": cardId(con) },
+              { id: checkId, ...described },
             ),
             sameAs(githubTwin("github.installations.sync", { con })),
           ])
@@ -799,7 +1117,7 @@ export async function renderGithub(root, ctx = {}) {
 
   function disconnectPart({ connection: con, name }) {
     const id = `github-disconnect-${con}`;
-    return el("div", { class: "github-act" }, [
+    return el("div", { class: "github-act", id: endsId(con) }, [
       button(
         "Disconnect",
         () =>
@@ -812,31 +1130,49 @@ export async function renderGithub(root, ctx = {}) {
             onConfirm: () =>
               void act(
                 "github.disconnect",
-                { params: { con }, body: { confirmName: name }, stays: id },
+                { params: { con }, body: { confirmName: name } },
                 {
                   at: RESULT_ID,
+                  // Not made, it is told where the person is: beside the button.
+                  notAt: endsId(con),
                   done: `${name} is disconnected`,
                   not: `${name} is not disconnected`,
-                  focusId: RESULT_ID,
+                  to: RESULT_ID,
+                  stays: id,
                 },
               ),
+            // The card may have been drawn again while the dialog was open.
+            onClose: () => {
+              if (focusFree(null)) document.getElementById(id)?.focus();
+            },
           }),
         { class: "btn btn-danger", id, "aria-describedby": cardId(con) },
       ),
+      resultAt(endsId(con)),
       sameAs(githubTwin("github.disconnect", { con, appName: name })),
     ]);
   }
 
-  /** Home has no key for an app: the file GitHub gives its owner is read here, and sent once. */
+  /** The field for an app's key, the same one for as long as it says the same. */
   function keyField(card, settings, keyWords) {
+    const sign = JSON.stringify([settings, card.settings, keyWords]);
+    const before = keyFields.get(card.connection);
+    if (before?.sign === sign) return before.node;
+    const node = newKeyField(card, settings, keyWords);
+    keyFields.set(card.connection, { sign, node });
+    return node;
+  }
+
+  /** Home has no key for an app: the file GitHub gives its owner is read here, and sent once. */
+  function newKeyField(card, settings, keyWords) {
     const id = `github-key-${card.connection}`;
     const why = el("p", { class: "field-issue", id: `${id}-error`, hidden: true });
     const says = (message) => {
       why.textContent = message;
       why.hidden = false;
       input.setAttribute("aria-invalid", "true");
-      input.setAttribute("aria-describedby", `${id}-error ${id}-hint`);
-      input.focus();
+      describe(input, `${id}-error`, true);
+      if (focusFree(send)) input.focus();
       announce(message, { assertive: true });
     };
     const input = el("input", {
@@ -845,25 +1181,30 @@ export async function renderGithub(root, ctx = {}) {
       accept: ".pem",
       "aria-describedby": `${id}-hint`,
     });
-    const send = button("Give Home this key", async () => {
-      const [file] = input.files ?? [];
-      if (file === undefined) return says("Choose the .pem file GitHub gave you.");
-      // The key goes in this one request. Nothing on the page holds it before or after.
-      const answer = await createAction("github.apps.key.replace", {
-        params: { con: card.connection },
-        body: { privateKey: await file.text() },
-      }).run();
-      input.value = "";
-      if (gone()) return;
-      if (!wasMade(answer)) return says(whyNotMade(answer) ?? "Home did not take the key.");
-      state.result = {
-        at: cardId(card.connection),
-        heading: "Home has the key",
-        lines: [],
-      };
-      await again(cardId(card.connection));
-      announce("Home has the key.");
-    });
+    const send = button(
+      "Give Home this key",
+      async () => {
+        why.hidden = true;
+        input.removeAttribute("aria-invalid");
+        describe(input, `${id}-error`, false);
+        const [file] = input.files ?? [];
+        if (file === undefined) return says("Choose the .pem file GitHub gave you.");
+        // The key goes in this one request. Nothing on the page holds it before or after.
+        const answer = await createAction("github.apps.key.replace", {
+          params: { con: card.connection },
+          body: { privateKey: await file.text() },
+        }).run();
+        input.value = "";
+        if (gone()) return;
+        if (!wasMade(answer)) return says(whyNotMade(answer) ?? "Home did not take the key.");
+        const at = cardId(card.connection);
+        state.result = { at, heading: "Home has the key", lines: [] };
+        const { seen } = await again([at], send);
+        if (gone()) return;
+        announce(`Home has the key.${seen ? "" : ` ${UNREAD}`}`, { assertive: !seen });
+      },
+      { id: `${id}-send`, "aria-describedby": cardId(card.connection) },
+    );
     return el("div", { class: "github-key" }, [
       el("p", { text: "Home does not have this app's key." }),
       ...(settings
@@ -887,7 +1228,11 @@ export async function renderGithub(root, ctx = {}) {
 
   // ---- Connect -------------------------------------------------------------
 
-  function connectPart(none) {
+  /**
+   * The steps. They are drawn once for the choices they were given, so what is typed or in
+   * focus there stays; `tell` changes the few words that depend on the rest of the page.
+   */
+  function connectPart() {
     const { choices } = state;
     const set = (change) => Object.assign(choices, change);
     const step = (title, id, children) =>
@@ -947,23 +1292,40 @@ export async function renderGithub(root, ctx = {}) {
         return null;
       },
       signal,
-      { class: "btn btn-primary", id: "github-go" },
+      { class: "btn btn-primary", id: "github-go", "aria-describedby": CREATE_ID },
+      // Kept in this tab for the way back, so nothing is asked twice.
+      () => keepChoices(choices),
     );
-    return el("section", { class: "card github-connect", "aria-labelledby": CONNECT_ID }, [
-      el("h2", {
-        class: "card-title",
-        id: CONNECT_ID,
-        tabindex: "-1",
-        text: none ? "Connect GitHub" : "Connect another account",
-      }),
-      none ? el("p", { text: "GitHub is not connected yet." }) : null,
+    const title = el("h2", { class: "card-title", id: CONNECT_ID, tabindex: "-1" });
+    const first = el("p", { text: "GitHub is not connected yet." });
+    /** A place for the page's result under one step, filled again only when it changes. */
+    const slot = (id) => {
+      const node = el("div");
+      let shown = "null";
+      return {
+        node,
+        tell: () => {
+          const result = resultIn(id);
+          const now = JSON.stringify(result);
+          if (now === shown) return;
+          shown = now;
+          clear(node);
+          if (result !== null) node.appendChild(resultBox(result));
+        },
+      };
+    };
+    const slots = [slot(WHERE_ID), slot(CREATE_ID)];
+    const node = el("section", { class: "card github-connect", "aria-labelledby": CONNECT_ID }, [
+      title,
+      first,
       el("p", {
         class: "muted",
         text: "Home makes a GitHub App of your own. You choose what it may reach, and its key stays on this computer.",
       }),
       el("ol", { class: "github-steps" }, [
-        step("Where are your repositories?", "github-step-where", [
-          el("fieldset", { "aria-labelledby": "github-step-where" }, [
+        step("Where are your repositories?", WHERE_ID, [
+          slots[0].node,
+          el("fieldset", { "aria-labelledby": WHERE_ID }, [
             where("personal", "My account"),
             where("organization", "An organization"),
             org.node,
@@ -996,7 +1358,7 @@ export async function renderGithub(root, ctx = {}) {
           review,
         ]),
         step("Create the app on GitHub", CREATE_ID, [
-          resultAt(CREATE_ID),
+          slots[1].node,
           el("p", { class: "muted", text: "GitHub asks you to confirm its name and permissions." }),
           go,
           why,
@@ -1010,22 +1372,33 @@ export async function renderGithub(root, ctx = {}) {
         ]),
       ]),
     ]);
+    const tell = (none) => {
+      const says = none ? "Connect GitHub" : "Connect another account";
+      if (title.textContent !== says) title.textContent = says;
+      first.hidden = !none;
+      for (const { tell: telling } of slots) telling();
+    };
+    return { node, tell };
   }
 
   // ---- Harnesses -------------------------------------------------------------
 
-  function harnessesPart(status, me, names) {
-    const rows = list(status.bound).map((row) => boundModel(row, names));
-    const note = text(status.note);
-    const refreshes = can(me, "h.connection.manage");
-    return el("section", { class: "card", "aria-labelledby": "github-harnesses" }, [
-      el("h2", { class: "card-title", id: "github-harnesses", tabindex: "-1", text: "Harnesses" }),
-      resultAt("github-harnesses"),
+  const sameLine = (says, command) =>
+    el("p", { class: "muted small same-as" }, [says, el("code", { tabindex: "0", text: command })]);
+
+  function harnessesPart({ rows, note, truncated, refreshes }) {
+    return el("section", { class: "card", "aria-labelledby": HARNESSES_ID }, [
+      el("h2", { class: "card-title", id: HARNESSES_ID, tabindex: "-1", text: "Harnesses" }),
+      resultAt(HARNESSES_ID),
       note !== "" ? el("p", { class: "muted", text: note }) : null,
       rows.length === 0 && note === ""
         ? el("div", null, [
             el("p", { text: "No harness uses these repositories yet." }),
-            sameLine("To give a harness one: ", "crewhaus repo bind <name> <connection>"),
+            sameLine("To see your repositories' ids: ", "crewhaus repo list"),
+            sameLine(
+              "Then, in the harness's folder, with a name it will call the repository by: ",
+              "crewhaus repo bind <name> <id>",
+            ),
           ])
         : null,
       rows.length === 0
@@ -1035,183 +1408,225 @@ export async function renderGithub(root, ctx = {}) {
             { class: "home-list github-harnesses" },
             rows.map((row) => harnessRow(row, refreshes)),
           ),
-      status.truncated === true
+      truncated
         ? el("p", { class: "muted", text: "There are more harnesses than this page shows." })
         : null,
     ]);
   }
 
-  const sameLine = (says, command) =>
-    el("p", { class: "muted small same-as" }, [says, el("code", { tabindex: "0", text: command })]);
-
   function harnessRow(row, refreshes) {
     const id = `github-bound-${row.harness}-${row.binding}`;
+    const refresh = row.why !== null && row.renews && refreshes;
     return el("li", null, [
       el("p", { id, tabindex: "-1" }, [
-        el("a", { href: hrefHarness(row.harness), text: row.name }),
+        row.listed ? el("a", { href: hrefHarness(row.harness), text: row.name }) : row.name,
         `: ${row.repo}. `,
         ...(row.until === null
           ? [row.why ?? ""]
-          : ["GitHub access until ", clock(row.until), "; Home renews it while it runs."]),
+          : [
+              "GitHub access until ",
+              clock(row.until),
+              row.note === null ? "; Home renews it while it runs." : ".",
+            ]),
+        ...(row.stands === null ? [] : [" What Home issued stands until ", clock(row.stands), "."]),
+        row.note === null ? null : ` ${row.note}`,
       ]),
-      row.why !== null && refreshes
+      refresh
         ? button(
             "Refresh now",
             () =>
               act(
                 "github.leases.refresh",
-                { params: { h: row.harness }, body: {}, stays: `${id}-refresh` },
+                { params: { h: row.harness }, body: {} },
                 {
-                  at: "github-harnesses",
+                  at: HARNESSES_ID,
                   done: `${row.name} has GitHub access`,
                   not: `${row.name} did not get GitHub access`,
-                  focusId: id,
+                  to: id,
+                  stays: `${id}-refresh`,
                 },
               ),
             { id: `${id}-refresh`, "aria-describedby": id },
           )
         : null,
-      row.why !== null && refreshes
-        ? sameAs(githubTwin("github.leases.refresh", { hrn: row.harness }))
-        : null,
+      refresh ? sameAs(githubTwin("github.leases.refresh", { hrn: row.harness })) : null,
+      row.ends === null ? null : sameLine("To end it: ", row.ends),
     ]);
   }
 
   // ---- The whole page ----------------------------------------------------------
 
-  let view = { apps: [] };
+  const viewOf = (status) => ({
+    apps: list(status.body?.apps).map((app) => appModel(app, status.body?.store)),
+  });
 
-  async function draw({ status, me, links, harnesses }) {
-    if (!status.ok) {
-      clear(root).appendChild(
-        emptyFor({
-          cause: status.status === 403 ? "no-access" : "connection-failed",
-          subject: "GitHub's connections",
-          detail: status.error?.message,
-          ...(status.status === 403 ? {} : { onAction: () => void again() }),
-        }),
-      );
-      return;
-    }
-    const body = status.body ?? {};
-    const apps = list(body.apps);
-    view = { apps: apps.map((app) => appModel(app, body.store)) };
+  /**
+   * The parts of the page, in order: what each says, and how it is made. A part is made again
+   * only when it says something else.
+   */
+  async function partsOf(found) {
+    const { status, me, links, harnesses } = found;
+    const body = status.ok ? (status.body ?? {}) : {};
+    view = viewOf(status.ok ? status : {});
     const settings = can(me, "home.settings.manage");
     // A Home that serves no GitHub says so, and names nothing that would connect it.
     const served = body.present === true || text(body.verb) !== "";
-    const none = apps.length === 0;
+    const none = view.apps.length === 0;
     const names = new Map(
       harnesses.map((h) => [String(h.id), text(h.specName) === "" ? String(h.id) : h.specName]),
     );
     const keyWords = view.apps.some((a) => a.keyMissing)
       ? await noTwinWords("github.apps.key.replace")
       : "";
-    const account = await githubAccount({
-      me,
-      links,
-      apps,
-      signal,
-      again: () => again(ACCOUNT_ID),
-      here: true,
-    });
-    if (gone()) return;
-    const unknownApp =
-      asked.app !== null &&
-      !view.apps.some((a) => a.connection === asked.app) &&
-      state.result === null;
-    clear(root);
-    if (state.result?.at === RESULT_ID) {
-      root.appendChild(
-        el("section", { class: "card", "aria-labelledby": RESULT_ID }, [
-          el("h2", {
-            class: "card-title as-named",
-            id: RESULT_ID,
-            tabindex: "-1",
-            text: state.result.heading,
-          }),
-          ...state.result.lines.map(sentence),
-        ]),
-      );
+    for (const con of keyFields.keys()) {
+      if (status.ok && !view.apps.some((a) => a.connection === con && a.keyMissing)) {
+        keyFields.delete(con);
+      }
     }
-    if (unknownApp) {
-      root.appendChild(
-        el("p", { class: "card", text: "This Home has no GitHub App with that id." }),
-      );
-    }
-    if (!served) {
-      root.appendChild(emptyFor({ cause: "unsupported", message: text(body.note) }));
-      return;
-    }
-    for (const card of view.apps) root.appendChild(appCard(card, me, keyWords));
-    if (!settings) {
-      root.appendChild(
-        el("p", {
-          class: "muted",
-          text: none
-            ? "GitHub is not connected yet. An owner of this Home can connect it."
-            : OWNER_ONLY,
-        }),
-      );
-    }
-    if (!none) root.appendChild(harnessesPart(body, me, names));
-    root.appendChild(
-      el("section", { class: "card", "aria-labelledby": ACCOUNT_ID }, [
-        el("h2", {
-          class: "card-title",
-          id: ACCOUNT_ID,
-          tabindex: "-1",
-          text: "Your GitHub account",
-        }),
-        resultAt(ACCOUNT_ID),
-        account,
+    const reach = {
+      rows: list(body.bound).map((row) => boundModel(row, names)),
+      note: none ? "" : text(body.note),
+      truncated: body.truncated === true,
+      refreshes: can(me, "h.connection.manage"),
+    };
+    const reaches = served && (!none || reach.rows.length > 0);
+    const open = served && settings && (none || state.connecting);
+    // Someone who may not read Home's apps still has an account of their own.
+    const accounts = served || status.status === 403;
+    spots = new Set([
+      ...view.apps.flatMap((a) => [
+        cardId(a.connection),
+        ...(a.made ? [reposId(a.connection)] : []),
+        ...(a.made && settings ? [endsId(a.connection)] : []),
       ]),
-    );
-    if (!settings) return;
-    const open = none || state.connecting;
-    if (!none) {
-      root.appendChild(
-        button(
-          "Connect another account",
-          () => {
-            state.connecting = !state.connecting;
-            return show(last, state.connecting ? "github-step-where" : "github-another");
-          },
-          { id: "github-another", "aria-expanded": open ? "true" : "false" },
-        ),
+      ...(reaches ? [HARNESSES_ID] : []),
+      ...(accounts ? [ACCOUNT_ID] : []),
+      ...(open ? [WHERE_ID, CREATE_ID] : []),
+    ]);
+    const account = accounts ? await accountPart(found) : null;
+
+    const parts = [];
+    const part = (key, says, make) => parts.push({ key, says, make });
+    const top = resultIn(RESULT_ID);
+    if (top !== null) part("result", top, () => topResult(top));
+    const unknown =
+      status.ok &&
+      asked.app !== null &&
+      state.result === null &&
+      !view.apps.some((a) => a.connection === asked.app);
+    if (unknown) {
+      part("no-app", null, () =>
+        el("p", { class: "card", id: NO_APP_ID, tabindex: "-1", text: NO_APP }),
       );
     }
-    if (open) root.appendChild(connectPart(none));
+    if (!status.ok) {
+      const refused = status.status === 403;
+      const detail = status.error?.message;
+      part("unread", [refused, detail], () =>
+        emptyFor({
+          cause: refused ? "no-access" : "connection-failed",
+          subject: "GitHub's connections",
+          detail,
+          ...(refused ? {} : { onAction: retry, actionId: RETRY_ID }),
+        }),
+      );
+    } else if (!served) {
+      part("unsupported", body.note, () =>
+        emptyFor({ cause: "unsupported", message: text(body.note) }),
+      );
+    }
+    for (const card of view.apps) {
+      const may = { settings, checks: can(me, "home.registry.manage"), keyWords };
+      const told = [cardId, reposId, endsId].map((id) => resultIn(id(card.connection)));
+      part(`app ${card.connection}`, [card, may, told], () => appCard(card, may));
+    }
+    if (served && !settings) {
+      const says = none
+        ? "GitHub is not connected yet. An owner of this Home can connect it."
+        : OWNER_ONLY;
+      part("owner-only", says, () => el("p", { class: "muted", text: says }));
+    }
+    if (reaches) {
+      part("harnesses", [reach, resultIn(HARNESSES_ID)], () => harnessesPart(reach));
+    }
+    if (account !== null) part("account", account.says, account.make);
+    if (served && settings && !none) part("another", open, () => anotherButton(open));
+    if (!open) connect = null;
+    else {
+      part("connect", state.filled, () => {
+        connect = connectPart();
+        return connect.node;
+      });
+    }
+    return parts;
   }
 
-  const ref = asked.back?.ref ?? undefined;
-  const first = await read(ref);
-  if (gone()) return;
-  let focusId;
-  let says = null;
-  if (asked.back !== null) {
-    const result = first.status.ok ? (first.status.body?.flow ?? null) : null;
-    const back = backModel(asked.back, result);
-    view = { apps: list(first.status.body?.apps).map((app) => appModel(app, null)) };
-    focusId = headingFor(back.step, back.connection, view);
-    // What Home knows is said in the step it changed; the rest only that you are back.
-    if (focusId === CREATE_ID) state.connecting = true;
-    state.result = {
-      at: back.known ? focusId : RESULT_ID,
-      heading: back.heading,
-      lines: back.lines,
+  /** The result of an act that has no heading of its own on the page. */
+  const topResult = (result) =>
+    el("section", { class: "card", "aria-labelledby": RESULT_ID }, [
+      el("h2", {
+        class: "card-title as-named",
+        id: RESULT_ID,
+        tabindex: "-1",
+        text: result.heading,
+      }),
+      ...result.lines.map(sentence),
+    ]);
+
+  async function accountPart({ status, me, links }) {
+    const given = { me, links, apps: status.ok ? list(status.body?.apps) : null };
+    const inside = await githubAccount({
+      ...given,
+      signal,
+      again: (from) => {
+        state.result = { at: ACCOUNT_ID, heading: UNLINKED, lines: [] };
+        return again([ACCOUNT_ID], from);
+      },
+      here: true,
+    });
+    return {
+      says: [accountOf(given), resultIn(ACCOUNT_ID)],
+      make: () =>
+        el("section", { class: "card", "aria-labelledby": ACCOUNT_ID }, [
+          el("h2", {
+            class: "card-title",
+            id: ACCOUNT_ID,
+            tabindex: "-1",
+            text: "Your GitHub account",
+          }),
+          resultAt(ACCOUNT_ID),
+          inside,
+        ]),
     };
-    says = [`${back.heading}.`, ...back.lines].join(" ");
-    // The address has done its part: a reload, or a copy of it, repeats nothing.
-    window.history?.replaceState?.(window.history.state, "", hrefFleet("connections", "github"));
-  } else if (asked.app !== null && CON_RE.test(asked.app)) focusId = cardId(asked.app);
-  // Focus is there before this resolves, so the shell keeps it and not the page's title.
-  await show(first, focusId);
-  if (gone()) return;
-  if (says !== null) {
-    // The shell says the page's title as it arrives; this follows it.
-    setTimeout(() => {
-      if (!gone()) announce(says);
-    }, 0);
+  }
+
+  const anotherButton = (open) =>
+    button(
+      "Connect another account",
+      () => {
+        state.connecting = !state.connecting;
+        state.result = null;
+        const to = state.connecting ? WHERE_ID : "github-another";
+        return show(last, [to], document.activeElement);
+      },
+      { id: "github-another", "aria-expanded": open ? "true" : "false" },
+    );
+
+  /** Read again after a read that failed, the result the address asks for included. */
+  const retry = () => {
+    const control = document.getElementById(RETRY_ID);
+    if (control === null) return;
+    void pressed(control, async () => {
+      const { seen, told } = await again([RETRY_ID], control);
+      if (gone() || told) return;
+      if (seen) announce("Home has read GitHub's connections.");
+      else announce(UNREAD, { assertive: true });
+    });
+  };
+
+  const first = await again([], null);
+  if (!first.seen && last !== undefined && last.status.status !== 403) {
+    later(UNREAD, { assertive: true });
   }
 }
 

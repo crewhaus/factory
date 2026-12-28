@@ -18,6 +18,13 @@ export class FakeNode {
   hidden = false;
   disabled = false;
   open = false;
+  /** Where the caret is in a field, as a browser keeps it. */
+  selectionStart: number | null = null;
+  selectionEnd: number | null = null;
+  setSelectionRange(start: number, end: number): void {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
   files: { readonly name: string; text(): Promise<string> }[] = [];
   parentNode: FakeNode | null = null;
   constructor(readonly tag: string) {}
@@ -45,6 +52,16 @@ export class FakeNode {
   get firstChild(): FakeNode | null {
     return this.children[0] ?? null;
   }
+  get childNodes(): readonly FakeNode[] {
+    return this.children;
+  }
+  get nextSibling(): FakeNode | null {
+    const beside = this.parentNode?.children ?? [];
+    return beside[beside.indexOf(this) + 1] ?? null;
+  }
+  get tagName(): string {
+    return this.tag.toUpperCase();
+  }
   setAttribute(name: string, value: string): void {
     this.attrs[name] = value;
     if (name === "checked") this.checked = true;
@@ -65,6 +82,13 @@ export class FakeNode {
     child.parentNode?.removeChild(child);
     child.parentNode = this;
     this.children.push(child);
+    return child;
+  }
+  /** Put `child` before `at`, or last: a node that is on the page is taken off it first. */
+  insertBefore<T extends FakeNode>(child: T, at: FakeNode | null): T {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.children.splice(at === null ? this.children.length : this.children.indexOf(at), 0, child);
     return child;
   }
   append(...nodes: FakeNode[]): void {
@@ -90,6 +114,9 @@ export class FakeNode {
     parent.removeChild(this);
     parent.children.splice(at, 0, next);
     next.parentNode = parent;
+  }
+  querySelectorAll(tagName: string): readonly FakeNode[] {
+    return under(this).filter((n) => n.tagName === tagName.toUpperCase());
   }
   /** The first field under it: all a dialog looks for. */
   querySelector(): FakeNode | null {

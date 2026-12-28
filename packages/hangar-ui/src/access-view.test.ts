@@ -215,6 +215,19 @@ describe("Your account's linked accounts", () => {
     expect(posted).toEqual([`/api/v1/access/links/${LNK}/revoke`]);
     expect(root.textContent).not.toContain("ana-codes");
     expect(fakeDocument.activeElement.id).toBe("your-linked-accounts");
+    // Someone who has gone on to another part of the console meanwhile is left there.
+    clearFakeDom();
+    links = [github("ana-codes")];
+    await drawn();
+    const elsewhere = new FakeNode("a");
+    fakeBody.appendChild(elsewhere);
+    const unlink = under(fakeBody).find((n) => n.textContent === "Unlink");
+    unlink?.focus();
+    unlink?.click();
+    elsewhere.focus();
+    await settled(30);
+    expect(posted).toHaveLength(2);
+    expect(fakeDocument.activeElement).toBe(elsewhere);
   });
 
   test("one who may not read Home's apps is offered the link, and Home is not asked for them", async () => {

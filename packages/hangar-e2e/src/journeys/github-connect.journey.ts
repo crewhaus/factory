@@ -76,8 +76,9 @@ export const githubConnect: Journey = {
     await stop(page, "the app is created");
 
     // ---- Its repositories --------------------------------------------------------------
+    let sams = 0;
     github.install = () => {
-      fake.install(first.id, { account: "sam", repos: ["sam/notes", "sam/site"] });
+      sams = fake.install(first.id, { account: "sam", repos: ["sam/notes", "sam/site"] });
       return "install";
     };
     await pressEnterOn(page, button(page, "Continue to GitHub"), "Continue to GitHub");
@@ -85,6 +86,17 @@ export const githubConnect: Journey = {
     await arrived(page, card.locator("h3"), "GitHub is connected");
     await card.getByText("2 repositories of sam.").waitFor();
     await stop(page, "two repositories");
+    // One is taken off on GitHub: the page counts what the app reaches now.
+    for (const [covered, says] of [
+      [["sam/notes"], "1 repository of sam."],
+      [[], "No repositories yet. Choose some on GitHub."],
+      [["sam/notes", "sam/site"], "2 repositories of sam."],
+    ] as const) {
+      fake.coverRepositories(sams, covered);
+      await act(page, button(card, "Check now"), "Check now, for sam");
+      await card.getByText(says).waitFor({ timeout: 15_000 });
+      await focusSeen(page, button(card, "Check now"), "Check now, once it was pressed");
+    }
 
     // ---- An organization whose owners have to approve --------------------------------------
     await pressEnterOn(page, button(page, "Connect another account"), "Connect another account");

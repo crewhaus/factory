@@ -915,7 +915,11 @@ export async function renderYourAccess(root) {
             apps: github?.ok === true ? github.body?.apps : null,
             again: async () => {
               await renderYourAccess(root);
-              document.getElementById("your-linked-accounts")?.focus();
+              // Focus was on Unlink, which is gone. Someone who has gone on is left there.
+              const active = document.activeElement;
+              if (active === null || active === document.body) {
+                document.getElementById("your-linked-accounts")?.focus();
+              }
             },
           }),
     ]),
