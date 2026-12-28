@@ -3311,6 +3311,10 @@ dialog.inspector-full .modal-title {
 .github-card > p {
   margin: 4px 0;
 }
+.github-key input[type="file"] {
+  min-height: 28px;
+  margin-bottom: 6px;
+}
 .github-steps {
   margin: 0;
   padding-inline-start: 1.5rem;
