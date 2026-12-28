@@ -2,14 +2,16 @@
  * A paused run's verdict through the API: approving or rejecting it needs deciding AND
  * submitting runs on the harness, a person (never a service) gives it, and the resume job it
  * queues is checked again for both when it starts, so a caller who lost their grant while it
- * waited starts nothing and the pause still waits.
+ * waited starts nothing and the pause still waits. The move of an approved version is checked
+ * the same way, for the deploy permission it needs.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
 import { attRefOf, checkpointKeyOf } from "@crewhaus/attention";
-import { foldStates } from "@crewhaus/control-records";
+import { mintId } from "@crewhaus/control-contract";
+import { append, decisionsLedger, foldStates, readDeployQuorums } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
 import { type V1Home, v1Home } from "../__test__/v1-home";
@@ -139,6 +141,9 @@ describe("a paused run's verdict", () => {
     expect(queued.status).toBe(202);
     const receipt = (queued.body["receipt"] as { id: string }).id;
     expect(started.some((job) => job.harnessDir === h.dir)).toBe(false);
+    // What the check asks before it starts is on the waiting job itself.
+    const waiting = home.t.server.processes.jobs.pending().find((j) => j.harnessDir === h.dir);
+    expect(waiting?.needs).toEqual(["h.decision.resolve", "h.run.submit"]);
 
     const revoked = await openAccess(home.t.hangarRoot).revoke(
       { principal: home.owner },
@@ -153,6 +158,72 @@ describe("a paused run's verdict", () => {
     expect(outcome["needs"]).toBe("h.decision.resolve");
     expect(started.some((job) => job.harnessDir === h.dir)).toBe(false);
     expect(await itemState(h.id)).toBe("open");
+  });
+
+  test("a waiting version move whose giver may still decide but no longer deploy moves nothing, naming h.deploy", async () => {
+    const h = await home.harness(`promoted-${n}`, {
+      target: "managed",
+      bundle: { entry: "daemon.ts", specHash: "x", compiledWith: "0.9.0" },
+    });
+    writeFileSync(
+      join(h.dir, ".crewhaus", "environments.json"),
+      JSON.stringify({ environments: { prod: { requireApproval: true, minApprovals: 1 } } }),
+    );
+    const asked = append(decisionsLedger(h.dir), {
+      id: mintId("dec"),
+      kind: "deploy-quorum",
+      state: "pending",
+      createdAt: AGO(60_000),
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      requiredClass: "maintainer",
+      subject: {
+        spec: "support-bot",
+        environment: "prod",
+        version: "v2",
+        specHash: `sha256:${"ab".repeat(32)}`,
+      },
+    });
+    expect(asked.ok).toBe(true);
+    // Two grants: operator everywhere, which decides; maintainer here, which also deploys.
+    const mover = await home.member(`Mo ${n}`, "operator");
+    const access = openAccess(home.t.hangarRoot);
+    const deploys = await access.grant(
+      { principal: home.owner },
+      { member: mover.principal, role: "maintainer", scope: `harness:${h.id}` },
+    );
+    if (!deploys.ok) throw new Error(deploys.reason);
+    await home.sync();
+    const read = await home.call("GET", `/api/v1/attention?harness=${h.id}&state=all`);
+    const ref = (read.body["items"] as Record<string, unknown>[]).find(
+      (i) => i["kind"] === "deploy-approval",
+    )?.["ref"] as string;
+    const vote = await home.call("POST", resolvePath(h.id, ref), { body: { choice: "approve" } });
+    expect([vote.status, vote.body["state"]]).toEqual([200, "resolved"]);
+
+    // Hold the only job slot with a verdict on another harness.
+    const busy = await pausedHarness();
+    const first = await home.call("POST", resolvePath(busy.id, busy.ref), {
+      body: { choice: "approve" },
+    });
+    expect(first.status).toBe(202);
+    await until(() => started.some((job) => job.harnessDir === busy.dir), "the first job");
+    const queued = await home.call("POST", resolvePath(h.id, ref), {
+      body: { choice: "promote" },
+      secret: mover.secret,
+    });
+    expect([queued.status, queued.body["error"] ?? null]).toEqual([202, null]);
+    const receipt = (queued.body["receipt"] as { id: string }).id;
+    const waiting = home.t.server.processes.jobs.pending().find((j) => j.harnessDir === h.dir);
+    expect(waiting?.needs).toEqual(["h.deploy", "h.decision.resolve"]);
+
+    expect((await access.revoke({ principal: home.owner }, deploys.result.grant.id)).ok).toBe(true);
+    for (const release of holds.splice(0)) release({ exitCode: 0 });
+    await until(() => receiptOf(h.dir, receipt)?.["state"] === "rejected", "the refusal");
+    const outcome = receiptOf(h.dir, receipt)?.["outcome"] as Record<string, unknown>;
+    expect([outcome["code"], outcome["needs"]]).toEqual(["forbidden", "h.deploy"]);
+    expect(started.some((job) => job.harnessDir === h.dir)).toBe(false);
+    const quorums = readDeployQuorums(h.dir);
+    expect(quorums.state === "present" && quorums.rows[0]?.state).toBe("granted");
   });
 
   test("the resume job is queued needing both permissions", async () => {

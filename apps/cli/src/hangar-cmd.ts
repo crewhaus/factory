@@ -73,7 +73,7 @@
  * Bad arguments throw plain `Error`s; the entry file routes them through
  * `die()` like `harness` does.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -115,6 +115,7 @@ import {
   shutdownReportLines,
 } from "@crewhaus/harness-supervisor";
 import { encodeQr, renderQrLines, renderedWidth } from "@crewhaus/qr-code";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { inviteAsLocalUser } from "./access-cmd";
 import { cliAgreementPort } from "./agreement-port";
 import { cliAuthorizeActor } from "./control-authority";
@@ -137,6 +138,13 @@ import {
 import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
+import {
+  openResidentLog,
+  outputIsDiscarded,
+  residentLogLines,
+  residentLogReport,
+  sendOutputTo,
+} from "./resident-log";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
 
@@ -1270,6 +1278,18 @@ async function hangarServe(
   const flags = parseServeFlags(argv);
   refuseDotenvRoots(opts);
   const env = opts.env ?? process.env;
+  // The installed service: its unit sends the output nowhere, and Home opens its own log
+  // before anything is said. A host with its own server or its own `write` keeps its output,
+  // and so does a `--resident` run whose output goes anywhere else.
+  if (
+    flags.resident &&
+    opts.startServer === undefined &&
+    opts.write === undefined &&
+    outputIsDiscarded()
+  ) {
+    const log = openResidentLog(resolveHangarRoot(env));
+    if (log.ok) sendOutputTo(log.fd);
+  }
   // HM-201 — the remote-bind opt-in. `parseServeFlags` is pure argv, and
   // this gate reads the environment, so it lives here rather than in the
   // parser: everything the refusal depends on is injected, and the check
@@ -1545,9 +1565,16 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
     runner:
       given.runner ??
       ((argv) => {
-        const [program, ...rest] = argv;
-        const ran = spawnSync(program ?? "", rest, { encoding: "utf8" });
-        return { code: ran.status ?? 1, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
+        const ran = runToEnd({
+          cmd: argv,
+          timeoutMs: Number.POSITIVE_INFINITY,
+          maxOutputBytes: 1024 * 1024,
+        });
+        return {
+          code: ran.truncated ? 1 : (ran.exitCode ?? 1),
+          stdout: ran.stdout,
+          stderr: ran.spawnError ?? ran.stderr,
+        };
       }),
     write: given.write ?? write,
     readLock: given.readLock ?? (() => readHangarLock(hangarRoot)),
@@ -1638,6 +1665,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
   const residentLive = running && lock !== undefined && lockMode(lock) === "resident";
   const resident = residentLive ? "running" : unit.state;
   const lastRecovery = readLastRecovery(hangarRoot);
+  const log = residentLogReport(hangarRoot, unit.state === "installed" && residentLive);
 
   if (args.flags.get("json") === true) {
     return {
@@ -1673,6 +1701,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
                 },
               }
             : {}),
+          ...(log !== undefined ? { log } : {}),
         },
       }),
       exitCode: 0,
@@ -1718,6 +1747,9 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
     // Beside a process that could not be confirmed as Home, whether it runs is not known.
     lines.push(
       `resident: installed${note === undefined ? ", not running" : ""} (${unit.unitPath ?? "unit file"})`,
+      ...(note === undefined
+        ? ["  to see why, run `crewhaus hangar serve --resident` yourself"]
+        : []),
     );
   } else {
     lines.push(
@@ -1729,6 +1761,7 @@ function hangarStatus(argv: readonly string[], opts: HangarCommandOptions): Hang
       `last recovery: ${lastRecovery.at} (${lastRecovery.restarted} restarted, ${lastRecovery.skipped} skipped)`,
     );
   }
+  lines.push(...residentLogLines(log));
   return { lines, exitCode: 0 };
 }
 

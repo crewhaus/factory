@@ -78,7 +78,7 @@ import {
   readOwnerSettings,
 } from "@crewhaus/access-control";
 import { defaultSenders } from "@crewhaus/attention/notifications";
-import { DEPLOYMENT_ID_RE, PROTOCOL_ID, isId, mintRunId } from "@crewhaus/control-contract";
+import { DEPLOYMENT_ID_RE, PROTOCOL_ID, mintRunId } from "@crewhaus/control-contract";
 import { refreshOperatorRecord } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
@@ -94,6 +94,7 @@ import {
   homeAuthorizeActor,
   isServiceActor,
   planRetry,
+  retryActorOf,
   runRefOf,
   wireControl,
   withOwnStartTime,
@@ -4184,8 +4185,20 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     retryOnce: async (harness, run) => {
       const entry = registry.get(harness.id);
       if (entry === undefined) return "skipped";
+      // Only for a member, or for this computer's own user while no member is linked to them.
+      const who = await retryActorOf(run, {
+        hangarRoot,
+        harnessDir: harness.dir,
+        identity: currentLocalIdentity(),
+      });
+      // Who that is, or whether a member is linked to them, can't be told: a later pass asks.
+      if (who === "unknown") return "skipped";
+      if (who === "other") {
+        claimRetry(harness.dir, run.runId, { skipped: "actor" });
+        return "refused";
+      }
       // As the person who queued it: they must still hold h.run.submit here.
-      if (isId("prn", run.by)) {
+      if (who === "person") {
         const allowed = authorizeActor(
           run.by,
           "h.run.submit",
@@ -4223,7 +4236,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           target: runRefOf(harness.id, run.runId),
           ledger: { harness: harness.dir },
           via: "home",
-          actor: run.by,
+          // With no actor the command is this computer's own user's, the one just compared.
+          ...(who === "person" ? { actor: run.by } : {}),
           ...(run.credential !== undefined ? { credentialRef: run.credential } : {}),
           ...(run.session !== undefined ? { sessionRef: run.session } : {}),
         },

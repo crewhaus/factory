@@ -8,6 +8,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { foldStates } from "@crewhaus/control-records";
 import { EMPTY_SUBJECTS, type Subjects, readRevision, readSubjects } from "./files";
+import { sameLocalUser } from "./local-actor";
 import { LEDGER_KINDS, type LedgerKind, accessLedger, accessPaths } from "./paths";
 import {
   type CredentialRow,
@@ -193,4 +194,81 @@ export function localPrincipalOf(snapshot: AccessSnapshot, localActor: string): 
     if (isActivePrincipal(snapshot, link.principal)) return link.principal;
   }
   return undefined;
+}
+
+/**
+ * Whether a local actor is linked to a principal, told apart from "the records can't say".
+ * `setUp: false` is a Home nobody has set up yet, so nobody is linked there.
+ */
+export type LocalLink =
+  | { readonly state: "linked"; readonly principal: string }
+  | { readonly state: "none"; readonly setUp: boolean }
+  | { readonly state: "unknown" };
+
+const UNKNOWN_LINK: LocalLink = Object.freeze({ state: "unknown" });
+
+/**
+ * {@link localPrincipalOf} for a caller that acts on nobody being linked. `none` only when
+ * the records are whole enough to show it: they hold the home owner, the owner's row and
+ * link rows, every active `local` link has its principal's row and its subject, and every
+ * local subject has its link's row. Otherwise, and when the same OS user is linked under
+ * another computer name, the answer is `unknown`.
+ */
+export function localLinkOf(snapshot: AccessSnapshot, localActor: string): LocalLink {
+  const principal = localPrincipalOf(snapshot, localActor);
+  if (principal !== undefined) return { state: "linked", principal };
+  if (snapshot.owner === undefined || principalOf(snapshot, snapshot.owner) === undefined) {
+    return UNKNOWN_LINK;
+  }
+  // Setting up writes the owner's link with the owner, and a link's row is never removed.
+  if (snapshot.links.length === 0) return UNKNOWN_LINK;
+  const rows = new Set<string>();
+  for (const link of snapshot.links) {
+    rows.add(link.id);
+    if (link.provider !== "local" || link.state !== "active") continue;
+    const holder = principalOf(snapshot, link.principal);
+    if (holder === undefined) return UNKNOWN_LINK;
+    if (holder.state !== "active") continue;
+    const subject = snapshot.subjects.links[link.id];
+    if (subject === undefined || sameLocalUser(subject, localActor)) return UNKNOWN_LINK;
+  }
+  for (const [id, subject] of Object.entries(snapshot.subjects.links)) {
+    if (!rows.has(id) && sameLocalUser(subject, localActor)) return UNKNOWN_LINK;
+  }
+  return { state: "none", setUp: true };
+}
+
+/** Whether `<root>/<rel>` is there; `undefined` when that can't be told. */
+function isThere(root: string, rel: string): boolean | undefined {
+  try {
+    lstatSync(join(root, rel));
+    return true;
+  } catch (err) {
+    return (err as { code?: unknown }).code === "ENOENT" ? false : undefined;
+  }
+}
+
+/**
+ * Whether the records under `root` link `localActor`, read now: {@link localLinkOf} over a
+ * snapshot, `unknown` for one that is there and can't be read, and `none` for a Home nobody
+ * has set up. Other parts of Home keep a key under `access/` before that, so a directory
+ * with no records counts as not set up only while nothing setting up or signing in leaves
+ * there (the link key, the sign-in ledgers) is there either. Creates nothing.
+ *
+ * First consumer: Home's automatic retry, through control-service's `localLinkOn`.
+ */
+export function readLocalLink(root: string, localActor: string): LocalLink {
+  const read = loadAccessSnapshot(root);
+  if (read.state === "absent") return { state: "none", setUp: false };
+  if (read.state === "unreadable") return UNKNOWN_LINK;
+  const paths = accessPaths();
+  const written = [
+    ...Object.values(paths.ledgers),
+    paths.revision,
+    paths.subjects,
+    paths.subjectKey,
+    ...Object.values(paths.signIn),
+  ];
+  if (written.every((rel) => isThere(root, rel) === false)) return { state: "none", setUp: false };
+  return localLinkOf(read.snapshot, localActor);
 }
