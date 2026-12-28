@@ -230,6 +230,27 @@ these on: they reach every harness that uses what each one names.
   targets) or `crewhaus serve --mcp`, that directory's `.crewhaus/run` is
   on the runtime-state floor, as it is for `crewhaus run`.
 
+- **A harness's own files are protected whatever its spec file is called.** The
+  runtime-state floor holds what a harness's next start runs, so no permission
+  rule lets an agent's tool write it. In a compiled harness whose target is
+  neither `cli` nor `browser`, that is the spec under the name it was compiled
+  from (`agent.yaml`, say; `crewhaus.yaml` and `crewhaus.yml` always), `dist`,
+  `build`, `node_modules`, `package.json`, `tsconfig.json`, `jsconfig.json` and
+  the directory the bundle was written to, or, when that is the working
+  directory, the code files and lockfiles at its top, whoever wrote the
+  `package.json` there; on `channel` and `managed`, project memory and skills as
+  well. Compile into a directory of its own to keep a project's code the
+  permission rules' to decide. For `cli` and `browser`, compiled or started with
+  `crewhaus run`, and for `crewhaus serve --mcp` and the evals the CLI runs
+  in-process, a multi-stage spec's `crewhaus optimize` included, it is `dist`,
+  `build` and `node_modules` in the working directory that holds the spec, while
+  the spec and `package.json` stay the project's to edit. A run whose own program
+  file is gone or cannot be read holds those three too. An eval bundle that
+  `--with-eval-harness` writes holds what the harness it measures holds. A bundle
+  compiled from a spec that is not called `crewhaus.yaml` or `crewhaus.yml` holds
+  the file's name, without its directory. A compiled harness picks this up when
+  it is compiled again and its `@crewhaus` packages are installed at this release.
+
 - **An approval covers the work it was asked in, and is used once.** A grant
   counts for the call it was asked about, in the conversation, batch job,
   scheduled lane or supervised job that asked, and only while the harness runs

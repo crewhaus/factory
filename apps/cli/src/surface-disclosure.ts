@@ -17,9 +17,9 @@
  * and `crewhaus runs resume`, as part of the spec directory's whole
  * `.crewhaus/run` (the spec's record, and the period ledger and intake state a
  * declared `budget.period` keeps there) when the spec lives elsewhere
- * ({@link withRunSpecDir}), and for every agent
- * an in-process eval, a change check or `crewhaus serve --mcp` starts, through
- * the loop's `specDir` ({@link runSpecDirOf}).
+ * ({@link withRunSpecDir}), and for every agent an in-process eval or a change
+ * check starts, through the eval's `specDir`, or `crewhaus serve --mcp` starts,
+ * through the loop's ({@link runSpecDirOf}).
  * Only this boot step writes it; the spec commit helper never does, so no
  * writer can clear a disclosure before it is shown. A record missing after the spec's commit log
  * has a line is said, and so is one that cannot be read: the changes since
@@ -30,7 +30,7 @@
  */
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { runSpecDirScope } from "@crewhaus/runtime-core";
+import { runSpecDirScope, runSpecFileScope } from "@crewhaus/runtime-core";
 import {
   changedSurfaces,
   parseYamlOnly,
@@ -126,10 +126,12 @@ function hasCommitLine(path: string): boolean {
  * spec directory's whole `.crewhaus/run` (the spec's record, and the period
  * ledger and intake state a declared `budget.period` keeps there) is on the
  * runtime-state floor for the whole run when the spec lives outside the working
- * directory.
+ * directory; and with the spec's path, as given, as the run's spec file, so a
+ * working directory that holds it has its `dist`, `build` and `node_modules` there
+ * whatever the file is called.
  */
 export function withRunSpecDir<T>(absSpec: string, fn: () => T): T {
-  return runSpecDirScope.run(runSpecDirOf(absSpec), fn);
+  return runSpecDirScope.run(runSpecDirOf(absSpec), () => runSpecFileScope.run(absSpec, fn));
 }
 
 /**

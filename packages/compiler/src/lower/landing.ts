@@ -53,6 +53,8 @@ type Walked = {
   /** The links the path leaves again by a `..`: each is one name, with nothing below it. */
   readonly crossed: readonly string[];
   readonly linked: boolean;
+  /** The links of `through`, each by its own path, without what the path names below it. */
+  readonly leading: readonly string[];
   /** Absent for a loop of links, and for a name that cannot be read. */
   readonly place?: string;
 };
@@ -114,29 +116,49 @@ export type Places = {
   readonly crossed: readonly string[];
   /** The real place the path ends at, inside or outside, for {@link Landings.linkedBelow}. */
   readonly real: readonly string[];
+  /**
+   * The link inside the spec's directory that leads the path to that directory itself or to
+   * one that holds it, so that everything in it is what the path names. Absent when none does.
+   */
+  readonly coversAll?: string;
 };
 
 /** Where links lead, and what they pass through, as {@link Places}' paths are written. */
 export type Linked = {
   readonly files: ReadonlySet<string>;
   readonly directories: ReadonlySet<string>;
+  /**
+   * The first of the links that leads to the spec's directory itself or to one that holds it;
+   * as an absolute path when it lies outside that directory.
+   */
+  readonly coversAll?: string;
 };
+
+/** A {@link Linked} being filled. */
+type Following = { files: Set<string>; directories: Set<string>; coversAll?: string };
 
 export type Landings = {
   /**
-   * Where a path the spec names leads. `opened` also reads a path with a `..` in it the way
+   * Where a path the spec names leads. `name` says that `entry` is a file's name and no path,
+   * so a backslash in it is a character of it. `opened` also reads a path with a `..` in it the way
    * the OS opens it, each link followed before the `..` after it, beside the way a program
    * that collapses `..` first reads it.
    */
-  readonly of: (entry: string, options?: { readonly opened?: boolean }) => Places;
+  readonly of: (
+    entry: string,
+    options?: { readonly opened?: boolean; readonly name?: boolean },
+  ) => Places;
   /**
    * Where the links directly in `entry`, a directory the spec's directory holds, lead. Its
-   * other entries, and the name `except`, are not looked into.
+   * other entries, and the name `except`, are not looked into. An `entry` that leads to the
+   * spec's directory itself, or to one that holds it, lists what is no part of the setup, so
+   * no link there makes it `coversAll`.
    */
   readonly linkedIn: (entry: string, except: string) => Linked;
   /**
    * Where the links kept anywhere below these real directories lead, and below each directory
-   * one of them leads to: what a program finds there when it follows them.
+   * one of them leads to: what a program finds there when it follows them. A link to the
+   * spec's directory itself, or to one that holds it, is `coversAll` and is not looked into.
    */
   readonly linkedBelow: (directories: Iterable<string>) => Linked;
   /** Whether something was left unread, so that what was found may not be all there is. */
@@ -208,12 +230,14 @@ export function landingIn(specFile: string | undefined): Landings | undefined {
     let at = path.isAbsolute(text) ? path.resolve(from, root) : from;
     const names = namesOf(text.slice(root.length));
     let links = 0;
+    const leading: string[] = [];
     const through: string[] = [];
     const crossed: string[] = [];
     const ended = (place?: string): Walked => ({
       through,
       crossed,
       linked: links > 0,
+      leading,
       ...(place !== undefined ? { place } : {}),
     });
     // The names from the first one that does not exist: none below it is looked up.
@@ -238,7 +262,9 @@ export function landingIn(specFile: string | undefined): Landings | undefined {
         const rest: string[] = [];
         let i = names.length - 1;
         for (; i >= 0 && names[i] !== ".."; i--) rest.push(names[i] as string);
-        (i < 0 ? through : crossed).push(path.join(spelled(at) ?? at, name, rest.join(path.sep)));
+        const link = path.join(spelled(at) ?? at, name);
+        (i < 0 ? through : crossed).push(path.join(link, rest.join(path.sep)));
+        if (i < 0) leading.push(link);
         links += 1;
         if (links > MAX_LINKS || !spend(kind.names.length + rest.length)) return ended();
         if (kind.root !== "") at = path.resolve(at, kind.root);
@@ -266,6 +292,22 @@ export function landingIn(specFile: string | undefined): Landings | undefined {
   const belowAll = (places: readonly string[]): string[] =>
     places.map(below).filter((rel): rel is string => rel !== undefined);
 
+  /** A link as a person finds it: by its path below the directory, else by its whole path. */
+  const named = (link: string): string => below(link) ?? link;
+
+  /** Whether a real place is the spec's directory, or holds it. */
+  const coversSpec = (place: string): boolean => inside(place, dir) !== undefined;
+  /**
+   * The link inside the directory through which a walk came to such a place, the last when
+   * there are several. A link outside it, such as the system's own on the way to an absolute
+   * path, is no part of the setup, and one the path leaves again by a `..` does not lead there.
+   */
+  const ledToAll = ({ place, leading }: Walked): string | undefined => {
+    if (place === undefined || !coversSpec(place)) return undefined;
+    const link = leading.filter((one) => inside(dir, one)).at(-1);
+    return link === undefined ? undefined : named(link);
+  };
+
   /** What a real directory holds; nothing for one that is not there. */
   const entriesOf = (at: string): Array<{ readonly name: string; readonly is: Kind["is"] }> => {
     if (kinds.get(at)?.is === "missing") return [];
@@ -292,24 +334,33 @@ export function landingIn(specFile: string | undefined): Landings | undefined {
     });
   };
 
-  /** Add where the link `name` in `at` leads; its real place, when that is a directory. */
+  /**
+   * Add where the link `name` in `at` leads; its real place, when that is a directory. One
+   * that `counts` and leads to the spec's directory, or to one that holds it, is
+   * {@link Linked.coversAll}, by the path of the last link on the way.
+   */
   const follow = (
     at: string,
     name: string,
-    out: { readonly files: Set<string>; readonly directories: Set<string> },
+    out: Following,
+    counts: boolean,
   ): string | undefined => {
-    const { place, through, crossed } = walk(at, name);
+    const { place, through, crossed, leading } = walk(at, name);
     for (const rel of belowAll(crossed)) out.files.add(rel);
     const is = place === undefined ? undefined : kindOf(place).is;
     // A link to nothing yet may come to lead to a directory, so it is carried as one.
     const into = is === "file" ? out.files : out.directories;
     for (const rel of belowAll(place === undefined ? through : [...through, place])) into.add(rel);
-    return is === "directory" ? place : undefined;
+    if (is !== "directory" || place === undefined) return undefined;
+    if (counts && coversSpec(place)) {
+      out.coversAll ??= named(leading.at(-1) ?? path.join(at, name));
+    }
+    return place;
   };
 
   return {
     of: (entry, options = {}) => {
-      const written = entry.replace(/\\/g, "/");
+      const written = options.name === true ? entry : entry.replace(/\\/g, "/");
       const collapsed = path.resolve(dir, written);
       const rel = inside(dir, collapsed);
       const first = rel === undefined ? walk(dir, collapsed) : walk(dir, rel);
@@ -328,34 +379,37 @@ export function landingIn(specFile: string | undefined): Landings | undefined {
         walks.push(second);
         if (second.linked && second.place !== undefined) at.push(second.place);
       }
+      const coversAll = walks.map(ledToAll).find((link) => link !== undefined);
       return {
         at: belowAll(at),
         through: belowAll(walks.flatMap((one) => one.through)),
         crossed: belowAll(walks.flatMap((one) => one.crossed)),
         real: walks.flatMap((one) => (one.place !== undefined ? [one.place] : [])),
+        ...(coversAll !== undefined ? { coversAll } : {}),
       };
     },
     linkedIn: (entry, except) => {
-      const out = { files: new Set<string>(), directories: new Set<string>() };
+      const out: Following = { files: new Set(), directories: new Set() };
       const at = walk(dir, entry).place;
       if (at === undefined) return out;
+      const ownSetup = !coversSpec(at);
       for (const { name, is } of entriesOf(at)) {
-        if (is === "link" && name !== except) follow(at, name, out);
+        if (is === "link" && name !== except) follow(at, name, out, ownSetup);
       }
       return out;
     },
     linkedBelow: (directories) => {
-      const out = { files: new Set<string>(), directories: new Set<string>() };
+      const out: Following = { files: new Set(), directories: new Set() };
       const waiting = [...directories];
       const seen = new Set<string>();
       for (let at = waiting.pop(); at !== undefined; at = waiting.pop()) {
         // The spec's directory, or one that holds it, is not a directory of the setup.
-        if (seen.has(at) || inside(at, dir) !== undefined) continue;
+        if (seen.has(at) || coversSpec(at)) continue;
         seen.add(at);
         for (const { name, is } of entriesOf(at)) {
           if (is === "directory") waiting.push(path.join(at, name));
           if (is !== "link") continue;
-          const into = follow(at, name, out);
+          const into = follow(at, name, out, true);
           if (into !== undefined) waiting.push(into);
         }
       }
