@@ -74,6 +74,24 @@ describe("noop backend exec", () => {
     resetEnv();
   });
 
+  test("a program is given the environment as it is now, with and without names of its own", async () => {
+    const name = "CREWHAUS_SANDBOX_TEST_NOW";
+    process.env[name] = "now";
+    try {
+      const sandbox = createSandbox({ backend: "noop" });
+      for (const env of [undefined, { OTHER: "1" }]) {
+        const result = await sandbox.exec({
+          image: "alpine:3.19",
+          argv: [process.execPath, "-e", `console.log(process.env.${name} ?? "unset")`],
+          ...(env !== undefined ? { env } : {}),
+        });
+        expect(result.stdout.trim()).toBe("now");
+      }
+    } finally {
+      Reflect.deleteProperty(process.env, name);
+    }
+  });
+
   test("runs argv and captures stdout", async () => {
     const sandbox = createSandbox();
     const result = await sandbox.exec({

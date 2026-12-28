@@ -35,6 +35,7 @@ import {
   delegatedRollbackExecutor,
   wireControl,
 } from "@crewhaus/control-service";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { CLI_FAMILY, runDelegationsCommand } from "./delegations-cmd";
 
@@ -222,6 +223,31 @@ describe("crewhaus delegations", () => {
     }
     expect(existsSync(join(w.harness, controlPaths(w.harness).delegationsFile))).toBe(false);
     expect(existsSync(join(w.harness, controlPaths(w.harness).digestKeyFile))).toBe(false);
+  });
+
+  test("every change to a rule refuses in a command Home runs for someone it did not decide is the owner", async () => {
+    const w = await world();
+    const env = homeSpawnEnv({}, undefined, {});
+    for (const argv of [
+      ["enable", "merge", "--harness", w.harness],
+      ["enable", "merge", "--harness", w.harness, "--confirm", "support"],
+      ["propose", "merge", "--harness", w.harness],
+      ["change", mintId("rule"), "--harness", w.harness, "--expect", "1", "--confirm", "support"],
+      ["pause", mintId("rule"), "--harness", w.harness],
+      ["resume", mintId("rule"), "--harness", w.harness, "--expect", "1", "--confirm", "support"],
+      ["revoke", "--all", "--harness", w.harness],
+    ]) {
+      const out = await w.run(argv, env);
+      expect([argv[0], out.exitCode]).toEqual([argv[0], 51]);
+      expect(out.lines.join("\n")).toContain("run by Home for someone it did not decide");
+    }
+    expect(existsSync(join(w.harness, controlPaths(w.harness).delegationsFile))).toBe(false);
+    expect(existsSync(join(w.harness, controlPaths(w.harness).digestKeyFile))).toBe(false);
+    // Reading, and carrying out the rules that stand, are nobody's decision.
+    expect((await w.run(["list", "--harness", w.harness], env)).exitCode).toBe(0);
+    expect((await w.run(["apply", "--harness", w.harness], env)).lines.join("\n")).not.toContain(
+      "did not decide",
+    );
   });
 
   test("enable prints the page and its command first; the command it prints turns the rule on", async () => {

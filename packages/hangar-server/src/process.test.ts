@@ -1235,6 +1235,10 @@ describe("a mutating job holds the harness's mutating lease", () => {
         `CREWHAUS_HOME_JOB_COMMAND=${OTHER_CMD}`,
         "CREWHAUS_HOME_JOB=",
         "CREWHAUS_LEASE_REF=from-the-file",
+        "CREWHAUS_AGENT_TOOL=planted",
+        "CREWHAUS_INTAKE_PAUSE_IGNORED=1",
+        "CREWHAUS_SERVER=https://home.example",
+        "FROM_FILE=read",
       ],
     });
 
@@ -1268,6 +1272,10 @@ describe("a mutating job holds the harness's mutating lease", () => {
         // The receipt the job carries out, or none: never what a file or Home's shell says.
         expect(env["CREWHAUS_HOME_JOB_COMMAND"]).toBe(decider !== undefined ? CMD : "");
         expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
+        // The lease records what Home decided of the job: its receipt and its class, or neither.
+        expect([lease["cmd"], lease["decider"]]).toEqual(
+          decider !== undefined ? [CMD, decider] : [undefined, undefined],
+        );
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
       }
@@ -1309,23 +1317,56 @@ describe("a mutating job holds the harness's mutating lease", () => {
     expect(await finished).toEqual({ exitCode: 0 });
   });
 
-  test("a real job's command reads Home's values, not its directory's env files", async () => {
+  /** Every reserved name as Home sets it for a job with no class, receipt or lease. */
+  const TOLD: Record<string, string> = Object.fromEntries(
+    [...RESERVED_ENV_NAMES].map((name) => [name, name === "CREWHAUS_HOME_JOB" ? "1" : ""]),
+  );
+
+  /** Run `fn` with `CREWHAUS_AGENT_TOOL` in this process's environment as given. */
+  const withAgentTool = async (value: string | undefined, fn: () => Promise<void>) => {
+    const was = process.env["CREWHAUS_AGENT_TOOL"];
+    const put = (v: string | undefined): void => {
+      if (v !== undefined) process.env["CREWHAUS_AGENT_TOOL"] = v;
+      else Reflect.deleteProperty(process.env, "CREWHAUS_AGENT_TOOL");
+    };
+    put(value);
+    try {
+      await fn();
+    } finally {
+      put(was);
+    }
+  };
+
+  test("a real job's command reads Home's value for every reserved name, not its directory's env files", async () => {
     // Under `bun test` the child gets NODE_ENV=test, so Bun reads `.env` (never `.env.local`).
     const dir = markedHarness("hangar-real-marked-");
     const probeDir = mkdtempSync(join(tmpdir(), "hangar-probe-"));
     const probe = join(probeDir, "probe.ts");
+    const names = [...RESERVED_ENV_NAMES, "FROM_FILE"];
     writeFileSync(
       probe,
-      "console.log(JSON.stringify({ owner: process.env.CREWHAUS_HOME_JOB_OWNER ?? null, lease: process.env.CREWHAUS_LEASE_REF ?? null, home: process.env.CREWHAUS_HOME_JOB ?? null }));\n",
+      `console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(names)}.map((n) => [n, process.env[n] ?? null]))));\n`,
     );
     const runner = defaultJobRunner(createProcessOps(), () => [process.execPath, probe]);
-    const job = { ...jobFor(dir, "job_00000000000000c6"), argv: [], mutating: false };
-    expect(await runner(job, ctx)).toEqual({ exitCode: 0 });
-    const log = readFileSync(runLogPath(dir, "run_00000000000000c6"), "utf8");
-    expect(log).toContain('"owner":""');
-    expect(log).toContain('"lease":""');
-    expect(log).toContain('"home":"1"');
-  }, 20_000); // a real child process
+    for (const [tool, jobId] of [
+      [undefined, "00000000000000c6"],
+      ["Bash", "00000000000000c8"],
+    ] as const) {
+      await withAgentTool(tool, async () => {
+        const job = { ...jobFor(dir, `job_${jobId}`), argv: [], mutating: false };
+        expect(await runner(job, ctx)).toEqual({ exitCode: 0 });
+      });
+      const line = readFileSync(runLogPath(dir, `run_${jobId}`), "utf8")
+        .trim()
+        .split("\n")
+        .at(-1);
+      expect(JSON.parse(line ?? "")).toEqual({
+        ...TOLD,
+        CREWHAUS_AGENT_TOOL: tool ?? "",
+        FROM_FILE: "read",
+      });
+    }
+  }, 20_000); // two real child processes
 
   test("a compile job's postCompile hook is told the same as the job", async () => {
     const clock = createTestClock(NOW);
@@ -1337,21 +1378,21 @@ describe("a mutating job holds the harness's mutating lease", () => {
       JSON.stringify({ manager: { hooks: { postCompile: ["/bin/true"] } } }),
     );
     const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
-    const finished = runner({ ...jobFor(dir, "job_00000000000000c7"), kind: "compile" }, ctx);
-    for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
-    const lease = JSON.parse(readFileSync(leaseFile(dir), "utf8")) as Record<string, unknown>;
-    ops.last()?.exit(0);
-    for (let i = 0; i < 200 && ops.children.length < 2; i++) await Bun.sleep(1);
-    expect(ops.children).toHaveLength(2);
-    const hook = ops.children[1];
-    expect(hook?.request.argv).toEqual(["/bin/true"]);
-    const env = hook?.request.env ?? {};
-    expect(env["CREWHAUS_HOME_JOB"]).toBe("1");
-    expect("CREWHAUS_HOME_JOB_OWNER" in env).toBe(true);
-    expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe("");
-    expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
-    hook?.exit(0);
-    expect(await finished).toEqual({ exitCode: 0 });
+    await withAgentTool(undefined, async () => {
+      const finished = runner({ ...jobFor(dir, "job_00000000000000c7"), kind: "compile" }, ctx);
+      for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
+      const lease = JSON.parse(readFileSync(leaseFile(dir), "utf8")) as Record<string, unknown>;
+      ops.last()?.exit(0);
+      for (let i = 0; i < 200 && ops.children.length < 2; i++) await Bun.sleep(1);
+      expect(ops.children).toHaveLength(2);
+      const hook = ops.children[1];
+      expect(hook?.request.argv).toEqual(["/bin/true"]);
+      const told = { ...TOLD, CREWHAUS_LEASE_REF: lease["leaseRef"] as string };
+      expect(ops.children[0]?.request.env).toMatchObject(told);
+      expect(hook?.request.env).toMatchObject(told);
+      hook?.exit(0);
+      expect(await finished).toEqual({ exitCode: 0 });
+    });
   });
 
   test("Home's lease name is one of the names an env file never sets", () => {

@@ -53,6 +53,7 @@ import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { notAPerson } from "./owner-check";
 import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -418,6 +419,10 @@ async function budgetCommand(argv: readonly string[], deps: BudgetDeps): Promise
         lines: ["budget extend: this command was started by an agent's tool; a person does this"],
         exitCode: exitFor("forbidden"),
       };
+    }
+    const notPerson = notAPerson(env);
+    if (notPerson !== undefined) {
+      return { lines: [`budget extend: ${notPerson}`], exitCode: exitFor("forbidden") };
     }
     const usd = usdOf(args.values.get("usd")?.[0]);
     const reasonCode = args.values.get("reason")?.[0];

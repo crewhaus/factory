@@ -1546,7 +1546,7 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
       given.runner ??
       ((argv) => {
         const [program, ...rest] = argv;
-        const ran = spawnSync(program ?? "", rest, { encoding: "utf8" });
+        const ran = spawnSync(program ?? "", rest, { encoding: "utf8", env: process.env });
         return { code: ran.status ?? 1, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
       }),
     write: given.write ?? write,

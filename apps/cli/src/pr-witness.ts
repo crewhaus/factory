@@ -36,7 +36,11 @@ export const PR_CONTENT_MAX_BUFFER = 16 * 1024 * 1024;
 export type GhSpawn = (
   command: string,
   args: readonly string[],
-  options: { readonly encoding: "utf-8"; readonly maxBuffer?: number },
+  options: {
+    readonly encoding: "utf-8";
+    readonly maxBuffer?: number;
+    readonly env?: NodeJS.ProcessEnv;
+  },
 ) => { readonly status: number | null; readonly stdout: unknown };
 
 /** A git commit id: what a PR's head is read at. */
@@ -66,7 +70,7 @@ function headRevisionOf(spawn: GhSpawn, specPath: string, oid: unknown): string 
   const read = spawn(
     "gh",
     ["api", `repos/{owner}/{repo}/contents/${path}?ref=${oid}`, "--jq", ".content"],
-    { encoding: "utf-8", maxBuffer: PR_CONTENT_MAX_BUFFER },
+    { encoding: "utf-8", maxBuffer: PR_CONTENT_MAX_BUFFER, env: process.env },
   );
   if (read.status !== 0 || typeof read.stdout !== "string") return undefined;
   const encoded = read.stdout.replace(/\s+/g, "");
@@ -175,7 +179,7 @@ export function readPrCheckViaGh(
         "--limit",
         String(PR_WITNESS_LIMIT),
       ],
-      { encoding: "utf-8", maxBuffer: PR_LIST_MAX_BUFFER },
+      { env: process.env, encoding: "utf-8", maxBuffer: PR_LIST_MAX_BUFFER },
     );
     if (list.status !== 0 || typeof list.stdout !== "string") return { conclusion: "none" };
     const parsed = JSON.parse(list.stdout) as unknown;
@@ -216,6 +220,7 @@ export function repoSpecPath(
   try {
     const read = spawn("git", ["-C", harnessDir, "rev-parse", "--show-prefix"], {
       encoding: "utf-8",
+      env: process.env,
     });
     if (read.status !== 0 || typeof read.stdout !== "string") return undefined;
     const prefix = read.stdout.trim();

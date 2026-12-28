@@ -686,6 +686,11 @@ export type RollbackOptions = {
   readonly expect: string;
   readonly actor: string;
   readonly writerActor?: ActorRef;
+  /**
+   * Whether the person may decide at the class the change touches, asked right before the
+   * file is written; a head that decided it already and can change its answer passes it.
+   */
+  readonly mayDecide?: (requiredClass: "maintainer" | "owner") => boolean;
   readonly register?: (yamlText: string) => Promise<{ version: string } | undefined>;
   readonly cmd?: string;
   readonly via?: string;
@@ -703,6 +708,7 @@ export type RollbackAnswer =
         | "expect-mismatch"
         | "binding-changed"
         | "unsupported"
+        | "not-authorized"
         | "write-failed";
       readonly reason: string;
       /** How the file moved since adoption, for a refusal. */
@@ -779,6 +785,15 @@ export async function rollbackChange(opts: RollbackOptions): Promise<RollbackAns
       ok: false,
       code: "expect-mismatch",
       reason: `the file is at ${row.adoption.revision}, not the revision you expect (${opts.expect})`,
+      row,
+    };
+  }
+  const requiredClass = requiredClassFor(row.touches);
+  if (opts.mayDecide?.(requiredClass) === false) {
+    return {
+      ok: false,
+      code: "not-authorized",
+      reason: `rolling this change back needs ${requiredClass === "owner" ? "the harness's owner" : "a maintainer or the owner"}`,
       row,
     };
   }

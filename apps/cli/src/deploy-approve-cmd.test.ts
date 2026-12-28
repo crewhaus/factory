@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { casAppend, deploymentsLedger, readDeployQuorums } from "@crewhaus/control-records";
 import { openQuorumDecision } from "@crewhaus/deployment-controller/quorum";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { parseArgs } from "@crewhaus/infra-utils";
 import { specRevision } from "@crewhaus/ir/policy";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
@@ -267,6 +268,14 @@ describe("crewhaus deploy approve", () => {
       env: { [AGENT_TOOL_ENV]: "1" },
       code: "forbidden",
       says: DEPLOY_APPROVE_AGENT_REFUSAL,
+    },
+    {
+      name: "a command Home runs for someone it did not decide is the owner",
+      argv: ["demo", "--env", "prod"],
+      setUp: () => ask(),
+      env: homeSpawnEnv({}, undefined, {}),
+      code: "forbidden",
+      says: "run by Home for someone it did not decide",
     },
   ];
   for (const row of refusals) {

@@ -470,6 +470,7 @@ function workflowRootFor(
 } {
   const top = spawnSync("git", ["-C", harnessAbsDir, "rev-parse", "--show-toplevel"], {
     encoding: "utf-8",
+    env: process.env,
   });
   const toplevel = top.status === 0 ? top.stdout.trim() : "";
   const root = toplevel !== "" ? toplevel : realpathSync(fallbackRoot);

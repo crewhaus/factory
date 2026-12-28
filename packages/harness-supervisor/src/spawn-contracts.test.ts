@@ -2,10 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RUN_CONTROL_SHAPES, mintId, mintRunId } from "@crewhaus/control-contract";
 import { createDedupStore } from "@crewhaus/durable-state";
 import { durabilityItems } from "@crewhaus/preflight";
 import { mergedSpawnEnv } from "./env-file";
+import { RESERVED_ENV_NAMES } from "./job-kinds";
 import {
+  API_RUN_SHAPES,
   DAEMON_ENTRY_TARGETS,
   DEDUP_STORE_ENV,
   SpawnPlanError,
@@ -28,6 +31,7 @@ import {
   runKindFor,
   runOptionFlags,
   shellQuote,
+  stampEnv,
   supervisedDedupStore,
 } from "./spawn-contracts";
 
@@ -1063,5 +1067,113 @@ describe("a supervised channel daemon keeps its webhook dedupe on disk", () => {
     const restarted = createDedupStore(storeSpec(env));
     expect(await restarted.remember("evt_1")).toBe(true);
     await restarted.close();
+  });
+});
+
+describe("a run started through the API carries every reserved name from its manager", () => {
+  const PLANTED = {
+    CREWHAUS_HOME_JOB: "",
+    CREWHAUS_HOME_JOB_OWNER: "1",
+    CREWHAUS_HOME_JOB_DECIDER: "owner",
+    CREWHAUS_HOME_JOB_COMMAND: mintId("cmd"),
+    CREWHAUS_LEASE_REF: "x",
+    CREWHAUS_SERVER: "https://home.example",
+    CREWHAUS_INTAKE_PAUSE_IGNORED: "1",
+  };
+  const TOLD = {
+    CREWHAUS_HOME_JOB: "1",
+    CREWHAUS_HOME_JOB_OWNER: "",
+    CREWHAUS_HOME_JOB_DECIDER: "",
+    CREWHAUS_HOME_JOB_COMMAND: "",
+    CREWHAUS_LEASE_REF: "",
+    CREWHAUS_SERVER: "",
+    CREWHAUS_INTAKE_PAUSE_IGNORED: "",
+  };
+  const chain = {
+    vars: { ...PLANTED, CREWHAUS_AGENT_TOOL: "planted", FROM_FILE: "kept" },
+    files: [],
+    refs: [],
+  };
+  const SHAPES = [
+    { target: "cli", file: "inputFile", options: {} },
+    { target: "crew", file: "stdinFile", options: { bundle: "daemon.ts" } },
+  ] as const;
+
+  test("a cli run and a compiled one read the manager's values, whatever the files and its environment hold", () => {
+    for (const { target, file, options } of SHAPES) {
+      const dir = tempHarness(options);
+      const base = {
+        harnessDir: dir,
+        target,
+        crewhausBin: "/bin/crewhaus",
+        envChain: chain,
+        apiRun: { runId: mintRunId(), [file]: join(dir, "input") },
+      };
+      const own = buildSpawnPlan({ ...base, processEnv: { PATH: "/bin", ...PLANTED } });
+      expect(own.env).toMatchObject({ ...TOLD, CREWHAUS_AGENT_TOOL: "", FROM_FILE: "kept" });
+      for (const name of RESERVED_ENV_NAMES) {
+        expect([target, name, name in own.env]).toEqual([target, name, true]);
+      }
+      const byTool = buildSpawnPlan({
+        ...base,
+        processEnv: { PATH: "/bin", ...PLANTED, CREWHAUS_AGENT_TOOL: "Bash" },
+      });
+      expect(byTool.env).toMatchObject({ ...TOLD, CREWHAUS_AGENT_TOOL: "Bash" });
+    }
+  });
+
+  test("each shape an API run is started for carries the names, and no other shape starts one", () => {
+    const starts = Object.keys(API_RUN_SHAPES);
+    expect(starts.length).toBeGreaterThan(0);
+    for (const target of RUN_CONTROL_SHAPES) {
+      const takes = API_RUN_SHAPES[target];
+      const dir = tempHarness(target === "cli" ? {} : { bundle: "daemon.ts" });
+      const plan = () =>
+        buildSpawnPlan({
+          harnessDir: dir,
+          target,
+          crewhausBin: "/bin/crewhaus",
+          processEnv: { PATH: "/bin" },
+          bundle: { dir, entry: "daemon.ts", kind: "daemon" } as never,
+          apiRun: { runId: mintRunId(), [takes ?? "inputFile"]: join(dir, "input") },
+        });
+      if (takes === undefined) {
+        expect(plan).toThrow();
+        continue;
+      }
+      const { env } = plan();
+      expect([target, env["CREWHAUS_HOME_JOB"]]).toEqual([target, "1"]);
+      for (const name of RESERVED_ENV_NAMES) {
+        expect([target, name, name in env]).toEqual([target, name, true]);
+      }
+    }
+  });
+
+  test("a plan with no API run is what the spawn environment says, unchanged", () => {
+    const dir = tempHarness({ bundle: "daemon.ts" });
+    const processEnv = { PATH: "/bin", ...PLANTED };
+    const plan = buildSpawnPlan({
+      harnessDir: dir,
+      target: "crew",
+      processEnv,
+      envChain: chain,
+      briefFile: join(dir, "input"),
+    });
+    const spawn = buildSpawnEnv({ harnessRoot: dir, processEnv, envChain: chain, target: "crew" });
+    expect(plan.env).toEqual(spawn.env);
+    expect(spawn.dropped).toContain("CREWHAUS_AGENT_TOOL");
+  });
+});
+
+describe("a stamped name", () => {
+  test("is taken from its stamp alone, in one spelling on Windows and as written elsewhere", () => {
+    const env = { PATH: "/bin", STAMP: "old", Stamp: "other" };
+    expect(stampEnv(env, { STAMP: "" }, "win32")).toEqual({ PATH: "/bin", STAMP: "" });
+    expect(stampEnv(env, { STAMP: "" }, "linux")).toEqual({
+      PATH: "/bin",
+      STAMP: "",
+      Stamp: "other",
+    });
+    expect(env.STAMP).toBe("old");
   });
 });

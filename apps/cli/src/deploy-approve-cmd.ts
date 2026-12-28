@@ -43,6 +43,7 @@ import {
 import type { ParsedArgs } from "@crewhaus/infra-utils";
 import { resolveHarnessDir } from "./deploy-activate-cmd";
 import { fromAgentTool } from "./graph-resume";
+import { notAPerson } from "./owner-check";
 import { jsonSafe, printable } from "./printable";
 import { qualityControl, withQualityReceipt } from "./quality-receipts";
 
@@ -171,6 +172,8 @@ async function approve(
   if (fromAgentTool(env)) {
     return { lines: [DEPLOY_APPROVE_AGENT_REFUSAL], exitCode: EXIT_FOR_ERROR.forbidden };
   }
+  const notPerson = notAPerson(env);
+  if (notPerson !== undefined) return fail("forbidden", notPerson);
   const spec = args.positional[0];
   if (typeof spec !== "string" || !SPEC_NAME_RE.test(spec)) {
     return fail("invalid", "name the spec, as it is registered");

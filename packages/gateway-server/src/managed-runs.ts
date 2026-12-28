@@ -696,7 +696,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
   const execution = env["CREWHAUS_EXECUTION_ID"];
   const executionField =
     execution !== undefined && EXECUTION_RUN_ID_RE.test(execution) ? { execution } : {};
-  const deploymentId = env["CREWHAUS_DEPLOYMENT_ID"];
+  const deploymentId = env["CREWHAUS_DEPLOYMENT_ID"] || undefined;
   const resumeTtlMs = Number(env["CREWHAUS_RESUME_IDEM_TTL_MS"] ?? 300_000);
   const resumeStore = createInMemoryIdempotencyStore<ManagedTurn>();
   const live = new Map<string, LiveRun>();

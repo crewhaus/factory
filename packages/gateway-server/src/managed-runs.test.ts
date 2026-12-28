@@ -1328,6 +1328,15 @@ describe("queued runs", () => {
     ]);
   });
 
+  test("a daemon told of no deployment starts a queued run that names one", async () => {
+    for (const env of [{}, { CREWHAUS_DEPLOYMENT_ID: "" }]) {
+      const s = setup({ env });
+      const id = queue(s.harnessDir, { deployment: mintId("dep") });
+      await s.runs.claimQueued();
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "succeeded"]);
+    }
+  });
+
   test("a follower of another deployment leaves it", async () => {
     const s = setup({ env: { CREWHAUS_DEPLOYMENT_ID: mintId("dep") } });
     const id = queue(s.harnessDir, { deployment: mintId("dep") });
