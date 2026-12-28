@@ -131,10 +131,11 @@ const ORIGIN_DEFAULT_POLICY: SeverityMatrix = {
   // text a collector or an issue adoption read). The mcp / memory tier: a
   // configured sink warns, and a sink the agent reached on its own blocks.
   source: { "external-configured": "warn", "external-dynamic": "block" },
-  // A person's profile notes (tagged into the run's people lineage when the
-  // notes are projected). Block at both scopes: a note leaves only through a
-  // sink the person's grant names, which the runtime passes as this sink's
-  // `override` (a warn).
+  // Profile notes (tagged into the run's people lineage when the notes are
+  // projected). Block at both scopes: a payload that carries a projected
+  // note's own words is refused at every external sink. The runtime passes an
+  // `override` (a warn) only for a tool that every grant the conversation used
+  // names.
   people: { "external-configured": "block", "external-dynamic": "block" },
 };
 
