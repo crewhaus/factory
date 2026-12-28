@@ -1,7 +1,7 @@
 /**
  * The quality area's zod schemas. Requests are strict; responses pass unknown fields
- * through. A held-out use and an agreement report are strict rows: each names every field
- * it may hold. `quality.type-checks.ts` holds the requests to their types.
+ * through. A held-out use, an agreement report and what a criterion would have failed are
+ * strict rows: each names every field it may hold. `quality.type-checks.ts` holds the requests to their types.
  */
 import { z } from "zod";
 import {
@@ -130,8 +130,17 @@ const changeLine = z
 
 const proofSummary = z
   .object({
-    state: oneOf(["measured", "not-declared", "unwired", "rejected", "unreadable", "none"]),
+    state: oneOf([
+      "measured",
+      "not-declared",
+      "unwired",
+      "rejected",
+      "unreadable",
+      "unknown",
+      "none",
+    ]),
     note: z.string(),
+    verb: z.string().optional(),
     runs: count.optional(),
     grounded: count.optional(),
   })
@@ -163,6 +172,15 @@ const criterionLine = z
     title: z.string(),
     mode: z.string(),
     protected: z.boolean(),
+    observed: z
+      .object({
+        run: z.string().nullable(),
+        graded: count.optional(),
+        wouldFail: count.optional(),
+        note: z.string(),
+      })
+      .strict()
+      .optional(),
   })
   .passthrough();
 

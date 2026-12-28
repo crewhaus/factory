@@ -6,6 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import {
+  chmodSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -290,6 +291,38 @@ describe("Home's sweeps", () => {
       appliedBy: "sys:scheduler",
     });
   });
+
+  // A folder's mode stops no one on Windows, and root opens whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "sessions that can't be opened are named by the fallback sweep, wherever its files keep them",
+    async () => {
+      const e = await home.harness("echo");
+      const own = join(e.dir, ".crewhaus", "sessions");
+      const moved = join(e.dir, "state");
+      for (const each of [own, moved]) mkdirSync(each, { recursive: true });
+      const sweep = async () => {
+        const warnings: string[] = [];
+        await DECISION_FALLBACKS_SWEEP.run({
+          now: Date.now(),
+          jobs: {} as never,
+          home: portsFor([e], []),
+          warn: (m) => warnings.push(m),
+        });
+        return warnings;
+      };
+      for (const place of [own, moved]) {
+        if (place === moved) writeFileSync(join(e.dir, ".env"), "CREWHAUS_SESSION_DIR=state\n");
+        expect(await sweep()).toEqual([]);
+        chmodSync(place, 0);
+        const warned = await sweep().finally(() => chmodSync(place, 0o700));
+        expect(warned).toEqual([
+          expect.stringMatching(
+            new RegExp(`^the decision fallbacks of ${e.id}: the approvals cannot be read: `),
+          ),
+        ]);
+      }
+    },
+  );
 
   test("the agreement facts sweep keeps a conflict the inbox then lists for the owner", async () => {
     const settings = join(a.dir, ".crewhaus", "settings.json");

@@ -368,12 +368,15 @@ describe("ownerCheck on a governed harness: only its owner, as the Home that wro
       outDir: join(evalsDir, runId),
     });
     const cmd = "crewhaus eval-report baseline set";
-    expect(pinRun(row("run_a", "d1"), "t1", evalsDir, { cmd }).ok).toBe(true);
+    expect(pinRun(row("run_a", "d1"), "t1", evalsDir, { cmd, clearedPin: "replace" }).ok).toBe(
+      true,
+    );
     const file = join(evalsDir, BASELINES_FILENAME);
     const before = readFileSync(file, "utf8");
     const pinAs = (identity: LocalIdentity) =>
       pinRun(row("run_b", "d2"), "t2", evalsDir, {
         cmd,
+        clearedPin: "replace",
         ownerCheck: () => ownerCheck(g.harness, undefined, g.env, { identity }),
       });
     const refused = pinAs(STRANGER);

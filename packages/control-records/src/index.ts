@@ -40,9 +40,11 @@ export {
   casAppendEachLocked,
   casAppendLocked,
   foldStates,
+  ledgerAppendRefusal,
   publishClaim,
   readClaim,
   withLedgerLock,
+  withdrawClaimLocked,
   expireClaim,
   expireClaimHeldBy,
   listClaims,
@@ -115,6 +117,7 @@ export {
   positionsAtEnd,
   resume,
   snapshotAt,
+  sourcesBehind,
 } from "./cursor";
 export {
   CHANNEL_CONVERSATION_LABEL,
