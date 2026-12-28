@@ -403,7 +403,11 @@ export const DELEGATIONS_SWEEP: Sweep<HomePorts> = {
     for (const harness of home.liveHarnesses()) {
       // The same lock-free read a pass starts with: no rule, no pass.
       const rules = readDelegations(harness.dir);
-      if (rules.state !== "present" || rules.rows.length === 0) continue;
+      if (rules.state !== "present") continue;
+      for (const [id, why] of rules.unread ?? []) {
+        warn(`the delegation rule ${id} of ${harness.id} was neither applied nor ended: ${why}`);
+      }
+      if (rules.rows.length === 0) continue;
       try {
         const held = await withMutatingLease(
           harness.dir,

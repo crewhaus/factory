@@ -5,8 +5,15 @@
  * snooze is its member's own; a problem set aside opens again on newer evidence.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { type AttentionItem, effectiveDecisionState, mintId } from "@crewhaus/control-contract";
 import {
   append,
@@ -16,12 +23,14 @@ import {
   defaultLeaseProbe,
   readDeployQuorums,
   readPage,
+  segmentRel,
 } from "@crewhaus/control-records";
 import { writeBudgetState } from "@crewhaus/control-records/budget";
 import { type DecisionActor, createDecisions, wireControl } from "@crewhaus/control-service";
 import { openQuorumDecision } from "@crewhaus/deployment-controller/quorum";
 import { claimReviewEntry, readReviewQueue, resolveReviewEntry } from "@crewhaus/feedback-distill";
 import { createPendingApprovalStore, foldReadOnly } from "@crewhaus/session-store";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import {
   DAY,
   HOUR,
@@ -785,6 +794,33 @@ describe("putting off", () => {
     expect(reasonOf(undone)).toBe("conflict/deadline_moved");
   });
 
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "what was done about an item stands without its line: it is said, and the inbox shows it",
+    async () => {
+      const f = fixture("claimed-act");
+      review(f.dir);
+      const until = iso(NOW + HOUR);
+      const on = { dir: f.dir, actor: SAM, via: "cli" } as const;
+      const put = await deferItem(
+        { ...on, item: one(f.items()), until, reason: "scheduled" },
+        f.deps,
+      );
+      expect(put.ok).toBe(true);
+      const waiting = one(f.items({ state: "all" }));
+      expect(waiting.state).toBe("deferred");
+      const file = join(f.dir, segmentRel(attentionActionsLedger(f.dir).records, 1));
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(file, 0o400) });
+      const back = await undeferItem({ ...on, item: waiting }, f.deps).finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(file, 0o600);
+      });
+      expect(back.ok).toBe(true);
+      expect(lines(f.dir).map((line) => line["event"])).toEqual(["deferred"]);
+      expect(one(f.items()).state).toBe("open");
+    },
+  );
+
   test("a request someone decided is not put off", async () => {
     const f = fixture("defer-decided");
     const id = await park(f.dir);
@@ -798,6 +834,50 @@ describe("putting off", () => {
     );
     expect(reasonOf(answer)).toBe("already_decided/already_decided");
     expect(lines(f.dir)).toEqual([]);
+  });
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a request that can't be written down is neither put off nor decided, and is not called settled",
+    async () => {
+      const f = fixture("defer-unwritable");
+      const id = await park(f.dir);
+      const item = one(f.items(), "permission");
+      const folder = join(f.dir, ".crewhaus", "sessions", "approvals.d");
+      const act = { dir: f.dir, item, actor: SAM, via: "cli" } as const;
+      const putOff = () =>
+        deferItem({ ...act, until: iso(NOW + HOUR), reason: "scheduled" }, f.deps);
+      chmodSync(folder, 0o500);
+      const answers = [await putOff(), await resolveItem({ ...act, choice: "deny" }, f.deps)];
+      chmodSync(folder, 0o700);
+      for (const answer of answers) {
+        expect(reasonOf(answer)).toBe("unavailable/not_written");
+        expect((answer as { message: string }).message).toContain("nothing was changed");
+      }
+      expect(lines(f.dir)).toEqual([]);
+      expect(await putOff()).toMatchObject({ ok: true, state: "deferred" });
+      expect(foldReadOnly(join(f.dir, ".crewhaus", "sessions")).records).toMatchObject([
+        { id, deferredUntil: iso(NOW + HOUR) },
+      ]);
+    },
+  );
+
+  test("an ask of two sessions, one of them settled meanwhile, is decided for the one that waits", async () => {
+    const f = fixture("resolve-some");
+    const a = await park(f.dir, { askDigest: "d1", sessionId: `sess_${"1".repeat(16)}` });
+    await park(f.dir, { askDigest: "d1", sessionId: `sess_${"2".repeat(16)}` });
+    const item = one(f.items(), "permission");
+    const root = join(f.dir, ".crewhaus", "sessions");
+    const store = createPendingApprovalStore({ rootDir: root, now: () => new Date(NOW) });
+    await store.resolve(a, "deny", "ana", { via: "home" });
+    const answer = await resolveItem(
+      { dir: f.dir, item, actor: SAM, via: "cli", choice: "deny" },
+      f.deps,
+    );
+    expect(answer).toMatchObject({
+      ok: true,
+      detail: "1 of 2 requests were decided. The others were not: This was already settled.",
+    });
   });
 
   test("an ask of two sessions, one of them settled meanwhile, is put off for the one that waits", async () => {
@@ -815,7 +895,7 @@ describe("putting off", () => {
     expect(answer).toMatchObject({
       ok: true,
       event: "deferred",
-      detail: "1 of 2 requests were put off; the others were already settled.",
+      detail: "1 of 2 requests were put off. The others were not: This was already settled.",
     });
     const records = foldReadOnly(root).records;
     expect(records.find((r) => r.id === a)?.deferredUntil).toBeUndefined();
@@ -855,6 +935,32 @@ describe("putting off", () => {
     ).toMatchObject({ ok: true, state: "open" });
     expect(again.items()).toHaveLength(1);
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a problem that can't be put off for its line stays open, and is put off once it can",
+    async () => {
+      const f = fixture("defer-problem-unwritable");
+      problem(f);
+      const item = one(f.items(), "run-failures");
+      const until = iso(NOW + DAY);
+      const putOff = () =>
+        deferItem({ dir: f.dir, item, actor: SAM, via: "cli", until, reason: "scheduled" }, f.deps);
+      const ledger = attentionActionsLedger(f.dir);
+      const file = join(f.dir, segmentRel(ledger.records, 1));
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, "", { mode: 0o400 });
+      const refused = await putOff();
+      chmodSync(file, 0o600);
+      expect(reasonOf(refused)).toBe("unavailable/not_recorded");
+      const { message } = refused as { message: string };
+      expect(message).toContain(basename(file));
+      expect(message).not.toContain(f.dir);
+      expect(existsSync(join(f.dir, ledger.claims, "gen"))).toBe(false);
+      expect(await putOff()).toMatchObject({ ok: true, state: "deferred" });
+      expect(lines(f.dir)).toHaveLength(1);
+    },
+  );
 
   test("a decision's overlay hides it and leaves its own deadline where it was", async () => {
     const f = fixture("defer-dec");

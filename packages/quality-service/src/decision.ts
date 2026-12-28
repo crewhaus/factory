@@ -8,10 +8,12 @@
  */
 import { mintId } from "@crewhaus/control-contract";
 import {
+  type CasAnswer,
   type ChangeAdoptionRow,
   type LedgerRecord,
   PROPOSAL_TTL_MS,
   casAppend,
+  casAppendForLine,
   decisionsLedger,
   readChangeAdoptions,
 } from "@crewhaus/control-records";
@@ -68,7 +70,7 @@ export async function openAdoptionDecision(opts: {
     proposedBy: opts.actor,
     state: "pending",
   };
-  const cas = await casAppend(
+  const cas = await casAppendForLine(
     decisionsLedger(opts.harnessDir),
     id,
     null,
@@ -96,6 +98,20 @@ export function readAdoptionDecision(
   return read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
 }
 
+/**
+ * Spend a granted decision, once: only the caller this answers `applied`, or `claimed`, carries
+ * out what it allows. While that can't be written down the grant is kept and the answer says why.
+ */
+export async function spendDecision(
+  harnessDir: string,
+  decision: ChangeAdoptionRow,
+  at: string,
+): Promise<CasAnswer> {
+  const spent: ChangeAdoptionRow = { ...decision, state: "consumed", consumedAt: at };
+  const ledger = decisionsLedger(harnessDir);
+  return casAppendForLine(ledger, decision.id, "granted", spent as unknown as LedgerRecord);
+}
+
 /** Move a decision from `from` to `next` through the ledger's compare-and-set. */
 export async function moveDecision(
   harnessDir: string,
@@ -108,5 +124,5 @@ export async function moveDecision(
     from,
     next as unknown as LedgerRecord,
   );
-  return cas.ok && cas.applied;
+  return cas.ok ? cas.applied : cas.claimed === true;
 }

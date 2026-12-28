@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   truncateSync,
   writeFileSync,
 } from "node:fs";
@@ -14,6 +15,8 @@ import { basename, dirname, join } from "node:path";
  * A file of a harness that Home can't use is named by its place in the harness: the answer
  * says which file it is, and never where on this computer the harness lies.
  */
+import { mintId } from "@crewhaus/control-contract";
+import { openActionDecision, readActionDecisions } from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { _setOpenHooksForTest } from "@crewhaus/tool-safety/fs";
 import { type V1Home, v1Home } from "./__test__/v1-home";
@@ -196,6 +199,22 @@ describe("a file Home can't use is named by its place in the harness", () => {
     );
   }, 60_000);
 
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a decision that could not be written down decides nothing",
+    async () => {
+      const folder = join(h.dir, ".crewhaus/sessions/approvals.d");
+      mkdirSync(folder, { recursive: true });
+      chmodSync(folder, 0o500);
+      const { status, body } = await decide().finally(() => chmodSync(folder, 0o700));
+      expect(status).toBe(503);
+      expect(why(body)).toContain("this can't be written down now, so nothing was changed");
+      expect(why(body)).toContain(".crewhaus/sessions/approvals.d/lock");
+      expect(why(body)).not.toContain(h.dir);
+    },
+    60_000,
+  );
+
   test("a request allowed from now on in the inbox, with settings that can't be read", async () => {
     const inbox = await home.call("GET", `/api/v1/attention?harness=${h.id}&state=all`);
     const { items } = inbox.body as { items: Array<{ ref: string; source: { ref?: string } }> };
@@ -211,6 +230,55 @@ describe("a file Home can't use is named by its place in the harness", () => {
     expect(answer.said).toContain("settings.json");
     expect(answer.said).not.toContain(h.dir);
   }, 60_000);
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a request that could not be replaced or put off, and a merge that could not be decided",
+    async () => {
+      const at = `/api/v1/decisions/${APPROVAL}`;
+      const until = new Date(Date.now() + 86_400_000).toISOString();
+      const folder = join(h.dir, ".crewhaus/sessions/approvals.d");
+      mkdirSync(folder, { recursive: true });
+      const opened = await openActionDecision(h.dir, {
+        kind: "merge",
+        subject: { ref: `hrn_00000000000000c1/work/${mintId("wi")}`, revision: "1" },
+        requiredClass: "maintainer",
+        proposedBy: "sys:scheduler",
+        now: Date.now(),
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      const merge = `/api/v1/decisions/${opened.row.id}/resolve?harness=${h.id}`;
+      const merges = join(h.dir, ".crewhaus/run/control/decisions/000001.jsonl");
+      const inbox = await home.call("GET", `/api/v1/attention?harness=${h.id}&state=all`);
+      const { items } = inbox.body as { items: Array<{ ref: string; kind: string }> };
+      const item = items
+        .find(({ kind }) => kind === "permission")
+        ?.ref.split("/")
+        .at(-1);
+      expect(item).toBeDefined();
+      for (const [closed, ask] of [
+        [
+          folder,
+          post(`/api/v1/harnesses/${h.id}/attention/${item}/defer`, { until, reason: "scheduled" }),
+        ],
+        [folder, post(`${at}/supersede?harness=${h.id}`, { reason: "other" })],
+        [folder, post(`${at}/defer?harness=${h.id}`, { until, reason: "other" })],
+        [merges, post(merge, { choice: "grant" })],
+      ] as const) {
+        const { mode } = statSync(closed);
+        chmodSync(closed, 0o500);
+        const { status, body } = await ask().finally(() => chmodSync(closed, mode));
+        expect(status).toBe(503);
+        expect(why(body)).toContain("this can't be written down now, so nothing was changed");
+        expect(why(body)).not.toContain(h.dir);
+      }
+      // Nothing was claimed, so the next answer is the one that holds.
+      expect((await post(merge, { choice: "deny" })()).status).toBeLessThan(300);
+      const read = readActionDecisions(h.dir);
+      expect(read.state === "present" && read.rows.map((row) => row.state)).toEqual(["denied"]);
+    },
+    60_000,
+  );
 
   // Root writes a file whatever its mode says.
   test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(

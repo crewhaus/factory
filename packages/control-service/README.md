@@ -176,6 +176,34 @@ owner makes one; a member's `always` grants once and files a `dec_` request the 
 `harnessForSessionRoot` finds the harness a session root found through the environment belongs to,
 and `settingsWriteClass` says which class a settings change needs.
 
+### When a record can't be written
+
+A decision, the spend of a grant, an activation and an owner's yes to a rule ask their record first
+whether it can take a line. While it can't, the answer is `unavailable`, its reason names the file by
+its place in the harness, nothing is claimed, and the same act can be asked for again. What ends or
+stops something is claimed whatever happens to its line, and what is claimed is read as made: a rule
+that is stopped decides nothing from then on, also while its line is missing. An act that is claimed
+and whose line then fails says that it stands, and a spent grant is carried out by the caller that
+spent it.
+
+- A person's grant is handed to the merge executor while its spend can be written. One that could not
+  be spent after all is handed over again by a later pass; when the command could not even claim how it
+  ended, after ten minutes.
+- A rule's grant that was not carried out is asked again: a new decision takes its place, for a person
+  or for a rule that still applies. That is done once, however many passes run. One whose use is claimed
+  and that is still unspent after ten minutes is asked again too, and its use counts no more: the effect
+  runs only after the spend.
+- An owner's yes to a requested rule is given while the rule's record, and for a standing rule the
+  settings file, can take the rule. A yes whose rule stopped before its line, or before its entry in the
+  settings, is finished by giving it again; so is an activation that stopped before the earlier build
+  ended. `--always` decides the call as well, so it is not given twice: when its rule can't be made after
+  the call is decided, the answer says so and no rule is left.
+- Revoking all rules stops each one as it is at that moment. A rule that could not be stopped, one whose
+  newest change can't be read among them, is named in the answer, which is then no success. A retire
+  reports its step as failed, and the passes that end what is due name it too.
+- What the agreement says about an overdue request is applied first: while that can't be done, nobody
+  else decides it.
+
 ## Jobs
 
 `jobs.wrapStore(store)` wraps the job queue's store, so a command carried out by a queued job moves

@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -1214,6 +1215,34 @@ describe("whole-tool allows no record keeps", () => {
     );
   }, 30_000);
 });
+
+// A folder's mode stops no one on Windows, and root writes whatever a mode says.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "while the approvals can't be locked, each act says so and changes nothing",
+  async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const root = sessionsOf(r.harness);
+    const p = await park(root);
+    const folder = join(root, "approvals.d");
+    const acts = [
+      ["defer", p.id, "--until", "2099-01-01T00:00:00Z", "--reason", "scheduled"],
+      ["supersede", p.id, "--reason", "other"],
+    ];
+    chmodSync(folder, 0o500);
+    for (const argv of [["grant", p.id], ["deny", p.id], ...acts]) {
+      const refused = await r.run(argv);
+      expect([argv[0], refused.code, refused.stdout]).toEqual([argv[0], 52, ""]);
+      expect(refused.stderr).toContain("this can't be written down now, so nothing was changed");
+      expect(refused.stderr).toContain(".crewhaus/sessions/approvals.d/lock");
+      expect(refused.stderr).not.toContain(r.harness);
+    }
+    chmodSync(folder, 0o700);
+    expect(decisionClaims(root)).toEqual([]);
+    for (const argv of acts) expect([argv[0], (await r.run(argv)).code]).toEqual([argv[0], 0]);
+  },
+  30_000,
+);
 
 describe("a command an agent's tool started", () => {
   test("decides nothing, and still lists", async () => {

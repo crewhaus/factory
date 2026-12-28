@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,12 +20,19 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { casAppend, deploymentsLedger, readDeployQuorums } from "@crewhaus/control-records";
+import {
+  casAppend,
+  decisionsLedger,
+  deploymentsLedger,
+  readDeployQuorums,
+  segmentRel,
+} from "@crewhaus/control-records";
 import { openQuorumDecision } from "@crewhaus/deployment-controller/quorum";
 import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { parseArgs } from "@crewhaus/infra-utils";
 import { specRevision } from "@crewhaus/ir/policy";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
+import { _setLedgerSeamsForTest } from "../../../packages/control-records/src/ledger";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { DEPLOY_APPROVE_SCHEMA } from "./arg-schemas";
 import {
@@ -135,6 +143,49 @@ describe("crewhaus deploy approve", () => {
     expect(new Set(entries.map((e) => e["principal"])).size).toBe(2);
     for (const e of entries) expect(String(e["principal"])).toMatch(/^local:#[0-9a-f]{64}$/);
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "while the decisions can take no line, no vote is cast and the answer says which file",
+    async () => {
+      await ask();
+      const file = join(dir, segmentRel(decisionsLedger(dir).records, 1));
+      chmodSync(file, 0o400);
+      const refused = await approve(["demo", "--env", "prod"]);
+      chmodSync(file, 0o600);
+      expect(refused.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(refused.lines[0]).toContain("000001.jsonl");
+      expect(refused.lines.join("\n")).not.toContain(dir);
+      expect(recorded()).toEqual([]);
+      // Nothing was cast, so the same person may still refuse.
+      expect((await approve(["demo", "--env", "prod", "--deny"])).exitCode).toBe(0);
+      expect(rows().map((r) => r.state)).toEqual(["denied"]);
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a vote that made the decision while its line failed is told so, and answers as made once it has it",
+    async () => {
+      await ask();
+      await approve(["demo", "--env", "prod"]);
+      const file = join(dir, segmentRel(decisionsLedger(dir).records, 1));
+      const last = () => approve(["demo", "--env", "prod", "--version", "1.0.0"], "bob");
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(file, 0o400) });
+      const first = await last().finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(file, 0o600);
+      });
+      expect(first.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(first.lines[0]).toContain("the vote is cast and stands, and with it the decision");
+      expect(rows().map((r) => r.state)).toEqual(["granted"]);
+      const again = await last();
+      expect([again.exitCode, again.lines[0]]).toEqual([
+        0,
+        "Approved: demo 1.0.0 for prod. It has its approvals (2 of 2).",
+      ]);
+    },
+  );
 
   test("a registered version can be answered before a move asks for it", async () => {
     const out = await approve(["demo", "--env", "prod", "--version", "1.0.0", "--json"]);

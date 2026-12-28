@@ -61,15 +61,40 @@ and its append is repaired like any other (first consumer: idempotency keys).
 | `append(ledger, record)` | One `O_APPEND` line, no lock and no read. A line of 4,096 bytes or more, its `\n` counted, is refused with `too-large`. | the run rows |
 | `withLedgerLock(ledger, fn)` | `fn` runs under the lock with a locked append that first seals a torn final line. | the run ledger and the receipts |
 | `appendAllLocked(ledger, records)` | Many lines for a caller already holding the lock, in one write per block of about 256 KB, with a turn for other work between two blocks. Answers how many were appended, and why no more. | Home's change log |
+| `ledgerAppendRefusal(ledger)` | Why the ledger can take no line now, or `undefined`. Nothing is written and no file is made. | the cancel of a parked run |
 | `publishClaim(ledger, claim, record)`, `readClaim(ledger, claim)` | `<kind>/<name>` or `gen/<object>/<n>`; a second publish answers `code: "exists"`; anything else is refused. | session-store's `decide` |
+| `publishForLine(ledger, claim, record)` | `publishClaim` for a claim that a line of the ledger follows: while the ledger can take no line, it answers why, and nothing is claimed. | a vote on a deployment |
 | `appendClaim(ledger, {claim, record})` | Publish, then append stamped with `claim`. Answers `{won: true}` or `{won: false, winner}`. A claim whose `seg` is below the watermark is never repaired. | decisions, idempotency, receipts |
 | `appendClaimLocked(ledger, {claim, record})` | `appendClaim` for a caller already holding the lock, so one lock covers the claim and the writes that act on it. | the invite accept |
 | `casAppend(ledger, id, expectState, next, precondition?)` | Fold, check, publish `gen/<id>/<g+1>`, append `{...next, id, gen}`. Answers `{applied: true}` or `{applied: false, current, illegal?, precondition?}`. A `precondition` `{inState, exactly: [{id, gen}]}` is checked on the same fold, under the lock: the objects in `inState` must be exactly the listed ids at their generations, or the answer is `precondition: "changed"` and nothing is claimed or appended. Generation claims are never removed. | activation, `dec_` decisions, attention overlays |
 | `casAppendEachLocked(ledger, moves)` | `casAppend` for many moves of a caller already holding the lock, all decided from one fold, with a turn for other work every 100 of them. | rules past their end |
+| `casAppendForLine(ledger, id, expectState, next, precondition?)`, `casAppendForLineLocked(…)` | `casAppend` that asks the ledger first, as `publishForLine` does. A lock that can't be taken is answered like a line that can't be written, named by its place. The second is for a caller already holding the lock. | the decisions of control-service, each spend of a grant, activation |
+| `withLedgerLockOrRefusal(ledger, fn)` | `withLedgerLock`, answering a lock that can't be taken by its place. | the writes of rules |
+| `foldStanding(ledger)` | `foldStates` with each object as its newest move leaves it, also while that move is only claimed. `owed` lists the objects whose line is missing, `unread` those whose newest claim can't be read. No lock and no write. | the readers of decisions, rules, deployments, changes, plugin grants and receipts |
+| `movedSince(ledger, kept)` | For a reader that keeps what it read of the lines: the newest record of each `[id, gen]` that has moved since. One look for each, and a fold only when one moved. | Home's inbox, its overview rows, its list of running work |
+| `writeOwedMoves(ledger)` | Adds the lines claimed moves still miss, once the ledger takes lines. | control-service, before an act and in its passes |
+| `moveRefusal(ledger, id)` | Why an object can't be moved now (the lock, the line, the claim, or a newest move that can't be read), or `undefined`. Nothing is written. | what is done before its record is moved: a spec that is written, a change that is adopted |
 | `foldStates(ledger)` | Every retained segment, uncapped, through the machine. An illegal row is kept, returned as an anomaly `{id, from, to, at}` and never applied. | the run ledger and the receipts |
 | `expireClaim(ledger, claim, notBefore)` | Under the lock, re-reads the claim and removes it only while its `at` is older than `notBefore` (epoch ms). A younger, missing or unreadable-time claim stays; a generation claim is refused and never removed. The removal never follows a link. | idempotency keys, honoured for seven days |
 | `expireClaimHeldBy(ledger, claim, receiptId)` | Under the lock, re-reads the claim and removes it only while its record's `id` is `receiptId`. A claim held by another id, or missing, stays; an unreadable claim is a failure answer; a generation claim is refused and never removed. The removal never follows a link. | Home's delivery receivers |
 | `dropSegmentsBefore(ledger, seg)` | Under the lock: the watermark first, then the files. It only rises, and the newest segment is never dropped. | the scheduler's retention |
+
+**A claimed move is made.** Every compare-and-set starts from the object's newest claim, and
+`foldStanding` reads it, whether or not its line could be added; the next writer that can adds the
+line. A compare-and-set whose line fails after its claim answers `claimed: true`. A reader that lets
+something act on a rule, a grant or a decision uses `foldStanding`, and takes an object whose newest
+claim can't be read for one that allows nothing. `readStandingRules` and `readDelegations` leave such a
+rule out and name it in `unread`, so that what ends rules says which it could not end.
+
+Objects move by a claim in the ledgers of decisions, deployments, delegation rules, standing rules,
+changes, command receipts, plugin grants and the inbox's actions. There `foldStates` and `readPage` serve
+histories and lists of lines (Home's event stream, the search index, a rule's history), which show a
+claimed move once it has its line. `claimed-moves.test.ts` holds every package to that. In every other
+ledger the line is the move.
+
+`publishForLine` and `casAppendForLine` ask the ledger first: while it can take no line, they answer
+why, and nothing is claimed. They are for what allows something, or answers someone who can ask again.
+What ends something is claimed without asking.
 
 Generation claims are keyed by `id` alone, so ledgers that share a claims directory must not reuse an
 id. A refused publish or append answers tool-safety's `SafeFsFailure`. A lock that cannot be taken rejects
