@@ -415,6 +415,10 @@ export function mergeOutcomeLine(
     receipt.effects?.find((e) => e.kind === "work.revert" && e.status === "failed")?.observed,
   );
   const code = receipt.outcome?.code;
+  // What the effect that was not carried out says, else the outcome's own sentence.
+  const why =
+    receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "failed")?.note ??
+    receipt.outcome?.message;
   // A revert that was tried names itself among the effects; without one there was no merge to undo.
   const tried = receipt.effects?.some((e) => e.kind === "work.revert") === true;
   return receipt.state === "succeeded"
@@ -435,8 +439,12 @@ export function mergeOutcomeLine(
             ? "work merge: not merged: the code host would not merge it; its branch rules or checks are not met"
             : code === "forbidden"
               ? `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}: you may not do this on this harness`
-              : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${receipt.outcome?.message !== undefined ? `: ${receipt.outcome.message}` : ""}`;
+              : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${why !== undefined ? `: ${why}` : ""}`;
 }
+
+/** How `work merge` ends when the pull request's decision was not made. */
+export const undecidedExit = (outcome: string): number =>
+  EXIT_FOR_ERROR[outcome === "unavailable" ? "unavailable" : "forbidden"];
 
 /**
  * `work merge`: a person's merge of a pull request the harness opened. It decides the
@@ -490,7 +498,7 @@ async function mergeVerb(
       if (decided.outcome !== "decided" && decided.outcome !== "already-decided") {
         return {
           lines: [`work merge: ${decided.reason ?? `the merge decision is ${decided.outcome}`}`],
-          exitCode: EXIT_FOR_ERROR.forbidden,
+          exitCode: undecidedExit(decided.outcome),
         };
       }
     }

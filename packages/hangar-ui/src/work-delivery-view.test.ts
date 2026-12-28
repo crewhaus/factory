@@ -575,6 +575,17 @@ describe("a pull request's merge", () => {
       text: "Revert pull request #13 was opened but couldn't merge. Finish it on GitHub.",
       href: "https://github.com/acme/app/pull/13",
     });
+    // One that was not carried out, and whose approval is kept, says which file is closed.
+    const note = 'nothing was done and the approval is not used up by this: "000001.jsonl"';
+    for (const [op, said] of [
+      ["work.merge", "Not merged"],
+      ["work.revert", "Not reverted"],
+    ] as const) {
+      const undone = { state: "failed", outcome: { code: "unavailable", message: "Try again." } };
+      const effects = [{ kind: op, status: "failed", note }];
+      expect(mergeAnswerWords(op, answer({ ...undone, effects }))?.text).toBe(`${said}: ${note}`);
+      expect(mergeAnswerWords(op, answer(undone))?.text).toBe(`${said}: Try again.`);
+    }
     // A revert that was tried and one with no merge to undo are told apart.
     const conflict = (effects: readonly unknown[]) =>
       mergeAnswerWords(

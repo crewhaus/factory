@@ -20,9 +20,14 @@
  */
 import { join } from "node:path";
 import type { ChangeKind, ChangeReason, ChangeSource } from "@crewhaus/control-contract";
-import { readDeployments } from "@crewhaus/control-records";
+import { type ChangeAdoptionRow, moveRefusal, readDeployments } from "@crewhaus/control-records";
 import { nextVersion, parseRegistryRef } from "@crewhaus/dataset-ops/datasets";
-import { createFileBackedRegistry, latestVersion } from "@crewhaus/dataset-registry";
+import {
+  type DatasetRecord,
+  compareVersions,
+  createFileBackedRegistry,
+  latestVersion,
+} from "@crewhaus/dataset-registry";
 import { criteriaChanged, gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
 import { type Instrument, instrumentChanges } from "@crewhaus/eval-report";
 import type { EvalRunSummary } from "@crewhaus/eval-runner";
@@ -42,12 +47,19 @@ import {
   verifyContent,
 } from "./content";
 import { appendCriteriaHistory } from "./criteria-history";
-import { bindingDigestOf, moveDecision, readAdoptionDecision, subjectOf } from "./decision";
+import {
+  bindingDigestOf,
+  moveDecision,
+  readAdoptionDecision,
+  spendDecision,
+  subjectOf,
+} from "./decision";
 import { PATCH_DIGEST_LABEL, digestKeyOf, keyedJsonDigest } from "./digests";
 import { type AuditView, type WatchRun, deploymentViewOf, watchOf } from "./lifecycle";
 import {
   type ChangeRow,
   type ChangeTouches,
+  changesLedger,
   contentRefOf,
   mintChangeId,
   moveChange,
@@ -293,6 +305,7 @@ export type AdoptRefusal =
   | "expect-mismatch"
   | "instrument-changed"
   | "not-authorized"
+  | "unavailable"
   | "without-holdout"
   | "write-failed";
 
@@ -348,6 +361,7 @@ export async function adoptChange(opts: AdoptOptions): Promise<AdoptAnswer> {
     };
   }
   const decision = readAdoptionDecision(harnessDir, row.decision);
+  if (decision?.state === "consumed") return finishAdoption(opts, row, decision);
   if (decision === undefined || decision.state !== "granted") {
     return {
       ok: false,
@@ -514,12 +528,25 @@ export async function adoptChange(opts: AdoptOptions): Promise<AdoptAnswer> {
       row,
     };
   }
-  const consumed = await moveDecision(harnessDir, "granted", {
-    ...decision,
-    state: "consumed",
-    consumedAt: iso(opts.now()),
-  });
-  if (!consumed) {
+  if (patch.kind === "dataset") {
+    const taken = await caseTaken(opts, patch, candidate);
+    if (taken !== undefined) {
+      return {
+        ok: false,
+        code: "binding-changed",
+        reason: `${taken}, so nothing was adopted and ${row.decision} is not used up by this`,
+        row,
+      };
+    }
+  }
+  // Both records are asked before the grant is used: the decision's, by the spend, and the change's.
+  const closed = await moveRefusal(changesLedger(harnessDir), row.id);
+  if (closed !== undefined) return notAdopted(row, closed.reason);
+  const consumed = await spendDecision(harnessDir, decision, iso(opts.now()));
+  if (!consumed.ok && consumed.claimed !== true) {
+    return notAdopted(row, consumed.reason);
+  }
+  if (consumed.ok && !consumed.applied) {
     return {
       ok: false,
       code: "not-granted",
@@ -598,7 +625,26 @@ export async function adoptChange(opts: AdoptOptions): Promise<AdoptAnswer> {
     adoption = { specHash: specRevision(specText), revision: put.revision };
     lines.push(`wrote ${put.name}@${put.version}`);
   }
-  const adopted = await moveChange(harnessDir, "awaiting-decision", {
+  return recordAdoption(opts, row, patch, adoption, lines);
+}
+
+/** An adoption that can't be written down: nothing was done, and the grant is kept. */
+const notAdopted = (row: ChangeRow, why: string): AdoptAnswer => ({
+  ok: false,
+  code: "unavailable",
+  reason: `nothing was adopted and ${row.decision} is not used up by this, since that can't be written down now: ${why}`,
+  row,
+});
+
+/** Move a change whose content is in place to `adopted`; its watch starts from that. */
+async function recordAdoption(
+  opts: AdoptOptions,
+  row: ChangeRow,
+  patch: ChangePatch,
+  adoption: NonNullable<ChangeRow["adoption"]>,
+  lines: string[],
+): Promise<AdoptAnswer> {
+  const adopted = await moveChange(opts.harnessDir, "awaiting-decision", {
     ...row,
     state: "adopted",
     at: iso(opts.now()),
@@ -608,7 +654,20 @@ export async function adoptChange(opts: AdoptOptions): Promise<AdoptAnswer> {
     ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     ...(opts.via !== undefined ? { via: opts.via } : {}),
   });
-  if (!adopted.ok) return { ok: false, code: "write-failed", reason: adopted.reason, row };
+  if (!adopted.ok) {
+    const what =
+      patch.kind === "dataset"
+        ? "the cases are"
+        : patch.kind === "spec"
+          ? "the spec is"
+          : "the graders are";
+    return {
+      ok: false,
+      code: "write-failed",
+      reason: `${what} written, but not that ${row.id} is adopted: ${adopted.reason}. Adopt it again to finish it.`,
+      row,
+    };
+  }
   lines.push(
     patch.kind === "spec"
       ? "Adopted, not active yet — activate with `crewhaus deploy activate`"
@@ -617,16 +676,141 @@ export async function adoptChange(opts: AdoptOptions): Promise<AdoptAnswer> {
   return { ok: true, row: adopted.row, lines };
 }
 
+/**
+ * Finish an adoption that used its decision and wrote its content, and whose change was never
+ * recorded as adopted: what is in place now is what the change proposed, so only the record is
+ * missing. When it is not, nothing is recorded and the answer says why.
+ */
+async function finishAdoption(
+  opts: AdoptOptions,
+  row: ChangeRow,
+  decision: ChangeAdoptionRow,
+): Promise<AdoptAnswer> {
+  const { harnessDir } = opts;
+  const not = (code: AdoptRefusal, why: string): AdoptAnswer => ({
+    ok: false,
+    code,
+    reason: `${row.decision} was used already, and ${row.id} can't be recorded as adopted: ${why}`,
+    row,
+  });
+  const anew = `decline ${row.id} and propose the change again: crewhaus changes decline ${row.id} --reason other`;
+  const subject = subjectOf(row);
+  if (
+    subject === undefined ||
+    decision.subject.chg !== row.id ||
+    decision.bindingDigest !== (await bindingDigestOf(harnessDir, subject))
+  ) {
+    return not("binding-changed", `it was granted for something other than this change; ${anew}`);
+  }
+  if (!opts.mayDecide(decision.requiredClass)) {
+    const who =
+      decision.requiredClass === "owner" ? "the harness's owner" : "a maintainer or the owner";
+    return not("not-authorized", `that needs ${who}`);
+  }
+  const verified = await verifyContent(harnessDir, row);
+  if (!verified.ok) return not("binding-changed", verified.reason);
+  const { patch, candidateText: candidate } = verified.content;
+  let revision: string;
+  if (patch.kind === "dataset") {
+    const put = await putAlready(opts, row, patch, candidate);
+    if (!put.ok) return not("not-granted", `${put.reason}; ${anew}`);
+    revision = put.revision;
+  } else {
+    revision = fileRevision(patch.kind, candidate);
+    const target = patch.kind === "spec" ? patch.spec : patch.graders;
+    const nowText = readHarnessText(harnessDir, target);
+    if (nowText === undefined || fileRevision(patch.kind, nowText) !== revision) {
+      return not("not-granted", `${target} does not hold what it proposes; ${anew}`);
+    }
+  }
+  return recordAdoption(
+    opts,
+    row,
+    patch,
+    {
+      specHash: specRevision(readHarnessText(harnessDir, patch.spec) ?? ""),
+      ...(patch.kind === "graders"
+        ? { gradersHash: gradersConfigHash(parseGradersConfig(candidate).config) }
+        : {}),
+      revision,
+    },
+    [],
+  );
+}
+
+type DatasetsOf = { readonly harnessDir: string; readonly datasetsRoot?: string };
+
+const registryOf = (opts: DatasetsOf) =>
+  createFileBackedRegistry({
+    rootDir: opts.datasetsRoot ?? join(opts.harnessDir, ".crewhaus", "datasets"),
+  });
+
+/** The cases of a dataset version by id, in every split, each whole as the registry stores it. */
+function storedCases({ splits }: DatasetRecord): ReadonlyMap<string, ReadonlySet<string>> {
+  const byId = new Map<string, Set<string>>();
+  for (const s of [
+    ...splits.train,
+    ...splits.dev,
+    ...(splits.test ?? []),
+    ...(splits.holdout ?? []),
+  ]) {
+    byId.set(s.id, (byId.get(s.id) ?? new Set()).add(JSON.stringify(s)));
+  }
+  return byId;
+}
+
+/**
+ * The revision of the dataset version that holds every case the change adds, whole and as it was
+ * proposed: the first one from the version the change was checked against on, which is the one its
+ * adoption wrote.
+ */
+async function putAlready(
+  opts: DatasetsOf,
+  row: ChangeRow,
+  patch: ChangePatch,
+  casesText: string,
+): Promise<
+  { readonly ok: true; readonly revision: string } | { readonly ok: false; readonly reason: string }
+> {
+  const ref = parseRegistryRef(patch.dataset);
+  if (ref === undefined) return { ok: false, reason: `${patch.dataset} is no registry dataset` };
+  try {
+    const registry = registryOf(opts);
+    const versions = [...(await registry.list(ref.name))].sort(compareVersions);
+    const revisionOf = (version: string) => datasetRevision(ref.name, version);
+    const base = versions.findIndex((version) => revisionOf(version) === row.base.revision);
+    const cases = parseCases(casesText);
+    for (const version of base < 0 ? [] : versions.slice(base)) {
+      const stored = storedCases(await registry.getRecord(ref.name, version));
+      if (cases.every((s) => stored.get(s.id)?.has(JSON.stringify(s)) === true)) {
+        return { ok: true, revision: revisionOf(version) };
+      }
+    }
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `the dataset ${ref.name} can't be read: ${why}` };
+  }
+  return { ok: false, reason: `no version of ${ref.name} holds its cases as they were proposed` };
+}
+
+/** Why a change's cases can't all be added: the dataset has another case by one of their ids. */
+function otherCase(
+  stored: ReadonlyMap<string, ReadonlySet<string>>,
+  added: ReturnType<typeof parseCases>,
+): string | undefined {
+  const taken = added.find((s) => stored.get(s.id)?.has(JSON.stringify(s)) === false);
+  return taken === undefined
+    ? undefined
+    : `the dataset already has another case with the id ${JSON.stringify(taken.id)}`;
+}
+
 async function datasetBaseRevision(
-  opts: { readonly harnessDir: string; readonly datasetsRoot?: string },
+  opts: DatasetsOf,
   patch: ChangePatch,
 ): Promise<string | undefined> {
   const ref = parseRegistryRef(patch.dataset);
   if (ref === undefined) return undefined;
-  const registry = createFileBackedRegistry({
-    rootDir: opts.datasetsRoot ?? join(opts.harnessDir, ".crewhaus", "datasets"),
-  });
-  const version = await latestVersion(registry, ref.name);
+  const version = await latestVersion(registryOf(opts), ref.name);
   return version === undefined ? undefined : datasetRevision(ref.name, version);
 }
 
@@ -635,8 +819,26 @@ export function datasetRevision(name: string, version: string): string {
   return fileRevision("dataset", JSON.stringify({ dataset: `${name}@${version}` }));
 }
 
+/** {@link otherCase} for the dataset's newest version, asked before a grant is used. */
+async function caseTaken(
+  opts: DatasetsOf,
+  patch: ChangePatch,
+  casesText: string,
+): Promise<string | undefined> {
+  const ref = parseRegistryRef(patch.dataset);
+  if (ref === undefined) return undefined;
+  try {
+    const registry = registryOf(opts);
+    const base = await latestVersion(registry, ref.name);
+    if (base === undefined) return undefined;
+    return otherCase(storedCases(await registry.getRecord(ref.name, base)), parseCases(casesText));
+  } catch (err) {
+    return `the dataset ${ref.name} can't be read: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
 async function putCases(
-  opts: { readonly harnessDir: string; readonly datasetsRoot?: string },
+  opts: DatasetsOf,
   patch: ChangePatch,
   casesText: string,
 ): Promise<
@@ -645,22 +847,15 @@ async function putCases(
   const ref = parseRegistryRef(patch.dataset);
   if (ref === undefined)
     return { ok: false, reason: "a dataset change adds cases to a registry dataset" };
-  const registry = createFileBackedRegistry({
-    rootDir: opts.datasetsRoot ?? join(opts.harnessDir, ".crewhaus", "datasets"),
-  });
+  const registry = registryOf(opts);
   const base = await latestVersion(registry, ref.name);
   if (base === undefined) return { ok: false, reason: `dataset ${ref.name} has no versions` };
   const record = await registry.getRecord(ref.name, base);
   const added = parseCases(casesText);
-  const ids = new Set(
-    [
-      ...record.splits.train,
-      ...record.splits.dev,
-      ...(record.splits.test ?? []),
-      ...(record.splits.holdout ?? []),
-    ].map((s) => s.id),
-  );
-  const fresh = added.filter((s) => !ids.has(s.id));
+  const stored = storedCases(record);
+  const other = otherCase(stored, added);
+  if (other !== undefined) return { ok: false, reason: other };
+  const fresh = added.filter((s) => !stored.has(s.id));
   const version = nextVersion(await registry.list(ref.name));
   await registry.put({
     name: ref.name,
@@ -781,6 +976,11 @@ export async function rollbackChange(opts: RollbackOptions): Promise<RollbackAns
       reason: `the file is at ${row.adoption.revision}, not the revision you expect (${opts.expect})`,
       row,
     };
+  }
+  const closed = await moveRefusal(changesLedger(harnessDir), row.id);
+  if (closed !== undefined) {
+    const reason = `nothing was rolled back, since that can't be written down now: ${closed.reason}`;
+    return { ok: false, code: "write-failed", reason, row };
   }
   let restored: string | undefined;
   if (patch.kind === "spec") {

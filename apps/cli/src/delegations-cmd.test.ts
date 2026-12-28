@@ -19,6 +19,7 @@ import { AREA_MODULES, COMMAND_KINDS, OPERATIONS, mintId } from "@crewhaus/contr
 import {
   casAppend,
   controlPaths,
+  delegationsLedger,
   deploymentsLedger,
   ensureDigestKey,
   openActionDecision,
@@ -284,6 +285,25 @@ describe("crewhaus delegations", () => {
       harness: HRN,
       summary: { decided: 0 },
     });
+  });
+
+  test("a rule whose newest change can't be read is named by apply, and is not called revoked", async () => {
+    const w = await world();
+    const argv = commandOf((await w.run(["enable", "merge", "--harness", w.harness])).lines);
+    expect((await w.run(withDir(argv.slice(1), w.harness))).exitCode).toBe(0);
+    const read = readDelegations(w.harness);
+    const id = read.state === "present" ? (read.rows[0]?.id as string) : "";
+    const claims = join(w.harness, delegationsLedger(w.harness).claims, "gen", id);
+    writeFileSync(join(claims, "2.json"), "{");
+    const pass = await w.run(["apply", "--harness", w.harness]);
+    expect(pass.lines.join("\n")).toContain(
+      `what was last changed about ${id} can't be read, so it was neither applied nor ended`,
+    );
+    for (const which of [[id], ["--all"]]) {
+      const out = await w.run(["revoke", ...which, "--harness", w.harness]);
+      expect(out.exitCode).not.toBe(0);
+      expect(out.lines.join("\n")).toContain("can't be read");
+    }
   });
 
   test("preview --json answers the same text and digest as Home's API", async () => {

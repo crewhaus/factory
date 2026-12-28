@@ -6,6 +6,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -22,6 +23,7 @@ import {
   type OperatorRead,
   _setRollBytesForTest,
   append,
+  casAppend,
   controlPaths,
   decisionsLedger,
   deploymentsLedger,
@@ -34,6 +36,7 @@ import {
   recordRunSensitivity,
   resume,
   runsLedger,
+  segmentRel,
   writeHeartbeat,
 } from "@crewhaus/control-records";
 import { approvalsLedger } from "@crewhaus/session-store";
@@ -73,6 +76,7 @@ import {
   runLineageOf,
   runMarksOf,
   servedOverview,
+  standingOverview,
   wholeRunsRead,
 } from "./projector";
 import { IDENTITY, fakeProbe, removeTempDirs, tempDir } from "./test-helpers";
@@ -288,6 +292,44 @@ describe("the core folds", () => {
     expect("gen" in (runs.file.state.runs[a]?.row ?? {})).toBe(false);
     expect(harnessesOfRun(root, a)).toEqual([h.id]);
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "the row says which build is active and what is open as the newest moves say, before their lines",
+    async () => {
+      const root = tempDir();
+      const h = harness();
+      const builds = deploymentsLedger(h.dir);
+      const decisions = decisionsLedger(h.dir);
+      const [before, after] = [mintId("dep"), mintId("dep")];
+      const [open, decided] = [mintId("dec"), mintId("dec")];
+      for (const id of [before, after]) {
+        await casAppend(builds, id, null, { state: "prepared", artifact: { specHash: id } });
+      }
+      await casAppend(builds, before, "prepared", { state: "active", activatedAt: AT });
+      for (const id of [open, decided]) await casAppend(decisions, id, null, { state: "pending" });
+      const saved = () => directFold(OVERVIEW_PROJECTION, h.dir, NOW).state as OverviewState;
+      const row = (state: OverviewState) => {
+        const { activeDeployment, deployedSpecHash, openDecisions } = servedOverview(
+          standingOverview(state, h.dir),
+        );
+        return [activeDeployment, deployedSpecHash, openDecisions];
+      };
+      const first = saved();
+      expect(standingOverview(first, h.dir)).toBe(first);
+      expect(row(first)).toEqual([before, before, 2]);
+      const files = [builds, decisions].map((l) => join(h.dir, segmentRel(l.records, 1)));
+      for (const file of files) chmodSync(file, 0o400);
+      await casAppend(builds, after, "prepared", { state: "active", activatedAt: AT });
+      await casAppend(builds, before, "active", { state: "superseded" });
+      await casAppend(decisions, decided, "pending", { state: "denied" });
+      for (const file of files) chmodSync(file, 0o600);
+      expect(servedOverview(saved())["activeDeployment"]).toBe(before);
+      expect(row(saved())).toEqual([after, after, 1]);
+      expect(Object.keys(standingOverview(first, h.dir).open)).toEqual([open]);
+      expect(Object.keys(first.open)).toHaveLength(2);
+    },
+  );
 
   test("a retry's attemptOf stays on its run's row after the run moves on", () => {
     const root = tempDir();

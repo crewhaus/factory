@@ -25,7 +25,7 @@ import {
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
-import { mergeOutcomeLine, runWorkCommand } from "./work-cmd";
+import { mergeOutcomeLine, runWorkCommand, undecidedExit } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
@@ -501,4 +501,17 @@ describe("what a harness proposed prints with its controls escaped", () => {
       expect(JSON.stringify(JSON.parse(json))).toContain(JSON.stringify(title).slice(1, -1));
     }
   });
+});
+
+test("a merge whose decision can't be written down ends as unavailable, any other refusal as forbidden", () => {
+  expect(["unavailable", "forbidden", "expired"].map(undecidedExit)).toEqual([52, 51, 51]);
+});
+
+test("a merge that was not made says what its receipt's effect says, else the outcome's sentence", () => {
+  const outcome = { code: "unavailable", message: "not done" } as const;
+  const effect = { kind: "work.merge", status: "failed", note: "the approval is kept" } as const;
+  const said = (effects: readonly (typeof effect)[]) =>
+    mergeOutcomeLine("merge", "wi_1", { state: "failed", outcome, effects });
+  expect(said([effect])).toBe("work merge: not merged: the approval is kept");
+  expect(said([])).toBe("work merge: not merged: not done");
 });

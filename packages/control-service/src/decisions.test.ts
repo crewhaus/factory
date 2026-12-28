@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -13,21 +14,25 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   casAppend,
   controlPaths,
   decisionsLedger,
+  openActionDecision,
   readApproverProjection,
+  readClaim,
   readProposals,
   readStandingRules,
+  segmentRel,
   standingRulesLedger,
 } from "@crewhaus/control-records";
 import { emptyRuleSet, evaluate, loadSettingsRules } from "@crewhaus/permission-engine";
-import { RequestClaimError, foldReadOnly, generateApprovalId } from "@crewhaus/session-store";
+import { foldReadOnly, generateApprovalId } from "@crewhaus/session-store";
 import { CREDENTIAL_FORM_WORDS, type CredentialForm } from "@crewhaus/spec-patch";
 import { _setOpenHooksForTest } from "@crewhaus/tool-safety/fs";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import type { DecisionActor } from "./decisions";
 import {
   SECURITY_SETTINGS_PATHS,
@@ -164,8 +169,11 @@ describe("decisions.resolve by class", () => {
       const supersede = (ref: string) =>
         r.service.decisions.supersede({ ...on, ref, reason: "decided-in-error" });
       plantClaim("decision", p.id);
-      const decide = r.service.decisions.resolve({ ...on, ref: p.id, choice: "grant" });
-      await expect(decide).rejects.toBeInstanceOf(RequestClaimError);
+      const waits = await r.service.decisions.resolve({ ...on, ref: p.id, choice: "grant" });
+      expect(waits.outcome).toBe("unavailable");
+      expect(waits.reason).toContain(`due first and can't be written down now`);
+      expect(waits.reason).toContain(`decision/${p.id}`);
+      expect(waits.reason).not.toContain(r.harness);
       const answer = await supersede(p.id);
       expect(answer.outcome).toBe("superseded");
       const record = foldReadOnly(root).records.find((each) => each.id === p.id);
@@ -174,7 +182,10 @@ describe("decisions.resolve by class", () => {
       // One whose own supersede can't be read is refused until it can be.
       const q = await park(r.harness, "Write", { path: "b.md" }, due);
       plantClaim("supersede", q.id);
-      await expect(supersede(q.id)).rejects.toBeInstanceOf(RequestClaimError);
+      const refused = await supersede(q.id);
+      expect(refused.outcome).toBe("unavailable");
+      expect(refused.reason).toContain(`supersede/${q.id}`);
+      expect(refused.reason).not.toContain(r.harness);
     }
   });
 
@@ -262,6 +273,65 @@ describe("decisions.resolve by class", () => {
     }
     expect(opens).toBe(3);
   });
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "while the approvals can't be locked, each act says so by its place, and is done once they can",
+    async () => {
+      const r = rig();
+      const [a, b, c] = [
+        await park(r.harness, "Write", { path: "a.md" }),
+        await park(r.harness, "Write", { path: "b.md" }),
+        await park(r.harness, "Write", { path: "c.md" }),
+      ];
+      const on = {
+        harnessDir: r.harness,
+        actor: { kind: "local", identity: { username: "sam", hostname: "laptop" } },
+        via: "cli",
+      } as const;
+      const until = new Date(r.clock.now + 3_600_000).toISOString();
+      const { decisions } = r.service;
+      const folder = join(r.harness, ".crewhaus", "sessions", "approvals.d");
+      for (const [act, done] of [
+        [() => decisions.resolve({ ...on, ref: a.id, choice: "deny" }), "decided"],
+        [() => decisions.supersede({ ...on, ref: b.id, reason: "other" }), "superseded"],
+        [() => decisions.defer({ ...on, ref: c.id, until, reason: "scheduled" }), "deferred"],
+      ] as const) {
+        chmodSync(folder, 0o500);
+        const refused = await act().finally(() => chmodSync(folder, 0o700));
+        expect([done, refused.outcome]).toEqual([done, "unavailable"]);
+        expect(refused.reason).toContain("this can't be written down now, so nothing was changed");
+        expect(refused.reason).toContain(".crewhaus/sessions/approvals.d/lock");
+        expect(refused.reason).not.toContain(r.harness);
+        expect((await act()).outcome).toBe(done);
+      }
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a request that can't be put off for its line says so, and is put off once it can",
+    async () => {
+      const r = rig();
+      const p = await park(r.harness, "Write", { path: "a.md" });
+      const log = join(r.harness, ".crewhaus", "sessions", "approvals.jsonl");
+      const defer = () =>
+        r.service.decisions.defer({
+          harnessDir: r.harness,
+          ref: p.id,
+          until: new Date(r.clock.now + 3_600_000).toISOString(),
+          reason: "scheduled",
+          actor: { kind: "local", identity: { username: "sam", hostname: "laptop" } },
+          via: "cli",
+        });
+      chmodSync(log, 0o400);
+      const refused = await defer().finally(() => chmodSync(log, 0o600));
+      expect(refused.outcome).toBe("unavailable");
+      expect(refused.reason).toContain("approvals.jsonl");
+      expect(refused.reason).not.toContain(r.harness);
+      expect((await defer()).outcome).toBe("deferred");
+    },
+  );
 });
 
 describe("standing rules from a grant", () => {
@@ -354,6 +424,341 @@ describe("standing rules from a grant", () => {
     expect(folded.records.filter((x) => x.decision !== undefined)).toEqual([]);
     expect(settingsOf(r.harness)).toBeUndefined();
   });
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a merge whose agreed answer is due is not granted late while that answer can't be written",
+    async () => {
+      const r = governed();
+      const day = 24 * 3_600_000;
+      const opened = await openActionDecision(r.harness, {
+        kind: "merge",
+        subject: { ref: `hrn_00000000000000c1/work/${mintId("wi")}`, revision: "1" },
+        requiredClass: "maintainer",
+        proposedBy: "sys:scheduler",
+        now: r.clock.now,
+        policy: { deadlineMs: day, ifUnanswered: "deny", agreementRevision: "sha256:agreement" },
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      r.clock.now += day + 60_000;
+      const grant = () =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref: opened.row.id,
+          choice: "grant",
+          actor: as(r.owner),
+          via: "cli",
+        });
+      // While it can't be locked, neither a person nor a delegation rule decides it.
+      const control = join(r.harness, ".crewhaus", "run", "control");
+      chmodSync(control, 0o500);
+      const late = await grant();
+      const byRule = await r.service.decisions
+        .resolveDelegated({
+          harnessDir: r.harness,
+          ref: opened.row.id,
+          delegation: { rule: mintId("rule"), revision: 1 },
+          appliedBy: "sys:reconcile",
+        } as never)
+        .finally(() => chmodSync(control, 0o700));
+      expect([late.outcome, late.actionDecision?.state]).toEqual(["unavailable", "pending"]);
+      expect(late.reason).not.toContain(r.harness);
+      expect(byRule).toMatchObject({
+        outcome: "unavailable",
+        reason: expect.stringContaining("so this was not done"),
+      });
+      // Without its line the agreement's own no is given all the same.
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      chmodSync(file, 0o400);
+      const after = await grant();
+      chmodSync(file, 0o600);
+      expect([after.outcome, after.actionDecision?.state]).toEqual(["already-decided", "denied"]);
+      expect((await grant()).actionDecision?.state).toBe("denied");
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a member's --always whose request to the owner can't be filed is granted once, and says so",
+    async () => {
+      const r = governed();
+      const p = await park(r.harness, "Write", { path: "notes/a.md" });
+      const answer = async (ref: string, choice: "grant" | "deny", who: string, always: boolean) =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice,
+          actor: as(who),
+          via: "cli",
+          ...(always ? { always } : {}),
+        });
+      const control = join(r.harness, ".crewhaus", "run", "control");
+      mkdirSync(control, { recursive: true });
+      chmodSync(control, 0o500);
+      const once = await answer(p.id, "grant", r.maintainer, true);
+      chmodSync(control, 0o700);
+      expect([once.outcome, once.proposal]).toEqual(["decided", undefined]);
+      expect(once.ruleError).toContain("the request to the owner could not be filed");
+      expect(once.ruleError).not.toContain(r.harness);
+      // One that is filed, and can't be read when it is decided.
+      const q = await park(r.harness, "Write", { path: "notes/b.md" });
+      const id = (await answer(q.id, "grant", r.maintainer, true)).proposal?.id ?? "";
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      chmodSync(file, 0);
+      const unread = await answer(id, "grant", r.owner, false).finally(() =>
+        chmodSync(file, 0o600),
+      );
+      expect(unread.outcome).toBe("unavailable");
+      expect(unread.reason).toContain("can't be read");
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a request to the owner that can't be decided says so; one whose line fails is not called undecided",
+    async () => {
+      const r = governed();
+      const p = await park(r.harness, "Write", { path: "notes/a.md" });
+      const answer = async (ref: string, choice: "grant" | "deny", who: string, always = false) =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice,
+          actor: as(who),
+          via: "cli",
+          ...(always ? { always } : {}),
+        });
+      const id = (await answer(p.id, "grant", r.maintainer, true)).proposal?.id ?? "";
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      chmodSync(file, 0o400);
+      const refused = await answer(id, "grant", r.owner);
+      chmodSync(file, 0o600);
+      expect([refused.outcome, refused.proposal?.state]).toEqual(["unavailable", "pending"]);
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(file, 0o400) });
+      const failed = await answer(id, "deny", r.owner).finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(file, 0o600);
+      });
+      expect(failed.outcome).toBe("unavailable");
+      expect(failed.reason).toContain("this is decided and that stands");
+      expect(failed.reason).not.toContain("nothing was changed");
+      // What stands is read as decided, by the opposite answer too.
+      const late = await answer(id, "grant", r.owner);
+      expect([late.outcome, late.proposal?.state]).toEqual(["already-decided", "denied"]);
+      expect(settingsOf(r.harness)).toBeUndefined();
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "an owner's yes is not used up while the settings can't take its rule, on a request or with --always",
+    async () => {
+      const r = governed();
+      const answer = (ref: string, who: string, always = false) =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice: "grant",
+          actor: as(who),
+          via: "cli",
+          ...(always ? { always } : {}),
+        });
+      const p = await park(r.harness, "Write", { path: "notes/a.md" });
+      const id = (await answer(p.id, r.maintainer, true)).proposal?.id ?? "";
+      const own = await park(r.harness, "Write", { path: "notes/b.md" });
+      const state = join(r.harness, ".crewhaus");
+      const settings = join(state, "settings.json");
+      writeFileSync(settings, "{}", { mode: 0o400 });
+      chmodSync(state, 0o500);
+      const refused = [await answer(id, r.owner), await answer(own.id, r.owner, true)];
+      chmodSync(state, 0o700);
+      for (const each of refused) {
+        expect(each.outcome).toBe("unavailable");
+        expect(each.reason).toContain(".crewhaus/settings.json can't be replaced");
+        expect(each.reason).not.toContain(r.harness);
+      }
+      expect(refused[0]?.proposal?.state).toBe("pending");
+      expect(readClaim(decisionsLedger(r.harness), `gen/${id}/2`).ok).toBe(false);
+      const root = join(r.harness, ".crewhaus", "sessions");
+      expect(foldReadOnly(root).records.find((x) => x.id === own.id)?.decision).toBeUndefined();
+      for (const [ref, always, pattern] of [
+        [id, false, "Write(notes/a.md)"],
+        [own.id, true, "Write(notes/b.md)"],
+      ] as const) {
+        const made = await answer(ref, r.owner, always);
+        expect([made.outcome, made.rule?.pattern]).toEqual(["decided", pattern]);
+      }
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "an owner's yes whose rule stopped before its line is finished by granting it again",
+    async () => {
+      const r = governed();
+      const answer = (ref: string, who: string, always = false) =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice: "grant",
+          actor: as(who),
+          via: "cli",
+          ...(always ? { always } : {}),
+        });
+      const p = await park(r.harness, "Write", { path: "notes/a.md" });
+      const id = (await answer(p.id, r.maintainer, true)).proposal?.id ?? "";
+      const rules = join(r.harness, segmentRel(standingRulesLedger(r.harness).records, 1));
+      writeFileSync(rules, "", { mode: 0o600 });
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (readClaim(decisionsLedger(r.harness), `gen/${id}/2`).ok) chmodSync(rules, 0o400);
+        },
+      });
+      const first = await answer(id, r.owner).finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(rules, 0o600);
+      });
+      expect([first.outcome, first.rule]).toEqual(["decided", undefined]);
+      expect(first.ruleError).toContain(basename(rules));
+      expect(first.ruleError).not.toContain(r.harness);
+      const again = await answer(id, r.owner);
+      expect([again.outcome, again.rule?.id]).toEqual(["decided", first.proposal?.rule]);
+      expect(settingsOf(r.harness)).toBeDefined();
+      expect((await answer(id, r.owner)).outcome).toBe("already-decided");
+      // One that was revoked since is not made again.
+      const actor = as(r.owner);
+      await r.service.rules.revoke({ harnessDir: r.harness, id: again.rule?.id ?? "", actor });
+      expect((await answer(id, r.owner)).outcome).toBe("already-decided");
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "an owner's yes whose rule the settings did not take is finished by granting it again",
+    async () => {
+      const r = governed();
+      const answer = (ref: string, who: string, always = false) =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice: "grant",
+          actor: as(who),
+          via: "cli",
+          ...(always ? { always } : {}),
+        });
+      const p = await park(r.harness, "Write", { path: "notes/a.md" });
+      const id = (await answer(p.id, r.maintainer, true)).proposal?.id ?? "";
+      const state = join(r.harness, ".crewhaus");
+      /** The settings close once `closes` says so, after they were asked. */
+      const closing = async (closes: () => boolean, act: () => ReturnType<typeof answer>) => {
+        _setLedgerSeamsForTest({
+          afterClaim: () => {
+            if (closes()) chmodSync(state, 0o500);
+          },
+        });
+        return act().finally(() => {
+          _setLedgerSeamsForTest(undefined);
+          chmodSync(state, 0o700);
+        });
+      };
+      const yes = () => readClaim(decisionsLedger(r.harness), `gen/${id}/2`).ok;
+      const rules = () => {
+        const read = readStandingRules(r.harness);
+        return read.state === "present" ? read.rows.map((row) => row.state) : [];
+      };
+      const first = await closing(yes, () => answer(id, r.owner));
+      expect([first.outcome, first.rule]).toEqual(["decided", undefined]);
+      expect(first.ruleError).toContain("Grant the request again to finish it");
+      expect(first.ruleError).not.toContain(r.harness);
+      expect([rules(), settingsOf(r.harness)]).toEqual([["active"], undefined]);
+      const again = await answer(id, r.owner);
+      expect([again.outcome, again.rule?.id]).toEqual(["decided", first.proposal?.rule]);
+      expect(JSON.stringify(settingsOf(r.harness))).toContain("Write(notes/a.md)");
+      expect((await answer(id, r.owner)).outcome).toBe("already-decided");
+      // With --always the call is decided and can't be asked again: no rule is left that allows nothing.
+      const own = await park(r.harness, "Write", { path: "notes/b.md" });
+      const count = rules().length;
+      const always = await closing(
+        () => {
+          const read = readStandingRules(r.harness);
+          return read.state === "present" && count === read.rows.length;
+        },
+        () => answer(own.id, r.owner, true),
+      );
+      expect([always.outcome, always.rule]).toEqual(["decided", undefined]);
+      expect(always.ruleError).toBeDefined();
+      expect(rules()).toEqual(["active", "revoked"]);
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "what sessions kept outside the harness can't take is named by its place in them",
+    async () => {
+      const r = rig();
+      const outside = rig().harness;
+      const rootDir = join(outside, ".crewhaus", "sessions");
+      const p = await park(outside, "Write", { path: "a.md" });
+      const folder = join(rootDir, "approvals.d");
+      const act = () =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          rootDir,
+          ref: p.id,
+          choice: "deny",
+          actor: { kind: "local", identity: { username: "sam", hostname: "laptop" } },
+          via: "cli",
+        });
+      chmodSync(folder, 0o500);
+      const refused = await act().finally(() => chmodSync(folder, 0o700));
+      expect(refused.outcome).toBe("unavailable");
+      expect(refused.reason).toContain("approvals.d/lock");
+      expect(refused.reason).not.toContain(outside);
+      expect((await act()).outcome).toBe("decided");
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "an owner's yes is not used up while its rule can't be recorded, and makes the rule once it can",
+    async () => {
+      const r = governed();
+      const p = await park(r.harness, "Write", { path: "notes/a.md" });
+      const answer = (ref: string, who: string, always = false) =>
+        r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice: "grant",
+          actor: as(who),
+          via: "cli",
+          ...(always ? { always } : {}),
+        });
+      const id = (await answer(p.id, r.maintainer, true)).proposal?.id ?? "";
+      const rel = segmentRel(standingRulesLedger(r.harness).records, 1);
+      const rules = join(r.harness, rel);
+      mkdirSync(dirname(rules), { recursive: true });
+      writeFileSync(rules, "", { mode: 0o400 });
+      const refused = await answer(id, r.owner);
+      chmodSync(rules, 0o600);
+      expect([refused.outcome, refused.proposal?.state]).toEqual(["unavailable", "pending"]);
+      expect(refused.reason).toContain(basename(rel));
+      expect(refused.reason).not.toContain(r.harness);
+      // A yes that is claimed is used, so its rule is made though the yes has no line yet.
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          _setLedgerSeamsForTest(undefined);
+          chmodSync(file, 0o400);
+        },
+      });
+      const granted = await answer(id, r.owner).finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(file, 0o600);
+      });
+      expect([granted.outcome, granted.rule?.pattern]).toEqual(["decided", "Write(notes/a.md)"]);
+      expect((await answer(id, r.owner)).outcome).toBe("already-decided");
+    },
+  );
 
   test("a member's --always grants once and asks the owner, who grants the request once", async () => {
     const r = governed();

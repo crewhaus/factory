@@ -37,7 +37,7 @@ import {
   type LedgerRecord,
   casAppend,
   controlPaths,
-  foldStates,
+  foldStanding,
   harnessLedger,
 } from "@crewhaus/control-records";
 import { createExclusive, ensureDirContained, openForReadSync } from "@crewhaus/tool-safety/fs";
@@ -217,12 +217,12 @@ export function changeRowOf(row: LedgerRecord): ChangeRow | undefined {
 }
 
 /**
- * Every change of a harness, as its latest row says: a tolerant fold that takes no lock
+ * Every change of a harness, as its newest move leaves it: a tolerant fold that takes no lock
  * and writes nothing. A row that is not a change, and a row whose move the machine does
  * not allow, are reported in `anomalies`, never dropped silently.
  */
 export function readChanges(harnessDir: string): ChangesRead {
-  const fold = foldStates(changesLedger(harnessDir));
+  const fold = foldStanding(changesLedger(harnessDir));
   if (!fold.ok) {
     return fold.code === "not-found"
       ? { state: "absent" }
@@ -235,6 +235,7 @@ export function readChanges(harnessDir: string): ChangesRead {
     const row = changeRowOf(object.record);
     if (row === undefined) anomalies.push(`${object.id}: the row is not a change`);
     else rows.push(row);
+    if (fold.unread.has(object.id)) anomalies.push(`${object.id}: its newest move cannot be read`);
   }
   for (const anomaly of fold.anomalies) {
     anomalies.push(
@@ -289,6 +290,9 @@ export async function moveChange(
       reason: `the change record could not be written: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+  // A move that is claimed is made: every reader sees it, and only its line is missing. A change
+  // that is new is read by its first line alone.
+  if (!answer.ok && answer.claimed === true && from !== null) return { ok: true, row: next };
   if (!answer.ok) {
     return {
       ok: false,

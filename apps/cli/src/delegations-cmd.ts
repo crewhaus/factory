@@ -742,6 +742,11 @@ async function delegationsCommand(
                 })
               : `${harness.id}: ${value === undefined || !value.ran ? "nothing to apply" : `${value.decided} decided, ${value.refused} refused, ${value.notApplied} not applied, ${value.suspended} suspended, ${value.rolledBack} rolled back, ${value.kept} kept`}`,
           );
+          if (!json && value?.unread !== undefined) {
+            lines.push(
+              `${harness.id}: what was last changed about ${value.unread.join(", ")} can't be read, so it was neither applied nor ended`,
+            );
+          }
         }
         if (harnesses.length === 0)
           lines.push("delegations apply: no live harness is registered here");

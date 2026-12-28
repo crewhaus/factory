@@ -149,7 +149,7 @@ function refusalOf(
       return ["precondition_failed", "the approval has expired; run the move again to ask anew"];
     case "already-voted":
       return ["already_decided", "you already answered this"];
-    default:
+    case "already-decided":
       return ["already_decided", `it was already settled (${answer.row.state})`];
   }
 }

@@ -35,8 +35,9 @@ import {
   PROPOSAL_TTL_MS,
   type ProposalRow,
   type StandingRuleRow,
-  casAppend,
+  casAppendForLine,
   decisionsLedger,
+  namedFromInside,
   readApproverProjection,
 } from "@crewhaus/control-records";
 import { loadSettingsRules } from "@crewhaus/permission-engine";
@@ -51,7 +52,7 @@ import {
   principalAuthorizer,
 } from "@crewhaus/session-store";
 import { CREDENTIAL_FORM_WORDS } from "@crewhaus/spec-patch";
-import { applyDueBeforeAct } from "./fallbacks";
+import { dueBeforeAct } from "./fallbacks";
 import {
   DEFAULT_RULE_DAYS,
   type RuleWriteAnswer,
@@ -59,8 +60,10 @@ import {
   ruleDaysProblem,
   ruleEnd,
   standingPatternFor,
+  standingRuleRefusal,
   widenedPatternProblem,
 } from "./rules";
+import { orUnwritten, unwritten } from "./unwritten";
 
 export type ResolveHooks = {
   /**
@@ -307,31 +310,42 @@ export async function resolveToolApproval(
       try {
         loadSettingsRules(harnessDir);
       } catch (err) {
-        return { outcome: "invalid", record, reason: (err as Error).message };
+        const reason = namedFromInside(harnessDir, (err as Error).message);
+        return { outcome: "invalid", record, reason };
       }
     }
   }
 
   // A request past its deadline gets the agreement's fallback first (#517).
   if (found !== undefined) {
-    await applyDueBeforeAct(request.ref, { harnessDir, rootDir: root, record: found }, deps.now());
+    const where = { ...(harnessDir !== undefined ? { harnessDir } : {}), rootDir: root };
+    const waits = await dueBeforeAct(request.ref, { ...where, record: found }, deps.now());
+    if (waits !== undefined) return waits;
+  }
+  if (rule !== undefined && owner && harnessDir !== undefined) {
+    // The yes is for the call and for the rule: it is not given while the rule can't be made.
+    const closed = await standingRuleRefusal(harnessDir);
+    if (closed !== undefined) return { ...unwritten(closed), record: found ?? null };
   }
   const store = createPendingApprovalStore({
     rootDir: root,
     ...(request.ttlDays !== undefined ? { ttlDays: request.ttlDays } : {}),
     now: () => new Date(deps.now()),
   });
-  const answer = await store.decide(
-    request.ref,
-    {
-      choice: request.choice,
-      actor: request.storeActor,
-      via: request.via,
-      ...(request.expect !== undefined ? { expect: request.expect } : {}),
-      ...(always && owner ? { always: true } : {}),
-    },
-    { authorize: authorizerFor(harnessDir, who, judged) },
+  const answer = await orUnwritten([harnessDir, root], () =>
+    store.decide(
+      request.ref,
+      {
+        choice: request.choice,
+        actor: request.storeActor,
+        via: request.via,
+        ...(request.expect !== undefined ? { expect: request.expect } : {}),
+        ...(always && owner ? { always: true } : {}),
+      },
+      { authorize: authorizerFor(harnessDir, who, judged) },
+    ),
   );
+  if (answer.outcome === "unavailable") return answer;
   const base: ResolveAnswer = {
     outcome: answer.outcome,
     record: answer.record,
@@ -372,7 +386,7 @@ export async function resolveToolApproval(
     terms: { ruleKind: "allow", tool: made.tool, pattern: made.pattern, expiresAt },
     state: "pending",
   };
-  const filed = await casAppend(decisionsLedger(harnessDir), id, null, proposal);
+  const filed = await casAppendForLine(decisionsLedger(harnessDir), id, null, proposal);
   if (!filed.ok || !filed.applied) {
     return {
       ...base,

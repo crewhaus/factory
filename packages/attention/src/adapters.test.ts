@@ -6,10 +6,10 @@
  * items of their kinds.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { type AttentionItem, isId, mintId, parseRef } from "@crewhaus/control-contract";
-import { append, decisionsLedger } from "@crewhaus/control-records";
+import { append, casAppend, decisionsLedger, segmentRel } from "@crewhaus/control-records";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
 import {
   DAY,
@@ -26,8 +26,9 @@ import {
   testFacts,
   treeState,
 } from "./__test__/fleet";
-import { assembleInbox, foldHarness } from "./fold";
+import { assembleInbox, foldHarness, foldModel, harnessAttention } from "./fold";
 import { idOfItem } from "./overlays";
+import type { DecisionFact } from "./types";
 
 const HRN = "hrn_0123456789abcdef";
 const OTHER = "hrn_fedcba9876543210";
@@ -226,6 +227,46 @@ describe("decisions, review entries and Advisor findings", () => {
     append(decisionsLedger(dir), { ...granted, state: "consumed", consumedAt: iso(NOW) });
     expect(inboxOf(dir).items).toEqual([]);
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a decision that is made is not waited on, also while its line is missing",
+    async () => {
+      const dir = harnessDir(root(), "claimed");
+      const ledger = decisionsLedger(dir);
+      const id = mintId("dec", { now: NOW - HOUR });
+      const row = {
+        kind: "merge",
+        actionClass: "ship",
+        createdAt: iso(NOW - HOUR),
+        expiresAt: iso(NOW + DAY),
+        requiredClass: "maintainer",
+        subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: `sha256:${"a".repeat(64)}` },
+        proposedBy: "sys:executor",
+        state: "pending",
+      };
+      await casAppend(ledger, id, null, row);
+      const saved = foldModel(dir, testFacts()).model;
+      expect(inboxOf(dir).items).toHaveLength(1);
+      const file = join(dir, segmentRel(ledger.records, 1));
+      chmodSync(file, 0o400);
+      const denied = { ...row, state: "denied", decision: "deny", decidedAt: iso(NOW) };
+      const cas = await casAppend(ledger, id, "pending", denied);
+      chmodSync(file, 0o600);
+      expect(cas).toMatchObject({ ok: false, claimed: true });
+      expect(inboxOf(dir).items).toEqual([]);
+      expect(inboxOf(dir, { state: "all" }).items.map((item) => item.state)).toEqual(["resolved"]);
+      // A model saved before the decision was made, and one saved without its generation.
+      const { gen: _gen, ...old } = saved.decisions[id] as DecisionFact;
+      for (const fact of [saved.decisions[id] as DecisionFact, old]) {
+        const model = { ...saved, decisions: { [id]: fact } };
+        const freshness = { asOf: iso(NOW), mode: "projection" } as const;
+        const ctx = { harness: HRN, dir, now: NOW, content: false, freshness };
+        const read = harnessAttention(model, ctx, { facts: testFacts() });
+        expect(assembleInbox([read], NOW).items).toEqual([]);
+      }
+    },
+  );
 
   test("a protected environment's quorum is a maintainer's, and waits for its move once approved", () => {
     const dir = harnessDir(root(), "quorum");

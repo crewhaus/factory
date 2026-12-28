@@ -49,9 +49,16 @@ import {
   isStoredActor,
   mintId,
 } from "@crewhaus/control-contract";
+import type { SafeFsFailure } from "@crewhaus/tool-safety/fs";
 import { isDelegationTerms } from "./delegations";
 import { cachedPerPath } from "./fail-closed";
-import { type FoldAnswer, type LedgerRecord, casAppend, foldStates } from "./ledger";
+import {
+  type LedgerRecord,
+  type StandingFold,
+  casAppendForLine,
+  casAppendForLineLocked,
+  foldStanding,
+} from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
 
 /**
@@ -240,6 +247,12 @@ export type LedgerRead<T> =
       readonly rows: readonly T[];
       /** What the fold could not use, one sentence each, never a value from a row. */
       readonly anomalies: readonly string[];
+      /**
+       * The objects whose newest move cannot be read, by id, and why: `rows` holds an earlier one, or
+       * for a rule, which may allow nothing any more, none. What ends rules names each of these as
+       * not ended.
+       */
+      readonly unread?: ReadonlyMap<string, string>;
     };
 
 /**
@@ -366,11 +379,13 @@ export function proposalOf(row: LedgerRecord): ProposalRow | undefined {
 }
 
 function readLedger<T>(
-  fold: FoldAnswer,
+  fold: StandingFold | SafeFsFailure,
   of: (row: LedgerRecord) => T | undefined,
   what: string,
   /** A row of one of these other known kinds is another reader's, never an anomaly here. */
   otherKinds: ReadonlySet<string> = new Set(),
+  /** Whether a row whose newest move can't be read is left out: it may allow nothing any more. */
+  options: { readonly leaveOutUnread?: boolean } = {},
 ): LedgerRead<T> {
   if (!fold.ok) {
     return fold.code === "not-found"
@@ -380,10 +395,16 @@ function readLedger<T>(
   if (fold.records === 0 && fold.gaps.length === 0) return { state: "absent" };
   const rows: T[] = [];
   const anomalies: string[] = [];
+  const unread = new Map<string, string>();
   for (const object of fold.objects.values()) {
     const row = of(object.record);
     if (row !== undefined) {
-      rows.push(row);
+      const why = fold.unread.get(object.id);
+      if (why !== undefined) {
+        anomalies.push(`${object.id}: its newest move cannot be read`);
+        unread.set(object.id, why);
+      }
+      if (why === undefined || options.leaveOutUnread !== true) rows.push(row);
       continue;
     }
     const kind = object.record["kind"];
@@ -396,18 +417,24 @@ function readLedger<T>(
     );
   }
   if (fold.gaps.length > 0) anomalies.push(`${fold.gaps.length} line(s) cannot be read`);
-  return { state: "present", rows, anomalies };
+  return { state: "present", rows, anomalies, ...(unread.size > 0 ? { unread } : {}) };
 }
 
 /**
  * Every standing rule of a harness, as its latest row says: a tolerant fold that takes no
- * lock and writes nothing. A row of another shape is left out and reported; a ledger that
- * cannot be read at all answers `unreadable`.
+ * lock and writes nothing. A row of another shape, and one whose newest move cannot be read, is
+ * left out and reported, the second by id in `unread` too; a ledger that cannot be read at all answers `unreadable`.
  *
  * First consumers: the decision service, `crewhaus approvals rules`, the load filter.
  */
 export function readStandingRules(harnessDir: string): LedgerRead<StandingRuleRow> {
-  return readLedger(foldStates(standingRulesLedger(harnessDir)), standingRuleOf, "standing rule");
+  return readLedger(
+    foldStanding(standingRulesLedger(harnessDir)),
+    standingRuleOf,
+    "standing rule",
+    new Set(),
+    { leaveOutUnread: true },
+  );
 }
 
 /**
@@ -442,7 +469,7 @@ export function ruleIsLive(rule: StandingRuleRow, nowMs: number): boolean {
  */
 export function readProposals(harnessDir: string): LedgerRead<ProposalRow> {
   return readLedger(
-    foldStates(decisionsLedger(harnessDir)),
+    foldStanding(decisionsLedger(harnessDir)),
     proposalOf,
     "standing-rule request",
     otherDecisionKinds("standing-rule-proposal"),
@@ -505,7 +532,7 @@ export function changeAdoptionOf(row: LedgerRecord): ChangeAdoptionRow | undefin
  */
 export function readChangeAdoptions(harnessDir: string): LedgerRead<ChangeAdoptionRow> {
   return readLedger(
-    foldStates(decisionsLedger(harnessDir)),
+    foldStanding(decisionsLedger(harnessDir)),
     changeAdoptionOf,
     "change-adoption decision",
     otherDecisionKinds("change-adoption"),
@@ -617,7 +644,7 @@ export function actionDecisionOf(row: LedgerRecord): ActionDecisionRow | undefin
  * First consumers: the delegation service and the decision service.
  */
 export function readActionDecisions(harnessDir: string): LedgerRead<ActionDecisionRow> {
-  const fold = foldStates(decisionsLedger(harnessDir));
+  const fold = foldStanding(decisionsLedger(harnessDir));
   const others = new Set(
     [...DECISION_ROW_KINDS].filter(
       (kind) => !(DELEGABLE_DECISION_KINDS as readonly string[]).includes(kind),
@@ -715,7 +742,7 @@ export function deployQuorumOf(row: LedgerRecord): DeployQuorumRow | undefined {
  */
 export function readDeployQuorums(harnessDir: string): LedgerRead<DeployQuorumRow> {
   return readLedger(
-    foldStates(decisionsLedger(harnessDir)),
+    foldStanding(decisionsLedger(harnessDir)),
     deployQuorumOf,
     "protected-environment quorum",
     otherDecisionKinds(DEPLOY_QUORUM_KIND),
@@ -792,7 +819,7 @@ export function agreementApprovalOf(row: LedgerRecord): AgreementApprovalRow | u
  */
 export function readAgreementApprovals(harnessDir: string): LedgerRead<AgreementApprovalRow> {
   return readLedger(
-    foldStates(decisionsLedger(harnessDir)),
+    foldStanding(decisionsLedger(harnessDir)),
     agreementApprovalOf,
     "agreement approval",
     otherDecisionKinds(AGREEMENT_APPROVAL_KIND),
@@ -849,7 +876,7 @@ export type OpenActionDecision = {
  * Open a pending decision a delegation rule may resolve: a `ship`-class `merge` or
  * `rollout` bound to its subject's revision. A person may decide it from any surface, and
  * the first decision wins. A row that would not read back is refused before anything is
- * written.
+ * written, and nothing is opened while the decisions can take no line.
  *
  * First consumers: the producers that raise merges and rollouts, and the delegation
  * service when a refused grant is asked again.
@@ -857,10 +884,32 @@ export type OpenActionDecision = {
 export async function openActionDecision(
   harnessDir: string,
   input: OpenActionDecision,
-): Promise<
+): Promise<OpenedActionDecision> {
+  return openWith(casAppendForLine, harnessDir, input);
+}
+
+export type OpenedActionDecision =
   | { readonly ok: true; readonly row: ActionDecisionRow }
-  | { readonly ok: false; readonly reason: string }
-> {
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * {@link openActionDecision} for a caller that already holds the harness's control lock, so that
+ * the decision and the end of the one it replaces are one step.
+ *
+ * First consumer: control-service, when a grant is asked again.
+ */
+export async function openActionDecisionLocked(
+  harnessDir: string,
+  input: OpenActionDecision,
+): Promise<OpenedActionDecision> {
+  return openWith(casAppendForLineLocked, harnessDir, input);
+}
+
+async function openWith(
+  append: typeof casAppendForLineLocked,
+  harnessDir: string,
+  input: OpenActionDecision,
+): Promise<OpenedActionDecision> {
   const id = input.id ?? mintId("dec", { now: input.now });
   const ttl = input.ttlMs ?? ACTION_DECISION_TTL_MS;
   const policy = input.policy;
@@ -895,12 +944,7 @@ export async function openActionDecision(
   if (actionDecisionOf(row as unknown as LedgerRecord) === undefined) {
     return { ok: false, reason: "the decision would not be one a reader accepts" };
   }
-  const cas = await casAppend(
-    decisionsLedger(harnessDir),
-    id,
-    null,
-    row as unknown as LedgerRecord,
-  );
+  const cas = await append(decisionsLedger(harnessDir), id, null, row as unknown as LedgerRecord);
   if (!cas.ok) return { ok: false, reason: cas.reason };
   if (!cas.applied) return { ok: false, reason: "the decision's id was taken" };
   return { ok: true, row };

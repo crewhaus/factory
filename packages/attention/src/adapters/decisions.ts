@@ -21,12 +21,18 @@ import {
   type DeployQuorumSubject,
   ENVIRONMENT_NAME_RE,
   IF_UNANSWERED,
+  MACHINES,
   SPEC_NAME_RE,
   SPEC_REVISION_RE,
   SPEC_VERSION_RE,
   isId,
 } from "@crewhaus/control-contract";
-import { readDelegationLog, readDeployments } from "@crewhaus/control-records";
+import {
+  decisionsLedger,
+  movedSince,
+  readDelegationLog,
+  readDeployments,
+} from "@crewhaus/control-records";
 import { attIdOf } from "../ids";
 import { classOf, decideChoice, draftItem, msOf, timeOf, twinOf, viaOf } from "../items";
 import { effectiveAttentionState } from "../lifecycle";
@@ -108,6 +114,7 @@ export function decisionFactOf(
   const quorum = kind === DEPLOY_QUORUM_KIND ? quorumOf(subject) : undefined;
   return {
     id: id as string,
+    ...(Number.isSafeInteger(record["gen"]) ? { gen: record["gen"] } : {}),
     // A quorum that names no version that fits a command is a decision of no known kind.
     kind: kind === DEPLOY_QUORUM_KIND && quorum === undefined ? "other" : mintedKindOf(kind),
     state,
@@ -197,6 +204,29 @@ export function foldDecisionLine(
   state.decisions[fact.id] = fact;
   return state;
 }
+
+/**
+ * The model with each decision as its newest move leaves it, also while that move has no line yet:
+ * the lines the model is folded from are all a saved one holds. Answers `model` itself when none
+ * has moved since.
+ */
+export function withStandingDecisions(model: AttentionModel, dir: string): AttentionModel {
+  const mayMove = Object.values(model.decisions).filter((fact) => !SETTLED_STATES.has(fact.state));
+  const moved = movedSince(
+    decisionsLedger(dir),
+    mayMove.map((fact) => [fact.id, fact.gen ?? 0]),
+  );
+  if (moved.size === 0) return model;
+  const decisions = { ...model.decisions };
+  for (const [id, record] of moved) {
+    const fact = decisionFactOf(record);
+    if (fact !== undefined) decisions[id] = fact;
+  }
+  return { ...model, decisions };
+}
+
+/** The states no decision moves on from. */
+const SETTLED_STATES: ReadonlySet<string> = new Set(MACHINES.decision.terminal);
 
 /** The item kind a decision is. */
 export function decisionKindOf(fact: Pick<DecisionFact, "kind">): AttentionKind {

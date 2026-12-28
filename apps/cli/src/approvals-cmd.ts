@@ -214,8 +214,18 @@ function str(args: ParsedArgs, name: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** Every way a change to a request or a rule can end, so that a new one is named here. */
+type Outcome =
+  | ResolveAnswer["outcome"]
+  | "superseded"
+  | "deferred"
+  | "revoked"
+  | "removed"
+  | "ended"
+  | "recorded";
+
 /** How a decision ends, as its receipt records it. */
-function settlementOf(answer: { readonly outcome: string }): Settlement {
+function settlementOf(answer: { readonly outcome: Outcome }): Settlement {
   switch (answer.outcome) {
     case "decided":
     case "superseded":
@@ -237,7 +247,7 @@ function settlementOf(answer: { readonly outcome: string }): Settlement {
       return { state: "rejected", outcome: outcomeOf("conflict") };
     case "expired":
       return { state: "rejected", outcome: outcomeOf("precondition_failed") };
-    default:
+    case "unavailable":
       return { state: "failed", outcome: outcomeOf("unavailable") };
   }
 }
@@ -412,7 +422,7 @@ function matchRoot(
 /** Run `change` as a receipted command, after this process's one recovery of the harness. */
 const recovered = new Set<string>();
 
-async function receipted<T extends { readonly outcome: string }>(
+async function receipted<T extends { readonly outcome: Outcome }>(
   deps: ApprovalsDeps,
   harnessDir: string | undefined,
   kind: "decisions.resolve" | "decisions.supersede" | "decisions.defer" | "rules.revoke",
@@ -793,6 +803,9 @@ export async function runApprovalsCommand(
     if (answer.outcome === "forbidden") {
       return fail(exitFor(answer.outcome), answer.reason ?? "not allowed to replace this request");
     }
+    if (answer.outcome === "unavailable") {
+      return fail(exitFor(answer.outcome), answer.reason ?? `${id} was not replaced`);
+    }
     const withdrawn =
       answer.record !== null ? withdrawnMessage(id, answer.winner ?? answer.record) : undefined;
     if (withdrawn !== undefined) return fail(EXIT_FOR_REJECTED_RECEIPT, withdrawn);
@@ -861,6 +874,9 @@ export async function runApprovalsCommand(
     }
     if (answer.outcome === "forbidden") {
       return fail(exitFor(answer.outcome), answer.reason ?? "not allowed to defer this request");
+    }
+    if (answer.outcome === "unavailable") {
+      return fail(exitFor(answer.outcome), answer.reason ?? `${id} was not deferred`);
     }
     if (answer.outcome === "expired") return fail(exitFor(answer.outcome), `${id} has expired`);
     if (answer.outcome === "already-decided") {
