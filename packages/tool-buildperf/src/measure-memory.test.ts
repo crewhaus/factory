@@ -28,16 +28,16 @@ const originalCwd = process.cwd();
 beforeAll(() => {
   workspace = realpathSync(mkdtempSync(join(tmpdir(), "tool-buildperf-mem-")));
   // Pseudo-random bytes, mostly invalid UTF-8, like a wasm or an image: as
-  // text, nearly every byte becomes a two-byte U+FFFD.
-  const bytes = Buffer.alloc(64 * MIB);
+  // text, nearly every byte becomes a two-byte U+FFFD. One MiB of them, repeated.
+  const block = Buffer.alloc(MIB);
   let x = 12345;
-  for (let i = 0; i < bytes.length; i += 4) {
+  for (let i = 0; i < block.length; i += 4) {
     x = (Math.imul(x, 1103515245) + 12345) >>> 0;
-    bytes.writeUInt32LE(x, i);
+    block.writeUInt32LE(x, i);
   }
-  writeFileSync(join(workspace, "app.wasm"), bytes);
+  writeFileSync(join(workspace, "app.wasm"), Buffer.alloc(64 * MIB, block));
   process.chdir(workspace);
-});
+}, 30_000); // writes 64 MiB
 
 afterAll(() => {
   process.chdir(originalCwd);

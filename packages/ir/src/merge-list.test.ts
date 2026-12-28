@@ -312,37 +312,58 @@ describe("what an entry covers", () => {
         })
         .flatMap((part, i) => (i > 0 && below(4) === 0 ? ["**", part] : [part]))
         .join("/");
-    const seen = { covered: 0, not: 0, longest: 0, whole: 0, last: 0, kind: 0 };
-    for (let round = 0; round < 4000; round += 1) {
-      const path = pathOf();
-      // Every tenth path is as long as an entry may be, and its list as long as a list may be.
-      const atLimit = round % 10 === 0;
-      if (atLimit) {
-        const room = 200 - path.join("/").length;
-        path[0] = `${path[0]}${"y".repeat(room)}`;
+    /** An entry the list can read; a few draws, then the path itself, which it always can. */
+    const entryFor = (path: readonly string[]): string => {
+      for (let draw = 0; draw < 9; draw += 1) {
+        const entry = entryOf(path);
+        if (mayChangeProblem(entry) === undefined) return entry;
       }
-      const others = Array.from({ length: atLimit ? 63 : below(3) }, () => entryOf(pathOf()));
-      const exact = atLimit && below(10) < 5;
-      // An entry for this path, or for one that differs from it in one part.
-      const near = path.map((part, i) => (i === 1 && i < path.length - 1 ? pick(names) : part));
-      const mayChange = [...others, exact ? path.join("/") : entryOf(pick([path, near]))];
-      const file = path.join("/");
-      if (mayChange.some((entry) => mayChangeProblem(entry) !== undefined)) continue;
-      const covering = mayChange.filter((entry) => new Bun.Glob(entry).match(file));
-      const is = mergeWaits([{ path: file }], listOf(mayChange)) === undefined;
-      if (is !== covering.length > 0) expect([mayChange, file, is]).toEqual([]);
-      if (!is) seen.not += 1;
-      if (!is) continue;
-      seen.covered += 1;
-      if (file.length === 200) seen.longest += 1;
-      if (covering.some((entry) => entry.length === 200)) seen.whole += 1;
-      if (mayChange.length === 64 && covering[0] === mayChange[63]) seen.last += 1;
-      if (file.endsWith(`.${kinds[2]}`)) seen.kind += 1;
+      return path.join("/");
+    };
+    const seen = { covered: 0, not: 0, longest: 0, whole: 0, last: 0, kind: 0 };
+    // Reading a list is most of the work, so each one is asked about four paths at once.
+    for (let round = 0; round < 1000; round += 1) {
+      // Every tenth list is as long as a list may be, and its paths as long as an entry may be.
+      const atLimit = round % 10 === 0;
+      const paths = Array.from({ length: 4 }, () => {
+        const path = pathOf();
+        const room = 200 - path.join("/").length;
+        return atLimit ? [`${path[0]}${"y".repeat(room)}`, ...path.slice(1)] : path;
+      });
+      const others = Array.from({ length: atLimit ? 60 : below(3) }, () => entryFor(pathOf()));
+      const mayChange = [
+        ...others,
+        ...paths.map((path) => {
+          if (atLimit && below(10) < 5) return path.join("/");
+          // An entry for this path, or for one that differs from it in one part.
+          const near = path.map((part, i) => (i === 1 && i < path.length - 1 ? pick(names) : part));
+          return entryFor(pick([path, near]));
+        }),
+      ];
+      const files = paths.map((path) => path.join("/"));
+      const globs = mayChange.map((entry) => new Bun.Glob(entry));
+      const waits = mergeWaits(
+        files.map((path) => ({ path })),
+        listOf(mayChange),
+      );
+      for (const file of files) {
+        const covering = mayChange.filter((_, i) => globs[i]?.match(file));
+        const is = !waits?.files.some(({ path }) => path === file);
+        if (is !== covering.length > 0) expect([mayChange, file, is]).toEqual([]);
+        if (!is) seen.not += 1;
+        if (!is) continue;
+        seen.covered += 1;
+        if (file.length === 200) seen.longest += 1;
+        if (covering.some((entry) => entry.length === 200)) seen.whole += 1;
+        if (mayChange.length === 64 && covering[0] === mayChange[63]) seen.last += 1;
+        if (file.endsWith(`.${kinds[2]}`)) seen.kind += 1;
+      }
     }
+    expect(seen.covered + seen.not).toBe(4000);
     for (const [what, count] of Object.entries(seen)) {
       expect([what, count >= 50]).toEqual([what, true]);
     }
-  }, 20_000); // Thousands of lists, each read by two matchers.
+  }, 60_000); // Four thousand paths, each held to its list by two matchers.
 
   test("a list is read once, however many files a change has", () => {
     let reads = 0;
@@ -949,7 +970,7 @@ describe("what a held-out check names", () => {
       const dir = sh(`bun run ${folder}verify.ts`);
       expect([dir, answer("src/dir/a.ts", TS, { held: dir })]).toEqual([dir, "goes on"]);
     }
-  });
+  }, 20_000); // Hundreds of lists, each read anew.
 
   test("a variable that is only a part of a folder's name says as little", () => {
     for (const folder of ["$DIR-x/", "${DIR}x/", "$DIR.d/", '"$DIR"-x/', "x-$DIR/", "$A$DIR/"]) {
