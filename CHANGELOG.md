@@ -593,6 +593,18 @@ these on: they reach every harness that uses what each one names.
   Quality section; a re-anchor across measuring instruments is `crewhaus eval
   --rebaseline --reason <code>`.
 
+- **What an agent's tool cleared stays the baseline of a run that judges itself,
+  until a run passes against it, the tool sets a run measured the same way, or a
+  person sets a new one.** `crewhaus eval` compares and gates its next run
+  against the cleared baseline and says so, and `crewhaus criteria preview`,
+  `crewhaus fleet status` and `crewhaus harness show` read the same baseline. A
+  run that cannot be compared with it sets no baseline, and a requested `--gate`
+  fails. `crewhaus eval --rebaseline --reason <code>`, `crewhaus eval-report
+  baseline set` and a person's pin in Home still pin; a run measured differently
+  is recorded as a re-anchor from the run that was cleared, when the record names
+  it. A service credential, or a command an agent's tool started, re-anchors
+  nothing there.
+
 - **Write-backs and proposals keep a change record.** `crewhaus optimize
   --write-back`, `crewhaus optimize --from-advice --write-back` and an accepted
   `crewhaus flywheel run` record the change they wrote to the spec: the spec

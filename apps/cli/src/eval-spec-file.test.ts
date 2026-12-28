@@ -8,11 +8,20 @@
  * NO live model calls: the spec's model is `local/<m>@<url>` (the OpenAI-compatible
  * adapter) pointed at an in-test stub. The stub answers a turn without a tool result with
  * one `Write` call on `agent.yaml`, and a turn that carries one with plain text.
+ *
+ * The last case runs the same eval as an agent's tool starts it, over a baseline the tool
+ * cleared.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  appendBaselineMove,
+  appendBaselineMoveOutcome,
+  clearBaseline,
+  readBaselines,
+} from "@crewhaus/eval-report";
 
 const SRC_DIR = import.meta.dir.replace(/([/\\])dist$/, "$1src");
 const CLI_PATH = join(SRC_DIR, "index.ts");
@@ -130,7 +139,12 @@ function seedHarness(file: string): string {
   return root;
 }
 
-async function evalIn(root: string, file: string): Promise<string> {
+async function evalIn(
+  root: string,
+  file: string,
+  flags: readonly string[] = [],
+  env: Readonly<Record<string, string>> = {},
+): Promise<string> {
   const proc = Bun.spawn(
     [
       process.execPath,
@@ -141,6 +155,7 @@ async function evalIn(root: string, file: string): Promise<string> {
       "eval/dataset.jsonl",
       "--graders",
       "eval/graders.yaml",
+      ...flags,
     ],
     {
       cwd: root,
@@ -149,6 +164,7 @@ async function evalIn(root: string, file: string): Promise<string> {
         // A home of its own, apart from the harness directory.
         HOME: newTempRoot(),
         CREWHAUS_NO_REGISTRY: "1",
+        ...env,
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -183,3 +199,34 @@ describe("crewhaus eval reads the spec under the name it has", () => {
     expect(readFileSync(join(root, "crewhaus.yaml"), "utf8")).toBe(SPEC);
   }, 60_000);
 });
+
+test("--rebaseline started by an agent's tool re-anchors nothing the tool cleared, and a person's does", async () => {
+  const root = seedHarness("crewhaus.yaml");
+  const evals = join(root, ".crewhaus", "evals");
+  const first = await evalIn(root, "crewhaus.yaml");
+  const [[lineage, pinned] = []] = Object.entries(readBaselines(evals));
+  if (lineage === undefined || pinned === undefined) throw new Error(first);
+  const ts = new Date().toISOString();
+  const move = appendBaselineMove(evals, {
+    v: 1,
+    ts,
+    lineage,
+    from: pinned.runId,
+    to: null,
+    reason: "reset",
+    cmd: "EvalBaselinePin",
+  });
+  if (!move.ok) throw new Error(move.reason);
+  expect(clearBaseline(lineage, evals, pinned)).toBe(true);
+  appendBaselineMoveOutcome(evals, { move: move.digest, landed: true, ts });
+  const flags = ["--rebaseline", "--reason", "reset"];
+  const refused = await evalIn(root, "crewhaus.yaml", flags, { CREWHAUS_AGENT_TOOL: "Bash" });
+  expect(refused).toContain("only a person re-anchors it");
+  expect(readBaselines(evals)).toEqual({});
+  const output = await evalIn(root, "crewhaus.yaml", flags);
+  expect([output, readBaselines(evals)[lineage]?.rebaselined]).toEqual([
+    output,
+    expect.objectContaining({ from: pinned.runId, reason: "reset" }),
+  ]);
+  // Spawns the CLI three times, and runs one eval sample each time.
+}, 120_000);

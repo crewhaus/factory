@@ -16,9 +16,25 @@
  *   - the destructive tool is checked against the FILE after every refusal,
  *     because "it returned an error" is not "it wrote nothing".
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
+import {
+  baselineMoveDigest,
+  lookupBaseline,
+  readBaselineMoves,
+  readBaselines,
+} from "@crewhaus/eval-report";
 import {
   CONTAINS_YAML,
   EVALS_DIR,
@@ -44,6 +60,9 @@ import {
   evalHistory,
   graderMetaTest,
 } from "./index";
+
+import { readIndex } from "./lib/history";
+import { commitPin, planPin } from "./lib/pin";
 
 let root: string;
 let previousCwd: string;
@@ -522,7 +541,13 @@ test("EvalBaselinePin clears a pin that lists no protected criterion, and record
   expect(pins["shop::smoke"]).toBeUndefined();
   expect(pins["shop::other"]?.["runId"]).toBe("r2");
   const lines = readFileSync(movesPath, "utf8").trim().split("\n");
-  expect(lines).toHaveLength(1);
+  // The move, then how it ended.
+  expect(lines).toHaveLength(2);
+  expect(JSON.parse(lines[1] as string)).toMatchObject({
+    v: 1,
+    outcome: baselineMoveDigest(lines[0] as string),
+    landed: true,
+  });
   expect(JSON.parse(lines[0] as string)).toMatchObject({
     v: 1,
     lineage: "shop::smoke",
@@ -576,7 +601,7 @@ test("a lineage this tool cleared takes only a run measured like the pin it clea
     runId: "r2",
   });
   expect(other["code"]).toBe("refused");
-  expect(String(other["error"])).toContain("cleared by this tool");
+  expect(String(other["error"])).toContain("cleared by the tool; re-anchor with");
   expect(String(other["error"])).toContain("gradersHash");
   expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
   // The positive control: a run measured like the cleared pin is pinned.
@@ -607,6 +632,101 @@ test("a lineage this tool cleared, whose cleared run is gone from the index, is 
   });
   expect(set["code"]).toBe("refused");
   expect(String(set["error"])).toContain("cannot be read to compare instruments");
+});
+
+const movesFile = (): string => join(root, EVALS_DIR, "baseline-moves.jsonl");
+const moveLines = (): Json[] =>
+  readFileSync(movesFile(), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Json);
+const setTo = (runId: string, dryRun = false) =>
+  call(evalBaselinePin, { action: "set", spec: "shop", dataset: "smoke", runId, dryRun });
+
+test("a set that lands records its outcome, naming the move's line", async () => {
+  writeRun(root, "r1", { samples: [sample({ sampleId: "a" })] });
+  writeIndex(root, [row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })]);
+  const out = await setTo("r1");
+  expect(out["committed"]).toBe(true);
+  const [move, outcome] = moveLines();
+  expect(move).toMatchObject({ from: null, to: "r1" });
+  expect(outcome).toMatchObject({
+    outcome: baselineMoveDigest(JSON.stringify(move)),
+    landed: true,
+  });
+  expect(moveLines()).toHaveLength(2);
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "a set whose pin cannot be written is refused, and its outcome says it did not land",
+  async () => {
+    writeRun(root, "r1", { samples: [sample({ sampleId: "a" })] });
+    writeIndex(root, [row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })]);
+    writeFileSync(movesFile(), "");
+    const evals = join(root, EVALS_DIR);
+    // The record can still be appended to; the pin's own file cannot be made.
+    chmodSync(evals, 0o555);
+    try {
+      const out = await setTo("r1");
+      expect(out["ok"]).toBe(false);
+      expect(out["code"]).toBe("refused");
+      expect(String(out["error"])).toContain("was not written");
+    } finally {
+      chmodSync(evals, 0o755);
+    }
+    expect(existsSync(baselinesPath())).toBe(false);
+    const [move, outcome] = moveLines();
+    expect(move).toMatchObject({ from: null, to: "r1" });
+    expect(outcome).toMatchObject({
+      outcome: baselineMoveDigest(JSON.stringify(move)),
+      landed: false,
+    });
+  },
+);
+
+/** Push every line so far out of the 8 MiB that are read. */
+function leaveOutMoves(): void {
+  truncateSync(movesFile(), 9 * 1024 * 1024);
+  appendFileSync(movesFile(), "\n");
+}
+
+test("a clear that is the newest line of a long record holds the lineage, plan and write", async () => {
+  for (const runId of ["r1", "r2"]) writeRun(root, runId, { samples: [sample({ sampleId: "a" })] });
+  const r1 = row({ runId: "r1", ts: "2026-01-01T00:00:00Z" });
+  writeIndex(root, [
+    r1,
+    row({ runId: "r2", ts: "2026-01-02T00:00:00Z", gradersHash: "graders-2" }),
+  ]);
+  writeBaselines(root, { "shop::smoke": pin(r1) });
+  writeFileSync(movesFile(), "");
+  leaveOutMoves();
+  await call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "smoke" });
+  const before = readFileSync(baselinesPath(), "utf8");
+  for (const dryRun of [true, false]) {
+    const out = await setTo("r2", dryRun);
+    expect(out["code"]).toBe("refused");
+    expect(String(out["error"])).toContain("run r2 was measured differently from run r1");
+    expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  }
+});
+
+test("a lineage whose moves were left out of the read is left to a person, plan and write", async () => {
+  for (const runId of ["r1", "r3"]) writeRun(root, runId, { samples: [sample({ sampleId: "a" })] });
+  const r1 = row({ runId: "r1", ts: "2026-01-01T00:00:00Z" });
+  const other = row({ runId: "o1", ts: "2026-01-01T00:00:00Z", datasetName: "other" });
+  writeIndex(root, [r1, other, row({ runId: "r3", ts: "2026-01-03T00:00:00Z" })]);
+  writeBaselines(root, { "shop::smoke": pin(r1), "shop::other": pin(other) });
+  await call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "smoke" });
+  leaveOutMoves();
+  await call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "other" });
+  const before = readFileSync(baselinesPath(), "utf8");
+  for (const dryRun of [true, false]) {
+    const out = await setTo("r3", dryRun);
+    expect(out["code"]).toBe("refused");
+    expect(String(out["error"])).toContain("`crewhaus eval --rebaseline --reason <code>`");
+    expect(String(out["error"])).toContain("could not be read whole");
+    expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  }
 });
 
 test("a run that drops a case inside a protected criterion's scope is never pinned over it", async () => {
@@ -1550,4 +1670,240 @@ test("a run with one real verdict among the errors can be pinned", async () => {
   });
   expect(out["ok"]).toBe(true);
   expect(JSON.parse(readFileSync(baselinesPath(), "utf8"))["shop::smoke"]["runId"]).toBe("r1");
+});
+
+/** A plan for `shop::smoke` as the tool makes it, against what is on disk now. */
+function planNow(action: "set" | "clear", runId?: string) {
+  const index = readIndex("EvalBaselinePin", EVALS_DIR, 64 * 1024 * 1024);
+  if (!index.ok) throw new Error(index.message);
+  const lineage = { specName: "shop", datasetName: "smoke" };
+  const baselines = readBaselines(index.value.dir.real);
+  const found = index.value.entries.find((e) => e.runId === runId);
+  const plan = planPin({
+    action,
+    lineage,
+    lookup: lookupBaseline(baselines, lineage),
+    baselines,
+    ...(found !== undefined ? { row: found } : {}),
+    evalsDir: index.value.dir,
+    entries: index.value.entries,
+  });
+  if (!plan.ok) throw new Error(plan.message);
+  const commit = () => commitPin("EvalBaselinePin", plan.value, index.value.dir, EVALS_DIR, found);
+  return { plan: plan.value, commit };
+}
+const clearIt = () => call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "smoke" });
+
+/** `shop::smoke` pinned to r1; r2 was graded differently, r3 like r1. */
+function pinnedLineage(): void {
+  for (const runId of ["r1", "r2", "r3"]) {
+    writeRun(root, runId, { samples: [sample({ sampleId: "a" })] });
+  }
+  const r1 = row({ runId: "r1", ts: "2026-01-01T00:00:00Z" });
+  writeIndex(root, [
+    r1,
+    row({ runId: "r2", ts: "2026-01-02T00:00:00Z", gradersHash: "graders-2" }),
+    row({ runId: "r3", ts: "2026-01-03T00:00:00Z" }),
+  ]);
+  writeBaselines(root, { "shop::smoke": pin(r1) });
+}
+
+test("two clears of one pin: the second removes nothing, so it is refused", () => {
+  pinnedLineage();
+  const first = planNow("clear");
+  const second = planNow("clear");
+  expect(first.commit().ok).toBe(true);
+  const again = second.commit();
+  expect(again.ok === false && [again.code, again.message]).toEqual([
+    "refused",
+    expect.stringContaining("nothing was written"),
+  ]);
+});
+
+test("a set planned before the lineage was cleared is held when it is written", async () => {
+  pinnedLineage();
+  writeBaselines(root, {});
+  // Planned while nothing was pinned or cleared, so the plan allows it.
+  const set = planNow("set", "r2");
+  writeBaselines(root, { "shop::smoke": pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })) });
+  expect((await clearIt())["committed"]).toBe(true);
+  const before = readFileSync(baselinesPath(), "utf8");
+  const wrote = set.commit();
+  expect(wrote.ok === false && [wrote.code, wrote.message]).toEqual([
+    "refused",
+    expect.stringContaining("cleared by the tool"),
+  ]);
+  expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+});
+
+test("a dry run compares the cleared run's protected criteria, as the real call does", async () => {
+  for (const runId of ["r1", "r3"]) writeRun(root, runId, { samples: [sample({ sampleId: "a" })] });
+  const r1 = row({ runId: "r1", ts: "2026-01-01T00:00:00Z" });
+  // The run's row lists a protected criterion; the pin that was cleared did not.
+  writeIndex(root, [
+    { ...r1, protectedCriteria: [{ id: "dates", digest: "d1" }] },
+    row({ runId: "r3", ts: "2026-01-03T00:00:00Z" }),
+  ]);
+  writeBaselines(root, { "shop::smoke": pin(r1) });
+  expect((await clearIt())["committed"]).toBe(true);
+  const errors: unknown[] = [];
+  for (const dryRun of [true, false]) {
+    const out = await setTo("r3", dryRun);
+    expect(out["code"]).toBe("refused");
+    errors.push(out["error"]);
+  }
+  expect(String(errors[0])).toContain("protected criterion");
+  expect(errors[1]).toBe(errors[0]);
+});
+
+test("a clear recorded after a line that was cut short holds the lineage", async () => {
+  pinnedLineage();
+  writeFileSync(movesFile(), '{"v":1,"ts":"2026-11');
+  expect((await clearIt())["committed"]).toBe(true);
+  const before = readFileSync(baselinesPath(), "utf8");
+  const set = await setTo("r2");
+  expect([set["code"], String(set["error"])]).toEqual([
+    "refused",
+    expect.stringContaining("run r2 was measured differently from run r1"),
+  ]);
+  expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+});
+
+test("a lineage with a long dataset name is recorded and held like any other", async () => {
+  const datasetName = "d".repeat(520);
+  for (const runId of ["r1", "r2"]) writeRun(root, runId, { samples: [sample({ sampleId: "a" })] });
+  const r1 = row({ runId: "r1", ts: "2026-01-01T00:00:00Z", datasetName });
+  writeIndex(root, [
+    r1,
+    row({ runId: "r2", ts: "2026-01-02T00:00:00Z", datasetName, gradersHash: "graders-2" }),
+  ]);
+  writeBaselines(root, { [`shop::${datasetName}`]: pin(r1) });
+  const target = { spec: "shop", dataset: datasetName };
+  expect((await call(evalBaselinePin, { action: "clear", ...target }))["committed"]).toBe(true);
+  expect(readBaselineMoves(join(root, EVALS_DIR))).toMatchObject({
+    moves: [{ landed: true }],
+    skipped: 0,
+  });
+  const set = await call(evalBaselinePin, { action: "set", ...target, runId: "r2" });
+  expect(set["code"]).toBe("refused");
+});
+
+test("a run or session id the record cannot hold is left out, and the move is recorded", async () => {
+  pinnedLineage();
+  const runContext = { runId: "job:42", sessionId: "../s" };
+  const input = { action: "clear", spec: "shop", dataset: "smoke" };
+  const out = JSON.parse(
+    String(await evalBaselinePin.execute(input, { runContext } as never)),
+  ) as Json;
+  expect(out["committed"]).toBe(true);
+  const [recorded] = readBaselineMoves(join(root, EVALS_DIR)).moves;
+  expect(recorded).toMatchObject({ move: { from: "r1", to: null }, landed: true });
+  expect([recorded?.move.run, recorded?.move.session]).toEqual([undefined, undefined]);
+  expect((await setTo("r2"))["code"]).toBe("refused");
+});
+
+test("a cleared lineage is reported as held to its baseline", async () => {
+  pinnedLineage();
+  const cleared = await clearIt();
+  expect(cleared["vacuousGateRisk"]).toBe(false);
+  expect(String(cleared["warnings"])).toContain("stays the baseline of a run that judges itself");
+  const show = await call(evalBaselinePin, { action: "show", spec: "shop", dataset: "smoke" });
+  expect([show["pinned"], show["vacuousGateRisk"]]).toEqual([null, false]);
+  expect(String(show["warnings"])).toContain("(cleared by the tool): run r1 stays the baseline");
+  expect(String(show["warnings"])).toContain("this tool sets a run measured the same way");
+  expect(String(show["warnings"])).not.toContain("vacuously");
+});
+
+/** Run a call with `between` called after its plan is made and before anything is written. */
+async function callWith(input: Json, between: () => void): Promise<Json> {
+  // The run a call came from is read once the plan is made.
+  const runContext = {
+    get runId() {
+      between();
+      return "run_x";
+    },
+  };
+  return JSON.parse(String(await evalBaselinePin.execute(input, { runContext } as never))) as Json;
+}
+const onSmoke = (action: "set" | "clear", runId?: string): Json => ({
+  action,
+  spec: "shop",
+  dataset: "smoke",
+  ...(runId !== undefined ? { runId } : {}),
+});
+
+test("a person's pin written between the plan and the write stays, and the move did not land", async () => {
+  for (const input of [onSmoke("clear"), onSmoke("set", "r3")]) {
+    pinnedLineage();
+    rmSync(movesFile(), { force: true });
+    // The person's pin lists a protected criterion, which the plan never saw.
+    const person = {
+      ...pin(row({ runId: "r2", ts: "2026-01-02T00:00:00Z", gradersHash: "graders-2" })),
+      protectedCriteria: [{ id: "dates", digest: "d1" }],
+    };
+    let after = "";
+    const out = await callWith(input, () => {
+      writeBaselines(root, { "shop::smoke": person });
+      after = readFileSync(baselinesPath(), "utf8");
+    });
+    expect([out["code"], String(out["error"])]).toEqual([
+      "refused",
+      expect.stringContaining("another pin is there now, or none"),
+    ]);
+    expect(readFileSync(baselinesPath(), "utf8")).toBe(after);
+    const { moves } = readBaselineMoves(join(root, EVALS_DIR));
+    expect(moves).toMatchObject([{ move: { from: "r1" }, landed: false }]);
+  }
+});
+
+test("a move records when the pin it moved from was made", async () => {
+  pinnedLineage();
+  expect((await clearIt())["committed"]).toBe(true);
+  expect(moveLines()[0]).toMatchObject({ from: "r1", pinnedAt: "2026-01-01T00:00:00Z" });
+});
+
+test("a write that throws leaves an outcome that says the move did not land", async () => {
+  pinnedLineage();
+  const before = readFileSync(baselinesPath(), "utf8");
+  // The two runs' results are compared once more as the pin is written.
+  const call = callWith(onSmoke("set", "r3"), () => {
+    const results = { samples: [null], config: {} };
+    for (const runId of ["r1", "r3"]) {
+      writeFileSync(join(root, EVALS_DIR, runId, "results.json"), JSON.stringify(results));
+    }
+  });
+  await expect(call).rejects.toThrow();
+  expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  expect(moveLines()).toMatchObject([{ to: "r3" }, { landed: false }]);
+});
+
+test("a pin whose outcome cannot be recorded stands, with a warning", async () => {
+  const real = Date.prototype.toISOString;
+  // The move is stamped first, then its outcome: by then the record has a second name,
+  // and is not appended to; or the stamp itself fails.
+  for (const fail of [
+    () => linkSync(movesFile(), join(root, "second-name")),
+    () => {
+      throw new Error("no clock");
+    },
+  ]) {
+    pinnedLineage();
+    rmSync(movesFile(), { force: true });
+    let stamps = 0;
+    const clock = spyOn(Date.prototype, "toISOString").mockImplementation(function (this: Date) {
+      stamps += 1;
+      if (stamps === 2) fail();
+      return real.call(this);
+    });
+    let out: Json;
+    try {
+      out = await clearIt();
+    } finally {
+      clock.mockRestore();
+    }
+    expect(out["committed"]).toBe(true);
+    expect(String(out["warnings"])).toContain("its outcome could not be recorded");
+    expect(readBaselines(join(root, EVALS_DIR))).toEqual({});
+    expect(moveLines()).toHaveLength(1);
+  }
 });

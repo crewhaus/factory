@@ -186,7 +186,7 @@ import {
   refusedDecisionMessage,
   resolveApproval,
 } from "./approvals";
-import { mayMoveBars } from "./bars";
+import { isPerson, mayMoveBars } from "./bars";
 import { budgetUsedRatio } from "./budget";
 import { bundleFreshness } from "./bundle-freshness";
 import { connectionEventsProjection } from "./connection-events";
@@ -2730,6 +2730,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           runId,
           nowIso: new Date(now()).toISOString(),
           ...(typeof confirmName === "string" ? { confirmName } : {}),
+          person: isPerson(currentRequestAccess()),
           // A pin that changes a protected criterion is the owner's move: a person holding
           // the security edit permission on this harness, never a token; outside a request
           // nothing is allowed.

@@ -60,6 +60,9 @@ import {
   INDEX_FILENAME,
   type RunIndexEntry,
   appendBaselineMove,
+  appendBaselineMoveOutcome,
+  clearedPinOf,
+  isBaselineMoveId,
   lookupBaseline,
 } from "@crewhaus/eval-report";
 import type { EvalRoutingMode } from "@crewhaus/eval-runner";
@@ -690,20 +693,26 @@ export const evalBaselinePin: RegisteredTool = buildTool({
 
     const dryRun = input.dryRun === true;
     const committed = plan.value.changes && !dryRun && input.action !== "show";
+    const warnings = [...plan.value.warnings];
     if (committed) {
       // The move is recorded before the pin is written, so no pin moves unrecorded.
       const run = ctx?.runContext?.runId;
       const session = ctx?.runContext?.sessionId;
+      const previous = plan.value.previous;
       const recorded = appendBaselineMove(index.value.dir.real, {
         v: 1,
         ts: new Date().toISOString(),
         lineage: plan.value.key,
-        from: plan.value.previous?.runId ?? null,
+        from: previous === undefined ? null : previous.runId,
         to: input.action === "set" ? (plan.value.next?.runId ?? null) : null,
+        ...(typeof previous?.ts === "string" && Number.isFinite(Date.parse(previous.ts))
+          ? { pinnedAt: previous.ts }
+          : {}),
         reason: input.reason ?? "manual",
         cmd: "EvalBaselinePin",
-        ...(typeof run === "string" && run !== "" ? { run } : {}),
-        ...(typeof session === "string" && session !== "" ? { session } : {}),
+        // An id the record cannot hold is left out: the move is recorded either way.
+        ...(isBaselineMoveId(run) ? { run } : {}),
+        ...(isBaselineMoveId(session) ? { session } : {}),
       });
       if (!recorded.ok) {
         return refusal({
@@ -711,8 +720,34 @@ export const evalBaselinePin: RegisteredTool = buildTool({
           message: `the move could not be recorded in ${renderPath(dirRel)}/${BASELINE_MOVES_FILENAME} (${recorded.reason}), so the pin was not written`,
         });
       }
-      const wrote = commitPin("EvalBaselinePin", plan.value, index.value.dir, dirRel, row);
+      // How the move ended is recorded beside it, so its receipt follows the pin. An
+      // outcome that cannot be recorded changes no answer: the pin says it later.
+      const ended = (landed: boolean): ReturnType<typeof appendBaselineMoveOutcome> => {
+        try {
+          return appendBaselineMoveOutcome(index.value.dir.real, {
+            move: recorded.digest,
+            landed,
+            ts: new Date().toISOString(),
+          });
+        } catch {
+          return { ok: false, reason: "the write failed" };
+        }
+      };
+      let wrote: ReturnType<typeof commitPin>;
+      try {
+        wrote = commitPin("EvalBaselinePin", plan.value, index.value.dir, dirRel, row);
+      } catch (err) {
+        // The rename into place is the write's last step: a throw means no pin moved.
+        ended(false);
+        throw err;
+      }
+      const marked = ended(wrote.ok);
       if (!wrote.ok) return refusal(wrote);
+      if (!marked.ok) {
+        warnings.push(
+          `the pin was written, but its outcome could not be recorded in ${renderPath(dirRel)}/${BASELINE_MOVES_FILENAME} (${marked.reason}); its receipt is written once the pin itself shows it`,
+        );
+      }
     }
 
     const lineageRuns = index.value.entries.filter((e) => keyOf(e) === plan.value.key);
@@ -753,8 +788,11 @@ export const evalBaselinePin: RegisteredTool = buildTool({
       // The state this call LEAVES the lineage in, not the one it found. A
       // dry-run `set` writes nothing, so the risk it reports is still the
       // risk that is actually there.
-      vacuousGateRisk: pinnedAfter === undefined,
-      warnings: plan.value.warnings,
+      // A lineage held to a pin this tool cleared still has a baseline.
+      vacuousGateRisk:
+        pinnedAfter === undefined &&
+        clearedPinOf(index.value.dir.real, plan.value.key, index.value.entries).state === "none",
+      warnings,
       ...indexAccounting(index.value),
     });
   },

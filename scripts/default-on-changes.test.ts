@@ -4697,7 +4697,8 @@ describe("the release notes name what held-out reads, canary steps, agent datase
       ) as Record<string, unknown>;
       expect(out["committed"]).toBe(true);
       const lines = readFileSync(join(evals, "baseline-moves.jsonl"), "utf8").trim().split("\n");
-      expect(lines).toHaveLength(1);
+      // The move, then how it ended.
+      expect(lines).toHaveLength(2);
       expect(JSON.parse(lines[0] as string)).toMatchObject({
         from: "run_a",
         to: null,
@@ -4719,7 +4720,7 @@ describe("the release notes name what held-out reads, canary steps, agent datase
         ),
       ) as Record<string, unknown>;
       expect(set["ok"]).toBe(false);
-      expect(String(set["error"])).toContain("cleared by this tool");
+      expect(String(set["error"])).toContain("cleared by the tool");
       expect(readFileSync(join(evals, "baselines.json"), "utf8")).toBe(before);
       // Home's Quality section lists the move.
       const { baselineMovesOf } = await import("../packages/hangar-server/src/v1/quality");
@@ -4737,6 +4738,95 @@ describe("the release notes name what held-out reads, canary steps, agent datase
     expect(bullet).toContain("measured like it");
     expect(bullet).toContain("recorded");
     expect(bullet).toContain("shown in Home's Quality section");
+  });
+
+  test("what an agent's tool cleared stays the baseline of a run that judges itself, as the bullet says", async () => {
+    const { evalBaselinePin } = await import("../packages/tool-evalops/src/index");
+    const { finishEvalRun } = await import("../packages/eval-ops/src/eval-history");
+    const cwd = process.cwd();
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-cleared-pin-")));
+    try {
+      process.chdir(ws);
+      const evals = join(ws, ".crewhaus", "evals");
+      const pins = () => readFileSync(join(evals, "baselines.json"), "utf8");
+      const lines: string[] = [];
+      const finish = (runId: string, gradersHash: string, rebaseline = false, passed = true) => {
+        const outDir = join(evals, runId);
+        const summary = {
+          runId,
+          startedAt: "2026-11-01T00:00:00.000Z",
+          endedAt: "2026-11-01T00:00:01.000Z",
+          samples: [
+            {
+              sampleId: "a",
+              grades: {
+                overall: { passed, score: passed ? 1 : 0, rationale: "" },
+                perGrader: [],
+              },
+            },
+          ],
+          aggregates: { passRate: passed ? 1 : 0, meanScore: 1, p95LatencyMs: 1, errorCount: 0 },
+          config: { specHash: "s", datasetName: "smoke", graderNames: [], gradersHash },
+          outDir,
+        } as unknown as EvalRunSummary;
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(join(outDir, "results.json"), JSON.stringify(summary));
+        return finishEvalRun({
+          summary,
+          specName: "shop",
+          datasetHash: "d",
+          outDir,
+          gateRequested: true,
+          promote: true,
+          evalsDir: evals,
+          write: (line) => lines.push(line),
+          warn: () => {},
+          ...(rebaseline
+            ? {
+                rebaseline: { reason: "instrument-changed", cmd: "crewhaus eval --rebaseline" },
+              }
+            : {}),
+        });
+      };
+      await finish("run_a", "g1");
+      expect(pins()).toContain('"runId": "run_a"');
+      const cleared = JSON.parse(
+        String(
+          await evalBaselinePin.execute(
+            { action: "clear", spec: "shop", dataset: "smoke", reason: "reset" } as never,
+            {} as never,
+          ),
+        ),
+      ) as Record<string, unknown>;
+      expect(cleared["committed"]).toBe(true);
+      const before = pins();
+      // A run that does worse fails the gate; one measured differently is not comparable.
+      expect((await finish("run_w", "g1", false, false)).gateReason).toContain("pass-rate");
+      expect(await finish("run_b", "g2")).toMatchObject({
+        gateFailed: true,
+        notComparable: "instrument",
+      });
+      expect(pins()).toBe(before);
+      expect(lines.join("\n")).toContain("the baseline run_a is not pinned (cleared by the tool)");
+      await finish("run_b", "g2", true);
+      expect(JSON.parse(pins())["shop::smoke"]).toMatchObject({
+        runId: "run_b",
+        rebaselined: { from: "run_a", reason: "instrument-changed" },
+      });
+    } finally {
+      process.chdir(cwd);
+      rmSync(ws, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("What an agent's tool cleared stays the baseline").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).toContain(
+      "until a run passes against it, the tool sets a run measured the same way, or a person sets a new one",
+    );
+    expect(bullet).toContain("a requested `--gate` fails");
+    expect(bullet).toContain("`crewhaus eval --rebaseline --reason <code>`");
+    expect(bullet).toContain("`crewhaus eval-report baseline set`");
   });
 
   test("a re-anchor writes its receipt first, and one whose receipt cannot be written keeps the baseline", async () => {

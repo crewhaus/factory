@@ -724,6 +724,7 @@ criteria:
       `${line("run_00000000000000e1", [{ id: MARK, digest: "d1" }])}\n${line("run_00000000000000e2")}\n`,
     );
     const first = pinBaseline({
+      person: true,
       harnessDir: probe.dir,
       runId: "run_00000000000000e1",
       nowIso: AT,
