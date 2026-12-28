@@ -2,6 +2,7 @@
  * Test-only: an admin over a temp Hangar root, with the real control service writing
  * its receipts to Home's workspace ledger, as the CLI wires it.
  */
+import { onTestFinished } from "bun:test";
 import {
   mkdtempSync,
   readFileSync,
@@ -99,6 +100,9 @@ export async function fixture(
 ): Promise<Fixture> {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "people-service-")));
   made.push(base);
+  // As each test ends, not all at once when the file does: that is thousands of files. One test
+  // makes up to 1,600, and a hook has five seconds unless it says more.
+  onTestFinished(removeTempDirs, 20_000);
   const hangarRoot = join(base, "hangar");
   const vaultRoot = join(hangarRoot, "people");
   const owner = mintId("prn");
