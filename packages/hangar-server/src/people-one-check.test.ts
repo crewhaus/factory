@@ -25,11 +25,13 @@ import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   CACHE_INDEX_DIR,
   append,
+  appendTouchedChildren,
   appendTouchedRow,
   projectionRel,
   readTouchedSessions,
   runStartersIn,
   runsLedger,
+  subAgentsStartedBy,
 } from "@crewhaus/control-records";
 import {
   RUNS_PROJECTION,
@@ -1348,6 +1350,33 @@ describe("where a touched sub-agent ran", () => {
     await touch(logged, CHILD, child, between);
     expect(withheld(logged)).toEqual([DURING]);
   });
+
+  test("a sub-agent that is recorded ran where its starter did once both logs are gone", async () => {
+    const [starter, run, below] = [mintRunId(), mintRunId(), mintRunId()];
+    const use = { grant: mintId("pgr"), rev: 1 };
+    /** The records as the runtime writes them, the logs taken away after. */
+    const recorded = async (write: (dir: string) => Promise<boolean>, stamped = true) => {
+      const dir = harness();
+      row(dir, starter, "running", { session: PARENT, execution: DURING });
+      log(dir, PARENT, [...(stamped ? [stamp(starter)] : []), started(run, CHILD)]);
+      log(dir, CHILD, [stamp(run, starter), started(below, LATER)]);
+      await touch(dir, PARENT, starter);
+      expect(await write(dir)).toBe(true);
+      rmSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
+      return withheld(dir);
+    };
+    const asItStarts = (dir: string) =>
+      appendTouchedChildren(dir, [use], [{ session: CHILD, run, parent: starter }]);
+    const fromTheLogs = async (dir: string) => {
+      const { started: found } = subAgentsStartedBy(join(dir, ".crewhaus", "sessions"), PARENT);
+      expect(found.map(({ session: id }) => id)).toEqual([CHILD, LATER]);
+      return appendTouchedChildren(dir, [use], found);
+    };
+    expect(await recorded(asItStarts)).toEqual([DURING]);
+    expect(await recorded(fromTheLogs)).toEqual([DURING]);
+    // With no stamp that says who started it, it can't be placed.
+    expect(await recorded(fromTheLogs, false)).toEqual(SINCE);
+  }, 20_000); // three harnesses, each record written under a lock
 
   test("a chain of parents is followed so far and no further", async () => {
     for (const [links, expected] of [

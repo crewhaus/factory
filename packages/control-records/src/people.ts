@@ -392,16 +392,23 @@ function namesIn(root: string): ReadonlySet<string> | undefined {
   }
 }
 
-/** A sub-agent as the log that started it names it: its conversation, and the run it had. */
-export type StartedSubAgent = { readonly session: string; readonly run?: string };
+/** A sub-agent as the log that started it names it: ids only. */
+export type StartedSubAgent = {
+  readonly session: string;
+  /** The run it had. */
+  readonly run?: string;
+  /** The run that started it; absent when that can't be told. */
+  readonly parent?: string;
+};
 
 /**
  * The conversations the sub-agents of `from` ran in, and theirs, depth-bounded: each log's
  * `sub_agent_start` lines, by validated id only, each with the run the first line that names it
- * says it had. A log is read inside the session root with no link followed; one that is absent
- * has started none, and does not count against the cap. `walked` holds the conversations asked
- * before and how many logs that took: a conversation is asked once, and the cap is one for
- * every call with the same `walked`.
+ * says it had, and the run that started it when every line that names it is of the same one. A
+ * log is read inside the session root with no link followed; one that is absent has started
+ * none, and does not count against the cap. `walked` holds the conversations asked before and
+ * how many logs that took: a conversation is asked once, and the cap is one for every call with
+ * the same `walked`.
  */
 function childSessionsOf(
   sessionRoot: SessionRoots,
@@ -433,7 +440,12 @@ function childSessionsOf(
         unread += scanned.unread;
         truncated ||= scanned.truncated;
         for (const child of scanned.children) {
-          if (!started.has(child.session)) started.set(child.session, child);
+          const held = started.get(child.session);
+          if (held === undefined) started.set(child.session, child);
+          else if (held.parent !== child.parent) {
+            const { parent: _, ...unsaid } = held;
+            started.set(child.session, unsaid);
+          }
           if (asked.has(child.session)) continue;
           asked.add(child.session);
           next.push(child.session);
@@ -574,6 +586,73 @@ function projectedSessions(
   return { found, stamps, unread, truncated };
 }
 
+/** One line of a log that says who runs in it, or whom it started: only ids of their shape. */
+type LoggedStart =
+  | {
+      readonly kind: "stamp";
+      /** Absent when the stamp names no run. */
+      readonly run?: string;
+      /** The run it names as the one that started that run. */
+      readonly parent?: string;
+      /** Whether it says nothing of a run that started it. */
+      readonly first: boolean;
+    }
+  | {
+      readonly kind: "child";
+      readonly run?: string;
+      readonly session?: string;
+      /** The run of the nearest stamp above; absent when none is, or none can be read. */
+      readonly parent?: string;
+    };
+
+/**
+ * Hand `visit` each `run_stamp` and `sub_agent_start` line of one log, in its order, each
+ * sub-agent with the run that started it. The one reading of who started what: a stamp that
+ * can't be read, or names no run of this harness, leaves the lines after it to no run. Such
+ * a line hides no sub-agent, so it is counted apart, in `damagedStamps`. Reads only.
+ */
+function scanStarts(
+  sessionRoot: string,
+  rel: string,
+  visit: (line: LoggedStart) => void,
+): ReturnType<typeof scanLog> & { readonly damagedStamps: number } {
+  let running: string | undefined;
+  let damagedStamps = 0;
+  const scanned = scanLog(
+    sessionRoot,
+    rel,
+    ["run_stamp", "sub_agent_start"],
+    (event) => {
+      const payload = (event.payload ?? {}) as Readonly<Record<string, unknown>>;
+      if (event.kind === "run_stamp") {
+        const { run, parent } = payload;
+        running = isOwnRunId(run) ? run : undefined;
+        visit({
+          kind: "stamp",
+          ...(running !== undefined ? { run: running } : {}),
+          ...(isOwnRunId(parent) ? { parent } : {}),
+          first: parent === undefined,
+        });
+      } else if (event.kind === "sub_agent_start") {
+        const { childRunId: run, childSessionId: session } = payload;
+        visit({
+          kind: "child",
+          ...(isOwnRunId(run) ? { run } : {}),
+          ...(typeof session === "string" && SESSION_ID_RE.test(session) ? { session } : {}),
+          ...(running !== undefined ? { parent: running } : {}),
+        });
+      }
+    },
+    (line) => {
+      if (line.includes("run_stamp")) running = undefined;
+      if (line.includes("sub_agent_start")) return false;
+      damagedStamps += 1;
+      return true;
+    },
+  );
+  return { ...scanned, damagedStamps };
+}
+
 /** The sub-agents one log's `sub_agent_start` lines name. Reads only. */
 function subAgentsIn(
   sessionRoot: string,
@@ -585,16 +664,16 @@ function subAgentsIn(
   readonly absent: boolean;
 } {
   const children: StartedSubAgent[] = [];
-  const scanned = scanLog(sessionRoot, rel, ["sub_agent_start"], (event) => {
-    if (event.kind !== "sub_agent_start") return;
-    const { childSessionId: session, childRunId: run } = (event.payload ?? {}) as {
-      readonly childSessionId?: unknown;
-      readonly childRunId?: unknown;
-    };
-    if (typeof session !== "string" || !SESSION_ID_RE.test(session)) return;
-    children.push({ session, ...(isRunId(run) ? { run } : {}) });
+  const { unread, truncated, absent } = scanStarts(sessionRoot, rel, (line) => {
+    if (line.kind !== "child" || line.session === undefined) return;
+    const { session, run, parent } = line;
+    children.push({
+      session,
+      ...(run !== undefined ? { run } : {}),
+      ...(parent !== undefined ? { parent } : {}),
+    });
   });
-  return { children, ...scanned };
+  return { children, unread, truncated, absent };
 }
 
 /** One start that a session log records. */
@@ -656,28 +735,22 @@ export function runStartersIn(sessionRoot: SessionRoots): RunStarters {
     }
   };
   for (const { root, id: session } of logs.logs) {
-    let running: string | undefined;
-    const scanned = scanLog(root, `${session}.jsonl`, ["run_stamp", "sub_agent_start"], (event) => {
-      const payload = (event.payload ?? {}) as Readonly<Record<string, unknown>>;
-      if (event.kind === "run_stamp") {
-        const { run, parent } = payload;
-        running = isOwnRunId(run) ? run : undefined;
-        if (running === undefined) return;
-        const stamp = stamps.get(running) ?? { sessions: [], first: false };
-        if (!stamp.sessions.includes(session)) stamp.sessions.push(session);
-        if (parent === undefined) stamp.first = true;
-        stamps.set(running, stamp);
-        if (isOwnRunId(parent)) started(running, { run: parent, session });
-      } else if (event.kind === "sub_agent_start") {
-        const by = { ...(running !== undefined ? { run: running } : {}), session };
-        const { childRunId, childSessionId } = payload;
-        if (isOwnRunId(childRunId)) started(childRunId, by);
-        if (typeof childSessionId === "string" && SESSION_ID_RE.test(childSessionId)) {
-          started(childSessionId, by);
-        }
+    const scanned = scanStarts(root, `${session}.jsonl`, (line) => {
+      const { run, parent } = line;
+      if (line.kind === "child") {
+        const by = { ...(parent !== undefined ? { run: parent } : {}), session };
+        if (run !== undefined) started(run, by);
+        if (line.session !== undefined) started(line.session, by);
+        return;
       }
+      if (run === undefined) return;
+      const stamp = stamps.get(run) ?? { sessions: [], first: false };
+      if (!stamp.sessions.includes(session)) stamp.sessions.push(session);
+      if (line.first) stamp.first = true;
+      stamps.set(run, stamp);
+      if (parent !== undefined) started(run, { run: parent, session });
     });
-    unread += scanned.unread;
+    unread += scanned.unread + scanned.damagedStamps;
     truncated ||= scanned.truncated;
   }
   return { starts, stamps, unread, truncated };
@@ -831,8 +904,9 @@ export type TouchedRowInput = {
   readonly run?: string;
   /**
    * The run that started what this row tells of: the run it names, else the conversation. A
-   * sub-agent's row names the run that started it; the row of a later run of the same
-   * conversation names what started that run, never what started an earlier one. An id only.
+   * sub-agent's row names the run that started it, whoever writes the row
+   * ({@link appendTouchedChildren}), unless that can't be told; the row of a later run of the
+   * same conversation names what started that run, never what started an earlier one. An id only.
    */
   readonly parent?: string;
   readonly grant: string;
@@ -1032,9 +1106,11 @@ export function subAgentsStartedBy(
  * Append one row to `touched.jsonl` for each of `children` under each of `uses`: the
  * sub-agents of a conversation that used a profile are part of it. All of them in one
  * append, as {@link appendTouchedRow} writes one. With no use known, one row a child that
- * names no grant. A child the file already names under that grant gets no second row, so a
- * conversation resumed for each message writes its earlier sub-agents once. Answers whether
- * every row is there.
+ * names no grant. Each row names the run that started the child, when `children` says it and
+ * it is a run's id: that places the child once the logs are gone, and a row without it is one
+ * whose start can't be told. A child the file already names under that grant gets no second
+ * row, so a conversation resumed for each message writes its earlier sub-agents once. Answers
+ * whether every row is there.
  *
  * First consumer: the runtime's people guard, before a sub-agent's first write and at a
  * conversation's first use of a grant.
@@ -1063,6 +1139,7 @@ export async function appendTouchedChildren(
           at,
           session: child.session,
           ...(child.run !== undefined ? { run: child.run } : {}),
+          ...(isOwnRunId(child.parent) ? { parent: child.parent } : {}),
           ...useOf(use),
           claims: 0,
         }))

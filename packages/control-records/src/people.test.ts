@@ -1046,6 +1046,43 @@ describe("subAgentsStartedBy", () => {
     expect(subAgentsStartedBy(sessions, S1).unread).toBe(1);
     expect(subAgentsStartedBy(join(root, "nowhere"), S1).started).toEqual([]);
   });
+
+  test("each names the run that started it: the nearest stamp's above its line, or none", () => {
+    const root = tempDir();
+    const sessions = join(root, ".crewhaus", "sessions");
+    const [first, second, run, below] = [mintRunId(), mintRunId(), mintRunId(), mintRunId()];
+    const stamp = (of: unknown) => ({ kind: "run_stamp", payload: { run: of } });
+    const parents = () =>
+      new Map(subAgentsStartedBy(sessions, S1).started.map((each) => [each.session, each.parent]));
+    log(root, S1, [stamp(first), stamp(second), started(CHILD, run), stamp(first)]);
+    log(root, CHILD, [stamp(run), started(GRANDCHILD, below)]);
+    expect(parents()).toEqual(
+      new Map([
+        [CHILD, second],
+        [GRANDCHILD, run],
+      ]),
+    );
+    // A stamp of no run of this harness is not the one above it, and hides no sub-agent.
+    for (const other of ["../../x", "fedrun_0011", undefined]) {
+      log(root, S1, [stamp(first), stamp(other), started(CHILD, run)]);
+      expect([other, parents().get(CHILD)]).toEqual([other, undefined]);
+    }
+    const lines = [stamp(first), "torn", started(CHILD, run)].map((line) => JSON.stringify(line));
+    writeFileSync(
+      join(sessions, `${S1}.jsonl`),
+      `${lines.join("\n").replace('"torn"', '{"kind":"run_stamp",')}\n`,
+    );
+    expect(parents()).toEqual(
+      new Map([
+        [CHILD, undefined],
+        [GRANDCHILD, run],
+      ]),
+    );
+    expect(subAgentsStartedBy(sessions, S1).unread).toBe(0);
+    // Two lines that name one sub-agent and not the same start leave it unsaid.
+    log(root, S1, [stamp(first), started(CHILD, run), stamp(second), started(CHILD, run)]);
+    expect(subAgentsStartedBy(sessions, S1).started[0]).toEqual({ session: CHILD, run });
+  });
 });
 
 describe("appendTouchedChildren", () => {
@@ -1072,6 +1109,32 @@ describe("appendTouchedChildren", () => {
     const read = readTouchedSessions(root, { grants: [OTHER_GRANT] });
     expect([read.sessions, read.runs]).toEqual([[CHILD, GRANDCHILD].sort(), [run]]);
     expect(touchedUndetermined(read)).toBe(false);
+  });
+
+  test("a row names the run that started the sub-agent, and none when that is no run's id", async () => {
+    const root = tempDir();
+    const [run, parent] = [mintRunId(), mintRunId()];
+    const children = [
+      { session: CHILD, run, parent },
+      { session: GRANDCHILD, parent: "run-1" },
+      { session: S2, parent: "fedrun_0011" },
+    ];
+    expect(await appendTouchedChildren(root, [use, { grant: OTHER_GRANT }], children)).toBe(true);
+    expect(rowsIn(root).map((each) => [each["session"], each["parent"]])).toEqual([
+      ...[1, 2].flatMap(() => [
+        [CHILD, parent],
+        [GRANDCHILD, undefined],
+        [S2, undefined],
+      ]),
+    ]);
+    const { rowless, unread } = readTouchedSessions(root);
+    const byId = new Map(rowless.map((each) => [each.id, each.parents]));
+    expect([CHILD, run, GRANDCHILD].map((id) => byId.get(id))).toEqual([
+      [parent],
+      [parent],
+      undefined,
+    ]);
+    expect(unread).toBe(0);
   });
 
   test("a sub-agent the file names under the grant gets no second row", async () => {
