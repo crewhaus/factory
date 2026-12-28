@@ -1044,8 +1044,14 @@ describe("the page, used", () => {
     // Of two bindings one got its access: its button is gone, and focus is on its line.
     const until = "2026-12-09T14:32:00.000Z";
     const docs = { ...row, binding: "docs", repo: "acme/docs", leaseUntil: null, why: "absent" };
-    status = statusOf({ bound: [{ ...row, leaseUntil: until, why: null, verb: null }, docs] });
+    const has = { ...row, leaseUntil: until, why: null, verb: null };
+    // The access that binding had before may stand beside it for a while.
+    const old = { ...has, repo: "acme/old", note: "It is no longer bound." };
+    status = statusOf({ bound: [has, docs, old] });
     await press("Refresh now");
+    const ids = all("p").flatMap((n) => (n.id.startsWith("github-bound-") ? [n.id] : []));
+    expect([ids.length, new Set(ids).size]).toEqual([3, 3]);
+    expect(fakeDocument.activeElement.textContent).toContain("acme/app");
     expect(focused()).toBe(`github-bound-${HRN}-app`);
     expect(said.at(-1)).toContain("steward did not get GitHub access");
     on = {};

@@ -1406,7 +1406,12 @@ export async function renderGithub(root, ctx = {}) {
         : el(
             "ul",
             { class: "home-list github-harnesses" },
-            rows.map((row) => harnessRow(row, refreshes)),
+            rows.map((row, i) => {
+              // Home's bindings come first. Access that has ended may stand beside its own.
+              const id = `github-bound-${row.harness}-${row.binding}`;
+              const same = (r) => r.harness === row.harness && r.binding === row.binding;
+              return harnessRow(row, refreshes, rows.findIndex(same) === i ? id : `${id}-${i}`);
+            }),
           ),
       truncated
         ? el("p", { class: "muted", text: "There are more harnesses than this page shows." })
@@ -1414,8 +1419,7 @@ export async function renderGithub(root, ctx = {}) {
     ]);
   }
 
-  function harnessRow(row, refreshes) {
-    const id = `github-bound-${row.harness}-${row.binding}`;
+  function harnessRow(row, refreshes, id) {
     const refresh = row.why !== null && row.renews && refreshes;
     return el("li", null, [
       el("p", { id, tabindex: "-1" }, [
