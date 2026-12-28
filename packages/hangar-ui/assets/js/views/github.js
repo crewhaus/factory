@@ -390,10 +390,8 @@ export function accountModel({ self, links, apps, mayConnect }) {
       })),
     };
   }
-  if (apps === null) {
-    return { state: "unread", line: "Home could not say whether GitHub is connected." };
-  }
-  if (list(apps).some((a) => a?.state === "connected")) return { state: "ready" };
+  // Someone who may not read Home's apps may still link: Home says so when there is none.
+  if (apps === null || list(apps).some((a) => a?.state === "connected")) return { state: "ready" };
   return mayConnect
     ? { state: "connect-first", line: "Connect GitHub first." }
     : { state: "ask", line: "Ask Home's owner to connect GitHub." };

@@ -837,7 +837,7 @@ export async function renderYourAccess(root) {
   const manages = me.body?.can?.["home.access.manage"] === true && canSeal();
   const [links, github] = await Promise.all([
     call("access.links.list", { query: { limit: "500" } }),
-    call("github.status"),
+    me.body?.can?.["home.read"] === true ? call("github.status") : null,
   ]);
   const mine = (answer) =>
     (Array.isArray(answer.body?.items) ? answer.body.items : []).filter(
@@ -912,7 +912,7 @@ export async function renderYourAccess(root) {
         : await githubAccount({
             me,
             links,
-            apps: github.ok ? github.body?.apps : null,
+            apps: github?.ok === true ? github.body?.apps : null,
             again: async () => {
               await renderYourAccess(root);
               document.getElementById("your-linked-accounts")?.focus();

@@ -513,9 +513,16 @@ describe("joining from an invite", () => {
     expect(after.invites.map((i) => [i.state, i.principal])).toEqual([
       ["consumed", answer.principal],
     ]);
-    // Taken off this Home, no session of theirs stands.
+    // Taken off this Home, no session of theirs stands, whatever their sign-in rows say.
+    const rows = ["devices.jsonl", "sessions.jsonl"].map((name) => {
+      const path = join(fixture.root, "access", name);
+      return [path, readFileSync(path, "utf8")] as const;
+    });
     ok(await fixture.access.removeMember(fixture.actor, answer.principal));
     expect(handle.stands(ref, answer.principal)).toBe(false);
+    for (const [path, text] of rows) writeFileSync(path, text);
+    const reopened = openSignIn(fixture.root, { now: fixture.clock.now, localActor: LOCAL });
+    expect(reopened.stands(ref, answer.principal)).toBe(false);
   });
 
   test("a second use of the same code is refused as consumed, and writes nothing", async () => {

@@ -359,7 +359,8 @@ describe("what the page says", () => {
       line: "Connect GitHub first.",
     });
     expect(of({ links: { ok: false } }).line).toBe("Your linked accounts couldn't be read.");
-    expect(of({ apps: null }).line).toBe("Home could not say whether GitHub is connected.");
+    // Whoever may not read Home's apps is not told there is none.
+    expect(of({ apps: null }).state).toBe("ready");
   });
 
   test("the page is a kind of connection, its module is embedded, and it assigns no markup", () => {

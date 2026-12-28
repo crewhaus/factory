@@ -146,6 +146,7 @@ describe("Your account's linked accounts", () => {
   let links: object[];
   let may: Record<string, boolean>;
   let posted: string[];
+  let asked: string[];
   let left: string[];
   beforeAll(() => {
     restore = installFakeDom({
@@ -156,6 +157,7 @@ describe("Your account's linked accounts", () => {
         if (path === "/api/v1/me") {
           return Response.json({ principal: { id: ANA }, grants: [], can: may });
         }
+        asked.push(path);
         if (path === "/api/v1/connections/github") {
           return Response.json({ present: apps.length > 0, apps });
         }
@@ -175,8 +177,8 @@ describe("Your account's linked accounts", () => {
   beforeEach(() => {
     resetDiscovery();
     clearFakeDom();
-    [apps, links, posted, left] = [[{ state: "connected" }], [], [], []];
-    may = { "self.preferences": true };
+    [apps, links, posted, asked, left] = [[{ state: "connected" }], [], [], [], []];
+    may = { "home.read": true, "self.preferences": true };
   });
   const drawn = async () => {
     const root = new FakeNode("div");
@@ -215,6 +217,13 @@ describe("Your account's linked accounts", () => {
     expect(fakeDocument.activeElement.id).toBe("your-linked-accounts");
   });
 
+  test("one who may not read Home's apps is offered the link, and Home is not asked for them", async () => {
+    may = { "self.preferences": true };
+    const root = await drawn();
+    expect(under(root).some((n) => n.textContent === "Link GitHub")).toBe(true);
+    expect(asked).not.toContain("/api/v1/connections/github");
+  });
+
   test("with no app connected, the owner is sent to the page and a member to the owner", async () => {
     apps = [];
     expect((await drawn()).textContent).toContain("Ask Home's owner to connect GitHub.");
@@ -228,7 +237,7 @@ describe("Your account's linked accounts", () => {
       "Connect GitHub first.",
       "#/connections/github",
     ]);
-    // Another provider's link is listed beside it, as before.
+    // Another provider's link is listed beside it.
     expect(root.textContent).toContain("slackRevoke");
   });
 });
