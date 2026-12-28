@@ -345,7 +345,7 @@ describe("an interrupted run queued from a browser session", () => {
     expect(rowsOf(h.dir).some((row) => row["attemptOf"] === second)).toBe(false);
     const claim = readClaim(runsLedger(h.dir), `retry/${second}`);
     expect(claim.ok && claim.content.record["skipped"]).toBe("permission");
-  });
+  }, 20_000); // a browser's sign-in and two recovery ticks
 });
 
 describe("a queued run past its queue limit", () => {
