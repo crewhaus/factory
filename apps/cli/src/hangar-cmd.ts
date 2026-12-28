@@ -73,7 +73,7 @@
  * Bad arguments throw plain `Error`s; the entry file routes them through
  * `die()` like `harness` does.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -115,6 +115,7 @@ import {
   shutdownReportLines,
 } from "@crewhaus/harness-supervisor";
 import { encodeQr, renderQrLines, renderedWidth } from "@crewhaus/qr-code";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { inviteAsLocalUser } from "./access-cmd";
 import { cliAgreementPort } from "./agreement-port";
 import { cliAuthorizeActor } from "./control-authority";
@@ -1564,9 +1565,16 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
     runner:
       given.runner ??
       ((argv) => {
-        const [program, ...rest] = argv;
-        const ran = spawnSync(program ?? "", rest, { encoding: "utf8" });
-        return { code: ran.status ?? 1, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
+        const ran = runToEnd({
+          cmd: argv,
+          timeoutMs: Number.POSITIVE_INFINITY,
+          maxOutputBytes: 1024 * 1024,
+        });
+        return {
+          code: ran.truncated ? 1 : (ran.exitCode ?? 1),
+          stdout: ran.stdout,
+          stderr: ran.spawnError ?? ran.stderr,
+        };
       }),
     write: given.write ?? write,
     readLock: given.readLock ?? (() => readHangarLock(hangarRoot)),

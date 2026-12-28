@@ -16,8 +16,8 @@
  * no PR can turn another's red or pending check green. Every `gh` call carries a
  * `maxBuffer` that holds a full answer.
  */
-import { spawnSync } from "node:child_process";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { type PrCheckReader, type PrCheckState, rollupConclusion } from "./approval-gate";
 
 /** The most open proposal PRs read. */
@@ -32,12 +32,22 @@ export const PR_LIST_MAX_BUFFER = PR_WITNESS_LIMIT * 64 * 1024 * 6 + 1024 * 1024
 /** The most a `gh api …/contents` answer may hold: a spec file, base64-encoded. */
 export const PR_CONTENT_MAX_BUFFER = 16 * 1024 * 1024;
 
-/** The `spawnSync` shape this reader uses; tests inject one. */
+/** How this reader runs `gh` and `git`; tests inject one. */
 export type GhSpawn = (
   command: string,
   args: readonly string[],
   options: { readonly encoding: "utf-8"; readonly maxBuffer?: number },
 ) => { readonly status: number | null; readonly stdout: unknown };
+
+/** The real one. An answer longer than `maxBuffer` is no answer. */
+const runGh: GhSpawn = (command, args, options) => {
+  const ran = runToEnd({
+    cmd: [command, ...args],
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: options.maxBuffer ?? 1024 * 1024,
+  });
+  return { status: ran.truncated ? null : ran.exitCode, stdout: ran.stdout };
+};
 
 /** A git commit id: what a PR's head is read at. */
 const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -156,7 +166,7 @@ export function readPrCheckViaGh(
     /** The spec file's path in the repository, as a proposal writes it. Absent: no witness. */
     readonly specPath?: string | undefined;
   },
-  spawn: GhSpawn = spawnSync,
+  spawn: GhSpawn = runGh,
 ): Awaited<ReturnType<PrCheckReader>> {
   const specPath = query.specPath;
   if (specPath === undefined) return { conclusion: "none" };
@@ -211,7 +221,7 @@ export function readPrCheckViaGh(
 export function repoSpecPath(
   harnessDir: string,
   specFile = "crewhaus.yaml",
-  spawn: GhSpawn = spawnSync,
+  spawn: GhSpawn = runGh,
 ): string | undefined {
   try {
     const read = spawn("git", ["-C", harnessDir, "rev-parse", "--show-prefix"], {
