@@ -27,7 +27,6 @@ import {
   writeHarnessIdentity,
   writeOwedMoves,
 } from "@crewhaus/control-records";
-import type { Acknowledgement } from "@crewhaus/creation-engine/gates";
 import { evaluateProtectedEnvGate } from "@crewhaus/deployment-controller/approval-gate";
 import { openQuorumDecision, settleQuorumDecision } from "@crewhaus/deployment-controller/quorum";
 import {
@@ -60,6 +59,7 @@ import {
 import { bundleDigest, sameRevision, specRevision } from "@crewhaus/ir/policy";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { ActivationGate, GateLine, Reconciliation } from "./executor";
+import type { Acknowledgement } from "./gates";
 import type { OutcomeCode } from "./refusal";
 import { isSpent } from "./unwritten";
 

@@ -17,6 +17,8 @@ import { basename, join } from "node:path";
 import * as classifier from "@crewhaus/boundary-classifier";
 import { lower } from "@crewhaus/compiler";
 import { agreementRevisionsFileOf } from "@crewhaus/control-records";
+import { projectAgreement } from "@crewhaus/control-service/agreement-view";
+import { placesIn, valueAt } from "@crewhaus/control-service/spec-places";
 import { SampleSchema } from "@crewhaus/eval-dataset";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
@@ -25,7 +27,6 @@ import { parseSpec } from "@crewhaus/spec";
 import { applySpecEdits } from "@crewhaus/spec-patch";
 import { clearPostCommitHooks, commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { parse as parseYaml } from "yaml";
-import { projectAgreement } from "./agreement";
 import {
   agreementRowsOf,
   policyRevisionOfText,
@@ -43,7 +44,6 @@ import {
   outcomeOf,
 } from "./catalog";
 import { type GenerateIssue, dryRun, generateHarness, harnessFolderFor } from "./generation";
-import { placesIn, valueAt } from "./places";
 import { heldForOwner, planGeneration } from "./plan";
 import { reflect } from "./reflect";
 import { startedFolder } from "./session/harness-folder";

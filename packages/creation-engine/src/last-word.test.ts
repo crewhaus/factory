@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { projectAgreement, requiredChecks } from "./agreement";
+import { projectAgreement, requiredChecks } from "@crewhaus/control-service/agreement-view";
 import { OUTCOMES, type OutcomeId, UNKNOWN } from "./catalog";
 import { rowOfQuestion } from "./last-word";
 import { planGeneration } from "./plan";

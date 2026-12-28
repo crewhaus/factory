@@ -13,6 +13,10 @@
  * its own only to the one repository a person bound, and only after the
  * project's checks (when it has any) and the acceptance check pass. Merging
  * and deploying always ask; it delegates nothing.
+ *
+ * It stands here, below the compiler, because two packages read it: the
+ * creation engine, which writes a harness by it, and the gates of this
+ * service, which judge a build by it.
  */
 import { createHash } from "node:crypto";
 import { yamlFaultWords } from "@crewhaus/errors";
@@ -43,9 +47,10 @@ import {
   toolWords,
   toolsGranted,
 } from "./agreement-words";
-import { type SpecPath, placesIn, roleOfList, toolListsIn, valueAt } from "./places";
+import { type SpecPath, placesIn, roleOfList, toolListsIn, valueAt } from "./spec-places";
 import { reachOfList } from "./tool-reach";
 
+export { toolsGranted };
 export {
   type GrantedTool,
   SHAPE_TOOLS,

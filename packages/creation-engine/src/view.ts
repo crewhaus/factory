@@ -24,7 +24,6 @@ import type {
   CreationSummary,
 } from "@crewhaus/control-contract";
 import { agreementApprovalState, readAgreementApprovals } from "@crewhaus/control-records";
-import { parseSpec } from "@crewhaus/spec";
 import {
   AGREEMENT_FOOTER,
   type AgreementRow,
@@ -33,7 +32,8 @@ import {
   requiredChecks,
   uniqueCommands,
   withValues,
-} from "./agreement";
+} from "@crewhaus/control-service/agreement-view";
+import { parseSpec } from "@crewhaus/spec";
 import { parseApproval } from "./approval";
 import {
   type Answers,

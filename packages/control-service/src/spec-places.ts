@@ -3,7 +3,7 @@
  * plan and the catalog read. Some shapes have one list beside `agent`, some under it, and a
  * workflow, a graph and a crew give each step, node or role its own.
  *
- * Pure data and functions. `./session` reaches this module, so it imports no compiler.
+ * Pure data and functions. Creation sessions reach this module, so it imports no compiler.
  */
 import type { Spec } from "@crewhaus/spec";
 

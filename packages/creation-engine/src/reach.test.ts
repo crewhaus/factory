@@ -1,13 +1,10 @@
 /**
- * Where the engine may be used: Home and the command line. A compiled harness never runs it,
- * so nothing that writes a bundle, and nothing a bundle loads, may import it. The control
- * service judges a build by the engine's own checks before it is activated, and a channel's
- * adapter resolves approvals through one module of that service, which loads none of this.
+ * Where the engine may be used: Home and the command line. A compiled harness never carries
+ * it, so nothing that writes a bundle, and nothing a bundle runs, may import it.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { loadedBy, packageOf } from "./test-helpers";
 
 const PACKAGES = join(import.meta.dir, "..", "..");
 const ENGINE = "@crewhaus/creation-engine";
@@ -39,7 +36,7 @@ function sources(dir: string): string[] {
 }
 
 describe("who may use the engine", () => {
-  test("Home's packages only, and the one a bundle carries that is built on the control service", () => {
+  test("Home's server only, among the packages, and nothing that depends on Home is in a bundle", () => {
     const all = manifests();
     expect(all.size).toBeGreaterThan(150);
     const reaches = new Set<string>([ENGINE]);
@@ -51,23 +48,7 @@ describe("who may use the engine", () => {
         grew = true;
       }
     }
-    expect([...reaches].sort()).toEqual([
-      "@crewhaus/attention",
-      "@crewhaus/channel-adapter-base",
-      "@crewhaus/control-service",
-      ENGINE,
-      "@crewhaus/hangar-server",
-    ]);
-  });
-
-  test("a compiled channel harness loads none of it, nor the compiler", () => {
-    const loaded = loadedBy(join(PACKAGES, "channel-adapter-base", "src", "index.ts"));
-    const packages = new Set([...loaded].map(packageOf));
-    // The walk goes through the control service, so it would see what that loads.
-    expect(packages.has("control-service")).toBe(true);
-    for (const name of ["creation-engine", "compiler", "hangar-server", "attention"]) {
-      expect([name, packages.has(name)]).toEqual([name, false]);
-    }
+    expect([...reaches].sort()).toEqual([ENGINE, "@crewhaus/hangar-server"]);
   });
 
   test("no emitter and no runtime names it, in an import or in what it writes", () => {

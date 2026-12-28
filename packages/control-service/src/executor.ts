@@ -27,10 +27,10 @@ import type {
   Watch,
 } from "@crewhaus/control-contract/delegation";
 import { type ApproverRead, type LeaseProbe, holderProvablyDead } from "@crewhaus/control-records";
-import type { Acknowledgement, GateOutcome } from "@crewhaus/creation-engine/gates";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import type { AccessRecords } from "./areas/access-on-record";
 import type { GithubAccessPorts } from "./areas/lease-effects";
+import type { Acknowledgement, GateOutcome } from "./gates";
 import type { Outcome } from "./refusal";
 
 /**

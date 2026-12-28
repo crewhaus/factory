@@ -6,7 +6,7 @@
  */
 import { isDeepStrictEqual } from "node:util";
 import type { CreationOutcome, CreationStep } from "@crewhaus/control-contract";
-import { uniqueCommands } from "../agreement";
+import { uniqueCommands } from "@crewhaus/control-service/agreement-view";
 import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
 import { afterAnswer, inAnotherRepository, intentInOnePlace, withRequired } from "../last-word";

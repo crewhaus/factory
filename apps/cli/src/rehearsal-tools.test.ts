@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { basename, join } from "node:path";
 import { compile } from "@crewhaus/compiler";
-import { SHAPE_TOOLS, TOOLS_OF_A_SHAPE, toolByKey } from "@crewhaus/creation-engine/agreement";
+import { SHAPE_TOOLS, TOOLS_OF_A_SHAPE, toolByKey } from "@crewhaus/control-service/agreement-view";
 import {
   REHEARSABLE_SHAPES,
   RUNS_IN_THE_COPY,

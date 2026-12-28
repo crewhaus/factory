@@ -33,7 +33,7 @@ import {
   wireControl,
   withOwnStartTime,
 } from "@crewhaus/control-service";
-import { ACKNOWLEDGEMENTS, type Acknowledgement } from "@crewhaus/creation-engine/gates";
+import { ACKNOWLEDGEMENTS, type Acknowledgement } from "@crewhaus/control-service/gates";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import {
   artifactOf,

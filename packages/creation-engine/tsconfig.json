@@ -24,6 +24,9 @@
       "path": "../control-records"
     },
     {
+      "path": "../control-service"
+    },
+    {
       "path": "../cost-tracker"
     },
     {
@@ -82,9 +85,6 @@
     },
     {
       "path": "../tool-project"
-    },
-    {
-      "path": "../tool-registry-manifest"
     },
     {
       "path": "../tool-safety"

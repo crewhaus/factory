@@ -16,8 +16,6 @@ import {
   deploymentsLedger,
   readDeployments,
 } from "@crewhaus/control-records";
-import { ownersChanges } from "@crewhaus/creation-engine/agreement";
-import { UNREAD_SETTINGS } from "@crewhaus/creation-engine/gates";
 import {
   artifactOf,
   findSpecPath,
@@ -27,6 +25,7 @@ import {
   verifyKept,
 } from "@crewhaus/harness-supervisor";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
+import { ownersChanges } from "./agreement-view";
 import {
   type ActivationAnswer,
   type ActivationRequest,
@@ -36,6 +35,7 @@ import {
   reconcileActivation,
 } from "./deployments";
 import type { Reconciliation } from "./executor";
+import { UNREAD_SETTINGS } from "./gates";
 
 export type RollbackRequest = Pick<
   ActivationRequest,

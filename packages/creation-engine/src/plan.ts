@@ -7,6 +7,19 @@
  * which imports it.
  */
 import { isDeepStrictEqual } from "node:util";
+import {
+  type AgreementRow,
+  type AgreementRowId,
+  agreementToEdits,
+  ownersChangesLeft,
+  projectAgreement,
+  recommendedProjectAgreement,
+  requiredChecks,
+  safeOwnerEdits,
+  toolsGranted,
+  withValues,
+} from "@crewhaus/control-service/agreement-view";
+import { placesIn, valueAt } from "@crewhaus/control-service/spec-places";
 import { gradersConfigToYaml } from "@crewhaus/feedback-distill";
 import { PRESETS, type Preset } from "@crewhaus/permission-engine/authority";
 import { isCheckCommand, parseSpec } from "@crewhaus/spec";
@@ -17,18 +30,6 @@ import {
   checkBuiltinTool,
   expandToolSelectors,
 } from "@crewhaus/tool-categories";
-import {
-  type AgreementRow,
-  type AgreementRowId,
-  agreementToEdits,
-  ownersChangesLeft,
-  projectAgreement,
-  recommendedProjectAgreement,
-  requiredChecks,
-  safeOwnerEdits,
-  withValues,
-} from "./agreement";
-import { toolsGranted } from "./agreement-words";
 import {
   AnswerError,
   type Answers,
@@ -50,7 +51,6 @@ import {
   usableAnswers,
 } from "./catalog";
 import { intentInOnePlace, placed } from "./last-word";
-import { placesIn, valueAt } from "./places";
 import {
   type ScaffoldInfo,
   buildScaffoldGraders,

@@ -6,7 +6,15 @@ from Home or from the CLI, is a **command**: its receipt is written before anyth
 so "accepted" is never "done", and a crash leaves a record that the next start can act on.
 
 The design is in [module brief 325](https://github.com/crewhaus/docs/blob/main/module-briefs/325-control-service.md).
-This package never enters a compiled harness and never imports `@crewhaus/hangar-server`.
+This package never imports `@crewhaus/hangar-server`, and a compiled harness loads one module of it: a
+channel's adapter resolves approvals through `./approval-resolve`. The package so stands below the
+compiler and `@crewhaus/creation-engine` and depends on neither: packages are published in the order
+of their dependencies, and a circle has none.
+
+What a build is judged by before it is activated has subpaths of its own, which load neither the
+compiler nor a model adapter: `./gates` (the five checks, judged from facts), `./agreement-view` (the
+agreement read from a spec and written back, and what a spec's tools reach) and `./spec-places` (where
+each shape keeps its tools and instructions). The creation engine writes a harness by the same modules.
 
 ```ts
 import { currentLocalIdentity, homeAuthorizeActor, wireControl } from "@crewhaus/control-service";

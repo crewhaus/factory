@@ -5,7 +5,12 @@
  * Saving an agreement already wins over the answers. These take a setting back out of what
  * was agreed when a question about it is answered again, also with the same answer. Pure.
  */
-import { type AgreementRow, requiredChecks, uniqueCommands, withChecks } from "./agreement";
+import {
+  type AgreementRow,
+  requiredChecks,
+  uniqueCommands,
+  withChecks,
+} from "@crewhaus/control-service/agreement-view";
 import { type IntentDraft, PROJECT_BINDING, UNKNOWN, argvOf } from "./catalog";
 import type { AgreementDraft, Drafts, EditableRow } from "./session/drafts";
 

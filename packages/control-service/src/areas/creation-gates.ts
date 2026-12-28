@@ -1,5 +1,5 @@
 /**
- * What the five creation gates are judged by (`@crewhaus/creation-engine/gates`), collected
+ * What the five creation gates are judged by (`../gates.ts`), collected
  * from what is on disk: the build's own spec text, the harness's records and settings, and
  * Home's connections. Reads only, and calls no service: a key that is set is said to be set,
  * and that it works is what the rehearsal showed.
@@ -22,23 +22,6 @@ import {
   ruleIsLive,
 } from "@crewhaus/control-records";
 import { DEFAULT_PRICING, declaredPricingKey, resolvePricing } from "@crewhaus/cost-tracker";
-import {
-  type GrantedTool,
-  type ToolReach,
-  changesOutside,
-  ownersChanges,
-  ownersSettings,
-  specDocOf,
-  toolReach,
-} from "@crewhaus/creation-engine/agreement";
-import {
-  CREATION_GATES,
-  type GateFacts,
-  type GateFinding,
-  type GateResult,
-  UNREAD_SETTINGS,
-  evaluateGates,
-} from "@crewhaus/creation-engine/gates";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import {
   activeDeployment,
@@ -65,8 +48,25 @@ import {
   specPermissionRuleLists,
 } from "@crewhaus/tool-permission-matcher";
 import { REGISTRY_VERSION } from "@crewhaus/tool-registry-manifest";
+import {
+  type GrantedTool,
+  type ToolReach,
+  changesOutside,
+  ownersChanges,
+  ownersSettings,
+  specDocOf,
+  toolReach,
+} from "../agreement-view";
 import { isScopedAllow, whatIsOpen } from "../allow-scope";
 import type { ActivationGate, ActivationGateContext } from "../executor";
+import {
+  CREATION_GATES,
+  type GateFacts,
+  type GateFinding,
+  type GateResult,
+  UNREAD_SETTINGS,
+  evaluateGates,
+} from "../gates";
 
 type Doc = Readonly<Record<string, unknown>>;
 type Rule = { readonly type: string; readonly pattern: string };

@@ -7,7 +7,7 @@
  */
 import { BUILTIN_TOOLS, builtinKeyForName, expandToolSelectors } from "@crewhaus/tool-categories";
 import { TOOL_FLAGS } from "@crewhaus/tool-registry-manifest/flags";
-import { roleOfList, toolListsIn, valueAt } from "./places";
+import { roleOfList, toolListsIn, valueAt } from "./spec-places";
 
 export type GrantedTool = {
   /** Its spec key, and the name a permission rule matches. */

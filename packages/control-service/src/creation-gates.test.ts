@@ -3,6 +3,7 @@
  * an activation does with their answers.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AGREEMENT_APPROVAL_KIND, mintId } from "@crewhaus/control-contract";
@@ -18,9 +19,9 @@ import {
   writeConnectionBindings,
   writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
-import { type AgreementRowId, agreementRows } from "@crewhaus/creation-engine/agreement";
+import { specRevision } from "@crewhaus/ir/policy";
 import { loadSettingsRules } from "@crewhaus/permission-engine";
-import { approvalRefOf, approvalText } from "../../creation-engine/src/approval";
+import { agreementRows, approvalSnapshotText } from "./agreement-view";
 import { AREA_RUNTIMES, activationGates } from "./areas";
 import {
   type ActivationRequest,
@@ -750,17 +751,30 @@ describe("the authority gate", () => {
     const id = mintId("dec");
     const crs = mintId("crs");
     const chosen = agreementRows(of.specText ?? READY_SPEC);
-    const rows = (of.rows ?? ["publish"]) as AgreementRowId[];
-    const ref = approvalRefOf(approvalText(crs, READY_SPEC, rows, chosen));
-    if (ref === undefined) throw new Error("no approval");
+    const rows = of.rows ?? ["publish"];
+    const specRev = specRevision(READY_SPEC);
+    // Frozen as the creation engine freezes a request; that package's tests hold its own text to
+    // the same check.
+    const digest = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+    const rowsDigest = digest(
+      approvalSnapshotText({
+        v: 1,
+        crs,
+        specRev,
+        rows: rows.map((rowId) => ({
+          id: rowId,
+          value: chosen.find((r) => r.id === rowId)?.value ?? null,
+        })),
+      }),
+    );
     const row = {
       id,
       kind: AGREEMENT_APPROVAL_KIND,
       createdAt: "2026-11-01T00:00:00.000Z",
       expiresAt: "2099-01-01T00:00:00.000Z",
       requiredClass: "owner",
-      subject: { crs, specRev: ref.specRev, rows: ref.rows, rowsDigest: ref.rowsDigest },
-      bindingDigest: ref.bindingDigest,
+      subject: { crs, specRev, rows, rowsDigest },
+      bindingDigest: digest(JSON.stringify(["agreement-approval", crs, specRev, rows, rowsDigest])),
       proposedBy: ACTOR,
       state: "pending",
     } as unknown as AgreementApprovalRow;

@@ -6,9 +6,6 @@
  * session or a spec that changed since is refused as stale.
  */
 import { join } from "node:path";
-import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
-import { parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
-import { RECORD_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 import {
   type AgreementRow,
   type AgreementRowId,
@@ -16,7 +13,10 @@ import {
   approvalSnapshotText,
   projectAgreement,
   withValues,
-} from "./agreement";
+} from "@crewhaus/control-service/agreement-view";
+import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
+import { parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
+import { RECORD_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { digestOf, readApprovalSnapshot } from "./session/store";
 
 /** The rows as they were chosen, with the spec they were chosen for. */

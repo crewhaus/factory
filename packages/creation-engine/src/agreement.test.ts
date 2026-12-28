@@ -2,6 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { isDeepStrictEqual } from "node:util";
 import { compile } from "@crewhaus/compiler";
 import {
+  AGREEMENT_FOOTER,
+  type AgreementRow,
+  agreementRows,
+  agreementToEdits,
+  consequences,
+  ownersChangesLeft,
+  projectAgreement,
+  recommendedProjectAgreement,
+  requiredChecks,
+  safeOwnerEdits,
+  withChecks,
+} from "@crewhaus/control-service/agreement-view";
+import { SHAPE_PLACES, placesIn } from "@crewhaus/control-service/spec-places";
+import {
   BUILTIN_DEFAULT_RULES,
   type RuleSet,
   type ToolCallContext,
@@ -18,22 +32,8 @@ import {
 import { Spec, type Spec as SpecType, parseSpec } from "@crewhaus/spec";
 import { applySpecEdits, escalationFor, securityChangesBetween } from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
-import {
-  AGREEMENT_FOOTER,
-  type AgreementRow,
-  agreementRows,
-  agreementToEdits,
-  consequences,
-  ownersChangesLeft,
-  projectAgreement,
-  recommendedProjectAgreement,
-  requiredChecks,
-  safeOwnerEdits,
-  withChecks,
-} from "./agreement";
-import { scheduleWords, toolWords } from "./agreement-words";
+import { scheduleWords, toolWords } from "../../control-service/src/agreement-words";
 import { OUTCOMES, type OutcomeId, SHAPE_TEMPLATES, specFromAnswers } from "./catalog";
-import { SHAPE_PLACES, placesIn } from "./places";
 
 type Doc = Record<string, unknown>;
 
