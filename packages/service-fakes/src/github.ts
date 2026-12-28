@@ -17,6 +17,10 @@
  * its answer, by an error in the body or by never finishing it. `mergePull`,
  * `closePull`, `reopenPull` and `commitOnBranch` move the repository the way a
  * maintainer would.
+ *
+ * Starting a program is the slowest thing a test does, on Windows above all. So a branch is read
+ * from its own file, git is asked once about commits it names by their whole ids, and a `seed`
+ * is made once and copied. `gitStarts` counts what is left.
  */
 import {
   type KeyObject,
@@ -27,9 +31,17 @@ import {
   randomUUID,
   verify as verifySignature,
 } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { type RecordedRequest, recordRequest } from "./record";
 import { type FakeService, assertLoopbackUrl, jsonResponse, serveLoopback } from "./serve";
@@ -40,9 +52,23 @@ const GIT_LIMITS = {
   maxOutputBytes: 16 * 1024 * 1024,
 } as const;
 
+/** Files by path. A text `-> target` is a symbolic link to `target`. */
+export type SeedFiles = Readonly<Record<string, string>>;
+
+/** Write files below a folder, with the folders they are in. */
+export function writeFiles(at: string, files: SeedFiles): void {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(at, path)), { recursive: true });
+    if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(at, path));
+    else writeFileSync(join(at, path), text);
+  }
+}
+
 export type FakeGitHubOptions = {
   /** Repositories that exist from the start, as `owner/name`. */
   readonly repos?: readonly string[];
+  /** What a repository's `main` holds from the start, as one commit; see {@link writeFiles}. */
+  readonly seed?: Readonly<Record<string, SeedFiles>>;
   /** The webhook signing secret; generated at runtime when absent. */
   readonly webhookSecret?: string;
   /** The token every REST and git request must carry; absent, nothing is checked. */
@@ -78,6 +104,8 @@ export type FakeGitHub = FakeService & {
   writes(): readonly RecordedRequest[];
   /** Every request's method and path, reads included, in order. */
   requests(): readonly string[];
+  /** How many git programs this host has started. */
+  gitStarts(): number;
   /** The SHA a branch points at, or `undefined` when it does not exist. */
   branchSha(fullName: string, branch: string): string | undefined;
   /**
@@ -203,6 +231,8 @@ type Repo = {
   readonly rules: Map<string, Json[]>;
   /** The pull request that brought a commit to its base, by the commit's SHA. */
   readonly landed: Map<string, number>;
+  /** What git answered about commits named by their whole ids: that never changes. */
+  readonly answers: Map<string, string>;
   nextNumber: number;
   bareReady: boolean;
 };
@@ -219,6 +249,74 @@ function pageOf<T>(url: URL, rows: readonly T[]): T[] {
   const page = Number.isSafeInteger(at) && at > 0 ? at : 1;
   return rows.slice((page - 1) * perPage, page * perPage);
 }
+
+/** A child's whole environment: no git config from the machine it runs on. */
+const gitEnvAt = (home: string): Record<string, string> => ({
+  PATH: process.env["PATH"] ?? "",
+  HOME: home,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+});
+
+/** What makes an empty bare repository. A push to it is taken from whoever the server names. */
+const initBare = (dir: string): readonly string[] => [
+  "git",
+  "init",
+  "--quiet",
+  "--bare",
+  "--initial-branch=main",
+  dir,
+];
+
+/** A bare repository on disk: its folders, and its files with their bytes, by path. */
+type BareFiles = {
+  readonly dirs: readonly string[];
+  readonly files: readonly (readonly [string, Uint8Array])[];
+};
+const seeds = new Map<string, BareFiles>();
+
+/** A bare repository whose `main` is one commit of these files, made once in this process. */
+function seedOf(files: SeedFiles, start: (cmd: readonly string[], home: string) => void) {
+  const key = JSON.stringify(Object.entries(files));
+  const known = seeds.get(key);
+  if (known !== undefined) return known;
+  const at = mkdtempSync(join(tmpdir(), "fake-github-seed-"));
+  try {
+    const [bare, work] = [join(at, "bare"), join(at, "work")];
+    mkdirSync(work);
+    writeFiles(work, files);
+    start(initBare(bare), at);
+    const git = ["git", "--git-dir", bare, "--work-tree", work];
+    const by = ["-c", "user.name=Seed", "-c", "user.email=seed@example.invalid"];
+    start([...git, "add", "-A"], at);
+    // Nothing of git's stays behind, to write into a folder that is gone.
+    const alone = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+    start([...git, ...by, ...alone, "commit", "--quiet", "-m", "First"], at);
+    const dirs: string[] = [];
+    const kept: [string, Uint8Array][] = [];
+    const walk = (rel: string): void => {
+      for (const entry of readdirSync(join(bare, rel), { withFileTypes: true })) {
+        const path = rel === "" ? entry.name : `${rel}/${entry.name}`;
+        // What only the commit's own work tree needed.
+        if (["hooks", "logs", "index", "COMMIT_EDITMSG"].includes(path)) continue;
+        if (entry.isDirectory()) {
+          dirs.push(path);
+          walk(path);
+        } else kept.push([path, readFileSync(join(bare, path))]);
+      }
+    };
+    walk("");
+    const made = { dirs, files: kept };
+    seeds.set(key, made);
+    return made;
+  } finally {
+    rmSync(at, { recursive: true, force: true });
+  }
+}
+
+/** A ref whose name is a path of plain parts: none starts with a dot, so none leads out. */
+const PLAIN_REF_RE = /^[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/;
+const WHOLE_SHA_RE = /^[0-9a-f]{40}$/;
 
 /** Split a CGI response into its headers and its body. */
 function parseCgi(bytes: Uint8Array): {
@@ -272,6 +370,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       statuses: new Map(),
       rules: new Map(),
       landed: new Map(),
+      answers: new Map(),
       nextNumber: 1,
       bareReady: false,
     };
@@ -280,13 +379,17 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
   };
   for (const fullName of opts.repos ?? []) addRepo(fullName);
 
-  /** The child's whole environment: no git config from the machine it runs on. */
-  const gitEnv = (): Record<string, string> => ({
-    PATH: process.env["PATH"] ?? "",
-    HOME: gitRoot,
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-  });
+  const gitEnv = () => gitEnvAt(gitRoot);
+
+  let started = 0;
+  /** Run one git program that has to succeed. */
+  const mustRun = (cmd: readonly string[], home = gitRoot): void => {
+    started += 1;
+    const result = runToEnd({ cmd, env: gitEnvAt(home), ...GIT_LIMITS });
+    if (result.exitCode !== 0) {
+      throw new Error(`${cmd.join(" ")} failed: ${result.spawnError ?? result.stderr}`);
+    }
+  };
 
   const bareDir = (repo: Repo): string => join(gitRoot, repo.owner, `${repo.name}.git`);
 
@@ -300,6 +403,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     env: Record<string, string> = {},
   ): string | undefined => {
     ensureBare(repo);
+    started += 1;
     const result = runToEnd({
       cmd: ["git", "--git-dir", bareDir(repo), ...args],
       env: {
@@ -319,9 +423,40 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     return result.exitCode === 0 ? result.stdout.trim() : undefined;
   };
 
-  const shaOf = (repo: Repo, branch: string): string | undefined => {
-    const sha = bareGit(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  /**
+   * The commit a ref names: what its own file holds, as git reads it first. Anything else, a ref
+   * with no file of its own included, is git's to answer.
+   */
+  const refOf = (repo: Repo, ref: string): string | undefined => {
+    ensureBare(repo);
+    if (PLAIN_REF_RE.test(ref)) {
+      try {
+        const said = readFileSync(join(bareDir(repo), ref), "utf8");
+        if (said.endsWith("\n") && WHOLE_SHA_RE.test(said.trimEnd())) return said.trimEnd();
+      } catch {
+        // No file of its own: git knows whether there is such a ref.
+      }
+    }
+    const sha = bareGit(repo, ["rev-parse", "--verify", "--quiet", ref]);
     return sha === undefined || sha === "" ? undefined : sha;
+  };
+
+  const shaOf = (repo: Repo, branch: string) => refOf(repo, `refs/heads/${branch}`);
+
+  /** Ask git about two commits; once, when both are named by their whole ids. */
+  const askOnce = (
+    repo: Repo,
+    [a, b]: readonly [string, string],
+    args: readonly string[],
+  ): string | undefined => {
+    const key = args.join(" ");
+    const known = repo.answers.get(key);
+    if (known !== undefined) return known;
+    const said = bareGit(repo, args);
+    if (said !== undefined && WHOLE_SHA_RE.test(a) && WHOLE_SHA_RE.test(b)) {
+      repo.answers.set(key, said);
+    }
+    return said;
   };
 
   /** An empty commit on top of `parents`, and the branch moved to it. */
@@ -361,7 +496,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     head: string | undefined,
   ): number | undefined => {
     if (base === undefined || head === undefined || head === "") return undefined;
-    const out = bareGit(repo, ["rev-list", "--count", `${base}..${head}`]);
+    const out = askOnce(repo, [base, head], ["rev-list", "--count", `${base}..${head}`]);
     return out === undefined || out === "" ? undefined : Number(out);
   };
 
@@ -404,8 +539,9 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
   const refreshPullRefs = (repo: Repo): void => {
     for (const [number, pull] of repo.pulls) {
       const sha = (pullView(repo, pull)["head"] as Json)["sha"];
-      if (typeof sha === "string" && sha !== "") {
-        bareGit(repo, ["update-ref", `refs/pull/${number}/head`, sha]);
+      const ref = `refs/pull/${number}/head`;
+      if (typeof sha === "string" && sha !== "" && refOf(repo, ref) !== sha) {
+        bareGit(repo, ["update-ref", ref, sha]);
       }
     }
   };
@@ -450,9 +586,10 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
         ? pull["base_sha"]
         : shaOf(repo, String((pull["base"] as Json)["ref"]));
     if (typeof head !== "string" || base === undefined) return [];
-    const from = bareGit(repo, ["merge-base", base, head]) ?? base;
+    const from = askOnce(repo, [base, head], ["merge-base", base, head]) ?? base;
     // NUL-separated, so a name is listed as it is (UTF-8, unquoted), as the API lists it.
-    const out = bareGit(repo, ["diff", "--numstat", "-z", "--no-renames", from, head]) ?? "";
+    const diff = ["diff", "--numstat", "-z", "--no-renames", from, head];
+    const out = askOnce(repo, [from, head], diff) ?? "";
     const listed = (pull["listed"] as string[] | undefined) ?? [];
     return out
       .split("\0")
@@ -484,6 +621,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       else bareGit(repo, ["read-tree", "--empty"], env);
       for (const [path, content] of Object.entries(files)) {
         ensureBare(repo);
+        started += 1;
         const blob = runToEnd({
           cmd: ["git", "--git-dir", bareDir(repo), "hash-object", "-w", "--stdin"],
           env: gitEnv(),
@@ -548,17 +686,14 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
 
   const ensureBare = (repo: Repo): void => {
     if (repo.bareReady) return;
-    const dir = join(gitRoot, repo.owner, `${repo.name}.git`);
-    mkdirSync(join(gitRoot, repo.owner), { recursive: true });
-    for (const argv of [
-      ["git", "init", "--quiet", "--bare", "--initial-branch=main", dir],
-      ["git", "-C", dir, "config", "http.receivepack", "true"],
-    ]) {
-      const result = runToEnd({ cmd: argv, env: gitEnv(), ...GIT_LIMITS });
-      if (result.exitCode !== 0) {
-        const why = result.spawnError ?? result.stderr;
-        throw new Error(`${argv.slice(0, 2).join(" ")} failed: ${why}`);
-      }
+    const dir = bareDir(repo);
+    mkdirSync(dir, { recursive: true });
+    const seed = opts.seed?.[`${repo.owner}/${repo.name}`];
+    if (seed === undefined) mustRun(initBare(dir));
+    else {
+      const { dirs, files } = seedOf(seed, mustRun);
+      for (const path of dirs) mkdirSync(join(dir, path));
+      for (const [path, bytes] of files) writeFileSync(join(dir, path), bytes);
     }
     repo.bareReady = true;
   };
@@ -572,6 +707,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     // with the matching length, so there is one code path behind this line.
     if (req.headers.get("content-encoding") === "gzip") input = Bun.gunzipSync(input);
     const gitProtocol = req.headers.get("git-protocol");
+    started += 1;
     const child = Bun.spawn(["git", "http-backend"], {
       env: {
         ...gitEnv(),
@@ -989,6 +1125,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     gitUrl,
     writes: () => [...writes],
     requests: () => [...allRequests],
+    gitStarts: () => started,
     branchSha: (fullName, branch) => {
       const repo = repos.get(fullName);
       return repo === undefined ? undefined : shaOf(repo, branch);

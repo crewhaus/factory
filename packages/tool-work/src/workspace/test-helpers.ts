@@ -9,7 +9,6 @@ import {
   realpathSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,7 +32,7 @@ import { createRunContext } from "@crewhaus/run-context";
 import { type CodehostLease, leasePathOf } from "@crewhaus/tool-codehost/credentials";
 import { runGit } from "@crewhaus/tool-git/run";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
-import { type FakeGitHub, fakeGitHub } from "service-fakes";
+import { type FakeGitHub, type SeedFiles, fakeGitHub, writeFiles } from "service-fakes";
 import { type WorkActor, type WorkInput, openWorkStore } from "../work-items/index";
 import type { AcceptanceJudge } from "./acceptance";
 import type { BindingsFile, RepositoryBinding } from "./bindings";
@@ -313,7 +312,7 @@ export async function hostHistory(
 export async function commitFiles(
   fake: FakeGitHub,
   token: string,
-  files: Readonly<Record<string, string>>,
+  files: SeedFiles,
   message: string,
   branch = "main",
 ): Promise<string> {
@@ -326,11 +325,7 @@ export async function commitFiles(
     } else {
       await remoteGit(at, [...auth, "clone", "-q", "--branch", branch, url, "."]);
     }
-    for (const [path, text] of Object.entries(files)) {
-      mkdirSync(dirname(join(at, path)), { recursive: true });
-      if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(at, path));
-      else writeFileSync(join(at, path), text);
-    }
+    writeFiles(at, files);
     plainGit(at, ["add", "-A"]);
     plainGit(at, ["commit", "-q", "-m", message]);
     await remoteGit(at, [...auth, "push", "-q", url, `HEAD:refs/heads/${branch}`]);
@@ -374,17 +369,15 @@ export async function pushFromClone(b: Bench, sha: string, branch: string): Prom
   ]);
 }
 
-/** A harness directory (its own, or the one given) and a fake host with one seeded repository. */
-export async function bench(given?: string): Promise<Bench> {
+/**
+ * A harness directory (its own, or the one given) and a fake host with one repository, whose first
+ * commit holds a page, one module and the files given.
+ */
+export async function bench(given?: string, files: SeedFiles = {}): Promise<Bench> {
   const dir = realpathSync(given ?? mkdtempSync(join(tmpdir(), "tool-work-workspace-")));
   const token = fakeToken();
-  const fake = fakeGitHub({ repos: [REPO], requireToken: token });
-  await commitFiles(
-    fake,
-    token,
-    { "README.md": "# App\n", "src/dates.ts": "export const parse = 1;\n" },
-    "First",
-  );
+  const seed = { "README.md": "# App\n", "src/dates.ts": "export const parse = 1;\n", ...files };
+  const fake = fakeGitHub({ repos: [REPO], requireToken: token, seed: { [REPO]: seed } });
   const seeded = fake.writes().length;
   const env: Record<string, string | undefined> = {
     PATH: process.env["PATH"],

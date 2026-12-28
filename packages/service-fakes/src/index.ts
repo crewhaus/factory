@@ -24,7 +24,13 @@ export {
   type SlackEventOptions,
   fakeSlack,
 } from "./slack";
-export { type FakeGitHub, type FakeGitHubOptions, fakeGitHub } from "./github";
+export {
+  type FakeGitHub,
+  type FakeGitHubOptions,
+  type SeedFiles,
+  fakeGitHub,
+  writeFiles,
+} from "./github";
 export {
   type FakeThredz,
   type FakeThredzArticle,

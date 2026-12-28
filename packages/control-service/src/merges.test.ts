@@ -134,9 +134,8 @@ async function steward(
     readonly repositories?: readonly string[];
   } = {},
 ) {
-  const b = await bench();
+  const b = await bench(undefined, over.seed);
   benches.push(b);
-  if (over.seed !== undefined) await commitFiles(b.fake, b.token, over.seed, "Seed");
   b.bindings = {
     ...b.bindings,
     repositories: [
@@ -2456,61 +2455,45 @@ describe("a pull request whose files are all on the list merges", () => {
     expect([...ran, ...t.runs.map((r) => r.argv)]).toEqual(checks);
   }
 
-  const bases: readonly (readonly [string, Readonly<Record<string, string>>])[] = [
-    [
-      "a package script that lints src",
-      { "package.json": '{"scripts":{"lint":"biome check src"}}\n' },
-    ],
-    [
-      "a test runner's alias for src",
-      { "vitest.config.ts": 'export default { test: { alias: { "@": "./src" } } };\n' },
-    ],
-    ["a test runner's roots", { "package.json": '{"jest":{"roots":["<rootDir>/src"]}}\n' }],
-    [
-      "a Python path of src",
-      { "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n' },
-    ],
-    ["a Makefile that lints src", { Makefile: "lint:\n\tbiome check src\n" }],
-    ["a Makefile that builds another folder", { Makefile: "build:\n\tgo build ./cmd/app\n" }],
-    ["a Makefile whose comment names src", { Makefile: "# checks src/dates.ts\ntest:\n\ttrue\n" }],
-    [
-      "a very long lockfile a Makefile needs",
-      { Makefile: "test: big.lock\n\ttrue\n", "big.lock": `${"x".repeat(400_001)}\n` },
-    ],
-  ];
-  for (const [what, seed] of bases) {
-    test(
-      `with ${what} on the base, and held-out tests outside the list`,
-      () =>
-        mergesOnce({
-          checkRunner: undefined,
-          seed: { ...seed, "tests/holdout/dates.test.ts": HOLDOUT_TEST },
-          heldOut: [BUN_TEST],
-        }),
-      SLOW,
-    );
-  }
-
+  // Each row is one pull request, and any one file or check that waited would keep it from merging.
   const rows: readonly (readonly [string, Over])[] = [
     [
-      "a Go change under go test ./...",
+      "with settings, scripts and links on the base that name src, and held-out tests outside the list",
       {
-        mayChange: ["internal/**/*.go"],
-        heldOut: argvs("go test ./..."),
-        change: { "internal/dates/parse.go": "package dates\n" },
+        checkRunner: undefined,
+        seed: {
+          // A script that lints src, and a test runner's roots.
+          "package.json":
+            '{"scripts":{"lint":"biome check src"},"jest":{"roots":["<rootDir>/src"]}}\n',
+          "vitest.config.ts": 'export default { test: { alias: { "@": "./src" } } };\n',
+          "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+          // A comment that names a listed file, a target on src, one on another folder, and one
+          // that needs a very long file.
+          Makefile:
+            "# checks src/dates.ts\nlint:\n\tbiome check src\nbuild:\n\tgo build ./cmd/app\ntest: big.lock\n\ttrue\n",
+          "big.lock": `${"x".repeat(400_001)}\n`,
+          ".gitattributes": "*.md text\n",
+          "docs/guide.md": "# Guide\n",
+          "docs/latest.md": "-> guide.md",
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST,
+        },
+        heldOut: [BUN_TEST],
       },
     ],
-    ["a product change under bun test", { heldOut: argvs("bun test") }],
-    ["a check run by a program Home does not know", { heldOut: argvs("acme-verifier --all") }],
     [
-      "a check whose pattern says only a kind of file",
-      { heldOut: argvs("npx eslint src/**/*.ts") },
-    ],
-    [
-      "checks whose patterns say everything in a folder",
+      "under checks whose words name no file of it: a program, a kind of file, a whole folder",
       {
         checks: argvs("npx eslint src/**"),
-        heldOut: argvs("npx vitest run tests/holdout/**", "npx prettier --check **"),
+        heldOut: argvs(
+          "bun test",
+          // A program Home does not know, and one with the name of a listed folder.
+          "acme-verifier --all",
+          "node --test tests/holdout",
+          "npx eslint src/**/*.ts",
+          "npx vitest run tests/holdout/**",
+          "npx prettier --check **",
+        ),
+        change: { ...PRODUCT_CHANGE, "src/node/serve.ts": "export {};\n" },
       },
     ],
     [
@@ -2527,17 +2510,10 @@ describe("a pull request whose files are all on the list merges", () => {
       },
     ],
     [
-      "one package, which the project's own check compiles",
+      "one package, which the project's own check compiles, with held-out tests beside its source",
       {
         mayChange: ["packages/*/src/**/*.ts"],
         checks: argvs("npx tsc -p packages/api"),
-        change: { "packages/api/src/a.ts": "export {};\n" },
-      },
-    ],
-    [
-      "one package, with held-out tests in a folder beside its source",
-      {
-        mayChange: ["packages/*/src/**/*.ts"],
         heldOut: argvs("bun test packages/api/holdout"),
         change: { "packages/api/src/a.ts": "export {};\n" },
       },
@@ -2551,46 +2527,29 @@ describe("a pull request whose files are all on the list merges", () => {
       },
     ],
     [
-      "a folder with the name of a check's program",
-      {
-        heldOut: argvs("node --test tests/holdout"),
-        change: { "src/node/serve.ts": "export {};\n" },
-      },
-    ],
-    [
-      "dependency files the list names",
+      "files the list names each in its own way: in full, by its kind, with brackets and other letters",
       {
         seed: { "package.json": "{}\n", "bun.lock": "{}\n" },
-        mayChange: ["package.json", "bun.lock"],
-        change: { "package.json": '{"name":"app"}\n', "bun.lock": '{"lockfileVersion":1}\n' },
-      },
-    ],
-    [
-      "a base that holds symbolic links and attributes of its own",
-      {
-        seed: {
-          ".gitattributes": "*.md text\n",
-          "docs/guide.md": "# Guide\n",
-          "docs/latest.md": "-> guide.md",
-        },
-      },
-    ],
-    [
-      "names with brackets, spaces and other letters",
-      {
-        mayChange: ["app/**/*.tsx", "docs/**/*.md"],
+        mayChange: [
+          ...PRODUCT,
+          "package.json",
+          "bun.lock",
+          // One of the project's own checks names this one.
+          "src/index.ts",
+          "internal/**/*.go",
+          "app/**/*.tsx",
+          "docs/**/*.md",
+        ],
+        checks: argvs("bun build src/index.ts"),
+        heldOut: argvs("go test ./..."),
         change: {
+          "package.json": '{"name":"app"}\n',
+          "bun.lock": '{"lockfileVersion":1}\n',
+          "src/index.ts": "export {};\n",
+          "internal/dates/parse.go": "package dates\n",
           "app/[tenant]/(shop)/page.tsx": "export {};\n",
           "docs/guía/mi página.md": "# Hola\n",
         },
-      },
-    ],
-    [
-      "a file one of the project's checks names, listed in full",
-      {
-        mayChange: [...PRODUCT, "src/index.ts"],
-        checks: argvs("bun build src/index.ts"),
-        change: { "src/index.ts": "export {};\n" },
       },
     ],
   ];
