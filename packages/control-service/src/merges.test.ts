@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -19,18 +20,22 @@ import {
   appendDelegationLog,
   casAppend,
   clearWorkspaceBindings,
+  decisionsLedger,
   deploymentsLedger,
   foldStates,
   openActionDecision,
   readActionDecisions,
+  readClaim,
   readDelegationLog,
   readDelegations,
+  segmentRel,
   writeHarnessIdentity,
 } from "@crewhaus/control-records";
 import type { ApproverRead } from "@crewhaus/control-records";
 import { foldReadOnly } from "@crewhaus/session-store";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { readAttempts, readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import { writeBindings } from "../../tool-work/src/workspace/bindings";
 import { appendAttempt, appendOutcome } from "../../tool-work/src/workspace/records";
 // The tool-work package's own test set-up: a harness and a fake host with a real git half.
@@ -1387,6 +1392,341 @@ describe("the code host refuses a person's merge", () => {
       expect(second).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
       expect(merges(t)).toHaveLength(2);
       expect(t.b.fake.pullOf(REPO, t.pr)).toMatchObject({ merged: true });
+    },
+    SLOW,
+  );
+});
+
+// Root writes a file whatever its mode says.
+describe.skipIf(process.getuid?.() === 0)("a person's grant that can't be spent", () => {
+  test(
+    "is kept and merges nothing, says which file, is not handed over meanwhile, and then merges",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const id = mergeRows(t.b.dir)[0]?.id as string;
+      await t.r.service.decisions.resolve({
+        harnessDir: t.b.dir,
+        ref: id,
+        choice: "grant",
+        actor: OWNER_LOCAL,
+        via: "cli",
+      });
+      const merge = () =>
+        t.r.service.commands.submit({
+          kind: "work.merge",
+          target: `${HRN}/decision/${id}`,
+          ledger: { harness: t.b.dir },
+          via: "cli",
+          idempotency: mintId("cmd"),
+        });
+      const ledger = decisionsLedger(t.b.dir);
+      const file = join(t.b.dir, segmentRel(ledger.records, 1));
+      chmodSync(file, 0o400);
+      const refused = await merge();
+      const passed = await t.raise();
+      chmodSync(file, 0o600);
+      if (!refused.ok) throw new Error(refused.refusal.message);
+      expect(refused.receipt).toMatchObject({ state: "failed", outcome: { code: "unavailable" } });
+      const [effect] = refused.receipt.effects ?? [];
+      expect(effect).toMatchObject({ kind: "work.merge", status: "failed" });
+      expect(effect?.note).toContain("the approval is not used up by this");
+      expect(effect?.note).toContain("000001.jsonl");
+      expect(effect?.note).not.toContain(t.b.dir);
+      expect(merges(t)).toHaveLength(0);
+      expect(passed.submitted).toBe(0);
+      expect(readClaim(ledger, `gen/${id}/3`).ok).toBe(false);
+      expect(mergeRows(t.b.dir)[0]?.state).toBe("granted");
+      // The same act, by the pass that hands a person's grant over once.
+      expect((await t.raise()).submitted).toBe(1);
+      expect(merges(t)).toHaveLength(1);
+      expect(mergeRows(t.b.dir)[0]?.state).toBe("consumed");
+    },
+    SLOW,
+  );
+
+  /** A merge a person granted, waiting for its executor, and the file its decision is in. */
+  async function granted() {
+    const t = await steward();
+    await t.raise();
+    const id = mergeRows(t.b.dir)[0]?.id as string;
+    await t.r.service.decisions.resolve({
+      harnessDir: t.b.dir,
+      ref: id,
+      choice: "grant",
+      actor: OWNER_LOCAL,
+      via: "cli",
+    });
+    const file = join(t.b.dir, segmentRel(decisionsLedger(t.b.dir).records, 1));
+    const spent = () => readClaim(decisionsLedger(t.b.dir), `gen/${id}/3`).ok;
+    const merge = () =>
+      t.r.service.commands.submit({
+        kind: "work.merge",
+        target: `${HRN}/decision/${id}`,
+        ledger: { harness: t.b.dir },
+        via: "cli",
+        idempotency: mintId("cmd"),
+      });
+    return { t, id, file, spent, merge };
+  }
+
+  test(
+    "handed over just before the file closed, it is handed over again once it opens, and merges once",
+    async () => {
+      const { t, id, file, spent } = await granted();
+      const closing: Steward["raise"] = () =>
+        raiseMergeDecisions(t.b.dir, {
+          ...t.deps,
+          submit: ((...args: Parameters<typeof t.r.service.commands.submit>) => {
+            chmodSync(file, 0o400);
+            return t.r.service.commands.submit(...args);
+          }) as typeof t.r.service.commands.submit,
+        });
+      for (let tries = 1; tries <= 2; tries += 1) {
+        expect((await closing()).submitted).toBe(1);
+        expect([merges(t).length, spent()]).toEqual([0, false]);
+        // It waits while the file is closed.
+        expect((await t.raise()).submitted).toBe(0);
+        chmodSync(file, 0o600);
+      }
+      expect((await t.raise()).submitted).toBe(1);
+      expect([merges(t).length, mergeRows(t.b.dir).map((r) => [r.id, r.state])]).toEqual([
+        1,
+        [[id, "consumed"]],
+      ]);
+      expect((await t.raise()).submitted).toBe(0);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "spent by a claim whose line fails, it merges once",
+    async () => {
+      const { t, id, file, spent, merge } = await granted();
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (spent()) chmodSync(file, 0o400);
+        },
+      });
+      const merged = await merge().finally(() => _setLedgerSeamsForTest(undefined));
+      expect(merged).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect([merges(t).length, mergeRows(t.b.dir)[0]?.state]).toEqual([1, "consumed"]);
+      chmodSync(file, 0o600);
+      expect((await t.raise()).submitted).toBe(0);
+      expect([merges(t).length, mergeRows(t.b.dir).map((r) => r.id)]).toEqual([1, [id]]);
+    },
+    SLOW,
+  );
+
+  /**
+   * Close every ledger of the harness, and with `claims` the claims of the command `cmd` too: what
+   * opens them again.
+   */
+  function closeAll(dir: string, cmd: string | undefined): () => void {
+    const control = join(dir, ".crewhaus", "run", "control");
+    const files = ["decisions", "commands"].flatMap((name) =>
+      readdirSync(join(control, name))
+        .filter((file) => file.endsWith(".jsonl"))
+        .map((file) => join(control, name, file)),
+    );
+    const claims = cmd === undefined ? undefined : join(control, "claims", "gen", cmd);
+    for (const each of files) chmodSync(each, 0o400);
+    if (claims !== undefined) chmodSync(claims, 0o500);
+    return () => {
+      if (claims !== undefined) chmodSync(claims, 0o700);
+      for (const each of files) chmodSync(each, 0o600);
+    };
+  }
+  /** The commands of the harness that started, each by its claims. */
+  const started = (dir: string): string[] => {
+    const gen = join(dir, commandsLedgerOf(dir).claims, "gen");
+    return readdirSync(gen).filter((name) => name.startsWith("cmd_"));
+  };
+  /** One pass, eleven minutes on when `later`. */
+  const pass = (t: Steward, later = false) =>
+    raiseMergeDecisions(t.b.dir, {
+      ...t.deps,
+      submit: t.r.service.commands.submit,
+      ...(later ? { now: () => Date.now() + 11 * 60_000 } : {}),
+    });
+
+  test(
+    "handed over just before every ledger closed, it is handed over again and merges once",
+    async () => {
+      // A folder's mode stops no one on Windows.
+      for (const claims of process.platform === "win32" ? [false] : [false, true]) {
+        const { t } = await granted();
+        const before = new Set(started(t.b.dir));
+        let open = () => {};
+        // The command has started: it reads the host, and can't spend the grant any more.
+        _setLedgerSeamsForTest({
+          afterClaim: () => {
+            const cmd = started(t.b.dir).find((id) => !before.has(id));
+            if (cmd === undefined) return;
+            _setLedgerSeamsForTest(undefined);
+            open = closeAll(t.b.dir, claims ? cmd : undefined);
+          },
+        });
+        const first = await pass(t).finally(() => _setLedgerSeamsForTest(undefined));
+        open();
+        expect(first.submitted).toBe(1);
+        expect([merges(t).length, mergeRows(t.b.dir)[0]?.state]).toEqual([0, "granted"]);
+        if (claims) {
+          // How the command ended is on no record: it is given its time first.
+          expect((await pass(t)).submitted).toBe(0);
+        }
+        expect((await pass(t, claims)).submitted).toBe(1);
+        expect([merges(t).length, mergeRows(t.b.dir).map((r) => r.state)]).toEqual([
+          1,
+          ["consumed"],
+        ]);
+        expect((await pass(t, claims)).submitted).toBe(0);
+        expect(merges(t)).toHaveLength(1);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "handed to a command that was stopped, it goes to another once recovery found no merge",
+    async () => {
+      const { t } = await granted();
+      const id = mintId("cmd");
+      const target = `${HRN}/decision/${mergeRows(t.b.dir)[0]?.id}`;
+      const at = new Date().toISOString();
+      // What the first hand-over left: its key is used, and recovery ended it.
+      const handed = await t.r.service.commands.submit(
+        {
+          kind: "work.merge",
+          actor: "sys:executor",
+          target,
+          ledger: { harness: t.b.dir },
+          via: "system",
+          idempotency: `merge-${mergeRows(t.b.dir)[0]?.id}`,
+        },
+        async () => ({ value: id }),
+      );
+      if (!handed.ok) throw new Error(handed.refusal.message);
+      const { receipt } = handed;
+      const ledger = commandsLedgerOf(t.b.dir);
+      const running = { ...receipt, state: "running", startedAt: at };
+      await casAppend(ledger, receipt.id, "accepted", running as never);
+      expect((await pass(t)).submitted).toBe(0);
+      const ended = { ...running, state: "failed", settledAt: at };
+      await casAppend(ledger, receipt.id, "running", ended as never);
+      expect((await pass(t)).submitted).toBe(1);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "spent on a merge the host refused while every ledger was closed, it is asked again once",
+    async () => {
+      // A folder's mode stops no one on Windows.
+      for (const claims of process.platform === "win32" ? [false] : [false, true]) {
+        const { t, spent, merge } = await granted();
+        t.b.fake.refuseNext("/merge", 405);
+        const before = new Set(started(t.b.dir));
+        let open = () => {};
+        _setLedgerSeamsForTest({
+          afterClaim: () => {
+            if (!spent()) return;
+            _setLedgerSeamsForTest(undefined);
+            const cmd = started(t.b.dir).find((each) => !before.has(each));
+            open = closeAll(t.b.dir, claims ? cmd : undefined);
+          },
+        });
+        await merge().finally(() => _setLedgerSeamsForTest(undefined));
+        open();
+        const states = () => mergeRows(t.b.dir).map((r) => r.state);
+        expect(states()).toEqual(["consumed"]);
+        if (claims) expect((await pass(t)).raised).toBe(0);
+        const passes = await Promise.all([pass(t, claims), pass(t, claims)]);
+        expect(passes.reduce((sum, each) => sum + each.raised, 0)).toBe(1);
+        await pass(t, claims);
+        expect(states()).toEqual(["consumed", "pending"]);
+        expect(merges(t)).toHaveLength(1);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a spent grant is not asked again while another command on it still runs",
+    async () => {
+      const { t, file, spent, merge } = await granted();
+      t.b.fake.refuseNext("/merge", 405);
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (spent()) chmodSync(file, 0o400);
+        },
+      });
+      await merge().finally(() => _setLedgerSeamsForTest(undefined));
+      chmodSync(file, 0o600);
+      const id = mintId("cmd");
+      const at = new Date().toISOString();
+      plantReceipt(commandsLedgerOf(t.b.dir), {
+        id,
+        kind: "work.merge",
+        target: `${HRN}/decision/${mergeRows(t.b.dir)[0]?.id}`,
+        actor: "sys:executor",
+        via: "system",
+        state: "running",
+        startedAt: at,
+        retry: { retryable: true, safety: "reconcile-first" },
+        effects: [],
+      } as never);
+      expect((await pass(t)).raised).toBe(0);
+      expect((await pass(t, true)).raised).toBe(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a decision the host settled is settled here whatever happens to its line",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const file = join(t.b.dir, segmentRel(decisionsLedger(t.b.dir).records, 1));
+      const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+      });
+      expect(merged.status).toBe(200);
+      chmodSync(file, 0o400);
+      const passes = [(await t.raise()).superseded, (await t.raise()).superseded];
+      chmodSync(file, 0o600);
+      expect([passes, mergeRows(t.b.dir)[0]?.state]).toEqual([[1, 0], "superseded"]);
+    },
+    SLOW,
+  );
+
+  test(
+    "spent on a merge the host refused while the file was closed, it is asked again once, when it opens",
+    async () => {
+      const { t, file, spent, merge } = await granted();
+      t.b.fake.refuseNext("/merge", 405);
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (spent()) chmodSync(file, 0o400);
+        },
+      });
+      const refused = await merge().finally(() => _setLedgerSeamsForTest(undefined));
+      expect(refused).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      const states = () => mergeRows(t.b.dir).map((r) => r.state);
+      expect(states()).toEqual(["consumed"]);
+      expect((await t.raise()).raised).toBe(0);
+      chmodSync(file, 0o600);
+      const passes = await Promise.all([t.raise(), t.raise()]);
+      expect(passes.reduce((sum, pass) => sum + pass.raised, 0)).toBe(1);
+      await t.raise();
+      expect(states()).toEqual(["consumed", "pending"]);
+      const [first, second] = mergeRows(t.b.dir);
+      expect(second?.subject).toEqual(first?.subject as never);
+      expect(merges(t)).toHaveLength(1);
     },
     SLOW,
   );

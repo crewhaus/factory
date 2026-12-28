@@ -14,6 +14,7 @@ import {
   type ContainedFd,
   type SafeFsFailure,
   ensureDirContained,
+  quotePath,
   resolveContained,
 } from "@crewhaus/tool-safety/fs";
 import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
@@ -111,7 +112,7 @@ export function readWatermark(
   const body = text === undefined ? undefined : parseObject(text);
   const seg = body?.["seg"];
   if (body?.["v"] !== 1 || !Number.isSafeInteger(seg) || (seg as number) < 0) {
-    return refusal("io-error", rel, `${JSON.stringify(rel)} is not a watermark record`);
+    return refusal("io-error", rel, `${quotePath(rel)} is not a watermark record`);
   }
   return { ok: true, seg: seg as number };
 }
@@ -175,7 +176,7 @@ export function noSegments(records: { readonly file: string }): SafeFsFailure {
   return refusal(
     "invalid-path",
     records.file,
-    `${JSON.stringify(records.file)} is a single-file ledger; it has no segments to drop`,
+    `${quotePath(records.file)} is a single-file ledger; it has no segments to drop`,
   );
 }
 

@@ -16,6 +16,7 @@ import {
   appendContained,
   openForReadFd,
   openForReadSync,
+  quotePath,
 } from "@crewhaus/tool-safety/fs";
 
 /** What a test can watch: every open by the path it named, every read by where and how much. */
@@ -113,7 +114,7 @@ export function ioFailure(path: string, err: unknown, doing: string): SafeFsFail
   return refusal(
     code === "EACCES" || code === "EPERM" ? "permission-denied" : "io-error",
     path,
-    `${JSON.stringify(path)} could not be ${doing}${suffix}`,
+    `${quotePath(path)} could not be ${doing}${suffix}`,
   );
 }
 

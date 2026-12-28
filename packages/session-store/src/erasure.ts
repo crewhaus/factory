@@ -25,7 +25,8 @@ export class SessionErasureError extends CrewhausError {
 
 function sameDir(a: string, b: string): boolean {
   try {
-    return realpathSync(a) === realpathSync(b);
+    // As the disk spells them: only `native` gives that on Windows.
+    return realpathSync.native(a) === realpathSync.native(b);
   } catch {
     return false;
   }

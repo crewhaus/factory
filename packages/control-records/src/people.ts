@@ -35,19 +35,70 @@ type TouchedRow = {
   readonly at: string;
   readonly session: string;
   readonly run?: string;
+  readonly parent?: string;
   readonly grant?: string;
   readonly rev?: number;
+};
+
+/**
+ * One folder of session logs, or every folder a harness keeps them in: what several say is
+ * joined.
+ */
+export type SessionRoots = string | readonly string[];
+
+const rootsIn = (roots: SessionRoots): readonly string[] =>
+  typeof roots === "string" ? [roots] : roots;
+
+/** A touched run or conversation whose run rows don't say where it used a profile. */
+export type RowlessId = {
+  readonly id: string;
+  /**
+   * The first use of a profile recorded for it, by a row of `touched.jsonl` or by its log, in
+   * epoch milliseconds. For one no such record names, found from a conversation that has one,
+   * the first use of any: it can hold nothing of a profile from before. Absent when a time
+   * that says it can't be read.
+   */
+  readonly used?: number;
+  /** The runs its rows and its stamps say started it; absent unless each of them names one. */
+  readonly parents?: readonly string[];
+  /**
+   * Its log holds a use that says no run and that no row tells of, or a stamp that says none
+   * and does not show that it is from before the first use (one that can't be read shows no
+   * time): then nothing can say where that run ran, whatever other runs are known of it.
+   */
+  readonly unstamped?: true;
 };
 
 export type TouchedSessions = {
   /** Every touched conversation, and every conversation a touched run started, sorted. */
   readonly sessions: readonly string[];
-  /** The runs of those conversations, sorted. */
+  /**
+   * The runs of those conversations, sorted: those a row names, and every run whose stamp is in
+   * the conversation's own log from its first use on, since it carries on what was said.
+   */
   readonly runs: readonly string[];
+  /**
+   * Those of both that no row of the run ledger names, sorted: a sub-agent's run and
+   * conversation, or a run whose first row is not written. The ledger says nothing of where
+   * they ran. A conversation with a use, or a later run, that no record names is one of them
+   * although rows name it: they say where its other runs ran.
+   */
+  readonly rowless: readonly RowlessId[];
   /** Lines of `touched.jsonl` or the run ledger that could not be used. */
   readonly unread: number;
   /** Whether a cap stopped a read: then more may be touched than this says. */
   readonly truncated: boolean;
+  /**
+   * When each of these conversations was last used, as far as the records date it: the
+   * newest time (epoch ms) on its rows, on every row of its runs, and on the line that
+   * started it as a sub-agent. Only a run or such a line says that nothing came later: a
+   * conversation that has rows alone is not in it, since a row is written at a first use and
+   * not at each one.
+   *
+   * First consumer: a grant's revocation, which tells a conversation the session store has
+   * let go of from one that is kept somewhere else.
+   */
+  readonly lastUsed: ReadonlyMap<string, number>;
 };
 
 /**
@@ -71,6 +122,7 @@ function rowOf(value: unknown): TouchedRow | undefined {
   if (row["v"] !== 1 || typeof row["at"] !== "string") return undefined;
   if (typeof row["session"] !== "string" || !SESSION_ID_RE.test(row["session"])) return undefined;
   if (row["run"] !== undefined && !isRunId(row["run"])) return undefined;
+  if (row["parent"] !== undefined && !isRunId(row["parent"])) return undefined;
   if (row["grant"] !== undefined && !isId("pgr", row["grant"])) return undefined;
   return value as TouchedRow;
 }
@@ -130,7 +182,14 @@ function readTouchedRows(
  * The conversations of this harness that used a profile, with `grants` (when given) the only
  * grants that count, and the conversations their runs started, by the run ledger's `parent`
  * links. `layout: "state"` reads a state directory (`.crewhaus/`, or an archived copy of
- * one) instead of a harness directory. Never writes.
+ * one) instead of a harness directory. `sessions` are conversations already known to have
+ * used one: what they started, and their runs, are found with them. Never writes.
+ *
+ * Every run that carried such a conversation on is a run of it: each one a row of
+ * `touched.jsonl` or of the run ledger names, and each one stamped in the conversation's own
+ * log from its first use on. A row of `touched.jsonl` that names the conversation and the run
+ * is what says so once that log is gone; what an execution printed is itself kept for the
+ * harness's newest runs only (harness-supervisor `DEFAULT_RETENTION`).
  *
  * First consumers: the person erasure's plan, and the readers that leave these conversations
  * out of summaries, captured facts, shared knowledge and the search index.
@@ -139,23 +198,54 @@ export function readTouchedSessions(
   root: string,
   options: {
     readonly grants?: readonly string[];
+    readonly sessions?: readonly string[];
     readonly layout?: TouchedLayout;
     /**
-     * Where the session logs are, absolute: the harness's own session root when it moved.
-     * The default is `.crewhaus/sessions` (`sessions` in a state directory).
+     * Where the session logs are, absolute: the harness's own session root when it moved, or
+     * each folder that holds some. The default is `.crewhaus/sessions` (`sessions` in a state
+     * directory).
      */
-    readonly sessionRoot?: string;
+    readonly sessionRoot?: SessionRoots;
   } = {},
 ): TouchedSessions {
   const layout = options.layout ?? "harness";
   const touched = readTouchedRows(root, layout);
   const grants = options.grants !== undefined ? new Set(options.grants) : undefined;
-  const sessions = new Set<string>();
+  const sessions = new Set<string>((options.sessions ?? []).filter((id) => SESSION_ID_RE.test(id)));
   const runs = new Set<string>();
+  const used = new Map<string, number>();
+  const parents = new Map<string, Set<string> | undefined>();
+  /** The conversations with a use whose run is not recorded. */
+  const unsaid = new Set<string>();
+  const use = (session: string, run: string | undefined, at: number): readonly string[] => {
+    sessions.add(session);
+    if (run === undefined) unsaid.add(session);
+    else runs.add(run);
+    const ids = run === undefined ? [session] : [session, run];
+    // A time that can't be read is not a number, and stays one that isn't.
+    for (const id of ids) used.set(id, Math.min(used.get(id) ?? at, at));
+    return ids;
+  };
+  /** The newest time on a conversation's rows, and on the runs and starts that date it. */
+  const rowTimes = new Map<string, number>();
+  const dated = new Map<string, number>();
   for (const row of touched.rows) {
+    newer(rowTimes, row.session, Date.parse(row.at));
     if (grants !== undefined && (row.grant === undefined || !grants.has(row.grant))) continue;
-    sessions.add(row.session);
-    if (row.run !== undefined) runs.add(row.run);
+    for (const id of use(row.session, row.run, Date.parse(row.at))) {
+      // One row that names no start leaves it unsaid.
+      const by = parents.has(id) ? parents.get(id) : new Set<string>();
+      parents.set(id, row.parent === undefined ? undefined : by?.add(row.parent));
+    }
+  }
+  /** The first row that names the run of a use, by the conversation, the grant and its revision. */
+  const told = new Map<string, number>();
+  for (const { session, run, grant, rev, at } of touched.rows) {
+    if (run === undefined || grant === undefined) continue;
+    const key = useKey(session, grant, rev);
+    const time = Date.parse(at);
+    // Not a number is no time before any use.
+    told.set(key, Math.min(told.get(key) ?? time, time));
   }
   let unread = touched.unread;
   let truncated = touched.truncated;
@@ -168,16 +258,36 @@ export function readTouchedSessions(
   // no profile, and its logs are not read.
   const projected = holdsPeopleRecords(root, { layout, sessionRoot })
     ? projectedSessions(sessionRoot, grants)
-    : { found: [], unread: 0, truncated: false };
-  for (const id of projected.found) sessions.add(id);
+    : { found: [], stamps: new Map<string, LoggedStamp[]>(), unread: 0, truncated: false };
+  const unstamped = new Set<string>();
+  for (const { session, run, at, grant, rev } of projected.found) {
+    // The seam writes a use's row before its line: a line that says no run is the use its row
+    // tells of.
+    const known = grant === undefined ? undefined : told.get(useKey(session, grant, rev));
+    if (run === undefined && known !== undefined && known <= at) continue;
+    use(session, run, at);
+    if (run === undefined) unstamped.add(session);
+  }
+  // One the caller names, with no use recorded here: when it used a profile can't be told, so
+  // no run of it counts as from before.
+  for (const session of sessions) {
+    if (used.has(session)) continue;
+    used.set(session, Number.NaN);
+    unsaid.add(session);
+  }
+  /** The first use of any; not a number when it can't be told. */
+  let firstUse = Number.POSITIVE_INFINITY;
+  for (const at of used.values()) firstUse = Math.min(firstUse, at);
   unread += projected.unread;
   truncated ||= projected.truncated;
   if (sessions.size === 0) {
-    return { sessions: [], runs: [], unread, truncated };
+    return { sessions: [], runs: [], rowless: [], unread, truncated, lastUsed: new Map() };
   }
 
   // The run rows, newest first: each run's conversation and the run that started it.
   const rows: { readonly id: string; readonly session?: string; readonly parent?: string }[] = [];
+  // Only a run's first row names its conversation, and any of its rows may be the newest.
+  const runTimes = new Map<string, number>();
   const ledger = runsLedger(root);
   const records = ledger.records;
   const source = {
@@ -196,6 +306,8 @@ export function readTouchedSessions(
       if (!isRunId(id)) continue;
       const session = item.record["session"];
       const parent = item.record["parent"];
+      const at = item.record["at"];
+      if (typeof at === "string") newer(runTimes, id, Date.parse(at));
       rows.push({
         id,
         ...(typeof session === "string" && SESSION_ID_RE.test(session) ? { session } : {}),
@@ -211,90 +323,185 @@ export function readTouchedSessions(
   }
 
   for (const row of rows) {
-    if (row.session !== undefined && sessions.has(row.session)) runs.add(row.id);
+    if (row.session !== undefined) newer(dated, row.session, runTimes.get(row.id) ?? Number.NaN);
   }
-  let grew = false;
-  for (let depth = 0; depth < TOUCHED_CHILD_DEPTH; depth += 1) {
-    grew = false;
-    for (const row of rows) {
-      if (row.parent === undefined || !runs.has(row.parent) || runs.has(row.id)) continue;
-      runs.add(row.id);
-      if (row.session !== undefined) sessions.add(row.session);
-      grew = true;
-    }
-    if (!grew) break;
-    // The run rows of a conversation a child started belong to it too.
+  /** The conversations a touched run or conversation started: they may hold what that one does. */
+  const started = new Set<string>();
+  /** The first use that can have reached a run or a conversation. */
+  const firstOf = (id: string): number => (started.has(id) ? firstUse : (used.get(id) ?? firstUse));
+  const carried = new Map<string, number>();
+  /** Add the runs of every touched conversation: those rows name, and those that carried it on. */
+  const addTheirRuns = (): void => {
     for (const row of rows) {
       if (row.session !== undefined && sessions.has(row.session)) runs.add(row.id);
     }
+    for (const session of sessions) {
+      const first = firstOf(session);
+      if (carried.get(session) === first) continue;
+      carried.set(session, first);
+      for (const { run, parent, at, below } of projected.stamps.get(session) ?? []) {
+        // Not a number is no time before the first use.
+        if (!below && at < first) continue;
+        if (run === undefined) {
+          unsaid.add(session);
+          unstamped.add(session);
+          continue;
+        }
+        runs.add(run);
+        const since = at > first ? at : first;
+        used.set(run, Math.min(used.get(run) ?? since, since));
+        const by = parents.has(run) ? parents.get(run) : new Set<string>();
+        parents.set(run, parent === undefined ? undefined : by?.add(parent));
+      }
+    }
+  };
+  addTheirRuns();
+  // Rows name what a run started by its parent, and logs a sub-agent's conversation, which
+  // has no row: what one of the two finds, the other goes on from, until neither finds more.
+  const walked = newWalk();
+  let grew = true;
+  for (let depth = 0; grew && depth < TOUCHED_CHILD_DEPTH; depth += 1) {
+    const before = sessions.size + runs.size + started.size;
+    for (const row of rows) {
+      if (row.parent === undefined || !runs.has(row.parent)) continue;
+      if (row.session !== undefined) started.add(row.session);
+      if (runs.has(row.id)) continue;
+      runs.add(row.id);
+      if (row.session !== undefined) sessions.add(row.session);
+    }
+    const children = childSessionsOf(sessionRoot, [...sessions], walked);
+    unread += children.unread;
+    truncated ||= children.truncated;
+    for (const [child, at] of children.startedAt) newer(dated, child, at);
+    for (const id of children.started.keys()) {
+      sessions.add(id);
+      started.add(id);
+    }
+    // The runs of a conversation found this way belong to it too.
+    addTheirRuns();
+    grew = sessions.size + runs.size + started.size > before;
   }
 
   // The depth cap ended a walk that was still finding children: more runs may be touched.
   if (grew) truncated = true;
-
-  // The sub-agents each touched conversation started: the runtime writes no run row for
-  // one, and its log's `sub_agent_start` line names the child's conversation.
-  const children = childSessionsOf(sessionRoot, [...sessions]);
-  unread += children.unread;
-  truncated ||= children.truncated;
-  if (children.found.length > 0) {
-    for (const id of children.found) sessions.add(id);
-    for (const row of rows) {
-      if (row.session !== undefined && sessions.has(row.session)) runs.add(row.id);
-    }
-  }
-  return { sessions: [...sessions].sort(), runs: [...runs].sort(), unread, truncated };
+  const inRows = new Set(rows.flatMap(({ id, session }) => [id, session]));
+  return {
+    sessions: [...sessions].sort(),
+    runs: [...runs].sort(),
+    rowless: [...sessions, ...runs]
+      .filter((id) => !inRows.has(id) || unsaid.has(id))
+      .sort()
+      .map((id) => {
+        const [first, by] = [firstOf(id), parents.get(id)];
+        return {
+          id,
+          ...(Number.isNaN(first) ? {} : { used: first }),
+          ...(by === undefined ? {} : { parents: [...by].sort() }),
+          ...(unstamped.has(id) ? { unstamped: true as const } : {}),
+        };
+      }),
+    unread,
+    truncated,
+    lastUsed: new Map(
+      [...dated]
+        .filter(([session]) => sessions.has(session))
+        .map(([session, at]) => [session, Math.max(at, rowTimes.get(session) ?? at)]),
+    ),
+  };
 }
 
-/** A sub-agent as the log that started it names it: its conversation, and the run it had. */
-export type StartedSubAgent = { readonly session: string; readonly run?: string };
+/** Keep the newest time under `id`; one that is no time changes nothing. */
+function newer(times: Map<string, number>, id: string, at: number): void {
+  if (at > (times.get(id) ?? Number.NEGATIVE_INFINITY)) times.set(id, at);
+}
+
+/** What the walk through the logs of sub-agents has done so far. */
+type Walked = {
+  readonly asked: Set<string>;
+  read: number;
+  /** The names in each folder, listed once: most touched conversations have no log any more. */
+  readonly names: Map<string, ReadonlySet<string> | undefined>;
+};
+
+const newWalk = (): Walked => ({ asked: new Set(), read: 0, names: new Map() });
+
+/** The names in a folder; `undefined` when it can't be listed, and each log is asked for. */
+function namesIn(root: string): ReadonlySet<string> | undefined {
+  try {
+    return new Set(readdirSync(root));
+  } catch {
+    return undefined;
+  }
+}
+
+/** A sub-agent as the log that started it names it: ids only. */
+export type StartedSubAgent = {
+  readonly session: string;
+  /** The run it had. */
+  readonly run?: string;
+  /** The run that started it; absent when that can't be told. */
+  readonly parent?: string;
+};
 
 /**
  * The conversations the sub-agents of `from` ran in, and theirs, depth-bounded: each log's
- * `sub_agent_start` lines, by validated id only, with the run each names in `started`. A
- * log is read inside the session root with no link followed; one that is absent has
- * started none.
+ * `sub_agent_start` lines, by validated id only, each with the run the first line that names it
+ * says it had, and the run that started it when every line that names it is of the same one. A
+ * log is read inside the session root with no link followed; one that is absent has started
+ * none, and does not count against the cap. `walked` holds the conversations asked before and
+ * how many logs that took: a conversation is asked once, and the cap is one for every call with
+ * the same `walked`. `startedAt` says when the newest line that starts each one was written.
  */
 function childSessionsOf(
-  sessionRoot: string,
+  sessionRoot: SessionRoots,
   from: readonly string[],
+  walked: Walked,
 ): {
-  readonly found: readonly string[];
-  readonly started: readonly StartedSubAgent[];
+  readonly started: ReadonlyMap<string, StartedSubAgent>;
+  /** Epoch ms, by conversation: the newest line that starts it. */
+  readonly startedAt: ReadonlyMap<string, number>;
   readonly unread: number;
   readonly truncated: boolean;
 } {
-  if (!existsSync(sessionRoot)) return { found: [], started: [], unread: 0, truncated: false };
-  const seen = new Set(from);
-  const found: string[] = [];
-  const started: StartedSubAgent[] = [];
+  const roots = rootsIn(sessionRoot).filter((root) => existsSync(root));
+  const startedAt = new Map<string, number>();
+  if (roots.length === 0) return { started: new Map(), startedAt, unread: 0, truncated: false };
+  const { asked, names } = walked;
+  for (const root of roots) if (!names.has(root)) names.set(root, namesIn(root));
+  const started = new Map<string, StartedSubAgent>();
   let unread = 0;
   let truncated = false;
-  let read = 0;
-  let level = [...from];
+  let level = from.filter((id) => !asked.has(id));
+  for (const id of level) asked.add(id);
   for (let depth = 0; depth < TOUCHED_CHILD_DEPTH && level.length > 0; depth += 1) {
     const next: string[] = [];
     for (const id of level) {
-      if (read >= TOUCHED_LOGS) {
-        truncated = true;
-        return { found, started, unread, truncated };
-      }
-      read += 1;
-      const scanned = subAgentsIn(sessionRoot, `${id}.jsonl`);
-      unread += scanned.unread;
-      truncated ||= scanned.truncated;
-      for (const child of scanned.children) {
-        if (seen.has(child.session)) continue;
-        seen.add(child.session);
-        found.push(child.session);
-        started.push(child);
-        next.push(child.session);
+      for (const root of roots) {
+        if (names.get(root)?.has(`${id}.jsonl`) === false) continue;
+        const scanned = subAgentsIn(root, `${id}.jsonl`);
+        if (scanned.absent) continue;
+        if (walked.read >= TOUCHED_LOGS) return { started, startedAt, unread, truncated: true };
+        walked.read += 1;
+        unread += scanned.unread;
+        truncated ||= scanned.truncated;
+        for (const { at, ...child } of scanned.children) {
+          newer(startedAt, child.session, at);
+          const held = started.get(child.session);
+          if (held === undefined) started.set(child.session, child);
+          else if (held.parent !== child.parent) {
+            const { parent: _, ...unsaid } = held;
+            started.set(child.session, unsaid);
+          }
+          if (asked.has(child.session)) continue;
+          asked.add(child.session);
+          next.push(child.session);
+        }
       }
     }
     level = next;
   }
   if (level.length > 0) truncated = true;
-  return { found, started, unread, truncated };
+  return { started, startedAt, unread, truncated };
 }
 
 /**
@@ -308,7 +515,7 @@ function childSessionsOf(
  */
 export function holdsPeopleRecords(
   root: string,
-  options: { readonly layout?: TouchedLayout; readonly sessionRoot?: string } = {},
+  options: { readonly layout?: TouchedLayout; readonly sessionRoot?: SessionRoots } = {},
 ): boolean {
   const layout = options.layout ?? "harness";
   const dir = join(root, relFor(layout, dirname(controlPaths(root).peopleTouchedFile)));
@@ -324,101 +531,381 @@ export function holdsPeopleRecords(
 /** One read buffer for every log a scan opens (the scan is synchronous). */
 let scanChunk: Buffer | undefined;
 
+/** One use of a profile that a conversation's own log records. */
+type LoggedUse = {
+  readonly session: string;
+  /** The run of the nearest stamp above the line; absent when none is, or none can be read. */
+  readonly run?: string;
+  /** When, in epoch milliseconds; not a number when that can't be read. */
+  readonly at: number;
+  readonly grant?: string;
+  readonly rev?: unknown;
+};
+
+/** One `run_stamp` line of a conversation's own log. */
+type LoggedStamp = {
+  /** Absent when the line can't be read, or names no run. */
+  readonly run?: string;
+  /** The run it names as the one that started that run. */
+  readonly parent?: string;
+  /** When, in epoch milliseconds; not a number when that can't be read. */
+  readonly at: number;
+  /** Whether a use of a profile stands above it. */
+  readonly below: boolean;
+};
+
+const timeOf = (ts: unknown): number =>
+  typeof ts === "number" ? ts : Date.parse(typeof ts === "string" ? ts : "");
+
+/** What a use's row and its line both say: the conversation, the grant and its revision. */
+const useKey = (session: string, grant: string, rev: unknown): string =>
+  JSON.stringify([session, grant, rev ?? null]);
+
 /**
- * The conversations under `sessionRoot` whose own log holds a `people_projected` line
- * (naming one of `grants`, when given). Bounded like the child walk: past
- * {@link TOUCHED_LOGS} logs, or a log past its byte cap, the answer is `truncated`.
- * Reads only, with no link followed.
+ * The uses of a profile that the logs in `sessionRoot` record: each `people_projected` line
+ * (naming one of `grants`, when given), once for each run, at the first of its lines, or once
+ * for each grant and revision where no stamp says the run. And, by conversation, every
+ * `run_stamp` line of its log: only the reader knows which conversations are touched, and
+ * since when. Bounded like the child walk: past {@link TOUCHED_LOGS} logs, or a log past its
+ * byte cap, the answer is `truncated`. Reads only, with no link followed.
  */
 function projectedSessions(
-  sessionRoot: string,
+  sessionRoot: SessionRoots,
   grants: ReadonlySet<string> | undefined,
-): { readonly found: readonly string[]; readonly unread: number; readonly truncated: boolean } {
-  if (!existsSync(sessionRoot)) return { found: [], unread: 0, truncated: false };
-  let names: string[];
-  try {
-    names = readdirSync(sessionRoot).filter((name) => name.endsWith(".jsonl"));
-  } catch {
-    return { found: [], unread: 1, truncated: false };
-  }
-  const found: string[] = [];
-  let unread = 0;
-  let truncated = false;
-  let read = 0;
-  for (const name of names.sort()) {
-    const id = name.slice(0, -".jsonl".length);
-    if (!SESSION_ID_RE.test(id)) continue;
-    if (read >= TOUCHED_LOGS) {
-      truncated = true;
-      break;
-    }
-    read += 1;
-    let hit = false;
-    const scanned = scanLog(sessionRoot, name, "people_projected", (event) => {
-      if (event.kind !== "people_projected") return;
-      const grant = (event.payload as { grant?: unknown } | null | undefined)?.grant;
-      if (grants !== undefined && (typeof grant !== "string" || !grants.has(grant))) return;
-      hit = true;
-    });
+): {
+  readonly found: readonly LoggedUse[];
+  readonly stamps: ReadonlyMap<string, readonly LoggedStamp[]>;
+  readonly unread: number;
+  readonly truncated: boolean;
+} {
+  const logs = sessionLogsIn(sessionRoot);
+  const found: LoggedUse[] = [];
+  const stamps = new Map<string, LoggedStamp[]>();
+  let { unread, truncated } = logs;
+  for (const { root, id: session } of logs.logs) {
+    let running: string | undefined;
+    const uses = new Map<string, LoggedUse>();
+    const stamped = (stamp: Omit<LoggedStamp, "below">): void => {
+      running = stamp.run;
+      const held = stamps.get(session) ?? [];
+      held.push({ ...stamp, below: uses.size > 0 });
+      stamps.set(session, held);
+    };
+    const scanned = scanLog(
+      root,
+      `${session}.jsonl`,
+      ["people_projected", "run_stamp"],
+      ({ kind, payload, ts }) => {
+        const said = (payload ?? {}) as Readonly<Record<string, unknown>>;
+        if (kind === "run_stamp") {
+          const { run, parent } = said;
+          stamped({
+            ...(isOwnRunId(run) ? { run } : {}),
+            ...(isOwnRunId(parent) ? { parent } : {}),
+            at: timeOf(ts),
+          });
+        }
+        if (kind !== "people_projected") return;
+        const grant = typeof said["grant"] === "string" ? said["grant"] : undefined;
+        if (grants !== undefined && (grant === undefined || !grants.has(grant))) return;
+        const key = running ?? useKey(session, grant ?? "", said["rev"]);
+        const at = timeOf(ts);
+        uses.set(key, {
+          session,
+          ...(running !== undefined ? { run: running } : {}),
+          at: Math.min(uses.get(key)?.at ?? at, at),
+          ...(grant !== undefined ? { grant } : {}),
+          rev: said["rev"],
+        });
+      },
+      (line) => {
+        // A stamp that can't be read hides no use, only which run the next ones are of.
+        if (line.includes("people_projected")) return false;
+        stamped({ at: Number.NaN });
+        return true;
+      },
+    );
     unread += scanned.unread;
     truncated ||= scanned.truncated;
-    if (hit) found.push(id);
+    found.push(...uses.values());
   }
-  return { found, unread, truncated };
+  return { found, stamps, unread, truncated };
 }
 
-/** The sub-agents one log's `sub_agent_start` lines name. Reads only. */
+/** One line of a log that says who runs in it, or whom it started: only ids of their shape. */
+type LoggedStart =
+  | {
+      readonly kind: "stamp";
+      /** Absent when the stamp names no run. */
+      readonly run?: string;
+      /** The run it names as the one that started that run. */
+      readonly parent?: string;
+      /** Whether it says nothing of a run that started it. */
+      readonly first: boolean;
+    }
+  | {
+      readonly kind: "child";
+      readonly run?: string;
+      readonly session?: string;
+      /** The run of the nearest stamp above; absent when none is, or none can be read. */
+      readonly parent?: string;
+      /** When, in epoch milliseconds; not a number when that can't be read. */
+      readonly at: number;
+    };
+
+/**
+ * Hand `visit` each `run_stamp` and `sub_agent_start` line of one log, in its order, each
+ * sub-agent with the run that started it. The one reading of who started what: a stamp that
+ * can't be read, or names no run of this harness, leaves the lines after it to no run. Such
+ * a line hides no sub-agent, so it is counted apart, in `damagedStamps`. Reads only.
+ */
+function scanStarts(
+  sessionRoot: string,
+  rel: string,
+  visit: (line: LoggedStart) => void,
+): ReturnType<typeof scanLog> & { readonly damagedStamps: number } {
+  let running: string | undefined;
+  let damagedStamps = 0;
+  const scanned = scanLog(
+    sessionRoot,
+    rel,
+    ["run_stamp", "sub_agent_start"],
+    (event) => {
+      const payload = (event.payload ?? {}) as Readonly<Record<string, unknown>>;
+      if (event.kind === "run_stamp") {
+        const { run, parent } = payload;
+        running = isOwnRunId(run) ? run : undefined;
+        visit({
+          kind: "stamp",
+          ...(running !== undefined ? { run: running } : {}),
+          ...(isOwnRunId(parent) ? { parent } : {}),
+          first: parent === undefined,
+        });
+      } else if (event.kind === "sub_agent_start") {
+        const { childRunId: run, childSessionId: session } = payload;
+        visit({
+          kind: "child",
+          ...(isOwnRunId(run) ? { run } : {}),
+          ...(typeof session === "string" && SESSION_ID_RE.test(session) ? { session } : {}),
+          ...(running !== undefined ? { parent: running } : {}),
+          at: timeOf(event.ts),
+        });
+      }
+    },
+    (line) => {
+      if (line.includes("run_stamp")) running = undefined;
+      if (line.includes("sub_agent_start")) return false;
+      damagedStamps += 1;
+      return true;
+    },
+  );
+  return { ...scanned, damagedStamps };
+}
+
+/** The sub-agents one log's `sub_agent_start` lines name, and when. Reads only. */
 function subAgentsIn(
   sessionRoot: string,
   rel: string,
 ): {
-  readonly children: readonly StartedSubAgent[];
+  readonly children: readonly (StartedSubAgent & { readonly at: number })[];
   readonly unread: number;
   readonly truncated: boolean;
+  readonly absent: boolean;
 } {
-  const children: StartedSubAgent[] = [];
-  const scanned = scanLog(sessionRoot, rel, "sub_agent_start", (event) => {
-    if (event.kind !== "sub_agent_start") return;
-    const { childSessionId: session, childRunId: run } = (event.payload ?? {}) as {
-      readonly childSessionId?: unknown;
-      readonly childRunId?: unknown;
-    };
-    if (typeof session !== "string" || !SESSION_ID_RE.test(session)) return;
-    children.push({ session, ...(isRunId(run) ? { run } : {}) });
+  const children: (StartedSubAgent & { readonly at: number })[] = [];
+  const { unread, truncated, absent } = scanStarts(sessionRoot, rel, (line) => {
+    if (line.kind !== "child" || line.session === undefined) return;
+    const { session, run, parent, at } = line;
+    children.push({
+      session,
+      ...(run !== undefined ? { run } : {}),
+      ...(parent !== undefined ? { parent } : {}),
+      at,
+    });
   });
-  return { children, unread: scanned.unread, truncated: scanned.truncated };
+  return { children, unread, truncated, absent };
+}
+
+/** One start that a session log records. */
+export type RunStart = {
+  /** Absent when no run is named above the line: the conversation itself started it. */
+  readonly run?: string;
+  /** The conversation whose log says so. */
+  readonly session: string;
+};
+
+/** What a harness's session logs say of who started each run and each child conversation. */
+export type RunStarters = {
+  /** By a run or a child conversation: every start of it that a log records. */
+  readonly starts: ReadonlyMap<string, readonly RunStart[]>;
+  /**
+   * By a run: the conversations its own stamps are in, and whether one of those stamps names
+   * no run that started it.
+   */
+  readonly stamps: ReadonlyMap<
+    string,
+    { readonly sessions: readonly string[]; readonly first: boolean }
+  >;
+  /** Logs and lines that could not be used. */
+  readonly unread: number;
+  /** Whether a cap stopped the scan: then there may be more starts than this says. */
+  readonly truncated: boolean;
+};
+
+/** A run of this harness: one that ran on a federated peer left no log here. */
+const isOwnRunId = (value: unknown): value is string =>
+  isRunId(value) && classifyRunId(value).family !== "federation";
+
+/**
+ * Who started each run and each child conversation, from the session logs in the folders of
+ * `sessionRoot`, joined: a `run_stamp` line says which run runs in that conversation and which one
+ * started it, and a `sub_agent_start` line names the child's conversation and run, started by
+ * the run of the nearest stamp above it. Only ids of a run's or a conversation's shape are
+ * taken; a stamp that names no such run leaves the lines after it to the conversation. A
+ * child on a federated peer is left out.
+ *
+ * Bounded like every scan here: past {@link TOUCHED_LOGS} logs, or a log past its byte cap,
+ * the answer is `truncated`. Reads only, with no link followed. A reader that must not miss a
+ * start treats `unread`, `truncated` and a run that is in neither map as one it cannot place.
+ *
+ * First consumer: Home's people check, which decides what a sub-agent wrote by the run that
+ * started it. Next: a saved summary's own record of who started its conversation joins this
+ * answer, and {@link readTouchedSessions} reads the children from it.
+ */
+export function runStartersIn(sessionRoot: SessionRoots): RunStarters {
+  const starts = new Map<string, RunStart[]>();
+  const stamps = new Map<string, { sessions: string[]; first: boolean }>();
+  const logs = sessionLogsIn(sessionRoot);
+  let { unread, truncated } = logs;
+  const started = (id: string, by: RunStart): void => {
+    const held = starts.get(id);
+    if (held === undefined) starts.set(id, [by]);
+    else if (!held.some((each) => each.run === by.run && each.session === by.session)) {
+      held.push(by);
+    }
+  };
+  for (const { root, id: session } of logs.logs) {
+    const scanned = scanStarts(root, `${session}.jsonl`, (line) => {
+      const { run, parent } = line;
+      if (line.kind === "child") {
+        const by = { ...(parent !== undefined ? { run: parent } : {}), session };
+        if (run !== undefined) started(run, by);
+        if (line.session !== undefined) started(line.session, by);
+        return;
+      }
+      if (run === undefined) return;
+      const stamp = stamps.get(run) ?? { sessions: [], first: false };
+      if (!stamp.sessions.includes(session)) stamp.sessions.push(session);
+      if (line.first) stamp.first = true;
+      stamps.set(run, stamp);
+      if (parent !== undefined) started(run, { run: parent, session });
+    });
+    unread += scanned.unread + scanned.damagedStamps;
+    truncated ||= scanned.truncated;
+  }
+  return { starts, stamps, unread, truncated };
 }
 
 /**
- * Hand `visit` each event of one log whose line contains `needle`, read in chunks inside
- * the session root with no link followed. A line that does not parse counts unread; a
- * log past its byte cap is truncated; an absent log is none.
+ * Whether a conversation was started by nothing else, as its own transcript says: it begins
+ * with a run's stamp that names no run that started it, before any message, or names one that
+ * `isJob` answers true for: a job's root run holds no conversation, so none started this one.
+ * A sub-agent's first stamp always names the run of a conversation. False when it has no
+ * transcript in these folders, or when a line before that stamp can't be read. Reads the
+ * beginning of its own log only.
+ *
+ * First consumer: Home's people check, which asks no other log about such a conversation.
+ */
+export function startedByNothing(
+  sessionRoot: SessionRoots,
+  session: string,
+  isJob: (run: string) => boolean = () => false,
+): boolean {
+  if (!SESSION_ID_RE.test(session)) return false;
+  let opens = false;
+  for (const root of rootsIn(sessionRoot)) {
+    let first: boolean | undefined;
+    const scanned = scanLog(root, `${session}.jsonl`, [""], ({ kind, payload }) => {
+      if (kind === "run_stamp") {
+        const { run, parent } = (payload ?? {}) as Readonly<Record<string, unknown>>;
+        first = isOwnRunId(run) && (parent === undefined || (isOwnRunId(parent) && isJob(parent)));
+      } else if (kind === "user_message" || kind === "assistant_message") first = false;
+      return first !== undefined;
+    });
+    if (scanned.unread > 0 || first === false) return false;
+    opens ||= first === true;
+  }
+  return opens;
+}
+
+/** The logs in the folders of `sessionRoot`, sorted, at most {@link TOUCHED_LOGS} in each. */
+function sessionLogsIn(sessionRoot: SessionRoots): {
+  readonly logs: readonly { readonly root: string; readonly id: string }[];
+  readonly unread: number;
+  readonly truncated: boolean;
+} {
+  const logs: { readonly root: string; readonly id: string }[] = [];
+  let unread = 0;
+  let truncated = false;
+  for (const root of rootsIn(sessionRoot)) {
+    if (!existsSync(root)) continue;
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      unread += 1;
+      continue;
+    }
+    const ids = names
+      .filter((name) => name.endsWith(".jsonl"))
+      .map((name) => name.slice(0, -".jsonl".length))
+      .filter((id) => SESSION_ID_RE.test(id))
+      .sort();
+    truncated ||= ids.length > TOUCHED_LOGS;
+    for (const id of ids.slice(0, TOUCHED_LOGS)) logs.push({ root, id });
+  }
+  return { logs, unread, truncated };
+}
+
+/**
+ * Hand `visit` each event of one log whose line contains one of `needles`, in the log's
+ * order, read in chunks inside the session root with no link followed, until one answers
+ * true. A line that does not parse counts unread, unless `damaged` answers true for it; a log
+ * past its byte cap is truncated; an absent log is none.
  */
 function scanLog(
   sessionRoot: string,
   rel: string,
-  needle: string,
-  visit: (event: { readonly kind?: unknown; readonly payload?: unknown }) => void,
-): { readonly unread: number; readonly truncated: boolean } {
+  needles: readonly string[],
+  visit: (event: {
+    readonly kind?: unknown;
+    readonly payload?: unknown;
+    readonly ts?: unknown;
+  }) => unknown,
+  damaged: (line: string) => boolean = () => false,
+): { readonly unread: number; readonly truncated: boolean; readonly absent: boolean } {
   const opened = openForReadFd(sessionRoot, rel, {
     maxBytes: "in-parts",
     followLeafSymlink: false,
   });
   if (!opened.ok) {
-    return { unread: opened.code === "not-found" ? 0 : 1, truncated: false };
+    const absent = opened.code === "not-found";
+    return { unread: absent ? 0 : 1, truncated: false, absent };
   }
+  const absent = false;
   let unread = 0;
+  let done = false;
   const take = (line: string): void => {
-    if (!line.includes(needle)) return;
+    if (done || line === "" || !needles.some((needle) => line.includes(needle))) return;
     let value: unknown;
     try {
       value = JSON.parse(line);
     } catch {
-      unread += 1;
+      if (!damaged(line)) unread += 1;
       return;
     }
     if (typeof value !== "object" || value === null) return;
-    visit(value as { kind?: unknown; payload?: unknown });
+    done = visit(value as { kind?: unknown; payload?: unknown; ts?: unknown }) === true;
   };
   try {
     scanChunk ??= Buffer.alloc(LOG_CHUNK_BYTES);
@@ -426,8 +913,8 @@ function scanLog(
     // The pieces of a line that runs over several chunks, joined once it has ended.
     let pieces: Buffer[] = [];
     let position = 0;
-    for (;;) {
-      if (position >= TOUCHED_LOG_MAX_BYTES) return { unread, truncated: true };
+    while (!done) {
+      if (position >= TOUCHED_LOG_MAX_BYTES) return { unread, truncated: true, absent };
       const got = readSync(opened.fd, chunk, 0, LOG_CHUNK_BYTES, position);
       if (got === 0) break;
       position += got;
@@ -443,7 +930,7 @@ function scanLog(
       if (from < got) pieces.push(Buffer.from(data.subarray(from)));
     }
     // A final line still being written is not a line yet; a whole one without its newline is.
-    if (pieces.length > 0) {
+    if (!done && pieces.length > 0) {
       const text = Buffer.concat(pieces).toString("utf8");
       try {
         JSON.parse(text);
@@ -453,11 +940,11 @@ function scanLog(
       }
     }
   } catch {
-    return { unread: unread + 1, truncated: false };
+    return { unread: unread + 1, truncated: false, absent };
   } finally {
     closeSync(opened.fd);
   }
-  return { unread, truncated: false };
+  return { unread, truncated: false, absent };
 }
 
 /** One row of `touched.jsonl`: ids, counts and a keyed pseudonym; never a note. */
@@ -465,6 +952,13 @@ export type TouchedRowInput = {
   readonly at: string;
   readonly session: string;
   readonly run?: string;
+  /**
+   * The run that started what this row tells of: the run it names, else the conversation. A
+   * sub-agent's row names the run that started it, whoever writes the row
+   * ({@link appendTouchedChildren}), unless that can't be told; the row of a later run of the
+   * same conversation names what started that run, never what started an earlier one. An id only.
+   */
+  readonly parent?: string;
   readonly grant: string;
   readonly rev: number;
   readonly slot: string;
@@ -486,12 +980,14 @@ export type TouchedRowInput = {
 export async function appendTouchedRow(harnessDir: string, row: TouchedRowInput): Promise<boolean> {
   if (!SESSION_ID_RE.test(row.session) || !isId("pgr", row.grant)) return false;
   if (row.run !== undefined && !isRunId(row.run)) return false;
+  if (row.parent !== undefined && !isRunId(row.parent)) return false;
   return appendTouchedLines(harnessDir, () => [
     {
       v: 1,
       at: row.at,
       session: row.session,
       ...(row.run !== undefined ? { run: row.run } : {}),
+      ...(row.parent !== undefined ? { parent: row.parent } : {}),
       grant: row.grant,
       rev: row.rev,
       slot: row.slot,
@@ -603,7 +1099,7 @@ export function readTouchedConversation(
       if (row.session === session) uses.set(row.grant, useOf(row));
     }
     const untold = new Set<string>();
-    const logged = scanLog(sessionRoot, `${session}.jsonl`, "people_projected", (event) => {
+    const logged = scanLog(sessionRoot, `${session}.jsonl`, ["people_projected"], (event) => {
       if (event.kind !== "people_projected") return;
       const payload = (event.payload ?? {}) as Readonly<Record<string, unknown>>;
       const use = useOf(payload);
@@ -648,17 +1144,23 @@ export function subAgentsStartedBy(
   readonly unread: number;
   readonly truncated: boolean;
 } {
-  const { started, unread, truncated } = childSessionsOf(sessionRoot, [session]);
-  return { started, unread, truncated };
+  const found = childSessionsOf(sessionRoot, [session], newWalk());
+  return {
+    started: [...found.started.values()].filter((child) => child.session !== session),
+    unread: found.unread,
+    truncated: found.truncated,
+  };
 }
 
 /**
  * Append one row to `touched.jsonl` for each of `children` under each of `uses`: the
  * sub-agents of a conversation that used a profile are part of it. All of them in one
  * append, as {@link appendTouchedRow} writes one. With no use known, one row a child that
- * names no grant. A child the file already names under that grant gets no second row, so a
- * conversation resumed for each message writes its earlier sub-agents once. Answers whether
- * every row is there.
+ * names no grant. Each row names the run that started the child, when `children` says it and
+ * it is a run's id: that places the child once the logs are gone, and a row without it is one
+ * whose start can't be told. A child the file already names under that grant gets no second
+ * row, so a conversation resumed for each message writes its earlier sub-agents once. Answers
+ * whether every row is there.
  *
  * First consumer: the runtime's people guard, before a sub-agent's first write and at a
  * conversation's first use of a grant.
@@ -687,6 +1189,7 @@ export async function appendTouchedChildren(
           at,
           session: child.session,
           ...(child.run !== undefined ? { run: child.run } : {}),
+          ...(isOwnRunId(child.parent) ? { parent: child.parent } : {}),
           ...useOf(use),
           claims: 0,
         }))

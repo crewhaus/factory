@@ -4,15 +4,18 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { DOMAIN, aesKey, bytesOf, hmacHex, keyCheck, open, personKeyAad } from "./crypto";
 import { VaultError } from "./files";
@@ -26,7 +29,14 @@ import {
   snapshot,
   tempDir,
 } from "./test-helpers";
-import { type Vault, type VaultObservation, normalizeNote, openVault } from "./vault";
+import {
+  type ErasureMark,
+  type ErasureReach,
+  type Vault,
+  type VaultObservation,
+  normalizeNote,
+  openVault,
+} from "./vault";
 
 afterAll(removeTempDirs);
 
@@ -236,7 +246,7 @@ describe("the grants a person has, and the copies kept with people records", () 
   test("grantsOf reads ids only, tolerates an absent directory, and passes over a bad name", async () => {
     const { vault, root } = await readyVault();
     const psn = await person(vault);
-    expect(vault.grantsOf(psn)).toEqual({ grants: [], unread: 0 });
+    expect(vault.grantsOf(psn)).toEqual({ grants: [], unread: 0, unreadGrants: [] });
     const pgr = mintId("pgr");
     mkdirSync(join(root, "grants"), { recursive: true });
     writeFileSync(
@@ -244,10 +254,14 @@ describe("the grants a person has, and the copies kept with people records", () 
       JSON.stringify({ pgr, person: psn, harness: "hrn_00000000000000a1", purposes: ["x"] }),
     );
     writeFileSync(join(root, "grants", "not-a-grant.json"), "{}");
-    writeFileSync(join(root, "grants", `${mintId("pgr")}.json`), "not json");
+    // One that is no JSON, and one that says nobody's name: either may be this person's.
+    const unread = [mintId("pgr"), mintId("pgr")].sort() as [string, string];
+    writeFileSync(join(root, "grants", `${unread[0]}.json`), "not json");
+    writeFileSync(join(root, "grants", `${unread[1]}.json`), JSON.stringify({ pgr: unread[1] }));
     expect(vault.grantsOf(psn)).toEqual({
       grants: [{ pgr, person: psn, harness: "hrn_00000000000000a1" }],
-      unread: 1,
+      unread: 2,
+      unreadGrants: unread,
     });
     expect(vault.grantsOf(mintId("psn")).grants).toEqual([]);
     await vault.write(async (w) =>
@@ -278,6 +292,98 @@ describe("the grants a person has, and the copies kept with people records", () 
       false,
     );
     expect(existsSync(none.root)).toBe(false);
+  });
+});
+
+describe("a harness's index", () => {
+  test("is removed for that harness only, twice is fine, and never through a link", async () => {
+    const { vault, root, base } = await readyVault();
+    const [one, two] = ["hrn_0000000000000001", "hrn_0000000000000002"] as const;
+    const at = (hrn: string): string => join(root, "harnesses", hrn, "index.sealed");
+    await vault.write(async (w) => {
+      for (const hrn of [one, two]) w.writeHarnessIndex(hrn, { iv: "a", ct: "b" });
+      w.writePack(one, mintId("pgr"), { iv: "a", ct: "b" });
+    });
+    await vault.write(async (w) => {
+      w.removeHarnessIndex(one);
+      w.removeHarnessIndex(one);
+      w.removeHarnessIndex("../people");
+    });
+    expect([existsSync(at(one)), existsSync(at(two))]).toEqual([false, true]);
+    expect(readdirSync(join(root, "harnesses", one, "packs"))).toHaveLength(1);
+    const elsewhere = join(base, "elsewhere");
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, "index.sealed"), "theirs");
+    const linked = "hrn_0000000000000003";
+    symlinkSync(elsewhere, join(root, "harnesses", linked));
+    const err = await failure(() => vault.write(async (w) => w.removeHarnessIndex(linked)));
+    expect(err.code).toBe("unsafe-path");
+    expect(readFileSync(join(elsewhere, "index.sealed"), "utf8")).toBe("theirs");
+  });
+});
+
+describe("a mark that grows while the erasure runs", () => {
+  test("unites what is added, sorted, and keeps everything else the plan recorded", async () => {
+    const { vault } = await readyVault();
+    const [sam, dana] = [await person(vault, "Sam"), await person(vault, "Dana")];
+    const hrn = "hrn_0000000000000001";
+    const add = { hrn, sessions: ["sess_a", "sess_b"], runs: ["run_1"], decisions: ["appr_1"] };
+    const extend = (psn: string, reach: readonly ErasureReach[]) =>
+      vault.write(async (w) => w.extendErasure(psn, reach));
+    expect((await failure(() => extend(sam, [add]))).code).toBe("invalid");
+    expect((await failure(() => extend(mintId("psn"), [add]))).code).toBe("not-found");
+    const mark: ErasureMark = {
+      per: mintId("per"),
+      by: OWNER,
+      at: "2026-11-12T09:00:00.000Z",
+      kekTarget: 2,
+      inventoryDigest: "0".repeat(64),
+      removed: { notes: 1, revisions: 1, rejected: 0, exports: 0 },
+      residue: [],
+      planDigest: "1".repeat(64),
+      stores: { conversations: 1 },
+      reach: [
+        {
+          ...{ hrn, grants: ["pgr_1"], sessions: ["sess_c"], runs: [], decisions: ["appr_2"] },
+          rootDigest: "2".repeat(64),
+        },
+      ],
+    };
+    await vault.write(async (w) => w.markErasing(sam, mark));
+    const unknown = { hrn: "hrn_0000000000000002", sessions: ["sess_x"], runs: [], decisions: [] };
+    await extend(sam, [add, unknown]);
+    await extend(sam, [add]);
+    expect(vault.row(sam)?.erasure).toEqual({
+      ...mark,
+      reach: [
+        {
+          hrn,
+          grants: ["pgr_1"],
+          sessions: ["sess_a", "sess_b", "sess_c"],
+          runs: ["run_1"],
+          decisions: ["appr_1", "appr_2"],
+          rootDigest: "2".repeat(64),
+        },
+      ],
+    });
+    expect(vault.row(dana)?.state).toBe("active");
+    // Where the conversations are, and what stays, are the newest that were given.
+    const [rootDigest, residue] = ["3".repeat(64), [{ code: "thredz" as const, hrn }]];
+    await vault.write(async (w) => w.extendErasure(sam, [{ ...add, rootDigest }], { residue }));
+    await extend(sam, [add]);
+    const moved = vault.row(sam)?.erasure;
+    expect([moved?.reach?.[0]?.rootDigest, moved?.residue]).toEqual([rootDigest, residue]);
+    // What was found and done on a harness stays said, and lost packs add up.
+    const said = { holds: true, clearing: rootDigest, done: true } as const;
+    const lost = (...noRecord: string[]) =>
+      vault.write(async (w) => w.extendErasure(sam, [], { noRecord }));
+    await extend(sam, [{ ...add, ...said }]);
+    await lost("hrn_b");
+    await lost("hrn_a");
+    await extend(sam, [add]);
+    const last = vault.row(sam)?.erasure;
+    expect(last?.reach?.[0]).toMatchObject(said);
+    expect([last?.noRecord, last?.residue]).toEqual([["hrn_a", "hrn_b"], residue]);
   });
 });
 
@@ -318,6 +424,249 @@ describe("compare-and-set", () => {
       conflict: "stale_person_revision",
       current: { rev: 2, data: { label: "Samuel" } },
     });
+  });
+});
+
+/** File modes stop nobody on Windows, which has none, or as root. */
+const MODES_IGNORED = process.platform === "win32" || process.getuid?.() === 0;
+
+describe("a line an earlier append left unfinished", () => {
+  /** A piece of a line, and a whole one without its end: no reader takes either. */
+  const TAILS = (line: string): readonly string[] => [line.slice(0, 40), line];
+
+  test("never takes the next note revision with it", async () => {
+    for (const which of [0, 1]) {
+      const { vault, root } = await readyVault();
+      const psn = await person(vault);
+      const id = await addNote(vault, psn, "first");
+      const segment = join(spaceDir(root), "persons", psn, "claims", "000001.sealed");
+      const [line] = readFileSync(segment, "utf8").split("\n") as [string];
+      const other = line.replace(/"rev":1/, '"rev":2');
+      appendFileSync(segment, TAILS(other)[which] as string);
+      const before = await vault.readClaims<Note>(psn);
+      expect(before.map((n) => n.rev)).toEqual([1]);
+      expect(
+        await vault.appendClaimRevision(psn, note(id, "second"), { expectRev: 1 }),
+      ).toMatchObject({ rev: 2 });
+      const after = await vault.readClaims<Note>(psn);
+      expect(after.map((n) => [n.rev, n.value])).toEqual([
+        [1, "first"],
+        [2, "second"],
+      ]);
+      await addNote(vault, psn, "another");
+      expect(await vault.readClaims<Note>(psn)).toHaveLength(3);
+    }
+  }, 20_000); // two vaults and their keys
+
+  test("never takes the next export, activity or erasure record with it", async () => {
+    const { vault, root } = await readyVault();
+    const psn = await person(vault);
+    const dir = join(spaceDir(root), "persons", psn);
+    const row = { at: "t", actor: OWNER, event: "claim.created", counts: { notes: 1 } } as const;
+    const exported = { at: "t", by: OWNER, counts: { notes: 1 }, sha256: "0" };
+    await vault.write(async (w) => {
+      w.appendActivity(psn, row);
+      w.appendExport(psn, { pex: mintId("pex"), ...exported });
+    });
+    appendFileSync(join(dir, "activity", "000001.jsonl"), '{"v":1,"at":"t","act');
+    appendFileSync(join(dir, "exports.jsonl"), '{"v":1,"pex":"pe');
+    writeFileSync(join(root, "erasures.jsonl"), '{"v":1,"per":"per');
+    const pex = mintId("pex");
+    await vault.write(async (w) => {
+      w.appendActivity(psn, row);
+      w.appendExport(psn, { pex, ...exported });
+    });
+    expect(vault.readActivity(psn, 10).rows).toHaveLength(2);
+    expect(vault.readExports(psn).map((e) => e.pex)).toContain(pex);
+    expect(vault.readExports(psn)).toHaveLength(2);
+    const { digest } = await vault.inventory(psn);
+    await vault.write(async (w) => {
+      w.markErasing(psn, {
+        per: mintId("per"),
+        by: OWNER,
+        at: "2026-11-12T09:00:00.000Z",
+        kekTarget: 2,
+        inventoryDigest: digest,
+        removed: { notes: 0, revisions: 0, rejected: 0, exports: 2 },
+        residue: [],
+      });
+      await w.eraseMarked(psn);
+    });
+    expect(vault.readErasures()).toHaveLength(1);
+  }, 20_000); // a vault's keys, and their rotation
+
+  test("a revision that can't be read back is an error, never an answer", async () => {
+    const { vault, root, secrets } = await readyVault();
+    const psn = await person(vault);
+    const id = await addNote(vault, psn, "first");
+    const segment = join(spaceDir(root), "persons", psn, "claims", "000001.sealed");
+    const size = readFileSync(segment).length;
+    const losing = mustOpen({
+      root,
+      secrets,
+      observe: (event) => {
+        if (event.op === "write" && event.file.includes("/claims/")) truncateSync(segment, size);
+      },
+    });
+    const err = await failure(() =>
+      losing.appendClaimRevision(psn, note(id, "second"), { expectRev: 1 }),
+    );
+    expect(err.code).toBe("unreadable");
+  });
+});
+
+describe("what a harness is given", () => {
+  const HRN = "hrn_00000000000000a1";
+  const SEALED = { iv: "a", ct: "b" };
+
+  test.skipIf(MODES_IGNORED)(
+    "a file that can't be looked at or deleted is an error, never taken for gone",
+    async () => {
+      const { vault, root } = await readyVault();
+      const pgr = mintId("pgr");
+      const grant = { pgr, person: mintId("psn"), harness: HRN };
+      await vault.write(async (w) => {
+        w.writePack(HRN, pgr, SEALED);
+        w.writeHarnessIndex(HRN, SEALED);
+      });
+      const dir = join(root, "harnesses", HRN);
+      const pack = join(dir, "packs", `${pgr}.sealed`);
+      const record = join(root, "grants", `${pgr}.json`);
+      mkdirSync(dirname(record));
+      writeFileSync(record, "{}\n");
+      const none: ReadonlySet<string> = new Set();
+      const inPacks = [
+        ["removePack", () => vault.write(async (w) => w.removePack(HRN, pgr))],
+        ["removeGrant", () => vault.write(async (w) => w.removeGrant(grant))],
+        ["keepOnlyPacks", () => vault.write(async (w) => w.keepOnlyPacks(HRN, none))],
+        ["removeHarness", () => vault.write(async (w) => w.removeHarness(HRN))],
+      ] as const;
+      const index = [
+        "removeHarnessIndex",
+        () => vault.write(async (w) => w.removeHarnessIndex(HRN)),
+      ] as const;
+      for (const [at, modes, acts] of [
+        [join(dir, "packs"), [0o000, 0o400, 0o600, 0o500], inPacks],
+        [dir, [0o000, 0o400, 0o600], [...inPacks, index]],
+        [dir, [0o500], [index]],
+        [join(root, "harnesses"), [0o000, 0o600], [...inPacks, index]],
+      ] as const) {
+        for (const mode of modes) {
+          for (const [name, act] of acts) {
+            await vault.write(async (w) => w.writeHarnessIndex(HRN, SEALED));
+            chmodSync(at, mode);
+            let err: VaultError;
+            try {
+              err = await failure(act);
+            } finally {
+              chmodSync(at, 0o700);
+            }
+            expect([name, mode, err.code]).toEqual([name, mode, "unreadable"]);
+            // It says which file by its place in the vault, never by this computer's path.
+            expect(err.message).not.toContain(root);
+            expect(existsSync(pack)).toBe(true);
+            // A grant whose pack is still there is still on record.
+            expect(existsSync(record)).toBe(true);
+          }
+        }
+      }
+      await vault.write(async (w) => {
+        w.removeGrant(grant);
+        w.removeHarnessIndex(HRN);
+      });
+      expect(filesUnder(join(root, "harnesses"))).toEqual([]);
+      expect(existsSync(record)).toBe(false);
+    },
+    20_000, // several writes under the lock for each mode
+  );
+
+  test("deleting a pack or writing an index takes every copy that was never put in place, and nothing else", async () => {
+    const { vault, root } = await readyVault();
+    const [gone, kept] = [mintId("pgr"), mintId("pgr")];
+    await vault.write(async (w) => {
+      w.writePack(HRN, gone, SEALED);
+      w.writePack(HRN, kept, SEALED);
+    });
+    const packs = join(root, "harnesses", HRN, "packs");
+    writeFileSync(join(packs, `.${gone}.sealed.0123456789ab.tmp`), "x");
+    writeFileSync(join(packs, `.${kept}.sealed.0123456789ab.tmp`), "x");
+    const unplaced = join(root, "harnesses", HRN, ".index.sealed.0123456789ab.tmp");
+    for (const act of ["writeHarnessIndex", "removeHarnessIndex"] as const) {
+      writeFileSync(unplaced, "x");
+      await vault.write(async (w) => w[act](HRN, SEALED));
+      expect(existsSync(unplaced)).toBe(false);
+    }
+    await vault.write(async (w) => w.removePack(HRN, gone));
+    expect(readdirSync(packs).sort()).toEqual(
+      [`.${kept}.sealed.0123456789ab.tmp`, `${kept}.sealed`].sort(),
+    );
+  });
+
+  test("keepOnlyPacks leaves the packs it is given and nothing else, whatever its name", async () => {
+    const { vault, root } = await readyVault();
+    const [a, b] = [mintId("pgr"), mintId("pgr")];
+    await vault.write(async (w) => {
+      w.writePack(HRN, a, SEALED);
+      w.writePack(HRN, b, SEALED);
+    });
+    const packs = join(root, "harnesses", HRN, "packs");
+    writeFileSync(join(packs, `.${a}.sealed.0123456789ab.tmp`), "x");
+    writeFileSync(join(packs, `${a}.sealed.bak`), "x");
+    mkdirSync(join(packs, "folder"));
+    writeFileSync(join(packs, "folder", `${b}.sealed`), "x");
+    expect(vault.packHolders(b)).toEqual({ harnesses: [HRN], unread: 0 });
+    expect(vault.packsBeside(HRN, new Set([a, b]))).toEqual(
+      [`.${a}.sealed.0123456789ab.tmp`, `${a}.sealed.bak`, "folder"].sort(),
+    );
+    expect(vault.packsBeside("../people", new Set())).toEqual([]);
+    await vault.write(async (w) => w.keepOnlyPacks(HRN, new Set([a])));
+    expect(readdirSync(packs)).toEqual([`${a}.sealed`]);
+    expect(vault.packHolders(b)).toEqual({ harnesses: [], unread: 0 });
+    await vault.write(async (w) => {
+      w.keepOnlyPacks(HRN, new Set([a]));
+      w.keepOnlyPacks("hrn_00000000000000ff", new Set());
+      w.keepOnlyPacks("../../vault.json", new Set());
+    });
+    expect(readdirSync(packs)).toEqual([`${a}.sealed`]);
+    expect(vault.harnessFolders()).toEqual([HRN]);
+  });
+
+  test("harnessIndex reads the index as it is sealed, and nothing that is not one", async () => {
+    const { vault, root } = await readyVault();
+    expect(vault.harnessIndex(HRN)).toBeUndefined();
+    await vault.write(async (w) => w.writeHarnessIndex(HRN, SEALED));
+    expect(vault.harnessIndex(HRN)).toMatchObject(SEALED);
+    expect(vault.harnessIndex("../people")).toBeUndefined();
+    writeFileSync(join(root, "harnesses", HRN, "index.sealed"), "{");
+    expect(vault.harnessIndex(HRN)).toBeUndefined();
+  });
+
+  test("a grant's record is absent, present, or there and not readable", async () => {
+    const { vault, root } = await readyVault();
+    const [pgr, psn] = [mintId("pgr"), mintId("psn")];
+    expect(vault.grantRecord(pgr)).toEqual({ state: "absent" });
+    expect(vault.grantRecord("../vault")).toEqual({ state: "absent" });
+    mkdirSync(join(root, "grants"));
+    const file = `grants/${pgr}.json`;
+    for (const [text, named] of [
+      ["{", {}],
+      ["", {}],
+      [JSON.stringify({ pgr, person: psn }), { person: psn }],
+      [JSON.stringify({ pgr, person: "sam" }), {}],
+    ] as const) {
+      writeFileSync(join(root, file), text);
+      expect(vault.grantRecord(pgr)).toEqual({ state: "unreadable", file, ...named });
+      expect(vault.grantRecords()).toEqual({ records: [], unread: 1, unreadGrants: [pgr] });
+    }
+    if (MODES_IGNORED) return;
+    chmodSync(join(root, "grants"), 0o000);
+    try {
+      expect(vault.grantRecord(pgr)).toEqual({ state: "unreadable", file });
+      const none = { records: [], unread: 1, unreadGrants: [], unlisted: true };
+      expect(vault.grantRecords()).toEqual(none as never);
+    } finally {
+      chmodSync(join(root, "grants"), 0o700);
+    }
   });
 });
 

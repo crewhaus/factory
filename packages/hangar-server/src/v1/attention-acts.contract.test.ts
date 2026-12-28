@@ -46,7 +46,7 @@ import { bootTestServer } from "../testkit";
 type Schema = { safeParse(value: unknown): { success: boolean } };
 const schemaOf = (id: string) => (SCHEMAS as unknown as Readonly<Record<string, Schema>>)[id];
 
-const SAID = "please refund jane example";
+const SAID = "please refund julia example";
 const AGO = (ms: number) => new Date(Date.now() - ms).toISOString();
 const AHEAD = (ms: number) => new Date(Date.now() + ms).toISOString();
 const DAY = 86_400_000;
@@ -395,7 +395,7 @@ describe("who may act, and on what", () => {
     });
     expect(snooze.status).toBe(404);
     expect([tree(a.dir), tree(b.dir)]).toEqual(before);
-  });
+  }, 20_000); // every write, asked three ways
 
   test("an operator does not decide a maintainer's request, and is not given one", async () => {
     const h = await harness({
@@ -470,7 +470,7 @@ describe("a refused request writes nothing", () => {
       state: "open",
       evidenceRev: item["evidenceRev"],
     });
-  });
+  }, 20_000); // sixteen requests, one after another
 });
 
 describe("what a choice starts", () => {
@@ -812,7 +812,8 @@ describe("attention.* on the harness's stream", () => {
       expect(data["harness"]).toBe(h.id);
     }
     const all = JSON.stringify(seen);
-    for (const plant of [SAID, "jane", "SendMessage", maintainer.principal, mintId("prn")]) {
+    // An id never holds i, l, o or u, so it can't spell this word.
+    for (const plant of [SAID, "julia", "SendMessage", maintainer.principal, mintId("prn")]) {
       expect(all.includes(plant)).toBe(false);
     }
   }, 20_000);

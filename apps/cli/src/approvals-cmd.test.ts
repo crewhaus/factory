@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -33,6 +34,7 @@ import {
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { parseManagerHook, resolveHookCommand } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import {
   NO_PRINCIPAL_REASON,
   type PendingApproval,
@@ -49,7 +51,9 @@ import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display
 import {
   AGENT_TOOL_REFUSAL,
   type ApprovalsDeps,
+  NO_HARNESS_FOLDER_LINE,
   NO_HARNESS_LINE,
+  decidedHereLine,
   displayPattern,
   isKnownHarness,
   masked,
@@ -331,19 +335,203 @@ describe("finding the harness when the store was found through the environment",
     expect(foldReadOnly(root).records[0]?.decision).toBe("grant");
   }, 30_000);
 
-  test("a root no harness names: decided, with the line that says pass --dir", async () => {
+  test("a root no harness names: decided once, with the line that says where to run it", async () => {
     const { hangarRoot } = await home();
     const r = rig(hangarRoot, tmp("approvals-elsewhere-"));
     const root = join(tmp("approvals-loose-"), "s");
     const p = await park(root);
+    // No harness to keep a rule in: nothing is decided, and the way out is named.
+    const always = await r.run(["grant", p.id, "--always"], { scopedSessionRoot: () => root });
+    expect(always.code).toBe(55);
+    expect(always.stderr).toContain("Run this in the harness's folder");
+    expect(always.stderr).not.toContain("--dir");
+    expect(foldReadOnly(root).records[0]?.decision).toBeUndefined();
     const answer = await r.run(["grant", p.id], { scopedSessionRoot: () => root });
     expect(answer.code).toBe(0);
-    expect(answer.stderr).toContain(NO_HARNESS_LINE);
+    expect(answer.stderr).toContain(NO_HARNESS_FOLDER_LINE);
     // No harness decided it, so nothing is kept in the working directory.
     expect(existsSync(join(r.harness, ".crewhaus"))).toBe(false);
   }, 30_000);
 
-  test("a root inside a governed harness that names no harness is decided only with --dir", async () => {
+  test("a root no harness names, from a harness's folder: that harness decides it, and keeps the rule", async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    mkdirSync(join(r.harness, ".crewhaus"));
+    const root = join(tmp("approvals-tenants-"), "tenant-a", "sessions");
+    const p = await park(root);
+    const answer = await r.run(["grant", p.id, "--always"], { scopedSessionRoot: () => root });
+    expect([answer.code, answer.stderr]).toEqual([0, `${decidedHereLine(r.harness)}\n`]);
+    const record = foldReadOnly(root).records[0];
+    expect([record?.decision, record?.always]).toEqual(["grant", true]);
+    expect(
+      JSON.parse(readFileSync(join(r.harness, ".crewhaus", "settings.json"), "utf8")),
+    ).toMatchObject({
+      permissions: { rules: [{ type: "alwaysAllow", pattern: "Write(notes/a.md)" }] },
+    });
+    expect(readStandingRules(r.harness).state).toBe("present");
+  }, 30_000);
+
+  test("from a governed harness's folder, its approver list decides such a root, with --always too", async () => {
+    const { hangarRoot, owner } = await home();
+    const r = rig(hangarRoot);
+    const member = linkMember(hangarRoot, MEMBER_USER, owner);
+    project(r.harness, owner, [{ principal: member, decide: "operator" }], hangarRoot);
+    const settings = join(r.harness, ".crewhaus", "settings.json");
+    const root = join(tmp("approvals-tenants-"), "tenant-a", "sessions");
+    const scoped = { scopedSessionRoot: () => root };
+    const p = await park(root);
+    for (const argv of [
+      ["grant", p.id],
+      ["grant", p.id, "--always"],
+    ]) {
+      const stranger = await r.run(argv, { ...scoped, identity: STRANGER });
+      expect([argv.join(" "), stranger.code]).toEqual([argv.join(" "), 51]);
+    }
+    expect(foldReadOnly(root).records[0]?.decision).toBeUndefined();
+    // A member's grant is for this call; the rule is the owner's to make.
+    const asked = await r.run(["grant", p.id, "--always"], { ...scoped, identity: MEMBER_USER });
+    expect(asked.code).toBe(0);
+    expect(foldReadOnly(root).records[0]?.decidedByPrincipal).toBe(member);
+    expect(readStandingRules(r.harness).state).toBe("absent");
+    expect(existsSync(settings)).toBe(false);
+    // The owner answers with the command the list shows, from any folder.
+    const listed = await r.run(["rules"]);
+    expect(listed.stdout).toContain(`asked for an approval kept in ${root}`);
+    const [, verb = ""] = listed.stdout.match(/crewhaus approvals (grant dec_.*)/) ?? [];
+    expect(verb).toEndWith(` --dir ${r.harness}`);
+    const answered = await rig(hangarRoot, tmp("approvals-elsewhere-")).run(verb.split(" "));
+    expect([answered.code, answered.stderr]).toEqual([0, ""]);
+    expect(JSON.parse(readFileSync(settings, "utf8"))).toMatchObject({
+      permissions: { rules: [{ type: "alwaysAllow", pattern: "Write(notes/a.md)" }] },
+    });
+    const q = await park(root, "Write", { path: "notes/b.md" });
+    expect((await r.run(["grant", q.id, "--always"], scoped)).code).toBe(0);
+    expect(JSON.parse(readFileSync(settings, "utf8"))).toMatchObject({
+      permissions: {
+        rules: [
+          { type: "alwaysAllow", pattern: "Write(notes/a.md)" },
+          { type: "alwaysAllow", pattern: "Write(notes/b.md)" },
+        ],
+      },
+    });
+  }, 30_000);
+
+  describe("a tenants root under another folder's `.crewhaus/tenants`", () => {
+    /** Folders that hold only a `.crewhaus/`, and where each keeps the root of `tenant-a`. */
+    const LAYOUTS = [
+      { name: "the user's own, a folder per harness", user: true, below: ["fleet"] },
+      { name: "the user's own, used as it is", user: true, below: [] },
+      { name: "any folder's, a folder per harness", user: false, below: ["fleet"] },
+      { name: "any folder's, used as it is", user: false, below: [] },
+    ] as const;
+
+    async function layout({ user, below }: (typeof LAYOUTS)[number]) {
+      const { hangarRoot, owner } = await home();
+      const above = tmp("approvals-above-");
+      const root = join(above, ".crewhaus", "tenants", ...below, "tenant-a", "sessions");
+      const p = await park(root);
+      const env = {
+        CREWHAUS_HANGAR_ROOT: hangarRoot,
+        CREWHAUS_REGISTRY_ROOT: user ? join(above, ".crewhaus") : tmp("approvals-registry-"),
+      };
+      return { hangarRoot, owner, above, root, p, over: { env, scopedSessionRoot: () => root } };
+    }
+    const kept = (dir: string): string[] => readdirSync(join(dir, ".crewhaus"));
+
+    for (const one of LAYOUTS) {
+      test(`${one.name}: the harness in the working directory decides, and keeps the rule`, async () => {
+        const { hangarRoot, owner, above, root, p, over } = await layout(one);
+        const governed = rig(hangarRoot);
+        project(governed.harness, owner, [], hangarRoot);
+        for (const flags of [[], ["--always"]]) {
+          const stranger = await governed.run(["grant", p.id, ...flags], {
+            ...over,
+            identity: STRANGER,
+          });
+          expect([flags, stranger.code]).toEqual([flags, 51]);
+        }
+        expect(foldReadOnly(root).records[0]?.decision).toBeUndefined();
+        const open = rig(hangarRoot);
+        mkdirSync(join(open.harness, ".crewhaus"));
+        for (const r of [governed, open]) {
+          const q = await park(root);
+          const answer = await r.run(["grant", q.id, "--always"], over);
+          expect([answer.code, answer.stderr]).toEqual([0, `${decidedHereLine(r.harness)}\n`]);
+          expect(
+            JSON.parse(readFileSync(join(r.harness, ".crewhaus", "settings.json"), "utf8")),
+          ).toMatchObject({
+            permissions: { rules: [{ type: "alwaysAllow", pattern: "Write(notes/a.md)" }] },
+          });
+        }
+        expect(kept(above)).toEqual(["tenants"]);
+      }, 30_000);
+    }
+
+    test("the user's own folder keeps no rule for one, wherever the command is run", async () => {
+      for (const one of LAYOUTS.filter((l) => l.user)) {
+        const { hangarRoot, above, root, p, over } = await layout(one);
+        for (const cwd of [above, tmp("approvals-elsewhere-")]) {
+          const answer = await rig(hangarRoot, cwd).run(["grant", p.id, "--always"], over);
+          expect([one.name, answer.code]).toEqual([one.name, 55]);
+          expect(answer.stderr).toContain("Run this in the harness's folder");
+        }
+        expect(foldReadOnly(root).records[0]?.decision).toBeUndefined();
+        expect(kept(above)).toEqual(["tenants"]);
+      }
+    }, 30_000);
+
+    test("a harness the user keeps in that folder too leaves it to the one in the working directory", async () => {
+      const { hangarRoot, above, p, over } = await layout(LAYOUTS[1]);
+      const r = rig(hangarRoot);
+      mkdirSync(join(r.harness, ".crewhaus"));
+      const registryDirs = () => [above, r.harness];
+      const answer = await r.run(["grant", p.id, "--always"], { ...over, registryDirs });
+      expect(answer.code).toBe(0);
+      expect(readStandingRules(r.harness).state).toBe("present");
+      expect(kept(above)).toEqual(["tenants"]);
+    }, 30_000);
+
+    test("a harness answers for its own tenants from any folder", async () => {
+      const { hangarRoot, above, p, over } = await layout(LAYOUTS[3]);
+      writeFileSync(join(above, "crewhaus.yaml"), "name: above\n");
+      const r = rig(hangarRoot);
+      mkdirSync(join(r.harness, ".crewhaus"));
+      const answer = await r.run(["grant", p.id, "--always"], over);
+      expect([answer.code, answer.stderr]).toEqual([0, ""]);
+      expect(readStandingRules(above).state).toBe("present");
+      expect(readStandingRules(r.harness).state).toBe("absent");
+    }, 30_000);
+  });
+
+  test("a tenants root kept inside a governed harness: its approver list decides, in its folder", async () => {
+    const { hangarRoot, owner } = await home();
+    const r = rig(hangarRoot);
+    project(r.harness, owner, [], hangarRoot);
+    for (const tenants of ["tenants", join("data", "tenants"), join(".crewhaus", "tenants", "x")]) {
+      const root = join(r.harness, tenants, "tenant-a", "sessions");
+      const scoped = { scopedSessionRoot: () => root };
+      const p = await park(root, "Write", { path: `${tenants}.md` });
+      for (const flags of [[], ["--always"]]) {
+        const stranger = await r.run(["grant", p.id, ...flags], { ...scoped, identity: STRANGER });
+        expect([tenants, stranger.code]).toEqual([tenants, 51]);
+        const away = await rig(hangarRoot, tmp("approvals-elsewhere-")).run(
+          ["grant", p.id, ...flags],
+          scoped,
+        );
+        expect([tenants, away.code]).toEqual([tenants, 55]);
+        expect(away.stderr).toContain(`run this in ${r.harness} without --dir`);
+      }
+      const always = await r.run(["grant", p.id, "--always"], scoped);
+      expect([tenants, always.code]).toEqual([tenants, 0]);
+      const q = await park(root);
+      expect((await r.run(["grant", q.id], scoped)).code).toBe(0);
+      expect(foldReadOnly(root).records.map((x) => x.decidedByPrincipal)).toEqual([owner, owner]);
+    }
+    const rules = readStandingRules(r.harness);
+    expect(rules.state === "present" && rules.rows).toHaveLength(3);
+  }, 30_000);
+
+  test("a root inside a governed harness that names no harness is decided only in its folder", async () => {
     const { hangarRoot, owner } = await home();
     const g = tmp("approvals-governed-");
     project(g, owner, [], hangarRoot);
@@ -357,11 +545,14 @@ describe("finding the harness when the store was found through the environment",
     // A known harness as the working directory, with no approver list of its own: the same.
     const known = tmp("approvals-known-");
     mkdirSync(join(known, ".crewhaus"), { recursive: true });
-    const fromKnown = await rig(hangarRoot, known).run(["grant", p.id], {
-      scopedSessionRoot: () => root,
-    });
-    expect(fromKnown.code).toBe(55);
-    expect(fromKnown.stderr).toContain("--dir");
+    for (const flags of [[], ["--always"]]) {
+      const fromKnown = await rig(hangarRoot, known).run(["grant", p.id, ...flags], {
+        scopedSessionRoot: () => root,
+      });
+      expect(fromKnown.code).toBe(55);
+      expect(fromKnown.stderr).toContain(`--dir ${g}`);
+    }
+    expect(readStandingRules(known).state).toBe("absent");
     expect(foldReadOnly(root).records[0]?.decision).toBeUndefined();
     expect(receipts(known)).toEqual([]);
   }, 30_000);
@@ -1025,6 +1216,34 @@ describe("whole-tool allows no record keeps", () => {
   }, 30_000);
 });
 
+// A folder's mode stops no one on Windows, and root writes whatever a mode says.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "while the approvals can't be locked, each act says so and changes nothing",
+  async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const root = sessionsOf(r.harness);
+    const p = await park(root);
+    const folder = join(root, "approvals.d");
+    const acts = [
+      ["defer", p.id, "--until", "2099-01-01T00:00:00Z", "--reason", "scheduled"],
+      ["supersede", p.id, "--reason", "other"],
+    ];
+    chmodSync(folder, 0o500);
+    for (const argv of [["grant", p.id], ["deny", p.id], ...acts]) {
+      const refused = await r.run(argv);
+      expect([argv[0], refused.code, refused.stdout]).toEqual([argv[0], 52, ""]);
+      expect(refused.stderr).toContain("this can't be written down now, so nothing was changed");
+      expect(refused.stderr).toContain(".crewhaus/sessions/approvals.d/lock");
+      expect(refused.stderr).not.toContain(r.harness);
+    }
+    chmodSync(folder, 0o700);
+    expect(decisionClaims(root)).toEqual([]);
+    for (const argv of acts) expect([argv[0], (await r.run(argv)).code]).toEqual([argv[0], 0]);
+  },
+  30_000,
+);
+
 describe("a command an agent's tool started", () => {
   test("decides nothing, and still lists", async () => {
     const { hangarRoot } = await home();
@@ -1049,6 +1268,38 @@ describe("a command an agent's tool started", () => {
     expect(receipts(r.harness)).toEqual([]);
     expect((await r.run(["list"], { env })).code).toBe(0);
     expect((await r.run(["rules"], { env })).code).toBe(0);
+  }, 30_000);
+});
+
+describe("a command Home runs for someone it did not decide is the owner", () => {
+  test("decides nothing and ends no rule, and still lists; one Home decided is the owner's decides", async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const root = sessionsOf(r.harness);
+    const p = await park(root);
+    const before = readFileSync(join(root, "approvals.jsonl"));
+    // What a run started through the API is told.
+    const env = { ...r.env, ...homeSpawnEnv({}, undefined, {}) };
+    for (const argv of [
+      ["grant", p.id],
+      ["grant", p.id, "--always"],
+      ["deny", p.id],
+      ["supersede", p.id, "--reason", "other"],
+      ["defer", p.id, "--until", "2099-01-01T00:00:00Z", "--reason", "scheduled"],
+      ["revoke", mintId("rule")],
+      ["revoke", "--legacy", "Bash"],
+    ]) {
+      const refused = await r.run(argv, { env });
+      expect([argv.join(" "), refused.code]).toEqual([argv.join(" "), 51]);
+      expect(refused.stderr).toContain("run by Home for someone it did not decide is the owner");
+    }
+    expect(readFileSync(join(root, "approvals.jsonl")).equals(before)).toBe(true);
+    expect(decisionClaims(root)).toEqual([]);
+    expect(receipts(r.harness)).toEqual([]);
+    expect((await r.run(["list"], { env })).code).toBe(0);
+    expect((await r.run(["rules"], { env })).code).toBe(0);
+    const owners = homeSpawnEnv({ needs: ["h.spec.edit.security"] }, undefined, {});
+    expect((await r.run(["deny", p.id], { env: { ...r.env, ...owners } })).code).toBe(0);
   }, 30_000);
 });
 

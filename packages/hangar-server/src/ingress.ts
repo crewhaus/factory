@@ -75,7 +75,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   expireClaimHeldBy,
-  foldStates,
+  foldStanding,
   readClaim,
   withLedgerLock,
 } from "@crewhaus/control-records";
@@ -417,7 +417,7 @@ export async function sweepInboundRecords(
     warn(message);
   };
   const ledger = workspaceCommandsLedger(hangarRoot);
-  const fold = foldStates(ledger);
+  const fold = foldStanding(ledger);
   if (!fold.ok) {
     warnOnce(`hangar-server: the inbound records were kept: ${fold.reason}`);
     return { checked: records.length, removed: 0, truncated };

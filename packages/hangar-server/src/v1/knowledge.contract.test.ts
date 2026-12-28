@@ -17,10 +17,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { createContinuityStore, restoredBy } from "@crewhaus/continuity-store";
-import { KNOWLEDGE_MODULE } from "@crewhaus/control-contract";
+import type { DomainChecker } from "@crewhaus/access-control";
+import { createContinuityStore, moveToTrash, restoredBy } from "@crewhaus/continuity-store";
+import { KNOWLEDGE_MODULE, mintId, mintRunId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { ensureDigestKey } from "@crewhaus/control-records";
+import { append, appendTouchedRow, ensureDigestKey, runsLedger } from "@crewhaus/control-records";
+import { recordRunSensitivity } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { KNOWLEDGE_INDEX_REL } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
@@ -1040,5 +1042,328 @@ describe("what a receipt says of search", () => {
     rmSync(join(root, h.id), { force: true });
     const next = await send(await path("The shed is open"), { reason: "locked now" });
     expect(receiptOf(next).effects.at(-1)).toMatchObject({ kind: "index", status: "done" });
+  }, 60_000);
+});
+
+/** Record that a conversation used a person's profile. */
+async function touch(dir: string, session: string): Promise<void> {
+  const written = await appendTouchedRow(dir, {
+    at: "2026-12-01T00:00:00.000Z",
+    session,
+    grant: mintId("pgr"),
+    rev: 1,
+    slot: "asker",
+    purpose: "communication",
+    domains: ["work"],
+    claims: 1,
+  });
+  expect(written).toBe(true);
+}
+
+describe("putting a conversation's working memory back", () => {
+  let own: V1Home;
+  let first: { principal: string; secret: string };
+  let second: { principal: string; secret: string };
+  /** The one caller the marked run is released to, and until when. */
+  let releasedTo = "";
+  let until: () => boolean = () => true;
+  const people: DomainChecker = (request) =>
+    request.ref !== undefined && request.principal.id === releasedTo && until()
+      ? { allow: true, grant: "test-people-rule" }
+      : { allow: false, needs: request.permission, role: null };
+  beforeAll(async () => {
+    own = await v1Home({ domains: { people } });
+    first = await own.member("first", "maintainer");
+    second = await own.member("second", "maintainer");
+    releasedTo = first.principal;
+  }, 120_000);
+  afterAll(() => own?.t.stop());
+
+  /** A harness whose marked conversation has its working memory in the trash. */
+  async function trashed(name: string): Promise<{ h: Harness; stamp: string; focus: string }> {
+    const h = await own.harness(name, { sessions: [{ id: SESSION, name: "hours" }] });
+    const run = mintRunId();
+    const at = "2026-12-01T00:00:00.000Z";
+    const written = append(runsLedger(h.dir), { id: run, state: "running", at, session: SESSION });
+    expect(written.ok).toBe(true);
+    expect(
+      await recordRunSensitivity(h.dir, run, {
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      }),
+    ).toEqual({ ok: true });
+    const store = createContinuityStore({
+      specName: name,
+      rootDir: join(h.dir, ".crewhaus", "state"),
+      scope: { kind: "session", sessionId: SESSION },
+    });
+    await store.writeFocus("What this conversation is about");
+    const { ts, moved } = await store.clear("all");
+    expect(moved.length).toBeGreaterThan(0);
+    const focus = join(h.dir, ".crewhaus", moved[0] as string);
+    return { h, stamp: ts, focus };
+  }
+  const restore = async (h: Harness, stamp: string, secret: string) => {
+    const res = await own.call("POST", `${K(h)}/working/restore`, { body: { stamp }, secret });
+    return { status: res.status, error: res.body["error"] as Record<string, unknown> | undefined };
+  };
+  const older = async (h: Harness, stamp: string, secret: string) =>
+    (
+      await own.call("POST", `/api/h/${h.id}/memory/continuity/restore`, {
+        body: { stamp, confirm: true },
+        secret,
+      })
+    ).body;
+  const kept = (h: Harness) => {
+    const root = join(h.dir, ".crewhaus");
+    return Object.entries(treeOf(root)).filter(([rel]) => /^(?:trash|state)\//.test(rel));
+  };
+
+  test("a caller who may not read it gets the answer of a stamp that is not there", async () => {
+    const { h, stamp, focus } = await trashed("restore-kept");
+    const unknown = await restore(h, "2026-01-01T00-00-00", second.secret);
+    expect([unknown.status, unknown.error?.["reason"]]).toEqual([404, "trash_unknown"]);
+    const before = kept(h);
+    const plain = (error: Record<string, unknown> | undefined) => [
+      error?.["reason"],
+      error?.["message"],
+    ];
+    for (const occupied of [false, true]) {
+      if (occupied) {
+        mkdirSync(join(focus, ".."), { recursive: true });
+        writeFileSync(focus, "Written since");
+      }
+      const refused = await restore(h, stamp, second.secret);
+      expect([occupied, refused.status, plain(refused.error)]).toEqual([
+        occupied,
+        404,
+        plain(unknown.error),
+      ]);
+      const { stamp: _a, receipt: _c, ...answer } = await older(h, stamp, second.secret);
+      const {
+        stamp: _b,
+        receipt: _d,
+        ...absent
+      } = await older(h, "2026-01-01T00-00-00", second.secret);
+      expect([occupied, answer]).toEqual([occupied, absent]);
+      expect(answer["code"]).toBe("no_such_snapshot");
+      if (occupied) rmSync(focus);
+      expect(kept(h)).toEqual(before);
+    }
+    expect((await restore(h, stamp, first.secret)).status).toBe(200);
+    expect(readFileSync(focus, "utf8")).toContain("What this conversation is about");
+  }, 30_000);
+
+  test("the older route puts it back for a caller it is released to", async () => {
+    const { h, stamp, focus } = await trashed("restore-older");
+    expect((await older(h, stamp, second.secret))["code"]).toBe("no_such_snapshot");
+    expect((await older(h, stamp, first.secret))["ok"]).toBe(true);
+    expect(existsSync(focus)).toBe(true);
+  }, 30_000);
+
+  test("what the caller may read is asked again once the command is written", async () => {
+    const { h, stamp, focus } = await trashed("restore-late");
+    const before = kept(h);
+    const commands = join(h.dir, ".crewhaus", "run", "control", "commands");
+    let sawReceipt = false;
+    until = () => {
+      const written = existsSync(commands) && readdirSync(commands).length > 0;
+      sawReceipt ||= written;
+      return !written;
+    };
+    try {
+      const refused = await restore(h, stamp, first.secret);
+      expect([refused.status, refused.error?.["reason"]]).toEqual([404, "trash_unknown"]);
+    } finally {
+      until = () => true;
+    }
+    expect(sawReceipt).toBe(true);
+    expect(existsSync(focus)).toBe(false);
+    expect(kept(h)).toEqual(before);
+  }, 30_000);
+
+  test("a snapshot kept the older way is of its conversation as well", async () => {
+    const { h } = await trashed("restore-old-layout");
+    const state = join(h.dir, ".crewhaus", "state", "sessions", SESSION);
+    mkdirSync(state, { recursive: true });
+    const focus = join(state, "focus.md");
+    writeFileSync(focus, "Kept the older way");
+    const { ts } = await moveToTrash([focus], join(h.dir, ".crewhaus"), {
+      now: () => new Date("2026-12-02T00:00:00.000Z"),
+    });
+    const refused = await restore(h, ts, second.secret);
+    expect([refused.status, refused.error?.["reason"]]).toEqual([404, "trash_unknown"]);
+    expect(existsSync(focus)).toBe(false);
+    expect((await restore(h, ts, first.secret)).status).toBe(200);
+    expect(readFileSync(focus, "utf8")).toBe("Kept the older way");
+  }, 30_000);
+
+  test("a snapshot with no conversation in it goes back for either", async () => {
+    const { h } = await trashed("restore-spec");
+    const store = createContinuityStore({
+      specName: "restore-spec",
+      rootDir: join(h.dir, ".crewhaus", "state"),
+    });
+    for (const { secret } of [first, second]) {
+      await store.writeFocus("The harness's own");
+      const { ts } = await store.clear("focus");
+      expect((await restore(h, ts, secret)).status).toBe(200);
+    }
+  }, 30_000);
+});
+
+describe("what was written in a conversation that used a person's profile", () => {
+  test("has no evidence to keep, and no receipt names the conversation", async () => {
+    const h = await home.harness("personal-evidence", {
+      sessions: [{ id: SESSION, name: "hours" }],
+    });
+    await ensureDigestKey(h.dir);
+    await memory(h, "personal-evidence").remember("Sam likes calls at noon", [], {
+      provenance: { sessionId: SESSION },
+    });
+    await touch(h.dir, SESSION);
+    const res = await send(itemPath(h, await handleIn(h), "keep-evidence"), {});
+    expect([res.status, errorOf(res)["reason"]]).toEqual([409, "no_evidence"]);
+    expect(JSON.stringify([res.body, ledgerOf(h)])).not.toContain(SESSION);
+    expect(existsSync(join(h.dir, ".crewhaus", "retention.json"))).toBe(false);
+  });
+
+  test("an article's version from one is not rolled back to, nor offered", async () => {
+    const h = await home.harness("personal-version");
+    const ID = "wiki~personal-version~-~hours";
+    const store = wiki(h, "personal-version");
+    const write = (body: string, version: number, session: string) =>
+      store.write({
+        slug: "hours",
+        title: "Opening hours",
+        body,
+        createdBy: { sessionId: session },
+        ...(version > 1 ? { expectedVersion: version - 1 } : {}),
+      });
+    await write("Sam opens at eight.", 1, SESSION);
+    await write("We open at nine.", 2, EVICTED);
+    const offer = async () => {
+      const res = await home.call("GET", `${K(h)}/items/${ID}`);
+      const item = (res.body["item"] ?? res.body) as { operations: { op: string }[] };
+      return item.operations.find(({ op }) => op === "rollback");
+    };
+    expect(await offer()).toMatchObject({ supported: true });
+    await touch(h.dir, SESSION);
+    const files = () => treeOf(join(h.dir, ".crewhaus", "wiki"));
+    const before = files();
+    const none = await send(itemPath(h, ID, "rollback"), { toVersion: 7, expectVersion: 2 });
+    const refused = await send(itemPath(h, ID, "rollback"), { toVersion: 1, expectVersion: 2 });
+    expect([refused.status, errorOf(refused)["reason"]]).toEqual([409, "version_unknown"]);
+    expect(String(errorOf(refused)["message"]).replace("1", "7")).toBe(
+      String(errorOf(none)["message"]),
+    );
+    expect(files()).toEqual(before);
+    expect(await offer()).toMatchObject({
+      supported: false,
+      reason: "There is no earlier version.",
+    });
+    // One written elsewhere can be taken back.
+    await write("We open at ten.", 3, EVICTED);
+    const back = await send(itemPath(h, ID, "rollback"), { toVersion: 2, expectVersion: 3 });
+    expect([back.status, back.body["version"]]).toEqual([200, 4]);
+  }, 30_000);
+
+  /** Two versions of one article, the first written in a sub-agent's conversation. */
+  async function versions(
+    name: string,
+    opts: Parameters<V1Home["harness"]>[1] = {},
+    own: V1Home = home,
+  ) {
+    const h = await own.harness(name, opts);
+    const store = wiki(h, name);
+    const write = (body: string, version: number, session: string) =>
+      store.write({
+        slug: "hours",
+        title: "Opening hours",
+        body,
+        createdBy: { sessionId: session },
+        ...(version > 1 ? { expectedVersion: version - 1 } : {}),
+      });
+    const CHILD = "sess_00000000000000c9";
+    await write("Sam opens at eight.", 1, CHILD);
+    await write("We open at nine.", 2, EVICTED);
+    const ID = `wiki~${name}~-~hours`;
+    const offered = async () => {
+      const res = await own.call("GET", `${K(h)}/items/${ID}`);
+      const item = (res.body["item"] ?? res.body) as {
+        operations?: { op: string; supported: boolean }[];
+      };
+      return item.operations?.find(({ op }) => op === "rollback")?.supported;
+    };
+    const back = () =>
+      own.call("POST", itemPath(h, ID, "rollback"), { body: { toVersion: 1, expectVersion: 2 } });
+    const files = () => treeOf(join(h.dir, ".crewhaus", "wiki"));
+    return { h, CHILD, offered, back, files };
+  }
+
+  test("an article is judged by the session logs of the folder the harness keeps them in", async () => {
+    const { h, CHILD, offered, back, files } = await versions("moved-logs", {
+      envLines: ["CREWHAUS_SESSION_DIR=data/sessions"],
+    });
+    mkdirSync(join(h.dir, "data", "sessions"), { recursive: true });
+    const start = { kind: "sub_agent_start", payload: { childSessionId: CHILD } };
+    writeFileSync(
+      join(h.dir, "data", "sessions", `${SESSION}.jsonl`),
+      `${JSON.stringify(start)}\n`,
+    );
+    expect(await offered()).toBe(true);
+    await touch(h.dir, SESSION);
+    const before = files();
+    expect(await offered()).toBe(false);
+    const refused = await back();
+    expect([refused.status, errorOf(refused)["reason"]]).toEqual([409, "version_unknown"]);
+    expect(files()).toEqual(before);
+  }, 30_000);
+
+  test("with the session logs in a folder outside the harness, no version that names a conversation is taken", async () => {
+    const { h, offered, back, files } = await versions("linked-logs");
+    const outside = join(home.t.workspace, "linked-logs-elsewhere");
+    mkdirSync(outside);
+    rmSync(join(h.dir, ".crewhaus", "sessions"), { recursive: true, force: true });
+    symlinkSync(outside, join(h.dir, ".crewhaus", "sessions"), "junction");
+    expect(await offered()).toBe(true);
+    await touch(h.dir, SESSION);
+    const before = files();
+    // Every version that names one may be about a person, the current one too.
+    expect(await offered()).not.toBe(true);
+    expect((await back()).status).toBeGreaterThanOrEqual(400);
+    expect(files()).toEqual(before);
+  }, 30_000);
+
+  test("what a rollback may take is asked again once the command is written", async () => {
+    // Home asks the time as it writes the command: the row lands once the receipt is there.
+    let land: (() => void) | undefined;
+    const own = await v1Home({
+      now: () => {
+        land?.();
+        return Date.now();
+      },
+    });
+    try {
+      const { h, CHILD, back, files } = await versions("late-row", {}, own);
+      const before = files();
+      const control = join(h.dir, ".crewhaus", "run", "control");
+      const commands = join(control, "commands");
+      let landed = false;
+      land = () => {
+        if (landed || !existsSync(commands) || readdirSync(commands).length === 0) return;
+        landed = true;
+        mkdirSync(join(control, "people"), { recursive: true });
+        const at = "2026-12-01T00:00:00.000Z";
+        const touchedRow = { v: 1, at, session: CHILD, grant: mintId("pgr") };
+        writeFileSync(join(control, "people", "touched.jsonl"), `${JSON.stringify(touchedRow)}\n`);
+      };
+      const refused = await back();
+      expect(landed).toBe(true);
+      expect([refused.status, errorOf(refused)["reason"]]).toEqual([409, "version_unknown"]);
+      expect(files()).toEqual(before);
+    } finally {
+      land = undefined;
+      await own.t.stop();
+    }
   }, 60_000);
 });

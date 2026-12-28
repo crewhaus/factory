@@ -30,12 +30,19 @@ import {
 import { advisorItems } from "./adapters/advisor";
 import { approvalBodies, approvalItems, readApprovalsSection } from "./adapters/approvals";
 import { checkpointBodies, checkpointItems, readCheckpointsSection } from "./adapters/checkpoints";
-import { decisionItems, foldDecisionLine } from "./adapters/decisions";
+import { decisionItems, foldDecisionLine, withStandingDecisions } from "./adapters/decisions";
 import { readReviewSection, reviewBodies, reviewItems } from "./adapters/review";
 import { foldRunLine, readFailuresSection, runGroups, signaturesOf } from "./adapters/runs";
 import { credentialFactsOf } from "./causes";
 import { groupAcross } from "./groups";
-import { foldActionLine, hiddenNow, idOfItem, overlaid, overlaidGroup } from "./overlays";
+import {
+  foldActionLine,
+  hiddenNow,
+  idOfItem,
+  overlaid,
+  overlaidGroup,
+  withStandingActions,
+} from "./overlays";
 import { producedItems } from "./producers";
 import { type AttentionReader, DEFAULT_READER, READ_CAPS } from "./read";
 import type {
@@ -121,7 +128,7 @@ export function harnessAttention(
   ctx: ItemContext,
   options: HarnessReadOptions,
 ): HarnessAttention {
-  const model = upgraded(saved);
+  const model = withStandingActions(withStandingDecisions(upgraded(saved), ctx.dir), ctx.dir);
   const reader = options.reader ?? DEFAULT_READER;
   const items: Drafted[] = [];
   const decisions: MetricDecision[] = [];
@@ -144,7 +151,7 @@ export function harnessAttention(
   decisions.push(...dec.decisions);
 
   const hasOpenReview = model.review.facts.some((fact) => fact.status === "open");
-  const reviews = ctx.content && hasOpenReview ? reviewBodies(ctx.dir, reader) : undefined;
+  const reviews = ctx.content && hasOpenReview ? reviewBodies(ctx, reader) : undefined;
   items.push(...reviewItems(model.review, ctx, reviews));
 
   const prompts = ctx.content ? checkpointBodies(ctx.dir, reader, model.checkpoints) : undefined;

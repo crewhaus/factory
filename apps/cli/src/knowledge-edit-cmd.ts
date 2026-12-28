@@ -39,6 +39,7 @@ import {
 import { ensureDigestKey } from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
+import { HarnessRead, UNREGISTERED_HRN, writtenWithProfile } from "@crewhaus/knowledge-index";
 import {
   MemoryNotLiveError,
   createMemoryStore,
@@ -335,6 +336,17 @@ export async function runWikiArchive(
   return 0;
 }
 
+/** Versions, lowest first, as a person reads them: `v1 to v3, v5`. */
+function versionRanges(versions: readonly number[]): string {
+  const ranges: [number, number][] = [];
+  for (const v of versions) {
+    const last = ranges.at(-1);
+    if (last !== undefined && last[1] === v - 1) last[1] = v;
+    else ranges.push([v, v]);
+  }
+  return ranges.map(([a, b]) => (a === b ? `v${a}` : `v${a} to v${b}`)).join(", ");
+}
+
 /** `crewhaus wiki rollback`: a new version with the text of an older one. Nothing is deleted. */
 export async function runWikiRollback(
   args: ParsedArgs,
@@ -363,10 +375,24 @@ export async function runWikiRollback(
       `wiki rollback: "${slug}" is already at v${current.version}; nothing to roll back`,
     );
   }
-  const older = await store.getVersion(slug, to);
+  const read = new HarnessRead({ harnessDir: io.cwd, hrn: UNREGISTERED_HRN });
+  // A version written in a conversation that used a person's profile is not one to go back to.
+  const kept = async (version: number) => {
+    const found = await store.getVersion(slug, version);
+    return found === null || writtenWithProfile(read, found) ? null : found;
+  };
+  const older = await kept(to);
   if (older === null) {
+    const there: number[] = [];
+    for (let v = 1; v < current.version; v += 1) {
+      if ((await kept(v).catch(() => null)) !== null) there.push(v);
+    }
     throw new KnowledgeEditError(
-      `wiki rollback: "${slug}" has no v${to}; the kept versions are v1 to v${current.version - 1}`,
+      `wiki rollback: "${slug}" has no v${to}; ${
+        there.length > 0
+          ? `the versions it can go back to are ${versionRanges(there)}`
+          : "there is no version it can go back to"
+      }`,
     );
   }
   try {

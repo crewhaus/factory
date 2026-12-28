@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteBudgetStore } from "@crewhaus/durable-state";
@@ -9,6 +9,7 @@ import { type Tenant, buildTenant } from "@crewhaus/tenancy";
 import {
   GatewayServerError,
   HOME_RUN_TENANT,
+  type JwtClaims,
   PROTOCOL_VERSION,
   type RunEventSource,
   createGatewayServer,
@@ -550,6 +551,194 @@ describe("audit log", () => {
     const first = await server.getAuditLog(tenantA);
     const second = await server.getAuditLog(tenantA);
     expect(second).toBe(first);
+  });
+});
+
+describe("what a token names is checked where it enters", () => {
+  /** A signed token whose claims are taken as they are, whatever their types. */
+  const tokenOf = (claims: Record<string, unknown>): string =>
+    signJwt(claims as unknown as JwtClaims, SECRET);
+  const RUN_BODY = {
+    protocol: PROTOCOL_VERSION,
+    id: "1",
+    method: "runs.create",
+    params: { spec: "s", input: "hi" },
+  };
+
+  /** A gateway over `declared` that counts what its handler and its stream resolver see. */
+  function counting(declared: readonly string[]) {
+    const seen: Array<{ tenant: Tenant; sub: string | undefined }> = [];
+    let resolved = 0;
+    const server = createGatewayServer({
+      jwtSecret: SECRET,
+      tenantsRoot: tmp,
+      tenantOverrides: Object.fromEntries(
+        declared.map((id) => [id, buildTenant(id, { tenantsRoot: tmp })]),
+      ),
+      handler: async ({ tenant, sub }) => {
+        seen.push({ tenant, sub });
+        return { ok: true };
+      },
+      resolveRunEvents: () => {
+        resolved += 1;
+        return undefined;
+      },
+      closeGraceMs: 0,
+    });
+    return { server, seen, resolved: () => resolved };
+  }
+
+  async function auditRows(
+    server: ReturnType<typeof createGatewayServer>,
+    id: string,
+  ): Promise<unknown[]> {
+    const rows: unknown[] = [];
+    const tenant = buildTenant(id, { tenantsRoot: tmp });
+    for await (const row of (await server.getAuditLog(tenant)).read()) rows.push(row);
+    return rows;
+  }
+
+  /** `token` is 401 with `message` on every door, and nothing behind the doors is reached. */
+  async function refusedEverywhere(
+    made: ReturnType<typeof counting>,
+    token: string,
+    message: RegExp,
+  ): Promise<void> {
+    const error = { code: "unauthorized", message: expect.stringMatching(message) };
+    expect(await made.server.handle({ bearer: token, body: RUN_BODY })).toMatchObject({ error });
+    const stream = await made.server.subscribe({ bearer: token, body: subscribeBody("run_x") });
+    expect(stream.status).toBe(401);
+    expect(await stream.json()).toMatchObject({ error });
+    const { port, close } = await made.server.listen(0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify(RUN_BODY),
+      });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({ error });
+    } finally {
+      await close();
+    }
+    expect(made.seen).toEqual([]);
+    expect(made.resolved()).toBe(0);
+  }
+
+  test("a sub that is not a non-empty string is 401 on every door, with no handler call and no audit row", async () => {
+    for (const sub of [["alice"], { a: 1 }, 42, "", null]) {
+      const made = counting(["tenant-a"]);
+      await refusedEverywhere(made, tokenOf({ tenant_id: "tenant-a", sub }), /malformed sub/);
+      expect(await auditRows(made.server, "tenant-a")).toEqual([]);
+    }
+  });
+
+  test("a sub that is a name reaches the handler as it is, and a token without one is served", async () => {
+    const made = counting(["tenant-a"]);
+    for (const claims of [{ sub: "alice" }, {}]) {
+      const bearer = tokenOf({ tenant_id: "tenant-a", ...claims });
+      expect(await made.server.handle({ bearer, body: RUN_BODY })).toMatchObject({
+        result: { ok: true },
+      });
+    }
+    expect(made.seen.map((s) => s.sub)).toEqual(["alice", undefined]);
+    expect(await auditRows(made.server, "tenant-a")).toHaveLength(2);
+  });
+
+  test("a token names a declared tenant exactly: another letter case is 401 on every door", async () => {
+    for (const [id, declared] of [
+      ["Tenant-A", "tenant-a"],
+      ["TENANT-B", "tenant-b"],
+      ["acme", "Acme"],
+    ] as const) {
+      const made = counting(["tenant-a", "tenant-b", "Acme"]);
+      await refusedEverywhere(made, tokenOf({ tenant_id: id }), /letter case/);
+      expect(await auditRows(made.server, declared)).toEqual([]);
+    }
+  });
+
+  test("each declared tenant is served as itself, and an undeclared one is still served", async () => {
+    const made = counting(["tenant-a", "tenant-b"]);
+    for (const id of ["tenant-a", "tenant-b", "other"]) {
+      const bearer = tokenOf({ tenant_id: id });
+      expect(await made.server.handle({ bearer, body: RUN_BODY })).toMatchObject({
+        result: { ok: true },
+      });
+    }
+    expect(made.seen.map((s) => s.tenant)).toEqual(
+      ["tenant-a", "tenant-b", "other"].map((id) => buildTenant(id, { tenantsRoot: tmp })),
+    );
+  });
+
+  test("an undeclared tenant is named as its entry in the tenants root is spelled", async () => {
+    mkdirSync(join(tmp, "Acme"));
+    const made = counting(["tenant-a"]);
+    await refusedEverywhere(made, tokenOf({ tenant_id: "acme" }), /letter case/);
+    expect(readdirSync(tmp)).toEqual(["Acme"]);
+    const run = { bearer: tokenOf({ tenant_id: "Acme" }), body: RUN_BODY };
+    expect(await made.server.handle(run)).toMatchObject({ result: { ok: true } });
+    expect(made.seen.map((s) => s.tenant)).toEqual([buildTenant("Acme", { tenantsRoot: tmp })]);
+  });
+
+  test("an undeclared tenant this process has served keeps its spelling, in every gateway on that root", async () => {
+    const first = counting([]);
+    const run = { bearer: tokenOf({ tenant_id: "Other" }), body: RUN_BODY };
+    for (let i = 0; i < 2; i++) {
+      expect(await first.server.handle(run)).toMatchObject({ result: { ok: true } });
+    }
+    // Nothing on disk says it: the process remembers.
+    rmSync(join(tmp, "Other"), { recursive: true });
+    await refusedEverywhere(counting([]), tokenOf({ tenant_id: "other" }), /letter case/);
+    expect(existsSync(join(tmp, "Other")) || existsSync(join(tmp, "other"))).toBe(false);
+  });
+
+  test("two spellings of a new tenant at once: one is served, the other is 401", async () => {
+    const made = counting([]);
+    const answers = await Promise.all(
+      ["NEW", "new"].map((tenant_id) =>
+        made.server.handle({ bearer: tokenOf({ tenant_id }), body: RUN_BODY }),
+      ),
+    );
+    expect(answers[0]).toMatchObject({ result: { ok: true } });
+    expect(answers[1]).toMatchObject({ error: { code: "unauthorized" } });
+    expect(made.seen.map((s) => s.tenant.id)).toEqual(["NEW"]);
+  });
+
+  test("a tenants root that is not there yet has no tenants; one that cannot be read serves only declared ones", async () => {
+    const serverOn = (tenantsRoot: string) =>
+      createGatewayServer({
+        jwtSecret: SECRET,
+        tenantsRoot,
+        tenantOverrides: { "tenant-a": buildTenant("tenant-a", { tenantsRoot: tmp }) },
+        handler: async ({ tenant }) => ({ served: tenant.id }),
+      });
+    const answerOf = (server: ReturnType<typeof serverOn>, tenant_id: string) =>
+      server.handle({ bearer: tokenOf({ tenant_id }), body: RUN_BODY });
+    expect(await answerOf(serverOn(join(tmp, "later")), "other")).toMatchObject({
+      result: { served: "other" },
+    });
+    const file = join(tmp, "a-file");
+    writeFileSync(file, "");
+    const unreadable = serverOn(file);
+    const refused = await answerOf(unreadable, "other");
+    expect(refused).toMatchObject({
+      error: { code: "unauthorized", message: expect.stringMatching(/cannot be checked/) },
+    });
+    expect(JSON.stringify(refused)).not.toContain(tmp);
+    expect(await answerOf(unreadable, "tenant-a")).toMatchObject({
+      result: { served: "tenant-a" },
+    });
+  });
+
+  test("a tenant is looked up by its own declaration: `constructor` is an ordinary undeclared id", async () => {
+    const made = counting(["tenant-a"]);
+    const bearer = tokenOf({ tenant_id: "constructor" });
+    expect(await made.server.handle({ bearer, body: RUN_BODY })).toMatchObject({
+      result: { ok: true },
+    });
+    expect(made.seen.map((s) => s.tenant)).toEqual([
+      buildTenant("constructor", { tenantsRoot: tmp }),
+    ]);
   });
 });
 

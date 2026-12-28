@@ -20,6 +20,7 @@
  * harness-registry, deployment-controller, preflight), so a compiled channel daemon loads
  * it: `@crewhaus/control-service/approval-resolve`.
  */
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   APPROVAL_ID_RE,
   type DecisionState,
@@ -35,8 +36,9 @@ import {
   PROPOSAL_TTL_MS,
   type ProposalRow,
   type StandingRuleRow,
-  casAppend,
+  casAppendForLine,
   decisionsLedger,
+  namedFromInside,
   readApproverProjection,
 } from "@crewhaus/control-records";
 import { loadSettingsRules } from "@crewhaus/permission-engine";
@@ -51,7 +53,7 @@ import {
   principalAuthorizer,
 } from "@crewhaus/session-store";
 import { CREDENTIAL_FORM_WORDS } from "@crewhaus/spec-patch";
-import { applyDueBeforeAct } from "./fallbacks";
+import { dueBeforeAct } from "./fallbacks";
 import {
   DEFAULT_RULE_DAYS,
   type RuleWriteAnswer,
@@ -59,8 +61,10 @@ import {
   ruleDaysProblem,
   ruleEnd,
   standingPatternFor,
+  standingRuleRefusal,
   widenedPatternProblem,
 } from "./rules";
+import { orUnwritten, unwritten } from "./unwritten";
 
 export type ResolveHooks = {
   /**
@@ -226,6 +230,20 @@ export function approvalStillStands(rootDir: string, ref: string): string | unde
 }
 
 /**
+ * The session folder a request to the owner keeps beside its approval's id, so whoever
+ * answers it reads the approval where it is: relative to the harness when the folder lies
+ * inside it, else absolute. `undefined` for the harness's own `.crewhaus/sessions`.
+ */
+function keptSessionRoot(harnessDir: string, rootDir: string): string | undefined {
+  const harness = resolve(harnessDir);
+  const root = resolve(rootDir);
+  if (root === join(harness, ".crewhaus", "sessions")) return undefined;
+  const rel = relative(harness, root);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return root;
+  return rel === "" ? "." : rel;
+}
+
+/**
  * Decide tool approval `request.ref` in the store at `request.rootDir`: the pattern a
  * standing rule would take is worked out first, the decision is made through the store's
  * `decide` with the projection's authorizer, and then the owner's rule is made or a
@@ -307,31 +325,42 @@ export async function resolveToolApproval(
       try {
         loadSettingsRules(harnessDir);
       } catch (err) {
-        return { outcome: "invalid", record, reason: (err as Error).message };
+        const reason = namedFromInside(harnessDir, (err as Error).message);
+        return { outcome: "invalid", record, reason };
       }
     }
   }
 
   // A request past its deadline gets the agreement's fallback first (#517).
   if (found !== undefined) {
-    await applyDueBeforeAct(request.ref, { harnessDir, rootDir: root, record: found }, deps.now());
+    const where = { ...(harnessDir !== undefined ? { harnessDir } : {}), rootDir: root };
+    const waits = await dueBeforeAct(request.ref, { ...where, record: found }, deps.now());
+    if (waits !== undefined) return waits;
+  }
+  if (rule !== undefined && owner && harnessDir !== undefined) {
+    // The yes is for the call and for the rule: it is not given while the rule can't be made.
+    const closed = await standingRuleRefusal(harnessDir);
+    if (closed !== undefined) return { ...unwritten(closed), record: found ?? null };
   }
   const store = createPendingApprovalStore({
     rootDir: root,
     ...(request.ttlDays !== undefined ? { ttlDays: request.ttlDays } : {}),
     now: () => new Date(deps.now()),
   });
-  const answer = await store.decide(
-    request.ref,
-    {
-      choice: request.choice,
-      actor: request.storeActor,
-      via: request.via,
-      ...(request.expect !== undefined ? { expect: request.expect } : {}),
-      ...(always && owner ? { always: true } : {}),
-    },
-    { authorize: authorizerFor(harnessDir, who, judged) },
+  const answer = await orUnwritten([harnessDir, root], () =>
+    store.decide(
+      request.ref,
+      {
+        choice: request.choice,
+        actor: request.storeActor,
+        via: request.via,
+        ...(request.expect !== undefined ? { expect: request.expect } : {}),
+        ...(always && owner ? { always: true } : {}),
+      },
+      { authorize: authorizerFor(harnessDir, who, judged) },
+    ),
   );
+  if (answer.outcome === "unavailable") return answer;
   const base: ResolveAnswer = {
     outcome: answer.outcome,
     record: answer.record,
@@ -361,6 +390,7 @@ export async function resolveToolApproval(
     return written.ok ? { ...base, rule: written.rule } : { ...base, ruleError: written.reason };
   }
   const id = mintId("dec", { now: nowMs });
+  const sessionRoot = keptSessionRoot(harnessDir, root);
   const proposal: ProposalRow = {
     id,
     kind: "standing-rule-proposal",
@@ -368,11 +398,12 @@ export async function resolveToolApproval(
     expiresAt: new Date(nowMs + PROPOSAL_TTL_MS).toISOString(),
     requiredClass: "owner",
     derivedFrom: request.ref,
+    ...(sessionRoot !== undefined ? { sessionRoot } : {}),
     proposedBy: by,
     terms: { ruleKind: "allow", tool: made.tool, pattern: made.pattern, expiresAt },
     state: "pending",
   };
-  const filed = await casAppend(decisionsLedger(harnessDir), id, null, proposal);
+  const filed = await casAppendForLine(decisionsLedger(harnessDir), id, null, proposal);
   if (!filed.ok || !filed.applied) {
     return {
       ...base,

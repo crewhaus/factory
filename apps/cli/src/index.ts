@@ -34,6 +34,7 @@ import {
   lowerWithWarnings,
   provabilityOf,
   toolSitesOf,
+  withSpecFileLine,
 } from "@crewhaus/compiler";
 import { buildContextBundle, discoverRoots } from "@crewhaus/context-bundle";
 import { writeHarnessIdentity } from "@crewhaus/control-records";
@@ -1331,7 +1332,7 @@ import {
   modelsAuditExitCode,
   parseModelsArgs,
 } from "./models-cli";
-import { holdCliMutatingLease } from "./mutating-lease";
+import { holdCliMutatingLease, takeLeaseRef } from "./mutating-lease";
 // Item 66 — `crewhaus onchain tune|sentinel`: mine wallet-engine receipt +
 // simulation history to propose a tuned transaction_policy and flag anomalous
 // spend. Side-effect-free (this entry file reads history + writes patch/report).
@@ -2456,7 +2457,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
     // (bunVersion/platform are computed inside runEval). Same version the
     // emitted package.json pins.
     const bundleCliVersion = cliVersion();
-    const evalBundle = emitEval(projected, {
+    const emitted = emitEval(projected, {
       readme,
       ...(bundleCliVersion !== undefined ? { cliVersion: bundleCliVersion } : {}),
       bridge: {
@@ -2466,6 +2467,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
         ...(strategy.entryImport !== undefined ? { entryImport: strategy.entryImport } : {}),
       },
     });
+    const evalBundle = withSpecFileLine(emitted, absSpec);
     try {
       for (const file of evalBundle.files) {
         const fullPath = join(evalOut, file.path);
@@ -6050,8 +6052,9 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
     };
   }
 
-  // The spec's real directory: its record is on the floor of every served turn.
-  const runtime = await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec));
+  // The spec's real directory and its path: its record, and what its harness starts from,
+  // are on the floor of every served turn.
+  const runtime = await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);
   const version = cliVersion();
   const handle = createMcpServer({
     invoke: runtime.invoke,
@@ -6146,6 +6149,7 @@ async function buildServeRuntime(
   args: ParsedArgs,
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specDir: string,
+  specFile: string,
 ): Promise<{ invoke: McpInvoke; cleanup: () => Promise<void> }> {
   // Built-in tools (Section 14 per-tool config applied first).
   let tools: RegisteredTool[] = [];
@@ -6364,8 +6368,10 @@ async function buildServeRuntime(
     sessionName: ir.name,
     sessionTarget: ir.target,
     // The served spec directory's `.crewhaus/run` (its record and period ledger) is
-    // on the floor of every turn, primary or sub-agent.
+    // on the floor of every turn, primary or sub-agent, and so are the trees its harness
+    // starts from when it lies at the working directory.
     specDir,
+    specFile,
     // The spec's budget: each served call reserves on `budget.usd` and the period.
     ...runBudgetOptions(ir.budget, specDir),
     hooks,
@@ -8103,6 +8109,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
           // C33 — which CLI produced this run (reproducibility manifest).
           ...cliVersionOpt(),
           specDir: runSpecDir,
+          specFile: absSpec,
           // The period this run read at its start.
           ...evalPeriod,
           outDir: evalOutDir,
@@ -8618,6 +8625,7 @@ async function runOptimizeFromAdvice(opts: {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDirOf(opts.absSpec),
+        specFile: opts.absSpec,
         ...(opts.periodMeter !== undefined ? { periodMeter: opts.periodMeter } : {}),
         outDir: join(adviceDir, label),
         concurrency: opts.concurrency,
@@ -9238,6 +9246,7 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        specFile: absSpec,
         // The period this run read at its start.
         ...evalPeriod,
         outDir: join(outRoot, label),
@@ -9293,6 +9302,7 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        specFile: absSpec,
         // The period this run read at its start.
         ...evalPeriod,
         outDir: join(
@@ -10653,6 +10663,7 @@ async function runEvalSubcommand(args: ParsedArgs, hooks: EvalRunHooks = {}): Pr
       promote,
       specSource: absSpec,
       specDir: runSpecDir,
+      specFile: absSpec,
       datasetName: dataset.name,
       samples: await collectSamples(dataset.samples),
       datasetHash,
@@ -10720,6 +10731,7 @@ async function runEvalSubcommand(args: ParsedArgs, hooks: EvalRunHooks = {}): Pr
       // C33 — which CLI produced this run (reproducibility manifest).
       ...cliVersionOpt(),
       specDir: runSpecDir,
+      specFile: absSpec,
       // The id the dataset's held-out use line already names.
       ...(evalRunId !== undefined ? { runId: evalRunId } : {}),
       // NEW-HUNT-6 — a resume writes into the run directory it re-opened;
@@ -11300,6 +11312,8 @@ async function runEvalMatrixCommand(opts: {
   readonly specSource?: string;
   /** The spec's real directory, named to the floor of every agent a cell starts. */
   readonly specDir: string;
+  /** The spec's path as given, named to the same floor. */
+  readonly specFile: string;
   readonly datasetName: string;
   readonly samples: ReadonlyArray<Sample>;
   readonly datasetHash: string;
@@ -11357,6 +11371,7 @@ async function runEvalMatrixCommand(opts: {
           // C33 — which CLI produced this run (reproducibility manifest).
           ...cliVersionOpt(),
           specDir: opts.specDir,
+          specFile: opts.specFile,
           outDir: cellOutDir,
           datasetHash: opts.datasetHash,
           retryErrors: opts.retryErrors,
@@ -11720,6 +11735,7 @@ async function runModelScan(args: ParsedArgs): Promise<void> {
           // C33 — which CLI produced this run (reproducibility manifest).
           ...cliVersionOpt(),
           specDir: runSpecDir,
+          specFile: specPath,
           outDir: cellOutDir,
           datasetHash,
           ...(concurrency !== undefined ? { concurrency } : {}),
@@ -12321,6 +12337,7 @@ async function runModelRightSize(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        specFile: specPath,
         outDir: cellDir,
         datasetHash,
         ...(concurrency !== undefined ? { concurrency } : {}),
@@ -18844,6 +18861,8 @@ async function runFleet(args: ParsedArgs, action: string): Promise<void> {
         );
         const proc = Bun.spawn(spawnArgv, {
           cwd,
+          // Given, so the command gets this process's environment as it is now.
+          env: process.env,
           stdin: "ignore",
           stdout: "pipe",
           stderr: "pipe",
@@ -20370,6 +20389,7 @@ async function runDeployCanary(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        specFile: absSpec,
         datasetHash,
         ...(concurrency !== undefined ? { concurrency } : {}),
         ...(seed !== undefined ? { seed } : {}),
@@ -24523,6 +24543,9 @@ async function runChannel(args: ParsedArgs, action: "provision" | "verify"): Pro
 // A command that changes what a harness may do leaves a row of which settings moved.
 registerAgreementRevisionsHook();
 
+// A job's lease is its command's own: what the command starts finds no name for it, but for
+// the compile and the hooks that prepare a run a job of Home's starts.
+takeLeaseRef();
 const argv = process.argv.slice(2);
 const subcommand = argv[0] ?? "";
 const rest = argv.slice(1);

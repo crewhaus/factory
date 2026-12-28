@@ -6,7 +6,7 @@
  * names its harness; and who decided reads each harness's rules once per request.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
@@ -15,7 +15,9 @@ import {
   casAppend,
   decisionsLedger,
   deploymentsLedger,
+  readActionDecisions,
   readDelegations,
+  segmentRel,
 } from "@crewhaus/control-records";
 import { raiseMergeDecisions } from "@crewhaus/control-service";
 import { writeBindings } from "../../../tool-work/src/workspace/bindings";
@@ -115,6 +117,46 @@ describe("a person's merge", () => {
         state: "ready",
       });
       const key = mintId("cmd");
+      // Root writes a file whatever its mode says.
+      if (process.getuid?.() !== 0) {
+        const file = join(h.dir, segmentRel(decisionsLedger(h.dir).records, 1));
+        chmodSync(file, 0o400);
+        const refused = await home
+          .call("POST", `/api/v1/work/${h.id}/work/${wi}/merge`, {
+            body: {},
+            headers: { [IDEMPOTENCY_HEADER]: mintId("cmd") },
+          })
+          .finally(() => chmodSync(file, 0o600));
+        expect(refused.status).toBe(503);
+        expect(problemsOf("errorEnvelope", refused.body)).toEqual([]);
+        expect(JSON.stringify(refused.body)).toContain("nothing was changed");
+        // Granted already: the approval is kept, and the receipt's effect says which file.
+        const read = readActionDecisions(h.dir);
+        const row = read.state === "present" ? read.rows.at(-1) : undefined;
+        if (row === undefined) throw new Error("no decision");
+        const granted = await home.call(
+          "POST",
+          `/api/v1/decisions/${h.id}/decision/${row.id}/resolve`,
+          { body: { choice: "grant" }, headers: { [IDEMPOTENCY_HEADER]: mintId("cmd") } },
+        );
+        expect(granted.status).toBe(200);
+        chmodSync(file, 0o400);
+        const kept = await home
+          .call("POST", `/api/v1/work/${h.id}/work/${wi}/merge`, {
+            body: {},
+            headers: { [IDEMPOTENCY_HEADER]: mintId("cmd") },
+          })
+          .finally(() => chmodSync(file, 0o600));
+        expect(problemsOf("workMergeAnswer", kept.body)).toEqual([]);
+        expect(kept.body["receipt"]).toMatchObject({
+          state: "failed",
+          outcome: { code: "unavailable" },
+          effects: [{ kind: "work.merge", status: "failed" }],
+        });
+        expect(JSON.stringify(kept.body)).toContain("the approval is not used up by this");
+        expect(JSON.stringify(kept.body)).toContain("000001.jsonl");
+        expect(JSON.stringify(kept.body)).not.toContain(h.dir);
+      }
       const merged = await home.call("POST", `/api/v1/work/${h.id}/work/${wi}/merge`, {
         body: {},
         headers: { [IDEMPOTENCY_HEADER]: key },

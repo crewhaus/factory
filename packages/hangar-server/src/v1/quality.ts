@@ -134,6 +134,7 @@ import { evalArgv, launchOffers } from "../eval-inputs";
 import { isRunId } from "../evals";
 import { HttpError } from "../http";
 import { readJsonCapped, readTextCapped, readTextTail } from "../jsonl";
+import { sessionWithheld } from "../people-marks";
 import { MAX_PROOF_BYTES, type ProofHarness, proofTenants, proofView } from "../proofs";
 import { resolveContained, resolveInside } from "../safety";
 import type { Sweep } from "../scheduler-host";
@@ -159,7 +160,7 @@ import {
   useVersionOf,
 } from "./quality-fields";
 import { harnessOf, liveDirOr409 } from "./resolve";
-import { runOf } from "./runs";
+import { peopleRefused, peopleWithheld, runOf } from "./runs";
 import { acceptedAnswer, submitCommand } from "./submit";
 
 // ---------------------------------------------------------------------------
@@ -1055,7 +1056,14 @@ const proofGet: V1Handler = async (ctx) => {
       message: "You can see results but not answers. Ask an owner for content access.",
     });
   }
+  // Before any other answer: what a run's proof says of its conversation goes with it.
   const session = sessionOfRun(found.rows);
+  if (
+    peopleWithheld(ctx, found, found.runId) ||
+    (session !== null && sessionWithheld(ctx.deps, ctx.access, found.entry.id, found.dir, session))
+  ) {
+    throw peopleRefused();
+  }
   const proof = proofSummaryOf(found.dir, found.entry.target, readCompiledWith(found.entry));
   if (session === null) {
     return read200(

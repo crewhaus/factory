@@ -394,8 +394,8 @@ function pullUrlOf(itemPullUrl, pr) {
 
 /**
  * What a merge or revert answered, in words, with a link where there is somewhere to go:
- * not confirmed yet, the pull request changed, GitHub refused, or a revert pull request
- * left open. `null` when it succeeded. Pure.
+ * not confirmed yet, the pull request changed, GitHub refused, a revert pull request
+ * left open, or the reason the act itself gave. `null` when it succeeded. Pure.
  */
 export function mergeAnswerWords(op, done, itemPullUrl = null) {
   const revert = op === "work.revert";
@@ -429,7 +429,10 @@ export function mergeAnswerWords(op, done, itemPullUrl = null) {
   if (code === "precondition_failed") {
     return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.hostRefused };
   }
-  return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.notMerged() };
+  // What the effect that was not carried out says, else the outcome's own sentence.
+  const undone = effects.find((e) => e?.kind === op && e?.status === "failed");
+  const why = [undone?.note, receipt?.outcome?.message].find((said) => typeof said === "string");
+  return { text: revert ? MERGE_COPY.notReverted(why) : MERGE_COPY.notMerged(why) };
 }
 
 /** `crewhaus work merge` and `crewhaus work revert`, for one item. */

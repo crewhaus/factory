@@ -1117,7 +1117,8 @@ class NoopSandbox implements Sandbox {
     // leads its own process group, so a timeout takes down what it started.
     const run = await superviseExec({
       cmd: [...opts.argv],
-      ...(opts.env !== undefined ? { env: { ...process.env, ...opts.env } } : {}),
+      // Always given, so the program gets this process's environment as it is now.
+      env: { ...process.env, ...opts.env },
       ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
       timeoutMs,
       maxOutputBytes,

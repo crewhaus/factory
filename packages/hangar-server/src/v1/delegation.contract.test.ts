@@ -5,7 +5,7 @@
  * request to turn a rule on answers `unsupported`, and the sweep applies nothing.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DELEGATION_MODULE, OPERATIONS, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
@@ -378,6 +378,29 @@ describe("an apply pass takes the harness's mutating lease", () => {
     await sweep();
     expect(calls).toEqual([a.id, bare.id]);
     expect(warnings).toEqual([]);
+  });
+
+  test("the minute sweep names a rule whose newest change can't be read", async () => {
+    const h = await home.harness("damaged");
+    await activate(h.dir, h.id, { maxDays: 30 });
+    const id = await plantRule(h.dir, h.id);
+    const claims = join(h.dir, delegationsLedger(h.dir).claims, "gen", id);
+    mkdirSync(claims, { recursive: true });
+    writeFileSync(join(claims, "2.json"), "{");
+    const warnings: string[] = [];
+    await DELEGATIONS_SWEEP.run({
+      now: Date.now(),
+      jobs: {} as never,
+      home: {
+        liveHarnesses: () => [{ id: h.id, dir: h.dir }],
+        delegations: { apply: async () => ({}) as never },
+      } as unknown as HomePorts,
+      warn: (m) => warnings.push(m),
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      `the delegation rule ${id} of ${h.id} was neither applied nor ended`,
+    );
   });
 
   test("the minute sweep leaves a harness with no rule as it is: no lease, no pass, no warning", async () => {

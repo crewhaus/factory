@@ -15,8 +15,17 @@
  * A refused publish or append answers tool-safety's `SafeFsFailure`. A lock that cannot
  * be taken rejects with `withFileLock`'s own error, its message intact; anything but a
  * regular file at the lock's name is refused before the lock is created, in the same words.
+ * {@link casAppendForLine} alone answers such a lock like a refused append.
+ *
+ * A CLAIM IS THE MOVE. A move whose line could not be added stands all the same: every
+ * compare-and-set starts from it, {@link foldStanding} reads it, and its line is added by the
+ * next writer that can.
+ *
+ * WHAT ASKS FIRST. {@link publishForLine} and the `ForLine` compare-and-sets ask the ledger whether it can
+ * take a line, and claim nothing while it can't: for what allows something, or answers someone
+ * who can ask again. What ends or stops something is claimed without asking.
  */
-import { closeSync, readdirSync, unlinkSync } from "node:fs";
+import { closeSync, lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { MACHINES, canTransition } from "@crewhaus/control-contract";
 import type { AcquireFileLockOptions } from "@crewhaus/infra-utils";
@@ -25,6 +34,7 @@ import {
   appendContained,
   appendRefusal,
   ensureDirContained,
+  quotePath,
   resolveContained,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
@@ -41,6 +51,7 @@ import {
 } from "./io";
 import { classifyLine, scanForward } from "./lines";
 import type { Ledger } from "./paths";
+import { lockProblem } from "./places";
 import { appendTarget, openSegment, readWatermark, retainedSegments, segmentRel } from "./segments";
 
 /** What a ledger line holds. */
@@ -111,7 +122,8 @@ export function append(ledger: Ledger, record: LedgerRecord): AppendAnswer {
  * Why the ledger can take no line now, or `undefined` when it can. No record is written, and no file
  * is made for one.
  *
- * First consumer: control-service, before the cancel of a parked run withdraws what it waits on.
+ * First consumers: control-service, before the cancel of a parked run withdraws what it waits on,
+ * and {@link publishForLine}.
  */
 export function ledgerAppendRefusal(ledger: Ledger): SafeFsFailure | undefined {
   const target = appendTarget(ledger);
@@ -283,6 +295,19 @@ export function publishClaim(
   if (!dir.ok) return dir;
   const written = writeFileSafe(ledger.root, rel, text, { overwrite: false, mode: 0o600 });
   return written.ok ? { ok: true, content } : written;
+}
+
+/**
+ * {@link publishClaim} for a claim that a line of the ledger follows: while the ledger can take
+ * no line, the answer says why and nothing is claimed. A claim that is there already answers
+ * `exists`, as it does without the question.
+ *
+ * First consumers: {@link casAppendForLine} and a person's vote on a deployment.
+ */
+export function publishForLine(ledger: Ledger, claim: string, record: LedgerRecord): PublishAnswer {
+  const refused = ledgerAppendRefusal(ledger);
+  if (refused !== undefined && !readClaim(ledger, claim).ok) return refused;
+  return publishClaim(ledger, claim, record);
 }
 
 /**
@@ -490,7 +515,7 @@ export function listClaims(
   if (!at.ok) return at.code === "not-found" ? { ok: true, names: [], truncated: false } : at;
   const inside = relative(claimsDir.real, at.real);
   if (inside === "" || inside.startsWith("..") || isAbsolute(inside)) {
-    return refusal("escapes-root", rel, `${JSON.stringify(rel)} is not inside the ledger's claims`);
+    return refusal("escapes-root", rel, `${quotePath(rel)} is not inside the ledger's claims`);
   }
   let entries: readonly string[];
   try {
@@ -726,6 +751,238 @@ export function foldStates(ledger: Ledger): FoldAnswer {
   return { ok: true, objects, generations, records, anomalies, gaps };
 }
 
+/** An object's newest move: the last one its lines hold, then those that are only claimed. */
+type Standing = {
+  readonly state: string | undefined;
+  readonly record: LedgerRecord | undefined;
+  readonly gen: number;
+  /** The claims whose lines are missing, oldest first. */
+  readonly owed: readonly ClaimContent[];
+  /** Why the claim after the last of them can't be read: what the object is now is not known. */
+  readonly unread?: SafeFsFailure;
+};
+
+/** Whether an object in this state can move at all, by the ledger's machine. */
+function mayMove(ledger: Ledger, state: string | undefined): boolean {
+  if (ledger.machine === undefined || state === undefined) return true;
+  const { transitions } = MACHINES[ledger.machine];
+  return !Object.hasOwn(transitions, state) || (transitions[state]?.length ?? 0) > 0;
+}
+
+/**
+ * Whether an object is known by its claims alone since its records went with their segment: it is
+ * answered as it was, and never moved again.
+ */
+function retired(
+  ledger: Ledger,
+  fold: Extract<FoldAnswer, { ok: true }>,
+  id: string,
+  now: Standing,
+): boolean {
+  const [first] = now.owed;
+  if (first === undefined || fold.objects.has(id)) return false;
+  const mark = readWatermark(ledger);
+  return !mark.ok || first.seg < mark.seg;
+}
+
+/** Whether nothing is at a claim's name: one look, since most objects have no claim to come. */
+function claimAbsent(ledger: Ledger, claim: string): boolean {
+  const rel = claimRel(ledger, claim);
+  if (typeof rel !== "string") return false;
+  try {
+    return lstatSync(join(ledger.root, rel), { throwIfNoEntry: false }) === undefined;
+  } catch {
+    // It can't be told: reading the claim says why.
+    return false;
+  }
+}
+
+/** {@link Standing} of one object of a fold. */
+function standingOf(ledger: Ledger, fold: Extract<FoldAnswer, { ok: true }>, id: string): Standing {
+  const folded = fold.objects.get(id);
+  let { state, record } = folded ?? { state: undefined, record: undefined };
+  let gen = fold.generations.get(id) ?? 0;
+  const owed: ClaimContent[] = [];
+  while (record === undefined || mayMove(ledger, state)) {
+    const claim = `${GENERATION_KIND}/${id}/${gen + 1}`;
+    if (claimAbsent(ledger, claim)) return { state, record, gen, owed };
+    const read = readClaim(ledger, claim);
+    if (!read.ok) {
+      return read.code === "not-found"
+        ? { state, record, gen, owed }
+        : { state, record, gen, owed, unread: read };
+    }
+    const next = read.content.record;
+    const to = next["state"];
+    if (next["id"] !== id || next["gen"] !== gen + 1 || !rowIsLegal(ledger, state, to)) {
+      const reason = `claim ${JSON.stringify(claim)} holds no move of its object`;
+      return { state, record, gen, owed, unread: refusal("io-error", claim, reason) };
+    }
+    owed.push(read.content);
+    record = next;
+    state = typeof to === "string" ? to : undefined;
+    gen += 1;
+  }
+  return { state, record, gen, owed };
+}
+
+export type StandingFold = Extract<FoldAnswer, { ok: true }> & {
+  /** The objects whose newest move is claimed and has no line yet. */
+  readonly owed: readonly string[];
+  /**
+   * The objects whose newest move can't be read, and why. `objects` holds the last one that can:
+   * a caller that acts on what an object allows takes such an object for one that allows nothing.
+   */
+  readonly unread: ReadonlyMap<string, string>;
+};
+
+/**
+ * {@link foldStates}, with each object as its newest move leaves it, also while that move is only
+ * claimed and its line can't be added. It takes no lock and writes nothing. An object no line names
+ * is not in it.
+ *
+ * First consumers: the readers of decisions, rules, deployments, changes, plugin grants and
+ * receipts.
+ */
+export function foldStanding(ledger: Ledger): StandingFold | SafeFsFailure {
+  const fold = foldStates(ledger);
+  return fold.ok ? withStanding(ledger, fold) : fold;
+}
+
+/**
+ * For a reader that keeps what it read of a ledger's lines: the newest record of each kept object
+ * that has moved since, by a claim whose line it has not read or that has none. `kept` holds each
+ * object's generation (0 for a row without one). It looks once for each, and folds the ledger only
+ * when one of them moved.
+ *
+ * First consumers: Home's inbox, its overview rows and its list of running work.
+ */
+export function movedSince(
+  ledger: Ledger,
+  kept: Iterable<readonly [id: string, gen: number]>,
+): ReadonlyMap<string, LedgerRecord> {
+  const moved = [...kept].filter(
+    ([id, gen]) => !claimAbsent(ledger, `${GENERATION_KIND}/${id}/${gen + 1}`),
+  );
+  const fold = moved.length === 0 ? undefined : foldStanding(ledger);
+  const out = new Map<string, LedgerRecord>();
+  for (const [id, gen] of moved) {
+    if (fold?.ok !== true || (fold.generations.get(id) ?? 0) <= gen) continue;
+    const record = fold.objects.get(id)?.record;
+    if (record !== undefined) out.set(id, record);
+  }
+  return out;
+}
+
+function withStanding(ledger: Ledger, fold: Extract<FoldAnswer, { ok: true }>): StandingFold {
+  const objects = new Map(fold.objects);
+  const generations = new Map(fold.generations);
+  const owed: string[] = [];
+  const unread = new Map<string, string>();
+  for (const { id, state } of fold.objects.values()) {
+    if (!mayMove(ledger, state)) continue;
+    const now = standingOf(ledger, fold, id);
+    if (now.unread !== undefined) unread.set(id, now.unread.reason);
+    if (now.owed.length === 0 || now.record === undefined) continue;
+    owed.push(id);
+    objects.set(id, { id, state: now.state, record: now.record });
+    generations.set(id, now.gen);
+  }
+  return { ...fold, objects, generations, owed, unread };
+}
+
+/** Add the missing lines of an object's claimed moves, oldest first; why the rest can't be added. */
+function addOwed(
+  ledger: Ledger,
+  owed: readonly ClaimContent[],
+  lockedAppend: LockedAppend,
+): SafeFsFailure | undefined {
+  for (const claim of owed) {
+    const added = repairClaim(ledger, claim, lockedAppend);
+    if ("ok" in added) return added;
+  }
+  return undefined;
+}
+
+/**
+ * Add the lines that claimed moves still miss, so that what reads lines alone (a page, a history)
+ * holds them too. Nothing is locked while none is missing. Answers how many objects now have
+ * theirs; one whose line can't be added keeps its claim, and the next call tries again.
+ *
+ * First consumers: control-service, before it acts on a decision or a deployment and in the passes
+ * over fallbacks and delegation rules.
+ */
+export async function writeOwedMoves(ledger: Ledger): Promise<number> {
+  const before = foldStanding(ledger);
+  if (!before.ok || before.owed.length === 0) return 0;
+  if (ledgerAppendRefusal(ledger) !== undefined) return 0;
+  try {
+    const answer = await withLedgerLock(ledger, (lockedAppend) => {
+      const fold = foldStates(ledger);
+      if (!fold.ok) return 0;
+      let done = 0;
+      for (const id of before.owed) {
+        const { owed } = standingOf(ledger, fold, id);
+        if (owed.length === 0) continue;
+        if (addOwed(ledger, owed, lockedAppend) !== undefined) break;
+        done += 1;
+      }
+      return done;
+    });
+    return typeof answer === "number" ? answer : 0;
+  } catch {
+    // The lock can't be taken now: the moves stand without their lines.
+    return 0;
+  }
+}
+
+/**
+ * Why object `id` can't be moved in the ledger now, or `undefined` when it can: the ledger can't be
+ * locked, takes no line or no claim, or the object's newest move can't be read. It is asked before
+ * something that a move is to put on record and that can't be undone. Nothing is written.
+ *
+ * First consumers: a creator's settings, before the spec is written, and the adoption of a change.
+ */
+export async function moveRefusal(ledger: Ledger, id: string): Promise<SafeFsFailure | undefined> {
+  const answer = await withLedgerLockOrRefusal<SafeFsFailure | { readonly free: true }>(
+    ledger,
+    () => {
+      const fold = foldStates(ledger);
+      if (!fold.ok && fold.code !== "not-found") return fold;
+      const now = fold.ok ? standingOf(ledger, fold, id) : undefined;
+      if (now?.unread !== undefined) return now.unread;
+      const claim = join(ledger.claims, GENERATION_KIND, id, `${(now?.gen ?? 0) + 1}.json`);
+      return (
+        ledgerAppendRefusal(ledger) ?? appendRefusal(ledger.root, claim) ?? { free: true as const }
+      );
+    },
+  );
+  return "free" in answer ? undefined : answer;
+}
+
+/**
+ * {@link withLedgerLock}, answering a lock that can't be taken by its place in the ledger's root.
+ * What `fn` throws is thrown on.
+ *
+ * First consumers: {@link casAppendForLine}, and control-service's writes of rules.
+ */
+export async function withLedgerLockOrRefusal<T>(
+  ledger: Ledger,
+  fn: (lockedAppend: LockedAppend) => Promise<T> | T,
+): Promise<T | SafeFsFailure> {
+  let locked = false;
+  try {
+    return await withLedgerLock<T>(ledger, (lockedAppend) => {
+      locked = true;
+      return fn(lockedAppend);
+    });
+  } catch (err) {
+    if (locked) throw err;
+    const reason = `the record can't be locked: ${lockProblem(ledger, err)}`;
+    return refusal("io-error", ledger.lock, reason);
+  }
+}
+
 export type CasAnswer =
   | {
       readonly ok: true;
@@ -744,7 +1001,15 @@ export type CasAnswer =
       /** The objects the precondition names are not as the caller read them. */
       readonly precondition?: "changed";
     }
-  | SafeFsFailure;
+  | (SafeFsFailure & {
+      /**
+       * This call won the move's claim, so the move stands and is read as made: only its line is
+       * missing, and the next writer that can adds it.
+       */
+      readonly claimed?: true;
+      /** The object's newest move is claimed and can't be read, so nothing was moved. */
+      readonly unread?: true;
+    });
 
 /**
  * What a compare-and-set also requires of the rest of the ledger: the objects in state
@@ -783,9 +1048,10 @@ function preconditionHolds(
  * state, at their generations, or the answer is `precondition: "changed"` with nothing
  * claimed or appended: a caller that decided from an earlier read acts only on the ledger
  * it read. Otherwise publish generation claim `gen/<id>/<g+1>`, which is what decides, and
- * append `{...next, id, gen}`. A lost claim answers the winner's record, after repairing
- * it. Generation claims are never removed. They are keyed by `id` alone, so ledgers that
- * share a claims directory must not reuse an id.
+ * append `{...next, id, gen}`. The state is the one the object's newest claim holds, whose
+ * missing line is added first, and a lost claim answers the winner's record. Generation claims
+ * are never removed. They are keyed by `id` alone, so ledgers that share a claims directory must
+ * not reuse an id.
  *
  * First consumers: activation, `dec_` decisions and attention overlays.
  */
@@ -799,6 +1065,50 @@ export async function casAppend(
   const seam = seams;
   return withLedgerLock<CasAnswer>(ledger, (lockedAppend) =>
     casUnderLock(ledger, lockedAppend, seam, id, expectState, next, precondition),
+  );
+}
+
+/**
+ * {@link casAppend} for a move that allows something, or that answers someone who can ask again:
+ * while the ledger can take no line, or can't be locked, it answers why, with files named by
+ * their place in the ledger's root, and nothing is claimed.
+ *
+ * First consumers: control-service's decisions, each spend of a grant, and activation.
+ */
+export async function casAppendForLine(
+  ledger: Ledger,
+  id: string,
+  expectState: string | null,
+  next: LedgerRecord,
+  precondition?: CasPrecondition,
+): Promise<CasAnswer> {
+  const seam = seams;
+  return withLedgerLockOrRefusal<CasAnswer>(ledger, (lockedAppend) =>
+    casUnderLock(ledger, lockedAppend, seam, id, expectState, next, precondition, publishForLine),
+  );
+}
+
+/**
+ * {@link casAppendForLine} for a caller that already holds the lock, as {@link casAppendLocked}
+ * takes it.
+ *
+ * First consumers: a delegation rule that is turned on, and the request it answers.
+ */
+export async function casAppendForLineLocked(
+  ledger: Ledger,
+  id: string,
+  expectState: string | null,
+  next: LedgerRecord,
+): Promise<CasAnswer> {
+  return casUnderLock(
+    ledger,
+    lockedAppendFor(ledger),
+    seams,
+    id,
+    expectState,
+    next,
+    undefined,
+    publishForLine,
   );
 }
 
@@ -863,10 +1173,11 @@ async function casUnderLock(
   expectState: string | null,
   next: LedgerRecord,
   precondition: CasPrecondition | undefined,
+  publish: typeof publishForLine = publishClaim,
 ): Promise<CasAnswer> {
   const fold = foldStates(ledger);
   if (!fold.ok) return fold;
-  return casOnFold(ledger, fold, lockedAppend, seam, id, expectState, next, precondition);
+  return casOnFold(ledger, fold, lockedAppend, seam, id, expectState, next, precondition, publish);
 }
 
 async function casOnFold(
@@ -878,31 +1189,38 @@ async function casOnFold(
   expectState: string | null,
   next: LedgerRecord,
   precondition: CasPrecondition | undefined,
+  publish: typeof publishForLine = publishClaim,
 ): Promise<CasAnswer> {
-  const current = fold.objects.get(id);
-  const holds = expectState === null ? current === undefined : current?.state === expectState;
-  if (!holds) return { ok: true, applied: false, current: current?.record ?? null };
-  if (!rowIsLegal(ledger, current?.state, next["state"])) {
-    return { ok: true, applied: false, current: current?.record ?? null, illegal: true };
+  const now = standingOf(ledger, fold, id);
+  if (now.unread !== undefined) return { ...now.unread, unread: true };
+  // The lines of the moves before this one come first: none is added after a missing one.
+  const closed = addOwed(ledger, now.owed, lockedAppend);
+  const current = now.record ?? null;
+  const holds = expectState === null ? current === null : now.state === expectState;
+  if (!holds || retired(ledger, fold, id, now)) return { ok: true, applied: false, current };
+  if (!rowIsLegal(ledger, now.state, next["state"])) {
+    return { ok: true, applied: false, current, illegal: true };
   }
-  if (precondition !== undefined && !preconditionHolds(fold, precondition)) {
-    return { ok: true, applied: false, current: current?.record ?? null, precondition: "changed" };
+  if (precondition !== undefined && !preconditionHolds(withStanding(ledger, fold), precondition)) {
+    return { ok: true, applied: false, current, precondition: "changed" };
   }
+  if (closed !== undefined && publish === publishForLine) return closed;
   await seam.afterFold?.();
-  const gen = (fold.generations.get(id) ?? 0) + 1;
+  const gen = now.gen + 1;
   const claim = `${GENERATION_KIND}/${id}/${gen}`;
   const row: LedgerRecord = { ...next, id, gen, claim };
-  const published = publishClaim(ledger, claim, row);
+  const published = publish(ledger, claim, row);
   if (!published.ok) {
     if (published.code !== "exists") return published;
     const winner = readClaim(ledger, claim);
-    if (!winner.ok) return winner;
-    const repair = repairClaim(ledger, winner.content, lockedAppend);
-    if ("ok" in repair) return repair;
+    if (!winner.ok) return { ...winner, unread: true };
+    // The winner stands, also when its line can't be added here either.
+    if (closed === undefined) repairClaim(ledger, winner.content, lockedAppend);
     return { ok: true, applied: false, current: winner.content.record };
   }
   await seam.afterClaim?.();
+  if (closed !== undefined) return { ...closed, claimed: true };
   const written = lockedAppend(row);
-  if (!written.ok) return written;
+  if (!written.ok) return { ...written, claimed: true };
   return { ok: true, applied: true, gen, seg: written.seg, record: row };
 }

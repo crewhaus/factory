@@ -12,7 +12,13 @@ import { chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSyn
 import { join, relative } from "node:path";
 import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { readPage, runsLedger } from "@crewhaus/control-records";
+import {
+  casAppend,
+  commandsLedgerOf,
+  readPage,
+  runsLedger,
+  segmentRel,
+} from "@crewhaus/control-records";
 import { openWorkStore, workLedger } from "@crewhaus/tool-work/work-items";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { exclusionFor } from "../inspect";
@@ -351,6 +357,31 @@ describe("reads, the masker, the stream and the raw browser", () => {
     }
     expect(tree(h.dir)).toEqual(before);
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a job that ended is not shown as running while its end has no line",
+    async () => {
+      const ledger = commandsLedgerOf(h.dir);
+      const [ended, running] = [mintId("cmd"), mintId("cmd")];
+      const row = { kind: "eval.run", effects: [{ kind: "job", status: "unknown" }] };
+      for (const id of [ended, running]) {
+        await casAppend(ledger, id, null, { ...row, state: "accepted" });
+      }
+      const shown = async () => {
+        const res = await home.call("GET", `/api/v1/harnesses/${h.id}/work/feed`);
+        const text = JSON.stringify(res.body);
+        return [ended, running].map((id) => text.includes(id));
+      };
+      expect(await shown()).toEqual([true, true]);
+      const file = join(h.dir, segmentRel(ledger.records, 1));
+      chmodSync(file, 0o400);
+      await casAppend(ledger, ended, "accepted", { ...row, state: "succeeded" });
+      const during = await shown();
+      chmodSync(file, 0o600);
+      expect(during).toEqual([false, true]);
+    },
+  );
 
   test("an answer passes the dispatch-site masker", async () => {
     // Secret-shaped, built from parts so no real-shaped literal is committed.

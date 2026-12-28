@@ -334,6 +334,7 @@ test("spawnEnv forwards a minimal base plus the names it was given, marked as an
   console.log(`SPAWN_ENV ${JSON.stringify(Object.keys(env).sort())}`);
   expect(Object.keys(env).sort()).toEqual([
     "CREWHAUS_AGENT_TOOL",
+    "CREWHAUS_LEASE_REF",
     "CREWHAUS_SERVER",
     "HOME",
     "PATH",
@@ -352,13 +353,15 @@ test("spawnEnv names the tool and an empty remote Home, whatever the call asked 
     CREWHAUS_SERVER: "https://home.example",
     Crewhaus_Server: "https://home.example",
     CREWHAUS_AGENT_TOOL: "planted",
+    CREWHAUS_LEASE_REF: "the-lease",
   };
-  const asked = ["CREWHAUS_SERVER", "Crewhaus_Server", "CREWHAUS_AGENT_TOOL"];
+  const asked = ["CREWHAUS_SERVER", "Crewhaus_Server", "CREWHAUS_AGENT_TOOL", "CREWHAUS_LEASE_REF"];
   const { env, forwarded } = spawnEnv("CompileBundle", asked, source);
   expect(env).toEqual({
     PATH: "/usr/bin",
     CREWHAUS_AGENT_TOOL: "CompileBundle",
     CREWHAUS_SERVER: "",
+    CREWHAUS_LEASE_REF: "",
   });
   expect(forwarded).toEqual([]);
   expect(spawnEnv("CliVersionPin", [], source).env["CREWHAUS_AGENT_TOOL"]).toBe("CliVersionPin");
