@@ -71,11 +71,10 @@ import { randomBytes } from "node:crypto";
  *     credential this manager holds the value of becomes its NAME whatever it
  *     looks like. It sat on the prose branch alone once, which made the two
  *     branches disagree about the same credential;
- *   - and then through {@link maskRawText}: KEY-AWARE line masking (the key
- *     read off the line, so text gets the redaction a tree gets), value-shape
- *     masking, plus a PEM private-key block redactor, because a key block
- *     carries no key-ish context word and the generic shape masker walks
- *     straight past it.
+ *   - and then through {@link maskRawText}: KEY-AWARE masking (the names
+ *     read off the text's own structure, so text gets the redaction a tree
+ *     gets), value-shape masking, plus a PEM private-key block redactor
+ *     that knows a key block by its own marks, without a context word.
  *
  * A harness's identity file never rides any of those paths verbatim, by whatever
  * path, link or view reaches it: it is projected to the fingerprint plus PRESENCE
@@ -106,6 +105,7 @@ import {
   SESSION_ID_PATTERN,
 } from "@crewhaus/control-contract";
 import { SECURITY_SETTINGS_PATHS } from "@crewhaus/control-service";
+import { REDACTED_VALUE } from "@crewhaus/spec-patch";
 import { currentRequestAccess } from "./access";
 import { MAX_TEXT_BYTES } from "./constants";
 import { realOr, realThroughLinks } from "./harness-paths";
@@ -114,16 +114,16 @@ import { READ_FLAGS } from "./jsonl";
 import { replacePrivateKeyBlocks } from "./linear-mask";
 import type { M3Context, M3Handler } from "./m3";
 import { requirePermission, requireTypedConfirm } from "./m3";
-import { type TextScrubber, maskDeep, maskKeyedText } from "./mask";
-import { executionShown, runShownOf, sessionWithheld } from "./people-marks";
-import { spawnEnvScrubber } from "./runs";
+import { type TextScrubber, isYamlFile, maskDeep, maskKeyedText, maskProse } from "./mask";
 import {
-  peopleTouchedIn,
-  peopleWithheld,
-  peopleWithheldMessage,
-  reachableSessionRoot,
-  sessionOfFile,
-} from "./sessions";
+  type PeopleMarks,
+  type PeopleRefusal,
+  conversationRefusal,
+  peopleMarksOf,
+  runRefusal,
+} from "./people-marks";
+import { spawnEnvScrubber } from "./runs";
+import { peopleWithheldMessage, sessionOfFile, touchedKept, touchedOf } from "./sessions";
 
 /** The closed set of named stores the inspector browses. Anything outside it
  *  falls to the generic raw browser (which applies the same exclusions). */
@@ -489,17 +489,18 @@ export function isExcludedPath(segments: readonly string[]): boolean {
 /**
  * Mask one raw document served as TEXT.
  *
- * KEY-AWARE, not merely shape-aware. `maskKeyedText` reads the key off the
- * LINE, so a document that never became a tree still gets the key-based
- * redaction `maskDeep` gives a parsed one — which is what makes the raw
- * browser and the spec view agree about `signingSecret: <inline literal>`
- * instead of one redacting it and the other serving it verbatim. The PEM
- * redactor runs before it, on whole blocks: a private-key block carries no
- * key-ish context word, and the line masker sees only one line of it.
+ * KEY-AWARE, not merely shape-aware. `maskKeyedText` reads the names off the
+ * text's STRUCTURE, so a document that never became a tree still gets the
+ * key-based redaction `maskDeep` gives a parsed one, and the raw browser and
+ * the spec view hide `signingSecret: <inline literal>` alike. The PEM redactor
+ * runs before it, on whole blocks, which it knows by their own marks.
+ *
+ * `name` is the file's, and says how a text that YAML can't read is taken: as a
+ * damaged file when it is meant to be YAML or JSON, and as prose otherwise.
  */
-export function maskRawText(text: string): string {
-  // Whole blocks first: the keyed masker sees a block's lines one at a time.
-  return maskKeyedText(replacePrivateKeyBlocks(text, "[redacted private key block]"));
+export function maskRawText(text: string, name = ""): string {
+  const shown = replacePrivateKeyBlocks(text, "[redacted private key block]");
+  return isYamlFile(name) ? maskKeyedText(shown) : maskProse(shown);
 }
 
 /**
@@ -652,12 +653,11 @@ const JSON_PARSE_ERROR = "not valid JSON";
 /**
  * Answer one already-contained file's bytes, already read.
  *
- * STRUCTURE FIRST, TEXT AS THE FALLBACK. `maskDeep` is key-based, so a
- * document served as a parsed tree gets credential-NAMED values redacted
- * wholesale; the same document served as text gets only shape masking, which
- * cannot see `"privateKey": "<base64>"`. So JSON parses, JSONL parses
- * line-by-line (torn lines skipped, never fatal), and only what is genuinely
- * prose falls through to `maskRawText`.
+ * STRUCTURE FIRST, TEXT AS THE FALLBACK. JSON parses, JSONL parses
+ * line-by-line (torn lines skipped, never fatal), and `maskDeep` redacts the
+ * credential-NAMED values of the tree wholesale. Whatever does not parse is
+ * served through `maskRawText`, which masks it by the names in its structure
+ * and by shape.
  *
  * `scrub` RIDES BOTH BRANCHES. It was on the text fallback alone once, which
  * made the two branches disagree about the same credential: an opaque value
@@ -682,7 +682,7 @@ function readBody(
   }
   const asText = (parseError: string | null): InspectFileBody => ({
     document: null,
-    text: maskRawText(scrub(text)),
+    text: maskRawText(scrub(text), path),
     parseError,
     bytes,
     truncated,
@@ -1516,54 +1516,67 @@ function idsNamed(re: RegExp, segments: readonly string[]): Set<string> {
   return out;
 }
 
+/** Where a research run's report and its proof bundle are, under the harness. */
+const RESEARCH_SEGMENTS = [".crewhaus", "research"] as const;
+
 /**
  * Refuse a file named for a session, a run or a supervisor execution (its own name or a
  * folder it sits in, as asked for and as it really is once every link is followed, in any
- * case) when that session, run or execution read a person's records and they are not
- * released to this caller: the same check the session and run routes make.
+ * case) when the people check (`people-marks.ts`) keeps what that session, run or execution
+ * wrote from this caller, as the session, run and proof routes do. A run with no rows of its
+ * own, a sub-agent's, goes by the run that started it.
  */
 function refuseWithheldRecords(ctx: M3Context, segments: readonly string[], path: string): void {
   if (ctx.entry === null || ctx.harnessDir === null) return;
   const real = realThroughLinks(path);
-  const names = [...segments, ...(segmentsUnder(ctx.harnessDir, real) ?? [basename(real)])];
-  const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+  const within = segmentsUnder(ctx.harnessDir, real) ?? [basename(real)];
+  const names = [...segments, ...within];
   const access = currentRequestAccess();
   const harness = ctx.entry.id;
   const dir = ctx.harnessDir;
-  const refused = (what: string): HttpError =>
-    new HttpError(403, `This ${what} read a person's records, and they are not released to you.`, {
-      code: "forbidden",
-      reason: "people_withheld",
-      hidden: ["people"],
-    });
+  let made: PeopleMarks | undefined;
+  const marks = (): PeopleMarks => {
+    const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+    made ??= peopleMarksOf(deps, access, harness, dir, access ?? ctx);
+    return made;
+  };
+  const refused = ({ message, body }: PeopleRefusal): HttpError =>
+    new HttpError(403, message, body);
   for (const session of idsNamed(SESSION_NAME_RE, names)) {
-    if (sessionWithheld(deps, access, harness, dir, session)) throw refused("conversation");
+    const why = marks().sessionWithheld(session);
+    if (why !== undefined) throw refused(conversationRefusal(why));
   }
-  const runs = idsNamed(RUN_NAME_RE, names);
-  if (runs.size > 0) {
-    const shown = runShownOf(deps, access, harness, dir);
-    for (const run of runs) if (!shown(run)) throw refused("run");
+  for (const run of idsNamed(RUN_NAME_RE, names)) {
+    if (marks().ranFor(run, new Map()) !== undefined) throw refused(runRefusal());
   }
+  const research = [segments, within].some((each) =>
+    RESEARCH_SEGMENTS.every((segment, i) => each[i]?.toLowerCase() === segment),
+  );
   for (const execution of idsNamed(EXECUTION_NAME_RE, names)) {
-    if (!executionShown(deps, access, harness, dir, execution).prose) throw refused("run");
+    const why = research ? marks().proof(execution) : marks().why(execution);
+    if (why !== undefined) throw refused(runRefusal());
   }
 }
 
 /**
  * Refuse a session file of a conversation that used private profile notes (or of any
- * conversation, when that can't be told) with 403 `people_withheld`, as the sessions
- * routes do.
+ * conversation, when that can't be told, as when the sessions folder is unreachable) with
+ * 403 `people_withheld`, as the sessions routes do.
  */
 function refusePeopleWithheld(ctx: M3Context, path: string): void {
-  if (ctx.harnessDir === null) return;
+  if (ctx.entry === null || ctx.harnessDir === null) return;
   const session = sessionOfFile(ctx.harnessDir, realOr(path));
   if (session === undefined) return;
-  const reach = reachableSessionRoot(ctx.harnessDir);
-  if (!reach.reachable) return;
-  const touched = peopleTouchedIn(ctx.harnessDir, reach.root);
-  if (peopleWithheld(touched, session)) {
-    throw new HttpError(403, peopleWithheldMessage(touched), { reason: "people_withheld" });
-  }
+  const access = currentRequestAccess();
+  const why = touchedKept(
+    touchedOf(access ?? ctx, ctx.harnessDir),
+    { session },
+    { access, harness: ctx.entry.id },
+  );
+  if (why === undefined) return;
+  throw new HttpError(403, peopleWithheldMessage({ undetermined: why === "undetermined" }), {
+    reason: "people_withheld",
+  });
 }
 
 /**
@@ -1762,20 +1775,31 @@ export function validateSettings(value: unknown): SettingsIssue[] {
   return issues;
 }
 
+/**
+ * The lines of a settings document, and each as it is shown. The document is masked whole, since
+ * the name of a value may stand on a line above it. JSON keeps its lines then; of a text that does
+ * not, a line is shown when the masked text still has it.
+ */
+function settingsLines(text: string): { readonly lines: string[]; readonly shown: string[] } {
+  const lines = text.split("\n");
+  const shown = maskRawText(text, "settings.json").split("\n");
+  if (shown.length === lines.length) return { lines, shown };
+  const kept = new Set(shown);
+  return { lines, shown: lines.map((line) => (kept.has(line) ? line : REDACTED_VALUE)) };
+}
+
 /** A line-level diff of two documents, credential-masked. Small on purpose:
  *  a settings file is tens of lines, and the interstitial only has to show
  *  what moved. */
 export function settingsDiff(before: string, after: string): string[] {
-  const beforeLines = before.split("\n");
-  const afterLines = after.split("\n");
+  const a = settingsLines(before);
+  const b = settingsLines(after);
   const out: string[] = [];
-  const max = Math.max(beforeLines.length, afterLines.length);
+  const max = Math.max(a.lines.length, b.lines.length);
   for (let i = 0; i < max; i += 1) {
-    const a = beforeLines[i];
-    const b = afterLines[i];
-    if (a === b) continue;
-    if (a !== undefined) out.push(`- ${maskRawText(a)}`);
-    if (b !== undefined) out.push(`+ ${maskRawText(b)}`);
+    if (a.lines[i] === b.lines[i]) continue;
+    if (a.shown[i] !== undefined) out.push(`- ${a.shown[i]}`);
+    if (b.shown[i] !== undefined) out.push(`+ ${b.shown[i]}`);
   }
   return out;
 }

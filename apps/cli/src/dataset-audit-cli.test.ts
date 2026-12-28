@@ -71,6 +71,8 @@ function readRecord(root: string, name: string, version: string): DatasetRecord 
   ) as DatasetRecord;
 }
 
+// Each of these starts the command line, most of them several times:
+// the limit is only a guard against a hang.
 describe("crewhaus dataset audit (CLI, offline)", () => {
   it("reports on a leaky file (exit 0) and --strict flips the exit to 1", async () => {
     const root = newTempRoot();
@@ -82,7 +84,7 @@ describe("crewhaus dataset audit (CLI, offline)", () => {
     expect(
       (await runCli(["dataset", "audit", "--dataset", "ds.jsonl", "--strict"], root)).exitCode,
     ).toBe(1);
-  }, 15000);
+  }, 90_000);
 
   it("--strict on a clean dataset exits 0; missing --dataset exits 1", async () => {
     const root = newTempRoot();
@@ -92,7 +94,7 @@ describe("crewhaus dataset audit (CLI, offline)", () => {
     ).toBe(0);
     expect((await runCli(["dataset", "audit"], root)).exitCode).toBe(1);
     expect((await runCli(["dataset", "audit", "--dataset", "nope.jsonl"], root)).exitCode).toBe(1);
-  }, 15000);
+  }, 90_000);
 
   it("--apply refuses a file path and a #split ref", async () => {
     const root = newTempRoot();
@@ -104,7 +106,7 @@ describe("crewhaus dataset audit (CLI, offline)", () => {
       (await runCli(["dataset", "audit", "--dataset", "registry:x#train", "--apply"], root))
         .exitCode,
     ).toBe(1);
-  }, 15000);
+  }, 90_000);
 
   it("--apply on a registry ref writes a redacted NEW version preserving splits", async () => {
     const root = newTempRoot();
@@ -144,5 +146,5 @@ describe("crewhaus dataset audit (CLI, offline)", () => {
         .exitCode,
     ).toBe(0);
     expect(existsSync(join(root, ".crewhaus", "datasets", "leaky", "v3.json"))).toBe(false);
-  }, 20000);
+  }, 90_000);
 });

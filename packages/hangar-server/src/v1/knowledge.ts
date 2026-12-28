@@ -217,7 +217,7 @@ const itemsUsage: V1Handler = async (ctx) => {
   const found = await itemAt(ctx, at);
   const used = await (await foldUsage(at.dir)).usageOf(found);
   const marks = peopleMarksOf(ctx.deps, ctx.access, at.entry.id, at.dir);
-  const shown = used.uses.filter((use) => marks.shown(use.run));
+  const shown = used.uses.filter((use) => marks.listed(use.run));
   const last = shown[0]?.at;
   const thredz = found.item.ref.backend === "thredz";
   return {

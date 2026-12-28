@@ -73,7 +73,7 @@ describe("replies", () => {
     expect(parsed.type).toBe("error");
     expect(parsed.error.type).toBe("invalid_request_error");
     expect(parsed.error.message).toContain(promptDigest(body));
-  });
+  }, 20_000); // the file's first request, which also pays for the server's start
 
   test("a scripted prompt gets its reply, and another prompt does not", async () => {
     const fake = start();

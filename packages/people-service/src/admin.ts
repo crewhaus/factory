@@ -68,6 +68,7 @@ import {
   type Vault,
   VaultError,
   type VaultStatus,
+  type VaultWriter,
   sha256Hex,
 } from "@crewhaus/people/vault";
 import {
@@ -77,10 +78,40 @@ import {
   fenceRefusal,
   isLoopbackHost,
 } from "@crewhaus/run-context/hosts";
+import { RequestsNotEndedError } from "@crewhaus/session-store";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
-import { type PersonErasurePorts, finishFromMark, planPersonErasure, reachOf } from "./erasure";
-import { grantInForce, grantState, rebuildHarness } from "./grants";
+import {
+  type PersonErasurePlan,
+  type PersonErasurePorts,
+  finishFromMark,
+  planPersonErasure,
+  reachMoved,
+  reachOf,
+} from "./erasure";
+import {
+  type Cleared,
+  GrantsUnreadError,
+  type HarnessesLeft,
+  ProfileNotChangedError,
+  type RebuildInputs,
+  changeProfile,
+  clearPacks,
+  endGrant,
+  grantEndOf,
+  grantInForce,
+  grantState,
+  leftEffects,
+  leftIn,
+  listed,
+  rebuildHarness,
+  rebuildHarnessesOf,
+  rebuiltAfter,
+  stoppedWith,
+  takeOutGrant,
+  withLeft,
+  writeGrantIndex,
+} from "./grants";
 import { authorizePerson, authorizeSpace, roleOn } from "./policy";
 
 // ---------------------------------------------------------------------------
@@ -129,7 +160,8 @@ export type ReceiptsPort = <T>(
 // Answers
 // ---------------------------------------------------------------------------
 
-export type Refused = {
+/** `HarnessesLeft`: what a command left undone in the harnesses, although it was refused. */
+export type Refused = HarnessesLeft & {
   readonly ok: false;
   readonly code: ErrorCode;
   /** A stable word for what was refused. */
@@ -141,7 +173,15 @@ export type Refused = {
   readonly current?: unknown;
 };
 
-export type Done<T> = { readonly ok: true; readonly value: T; readonly receipt?: CommandReceipt };
+export type Done<T> = {
+  readonly ok: true;
+  readonly value: T;
+  readonly receipt?: CommandReceipt;
+  /** For a list of grants: how many grant files could not be read, when any: it may not be whole. */
+  readonly unread?: number;
+  /** The grants of those files, for the vault's owner alone, who can revoke them by id. */
+  readonly unreadGrants?: readonly string[];
+};
 
 export type Answer<T> = Done<T> | Refused;
 
@@ -164,7 +204,7 @@ function refused(
   code: ErrorCode,
   reason: string,
   message: string,
-  extra: { readonly detail?: string; readonly current?: unknown } = {},
+  extra: Pick<Refused, "detail" | "current"> & HarnessesLeft = {},
 ): Refused {
   return { ok: false, code, reason, message, ...extra };
 }
@@ -180,6 +220,27 @@ const OUTCOME: Partial<Record<ErrorCode, string>> = {
 };
 
 function fromVault(err: VaultError): Refused {
+  const refusal = vaultRefusal(err);
+  return err instanceof ProfileNotChangedError ? { ...refusal, ...err.left } : refusal;
+}
+
+/** What a grant's file is still for once the grant is taken out of its harness. */
+const GRANT_FILE_KEPT =
+  "Without its file, an erasure can't find the conversations that used a grant, so remove those in the harness before you delete one.";
+
+/** How the vault's owner puts right grant files that can't be read, before `next`. */
+function unreadGrantsAdvice(unread: readonly string[], next: string): string {
+  if (unread.length === 0) {
+    return `The vault's folder of grants can't be listed. Make it readable, then ${next}.`;
+  }
+  return [
+    `Repair ${unread.map((pgr) => `grants/${pgr}.json`).join(", ")}, or restore it from a backup, then ${next}.`,
+    `To take the notes under it out of every harness now: ${unread.map((pgr) => `crewhaus people revoke ${pgr}`).join("; ")}.`,
+    GRANT_FILE_KEPT,
+  ].join(" ");
+}
+
+function vaultRefusal(err: VaultError): Refused {
   switch (err.code) {
     case "not-set-up":
       return NOT_SET_UP;
@@ -279,10 +340,42 @@ export type PeopleAdminOptions = {
   readonly harnessDataPath?: (hrn: string) => readonly HarnessDataPathEntry[] | undefined;
   /**
    * Withdraw the open requests in the conversations a grant touched, superseded
-   * `people-grant-revoked`. Answers how many it withdrew.
+   * `people-grant-revoked`. Answers how many it withdrew and, when it could not look at
+   * all of them, why. It throws when one could not be withdrawn, which keeps no other one
+   * open. Without this port every revoke says the requests were not checked.
    */
-  readonly supersedeForGrant?: (hrn: string, pgr: string) => Promise<number>;
+  readonly supersedeForGrant?: (hrn: string, pgr: string) => Promise<RequestsWithdrawn>;
 };
+
+/** Why a revoke could not tell whether requests still wait in the grant's conversations. */
+export type RequestsUnchecked =
+  /** The harness is not registered here, the registry can't be read, or it is not in its folder. */
+  | "harness-unknown"
+  /** Its conversations are kept outside its folder, or where they are can't be told. */
+  | "sessions-elsewhere"
+  /** A conversation that used the grant, not long ago, is not where the harness keeps its own. */
+  | "conversations-missing"
+  /** The records of which conversations used the grant were not read whole. */
+  | "records-unread"
+  /** The harness's file of requests can't be read. */
+  | "approvals-unread"
+  /** The withdrawal stopped with an error. */
+  | "withdrawal-failed"
+  /** This head has no way to reach a harness's requests. */
+  | "no-check";
+
+export type RequestsWithdrawn = {
+  /** How many requests are known to be withdrawn. */
+  readonly withdrawn: number;
+  /** Absent when every conversation the grant touched was looked at. */
+  readonly unchecked?: RequestsUnchecked;
+  /** Beside `unchecked`: which requests are still open, when that is known, and what is in the way. */
+  readonly problem?: string;
+};
+
+/** What revoking a grant did. Revoke it again for the requests `unchecked` is about. */
+export type GrantRevoked = { readonly grant: string } & RequestsWithdrawn &
+  Pick<HarnessesLeft, "notIndexed" | "noRecord">;
 
 /**
  * One place a harness sends text, as a grant is checked against it: where its requests go,
@@ -330,14 +423,6 @@ export type HarnessManifestRow = {
   readonly state: "active" | "revoked" | "expired";
   readonly expiresAt?: string;
 };
-
-/** The commands after which the packs built from their profile are rebuilt. */
-const NOTE_CHANGING: ReadonlySet<string> = new Set([
-  "people.claims.create",
-  "people.claims.revise",
-  "people.claims.review",
-  "people.persons.update",
-]);
 
 const SENSITIVE: readonly NoteSensitivity[] = ["sensitive", "special"];
 const EDITABLE_STATES = ["proposed", "active", "conflicted"] as const;
@@ -415,51 +500,68 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       `This profile is being erased. Run \`crewhaus people erase ${row.person}\` to finish.`,
     );
 
+  /**
+   * The vault's own refusal as an answer. Which grant files can't be read is told to the
+   * vault's owner alone, who can act on every one of them.
+   */
+  const vaultRefused = async (err: VaultError): Promise<Refused> => {
+    const refusal = fromVault(err);
+    const cause = err instanceof ProfileNotChangedError ? err.cause : err;
+    if (!(cause instanceof GrantsUnreadError) || !(await ownsVault())) return refusal;
+    const advice = unreadGrantsAdvice(cause.unreadGrants, "run this again");
+    return { ...refusal, detail: `${cause.message} ${advice}` };
+  };
+
+  const ownsVault = async (): Promise<boolean> => {
+    const status = await vault.status();
+    return status.state === "ready" && status.owner === actor;
+  };
+
   /** Guard the vault's own refusals into answers. */
   const guarded = async <T>(run: () => Promise<Answer<T>>): Promise<Answer<T>> => {
     try {
       return await run();
     } catch (err) {
-      if (err instanceof VaultError) return fromVault(err);
+      if (err instanceof VaultError) return vaultRefused(err);
       throw err;
     }
   };
 
   type Effected<T> = { readonly value: T; readonly effects?: readonly ReceiptEffect[] };
+  /** A refusal that did change something: what its receipt names. */
+  type RefusedAfter = { readonly refusal: Refused; readonly effects: readonly ReceiptEffect[] };
 
   /** One receipted command: accepted first, then the effect, then the settlement. */
   const command = async <T>(
     request: Omit<ReceiptRequest, "ledger" | "via">,
-    effect: (receipt: CommandReceipt) => Promise<Effected<T> | Refused>,
+    effect: (receipt: CommandReceipt) => Promise<Effected<T> | Refused | RefusedAfter>,
   ): Promise<Answer<T>> => {
     const answer = await receipts<Effected<T> | Refused>(
       { ...request, ledger: "workspace", via },
       async (receipt) => {
-        let out: Effected<T> | Refused;
+        let out: Effected<T> | Refused | RefusedAfter;
         try {
           out = await effect(receipt);
         } catch (err) {
           if (!(err instanceof VaultError)) throw err;
-          out = fromVault(err);
+          out = await vaultRefused(err);
         }
-        if ("ok" in out && out.ok === false) {
+        if ("refusal" in out || ("ok" in out && out.ok === false)) {
+          const refusal = "refusal" in out ? out.refusal : out;
+          const effects = [...("refusal" in out ? out.effects : []), ...leftEffects(refusal)];
           return {
             settle: {
-              state: out.code === "internal" || out.code === "unavailable" ? "failed" : "rejected",
-              outcome: { code: out.code, message: OUTCOME[out.code] ?? "refused" },
+              state:
+                refusal.code === "internal" || refusal.code === "unavailable"
+                  ? "failed"
+                  : "rejected",
+              ...(effects.length > 0 ? { effects } : {}),
+              outcome: { code: refusal.code, message: OUTCOME[refusal.code] ?? "refused" },
             },
-            value: out,
+            value: refusal,
           };
         }
         const done = out as Effected<T>;
-        // A note or a profile changed: every pack built from this profile is rebuilt, so
-        // a harness reads the notes as they stand (a rejected or narrowed one leaves it).
-        if (NOTE_CHANGING.has(request.kind)) {
-          const person = request.target?.startsWith("home/person/")
-            ? request.target.slice("home/person/".length)
-            : undefined;
-          if (person !== undefined) await rebuildPacksOf(person);
-        }
         return { settle: { state: "succeeded", effects: done.effects ?? [] }, value: done };
       },
     );
@@ -482,33 +584,6 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   };
 
   const target = (person: string): string => `home/person/${person}`;
-
-  /** Rebuild the packs of every harness this profile has a grant on. */
-  const rebuildPacksOf = async (person: string): Promise<void> => {
-    if (!isId("psn", person)) return;
-    const harnesses = [
-      ...new Set(
-        vault
-          .grantRecords()
-          .records.filter((record) => record.person === person)
-          .map((record) => record.harness),
-      ),
-    ].sort();
-    if (harnesses.length === 0) return;
-    try {
-      await vault.write(async (w) => {
-        for (const hrn of harnesses) await rebuildHarness(vault, w, hrn, rebuildInputs());
-      });
-    } catch {
-      // A pack that can't be rebuilt from the notes as they stand is removed, so no
-      // harness reads this profile's notes until the next rebuild succeeds. If even
-      // that fails, the command fails with it.
-      const grants = vault.grantRecords().records.filter((record) => record.person === person);
-      await vault.write(async (w) => {
-        for (const record of grants) w.removePack(record.harness, record.pgr);
-      });
-    }
-  };
 
   const activity = (event: PersonActivityEvent, counts: Readonly<Record<string, number>>) => ({
     at: iso(now()),
@@ -904,7 +979,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     person: string,
     patch: PersonPatch,
     expectRev: number,
-  ): Promise<Answer<{ readonly rev: number }>> =>
+  ): Promise<Answer<{ readonly rev: number } & HarnessesLeft>> =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -970,7 +1045,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           secretFields: ["label", "offLimits", "allow"],
         },
         async () => {
-          const out = await vault.write(async (w) => {
+          const { out, left } = await changeProfile(vault, person, rebuildInputs(), async (w) => {
             const updated = await w.updatePerson(person, next, { expectRev, viewers });
             if ("conflict" in updated) return updated;
             w.appendActivity(
@@ -987,11 +1062,12 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
               "conflict",
               "stale_person_revision",
               "This profile changed since you opened it.",
+              left,
             );
           }
           return {
-            value: { rev: out.rev },
-            effects: [{ kind: "vault", ref: target(person), status: "done" }],
+            value: { rev: out.rev, ...left },
+            effects: [{ kind: "vault", ref: target(person), status: "done" }, ...leftEffects(left)],
           };
         },
       );
@@ -1015,7 +1091,9 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   const addClaim = (
     person: string,
     input: ClaimCreateRequest,
-  ): Promise<Answer<{ readonly claim: string; readonly state: StoredClaim["state"] }>> =>
+  ): Promise<
+    Answer<{ readonly claim: string; readonly state: StoredClaim["state"] } & HarnessesLeft>
+  > =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -1126,16 +1204,21 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           secretFields: Object.values(NOTE_FIELDS),
         },
         async () => {
-          const out = await vault.write(async (w) => {
+          const { out, left } = await changeProfile(vault, person, rebuildInputs(), async (w) => {
             const appended = await w.appendClaimRevision(person, claim, { expectRev: 0 });
             if ("conflict" in appended) return appended;
             w.appendActivity(person, activity("claim.created", { notes: 1 }));
             return appended;
           });
-          if ("conflict" in out) return refused("conflict", "exists", "That note id is taken.");
+          if ("conflict" in out) {
+            return refused("conflict", "exists", "That note id is taken.", left);
+          }
           return {
-            value: { claim: id, state },
-            effects: [{ kind: "vault", ref: target(person), status: "done", observed: "notes 1" }],
+            value: { claim: id, state, ...left },
+            effects: [
+              { kind: "vault", ref: target(person), status: "done", observed: "notes 1" },
+              ...leftEffects(left),
+            ],
           };
         },
       );
@@ -1145,7 +1228,9 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     claimId: string,
     input: { readonly value: string; readonly situation?: string },
     expectRev: number,
-  ): Promise<Answer<{ readonly rev: number; readonly state: StoredClaim["state"] }>> =>
+  ): Promise<
+    Answer<{ readonly rev: number; readonly state: StoredClaim["state"] } & HarnessesLeft>
+  > =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -1204,7 +1289,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           secretFields: ["value", "situation"],
         },
         async () => {
-          const out = await vault.write(async (w) => {
+          const { out, left } = await changeProfile(vault, person, rebuildInputs(), async (w) => {
             const appended = await w.appendClaimRevision(person, next, { expectRev });
             if ("conflict" in appended) return appended;
             w.appendActivity(person, activity("claim.revised", { notes: 1 }));
@@ -1215,14 +1300,15 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
               "conflict",
               "stale_claim_revision",
               "This note changed since you opened it.",
-              {
-                current: out.current,
-              },
+              { current: out.current, ...left },
             );
           }
           return {
-            value: { rev: out.rev, state },
-            effects: [{ kind: "vault", ref: target(person), status: "done", observed: "notes 1" }],
+            value: { rev: out.rev, state, ...left },
+            effects: [
+              { kind: "vault", ref: target(person), status: "done", observed: "notes 1" },
+              ...leftEffects(left),
+            ],
           };
         },
       );
@@ -1231,7 +1317,9 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   const reviewClaim = (
     claimId: string,
     input: ReviewInput,
-  ): Promise<Answer<{ readonly state: StoredClaim["state"]; readonly rev: number }>> =>
+  ): Promise<
+    Answer<{ readonly state: StoredClaim["state"]; readonly rev: number } & HarnessesLeft>
+  > =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -1325,8 +1413,10 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           },
         },
         async () => {
-          const out = await vault.write(async (w) => {
-            const appended = await w.appendClaimRevision(person, next, { expectRev: current.rev });
+          const { out, left } = await changeProfile(vault, person, rebuildInputs(), async (w) => {
+            const appended = await w.appendClaimRevision(person, next, {
+              expectRev: current.rev,
+            });
             if ("conflict" in appended) return appended;
             if (rejectedChange !== undefined) {
               const entries = await vault.readRejected(person);
@@ -1345,14 +1435,15 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
               "conflict",
               "stale_claim_revision",
               "This note changed since you opened it.",
-              {
-                current: out.current,
-              },
+              { current: out.current, ...left },
             );
           }
           return {
-            value: { state: next.state, rev: out.rev },
-            effects: [{ kind: "vault", ref: target(person), status: "done", observed: "notes 1" }],
+            value: { state: next.state, rev: out.rev, ...left },
+            effects: [
+              { kind: "vault", ref: target(person), status: "done", observed: "notes 1" },
+              ...leftEffects(left),
+            ],
           };
         },
       );
@@ -1684,16 +1775,83 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       };
     });
 
+  /**
+   * Mark a planned profile as being erased, in one vault write: its packs are deleted, what
+   * the harnesses' records name is read again, then the vault, and the mark comes last.
+   * Answers `marked: false`, with the packs built again and what is left undone, when any of
+   * it is no longer what the plan covers. The slow read comes first, so nothing long stands
+   * between the last check and the mark. `left` is what was not done, or lost, on the way to
+   * a refusal; the mark itself holds which harnesses lost a pack without a record.
+   */
+  const markPlanned = (
+    plan: PersonErasurePlan,
+    mark: ErasureMark,
+  ): Promise<{ readonly marked: boolean; readonly left: HarnessesLeft }> =>
+    vault.write(async (w) => {
+      const { person } = plan;
+      const { grants } = vault.grantsOf(person);
+      const planned = new Set(plan.grants.map((grant) => grant.pgr));
+      const inputs = rebuildInputs();
+      const asPlanned = async (): Promise<boolean> => {
+        if (reachMoved(ports(), plan)) return false;
+        if ((await vault.inventory(person)).digest !== mark.inventoryDigest) return false;
+        const now = vault.grantsOf(person);
+        return now.unread === 0 && now.grants.every((grant) => planned.has(grant.pgr));
+      };
+      let cleared: Cleared = {};
+      const noRecord = new Set<string>();
+      try {
+        cleared = await clearPacks(vault, w, grants, inputs.nowMs, noRecord);
+        // One of them may be the person's, on a harness no grant on record names.
+        if (cleared.stuck !== undefined) throw cleared.stuck.cause;
+        if (await asPlanned()) {
+          w.markErasing(person, { ...mark, ...leftIn({ noRecord: listed(noRecord) }) });
+          return { marked: true, left: {} };
+        }
+      } catch (err) {
+        // The mark may have landed before it stopped: then this erasure has begun, and the
+        // packs stay deleted.
+        if (vault.row(person)?.state === "erasing") throw err;
+        throw await rebuiltAfter(vault, w, grants, inputs, err, cleared, noRecord);
+      }
+      const { notBuilt, stuck } = await rebuildHarnessesOf(vault, w, grants, inputs, noRecord);
+      if (stuck !== undefined) throw withLeft(stuck.cause, { noRecord: listed(noRecord) });
+      const left = leftIn({ ...cleared, notBuilt, noRecord: listed(noRecord) });
+      return { marked: false, left };
+    });
+
+  /**
+   * `effect`, a run of an erasure, saying with what stops it which harnesses the erasure has
+   * taken a pack from that no grant on record accounts for.
+   */
+  const sayingWhatWasLost =
+    <T>(person: string, effect: (receipt: CommandReceipt) => Promise<T>) =>
+    async (receipt: CommandReceipt): Promise<T> => {
+      try {
+        return await effect(receipt);
+      } catch (err) {
+        let noRecord: readonly string[] = [];
+        try {
+          noRecord = vault.row(person)?.erasure?.noRecord ?? [];
+        } catch {
+          // The mark can't be read now. It still holds them for the run that ends the erasure.
+        }
+        throw stoppedWith(err, { noRecord });
+      }
+    };
+
   const runErasure = (
     person: string,
     input: { readonly nonce: string; readonly confirm: string; readonly expect?: string },
   ): Promise<
-    Answer<{
-      readonly per: string;
-      readonly removed: ErasureCounts;
-      readonly residue: readonly ErasureResidue[];
-      readonly rotated: boolean;
-    }>
+    Answer<
+      {
+        readonly per: string;
+        readonly removed: ErasureCounts;
+        readonly residue: readonly ErasureResidue[];
+        readonly rotated: boolean;
+      } & Pick<HarnessesLeft, "notIndexed" | "noRecord">
+    >
   > =>
     guarded(async () => {
       const status = await ready();
@@ -1705,32 +1863,41 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
         confirm: input.confirm,
         ...(input.expect !== undefined ? { expect: input.expect } : {}),
       };
-      const run = (mark: ErasureMark, fresh: boolean) =>
+      /** `plan` for a first run, which marks the profile; absent for one already marked. */
+      const run = (mark: ErasureMark, plan?: PersonErasurePlan) =>
         command(
           { kind: "people.erasure.run", target: target(person), body, secretFields: ["confirm"] },
-          async (receipt) => {
-            const marked: ErasureMark = fresh ? { ...mark, cmd: receipt.id } : mark;
-            if (fresh) {
-              const outcome = await vault.write(async (w) => {
-                const again = await vault.inventory(person);
-                if (again.digest !== marked.inventoryDigest) return "changed" as const;
-                w.markErasing(person, marked);
-                return "marked" as const;
-              });
-              if (outcome === "changed") {
+          sayingWhatWasLost(person, async (receipt) => {
+            const marked: ErasureMark = plan !== undefined ? { ...mark, cmd: receipt.id } : mark;
+            if (plan !== undefined) {
+              const outcome = await markPlanned(plan, marked);
+              if (!outcome.marked) {
                 return refused(
                   "precondition_failed",
                   "inventory-changed",
                   `The profile changed since the dry run. ${DRY_RUN_AGAIN(person)}`,
+                  outcome.left,
                 );
               }
             }
             // From here the erasure is committed: every step runs from the mark.
-            await finishFromMark(ports(), person, vault.row(person)?.erasure ?? marked);
+            const left = await finishFromMark(
+              ports(),
+              person,
+              vault.row(person)?.erasure ?? marked,
+            );
+            // What stays may have changed on the way: the mark has it, and so will the record.
+            const residue = vault.row(person)?.erasure?.residue ?? marked.residue;
             const outcome = await vault.write(async (w) => w.eraseMarked(person));
             const rotated = outcome.rotation !== "skipped" && outcome.rotation.rotated;
             return {
-              value: { per: marked.per, removed: marked.removed, residue: marked.residue, rotated },
+              value: {
+                per: marked.per,
+                removed: marked.removed,
+                residue,
+                rotated,
+                ...left,
+              },
               effects: [
                 {
                   kind: "vault",
@@ -1743,25 +1910,36 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
                   status: "done" as const,
                   observed: String(n),
                 })),
+                ...leftEffects(left),
                 { kind: "space-key", status: rotated ? "done" : "skipped" },
-                ...marked.residue.map((r) => ({
+                ...residue.map((r) => ({
                   kind: "residue",
                   status: "skipped" as const,
                   note: r.code,
                 })),
               ],
             };
-          },
+          }),
         );
       // A resume never compares digests: the stores already moved. It finishes from the mark.
-      if (row.state === "erasing" && row.erasure !== undefined) return run(row.erasure, false);
+      if (row.state === "erasing" && row.erasure !== undefined) return run(row.erasure);
       const plan = await planPersonErasure(ports(), person, (p) =>
         residueOf(p, status.custody, status.backupDays),
       );
       if (plan.refusal !== undefined) return refused("forbidden", "not-allowed", plan.refusal);
       // A harness the profile was used in that could not be read stops the run before it
       // starts: nothing is marked, so the erasure can run again once it is readable.
-      if (plan.blocked !== undefined) return refused("unavailable", "unreadable", plan.blocked);
+      if (plan.blocked !== undefined) {
+        const { reason, message, unreadGrants } = plan.blocked;
+        return refused(
+          "unavailable",
+          reason,
+          message,
+          unreadGrants.length > 0 && status.owner === actor
+            ? { detail: unreadGrantsAdvice(unreadGrants, "run this again") }
+            : {},
+        );
+      }
       const check = await vault.checkErasureNonce(person, plan.planDigest, input.nonce);
       if (check === "expired") {
         return refused(
@@ -1800,7 +1978,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
         reach: reachOf(plan),
         stores: plan.stores,
       };
-      return run(mark, true);
+      return run(mark, plan);
     });
 
   // -------------------------------------------------------------------------
@@ -1823,7 +2001,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     ...(record.revokedAt !== undefined ? { revokedAt: record.revokedAt } : {}),
   });
 
-  const rebuildInputs = () => ({
+  const rebuildInputs = (): RebuildInputs => ({
     nowMs: now(),
     notesOf: (person: string) => notesOf(person),
     audienceProfile: async (person: string) =>
@@ -1834,7 +2012,14 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   const createGrant = (
     person: string,
     input: PersonGrantCreateRequest,
-  ): Promise<Answer<{ readonly grant: string; readonly rev: number; readonly notes: number }>> =>
+  ): Promise<
+    Answer<
+      { readonly grant: string; readonly rev: number; readonly notes: number } & Pick<
+        HarnessesLeft,
+        "noRecord"
+      >
+    >
+  > =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
@@ -1886,11 +2071,15 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       }
       let expiresAt: string | undefined;
       if (input.until !== undefined) {
-        const until = Date.parse(input.until);
-        if (!Number.isFinite(until) || until <= now()) {
-          return refused("invalid", "until", "The end date must be a date in the future.");
+        const end = grantEndOf(input.until, now());
+        if (end === undefined) {
+          return refused(
+            "invalid",
+            "until",
+            "The end date is a day written like 2026-12-31, today or later.",
+          );
         }
-        expiresAt = iso(until);
+        expiresAt = end.toISOString();
       }
       const claims = [...new Set(input.claims ?? [])];
       if (claims.length > 0) {
@@ -1899,7 +2088,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       }
       const { data } = await vault.readPerson<PersonData>(person);
       const pgr = mintId("pgr");
-      const record: GrantRecord = {
+      const given: GrantRecord = {
         v: 1,
         pgr,
         rev: 1,
@@ -1924,7 +2113,6 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
               }
             : { mode: "this-computer" },
         viewers: [],
-        ...(data.audience === undefined ? { subject: row.owner } : {}),
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         createdBy: actor,
         createdAt: iso(now()),
@@ -1933,15 +2121,178 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       return command(
         { kind: "people.grants.create", target: target(person), body: { ...input } },
         async () => {
-          await vault.write(async (w) => {
-            w.writeGrant(record);
-            await rebuildHarness(vault, w, input.harness, rebuildInputs());
+          const noRecord = new Set<string>();
+          const outcome = await vault.write(async (w): Promise<Refused | undefined> => {
+            // The profile as it stands under the lock decides: one being erased, or gone,
+            // gets no grant.
+            const row = rowFor(person, "people.grant.manage");
+            if ("ok" in row) return row;
+            if (row.state !== "active") return erasing(row);
+            const record: GrantRecord =
+              data.audience === undefined ? { ...given, subject: row.owner } : given;
+            const inputs = rebuildInputs();
+            // A pack folder that can't be looked in gets no grant, and no record of one.
+            w.removePack(input.harness, record.pgr);
+            try {
+              w.writeGrant(record);
+              await rebuildHarness(vault, w, input.harness, inputs, noRecord);
+            } catch (err) {
+              // What stopped the grant is the answer, whatever goes wrong while it is undone.
+              try {
+                // A grant that was not given leaves no record a later rebuild would act on.
+                w.removeGrant(record);
+              } catch {
+                // Its files can't all go: ended, the record keeps leading to a pack left here.
+                try {
+                  w.writeGrant({ ...record, rev: 2, state: "revoked", revokedAt: iso(now()) });
+                } catch {
+                  // Neither can be done here now.
+                }
+              }
+              try {
+                await writeGrantIndex(vault, w, input.harness, inputs);
+              } catch {
+                // An index that can't be written now names at most a grant with no pack.
+              }
+              throw withLeft(err, { noRecord: listed(noRecord) });
+            }
+            return undefined;
           });
-          const view = grantView(record);
+          if (outcome !== undefined) return outcome;
+          const left = leftIn({ noRecord: listed(noRecord) });
           return {
-            value: { grant: pgr, rev: 1, notes: view.claims },
+            value: { grant: pgr, rev: 1, notes: claims.length, ...left },
             effects: [
               { kind: "vault", ref: `home/pgrant/${pgr}`, status: "done", observed: "grant 1" },
+              ...leftEffects(left),
+            ],
+          };
+        },
+      );
+    });
+
+  /** Ask the port for a grant's waiting requests. What goes wrong there is an answer. */
+  const withdrawRequestsOf = async (hrn: string, pgr: string): Promise<RequestsWithdrawn> => {
+    if (options.supersedeForGrant === undefined) return { withdrawn: 0, unchecked: "no-check" };
+    try {
+      return await options.supersedeForGrant(hrn, pgr);
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      const some = err instanceof RequestsNotEndedError ? err : undefined;
+      return {
+        withdrawn: some?.superseded.length ?? 0,
+        unchecked: "withdrawal-failed",
+        problem:
+          some === undefined || some.open.length === 0 ? why : `${some.open.join(", ")}: ${why}`,
+      };
+    }
+  };
+
+  /**
+   * End a grant: its pack and its place in the harness's index go, then its record says
+   * `revoked`, in one vault write that judges the record and the profile as they stand
+   * under the lock. Then the open requests in the conversations it touched are withdrawn.
+   *
+   * An `ok` answer means the grant has ended, whatever `unchecked` says: that is why some of
+   * those requests may still wait, and the receipt says it too. Revoking a revoked grant
+   * writes no record: it repeats that check, and answers what it withdrew. A refusal other
+   * than not-found means the grant may still be in force, and says why.
+   *
+   * A grant whose file can't be read, or is gone while a harness still holds its pack, can't
+   * be ended on record. It is taken out of every harness all the same, and the refusal says
+   * so and names the file.
+   */
+  const revokeGrant = (pgr: string): Promise<Answer<GrantRevoked>> =>
+    guarded(async () => {
+      const status = await ready();
+      if (!("state" in status)) return status;
+      if (!isId("pgr", pgr)) return NOT_FOUND;
+      type Standing =
+        | { readonly record: GrantRecord }
+        | { readonly file: string; readonly person?: string }
+        | { readonly file: undefined };
+      /** The grant as it stands, when the actor may end it. */
+      const standing = (): Standing | Refused => {
+        const read = vault.grantRecord(pgr);
+        if (read.state === "absent") {
+          // Whose it was can't be told, so only the vault's owner hears of a pack left behind.
+          if (actor !== status.owner) return NOT_FOUND;
+          const { harnesses, unread } = vault.packHolders(pgr);
+          if (harnesses.length > 0) return { file: undefined };
+          // Nothing shows that there ever was such a grant, and nothing was done.
+          return unread > 0
+            ? refused("unavailable", "unreadable", "No grant with that id is on record.", {
+                detail:
+                  "A harness's folder in the vault can't be looked in, so whether it still holds a pack under that id can't be told. Make that folder readable, then run this again.",
+              })
+            : NOT_FOUND;
+        }
+        if (read.state === "unreadable") {
+          // Whose it is may not be told either: then only the vault's owner may act on it.
+          const row =
+            read.person !== undefined ? rowFor(read.person, "people.grant.manage") : NOT_FOUND;
+          return actor === status.owner || !("ok" in row) ? read : NOT_FOUND;
+        }
+        const row = rowFor(read.record.person, "people.grant.manage");
+        if ("ok" in row) return row;
+        return row.state === "active" ? read : erasing(row);
+      };
+      const found = standing();
+      if ("ok" in found) return found;
+      const ref = `home/pgrant/${pgr}`;
+      const person =
+        "record" in found
+          ? found.record.person
+          : found.file !== undefined
+            ? found.person
+            : undefined;
+      return command(
+        {
+          kind: "people.grants.revoke",
+          ...(person !== undefined ? { target: target(person) } : {}),
+          body: { grant: pgr },
+        },
+        async () => {
+          type Ended = {
+            readonly harness: string;
+            readonly already: boolean;
+            readonly left: HarnessesLeft;
+          };
+          const outcome = await vault.write(async (w): Promise<Ended | Refused | RefusedAfter> => {
+            const nowMs = now();
+            const standingNow = standing();
+            if ("ok" in standingNow) return standingNow;
+            if (!("record" in standingNow)) {
+              return takeOutUnrecorded(w, pgr, standingNow.file, nowMs);
+            }
+            const { record } = standingNow;
+            const { harness } = record;
+            if (record.state === "revoked") {
+              // The answer says the harness can't read the notes, so nothing may be left there,
+              // and an index an earlier revoke had to delete is written again.
+              const left = await takeOutGrant(vault, w, harness, pgr, nowMs, true);
+              return { harness, already: true, left };
+            }
+            return { harness, already: false, left: await endGrant(vault, w, record, nowMs) };
+          });
+          if ("ok" in outcome || "refusal" in outcome) return outcome;
+          const { harness, already, left } = outcome;
+          const requests = await withdrawRequestsOf(harness, pgr);
+          const { withdrawn, unchecked } = requests;
+          return {
+            value: { grant: pgr, ...requests, ...left },
+            effects: [
+              { kind: "vault", ref, status: already ? "skipped" : "done", observed: "revoked" },
+              ...leftEffects(left),
+              unchecked === undefined
+                ? { kind: "approvals", ref, status: "done", observed: String(withdrawn) }
+                : {
+                    kind: "approvals",
+                    ref,
+                    status: unchecked === "withdrawal-failed" ? "failed" : "unknown",
+                    note: unchecked,
+                    ...(withdrawn > 0 ? { observed: String(withdrawn) } : {}),
+                  },
             ],
           };
         },
@@ -1949,65 +2300,90 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     });
 
   /**
-   * End a grant: its pack is deleted, the harness index rebuilt without it, and the open
-   * requests in conversations it touched withdrawn.
+   * Take a grant out of every harness that holds something named after it, when its own file
+   * (`file`) can't be read, or is gone (`undefined`): the pack is found by the grant's name.
+   * The answer is a refusal, since no record says the grant ended, and it says what was and
+   * was not done.
    */
-  const revokeGrant = (
+  const takeOutUnrecorded = async (
+    w: VaultWriter,
     pgr: string,
-  ): Promise<Answer<{ readonly grant: string; readonly withdrawn: number }>> =>
-    guarded(async () => {
-      const status = await ready();
-      if (!("state" in status)) return status;
-      if (!isId("pgr", pgr)) return NOT_FOUND;
-      const record = vault.grantRecords().records.find((r) => r.pgr === pgr);
-      if (record === undefined) return NOT_FOUND;
-      const row = rowFor(record.person, "people.grant.manage");
-      if ("ok" in row) return row;
-      if (record.state === "revoked") {
-        return refused("conflict", "revoked", "This grant was already revoked.");
-      }
-      return command(
-        { kind: "people.grants.revoke", target: target(record.person), body: { grant: pgr } },
-        async () => {
-          await vault.write(async (w) => {
-            w.writeGrant({
-              ...record,
-              rev: record.rev + 1,
-              state: "revoked",
-              revokedAt: iso(now()),
-            });
-            w.removePack(record.harness, pgr);
-            await rebuildHarness(vault, w, record.harness, rebuildInputs());
-          });
-          const withdrawn = (await options.supersedeForGrant?.(record.harness, pgr)) ?? 0;
-          return {
-            value: { grant: pgr, withdrawn },
-            effects: [
-              { kind: "vault", ref: `home/pgrant/${pgr}`, status: "done", observed: "revoked" },
-            ],
-          };
-        },
-      );
-    });
+    file: string | undefined,
+    nowMs: number,
+  ): Promise<RefusedAfter> => {
+    const { harnesses, unread } = vault.packHolders(pgr);
+    const notIndexed: string[] = [];
+    const noRecord: string[] = [];
+    for (const hrn of harnesses) {
+      const left = await takeOutGrant(vault, w, hrn, pgr, nowMs);
+      notIndexed.push(...(left.notIndexed ?? []));
+      noRecord.push(...(left.noRecord ?? []));
+    }
+    const said = [
+      unread === 0
+        ? "No harness can read these notes under it now."
+        : "A harness's folder in the vault can't be looked in, so whether it can still read these notes can't be told. Make that folder readable, then run this again.",
+      ...(file !== undefined
+        ? [
+            `Repair ${file} or restore it from a backup, then run this again.`,
+            "Requests that wait in its conversations were not looked at.",
+          ]
+        : [
+            "Requests that wait in its conversations were not looked at: in the harness's folder, crewhaus approvals list shows them.",
+          ]),
+      file !== undefined
+        ? GRANT_FILE_KEPT
+        : "Without that file an erasure can't find the conversations that used the grant: restore it from a backup and run this again, or remove them in the harness.",
+    ];
+    return {
+      refusal: refused(
+        "unavailable",
+        file !== undefined ? "unreadable" : "no-record",
+        file !== undefined
+          ? "This grant's file can't be read, so it can't be marked as revoked."
+          : "This grant's file is gone, so it can't be marked as revoked.",
+        { detail: said.join(" "), ...leftIn({ notIndexed, noRecord }) },
+      ),
+      effects:
+        harnesses.length > 0
+          ? [{ kind: "packs", status: "done", observed: harnesses.join(", ") }]
+          : [],
+    };
+  };
 
-  /** A profile's grants, newest first. Reads only: expiry is computed, never written. */
+  /** What a list of grants says of the files it could not read. */
+  const unreadIn = (
+    read: { readonly unread: number; readonly unreadGrants: readonly string[] },
+    owner: string,
+  ): Pick<Done<unknown>, "unread" | "unreadGrants"> => ({
+    ...(read.unread > 0 ? { unread: read.unread } : {}),
+    ...(read.unreadGrants.length > 0 && owner === actor ? { unreadGrants: read.unreadGrants } : {}),
+  });
+
+  /**
+   * A profile's grants, newest first. Reads only: expiry is computed, never written. `unread`
+   * counts the grant files that could not be read, any of which may be this profile's, and
+   * `unreadGrants` names them to the vault's owner.
+   */
   const listGrants = async (person: string): Promise<Answer<readonly PersonGrantView[]>> =>
     guarded(async () => {
       const status = await ready();
       if (!("state" in status)) return status;
       const row = rowFor(person, "people.grant.manage");
       if ("ok" in row) return row;
-      const views = vault
-        .grantRecords()
-        .records.filter((record) => record.person === person)
+      const read = vault.grantRecords();
+      const views = read.records
+        .filter((record) => record.person === person)
         .map(grantView)
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-      return { ok: true, value: views };
+      return { ok: true, value: views, ...unreadIn(read, status.owner) };
     });
 
   /**
    * The grants a harness holds that the actor may manage: what each slot may read, for
-   * what, and where it may go. Ids and closed values only. Reads only.
+   * what, and where it may go. Ids and closed values only. Reads only. `unread` counts the
+   * grant files that could not be read, any of which may be this harness's, and
+   * `unreadGrants` names them to the vault's owner.
    */
   const manifestFor = async (hrn: string): Promise<Answer<readonly HarnessManifestRow[]>> =>
     guarded(async () => {
@@ -2016,7 +2392,8 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       if (!HARNESS_ID_RE.test(hrn))
         return refused("invalid", "harness", "That is not a harness id.");
       const rows: HarnessManifestRow[] = [];
-      for (const record of vault.grantRecords().records) {
+      const read = vault.grantRecords();
+      for (const record of read.records) {
         if (record.harness !== hrn) continue;
         const row = rowFor(record.person, "people.grant.manage");
         if ("ok" in row) continue;
@@ -2033,7 +2410,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       rows.sort((a, b) =>
         a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : a.grant < b.grant ? -1 : 1,
       );
-      return { ok: true, value: rows };
+      return { ok: true, value: rows, ...unreadIn(read, status.owner) };
     });
 
   /** The grants in force on a harness, by count: what retiring it revokes. */

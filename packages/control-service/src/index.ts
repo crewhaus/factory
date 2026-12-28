@@ -80,7 +80,6 @@ export {
   SECURITY_SETTINGS_PATHS,
   type SupersedeRequest,
   createDecisions,
-  governedAncestorOf,
   governedAncestorsOf,
   harnessForSessionRoot,
   principalOfActor,
@@ -410,8 +409,10 @@ export {
 } from "./availability";
 export {
   type QueuePassHome,
+  type RetryActor,
   type RetryOnceCandidate,
   expireQueuedRuns,
+  retryActorOf,
   retryOnceCandidates,
 } from "./recovery";
 export {

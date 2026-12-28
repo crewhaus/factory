@@ -181,6 +181,31 @@ function ignoredByGit(root: string): boolean {
   return answer === 0;
 }
 
+describe("the deployment's own id", () => {
+  test(
+    "a reserved id ends the boot with exit 21 before anything listens or is saved; any other id listens",
+    async () => {
+      const refused = makeHarness(ir);
+      const run = await boot(refused, { CREWHAUS_FEDERATION_DEPLOYMENT_ID: "Home" });
+      expect(run.exitCode).toBe(21);
+      expect(run.base).toBeUndefined();
+      expect(run.output()).toContain(
+        '[managed] CREWHAUS_FEDERATION_DEPLOYMENT_ID is "Home", a name reserved for the runs Home starts',
+      );
+      expect(existsSync(secretPath(refused))).toBe(false);
+
+      const served = await boot(makeHarness(ir), { CREWHAUS_FEDERATION_DEPLOYMENT_ID: "fleet-a" });
+      try {
+        expect(served.exitCode).toBeUndefined();
+        expect(served.base).toBeDefined();
+      } finally {
+        await served.stop();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
 describe("a signing secret the daemon generates", () => {
   test(
     "goes to a 0600 file beside a .gitignore, the log names the path, and a token minted from it passes",

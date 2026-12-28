@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -20,12 +21,14 @@ import { join } from "node:path";
 import { CAPABILITY_NAMES, mintRunId } from "@crewhaus/control-contract";
 import {
   type OperatorRead,
+  RUN_ROW_PAGE_LINES,
   append,
   controlPaths,
   createOperatorReader,
   intakeRoot,
   runsLedger,
 } from "@crewhaus/control-records";
+import { armSchedule } from "@crewhaus/durable-execution";
 import {
   type RunContext,
   activeRunCount,
@@ -1084,6 +1087,77 @@ describe("a schedule lane's catch-up and its last tick", () => {
     expect(plane.lastTickAt("schedule:other")).toBe(Date.parse("2026-11-26T09:00:00.000Z"));
     expect(plane.lastTickAt("heartbeat")).toBeUndefined();
     expect(snapshot()).toEqual(before);
+  });
+
+  /** Add `count` run rows of an API trigger after what the ledger holds, in one write. */
+  const otherRuns = (count: number, at: string): void => {
+    const lines = Array.from({ length: count }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at, trigger: { kind: "api" } }),
+    );
+    appendFileSync(join(tmp, controlPaths(tmp).runsDir, "000001.jsonl"), `${lines.join("\n")}\n`);
+  };
+  const laneRow = (at: string, more: Record<string, unknown> = { state: "succeeded" }): void => {
+    const written = append(runsLedger(tmp), {
+      id: mintRunId(),
+      at,
+      trigger: { kind: "schedule", lane: "schedule" },
+      ...more,
+    });
+    if (!written.ok) throw new Error(written.reason);
+  };
+
+  test("a tick missed on a busy harness is caught up once, behind any number of newer pages of other runs", async () => {
+    const HOUR = 3_600_000;
+    const last = Date.parse("2026-11-25T14:00:00.000Z");
+    laneRow(new Date(last).toISOString());
+    otherRuns(3 * RUN_ROW_PAGE_LINES, "2026-11-25T14:30:00.000Z");
+    const { plane } = harness();
+    expect(plane.lastTickAt("schedule")).toBe(last);
+
+    // Armed two and a half hours after the last tick: two were missed.
+    const clock = last + 2.5 * HOUR;
+    const arm = async () => {
+      const wakes: unknown[] = [];
+      const waits: number[] = [];
+      const armed = armSchedule(
+        { kind: "interval", everyMs: HOUR, catchUp: "once" },
+        {
+          onWake: (tick) => void wakes.push(tick),
+          lastWakeAt: () => plane.lastTickAt("schedule"),
+          now: () => clock,
+          // The wake at arm is a timer of no length; the wait for the next one never ends here.
+          setTimer: (fn, ms) => {
+            if (ms === 0) fn();
+            else waits.push(ms);
+          },
+          clearTimer: () => undefined,
+        },
+      );
+      // The next wait is set once the wake at arm has run.
+      for (let turn = 0; turn < 10 && waits.length === 0; turn += 1) await Promise.resolve();
+      armed.cancel();
+      return { wakes, waits };
+    };
+    expect(await arm()).toEqual({ wakes: [{ catchUp: { missed: 2 } }], waits: [HOUR] });
+    // Its row written, there is nothing left to catch up on.
+    laneRow(new Date(clock).toISOString());
+    expect(await arm()).toEqual({ wakes: [], waits: [HOUR] });
+  });
+
+  test("the last tick is looked for among the newest 4,096 lines, and no further back", () => {
+    const { plane } = harness();
+    laneRow("2026-11-25T14:00:00.000Z");
+    otherRuns(4_095, "2026-11-25T15:00:00.000Z");
+    expect(plane.lastTickAt("schedule")).toBe(Date.parse("2026-11-25T14:00:00.000Z"));
+    otherRuns(1, "2026-11-25T16:00:00.000Z");
+    expect(plane.lastTickAt("schedule")).toBeUndefined();
+  });
+
+  test("a newer mark on a lane's run is no tick of it", () => {
+    const { plane } = harness();
+    laneRow("2026-11-25T14:00:00.000Z");
+    laneRow("2026-11-25T18:00:00.000Z", { peopleProjection: [] });
+    expect(plane.lastTickAt("schedule")).toBe(Date.parse("2026-11-25T14:00:00.000Z"));
   });
 });
 

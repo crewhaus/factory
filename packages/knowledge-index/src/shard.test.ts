@@ -158,7 +158,7 @@ describe("an index is a function of the stores", () => {
     expect(statSync(shardDir(home)).mode & 0o777).toBe(0o700);
     expect(takeNudgeMarkers(home, [KNOWLEDGE_PROJECTION])).toEqual([HRN]);
     expect(deleteShard(home, HRN)).toBe(true);
-  });
+  }, 20_000); // slow by construction: seeds a harness on disk and builds its index
 
   test("where Home has not run yet, its folder is made, 0700", async () => {
     const dir = tempDir();
@@ -526,7 +526,7 @@ describe("a read does bounded work", () => {
     expect(answer.total).toBeGreaterThan(0);
     expect(opened).toEqual([`${HRN}/meta.json`, `${HRN}/docs.jsonl`, `${HRN}/postings.json`]);
     expect(stores).toEqual([]);
-  });
+  }, 20_000); // slow by construction: seeds a harness on disk and builds its index
 
   test("a page of items opens at most two files, whatever its size", async () => {
     const dir = tempDir();

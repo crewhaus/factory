@@ -13,22 +13,22 @@
  *
  * First consumers: `search.query`, Home's earlier search route, and the `knowledge.*` reads.
  */
+import { listTrash } from "@crewhaus/continuity-store";
+import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { readActionDecisions, readDeployQuorums } from "@crewhaus/control-records";
 import type { AskedItem, SearchDoc } from "@crewhaus/knowledge-index";
 import type { RequestAccess } from "./access";
 import { foldApprovals } from "./approvals";
 import { type PeopleMarkDeps, type PeopleMarks, peopleMarksOf } from "./people-marks";
-import {
-  type PeopleTouchedRead,
-  peopleTouchedIn,
-  peopleWithheld,
-  reachableSessionRoot,
-} from "./sessions";
+import { reachableSessionRoot } from "./sessions";
 import { peopleReleased } from "./v1/decisions";
 
 /** What a row is and which: all the rule below reads of it. */
-type SearchedRow = Pick<SearchDoc, "kind" | "ref" | "item" | "session">;
+type SearchedRow = Pick<
+  SearchDoc,
+  "kind" | "ref" | "item" | "session" | "contentTitle" | "ownTitle"
+>;
 
 type DecisionAbout = {
   readonly sensitivity?: unknown;
@@ -51,7 +51,7 @@ export function conversationOf({ id, session }: AskedItem): string | undefined {
 /** One harness's records, as one caller may see them. */
 export class HarnessGate {
   private marks: PeopleMarks | undefined;
-  private touched: PeopleTouchedRead | undefined;
+  private reachable: boolean | undefined;
   private decisions: Map<string, DecisionAbout> | undefined;
 
   constructor(
@@ -62,27 +62,29 @@ export class HarnessGate {
 
   private get runs(): PeopleMarks {
     const { hrn, dir } = this.harness;
-    this.marks ??= peopleMarksOf(this.deps, this.access, hrn, dir);
+    this.marks ??= peopleMarksOf(this.deps, this.access, hrn, dir, this.access ?? this);
     return this.marks;
   }
 
+  /** Whether a run may be found or counted: by its id and state, not by what it wrote. */
   run(id: string): boolean {
-    return this.runs.shown(id);
+    return this.runs.listed(id);
+  }
+
+  /**
+   * Whether a run may be named by the conversation it ran in: each conversation the records
+   * have for it is one this caller may find. One whose conversation can't be told may not.
+   */
+  runName(id: string): boolean {
+    const ran = this.runs.conversationsOf(id);
+    return ran?.every((each) => this.runs.session(each, false) === undefined) === true;
   }
 
   /** `evicted`: what stands for a conversation whose transcript may be gone (its summary). */
   session(id: string, evicted: boolean): boolean {
-    const { dir } = this.harness;
-    if (this.touched === undefined) {
-      const at = reachableSessionRoot(dir);
-      // With no sessions folder of its own, whom a conversation is about can't be told.
-      this.touched = at.reachable
-        ? peopleTouchedIn(dir, at.root)
-        : { touched: new Set(), undetermined: true };
-    }
-    if (peopleWithheld(this.touched, id)) return false;
-    if (evicted && this.runs.mayMissRuns) return false;
-    return this.runs.runsOfSession(id).every((run) => this.runs.shown(run));
+    // With no sessions folder of its own, whom a conversation is about can't be told.
+    this.reachable ??= reachableSessionRoot(this.harness.dir).reachable;
+    return this.reachable && this.runs.session(id, evicted) === undefined;
   }
 
   /** A thing the harness knows. */
@@ -122,11 +124,18 @@ export class HarnessGate {
   }
 }
 
-/** Whether this caller may find a row of a harness they may read. */
+/**
+ * Whether this caller may find a row of a harness they may read. `"names"`: a run, which is
+ * found by its id and state only, because the name it has in the index may be that of a
+ * conversation kept from them.
+ */
 export function searchGate(
   deps: PeopleMarkDeps,
   access: RequestAccess | undefined,
-): (harness: { readonly hrn: string; readonly dir: string }, doc: SearchedRow) => boolean {
+): (
+  harness: { readonly hrn: string; readonly dir: string },
+  doc: SearchedRow,
+) => boolean | "names" {
   const gates = new Map<string, HarnessGate>();
   return (harness, doc) => {
     let gate = gates.get(harness.hrn);
@@ -136,7 +145,9 @@ export function searchGate(
     }
     switch (doc.kind) {
       case "run":
-        return gate.run(idOf(doc));
+        if (!gate.run(idOf(doc))) return false;
+        if (doc.contentTitle === undefined || doc.ownTitle === true) return true;
+        return gate.runName(idOf(doc)) || "names";
       case "session":
         return gate.session(idOf(doc), false);
       case "decision":
@@ -154,3 +165,36 @@ export function searchGate(
 }
 
 const idOf = (doc: SearchedRow): string => doc.ref.slice(doc.ref.lastIndexOf("/") + 1);
+
+/**
+ * Whether a trash snapshot of working memory may be put back by this caller: it holds nothing
+ * of a conversation they may not read. A snapshot that is not there holds nothing.
+ *
+ * First consumers: `knowledge.working.restore` and Home's earlier restore route, which answer
+ * a snapshot this refuses as one that is not there.
+ */
+export async function mayPutBack(
+  gate: HarnessGate,
+  crewhausDir: string,
+  stamp: string,
+): Promise<boolean> {
+  const snapshot = (await listTrash(crewhausDir)).find(({ ts }) => ts === stamp);
+  return (snapshot?.files ?? []).every((rel) =>
+    conversationsAt(rel).every((session) => gate.session(session, true)),
+  );
+}
+
+/**
+ * The conversation a working-memory file is of: `state/<spec>/sessions/<id>/…`, or
+ * `state/sessions/<id>/…` as an older harness keeps it.
+ */
+function conversationsAt(rel: string): string[] {
+  const parts = rel.split("/");
+  const [, spec, folder] = parts;
+  const out: string[] = [];
+  if (folder === "sessions" && parts.length > 4) out.push(parts[3] as string);
+  if (spec === "sessions" && parts.length > 3 && SESSION_ID_RE.test(folder ?? "")) {
+    out.push(folder as string);
+  }
+  return out;
+}

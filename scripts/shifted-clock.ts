@@ -47,6 +47,8 @@ const BACKDATED =
 const LIVE_LOCK =
   "the live lock this test holds looks old to statSync, which stays on the real clock";
 const REAL_CLOCK = "the operating system says when a process started, on the real clock";
+const READ_TWICE =
+  "a file's time is read once through fs.promises, which moves with the clock, and once with lstatSync, which stays on the real one";
 const PRELOAD_SEEN = "the test lists the child's whole environment, where the preload is";
 
 /**
@@ -109,6 +111,12 @@ export const ARTIFACTS: readonly Artifact[] = [
     file: "src/budget.test.ts",
     test: "holders carry their start time > another process's start time: read on Linux, could not tell elsewhere",
     why: REAL_CLOCK,
+  },
+  {
+    package: "packages/control-service",
+    file: "src/areas/knowledge.test.ts",
+    test: "working memory > a clear is found by the files it moved",
+    why: READ_TWICE,
   },
   {
     package: "packages/hangar-server",

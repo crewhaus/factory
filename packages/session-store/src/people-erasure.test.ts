@@ -5,7 +5,7 @@
  * it, and nothing else; and a grant made before the session root's key is replaced is
  * refused at the spend, never consumed.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -245,6 +245,22 @@ describe("purgeSessions", () => {
     expect(existsSync(join(moved, `${TOUCHED}.jsonl`))).toBe(false);
     expect(existsSync(join(crewhaus, "proofs", "demo", TOUCHED))).toBe(false);
     expect(existsSync(join(crewhaus, "tool-results", RUN))).toBe(false);
+  });
+
+  test("a root the disk names as the grant does is the grant's, however it was asked for", async () => {
+    const { sessions } = harness();
+    const asked = join(sessions, "..", "asked-otherwise");
+    const native = realpathSync.native;
+    // As Windows answers for another letter case: only `native` gives the name on the disk.
+    const answers = spyOn(realpathSync, "native").mockImplementation(((p: string) =>
+      p === asked ? native(sessions) : native(p)) as typeof native);
+    try {
+      const done = await purgeSessions(sessions, [TOUCHED], grantFor(asked, [TOUCHED]), { now });
+      expect(done.files).toBe(3);
+    } finally {
+      answers.mockRestore();
+    }
+    expect(existsSync(join(sessions, `${TOUCHED}.jsonl`))).toBe(false);
   });
 
   test("a linked proofs directory is never descended", async () => {

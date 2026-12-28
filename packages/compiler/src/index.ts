@@ -99,6 +99,7 @@ import {
   type HybridWiringShape,
   hybridWiringFamiliesForShape,
 } from "@crewhaus/model-service";
+import { WHOLE_DIRECTORY, wholeDirectoryNote } from "@crewhaus/permission-engine/authority";
 import {
   SPEC_PROFILE_NAME_RE,
   Spec,
@@ -122,6 +123,7 @@ import {
   parseSpec,
   provabilityLevelOf,
   provabilityObjectOf,
+  shortProblemLines,
 } from "@crewhaus/spec";
 import { emitBatchWorker } from "@crewhaus/target-batch-worker";
 import { emitBrowserDriver } from "@crewhaus/target-browser-driver";
@@ -177,7 +179,7 @@ import {
 // tools on the edge). Imported via the `/tool-policy` SUBPATH so this offline
 // gate never drags the loop into the compiler-worker's CF bundle.
 import { partitionEdgeTools } from "@crewhaus/worker-runtime/tool-policy";
-import { withAuthority } from "./lower/authority";
+import { carriedToolsOf, withAuthority } from "./lower/authority";
 import { lowerBudgetPeriod } from "./lower/budget-period";
 import { lowerDelegation } from "./lower/delegation";
 import {
@@ -190,6 +192,7 @@ import { lowerPlugins } from "./lower/plugins";
 import { lowerRepositories } from "./lower/repositories";
 import { lowerSchedule, parseDurationToMs } from "./lower/schedule";
 import { PERMISSION_RULE_NOTES } from "./permission-rules";
+import { withSpecFileLine } from "./spec-file-line";
 import { toolConfigWidenings } from "./tool-config-widening";
 
 /**
@@ -260,7 +263,11 @@ export type CompileOptions = {
    * compile is deterministic. See {@link LowerOptions.today}.
    */
   readonly today?: string;
-  /** The path the spec was read from. See {@link LowerOptions.specFile}. */
+  /**
+   * The path the spec was read from. See {@link LowerOptions.specFile}. A name other than
+   * `crewhaus.yaml` or `crewhaus.yml` is also written into the bundle, without its
+   * directory ({@link withSpecFileLine}).
+   */
   readonly specFile?: string;
 };
 
@@ -274,7 +281,9 @@ export type LowerOptions = {
   /**
    * The path the spec was read from, when it was read from a file. Under an agreement, a
    * spec whose file is named other than `crewhaus.yaml` or `crewhaus.yml` carries its own
-   * file among the files the owner decides changes to. Absent: nothing more is carried.
+   * file among the files the owner decides changes to. An absolute path also lets the files
+   * the spec names, and the harness's own setup, be carried where their links lead inside the
+   * spec's directory. A bare name reads no file. Absent: nothing more is carried.
    */
   readonly specFile?: string;
   /**
@@ -365,7 +374,7 @@ export function compile(yamlText: string, opts: CompileOptions = {}): CompileRes
   // After the scope gate, so an unvettable outward sink still reads as that.
   const shapeTools = checkShapeTools(ir);
   if (shapeTools.errors.length > 0) {
-    throw new CompilerError(shapeTools.errors.map((e) => `${e.path}: ${e.message}`).join("\n"));
+    throw new CompilerError(shortProblemLines(shapeTools.errors).join("\n"));
   }
   // G45 — the VALIDATING ir-passes (graph reachability + edge/message-schema
   // resolution, §47 chain referential integrity, memory/continuity
@@ -387,11 +396,13 @@ export function compile(yamlText: string, opts: CompileOptions = {}): CompileRes
   // Cluster S — the eval-entry variant is chosen at the SAME point in the
   // pipeline as the ordinary emit (post-passes), so the two bundles cannot
   // drift. `undefined` = this shape needs no re-emission.
-  const bundle =
+  const emitted =
     opts.evalEntry === true
       ? (emitSourceBundleWithEvalEntry(ir, { readme: opts.readme !== false }) ??
         emit(ir, { readme: opts.readme !== false }))
       : emit(ir, { readme: opts.readme !== false });
+  // Whichever variant it is, a spec under another name is named to the floor of its run.
+  const bundle = withSpecFileLine(emitted, opts.specFile);
   return {
     files: bundle.files,
     warnings: [
@@ -2514,7 +2525,9 @@ export function assertCfWorkerSafetyEnforced(
     throw new CompilerError(
       [
         `cf-worker target cannot enforce ${refused.size} safety setting(s) this spec declares:`,
-        ...[...refused].map(([path, reason]) => `  ${path}: ${reason}`),
+        ...shortProblemLines([...refused].map(([path, message]) => ({ path, message }))).map(
+          (line) => `  ${line}`,
+        ),
         "Remove them, or keep them in a spec you compile without --emit-as cf-worker.",
       ].join("\n"),
     );
@@ -2587,7 +2600,7 @@ export function assertCfWorkerToolsEdgeSafe(ir: IrNode): ReadonlyArray<CompileWa
   // registered, so every call failed.
   const offShape = shapeRefusals(ir, sites);
   if (offShape.length > 0) {
-    throw new CompilerError(offShape.map((e) => `${e.path}: ${e.message}`).join("\n"));
+    throw new CompilerError(shortProblemLines(offShape).join("\n"));
   }
   const { rejected, warned } = partitionEdgeTools(sites.flatMap((site) => site.tools));
   if (rejected.length > 0) {
@@ -2597,7 +2610,7 @@ export function assertCfWorkerToolsEdgeSafe(ir: IrNode): ReadonlyArray<CompileWa
   }
   const refused = edgeToolConfigProblems(sites);
   if (refused.length > 0) {
-    throw new CompilerError(refused.map((p) => `${p.path}: ${p.message}`).join("\n"));
+    throw new CompilerError(shortProblemLines(refused).join("\n"));
   }
   const warnings: CompileWarning[] = [];
   const reported = new Set<string>();
@@ -6835,6 +6848,13 @@ export function lowerWithWarnings(
   const lowered = lowerWithContext(expanded, ctx);
   // The agreement's classes become rules after the spec's own; absent, the IR is untouched.
   const ir = withAuthority(lowered, expanded, toolSitesOf(lowered), opts.specFile);
+  const agreed = (ir as { readonly permissions?: IrPermissions }).permissions?.decisionPolicy;
+  if (agreed?.setupFiles?.includes(WHOLE_DIRECTORY) === true) {
+    // The same answer the agreement's rules were written from; nothing is read again.
+    const { wholeDirectoryLink } = carriedToolsOf(ir, toolSitesOf(ir), opts.specFile);
+    const note = wholeDirectoryNote(wholeDirectoryLink);
+    warn(ctx, "authority-setup-not-followed", "permissions.authority", note);
+  }
   noteSelfJudge(expanded, ir, ctx);
   assertDeclaredPricesNameOneModel(ir);
   return { ir, warnings: ctx.warnings };
@@ -7807,6 +7827,9 @@ function emit(ir: IrNode, opts: EmitReadmeOptions = {}): Bundle {
 
 export type { Bundle, IrV0, IrWorkflowV0, IrChannelV0, IrNode } from "@crewhaus/ir";
 export { type Spec, parseSpec, SpecParseError } from "@crewhaus/spec";
+export { carriedToolsOf } from "./lower/authority";
+export { specDirectory } from "./lower/landing";
+export { specFileName, withSpecFileLine } from "./spec-file-line";
 export {
   KNOWN_TOOLS,
   type LocatedRuleProblem,

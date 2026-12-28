@@ -492,6 +492,56 @@ describe("diffSpecYaml — credential redaction (adversarial review F1)", () => 
     expect(after).toContain("gh-mcp"); // non-credential structure still renders
   });
 
+  test("the value after a credential flag, and a value deep under a credential's name, render [redacted]", () => {
+    const say = (args: string, deep: string): string =>
+      `${BASE.trimEnd()}\nmcp_servers:\n  db:\n    args: ${args}\n    headers:\n      x: { y: ${deep} }\n`;
+    const hidden = { before: "[redacted]", after: "[redacted]" };
+    expect(
+      diffSpecYaml(say("[-v, --api-key, hunter2]", "a1"), say("[-v, --api-key, hunter3]", "a2")),
+    ).toEqual([
+      { kind: "changed", path: "mcp_servers.db.args[2]", ...hidden },
+      { kind: "changed", path: "mcp_servers.db.headers.x.y", ...hidden },
+    ]);
+    // Added or removed behind a flag, in a list of its own, and where the flag itself is new.
+    for (const [from, to] of [
+      ["[--api-key]", "[--api-key, hunter2]"],
+      ["[-v, 1]", "[--api-key, hunter2]"],
+      ["[--api-key, 1]", "[--api-key, [hunter2, { a: hunter3 }]]"],
+    ] as const) {
+      for (const [a, b] of [
+        [from, to],
+        [to, from],
+      ] as const) {
+        const diff = diffSpecYaml(say(a, "a1"), say(b, "a1"));
+        expect(diff.length).toBeGreaterThan(0);
+        expect(JSON.stringify(diff)).not.toContain("hunter");
+      }
+    }
+    // A whole list that is new, and a flag that names no credential.
+    const added = diffSpecYaml(BASE, say("[--api-key, hunter2, --port, 80]", "a1"))[0]?.after ?? "";
+    expect(added).toStartWith('{"db":{"args":["--api-key","[redacted]","--port",80]');
+    expect(diffSpecYaml(say("[--port, 80]", "a1"), say("[--port, 81]", "a1"))).toEqual([
+      { kind: "changed", path: "mcp_servers.db.args[1]", before: "80", after: "81" },
+    ]);
+  });
+
+  test("a name or a flag split by a character nobody sees is the same name", () => {
+    expect(diffSpecYaml("a: 1", "a: 1\napi\u200bKey: hunter2x")).toEqual([
+      { kind: "added", path: "api\u200bKey", after: "[redacted]" },
+    ]);
+    const split = "--api\u200b-key";
+    expect(diffSpecYaml(`args: [${split}, a]`, `args: [${split}, hunter2x]`)).toEqual([
+      { kind: "changed", path: "args[1]", before: "[redacted]", after: "[redacted]" },
+    ]);
+    const added = diffSpecYaml(
+      "a: 1",
+      `a: 1\nx: { args: [${split}, hunter2x], my\u2060_token: b }`,
+    );
+    expect(added[0]?.after).toBe(
+      JSON.stringify({ args: [split, "[redacted]"], "my\u2060_token": "[redacted]" }),
+    );
+  });
+
   test("a benign instructions edit renders normally (no false redaction)", () => {
     const next = BASE.replace("Be helpful.", "Think step by step before answering.");
     const diff = diffSpecYaml(BASE, next);
@@ -952,6 +1002,54 @@ describe("applySpecEdits — author surface (upsert / delete-on-undefined)", () 
     expect(() => applySpecEdits("not: [valid", [{ path: ["name"], value: "x" }])).toThrow(
       /not parseable/,
     );
+  });
+
+  test("an alias that nothing answers to is said in fixed words, whatever reads the document", () => {
+    const value = ["plain", "Zq7w"].join("-");
+    const faulty = `${CLI_YAML}note: *${value}\n`;
+    const saidOf = (act: () => unknown): string => {
+      try {
+        act();
+      } catch (err) {
+        expect(err).toBeInstanceOf(SpecPatchError);
+        for (let at: unknown = err; at instanceof Error; at = at.cause) {
+          expect(at.message).not.toContain(value);
+        }
+        return (err as Error).message;
+      }
+      throw new Error("nothing was thrown");
+    };
+    const NOT_THERE = "a value begins with *, which names an anchor that is not there";
+    const instructions = { path: ["agent", "instructions"], value: "Hi." };
+    for (const act of [
+      () => applySpecEdits(faulty, [instructions]),
+      () =>
+        applySpecPatch(faulty, { target: "cli", op: "replace", rationale: "r", ...instructions }),
+      // The anchor goes and the alias stays.
+      () =>
+        applySpecEdits(`${CLI_YAML}x: &${value} 1\nnote: *${value}\n`, [
+          { path: ["x"], value: undefined },
+        ]),
+      // The edited text is fine, and what it was compared with is not.
+      () =>
+        applySpecEdits(
+          CLI_YAML.replace(/instructions:.*/, `instructions: *${value}`),
+          [instructions],
+          { restrictToOptimizable: true },
+        ),
+    ]) {
+      expect(saidOf(act)).toContain(NOT_THERE);
+    }
+    expect(
+      saidOf(() =>
+        applySpecPatch(`${CLI_YAML}note: "${value}\n`, {
+          target: "cli",
+          op: "replace",
+          rationale: "r",
+          ...instructions,
+        }),
+      ),
+    ).toContain("a quote, a bracket, a comma, a colon or a space is missing (line ");
   });
 });
 

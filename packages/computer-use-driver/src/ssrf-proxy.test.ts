@@ -196,7 +196,7 @@ describe("plain-HTTP forwarding (absolute-form)", () => {
     // Pinning = exactly one resolution per connection. A second lookup would
     // be the rebinding window this proxy exists to remove.
     expect(lookups).toBe(1);
-  });
+  }, 20_000); // the file's first request, which also pays for the servers' start
 
   test("origin-form request targets are rejected (not an origin server)", async () => {
     const proxy = track(await startSsrfPinningProxy());

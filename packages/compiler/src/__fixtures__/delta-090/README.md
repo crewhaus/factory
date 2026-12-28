@@ -180,3 +180,13 @@ spec file named other than `crewhaus.yaml` also carries those files in `decision
 approvals literal prints them. Moved: the cli spec's `agent.ts` in `authority.present.digests.json` and its
 lowered rules and `ask` list in `authority.present.ir.json`. The corpus declares no exam, MCP server or spec
 name, so `setupFiles` moves no pin; the nine shapes' agreement pins and every other digest stay as they were.
+
+**A managed daemon's own id and its scheduled turns — `managed`'s `daemon.ts` only.** The boot refuses a reserved
+deployment id: `checkFederationDeploymentId(process.env)` runs before the signing secret is resolved and exits 21.
+Each scheduled turn runs inside its tenant's scope (`withTenant`) and is recorded by managed-runs
+(`managedRuns.runScheduled`), on the single lane and on every named lane; the report of a parked one names the
+command that decides it (`reportForLog`). Moved for the boot check and the federated turn's options: every managed
+`daemon.ts`, in `absent-corpus.digests.json`, `authority.present.digests.json` and
+`repositories.present.digests.json`. Moved for all of it: `schedule-object.digests.json` (managed-cron and
+managed-interval), `schedule-lanes.present.digests.json` (managed-lanes) and `schedule-catchup.present.digests.json`
+(both managed entries). No `agent.ts` and no other shape moves.

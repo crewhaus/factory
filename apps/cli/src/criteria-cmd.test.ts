@@ -16,7 +16,12 @@ import { lower } from "@crewhaus/compiler";
 import { currentLocalIdentity } from "@crewhaus/control-service";
 import { type Sample, loadDataset } from "@crewhaus/eval-dataset";
 import { parseGradersConfig, runCriteriaRecord } from "@crewhaus/eval-grader";
-import { hashDatasetFile, recordEvalRun } from "@crewhaus/eval-report";
+import {
+  appendBaselineMove,
+  appendBaselineMoveOutcome,
+  hashDatasetFile,
+  recordEvalRun,
+} from "@crewhaus/eval-report";
 import { runEval } from "@crewhaus/eval-runner";
 import { parseSpec } from "@crewhaus/spec";
 import {
@@ -494,6 +499,38 @@ criteria:`,
     expect(view.nextGate).toBe("no baseline to compare");
     // The graders file is untouched by a preview.
     expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(GRADERS);
+  });
+
+  test("with no live pin, the next gate is told against what an agent's tool cleared", async () => {
+    const dir = harness();
+    const runId = await recordRun(dir);
+    const evals = join(dir, ".crewhaus", "evals");
+    const index = join(evals, "index.jsonl");
+    const row = { ...JSON.parse(readFileSync(index, "utf8")), gradersHash: "other" };
+    writeFileSync(index, `${JSON.stringify(row)}\n`);
+    const ts = "2026-11-12T09:00:00.000Z";
+    const move = appendBaselineMove(evals, {
+      v: 1,
+      ts,
+      lineage: `shop::${row.datasetName}`,
+      from: runId,
+      to: null,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    if (!move.ok) throw new Error(move.reason);
+    appendBaselineMoveOutcome(evals, { move: move.digest, landed: true, ts });
+    const edits = editsFile(dir, [{ op: "bind", id: "answers-match", grader: "has" }]);
+    const argv = ["preview", edits, "--dataset", "eval/dataset.jsonl"];
+    const nextGate = async () =>
+      JSON.parse((await run(dir, [...argv, "--json"])).lines.join("\n")).nextGate;
+    expect(await nextGate()).toBe("not comparable");
+    // The record can no longer be read past that line.
+    writeFileSync(join(evals, "baseline-moves.jsonl"), "{ not json\n");
+    expect(await nextGate()).toBe("baseline not known");
+    expect((await run(dir, argv)).lines.at(-1)).toContain(
+      "re-anchor it with `crewhaus eval --rebaseline --reason <code>`",
+    );
   });
 
   test("a scope edit moves a verdict to skipped", async () => {

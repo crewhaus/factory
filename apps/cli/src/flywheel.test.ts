@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EvalRunSummary, SampleResult } from "@crewhaus/eval-runner";
+import type { RunToEndOptions, RunToEndResult } from "@crewhaus/tool-safety/run-to-end";
 import {
   CONVENTIONAL_DATASET,
   CONVENTIONAL_GRADERS,
@@ -27,6 +28,8 @@ import {
   formatGateSplitLine,
   formatRatingsShadowWarning,
   gateSplitRefusal,
+  gitSpecStatus,
+  gitToplevel,
   normalizeHarnessDir,
   parseGateSplit,
   resolveFlywheelData,
@@ -426,6 +429,160 @@ describe("specIsDirty", () => {
 });
 
 // -------- acceptance gate --------
+
+/** A git that is installed and can't run: what comes of starting it, and the reason told. */
+const CANNOT_RUN: ReadonlyArray<readonly [Partial<RunToEndResult>, string]> = [
+  // Apple's git without usable developer tools.
+  [
+    { exitCode: 1, stderr: "xcrun: error: missing DEVELOPER_DIR path: /gone\n" },
+    "git exit 1: xcrun: error: missing DEVELOPER_DIR path: /gone",
+  ],
+  // A version manager's shim.
+  [{ exitCode: 126, stderr: "git: no version is set\n" }, "git exit 126: git: no version is set"],
+  [{ exitCode: 127 }, "git exit 127"],
+  // A script whose interpreter is gone: the same code as for a program that is not there.
+  [
+    { exitCode: null, spawnError: "ENOENT: posix_spawn 'git'", spawnErrorCode: "ENOENT" },
+    "ENOENT: posix_spawn 'git'",
+  ],
+  [
+    { exitCode: null, spawnError: "EACCES: posix_spawn 'git'", spawnErrorCode: "EACCES" },
+    "EACCES: posix_spawn 'git'",
+  ],
+];
+
+describe("gitSpecStatus", () => {
+  const ENDED: RunToEndResult = {
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    stdout: "",
+    stderr: "",
+    truncated: false,
+  };
+  const INSIDE = { stdout: "true\n" };
+  const NO_FILE = "no file for the program's output could be made: no space left on device";
+  const UNKNOWN = { inRepo: true, dirty: true };
+
+  let installed = true;
+  /** The status by a git that gives these answers in turn, and what git was asked. */
+  function statusBy(...answers: ReadonlyArray<Partial<RunToEndResult>>) {
+    const asked: string[] = [];
+    const run = ({ cmd }: RunToEndOptions): RunToEndResult => {
+      asked.push(cmd.join(" "));
+      const answer = answers[asked.length - 1];
+      if (answer === undefined) throw new Error("git was asked once too often");
+      return { ...ENDED, ...answer };
+    };
+    const status = gitSpecStatus(join("/h", "crewhaus.yaml"), { run, installed: () => installed });
+    return { status, asked };
+  }
+
+  test("clean and dirty are what git says of this one file", () => {
+    const spec = join("/h", "crewhaus.yaml");
+    const clean = statusBy(INSIDE, {});
+    expect(clean.status).toEqual({ inRepo: true, dirty: false });
+    expect(clean.asked).toEqual([
+      "git -C /h rev-parse --is-inside-work-tree",
+      `git -C /h status --porcelain -- ${spec}`,
+    ]);
+    expect(statusBy(INSIDE, { stdout: " M crewhaus.yaml\n" }).status).toEqual(UNKNOWN);
+  });
+
+  test("outside a repository, and without git, there is nothing to tangle with", () => {
+    const outside = { inRepo: false, dirty: false };
+    expect(statusBy({ exitCode: 128, stderr: "fatal: not a git repository" }).status).toEqual(
+      outside,
+    );
+    expect(statusBy({ stdout: "false\n" }).status).toEqual(outside);
+    // Whatever its reason: git does not take the folder for a repository, so the run goes on.
+    for (const stderr of [
+      "fatal: detected dubious ownership in repository at '/h'",
+      "fatal: bad config line 8 in file .git/config",
+    ]) {
+      expect(statusBy({ exitCode: 128, stderr }).status).toEqual(outside);
+    }
+    const missing = { exitCode: null, spawnError: "not found: git", spawnErrorCode: "ENOENT" };
+    installed = false;
+    try {
+      expect(statusBy(missing).status).toEqual(outside);
+    } finally {
+      installed = true;
+    }
+  });
+
+  test("where git can't be run or its status fails, the spec is not clean, and the reason is kept", () => {
+    const unread = (...answers: ReadonlyArray<Partial<RunToEndResult>>) =>
+      statusBy(...answers).status;
+    const noFile = { exitCode: null, spawnError: NO_FILE };
+    expect(unread(noFile)).toEqual({ ...UNKNOWN, unread: NO_FILE });
+    expect(unread(INSIDE, noFile)).toEqual({ ...UNKNOWN, unread: NO_FILE });
+    for (const [ran, why] of CANNOT_RUN) expect(unread(ran)).toEqual({ ...UNKNOWN, unread: why });
+    expect(unread({ stdout: "" })).toEqual({
+      ...UNKNOWN,
+      unread: "git answered neither true nor false",
+    });
+    expect(unread({ exitCode: null, signal: "SIGKILL" })).toEqual({
+      ...UNKNOWN,
+      unread: "git ended by SIGKILL",
+    });
+    expect(unread(INSIDE, { exitCode: null, signal: "SIGKILL" })).toEqual({
+      ...UNKNOWN,
+      unread: "git ended by SIGKILL",
+    });
+    expect(unread(INSIDE, { exitCode: 128, stderr: "fatal: bad index\nhint: x\n" })).toEqual({
+      ...UNKNOWN,
+      unread: "git exit 128: fatal: bad index",
+    });
+    expect(unread(INSIDE, { truncated: true })).toEqual({
+      ...UNKNOWN,
+      unread: "git's answer was too long",
+    });
+  });
+});
+
+describe("gitToplevel", () => {
+  const top = (answer: Partial<RunToEndResult>, installed = true): string | undefined =>
+    gitToplevel("/r/h", (message) => new Error(message), {
+      installed: () => installed,
+      run: ({ cmd }) => {
+        expect(cmd).toEqual(["git", "-C", "/r/h", "rev-parse", "--show-toplevel"]);
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          ...answer,
+        };
+      },
+    });
+
+  test("is the folder git names, or nothing without a repository or without git", () => {
+    expect(top({ stdout: "/r\n" })).toBe("/r");
+    expect(top({ exitCode: 128, stderr: "fatal: not a git repository" })).toBeUndefined();
+    const missing = { exitCode: null, spawnError: "not found: git", spawnErrorCode: "ENOENT" };
+    expect(top(missing, false)).toBeUndefined();
+    // An older git, inside a `.git` folder.
+    expect(top({ stdout: "" })).toBeUndefined();
+  });
+
+  test("a git that could not be run is no such answer", () => {
+    const refused = (why: string) =>
+      `git could not say where the repository starts (${why}); no workflow was written`;
+    for (const [ran, why] of CANNOT_RUN) expect(() => top(ran)).toThrow(refused(why));
+    expect(() => top({ exitCode: null, spawnError: "no space left on device" })).toThrow(
+      refused("no space left on device"),
+    );
+    expect(() => top({ exitCode: null, signal: "SIGKILL" })).toThrow(
+      refused("git ended by SIGKILL"),
+    );
+    expect(() => top({ stdout: "/r", truncated: true })).toThrow(
+      refused("git's answer was too long"),
+    );
+  });
+});
 
 describe("evaluateFlywheelAcceptance", () => {
   test("accepts a strict improvement with zero regressions", () => {
@@ -896,6 +1053,132 @@ describe("crewhaus flywheel (CLI surface)", () => {
     expect(allowed.exitCode).toBe(1);
     expect(allowed.stderr).toContain("no dataset");
   }, 20_000);
+
+  test.if(process.platform !== "win32")(
+    "flywheel run stops when git cannot say whether the spec has changes",
+    async () => {
+      const root = newTempRoot();
+      const bin = join(root, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "git"),
+        '#!/bin/sh\ncase "$*" in *rev-parse*) echo true ;; *) echo "fatal: bad index" >&2; exit 128 ;; esac\n',
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(root, "crewhaus.yaml"),
+        "name: hello\ntarget: cli\nagent:\n  model: m\n  instructions: hi\n",
+      );
+      const env = { PATH: `${bin}:${process.env["PATH"] ?? ""}` };
+      const why =
+        "git could not say whether crewhaus.yaml has uncommitted changes (git exit 128: fatal: bad index)";
+
+      const refused = await runCli(["flywheel", "run"], root, env);
+      expect(refused.exitCode).toBe(1);
+      expect(refused.stderr).toContain(why);
+      expect(refused.stderr).toContain("--allow-dirty");
+      expect(refused.stderr).not.toContain("refuses to run over a dirty spec");
+
+      // It then stops for want of a dataset: the warning did not end the run.
+      const allowed = await runCli(["flywheel", "run", "--allow-dirty"], root, env);
+      expect(allowed.stderr).toContain(`${why}; running anyway (--allow-dirty)`);
+      expect(allowed.stderr).toContain("no dataset");
+    },
+    20_000, // slow by construction: the command line is started twice
+  );
+
+  test.if(process.platform !== "win32")(
+    "a git that is installed and can't run is not taken for a folder without a repository",
+    async () => {
+      const root = newTempRoot();
+      const made = Bun.spawn(["git", "-C", root, "init", "-q"], { stderr: "ignore" });
+      expect(await made.exited).toBe(0);
+      const harness = join(root, "agents");
+      mkdirSync(harness);
+      writeFileSync(
+        join(harness, "crewhaus.yaml"),
+        "name: hello\ntarget: cli\nagent:\n  model: m\n  instructions: hi\nmemory:\n  dream:\n    every: 24h\n",
+      );
+      const gitOf = (name: string, text: string): Record<string, string> => {
+        const bin = join(root, name);
+        mkdirSync(bin);
+        writeFileSync(join(bin, "git"), text, { mode: 0o755 });
+        return {
+          HOME: root,
+          CREWHAUS_NO_REGISTRY: "1",
+          PATH: `${bin}:${process.env["PATH"] ?? ""}`,
+        };
+      };
+      const failing = gitOf("failing", '#!/bin/sh\necho "xcrun: error: no tools" >&2\nexit 1\n');
+      const broken = gitOf("broken", "#!/no/such/interpreter\n");
+
+      for (const [env, why] of [
+        [failing, "git exit 1: xcrun: error: no tools"],
+        [broken, "ENOENT"],
+      ] as const) {
+        const run = await runCli(["flywheel", "run"], harness, env);
+        expect(run.exitCode).toBe(1);
+        expect(run.stderr).toContain(
+          "git could not say whether crewhaus.yaml has uncommitted changes (",
+        );
+        expect(run.stderr).toContain(why);
+
+        const dream = await runCli(["dream", "init", "crewhaus.yaml"], harness, env);
+        expect(dream.exitCode).toBe(1);
+        expect(dream.stderr).toContain("git could not say where the repository starts (");
+        expect(dream.stderr).toContain(why);
+      }
+      const init = await runCli(["init", "fresh", "--ci"], harness, failing);
+      expect(init.exitCode).toBe(1);
+      expect(init.stderr).toContain("git could not say where the repository starts (git exit 1: ");
+      expect(existsSync(join(harness, ".github"))).toBe(false);
+      expect(existsSync(join(root, ".github"))).toBe(false);
+    },
+    60_000, // slow by construction: the command line is started five times
+  );
+
+  // Windows reads pipes and needs no temp folder.
+  test.if(process.platform !== "win32")(
+    "no workflow is written where git could not be run, instead of one in the wrong folder",
+    async () => {
+      const root = newTempRoot();
+      const made = Bun.spawn(["git", "-C", root, "init", "-q"], { stderr: "ignore" });
+      expect(await made.exited).toBe(0);
+      const harness = join(root, "agents");
+      mkdirSync(harness);
+      writeFileSync(
+        join(harness, "crewhaus.yaml"),
+        "name: hello\ntarget: cli\nagent:\n  model: m\n  instructions: hi\nmemory:\n  dream:\n    every: 24h\n",
+      );
+      const env = { HOME: root, CREWHAUS_NO_REGISTRY: "1" };
+      const noTemp = { ...env, TMPDIR: join(root, "no-such-temp") };
+      const workflows = (dir: string) => join(dir, ".github");
+      for (const args of [
+        ["init", "fresh", "--ci"],
+        ["init", "fresh-too", "--sentinel"],
+        ["flywheel", "init"],
+        ["dream", "init", "crewhaus.yaml"],
+      ]) {
+        const refused = await runCli(args, harness, noTemp);
+        expect({ args, exitCode: refused.exitCode }).toEqual({ args, exitCode: 1 });
+        expect(refused.stderr).toContain(
+          "git could not say where the repository starts (no file for the program's output could be made: ",
+        );
+        expect(refused.stderr).toContain("; no workflow was written");
+        expect(existsSync(workflows(harness))).toBe(false);
+        expect(existsSync(workflows(root))).toBe(false);
+      }
+      // With a temp folder the same command writes it where GitHub reads it.
+      const written = await runCli(["dream", "init", "crewhaus.yaml"], harness, env);
+      expect({ exitCode: written.exitCode, stderr: written.stderr }).toEqual({
+        exitCode: 0,
+        stderr: "",
+      });
+      expect(existsSync(join(workflows(root), "workflows", "crewhaus-dream.yml"))).toBe(true);
+      expect(existsSync(workflows(harness))).toBe(false);
+    },
+    60_000, // slow by construction: the command line is started five times
+  );
 
   // D42 — the flag is parsed before any spend, and per-split gating is a
   // registry-only concept.

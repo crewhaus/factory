@@ -77,7 +77,7 @@
 import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, yamlFaultWords } from "@crewhaus/errors";
 import { type Tenant, assertSamePath, currentTenantContext } from "@crewhaus/tenancy";
 import { openForRead, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import YAML from "yaml";
@@ -523,10 +523,7 @@ export function parseArticle(raw: string): WikiArticle {
   try {
     fm = YAML.parse(yamlText);
   } catch (err) {
-    throw new WikiStoreError(
-      `article frontmatter is not valid YAML: ${(err as Error).message}`,
-      err,
-    );
+    throw new WikiStoreError(`article frontmatter is not valid YAML: ${yamlFaultWords(err)}`);
   }
   if (typeof fm !== "object" || fm === null) {
     throw new WikiStoreError("article frontmatter must be a YAML mapping");

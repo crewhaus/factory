@@ -1,7 +1,8 @@
 /**
  * Projected profile notes at the sink side: a note's words are found in an
- * outbound payload however short they are, however long the run, and a note
- * leaves only through a sink the person's grant names.
+ * outbound payload however short they are, however long the run, and they block
+ * at every external sink. An override makes them warn at one; the runtime passes
+ * it only for a tool that every grant the conversation used names.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {

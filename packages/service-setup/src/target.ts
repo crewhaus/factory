@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 /**
  * Derive everything setup needs from the harness's OWN `crewhaus.yaml`.
  *
@@ -16,8 +18,7 @@
  * still be provisionable; that is the same judgement `@crewhaus/preflight`
  * makes about raw specs, and the reason `lowerSecretString` takes `unknown`.
  */
-import { readFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { yamlFaultWords } from "@crewhaus/errors";
 import {
   type SecretRef,
   isMalformedEnvRef,
@@ -124,7 +125,7 @@ export function readSetupTarget(specPath: string, opts: ReadTargetOptions = {}):
   try {
     doc = parseYaml(text);
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = yamlFaultWords(err);
     throw new ServiceSetupError("harness", `${basename(absolute)} is not valid YAML: ${reason}`, {
       fix: "fix the YAML, then re-run — `crewhaus lint` reports spec errors in detail",
     });

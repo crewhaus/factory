@@ -45,6 +45,7 @@ export type {
   PosixProcessOpsOptions,
   ProcessOps,
   SpawnRequest,
+  ProcessMark,
   SpawnStdio,
   SpawnedProcess,
   WindowsProcessOpsOptions,
@@ -60,6 +61,7 @@ export {
   parseProcStartTime,
   parsePsLstart,
   parseWindowsStartTime,
+  processMark,
   startTimesMatch,
 } from "./process-ops";
 

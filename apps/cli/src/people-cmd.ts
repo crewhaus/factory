@@ -46,9 +46,12 @@ import type { Redactor } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
 import { createProcessOps } from "@crewhaus/harness-supervisor";
 import {
+  ErasureStoppedError,
+  type HarnessesLeft,
   type PeopleAdmin,
   type ReceiptsPort,
   type Refused,
+  type RequestsUnchecked,
   SAVED_KEY_ROTATION,
   type StoredClaim,
   createPeopleAdmin,
@@ -478,6 +481,9 @@ async function ask(session: Session, question: string): Promise<string | undefin
 
 const controls = new WeakMap<Session, ReturnType<typeof wireControl>>();
 
+/** What each erasure this session's recovery finished left in the harnesses, by its profile. */
+const recoveredLeft = new WeakMap<Session, Map<string, HarnessesLeft>>();
+
 /**
  * This session's control service, wired once: every core area, and the people area, whose
  * executor finishes an erasure a process that died left marked.
@@ -485,6 +491,8 @@ const controls = new WeakMap<Session, ReturnType<typeof wireControl>>();
 function controlFor(session: Session): ReturnType<typeof wireControl> {
   const known = controls.get(session);
   if (known !== undefined) return known;
+  const leftBy = new Map<string, HarnessesLeft>();
+  recoveredLeft.set(session, leftBy);
   const control = wireControl(
     {
       hangarRoot: session.hangarRoot,
@@ -510,6 +518,9 @@ function controlFor(session: Session): ReturnType<typeof wireControl> {
           },
           ports: () => session.erasurePorts(),
           now: session.now,
+          onLeft: (person, left) => {
+            leftBy.set(person, left);
+          },
         }),
       ],
     },
@@ -540,13 +551,41 @@ function lockedLines(reason: string): PeopleCommandResult {
   };
 }
 
+/** What a command left undone in the harnesses, one line for each kind. */
+function leftLines(left: HarnessesLeft): readonly string[] {
+  const { notBuilt, notCleared, notIndexed, noRecord } = left;
+  return [
+    ...(notBuilt !== undefined
+      ? [
+          `These harnesses can't use this profile's notes until a note or grant on it changes again: ${notBuilt.join(", ")}.`,
+        ]
+      : []),
+    ...(notCleared !== undefined
+      ? [
+          `These folders in the vault can't be cleared, so an old copy of this profile's notes may still be in them: ${notCleared.map((hrn) => `harnesses/${hrn}/packs`).join(", ")}. Make them readable and writable; the profile's next change clears them.`,
+        ]
+      : []),
+    ...(notIndexed !== undefined
+      ? [
+          `The key of ${notIndexed.join(", ")} can't be read, so it finds none of its other grants until one of them, or a note under one, changes.`,
+        ]
+      : []),
+    ...(noRecord !== undefined
+      ? [
+          `Notes were taken out of ${noRecord.join(", ")} that no grant on record gives it. If a grant's file was lost, restore it from a backup: the harness reads its notes again once one of them, or a grant there, changes.`,
+        ]
+      : []),
+  ];
+}
+
 function answerLines(answer: Refused): PeopleCommandResult {
   if (answer.reason === "not-set-up") return { lines: NOT_SET_UP.lines, exitCode: 1 };
-  if (answer.reason === "locked") return lockedLines(answer.detail ?? answer.message);
-  return {
-    lines: [answer.message, ...(answer.detail !== undefined ? [`  ${answer.detail}`] : [])],
-    exitCode: 1,
-  };
+  const said =
+    answer.reason === "locked"
+      ? lockedLines(answer.detail ?? answer.message).lines
+      : [answer.message, ...(answer.detail !== undefined ? [`  ${answer.detail}`] : [])];
+  // A refused command may have left something undone in the harnesses too.
+  return { lines: [...said, ...leftLines(answer)], exitCode: 1 };
 }
 
 type Opened =
@@ -1024,7 +1063,10 @@ async function setVerb(session: Session, argv: readonly string[]): Promise<Peopl
     current.value.rev,
   );
   if (!answer.ok) return answerLines(answer);
-  return { lines: [`Updated ${label ?? current.value.label}.`], exitCode: 0 };
+  return {
+    lines: [`Updated ${label ?? current.value.label}.`, ...leftLines(answer.value)],
+    exitCode: 0,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,6 +1107,7 @@ async function noteVerb(session: Session, argv: readonly string[]): Promise<Peop
       `  crewhaus people review ${answer.value.claim} --as keep`,
     );
   }
+  lines.push(...leftLines(answer.value));
   return { lines, exitCode: 0 };
 }
 
@@ -1110,13 +1153,17 @@ async function editVerb(session: Session, argv: readonly string[]): Promise<Peop
         lines: [
           "This note changed since you opened it. It now says:",
           ...(now !== undefined ? [noteLine(now), `Edit it again with --expect ${now.rev}.`] : []),
+          ...leftLines(answer),
         ],
         exitCode: 1,
       };
     }
     return answerLines(answer);
   }
-  return { lines: [`Updated the note (revision ${answer.value.rev}).`], exitCode: 0 };
+  return {
+    lines: [`Updated the note (revision ${answer.value.rev}).`, ...leftLines(answer.value)],
+    exitCode: 0,
+  };
 }
 
 const VERDICT_DONE: Readonly<Record<string, string>> = {
@@ -1176,7 +1223,10 @@ async function reviewVerb(session: Session, argv: readonly string[]): Promise<Pe
     ...(into !== undefined ? { into } : {}),
   });
   if (!answer.ok) return answerLines(answer);
-  return { lines: [VERDICT_DONE[verdict] ?? "Done."], exitCode: 0 };
+  return {
+    lines: [VERDICT_DONE[verdict] ?? "Done.", ...leftLines(answer.value)],
+    exitCode: 0,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,7 +1340,21 @@ async function activityVerb(
 // Erasure
 // ---------------------------------------------------------------------------
 
-function residueLine(residue: ErasureResidue): string {
+/** The most conversations one line names: a profile in regular use has thousands. */
+const NAMED_AT_MOST = 10;
+
+/** These ids, or the first of them and how many more there are. */
+function firstOf(ids: readonly string[], restIn = ""): string {
+  const more = ids.length - NAMED_AT_MOST;
+  const named = ids.slice(0, NAMED_AT_MOST).join(", ");
+  return more > 0 ? `${named} and ${more} more${restIn}` : named;
+}
+
+/**
+ * One thing that stays, in words. `erased` once the profile is gone: then nothing about it can
+ * be put right and run again, so the line says what is left to do by hand.
+ */
+function residueLine(residue: ErasureResidue, erased: boolean): string {
   const where = residue.harness !== undefined ? ` (${residue.harness})` : "";
   switch (residue.code) {
     case "downloaded-export":
@@ -1306,7 +1370,29 @@ function residueLine(residue: ErasureResidue): string {
     case "included-archive":
       return `  a retired harness's archive kept with --include-people (${day(residue.at ?? "")})`;
     case "unread-harness":
-      return "  a harness this profile was used in that could not be read. Fix it, then run this again.";
+      return erased
+        ? `  what the harness ${residue.hrn ?? "it was used in"} may have kept of it, which could not be read. Look there by hand.`
+        : `  a harness this profile may have been used in${residue.hrn !== undefined ? ` (${residue.hrn})` : ""}, which could not be read. Fix it, then run this again.`;
+    case "conversations-elsewhere": {
+      const { sessions = [], hrn = "it ran in" } = residue;
+      const [what, it, they] =
+        sessions.length > 1
+          ? ["conversations that used it and are", "them", "They may have aged out. If they are"]
+          : ["a conversation that used it and is", "it", "It may have aged out. If it is"];
+      const next = erased
+        ? `delete ${it} there by hand`
+        : "set CREWHAUS_SESSION_DIR to that before you erase";
+      const ids = firstOf(sessions, erased ? " (all are in people/erasures.jsonl)" : "");
+      return `  ${what} not where the harness ${hrn} keeps its own now${sessions.length > 0 ? `: ${ids}` : ""}. ${they} kept somewhere else, ${next}.`;
+    }
+    case "conversations-no-record":
+      return `  conversations in the harness ${residue.hrn ?? "it was used in"} that used a profile under a grant with no record here. Whether it was this profile can't be told. ${
+        erased
+          ? "If it was, remove them there by hand."
+          : "If that grant's file was lost, restore it from a backup before you erase."
+      }`;
+    case "conversations-in-default":
+      return `  conversations that used it in .crewhaus/sessions of ${residue.hrn ?? "a harness"}, while CREWHAUS_SESSION_DIR names another place for them. Move or delete them, or set that variable as the harness has it, then run this again.`;
     case "usage-lines":
       return "  the record of which runs used what a harness knows. It holds no text.";
     case "thredz":
@@ -1318,7 +1404,7 @@ function residueLine(residue: ErasureResidue): string {
     case "dream-reports":
       return "  notes from earlier consolidations that quote it, until newer ones replace them";
     case "unread-stores":
-      return "  a place a copy may be that could not be read. Fix it, then run this again.";
+      return `  a place a copy may be that could not be read. ${erased ? "Look there by hand." : "Fix it, then run this again."}`;
     case "shared-elsewhere":
       return "  a shared store kept somewhere else: erase it there with crewhaus knowledge erase --shared <dir>";
     case "shared-unconfirmed":
@@ -1332,6 +1418,13 @@ function residueLine(residue: ErasureResidue): string {
 
 const ERASED =
   "Erased. A record that an erasure happened is kept; it contains nothing from the profile.";
+
+/** What an erasure that is done says: what stays, and what it left in the harnesses. */
+const erasedLines = (residue: readonly ErasureResidue[], left: HarnessesLeft): string[] => [
+  ERASED,
+  ...(residue.length > 0 ? ["These stay:", ...residue.map((line) => residueLine(line, true))] : []),
+  ...leftLines(left),
+];
 
 const STORE_WORDS: Readonly<Record<string, string>> = {
   conversations: "conversations that used it",
@@ -1363,10 +1456,7 @@ async function eraseVerb(session: Session, argv: readonly string[]): Promise<Peo
     if (wasErasing && opened.vault.row(psn) === undefined && finished.length > 0) {
       const residue = finished.at(-1)?.residue ?? [];
       return {
-        lines: [
-          ERASED,
-          ...(residue.length > 0 ? ["These stay:", ...residue.map(residueLine)] : []),
-        ],
+        lines: erasedLines(residue, recoveredLeft.get(session)?.get(psn) ?? {}),
         exitCode: 0,
       };
     }
@@ -1390,7 +1480,10 @@ async function eraseVerb(session: Session, argv: readonly string[]): Promise<Peo
       ? ["It also removes, in every harness the profile was used in:", ...outside]
       : []),
     ...(residue.length > 0
-      ? ["These stay, and CrewHaus can't remove them:", ...residue.map(residueLine)]
+      ? [
+          "These stay, and CrewHaus can't remove them:",
+          ...residue.map((line) => residueLine(line, false)),
+        ]
       : []),
   ];
   const prefix = plan.value.planDigest?.slice(0, 12);
@@ -1411,21 +1504,18 @@ async function eraseVerb(session: Session, argv: readonly string[]): Promise<Peo
     confirm = (await ask(session, "Type the profile's name to confirm: "))?.trim() ?? "";
     if (confirm === "") return { lines: ["Nothing was erased."], exitCode: 1 };
   }
-  const answer = await admin.runErasure(psn, {
-    nonce: plan.value.nonce,
-    confirm,
-    ...(expect !== undefined ? { expect } : {}),
-  });
+  const answer = await admin
+    .runErasure(psn, {
+      nonce: plan.value.nonce,
+      confirm,
+      ...(expect !== undefined ? { expect } : {}),
+    })
+    .catch((err: unknown) => {
+      if (!(err instanceof ErasureStoppedError)) throw err;
+      throw new Error([err.message, ...leftLines(err.left)].join("\n"));
+    });
   if (!answer.ok) return answerLines(answer);
-  return {
-    lines: [
-      ERASED,
-      ...(answer.value.residue.length > 0
-        ? ["These stay:", ...answer.value.residue.map(residueLine)]
-        : []),
-    ],
-    exitCode: 0,
-  };
+  return { lines: erasedLines(answer.value.residue, answer.value), exitCode: 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,9 +1580,38 @@ async function grantVerb(session: Session, argv: readonly string[]): Promise<Peo
   });
   if (!answer.ok) return answerLines(answer);
   return {
-    lines: [`Granted: ${answer.value.grant}.`, "The harness picks this up when it next starts."],
+    lines: [
+      `Granted: ${answer.value.grant}.`,
+      "The harness picks this up when it next starts.",
+      ...leftLines(answer.value),
+    ],
     exitCode: 0,
   };
+}
+
+type UnreadGrants = { readonly unread?: number; readonly unreadGrants?: readonly string[] };
+
+/** That a list of grants may not be whole, and which files are why. */
+function unreadGrantLines({ unread, unreadGrants = [] }: UnreadGrants): readonly string[] {
+  return unread === undefined
+    ? []
+    : [
+        `${unread === 1 ? "1 grant file" : `${unread} grant files`} can't be read, so this may not be every grant.`,
+        ...unreadGrants.map(
+          (pgr) =>
+            `  grants/${pgr}.json. To take the notes under it out of its harness: crewhaus people revoke ${pgr}`,
+        ),
+      ];
+}
+
+/** A list of grants as JSON, with the grant files that could not be read, when any. */
+function grantItems(answer: { readonly value: unknown } & UnreadGrants): string[] {
+  const { value: items, unread, unreadGrants } = answer;
+  return jsonLines({
+    items,
+    ...(unread !== undefined ? { unread } : {}),
+    ...(unreadGrants !== undefined ? { unreadGrants } : {}),
+  });
 }
 
 async function grantsVerb(session: Session, argv: readonly string[]): Promise<PeopleCommandResult> {
@@ -1502,24 +1621,42 @@ async function grantsVerb(session: Session, argv: readonly string[]): Promise<Pe
   if ("done" in opened) return opened.done;
   const answer = await opened.admin.listGrants(psn);
   if (!answer.ok) return answerLines(answer);
-  if (args.booleans.has("json")) return { lines: jsonLines({ items: answer.value }), exitCode: 0 };
+  if (args.booleans.has("json")) return { lines: grantItems(answer), exitCode: 0 };
   if (answer.value.length === 0) {
     return {
       lines: [
         "No harness can use this profile.",
         `Give one: crewhaus people grant ${psn} --harness <hrn_…> --slot asker --purpose communication --processing this-computer`,
+        ...unreadGrantLines(answer),
       ],
       exitCode: 0,
     };
   }
   return {
-    lines: answer.value.map(
-      (g) =>
-        `${g.harness} · ${g.slot} · ${g.purposes.join(", ")} · ${processingWords(g.processing)} · ${g.state} · ${g.grant}`,
-    ),
+    lines: [
+      ...answer.value.map(
+        (g) =>
+          `${g.harness} · ${g.slot} · ${g.purposes.join(", ")} · ${processingWords(g.processing)} · ${g.state} · ${g.grant}`,
+      ),
+      ...unreadGrantLines(answer),
+    ],
     exitCode: 0,
   };
 }
+
+/** Why a revoke could not check the waiting requests, and when to run it again, in words. */
+const UNCHECKED_WORDS: Readonly<Record<RequestsUnchecked, string>> = {
+  "harness-unknown":
+    "the harness isn't registered here, or it isn't in its folder. Once its folder is back, or registered again (crewhaus harness add <dir>), run this again",
+  "sessions-elsewhere":
+    "the harness's conversations are kept outside its folder. Once CREWHAUS_SESSION_DIR names a folder inside it, run this again",
+  "conversations-missing":
+    "some of them are no longer where the harness keeps its own. If it keeps them somewhere else, set CREWHAUS_SESSION_DIR to that and run this again",
+  "records-unread": "part of the harness's records can't be read. Run this again",
+  "approvals-unread": "the harness's list of requests can't be read. Run this again",
+  "withdrawal-failed": "withdrawing them stopped with an error. Run this again",
+  "no-check": "they can't be reached from here. Run this again",
+};
 
 async function revokeVerb(session: Session, argv: readonly string[]): Promise<PeopleCommandResult> {
   const args = parseArgs("revoke", argv, CLI_FAMILY.sub.revoke.flags);
@@ -1529,14 +1666,27 @@ async function revokeVerb(session: Session, argv: readonly string[]): Promise<Pe
   if ("done" in opened) return opened.done;
   const answer = await opened.admin.revokeGrant(pgr);
   if (!answer.ok) return answerLines(answer);
+  const { withdrawn, unchecked, problem } = answer.value;
   return {
     lines: [
       "Revoked. The harness can't read these notes any more.",
-      ...(answer.value.withdrawn > 0
-        ? [`${answer.value.withdrawn} waiting request(s) from those conversations were withdrawn.`]
+      ...leftLines(answer.value),
+      ...(withdrawn > 0
+        ? [`${withdrawn} waiting request(s) from those conversations were withdrawn.`]
+        : []),
+      ...(problem !== undefined
+        ? [
+            `Not every waiting request could be withdrawn: ${problem}`,
+            `Run this again once that is fixed: crewhaus people revoke ${pgr}`,
+          ]
+        : []),
+      ...(unchecked !== undefined && problem === undefined
+        ? [
+            `Waiting requests from those conversations could not be checked: ${UNCHECKED_WORDS[unchecked]}: crewhaus people revoke ${pgr}`,
+          ]
         : []),
     ],
-    exitCode: 0,
+    exitCode: unchecked !== undefined ? 1 : 0,
   };
 }
 
@@ -1550,15 +1700,21 @@ async function manifestVerb(
   if ("done" in opened) return opened.done;
   const answer = await opened.admin.manifestFor(hrn);
   if (!answer.ok) return answerLines(answer);
-  if (args.booleans.has("json")) return { lines: jsonLines({ items: answer.value }), exitCode: 0 };
+  if (args.booleans.has("json")) return { lines: grantItems(answer), exitCode: 0 };
   if (answer.value.length === 0) {
-    return { lines: ["This harness can't read any profile you manage."], exitCode: 0 };
+    return {
+      lines: ["This harness can't read any profile you manage.", ...unreadGrantLines(answer)],
+      exitCode: 0,
+    };
   }
   return {
-    lines: answer.value.map(
-      (row) =>
-        `${row.slot} · ${row.person} · ${row.purposes.join(", ")} · ${processingWords(row.processing)} · ${row.state} · ${row.grant}`,
-    ),
+    lines: [
+      ...answer.value.map(
+        (row) =>
+          `${row.slot} · ${row.person} · ${row.purposes.join(", ")} · ${processingWords(row.processing)} · ${row.state} · ${row.grant}`,
+      ),
+      ...unreadGrantLines(answer),
+    ],
     exitCode: 0,
   };
 }

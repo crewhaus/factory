@@ -13,7 +13,7 @@
  * writes nothing. Editing is the owner's spec edit, saved, not active, until activated.
  */
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { previewAgreement } from "@crewhaus/compile-service";
 import { AUTHORITY_PRESET_IDS } from "@crewhaus/control-contract";
 import { readAuthority } from "@crewhaus/control-service";
@@ -133,9 +133,10 @@ export function permissionsPreview(
     };
   }
   const { dir } = resolveHarnessDir(flags.get("harness"), options);
+  const specFile = resolve(dir, "crewhaus.yaml");
   let text: string;
   try {
-    text = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+    text = readFileSync(specFile, "utf8");
   } catch {
     return { lines: [`permissions preview: no crewhaus.yaml in ${dir}`], exitCode: 2 };
   }
@@ -144,6 +145,7 @@ export function permissionsPreview(
       ? { preset: preset as (typeof AUTHORITY_PRESET_IDS)[number] }
       : {}),
     existing: settingsOf(dir),
+    specFile,
   });
   if (flags.has("json")) return { lines: [jsonOut(answer)], exitCode: 0 };
   const lines: string[] = [];

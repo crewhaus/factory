@@ -47,13 +47,17 @@ export {
   type SessionLine,
   WAKE_LOOK_BEHIND_BYTES,
 } from "./lines";
-export { withoutUnseen } from "@crewhaus/harness-supervisor/unseen";
+export {
+  isSecretField,
+  isSecretFlag,
+  withoutUnseen,
+} from "@crewhaus/harness-supervisor/unseen";
 export {
   type BeforeMaskOptions,
   TOO_DEEP_MARKER,
   beforeMask,
-  isSecretFlag,
 } from "./before-mask";
+export { type MaskTreeOptions, maskTree } from "./mask-tree";
 export {
   type ApprovalLater,
   COST_NOT_RECORDED_WORDS,

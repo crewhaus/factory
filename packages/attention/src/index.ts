@@ -56,6 +56,7 @@ export {
   assembleInbox,
   emptyModel,
   foldHarness,
+  folderReadable,
   foldModel,
   foldModelLine,
   harnessAttention,

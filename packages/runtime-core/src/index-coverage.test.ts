@@ -1002,8 +1002,8 @@ describe("runChatLoop — adapter resolution", () => {
     // this case and restore it afterward.
     const priorKey = process.env["ANTHROPIC_API_KEY"];
     process.env["ANTHROPIC_API_KEY"] = "sk-ant-api01-dummy-for-construction-only";
+    const { clearAdapterCache } = await import("@crewhaus/model-router");
     try {
-      const { clearAdapterCache } = await import("@crewhaus/model-router");
       clearAdapterCache();
       const result = await runChatLoopFresh({
         model: "test-model",
@@ -1016,9 +1016,11 @@ describe("runChatLoop — adapter resolution", () => {
       });
       expect(result).toBe("primary");
     } finally {
-      // Restore the prior value (assign undefined rather than `delete` to
-      // match the suite's env-cleanup convention).
-      process.env["ANTHROPIC_API_KEY"] = priorKey;
+      // The router keeps the client it made for the whole process, with the
+      // dummy key and the real `fetch`: leave neither to the next test file.
+      clearAdapterCache();
+      if (priorKey === undefined) Reflect.deleteProperty(process.env, "ANTHROPIC_API_KEY");
+      else process.env["ANTHROPIC_API_KEY"] = priorKey;
     }
   });
 });

@@ -272,6 +272,7 @@
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/run-context": "workspace:*",
         "@crewhaus/token-budget": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
       },
       "devDependencies": {
         "@crewhaus/recovery-engine": "workspace:*",
@@ -1437,6 +1438,7 @@
         "@crewhaus/run-context": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/tool-project": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "@crewhaus/tool-work": "workspace:*",
         "@crewhaus/wiki-store": "workspace:*",
         "axe-core": "4.14.0",
@@ -1461,6 +1463,7 @@
         "@crewhaus/creation-engine": "workspace:*",
         "@crewhaus/data-retention-engine": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-report": "workspace:*",
         "@crewhaus/event-log": "workspace:*",
@@ -1653,6 +1656,7 @@
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/grader-safety-classifiers": "workspace:*",
         "@crewhaus/harness-lifecycle": "workspace:*",
+        "@crewhaus/harness-supervisor": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/pii-redactor": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
@@ -2045,6 +2049,7 @@
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/dataset-ops": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-dataset": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-ops": "workspace:*",
@@ -2327,6 +2332,9 @@
     "packages/service-fakes": {
       "name": "service-fakes",
       "version": "0.0.0",
+      "dependencies": {
+        "@crewhaus/tool-safety": "workspace:*",
+      },
     },
     "packages/service-setup": {
       "name": "@crewhaus/service-setup",
@@ -2408,6 +2416,7 @@
       "name": "@crewhaus/spec-changelog",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/errors": "workspace:*",
         "@crewhaus/ir": "workspace:*",
         "@crewhaus/migration-engine": "workspace:*",
         "@crewhaus/migration-runner": "workspace:*",

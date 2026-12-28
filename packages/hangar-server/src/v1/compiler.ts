@@ -8,8 +8,8 @@
  */
 import { COMPILER_FEATURE_KEYS } from "@crewhaus/control-contract";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
-import { readBundleStamp, resolveBundle } from "@crewhaus/harness-supervisor";
 import { supportDescriptor } from "@crewhaus/ir/support";
+import { bundleCompiledWith } from "../spec-view";
 import type { HomeAreaRuntime } from "./areas";
 import type { CapabilityProvider, V1Context } from "./context";
 
@@ -17,12 +17,8 @@ import type { CapabilityProvider, V1Context } from "./context";
 export type CompiledWithReader = (entry: HangarHarnessEntry) => string | undefined;
 
 /** Reads the compile stamp of the bundle `crewhaus compile` wrote for the harness's shape. */
-export const readCompiledWith: CompiledWithReader = (entry) => {
-  if (entry.missingSince !== null) return undefined;
-  const location = resolveBundle(entry.dir, entry.target);
-  if (location === undefined) return undefined;
-  return readBundleStamp(location.bundleDir)?.compiledWith;
-};
+export const readCompiledWith: CompiledWithReader = (entry) =>
+  entry.missingSince !== null ? undefined : bundleCompiledWith(entry.dir, entry.target);
 
 /** One provider per feature key, reading each harness's stamp once per request. */
 export function compilerCapabilityProviders(

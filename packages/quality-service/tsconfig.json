@@ -21,6 +21,9 @@
       "path": "../dataset-registry"
     },
     {
+      "path": "../errors"
+    },
+    {
       "path": "../eval-dataset"
     },
     {

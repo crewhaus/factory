@@ -2,12 +2,17 @@
  * Receipts for the baseline pins an agent's tool moved or cleared.
  *
  * `EvalBaselinePin` records each move in `.crewhaus/evals/baseline-moves.jsonl` before
- * it writes the pin (eval-report's `appendBaselineMove`). A writer's pass, and Home's
- * sweep, then writes one `quality.baselines.pin` command receipt per line not receipted
- * yet, as `sys:runtime`, through the caller's own `commands.submit`, and marks the line
- * in `baseline-moves.receipts.jsonl`; the line itself is never rewritten. A line whose
- * pin was never written (the lineage is not pinned where the line says, and no later
- * line moved it on) is marked as not landed, with no receipt: nothing moved.
+ * it writes the pin (eval-report's `appendBaselineMove`), and how it ended once the write
+ * has (`appendBaselineMoveOutcome`). A writer's pass, and Home's sweep, then writes one
+ * `quality.baselines.pin` command receipt per move that landed and is not receipted yet,
+ * as `sys:runtime`, through the caller's own `commands.submit`, and marks the line in
+ * `baseline-moves.receipts.jsonl`; the line itself is never rewritten. A move that did not
+ * land is marked so, with no receipt: nothing moved.
+ *
+ * A line with no outcome is left alone for {@link BASELINE_MOVE_GRACE_MS}, while its pin
+ * may still be on its way. After that it landed when the lineage is pinned where the line
+ * says, or a later line on the lineage moved on from there. An outcome that says landed
+ * and arrives after a line was marked as not landed still gets the move its receipt.
  *
  * The tool call the move was made by is read from the session's own event log, when the
  * line names a session and its log is in the harness's default sessions folder; else it
@@ -17,6 +22,8 @@ import { join } from "node:path";
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import {
   type BaselineMove,
+  type BaselineMoveReceiptsRead,
+  type RecordedBaselineMove,
   appendBaselineMoveReceipt,
   readBaselineMoveReceipts,
   readBaselineMoves,
@@ -47,6 +54,7 @@ export type BaselineMoveSubmit = (
 export type ReconcileMovesOptions = {
   /** The receipt's target ref (`home/harness/<hrn_>`); absent, the receipt names itself. */
   readonly target?: string;
+  /** The clock the grace period is read against and marks are stamped with. */
   readonly now?: () => number;
 };
 
@@ -55,9 +63,18 @@ export type ReconciledMoves = {
   readonly receipted: number;
   /** Lines marked as not landed (their pin was never written). */
   readonly notLanded: number;
-  /** Lines left for the next pass (the submit or the mark failed). */
+  /**
+   * Lines left for the next pass: with no outcome yet and inside the grace period, or
+   * the pins, the submit or the mark failed.
+   */
   readonly left: number;
 };
+
+/**
+ * How long a line with no outcome is left before the pins decide it: time for the tool
+ * to write its pin and say how that ended.
+ */
+export const BASELINE_MOVE_GRACE_MS = 10 * 60_000;
 
 const EVALS_REL = join(".crewhaus", "evals");
 const MAX_PINS_BYTES = 8 * 1024 * 1024;
@@ -125,9 +142,40 @@ export function toolCallOf(harnessDir: string, move: BaselineMove): string {
 }
 
 /**
- * One receipt per baseline move not receipted yet, then its mark. Safe to run from more
- * than one writer at once: each line's receipt is submitted under a key the line names,
- * so a second submit replays the first.
+ * The recorded moves still to be decided or receipted: those with no receipt, and those
+ * marked as not landed whose outcome says they did.
+ *
+ * A receipt is written after its line. So when older receipts were left out of the read,
+ * only a line newer than the oldest receipt read is known to have none; any other is
+ * taken as receipted.
+ */
+function openMoves(
+  moves: ReadonlyArray<RecordedBaselineMove>,
+  read: BaselineMoveReceiptsRead,
+): RecordedBaselineMove[] {
+  const oldest = read.oldestTs === undefined ? Number.POSITIVE_INFINITY : Date.parse(read.oldestTs);
+  return moves.filter((m) => {
+    const receipt = read.receipts.get(m.digest);
+    if (receipt !== undefined) return !receipt.landed && m.landed === true;
+    return !read.olderLeftOut || Date.parse(m.move.ts) > oldest;
+  });
+}
+
+/** The newest position in `moves` that moved each lineage on from each pin (or from none). */
+function movedOnFrom(
+  moves: ReadonlyArray<RecordedBaselineMove>,
+): (lineage: string, from: string | null) => number {
+  const last = new Map<string, number>();
+  const id = (lineage: string, from: string | null) => JSON.stringify([lineage, from]);
+  moves.forEach(({ move }, i) => last.set(id(move.lineage, move.from), i));
+  return (lineage, from) => last.get(id(lineage, from)) ?? -1;
+}
+
+/**
+ * One receipt per baseline move that landed and is not receipted yet, then its mark.
+ * Safe to run from more than one writer at once, and beside the tool: each line's receipt
+ * is submitted under a key the line names, so a second submit replays the first, and a
+ * line whose pin may still be on its way is left.
  */
 export async function reconcileBaselineMoves(
   harnessDir: string,
@@ -138,19 +186,29 @@ export async function reconcileBaselineMoves(
   const out = { receipted: 0, notLanded: 0, left: 0 };
   const { moves } = readBaselineMoves(evalsDir);
   if (moves.length === 0) return out;
-  const { receipts, unreadable } = readBaselineMoveReceipts(evalsDir);
+  const receipts = readBaselineMoveReceipts(evalsDir);
   // A mark file that cannot be read is no proof of what is unreceipted: wait.
-  if (unreadable !== undefined) return { ...out, left: moves.length };
-  const open = moves.filter((m) => !receipts.has(m.digest));
+  if (receipts.unreadable !== undefined) return { ...out, left: moves.length };
+  const open = openMoves(moves, receipts);
   if (open.length === 0) return out;
-  const pins = pinnedNow(harnessDir);
-  if (pins === undefined) return { ...out, left: open.length };
   const now = opts.now ?? Date.now;
-  for (const { move, digest } of open) {
-    const index = moves.findIndex((m) => m.digest === digest);
-    const later = moves.slice(index + 1).some((m) => m.move.lineage === move.lineage);
-    const current = pins.get(move.lineage);
-    const landed = later || (move.to === null ? current === undefined : current === move.to);
+  const at = now();
+  const pins = pinnedNow(harnessDir);
+  const lastFrom = movedOnFrom(moves);
+  const position = new Map(moves.map((m, i) => [m.digest, i]));
+  for (const { move, digest, landed: ended } of open) {
+    let landed: boolean;
+    if (ended !== undefined) {
+      landed = ended;
+    } else if (Math.abs(at - Date.parse(move.ts)) < BASELINE_MOVE_GRACE_MS || pins === undefined) {
+      // Its pin may still be on its way, or what is pinned cannot be read: not decided yet.
+      out.left += 1;
+      continue;
+    } else {
+      const current = pins.get(move.lineage) ?? null;
+      landed =
+        current === move.to || lastFrom(move.lineage, move.to) > (position.get(digest) ?? -1);
+    }
     const toolCall = toolCallOf(harnessDir, move);
     const ts = new Date(now()).toISOString();
     if (!landed) {
@@ -208,11 +266,10 @@ export async function reconcileBaselineMoves(
   return out;
 }
 
-/** Whether a harness has a baseline move with no receipt yet: a sweep's cheap test. */
+/** Whether a harness has a baseline move the reconciler still has to settle: a sweep's cheap test. */
 export function hasUnreceiptedMoves(harnessDir: string): boolean {
   const evalsDir = join(harnessDir, EVALS_REL);
   const { moves } = readBaselineMoves(evalsDir);
   if (moves.length === 0) return false;
-  const { receipts } = readBaselineMoveReceipts(evalsDir);
-  return moves.some((m) => !receipts.has(m.digest));
+  return openMoves(moves, readBaselineMoveReceipts(evalsDir)).length > 0;
 }

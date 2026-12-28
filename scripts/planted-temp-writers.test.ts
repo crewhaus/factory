@@ -39,6 +39,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 import { isTestOnly } from "./test-only";
 
 const ROOT = dirname(import.meta.dir);
@@ -238,8 +239,8 @@ function rawAppendSites(source: string): number {
 }
 
 function trackedSources(): string[] {
-  const out = Bun.spawnSync(
-    [
+  const out = runToEnd({
+    cmd: [
       "git",
       "ls-files",
       "-z",
@@ -248,11 +249,16 @@ function trackedSources(): string[] {
       "apps/*/src/*.ts",
       "apps/*/src/**/*.ts",
     ],
-    { cwd: ROOT },
-  );
+    cwd: ROOT,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 64 * 1024 * 1024,
+  });
+  // An empty list would let the guard pass.
+  if (out.exitCode !== 0 || out.truncated) {
+    throw new Error(`git ls-files: ${out.spawnError ?? out.stderr}`);
+  }
   return (
     out.stdout
-      .toString()
       .split("\0")
       .filter((f) => f !== "" && !isTestOnly(f))
       // The safe writer itself names its random temps and appends.

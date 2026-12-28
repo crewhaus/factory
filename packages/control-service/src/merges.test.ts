@@ -33,6 +33,7 @@ import {
 import type { ApproverRead } from "@crewhaus/control-records";
 import { BUILTIN_PROTECTED_PATHS, MERGE_LIST_ENTRY_RE } from "@crewhaus/ir";
 import { foldReadOnly } from "@crewhaus/session-store";
+import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { readAttempts, readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
 import { testFacts } from "../../attention/src/__test__/fleet";
 import { mergeWhyText } from "../../attention/src/adapters/decisions";
@@ -1731,9 +1732,16 @@ describe("a person's revert", () => {
 });
 
 function gitIn(cwd: string, args: string[]): string {
-  const done = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-  if (done.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr.toString()}`);
-  return done.stdout.toString().trim();
+  const done = runToEnd({
+    cmd: ["git", ...args],
+    cwd,
+    timeoutMs: Number.POSITIVE_INFINITY,
+    maxOutputBytes: 16 * 1024 * 1024,
+  });
+  if (done.exitCode !== 0 || done.truncated) {
+    throw new Error(`git ${args.join(" ")}: ${done.spawnError ?? done.stderr}`);
+  }
+  return done.stdout.trim();
 }
 
 /** The agent's own checkout of the managed clone (a linked worktree of it). */

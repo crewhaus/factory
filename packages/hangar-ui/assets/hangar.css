@@ -1065,6 +1065,16 @@ button.tab {
   margin-left: 14px;
   font-size: 0.75rem;
 }
+/* A link inside a line of words: underlined, so it is told apart by more than its colour. */
+.check-list .reason a {
+  text-decoration: underline;
+}
+/* A case's checks: a check's name, its reason and a criterion's title are free text, and a
+   long word in one wraps instead of widening the page. */
+.check-list .reason,
+.case-grades {
+  overflow-wrap: anywhere;
+}
 
 .big-stat {
   display: flex;
@@ -3278,14 +3288,22 @@ dialog.inspector-full .modal-title {
   word-break: break-all;
 }
 
-/* Quality: a next command, a run id or a proof claim wraps inside its card at any width. */
+/* Quality: a next command or a run id wraps inside its card at any width. */
 .cli-twins code,
 .quality-change code,
 .quality-moves code,
-.proof-runs a,
-.proof-claims {
+.proof-runs a {
   overflow-wrap: anywhere;
   word-break: break-all;
+}
+/* A proof claim is prose: it wraps between words, and inside one only when it has to. */
+.proof-claims {
+  overflow-wrap: anywhere;
+}
+/* The criterion an address asks to see: its ring shows however the person came here. */
+.criterion-title:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 /* A break in a trend: a ruled row, so runs measured differently never read as one line. */
 .trend-break td {
