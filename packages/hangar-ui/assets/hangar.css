@@ -3295,6 +3295,22 @@ dialog.inspector-full .modal-title {
 .github-harnesses {
   overflow-wrap: anywhere;
 }
+/* An app's name is typed as it is shown, so its letters stay as they are. */
+.card-title.as-named {
+  text-transform: none;
+  letter-spacing: normal;
+}
+/* A link among words is told from them by more than its colour. */
+.github-harnesses a,
+.github-account a,
+.github-key a,
+.github-result a,
+[aria-labelledby="github-result"] a {
+  text-decoration: underline;
+}
+.github-card > p {
+  margin: 4px 0;
+}
 .github-steps {
   margin: 0;
   padding-inline-start: 1.5rem;

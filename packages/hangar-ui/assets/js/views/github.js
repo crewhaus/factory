@@ -153,6 +153,7 @@ export function installationModel(installation, app) {
   const owner =
     app?.accountType === "organization" ? `An owner of ${account} has to` : "You have to";
   const page = safeHref(installation?.settingsUrl);
+  const open = { on: page === null ? null : "open", page, label: "Open GitHub" };
   if (installation?.state === "waiting") {
     return {
       line: `Waiting for approval from ${account}'s owners. Home notices when it is approved.`,
@@ -163,15 +164,13 @@ export function installationModel(installation, app) {
   if (installation?.state === "suspended") {
     return {
       line: `Suspended on GitHub for ${account}. ${owner} end the suspension there.`,
-      on: page === null ? null : "open",
-      page,
+      ...open,
     };
   }
   if (list(installation?.lacks).length > 0) {
     return {
       line: `The app can't ${lacksWords(installation.lacks)} in ${account}. ${owner} accept its new permissions on GitHub.`,
-      on: page === null ? null : "open",
-      page,
+      ...open,
     };
   }
   const repositories = Number(installation?.repositories ?? 0);
@@ -183,8 +182,8 @@ export function installationModel(installation, app) {
       installation?.selection === "all"
         ? `Every repository of ${account}: ${count(repositories)}.`
         : `${count(repositories)} of ${account}.`,
-    on: page === null ? null : "open",
-    page,
+    ...open,
+    label: "Change them on GitHub",
   };
 }
 
@@ -744,7 +743,7 @@ export async function renderGithub(root, ctx = {}) {
     const repositories = card.repositories;
     return el("section", { class: "card github-card", "aria-labelledby": cardId(con) }, [
       el("div", { class: "rollup" }, [
-        el("h2", { class: "card-title", id: cardId(con), tabindex: "-1", text: name }),
+        el("h2", { class: "card-title as-named", id: cardId(con), tabindex: "-1", text: name }),
         statusBadge(card.state.tone, card.state.word),
       ]),
       resultAt(cardId(con)),
@@ -773,7 +772,7 @@ export async function renderGithub(root, ctx = {}) {
               : []),
             ...repositories.installations.flatMap((i) => [
               el("p", { text: i.line }),
-              i.on === "open" ? el("p", null, [linkOut(i.page, "Open GitHub", "btn")]) : null,
+              i.on === "open" ? el("p", null, [linkOut(i.page, i.label, "btn")]) : null,
               ...(i.on === "pick" && settings
                 ? pick("Continue to GitHub", `github-pick-${i.connection}`)
                 : []),
@@ -1131,7 +1130,7 @@ export async function renderGithub(root, ctx = {}) {
       root.appendChild(
         el("section", { class: "card", "aria-labelledby": RESULT_ID }, [
           el("h2", {
-            class: "card-title",
+            class: "card-title as-named",
             id: RESULT_ID,
             tabindex: "-1",
             text: state.result.heading,
