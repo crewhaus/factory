@@ -161,7 +161,10 @@ export const fakeDocument = {
   querySelectorAll: (): FakeNode[] => [],
 };
 
-/** Put the double in place of the browser's own; answers what puts everything back. */
+/**
+ * Put the double in place of the browser's own; answers what puts everything back. Every
+ * test file of a run shares the one page, so it is empty on the way in and on the way out.
+ */
 export function installFakeDom(over: Readonly<Record<string, unknown>> = {}): () => void {
   const g = globalThis as Record<string, unknown>;
   const given: Record<string, unknown> = {
@@ -171,6 +174,7 @@ export function installFakeDom(over: Readonly<Record<string, unknown>> = {}): ()
     ...over,
   };
   const before = Object.fromEntries(Object.keys(given).map((name) => [name, g[name]]));
+  clearFakeDom();
   Object.assign(g, given);
   return () => {
     // Taken off the page, the live regions are made anew for whoever speaks next.

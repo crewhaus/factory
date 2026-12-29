@@ -12,7 +12,14 @@ import {
   rulesModel,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/assistant-actions.js";
-import { FakeNode, fakeBody, fakeDocument, under } from "./__test__/fake-dom";
+import {
+  type FakeNode,
+  clearFakeDom,
+  fakeBody,
+  fakeDocument,
+  installFakeDom,
+  under,
+} from "./__test__/fake-dom";
 
 /** This package takes no dependency: the contract is read where it stands beside it. */
 const { ASSISTANT_ELIGIBLE } = (await import(
@@ -60,21 +67,12 @@ const page = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-const g = globalThis as Record<string, unknown>;
-const NAMES = ["document", "Node", "HTMLElement"] as const;
-const saved = Object.fromEntries(NAMES.map((name) => [name, g[name]]));
+let restore = (): void => undefined;
 beforeAll(() => {
-  g["document"] = fakeDocument;
-  g["Node"] = FakeNode;
-  g["HTMLElement"] = FakeNode;
+  restore = installFakeDom();
 });
-beforeEach(() => fakeBody.replaceChildren());
-afterAll(() => {
-  for (const name of NAMES) {
-    if (saved[name] === undefined) Reflect.deleteProperty(g, name);
-    else g[name] = saved[name];
-  }
-});
+beforeEach(clearFakeDom);
+afterAll(() => restore());
 
 const settle = async (): Promise<void> => {
   for (let i = 0; i < 30; i += 1) await Promise.resolve();
