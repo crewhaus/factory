@@ -236,10 +236,20 @@ describe("the page of a harness's builds", () => {
 
   test("an activation puts focus on what came of it, and each button's name begins with its words", async () => {
     await open();
-    for (const node of under(fakeBody).filter((n) => n.tag === "button")) {
-      const name = node.attrs["aria-label"] ?? node.textContent;
-      if (node.textContent !== "") expect(name).toContain(node.textContent);
-    }
+    const named = under(fakeBody)
+      .filter((n) => n.tag === "button" && n.attrs["aria-label"] !== undefined)
+      .map((n) => [n.textContent, n.attrs["aria-label"] ?? ""] as const)
+      .filter(([words]) => words !== "");
+    expect(named.filter(([words, name]) => !name.startsWith(words))).toEqual([]);
+    // The four that name a build are among them.
+    expect(named.map(([words]) => words)).toEqual(
+      expect.arrayContaining([
+        "Activate this build",
+        "See what's missing",
+        "Rehearse",
+        "Roll back to this build",
+      ]),
+    );
     on["deployments.activate"] = () => ({ body: { ok: true } });
     await press(labelled(`Activate this build, ${dep(5)}`));
     expect(fakeDocument.activeElement.textContent).toBe(`Activated ${dep(5)}.`);
