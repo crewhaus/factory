@@ -1668,6 +1668,32 @@ describe("url, command and id values", () => {
     expect(all.slice(-2).map((v) => v.canonical[0])).toEqual(["src/a.ts", "src/*.ts"]);
   }, 60_000);
 
+  test("a path that is looked up counts by the names in it, so a deep directory allows fewer", () => {
+    // Each name with an escape is looked up up to each of them.
+    const looks = (depth: number) => {
+      const deep = ["linked", ...Array<string>(depth - 1).fill("d")].join("/");
+      const patterns = Array.from({ length: 64 }, (_, i) => `${deep}/x${i}${"\\a".repeat(14)}/*`);
+      const { values, asked } = inWorkspace({ linked: "/w/ws/src" }, { "": ["linked"] });
+      const untold = values(...patterns).filter((v) => v.anywhere === true).length;
+      return { looks: asked.entries.length + asked.names.length, untold };
+    };
+    const shallow = looks(4);
+    expect(shallow.untold).toBe(0);
+    for (const depth of [300, 404]) {
+      // Of a path with `depth` names and one more, for every sixteen of them or part of as many.
+      const each = NAMES_OF_A_LOOKUP * Math.ceil((depth + 1) / 16);
+      const { looks: made, untold } = looks(depth);
+      expect({ depth, within: made <= MOST_NAMES_OF_A_CALL / each }).toEqual({
+        depth,
+        within: true,
+      });
+      expect(made).toBeGreaterThan(MOST_NAMES_OF_A_CALL / each - 2);
+      expect(made).toBeLessThan(shallow.looks);
+      expect(untold).toBeGreaterThan(0);
+    }
+    // Slow by construction: thousands of paths hundreds of names deep.
+  }, 20_000);
+
   test("a pattern that may lead anywhere for want of a directory is told to who records places", () => {
     const list = buildTool({
       name: "List",

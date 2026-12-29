@@ -2048,10 +2048,17 @@ const MOST_STARTS_OF_A_CALL = 1024;
 /**
  * The most the patterns of one call ask of the disk, counted in names: each name of a directory
  * that is listed is one, and a path that is looked up takes about as long as reading {@link
- * NAMES_OF_A_LOOKUP}.
+ * NAMES_OF_A_LOOKUP} for every {@link NAMES_IN_A_LOOKUP} names in it, or part of as many.
  */
 export const MOST_NAMES_OF_A_CALL = 2 ** 19;
 export const NAMES_OF_A_LOOKUP = 64;
+const NAMES_IN_A_LOOKUP = 16;
+
+/** What looking `path` up counts for among {@link MOST_NAMES_OF_A_CALL}. */
+function namesOfLookingUp(path: string): number {
+  const names = path.split("/").filter((name) => name !== "").length;
+  return NAMES_OF_A_LOOKUP * Math.max(1, Math.ceil(names / NAMES_IN_A_LOOKUP));
+}
 
 /**
  * `read` as one call asks it. It answers once for each text, since the patterns of a call share
@@ -2069,11 +2076,12 @@ function askedByOneCall(read: PathCanonicalizer): CallCanonicalizer {
   };
   const { isThere, namesIn } = read;
   const look = Object.assign(answeredOnce(read), {
-    isThere: isThere && answeredOnce((path: string) => mayAsk(NAMES_OF_A_LOOKUP) && isThere(path)),
+    isThere:
+      isThere && answeredOnce((path: string) => mayAsk(namesOfLookingUp(path)) && isThere(path)),
     namesIn:
       namesIn &&
       answeredOnce((path: string) => {
-        const names = mayAsk(NAMES_OF_A_LOOKUP) ? namesIn(path) : undefined;
+        const names = mayAsk(namesOfLookingUp(path)) ? namesIn(path) : undefined;
         mayAsk(names?.length ?? 0);
         return names;
       }),
