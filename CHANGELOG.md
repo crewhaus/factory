@@ -1591,10 +1591,11 @@ these on: they reach every harness that uses what each one names.
     `inbox`, `people`, `repo` and `work`; `plugins grant` and `revoke`;
     `harness adopt`, `fork`, `remove` and `relocate`; `retire`; `daemon pause`,
     `resume`, `disable` and `enable`; `hangar`, `hangar serve`, `open`, `qr`,
-    `rotate-token`, `install` and `uninstall`; `login` and `logout`; `runs create`,
-    `cancel` and `retry`; `changes decline` and `withdraw`; `project discover` and
-    `exclude`, and connecting or disconnecting a usage file; `review next` and
-    `resolve`; `rate` and `feedback` with `--adjudicate`; and `knowledge reindex`.
+    `rotate-token`, `expose`, `install` and `uninstall`; `login` and `logout`;
+    `runs create`, `cancel` and `retry`; `changes decline` and `withdraw`;
+    `project discover` and `exclude`, and connecting or disconnecting a usage file;
+    `review next` and `resolve`; `rate` and `feedback` with `--adjudicate`; and
+    `knowledge reindex`.
     Help, the lists, `hangar serve --smoke`, and the dry runs of `retire`,
     `people export` and `people erase` still answer.
   - Running past a pause: there `--ignore-pause` counts for nothing, so a run, an
