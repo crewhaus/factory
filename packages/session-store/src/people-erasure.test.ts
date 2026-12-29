@@ -15,19 +15,21 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { mintRunId } from "@crewhaus/control-contract";
 import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
-import { rotateDigestKey } from "@crewhaus/control-records";
+import { PEOPLE_MARKER, _setIoTapForTest, rotateDigestKey } from "@crewhaus/control-records";
 import { purgeSessions, sessionFilesOf } from "./erasure";
 import {
   APPROVALS_DIGEST_KEY_FILE,
   APPROVALS_LOCK_FILE,
   DEFAULT_APPROVALS_FILENAME,
   createPendingApprovalStore,
+  harnessHoldsPeople,
   openApprovalsIn,
   summarizeSessionIntoIndex,
   supersedeErasedApprovals,
+  touchedForSummaries,
 } from "./index";
 import {
   ALLOW,
@@ -122,6 +124,144 @@ describe("a conversation that used a profile", () => {
     }
     expect(summarizeSessionIntoIndex(OTHER, join(sessions, `${OTHER}.jsonl`), index)).toBeDefined();
   });
+});
+
+describe("summaries of several conversations", () => {
+  const CHILD = "sess_00000000000000c3";
+  const plain = [
+    { kind: "user_message", payload: { content: "hello" } },
+    { kind: "assistant_message", payload: { content: [{ type: "text", text: "done" }] } },
+  ];
+  const text = (lines: readonly unknown[]) => lines.map((e) => `${JSON.stringify(e)}\n`).join("");
+  const people = (crewhaus: string) => join(crewhaus, "run", "control", "people");
+  const row = `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: TOUCHED })}\n`;
+  const opened = (run: () => void): string[] => {
+    const logs: string[] = [];
+    _setIoTapForTest({ open: (given) => given.endsWith(".jsonl") && logs.push(basename(given)) });
+    try {
+      run();
+    } finally {
+      _setIoTapForTest(undefined);
+    }
+    return logs.filter((name) => name.startsWith("sess_")).sort();
+  };
+
+  test("ask which used a profile once, and open each log once for that", () => {
+    const { crewhaus, sessions } = harness();
+    const index = join(crewhaus, "sessions-index");
+    const ids = Array.from({ length: 50 }, (_, n) => `sess_${n.toString(16).padStart(16, "0")}`);
+    for (const id of [TOUCHED, OTHER]) rmSync(join(sessions, `${id}.jsonl`));
+    for (const id of ids) writeFileSync(join(sessions, `${id}.jsonl`), text(plain));
+    mkdirSync(people(crewhaus), { recursive: true });
+    writeFileSync(join(people(crewhaus), "touched.jsonl"), row);
+    const summarize = () => {
+      const touched = touchedForSummaries(index, sessions);
+      for (const id of ids) {
+        const log = join(sessions, `${id}.jsonl`);
+        expect(summarizeSessionIntoIndex(id, log, index, now, { touched })).toBeDefined();
+      }
+    };
+    expect(opened(summarize)).toEqual(ids.map((id) => `${id}.jsonl`));
+    // Each by itself opens none again.
+    expect(opened(summarize)).toEqual([]);
+    const log = join(sessions, `${ids[0]}.jsonl`);
+    expect(opened(() => summarizeSessionIntoIndex(ids[0] as string, log, index))).toEqual([]);
+  });
+
+  test("are not written while which ones used a profile can't be told", () => {
+    const { crewhaus, sessions } = harness();
+    const index = join(crewhaus, "sessions-index");
+    const start = { kind: "sub_agent_start", payload: { name: "h", childSessionId: CHILD } };
+    writeFileSync(join(sessions, `${TOUCHED}.jsonl`), text([...plain, start]));
+    for (const id of [CHILD, OTHER]) writeFileSync(join(sessions, `${id}.jsonl`), text(plain));
+    const summary = (id: string) =>
+      summarizeSessionIntoIndex(id, join(sessions, `${id}.jsonl`), index);
+    const file = join(people(crewhaus), "touched.jsonl");
+    mkdirSync(people(crewhaus), { recursive: true });
+    const real = join(crewhaus, "..", "touched.jsonl");
+    writeFileSync(real, row);
+    symlinkSync(real, file);
+    expect([summary(CHILD), summary(OTHER)]).toEqual([undefined, undefined]);
+    rmSync(file);
+    writeFileSync(file, `${row}{"v":1,\n`);
+    expect([summary(CHILD), summary(OTHER)]).toEqual([undefined, undefined]);
+    expect(existsSync(index)).toBe(false);
+    // A harness with no people records still gets its summary, asked for its own log or not.
+    rmSync(people(crewhaus), { recursive: true });
+    expect(summary(OTHER)).toBeDefined();
+  });
+
+  test("go by the logs in every folder of the state, and by the trace beside a log", () => {
+    const { crewhaus, sessions } = harness();
+    const index = join(crewhaus, "sessions-index");
+    const start = { kind: "sub_agent_start", payload: { name: "h", childSessionId: CHILD } };
+    // The log of the one that started it is where an older setting put it.
+    mkdirSync(join(crewhaus, "older"));
+    writeFileSync(join(crewhaus, "older", `${TOUCHED}.jsonl`), text([...plain, start]));
+    for (const id of [CHILD, OTHER]) writeFileSync(join(sessions, `${id}.jsonl`), text(plain));
+    mkdirSync(people(crewhaus), { recursive: true });
+    writeFileSync(join(people(crewhaus), "touched.jsonl"), row);
+    const summary = (id: string) =>
+      summarizeSessionIntoIndex(id, join(sessions, `${id}.jsonl`), index);
+    expect([summary(CHILD), summary(OTHER) !== undefined]).toEqual([undefined, true]);
+    const said = text([
+      { kind: "people_context", slot: "asker", grant: "pgr_x", rev: 1, items: 1, withheld: 0 },
+    ]);
+    writeFileSync(join(sessions, `${OTHER}.events.jsonl`), said);
+    expect(summary(OTHER)).toBeUndefined();
+  });
+
+  test("a conversation is known by the log of the one that started it, though that goes first", () => {
+    const { crewhaus, sessions } = harness();
+    const index = join(crewhaus, "sessions-index");
+    const start = { kind: "sub_agent_start", payload: { name: "h", childSessionId: CHILD } };
+    writeFileSync(join(sessions, `${TOUCHED}.jsonl`), text([...plain, start]));
+    writeFileSync(join(sessions, `${CHILD}.jsonl`), text(plain));
+    mkdirSync(people(crewhaus), { recursive: true });
+    writeFileSync(join(people(crewhaus), "touched.jsonl"), row);
+    const touched = touchedForSummaries(index, sessions);
+    rmSync(join(sessions, `${TOUCHED}.jsonl`));
+    const log = join(sessions, `${CHILD}.jsonl`);
+    expect(summarizeSessionIntoIndex(CHILD, log, index, now, { touched })).toBeUndefined();
+  });
+});
+
+describe("whether a harness holds people records", () => {
+  const vars = (named?: string) => () =>
+    named === undefined ? {} : { CREWHAUS_SESSION_DIR: named };
+  const usual = (dir: string) => join(dir, ".crewhaus", "sessions");
+
+  test("is asked of its directory first, then of each folder its sessions can be in", () => {
+    const dir = realpathSync(tempRoot("holds-people-"));
+    const held = (named?: string) => harnessHoldsPeople(dir, vars(named));
+    expect([held(), held("talks"), held(tempRoot("outside-"))]).toEqual([false, false, false]);
+    mkdirSync(join(dir, "talks"));
+    writeFileSync(join(dir, "talks", PEOPLE_MARKER), "");
+    expect([held(), held("talks")]).toEqual([false, true]);
+    // One named outside it is not looked at: the usual folder is marked then too.
+    mkdirSync(usual(dir), { recursive: true });
+    writeFileSync(join(usual(dir), PEOPLE_MARKER), "");
+    expect([held(), held(tempRoot("outside-"))]).toEqual([true, true]);
+    mkdirSync(people(dir), { recursive: true });
+    const unasked = () => {
+      throw new Error("asked for the environment files");
+    };
+    expect(harnessHoldsPeople(dir, unasked)).toBe(true);
+    expect(harnessHoldsPeople(join(dir, "nowhere"), vars())).toBe(false);
+  });
+
+  test("can't be told of a usual folder that leads outside it, or into another harness", () => {
+    for (const inside of [false, true]) {
+      const dir = realpathSync(tempRoot("holds-people-"));
+      const other = inside ? join(dir, "nested") : realpathSync(tempRoot("outside-"));
+      mkdirSync(usual(other), { recursive: true });
+      mkdirSync(join(dir, ".crewhaus"));
+      symlinkSync(usual(other), usual(dir));
+      expect([inside, harnessHoldsPeople(dir, vars())]).toEqual([inside, true]);
+    }
+  });
+
+  const people = (dir: string) => join(dir, ".crewhaus", "run", "control", "people");
 });
 
 describe("purgeSessions", () => {

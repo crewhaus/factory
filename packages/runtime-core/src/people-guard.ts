@@ -11,7 +11,8 @@
  *   the conversation was sent before (a note is known by its id, so one that was corrected
  *   since is recognized by its new words only);
  * - its audit records: the text of a justification is sealed, or left out;
- * - its sub-agents: each is recorded as part of it before anything of it is written.
+ * - its sub-agents: each is recorded as part of it before anything of it is written, and so
+ *   is a run that carries it on.
  *
  * The rule travels in the ambient scope (run-context's `PeopleRule`), so it binds a
  * sub-agent, a sub-agent's sub-agent and a side call alike, and none of them is handed a
@@ -26,6 +27,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type PeopleUse,
   type TouchedConversation,
+  appendCarriedRun,
   appendTouchedChildren,
   readTouchedConversation,
   subAgentsStartedBy,
@@ -165,6 +167,23 @@ export function peopleGuardCovers(opts: PeopleGuardOptions, places: PeopleGuardP
   });
 }
 
+/**
+ * Put `run`, which carries on the conversation `opts` resumes, on record as one of its runs,
+ * under every grant it used before. Answers whether it is on record. For a conversation that
+ * used no notes there is nothing to record, nor for one whose records could not be read and
+ * name no use: every reader takes each conversation as one that did then.
+ */
+export async function recordCarriedOn(
+  opts: PeopleGuardOptions,
+  { harnessDir, sessionRoot }: PeopleGuardPlaces,
+  run: { readonly run: string; readonly parent?: string },
+): Promise<boolean> {
+  const uses = peopleGuardFor(opts)?.before.uses ?? [];
+  if (opts.resume === undefined || uses.length === 0) return true;
+  const carried = { session: opts.resume.sessionId, ...run };
+  return appendCarriedRun(harnessDir, uses, carried, { sessionRoot });
+}
+
 /** `answer` when it is a fence, else the narrowest one. */
 function fenceOr(answer: LocalityFence | undefined): LocalityFence {
   const listed =
@@ -270,7 +289,8 @@ export async function peopleGuardOf(
       return keepsHere(currentLocality()) || !allSeen() ? "refuse" : "block";
     },
     childStarts: async (child) =>
-      !touched || (await appendTouchedChildren(harnessDir, [...uses.values()], [child])),
+      !touched ||
+      (await appendTouchedChildren(harnessDir, [...uses.values()], [child], { sessionRoot })),
   };
 
   let sealWarned = false;
@@ -311,7 +331,7 @@ export async function peopleGuardOf(
       subAgentsBefore: async (use, session) => {
         const { started, ...read } = subAgentsStartedBy(sessionRoot, session);
         if (touchedUndetermined(read)) return false;
-        return appendTouchedChildren(harnessDir, [use], started);
+        return appendTouchedChildren(harnessDir, [use], started, { sessionRoot });
       },
     },
     auditSink: (sink, logger) => ({

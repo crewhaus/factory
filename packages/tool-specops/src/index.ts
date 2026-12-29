@@ -36,6 +36,8 @@
  */
 
 import { basename, relative } from "node:path";
+import { isBesideLogs, leavesConversation, touchedForLogsIn } from "@crewhaus/control-records";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import {
   type AdviceFinding,
   type SessionEvents,
@@ -970,7 +972,7 @@ export const specAdvise: RegisteredTool = buildTool({
     const maxFiles = input.maxFiles ?? DEFAULT_MAX_FILES;
 
     const sessionsRel = input.sessionsDir ?? DEFAULT_SESSIONS_DIR;
-    const sessionDir = readJsonlDirectory(
+    const everySession = readJsonlDirectory(
       toolName,
       sessionsRel,
       parseJsonlObjects,
@@ -987,6 +989,30 @@ export const specAdvise: RegisteredTool = buildTool({
       maxFiles,
       DEFAULT_MAX_TOTAL_BYTES,
     );
+
+    // Nothing is learned from a conversation that used a person's profile, nor from one it
+    // started; when which ones did can't be told, from none.
+    const people = touchedForLogsIn(sessionsRel, process.cwd(), process.env);
+    const conversationOf = (name: string): string => name.replace(/(?:\.events)?\.jsonl$/, "");
+    const logs = everySession.files.filter(({ name }) => !isBesideLogs(name));
+    // A conversation is its log and the trace beside it: when either says it, both go, also
+    // where a cap stopped the read between the two.
+    const said = new Map(everySession.files.map(({ name, usedProfile }) => [name, usedProfile]));
+    const saysUse = (name: string): boolean => {
+      const known = said.get(name);
+      if (known !== undefined || everySession.truncated === undefined) return known === true;
+      const read = readContained(toolName, `${sessionsRel}/${name}`, MAX_LOG_BYTES);
+      return read.ok && saysPeopleUse(read.value);
+    };
+    const gone = new Set(
+      [...new Set(logs.map(({ name }) => conversationOf(name)))].filter(
+        (id) =>
+          leavesConversation(people, id) || saysUse(`${id}.jsonl`) || saysUse(`${id}.events.jsonl`),
+      ),
+    );
+    const learned = logs.filter(({ name }) => !gone.has(conversationOf(name)));
+    const conversationsLeftOut = logs.length - learned.length;
+    const sessionDir = { ...everySession, files: learned };
 
     const sessions: SessionEvents[] = sessionDir.files.map((f) => ({
       sessionId: f.name.replace(/\.jsonl$/, ""),
@@ -1078,6 +1104,11 @@ export const specAdvise: RegisteredTool = buildTool({
       incomplete.push(`audit: ${auditDir.unavailable}`);
     }
     if (auditDir.truncated !== undefined) incomplete.push(`audit: ${auditDir.truncated}`);
+    if (conversationsLeftOut > 0) {
+      incomplete.push(
+        `${conversationsLeftOut} session log(s) were left out: their conversations used a person's profile, or may have`,
+      );
+    }
     for (const u of sessionDir.unreadable) incomplete.push(`sessions/${u.name}: ${u.reason}`);
     for (const u of auditDir.unreadable) incomplete.push(`audit/${u.name}: ${u.reason}`);
     if (malformedLines > 0) {
@@ -1137,6 +1168,7 @@ export const specAdvise: RegisteredTool = buildTool({
         sessions: {
           dir: sessionDir.dir,
           files: sessionDir.files.length,
+          ...(conversationsLeftOut > 0 ? { leftOut: conversationsLeftOut } : {}),
           malformedLines,
           unreadable: sessionDir.unreadable,
           ...(sessionDir.unavailable !== undefined ? { unavailable: sessionDir.unavailable } : {}),

@@ -6,7 +6,7 @@ stops.
 | Module | Answers |
 |---|---|
 | `retire` | the ordered, evidenced decommission of a harness |
-| `run-tokens` | which files are a daemon's run bearer secrets, and their removal from an archived state directory |
+| `run-tokens` | which files are a daemon's run bearer secrets, which files and lines are of a conversation that used a person's profile, and their removal from a copy of a state directory; `copy-places.ts` lists what such a copy may keep, each place with its filter or the reason it needs none |
 | `retention` | which sessions and audit records are past their TTL |
 | `knowledge-retention` | which usage segments and fallback markers are past their window |
 | `knowledge-sync` | what a harness and the fleet's shared store owe each other |

@@ -26,6 +26,7 @@
  */
 import { constants, accessSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { holdsPeopleRecords } from "@crewhaus/control-records";
 
 /** The variable that moves a harness's session root. */
 export const SESSION_DIR_ENV = "CREWHAUS_SESSION_DIR";
@@ -227,6 +228,29 @@ export function harnessSessionRoots(
     if (found === "open" && !roots.has(real)) roots.set(real, place);
   }
   return [...roots.values()];
+}
+
+/**
+ * Whether the harness at `harnessDir` holds people records, asked of its people directory and
+ * then of each of {@link harnessSessionPlaces}, by control-records' `holdsPeopleRecords`. A
+ * place that leads outside the harness, or into another harness nested in it, can't be asked,
+ * and counts as holding them. A folder the environment files name outside the harness is not
+ * looked at: a conversation kept there marks the harness's usual folder too. `readVars`, the
+ * variables of the harness's environment files, is called only when the directory is absent.
+ *
+ * First consumers: Home's people check, its reads of a run's people mark, and the knowledge
+ * index.
+ */
+export function harnessHoldsPeople(
+  harnessDir: string,
+  readVars: () => Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (holdsPeopleRecords(harnessDir, { sessionRoot: [] })) return true;
+  // Nothing is in a directory that is not there.
+  if (!present(harnessDir)) return false;
+  const places = harnessSessionPlaces(harnessDir, readVars());
+  if (places.some((place) => containedTarget(harnessDir, place) === undefined)) return true;
+  return holdsPeopleRecords(harnessDir, { sessionRoot: places });
 }
 
 /** The code a failed look at a path gave. */

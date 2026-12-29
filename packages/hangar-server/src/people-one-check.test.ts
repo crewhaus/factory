@@ -24,7 +24,9 @@ import type { DomainChecker } from "@crewhaus/access-control";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   CACHE_INDEX_DIR,
+  PEOPLE_MARKER,
   append,
+  appendCarriedRun,
   appendTouchedChildren,
   appendTouchedRow,
   projectionRel,
@@ -57,7 +59,7 @@ import {
 } from "./people-marks";
 import { reviewInbox } from "./review";
 import { searchGate } from "./search-gate";
-import { sessionOfFile } from "./sessions";
+import { sessionOfFile, touchedOf } from "./sessions";
 
 const AT = "2026-11-20T00:00:00.000Z";
 const CANARY = ["CANARY", "NOTE", "7731"].join("-");
@@ -98,18 +100,22 @@ function row(dir: string, id: string, state: string, more: Record<string, unknow
 }
 
 async function touch(dir: string, session: string, run?: string, parent?: string): Promise<void> {
-  const written = await appendTouchedRow(dir, {
-    at: AT,
-    session,
-    ...(run !== undefined ? { run } : {}),
-    ...(parent !== undefined ? { parent } : {}),
-    grant: mintId("pgr"),
-    rev: 1,
-    slot: "asker",
-    purpose: "communication",
-    domains: ["work"],
-    claims: 1,
-  });
+  const written = await appendTouchedRow(
+    dir,
+    {
+      at: AT,
+      session,
+      ...(run !== undefined ? { run } : {}),
+      ...(parent !== undefined ? { parent } : {}),
+      grant: mintId("pgr"),
+      rev: 1,
+      slot: "asker",
+      purpose: "communication",
+      domains: ["work"],
+      claims: 1,
+    },
+    { sessionRoot: join(dir, ".crewhaus", "sessions") },
+  );
   expect(written).toBe(true);
 }
 
@@ -1048,7 +1054,7 @@ describe("what can't be told is withheld", () => {
     expect(checkOf(dir).sessionWithheld(session(1))).toBe("undetermined");
   });
 
-  test("nor does an older folder that can't be read, where no conversation used notes", () => {
+  test("a usual folder that leads outside the harness may hold its people mark, so nothing is told", () => {
     const dir = scratch();
     keepSomething(dir);
     writeFileSync(join(dir, ".env"), "CREWHAUS_SESSION_DIR=data/sessions\n");
@@ -1061,12 +1067,46 @@ describe("what can't be told is withheld", () => {
     ] as const) {
       writeFileSync(join(dir, "data", "sessions", `${session(n)}.jsonl`), jsonl(lines));
     }
+    const why = () => {
+      const marks = checkOf(dir);
+      return [1, 2].map((n) => marks.sessionWithheld(session(n)));
+    };
+    expect(why()).toEqual([undefined, undefined]);
     symlinkSync(scratch(), join(dir, ".crewhaus", "sessions"), "junction");
-    const marks = checkOf(dir);
-    expect([1, 2].map((n) => marks.sessionWithheld(session(n)))).toEqual([
-      undefined,
-      "undetermined",
-    ]);
+    expect(why()).toEqual(["undetermined", "undetermined"]);
+  });
+
+  test("a harness with no people records is asked again without its environment files, until it has some", async () => {
+    const dir = scratch();
+    writeFileSync(join(dir, ".env"), "CREWHAUS_SESSION_DIR=data/sessions\n");
+    const holder = {};
+    const first = touchedOf(holder, dir);
+    expect([first.undetermined, first.touched.size]).toEqual([false, 0]);
+    // The environment files are not opened again: one that can't be read changes nothing.
+    rmSync(join(dir, ".env"));
+    mkdirSync(join(dir, ".env"));
+    expect(touchedOf(holder, dir)).toBe(first);
+    rmSync(join(dir, ".env"), { recursive: true });
+    await touch(dir, session(1));
+    expect([...touchedOf(holder, dir).touched]).toEqual([session(1)]);
+  });
+
+  test("a harness that lost its people directory is known by the mark in its session folder", async () => {
+    const dir = scratch();
+    const used = session(1);
+    await touch(dir, used);
+    log(dir, used, [logLine("people_projected", { grant: mintId("pgr"), rev: 1 }, AT)]);
+    log(dir, session(2), [logLine("user_message", { content: "hi" }, AT)]);
+    expect(checkOf(dir).sessionWithheld(used)).toBe("touched");
+    expect(checkOf(dir).sessionWithheld(session(2))).toBeUndefined();
+    rmSync(join(dir, ".crewhaus", "run", "control", "people"), { recursive: true });
+    // Which ones did can't be told any more, so none is shown.
+    for (const id of [used, session(2)]) {
+      expect(checkOf(dir).sessionWithheld(id)).toBe("undetermined");
+    }
+    // With neither, no log is asked.
+    rmSync(join(dir, ".crewhaus", "sessions", PEOPLE_MARKER));
+    expect(checkOf(dir).sessionWithheld(used)).toBeUndefined();
   });
 
   test("a sessions folder the harness names outside itself is one that can't be read", async () => {
@@ -1377,10 +1417,23 @@ describe("where a touched sub-agent ran", () => {
     put(placed, `sessions/${CHILD}.jsonl`, '{"kind":"sub_agent_start",\n{}\n');
     expect(all(placed)).toEqual([DURING, AFTER]);
     // Once the log is gone, its row beside the conversation's is what names it.
-    const gone = await carriedOn(next);
-    rmSync(join(gone, ".crewhaus", "sessions", `${PARENT}.jsonl`));
-    await touch(gone, PARENT, quiet);
-    expect(all(gone)).toEqual([...SINCE, BETWEEN]);
+    const sessionRoot = (dir: string) => join(dir, ".crewhaus", "sessions");
+    for (const said of ["a use", "that it carries it on"]) {
+      const gone = await carriedOn(next);
+      rmSync(join(sessionRoot(gone), `${PARENT}.jsonl`));
+      expect([said, all(gone)]).toEqual([said, [DURING]]);
+      if (said === "a use") await touch(gone, PARENT, quiet);
+      else {
+        const by = [{ grant: mintId("pgr"), rev: 1 }];
+        const places = { sessionRoot: sessionRoot(gone) };
+        expect(await appendCarriedRun(gone, by, { session: PARENT, run: quiet }, places)).toBe(
+          true,
+        );
+      }
+      // One that ended before the first use is served all the same.
+      expect(withheld(gone)).not.toContain(BEFORE);
+      expect([said, checkOf(gone).touched(quiet)]).toEqual([said, "touched"]);
+    }
   }, 20_000); // nine harnesses, each record written under a lock
 
   test("the rows of a conversation that land while a feed is open don't place it there", async () => {
@@ -1439,11 +1492,15 @@ describe("where a touched sub-agent ran", () => {
       return withheld(dir);
     };
     const asItStarts = (dir: string) =>
-      appendTouchedChildren(dir, [use], [{ session: CHILD, run, parent: starter }]);
+      appendTouchedChildren(dir, [use], [{ session: CHILD, run, parent: starter }], {
+        sessionRoot: join(dir, ".crewhaus", "sessions"),
+      });
     const fromTheLogs = async (dir: string) => {
       const { started: found } = subAgentsStartedBy(join(dir, ".crewhaus", "sessions"), PARENT);
       expect(found.map(({ session: id }) => id)).toEqual([CHILD, LATER]);
-      return appendTouchedChildren(dir, [use], found);
+      return appendTouchedChildren(dir, [use], found, {
+        sessionRoot: join(dir, ".crewhaus", "sessions"),
+      });
     };
     expect(await recorded(asItStarts)).toEqual([DURING]);
     expect(await recorded(fromTheLogs)).toEqual([DURING]);

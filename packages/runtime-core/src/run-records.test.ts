@@ -25,7 +25,16 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderAdapter, ProviderRequest, StreamEvent } from "@crewhaus/adapter-anthropic";
 import { classifyBoundary } from "@crewhaus/boundary-classifier";
 import { autoCompact } from "@crewhaus/compaction-autocompact";
-import { append, keyedDigest, readDigestKey, readPage } from "@crewhaus/control-records";
+import {
+  _setIoTapForTest,
+  append,
+  controlPaths,
+  ensureDigestKey,
+  keyedDigest,
+  readDigestKey,
+  readPage,
+  rotateDigestKey,
+} from "@crewhaus/control-records";
 import { _clearEgressCache, classifyEgress } from "@crewhaus/egress-classifier";
 import type { ContextManifestPayload, RunStampPayload } from "@crewhaus/event-log";
 import { createLogger } from "@crewhaus/logging";
@@ -61,6 +70,7 @@ import {
   WORKFLOW_STEP_PREFIX,
   _resetRunRecordsForTest,
   buildRunStamp,
+  contextDigestKey,
   createManifestRecorder,
   createRecordEvent,
   fingerprinter,
@@ -1008,6 +1018,78 @@ describe("keyed fingerprints", () => {
       await keyedDigest(key.hmac, CONTEXT_FINGERPRINT_LABEL, ["instructions", "be brief"]),
     );
     expect(CONTEXT_FINGERPRINT_LABEL).toBe("context-fingerprint");
+  });
+
+  test("each fingerprint is under the key the harness has now, a frozen region's too", async () => {
+    const dir = tempDir();
+    const opened: string[] = [];
+    const key = contextDigestKey(dir, true);
+    const run = createRunContext();
+    const lines: ContextManifestPayload[] = [];
+    const recorder = createManifestRecorder({
+      runContext: run,
+      bus: run.eventBus,
+      records: true,
+      write: async (kind, payload) => {
+        if (kind === "context_manifest") lines.push(payload as ContextManifestPayload);
+      },
+      digestKey: key,
+      inSpec: 0,
+      files: [],
+    });
+    const req: ProviderRequest = {
+      model: "m",
+      system: [
+        { type: "text", text: "be brief" },
+        { type: "text", text: "the block" },
+      ],
+      messages: [],
+      maxTokens: 10,
+    };
+    const regions = {
+      frozen: ["instructions" as const],
+      volatileRecall: 1,
+      tail: [],
+      guide: 0,
+      overlay: false,
+      hookAppend: false,
+    };
+    const call = async () => {
+      await recorder.manifest(recorder.assembled(req, regions), {
+        span: "span_1",
+        turn: { run: 1, session: 1 },
+        model: { wire: "m", provider: "p" },
+      });
+      return lines.at(-1)?.blocks.map((block) => block.fingerprint);
+    };
+    const under = async () => {
+      const now = await readDigestKey(dir);
+      if (now.state !== "present") throw new Error("no key");
+      return Promise.all(
+        [
+          ["instructions", "be brief"],
+          ["volatile-recall", "the block"],
+        ].map((parts) => keyedDigest(now.hmac, CONTEXT_FINGERPRINT_LABEL, parts)),
+      );
+    };
+    await ensureDigestKey(dir);
+    _setIoTapForTest({ open: (given) => opened.push(given) });
+    try {
+      const before = await call();
+      expect([await call(), opened]).toEqual([before, [controlPaths(dir).digestKeyFile]]);
+      expect(before).toEqual(await under());
+      expect(await rotateDigestKey(dir)).toEqual({ rotated: true });
+      const after = await call();
+      expect(after).toEqual(await under());
+      expect(after?.[0]).not.toBe(before?.[0]);
+      expect(after?.[1]).not.toBe(before?.[1]);
+      // One that is gone gives none, and is not made again.
+      rmSync(join(dir, controlPaths(dir).digestKeyFile));
+      expect(await call()).toEqual([FINGERPRINT_UNAVAILABLE, FINGERPRINT_UNAVAILABLE]);
+      expect(existsSync(join(dir, controlPaths(dir).digestKeyFile))).toBe(false);
+    } finally {
+      _setIoTapForTest(undefined);
+    }
   });
 
   test("with no key to use, every fingerprint is unavailable and never the text's plain hash", async () => {

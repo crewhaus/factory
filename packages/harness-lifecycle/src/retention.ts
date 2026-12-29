@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { copyFile, mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { type AuditRecord, openAuditLog } from "@crewhaus/audit-log";
+import type { TouchedAnswer } from "@crewhaus/control-records";
 import {
   type PurgeResult,
   RETENTION_CONFIG_RELPATH,
@@ -15,6 +16,8 @@ import {
 } from "@crewhaus/data-retention-engine";
 import { createSessionStore } from "@crewhaus/session-store";
 import { type KnowledgeRetention, retainKnowledgeRecords } from "./knowledge-retention";
+import { touchedForCopy } from "./run-tokens";
+import { realOr } from "./state-directory";
 
 // Config loading lives in @crewhaus/data-retention-engine (retention-config.ts)
 // so the daemon janitors read the IDENTICAL policy this CLI enforces
@@ -605,6 +608,13 @@ export type RetentionExportReport = {
    */
   readonly chainTailCopied: boolean;
   readonly skipped: ReadonlyArray<SkippedEntry>;
+  /**
+   * How many conversations this selects that used a person's profile, or that a sub-agent of
+   * one ran in: none of them is in the export.
+   */
+  readonly conversationsLeftOut: number;
+  /** Which ones did could not be read whole, so every conversation was left out. */
+  readonly undetermined: boolean;
   /** The appended `retention_enforcement` record. Absent on a dry run, and
    *  on a real no-op export against a harness with no audit store (F8b). */
   readonly evidence?: EvidenceRef;
@@ -621,6 +631,9 @@ export type RunRetentionExportOptions = {
    *  append no audit evidence. */
   readonly dryRun?: boolean;
   readonly now?: () => number;
+  /** Which conversations used a person's profile, by a caller that knows every folder of the
+   *  harness's logs. Default: asked of the folders in its `.crewhaus`. */
+  readonly touched?: TouchedAnswer;
 };
 
 /** True when `a` equals `b`, or either path contains the other. */
@@ -636,6 +649,9 @@ function pathsOverlap(a: string, b: string): boolean {
  *   <outDir>/sessions/<id>.json (+ <id>.jsonl event log when present)
  *   <outDir>/audit/<day>.jsonl  (+ _chain-tail.json on a complete export)
  *   <outDir>/manifest.json
+ *
+ * A conversation that used a person's profile is not in it, and none is when which ones did
+ * can't be told: the report counts them, and the store keeps them.
  *
  * Non-destructive, so pins and audit windows do not gate it; it IS
  * audit-logged (a `retention_enforcement` record with action "export").
@@ -670,9 +686,16 @@ export async function runRetentionExport(
   const matchesSince = (createdAt: number): boolean =>
     opts.since === undefined || createdAt >= opts.since;
 
+  const touched = opts.touched ?? touchedForCopy(realOr(join(rootDir, ".crewhaus")));
+  const { undetermined } = touched;
+  let conversationsLeftOut = 0;
   const exportedSessions: string[] = [];
   for (const s of store.sessions) {
     if (!matchesSince(s.record.createdAt)) continue;
+    if (undetermined || touched.sessions.has(s.sessionId)) {
+      conversationsLeftOut += 1;
+      continue;
+    }
     if (!dryRun) {
       await mkdir(sessionsOut, { recursive: true });
       await copyFile(s.jsonPath, join(sessionsOut, `${s.sessionId}.json`));
@@ -711,6 +734,8 @@ export async function runRetentionExport(
       auditDays: exportedDays,
       chainTailCopied,
       skipped: store.skipped,
+      conversationsLeftOut,
+      undetermined,
     };
   }
 
@@ -730,6 +755,7 @@ export async function runRetentionExport(
         sessions: exportedSessions.length,
         auditDays: exportedDays.length,
         skipped: store.skipped.length,
+        ...(conversationsLeftOut > 0 ? { conversationsLeftOut } : {}),
       },
       chainTailCopied,
     });
@@ -747,6 +773,7 @@ export async function runRetentionExport(
         auditDays: exportedDays,
         chainTailCopied,
         skipped: store.skipped,
+        ...(conversationsLeftOut > 0 ? { conversationsLeftOut } : {}),
         ...(evidence !== undefined ? { evidence } : {}),
       },
       null,
@@ -763,6 +790,8 @@ export async function runRetentionExport(
     auditDays: exportedDays,
     chainTailCopied,
     skipped: store.skipped,
+    conversationsLeftOut,
+    undetermined,
     ...(evidence !== undefined ? { evidence } : {}),
   };
 }
@@ -848,6 +877,13 @@ export function formatExportReport(report: RetentionExportReport): ReadonlyArray
       : "~ partial audit export — _chain-tail.json omitted (a mid-stream chain cannot re-verify standalone)",
   );
   for (const s of report.skipped) lines.push(`~ skipped ${s.path} — ${s.reason}`);
+  if (report.conversationsLeftOut > 0) {
+    lines.push(
+      report.undetermined
+        ? `~ left out all ${report.conversationsLeftOut} session(s): which ones used a person's profile could not be read whole`
+        : `~ left out ${report.conversationsLeftOut} session(s) that used a person's profile, or may have`,
+    );
+  }
   lines.push(
     report.dryRun
       ? "summary: dry run — nothing written, no evidence appended"

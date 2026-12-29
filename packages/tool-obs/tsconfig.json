@@ -2,7 +2,9 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
   "references": [
+    { "path": "../control-records" },
     { "path": "../errors" },
+    { "path": "../event-log" },
     { "path": "../tool-catalog" },
     { "path": "../tool-builder" },
     { "path": "../tool-safety" },

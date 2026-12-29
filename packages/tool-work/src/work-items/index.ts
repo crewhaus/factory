@@ -27,6 +27,7 @@ export {
   hasObservedEvidence,
   isHypothesis,
   parseAssessment,
+  withoutEvidenceQuotes,
 } from "./assessment";
 export { type WorkConfig, WorkConfigError, parseWorkConfig } from "./config";
 export {

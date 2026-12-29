@@ -129,6 +129,9 @@ because the registry has no unpin and keeps no pin history: the binding a
 repin replaces would survive nowhere afterwards except the tool's answer, which
 is why that answer always carries it.
 
+**`SpecPin` writes nothing for a conversation that used a person's profile**, or was started by
+one that did, nor when that can't be told: the registry keeps the whole text it pins.
+
 ## What this build cannot do, and says
 
 **No audit record is written.** `@crewhaus/audit-log` is not a dependency of

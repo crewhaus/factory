@@ -757,17 +757,43 @@ these on: they reach every harness that uses what each one names.
   lists them as `runTokensLeftOut`.
 
 - **Backups, retired harnesses and shared knowledge leave out profile data.**
-  `crewhaus state backup`, `crewhaus retire` and the `HarnessRetire` tool leave
-  every file under `.crewhaus/run/control/people/`, and every file and approval
-  request of a conversation that used a person's profile, out of the archive and
-  out of the state a retire keeps. `crewhaus state backup` and `crewhaus retire` keep them
+  `crewhaus state backup` and `crewhaus retire` leave every file under
+  `.crewhaus/run/control/people/`, and every file and approval request of a
+  conversation that used a person's profile, out of the archive and out of the
+  state a retire keeps. `crewhaus state backup` and `crewhaus retire` keep them
   only with `--include-people`, and erasing that person then names that backup
-  or archive; `HarnessRetire` always leaves them out, so no tool input keeps
-  people data in an archive. `knowledge sync --push` never shares a fact
+  or archive; `HarnessRetire` refuses a harness that holds people records and
+  names `crewhaus retire`. `knowledge sync --push` never shares a fact
   captured in such a conversation. A session log can hold two content-free
   kinds, `people_projected` and `people_withheld`, which replay and `--resume`
   skip; a conversation with a `people_projected` line is one that used a
   profile. A harness that has never used a profile sees no change.
+
+- **Default copies leave out what a conversation that used a profile saved.** A
+  default `crewhaus state backup` and the archive `crewhaus retire` keeps leave
+  out what such a conversation saved: facts, wiki versions, a conversation's own
+  working state, trash snapshots, the words a work item quotes from it, ratings,
+  review entries, run inputs, spilled tool results and the incidents that name
+  it, and with one there, the output captured from the harness's runs and what
+  its rehearsals showed. `--include-people` keeps them. What was left out is
+  counted. A conversation whose log is gone is known by its saved summary, and
+  while who started one can't be read, a copy leaves out what names any
+  conversation, and a retire refuses. A file that can't be copied at all stops a
+  backup. What a filter can't read in the copy is left out, counted and named, and
+  so is each file that no filter reads and that is not known to be free of such
+  words, among them what `KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost`
+  and `CheckpointSave` wrote.
+  Locks and what an operating system leaves beside the stores' files and the
+  session logs are left out without being named. Where a backup names something,
+  `crewhaus retire` refuses before it changes anything, a dry run too, and says
+  what to look at. `DatasetPut`, `SpecPin`, `HooksManage`, `RouteControl`'s
+  freeze and `ExperimentLedger` write nothing for such a conversation, since a
+  copy keeps their places. `crewhaus retention export` and `StoreMigrate` leave
+  these conversations' sessions where they are and count them. The live state is
+  never changed. A harness that never used a profile sees no change in its
+  copies. Whether one did is asked of its session folder too, so in Home a
+  harness whose usual `.crewhaus/sessions` leads outside it can't be told, and
+  its conversations are withheld there.
 
 - **A run's trace can carry a content-free `people_context` event.** A
   conversation a person let a harness use their profile notes in publishes one

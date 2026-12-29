@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -11,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { summaryRunsOf } from "@crewhaus/control-records";
+import { _setIoTapForTest, summaryRunsOf } from "@crewhaus/control-records";
 import { TenancyError, buildTenant, withTenant } from "@crewhaus/tenancy";
 import {
   SUMMARY_RUNS_MAX,
@@ -21,6 +22,7 @@ import {
   summarizeSession,
   summarizeSessionIntoIndex,
   touchedAmong,
+  touchedSummaries,
 } from "./index";
 
 // Snapshot the genuine node:fs/promises implementation ONCE, before any test
@@ -734,6 +736,28 @@ describe("summarizeSession (#57)", () => {
       ...(parent !== undefined
         ? { parent: typeof parent === "number" ? run(parent) : parent }
         : {}),
+    });
+
+    test("goes by the summaries the reader holds, and opens none", () => {
+      const state = newTempRoot();
+      const index = join(state, "sessions-index");
+      const child = "sess_00000000000000c1";
+      const people = join(state, "run", "control", "people");
+      for (const dir of [index, people]) mkdirSync(dir, { recursive: true });
+      const used = { v: 1, at: "2026-07-02T00:00:00.000Z", session: USED, run: NOTED };
+      writeFileSync(join(people, "touched.jsonl"), `${JSON.stringify(used)}\n`);
+      const summary = { runs: [by(2, 1)] };
+      writeFileSync(join(index, `${child}.json`), JSON.stringify(summary));
+      const held = { sessions: [child], summary };
+      const opened: string[] = [];
+      _setIoTapForTest({ open: (given) => void opened.push(given) });
+      try {
+        expect(touchedSummaries(index, join(state, "sessions"), [held]).leftOut(held)).toBe(true);
+      } finally {
+        _setIoTapForTest(undefined);
+      }
+      expect(opened.some((given) => given.endsWith("touched.jsonl"))).toBe(true);
+      expect(opened.filter((given) => given.includes(child))).toEqual([]);
     });
 
     test("it, one its run is in, and what each started, over any number of steps", () => {
