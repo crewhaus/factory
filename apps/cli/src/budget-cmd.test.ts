@@ -23,7 +23,9 @@ import {
 } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
 import {
   optimizeEvalPeriodMeter,
@@ -77,12 +79,14 @@ function setup(budget: string | undefined) {
     HOME: hangarRoot,
   };
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runBudgetCommand(argv, {
-      env: { ...env, ...extra },
-      cwd: dir,
-      now: () => NOW,
-      control: () => service,
-    });
+    atDispatch(["budget", ...argv], { ...env, ...extra }, () =>
+      runBudgetCommand(argv, {
+        env: { ...env, ...extra },
+        cwd: dir,
+        now: () => NOW,
+        control: () => service,
+      }),
+    );
   return { dir, run };
 }
 
@@ -203,6 +207,13 @@ describe("crewhaus budget", () => {
       CREWHAUS_AGENT_TOOL: "Bash",
     });
     expect(agent.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    // So does a command Home runs for someone it did not decide is the owner.
+    const job = await run(
+      ["extend", "--usd", "5", "--reason", "incident"],
+      homeSpawnEnv({}, undefined, {}),
+    );
+    expect(job.lines.join("\n")).toContain("run by Home for someone it did not decide");
+    expect(job.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
     expect(foldBudget(dir, def, NOW).extensionsUsdMicros).toBe(0);
   });
 });

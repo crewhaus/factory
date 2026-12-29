@@ -232,4 +232,19 @@ describe("a transcript outside a harness", () => {
     expect(summary.outcome.value).toBe("sample output");
     expect(summary.status.value?.word).toBe("Finished");
   });
+
+  test("a run another deployment asked for says so", () => {
+    const b = new LogBuilder();
+    simpleRun(b, runId(5), 0x500, {
+      trigger: { kind: "federation" },
+      ask: "peer input",
+      answer: "peer output",
+    });
+    const got = loadedRunFromText(b.text(), { now: NOW });
+    if (!got.ok) throw new Error(got.message);
+    expect(foldSummary(got).trigger.value).toMatchObject({
+      kind: "federation",
+      words: "Started by another deployment",
+    });
+  });
 });

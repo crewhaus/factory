@@ -38,10 +38,9 @@ import {
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
-import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -50,6 +49,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { githubAccess, homeRefusal } from "./github-access";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -102,12 +102,12 @@ const USAGE = [
   "  access on record for, on its list or not.",
 ];
 
-const WRITES: ReadonlySet<Sub> = new Set([
+/** The verbs that change Home's own records. */
+const HOME_WRITES: ReadonlySet<Sub> = new Set([
   "add",
   "remove",
   "bind",
   "unbind",
-  "sync",
   "grant",
   "ungrant",
 ]);
@@ -154,14 +154,12 @@ async function repoCommandLines(argv: readonly string[], deps: RepoDeps): Promis
     );
   }
   const verb = sub as Sub;
-  const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`repo ${verb}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
+  // Home's own records are changed in the Home the shell names, never in one a folder's file
+  // does. A sync changes the harness's own copy alone.
+  const refusal = HOME_WRITES.has(verb)
+    ? homeRefusal({ command: `repo ${verb}`, cwd: deps.cwd })
+    : undefined;
+  if (refusal !== undefined) return { lines: [refusal], exitCode: exitFor("invalid") };
   try {
     return await runVerb(verb, argv.slice(1), deps);
   } catch (err) {
@@ -222,6 +220,7 @@ function homeOf(
         return [];
       }
     },
+    listUnreadable: () => openHangarRegistry({ env }).unreadable(),
     noteHome: () => {
       try {
         openHangarRegistry({ env }).noteHome(resolveHangarRoot(env));
@@ -298,7 +297,12 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   const control = (): ControlService => deps.control?.() ?? directControl(opts);
   const caller = { by: "", managesRegistry: true };
   // A change to a binding may end a token Home issued; its store is opened only then.
-  const github = githubAccess(home.hangarRoot, deps.keychain, deps.github);
+  const github = githubAccess(
+    home.hangarRoot,
+    { command: label, cwd: deps.cwd },
+    deps.keychain,
+    deps.github,
+  );
 
   if (verb === "list") return connectionLines(home, json);
   if (verb === "show") {
@@ -449,11 +453,13 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     };
   const receipt = answer.receipt;
   const value = answer.replayed ? undefined : answer.value;
+  // A script and a person read the same exit code: a conflict is only what another change won.
+  const exitCode =
+    receipt.state === "succeeded"
+      ? 0
+      : exitFor(receipt.state === "rejected" ? "conflict" : "unavailable");
   if (json) {
-    return {
-      lines: [jsonOut({ receipt, ...(value !== undefined ? value : {}) })],
-      exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
-    };
+    return { lines: [jsonOut({ receipt, ...(value !== undefined ? value : {}) })], exitCode };
   }
   // What the command could not do or confirm, and what stands on another record.
   const open = openLines(receipt.effects, value?.stands).map((line) => `  ${terminalSafe(line)}`);
@@ -464,7 +470,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
         ...open,
         `  receipt ${receipt.id}`,
       ],
-      exitCode: receipt.state === "rejected" ? EXIT_FOR_ERROR.conflict : EXIT_FOR_ERROR.unavailable,
+      exitCode,
     };
   }
   const done: Record<Exclude<Sub, "list" | "show">, string> = {
@@ -482,18 +488,6 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   return {
     lines: [done[verb], ...open, `  receipt ${receipt.id}`],
     exitCode: 0,
-  };
-}
-
-/** Home's secret store and GitHub, for a command that ends a token Home issued. */
-export function githubAccess(
-  hangarRoot: string,
-  keychain?: KeychainPort,
-  ports: GithubAccessPorts["ports"] = {},
-): GithubAccessPorts {
-  return {
-    secrets: () => createHomeSecrets(hangarRoot, keychain !== undefined ? { keychain } : {}),
-    ports,
   };
 }
 

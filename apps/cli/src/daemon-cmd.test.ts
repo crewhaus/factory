@@ -38,6 +38,7 @@ import { commandsLedgerOf, currentLocalIdentity } from "@crewhaus/control-servic
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { Clock, ProcessOps, SpawnRequest, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { hashSpecSource } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { registryPinFreshness, runDaemonCommand, supervisorFor } from "./daemon-cmd";
@@ -1789,6 +1790,30 @@ describe("crewhaus daemon pause|resume|disable|enable", () => {
     }
   });
 
+  test("--ignore-pause lets a submit through only when a person started it", async () => {
+    const f = crewFixture();
+    try {
+      writeFileSync(join(f.dir, "brief.md"), "a brief\n");
+      await runDaemonCommand(["pause"], f.opts);
+      const submit = (env: Record<string, string>) =>
+        runDaemonCommand(
+          ["submit", "--brief-file", "brief.md", "--no-preflight", "--ignore-pause"],
+          { ...f.opts, env: { ...f.opts.env, ...env } },
+        );
+      for (const env of [{ CREWHAUS_AGENT_TOOL: "Bash" }, homeSpawnEnv({}, undefined, {})]) {
+        const refused = await submit(env);
+        expect(refused.exitCode).toBe(39);
+        expect(refused.lines.join("\n")).toContain("New work is paused");
+        expect(refused.lines.join("\n")).not.toContain("--ignore-pause");
+      }
+      expect(f.ops.children).toHaveLength(0);
+      const owners = homeSpawnEnv({ needs: ["h.spec.edit.security"] }, undefined, {});
+      expect((await submit(owners)).exitCode).toBe(0);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   test("a submit --ignore-pause let through tells its run so; any other submit does not", async () => {
     const f = crewFixture();
     try {
@@ -1798,7 +1823,7 @@ describe("crewhaus daemon pause|resume|disable|enable", () => {
         { ...f.opts, env: { ...f.opts.env, CREWHAUS_INTAKE_PAUSE_IGNORED: "1" } },
       );
       expect(open.exitCode).toBe(0);
-      expect(f.ops.last()?.request.env["CREWHAUS_INTAKE_PAUSE_IGNORED"]).toBeUndefined();
+      expect(f.ops.last()?.request.env["CREWHAUS_INTAKE_PAUSE_IGNORED"]).toBe("");
       await runDaemonCommand(["pause"], f.opts);
       const ignored = await runDaemonCommand(
         ["submit", "--brief-file", "brief.md", "--no-preflight", "--ignore-pause"],

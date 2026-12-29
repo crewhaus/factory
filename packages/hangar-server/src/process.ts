@@ -43,7 +43,12 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { readModelConnection } from "@crewhaus/access-control";
-import { type LeaseHolder, type LeaseOptions, withMutatingLease } from "@crewhaus/control-records";
+import {
+  type LeaseHolder,
+  type LeaseJob,
+  type LeaseOptions,
+  withMutatingLease,
+} from "@crewhaus/control-records";
 import {
   API_RUN_BUSY_MESSAGES,
   API_RUN_NOT_ALLOWED_MESSAGE,
@@ -53,7 +58,6 @@ import {
   runRowOf,
 } from "@crewhaus/control-service";
 import { sessionHolder } from "@crewhaus/creation-engine/session";
-import { readSpecHeader } from "@crewhaus/harness-inventory";
 import {
   type HangarHarnessEntry,
   type HangarRegistry,
@@ -106,24 +110,28 @@ import {
   runLogPath,
   runManagerHook,
   runPreflightGate,
+  stampEnv,
   systemClock,
   writeRunfile,
 } from "@crewhaus/harness-supervisor";
 import {
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_DECIDER_ENV,
   JobArgumentError,
   LEASE_REF_ENV,
   homeJobEnv,
+  homeSpawnEnv,
   isWorkspaceJobKind,
   workspaceJobArgv,
   workspaceJobEnv,
 } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PreflightItem, workspaceItems } from "@crewhaus/preflight";
+import { liveTarget } from "./compile-job";
 import { knownControlPort, parseControlPort } from "./control-client";
 import { mergedSpawnEnv } from "./env-file";
 import { HttpError } from "./http";
 import { currentCommand } from "./receipts";
 import { DEV_JOB_KIND, MCP_JOB_KIND } from "./runtime-ops";
-import { readSpecFile } from "./spec-read";
 
 /**
  * The job vocabulary — which jobs the M2 action faces submit, and the closed
@@ -384,19 +392,6 @@ export type ProcessLayer = {
   close(): void;
 };
 
-/** The `target:` the harness's spec declares right now, or undefined when the
- *  spec is absent/unreadable (the registry's cached row is then the answer). */
-function liveTarget(harnessDir: string): string | undefined {
-  try {
-    const text = readSpecFile(join(harnessDir, "crewhaus.yaml"));
-    if (text === undefined) return undefined;
-    const header = readSpecHeader(text);
-    return header.target !== undefined && header.target !== "" ? header.target : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * What holds a harness's mutating lease, in words. A CLI holder's kind is the verb it
  * runs (`crewhaus eval`); a Home holder's is a job's label, which is not always a
@@ -462,7 +457,9 @@ export function defaultJobRunner(
     if (job.mutating && !LONG_LIVED_JOB_KINDS.has(job.kind)) {
       const held = await withMutatingLease(
         job.harnessDir,
-        { head: "server", kind: job.kind },
+        // What Home decided of the job, as its command is told: the command holds what it is
+        // told against this record.
+        { head: "server", kind: job.kind, ...leaseJobOf(job) },
         (held) => runJobChild(ops, bin, job, ctx, held.leaseRef),
         { ...lease, probe: ops },
       );
@@ -470,6 +467,17 @@ export function defaultJobRunner(
       return { error: "holder" in held ? leaseRefusal(held.holder) : held.reason };
     }
     return runJobChild(ops, bin, job, ctx, undefined);
+  };
+}
+
+/** What the lease records of a job: its receipt and its class, as `homeJobEnv` tells them. */
+function leaseJobOf(job: HarnessJob): LeaseJob {
+  const told = homeJobEnv(job, undefined);
+  const cmd = told[HOME_JOB_COMMAND_ENV];
+  const decider = told[HOME_JOB_DECIDER_ENV];
+  return {
+    ...(cmd !== undefined && cmd !== "" ? { cmd } : {}),
+    ...(decider === "maintainer" || decider === "owner" ? { decider } : {}),
   };
 }
 
@@ -583,19 +591,21 @@ async function runJobChild(
 ): ReturnType<JobRunner> {
   if (ctx.isCancelled()) return { cancelled: true };
   const logFile = runLogPath(job.harnessDir, job.jobId.replace(/^job_/, "run_"));
-  // One environment for the job's command and its postCompile hook. Home's own names
-  // (homeJobEnv) are laid over everything as the caller's stamps, in the one spelling
+  // One environment for the job's command and its postCompile hook. Every reserved name
+  // (homeSpawnEnv) is laid over everything as the caller's stamps, in the one spelling
   // buildSpawnEnv keeps for each name, so every command the job runs is told by Home
   // alone whether it runs for Home, whether it acts for the owner (only when the job's
   // handler decided the owner's part), the class it acts at for the person who asked
   // (`job.decider`, read directly: only a job whose start the job adapter allowed after
-  // deciding that class again reaches this runner) and which lease it holds. Each is set,
-  // `""` included, so a command never reads one from an env file in its directory.
+  // deciding that class again reaches this runner), the receipt it carries out, which lease
+  // it holds, whether an agent's tool started Home, and that it is sent to no other Home.
+  // Each is set, `""` included, so a command never reads one from an env file in its
+  // directory.
   const env = absolutePathEnv(
     buildSpawnEnv({
       harnessRoot: job.harnessDir,
       processEnv: process.env,
-      extra: homeJobEnv(job, leaseRef),
+      extra: homeSpawnEnv(job, leaseRef, process.env),
     }).env,
   );
   const child = ops.spawn({
@@ -787,16 +797,24 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
   /**
    * The operator prep a start runs: the SAME prep the terminal head runs, built per start
    * because `.crewhaus/settings.json` is edited between starts like the spec is. Home's
-   * Start and Restart and every API start run it.
+   * Start and Restart and every API start run it. `stamps` are the names an API start tells
+   * its compile and its hooks, laid over their environment as over the run's own.
    */
   const prepareFor =
-    (harnessDir: string, target: string): SupervisorOptions["prepare"] =>
+    (
+      harnessDir: string,
+      target: string,
+      stamps: Readonly<Record<string, string>> = {},
+    ): SupervisorOptions["prepare"] =>
     () =>
       createPrepareRunner({
         harnessDir,
         target,
         ops,
-        env: mergedSpawnEnv(options.env, harnessDir).env as Record<string, string>,
+        env: stampEnv(
+          mergedSpawnEnv(options.env, harnessDir).env as Record<string, string>,
+          stamps,
+        ),
         crewhausBin: resolveCrewhausBin(harnessDir),
         clock,
       });
@@ -906,7 +924,7 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
         allowed = mayStart();
         return allowed;
       },
-      prepare: prepareFor(harnessDir, target),
+      prepare: prepareFor(harnessDir, target, homeSpawnEnv({}, undefined, options.env)),
       ...(options.noPreflight === true
         ? {}
         : {

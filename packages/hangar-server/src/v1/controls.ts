@@ -294,6 +294,7 @@ const retire: V1Handler = async (ctx) => {
         receipt,
         stop,
         stopDaemon: () => ctx.deps.stopDaemon(entry),
+        onWarn: ctx.deps.onWarn,
         ...(ctx.deps.github !== undefined
           ? { github: { secrets: ctx.deps.github.secrets, ports: ctx.deps.github.ports } }
           : {}),

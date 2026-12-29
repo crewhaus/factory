@@ -12,7 +12,7 @@
  *
  * Nothing here is imported by an emitter or a compiled harness bundle.
  */
-export * from "./agreement";
+export * from "@crewhaus/control-service/agreement-view";
 export * from "./agreement-revisions";
 export * from "./approval";
 export * from "./approval-port";
@@ -20,7 +20,7 @@ export * from "./catalog";
 export * from "./claims";
 export * from "./generation";
 export * from "./model";
-export * from "./places";
+export * from "@crewhaus/control-service/spec-places";
 export * from "./plan";
 export * from "./reflect";
 export * from "./release";

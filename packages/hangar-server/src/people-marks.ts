@@ -1,8 +1,8 @@
 /**
  * The one people check: whether what a conversation, or a run of it, wrote may reach a
  * caller. Asked by Home's session, transcript, raw file, run-detail, proof and review routes,
- * the v1 inspections, proofs and streams, the attention list, search, and the restore of
- * working memory. A route that comes to serve such content asks it too.
+ * the v1 inspections, proofs and streams, the attention list, search, the requests a person
+ * decides, and the restore of working memory. A route that comes to serve such content asks it too.
  *
  * Two rules keep a conversation private, and this answers for both:
  *
@@ -70,7 +70,7 @@ import {
 import { summaryFolders } from "@crewhaus/knowledge-index";
 import { type LoadedRun, loadRun, stampParentsOf } from "@crewhaus/run-inspect";
 import { isSessionTarget } from "@crewhaus/session-store";
-import type { RequestAccess } from "./access";
+import { PEOPLE_SENSITIVITY, type RequestAccess } from "./access";
 import { readHarnessEnvFiles } from "./env-file";
 import type { RunDetail } from "./runs";
 import { resolveContained } from "./safety";
@@ -1045,6 +1045,88 @@ export function sessionWithheld(
   return peopleMarksOf(deps, access, harness, dir).sessionWithheld(session, loaded) !== undefined;
 }
 
+/** A harness, as the checks below are asked about it. */
+type HarnessAsked = { readonly id: string; readonly dir: string };
+
+/** What the people check of a request a person decides goes by. */
+export type RequestAsked = {
+  readonly id: string;
+  readonly runId?: string;
+  readonly sessionId?: string;
+  /** Its own mark, as the record holds it. */
+  readonly sensitivity?: unknown;
+};
+
+/** Whether a record's own mark, when it has one, is released to this caller. */
+export function peopleReleased(
+  access: RequestAccess,
+  harness: string,
+  id: string,
+  sensitivity: unknown,
+): boolean {
+  if (sensitivity !== PEOPLE_SENSITIVITY) return true;
+  return access.peopleAllowed({ ref: `${harness}/decision/${id}`, sensitivity });
+}
+
+/**
+ * {@link sessionsShownOf} and {@link requestShownOf} from one check per harness, for a list
+ * that quotes both conversations and requests.
+ *
+ * First consumer: the attention list.
+ */
+export function peopleShownOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): {
+  readonly session: (harness: HarnessAsked, session: string | undefined) => boolean;
+  readonly request: (harness: HarnessAsked, request: RequestAsked) => boolean;
+} {
+  const quotes = quotesOf(deps, access);
+  type Answers = {
+    readonly conversations: Map<string, boolean>;
+    readonly requests: Map<string, boolean>;
+  };
+  const answers = new Map<string, Answers>();
+  const answersOf = (harness: string): Answers => {
+    let made = answers.get(harness);
+    if (made === undefined) {
+      made = { conversations: new Map(), requests: new Map() };
+      answers.set(harness, made);
+    }
+    return made;
+  };
+  const kept = (known: Map<string, boolean>, key: string, decide: () => boolean): boolean => {
+    const answer = known.get(key) ?? decide();
+    known.set(key, answer);
+    return answer;
+  };
+  return {
+    session: (harness, session) => quotes(harness).why(session) === undefined,
+    request(harness, { id, runId, sessionId, sensitivity }) {
+      if (access === undefined || !peopleReleased(access, harness.id, id, sensitivity)) {
+        return false;
+      }
+      const { marks } = quotes(harness);
+      const { conversations, requests } = answersOf(harness.id);
+      return kept(requests, id, () => {
+        if (runId === undefined || runId === "") return !marks.keepsSomething;
+        return (
+          marks.ranFor(runId, new Map()) === undefined &&
+          // The conversation as its own page is decided, asked by its records first: only one
+          // they say nothing of is read.
+          (sessionId === undefined ||
+            (marks.session(sessionId, false) === undefined &&
+              kept(
+                conversations,
+                sessionId,
+                () => !marks.keepsSomething || marks.sessionWithheld(sessionId) === undefined,
+              )))
+        );
+      });
+    },
+  };
+}
+
 /**
  * Why what is quoted of a conversation is withheld, for a list that quotes many: one check per
  * harness, made on its first question, and each conversation decided once. Where nothing is
@@ -1091,12 +1173,29 @@ function quotesOf(
 export function sessionsShownOf(
   deps: PeopleMarkDeps,
   access: RequestAccess | undefined,
-): (
-  harness: { readonly id: string; readonly dir: string },
-  session: string | undefined,
-) => boolean {
-  const quotes = quotesOf(deps, access);
-  return (harness, session) => quotes(harness).why(session) === undefined;
+): (harness: HarnessAsked, session: string | undefined) => boolean {
+  return peopleShownOf(deps, access).session;
+}
+
+/**
+ * Whether this caller may read the input of a request a person decides: its own mark is
+ * released to them, and so is all its run and its conversation wrote, the conversation decided
+ * as {@link PeopleMarks.sessionWithheld} decides its transcript. A sub-agent's request
+ * goes by the run that started it. The mark holds when the records are gone, and the records
+ * hold for a request parked before they were written. One with no run id could be any run's,
+ * so it is shown only where nothing is kept from the caller. The request itself is found and
+ * decided either way. One check per harness, made on its first question.
+ *
+ * First consumers: the decisions list and its commands and `GET /api/approvals`, which ask it
+ * for a caller who may read the harness's content only, and the rule made from a decision.
+ * The attention list asks it for every caller, since a private request is never allowed from
+ * now on.
+ */
+export function requestShownOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): (harness: HarnessAsked, request: RequestAsked) => boolean {
+  return peopleShownOf(deps, access).request;
 }
 
 /** Why a row's text is left out: the caller may not read content here, or not this conversation. */

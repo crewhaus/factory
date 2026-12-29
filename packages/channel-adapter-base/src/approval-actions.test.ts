@@ -487,6 +487,24 @@ describe("the whole request on the card", () => {
     expect((await r.bridge.get(long.id))?.status).toBe("deny");
   });
 
+  test("an approve click on a request about people says where it is decided, not that it is shown there", async () => {
+    const said: string[] = [];
+    for (const homeUrl of [undefined, "https://home.example.test"]) {
+      const r = rig();
+      const links = [{ external: SUBJECT, principal: r.owner }];
+      plantProjection(r.dir, r.owner, [], links, homeUrl !== undefined ? { homeUrl } : {});
+      const p = await park(r.runtime, "Write", { path: "a.md" }, { sensitivity: "people" });
+      await r.actions.handle(click(p.id), r.adapter);
+      await drain();
+      expect((await r.bridge.get(p.id))?.status).toBe("pending");
+      said.push(...r.answers.map((answer) => answer.replace(p.id, "<id>")));
+    }
+    expect(said).toEqual([
+      `Decide it on ${hostname()}: \`crewhaus approvals grant <id>\`, or \`deny\``,
+      "Decide it in Home: https://home.example.test/#/home/needs-you?type=approvals",
+    ]);
+  });
+
   test("a request about people is reviewed in Home, by the address the projection carries", async () => {
     const r = rig();
     plantProjection(r.dir, r.owner, [], [{ external: SUBJECT, principal: r.owner }], {

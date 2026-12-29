@@ -3,7 +3,7 @@
  * settings once, and a stale one writes nothing.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ensureAccessSetUp, loadAccessSnapshot } from "@crewhaus/access-control";
 import { mintId } from "@crewhaus/control-contract";
@@ -13,8 +13,11 @@ import {
   casAppend,
   decisionsLedger,
   readAgreementApprovals,
+  readClaim,
   readProposals,
+  segmentRel,
 } from "@crewhaus/control-records";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import {
   type AgreementApply,
   type AgreementApprovalPort,
@@ -127,6 +130,100 @@ describe("an owner's approval of what a creator chose", () => {
     // The other readers of the ledger pass over it.
     expect(readProposals(r.harness)).toMatchObject({ rows: [], anomalies: [] });
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "while the decisions can take no line, the owner's answer says so, and the next one decides",
+    async () => {
+      const r = setUp();
+      const id = await ask(r.harness);
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      chmodSync(file, 0o400);
+      const answer = await r.decide(id, as(r.owner));
+      // Nor is the request that waits taken back for one that can't be asked.
+      const other = ask(r.harness, `sha256:${"b".repeat(64)}`);
+      await expect(other).rejects.toThrow("the owner could not be asked");
+      chmodSync(file, 0o600);
+      expect(readClaim(decisionsLedger(r.harness), `gen/${id}/2`).ok).toBe(false);
+      expect([answer.outcome, answer.agreement?.state]).toEqual(["unavailable", "pending"]);
+      expect(answer.reason).toContain("nothing was changed");
+      expect(r.spec.commits).toBe(0);
+      expect((await r.decide(id, as(r.owner), "deny")).outcome).toBe("decided");
+      expect(rowOf(r.harness, id).state).toBe("denied");
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a grant that is claimed stands while its line can't be written, and granting it once more finishes it",
+    async () => {
+      const r = setUp();
+      const id = await ask(r.harness);
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(file, 0o400) });
+      const first = await r
+        .decide(id, as(r.owner))
+        .finally(() => _setLedgerSeamsForTest(undefined));
+      expect(first.outcome).toBe("unavailable");
+      expect(first.reason).toContain("Your approval is kept");
+      expect(rowOf(r.harness, id).state).toBe("granted");
+      // The same again, and another's no, while it is still closed.
+      const second = await r.decide(id, as(r.owner));
+      const no = await r.decide(id, as(r.owner), "deny");
+      expect([second.outcome, no.outcome]).toEqual(["unavailable", "already-decided"]);
+      expect(no.agreement?.state).toBe("granted");
+      for (const answer of [first, second, no]) {
+        expect(answer.reason ?? "").not.toContain("nothing was changed");
+      }
+      expect(r.spec.commits).toBe(0);
+      chmodSync(file, 0o600);
+      expect((await r.decide(id, as(r.owner))).outcome).toBe("decided");
+      expect([r.spec.commits, rowOf(r.harness, id).state]).toEqual([1, "consumed"]);
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a grant whose settings wait writes nothing to the spec while its record can't be locked",
+    async () => {
+      const r = setUp();
+      const id = await ask(r.harness);
+      r.spec.crashBefore = true;
+      await expect(r.decide(id, as(r.owner))).rejects.toThrow("crashed");
+      r.spec.crashBefore = false;
+      const control = join(r.harness, ".crewhaus", "run", "control");
+      chmodSync(control, 0o500);
+      const kept = await r.decide(id, as(r.owner));
+      const finished = await finishAgreementApprovals(r.harness, r.port, () => r.clock.now);
+      chmodSync(control, 0o700);
+      expect([kept.outcome, finished, r.spec.commits]).toEqual(["unavailable", 0, 0]);
+      expect(kept.reason).toContain("can't be locked");
+      expect(kept.reason).not.toContain(r.harness);
+      expect((await r.decide(id, as(r.owner))).outcome).toBe("decided");
+      expect([r.spec.commits, rowOf(r.harness, id).state]).toEqual([1, "consumed"]);
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a grant whose settings wait is kept while it can't be recorded, and nothing is written to the spec",
+    async () => {
+      const r = setUp();
+      const id = await ask(r.harness);
+      r.spec.crashBefore = true;
+      await expect(r.decide(id, as(r.owner))).rejects.toThrow("crashed");
+      r.spec.crashBefore = false;
+      const file = join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1));
+      chmodSync(file, 0o400);
+      const kept = await r.decide(id, as(r.owner));
+      chmodSync(file, 0o600);
+      expect([kept.outcome, r.spec.commits]).toEqual(["unavailable", 0]);
+      expect(kept.reason).toContain("Your approval is kept");
+      expect(kept.reason).toContain("000001.jsonl");
+      expect((await r.decide(id, as(r.owner))).outcome).toBe("decided");
+      expect([r.spec.commits, rowOf(r.harness, id).state]).toEqual([1, "consumed"]);
+    },
+  );
 
   test("one setup has one request waiting: the latest, and never another setup's", async () => {
     const r = setUp();

@@ -6,9 +6,11 @@
  *  - a command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set and
  *    non-empty): refused before anything is read, because a person makes this
  *    change;
- *  - a command Home runs as a job (`CREWHAUS_HOME_JOB` set): refused the same
- *    way, because the person who asked is not the local user it runs as, unless
- *    Home decided the owner's part before queueing it (`CREWHAUS_HOME_JOB_OWNER`);
+ *  - a command Home runs as a job, or in a run started as its own process for the
+ *    API or `crewhaus runs` (`CREWHAUS_HOME_JOB` set and non-empty): refused the
+ *    same way, because the person who asked is not the local user it runs as, unless Home set
+ *    `CREWHAUS_HOME_JOB_OWNER` to `"1"`, as it does only for a job whose owner's
+ *    part it decided before queueing it;
  *  - the harness is governed by the nearest approver projection
  *    (`.crewhaus/run/control/approvers.json`) in its directory or any
  *    directory above it, links resolved, so a directory inside a governed
@@ -20,6 +22,10 @@
  *  - otherwise: allowed only for the owner of the harness that projection
  *    belongs to, as the access records of the Home that wrote it link the
  *    local user, and `principal` names them for the record.
+ *
+ * Whether a person started the command at all is {@link notAPerson}'s answer. For a verb that
+ * always acts as one, the dispatch asks it once, before the verb runs (`startRefusal` in
+ * `./verb-starters`); the checks here ask it too, for the verbs that decide by what they read.
  */
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";

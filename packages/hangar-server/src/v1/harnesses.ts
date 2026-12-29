@@ -26,6 +26,7 @@ import {
   readModel,
   runBundleRefusal,
   servedOverview,
+  standingOverview,
 } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
@@ -128,15 +129,17 @@ export async function overviewOf(
     dir === undefined
       ? undefined
       : readModel(ctx.deps.hangarRoot, entry.id, dir, OVERVIEW_PROJECTION, now);
+  const overview =
+    dir === undefined || model === undefined ? undefined : standingOverview(model.state, dir);
   // The owner as Home decides who may decide here, shown only by a name Home may give.
   const projection = dir === undefined ? undefined : ctx.deps.control.approvers(dir);
   const listed = projection?.state === "present" ? projection.projection.owner : undefined;
   const ownerLabel = names.labelOf(listed, entry);
   const owner = ownerLabel !== undefined ? listed : undefined;
   const records =
-    model === undefined
+    overview === undefined
       ? { operatorState: operatorStateOf(undefined, undefined) }
-      : servedOverview(model.state);
+      : servedOverview(overview);
   // Tool approvals are counted from the approvals file, where every daemon parks them and
   // where Home's other surfaces count them (a relocated session root included); the other
   // open decisions come from the decision records. A sessions folder outside the harness
@@ -144,9 +147,9 @@ export async function overviewOf(
   const pending = dir === undefined || model === undefined ? undefined : pendingApprovalsOf(dir);
   const approvalsUnreachable = dir !== undefined && model !== undefined && pending === undefined;
   const openDecisions =
-    pending === undefined || model === undefined
+    pending === undefined || overview === undefined
       ? undefined
-      : pending + Object.keys(model.state.open).filter((id) => !APPROVAL_ID_RE.test(id)).length;
+      : pending + Object.keys(overview.open).filter((id) => !APPROVAL_ID_RE.test(id)).length;
   // An area's own overview projections, beside the core's.
   const areas: Record<string, unknown> = {};
   if (dir !== undefined) {

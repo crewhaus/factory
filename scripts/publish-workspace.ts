@@ -158,21 +158,21 @@ function readJson<T = unknown>(path: string): T {
   return JSON.parse(readFileSync(path, "utf-8")) as T;
 }
 
-function discoverPackages(): PkgInfo[] {
-  const rootPkg = readJson<{ workspaces?: string[] }>(join(ROOT, "package.json"));
+export function discoverPackages(root: string = ROOT): PkgInfo[] {
+  const rootPkg = readJson<{ workspaces?: string[] }>(join(root, "package.json"));
   const ws = rootPkg.workspaces ?? [];
   const dirs: string[] = [];
   for (const pattern of ws) {
     if (pattern === "*") {
-      for (const entry of readdirSync(ROOT)) {
-        const d = join(ROOT, entry);
+      for (const entry of readdirSync(root)) {
+        const d = join(root, entry);
         if (statSync(d).isDirectory() && existsSync(join(d, "package.json"))) dirs.push(d);
       }
       continue;
     }
     const star = pattern.endsWith("/*");
     const base = star ? pattern.slice(0, -2) : pattern;
-    const fullBase = join(ROOT, base);
+    const fullBase = join(root, base);
     if (!existsSync(fullBase)) continue;
     if (star) {
       for (const entry of readdirSync(fullBase)) {
@@ -220,7 +220,7 @@ function discoverPackages(): PkgInfo[] {
 }
 
 /** Kahn's algorithm: produce a publish order with leaves first. */
-function topoSort(pkgs: PkgInfo[]): PkgInfo[] {
+export function topoSort(pkgs: PkgInfo[]): PkgInfo[] {
   const byName = new Map(pkgs.map((p) => [p.name, p]));
   const out: PkgInfo[] = [];
   const inDeg = new Map<string, number>();

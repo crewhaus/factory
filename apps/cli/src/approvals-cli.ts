@@ -1,9 +1,10 @@
 /**
  * Loop contract 0.4 (Batch C, G11) — the `crewhaus approvals` verbs' pure
  * rendering layer. The verbs themselves live in `approvals-cmd.ts`, over
- * control-service's decision service; this module is side-effect-free so the
- * status derivation + table/detail formatting are unit-testable without
- * spawning the CLI.
+ * control-service's decision service; this module writes nothing, and reads
+ * only what says whether a request's input is private ({@link privateInputOf}),
+ * so the status derivation + table/detail formatting are unit-testable
+ * without spawning the CLI.
  *
  * A `PendingApproval` is parked by the runtime when a tool permission resolves
  * to `ask` on a NON-interactive surface and `permissions.ask_mode` is `"pause"`
@@ -20,8 +21,79 @@
  */
 import { hostname, userInfo } from "node:os";
 import { localActorOf } from "@crewhaus/access-control";
+import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import { DEFER_REASONS, type PendingApproval, SUPERSEDE_REASONS } from "@crewhaus/session-store";
+import { withoutTouched } from "./people-touched";
 import { escapeControls, printable } from "./printable";
+
+/** What stands for the input of a request whose conversation used private profile notes. */
+export const PRIVATE_INPUT = "hidden, this conversation used private notes";
+
+/** A request as this machine's verbs print it: {@link withoutPrivateInput}. */
+export type PrintedApproval = Omit<PendingApproval, "inputHash"> & {
+  readonly inputHash?: string;
+  readonly inputWithheld?: true;
+  readonly hidden?: readonly ["people"];
+};
+
+type Asked = { readonly sessionId?: string; readonly sensitivity?: string };
+type Where = { readonly harnessDir?: string | undefined; readonly rootDir: string };
+
+/**
+ * Whether the input of one of `records` stays out of what is printed: it is marked as about
+ * people, or its conversation is one the learning verbs leave out. The harness's people
+ * records are read once for the whole list. With no harness folder the mark alone decides.
+ */
+export function privateInputOf(
+  records: readonly Asked[],
+  { harnessDir, rootDir }: Where,
+  read: typeof withoutTouched = withoutTouched,
+): (record: Asked) => boolean {
+  const marked = (record: Asked): boolean => record.sensitivity === "people";
+  const named = records.flatMap(({ sessionId }) =>
+    sessionId !== undefined && SESSION_ID_RE.test(sessionId) ? [sessionId] : [],
+  );
+  if (harnessDir === undefined || records.every(marked)) return marked;
+  const { kept, undetermined } = read(harnessDir, rootDir, [...new Set(named)]);
+  const left = new Set(named);
+  for (const id of kept) left.delete(id);
+  return (record) =>
+    marked(record) ||
+    undetermined ||
+    (record.sessionId !== undefined && left.has(record.sessionId));
+}
+
+/**
+ * Requests as they are printed: one {@link privateInputOf} names keeps its id, tool, run,
+ * state and times, and says that its input is withheld in the place of the input, its digest
+ * and the places it names. The file on this machine holds them all the same; this keeps them
+ * out of terminals, logs and pasted output.
+ */
+export function withoutPrivateInput(
+  records: readonly PendingApproval[],
+  where: Where,
+  read: typeof withoutTouched = withoutTouched,
+): PrintedApproval[] {
+  const isPrivate = privateInputOf(records, where, read);
+  return records.map((record) => {
+    if (!isPrivate(record)) return record;
+    const { input: _input, inputHash: _digest, places: _places, supersedes, ...rest } = record;
+    const before = supersedes as PendingApproval["supersedes"] | null;
+    return {
+      ...rest,
+      ...(typeof before === "object" && before !== null
+        ? {
+            supersedes: {
+              id: before.id,
+              ...(before.decision !== undefined ? { decision: before.decision } : {}),
+            },
+          }
+        : {}),
+      inputWithheld: true,
+      hidden: ["people"],
+    };
+  });
+}
 
 /**
  * The operator-facing lifecycle state of a parked approval, derived from the
@@ -42,7 +114,9 @@ export type ApprovalDisplayStatus =
   | "superseded";
 
 /** Derive the display status from the record's `decision` + `consumedAt`. */
-export function approvalStatus(a: PendingApproval): ApprovalDisplayStatus {
+export function approvalStatus(
+  a: Pick<PendingApproval, "supersededBy" | "decision" | "always" | "consumedAt">,
+): ApprovalDisplayStatus {
   if (a.supersededBy !== undefined) return "superseded";
   if (a.decision === "grant" && a.always === true) return "granted-always";
   if (a.consumedAt !== undefined) return "consumed";
@@ -119,7 +193,7 @@ export function formatApprovalsTable(
  * later lines tried to change its decision and were ignored.
  */
 export function formatApprovalDetail(
-  a: PendingApproval,
+  a: PrintedApproval,
   now: number = Date.now(),
   opts: { readonly ignored?: number } = {},
 ): string {
@@ -134,7 +208,7 @@ export function formatApprovalDetail(
   row("session", a.sessionId);
   row("run", a.runId);
   row("created", `${a.createdAt} (${formatApprovalAge(a.createdAt, now)} ago)`);
-  row("inputHash", a.inputHash);
+  if (a.inputHash !== undefined) row("inputHash", a.inputHash);
   if (a.decision !== undefined) row("decision", a.decision);
   if (a.always === true) row("always", "true (standing allow — see .crewhaus/settings.json)");
   if (a.decidedBy !== undefined) row("decidedBy", a.decidedBy);
@@ -154,10 +228,14 @@ export function formatApprovalDetail(
       `${ignored} later line${ignored === 1 ? "" : "s"} tried to change this decision and ${ignored === 1 ? "was" : "were"} ignored`,
     );
   }
-  lines.push("input:");
-  const inputText =
-    a.input === undefined ? "  (not recorded)" : indentJson(JSON.stringify(a.input, null, 2));
-  lines.push(...inputText.split("\n"));
+  if (a.inputWithheld === true) {
+    lines.push(`input: ${PRIVATE_INPUT}`);
+  } else {
+    lines.push("input:");
+    const inputText =
+      a.input === undefined ? "  (not recorded)" : indentJson(JSON.stringify(a.input, null, 2));
+    lines.push(...inputText.split("\n"));
+  }
   // 0.7.1 — where the call acts, symlinks followed: what a grant covers. A
   // call that lands anywhere else by the time it resumes is asked again.
   if (Array.isArray(a.places) && a.places.length > 0) {
@@ -173,6 +251,8 @@ export function formatApprovalDetail(
     if (Array.isArray(before.places) && before.places.length > 0) {
       lines.push(`asked again: approval ${beforeId} was ${was} where the call landed at:`);
       lines.push(...placeLines(before.places));
+    } else if (a.inputWithheld === true) {
+      lines.push(`asked again: approval ${beforeId} was ${was}`);
     } else {
       lines.push(`asked again: approval ${beforeId} was ${was} for the input as written`);
     }

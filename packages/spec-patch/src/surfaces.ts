@@ -147,6 +147,11 @@ export const SECURITY_SURFACES: ReadonlyArray<{
     reason:
       "the profile allowlist is what a model-filled Task profile argument is validated against — a roster decision for the child",
   },
+  {
+    prefix: ["sub_agents", WILDCARD_SEGMENT, "inherit_bypass"],
+    anywhere: true,
+    reason: "a sub-agent that inherits a bypass runs with no permission check of its own",
+  },
   // A step, a node and a role each carry their own copy of these, and one row
   // covers all three. Last, so a narrower row's reason answers first.
   {

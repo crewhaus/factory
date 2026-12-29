@@ -3,7 +3,7 @@
  * View API request, Copy CLI equivalent and Export. An item appears only when it is
  * real for that object; none is ever shown disabled with a made-up command.
  *
- *   actionBar({ref, label, dir?, operation?, exports?})
+ *   actionBar({ref, label, dir?, operation?, exports?, harness?})
  *
  * - `ref`: the object's ref. Inspect opens it over the current page (`?inspect=`).
  * - `label`: the object's name, for the controls' accessible names.
@@ -12,10 +12,14 @@
  * - `operation`: `{id, params, query?, body?}`, the API call the row stands for;
  *   View API request and Copy CLI equivalent appear only with one.
  * - `exports`: `{spec?: true, harness?: true, evalRun?: <run id>}`.
+ * - `harness`: for an inbox item, the one harness it is about.
+ *
+ * "Ask about this" joins More once Home says its assistant can be asked about the object.
  *
  * The DOM is built with `el` only; nothing runs at import.
  */
 
+import { ask, askable } from "../assistant/ask.js";
 import { copyBtn, el, toast } from "../dom.js";
 import { hrefHarness, withInspect } from "../router.js";
 import { cliTwinFor } from "../supervision.js";
@@ -251,25 +255,21 @@ function moreMenu(label, items) {
     text: "More",
     "aria-label": `More for ${label}`,
   });
-  const list = el(
-    "ul",
-    { class: "more-list" },
-    items.map((item) =>
-      el("li", null, [
-        el("button", {
-          type: "button",
-          class: "btn btn-ghost",
-          text: item.text,
-          onClick: () => {
-            menu.open = false;
-            // The item's button is gone with the list: focus goes back to More first.
-            summary.focus();
-            void item.run(summary);
-          },
-        }),
-      ]),
-    ),
-  );
+  const row = (item) =>
+    el("li", null, [
+      el("button", {
+        type: "button",
+        class: "btn btn-ghost",
+        text: item.text,
+        onClick: () => {
+          menu.open = false;
+          // The item's button is gone with the list: focus goes back to More first.
+          summary.focus();
+          void item.run(summary);
+        },
+      }),
+    ]);
+  const list = el("ul", { class: "more-list" }, items.map(row));
   const menu = el("details", { class: "more-menu" }, [summary, list]);
   // Opened near an edge of a narrow screen, the list moves just enough to lie
   // wholly on the screen.
@@ -288,7 +288,7 @@ function moreMenu(label, items) {
     menu.open = false;
     summary.focus();
   });
-  return menu;
+  return { menu, add: (item) => void list.appendChild(row(item)) };
 }
 
 /** The items More holds for these options, each only when it is real. */
@@ -355,8 +355,24 @@ export function actionBar(opts) {
     "aria-label": `Inspect ${label}`,
   });
   const items = moreItems(o);
-  return el("div", { class: "action-bar", role: "group", "aria-label": `Actions for ${label}` }, [
-    inspect,
-    items.length > 0 ? moreMenu(label, items) : null,
-  ]);
+  let more = items.length > 0 ? moreMenu(label, items) : null;
+  const bar = el(
+    "div",
+    { class: "action-bar", role: "group", "aria-label": `Actions for ${label}` },
+    [inspect, more?.menu ?? null],
+  );
+  void askable(String(o.ref), o.harness ?? null).then((ref) => {
+    if (ref === null) return;
+    const item = {
+      text: "Ask about this",
+      run: (at) => ask({ ref, harness: o.harness, opener: at }),
+    };
+    if (more !== null) {
+      more.add(item);
+      return;
+    }
+    more = moreMenu(label, [item]);
+    bar.appendChild(more.menu);
+  });
+  return bar;
 }

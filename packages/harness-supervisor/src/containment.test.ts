@@ -14,13 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  cutRoot,
-  isSafePathSegment,
-  namedFromInside,
-  resolveContained,
-  resolveInside,
-} from "./containment";
+import { isSafePathSegment, namedFromInside, resolveContained, resolveInside } from "./containment";
 
 const scratch: string[] = [];
 afterEach(() => {
@@ -115,24 +109,6 @@ describe("namedFromInside", () => {
       expect(namedFromInside(root, text)).toBe(text);
     }
     expect(namedFromInside(`${root}/`, file)).toBe("sub/ok.txt");
-  });
-
-  test("a Windows path is written the same way, plain or quoted, and one outside stays as it is", () => {
-    const root = "C:\\Users\\me\\my harness";
-    const file = `${root}\\dist\\a b\\daemon.ts`;
-    const other = "D:\\x\\y.ts";
-    for (const [text, named] of [
-      [`${file} is a directory`, "dist/a b/daemon.ts is a directory"],
-      [`open '${file}': EBUSY`, "open 'dist/a b/daemon.ts': EBUSY"],
-      [`${JSON.stringify(file)} is too large`, '"dist/a b/daemon.ts" is too large'],
-      [`rename '${file}' -> '${other}'`, `rename 'dist/a b/daemon.ts' -> '${other}'`],
-      [`${other} or ${file}`, `${other} or dist/a b/daemon.ts`],
-      [`${root}-old\\x and ${root}`, `${root}-old\\x and ${root}`],
-    ] as const) {
-      expect(cutRoot(root, text, "\\")).toBe(named);
-    }
-    // Elsewhere `\\` is a character of a name like any other.
-    expect(cutRoot("/h", "/h/a\\b", "/")).toBe("a\\b");
   });
 
   test.skipIf(process.platform === "win32")("by either name of a root behind a link", () => {

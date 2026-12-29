@@ -669,10 +669,11 @@ const generate: V1Handler = async (ctx) => {
     });
     if (!made.ok) {
       const [first] = made.issues;
+      const inTheWay = made.field === "dir" ? "folder_unusable" : "spec_exists";
       throw new V1Error({
         status: made.code === "exists" ? 409 : 422,
         code: made.code === "exists" ? "conflict" : "invalid",
-        reason: made.code === "exists" ? "spec_exists" : made.code,
+        reason: made.code === "exists" ? inTheWay : made.code,
         message: first?.message ?? "These answers do not make a valid harness yet.",
         details: {
           issues: made.issues,

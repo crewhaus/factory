@@ -139,6 +139,13 @@ export type RunScope = {
    * is held to both.
    */
   readonly peopleRule?: PeopleRule;
+  /**
+   * Whether what the run in this scope holds may come from a person's records by what is on
+   * record of its run and conversation, or that can't be told. Asked when the run asks a
+   * person something ({@link peopleStamp}), so a run marked since the scope opened counts. A
+   * nested scope that names its own answers for both.
+   */
+  readonly peopleRun?: () => boolean;
 };
 
 /**
@@ -173,6 +180,22 @@ export function currentPeopleRule(): PeopleRule | undefined {
   return ambient().getStore()?.run?.peopleRule;
 }
 
+/**
+ * The mark a record of what the current scope asks a person carries: `people` when its
+ * conversation, or one it descends from, used a person's profile notes, when its run, or one
+ * it shares its input with, is marked as having read a person's records
+ * ({@link RunScope.peopleRun}), or when that can't be told. Nothing otherwise, so spreading
+ * it adds no key. The one place that decides it: a reader of the record goes by the mark.
+ *
+ * First consumers: a parked tool request, and tool-work's request over an agreement's limits.
+ */
+export function peopleStamp(): { readonly sensitivity?: "people" } {
+  const run = ambient().getStore()?.run;
+  return run?.peopleRule?.touched() === true || run?.peopleRun?.() === true
+    ? { sensitivity: "people" }
+    : {};
+}
+
 /** How strict an answer of {@link PeopleRule.externalTool} is. */
 const STRICTNESS = { refuse: 3, block: 2, warn: 1 } as const;
 
@@ -194,6 +217,11 @@ function bothRules(outer: PeopleRule | undefined, inner: PeopleRule): PeopleRule
       return (await inner.childStarts(child)) && recorded;
     },
   };
+}
+
+/** Whether `inner` says so, or `outer` does. */
+function eitherRun(outer: (() => boolean) | undefined, inner: () => boolean): () => boolean {
+  return outer === undefined ? inner : () => inner() || outer();
 }
 
 /** The locality fence the current scope arms, or `undefined` with none. */
@@ -267,6 +295,7 @@ type RunFields = {
   readonly redrives?: string;
   readonly locality?: LocalityFence;
   readonly peopleRule?: PeopleRule;
+  readonly peopleRun?: () => boolean;
 };
 
 type AmbientStore = { readonly inbound?: InboundSlot; readonly run?: RunFields };
@@ -331,6 +360,9 @@ export function runWithScope<T>(scope: RunScope, fn: () => T): T {
     // As does a nested rule: the one around it still holds.
     ...(scope.peopleRule !== undefined
       ? { peopleRule: bothRules(outer?.peopleRule, scope.peopleRule) }
+      : {}),
+    ...(scope.peopleRun !== undefined
+      ? { peopleRun: eitherRun(outer?.peopleRun, scope.peopleRun) }
       : {}),
     ...(scope.runId !== undefined
       ? {

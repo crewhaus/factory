@@ -6,8 +6,8 @@
  * one (`./graph-resume`). `inspect` explains a run from its records
  * (`./runs-inspect`).
  *
- * `create` starts a run a person asked for, so it refuses when the command was started by
- * an agent's tool (`CREWHAUS_AGENT_TOOL` set), before it reads a flag.
+ * `create`, `cancel` and `retry` are a person's in `./verb-starters`, which the dispatch asks
+ * before the verb runs.
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -37,7 +37,6 @@ import {
 } from "@crewhaus/control-service";
 import { createControlClient } from "@crewhaus/gateway-protocol/control-client";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   controlTargetFor,
@@ -423,15 +422,6 @@ export async function runRunsCommand(
   }
   if (argv.includes("--help") || argv.includes("-h")) return { lines: USAGE, exitCode: 0 };
   const verb = sub as Sub;
-  if (verb === "create") {
-    const agentTool = (deps.env ?? process.env)[AGENT_TOOL_ENV];
-    if (agentTool !== undefined && agentTool !== "") {
-      return {
-        lines: ["runs create: this command was started by an agent's tool; a person starts a run"],
-        exitCode: EXIT_FOR_ERROR.forbidden,
-      };
-    }
-  }
   const args = flagsOf(verb, argv.slice(1));
   if (verb === "inspect") return runRunsInspect(args, deps);
   const output = await ledgerCommand(verb, args, deps);

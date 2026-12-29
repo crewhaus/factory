@@ -158,7 +158,7 @@ standalone binary with no `package.json` (brew, scoop) is asked with `--version`
 A minimal environment: `PATH`, `HOME`, `TMPDIR`/`TEMP`/`TMP`, `LANG`, `LC_ALL`, `SHELL`, plus any
 names passed in `forwardEnv` (names only — values come from this process, and the result reports
 which ones actually had one). Over those it lays `CREWHAUS_AGENT_TOOL`, the tool's name, and an empty
-`CREWHAUS_SERVER`, whatever `forwardEnv` names; they mark what an agent's tool started and are not a
+`CREWHAUS_SERVER` and `CREWHAUS_LEASE_REF`, whatever `forwardEnv` names; they mark what an agent's tool started and are not a
 boundary. This is deliberately NOT the harness's merged `.env` chain, which is
 what the manager hands a compile: a compile reads a spec and writes a bundle, and a tool that
 spawns it with the harness's provider keys makes every compile a place a credential can leak into

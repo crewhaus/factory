@@ -32,7 +32,28 @@ export type Subjects = {
   readonly v: 1;
   readonly principals: Readonly<Record<string, SubjectEntry>>;
   readonly links: Readonly<Record<string, string>>;
+  /** A linked GitHub account's name there, by the link's id: only what GitHub itself said. */
+  readonly logins?: Readonly<Record<string, string>>;
 };
+
+/** The names a change starts from, each record a copy it may write to. */
+export function namesOf(subjects: Subjects): {
+  principals: Record<string, SubjectEntry>;
+  links: Record<string, string>;
+  logins: Record<string, string>;
+} {
+  return {
+    principals: { ...subjects.principals },
+    links: { ...subjects.links },
+    logins: { ...subjects.logins },
+  };
+}
+
+/** Forget what a link was to: its readable subject, and the account's name. */
+export function forgetLink(names: ReturnType<typeof namesOf>, link: string): void {
+  delete names.links[link];
+  delete names.logins[link];
+}
 
 export const EMPTY_SUBJECTS: Subjects = Object.freeze({
   v: 1,
@@ -86,7 +107,7 @@ export function readSubjects(root: string): FileRead<Subjects> {
   const rel = accessPaths().subjects;
   const read = readJsonObject(root, rel, SUBJECTS_MAX_BYTES);
   if (read.state !== "present") return read;
-  const { v, principals, links } = read.value;
+  const { v, principals, links, logins } = read.value;
   const fault = (): FileRead<Subjects> => ({
     state: "unreadable",
     reason: `${rel} is not a subjects file`,
@@ -105,10 +126,27 @@ export function readSubjects(root: string): FileRead<Subjects> {
     if (!isId("lnk", id) || typeof subject !== "string") return fault();
     outLinks[id] = subject;
   }
-  return { state: "present", value: { v: 1, principals: outPrincipals, links: outLinks } };
+  if (logins !== undefined && !isPlainObject(logins)) return fault();
+  const outLogins: Record<string, string> = {};
+  for (const [id, login] of Object.entries(logins ?? {})) {
+    if (!isId("lnk", id) || typeof login !== "string") return fault();
+    outLogins[id] = login;
+  }
+  return {
+    state: "present",
+    value: {
+      v: 1,
+      principals: outPrincipals,
+      links: outLinks,
+      ...(logins !== undefined ? { logins: outLogins } : {}),
+    },
+  };
 }
 
-/** The whole subjects file, sorted so equal content gives equal bytes. */
+/**
+ * The whole subjects file, sorted so equal content gives equal bytes. With no login the file
+ * holds no such record.
+ */
 export function subjectsText(subjects: Subjects): string {
   const sortKeys = <T>(record: Readonly<Record<string, T>>): Record<string, T> =>
     Object.fromEntries(
@@ -116,8 +154,14 @@ export function subjectsText(subjects: Subjects): string {
         .sort()
         .map((key) => [key, record[key] as T]),
     );
+  const logins = subjects.logins ?? {};
   return `${JSON.stringify(
-    { v: 1, principals: sortKeys(subjects.principals), links: sortKeys(subjects.links) },
+    {
+      v: 1,
+      principals: sortKeys(subjects.principals),
+      links: sortKeys(subjects.links),
+      ...(Object.keys(logins).length > 0 ? { logins: sortKeys(logins) } : {}),
+    },
     null,
     2,
   )}\n`;

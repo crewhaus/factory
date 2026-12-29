@@ -19,7 +19,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RESUME_CHECKPOINT_ENV, createCheckpointStore } from "@crewhaus/checkpoint-store";
 import { EXIT_FOR_ERROR, mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, readPage, runsLedger } from "@crewhaus/control-records";
+import {
+  type LeaseHead,
+  acquireMutatingLease,
+  append,
+  controlPaths,
+  readPage,
+  runsLedger,
+} from "@crewhaus/control-records";
 import {
   commandsLedgerOf,
   recordRunSensitivity,
@@ -33,7 +40,12 @@ import {
   GRAPH_RESUME_CHECKPOINT_ENV,
   type StartResult,
 } from "@crewhaus/harness-supervisor";
-import { HOME_JOB_COMMAND_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_ENV,
+  RUNS_RESUME_JOB_KIND,
+  homeSpawnEnv,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl, harnessIdOf } from "./daemon-cmd";
 import {
@@ -42,6 +54,7 @@ import {
   graphDecisionProblem,
   graphRunWaiting,
 } from "./graph-resume";
+import { LEASE_REF_ENV } from "./mutating-lease";
 import { runRunsCommand } from "./runs-cmd";
 
 const GRUN = "grun_0123456789abcdef";
@@ -371,11 +384,28 @@ describe("crewhaus runs resume <grun_…>", () => {
       return { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: id };
     }
 
+    /** The harness's lease, as Home takes it for the job `job` is told of, and the job's env. */
+    async function underLease(
+      job: Record<string, string>,
+      over: { head?: LeaseHead; kind?: string; cmd?: string } = {},
+    ): Promise<{ env: Record<string, string>; release: () => void }> {
+      const held = await acquireMutatingLease(dir, {
+        head: over.head ?? "server",
+        kind: over.kind ?? RUNS_RESUME_JOB_KIND,
+        cmd: over.cmd ?? (job[HOME_JOB_COMMAND_ENV] as string),
+      });
+      if (!held.ok) throw new Error("the lease is held");
+      return {
+        env: { ...job, [LEASE_REF_ENV]: held.lease.leaseRef },
+        release: () => void held.release(),
+      };
+    }
+
     test("it acts for whoever submitted that command: the resume and its run name them and what they came through", async () => {
       await paused();
       const asked: unknown[][] = [];
       const out = await resume([GRUN, "--decision", "approve"], {
-        env: jobCommand("running"),
+        env: (await underLease(jobCommand("running"))).env,
         control: wireControl(
           {
             hangarRoot: join(base, "hangar"),
@@ -428,7 +458,8 @@ describe("crewhaus runs resume <grun_…>", () => {
       const moved = append(commandsLedgerOf(dir), { ...receipt, state: "running" });
       expect(moved.ok).toBe(true);
       const out = await resume([GRUN, "--decision", "approve"], {
-        env: { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: receipt.id },
+        env: (await underLease({ ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: receipt.id }))
+          .env,
       });
       expect([out.exitCode, out.lines[0]]).toEqual([0, expect.stringContaining("resumes as run")]);
       expect(starts).toHaveLength(1);
@@ -440,7 +471,7 @@ describe("crewhaus runs resume <grun_…>", () => {
     test("a command whose submitter cannot be told starts nothing", async () => {
       await paused();
       const out = await resume([GRUN, "--decision", "approve"], {
-        env: jobCommand("running", "someone"),
+        env: (await underLease(jobCommand("running", "someone"))).env,
       });
       expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
       expect(starts).toEqual([]);
@@ -454,10 +485,48 @@ describe("crewhaus runs resume <grun_…>", () => {
         { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: mintId("cmd") },
         { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_COMMAND_ENV]: "not a command" },
       ]) {
-        const out = await resume([GRUN, "--decision", "approve"], { env: from });
+        const job = await underLease(from);
+        const out = await resume([GRUN, "--decision", "approve"], { env: job.env });
+        job.release();
         expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
         expect(out.lines[0]).toContain("the command Home queued this for could not be read");
       }
+      expect(starts).toEqual([]);
+      expect(runRows()).toEqual([]);
+    });
+
+    test("any other job decides nothing: only the lease Home holds for this decision's job counts", async () => {
+      await paused();
+      const job = jobCommand("running");
+      const others = [
+        { kind: "compile" },
+        { kind: "eval" },
+        { cmd: mintId("cmd") },
+        { head: "cli" as const },
+      ];
+      const decide = async (from: Record<string, string>) => {
+        const before = treeOf(dir);
+        const out = await resume([GRUN, "--decision", "approve"], { env: from });
+        expect([out.exitCode, out.lines[0]]).toEqual([
+          EXIT_FOR_ERROR.forbidden,
+          expect.stringContaining("run by Home for someone it did not decide is the owner"),
+        ]);
+        expect(treeOf(dir)).toEqual(before);
+      };
+      // No lease, and a lease named that nobody holds.
+      await decide(job);
+      await decide({ ...job, [LEASE_REF_ENV]: "x" });
+      for (const over of others) {
+        const held = await underLease(job, over);
+        await decide(held.env);
+        held.release();
+      }
+      // What a hook of this decision's own job is told: its lease, and no command.
+      const mine = await underLease(job);
+      await decide({
+        ...mine.env,
+        ...homeSpawnEnv({}, mine.env[LEASE_REF_ENV], {}),
+      });
       expect(starts).toEqual([]);
       expect(runRows()).toEqual([]);
     });
@@ -570,6 +639,13 @@ describe("crewhaus runs resume <grun_…>", () => {
       env: () => ({ ...env, [AGENT_TOOL_ENV]: "1" }),
       exit: EXIT_FOR_ERROR.forbidden,
       says: GRAPH_RESUME_AGENT_REFUSAL,
+    },
+    {
+      name: "a command of a run started for the API",
+      setUp: paused,
+      env: () => ({ ...env, ...homeSpawnEnv({}, undefined, {}) }),
+      exit: EXIT_FOR_ERROR.forbidden,
+      says: "runs resume: this command was run by Home for someone it did not decide is the owner",
     },
   ];
   for (const row of refusals) {

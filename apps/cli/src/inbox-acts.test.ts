@@ -46,7 +46,7 @@ import { conflictsOf } from "@crewhaus/hangar-server/knowledge-conflicts";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { systemClock } from "@crewhaus/harness-supervisor";
-import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import { HOME_JOB_ENV, homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { INDEX_PENDING, KNOWLEDGE_PROJECTION } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import {
@@ -55,9 +55,10 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
-import { INBOX_ACTS, INBOX_AGENT_REFUSAL, readSmallFile } from "./inbox-acts";
+import { INBOX_ACTS, readSmallFile } from "./inbox-acts";
 import { CLI_FAMILY, runInboxCommand } from "./inbox-cmd";
 
 type Schema = { safeParse(value: unknown): { success: boolean; error?: unknown } };
@@ -133,18 +134,20 @@ const run = (
   argv: readonly string[],
   over: { env?: Record<string, string>; as?: { username: string; hostname: string } } = {},
 ) =>
-  runInboxCommand(argv, {
-    env: { ...env, ...over.env },
-    now: () => NOW,
-    cwd: base,
-    identity: over.as ?? SAM,
-    home: () => ({
-      startRunJob: async (_dir, apiRun) => {
-        starts.push(apiRun);
-        return { ok: true, runId: "run_0000000000000001", pid: 1 };
-      },
+  atDispatch(["inbox", ...argv], { ...env, ...over.env }, () =>
+    runInboxCommand(argv, {
+      env: { ...env, ...over.env },
+      now: () => NOW,
+      cwd: base,
+      identity: over.as ?? SAM,
+      home: () => ({
+        startRunJob: async (_dir, apiRun) => {
+          starts.push(apiRun);
+          return { ok: true, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
     }),
-  });
+  );
 
 type Listed = {
   readonly ref: string;
@@ -245,7 +248,7 @@ describe("every act", () => {
     }
   });
 
-  test("does nothing when an agent's tool started it", async () => {
+  test("is a person's: it does nothing for an agent's tool, or in a command Home runs for someone else", async () => {
     const a = harness("alpha");
     await park(a);
     failRun(a);
@@ -265,10 +268,31 @@ describe("every act", () => {
     };
     const before = treeOf(base);
     for (const [verb, argv] of Object.entries(argvs)) {
-      const out = await run([verb, ...argv], { env: { [AGENT_TOOL_ENV]: "1" } });
-      expect(`${verb}: ${out.exitCode} ${out.lines.join(" ")}`).toBe(
-        `${verb}: ${EXIT_FOR_ERROR.forbidden} ${INBOX_AGENT_REFUSAL}`,
-      );
+      for (const [env, says] of [
+        [{ [AGENT_TOOL_ENV]: "1" }, "started by an agent's tool"],
+        [homeSpawnEnv({}, undefined, {}), "run by Home for someone it did not decide"],
+      ] as const) {
+        const out = await run([verb, ...argv], { env });
+        expect([verb, out.exitCode]).toEqual([verb, EXIT_FOR_ERROR.forbidden]);
+        expect(out.lines[0]).toStartWith(`crewhaus inbox ${verb}: `);
+        expect(out.lines[0]).toContain(says);
+      }
+    }
+    expect(treeOf(base)).toEqual(before);
+  });
+
+  test("a decision, and when one is due, is not answered by a command Home runs for someone else", async () => {
+    const id = `att_${"0".repeat(26)}`;
+    const before = treeOf(base);
+    for (const argv of [
+      ["decide", id, "grant"],
+      ["decide", id, "deny"],
+      ["defer", id, "--until", UNTIL, "--reason", "scheduled"],
+      ["undefer", id],
+    ]) {
+      const out = await run(argv, { env: homeSpawnEnv({}, undefined, {}) });
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.forbidden]);
+      expect(out.lines.join("\n")).toContain("run by Home for someone it did not decide");
     }
     expect(treeOf(base)).toEqual(before);
   });
@@ -391,7 +415,7 @@ describe("inbox decide", () => {
     });
     expect([job.exitCode, job.lines[0]]).toEqual([
       EXIT_FOR_ERROR.forbidden,
-      "inbox decide: this command was run by Home for someone it did not decide is the owner; the owner makes this change",
+      "crewhaus inbox decide: this command was run by Home for someone it did not decide is the owner; the owner makes this change",
     ]);
     expect(treeOf(base)).toEqual(before);
     expect((await run(["decide", idOf(item as Listed), "deny"])).exitCode).toBe(0);

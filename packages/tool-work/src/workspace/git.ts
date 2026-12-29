@@ -19,7 +19,7 @@
  *   not write refuses the call, so no filter or merge driver the repository names runs on a
  *   local write. So does a clone that is not marked bare, one whose `info/attributes` says
  *   anything, and one that lacks a part git needs. A call that carries the token reads them again afterwards. A
- *   `merge-tree` takes its attributes from the empty tree.
+ *   `merge-tree` and a `diff-tree` take their attributes from the empty tree.
  * - **The token goes where the binding says.** A call that carries it pins, for the host's
  *   origin and the repository's URL, TLS verification on, no proxy and no hand-made name
  *   resolution, on its own command line, ahead of anything a configuration file says.
@@ -98,8 +98,9 @@ const BASE_CONFIG: readonly string[] = [
 ];
 
 /**
- * The tree a `merge-tree` reads attributes from: the empty one, so no `.gitattributes` in a
- * commit or a folder decides how two sides are merged.
+ * The tree a `merge-tree` and a `diff-tree` read attributes from: the empty one, so no
+ * `.gitattributes` in a commit or a folder decides how two sides are merged, or whether a file
+ * counts as text.
  */
 export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -159,7 +160,9 @@ export function git(ctx: GitContext, call: GitCall): Promise<GitRun> {
       ...networkPins(call.network.origin, call.network.url),
     );
   }
-  if (call.args[0] === "merge-tree") config.push(`attr.tree=${EMPTY_TREE}`);
+  if (call.args[0] === "merge-tree" || call.args[0] === "diff-tree") {
+    config.push(`attr.tree=${EMPTY_TREE}`);
+  }
   const env = ctx.env ?? process.env;
   const dropNames = [
     ...Object.keys(env).filter((name) => name.startsWith("GIT_")),

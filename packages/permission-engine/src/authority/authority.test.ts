@@ -9,7 +9,12 @@ import {
   ACTION_CLASSES as CATEGORY_CLASSES,
   DISPLAY_CONTROL_SOURCE,
 } from "@crewhaus/tool-categories";
-import { SHELL_PROGRAMS, WRAPPER_PROGRAMS } from "@crewhaus/tool-permission-matcher";
+import {
+  SHELL_PROGRAMS,
+  WRAPPER_PROGRAMS,
+  compilePattern,
+  matchesPattern,
+} from "@crewhaus/tool-permission-matcher";
 import { derivedActionClass } from "@crewhaus/tool-registry-manifest";
 import { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } from "@crewhaus/tool-registry-manifest/flags";
 import {
@@ -34,11 +39,13 @@ import {
   NO_AGREEMENT_ROW,
   PRESETS,
   SHIP_COMMANDS,
+  SHIP_COMMAND_FAMILIES,
   WHOLE_DIRECTORY_NOTE,
   WORK_ITEM_CHECKOUTS,
   actionClassOf,
   agreementOfRecord,
   authorityView,
+  commandToolOf,
   commandWrapperOf,
   conflictsWith,
   decisionPolicyLiteral,
@@ -56,7 +63,13 @@ import {
   shipCommandFamilyOf,
   wholeDirectoryNote,
 } from "./index";
-import { commandSetupPatterns, touchesHarnessSetup } from "./setup-paths";
+import {
+  NAMED_SHELL_PATTERNS,
+  commandReader,
+  commandSetupPatterns,
+  commandValue,
+  touchesHarnessSetup,
+} from "./setup-paths";
 
 describe("every tool has a class", () => {
   test("from its flags: read-only researches, internal drafts, external publishes", () => {
@@ -219,7 +232,7 @@ describe("the preview", () => {
     const bash = expandAuthority({ preset: "observe" }, { tools: ["bash"] });
     const conflicts = conflictsWith([yaml("Bash", "alwaysAllow", "settings")], bash.rules);
     expect(conflicts.map((c) => `${c.agreement.class} ${c.agreement.pattern}`)).toEqual([
-      "ship Bash(gh pr merge)",
+      "ship Bash(**git** push**)",
       "publish Bash",
     ]);
     expect(conflictsWith([yaml("Read", "alwaysAllow", "settings")], bash.rules)).toEqual([]);
@@ -388,9 +401,12 @@ describe("the preview", () => {
     expect(named).not.toContain(WHOLE_DIRECTORY_NOTE);
   });
 
-  test("the command patterns of many carried files take one look at each file", () => {
+  test("the command patterns of many carried entries are read back with one look at each entry", () => {
     const files = Array.from({ length: 600 }, (_, i) => `kit/f${i}.md`);
-    const policy = { classOf: {}, setupFiles: [...files, "kit/f1.md", "kit/**", "**"] };
+    const policy = {
+      classOf: {},
+      setupFiles: [...files, "kit/f1.md", "kit/**", "mcp/lib/**", "**"],
+    };
     const includes = Array.prototype.includes;
     let looked = 0;
     Array.prototype.includes = function (this: unknown[], ...args) {
@@ -399,16 +415,26 @@ describe("the preview", () => {
     };
     try {
       const patterns = commandSetupPatterns(policy.setupFiles);
-      expect(patterns).toEqual([...COMMAND_SETUP_PATTERNS, ...files.map((f) => `**${f}**`)]);
-      for (const pattern of [patterns[0], patterns.at(-1)] as string[]) {
-        expect(generatedRuleClass(`Bash(${pattern})`, policy)).toBe("govern");
-      }
+      // A file by its last name; a directory of one name where that name ends; one with a `/`
+      // in its path wherever the path stands.
+      expect(patterns).toEqual([
+        ...COMMAND_SETUP_PATTERNS,
+        ...files.map((_, i) => `**f${i}.md**`),
+        "**kit/**",
+        ...[" ", "\t", "\n", ";", "&", "|", "<", ">", ")", "'", '"', ":", ",", "}"].map(
+          (end) => `**kit${end}**`,
+        ),
+        "**mcp/lib**",
+      ]);
+      const classes = patterns.map((p) => generatedRuleClass(`Bash(${p})`, policy));
+      expect(new Set(classes)).toEqual(new Set(["govern"]));
     } finally {
       Array.prototype.includes = includes;
     }
-    expect(looked).toBeLessThan(5 * files.length);
-    // A directory, or every path, names no file for a command line.
-    for (const arg of ["**kit/****", "******", "kit/f1.md", "**kit/f600.md**"]) {
+    // Each pattern read back looks through the ship commands, never through the carried files.
+    expect(looked).toBeLessThan(20 * files.length);
+    // Every path names nothing for a command line, and a pattern no entry gives is no setup's.
+    for (const arg of ["******", "**", "kit/f1.md", "**kit/f1.md**", "**f600.md**"]) {
       expect([arg, generatedRuleClass(`Bash(${arg})`, policy)]).not.toEqual([arg, "govern"]);
     }
   });
@@ -533,8 +559,8 @@ describe("ship and govern are a floor", () => {
     ]) {
       expect([command, decide(command)]).toEqual([command, "ask"]);
     }
-    expect(generatedRuleClass("Bash(crewhaus work merge *)")).toBe("ship");
-    expect(generatedRuleClass("Bash(crewhaus work revert)")).toBe("ship");
+    expect(generatedRuleClass("Bash(**crewhaus** merge**)")).toBe("ship");
+    expect(generatedRuleClass("Bash(**crewhaus** revert**)")).toBe("ship");
   });
 
   test("a hand-built prefix that covers a ship family gets no allow", () => {
@@ -1146,7 +1172,7 @@ describe("what a harness's evals measure with is the owner's to change", () => {
   });
 
   test("a command line that names an eval input is a setup command line", () => {
-    for (const name of ["graders.yaml", "eval/dataset.jsonl", "eval/sentinel"]) {
+    for (const name of ["graders.yaml", "dataset.jsonl", "sentinel.jsonl", "sentinel-baseline"]) {
       expect(COMMAND_SETUP_PATTERNS).toContain(`**${name}**`);
     }
     const rules = ruleSetOf(
@@ -1267,12 +1293,12 @@ describe("the files a spec names for itself are the owner's to change", () => {
     const rules = ruleSetOf(block, carried);
     expect(decide(rules, callOf("Bash", { command: "bun test > agent.yaml" }))).toBe("ask");
     expect(decide(rules, callOf("Bash", { command: "bun test > out.txt" }))).toBe("allow");
-    // A directory glob names no one file for a command line.
+    // A directory is named in front of what it holds.
     expect(
       expandAuthority(block, { tools: ["bash"], mcpServerFiles: ["mcp/**"] }).rules.map(
         (r) => r.pattern,
       ),
-    ).not.toContain("Bash(**mcp/****)");
+    ).toContain("Bash(**mcp/**)");
   });
 
   test("a carried file's rule reads back as govern; any other write stays draft", () => {
@@ -1443,40 +1469,24 @@ describe("a listed command that starts with a program that runs another command,
 
   /** Every ship entry, written out, so an entry the code lacks fails the test. */
   const SHIP_ENTRIES = [
-    "gh pr merge",
-    "gh pr merge *",
-    "git push --force",
-    "git push --force *",
-    "git push * --force",
-    "git push * --force *",
-    "git push --force-with-lease*",
-    "git push * --force-with-lease*",
-    "git push -f",
-    "git push -f *",
-    "git push * -f",
-    "git push * -f *",
-    "gh release create",
-    "gh release create *",
-    "npm publish",
-    "npm publish *",
-    "crewhaus deploy promote",
-    "crewhaus deploy promote *",
-    "crewhaus work merge",
-    "crewhaus work merge *",
-    "crewhaus work revert",
-    "crewhaus work revert *",
-    "git push",
-    "git push *",
-    "bun publish",
-    "bun publish *",
-    "pnpm publish",
-    "pnpm publish *",
-    "yarn publish",
-    "yarn publish *",
-    "yarn npm publish",
-    "yarn npm publish *",
-    "gh api",
-    "gh api *",
+    "**git** push**",
+    "**git-push**",
+    "**git** send-pack**",
+    "**git-send-pack**",
+    "**git** http-push**",
+    "**git-http-push**",
+    "**gh** merge**",
+    "**gh** release**",
+    "**gh** api**",
+    "**npm** pu**",
+    "**bun** publish**",
+    "**pnpm** publish**",
+    "**yarn** publish**",
+    "**crewhaus** deploy**",
+    "**crewhaus** merge**",
+    "**crewhaus** revert**",
+    "**git**alias.**=**",
+    "**git** config** alias.**",
   ];
 
   test("every ship entry asks a person, for a command line and for a program run by its words", () => {
@@ -1519,20 +1529,45 @@ describe("a listed command that starts with a program that runs another command,
             operativeValues: [{ kind: "command", canonical: [line] }],
           };
     const samples = [
-      ["git push", "origin"],
-      ["gh pr merge", "12"],
-      ["gh release create", "v1"],
-      ["gh api", "user"],
-      ["npm publish", "--tag x"],
-      ["bun publish", "--tag x"],
-      ["pnpm publish", "--tag x"],
-      ["yarn publish", "--tag x"],
-      ["yarn npm publish", "--tag x"],
-      ["crewhaus deploy promote", "web"],
-      ["crewhaus work merge", "w1"],
-      ["crewhaus work revert", "w1"],
+      ["git push", "origin feat/x"],
+      ["git-push", "origin feat/x"],
+      ["git send-pack", "o/r main"],
+      ["git-send-pack", "o/r main"],
+      ["git http-push", "https://host/r main"],
+      ["git-http-push", "https://host/r main"],
+      ["git -c alias.p=push p", "origin feat/x"],
+      ["git config alias.p push", "--file a/b"],
+      ["gh pr merge", "https://github.com/o/r/pull/12"],
+      ["gh release create", "v1 dist/a.tgz"],
+      ["gh api", "repos/o/r/merges"],
+      ["npm publish", "./pkg/web --tag x"],
+      ["npm pub", "pkg/web"],
+      ["npm pu", "pkg/web"],
+      ["bun publish", "--cwd packages/web"],
+      ["pnpm publish", "packages/web"],
+      ["yarn publish", "packages/web"],
+      ["yarn npm publish", "--tag a/b"],
+      ["crewhaus deploy promote", "apps/web"],
+      ["crewhaus work merge", "o/r/w1"],
+      ["crewhaus work revert", "o/r/w1"],
     ].flatMap(([command, argument]) => [`${command}`, `${command} ${argument}`]);
     samples.push("git push --force origin main");
+    // Each ship ask decides at least one of them.
+    for (const entry of SHIP_ENTRIES) {
+      const glob = compilePattern(`RunCommand(${entry})`);
+      const named = samples.filter((line) =>
+        matchesPattern(
+          glob,
+          "RunCommand",
+          {},
+          {
+            polarity: "restrict",
+            operativeValues: [{ kind: "command", canonical: [line] }],
+          },
+        ),
+      );
+      expect({ entry, named: named.length > 0 }).toEqual({ entry, named: true });
+    }
     const withAsks = asSet(open);
     const withoutAsks = asSet(open.filter((r) => r.class !== "ship"));
     for (const tool of tools) {
@@ -1551,4 +1586,577 @@ describe("a listed command that starts with a program that runs another command,
       }
     }
   }, 20_000); // two decisions for each sample and tool, each over every generated rule: slow on CI runners
+});
+
+describe("every builtin that runs a command line on this computer is held to the listed commands", () => {
+  /** Reviewed by name: a builtin that joins these is looked at first. */
+  const COMMAND_TOOL_NAMES = [
+    "Bash",
+    "Format",
+    "HooksManage",
+    "ProcessStart",
+    "Retry",
+    "RunBuild",
+    "RunCommand",
+    "RunPipeline",
+    "RunTests",
+  ];
+  /** The ones whose calls a listed command can cover. */
+  const LISTED = COMMAND_TOOL_NAMES.filter((name) => name !== "Format" && name !== "HooksManage");
+  const rows = [...Object.values(TOOL_FLAGS), ...Object.values(NON_CLI_TOOL_FLAGS)];
+  const found = rows.filter((row) => commandToolOf(row) !== undefined);
+  const keyOf = (name: string): string => flagsOf(name)?.key ?? name;
+  const listing = (
+    commands: readonly string[],
+    placed: Record<string, "draft" | "research" | "publish"> = {},
+    confirmed = true,
+  ): AuthorityBlock => ({
+    preset: "prepare",
+    tools: placed,
+    classes: { draft: { commands, ...(confirmed ? { checks_on: "this-computer" } : {}) } },
+  });
+
+  test("whatever class it is placed in, it is allowed nothing but the listed commands", () => {
+    expect(found.map((row) => row.name).sort()).toEqual(COMMAND_TOOL_NAMES);
+    for (const { key, name } of found) {
+      for (const cls of ["draft", "research", "publish", undefined] as const) {
+        for (const confirmed of [true, false]) {
+          const placed = cls === undefined ? {} : { [name]: cls };
+          const allowed = expandAuthority(listing(["bun test"], placed, confirmed), {
+            tools: [key],
+          })
+            .rules.filter((r) => r.type === "alwaysAllow")
+            .map((r) => r.pattern);
+          expect({ name, cls, confirmed, allowed }).toEqual({
+            name,
+            cls,
+            confirmed,
+            allowed:
+              confirmed && LISTED.includes(name)
+                ? [`${name}(bun test)`, `${name}(bun test *)`]
+                : [],
+          });
+        }
+      }
+    }
+  });
+
+  test("a call that names a directory and no command is no listed command", () => {
+    const tools = ["runTests", "runBuild"];
+    const rules = ruleSetOf(listing(["bun test"], { RunTests: "draft", RunBuild: "draft" }), {
+      tools,
+    });
+    for (const tool of tools) {
+      for (const cwd of ["bun test", "bun test x"]) {
+        const call: ToolCallContext = {
+          ...callOf(tool, { cwd }),
+          operativeValues: [{ kind: "path", canonical: [cwd, `./${cwd}`, `/work/h/${cwd}`] }],
+        };
+        expect({ tool, cwd, decision: decide(rules, call) }).toEqual({
+          tool,
+          cwd,
+          decision: "ask",
+        });
+      }
+      const call: ToolCallContext = {
+        ...callOf(tool, { command: ["bun", "test", "x"] }),
+        operativeValues: [{ kind: "command", canonical: ["bun test x"] }],
+      };
+      expect(decide(rules, call)).toBe("allow");
+    }
+  });
+
+  test("each generated rule's class is read back from its pattern", () => {
+    const tools = COMMAND_TOOL_NAMES.map(keyOf);
+    const placed = Object.fromEntries(
+      COMMAND_TOOL_NAMES.filter((n) => n !== "HooksManage").map((n) => [n, "draft" as const]),
+    );
+    const { rules, policy } = expandAuthority(listing(["bun test", "tsc --noEmit"], placed), {
+      tools,
+      setupFiles: ["exam/x.jsonl", "kit/**"],
+    });
+    const asks = rules.filter((r) => r.type === "alwaysAsk");
+    expect(asks.length).toBeGreaterThan(8 * 13);
+    for (const rule of asks) {
+      expect([rule.pattern, generatedRuleClass(rule.pattern, policy)]).toEqual([
+        rule.pattern,
+        rule.class,
+      ]);
+    }
+    // Each kind of ask is among them, a writer's path asks too.
+    for (const [pattern, cls] of [
+      ["Bash(**git** push**)", "ship"],
+      ["RunTests(**npm** pu**)", "ship"],
+      ["Bash(**git**alias.**=**)", "ship"],
+      ["Bash(** zsh -**)", "draft"],
+      ["RunTests(**/bash -**)", "draft"],
+      ["RunTests(** bash)", "draft"],
+      ["Retry(** cmd /**)", "draft"],
+      ["RunPipeline(**x.jsonl**)", "govern"],
+      ["Retry(**skills **)", "govern"],
+      ["Retry(**skills;**)", "govern"],
+      ["Bash(**$**)", "govern"],
+      ["RunCommand(**$**)", "govern"],
+      ["RunTests(**`**)", "govern"],
+      ["Bash(**{**)", "govern"],
+      ["Bash(**\\***)", "draft"],
+      ["Format(crewhaus.yaml)", "govern"],
+      ["Format(exam/x.jsonl)", "govern"],
+      ["RunTests(./bun test)", "draft"],
+      ["HooksManage", "govern"],
+      ["RunBuild", "draft"],
+    ] as const) {
+      expect([pattern, asks.find((r) => r.pattern === pattern)?.class]).toEqual([pattern, cls]);
+    }
+    // Every tool a listed command can run with asks over each shell that is handed its script.
+    for (const name of LISTED) {
+      const patterns = asks.map((r) => r.pattern);
+      for (const glob of NAMED_SHELL_PATTERNS) expect(patterns).toContain(`${name}(${glob})`);
+    }
+    const names = commandReader(NAMED_SHELL_PATTERNS);
+    for (const shell of [...SHELL_PROGRAMS, "pwsh", "powershell"]) {
+      for (const line of [
+        `strace ${shell} -c x`,
+        `strace /opt/bin/${shell} -lc x`,
+        ...(shell.endsWith("sh") ? [`strace ${shell} +B`] : []),
+        `strace ${shell}`,
+        `strace /opt/bin/${shell}`,
+        `ssh host ${shell}`,
+      ]) {
+        expect([line, names(commandValue(line))]).toEqual([line, true]);
+      }
+      for (const line of [
+        `strace ${shell} c.sh`,
+        `strace a.${shell}`,
+        `${shell} a.sh`,
+        // The words a program is started with are read one by one as well.
+        shell,
+        `/bin/${shell}`,
+      ]) {
+        expect([line, names(commandValue(line))]).toEqual([line, false]);
+      }
+    }
+    // Only a shell's own line asks over a file pattern, `~` or a brace list.
+    for (const arg of ["**\\***", "**\\?**", "**[**", "** ~**", "**=~**", "**{**"]) {
+      expect([
+        arg,
+        asks.filter((r) => r.pattern.endsWith(`(${arg})`)).map((r) => r.pattern),
+      ]).toEqual([arg, [`Bash(${arg})`]]);
+    }
+  });
+
+  test("the draft row says that listed commands run on their own only with a tool that runs them", () => {
+    const said = (tools: readonly string[]) => {
+      const { policy } = expandAuthority(listing(["bun test"]), { tools });
+      return authorityView(policy, policy.limits ?? {}).rows.find((r) => r.class === "draft")
+        ?.limits;
+    };
+    const runs = "These commands run on their own: bun test";
+    expect(said(["hooksManage"])).not.toContain(runs);
+    expect(said(["format"])).not.toContain(runs);
+    expect(said(["runTests"])).toContain(runs);
+  });
+
+  test("a listed command that one of these asks covers gets no allow, and the preview says it asks", () => {
+    const commands = ["bun test", "bun test skills", "strace sh -c", "cp x agent.yaml"];
+    const block = listing(commands, { RunTests: "draft" });
+    const tools = ["bash", "runTests"];
+    const { rules, policy, notes } = expandAuthority(block, { tools, setupFiles: ["agent.yaml"] });
+    expect(rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern)).toEqual([
+      "Bash(bun test)",
+      "Bash(bun test *)",
+      "RunTests(bun test)",
+      "RunTests(bun test *)",
+    ]);
+    expect(notes).toEqual(
+      commands
+        .slice(1)
+        .map(
+          (command) =>
+            `${command} asks each time: it names the harness's own setup or holds text that asks first.`,
+        ),
+    );
+    const row = authorityView(policy, policy.limits ?? {}).rows.find((r) => r.class === "draft");
+    expect(row?.limits).toContain("These commands run on their own: bun test");
+    expect(row?.limits).toContain(
+      "These commands ask each time: bun test skills, strace sh -c, cp x agent.yaml",
+    );
+  });
+
+  test("a listed command that asks with one tool alone is said to ask there", () => {
+    const block = listing(["ls ~/x", "bun test", "/usr/bin/make"], {
+      RunCommand: "draft",
+      RunTests: "draft",
+    });
+    const tools = ["bash", "runCommand", "runTests"];
+    const { rules, policy, notes } = expandAuthority(block, { tools });
+    const allowed = rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern);
+    expect(allowed).toContain("RunCommand(ls ~/x)");
+    expect(allowed).not.toContain("Bash(ls ~/x)");
+    expect(notes).toEqual([
+      "ls ~/x asks each time in Bash: it names the harness's own setup or holds text that asks first.",
+    ]);
+    const said = (view: ReturnType<typeof authorityView>) =>
+      view.rows
+        .find((r) => r.class === "draft")
+        ?.limits.filter((line) => line.startsWith("These commands"));
+    expect(said(authorityView(policy, policy.limits ?? {}))).toEqual([
+      "These commands run on their own: bun test",
+      "These commands ask each time in Bash: ls ~/x",
+      "These commands ask each time in RunTests: /usr/bin/make",
+    ]);
+    // A tool placed in `ship` asks as a whole: the listed commands are said of the others.
+    const shipped = expandAuthority(
+      { ...block, tools: { Bash: "ship", RunCommand: "draft", RunTests: "draft" } },
+      { tools },
+    ).policy;
+    expect(said(authorityView(shipped, shipped.limits ?? {}))).toEqual([
+      "These commands run on their own: ls ~/x, bun test",
+      "These commands ask each time in RunTests: /usr/bin/make",
+    ]);
+  });
+
+  test("each listed command is read once, however many tools run it", () => {
+    const names = LISTED.filter((name) => name !== "Bash");
+    const block = listing(
+      Array.from({ length: 5 }, (_, i) => `tool${i} check`),
+      Object.fromEntries(names.map((name) => [name, "draft" as const])),
+    );
+    const readings = (tools: readonly string[]): number => {
+      const { toLowerCase } = String.prototype;
+      let count = 0;
+      String.prototype.toLowerCase = function (this: string) {
+        if (/^tool\d check$/.test(this)) count += 1;
+        return toLowerCase.call(this);
+      };
+      try {
+        expect(expandAuthority(block, { tools: tools.map(keyOf) }).rules.length).toBeGreaterThan(9);
+      } finally {
+        String.prototype.toLowerCase = toLowerCase;
+      }
+      return count;
+    };
+    const one = readings(names.slice(0, 1));
+    expect(one).toBeGreaterThan(0);
+    expect(readings(names)).toBe(one);
+  });
+
+  test("a listed command that ends in an option runs on its own only as written", () => {
+    const block = listing(["tsc --noEmit", "python -c", "python -m pytest", "tool --mode=fast"]);
+    const { rules } = expandAuthority(block, { tools: ["bash"] });
+    expect(rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern)).toEqual([
+      "Bash(tsc --noEmit)",
+      "Bash(python -c)",
+      "Bash(python -m pytest)",
+      "Bash(python -m pytest *)",
+      "Bash(tool --mode=fast)",
+      "Bash(tool --mode=fast *)",
+    ]);
+    const text = (pattern: string) => rules.find((r) => r.pattern === pattern)?.allows;
+    expect(text("Bash(tsc --noEmit)")).toBe("Runs tsc --noEmit on its own, exactly as written");
+    expect(text("Bash(python -m pytest)")).toBe("Runs python -m pytest on its own");
+    // The last word is read without its quotes.
+    const quoted = ['python "-c"', "ruby '-e'", "node -'e'", 'tool "--mode=fast"'];
+    const byQuote = expandAuthority(listing(quoted), { tools: ["bash"] }).rules;
+    expect(byQuote.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern)).toEqual([
+      'Bash(python "-c")',
+      "Bash(ruby '-e')",
+      "Bash(node -'e')",
+      'Bash(tool "--mode=fast")',
+      'Bash(tool "--mode=fast" *)',
+    ]);
+    const set = ruleSetOf(block, { tools: ["bash"] });
+    for (const [command, decision] of [
+      ["tsc --noEmit", "allow"],
+      ["tsc --noEmit x", "ask"],
+      ["python -c 'x'", "ask"],
+      ["python -m pytest a", "allow"],
+      ["tool --mode=fast a", "allow"],
+    ] as const) {
+      expect([command, decide(set, callOf("Bash", { command }))]).toEqual([command, decision]);
+    }
+  });
+
+  test("a settings allow over one of these asks is a conflict, and the preview marks the ask", () => {
+    const tools = ["bash", "runCommand", "runTests", "format"];
+    const block = listing(["bun test"], { Format: "draft" });
+    const { rules } = expandAuthority(block, { tools });
+    const TABLE: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ["(git *)", ["ship"]],
+      ["(git push origin main)", ["ship"]],
+      ["(git -C . push)", ["ship"]],
+      ["(npm *)", ["ship"]],
+      ["(strace git push *)", ["ship"]],
+      // By all the words of a command, wherever the allow's own end.
+      ["(gh pr *)", ["ship"]],
+      ["(gh pr **)", ["ship"]],
+      ["(gh pr m*)", ["ship"]],
+      ["(git pu* origin)", ["ship"]],
+      ["(crewhaus work *)", ["ship"]],
+      ["(yarn npm *)", ["ship"]],
+      ["(git config *)", ["ship"]],
+      ["(git config set *)", ["ship"]],
+      ["(git config --global alias.*)", ["ship"]],
+      ["(git -c alias*)", ["ship"]],
+      ["(git-push *)", ["ship"]],
+      // With options in front of a word.
+      ["(git -C *)", ["ship"]],
+      ["(git -C . pu* origin)", ["ship"]],
+      ["(git -*)", ["ship"]],
+      ["(gh -R o/r pr *)", ["ship"]],
+      ["(gh pr -R o/r *)", ["ship"]],
+      ["(pnpm -r *)", ["ship"]],
+      // A wildcard in an option's value, or right behind a word, stands for the words after it.
+      ["(gh -R my-org/*)", ["ship"]],
+      ["(git -C packages/*)", ["ship"]],
+      ["(git --git-dir=/x/*)", ["ship"]],
+      ["(yarn workspace*)", ["ship"]],
+      ["(git subtree*)", ["ship"]],
+      ["(npm run g*)", ["ship"]],
+      // Inside the name of a word that runs another command.
+      ["(npm r*)", ["ship"]],
+      ["(npm ru*)", ["ship"]],
+      ["(npm e*)", ["ship"]],
+      ["(pnpm e*)", ["ship"]],
+      ["(pnpm r*)", ["ship"]],
+      ["(yarn w*)", ["ship"]],
+      ["(git su*)", ["ship"]],
+      ["(git b*)", ["ship"]],
+      ["(git -C . sub*)", ["ship"]],
+      ["(yarn workspace web e*)", ["ship"]],
+      // A program an ask reads a command through: what it runs can't be told.
+      ["(bash -c *)", ["ship", "govern"]],
+      ["(sudo *)", ["ship", "govern"]],
+      ["(env *)", ["ship", "govern"]],
+      ["(xargs *)", ["ship", "govern"]],
+      ["(eval *)", ["ship", "govern"]],
+      ["(timeout 60 *)", ["ship", "govern"]],
+      ["(sudo -u me env A=1 *)", ["ship", "govern"]],
+      ["(env git*)", ["ship", "govern"]],
+      ["(sudo make*)", ["ship", "govern"]],
+      ["(sudo git push *)", ["ship"]],
+      ["(/usr/bin/env *)", ["ship", "govern"]],
+      // Any program of a directory.
+      ["(node_modules/.bin/*)", ["ship"]],
+      ["(./bin/*)", ["ship"]],
+      ["(~/bin/*)", ["ship"]],
+      ["(bin/**)", ["ship"]],
+      ["(/opt/homebrew**)", ["ship"]],
+      ["(bin/gi*)", ["ship"]],
+      // The program by a path, at a version and behind other words.
+      ["(/usr/bin/git *)", ["ship"]],
+      ["(npm@10 *)", ["ship"]],
+      ["(env git *)", ["ship"]],
+      // Behind a word that runs another command.
+      ["(git subtree *)", ["ship"]],
+      ["(yarn workspace web *)", ["ship"]],
+      ["(npm run *)", ["ship"]],
+      ["(git -C . subtree *)", ["ship"]],
+      ["(git submodule *)", ["ship"]],
+      ["(git submodule --quiet foreach *)", ["ship"]],
+      ["(git bisect run *)", ["ship"]],
+      ["(yarn workspace web pub*)", ["ship"]],
+      ["(pnpm recursive exec *)", ["ship"]],
+      ["(gh pr view *)", []],
+      ["(gh issue *)", []],
+      ["(gh -R o/r issue *)", []],
+      ["(git log *)", []],
+      ["(git --no-pager log *)", []],
+      ["(git -C . status *)", []],
+      ["(git -c user.name=x commit *)", []],
+      ["(npm test *)", []],
+      ["(npm run build *)", []],
+      // A word that goes on names what runs, unless a runner or a ship command starts that way.
+      ["(npm run test:*)", []],
+      ["(bun run lint*)", []],
+      ["(yarn run lint:*)", []],
+      ["(pnpm run build:*)", []],
+      // An option that holds its value takes no other.
+      ["(git --git-dir=/x log *)", []],
+      ["(git -C. log *)", []],
+      ["(gh --repo=o/r issue *)", []],
+      ["(npm --prefix=web test *)", []],
+      // A runner's own commands that run no other.
+      ["(git submodule status *)", []],
+      ["(git bisect log *)", []],
+      ["(git subtree split *)", []],
+      ["(yarn workspace web test *)", []],
+      ["(pnpm recursive test *)", []],
+      ["(pnpm multi test *)", []],
+      ["(pnpm m test *)", []],
+      ["(git diff *)", []],
+      ["(git add *)", []],
+      ["(make*)", []],
+      ["(sudo make *)", []],
+      ["(env A=1 make *)", []],
+      ["(timeout 60 make *)", []],
+      ["(bash scripts/*)", []],
+      ["(bash scripts/check.sh *)", []],
+      ["(bin/check*)", []],
+      ["(./gradlew *)", []],
+      // A sign behind a `\` is the sign itself.
+      ["(git log \\*)", []],
+      ["(gh -R my-org\\*)", []],
+      // Their `run` starts no other command.
+      ["(gh run *)", []],
+      ["(gh workflow run *)", []],
+      ["(crewhaus run *)", []],
+      ["(crewhaus eval run *)", []],
+      ["(npm t*)", []],
+      ["(yarn test*)", []],
+      ["(pnpm build*)", []],
+      ["(git log*)", []],
+      ["(git st*)", []],
+      ["(git com*)", []],
+      ["(tsc@5*)", []],
+      ["(crewhaus eval *)", []],
+      ["(mkdir skills.d *)", []],
+      ["(**)", ["ship", "govern"]],
+      ["(*)", ["ship", "govern"]],
+      ["", ["ship", "govern"]],
+      ["(sed ** crewhaus.yaml)", ["govern"]],
+      ["(git status)", []],
+      ["(bun test *)", []],
+      ["(strace *)", []],
+    ];
+    const read = (pattern: string) => {
+      const setting: PermissionRule = { type: "alwaysAllow", pattern, source: "settings" };
+      const { rows, conflicts } = previewAuthority(block, { tools }, [setting]);
+      const marked = rows.filter((r) => r.overriddenBy !== undefined);
+      return {
+        // Which ask of each class the conflict names; the tool's own class is the bare ask.
+        named: conflictsWith([setting], rules).map((c) => [c.agreement.class, c.agreement.pattern]),
+        rows: marked.map((r) => r.rule.pattern),
+        preview: conflicts.map((c) => [c.agreement.class, c.agreement.pattern]),
+        marked: [...new Set(marked.map((r) => r.class))].filter(
+          (c) => c === "ship" || c === "govern",
+        ),
+      };
+    };
+    for (const tool of ["Bash", "RunCommand"]) {
+      for (const [scope, classes] of TABLE) {
+        const { named, preview, marked } = read(`${tool}${scope}`);
+        const fixed = named.filter(([cls]) => cls === "ship" || cls === "govern");
+        expect([tool, scope, fixed.map(([cls]) => cls)]).toEqual([tool, scope, [...classes]]);
+        expect([tool, scope, preview]).toEqual([tool, scope, named]);
+        expect([tool, scope, marked]).toEqual([tool, scope, [...classes]]);
+        // The rest is the ask for the whole tool, never the one over how a line is written.
+        expect(named.filter(([cls]) => cls === "publish")).toEqual([["publish", tool]]);
+      }
+    }
+    // The words of an allow are read once from each place, however many ways lead there.
+    const long = `Bash(pnpm ${"m -a ".repeat(60)}m test*)`;
+    expect(read(long).named).toEqual([["publish", "Bash"]]);
+    // An allow whose tool is a pattern is compared by its own text too.
+    expect(read("Ba*(sudo *)").named.map(([cls]) => cls)).toEqual(["ship", "govern", "publish"]);
+    expect(read("Ba*(strace git push *)").named).toEqual([
+      ["ship", "Bash(**git** push**)"],
+      ["publish", "Bash"],
+    ]);
+    // The preview marks an ask over how a line is written only under an allow for every call.
+    expect(read("Bash(bun test *)").rows).toEqual(["Bash"]);
+    expect(read("Bash(**)").rows).toContain("Bash(**$**)");
+    // A pattern for the programs of a directory is compared by their names.
+    for (const [scope, ask] of [["/usr/lib/git-core/git-*", "**git-push**"]]) {
+      expect(read(`RunCommand(${scope})`).named).toEqual([
+        ["ship", `RunCommand(${ask})`],
+        ["publish", "RunCommand"],
+      ]);
+    }
+    expect(read("RunTests(git *)").named).toEqual([
+      ["ship", "RunTests(**git** push**)"],
+      ["publish", "RunTests"],
+    ]);
+    // `Format` writes the paths it is given: those are compared as paths.
+    expect(read("Format(skills/**)").named).toEqual([
+      ["govern", "Format(skills/**)"],
+      ["draft", "Format"],
+    ]);
+    expect(read("Format(.)").named).toEqual([
+      ["govern", "Format(crewhaus.yaml)"],
+      ["draft", "Format"],
+    ]);
+    expect(read("Format(src/**)").named).toEqual([["draft", "Format"]]);
+    expect(read("Format(git *)").named).toEqual([
+      ["ship", "Format(**git** push**)"],
+      ["draft", "Format"],
+    ]);
+  }, 60_000); // each of some forty settings is compared with every generated rule of four tools, twice
+
+  test("a settings allow is reported as ship exactly when it covers a ship command's line", () => {
+    const { rules } = expandAuthority(listing(["bun test"]), { tools: ["bash", "runCommand"] });
+    const ships = rules.filter((r) => r.class === "ship");
+    // Each family's command plain, by a path, and behind each program the matcher reads through,
+    // alone and with a word after it. The allows are cut from the ship program on.
+    const OWN_WORDS: Readonly<Record<string, string>> = {
+      timeout: "timeout 60",
+      nice: "nice -n 5",
+    };
+    const frames: ReadonlyArray<readonly [string, string]> = [
+      ["", ""],
+      ["/usr/bin/", ""],
+      ["node_modules/.bin/", ""],
+      ...WRAPPER_PROGRAMS.map((name) => [`${OWN_WORDS[name] ?? name} `, ""] as const),
+      ...SHELL_PROGRAMS.map((name) => [`${name} -c '`, "'"] as const),
+    ];
+    const lines = frames.flatMap(([before, after]) =>
+      SHIP_COMMAND_FAMILIES.flatMap((family) =>
+        ["", " x"].map((more) => `${before}${family.join(" ")}${more}${after}`),
+      ),
+    );
+    let seed = 90_089;
+    console.log(`settings allows: seed ${seed}`);
+    const next = (below: number): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return Math.floor((seed / 2_147_483_648) * below);
+    };
+    const allows = new Set<string>();
+    while (allows.size < 400) {
+      const [before, after] = frames[next(frames.length)] ?? ["", ""];
+      const words = [...(SHIP_COMMAND_FAMILIES[next(SHIP_COMMAND_FAMILIES.length)] ?? [])];
+      const at = next(words.length);
+      const word = words[at] ?? "";
+      const how = next(4);
+      if (how === 0) {
+        // Cut inside a word, or right behind it.
+        const kept = [...words.slice(0, at), word.slice(0, 1 + next(word.length))];
+        allows.add(`${before}${kept.join(" ")}*${after}`);
+      } else if (how === 1) {
+        words[at] = "*";
+        allows.add(`${before}${words.join(" ")}${after}`);
+      } else if (how === 2) {
+        allows.add(`${before}${words.slice(0, at + 1).join(" ")} *${after}`);
+      } else {
+        // Another command of the same program.
+        const other = [...words.slice(0, Math.max(at, 1)), "status"];
+        allows.add(`${before}${other.join(" ")}${next(2) === 0 ? " *" : ""}${after}`);
+      }
+    }
+    const counts = { covered: 0, quiet: 0 };
+    for (const allow of allows) {
+      const tool = next(2) === 0 ? "Bash" : "RunCommand";
+      const rule = compilePattern(`${tool}(${allow})`);
+      const covered = lines.some((line) =>
+        matchesPattern(
+          rule,
+          tool,
+          {},
+          { polarity: "allow", operativeValues: [{ kind: "command", canonical: [line] }] },
+        ),
+      );
+      counts[covered ? "covered" : "quiet"] += 1;
+      const setting: PermissionRule = {
+        type: "alwaysAllow",
+        pattern: `${tool}(${allow})`,
+        source: "settings",
+      };
+      expect([tool, allow, conflictsWith([setting], ships).length > 0]).toEqual([
+        tool,
+        allow,
+        covered,
+      ]);
+    }
+    expect(counts.covered).toBeGreaterThan(200);
+    expect(counts.quiet).toBeGreaterThan(40);
+  }, 60_000); // four hundred settings, each compared with some nine hundred lines and the ship asks
 });

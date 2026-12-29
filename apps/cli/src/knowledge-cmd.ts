@@ -70,7 +70,6 @@ import {
   planErasure,
 } from "@crewhaus/knowledge-index/erasure";
 import { isMemoryEntryId } from "@crewhaus/memory-store";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   KNOWLEDGE_ERASE_SCHEMA,
   KNOWLEDGE_LIST_SCHEMA,
@@ -709,12 +708,6 @@ async function find(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<n
 }
 
 async function reindex(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<number> {
-  const agentTool = io.env[AGENT_TOOL_ENV];
-  if (agentTool !== undefined && agentTool !== "") {
-    throw new KnowledgeCmdError(
-      "knowledge reindex: this command was started by an agent's tool; a person does this",
-    );
-  }
   if (!here.registered) throw new KnowledgeCmdError(here.unbound ?? NOT_REGISTERED);
   const built = await buildShard({ ...here.read, hangarRoot: here.hangarRoot });
   if (!built.ok) throw new KnowledgeCmdError(`The search index was not written: ${built.reason}`);

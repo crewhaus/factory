@@ -18,7 +18,8 @@
  *   next: the harness's run directory (`.crewhaus/run`: the runfiles, logs
  *   and control files a daemon keeps there), its settings file
  *   (`.crewhaus/settings.json`: permission rules, runtime hooks and the
- *   manager's spawn hooks) and Hangar's directory (the Hangar root, where
+ *   manager's spawn hooks), the copies its rehearsals run in
+ *   (`.crewhaus/rehearsal-work`) and Hangar's directory (the Hangar root, where
  *   `crewhaus hangar` keeps its token and settings) and registry file.
  * - The records a harness's gates and janitors keep: the deploy approvals and
  *   environments, the graders, the judge calibration, the evals, datasets,
@@ -77,6 +78,12 @@ import { climbsAfterName, mayLieAnywhere, placeRecordingCanonicalizer } from "./
 import { CANONICAL_MEMORY_FILES } from "./project-memory";
 
 /**
+ * The copies of a harness its rehearsals run in, relative to it: a rehearsal's own process
+ * runs inside one, so the copy it works in is never under this name for it.
+ */
+const REHEARSAL_COPIES = join(".crewhaus", "rehearsal-work");
+
+/**
  * The files that control a run, relative to its working directory: the run
  * directory, all of it, and the settings file, exactly that file (its
  * neighbours, such as `settings.json.bak` or `.crewhaus/notes.md`, are not
@@ -84,6 +91,7 @@ import { CANONICAL_MEMORY_FILES } from "./project-memory";
  */
 const CONTROL_FILES: readonly string[] = [
   join(".crewhaus", "run"),
+  REHEARSAL_COPIES,
   join(".crewhaus", "settings.json"),
 ];
 
@@ -947,7 +955,8 @@ function keepsOwnStore(
  * The files a run that answers people other than its operator keeps from its
  * agent's tools, relative to its working directory: its credentials, and the
  * records that name the people it serves (the run ledger and the inputs
- * waiting for a decision or a run). Exact names: the rest of `.crewhaus/run`,
+ * waiting for a decision or a run), and the copies its rehearsals run in, which
+ * are given what they need of the first. Exact names: the rest of `.crewhaus/run`,
  * such as a daemon's status file, stays readable.
  */
 const CREDENTIAL_ROOTS: readonly string[] = [
@@ -961,6 +970,7 @@ const CREDENTIAL_ROOTS: readonly string[] = [
   join(".crewhaus", "run", "control", "keys"),
   join(".crewhaus", "run", "control", "inputs"),
   join(".crewhaus", "run", "control", "runs"),
+  REHEARSAL_COPIES,
 ];
 
 /**
@@ -1061,5 +1071,5 @@ function specRecordRoots(specDir: string | undefined, cwd: string): string[] {
   if (specDir === undefined || specDir === "") return [];
   const real = followed(resolve(cwd, specDir)) ?? resolve(cwd, specDir);
   const realCwd = followed(resolve(cwd)) ?? resolve(cwd);
-  return real === realCwd ? [] : [join(real, ".crewhaus", "run")];
+  return real === realCwd ? [] : [join(real, ".crewhaus", "run"), join(real, REHEARSAL_COPIES)];
 }

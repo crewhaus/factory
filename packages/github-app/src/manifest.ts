@@ -157,6 +157,38 @@ export function appSettingsUrl(opts: {
   return maskCredentialTokens(url) === url ? url : undefined;
 }
 
+/**
+ * An installation's settings page on GitHub, where its account's owner accepts permissions
+ * and picks repositories; `undefined` under the rule of {@link appSettingsUrl}.
+ */
+export function installationSettingsUrl(opts: {
+  readonly host: string;
+  readonly installationId: number;
+  readonly org?: string;
+}): string | undefined {
+  if ((opts.org ?? "").length >= ADDRESS_PART_MAX) return undefined;
+  const web = `https://${opts.host}`;
+  const at = `settings/installations/${opts.installationId}`;
+  const url =
+    opts.org === undefined
+      ? `${web}/${at}`
+      : `${web}/organizations/${encodeURIComponent(opts.org)}/${at}`;
+  return maskCredentialTokens(url) === url ? url : undefined;
+}
+
+/**
+ * What an app asks for and an installation does not hold, each `<permission>:<level>`: its
+ * owner has not accepted it yet. A `write` covers a `read`.
+ */
+export function lackingPermissions(
+  asked: Permissions,
+  held: Readonly<Partial<Record<string, string>>>,
+): readonly string[] {
+  return Object.entries(asked)
+    .filter(([key, level]) => held[key] !== level && held[key] !== "write")
+    .map(([key, level]) => `${key}:${level}`);
+}
+
 /** Where a person picks the repositories an app may reach. */
 export function installUrl(opts: { readonly host: string; readonly slug: string }): string {
   return `https://${opts.host}/apps/${opts.slug}/installations/new`;

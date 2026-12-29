@@ -977,6 +977,34 @@ export function startedByNothing(
   return opens;
 }
 
+/**
+ * Each run a conversation's own log has a stamp of, with the run the stamp names as the one
+ * that started it, and whether the log could be read whole. No log at all has no stamp.
+ *
+ * First consumer: the reading of what a run in progress holds (`./run-people`).
+ */
+export function startsInLog(
+  sessionRoot: string,
+  session: string,
+): {
+  readonly stamps: readonly { readonly run: string; readonly parent?: string }[];
+  readonly whole: boolean;
+} {
+  const stamps: { readonly run: string; readonly parent?: string }[] = [];
+  const { unread, truncated, damagedStamps } = scanStarts(
+    sessionRoot,
+    `${session}.jsonl`,
+    (line) => {
+      if (line.kind !== "stamp" || line.run === undefined) return;
+      stamps.push({
+        run: line.run,
+        ...(line.parent !== undefined ? { parent: line.parent } : {}),
+      });
+    },
+  );
+  return { stamps, whole: unread === 0 && !truncated && damagedStamps === 0 };
+}
+
 /** The logs in the folders of `sessionRoot`, sorted, at most {@link TOUCHED_LOGS} in each. */
 function sessionLogsIn(sessionRoot: SessionRoots): {
   readonly logs: readonly { readonly root: string; readonly id: string }[];

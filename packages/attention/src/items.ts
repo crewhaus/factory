@@ -37,6 +37,7 @@ type ItemExtras = Partial<
     | "previous"
     | "body"
     | "bodyWithheld"
+    | "hidden"
     | "sensitivity"
     | "deferral"
   >
@@ -99,6 +100,7 @@ export function draftItem(spec: ItemSpec): Drafted {
     ...pick("previous"),
     ...pick("body"),
     ...pick("bodyWithheld"),
+    ...pick("hidden"),
     freshness: spec.freshness,
   };
   return { item, latestAt: spec.latestAt };

@@ -66,139 +66,75 @@
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(gh pr merge)"
+      "pattern": "Bash(**git** push**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(gh pr merge *)"
+      "pattern": "Bash(**git-push**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push --force)"
+      "pattern": "Bash(**git** send-pack**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push --force *)"
+      "pattern": "Bash(**git-send-pack**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push * --force)"
+      "pattern": "Bash(**git** http-push**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push * --force *)"
+      "pattern": "Bash(**git-http-push**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push --force-with-lease*)"
+      "pattern": "Bash(**gh** merge**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push * --force-with-lease*)"
+      "pattern": "Bash(**gh** release**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push -f)"
+      "pattern": "Bash(**gh** api**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push -f *)"
+      "pattern": "Bash(**npm** pu**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push * -f)"
+      "pattern": "Bash(**bun** publish**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(git push * -f *)"
+      "pattern": "Bash(**pnpm** publish**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(gh release create)"
+      "pattern": "Bash(**yarn** publish**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(gh release create *)"
+      "pattern": "Bash(**crewhaus** deploy**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(npm publish)"
+      "pattern": "Bash(**crewhaus** merge**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(npm publish *)"
+      "pattern": "Bash(**crewhaus** revert**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(crewhaus deploy promote)"
+      "pattern": "Bash(**git**alias.**=**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(crewhaus deploy promote *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(crewhaus work merge)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(crewhaus work merge *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(crewhaus work revert)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(crewhaus work revert *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(git push)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(git push *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(bun publish)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(bun publish *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(pnpm publish)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(pnpm publish *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(yarn publish)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(yarn publish *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(yarn npm publish)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(yarn npm publish *)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(gh api)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(gh api *)"
+      "pattern": "Bash(**git** config** alias.**)"
     },
     {
       "type": "alwaysAsk",
@@ -211,10 +147,6 @@
     {
       "type": "alwaysAsk",
       "pattern": "Bash(**.crewhaus**)"
-    },
-    {
-      "type": "alwaysAsk",
-      "pattern": "Bash(**skills/**)"
     },
     {
       "type": "alwaysAsk",
@@ -242,11 +174,367 @@
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(**eval/dataset.jsonl**)"
+      "pattern": "Bash(**dataset.jsonl**)"
     },
     {
       "type": "alwaysAsk",
-      "pattern": "Bash(**eval/sentinel**)"
+      "pattern": "Bash(**sentinel.jsonl**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**sentinel-baseline**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills/**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills **)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills\t**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills\n**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills;**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills&**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills|**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills<**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills>**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills)**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills'**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills\"**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills:**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills,**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills}**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**$**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**`**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** ~**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**=~**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**{**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** sh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/sh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** bash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/bash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** dash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/dash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** zsh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/zsh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** ksh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/ksh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** mksh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/mksh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** ash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/ash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** yash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/yash -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** posh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/posh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** fish -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/fish -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** csh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/csh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** tcsh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/tcsh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** pwsh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/pwsh -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** powershell -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/powershell -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** cmd /**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**/cmd /**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**sh.exe -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**powershell.exe -**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**cmd.exe /**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**sh +**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** sh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/sh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** bash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/bash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** dash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/dash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** zsh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/zsh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** ksh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/ksh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** mksh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/mksh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** ash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/ash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** yash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/yash)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** posh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/posh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** fish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/fish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** csh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/csh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** tcsh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/tcsh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** pwsh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/pwsh)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** powershell)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **/powershell)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **sh.exe)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **powershell.exe)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(** **cmd.exe)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**\\***)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**\\?**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**[**)"
     },
     {
       "type": "alwaysAsk",
@@ -325,52 +613,124 @@
       "Write(eval/dataset.jsonl)",
       "Write(eval/sentinel.jsonl)",
       "Write(eval/sentinel-baseline/**)",
-      "Bash(gh pr merge)",
-      "Bash(gh pr merge *)",
-      "Bash(git push --force)",
-      "Bash(git push --force *)",
-      "Bash(git push * --force)",
-      "Bash(git push * --force *)",
-      "Bash(git push --force-with-lease*)",
-      "Bash(git push * --force-with-lease*)",
-      "Bash(git push -f)",
-      "Bash(git push -f *)",
-      "Bash(git push * -f)",
-      "Bash(git push * -f *)",
-      "Bash(gh release create)",
-      "Bash(gh release create *)",
-      "Bash(npm publish)",
-      "Bash(npm publish *)",
-      "Bash(crewhaus deploy promote)",
-      "Bash(crewhaus deploy promote *)",
-      "Bash(crewhaus work merge)",
-      "Bash(crewhaus work merge *)",
-      "Bash(crewhaus work revert)",
-      "Bash(crewhaus work revert *)",
-      "Bash(git push)",
-      "Bash(git push *)",
-      "Bash(bun publish)",
-      "Bash(bun publish *)",
-      "Bash(pnpm publish)",
-      "Bash(pnpm publish *)",
-      "Bash(yarn publish)",
-      "Bash(yarn publish *)",
-      "Bash(yarn npm publish)",
-      "Bash(yarn npm publish *)",
-      "Bash(gh api)",
-      "Bash(gh api *)",
+      "Bash(**git** push**)",
+      "Bash(**git-push**)",
+      "Bash(**git** send-pack**)",
+      "Bash(**git-send-pack**)",
+      "Bash(**git** http-push**)",
+      "Bash(**git-http-push**)",
+      "Bash(**gh** merge**)",
+      "Bash(**gh** release**)",
+      "Bash(**gh** api**)",
+      "Bash(**npm** pu**)",
+      "Bash(**bun** publish**)",
+      "Bash(**pnpm** publish**)",
+      "Bash(**yarn** publish**)",
+      "Bash(**crewhaus** deploy**)",
+      "Bash(**crewhaus** merge**)",
+      "Bash(**crewhaus** revert**)",
+      "Bash(**git**alias.**=**)",
+      "Bash(**git** config** alias.**)",
       "Bash(**crewhaus.yaml**)",
       "Bash(**crewhaus.yml**)",
       "Bash(**.crewhaus**)",
-      "Bash(**skills/**)",
       "Bash(**AGENTS.md**)",
       "Bash(**CLAUDE.md**)",
       "Bash(**CODE-COMPANION.md**)",
       "Bash(**AGENT.md**)",
       "Bash(**LESSONS.md**)",
       "Bash(**graders.yaml**)",
-      "Bash(**eval/dataset.jsonl**)",
-      "Bash(**eval/sentinel**)",
+      "Bash(**dataset.jsonl**)",
+      "Bash(**sentinel.jsonl**)",
+      "Bash(**sentinel-baseline**)",
+      "Bash(**skills/**)",
+      "Bash(**skills **)",
+      "Bash(**skills\t**)",
+      "Bash(**skills\n**)",
+      "Bash(**skills;**)",
+      "Bash(**skills&**)",
+      "Bash(**skills|**)",
+      "Bash(**skills<**)",
+      "Bash(**skills>**)",
+      "Bash(**skills)**)",
+      "Bash(**skills'**)",
+      "Bash(**skills\"**)",
+      "Bash(**skills:**)",
+      "Bash(**skills,**)",
+      "Bash(**skills}**)",
+      "Bash(**$**)",
+      "Bash(**`**)",
+      "Bash(** ~**)",
+      "Bash(**=~**)",
+      "Bash(**{**)",
+      "Bash(** sh -**)",
+      "Bash(**/sh -**)",
+      "Bash(** bash -**)",
+      "Bash(**/bash -**)",
+      "Bash(** dash -**)",
+      "Bash(**/dash -**)",
+      "Bash(** zsh -**)",
+      "Bash(**/zsh -**)",
+      "Bash(** ksh -**)",
+      "Bash(**/ksh -**)",
+      "Bash(** mksh -**)",
+      "Bash(**/mksh -**)",
+      "Bash(** ash -**)",
+      "Bash(**/ash -**)",
+      "Bash(** yash -**)",
+      "Bash(**/yash -**)",
+      "Bash(** posh -**)",
+      "Bash(**/posh -**)",
+      "Bash(** fish -**)",
+      "Bash(**/fish -**)",
+      "Bash(** csh -**)",
+      "Bash(**/csh -**)",
+      "Bash(** tcsh -**)",
+      "Bash(**/tcsh -**)",
+      "Bash(** pwsh -**)",
+      "Bash(**/pwsh -**)",
+      "Bash(** powershell -**)",
+      "Bash(**/powershell -**)",
+      "Bash(** cmd /**)",
+      "Bash(**/cmd /**)",
+      "Bash(**sh.exe -**)",
+      "Bash(**powershell.exe -**)",
+      "Bash(**cmd.exe /**)",
+      "Bash(**sh +**)",
+      "Bash(** sh)",
+      "Bash(** **/sh)",
+      "Bash(** bash)",
+      "Bash(** **/bash)",
+      "Bash(** dash)",
+      "Bash(** **/dash)",
+      "Bash(** zsh)",
+      "Bash(** **/zsh)",
+      "Bash(** ksh)",
+      "Bash(** **/ksh)",
+      "Bash(** mksh)",
+      "Bash(** **/mksh)",
+      "Bash(** ash)",
+      "Bash(** **/ash)",
+      "Bash(** yash)",
+      "Bash(** **/yash)",
+      "Bash(** posh)",
+      "Bash(** **/posh)",
+      "Bash(** fish)",
+      "Bash(** **/fish)",
+      "Bash(** csh)",
+      "Bash(** **/csh)",
+      "Bash(** tcsh)",
+      "Bash(** **/tcsh)",
+      "Bash(** pwsh)",
+      "Bash(** **/pwsh)",
+      "Bash(** powershell)",
+      "Bash(** **/powershell)",
+      "Bash(** **sh.exe)",
+      "Bash(** **powershell.exe)",
+      "Bash(** **cmd.exe)",
+      "Bash(**\\***)",
+      "Bash(**\\?**)",
+      "Bash(**[**)",
       "DeployRollback",
       "SpecPatchApply",
       "Bash",

@@ -19,8 +19,9 @@
  *                   evidence, and the files that control the run: the
  *                   harness's run files, settings, gate records, environment
  *                   files, compiled bundle and dependencies, Hangar's directory),
- *                   nor acts beneath a directory that holds one, the workspace
- *                   root aside, which the rules decide
+ *                   nor acts beneath a directory that holds one, apart from the
+ *                   workspace root and an ancestor that holds only the workspace's
+ *                   own roots, which the rules decide
  *   credentials   — on a run that sets `EvaluateOptions.credentialRoots`, a call
  *                   that names one of those files, or a file
  *                   `isCredentialFileName` matches, is denied, read-only or
@@ -47,7 +48,7 @@
  * §Policy engine.
  */
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   type LedgerRead,
   type StandingRuleRow,
@@ -69,6 +70,7 @@ import {
   matchesPattern,
 } from "@crewhaus/tool-permission-matcher";
 import {
+  appendRefusal,
   foldedName,
   isCredentialFileName,
   namesGitDirectory,
@@ -76,6 +78,19 @@ import {
 } from "@crewhaus/tool-safety/fs";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import { z } from "zod";
+import { DRIVE_PATH, floorKey, liesUnder, placeKey } from "./floor-key";
+import { type TextReading, textReading } from "./text-paths";
+
+export {
+  type InputText,
+  MAX_INPUT_DEPTH,
+  MAX_INPUT_ENTRIES,
+  type TextPlace,
+  type TextPlaces,
+  type TextReadingOptions,
+  inputTexts,
+  textPlaces,
+} from "./text-paths";
 
 export type PermissionMode = "default" | "plan" | "auto" | "bypass";
 export type RuleType = "alwaysAllow" | "alwaysDeny" | "alwaysAsk";
@@ -206,9 +221,13 @@ export type EvaluateOptions = {
    * it (`foldedName`), where the canonicaliser marks it `caseInsensitive`, and
    * where nothing says how its volume compares names: a path outside the
    * workspace, and the text of a tool that declares no paths. Any other value
-   * compares exactly. The text of a tool that declares no paths is not compared
-   * with the relative roots of {@link NAMES_IN_TEXT}, which are ordinary words
-   * and file names there; their absolute spellings still are.
+   * compares exactly. Each string of a tool that declares no paths, an object's
+   * keys and the path a `file:` URL names included, is compared by every place it
+   * names ({@link textPlaces}): as written, and where it lands from the working
+   * directory or the home directory. It is not compared with the relative roots of
+   * {@link NAMES_IN_TEXT}, which are ordinary words and file names there; their
+   * absolute spellings still are. An input too large or too deeply nested to read
+   * whole ({@link inputTexts}) is denied.
    *
    * When the list is not empty the floor also denies a call that is not
    * read-only and names a path with a name git treats as its own directory
@@ -219,7 +238,8 @@ export type EvaluateOptions = {
    * field declared `relocates` is left out, as its writer adds fixed
    * subdirectories and suffixes. A string from a tool that declares no paths
    * counts only when a name follows that one and it holds no `://`, whitespace
-   * or glob characters: a URL, a sentence, a search term or an exclude pattern
+   * or glob characters, and the place it lands at inside the workspace counts when
+   * that place does: a URL, a sentence, a search term or an exclude pattern
    * is not a path being written, and that tool may be a chat post, where the
    * deny would have no rule to lift it. Any other such string goes to the rules.
    */
@@ -259,11 +279,35 @@ export type EvaluateOptions = {
    * Absent ⇒ every absolute root is compared with such a directory.
    *
    * With them, a string from a tool that declares no paths that leads out of the
-   * working directory (`../x`) is also read joined to each of them, so it meets
-   * an absolute root where it lands. That reading is of the text as written: a
-   * link along it is not followed. Absent ⇒ no string is joined.
+   * working directory (`../x`) is also read joined to each absolute one of them, so
+   * it meets an absolute root there, and a place such a string lands at
+   * ({@link textLanding}) that lies inside the workspace is compared by its
+   * workspace-relative path alone. Absent ⇒ no string is joined, and every landing
+   * is compared by its absolute path.
    */
   readonly workspaceRoots?: ReadonlyArray<string>;
+  /**
+   * The home directory's absolute spellings (as the system names it, and with its links
+   * followed). A string from a tool that declares no paths that is `~`, or starts with
+   * `~/`, is also read joined to each of them. Whose directory a `~name/` names is not
+   * known, so what follows it is read joined to each of them, to the workspace, and to each
+   * directory above one of these or above a file or directory a check keeps outside the
+   * workspace.
+   * Absent ⇒ no string is read from a home directory.
+   */
+  readonly homeRoots?: ReadonlyArray<string>;
+  /**
+   * Where a string from a tool that declares no paths lands: the absolute places it names,
+   * with `/` between names, every link along it followed as the system follows it. It is
+   * given the text as written, since `..` after a link leads out of the directory the link
+   * leads to, or the absolute path a `~/` text or a `file:` URL stands for. The places are
+   * compared with the {@link protectedRoots}, {@link protectedFiles} and
+   * {@link credentialRoots}. `[]`: nothing opens the text, which is then read as written.
+   * `undefined`: something may open it, and where cannot be told, so it counts as naming
+   * every root. The runtime gives a reader of its own to each evaluation of a call.
+   * Absent ⇒ no string is followed through a link.
+   */
+  readonly textLanding?: (text: string) => ReadonlyArray<string> | undefined;
 };
 
 /**
@@ -439,64 +483,6 @@ function noSandboxReason(toolName: string): string {
   return `tool "${toolName}" requires a sandbox, and the runtime reports none (CREWHAUS_SANDBOX is noop or names no backend — set it to docker or podman, or leave it unset for docker)`;
 }
 
-/** A Windows drive path (`C:\srv\ws`, `C:/srv/ws`, the bare `C:`): absolute, as the runtime's canonicaliser spells a path on Windows. */
-const DRIVE_PATH = /^[A-Za-z]:(?:[\\/]|$)/;
-
-/**
- * A path as the floor compares it: `\\` as `/`, `.` and `..` collapsed, no
- * trailing `/`, in Unicode normal form C (a name spelled with a combining
- * accent is the precomposed one, as on macOS), and with each name folded
- * ({@link foldedName}) where the filesystem does not tell names apart by case.
- * One pass over the string, and
- * no `node:path`: the path is model-written and can be long (critic8).
- *
- * A drive path is absolute, as a UNC one (`\\host\share`) already is: its
- * key is `/c:/srv/ws`, the drive lower-cased (a letter names one drive in
- * either case) and held as the first name, which no `..` pops. Read as
- * relative, the workspace root's own Windows spelling `C:/srv/ws` was a
- * directory INSIDE the workspace holding every root, and the `above`
- * reading refused each writer that acts on `.` — GitCommit, GitAdd `.`,
- * Lint, Format — on every Windows harness (design §10: the workspace root
- * is left to the rules). `drives: false` reads one as written, relative —
- * a directory named `C:` on POSIX, where `C:/../x` is `x`.
- */
-function floorKey(path: string, fold: boolean, drives = true): string {
-  const drive = drives && DRIVE_PATH.test(path);
-  const absolute = drive || path.startsWith("/") || path.startsWith("\\");
-  const names: string[] = drive ? [path.slice(0, 2).toLowerCase()] : [];
-  const pinned = names.length;
-  for (const written of (drive ? path.slice(2) : path).split(/[\\/]/)) {
-    const name = fold ? foldedName(written) : written;
-    if (name === "" || name === ".") continue;
-    if (name === "..") {
-      if (names.length > pinned && names[names.length - 1] !== "..") names.pop();
-      else if (!absolute) names.push("..");
-      continue;
-    }
-    names.push(name);
-  }
-  const joined = `${absolute ? "/" : ""}${names.join("/")}`;
-  return (joined === "" ? "." : joined).normalize("NFC");
-}
-
-/** Whether `path` is `root` or lies under it (both {@link floorKey}s). */
-function liesUnder(path: string, root: string): boolean {
-  if (path === root) return true;
-  return root === "/" ? path.startsWith("/") : path.startsWith(`${root}/`);
-}
-
-/** Every string in `input`, however deep (a tool that declares no operative arguments). */
-function inputStrings(input: unknown, out: string[] = [], depth = 0): string[] {
-  if (typeof input === "string") {
-    out.push(input);
-  } else if (depth < 8 && typeof input === "object" && input !== null) {
-    for (const value of Object.values(input as Record<string, unknown>)) {
-      inputStrings(value, out, depth + 1);
-    }
-  }
-  return out;
-}
-
 /** Is this floor key a workspace-relative path strictly inside the workspace (not `.`, not above it)? */
 function insideWorkspace(key: string): boolean {
   return key !== "." && !key.startsWith("/") && key !== ".." && !key.startsWith("../");
@@ -506,25 +492,38 @@ function insideWorkspace(key: string): boolean {
 type RootHit = {
   readonly root: string;
   readonly above?: string;
-  /** The call meets it only because a path in it may lie `anywhere`. */
-  readonly anywhere?: boolean;
+  /** The call meets it only because a path in it, or a string of its text, may lie `anywhere`. */
+  readonly anywhere?: "path" | "text";
+  /** The call meets it only because its input was not read whole. */
+  readonly unread?: boolean;
 };
 
 /**
- * A refusal no rule can lift, for what the call `does`. One for a path that may lie anywhere
- * says that, and what to write in its place.
+ * A refusal no rule can lift, for what the call `does`. One for a path that may lie anywhere,
+ * or for an input that was not read whole, says that, and what to send in its place.
  */
 function refusal(hit: RootHit, toolName: string, writes: boolean, does: string): DecisionDetails {
   const who = `\`${toolName}\`${writes ? " is not read-only" : ""}`;
-  if (hit.anywhere !== true) {
+  if (hit.unread === true) {
+    return {
+      decision: "deny",
+      reason: `${who}${writes ? ", and" : ":"} its input holds more, or is nested deeper, than can be checked, so it counts as a call that ${does}. Send it in smaller parts — no rule can allow that`,
+    };
+  }
+  if (hit.anywhere === undefined) {
     return {
       decision: "deny",
       reason: `${who} ${writes ? "and " : ""}${does} — no rule can allow that`,
     };
   }
+  // A text names no pattern, and a call may hold more of them than are looked up for one.
+  const instead =
+    hit.anywhere === "text"
+      ? ", or send the input in smaller parts"
+      : ", and write a pattern from the directory it lists";
   return {
     decision: "deny",
-    reason: `${who}${writes ? ", and" : ":"} where a path in the call leads cannot be told, so it counts as a call that ${does} — no rule can allow that. Use the file's ordinary path, or a shorter one, and write a pattern from the directory it lists`,
+    reason: `${who}${writes ? ", and" : ":"} where a path in the call leads cannot be told, so it counts as a call that ${does} — no rule can allow that. Use the file's ordinary path, or a shorter one${instead}`,
   };
 }
 
@@ -561,8 +560,8 @@ const NAMES_IN_TEXT: ReadonlySet<string> = new Set([
  * spelling the runtime's canonicaliser gives (workspace-relative and
  * absolute, symlinks followed, the name as sent), case folded where the
  * filesystem folds it — or, for a tool that declares none, from the strings
- * in its input as written (the runtime passes empty `floorValues` for one that
- * declares `[]`, whose strings are text). Read from a tool that declares none,
+ * in its input, each by every place it names ({@link textPlaces}; the runtime
+ * passes empty `floorValues` for one that declares `[]`, whose strings are text). Read from a tool that declares none,
  * the relative roots of {@link NAMES_IN_TEXT}, and any name below one, are not
  * taken for paths, so a label, a channel or a branch of that name, or a file of
  * that name in another system, is not refused: an absolute spelling is still
@@ -583,24 +582,26 @@ const NAMES_IN_TEXT: ReadonlySet<string> = new Set([
  * against the absolute roots outside the workspace
  * (`EvaluateOptions.workspaceRoots`; without it, every absolute root): `..` with a
  * Hangar root beside the workspace, and a link to the directory that holds one,
- * are caught, and an ancestor is never refused for the workspace's own roots. An
- * absolute place of such a value that lies inside the workspace is compared by its
- * workspace-relative path against the roots inside it. A pattern (`globPattern`) is
+ * are caught, and, given the workspace root's spellings, an ancestor is not refused
+ * for the workspace's own roots. An absolute place of such a value that lies inside
+ * the workspace is compared by its workspace-relative path against the roots inside
+ * it. A pattern (`globPattern`) is
  * compared as written, and from each directory a library may list it from
  * (`globStarts`), and one that leads out of its fixed start (`globClimbs`) walks every
- * root. A string
- * from a tool that declares none that leads out of the working directory is also read
- * where it lands from there, as written, with no link followed. A path with a name
- * git treats as its own directory is reported as {@link GIT_DIRECTORY}, before any
- * root is compared.
+ * root. A path with a name git treats as its own directory is reported as
+ * {@link GIT_DIRECTORY}, before any root is compared.
  */
-function protectedRootHit(call: ToolCallContext, opts: EvaluateOptions): RootHit | undefined {
+function protectedRootHit(
+  call: ToolCallContext,
+  opts: EvaluateOptions,
+  text: TextReading,
+): RootHit | undefined {
   if (call.readOnly || opts.protectedRoots === undefined || opts.protectedRoots.length === 0) {
     return undefined;
   }
   return rootHit(
     call.floorValues ?? call.operativeValues,
-    call.input,
+    text,
     opts.protectedRoots,
     undefined,
     false,
@@ -616,13 +617,17 @@ function protectedRootHit(call: ToolCallContext, opts: EvaluateOptions): RootHit
  * so a directory it acts beneath is never compared and StateImport keeps
  * importing into the directory holding a store.
  */
-function protectedFileHit(call: ToolCallContext, opts: EvaluateOptions): RootHit | undefined {
+function protectedFileHit(
+  call: ToolCallContext,
+  opts: EvaluateOptions,
+  text: TextReading,
+): RootHit | undefined {
   if (call.readOnly || opts.protectedFiles === undefined || opts.protectedFiles.length === 0) {
     return undefined;
   }
   const hit = rootHit(
     call.floorValues ?? call.operativeValues,
-    call.input,
+    text,
     opts.protectedFiles,
     undefined,
     call.checksOwnTargets === true,
@@ -640,15 +645,19 @@ function protectedFileHit(call: ToolCallContext, opts: EvaluateOptions): RootHit
  * declares `[]` has no such values (`floorValues` is empty for it), and what it
  * carries is text. A string from a tool that declares nothing counts as a path
  * unless it reads as text ({@link readsAsText}): that tool may be a chat post,
- * where the deny would have no rule to lift it. One that leads out of the
- * working directory is also compared where it lands from there
- * (`EvaluateOptions.workspaceRoots`), as written, with no link followed.
+ * where the deny would have no rule to lift it. A path is compared by every place
+ * it names ({@link textPlaces}), and the one a `file:` URL names is a path whatever
+ * it holds.
  */
-function credentialHit(call: ToolCallContext, opts: EvaluateOptions): RootHit | undefined {
+function credentialHit(
+  call: ToolCallContext,
+  opts: EvaluateOptions,
+  text: TextReading,
+): RootHit | undefined {
   if (opts.credentialRoots === undefined) return undefined;
   return rootHit(
     call.operativeValues ?? call.floorValues,
-    call.input,
+    text,
     opts.credentialRoots,
     isCredentialFileName,
     false,
@@ -680,29 +689,33 @@ function readsAsText(written: string): boolean {
 }
 
 /**
- * The walk both checks share: `values` (or `input`'s strings, when there are
+ * The walk both checks share: `values` (or the `text` of the input, when there are
  * none) against `roots`, and, when `names` is given, each spelling's last name
  * against it. A name is read as the spelling folds, so a folding volume's other
  * spellings of it are caught. When `names` is given, a string that reads as text
  * is compared to the roots whole, its case aside, and its last name goes unread.
  * The git-directory name check is the floor's alone: it runs when `names` is not
- * given, so the credential check never answers {@link GIT_DIRECTORY}. Given
- * `workspaceRoots`, a string that leads out of the working directory (`..`, or a
- * spelling starting `../`) is also read joined to each of them, absolute, and
- * meets the absolute roots where it lands; the text is not followed through a
- * link, and a string that stays inside is read as written alone. A value flagged
+ * given, so the credential check never answers {@link GIT_DIRECTORY}. Any other string
+ * is compared by every place it names ({@link textPlaces}): inside the workspace by its
+ * workspace-relative path, and with an absolute one against every root. A value flagged
  * outside may still land at, or walk, a place strictly inside the workspace: that
  * place is read by its workspace-relative path too, so it meets the roots inside the
  * workspace and the git-directory name check. `readsPatterns` reads a `globPattern`
  * value: its spellings as written, and each directory a library may list one of them from
  * (`globStarts`), or a pattern it may read one as (`globOtherReadings`), as a place named
  * and as a walk. Whether such a directory is there does not matter: a root is. A value
- * marked `anywhere` walks every root there is, inside the workspace or out; a root the
- * call names, or holds in a directory it names, is reported first.
+ * marked `anywhere`, or a string that may lead anywhere, walks every root there is, inside
+ * the workspace or out, and so does an input that was not read whole. Of the roots the call
+ * names, or holds in a directory it names, the first in the caller's order is reported, and
+ * before either of those two.
+ *
+ * Each spelling is read once and each key kept once, and a key is looked up among the
+ * roots with its parents, so the work grows with the call and not with the call times the
+ * roots.
  */
 function rootHit(
   values: ReadonlyArray<OperativeValue> | undefined,
-  input: unknown,
+  text: TextReading,
   roots: ReadonlyArray<string>,
   names?: (name: string) => boolean,
   insideOnly = false,
@@ -719,137 +732,225 @@ function rootHit(
     workspaceKeys.flatMap((root) =>
       key === root || !liesUnder(key, root) ? [] : [key.slice(root === "/" ? 1 : root.length + 1)],
     );
-  const candidates: Array<{
-    readonly path: string;
-    readonly fold: boolean;
-    readonly text?: boolean;
-    /** How the git-directory name check reads this spelling: only inside the workspace, or as text. */
-    readonly gitName: "workspace" | "text" | "none";
-  }> = [];
+  /** Has `spelling` been read before? Each is read once, however often the call holds it. */
+  const seen = new Set<string>();
+  const again = (spelling: string): boolean => {
+    if (seen.has(spelling)) return true;
+    seen.add(spelling);
+    return false;
+  };
+  const keys: NamedKey[] = [];
+  const nameKey = (key: string, fold: boolean, named: boolean): void => {
+    if (!again(`key ${fold} ${named} ${key}`)) keys.push({ key, fold, named });
+  };
   /** Directories the call acts beneath, as workspace-relative keys. */
-  const walked: Array<{
-    readonly key: string;
-    readonly fold: boolean;
-    readonly opensHidden: boolean;
-  }> = [];
+  const walked: WalkedKey[] = [];
+  const walk = (key: string, fold: boolean, opensHidden: boolean): void => {
+    if (!again(`walk ${fold} ${opensHidden} ${key}`)) walked.push({ key, fold, opensHidden });
+  };
+  let inGitDirectory = false;
   let anywhere = false;
+  let unread = false;
   if (values !== undefined) {
+    const readPath = (path: string, fold: boolean, relocates: boolean): void => {
+      const key = floorKey(path, fold);
+      if (!relocates && insideWorkspace(key) && namesGitDirectory(key)) inGitDirectory = true;
+      nameKey(key, fold, true);
+      // A drive path is also read as written, relative: on POSIX `C:/../.crewhaus/sessions/x`
+      // is a path into the logs, and on Windows the second reading only denies more.
+      if (DRIVE_PATH.test(path)) nameKey(floorKey(path, fold, false), fold, true);
+    };
+    const startsOf = new Map<string, ReadonlyArray<string>>();
     for (const value of values) {
       if (value.kind !== "path" || (value.globPattern === true && !readsPatterns)) continue;
       if (value.anywhere === true) anywhere = true;
       // A path outside the workspace was not walked: how its volume compares
       // names is not known, and folding it only widens what the floor catches.
       const fold = value.caseInsensitive === true || value.outsideWorkspace === true;
-      const gitName = value.relocates === true ? "none" : "workspace";
+      const relocates = value.relocates === true;
       const written = [...value.canonical, ...(value.spellings ?? [])];
       // A pattern names each directory a library may list it from, and walks it. The first
       // may be the workspace root, which is left to the rules; all others lie beneath the next.
       // Libraries read some patterns each in its own way: every reading counts.
       const starts =
         value.globPattern === true
-          ? written
-              .flatMap((p) => [p, ...globOtherReadings(p)])
-              .flatMap((p) => globStarts(p, { isThere: () => true }).starts.slice(0, 2))
-              .map(({ start }) => start)
+          ? written.flatMap((pattern) => {
+              const known = startsOf.get(pattern);
+              if (known !== undefined) return known;
+              const found = [pattern, ...globOtherReadings(pattern)]
+                .flatMap((p) => globStarts(p, { isThere: () => true }).starts.slice(0, 2))
+                .map(({ start }) => start);
+              startsOf.set(pattern, found);
+              return found;
+            })
           : [];
       // A place read from its absolute spelling alone also has a name inside the workspace.
       const landsInside = value.outsideWorkspace === true || value.globPattern === true;
       for (const path of [...written, ...starts]) {
-        candidates.push({ path, fold, gitName });
+        if (path === "" || again(`path ${fold} ${relocates} ${landsInside} ${path}`)) continue;
+        readPath(path, fold, relocates);
         if (!landsInside) continue;
-        for (const inside of fromWorkspace(floorKey(path, fold))) {
-          candidates.push({ path: inside, fold, gitName });
-        }
+        for (const inside of fromWorkspace(floorKey(path, fold))) readPath(inside, fold, relocates);
       }
       const opensHidden = value.beneathSkipsHidden !== true;
+      const outside = value.outsideWorkspace === true;
       const prefixes = value.globPattern === true ? starts : (value.beneath ?? []);
       for (const prefix of prefixes) {
+        if (again(`beneath ${fold} ${opensHidden} ${outside} ${landsInside} ${prefix}`)) continue;
         const key = floorKey(prefix, fold);
         // A directory outside the workspace (an ancestor of it, and a workspace link that
         // leads out, included) is compared where it lands, absolute, against the roots
         // outside the workspace.
-        if (insideWorkspace(key) || (value.outsideWorkspace === true && key.startsWith("/"))) {
-          walked.push({ key, fold, opensHidden });
-        }
+        if (insideWorkspace(key) || (outside && key.startsWith("/"))) walk(key, fold, opensHidden);
         if (!landsInside) continue;
         // One that lands inside the workspace meets the roots inside it, spelled as they are.
-        for (const inside of fromWorkspace(key)) walked.push({ key: inside, fold, opensHidden });
+        for (const inside of fromWorkspace(key)) walk(inside, fold, opensHidden);
       }
     }
   } else {
-    // Text as written: nothing says how the volume it lands on compares names.
-    for (const path of inputStrings(input)) {
-      candidates.push({
-        path,
-        fold: true,
-        text: true,
-        gitName: NOT_A_PATH.test(path) ? "none" : "text",
-      });
-    }
-  }
-  // Each spelling read once, however many roots there are. A drive path is
-  // also read as written, relative: on POSIX `C:/../.crewhaus/sessions/x`
-  // is a path into the logs (a tool read from its input strings carries no
-  // canonical spelling), and on Windows the second reading only denies more.
-  const keys: Array<{ readonly key: string; readonly fold: boolean; readonly named: boolean }> = [];
-  for (const { path, fold, text, gitName } of candidates) {
-    if (path === "") continue;
-    if (names !== undefined && text === true && readsAsText(path)) {
-      keys.push({ key: floorKey(path, false).toLowerCase(), fold, named: false });
-      continue;
-    }
-    const key = floorKey(path, fold);
-    if (
-      names === undefined &&
-      ((gitName === "text" && namesInsideGitDirectory(key)) ||
-        (gitName === "workspace" && insideWorkspace(key) && namesGitDirectory(key)))
-    ) {
-      return { root: GIT_DIRECTORY };
-    }
-    keys.push({ key, fold, named: true });
-    if (DRIVE_PATH.test(path)) keys.push({ key: floorKey(path, fold, false), fold, named: true });
-    // Text that leads out of the working directory is also read where it lands from
-    // there, absolute, as written: no link along it is followed.
-    if (text === true && (key === ".." || key.startsWith("../"))) {
-      for (const workspace of workspaceRoots ?? []) {
-        if (workspace.trim() === "") continue;
-        keys.push({ key: floorKey(`${workspace}/${path}`, true), fold: true, named: true });
+    const { texts, whole } = text.input();
+    unread = !whole;
+    for (const entry of texts) {
+      const isPath = entry.from === "url";
+      if (names !== undefined && !isPath && readsAsText(entry.text)) {
+        nameKey(floorKey(entry.text, false).toLowerCase(), true, false);
+        continue;
+      }
+      const { places, anywhere: untold } = text.placesOf(entry);
+      if (untold) anywhere = true;
+      for (const { key, how } of places) {
+        // The text says whether its written place reads as a path. A place it lands at inside
+        // the workspace counts where either does, the text or the place: the directories above
+        // the workspace, a link, and what the link leads to may have any name. One outside the
+        // workspace is another repository's.
+        const landsInside = how === "landed" && !key.startsWith("/");
+        const said = how === "written" ? [entry.text] : landsInside ? [entry.text, key] : [];
+        if (said.some((path) => isPath || !NOT_A_PATH.test(path))) {
+          inGitDirectory ||= namesInsideGitDirectory(key);
+        }
+        nameKey(key, true, true);
       }
     }
   }
+  if (names === undefined && inGitDirectory) return { root: GIT_DIRECTORY };
   if (names !== undefined) {
     for (const { key, named } of keys) {
       if (named && names(key.slice(key.lastIndexOf("/") + 1))) return { root: key };
     }
   }
-  for (const root of roots) {
-    if (root.trim() === "") continue;
+  const compared = roots.flatMap((root): ComparedRoot[] => {
+    if (root.trim() === "") return [];
     const plain = floorKey(root, false);
-    if (values === undefined && NAMES_IN_TEXT.has(plain)) continue;
-    const folded = floorKey(root, true);
-    for (const { key, fold } of keys) {
-      if (liesUnder(key, fold ? folded : plain)) return { root };
-    }
+    if (values === undefined && NAMES_IN_TEXT.has(plain)) return [];
+    return [{ root, plain, folded: floorKey(root, true) }];
+  });
+  const first = firstNamed(keys, compared);
+  // Past the first root the call names, no walk is the first.
+  const walks = insideOnly ? undefined : walksOf(walked);
+  for (const [at, { root, plain, folded }] of compared.entries()) {
+    if (at === first) return { root };
+    if (walks === undefined) continue;
     // A root outside the workspace, spelled absolute: an absolute walk meets it. Without the
     // workspace root's spellings, every absolute root is one.
-    const outsideRoot = plain.startsWith("/") && !inWorkspace(plain);
-    if (insideOnly || (!insideWorkspace(plain) && !outsideRoot)) continue;
-    for (const { key, fold, opensHidden } of walked) {
-      // A workspace-relative walk meets the roots inside the workspace; an absolute one,
-      // where a directory outside it lands, meets the roots outside it.
-      if (key.startsWith("/") !== outsideRoot) continue;
-      const rootKey = fold ? folded : plain;
-      if (rootKey === key || !liesUnder(rootKey, key)) continue;
-      // A walk that skips hidden names never opens a root behind one.
-      const below = rootKey.slice(key === "/" ? 1 : key.length + 1).split("/");
-      if (opensHidden || !below.some((name) => name.startsWith("."))) return { root, above: key };
+    if (!insideWorkspace(plain) && (!plain.startsWith("/") || inWorkspace(plain))) continue;
+    const above = walks(plain, folded);
+    if (above !== undefined) return { root, above };
+  }
+  const guarded = compared[0]?.root;
+  if (anywhere && !insideOnly && guarded !== undefined) {
+    return { root: guarded, above: "/", anywhere: values === undefined ? "text" : "path" };
+  }
+  return unread && guarded !== undefined ? { root: guarded, unread: true } : undefined;
+}
+
+/** A path a call names, as a {@link floorKey}; `named` where its last name is one a check may read. */
+type NamedKey = { readonly key: string; readonly fold: boolean; readonly named: boolean };
+
+/** A directory a call acts beneath, as a {@link floorKey}. */
+type WalkedKey = { readonly key: string; readonly fold: boolean; readonly opensHidden: boolean };
+
+/** A root, and its {@link floorKey} for each way a name may compare. */
+type ComparedRoot = { readonly root: string; readonly plain: string; readonly folded: string };
+
+/**
+ * The first of `roots`, by its place among them, that one of `keys` is or lies under. Each key
+ * is looked up with its parents, and only with those no longer than the longest root: a long
+ * path has as many parents as names.
+ */
+function firstNamed(
+  keys: ReadonlyArray<NamedKey>,
+  roots: ReadonlyArray<ComparedRoot>,
+): number | undefined {
+  const exact = new Map<string, number>();
+  const folding = new Map<string, number>();
+  let longest = 0;
+  for (const [at, { root, plain, folded }] of roots.entries()) {
+    if (!exact.has(plain)) exact.set(plain, at);
+    // A place a text lands at has a key of its own kind.
+    const place = placeKey(root, true);
+    for (const key of [folded, place]) if (!folding.has(key)) folding.set(key, at);
+    longest = Math.max(longest, plain.length, folded.length, place.length);
+  }
+  let first: number | undefined;
+  for (const { key, fold } of keys) {
+    const among = fold ? folding : exact;
+    const look = (path: string): void => {
+      const at = among.get(path);
+      if (at !== undefined && (first === undefined || at < first)) first = at;
+    };
+    if (key.length <= longest) look(key);
+    if (key.startsWith("/")) look("/");
+    for (
+      let end = key.indexOf("/", 1);
+      end > 0 && end <= longest;
+      end = key.indexOf("/", end + 1)
+    ) {
+      look(key.slice(0, end));
     }
   }
-  if (anywhere && !insideOnly) {
-    const root = roots.find((r) => r.trim() !== "");
-    if (root !== undefined) return { root, above: "/", anywhere: true };
+  return first;
+}
+
+/**
+ * Which of `walked` holds a root beneath it, the first where several do: a root's parents are
+ * looked up among the walks, an absolute root's among the absolute ones.
+ */
+function walksOf(
+  walked: ReadonlyArray<WalkedKey>,
+): (plain: string, folded: string) => string | undefined {
+  /** Each walked directory's first place among them, and its first that opens hidden names. */
+  type Places = { readonly any: number; opening: number | undefined };
+  const exact = new Map<string, Places>();
+  const folding = new Map<string, Places>();
+  for (const [at, { key, fold, opensHidden }] of walked.entries()) {
+    const among = fold ? folding : exact;
+    const known = among.get(key);
+    if (known === undefined) among.set(key, { any: at, opening: opensHidden ? at : undefined });
+    else if (opensHidden) known.opening ??= at;
   }
-  return undefined;
+  return (plain, folded) => {
+    let first: number | undefined;
+    for (const [root, among] of [
+      [plain, exact],
+      [folded, folding],
+    ] as const) {
+      if (among.size === 0) continue;
+      // From the root up: a hidden name below one parent is below each parent above it too.
+      let hidden = false;
+      for (let end = root.length; end > 0; ) {
+        const slash = root.lastIndexOf("/", end - 1);
+        if (slash < 0) break;
+        if (root[slash + 1] === ".") hidden = true;
+        const parent = slash === 0 ? "/" : root.slice(0, slash);
+        const known = parent === root ? undefined : among.get(parent);
+        // A walk that skips hidden names never opens a root behind one.
+        const at = hidden ? known?.opening : known?.any;
+        if (at !== undefined && (first === undefined || at < first)) first = at;
+        end = slash;
+      }
+    }
+    return first === undefined ? undefined : walked[first]?.key;
+  };
 }
 
 /**
@@ -881,7 +982,9 @@ export function evaluateWithReason(
   // next. The reason says what the floor saw — a path inside a root, or a
   // directory the call acts beneath that holds one — and that the tool is
   // not read-only; it does not guess whether the call reads or writes there.
-  const floorHit = protectedRootHit(call, opts);
+  // What a tool that declares no paths carries, read once for the three checks below.
+  const text = textReading(call.input, opts);
+  const floorHit = protectedRootHit(call, opts, text);
   if (floorHit?.root === GIT_DIRECTORY) {
     return {
       decision: "deny",
@@ -902,7 +1005,7 @@ export function evaluateWithReason(
   }
   // A store's own files (`EvaluateOptions.protectedFiles`): only its own tools
   // write them, so a path one names is refused whatever a rule says.
-  const fileHit = protectedFileHit(call, opts);
+  const fileHit = protectedFileHit(call, opts, text);
   if (fileHit !== undefined) {
     const KEPT =
       "a file a store keeps for itself (the continuity store's focus, goals, plans and handoff), which only that store's own tools write";
@@ -917,7 +1020,7 @@ export function evaluateWithReason(
   }
   // A run that answers people other than its operator keeps these files from
   // its tools (`EvaluateOptions.credentialRoots`), read-only calls included.
-  const credential = credentialHit(call, opts);
+  const credential = credentialHit(call, opts, text);
   if (credential !== undefined) {
     const does = "names a credential file this run keeps from its tools";
     return refusal(credential, call.toolName, false, does);
@@ -1514,6 +1617,30 @@ export function writeSettingsFile(dir: string, root: Readonly<Record<string, unk
   return path;
 }
 
+/**
+ * Why {@link writeSettingsFile} could not replace the settings file now, or `undefined`: its folder
+ * takes no new file. Nothing is written. The file is named by its place in the harness.
+ *
+ * First consumer: control-service, before an owner's yes to a standing rule is recorded.
+ */
+export function settingsWriteRefusal(dir: string): string | undefined {
+  const state = join(dir, ".crewhaus");
+  let [root, folder] = isSymlink(state) ? [state, ""] : [dir, ".crewhaus"];
+  try {
+    // A link inside the root is written where it leads.
+    if (isSymlink(settingsFilePath(dir))) {
+      root = realpathSync(root);
+      folder = relative(root, dirname(realpathSync(settingsFilePath(dir))));
+    }
+  } catch {
+    // A link that leads nowhere is refused by the write itself.
+  }
+  const refused = appendRefusal(root, join(folder, "settings.json.new"));
+  return refused === undefined
+    ? undefined
+    : `${SETTINGS_RELATIVE_PATH} can't be replaced (${refused.code})`;
+}
+
 /** The settings root with `permissions.rules` replaced, every other key kept. */
 function withRules(
   root: Readonly<Record<string, unknown>>,
@@ -1762,6 +1889,9 @@ export {
   HARNESS_SETUP_ASK,
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_TEXT,
+  asksForItsText,
+  runsCommand,
+  shipsByCommand,
   touchesHarnessSetup,
 } from "./authority/setup-paths";
 

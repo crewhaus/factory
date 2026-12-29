@@ -28,6 +28,8 @@ import {
   type DelegationLogLine,
   type DelegationRuleRow,
   HARNESS_ID_RE,
+  type WorkMergeGate,
+  type WorkNotMerged,
   isId,
   isRef,
   isStoredActor,
@@ -35,9 +37,9 @@ import {
 } from "@crewhaus/control-contract";
 import type { SafeFsFailure } from "@crewhaus/tool-safety/fs";
 import { type CachedReader, cachedPerPath } from "./fail-closed";
-import { type AppendAnswer, type LedgerRecord, foldStates, withLedgerLock } from "./ledger";
+import { type AppendAnswer, type LedgerRecord, foldStanding, withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
-import type { LedgerRead } from "./standing-rules";
+import type { ActionDecisionRow, LedgerRead } from "./standing-rules";
 import { readPage } from "./tail";
 
 /** Where a rule lives: in a harness, or in the workspace (`<hangarRoot>/control/`). */
@@ -275,9 +277,10 @@ export function delegationLogLineOf(
 }
 
 /**
- * Every delegation rule of a harness (or of the workspace), as its latest legal row says:
- * a tolerant fold that takes no lock and writes nothing. A row with a key outside the
- * closed set, or of another shape, is left out and reported; an illegal move is kept on
+ * Every delegation rule of a harness (or of the workspace), as its newest legal move leaves it,
+ * also while that move has no line yet: a tolerant fold that takes no lock and writes nothing. A
+ * row with a key outside the closed set, or of another shape, and a rule whose newest move cannot
+ * be read, is left out and reported, the last by id in `unread` too; an illegal move is kept on
  * disk and reported, never applied.
  *
  * First consumers: the delegation service, `crewhaus delegations`, Home.
@@ -286,7 +289,7 @@ export function readDelegations(
   root: string,
   scope: DelegationScopeChoice = "harness",
 ): LedgerRead<DelegationRuleRow> {
-  const fold = foldStates(delegationsLedger(root, scope));
+  const fold = foldStanding(delegationsLedger(root, scope));
   if (!fold.ok) {
     return fold.code === "not-found"
       ? { state: "absent" }
@@ -297,7 +300,8 @@ export function readDelegations(
   const anomalies: string[] = [];
   for (const object of fold.objects.values()) {
     const row = delegationRuleOf(object.record);
-    if (row !== undefined) rows.push(row);
+    if (fold.unread.has(object.id)) anomalies.push(`${object.id}: its newest move cannot be read`);
+    else if (row !== undefined) rows.push(row);
     else anomalies.push(`${object.id}: the row is not a delegation rule`);
   }
   for (const anomaly of fold.anomalies) {
@@ -306,7 +310,8 @@ export function readDelegations(
     );
   }
   if (fold.gaps.length > 0) anomalies.push(`${fold.gaps.length} line(s) cannot be read`);
-  return { state: "present", rows, anomalies };
+  const unread = fold.unread.size > 0 ? { unread: fold.unread } : {};
+  return { state: "present", rows, anomalies, ...unread };
 }
 
 /**
@@ -532,4 +537,85 @@ export function claimedLog(lines: readonly DelegationLogLine[]): DelegationLogLi
     out.push(claim !== undefined && claim.at === at ? { ...line, event: "acted" } : line);
   });
   return out;
+}
+
+/** One gate's answer, as an application line holds it. */
+type DelegationLogGate = NonNullable<DelegationLogLine["gates"]>[number];
+
+/**
+ * The commit a merge gate judged, as its evidence names it.
+ *
+ * First consumers: the merge gates, and {@link refusingGateOf}.
+ */
+export const commitRefOf = (harnessId: string, sha: string): string => `${harnessId}/commit/${sha}`;
+
+/** Whether a gate says that a held-out check failed. */
+const isFailedCheck = (g: DelegationLogGate): boolean =>
+  g.gate === "held_out" && g.outcome === "fail" && g.reason === "checks_failed";
+
+/** Whether a gate says that Home's own checks ran: they all passed, or one of them failed. */
+const ranChecks = (g: DelegationLogGate): boolean =>
+  isFailedCheck(g) || (g.gate === "held_out" && g.outcome === "pass");
+
+/**
+ * What a person is told before a merge by hand: why a rule did not merge it, or `undefined` when
+ * no gate stood in the way. Pure.
+ *
+ * The facts are those of the newest line that holds gates and is about this decision's subject at
+ * its head commit. A line without gates says why a rule did not act, and ends no search. A line
+ * about this very revision counts before any for an earlier base, and `earlierBase` says which it
+ * was. `head` is the item's published commit; without it, only this revision's lines count.
+ *
+ * A held-out check that failed on that commit comes first, until a later pass runs Home's checks
+ * and they pass: a pass that ran none takes nothing back. The gate that stops the rule is then in
+ * `also`.
+ *
+ * `passed` is whether the item's own record holds a whole pass for this revision, of exactly the
+ * held-out checks in force. Without it, nothing here says that the change was checked.
+ *
+ * First consumers: the Work card's merge, the inbox's reason and `crewhaus workspace show`.
+ */
+export function refusingGateOf(
+  lines: readonly DelegationLogLine[],
+  decision: Pick<ActionDecisionRow, "id" | "subject">,
+  head: string | undefined,
+  passed = false,
+): WorkNotMerged | undefined {
+  const { id, subject } = decision;
+  const commit =
+    head === undefined ? undefined : commitRefOf(subject.ref.split("/")[0] as string, head);
+  const isPresent = (l: DelegationLogLine): boolean =>
+    l.decision === id ||
+    (l.subject?.ref === subject.ref && l.subject.revision === subject.revision);
+  const isOfHead = (l: DelegationLogLine): boolean =>
+    commit !== undefined &&
+    l.subject?.ref === subject.ref &&
+    l.gates?.some((g) => g.evidence.includes(commit)) === true;
+  const about = lines.filter((l) => l.gates !== undefined && (isPresent(l) || isOfHead(l)));
+  const newest = (among: readonly DelegationLogLine[]): DelegationLogLine | undefined =>
+    among.findLast(isPresent) ?? among.at(-1);
+  const last = newest(about);
+  const ran = newest(about.filter((l) => l.gates?.some(ranChecks)));
+  const said = (g: DelegationLogGate, line: DelegationLogLine | undefined): WorkMergeGate => ({
+    gate: g.gate,
+    ...(g.reason !== undefined ? { reason: g.reason } : {}),
+    ...(line !== undefined && !isPresent(line) ? { earlierBase: true as const } : {}),
+  });
+  const failed = ran?.gates?.find(isFailedCheck);
+  const stops = last?.gates?.find(
+    (g) => g.outcome !== "pass" && (failed === undefined || g.gate !== "held_out"),
+  );
+  if (failed !== undefined) {
+    return {
+      ...said(failed, ran),
+      ...(stops !== undefined ? { also: said(stops, last) } : {}),
+      ran: true,
+    };
+  }
+  if (last === undefined || stops === undefined) return undefined;
+  const isChecked = passed && ran === last && isPresent(last);
+  return {
+    ...said(stops, last),
+    ...(isChecked ? { checked: true as const } : ran !== undefined ? { ran: true as const } : {}),
+  };
 }

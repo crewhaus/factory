@@ -32,6 +32,8 @@ import {
   _setInputOriginClassifierForTest,
 } from "../../../runtime-core/src/input-origin";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { assistantHome } from "../assistant/__test__/assistant-home";
+import { _setAssistantClassifierForTest } from "../assistant/pieces";
 
 /** A zod schema as this walk reads it: by its type name, so this suite imports no zod. */
 type Node = {
@@ -148,8 +150,9 @@ describe("every free-text request field says whether it reaches a model", () => 
     // typed harness name, the two GitHub rows that take an app's typed name and its key,
     // Home's notification settings (a URL and two secrets), the six creation and spec rows
     // that take an answer, a source, a file's name or a spec, the five knowledge rows that
-    // take text (a correction, a reason, a typed name), and the search.
-    expect(walked.checked).toBe(44);
+    // take text (a correction, a reason, a typed name), the search, and the question a member
+    // asks Home's assistant.
+    expect(walked.checked).toBe(45);
   });
 
   test("a planted undeclared field is caught", () => {
@@ -162,7 +165,7 @@ describe("every free-text request field says whether it reaches a model", () => 
     ]);
   });
 
-  test("the only fields that reach a model: the run input at its entry and work text when a tool reads it, both at api, what is corrected in memory and in Thredz when a run recalls it, and a person's notes at people", () => {
+  test("the only fields that reach a model: the run input at its entry, work text when a tool reads it and a question to the assistant, all at api, what is corrected in memory and in Thredz when a run recalls it, and a person's notes at people", () => {
     const bound = OPERATIONS.flatMap((op) =>
       Object.entries(op.modelBound ?? {})
         .filter(([, decl]) => "origin" in decl)
@@ -174,6 +177,7 @@ describe("every free-text request field says whether it reaches a model", () => 
     expect(bound).toEqual([
       `runs.create.input {"origin":"api","at":"run-entry"}`,
       `runs.create.work ${write}`,
+      `assistant.ask.question ${write}`,
       ...["text", "tags"].map((f) => `knowledge.facts.correct.${f} ${recalled}`),
       ...["title", "body", "tags"].map((f) => `knowledge.wiki.revise.${f} ${recalled}`),
       `knowledge.records.revise.fields {"origin":"mcp","at":"run-entry"}`,
@@ -224,6 +228,28 @@ describe("the canary: a run's input is classified at api before it reaches a mod
 
   /** A benign canary, unique per test, so a sighting is this test's own. */
   const canaryOf = () => `canary ${crypto.randomUUID()} please summarise`;
+
+  test("a question to Home's assistant: classified at api before the first model call", async () => {
+    const canary = canaryOf();
+    const order: string[] = [];
+    const asked = await assistantHome();
+    try {
+      const h = await asked.harness("canary-asked");
+      _setAssistantClassifierForTest(async (text, opts) => {
+        if (text.includes(canary)) order.push(`classified ${opts.origin}`);
+        return await classifyBoundary(text, opts);
+      });
+      asked.model.script((request) => {
+        if (JSON.stringify(request.messages).includes(canary)) order.push("model");
+        return "ok";
+      });
+      expect((await asked.ask(canary, `home/harness/${h.id}`)).status).toBe(200);
+      expect(order).toEqual(["classified api", "model"]);
+    } finally {
+      _setAssistantClassifierForTest(undefined);
+      await asked.t.stop();
+    }
+  }, 30_000);
 
   test("a managed run queued through Home: its follower classifies it before the turn", async () => {
     const canary = canaryOf();

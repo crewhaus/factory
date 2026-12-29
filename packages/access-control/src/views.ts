@@ -33,6 +33,8 @@ export type LinkView = {
   readonly provider: LinkRow["provider"];
   readonly subjectRef: string;
   readonly verifiedVia: LinkRow["verifiedVia"];
+  /** The account's name on GitHub: only {@link listLinks} answers it. */
+  readonly login?: string;
   readonly at: string;
   readonly state: "active" | "revoked";
   readonly revokedAt?: string;
@@ -221,13 +223,16 @@ export function listGrants(snapshot: AccessSnapshot, now: number): GrantView[] {
 }
 
 /**
- * Every identity link, with its provider and keyed subject digest; never the readable
- * subject.
+ * Every identity link, with its provider, its keyed subject digest and, for an account
+ * GitHub named, its login there; never the readable subject.
  *
  * First consumer: the control API's link list.
  */
 export function listLinks(snapshot: AccessSnapshot): LinkView[] {
-  return snapshot.links.map(linkView);
+  return snapshot.links.map((row) => ({
+    ...linkView(row),
+    ...optional("login", snapshot.subjects.logins?.[row.id]),
+  }));
 }
 
 /**

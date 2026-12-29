@@ -98,6 +98,8 @@ export type OperatorControlAnswer = {
   readonly settle: Settlement;
   /** One line for a person, naming the writer's reason when the record was not written. */
   readonly line: string;
+  /** Why it was not written, in words any answer may hold; absent when it was. */
+  readonly worded?: string;
   /** The record as written; absent when nothing was written. */
   readonly record?: OperatorRecord;
   readonly daemon?: OperatorDaemonAnswer;
@@ -304,6 +306,7 @@ export async function applyOperatorControl(
         outcome: outcomeOf("unavailable"),
       },
       line: `Not changed: ${written.reason}`,
+      worded: written.worded,
     };
   }
   const { rev } = written.record;

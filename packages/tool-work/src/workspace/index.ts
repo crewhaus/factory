@@ -68,6 +68,7 @@ export {
   type LimitsPort,
   type OpenAnswer,
   type OverLimits,
+  type PreviewAnswer,
   type PublishAnswer,
   type PublishInput,
   type SyncBinding,
@@ -118,6 +119,8 @@ export type {
   HeldOutResult,
   MergeActor,
   MergeAnswer,
+  MergeChange,
+  MergeFilesNote,
   MergeOps,
   MergeRefusal,
   RevertAnswer,
@@ -141,7 +144,13 @@ export {
   managedCloneProblem,
   parseTree,
 } from "./reader";
-export { checksDirOf, readCheckFile, worktreeNameOf } from "./records";
+export {
+  type MergeJudge,
+  checksDirOf,
+  mergeJudgeDigest,
+  readCheckFile,
+  worktreeNameOf,
+} from "./records";
 export { attemptView, workspaceSummaries, workspaceView } from "./view";
 
 // The code host's pull request reads a merge decides on, over the engine's own credential

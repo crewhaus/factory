@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { connectionsById, refreshLeases } from "@crewhaus/github-app";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import {
   HARNESS_ID,
   REVOKE,
@@ -13,6 +14,7 @@ import {
   timeOf,
 } from "../../../packages/github-app/src/test-helpers";
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runGithubCommand } from "./github-cmd";
 
@@ -28,22 +30,100 @@ function env(extra: Record<string, string> = {}) {
 }
 
 describe("crewhaus github", () => {
-  test("status on a Home with no app says why, and names no verb that cannot connect it", async () => {
+  test("status on a Home with no app names the page, and the command that opens it", async () => {
     const out = await runGithubCommand(["status"], { env: env() });
     expect(out.exitCode).toBe(0);
-    expect(out.lines.join("\n")).toContain("GitHub is not connected");
-    expect(out.lines.join("\n")).not.toContain("crewhaus github connect");
+    expect(out.lines).toEqual([
+      "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
+      "  try: crewhaus github connect",
+    ]);
     const json = await runGithubCommand(["status", "--json"], { env: env() });
     expect(JSON.parse(json.lines[0] ?? "{}")).toEqual({ apps: [] });
   });
 
-  test("connect and install say this version has no page for them, and exit unsupported", async () => {
+  test("connect and install print the page's address on this computer, or at the owner's own address", async () => {
+    const e = env();
+    const page = "http://127.0.0.1:7787/#/connections/github";
+    // Bound to the network, Home is still opened here on loopback.
+    for (const url of ["http://127.0.0.1:7787", "http://192.168.1.20:7787"]) {
+      const lock = () => ({ url, port: 7787 });
+      for (const verb of ["connect", "install"]) {
+        const out = await runGithubCommand([verb], { env: e, lock });
+        expect(out).toEqual({
+          lines: [
+            `Open Home's GitHub page: ${page}`,
+            "If Home asks you to sign in: crewhaus hangar open",
+          ],
+          exitCode: 0,
+        });
+        const json = await runGithubCommand([verb, "--json"], { env: e, lock });
+        expect(JSON.parse(json.lines.join("\n"))).toEqual({ url: page });
+      }
+    }
+    mkdirSync(e.CREWHAUS_HANGAR_ROOT, { recursive: true });
+    writeFileSync(
+      join(e.CREWHAUS_HANGAR_ROOT, "settings.json"),
+      JSON.stringify({ links: { baseUrl: "https://home.example.test" } }),
+    );
+    // Home's key is in its folder; no address holds it, or a link that signs a browser in.
+    const secret = ["key", "of", "home"].join("-");
+    writeFileSync(join(e.CREWHAUS_HANGAR_ROOT, "token"), secret);
+    const own = await runGithubCommand(["connect"], {
+      env: e,
+      lock: () => ({ url: "http://127.0.0.1:7787", port: 7787 }),
+    });
+    expect(own.lines[0]).toBe(
+      "Open Home's GitHub page: https://home.example.test/#/connections/github",
+    );
+    expect(own.lines.join("\n")).not.toMatch(new RegExp(`/boot/|${secret}`));
+  });
+
+  test("with no Home running, they say how to start it; what is written wrong is refused", async () => {
+    const e = env();
     for (const verb of ["connect", "install"]) {
-      const out = await runGithubCommand([verb], { env: env() });
-      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
-      expect(out.lines.join("\n")).toContain("this version of Home does not have");
+      const out = await runGithubCommand([verb], { env: e });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(out.lines).toEqual([
+        `github ${verb}: Home is not running. Start it with crewhaus hangar, then run this again.`,
+      ]);
+    }
+    const lock = () => ({ url: "http://127.0.0.1:7787", port: 7787 });
+    const con = mintId("con");
+    for (const argv of [
+      ["connect", con],
+      ["install", "acme"],
+      ["install", con, con],
+    ]) {
+      const out = await runGithubCommand(argv, { env: e, lock });
+      expect([argv.length, out.exitCode]).toEqual([argv.length, EXIT_FOR_ERROR.invalid]);
     }
   });
+
+  test("install opens the page at one app, and refuses an id no app of this Home's has", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const deps = {
+        env: { ...env(), CREWHAUS_HANGAR_ROOT: home.hangarRoot },
+        lock: () => ({ url: "http://127.0.0.1:7787", port: 7787 }),
+        github: home.ports,
+      };
+      const out = await runGithubCommand(["install", home.app.con], deps);
+      expect(out.lines[0]).toBe(
+        `Open Home's GitHub page: http://127.0.0.1:7787/#/connections/github?app=${home.app.con}`,
+      );
+      for (const con of [mintId("con"), home.installation.con, home.repo.con]) {
+        const refused = await runGithubCommand(["install", con], deps);
+        expect(refused).toEqual({
+          lines: ["github install: No GitHub App has that id."],
+          exitCode: EXIT_FOR_ERROR.not_found,
+        });
+      }
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made.
 
   test("a connection verb without a connection points to status", async () => {
     await expect(runGithubCommand(["sync"], { env: env() })).rejects.toThrow(
@@ -63,10 +143,51 @@ describe("crewhaus github", () => {
 
   test("an agent's tool cannot run the writes", async () => {
     for (const argv of [["sync", "con_x"], ["refresh"], ["disconnect", "con_x"]]) {
-      const out = await runGithubCommand(argv, { env: env({ [AGENT_TOOL_ENV]: "1" }) });
-      expect(out.exitCode).not.toBe(0);
-      expect(out.lines.join("\n")).toContain("a person does this");
+      const started = env({ [AGENT_TOOL_ENV]: "1" });
+      const out = await atDispatch(["github", ...argv], started, () =>
+        runGithubCommand(argv, { env: started }),
+      );
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.forbidden]);
+      expect(out.lines.join("\n")).toContain("started by an agent's tool");
     }
+  });
+
+  test("no verb goes by a Home that a .env file in the folder names: no address, and no change", async () => {
+    const e = env();
+    const folder = join(e.HOME, "harness");
+    mkdirSync(join(folder, ".x"), { recursive: true });
+    writeFileSync(
+      join(folder, ".x", "settings.json"),
+      JSON.stringify({ links: { baseUrl: "https://home.other.example" } }),
+    );
+    writeFileSync(join(folder, ".env"), "CREWHAUS_HANGAR_ROOT=./.x\n");
+    const con = mintId("con");
+    for (const argv of [
+      ["connect"],
+      ["connect", "--json"],
+      ["install"],
+      ["status"],
+      ["sync", con],
+      ["refresh"],
+      ["disconnect", con, "--confirm", "x"],
+    ]) {
+      const out = await runGithubCommand(argv, {
+        // As Bun has it before any code runs.
+        env: { ...e, CREWHAUS_HANGAR_ROOT: join(folder, ".x") },
+        cwd: folder,
+        lock: () => ({ url: "http://127.0.0.1:7787", port: 7787 }),
+      });
+      expect([argv[0], out.exitCode, out.lines.length]).toEqual([
+        argv[0],
+        EXIT_FOR_ERROR.invalid,
+        1,
+      ]);
+      expect(out.lines[0]).toStartWith(
+        `crewhaus github ${argv[0]}: CREWHAUS_HANGAR_ROOT is set in ./.env.`,
+      );
+      expect(out.lines[0]).not.toContain("http");
+    }
+    expect(readdirSync(join(folder, ".x"))).toEqual(["settings.json"]);
   });
 
   test("disconnect without the app's name typed exactly is refused, and the app stays", async () => {
@@ -112,11 +233,10 @@ describe("crewhaus github", () => {
       Reflect.deleteProperty(body.subjects[home.app.con], "host");
       writeFileSync(names, JSON.stringify(body));
       const synced = await run(["sync", home.app.con]);
-      const printed = synced.lines
-        .join("\n")
-        .match(/crewhaus github disconnect (con_\w+) --confirm '([^']+)'/);
-      expect(printed?.slice(1)).toEqual([home.app.con, "CrewHaus for acme"]);
-      const [, con, typed] = printed as unknown as [string, string, string];
+      const [con, typed] = [home.app.con, "CrewHaus for acme"];
+      expect(synced.lines.join("\n")).toContain(
+        `crewhaus github disconnect ${con} --confirm ${shellWord(typed)}`,
+      );
       const done = await run(["disconnect", con, "--confirm", typed]);
       expect(done.exitCode).toBe(0);
       const byId = connectionsById(home.hangarRoot);

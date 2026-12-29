@@ -514,11 +514,14 @@ export type OperativeArgKind = "path" | "url" | "command" | "recipient" | "text"
  * `alwaysAllow Bash(git *)` does not grant `git status && rm -rf build` —
  * or be the exact line (a pattern with no wildcard). A line whose commands
  * cannot be read out of its text (a `$(…)`, backticks, a here-document, an
- * unterminated quote, …) is granted by no scoped allow; `Bash(*)` and
- * `Bash(**)` still grant what they did. A deny or ask fires on the whole line
- * and on any simple command in it, also read without the variables it sets,
- * unquoted, through wrappers such as `env`, `sudo` and `xargs`, and inside an
- * `eval`, a `sh -c` or a substitution; every deny or ask fires on a command
+ * unterminated quote, …) is granted by no scoped allow; `Bash(**)` grants it,
+ * and so does `Bash(*)` where no `/` is in it, unless the gate could not
+ * follow the line to its end, as with one that nests deeper than is read. A
+ * deny or ask fires on the whole line
+ * and on any simple command in it, as each shell `sh` may be reads the line:
+ * also without the variables it sets, unquoted (a redirection's target too),
+ * through wrappers such as `env`, `sudo` and `xargs`, and inside an `eval`, a
+ * `sh -c` or a substitution; every deny or ask fires on a command
  * whose program its text does not name (`$(…) -rf x`, `read x; $x`, `curl
  * … | sh`), which no scoped allow grants. A program or script a command
  * names by its path is read where it lands, from wherever the `cd`s before

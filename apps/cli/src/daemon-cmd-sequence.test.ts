@@ -200,11 +200,12 @@ const EXPECTED = {
       "CREWHAUS_DEDUP_STORE",
       "CREWHAUS_DEPLOYMENT_ID",
       "CREWHAUS_EXECUTION_ID",
+      // Added on purpose: whether the start went past a paused intake, `""` when it did not.
+      "CREWHAUS_INTAKE_PAUSE_IGNORED",
       "CREWHAUS_NO_REGISTRY",
       "CREWHAUS_REGISTRY_ROOT",
-      // Changed on purpose: the build a start records names a spec revision only when its
-      // bundle's stamped manifest names the saved spec's, and this fixture's bundle carries
-      // no stamp, so the spawn carries no CREWHAUS_SPEC_HASH.
+      // Added on purpose: the active deployment's spec revision, `""` when it names none.
+      "CREWHAUS_SPEC_HASH",
       "CREWHAUS_TRACE",
       // The test's own home directory, so the installed-service check reads no real one.
       "HOME",

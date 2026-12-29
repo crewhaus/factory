@@ -369,6 +369,34 @@ describe("readMutatingLease", () => {
     }
   });
 
+  test("the receipt and the class of a job are recorded and read back, and are absent otherwise", async () => {
+    const cmd = "cmd_00000000000000000000000001";
+    const root = tempDir();
+    const held = await acquireMutatingLease(root, { ...WHO, cmd, decider: "maintainer" }, {});
+    if (!held.ok) throw new Error("not taken");
+    const read = readMutatingLease(root);
+    expect(read).toMatchObject({ state: "present", lease: { cmd, decider: "maintainer" } });
+    held.release();
+    const plain = await acquireMutatingLease(root, WHO, {});
+    if (!plain.ok) throw new Error("not taken");
+    expect(Object.keys(plain.lease)).not.toContain("cmd");
+    expect(Object.keys(plain.lease)).not.toContain("decider");
+    plain.release();
+  });
+
+  test("a receipt or a class that is not one says nothing, and the lease is still held", () => {
+    for (const change of [
+      { cmd: 1, decider: "admin" },
+      { cmd: "", decider: true },
+    ]) {
+      const root = tempDir();
+      plant(leaseFile(root), jsonLine({ ...holder(), ...change }));
+      const read = readMutatingLease(root);
+      if (read.state !== "present") throw new Error(read.state);
+      expect([read.lease.cmd, read.lease.decider]).toEqual([undefined, undefined]);
+    }
+  });
+
   test("each malformed field is unreadable", () => {
     const bad: readonly Partial<Record<keyof LeaseRecord, unknown>>[] = [
       { v: 2 },

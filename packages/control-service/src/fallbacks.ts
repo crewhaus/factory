@@ -32,11 +32,15 @@ import {
   actionDecisionState,
   casAppend,
   decisionsLedger,
+  ledgerAppendRefusal,
+  lockProblem,
   publishClaim,
   readActionDecisions,
   readClaim,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
 import {
+  ApprovalsUnavailableError,
   type PendingApproval,
   approvalsLedger,
   closedSessionRoot,
@@ -45,6 +49,7 @@ import {
   foldReadOnly,
   writeOwedLines,
 } from "@crewhaus/session-store";
+import { type Unwritten, dueFirst, isSpent, namedFromEither } from "./unwritten";
 
 /** One fallback applied by a pass. */
 export type AppliedFallback = {
@@ -183,8 +188,9 @@ function notApplied(failed: readonly { readonly ref: string; readonly why: strin
 async function settled(harnessDir: string, next: ActionDecisionRow): Promise<boolean> {
   const row = next as unknown as LedgerRecord;
   const cas = await casAppend(decisionsLedger(harnessDir), next.id, "pending", row);
-  if (!cas.ok) throw new NotAppliedError(cas.reason);
-  return cas.applied;
+  // One that is claimed is settled: every reader sees it, and only its line is missing.
+  if (!cas.ok && cas.claimed !== true) throw new NotAppliedError(cas.reason);
+  return isSpent(cas);
 }
 
 /** A due fallback of one decision that can't be recorded, or whose earlier claim can't be read. */
@@ -327,6 +333,7 @@ export async function applyDueFallbacks(
       problems.push(...notApplied(failed));
     }
   }
+  await writeOwedMoves(decisionsLedger(harnessDir));
   const read = readActionDecisions(harnessDir);
   if (read.state === "unreadable") problems.push(`the decisions cannot be read: ${read.reason}`);
   if (read.state === "present") {
@@ -350,6 +357,13 @@ export async function applyDueFallbacks(
       } else if (done !== undefined) applied.push(done);
     }
     problems.push(...notApplied(failed));
+    // What was just decided stands without its line: said, since only a person can open the file.
+    const closed = applied.some(({ ref }) => ref.startsWith("dec_"))
+      ? ledgerAppendRefusal(decisionsLedger(harnessDir))
+      : undefined;
+    if (closed !== undefined) {
+      problems.push(`the decisions stand, but their lines can't be written yet: ${closed.reason}`);
+    }
   }
   let paused = false;
   if (owed.length > 0 && options.pause !== undefined) {
@@ -410,5 +424,29 @@ export async function applyDueBeforeAct(
     if (row === undefined || row.ifUnanswered === "pause-lane") return;
     if (!actionDecisionOverdue(row, now)) return;
     await applyToActionDecision(where.harnessDir, row, { now, appliedBy: "sys:runtime" });
+  }
+}
+
+/**
+ * {@link applyDueBeforeAct}, answering why the act has to wait while what is due can't be written
+ * or its earlier deferral can't be read: until then nobody else decides the request.
+ */
+export async function dueBeforeAct(
+  ref: string,
+  where: Parameters<typeof applyDueBeforeAct>[1],
+  now: number,
+): Promise<Unwritten | undefined> {
+  const { harnessDir, rootDir } = where;
+  try {
+    await applyDueBeforeAct(ref, where, now);
+    return undefined;
+  } catch (err) {
+    if (err instanceof NotAppliedError) return dueFirst(err.message);
+    if (err instanceof ApprovalsUnavailableError) {
+      return dueFirst(namedFromEither([harnessDir, rootDir], err.message));
+    }
+    // Of a decision's ledger, only taking the lock throws.
+    if (!ref.startsWith("dec_") || harnessDir === undefined) throw err;
+    return dueFirst(`the record can't be locked: ${lockProblem(decisionsLedger(harnessDir), err)}`);
   }
 }

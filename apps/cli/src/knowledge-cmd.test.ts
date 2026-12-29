@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import {
   append,
   controlPaths,
@@ -23,6 +24,7 @@ import {
 } from "@crewhaus/control-records";
 import { memoryContentHash } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { parseArgs } from "@crewhaus/infra-utils";
 import {
   HarnessRead,
@@ -36,6 +38,7 @@ import {
 } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { atDispatch } from "./__test__/at-dispatch";
 import { checkLine, realInventory } from "./__test__/twin-check";
 import {
   KNOWLEDGE_ACTIONS,
@@ -681,9 +684,13 @@ describe("reindex", () => {
     identity();
     const before = snapshot();
     env = { ...env, CREWHAUS_AGENT_TOOL: "Bash" };
-    expect(await refused("reindex")).toBe(
-      "knowledge reindex: this command was started by an agent's tool; a person does this",
-    );
+    const out = await atDispatch(["knowledge", "reindex"], env, async () => ({
+      lines: [await run("reindex")],
+      exitCode: 0,
+    }));
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(out.lines[0]).toStartWith("crewhaus knowledge reindex: ");
+    expect(out.lines[0]).toContain("started by an agent's tool");
     expect(snapshot()).toEqual(before);
   });
 
@@ -902,6 +909,10 @@ describe("erase", () => {
     owner = (at) => ownerCheck(at, undefined, { CREWHAUS_AGENT_TOOL: "Bash" });
     expect(await refused(`erase ${person} --yes --confirm bot`)).toBe(
       "Nothing was deleted: this command was started by an agent's tool; a person makes this change",
+    );
+    owner = (at) => ownerCheck(at, undefined, homeSpawnEnv({}, undefined, {}));
+    expect(await refused(`erase ${person} --yes --confirm bot`)).toContain(
+      "run by Home for someone it did not decide is the owner",
     );
     expect(snapshot()).toEqual(before);
     // The owner of every harness it reaches: a copy in one they don't own refuses it all.

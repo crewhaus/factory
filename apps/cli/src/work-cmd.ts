@@ -18,8 +18,8 @@
  * | `adopt --from continuity-goal:<id> \| github-issue:<owner>/<repo>#<n>` | one item per source; a repeat names the item it opened |
  * | `publish <wi>` | publishes the change a run of the harness made and judged, as a pull request |
  *
- * Every change refuses when the command was started by an agent's tool: the harness
- * proposes through its own Work tools, and a person decides.
+ * The harness proposes through its own Work tools, and a person decides: every change is a
+ * person's verb in `./verb-starters`, which the dispatch asks before the verb runs.
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -68,7 +68,6 @@ import {
 } from "@crewhaus/tool-work/work-items";
 import { attemptView } from "@crewhaus/tool-work/workspace";
 import { parse as parseYaml } from "yaml";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -144,23 +143,6 @@ const USAGE = [
   "  A harness's work items. <h> is a harness id or its directory; without it, the current",
   `  directory. <kind> is one of ${WORK_KINDS.join(", ")}.`,
 ];
-
-/** The sub-verbs that change something, and so refuse under an agent's tool. */
-const WRITES: ReadonlySet<Sub> = new Set([
-  "add",
-  "edit",
-  "accept",
-  "decline",
-  "cancel",
-  "reopen",
-  "start",
-  "adopt",
-  "rank",
-  "publish",
-  "merge",
-  "revert",
-  "decline-reason",
-]);
 
 const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
   add: "work.create",
@@ -305,14 +287,6 @@ export async function runWorkCommand(
     lines: exitLines(output.lines, json),
     exitCode: output.exitCode,
   });
-  const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return done({
-      lines: [`work ${verb}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    });
-  }
   try {
     return done(await runVerb(verb, argv.slice(1), deps));
   } catch (err) {
@@ -415,6 +389,10 @@ export function mergeOutcomeLine(
     receipt.effects?.find((e) => e.kind === "work.revert" && e.status === "failed")?.observed,
   );
   const code = receipt.outcome?.code;
+  // What the effect that was not carried out says, else the outcome's own sentence.
+  const why =
+    receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "failed")?.note ??
+    receipt.outcome?.message;
   // A revert that was tried names itself among the effects; without one there was no merge to undo.
   const tried = receipt.effects?.some((e) => e.kind === "work.revert") === true;
   return receipt.state === "succeeded"
@@ -427,7 +405,7 @@ export function mergeOutcomeLine(
         ? `work revert: revert pull request #${opened} was opened but couldn't merge; finish it on the code host`
         : code === "conflict"
           ? verb === "merge"
-            ? "work merge: not merged: the pull request changed after it was checked; the new commit gets its own decision"
+            ? "work merge: not merged: the pull request changed after this was asked; the new commit gets its own decision"
             : tried
               ? "work revert: not reverted: it can't be undone cleanly from here; a person finishes it on the code host"
               : "work revert: not reverted: the code host doesn't show this pull request merged into its base"
@@ -435,8 +413,12 @@ export function mergeOutcomeLine(
             ? "work merge: not merged: the code host would not merge it; its branch rules or checks are not met"
             : code === "forbidden"
               ? `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}: you may not do this on this harness`
-              : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${receipt.outcome?.message !== undefined ? `: ${receipt.outcome.message}` : ""}`;
+              : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${why !== undefined ? `: ${why}` : ""}`;
 }
+
+/** How `work merge` ends when the pull request's decision was not made. */
+export const undecidedExit = (outcome: string): number =>
+  EXIT_FOR_ERROR[outcome === "unavailable" ? "unavailable" : "forbidden"];
 
 /**
  * `work merge`: a person's merge of a pull request the harness opened. It decides the
@@ -490,7 +472,7 @@ async function mergeVerb(
       if (decided.outcome !== "decided" && decided.outcome !== "already-decided") {
         return {
           lines: [`work merge: ${decided.reason ?? `the merge decision is ${decided.outcome}`}`],
-          exitCode: EXIT_FOR_ERROR.forbidden,
+          exitCode: undecidedExit(decided.outcome),
         };
       }
     }

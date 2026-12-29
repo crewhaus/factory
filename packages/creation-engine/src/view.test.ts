@@ -13,8 +13,8 @@ import {
   decisionsLedger,
   readAgreementApprovals,
 } from "@crewhaus/control-records";
+import { projectAgreement } from "@crewhaus/control-service/agreement-view";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
-import { projectAgreement } from "./agreement";
 import { OUTCOMES, SHAPE_TEMPLATES, shapeTemplate } from "./catalog";
 import { generateHarness } from "./generation";
 import { runCreationJob } from "./session/jobs";

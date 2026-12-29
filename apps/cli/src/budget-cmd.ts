@@ -11,8 +11,8 @@
  * | `extend --usd <amount> --reason <code> [--harness <h>] [--expect <period>]` | raise this period's limit |
  *
  * `--harness` takes a registered harness's id or name, or a directory; the working
- * directory by default. A raise applies to the current period only, and refuses when the
- * command was started by an agent's tool. Side-effect-free on import.
+ * directory by default. A raise applies to the current period only, and is a person's verb in
+ * `./verb-starters`, which the dispatch asks. Side-effect-free on import.
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -49,7 +49,6 @@ import {
 import type { IrBudget } from "@crewhaus/ir";
 import { openPeriodSpendMeter } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
@@ -411,14 +410,6 @@ async function budgetCommand(argv: readonly string[], deps: BudgetDeps): Promise
       };
     }
     // extend
-    const env = deps.env ?? process.env;
-    const agentTool = env[AGENT_TOOL_ENV];
-    if (agentTool !== undefined && agentTool !== "") {
-      return {
-        lines: ["budget extend: this command was started by an agent's tool; a person does this"],
-        exitCode: exitFor("forbidden"),
-      };
-    }
     const usd = usdOf(args.values.get("usd")?.[0]);
     const reasonCode = args.values.get("reason")?.[0];
     if (

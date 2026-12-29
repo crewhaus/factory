@@ -23,7 +23,7 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 export const budgetPeriodBlock = z
   .object({
     every: z.enum(["day", "week", "month"]),
-    usd: z.number().positive(),
+    usd: z.number().positive().finite(),
     starts: z
       .string()
       .regex(ISO_DATE_RE, "budget.period.starts is an ISO date (YYYY-MM-DD)")

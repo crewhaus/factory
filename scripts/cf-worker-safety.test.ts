@@ -307,7 +307,9 @@ const mergeCeiling = (extra: Block): Block => ({
       pull_requests: { draft: false },
     },
   },
-  permissions: { delegation: { merge: { repositories: ["app"], ...extra } } },
+  permissions: {
+    delegation: { merge: { repositories: ["app"], may_change: ["src/**/*.ts"], ...extra } },
+  },
 });
 const MERGE_PROBES: Readonly<Record<string, ReadonlyArray<Block>>> = {
   "permissions.delegation.merge.repositories": [mergeCeiling({})],
@@ -316,7 +318,12 @@ const MERGE_PROBES: Readonly<Record<string, ReadonlyArray<Block>>> = {
   ),
   "permissions.delegation.merge.max_files": [mergeCeiling({ max_files: 5 })],
   "permissions.delegation.merge.max_lines": [mergeCeiling({ max_lines: 200 })],
-  "permissions.delegation.merge.protected_paths": [mergeCeiling({ protected_paths: ["test/**"] })],
+  "permissions.delegation.merge.may_change": [
+    mergeCeiling({ may_change: ["src/**/*.ts", "docs/**/*.md"] }),
+  ],
+  "permissions.delegation.merge.protected_paths": [
+    mergeCeiling({ protected_paths: ["src/billing"] }),
+  ],
   "permissions.delegation.merge.held_out_checks": [
     mergeCeiling({ held_out_checks: [["bun", "run", "test:integration"]] }),
   ],

@@ -84,6 +84,9 @@ describe("mineAuthorityGrowth", () => {
       "pipenv run pytest",
       // The first two words of these could be listed; the whole line could not.
       "make ship git push origin",
+      "git-push origin",
+      "git config alias.p push",
+      "npm run pull",
       "make check -- x",
       // Two commands, one on each line.
       "make check\nls",
@@ -141,6 +144,20 @@ describe("mineAuthorityGrowth", () => {
       ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command }),
       ...refused,
     ]).map((p) => p.limit.value);
+
+  test("a request about people grows no proposal, and its refusal still holds one back", () => {
+    const grown = approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+      command: "npx tsc --noEmit",
+    });
+    expect(mineAuthorityGrowth(grown)).toHaveLength(1);
+    const marked = (record: GrowthRecord): GrowthRecord => ({ ...record, sensitivity: "people" });
+    expect(mineAuthorityGrowth(grown.map(marked))).toEqual([]);
+    // One of twelve is not counted either.
+    const [first, ...rest] = grown;
+    expect(mineAuthorityGrowth([marked(first as GrowthRecord), ...rest])).toEqual([]);
+    const refused = marked({ ...(first as GrowthRecord), decision: "deny" });
+    expect(mineAuthorityGrowth([...grown, refused])).toEqual([]);
+  });
 
   test("a refusal holds back proposals for the same program", () => {
     for (const [command, value, refusals] of [

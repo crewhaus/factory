@@ -12,6 +12,10 @@
  * CLI twin while proposing, is a faster way to do the thing you were going
  * to do anyway.
  *
+ * One more row can come last: asking Home's assistant about the object the page shows. It
+ * opens the assistant with what was typed in its field and sends nothing, so it asks for
+ * no confirmation; it is drawn only when the page shows something to ask about.
+ *
  * It is a combobox (`ui/listbox.js`): focus stays in the field, the list is
  * a listbox of options only (an option may hold no button), and
  * `aria-activedescendant` follows the arrows. The empty and no-match words
@@ -51,6 +55,7 @@ const KIND_LABEL = {
   incident: "incident",
   approval: "approval",
   action: "action",
+  ask: "ask",
 };
 
 /**
@@ -111,6 +116,7 @@ let menuCount = 0;
  */
 export function openOmnibox(opts = {}) {
   const onClose = typeof opts.onClose === "function" ? opts.onClose : () => {};
+  const about = typeof opts.about === "string" ? opts.about : null;
   menuCount += 1;
   const prefix = `omni-${menuCount}`;
   const input = el("input", {
@@ -241,6 +247,10 @@ export function openOmnibox(opts = {}) {
       return;
     }
     close();
+    if (row.kind === "ask") {
+      opts.onAsk?.(about, input.value.trim());
+      return;
+    }
     window.location.hash = row.href.startsWith("#") ? row.href.slice(1) : row.href;
   };
 
@@ -254,7 +264,9 @@ export function openOmnibox(opts = {}) {
             el("span", { class: "omni-title", text: row.title }),
             el("code", { class: "omni-twin mono", text: row.cliTwin }),
           ]
-        : [chip, el("span", { class: "omni-title", text: row.title }), entryMeta(row)];
+        : row.kind === "ask"
+          ? [chip, el("span", { class: "omni-title", text: row.title })]
+          : [chip, el("span", { class: "omni-title", text: row.title }), entryMeta(row)];
     return el(
       "div",
       {
@@ -314,7 +326,7 @@ export function openOmnibox(opts = {}) {
       return;
     }
     if (mine !== seq) return; // a newer keystroke already answered
-    rows = omniRows(payload);
+    rows = omniRows(payload, about);
     cursor = rows.length > 0 ? 0 : -1;
     disarm();
     paint();
@@ -378,12 +390,16 @@ function entryMeta(row) {
   return el("span", { class: "omni-sub muted" }, parts);
 }
 
+/** Whether a payload's action is the one that only opens the assistant. */
+const isAsk = (action) => action?.id === "ask" && action.operation === "assistant.ask";
+
 /**
  * The server payload → the overlay's row list: navigation entries first,
- * then actions. Pure, and exported so the ordering and the shape can be
+ * then actions, then the assistant's row when the page shows an object to ask
+ * about (`about`, its ref). Pure, and exported so the ordering and the shape can be
  * tested without a DOM.
  */
-export function omniRows(payload) {
+export function omniRows(payload, about = null) {
   const body = payload && typeof payload === "object" ? payload : {};
   const entries = Array.isArray(body.entries) ? body.entries : [];
   const actions = Array.isArray(body.actions) ? body.actions : [];
@@ -400,18 +416,26 @@ export function omniRows(payload) {
       indexedAt: typeof e.indexedAt === "string" && e.indexedAt !== "" ? e.indexedAt : null,
       owner: typeof e.owner === "string" && e.owner !== "" ? e.owner : null,
     })),
-    ...actions.map((a) => ({
-      kind: "action",
-      id: String(a.id ?? ""),
+    ...actions
+      .filter((a) => !isAsk(a))
+      .map((a) => ({
+        kind: "action",
+        id: String(a.id ?? ""),
+        title: String(a.label ?? ""),
+        subtitle: "",
+        href: "#/",
+        route: String(a.route ?? ""),
+        operation: typeof a.operation === "string" && a.operation !== "" ? a.operation : null,
+        params: a.params && typeof a.params === "object" ? a.params : {},
+        cliTwin: String(a.cliTwin ?? ""),
+        // Never trusted from the payload: an action is confirmed here, always.
+        confirm: true,
+      })),
+    ...(about === null ? [] : actions.filter(isAsk).slice(0, 1)).map((a) => ({
+      kind: "ask",
+      id: "ask",
       title: String(a.label ?? ""),
-      subtitle: "",
-      href: "#/",
-      route: String(a.route ?? ""),
-      operation: typeof a.operation === "string" && a.operation !== "" ? a.operation : null,
-      params: a.params && typeof a.params === "object" ? a.params : {},
-      cliTwin: String(a.cliTwin ?? ""),
-      // Never trusted from the payload: an action is confirmed here, always.
-      confirm: true,
+      confirm: false,
     })),
   ];
 }

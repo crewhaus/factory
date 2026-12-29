@@ -237,6 +237,7 @@ export type {
   PrepareRunner,
   PrepareRunnerOptions,
   PrepareStage,
+  RestoreOutcome,
   RunCommandInput,
   CompileMode,
 } from "./prepare";
@@ -252,9 +253,11 @@ export {
   formatPrepareRefusal,
   HOOK_OUTPUT_LINES,
   hookLogPath,
+  installPackages,
   readHookRunLog,
   recordHookRun,
   resolveHookCommand,
+  restoreActiveBuild,
   runManagerHook,
   runPrepareCommand,
 } from "./prepare";
@@ -301,6 +304,7 @@ export {
   shellQuote,
   SPEC_FILENAMES,
   SpawnPlanError,
+  stampEnv,
 } from "./spawn-contracts";
 
 export type { AllocateRequest, PortClaim, PortLedger, PortProbe, PortRole } from "./ports";
@@ -424,8 +428,35 @@ export {
 } from "./active-build";
 export type { StartDecisionInput, StartRefusal } from "./start-decision";
 export { automaticSpecRefusal, decideStart, operatorRefusal } from "./start-decision";
-export type { BuildArtifact } from "./build-inputs";
+export type {
+  BuildToKeep,
+  KeepOptions,
+  KeptManifest,
+  KeptRead,
+  MaterializeAnswer,
+  RetainAnswer,
+} from "./artifacts";
 export {
+  keepLockfile,
+  ARTIFACTS_DIR,
+  isKept,
+  KEPT_OTHERS,
+  KEPT_PREPARED,
+  keptSpecText,
+  materializeBuild,
+  needsInstall,
+  runtimePackagesDiffer,
+  previousDeployment,
+  restorable,
+  retainBuild,
+  verifyKept,
+} from "./artifacts";
+export type { RootEnding, RootOf } from "./run-rows";
+export { closeExecution, openRootRun, runLedgerOff } from "./run-rows";
+export { bunInstallSettings } from "./bun-config";
+export type { BuildArtifact, CollectOptions } from "./build-inputs";
+export {
+  isSecretName,
   bootInputsOf,
   buildDigest,
   bundleDirOf,

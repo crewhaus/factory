@@ -321,6 +321,43 @@ describe("sessions", () => {
     expect((await h.handle.verifyBearer(b.secret)).ok).toBe(false);
   });
 
+  test("a session stands for its own member while it, or its device, can sign the browser in", async () => {
+    const h = home();
+    const b = await enrol(h.handle);
+    const check = await h.handle.verifyBearer(b.secret);
+    if (!check.ok) throw new Error("no session");
+    const { principal, sessionRef } = check;
+    const stands = (ref = sessionRef) => h.handle.stands(ref, principal);
+    expect(stands()).toBe(true);
+    expect(h.handle.stands(sessionRef, mintId("prn"))).toBe(false);
+    expect(h.handle.stands(mintId("crd"), principal)).toBe(false);
+    // Asked again and again, it is no use of the session: the hour runs from its last one.
+    h.clock.advance(30 * MINUTE);
+    expect(stands()).toBe(true);
+    h.clock.advance(30 * MINUTE);
+    expect(await h.handle.verifyBearer(b.secret)).toEqual({ ok: false, reason: "session_expired" });
+    // Run out, the page signs in again by itself with its device's key.
+    expect(stands()).toBe(true);
+    const again = issuedOf(await returning(h.handle, b));
+    expect(again.ok).toBe(true);
+    // One that was replaced by a refresh still says that its browser is signed in.
+    const next = await enrol(h.handle);
+    const live = await h.handle.verifyBearer(next.secret);
+    if (!live.ok) throw new Error("no session");
+    const { sealed } = await ui();
+    issuedOf(await h.handle.refresh(live.sessionRef, (await sealed.makeSeal()).seal));
+    expect(stands(live.sessionRef)).toBe(true);
+    // Its device withdrawn, or signed out, it does not.
+    await h.handle.revokeDevice(next.device, { by: principal });
+    expect(stands(live.sessionRef)).toBe(false);
+    const out = await enrol(h.handle);
+    const own = await h.handle.verifyBearer(out.secret);
+    if (!own.ok) throw new Error("no session");
+    expect(stands(own.sessionRef)).toBe(true);
+    await h.handle.signOut(own.sessionRef);
+    expect(stands(own.sessionRef)).toBe(false);
+  });
+
   test("a watched session is reported expired by the check, once", async () => {
     const h = home();
     const b = await enrol(h.handle);
@@ -468,12 +505,24 @@ describe("joining from an invite", () => {
     expect(rowCount(fixture.root, join("access", "devices.jsonl"))).toBe(1);
     expect(rowCount(fixture.root, join("access", "sessions.jsonl"))).toBe(1);
     const check = await handle.verifyBearer(secret);
+    const ref = check.ok ? check.sessionRef : "";
+    expect(handle.stands(ref, answer.principal)).toBe(true);
     expect(check.ok && check.principal).toBe(answer.principal);
     expect(check.ok && check.device).toBe(answer.device);
     // The invite is spent, and names who spent it.
     expect(after.invites.map((i) => [i.state, i.principal])).toEqual([
       ["consumed", answer.principal],
     ]);
+    // Taken off this Home, no session of theirs stands, whatever their sign-in rows say.
+    const rows = ["devices.jsonl", "sessions.jsonl"].map((name) => {
+      const path = join(fixture.root, "access", name);
+      return [path, readFileSync(path, "utf8")] as const;
+    });
+    ok(await fixture.access.removeMember(fixture.actor, answer.principal));
+    expect(handle.stands(ref, answer.principal)).toBe(false);
+    for (const [path, text] of rows) writeFileSync(path, text);
+    const reopened = openSignIn(fixture.root, { now: fixture.clock.now, localActor: LOCAL });
+    expect(reopened.stands(ref, answer.principal)).toBe(false);
   });
 
   test("a second use of the same code is refused as consumed, and writes nothing", async () => {
@@ -674,6 +723,12 @@ describe("joining from an invite", () => {
     const seal = await sealed.makeSeal();
     const renewed = await handle.refresh(check.ok ? check.sessionRef : "", seal.seal);
     expect(renewed.ok === false && `${renewed.status} ${renewed.reason}`).toBe("403 tab_only");
+    // It has no key to sign in again with, so it stands only while it is live, and only for a
+    // member who is still on this Home.
+    const ref = check.ok ? check.sessionRef : "";
+    expect(handle.stands(ref, answer.principal)).toBe(true);
+    fixture.clock.advance(HOUR);
+    expect(handle.stands(ref, answer.principal)).toBe(false);
   });
 
   test("a tab-only session counts only over TCP, on its own address, unrelayed", async () => {

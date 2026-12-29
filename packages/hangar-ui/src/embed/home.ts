@@ -14,6 +14,10 @@ import hangarCss from "../../assets/hangar.css" with { type: "text" };
 import indexHtmlBundle from "../../assets/index.html" with { type: "text" };
 import apiJs from "../../assets/js/api.js" with { type: "text" };
 import appJs from "../../assets/js/app.js" with { type: "text" };
+import assistantAskJs from "../../assets/js/assistant/ask.js" with { type: "text" };
+import assistantModelJs from "../../assets/js/assistant/model.js" with { type: "text" };
+import assistantPanelJs from "../../assets/js/assistant/panel.js" with { type: "text" };
+import assistantSuggestionJs from "../../assets/js/assistant/suggestion.js" with { type: "text" };
 import destinationsJs from "../../assets/js/destinations.js" with { type: "text" };
 import domJs from "../../assets/js/dom.js" with { type: "text" };
 import inspectActionsJs from "../../assets/js/inspect/actions.js" with { type: "text" };
@@ -58,6 +62,7 @@ import listboxUiJs from "../../assets/js/ui/listbox.js" with { type: "text" };
 import liveUiJs from "../../assets/js/ui/live.js" with { type: "text" };
 import panelsUiJs from "../../assets/js/ui/panels.js" with { type: "text" };
 import schemaFormUiJs from "../../assets/js/ui/schema-form.js" with { type: "text" };
+import sideUiJs from "../../assets/js/ui/side.js" with { type: "text" };
 import timeUiJs from "../../assets/js/ui/time.js" with { type: "text" };
 import toggleUiJs from "../../assets/js/ui/toggle.js" with { type: "text" };
 import tooltipUiJs from "../../assets/js/ui/tooltip.js" with { type: "text" };
@@ -118,6 +123,10 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/hangar.css": asset(hangarCss, "hangar.css"),
   "/assets/js/api.js": asset(apiJs, "api.js"),
   "/assets/js/app.js": asset(appJs, "app.js"),
+  "/assets/js/assistant/ask.js": asset(assistantAskJs, "ask.js"),
+  "/assets/js/assistant/model.js": asset(assistantModelJs, "model.js"),
+  "/assets/js/assistant/panel.js": asset(assistantPanelJs, "panel.js"),
+  "/assets/js/assistant/suggestion.js": asset(assistantSuggestionJs, "suggestion.js"),
   "/assets/js/destinations.js": asset(destinationsJs, "destinations.js"),
   "/assets/js/dom.js": asset(domJs, "dom.js"),
   "/assets/js/inspect/actions.js": asset(inspectActionsJs, "actions.js"),
@@ -162,6 +171,7 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/ui/live.js": asset(liveUiJs, "live.js"),
   "/assets/js/ui/panels.js": asset(panelsUiJs, "panels.js"),
   "/assets/js/ui/schema-form.js": asset(schemaFormUiJs, "schema-form.js"),
+  "/assets/js/ui/side.js": asset(sideUiJs, "side.js"),
   "/assets/js/ui/time.js": asset(timeUiJs, "time.js"),
   "/assets/js/ui/toggle.js": asset(toggleUiJs, "toggle.js"),
   "/assets/js/ui/tooltip.js": asset(tooltipUiJs, "tooltip.js"),

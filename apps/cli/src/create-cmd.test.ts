@@ -45,14 +45,20 @@ import {
 } from "@crewhaus/creation-engine/session";
 import { HOME_ACCESS_REL, openHangarRegistry, unbindCommand } from "@crewhaus/harness-registry";
 import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
-import { HOME_JOB_ENV, workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  HOME_JOB_ENV,
+  homeSpawnEnv,
+  workspaceJobEnv,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { templateRegistry } from "./__fixtures__/template-registry";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
 import { type NextOf, nextCommand, runCreateCommand } from "./create-cmd";
 import { runCreateJob } from "./create-job";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { startRefusal } from "./verb-starters";
 
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
 /** Whether a mode closes nothing here: it stops nobody who runs as root, and no folder on Windows. */
@@ -109,7 +115,14 @@ function world() {
         }),
       ),
     create: (argv: readonly string[], extra: Record<string, string> = {}) =>
-      runCreateCommand(argv, { env: { ...env, ...extra }, cwd: work, control, identity: IDENTITY }),
+      atDispatch(["create", ...argv], { ...env, ...extra }, () =>
+        runCreateCommand(argv, {
+          env: { ...env, ...extra },
+          cwd: work,
+          control,
+          identity: IDENTITY,
+        }),
+      ),
     /** The same command typed by someone else, or in another folder. */
     as: (
       argv: readonly string[],
@@ -311,6 +324,15 @@ describe("crewhaus create", () => {
       const out: string[] = [];
       const positional = action === "list" ? [] : [row.id];
       const at = cwd === w.work ? { dir } : {};
+      const typed = [
+        ...positional,
+        ...(cwd === w.work ? ["--dir", dir] : []),
+        ...Object.entries(flags).flatMap(([name, value]) =>
+          value === true ? [`--${name}`] : [`--${name}`, String(value)],
+        ),
+      ];
+      const refused = await startRefusal(["approvals", action, ...typed], { ...w.env, ...job });
+      if (refused !== undefined) return { code: refused.exitCode, text: refused.line };
       const code = await runApprovalsCommand({ positional, flags: { ...at, ...flags } }, action, {
         env: { ...w.env, ...job },
         cwd,
@@ -537,6 +559,14 @@ describe("crewhaus create", () => {
     expect(plan.lines.join("\n")).toContain("--yes --confirm-name made");
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
     expect((await w.create(["cleanup", crs, "--yes"])).exitCode).not.toBe(0);
+    expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+    // Removing a harness is its owner's, also in a run started for the API.
+    const inRun = await runCreateCommand(["cleanup", crs, "--yes", "--confirm-name", "made"], {
+      env: { ...w.env, ...homeSpawnEnv({}, undefined, {}) },
+      cwd: w.work,
+      identity: IDENTITY,
+    });
+    expect(inRun.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
     // A folder a person has written in since is kept, whole.
     writeFileSync(join(dir, "mine.txt"), "mine");
@@ -1171,8 +1201,21 @@ describe("crewhaus create _job", () => {
   test("runs only as a job of Home's, and only the jobs Home has", async () => {
     const w = world();
     const crs = crsOf((await w.create(["start", "--outcome", "something-else"])).lines);
-    expect((await runCreateJob(["discover", crs], { env: w.env })).exitCode).toBe(1);
-    const job = { ...w.env, CREWHAUS_HOME_JOB: "1" };
+    // No command Home queued: none at all, one that names no receipt or a value that is none,
+    // and an API run.
+    const kind = { kind: "creation-discover" } as const;
+    for (const env of [
+      w.env,
+      { ...w.env, CREWHAUS_HOME_JOB: "1" },
+      workspaceJobEnv(kind, w.env),
+      { ...workspaceJobEnv(kind, w.env), CREWHAUS_HOME_JOB_COMMAND: "someone" },
+      { ...w.env, ...homeSpawnEnv({}, undefined, {}) },
+    ]) {
+      const out = await runCreateJob(["discover", crs], { env });
+      expect(out.lines.join("\n")).toContain("Home runs this for you");
+      expect(out.exitCode).toBe(1);
+    }
+    const job = workspaceJobEnv({ ...kind, commandId: mintId("cmd") }, w.env);
     expect((await runCreateJob(["generate", crs], { env: job })).exitCode).toBe(1);
     expect((await runCreateJob(["discover", "../x"], { env: job })).exitCode).toBe(1);
     expect((await runCreateJob(["discover", crs, "extra"], { env: job })).exitCode).toBe(1);
@@ -1181,7 +1224,7 @@ describe("crewhaus create _job", () => {
     expect(ran.lines).toHaveLength(1);
   }, 60_000);
 
-  test("leaves its receipt in the session, from the name Home tells it and no other", async () => {
+  test("leaves its receipt in the session, under the name Home tells it", async () => {
     const w = world();
     const crs = crsOf((await w.create(["start", "--outcome", "something-else"])).lines);
     writeFileSync(join(w.work, "notes.txt"), "Notes.");
@@ -1192,17 +1235,7 @@ describe("crewhaus create _job", () => {
         .filter((row) => row.kind === "creation.discover")
         .map((row) => row.cmd);
     const job = { kind: "creation-discover" } as const;
-    const none = await runCreateJob(["discover", crs], { env: workspaceJobEnv(job, w.env) });
-    expect([none.exitCode, finished()]).toEqual([0, []]);
-    const other = { ...workspaceJobEnv(job, w.env), CREWHAUS_HOME_JOB_COMMAND: "someone" };
-    await w.create(["add", crs, "https://docs.example.invalid/a"]);
-    expect([(await runCreateJob(["discover", crs], { env: other })).exitCode, finished()]).toEqual([
-      0,
-      [],
-    ]);
     const commandId = mintId("cmd");
-    writeFileSync(join(w.work, "more.txt"), "More.");
-    await w.create(["add", crs, "more.txt"]);
     const env = workspaceJobEnv({ ...job, commandId }, w.env);
     expect([(await runCreateJob(["discover", crs], { env })).exitCode, finished()]).toEqual([
       0,

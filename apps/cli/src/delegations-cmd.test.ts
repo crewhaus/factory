@@ -19,6 +19,7 @@ import { AREA_MODULES, COMMAND_KINDS, OPERATIONS, mintId } from "@crewhaus/contr
 import {
   casAppend,
   controlPaths,
+  delegationsLedger,
   deploymentsLedger,
   ensureDigestKey,
   openActionDecision,
@@ -35,7 +36,9 @@ import {
   delegatedRollbackExecutor,
   wireControl,
 } from "@crewhaus/control-service";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { CLI_FAMILY, runDelegationsCommand } from "./delegations-cmd";
 
 const HRN = "hrn_00000000000000d1";
@@ -152,11 +155,13 @@ async function world() {
     HOME: hangarRoot,
   };
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runDelegationsCommand(argv, {
-      env: { ...env, ...extra },
-      control: () => service,
-      identity: IDENTITY,
-    });
+    atDispatch(["delegations", ...argv], { ...env, ...extra }, () =>
+      runDelegationsCommand(argv, {
+        env: { ...env, ...extra },
+        control: () => service,
+        identity: IDENTITY,
+      }),
+    );
   return { harness, service, run, counts, dep };
 }
 
@@ -224,6 +229,31 @@ describe("crewhaus delegations", () => {
     expect(existsSync(join(w.harness, controlPaths(w.harness).digestKeyFile))).toBe(false);
   });
 
+  test("every change to a rule refuses in a command Home runs for someone it did not decide is the owner", async () => {
+    const w = await world();
+    const env = homeSpawnEnv({}, undefined, {});
+    for (const argv of [
+      ["enable", "merge", "--harness", w.harness],
+      ["enable", "merge", "--harness", w.harness, "--confirm", "support"],
+      ["propose", "merge", "--harness", w.harness],
+      ["change", mintId("rule"), "--harness", w.harness, "--expect", "1", "--confirm", "support"],
+      ["pause", mintId("rule"), "--harness", w.harness],
+      ["resume", mintId("rule"), "--harness", w.harness, "--expect", "1", "--confirm", "support"],
+      ["revoke", "--all", "--harness", w.harness],
+    ]) {
+      const out = await w.run(argv, env);
+      expect([argv[0], out.exitCode]).toEqual([argv[0], 51]);
+      expect(out.lines.join("\n")).toContain("run by Home for someone it did not decide");
+    }
+    expect(existsSync(join(w.harness, controlPaths(w.harness).delegationsFile))).toBe(false);
+    expect(existsSync(join(w.harness, controlPaths(w.harness).digestKeyFile))).toBe(false);
+    // Reading, and carrying out the rules that stand, are nobody's decision.
+    expect((await w.run(["list", "--harness", w.harness], env)).exitCode).toBe(0);
+    expect((await w.run(["apply", "--harness", w.harness], env)).lines.join("\n")).not.toContain(
+      "did not decide",
+    );
+  });
+
   test("enable prints the page and its command first; the command it prints turns the rule on", async () => {
     const w = await world();
     const first = await w.run(["enable", "merge", "--harness", w.harness, "--days", "7"]);
@@ -284,6 +314,25 @@ describe("crewhaus delegations", () => {
       harness: HRN,
       summary: { decided: 0 },
     });
+  });
+
+  test("a rule whose newest change can't be read is named by apply, and is not called revoked", async () => {
+    const w = await world();
+    const argv = commandOf((await w.run(["enable", "merge", "--harness", w.harness])).lines);
+    expect((await w.run(withDir(argv.slice(1), w.harness))).exitCode).toBe(0);
+    const read = readDelegations(w.harness);
+    const id = read.state === "present" ? (read.rows[0]?.id as string) : "";
+    const claims = join(w.harness, delegationsLedger(w.harness).claims, "gen", id);
+    writeFileSync(join(claims, "2.json"), "{");
+    const pass = await w.run(["apply", "--harness", w.harness]);
+    expect(pass.lines.join("\n")).toContain(
+      `what was last changed about ${id} can't be read, so it was neither applied nor ended`,
+    );
+    for (const which of [[id], ["--all"]]) {
+      const out = await w.run(["revoke", ...which, "--harness", w.harness]);
+      expect(out.exitCode).not.toBe(0);
+      expect(out.lines.join("\n")).toContain("can't be read");
+    }
   });
 
   test("preview --json answers the same text and digest as Home's API", async () => {

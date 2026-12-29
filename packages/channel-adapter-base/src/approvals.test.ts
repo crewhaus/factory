@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { hostname } from "node:os";
+import { buildApprovalMessage } from "../../channel-adapter-slack/src/approvals";
+import { toChannelApproval } from "./approvals";
 import {
   type ApprovalDecision,
   type ApprovalStore,
@@ -537,5 +539,69 @@ describe("#383 — standing (always) grants through the channel seam", () => {
     // And list() surfaces it for any downstream display.
     const listed = await store.list();
     expect(listed[0]?.always).toBe(true);
+  });
+});
+
+describe("a request about people", () => {
+  const canary = ["CANARY", "CARD", "6610"].join("-");
+  const record: RuntimeApprovalRecord = {
+    id: "appr_00000000000000a1",
+    toolName: "Write",
+    inputHash: "h",
+    input: { path: canary },
+    places: [{ path: canary, at: [`/work/${canary}`] }],
+    supersedes: {
+      id: "appr_00000000000000a0",
+      decision: "grant",
+      places: [{ path: canary, at: [`/old/${canary}`] }],
+    },
+    runId: "run_1",
+    sessionId: "sess_1",
+    surface: "daemon",
+    createdAt: new Date(0).toISOString(),
+  };
+
+  /** Everything a channel is sent for it: Slack's card, and the text other channels get. */
+  async function sent(from: RuntimeApprovalRecord): Promise<{ card: string; text: string }> {
+    const texts: string[] = [];
+    const cards: string[] = [];
+    const args = {
+      pending: toChannelApproval(from),
+      sendText: async (text: string) => void texts.push(text),
+    };
+    await postApprovalPrompt(args);
+    await postApprovalPrompt({
+      ...args,
+      postInteractive: async (content: Parameters<typeof buildApprovalMessage>[0]) => {
+        cards.push(JSON.stringify(buildApprovalMessage(content)));
+        return {};
+      },
+    });
+    return { card: cards.join(""), text: texts.join("") };
+  }
+
+  test("its card and its text hold none of its input or places; the card keeps Deny alone", async () => {
+    const plain = await sent(record);
+    expect([plain.card.includes(canary), plain.text.includes(canary)]).toEqual([true, true]);
+    const marked = await sent({ ...record, sensitivity: "people" });
+    expect(marked.card).toContain("Hidden: this conversation used private notes.");
+    expect(marked.card).toContain(record.id);
+    expect(marked.card).toContain('"Deny"');
+    expect(marked.card).not.toContain('"Approve"');
+    expect(marked.text).toContain(record.id);
+    // Neither says that the input is shown where it is decided, nor offers a rule.
+    for (const words of [marked.card, marked.text]) {
+      expect(words).toContain(`crewhaus approvals grant ${record.id}`);
+      expect(words).toContain("stays hidden");
+      for (const never of ["all of it", "--always", "in full", "approvals show"]) {
+        expect(words).not.toContain(never);
+      }
+    }
+    expect(plain.card).toContain("--always");
+    expect(plain.text).toContain("--always");
+    expect(`${marked.card}${marked.text}`).not.toContain(canary);
+    expect(JSON.stringify(toChannelApproval({ ...record, sensitivity: "people" }))).not.toContain(
+      canary,
+    );
   });
 });

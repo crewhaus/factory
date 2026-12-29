@@ -36,6 +36,7 @@ import {
   type Dirent,
   type Stats,
   closeSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readSync,
@@ -536,6 +537,20 @@ export function walkFiles(
   };
   visit(rootAbs, "", 0);
   return { files, truncated };
+}
+
+/**
+ * Device and inode of the entry at a path, a link there not followed: one answer
+ * for every name the disk holds as that entry. `undefined` when nothing is there
+ * or the filesystem gives no inode.
+ */
+export function entryIdentity(abs: string): string | undefined {
+  try {
+    const { dev, ino } = lstatSync(abs, { bigint: true });
+    return ino === 0n ? undefined : `${dev}:${ino}`;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The size of a file, or `undefined` when it has gone or cannot be stat'd. */

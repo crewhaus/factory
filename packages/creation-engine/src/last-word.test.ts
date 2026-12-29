@@ -7,12 +7,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { projectAgreement, requiredChecks } from "./agreement";
+import { projectAgreement, requiredChecks } from "@crewhaus/control-service/agreement-view";
 import { OUTCOMES, type OutcomeId, UNKNOWN } from "./catalog";
 import { rowOfQuestion } from "./last-word";
 import { planGeneration } from "./plan";
 import { type AgreementDraft, readAgreement, readIntent } from "./session/drafts";
-import { addToTray, answerQuestion, editAgreement, editIntent } from "./session/steps";
+import { addToTray, answerQuestion, editAgreement, editIntent, leaveOut } from "./session/steps";
 import { openSession, sessionPaths } from "./session/store";
 import { type SessionViewer, sessionView } from "./view";
 
@@ -351,6 +351,115 @@ describe("the last word", () => {
     );
   });
 
+  /** A hosted repository, added to what the setup reads. */
+  const hosted = (root: string, crs: string, repo: string) =>
+    addToTray(root, crs, {
+      kind: "repo",
+      connection: mintId("con"),
+      binding: repo.replace("/", "-"),
+      provider: "github",
+      target: repo,
+    });
+  const autoAt = (repo: string) => ({ policy: "auto", destinations: [`github:${repo}`] });
+  const checksAt = (repo: string, ...checks: string[][]) => ({
+    project: { host: "github", repo, checks },
+  });
+  /** Where the plan checks a pull request, and where it publishes on its own. */
+  const places = (root: string, crs: string) => {
+    const { yaml } = planGeneration(root, crs, { owner: true });
+    const project = row(yaml, "checks")?.["project"] as { repo?: string } | undefined;
+    return [project?.repo, row(yaml, "publish")?.["destinations"]];
+  };
+
+  test("what waits for the next repository goes on the one agreed to since, and moves with it", () => {
+    const { root, crs } = started("maintain-project");
+    editAgreement(root, crs, {
+      preset: "operate",
+      rows: { checks: bound(["bun", "test"]), publish: autoAt("acme/widgets") },
+    });
+    answerQuestion(root, crs, "repo", { unknown: true });
+    editAgreement(root, crs, { rows: { checks: checksAt("acme/things", ["make", "check"]) } });
+    answerQuestion(root, crs, "repo", { unknown: true });
+    expect(readAgreement(root, crs).value.unplaced).toMatchObject({
+      repo: "acme/things",
+      publish: autoAt("acme/things"),
+    });
+    answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
+    expect(places(root, crs)).toEqual(["acme/gadgets", ["github:acme/gadgets"]]);
+    expect(checksOf(planGeneration(root, crs, { owner: true }).yaml)).toEqual([["make", "check"]]);
+  });
+
+  for (const [name, answered] of [
+    ["not asked yet", false],
+    ["not known yet", true],
+  ] as const) {
+    test(`a project named by its source alone moves with that source: the question ${name}`, () => {
+      const root = join(realpathSync(mkdtempSync(join(tmpdir(), "creation-tray-"))), "creation");
+      ROOTS.push(join(root, ".."));
+      const { crs } = openSession({
+        root,
+        outcome: "maintain-project",
+        createdBy: null,
+        from: "cli",
+      });
+      if (answered) answerQuestion(root, crs, "repo", { unknown: true });
+      const one = hosted(root, crs, "acme/one");
+      editAgreement(root, crs, {
+        preset: "operate",
+        rows: { checks: checksAt("acme/one", ["bun", "test"]), publish: autoAt("acme/one") },
+      });
+      expect(places(root, crs)).toEqual(["acme/one", ["github:acme/one"]]);
+      // With none named, no row names one, and what was agreed waits.
+      leaveOut(root, crs, one.id);
+      const waits = readAgreement(root, crs).value;
+      expect([waits.rows?.checks, waits.rows?.publish]).toEqual([undefined, undefined]);
+      expect(waits.unplaced).toMatchObject({ repo: "acme/one", publish: autoAt("acme/one") });
+      const two = hosted(root, crs, "acme/two");
+      expect(places(root, crs)).toEqual(["acme/two", ["github:acme/two"]]);
+      expect(readAgreement(root, crs).value.unplaced).toBeUndefined();
+      // A second one changes nothing until the first is left out, and then it is the project's.
+      const { rev } = readAgreement(root, crs);
+      hosted(root, crs, "acme/three");
+      expect(readAgreement(root, crs).rev).toBe(rev);
+      leaveOut(root, crs, two.id);
+      expect(places(root, crs)).toEqual(["acme/three", ["github:acme/three"]]);
+    });
+  }
+
+  test("an answer about the repository holds, whatever is added or left out", () => {
+    const { root, crs } = started("maintain-project");
+    editAgreement(root, crs, {
+      preset: "operate",
+      rows: { checks: bound(["bun", "test"]), publish: autoAt("acme/widgets") },
+    });
+    const { rev } = readAgreement(root, crs);
+    const one = hosted(root, crs, "acme/one");
+    leaveOut(root, crs, one.id);
+    expect(readAgreement(root, crs).rev).toBe(rev);
+    expect(places(root, crs)).toEqual(["acme/widgets", ["github:acme/widgets"]]);
+  });
+
+  test("a move takes the old server's allowance with it, and a binding for the new place stays whole", () => {
+    const { root, crs } = started("maintain-project");
+    const project = {
+      ...bound(["bun", "test"]).project,
+      server: { api: "https://git.example.com" },
+      allow_private_target: true,
+    };
+    editAgreement(root, crs, { rows: { checks: { project } } });
+    answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
+    const held = () =>
+      (readAgreement(root, crs).value.rows?.checks as Record<string, Record<string, unknown>>)[
+        "project"
+      ];
+    expect(held()).toEqual({ ...bound(["bun", "test"]).project, repo: "acme/gadgets" });
+    // Agreed for the repository that is named next: nothing of it changes, its branch neither.
+    const next = { ...bound(["bun", "test"]).project, repo: "acme/things", base: "release" };
+    editAgreement(root, crs, { rows: { checks: { project: next } } });
+    answerQuestion(root, crs, "repo", { answer: "acme/things" });
+    expect(held()).toEqual(next);
+  });
+
   /** Two repositories, neither under the name a setup gives its own. */
   const two = {
     docs: { host: "github", repo: "acme/docs", checks: [["make", "docs"]] },
@@ -375,6 +484,16 @@ describe("the last word", () => {
       "github:acme/docs",
       "github:acme/gadgets",
     ]);
+  });
+
+  test("moved to a repository another one is about, the project's takes its place, and moves on alone", () => {
+    const { root, crs } = started("maintain-project");
+    editAgreement(root, crs, { rows: { checks: two } });
+    answerQuestion(root, crs, "repo", { answer: "acme/docs" });
+    const checks = () => row(planGeneration(root, crs, { owner: true }).yaml, "checks");
+    expect(checks()).toEqual({ web: { ...two.web, repo: "acme/docs" } });
+    answerQuestion(root, crs, "repo", { answer: "acme/things" });
+    expect(checks()).toEqual({ web: { ...two.web, repo: "acme/things" } });
   });
 
   test("with two repositories, a new check is the one's the setup is about", () => {
@@ -473,6 +592,22 @@ describe("the last word", () => {
     answerQuestion(root, crs, "checks", { unknown: true });
     expect(checksOf(planGeneration(root, crs, { owner: true }).yaml)).toEqual([]);
     expect(UNKNOWN).toBe("unknown");
+  });
+
+  test("a purpose agreed to over an answer is the only one the harness is told", () => {
+    for (const outcome of ["maintain-project", "something-else"] as const) {
+      const { root, crs } = started(outcome);
+      editAgreement(root, crs, { rows: { intent: { purpose: "Agreed words." } } });
+      const { yaml, evals } = planGeneration(root, crs, { owner: true });
+      expect(row(yaml, "intent")).toEqual({ purpose: "Agreed words." });
+      expect([outcome, yaml.includes("First purpose.")]).toEqual([outcome, false]);
+      expect(yaml.split("Agreed words.").length - 1).toBeGreaterThan(1);
+      expect(evals.rehearsal.input).toBe("Agreed words.");
+      // One no spec takes is still refused by its row's name.
+      expect(() =>
+        editAgreement(root, crs, { rows: { intent: { purpose: 5, serves: "all" } } }),
+      ).toThrow(/^What it is for: |^[A-Z][a-z ]+: Say what it is for/);
+    }
   });
 
   test("what it is for, changed on its own, counts over the agreement's line about it", () => {

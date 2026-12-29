@@ -10,12 +10,15 @@ import {
   AREA_RUNTIMES,
   activateDeployment,
   activationGates,
+  gatesOf,
+  isHarnessOwner,
   isServiceActor,
   outcomeOf,
   pageObjects,
 } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import type { V1Handler } from "./context";
+import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
@@ -27,7 +30,9 @@ export function servedDeployment(
   entry: HangarHarnessEntry,
 ): Record<string, unknown> {
   const { claim: _claim, gen: _gen, ...row } = record as Record<string, unknown>;
-  return typeof row["harness"] === "string" ? row : { ...row, harness: entry.id };
+  const gates = gatesOf(row);
+  const served = gates !== undefined ? { ...row, gates } : row;
+  return typeof row["harness"] === "string" ? served : { ...served, harness: entry.id };
 }
 
 const list: V1Handler = async (ctx) => {
@@ -117,6 +122,11 @@ const activate: V1Handler = async (ctx) => {
         dep,
         actor: receipt.actor,
         actorIsService: isServiceActor(ctx.deps.hangarRoot, receipt.actor),
+        actorIsOwner: isHarnessOwner(dir, actorOf(ctx), {
+          hangarRoot: ctx.deps.hangarRoot,
+          now: ctx.deps.now,
+        }),
+        hangarRoot: ctx.deps.hangarRoot,
         cmd: receipt.id,
         gates: activationGates(AREA_RUNTIMES),
         registryId: entry.id,
@@ -137,6 +147,7 @@ const activate: V1Handler = async (ctx) => {
             message: answer.message,
             ...(answer.current !== undefined ? { current: answer.current } : {}),
             ...(answer.verb !== undefined ? { verb: answer.verb } : {}),
+            ...(answer.gates !== undefined ? { gates: answer.gates } : {}),
           },
         },
       };
@@ -144,7 +155,13 @@ const activate: V1Handler = async (ctx) => {
   });
   const value = submitted.value;
   if (value !== undefined && value.status !== 200) {
-    const body = value.body as { code: string; message: string; current?: unknown; verb?: string };
+    const body = value.body as {
+      code: string;
+      message: string;
+      current?: unknown;
+      verb?: string;
+      gates?: unknown;
+    };
     throw new V1Error({
       status: value.status,
       code: body.code,
@@ -152,7 +169,10 @@ const activate: V1Handler = async (ctx) => {
       message: body.message,
       ...(body.current !== undefined ? { current: body.current } : {}),
       ...(body.verb !== undefined ? { verb: body.verb } : {}),
-      details: { receipt: submitted.receipt },
+      details: {
+        receipt: submitted.receipt,
+        ...(body.gates !== undefined ? { gates: body.gates } : {}),
+      },
     });
   }
   return acceptedAnswer(

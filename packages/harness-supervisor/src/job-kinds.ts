@@ -71,17 +71,32 @@ export function jobArgv(kind: JobKind, options: JobOptions = {}): string[] {
 }
 
 /**
- * Set in the environment of every command Home runs as a job. A command that makes a
- * move only a harness's owner makes (re-anchoring a lineage, pinning over a protected
- * criterion, loosening one) refuses it there, because the person who asked is not the
- * local user the command runs as, unless {@link HOME_JOB_OWNER_ENV} is also set.
+ * `"1"` in the environment of every command Home runs as a job, and of every API run: a run
+ * a manager starts in a process of its own for the control API or `crewhaus runs`
+ * (`API_RUN_SHAPES`), with the compile and the hooks that prepare it. The person who asked is
+ * not the local user such a command runs as, so there these are made only when
+ * {@link HOME_JOB_OWNER_ENV} is exactly `"1"`:
+ *
+ *  - what acts as this computer's user: every verb with the word `person` in the command
+ *    line's table of who may start what (`VERB_STARTERS`, `apps/cli/src/verb-starters.ts`),
+ *    which its dispatch asks before the verb runs;
+ *  - running once past the operator's pause with `--ignore-pause`;
+ *  - `runs resume --decision`, which the job Home queued for that decision
+ *    ({@link RUNS_RESUME_JOB_KIND}) also makes;
+ *  - re-anchoring a lineage, pinning over or loosening a protected criterion, a change to what
+ *    the spec lets a harness do, setting Home's model, removing a harness a setup made, erasing
+ *    what a harness knows (a person's data copied into another harness included), and a write
+ *    to a Home.
+ *
+ * Adopting, rolling back and live-checking a change go by {@link HOME_JOB_DECIDER_ENV}.
  */
 export const HOME_JOB_ENV = "CREWHAUS_HOME_JOB";
 
 /**
- * Set beside {@link HOME_JOB_ENV} only for a job whose handler decided the owner's part
- * before queueing it (the job carries the security edit permission, checked again before
- * it starts).
+ * Set beside {@link HOME_JOB_ENV} every time: `"1"` only for a job that carries
+ * {@link OWNER_DECIDED_PERMISSION} (its handler decided the owner's part before queueing
+ * it, and it is checked again before it starts), and `""` for every other job and for an
+ * API run. A command acts for the owner only when the value is exactly `"1"`.
  */
 export const HOME_JOB_OWNER_ENV = "CREWHAUS_HOME_JOB_OWNER";
 
@@ -92,19 +107,24 @@ export const OWNER_DECIDED_PERMISSION = "h.spec.edit.security";
  * Set beside {@link HOME_JOB_ENV} on every command Home runs as a job: `"maintainer"` or
  * `"owner"` only for a job that carries that class (the class its submit required of the
  * person who asked) and whose start Home allowed after deciding that class again for them;
- * `""` for every other job. A command Home runs acts at a class only when this value is
- * that class, or `"owner"`, which holds both.
+ * `""` for every other job and for an API run. It is the class Home decided at the job's start, and it counts
+ * only when the mutating lease Home holds for that job ({@link LEASE_REF_ENV}) records the
+ * same class: a command acts at a class only when both say that class, or `"owner"`, which
+ * holds both.
  */
 export const HOME_JOB_DECIDER_ENV = "CREWHAUS_HOME_JOB_DECIDER";
 
 /**
  * Set beside {@link HOME_JOB_ENV} on every command Home runs as a job: the id (`cmd_…`) of the
- * receipt the job carries out, or `""` when it carries none. A command records its finished
- * work under this id only.
+ * receipt the job carries out, or `""` when it carries none, as for an API run. A command
+ * records its finished work under this id only.
  */
 export const HOME_JOB_COMMAND_ENV = "CREWHAUS_HOME_JOB_COMMAND";
 
-/** Set, to anything, on every command an agent's tool starts. */
+/**
+ * The name of the agent's tool that started a command. Any value but `""` marks a command an
+ * agent's tool started; `""` marks none.
+ */
 export const AGENT_TOOL_ENV = "CREWHAUS_AGENT_TOOL";
 
 /** The classes a job can carry for the person who asked. */
@@ -275,8 +295,8 @@ export const MODEL_KEY_VARIABLES = [
 ] as const;
 
 /**
- * The environment a creation job runs in: Home's own, with Home's job names laid over it
- * ({@link homeJobEnv}) and every model key blank, except the one Home's model connection
+ * The environment a creation job runs in: Home's own, with every reserved name laid over it
+ * ({@link homeSpawnEnv}) and every model key blank, except the one Home's model connection
  * names for a reflection job. A name is blanked rather than left out, so no file can fill it.
  */
 export function workspaceJobEnv(
@@ -287,9 +307,13 @@ export function workspaceJobEnv(
   },
   env: Readonly<Record<string, string | undefined>>,
   keyVariable?: string,
+  platform: NodeJS.Platform = process.platform,
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [name, value] of Object.entries(env)) if (value !== undefined) out[name] = value;
+  for (const [name, value] of Object.entries(env)) {
+    // Every reserved name is set below, in the one spelling the commands read.
+    if (value !== undefined && !isReservedEnvName(name, platform)) out[name] = value;
+  }
   for (const name of [
     ...MODEL_KEY_VARIABLES,
     ...(keyVariable !== undefined ? [keyVariable] : []),
@@ -300,12 +324,14 @@ export function workspaceJobEnv(
   return {
     ...out,
     // No creation job carries a class or a harness's lease.
-    ...homeJobEnv(
+    ...homeSpawnEnv(
       {
         ...(job.needs !== undefined ? { needs: job.needs } : {}),
         ...(job.commandId !== undefined ? { commandId: job.commandId } : {}),
       },
       undefined,
+      env,
+      platform,
     ),
   };
 }
@@ -322,12 +348,12 @@ export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
 export const REMOTE_SERVER_ENV = "CREWHAUS_SERVER";
 
 /**
- * Names CrewHaus sets for the commands it starts and never reads from a harness's env
- * files: Home's job markers, the lease a job runs under, the agent-tool marker, the
- * intake-pause marker, and the remote Home a command is sent to. The `.env` writers refuse
- * each of them in any letter case, and a supervised start takes them only from the
- * manager's own environment (see {@link isReservedEnvName}). Upper case, as the commands
- * read them.
+ * Names CrewHaus sets for the commands it starts: Home's job markers, the lease a job runs
+ * under, the agent-tool marker, the intake-pause marker, and the remote Home a command is
+ * sent to. A Home job and an API run ({@link HOME_JOB_ENV}) carry every one of them from the
+ * process that starts them ({@link homeSpawnEnv}). Every other supervised start leaves them
+ * out of what it takes from the env files (see {@link isReservedEnvName}). The `.env`
+ * writers refuse each of them in any letter case. Upper case, as the commands read them.
  */
 export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   HOME_JOB_ENV,
@@ -380,5 +406,36 @@ export function homeJobEnv(
     [HOME_JOB_COMMAND_ENV]:
       job.commandId !== undefined && isId("cmd", job.commandId) ? job.commandId : "",
     [LEASE_REF_ENV]: leaseRef ?? "",
+  };
+}
+
+/**
+ * Every name of {@link RESERVED_ENV_NAMES}, as the process that starts a Home job or an API
+ * run sets it: {@link homeJobEnv}'s for `job` and `leaseRef`;
+ * {@link AGENT_TOOL_ENV} as `ownEnv`, the starting process's own environment, holds it, or
+ * `""`; and `""` for the intake-pause marker and for {@link REMOTE_SERVER_ENV}. Lay it over
+ * everything else in the child's environment. Each name is always present, `""` included,
+ * so a command never takes one from an env file in its directory.
+ *
+ * On Windows (`platform`, `process.platform` when omitted) the agent-tool marker is found in
+ * `ownEnv` in any letter case.
+ */
+export function homeSpawnEnv(
+  job: Parameters<typeof homeJobEnv>[0],
+  leaseRef: string | undefined,
+  ownEnv: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  const marker = Object.entries(ownEnv).find(
+    ([name, value]) =>
+      (platform === "win32" ? name.toUpperCase() : name) === AGENT_TOOL_ENV &&
+      value !== undefined &&
+      value !== "",
+  )?.[1];
+  return {
+    ...homeJobEnv(job, leaseRef),
+    [AGENT_TOOL_ENV]: marker ?? "",
+    CREWHAUS_INTAKE_PAUSE_IGNORED: "",
+    [REMOTE_SERVER_ENV]: "",
   };
 }

@@ -1618,6 +1618,11 @@ export function previewSpecEdits(
       ...(opts.parse !== undefined ? { parse: opts.parse } : {}),
       ...(opts.restrict === true ? { restrictToOptimizable: true } : {}),
     });
+    // The same test every commit makes of the text it is asked to write.
+    if (settingsOf(after.yaml) === undefined) {
+      const error = UNREADABLE_TEXT_REFUSAL;
+      return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
+    }
     const entries = diffEntries(before, after.yaml);
     return { ok: true, entries, diff: renderDiff(entries), error: null, yaml: after.yaml };
   } catch (err) {

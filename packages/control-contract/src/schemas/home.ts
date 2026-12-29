@@ -3,8 +3,15 @@
  * through. `home.type-checks.ts` holds each one to its type.
  */
 import { z } from "zod";
-import { EXPORT_FORMATS, HOME_REACHED_BY } from "../areas/home.js";
-import { commandAccepted, harnessId, principalId } from "./core.js";
+import {
+  ASSISTANT_QUESTION_MAX,
+  ASSISTANT_STATES,
+  ASSISTANT_WITHHELD_REASONS,
+  EXPORT_FORMATS,
+  HOME_REACHED_BY,
+} from "../areas/home.js";
+import { isId } from "../ids.js";
+import { commandAccepted, grantId, harnessId, principalId, refString } from "./core.js";
 
 export const exportFormatQuery = z
   .object({ format: z.enum(EXPORT_FORMATS as unknown as ["csv", "jsonl"]).optional() })
@@ -52,7 +59,7 @@ export const homeStatus = z
   .object({
     host: z
       .object({
-        name: z.string(),
+        name: z.string().optional(),
         loopback: z.boolean(),
         reachedBy: z.enum(HOME_REACHED_BY as unknown as ["loopback", "lan", "proxy"]),
       })
@@ -120,6 +127,7 @@ export const homeSpend = z
 
 const harnessAccessGrant = z
   .object({
+    id: grantId.optional(),
     role: z.string(),
     scope: z.enum(["home", "group", "harness"]),
     expiresAt: z.string().optional(),
@@ -143,6 +151,112 @@ export const harnessAccess = z
   })
   .passthrough();
 
+const conversationId = z.string().refine((id) => isId("cnv", id), "expected a cnv_ id");
+
+const assistantCaps = z
+  .object({ dailyCapUsd: z.number(), dailyCapAnswers: z.number().int() })
+  .passthrough();
+
+const assistantUsedToday = z
+  .object({ costUsdMicros: micros.min(0), unpricedAnswers: count })
+  .passthrough();
+
+export const assistantStatus = z
+  .object({
+    state: z.enum(
+      ASSISTANT_STATES as unknown as [
+        "on",
+        "off",
+        "no-model",
+        "no-credential",
+        "provider-changed",
+        "unavailable",
+      ],
+    ),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    caps: assistantCaps.optional(),
+    usedToday: assistantUsedToday.optional(),
+    mayAsk: z.boolean(),
+    note: z.string(),
+  })
+  .passthrough();
+
+export const assistantAskRequest = z
+  .object({
+    question: z.string().min(1).max(ASSISTANT_QUESTION_MAX),
+    about: refString,
+    conversation: conversationId.optional(),
+  })
+  .strict();
+
+const assistantSuggestion = z
+  .object({
+    operation: z.string(),
+    params: z.record(z.string()),
+    body: z.record(z.unknown()),
+    title: z.string(),
+    consequence: z.string(),
+    details: z.array(
+      z.object({ label: z.string(), text: z.string(), at: z.string().optional() }).passthrough(),
+    ),
+    rung: z.enum(["confirm", "typed"]),
+    twin: z.string().nullable(),
+    mayRun: z.boolean(),
+    needs: z.string().optional(),
+    reason: z.string(),
+  })
+  .passthrough();
+
+export const assistantAnswer = z
+  .object({
+    conversation: conversationId,
+    turn: z.number().int().min(1),
+    kind: z.enum(["answer", "suggestion"]),
+    text: z.string(),
+    used: z.array(
+      z.object({ ref: z.string(), operation: z.string(), label: z.string() }).passthrough(),
+    ),
+    withheld: z.array(
+      z
+        .object({
+          ref: z.string().optional(),
+          operation: z.string(),
+          reason: z.enum(
+            ASSISTANT_WITHHELD_REASONS as unknown as ["instructions", "people", "too-large"],
+          ),
+        })
+        .passthrough(),
+    ),
+    warned: count,
+    suggestions: z.array(assistantSuggestion),
+    dropped: count,
+    usage: z
+      .object({
+        in: count,
+        out: count,
+        costUsdMicros: micros.min(0).nullable(),
+        model: z.string(),
+        provider: z.string(),
+      })
+      .passthrough(),
+    usedToday: assistantUsedToday,
+  })
+  .passthrough();
+
+export const assistantSettingsRequest = z
+  .object({
+    enabled: z.boolean().optional(),
+    // A provider's short name, compared with the one Home's model connection names.
+    provider: z
+      .string()
+      .regex(/^[a-z][a-z0-9-]{0,31}$/)
+      .optional(),
+    dailyCapUsd: z.number().min(0.01).max(100).optional(),
+    dailyCapAnswers: z.number().int().min(1).max(500).optional(),
+  })
+  .strict();
+
 export const HOME_SCHEMAS = Object.freeze({
   exportFormatQuery,
   specExport,
@@ -152,4 +266,8 @@ export const HOME_SCHEMAS = Object.freeze({
   homeStatus,
   homeSpend,
   harnessAccess,
+  assistantStatus,
+  assistantAskRequest,
+  assistantAnswer,
+  assistantSettingsRequest,
 });

@@ -3,7 +3,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { isRunFailedError } from "@crewhaus/errors";
-import { type RunContext, createRunContext } from "@crewhaus/run-context";
+import { type RunContext, createRunContext, runWithScope } from "@crewhaus/run-context";
 import { createPendingApprovalStore } from "@crewhaus/session-store";
 import { buildTenant, withTenant } from "@crewhaus/tenancy";
 import * as main from "./index";
@@ -302,6 +302,54 @@ describe("a change past the size limits", () => {
       );
     return { ...set, wi, store, approvals, publish, notified };
   }
+
+  test(
+    "the request is marked when the conversation used a person's profile notes, and not otherwise",
+    async () => {
+      for (const touched of [false, true]) {
+        const t = await tooBig();
+        const rc = createRunContext({ workItem: t.wi });
+        const peopleRule = {
+          touched: () => touched,
+          externalTool: () => undefined,
+          childStarts: async () => true,
+        };
+        await runWithScope({ peopleRule }, () => t.publish(rc)).catch(() => undefined);
+        const [pending] = await t.store.list();
+        expect(pending?.toolName).toBe(OVER_LIMITS_TOOL);
+        expect(pending?.sensitivity).toBe(touched ? "people" : undefined);
+        expect("sensitivity" in (pending ?? {})).toBe(touched);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a request that waits already gains the mark when its conversation has used notes since, once",
+    async () => {
+      const t = await tooBig();
+      const rc = createRunContext({ workItem: t.wi });
+      let touched = false;
+      const peopleRule = {
+        touched: () => touched,
+        externalTool: () => undefined,
+        childStarts: async () => true,
+      };
+      const ask = () => runWithScope({ peopleRule }, () => t.publish(rc)).catch(() => undefined);
+      const file = join(t.b.dir, ".crewhaus", "sessions", "approvals.jsonl");
+      const lines = () => readFileSync(file, "utf8").trim().split("\n");
+      await ask();
+      await ask();
+      expect(lines()).toHaveLength(1);
+      touched = true;
+      await ask();
+      await ask();
+      const [first, second, ...more] = lines().map((line) => JSON.parse(line));
+      expect(more).toEqual([]);
+      expect(second).toEqual({ ...first, sensitivity: "people" });
+    },
+    SLOW,
+  );
 
   test(
     "parks the run with the counts; a grant lets exactly that change out, once, to the run that asked",

@@ -45,9 +45,10 @@ import {
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { ensureDigestKey, keyedDigest } from "./digest";
 import { readWholeRecord } from "./fail-closed";
-import { withControlLock } from "./io";
+import { RecordsBusyError, withControlLock } from "./io";
 import { type FoldAnswer, foldStates, withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
+import { BINDINGS_WORDS, type WriteTrouble, connectionsTrouble, troubleOf } from "./trouble";
 
 /**
  * A binding's name: the grammar a `repositories:` key takes, one constant for both.
@@ -197,11 +198,10 @@ export type ConnectionWrite =
       /** Why Home still has a binding to a connection this removed, when it does. */
       readonly bindingsLeft?: string;
     }
-  | {
+  | ({
       readonly ok: false;
       readonly code: "invalid" | "conflict" | "unavailable";
-      readonly reason: string;
-    };
+    } & WriteTrouble);
 
 function credentialRefProblem(ref: unknown): string | undefined {
   if (ref === undefined) return undefined;
@@ -486,7 +486,13 @@ export async function changeConnections<T>(
       /** Why Home still has a binding to a connection that is removed, when it does. */
       readonly bindingsLeft?: string;
     }
-  | { readonly ok: false; readonly code: "unavailable"; readonly reason: string }
+  | {
+      readonly ok: false;
+      readonly code: "unavailable";
+      readonly reason: string;
+      /** {@link WriteTrouble}: for a head's own log. */
+      readonly detail?: string;
+    }
 > {
   const ledger = connectionsLedger(hangarRoot);
   const unavailable = (reason: string) => ({
@@ -524,9 +530,11 @@ export async function changeConnections<T>(
         },
       };
     });
-    return "done" in answer ? answer.done : unavailable(answer.reason).done;
+    return "done" in answer
+      ? answer.done
+      : { ok: false, code: "unavailable", ...connectionsTrouble(answer) };
   } catch (err) {
-    return unavailable((err as Error).message).done;
+    return { ok: false, code: "unavailable", ...connectionsTrouble(err) };
   }
 }
 
@@ -782,7 +790,7 @@ export type SubjectsWrite =
       readonly current: number;
       readonly reason: string;
     }
-  | { readonly ok: false; readonly code: "unavailable"; readonly reason: string };
+  | ({ readonly ok: false; readonly code: "unavailable" } & WriteTrouble);
 
 /**
  * Set or remove one connection's subject, under the log's lock, when the file is still at
@@ -840,9 +848,9 @@ export async function writeSubjects(
     );
     return "done" in answer
       ? answer.done
-      : { ok: false, code: "unavailable", reason: answer.reason };
+      : { ok: false, code: "unavailable", ...connectionsTrouble(answer) };
   } catch (err) {
-    return { ok: false, code: "unavailable", reason: (err as Error).message };
+    return { ok: false, code: "unavailable", ...connectionsTrouble(err) };
   }
 }
 
@@ -968,9 +976,9 @@ export async function writeConnectionGrants(
     );
     return "done" in answer
       ? answer.done
-      : { ok: false, code: "unavailable", reason: answer.reason };
+      : { ok: false, code: "unavailable", ...connectionsTrouble(answer) };
   } catch (err) {
-    return { ok: false, code: "unavailable", reason: (err as Error).message };
+    return { ok: false, code: "unavailable", ...connectionsTrouble(err) };
   }
 }
 
@@ -1122,7 +1130,7 @@ function bindingStands(
 export type HomeBindingWrite =
   | { readonly ok: true; readonly rev: number; readonly was?: HomeInstallationBinding }
   | Extract<SubjectsWrite, { readonly ok: false }>
-  | { readonly ok: false; readonly code: "undone"; readonly reason: string };
+  | ({ readonly ok: false; readonly code: "undone" } & WriteTrouble);
 
 /**
  * Record, replace or drop Home's copy of one installation binding (`binding: null` drops
@@ -1214,14 +1222,14 @@ export async function writeHomeInstallationBinding(
         }
         const made = { ok: true as const, rev: next, ...(was !== undefined ? { was } : {}) };
         if (alongside === undefined) return { done: made };
-        let reason = "The write that goes with it was not made.";
+        let undone: WriteTrouble = { reason: "The write that goes with it was not made." };
         try {
           if ((await alongside()).ok) return { done: made };
         } catch (err) {
-          reason = (err as Error).message;
+          undone = { ...undone, detail: err instanceof Error ? err.message : String(err) };
         }
-        if (!writes) return { done: { ok: false, code: "undone", reason } };
-        let back: { readonly ok: boolean; readonly reason?: string };
+        if (!writes) return { done: { ok: false, code: "undone", ...undone } };
+        let back: { readonly ok: boolean; readonly reason?: string; readonly detail?: string };
         try {
           if (read.state === "present") back = storeHomeBindings(hangarRoot, rev, read.bindings);
           else {
@@ -1229,24 +1237,25 @@ export async function writeHomeInstallationBinding(
             back = { ok: true };
           }
         } catch (err) {
-          back = { ok: false, reason: (err as Error).message };
+          back = { ok: false, ...connectionsTrouble(err) };
         }
         return {
           done: back.ok
-            ? { ok: false, code: "undone", reason }
+            ? { ok: false, code: "undone", ...undone }
             : {
                 ok: false,
                 code: "unavailable",
                 reason: `Home's record of this binding could not be put back: ${back.reason ?? "not written"}`,
+                ...(back.detail !== undefined ? { detail: back.detail } : {}),
               },
         };
       },
     );
     return "done" in answer
       ? answer.done
-      : { ok: false, code: "unavailable", reason: answer.reason };
+      : { ok: false, code: "unavailable", ...connectionsTrouble(answer) };
   } catch (err) {
-    return { ok: false, code: "unavailable", reason: (err as Error).message };
+    return { ok: false, code: "unavailable", ...connectionsTrouble(err) };
   }
 }
 
@@ -1451,7 +1460,7 @@ export type ConnectionBindingsWrite =
       readonly current: number;
       readonly reason: string;
     }
-  | { readonly ok: false; readonly code: "invalid" | "unavailable"; readonly reason: string };
+  | ({ readonly ok: false; readonly code: "invalid" | "unavailable" } & WriteTrouble);
 
 /**
  * Write the binding file under the control lock, from a fresh read, atomically (`0600`,
@@ -1499,8 +1508,7 @@ export async function writeConnectionBindings(
   if (same !== undefined) return { ok: true, file: same };
   const paths = controlPaths(harnessDir);
   const dir = ensureDirContained(harnessDir, paths.controlDir, { mode: 0o700 });
-  if (!dir.ok)
-    return { ok: false, code: "unavailable", reason: `${rel} can't be written: ${dir.reason}` };
+  if (!dir.ok) return { ok: false, code: "unavailable", ...troubleOf(dir, BINDINGS_WORDS) };
   try {
     return await withControlLock(
       join(dir.real, basename(paths.lockFile)),
@@ -1539,13 +1547,10 @@ export async function writeConnectionBindings(
               reason: `${rel} can't be written: ${written.reason}`,
             };
       },
+      { createError: (message) => new RecordsBusyError(message) },
     );
   } catch (err) {
-    return {
-      ok: false,
-      code: "unavailable",
-      reason: `${rel} can't be written: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    return { ok: false, code: "unavailable", ...troubleOf(err, BINDINGS_WORDS) };
   }
 }
 

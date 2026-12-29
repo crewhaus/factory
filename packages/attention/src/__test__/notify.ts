@@ -146,7 +146,11 @@ export async function decideRequest(dir: string, id: string, at: number): Promis
 /** Each harness folded with no viewer, as the planner reads it. */
 export function foldAll(dirs: readonly string[], now: number, content = false): HarnessAttention[] {
   return dirs.map((dir, i) =>
-    foldHarness(dir, testFacts(), now, { harness: H[i] as string, content }),
+    foldHarness(dir, testFacts(), now, {
+      harness: H[i] as string,
+      content,
+      ...(content ? { requestShown: () => true } : {}),
+    }),
   );
 }
 

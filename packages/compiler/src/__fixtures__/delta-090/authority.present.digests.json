@@ -15,7 +15,7 @@
     "README.md": "5e4ef406ed614d645422bf50c0cb484b5b3a6b48439be80be60df3d662b7e04f"
   },
   "cli-authority": {
-    "agent.ts": "3db751735d50963ba9f5e89d941a55c76201b5c196e2b18917bf03265bf7fed6",
+    "agent.ts": "598c2ac02c652d10189c2ac6f18b638e7d1689f01e776465f55ed4bfd7e0f864",
     "README.md": "b2af9168b2124fdc78514043fec9b341df80387b2c9e7bec521420cdb4036f9d"
   },
   "crew-authority": {
@@ -30,7 +30,7 @@
   },
   "managed-authority": {
     "agent.ts": "54428e15eadf4971825240aca7a2fdaacdd6c76fec0aecc6f53029188ccffd4e",
-    "daemon.ts": "05e0644b7668a0dc31071cd65f1d787d14e678e0d60f1d5f8d868f6f78f916a8",
+    "daemon.ts": "e9c91c1f053be362e37091949bc5ee6fee3cb36c0cf8be5b127a84b9100250fc",
     "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
   },
   "pipeline-authority": {

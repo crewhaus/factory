@@ -62,6 +62,10 @@ describe("what each choice does", () => {
     expect(choiceEffectOf("permission", "grant")).toBe(
       "Allows this one call, and the run goes on.",
     );
+    // The inbox holds no record that Home's own checks ran, so it says nothing of checks.
+    expect(choiceEffectOf("merge-ready", "merge")).toBe(
+      "Approves the merge. Home merges it at exactly this commit.",
+    );
     expect(choiceEffectOf("permission", "toString")).toBe("");
     // The two budget raises are told apart.
     expect(CHOICE_EFFECTS["budget.raise-spec"]).not.toBe(CHOICE_EFFECTS["budget.raise-period"]);
@@ -73,7 +77,7 @@ describe("what each choice does", () => {
       "Starts an optimize run. It uses model credits and proposes changes for you to review.",
     );
     expect(choiceEffectOf("spec", "act", { job: "compile" })).toBe(
-      "Rebuilds the bundle from the spec.",
+      "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
     );
     expect(choiceEffectOf("setup", "act", { job: "eval" })).toBe(
       "Starts an eval run. It uses model credits.",

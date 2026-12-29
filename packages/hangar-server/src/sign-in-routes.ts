@@ -48,6 +48,7 @@ import { type HomeAccess, checkAccess, refusalOf, refusalResponse } from "./acce
 import { json } from "./http";
 import { maskDeep } from "./mask";
 import { protocolHeaders } from "./v1/errors";
+import { receiptFor } from "./v1/host-name";
 
 /**
  * The sign-in routes, for the built-in index and for Home's off-map route list.
@@ -160,7 +161,7 @@ function issuedAnswer(
     expiresAt: answer.expiresAt,
     principal: answer.principal,
     device: answer.device,
-    ...(receipt !== undefined ? { receipt } : {}),
+    ...(receipt !== undefined ? { receipt: receiptFor(receipt, undefined) } : {}),
   });
 }
 
@@ -279,7 +280,7 @@ export async function serveSignIn(
         tabOnly: true,
         expiresAt: answer.expiresAt,
         principal: answer.principal,
-        ...(receipt !== undefined ? { receipt } : {}),
+        ...(receipt !== undefined ? { receipt: receiptFor(receipt, undefined) } : {}),
       });
     }
     const answer = await signIn.acceptInvite(

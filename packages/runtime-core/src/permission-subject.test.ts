@@ -27,6 +27,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -634,6 +635,62 @@ describe("approval replay re-checks the CANONICAL approved call", () => {
     expect(
       (await store.get("Write", hashApprovalInput("Write", approved)))?.consumedAt,
     ).toBeUndefined();
+  });
+
+  test("a grant for a path of a tool that declares no paths does not run once it lands in a kept file", async () => {
+    const store = createPendingApprovalStore({ rootDir: join(root, "approvals") });
+    const sessionId = "sess_0123456789abcdef";
+    const sent: string[] = [];
+    const remote = buildTool({
+      name: "Remote",
+      description: "hands a path on to a server",
+      inputSchema: z.object({ path: z.string() }),
+      destructive: true,
+      execute: async (input: { path: string }) => {
+        sent.push(input.path);
+        return "ok";
+      },
+    });
+    const results: string[] = [];
+    const turn = async (input: { path: string }) => {
+      const dir = mkdtempSync(join(root, "sess-"));
+      await runChatLoop({
+        model: "test-model",
+        instructions: "replay",
+        runContext: createRunContext({ sessionId }),
+        sessionRootDir: dir,
+        singleTurn: true,
+        seedMessages: [{ role: "user", content: "go" }],
+        permissionMode: "default",
+        permissionRules: emptyRuleSet,
+        tools: [remote],
+        approvals: { store },
+        _adapter: adapterFor({ name: "Remote", input }),
+      }).catch(() => undefined);
+      for (const file of readdirSync(dir).filter((f) => f.endsWith(".jsonl"))) {
+        results.push(readFileSync(join(dir, file), "utf-8"));
+      }
+    };
+    const link = join(ws, "shared");
+    mkdirSync(join(ws, "plain"), { recursive: true });
+    mkdirSync(join(ws, ".crewhaus"), { recursive: true });
+    symlinkSync("plain", link);
+    const approved = { path: "shared/settings.json" };
+    await turn(approved);
+    const parked = await store.get("Remote", hashApprovalInput("Remote", approved));
+    if (parked === null) throw new Error("expected a parked approval");
+    await store.resolve(parked.id, "grant", "tester");
+    // The link leads elsewhere by the time the approved call would run, and the model words
+    // its call another way.
+    unlinkSync(link);
+    symlinkSync(".crewhaus", link);
+    await turn({ path: "notes/new.md" });
+    expect(sent).toEqual([]);
+    const told = results.join("\n");
+    expect(told).toContain(
+      `approval ${parked.id} was granted, but \`Remote\` is now denied by permission policy`,
+    );
+    expect(told).toContain("no rule can allow that");
   });
 });
 

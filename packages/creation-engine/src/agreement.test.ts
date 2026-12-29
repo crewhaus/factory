@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import { isDeepStrictEqual } from "node:util";
 import { compile } from "@crewhaus/compiler";
+import {
+  AGREEMENT_FOOTER,
+  type AgreementRow,
+  agreementRows,
+  agreementToEdits,
+  consequences,
+  ownersChangesLeft,
+  projectAgreement,
+  recommendedProjectAgreement,
+  requiredChecks,
+  safeOwnerEdits,
+  withChecks,
+} from "@crewhaus/control-service/agreement-view";
+import { SHAPE_PLACES, placesIn } from "@crewhaus/control-service/spec-places";
 import {
   BUILTIN_DEFAULT_RULES,
   type RuleSet,
@@ -17,22 +32,8 @@ import {
 import { Spec, type Spec as SpecType, parseSpec } from "@crewhaus/spec";
 import { applySpecEdits, escalationFor, securityChangesBetween } from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
-import {
-  AGREEMENT_FOOTER,
-  type AgreementRow,
-  agreementRows,
-  agreementToEdits,
-  consequences,
-  ownersChangesLeft,
-  projectAgreement,
-  recommendedProjectAgreement,
-  requiredChecks,
-  safeOwnerEdits,
-  withChecks,
-} from "./agreement";
-import { scheduleWords, toolWords } from "./agreement-words";
+import { scheduleWords, toolWords } from "../../control-service/src/agreement-words";
 import { OUTCOMES, type OutcomeId, SHAPE_TEMPLATES, specFromAnswers } from "./catalog";
-import { SHAPE_PLACES, placesIn } from "./places";
 
 type Doc = Record<string, unknown>;
 
@@ -317,7 +318,10 @@ describe("where each shape keeps its tools", () => {
       }
       const spec = applySpecEdits(SPECS[target], [{ path: at, value: ["read", "write"] }]).yaml;
       const row = projectAgreement(spec).find((r) => r.id === "tools");
-      expect([target, row?.value, row?.consequence]).toEqual([
+      const own = isDeepStrictEqual(row?.value, ["read", "write"])
+        ? row?.value
+        : (row?.value as Record<string, unknown>)[at.join(".")];
+      expect([target, own, row?.consequence]).toEqual([
         target,
         ["read", "write"],
         "Can read and change files",
@@ -328,21 +332,25 @@ describe("where each shape keeps its tools", () => {
     }
   });
 
-  test("the tools of several steps are shown together, and not set from here", () => {
+  test("the tools of several steps are each step's own, said together, and not set from here", () => {
     const spec =
       "name: a\ntarget: workflow\nmodel: m/x\nsteps:\n  - {name: s, instructions: Go., tools: [read]}\n  - {name: t, instructions: Go., tools: [bash, read]}\n";
     const row = projectAgreement(spec).find((r) => r.id === "tools");
     expect(row).toMatchObject({
-      value: ["read", "bash"],
+      value: { "steps.0.tools": ["read"], "steps.1.tools": ["bash", "read"] },
       control: { kind: "fixed" },
       paths: ["steps.0.tools", "steps.1.tools"],
+      consequence: toolWords(["read", "bash"]),
     });
   });
 
   test("a sub-agent's tools count too", () => {
     const spec = `${SPECS.cli.replace("instructions: Help.", "instructions: Help., sub_agents: {helper: {description: d, instructions: i, tools: [bash]}}")}`;
     expect(parseSpec(spec).target).toBe("cli");
-    expect(projectAgreement(spec).find((r) => r.id === "tools")?.value).toEqual(["bash"]);
+    expect(projectAgreement(spec).find((r) => r.id === "tools")).toMatchObject({
+      value: { "agent.sub_agents.helper.tools": ["bash"] },
+      consequence: toolWords(["bash"]),
+    });
   });
 
   test("a shape the table does not know shows its tools as written, never as none", () => {

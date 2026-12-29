@@ -3,17 +3,26 @@
  * as the CLI runs it. A stale `--expect` exits with the precondition code and names the
  * current revision; `decline` needs `--reason`; adopting an issue reads it through the
  * repository's binding, and names the bind command without one, and a Thredz task names
- * Home's verb; every change refuses under an agent's tool;
+ * Home's verb; every change refuses under an agent's tool, and a merge or a revert in a run
+ * started for the API;
  * `start` starts a run whose queued row names the item.
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { readPage, runsLedger, writeHarnessIdentity } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 // The package's own test set-up: a fake code host with a real git server half.
 import { writeBindings } from "../../../packages/tool-work/src/workspace/bindings";
@@ -25,7 +34,8 @@ import {
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
-import { mergeOutcomeLine, runWorkCommand } from "./work-cmd";
+import { atDispatch } from "./__test__/at-dispatch";
+import { mergeOutcomeLine, runWorkCommand, undecidedExit } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
@@ -62,17 +72,19 @@ function world(spec = "tools: [read, workList, workGet, workPropose, workUpdate]
   };
   const starts: ApiRunInput[] = [];
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runWorkCommand([...argv, "--harness", harness], {
-      env: { ...env, ...extra },
-      cwd: harness,
-      control: () => service,
-      home: () => ({
-        startRunJob: async (_dir, apiRun) => {
-          starts.push(apiRun);
-          return { ok: true, runId: "run_0000000000000001", pid: 77 };
-        },
+    atDispatch(["work", ...argv, "--harness", harness], { ...env, ...extra }, () =>
+      runWorkCommand([...argv, "--harness", harness], {
+        env: { ...env, ...extra },
+        cwd: harness,
+        control: () => service,
+        home: () => ({
+          startRunJob: async (_dir, apiRun) => {
+            starts.push(apiRun);
+            return { ok: true, runId: "run_0000000000000001", pid: 77 };
+          },
+        }),
       }),
-    });
+    );
   return { harness, run, starts };
 }
 
@@ -280,11 +292,35 @@ describe("crewhaus work", () => {
     ]) {
       const out = await w.run(argv, { CREWHAUS_AGENT_TOOL: "Bash" });
       expect(`${argv[0]} ${out.exitCode}`).toBe(`${argv[0]} ${EXIT_FOR_ERROR.forbidden}`);
-      expect(out.lines[0]).toContain("a person does this");
+      expect(out.lines[0]).toContain("started by an agent's tool");
     }
     expect(openWorkStore(w.harness).list().items).toEqual([]);
     // A read still answers.
     expect((await w.run(["list"], { CREWHAUS_AGENT_TOOL: "Bash" })).exitCode).toBe(0);
+  });
+
+  test("merge and revert are not made by a command Home runs for someone else, and write nothing", async () => {
+    const w = world();
+    const wi = idOf((await w.run(["add", "--title", "x"])).lines);
+    const control = join(w.harness, ".crewhaus", "run", "control");
+    const files = () =>
+      readdirSync(control, { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => [e.name, readFileSync(join(e.parentPath, e.name), "utf8")])
+        .sort();
+    const before = files();
+    for (const verb of ["merge", "revert"]) {
+      const out = await w.run([verb, wi], homeSpawnEnv({}, undefined, {}));
+      expect([verb, out.exitCode]).toEqual([verb, EXIT_FOR_ERROR.forbidden]);
+      expect(out.lines).toEqual([
+        `crewhaus work ${verb}: this command was run by Home for someone it did not decide is the owner; the owner makes this change`,
+        "  Make this change in Home, or run the command in your own terminal.",
+      ]);
+      // From a terminal it is looked at.
+      const own = await w.run([verb, wi]);
+      expect(own.lines[0]).toContain("has no pull request this harness opened");
+    }
+    expect(files()).toEqual(before);
   });
 
   test("a harness that lists no Work tool says so, and refuses to start an item it cannot read safely", async () => {
@@ -434,7 +470,7 @@ describe("what work merge and work revert say", () => {
         ...(code !== undefined ? { outcome: { code, message: "refused" } } : {}),
       } as never);
     expect(of("merge", "failed", "conflict")).toContain(
-      "the pull request changed after it was checked",
+      "the pull request changed after this was asked",
     );
     expect(of("merge", "failed", "precondition_failed")).toContain(
       "the code host would not merge it",
@@ -501,4 +537,17 @@ describe("what a harness proposed prints with its controls escaped", () => {
       expect(JSON.stringify(JSON.parse(json))).toContain(JSON.stringify(title).slice(1, -1));
     }
   });
+});
+
+test("a merge whose decision can't be written down ends as unavailable, any other refusal as forbidden", () => {
+  expect(["unavailable", "forbidden", "expired"].map(undecidedExit)).toEqual([52, 51, 51]);
+});
+
+test("a merge that was not made says what its receipt's effect says, else the outcome's sentence", () => {
+  const outcome = { code: "unavailable", message: "not done" } as const;
+  const effect = { kind: "work.merge", status: "failed", note: "the approval is kept" } as const;
+  const said = (effects: readonly (typeof effect)[]) =>
+    mergeOutcomeLine("merge", "wi_1", { state: "failed", outcome, effects });
+  expect(said([effect])).toBe("work merge: not merged: the approval is kept");
+  expect(said([])).toBe("work merge: not merged: not done");
 });

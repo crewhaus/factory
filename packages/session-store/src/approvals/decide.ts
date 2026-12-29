@@ -520,11 +520,20 @@ type Touch = {
   filed(): ReadonlyMap<string, PendingApproval>;
 };
 
+/**
+ * An act on a request that its records can't take now: they can't be opened or locked, a line it
+ * needs can't be written, or a claim can't be made or read. It is not done, and nothing is wrong
+ * with what was asked.
+ *
+ * First consumer: control-service, which answers such an act as `unavailable`.
+ */
+export class ApprovalsUnavailableError extends RuntimeError {}
+
 /** A line, or the key its digests need, that can't be written or read now. */
-class LineError extends RuntimeError {}
+class LineError extends ApprovalsUnavailableError {}
 
 /** The claim of one request can't be made or read: the trouble of this request, and of no other. */
-export class RequestClaimError extends RuntimeError {}
+export class RequestClaimError extends ApprovalsUnavailableError {}
 
 const decidedFact = (id: string, choice: string): string => `decided\0${id}\0${choice}`;
 const supersededFact = (id: string, by: string): string => `superseded\0${id}\0${by}`;
@@ -550,7 +559,7 @@ function openTouch(rootDir: string, ledger: Ledger, lockedAppend: LockedAppend):
   const read = readApprovalsFile(rootDir);
   if (read.state === "unreadable") {
     // Every locked operation appends to it: refused the way an append is.
-    throw new RuntimeError(
+    throw new ApprovalsUnavailableError(
       `session-store: refusing to append to the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
     );
   }
@@ -637,19 +646,26 @@ async function locked<T>(rootDir: string, fn: (touch: Touch) => Promise<T>): Pro
   const root = resolve(rootDir);
   fencePath(resolve(root, APPROVALS_DIRNAME));
   approvalsFilePath(root);
-  mkdirSync(root, { recursive: true });
   const ledger = approvalsLedger(root);
-  const answer = await withLedgerLock(ledger, async (lockedAppend) => {
-    const touch = openTouch(root, ledger, lockedAppend);
-    try {
-      return { value: await fn(touch) };
-    } finally {
-      sayOwed(root, touch.owed);
-      sayUnmade(root, touch.unmade);
-    }
-  });
-  if (!("value" in answer)) throw refusal("lock", "the approvals log", answer);
-  return answer.value;
+  let entered = false;
+  try {
+    mkdirSync(root, { recursive: true });
+    const answer = await withLedgerLock(ledger, async (lockedAppend) => {
+      entered = true;
+      const touch = openTouch(root, ledger, lockedAppend);
+      try {
+        return { value: await fn(touch) };
+      } finally {
+        sayOwed(root, touch.owed);
+        sayUnmade(root, touch.unmade);
+      }
+    });
+    if (!("value" in answer)) throw refusal("lock", "the approvals log", answer);
+    return answer.value;
+  } catch (err) {
+    // Whatever stops it before the lock is held stops it before anything is read or claimed.
+    throw entered ? err : new ApprovalsUnavailableError(messageOf(err), err);
+  }
 }
 
 /** Why each session root's lines are owed, as it was last said. */
@@ -814,7 +830,7 @@ function requireLinesOf(touch: Touch, id: string): void {
   requireNoneOwed(touch);
   const why = touch.unmade.get(id);
   if (why !== undefined) {
-    throw new RuntimeError(`session-store: the lines of ${id} can't be made: ${why}`);
+    throw new ApprovalsUnavailableError(`session-store: the lines of ${id} can't be made: ${why}`);
   }
 }
 
@@ -1004,7 +1020,10 @@ export type ApprovalWriter = ApprovalDecisions & {
    * Append a record under the lock: a park line for a new id, a consume line for a
    * spend, a newer line for a pending request. A record that carries a binding is
    * sealed first (`sealBinding`). An undecided line for a request already decided
-   * or withdrawn writes nothing.
+   * or withdrawn writes nothing. One for a request that still waits keeps the request's
+   * `sensitivity` and `deferredUntil` where it has none of its own, so a line built from an
+   * earlier read takes neither away. A request that gains the mark adds no line to the
+   * decision log: the lines written for it from then on carry it.
    */
   persist(approval: ApprovalToPersist): Promise<void>;
 };
@@ -1059,7 +1078,18 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         }
         requireLinesOf(touch, approval.id);
         const at = now().toISOString();
-        const record = await sealed(touch, approval);
+        const record = await sealed(
+          touch,
+          existing !== undefined && approval.decision === undefined
+            ? {
+                ...approval,
+                ...(existing.sensitivity === "people" ? { sensitivity: "people" as const } : {}),
+                ...(approval.deferredUntil === undefined && existing.deferredUntil !== undefined
+                  ? { deferredUntil: existing.deferredUntil }
+                  : {}),
+              }
+            : approval,
+        );
         if (existing === undefined) {
           await touch.log(record, { event: "park", at, surface: record.surface });
         } else if (

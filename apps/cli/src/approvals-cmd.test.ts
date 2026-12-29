@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -33,6 +34,7 @@ import {
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { parseManagerHook, resolveHookCommand } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import {
   NO_PRINCIPAL_REASON,
   type PendingApproval,
@@ -47,7 +49,6 @@ import { managerHookArgv } from "../../../packages/runtime-core/src/hook-targets
 import { _setApprovalSeamsForTest } from "../../../packages/session-store/src/approvals/decide";
 import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
-  AGENT_TOOL_REFUSAL,
   type ApprovalsDeps,
   NO_HARNESS_FOLDER_LINE,
   NO_HARNESS_LINE,
@@ -59,6 +60,7 @@ import {
   settingsApplyGate,
 } from "./approvals-cmd";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { startRefusal } from "./verb-starters";
 
 const TMP: string[] = [];
 afterAll(() => {
@@ -200,6 +202,10 @@ function rig(hangarRoot: string, harness = tmp("approvals-harness-")): Rig {
           flags[name] = rest[i + 1] ?? "";
           i += 1;
         }
+      }
+      const refused = await startRefusal(["approvals", ...argv], over.env ?? env);
+      if (refused !== undefined) {
+        return { code: refused.exitCode, stdout, stderr: `${refused.line}\n` };
       }
       const code = await runApprovalsCommand({ positional: words, flags }, action, {
         env,
@@ -1214,6 +1220,34 @@ describe("whole-tool allows no record keeps", () => {
   }, 30_000);
 });
 
+// A folder's mode stops no one on Windows, and root writes whatever a mode says.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "while the approvals can't be locked, each act says so and changes nothing",
+  async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const root = sessionsOf(r.harness);
+    const p = await park(root);
+    const folder = join(root, "approvals.d");
+    const acts = [
+      ["defer", p.id, "--until", "2099-01-01T00:00:00Z", "--reason", "scheduled"],
+      ["supersede", p.id, "--reason", "other"],
+    ];
+    chmodSync(folder, 0o500);
+    for (const argv of [["grant", p.id], ["deny", p.id], ...acts]) {
+      const refused = await r.run(argv);
+      expect([argv[0], refused.code, refused.stdout]).toEqual([argv[0], 52, ""]);
+      expect(refused.stderr).toContain("this can't be written down now, so nothing was changed");
+      expect(refused.stderr).toContain(".crewhaus/sessions/approvals.d/lock");
+      expect(refused.stderr).not.toContain(r.harness);
+    }
+    chmodSync(folder, 0o700);
+    expect(decisionClaims(root)).toEqual([]);
+    for (const argv of acts) expect([argv[0], (await r.run(argv)).code]).toEqual([argv[0], 0]);
+  },
+  30_000,
+);
+
 describe("a command an agent's tool started", () => {
   test("decides nothing, and still lists", async () => {
     const { hangarRoot } = await home();
@@ -1231,13 +1265,45 @@ describe("a command an agent's tool started", () => {
     ]) {
       const refused = await r.run(argv, { env });
       expect([argv[0], refused.code]).toEqual([argv[0], 51]);
-      expect(refused.stderr).toContain(AGENT_TOOL_REFUSAL);
+      expect(refused.stderr).toContain("started by an agent's tool");
     }
     expect(readFileSync(join(root, "approvals.jsonl")).equals(before)).toBe(true);
     expect(decisionClaims(root)).toEqual([]);
     expect(receipts(r.harness)).toEqual([]);
     expect((await r.run(["list"], { env })).code).toBe(0);
     expect((await r.run(["rules"], { env })).code).toBe(0);
+  }, 30_000);
+});
+
+describe("a command Home runs for someone it did not decide is the owner", () => {
+  test("decides nothing and ends no rule, and still lists; one Home decided is the owner's decides", async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const root = sessionsOf(r.harness);
+    const p = await park(root);
+    const before = readFileSync(join(root, "approvals.jsonl"));
+    // What a run started through the API is told.
+    const env = { ...r.env, ...homeSpawnEnv({}, undefined, {}) };
+    for (const argv of [
+      ["grant", p.id],
+      ["grant", p.id, "--always"],
+      ["deny", p.id],
+      ["supersede", p.id, "--reason", "other"],
+      ["defer", p.id, "--until", "2099-01-01T00:00:00Z", "--reason", "scheduled"],
+      ["revoke", mintId("rule")],
+      ["revoke", "--legacy", "Bash"],
+    ]) {
+      const refused = await r.run(argv, { env });
+      expect([argv.join(" "), refused.code]).toEqual([argv.join(" "), 51]);
+      expect(refused.stderr).toContain("run by Home for someone it did not decide is the owner");
+    }
+    expect(readFileSync(join(root, "approvals.jsonl")).equals(before)).toBe(true);
+    expect(decisionClaims(root)).toEqual([]);
+    expect(receipts(r.harness)).toEqual([]);
+    expect((await r.run(["list"], { env })).code).toBe(0);
+    expect((await r.run(["rules"], { env })).code).toBe(0);
+    const owners = homeSpawnEnv({ needs: ["h.spec.edit.security"] }, undefined, {});
+    expect((await r.run(["deny", p.id], { env: { ...r.env, ...owners } })).code).toBe(0);
   }, 30_000);
 });
 

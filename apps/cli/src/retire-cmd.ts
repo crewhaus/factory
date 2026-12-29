@@ -55,12 +55,13 @@ import {
   resolveHarness,
   supervisorFor,
 } from "./daemon-cmd";
+import { githubAccess, homeRefusal } from "./github-access";
 import { recordRetainedCopy } from "./people-retained";
-import { githubAccess } from "./repo-cmd";
 import {
   peopleArtifactsIn,
   peopleArtifactsOf,
   removePeopleArtifacts,
+  removeRehearsalCopies,
   removeRunTokens,
 } from "./state-backup";
 
@@ -152,6 +153,12 @@ function effectRecorder() {
 export async function retireCommand(o: RetireCommandOptions): Promise<DaemonCommandResult> {
   const opts = o.opts ?? {};
   const env = opts.env ?? process.env;
+  // Whose access ends is said by the Home the shell names, never by one the folder's file does.
+  const retiring = { command: "retire", cwd: opts.cwd };
+  const elsewhere = homeRefusal(retiring);
+  if (elsewhere !== undefined) {
+    return { lines: [elsewhere], exitCode: EXIT_FOR_ERROR.invalid };
+  }
   const hangarRoot = resolveHangarRoot(env);
   const registry = (() => {
     try {
@@ -168,6 +175,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
       hangarRoot,
       registeredDirs: () => registry?.list() ?? [],
       homes: () => registry?.homes() ?? [],
+      listUnreadable: () => registry?.unreadable(),
       // Whoever runs this is at Home's own computer.
       paths: true,
       now,
@@ -266,7 +274,9 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
           }
         },
         probe: ops,
-        github: githubAccess(hangarRoot, o.keychain, o.github),
+        // Whoever runs this is at Home's own computer: a failure is said in full.
+        raw: true,
+        github: githubAccess(hangarRoot, retiring, o.keychain, o.github),
         sessionRoot: containedSessionRoot(o.harnessDir, loadEnvChain(o.harnessDir).vars) ?? null,
         holder: { pid: process.pid, host: hostname() },
       });
@@ -323,6 +333,12 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
           if (removed.length > 0) {
             lines.push(
               `  left ${removed.length} run token file(s) out of the archived state (a daemon makes each again at start)`,
+            );
+          }
+          const copies = removeRehearsalCopies(join(plan.archiveDir, "crewhaus-state"));
+          if (copies.length > 0) {
+            lines.push(
+              `  left ${copies.length} ${copies.length === 1 ? "rehearsal's copy" : "rehearsals' copies"} out of the archived state`,
             );
           }
           lines.push(...peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople));

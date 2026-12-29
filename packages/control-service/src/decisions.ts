@@ -72,10 +72,12 @@ import {
   type ProposalRow,
   actionDecisionOverdue,
   actionDecisionState,
-  casAppend,
+  casAppendForLine,
   changeAdoptionState,
+  createApproverReader,
   decisionsLedger,
   ensureDigestKey,
+  namedFromInside,
   proposalState,
   readActionDecisions,
   readAgreementApprovals,
@@ -83,7 +85,10 @@ import {
   readChangeAdoptions,
   readDigestKey,
   readProposals,
+  readStandingRules,
+  ruleIsLive,
   storedLocalActor,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { loadSettingsRules } from "@crewhaus/permission-engine";
@@ -113,15 +118,37 @@ import {
   resolveToolApproval,
 } from "./approval-resolve";
 import { isServiceActor } from "./deployments";
-import { applyDueBeforeAct } from "./fallbacks";
+import { applyDueBeforeAct, dueBeforeAct } from "./fallbacks";
 import {
   type RuleDerivation,
   type RuleWriteAnswer,
   createStandingRule,
   endDerivedRules,
   ruleEndProblem,
+  settingsAllows,
   standingPatternFor,
+  standingRuleRefusal,
 } from "./rules";
+import { type OrUnwritten, isSpent, notDecided, orUnwritten, unwritten } from "./unwritten";
+
+/**
+ * The rule an owner's yes to a request named and that is not finished: no record holds it, or it is
+ * live and the settings have no entry for it. The yes was given, and what stopped came before the
+ * rule's own line or before its entry. `undefined` when there is none, or it can't be told.
+ */
+function ruleOwedTo(harnessDir: string, row: ProposalRow, now: number): string | undefined {
+  if (row.state !== "granted" || row.rule === undefined || row.terms.ruleKind !== "allow") {
+    return undefined;
+  }
+  const rules = readStandingRules(harnessDir);
+  if (rules.state === "absent") return row.rule;
+  if (rules.state !== "present" || rules.anomalies.length > 0) return undefined;
+  const rule = rules.rows.find((r) => r.id === row.rule);
+  if (rule === undefined) return row.rule;
+  return ruleIsLive(rule, now) && !settingsAllows(harnessDir)?.includes(rule.pattern)
+    ? row.rule
+    : undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Who is asking
@@ -173,6 +200,25 @@ export function principalOfActor(actor: DecisionActor, hangarRoot: string): Appr
   } catch {
     return {};
   }
+}
+
+/**
+ * Whether this person is the harness's owner, as an owner's own decision is judged
+ * ({@link mayApproveAgreement}): a service or a caller nobody can name never is.
+ *
+ * First consumers: Home's and the CLI's activation and rollback.
+ */
+export function isHarnessOwner(
+  harnessDir: string,
+  actor: DecisionActor,
+  judge: { readonly hangarRoot: string; readonly now?: () => number },
+): boolean {
+  const now = judge.now ?? (() => Date.now());
+  return mayApproveAgreement(harnessDir, principalOfActor(actor, judge.hangarRoot), actor, {
+    hangarRoot: judge.hangarRoot,
+    approvers: createApproverReader({ now }),
+    now,
+  });
 }
 
 /** What a request to the owner answers when its approval does not give the rule it asks for. */
@@ -466,8 +512,8 @@ export type Decisions = {
    * delegation service calls this, after the rule's every check passed.
    */
   resolveDelegated(request: DelegatedResolveRequest): Promise<DelegatedResolveAnswer>;
-  supersede(request: SupersedeRequest): Promise<DecisionSupersedeAnswer>;
-  defer(request: DeferRequest): Promise<DeferAnswer>;
+  supersede(request: SupersedeRequest): Promise<OrUnwritten<DecisionSupersedeAnswer>>;
+  defer(request: DeferRequest): Promise<OrUnwritten<DeferAnswer>>;
   /** Whether this actor may make and end standing rules on the harness. */
   mayManageRules(harnessDir: string | undefined, actor: DecisionActor): boolean;
   /**
@@ -634,8 +680,8 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       decidedByPrincipal: by,
     };
     // The first decision wins: its generation claim decides. A grant applies nothing.
-    const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", decided);
-    if (!cas.ok) throw new Error(`control-service: the decision cannot be made: ${cas.reason}`);
+    const cas = await casAppendForLine(decisionsLedger(harnessDir), row.id, "pending", decided);
+    if (!cas.ok) return { ...notDecided(cas), adoption: row };
     if (!cas.applied) {
       const current = readChangeAdoptions(harnessDir);
       const winner =
@@ -685,7 +731,8 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     const nowMs = deps.now();
     // A decision past its deadline gets the agreement's fallback first (#517).
     if (actionDecisionOverdue(row, nowMs) && row.ifUnanswered !== "pause-lane") {
-      await applyDueBeforeAct(row.id, { harnessDir }, nowMs);
+      const waits = await dueBeforeAct(row.id, { harnessDir }, nowMs);
+      if (waits !== undefined) return { ...waits, actionDecision: row };
       const after = readActionDecisions(harnessDir);
       const settled =
         after.state === "present" ? after.rows.find((r) => r.id === row.id) : undefined;
@@ -715,8 +762,8 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       decidedByPrincipal: by,
     };
     // The first decision wins, a person's or a rule's: its generation claim decides.
-    const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", decided);
-    if (!cas.ok) throw new Error(`control-service: the decision cannot be made: ${cas.reason}`);
+    const cas = await casAppendForLine(decisionsLedger(harnessDir), row.id, "pending", decided);
+    if (!cas.ok) return { ...notDecided(cas), actionDecision: row };
     if (!cas.applied) {
       const current = readActionDecisions(harnessDir);
       const winner =
@@ -729,6 +776,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
   async function resolveDelegated(
     request: DelegatedResolveRequest,
   ): Promise<DelegatedResolveAnswer> {
+    await writeOwedMoves(decisionsLedger(request.harnessDir));
     const read = readActionDecisions(request.harnessDir);
     if (read.state === "unreadable") return { outcome: "unavailable", reason: read.reason };
     const row = read.state === "present" ? read.rows.find((r) => r.id === request.ref) : undefined;
@@ -738,7 +786,9 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     // the fallback is applied first, and a rule grants nothing after the deadline.
     if (actionDecisionOverdue(row, nowMs)) {
       if (row.ifUnanswered !== "pause-lane") {
-        await applyDueBeforeAct(row.id, { harnessDir: request.harnessDir }, nowMs);
+        const where = { harnessDir: request.harnessDir };
+        const waits = await dueBeforeAct(row.id, where, nowMs);
+        if (waits !== undefined) return { outcome: "unavailable", reason: waits.reason };
       }
       const after = readActionDecisions(request.harnessDir);
       const settled =
@@ -760,9 +810,13 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       appliedBy: request.appliedBy,
     };
     // The same claim a person's decision takes: whoever is first wins.
-    const cas = await casAppend(decisionsLedger(request.harnessDir), row.id, "pending", decided);
-    if (!cas.ok) return { outcome: "unavailable", reason: cas.reason };
-    if (!cas.applied) {
+    const ledger = decisionsLedger(request.harnessDir);
+    const cas = await casAppendForLine(ledger, row.id, "pending", decided);
+    // One that is claimed is decided, so the caller carries it out.
+    if (!cas.ok && cas.claimed !== true) {
+      return { outcome: "unavailable", reason: notDecided(cas).reason };
+    }
+    if (!isSpent(cas)) {
       const current = readActionDecisions(request.harnessDir);
       const winner =
         current.state === "present" ? current.rows.find((r) => r.id === row.id) : undefined;
@@ -824,6 +878,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
   ): Promise<ResolveAnswer> {
     const { harnessDir } = request;
     if (harnessDir === undefined) return { outcome: "not-found", record: null };
+    await writeOwedMoves(decisionsLedger(harnessDir));
     // A change-adoption decision has its own path; every other `dec_` is a request to
     // the owner.
     const adoptions = readChangeAdoptions(harnessDir);
@@ -866,7 +921,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     }
     const proposals = readProposals(harnessDir);
     if (proposals.state === "unreadable") {
-      throw new Error(`control-service: the owner's requests cannot be read: ${proposals.reason}`);
+      return unwritten(`the owner's requests can't be read: ${proposals.reason}`);
     }
     const row =
       proposals.state === "present" ? proposals.rows.find((r) => r.id === request.ref) : undefined;
@@ -874,7 +929,10 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     const nowMs = deps.now();
     const state = proposalState(row, nowMs);
     if (state === "expired") return { outcome: "expired", record: null, proposal: row };
-    if (state !== "pending") return { outcome: "already-decided", record: null, proposal: row };
+    // An owner's yes whose rule was never recorded is finished by granting it again.
+    const owedRule = request.choice === "grant" ? ruleOwedTo(harnessDir, row, nowMs) : undefined;
+    if (state !== "pending" && owedRule === undefined)
+      return { outcome: "already-decided", record: null, proposal: row };
     if (request.expect !== undefined && request.expect !== "pending") {
       return { outcome: "stale", record: null, proposal: row, reason: "the request is pending" };
     }
@@ -903,27 +961,42 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       try {
         loadSettingsRules(harnessDir);
       } catch (err) {
-        return { outcome: "invalid", record: null, reason: (err as Error).message };
+        const reason = namedFromInside(harnessDir, (err as Error).message);
+        return { outcome: "invalid", record: null, reason };
       }
     }
     const by = await storedActor(harnessDir, request.actor, who);
-    const ruleId = request.choice === "grant" ? mintId("rule", { now: nowMs }) : undefined;
-    const decided: ProposalRow = {
-      ...row,
-      state: request.choice === "grant" ? "granted" : "denied",
-      decision: request.choice,
-      decidedAt: new Date(nowMs).toISOString(),
-      decidedByPrincipal: by,
-      ...(ruleId !== undefined ? { rule: ruleId } : {}),
-    };
-    // The first decision wins: its generation claim decides.
-    const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", decided);
-    if (!cas.ok) throw new Error(`control-service: the request cannot be decided: ${cas.reason}`);
-    if (!cas.applied) {
-      const current = readProposals(harnessDir);
-      const winner =
-        current.state === "present" ? current.rows.find((r) => r.id === row.id) : undefined;
-      return { outcome: "already-decided", record: null, proposal: winner ?? row };
+    const ruleId =
+      owedRule ?? (request.choice === "grant" ? mintId("rule", { now: nowMs }) : undefined);
+    const decided: ProposalRow =
+      owedRule !== undefined
+        ? row
+        : {
+            ...row,
+            state: request.choice === "grant" ? "granted" : "denied",
+            decision: request.choice,
+            decidedAt: new Date(nowMs).toISOString(),
+            decidedByPrincipal: by,
+            ...(ruleId !== undefined ? { rule: ruleId } : {}),
+          };
+    if (ruleId !== undefined) {
+      // The rule is what the owner's yes is for: it is not given while none can be recorded.
+      const closed = await standingRuleRefusal(harnessDir);
+      if (closed !== undefined) return { ...unwritten(closed), proposal: row };
+    }
+    if (owedRule === undefined) {
+      // The first decision wins: its generation claim decides.
+      const cas = await casAppendForLine(decisionsLedger(harnessDir), row.id, "pending", decided);
+      // A yes that is claimed is used, so its rule is made.
+      if (!cas.ok && (cas.claimed !== true || ruleId === undefined)) {
+        return { ...notDecided(cas), proposal: row };
+      }
+      if (cas.ok && !cas.applied) {
+        const current = readProposals(harnessDir);
+        const winner =
+          current.state === "present" ? current.rows.find((r) => r.id === row.id) : undefined;
+        return { outcome: "already-decided", record: null, proposal: winner ?? row };
+      }
     }
     if (request.choice === "deny" || terms.ruleKind !== "allow") {
       return { outcome: "decided", record: null, proposal: decided };
@@ -1022,7 +1095,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     const problems: string[] = [];
     if (read.anomalies) {
       problems.push(
-        `part of the standing rules cannot be read; a rule made from ${request.ref} may still stand: ${listVerb}`,
+        `part of the standing rules cannot be read${read.unread.length > 0 ? ` (${read.unread.join(", ")})` : ""}; a rule made from ${request.ref} may still stand: ${listVerb}`,
       );
     }
     const derivedRules: DerivedRule[] = [];
@@ -1063,11 +1136,12 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
         // A fallback that can't be applied keeps nobody from ending its request: the store
         // refuses by itself what can't be ended.
       }
-      const store = storeFor(root);
-      const answer = await store.supersede(
-        request.ref,
-        { actor: storeActorOf(request.actor, who), via: request.via, reason: request.reason },
-        { authorize: authorizerFor(request.harnessDir, who) },
+      const answer = await orUnwritten([request.harnessDir, root], () =>
+        storeFor(root).supersede(
+          request.ref,
+          { actor: storeActorOf(request.actor, who), via: request.via, reason: request.reason },
+          { authorize: authorizerFor(request.harnessDir, who) },
+        ),
       );
       const { harnessDir } = request;
       if (answer.outcome !== "superseded" || harnessDir === undefined) return answer;
@@ -1079,21 +1153,20 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       const { who } = on;
       const root = rootOf(request.harnessDir, request.rootDir);
       if (root === undefined) return { outcome: "not-found", record: null, reason: UNREACHABLE };
-      await applyDueBeforeAct(
-        request.ref,
-        { harnessDir: request.harnessDir, rootDir: root },
-        deps.now(),
-      );
-      const store = storeFor(root);
-      return store.defer(
-        request.ref,
-        {
-          until: request.until,
-          reason: request.reason,
-          actor: storeActorOf(request.actor, who),
-          via: request.via,
-        },
-        { authorize: authorizerFor(request.harnessDir, who) },
+      const where = { harnessDir: request.harnessDir, rootDir: root };
+      const waits = await dueBeforeAct(request.ref, where, deps.now());
+      if (waits !== undefined) return waits;
+      return orUnwritten([request.harnessDir, root], () =>
+        storeFor(root).defer(
+          request.ref,
+          {
+            until: request.until,
+            reason: request.reason,
+            actor: storeActorOf(request.actor, who),
+            via: request.via,
+          },
+          { authorize: authorizerFor(request.harnessDir, who) },
+        ),
       );
     },
     mayManageRules: (harnessDir, actor) => {

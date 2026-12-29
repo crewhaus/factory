@@ -43,6 +43,9 @@ export const COMPILE_SCHEMA: ParseArgsSchema = {
     // (shape assertion → bun install → credential-free liveness boot).
     // See compile-check.ts; wired at the very end of the compile path.
     { name: "check", takesValue: false },
+    // Build for an activation: the bundle is kept and recorded, and the harness's own
+    // bundle directory stays as it is. See compile-stage.ts.
+    { name: "stage", takesValue: false },
     // Item 42 — README emission into the bundle is DEFAULT-ON; this is the
     // explicit opt-out for users who post-process bundles and don't want
     // the extra file.
@@ -2002,12 +2005,25 @@ export const DEPLOY_APPROVE_SCHEMA: ParseArgsSchema = {
   ],
 };
 
-// `crewhaus deploy activate [<dep>]` / `crewhaus deploy list`: a harness's deployment
-// records. The handlers in deploy-activate-cmd.ts read the same flags.
+// `crewhaus deploy rollback <name> <env> <version>` re-pins the registry; with `--to` it runs
+// an earlier build of a harness again (deploy-rollback-cmd.ts, which reads these flags).
+export const DEPLOY_ROLLBACK_SCHEMA: ParseArgsSchema = {
+  flags: [
+    ...DEPLOY_SCHEMA.flags,
+    { name: "to", takesValue: true },
+    { name: "harness", takesValue: true },
+    { name: "json", takesValue: false },
+  ],
+};
+
+// `crewhaus deploy activate [<dep>]`, `gates` and `list`: a harness's deployment records. The
+// handlers in deploy-activate-cmd.ts read the same flags; `--ack` may be given again.
 export const DEPLOY_ACTIVATE_SCHEMA: ParseArgsSchema = {
   flags: [
     { name: "harness", takesValue: true },
     { name: "environment", takesValue: true },
+    { name: "host", takesValue: true },
+    { name: "ack", takesValue: true },
     { name: "no-autostart", takesValue: false },
     { name: "json", takesValue: false },
     { name: "help", short: "h" },
