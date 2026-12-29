@@ -10,6 +10,7 @@ import {
   RUN_REF_RE,
   isPeopleTouched,
   openEventLog,
+  saysPeopleUse,
 } from "./index";
 
 const TMP_ROOTS: string[] = [];
@@ -535,5 +536,19 @@ describe("event-log — people events", () => {
     expect(isPeopleTouched([])).toBe(false);
     expect(isPeopleTouched([{ kind: "user_message" }, { kind: "people_withheld" }])).toBe(false);
     expect(isPeopleTouched([{ kind: "user_message" }, { kind: "people_projected" }])).toBe(true);
+    // The same of a text, all of it; words of a message are no such line, and a torn one may be.
+    const line = (kind: string, text = "") => `${JSON.stringify({ kind, payload: { text } })}\n`;
+    const plain = line("user_message", "what is people_projected?");
+    expect(["", plain, `${plain}5\n"people_projected"\n`].map(saysPeopleUse)).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    // A log says it with one kind, and the trace beside it with the other.
+    for (const kind of ["people_projected", "people_context"]) {
+      const use = line(kind);
+      expect([plain + use, `${plain}${use.slice(0, -4)}`].map(saysPeopleUse)).toEqual([true, true]);
+      expect(saysPeopleUse(line("user_message", `<${kind}>`))).toBe(false);
+    }
   });
 });

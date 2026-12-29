@@ -7,17 +7,18 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  holdsPeopleRecords,
   personalItemDigest,
   readDigestKey,
   readTouchedSessions,
-  touchedUndetermined,
+  summaryFoldersWithin,
+  touchedAnswerOf,
 } from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import {
   DEFAULT_TTL_DAYS,
   containedSessionRoot,
+  harnessHoldsPeople,
   harnessSessionRoots,
 } from "@crewhaus/session-store";
 import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
@@ -77,6 +78,12 @@ export type HarnessReadOptions = {
   /** The harness's own id (`hrn_<16 hex>`), or a stand-in for one that has none yet. */
   readonly hrn: string;
   readonly harnessName?: string;
+  /**
+   * The state folder, relative to `harnessDir`, for the readers that go by the store roots
+   * (`storeRoots`): `.` when `harnessDir` is itself a state directory, a copy of one say, so
+   * that nothing around it is read. Default `.crewhaus`.
+   */
+  readonly stateDirName?: string;
   readonly now?: () => Date;
   /** Where customers' stores are kept, when the deployment moved them. Default `.crewhaus/tenants`. */
   readonly tenantsRoot?: string;
@@ -103,6 +110,7 @@ export class HarnessRead {
   readonly hrn: string;
   readonly name: string;
   readonly now: () => Date;
+  readonly stateDirName: string;
   readonly tenantsRoot: string;
   readonly thredz: ThredzSource | undefined;
   readonly hangarRoot: string | undefined;
@@ -114,7 +122,8 @@ export class HarnessRead {
     this.dir = opts.harnessDir;
     this.hrn = opts.hrn;
     this.now = opts.now ?? (() => new Date());
-    this.tenantsRoot = opts.tenantsRoot ?? join(".crewhaus", "tenants");
+    this.stateDirName = opts.stateDirName ?? ".crewhaus";
+    this.tenantsRoot = opts.tenantsRoot ?? join(this.stateDirName, "tenants");
     this.thredz = opts.thredz;
     this.hangarRoot = opts.hangarRoot;
     this.countsRun = opts.countsRun;
@@ -160,10 +169,16 @@ export class HarnessRead {
    */
   touchedSessions(): TouchedSet {
     if (this.touched === undefined) {
-      const sessionRoot = harnessSessionRoots(this.dir, readHarnessEnvFiles(this.dir).vars);
+      const { vars } = readHarnessEnvFiles(this.dir);
+      const sessionRoot = harnessSessionRoots(this.dir, vars);
+      const summaries = () => summaryFoldersWithin(join(this.dir, ".crewhaus"));
       const read =
-        sessionRoot === undefined ? undefined : readTouchedSessions(this.dir, { sessionRoot });
-      if (read === undefined ? holdsPeopleRecords(this.dir) : touchedUndetermined(read)) {
+        sessionRoot === undefined
+          ? undefined
+          : readTouchedSessions(this.dir, { sessionRoot, summaries });
+      const answer = read === undefined ? undefined : touchedAnswerOf(read);
+      const untold = answer?.undetermined ?? harnessHoldsPeople(this.dir, () => vars);
+      if (untold) {
         this.note(
           "unreadable",
           "people",
@@ -171,7 +186,7 @@ export class HarnessRead {
         );
         this.touched = { has: () => true, ran: () => true, any: true };
       } else {
-        const named = new Set(read?.sessions);
+        const named = answer?.sessions ?? new Set<string>();
         const runs = new Set(read?.runs);
         this.touched = {
           has: (id) => named.has(id),

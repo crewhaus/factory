@@ -967,3 +967,28 @@ export type PeopleWithheldPayload = { readonly slot: string; readonly reason: st
 export function isPeopleTouched(events: ReadonlyArray<{ readonly kind?: unknown }>): boolean {
   return events.some((event) => event.kind === "people_projected");
 }
+
+/** The kinds that say a person's profile was used: the log's own, and the trace's. */
+const PEOPLE_USE_KINDS: readonly string[] = ["people_projected", "people_context"];
+
+/**
+ * Whether the text of a session log, or of the trace beside it, says that a person's profile
+ * was used, all of it: a reader that takes only some of the lines asks this first. A log says
+ * so with a `people_projected` line, and a trace with the `people_context` of each model call
+ * that carried the notes. A line that may be one and does not parse counts as one.
+ *
+ * First consumers: the learning verbs, and the tools that hand on what is in session logs.
+ */
+export function saysPeopleUse(text: string): boolean {
+  const mayBeOne = (part: string): boolean => PEOPLE_USE_KINDS.some((kind) => part.includes(kind));
+  if (!mayBeOne(text)) return false;
+  return text.split("\n").some((line) => {
+    if (!mayBeOne(line)) return false;
+    try {
+      const event = JSON.parse(line) as { readonly kind?: unknown } | null;
+      return PEOPLE_USE_KINDS.some((kind) => event?.kind === kind);
+    } catch {
+      return true;
+    }
+  });
+}

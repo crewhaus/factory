@@ -561,6 +561,113 @@ describe("IncidentBundle", () => {
   });
 });
 
+describe("a conversation that used a person's profile, and one it started", () => {
+  const [USED, CHILD, PLAIN] = ["a1", "c1", "f1"].map((end) => `sess_00000000000000${end}`) as [
+    string,
+    string,
+    string,
+  ];
+  const WORDS = "about-the-used-one";
+  const said = (runId: string, text: string): Line[] => [
+    { kind: "user_message", ts: T0, payload: { text, runId } },
+    { kind: "tool_use", ts: T0, payload: { name: "Read", id: "tu_1", runId } },
+    { kind: "error", ts: T0, payload: { message: text, runId } },
+    { kind: "cost_accrual", ts: T0, payload: { modelId: "m", runId, costUsdMicros: 5 } },
+  ];
+  const people = (): string => path.join(tmp, ".crewhaus", "run", "control", "people");
+  const put = (name: string, lines: readonly Line[]): void =>
+    writeFileSync(path.join(sessions, name), jsonl(lines));
+
+  beforeEach(() => {
+    rmSync(sessions, { recursive: true });
+    mkdirSync(sessions);
+    const start = { kind: "sub_agent_start", payload: { childSessionId: CHILD } };
+    put(`${USED}.jsonl`, [...said("run_u", WORDS), start]);
+    put(`${USED}.events.jsonl`, said("run_u", WORDS));
+    put(`${CHILD}.jsonl`, said("run_c", WORDS));
+    put(`${PLAIN}.jsonl`, said("run_p", "about the shop"));
+    mkdirSync(people(), { recursive: true });
+    const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: USED };
+    writeFileSync(path.join(people(), "touched.jsonl"), `${JSON.stringify(row)}\n`);
+    writeFileSync(path.join(sessions, ".people"), "");
+  });
+
+  /** Every tool here that hands on what a log says, each asked for that conversation's words. */
+  const readers: readonly [RegisteredTool, Record<string, unknown>][] = [
+    [eventQuery, {}],
+    [eventCounts, { where: { path: "text", op: "contains", value: "used" } }],
+    [toolCallStats, {}],
+    [errorCluster, { includeToolErrors: true }],
+    [runTimeline, { runId: "run_u" }],
+    [incidentBundle, { runId: "run_u", out: "b.json", overwrite: true }],
+  ];
+
+  test("is in no answer of a tool that hands on what the logs say, and is counted", async () => {
+    for (const [tool, args] of readers) {
+      const swept = await run(tool, args);
+      const bundle = tool === incidentBundle ? readFileSync(path.join(tmp, "b.json"), "utf8") : "";
+      const text = `${JSON.stringify(swept)}${bundle}`;
+      expect([tool.name, text.includes(WORDS)]).toEqual([tool.name, false]);
+      const from = bundle === "" ? swept : JSON.parse(bundle).source;
+      expect([tool.name, from.files, from.conversationsLeftOut]).toEqual([tool.name, 1, 2]);
+      for (const sessionId of [USED, CHILD, `${USED}.events`, `${USED}.jsonl`, `${CHILD}.`]) {
+        const named = await run(tool, { ...args, sessionId });
+        expect([tool.name, sessionId, named]).toEqual([
+          tool.name,
+          sessionId,
+          expect.stringContaining("used a person's profile"),
+        ]);
+      }
+      expect(typeof (await run(tool, { ...args, sessionId: PLAIN }))).toBe("object");
+    }
+    // A filter on its words matches nothing, so no count says that they are there.
+    expect((await run(eventCounts, readers[1]?.[1])).byKind).toEqual([]);
+    // What it cost is a number, and is in the total.
+    expect((await run(costReport, {})).totals.recordedUsdMicros).toBe(20);
+  });
+
+  test("leaves nothing to read when which ones did can't be told", async () => {
+    rmSync(people(), { recursive: true });
+    for (const [tool, args] of readers) {
+      const swept = await run(tool, args);
+      if (tool === incidentBundle) expect(swept).toContain("could not be read whole");
+      else expect([swept.files, swept.conversationsLeftOut]).toEqual([0, 3]);
+      const named = await run(tool, { ...args, sessionId: PLAIN });
+      expect(named).toContain("could not be read whole");
+    }
+    expect(existsSync(path.join(tmp, "b.json"))).toBe(false);
+  });
+
+  test("is known by its own log or its trace where no record is", async () => {
+    rmSync(people(), { recursive: true });
+    rmSync(path.join(sessions, ".people"));
+    expect((await run(eventQuery, {})).matched).toBe(17);
+    const carried = { slot: "asker", grant: "pgr_x", rev: 1, items: 1, withheld: 0 };
+    const trace = `${JSON.stringify({ kind: "people_context", ...carried })}\n`;
+    writeFileSync(path.join(sessions, `${PLAIN}.events.jsonl`), trace);
+    put(`${CHILD}.jsonl`, [...said("run_c", WORDS), { kind: "people_projected", payload: {} }]);
+    const read = await run(eventQuery, {});
+    expect([read.files, read.matched, read.conversationsLeftOut]).toEqual([2, 9, 2]);
+  });
+
+  test("writes no event into another conversation's log, and does into its own", async () => {
+    const event = { name: "note", message: WORDS, tsMs: T0 };
+    const by = (sessionId: string) => ({ runContext: { runId: "run_1", sessionId } });
+    for (const caller of [USED, CHILD]) {
+      for (const sessionId of [PLAIN, `${PLAIN}.jsonl`]) {
+        const out = await run(emitTraceEvent, { ...event, sessionId }, by(caller));
+        expect(out).toContain("nothing was written");
+      }
+      expect((await run(emitTraceEvent, event, by(caller))).appended).toBe(true);
+    }
+    const plain = readFileSync(path.join(sessions, `${PLAIN}.jsonl`), "utf8");
+    expect(plain).not.toContain(WORDS);
+    // An ordinary conversation may write into another's.
+    const created = { ...event, sessionId: "sess_00000000000000f2", create: true };
+    expect((await run(emitTraceEvent, created, by(PLAIN))).appended).toBe(true);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // local: writing
 // ---------------------------------------------------------------------------

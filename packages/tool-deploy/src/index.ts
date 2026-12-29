@@ -81,6 +81,7 @@
 
 import { readdirSync, realpathSync } from "node:fs";
 import * as path from "node:path";
+import { callerLeftOut } from "@crewhaus/control-records";
 import { createDeploymentController } from "@crewhaus/deployment-controller";
 import {
   candidateSpecHash,
@@ -533,6 +534,9 @@ export const specPin: RegisteredTool = buildTool({
     const tool = "SpecPin";
     const dryRun = input.dryRun ?? false;
     const repin = input.repin ?? false;
+    // The registry keeps the whole text of what is pinned.
+    const leftOut = callerLeftOut(ctx, process.cwd(), process.env);
+    if (leftOut !== undefined) return refusal(tool, "refused", leftOut);
     const protectedRoots = protectedRootsOf(ctx);
 
     // The spec file first: there is no point containing a registry for a

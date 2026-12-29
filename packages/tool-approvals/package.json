@@ -12,7 +12,9 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@crewhaus/control-records": "workspace:*",
     "@crewhaus/errors": "workspace:*",
+    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/harness-advice": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/tool-builder": "workspace:*",

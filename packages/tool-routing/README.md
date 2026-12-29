@@ -169,6 +169,10 @@ What each write reports:
 | `compact` | Arms before and after, bytes before and after, the arms it would delete and why — and nothing at all on a harness that has never routed, rather than creating an empty store |
 | `record` | The exact record appended, the ledger's size before and after, and whether the version was checked against a manifest |
 
+`RouteControl freeze` and `ExperimentLedger record` write nothing for a conversation that used a
+person's profile or was started by one that did, nor when that can't be told: what they keep
+outlives it and is copied.
+
 ## Containment
 
 Every caller-supplied path goes through `resolveSafe` (copied verbatim from

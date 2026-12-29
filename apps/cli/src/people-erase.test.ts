@@ -403,15 +403,19 @@ describe("what a CLI head's erasure acts through", () => {
     const session = "sess_00000000000000e7";
     const at = new Date().toISOString();
     expect(
-      await appendTouchedRow(dir, {
-        at,
-        session,
-        grant: pgr,
-        rev: 1,
-        slot: "asker",
-        purpose: "communication",
-        domains: [],
-      }),
+      await appendTouchedRow(
+        dir,
+        {
+          at,
+          session,
+          grant: pgr,
+          rev: 1,
+          slot: "asker",
+          purpose: "communication",
+          domains: [],
+        },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      ),
     ).toBe(true);
     writeFileSync(join(sessions, `${session}.jsonl`), "");
     const store = createPendingApprovalStore({ rootDir: sessions });

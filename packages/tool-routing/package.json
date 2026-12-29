@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@crewhaus/canary-controller": "workspace:*",
+    "@crewhaus/control-records": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/routing-store": "workspace:*",
     "@crewhaus/tool-builder": "workspace:*",

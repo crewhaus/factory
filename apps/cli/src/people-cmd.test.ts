@@ -18,9 +18,9 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
+import { utimes } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
@@ -587,7 +587,13 @@ describe("grants", () => {
     const session = "sess_00000000000000e4";
     const at = new Date(clock).toISOString();
     const row = { grant: pgr, rev: 1, slot: "asker", purpose: "communication", domains: [] };
-    expect(await appendTouchedRow(dir, { at, session, ...row })).toBe(true);
+    expect(
+      await appendTouchedRow(
+        dir,
+        { at, session, ...row },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      ),
+    ).toBe(true);
     const root = join(dir, ".crewhaus", "sessions");
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, `${session}.jsonl`), "");
@@ -960,7 +966,7 @@ describe("grants", () => {
     writeFileSync(join(s.sessions, `${SESSION}.json`), "{}");
     ran(SESSION, T0);
     clock = T0 + 40 * day;
-    utimesSync(join(s.sessions, `${SESSION}.json`), new Date(T0), new Date(T0));
+    await utimes(join(s.sessions, `${SESSION}.json`), new Date(T0), new Date(T0));
     const evicted = await evictExpiredSessions({ rootDir: s.sessions, now: () => new Date(clock) });
     expect(evicted.evictedIds).toEqual([SESSION]);
     expect(existsSync(join(s.sessions, `${SESSION}.jsonl`))).toBe(false);

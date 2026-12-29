@@ -31,6 +31,7 @@ import {
 } from "@crewhaus/control-records";
 import {
   containedSessionRoot,
+  harnessHoldsPeople,
   harnessSessionPlaces,
   harnessSessionRoots,
   resolveHarnessSessionRoot,
@@ -114,6 +115,18 @@ export function sessionLogRootsOf(harnessDir: string): readonly string[] | undef
   return harnessSessionRoots(harnessDir, readHarnessEnvFiles(harnessDir).vars);
 }
 
+/**
+ * Whether this harness holds people records, or that can't be told: its people directory, or
+ * a mark in one of the folders its session logs can be in. One rule for every reader:
+ * `@crewhaus/session-store`'s `harnessHoldsPeople`.
+ *
+ * First consumers: {@link touchedOf}, and the reads of a run's people mark, which withhold
+ * what an unreadable line of the run ledger may have been about only then.
+ */
+export function holdsPeople(harnessDir: string): boolean {
+  return harnessHoldsPeople(harnessDir, () => readHarnessEnvFiles(harnessDir).vars);
+}
+
 export type SessionRow = {
   readonly id: string;
   readonly name: string;
@@ -187,6 +200,8 @@ export type PeopleTouchedRead = {
    * say of when each first did and which run started it (control-records `TouchedSessions`).
    */
   readonly rowless: ReadonlyMap<string, Omit<RowlessId, "id">>;
+  /** Conversations of which the records can't say whether one of `touched` started them. */
+  readonly untold: ReadonlySet<string>;
   readonly undetermined: boolean;
 };
 
@@ -195,13 +210,17 @@ const namesNone = (undetermined: boolean): PeopleTouchedRead => ({
   touched: new Set(),
   runs: new Set(),
   rowless: new Map(),
+  untold: new Set(),
   undetermined,
 });
 
-/** The read each holder has kept, by harness folder, and what it was read at. */
+/**
+ * The read each holder has kept, by harness folder, and what it was read at: for a harness
+ * with no people records, the session folders that were asked for its mark.
+ */
 const keptReads = new WeakMap<
   object,
-  Map<string, { readonly mark: string; readonly read: PeopleTouchedRead }>
+  Map<string, { readonly mark: string | readonly string[]; readonly read: PeopleTouchedRead }>
 >();
 
 /** What `touched.jsonl` is now: another answer means it changed. One `lstat`, no file opened. */
@@ -222,10 +241,10 @@ function touchedMark(harnessDir: string): string {
  * again only when `touched.jsonl` changed since. A request's holder is its access; a feed or a
  * stream passes an object of its own, so it follows the file for as long as it is open.
  *
- * A harness with no people records has none, and is asked no more than that. The session logs
- * are read in every folder that holds some ({@link sessionLogRootsOf}); one that is there and
- * can't be read, or lies outside the harness, makes the answer `undetermined`, and is never
- * opened. Never writes.
+ * A harness with no people records ({@link holdsPeople}) has none, and is asked no more than
+ * that. The session logs are read in every folder that holds some ({@link sessionLogRootsOf});
+ * one that is there and can't be read, or lies outside the harness, makes the answer
+ * `undetermined`, and is never opened. Never writes.
  *
  * The same object is answered until the records are read again, so what is worked out from
  * one read can be kept by it.
@@ -238,24 +257,35 @@ export function touchedOf(
   harnessDir: string,
   readTouched: typeof readTouchedSessions = readTouchedSessions,
 ): PeopleTouchedRead {
-  if (!holdsPeopleRecords(harnessDir)) return namesNone(false);
-  const sessionRoot = sessionLogRootsOf(harnessDir);
-  if (sessionRoot === undefined) return namesNone(true);
-  // The mark first: a row that lands while the records are read is read by the next question.
-  const mark = [touchedMark(harnessDir), ...sessionRoot].join("\n");
   let reads = keptReads.get(holder);
   if (reads === undefined) {
     reads = new Map();
     keptReads.set(holder, reads);
   }
   const kept = reads.get(harnessDir);
+  // One that held none is asked again in the same folders, without its environment files.
+  if (kept !== undefined && typeof kept.mark !== "string") {
+    if (!holdsPeopleRecords(harnessDir, { sessionRoot: kept.mark })) return kept.read;
+  }
+  const { vars } = readHarnessEnvFiles(harnessDir);
+  if (!harnessHoldsPeople(harnessDir, () => vars)) {
+    const none = { mark: harnessSessionPlaces(harnessDir, vars), read: namesNone(false) };
+    reads.set(harnessDir, none);
+    return none.read;
+  }
+  const sessionRoot = harnessSessionRoots(harnessDir, vars);
+  if (sessionRoot === undefined) return namesNone(true);
+  // The mark first: a row that lands while the records are read is read by the next question.
+  const mark = [touchedMark(harnessDir), ...sessionRoot].join("\n");
   if (kept?.mark === mark) return kept.read;
   const found = readTouched(harnessDir, { sessionRoot });
   const read: PeopleTouchedRead = {
     touched: new Set(found.sessions),
     runs: new Set(found.runs),
     rowless: new Map(found.rowless.map(({ id, ...rest }) => [id, rest])),
-    undetermined: touchedUndetermined(found),
+    untold: new Set(found.untold),
+    // One conversation that can't be placed is withheld by its id, and leaves the others as they are.
+    undetermined: touchedUndetermined({ unread: found.unread, truncated: found.truncated }),
   };
   reads.set(harnessDir, { mark, read });
   return read;
@@ -264,16 +294,37 @@ export function touchedOf(
 /** Why a conversation or a run counts as one that used private profile notes. */
 export type TouchedWhy = "touched" | "undetermined";
 
+/** What {@link touchedKept} is asked about, and for whom. */
+type TouchedAbout = { readonly session?: string; readonly run?: string };
+type TouchedCaller = { readonly access: RequestAccess | undefined; readonly harness: string };
+
 /**
  * Whether what a conversation or a run holds is kept from this caller because the
- * conversation used private profile notes, and why; `undefined` when it is not. Every reader
- * asks here, so this is the one place a release of such a conversation is decided. There is
- * none yet: the caller is not looked at, and it is kept from everyone.
+ * conversation used private profile notes, and why; `undefined` when it is not. A conversation
+ * the records can't place counts as one that may have. Every reader asks here, so this is the
+ * one place a release of such a conversation is decided. There is none yet: the caller is not
+ * looked at, and it is kept from everyone.
  */
 export function touchedKept(
   read: PeopleTouchedRead,
-  about: { readonly session?: string; readonly run?: string },
-  _caller: { readonly access: RequestAccess | undefined; readonly harness: string },
+  about: TouchedAbout,
+  caller: TouchedCaller,
+): TouchedWhy | undefined {
+  const why = touchedKeptBeforePlacing(read, about, caller);
+  if (why !== undefined || about.session === undefined) return why;
+  return read.untold.has(about.session) ? "undetermined" : undefined;
+}
+
+/**
+ * {@link touchedKept} for the one reader that places each conversation itself, by the logs and
+ * the saved summaries: it says nothing of one the records can't place.
+ *
+ * First consumer: the people check (`people-marks.ts`), and no other.
+ */
+export function touchedKeptBeforePlacing(
+  read: PeopleTouchedRead,
+  about: TouchedAbout,
+  _caller: TouchedCaller,
 ): TouchedWhy | undefined {
   if (read.undetermined) return "undetermined";
   if (about.session !== undefined && read.touched.has(about.session)) return "touched";

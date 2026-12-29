@@ -331,6 +331,41 @@ describe("runRetirement — real", () => {
     expect(existsSync(stateDir)).toBe(true);
   });
 
+  test("asks right before the move, and a no leaves the state where it is and on record", async () => {
+    const live = join(root, ".crewhaus");
+    mkdirSync(live, { recursive: true });
+    const plan = buildRetirementPlan({
+      specName: "concierge",
+      harnessDir: root,
+      archiveDir: join(root, "archive"),
+      pins: {},
+      force: false,
+      pushKnowledge: false,
+    });
+    const { steps, calls } = stubSteps();
+    const asked: number[] = [];
+    const beforeMove = (yes: boolean) => async () => {
+      asked.push(calls.length);
+      return { step: "beforeMove", ok: yes, detail: "two places can't be told apart" };
+    };
+    await expect(
+      runRetirement({ plan, steps: { ...steps, beforeMove: beforeMove(false) }, dryRun: false }),
+    ).rejects.toThrow(/two places can't be told apart.*left where it is/);
+    expect(existsSync(live)).toBe(true);
+    // After every other step, which each ran once.
+    expect(asked).toEqual([calls.length]);
+    const log = readRetirementLog(join(root, "archive"));
+    expect([log?.archived, log?.outcomes.at(-1)?.step]).toEqual([false, "beforeMove"]);
+    // A yes is no step of its own.
+    const done = await runRetirement({
+      plan,
+      steps: { ...steps, beforeMove: beforeMove(true) },
+      dryRun: false,
+    });
+    expect([done.removedState, existsSync(live)]).toEqual([true, false]);
+    expect(done.log.outcomes.map(({ step }) => step)).not.toContain("beforeMove");
+  });
+
   test("performArchive:false leaves state in place (test seam)", async () => {
     const stateDir = join(root, ".crewhaus");
     mkdirSync(stateDir, { recursive: true });

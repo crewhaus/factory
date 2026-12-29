@@ -28,7 +28,7 @@
  * text: a judge's or a hook's own words are not copied.
  */
 import { createHash } from "node:crypto";
-import type { DigestKeyRead } from "@crewhaus/control-records";
+import { type DigestKeyRead, followDigestKey } from "@crewhaus/control-records";
 import { type FailureClass, isRunFailedError } from "@crewhaus/errors";
 import type {
   EventLog,
@@ -45,6 +45,7 @@ import type {
 import type { HookResult } from "@crewhaus/hooks-engine";
 import type { RunContext } from "@crewhaus/run-context";
 import {
+  APPROVALS_DIGEST_KEY_FILE,
   DEFAULT_ROOT_DIR as SESSION_ROOT_DEFAULT,
   approvalsDigestKey,
   hashApprovalInput,
@@ -133,9 +134,9 @@ export type ActionDigestKeyReader = (rootDir: string) => Promise<DigestKeyRead>;
  */
 export type ActionDigests = {
   /**
-   * A digester for one tool call. While the root has no key it reads the key
-   * at most once for the call (a park in this loop creates it); a key once
-   * present is kept. No key, an unreadable one or a digest that fails gives
+   * A digester for one tool call, under the key the root has at each digest: it
+   * is read when it is first there (a park in this loop creates it) and when its
+   * file changes. No key, an unreadable one or a digest that fails gives
    * `undefined`, never a plain hash: a short input's plain hash can be guessed.
    */
   forCall(): (toolName: string, input: unknown) => Promise<string | undefined>;
@@ -151,23 +152,15 @@ export function actionDigests(
   read: ActionDigestKeyReader = approvalsDigestKey,
 ): ActionDigests {
   const root = rootDir ?? SESSION_ROOT_DEFAULT;
-  let key: CryptoKey | undefined;
-  const readKey = async (): Promise<void> => {
-    try {
-      const answer = await read(root);
-      if (answer.state === "present") key = answer.hmac;
-    } catch {
-      // An unreadable key is an absent one here: the digest is left out.
-    }
-  };
+  const currentKey = followDigestKey({
+    root,
+    file: APPROVALS_DIGEST_KEY_FILE,
+    read: () => read(root),
+  });
   return {
     forCall() {
-      let tried = false;
       return async (toolName, input) => {
-        if (key === undefined && !tried) {
-          tried = true;
-          await readKey();
-        }
+        const key = await currentKey();
         if (key === undefined) return undefined;
         try {
           return await inputDigestOf(key, hashApprovalInput(toolName, input));

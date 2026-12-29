@@ -15,6 +15,7 @@
  * the archive with its state. A dry run writes no receipt, runs no recovery and changes
  * nothing.
  */
+import { lstatSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, type ReceiptEffect } from "@crewhaus/control-contract";
@@ -57,13 +58,36 @@ import {
 } from "./daemon-cmd";
 import { githubAccess, homeRefusal } from "./github-access";
 import { recordRetainedCopy } from "./people-retained";
+import { touchedForCopyOf } from "./people-touched";
 import {
+  COPY_FILTERED_PLACES,
+  PEOPLE_ARTIFACT_DIRS,
+  REHEARSAL_COPIES_DIR,
+  RUN_TOKEN_FILES,
+  conversationsLeftOutLines,
+  leaveOutOfArchive,
+  namesShown,
   peopleArtifactsIn,
   peopleArtifactsOf,
-  removePeopleArtifacts,
+  peopleSourcesOf,
   removeRehearsalCopies,
   removeRunTokens,
+  undecidedIn,
+  unreadForConversations,
 } from "./state-backup";
+
+type RetireSeams = {
+  /** After every step before the archive, before what it leaves out is asked for again. */
+  readonly beforeMove?: () => void | Promise<void>;
+  /** After the retirement moved the state, before what the archive keeps is made ready. */
+  readonly afterRetirement?: (archiveDir: string) => void | Promise<void>;
+};
+let retireSeams: RetireSeams = {};
+
+/** Test seam: run code after `crewhaus retire` moved the state. Pass `undefined` to restore. */
+export function _setRetireCommandSeamsForTest(next: RetireSeams | undefined): void {
+  retireSeams = next ?? {};
+}
 
 /** The steps `runRetire` wires itself, from the spec registry and the harness's files. */
 export type HeavyRetireSteps = Pick<
@@ -96,32 +120,102 @@ export type RetireCommandOptions = {
   readonly github?: GithubAccessPorts["ports"];
 };
 
+/** What an archive leaves out of the live state, or why that can't be told. */
+type ArchiveAnswer =
+  | { readonly ok: true; readonly found: ReturnType<typeof peopleArtifactsIn> | undefined }
+  | { readonly ok: false; readonly why: string };
+
 /**
- * The archived state keeps no people record unless `--include-people` keeps them: then a
- * warning names them. A linked directory is never followed.
+ * What the archive will leave out for conversations that used a person's profile, asked of the
+ * live state. The archive is the only copy that is left, so nothing goes from it because it
+ * could not be read or placed: then this is not `ok`, and `why` names what that was.
  */
-function peopleLines(stateDir: string, include: boolean | undefined): string[] {
-  if (include !== true) {
-    const { undetermined } = peopleArtifactsIn(stateDir);
-    const removed = removePeopleArtifacts(stateDir);
+async function askForArchive(
+  harnessDir: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<ArchiveAnswer> {
+  const state = join(harnessDir, ".crewhaus");
+  let linked: boolean;
+  try {
+    linked = lstatSync(state).isSymbolicLink();
+  } catch {
+    // No state to archive.
+    return { ok: true, found: undefined };
+  }
+  const touched = touchedForCopyOf(harnessDir, env);
+  if (touched.undetermined) {
+    return {
+      ok: false,
+      why: `which conversations used a person's profile could not be read whole (.crewhaus/${peopleSourcesOf(touched)})`,
+    };
+  }
+  if (linked) {
+    if (touched.sessions.size === 0) return { ok: true, found: undefined };
+    return {
+      ok: false,
+      why: "conversations here used a person's profile, and .crewhaus is a link, so an archive of it would keep what they left where it leads",
+    };
+  }
+  const live = realpathSync(state);
+  const names = [
+    ...new Set([...undecidedIn(live, touched), ...(await unreadForConversations(live, touched))]),
+  ].sort();
+  if (names.length > 0) {
+    return {
+      ok: false,
+      why: `conversations here used a person's profile, and what they left in ${names.length} place(s) of .crewhaus can't be told apart: ${namesShown(names)}`,
+    };
+  }
+  return { ok: true, found: peopleArtifactsIn(live, touched) };
+}
+
+/** The two ways on from an answer that is not `ok`. */
+const WAYS_ON = [
+  "  Make that readable, or look there and move what you want to keep out of .crewhaus, then retire again.",
+  "  Or pass --include-people: the archive then keeps all of it, and erasing that person names it.",
+];
+
+/**
+ * The archived state keeps no people record, and nothing that a conversation that used a
+ * person's profile left, by the answer the live state gave (`found`), unless
+ * `--include-people` keeps them (`undefined`): then a warning names them. A linked directory is
+ * never followed. Throws when a part could not be taken out.
+ */
+async function peopleLines(
+  stateDir: string,
+  found: ReturnType<typeof peopleArtifactsIn> | undefined,
+): Promise<string[]> {
+  if (found !== undefined) {
+    const { left, removed } = await leaveOutOfArchive(stateDir, found);
     return [
       ...(removed.length > 0
         ? [
             `  left ${removed.length} people file(s) out of the archived state: profile records and conversations that used a profile (--include-people keeps them)`,
           ]
         : []),
-      ...(undetermined
-        ? [
-            "  warning: the people records could not be read whole, so every conversation's files were left out of the archived state",
-          ]
-        : []),
+      ...conversationsLeftOutLines(left).map((line) => `  ${line}`),
     ];
   }
   const kept = peopleArtifactsOf(stateDir);
   if (kept.length === 0) return [];
-  const named = kept.slice(0, 10).join(", ");
   return [
-    `  warning: kept ${kept.length} people file(s) in the archived state (--include-people): ${named}${kept.length > 10 ? `, and ${kept.length - 10} more` : ""}. Erasing that person names this archive; keep it private.`,
+    `  warning: kept ${kept.length} people file(s) in the archived state (--include-people): ${namesShown(kept)}. Erasing that person names this archive; keep it private.`,
+  ];
+}
+
+/**
+ * What to do by hand when the archived state could not be made ready: it moved already, so
+ * nothing is undone.
+ */
+function byHandLines(stateDir: string, cause: unknown, include: boolean | undefined): string[] {
+  const names = [
+    ...RUN_TOKEN_FILES,
+    REHEARSAL_COPIES_DIR,
+    ...(include === true ? [] : [...PEOPLE_ARTIFACT_DIRS, ...COPY_FILTERED_PLACES]),
+  ];
+  return [
+    `  It is archived, but what an archive leaves out may still be in ${stateDir}: ${cause instanceof Error ? cause.message : String(cause)}`,
+    `  Look there, or wherever that state is now, and delete by hand what you don't want kept: ${names.join(", ")}`,
   ];
 }
 
@@ -190,6 +284,13 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
       ],
       exitCode: EXIT_FOR_ERROR[refusal.code],
     };
+  }
+  // An archive is the only copy left: it is made only where what it leaves out can be told.
+  if (o.includePeople !== true) {
+    const asked = await askForArchive(o.harnessDir, env);
+    if (!asked.ok) {
+      return { lines: [`${o.specName}: not retired: ${asked.why}`, ...WAYS_ON], exitCode: 1 };
+    }
   }
   const harnessId = harnessIdOf(o.harnessDir, opts);
   const revokers = retireRevokers(AREA_RUNTIMES);
@@ -297,6 +398,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
           effects.push({ kind: `retire.${outcome.step}`, status: outcome.ok ? "done" : "failed" });
           return outcome;
         };
+      let leftOut: ReturnType<typeof peopleArtifactsIn> | undefined;
       // An archive kept with its people records is recorded before the state moves.
       if (o.includePeople === true) await recordRetainedCopy(env, o.harnessDir, "archive", now);
       const steps: RetirementSteps = {
@@ -310,6 +412,16 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
         auditVerify: heavyStep(o.heavy.auditVerify),
         pushKnowledge: heavyStep(o.heavy.pushKnowledge),
         tombstoneRegistry: heavyStep(o.heavy.tombstoneRegistry),
+        // Asked again now that nothing of the harness runs: a conversation may have used its
+        // first note since.
+        beforeMove: async () => {
+          await retireSeams.beforeMove?.();
+          if (o.includePeople === true) return { step: "beforeMove", ok: true, detail: "" };
+          const asked = await askForArchive(o.harnessDir, env);
+          if (!asked.ok) return { step: "beforeMove", ok: false, detail: asked.why };
+          leftOut = asked.found;
+          return { step: "beforeMove", ok: true, detail: "" };
+        },
         keepDisabled: async () => {
           // The post-archive steps run only once the state is archived.
           effects.push({ kind: "retire.archive", status: "done" });
@@ -328,23 +440,32 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
         const lines = [...formatRetirementResult(result)];
         // The state kept in the archive holds no run token: a daemon makes each
         // again at start, so nothing is lost.
+        let madeReady = true;
         if (result.removedState) {
-          const removed = removeRunTokens(join(plan.archiveDir, "crewhaus-state"));
-          if (removed.length > 0) {
-            lines.push(
-              `  left ${removed.length} run token file(s) out of the archived state (a daemon makes each again at start)`,
-            );
+          const archived = join(plan.archiveDir, "crewhaus-state");
+          await retireSeams.afterRetirement?.(plan.archiveDir);
+          try {
+            const removed = removeRunTokens(archived);
+            if (removed.length > 0) {
+              lines.push(
+                `  left ${removed.length} run token file(s) out of the archived state (a daemon makes each again at start)`,
+              );
+            }
+            const copies = removeRehearsalCopies(archived);
+            if (copies.length > 0) {
+              lines.push(
+                `  left ${copies.length} ${copies.length === 1 ? "rehearsal's copy" : "rehearsals' copies"} out of the archived state`,
+              );
+            }
+            lines.push(...(await peopleLines(archived, leftOut)));
+          } catch (err) {
+            madeReady = false;
+            lines.push(...byHandLines(archived, err, o.includePeople));
           }
-          const copies = removeRehearsalCopies(join(plan.archiveDir, "crewhaus-state"));
-          if (copies.length > 0) {
-            lines.push(
-              `  left ${copies.length} ${copies.length === 1 ? "rehearsal's copy" : "rehearsals' copies"} out of the archived state`,
-            );
-          }
-          lines.push(...peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople));
         }
-        // Retire is done only when every step after the archive did its part.
-        if (result.postArchiveFailures.length > 0) {
+        // Retire is done only when the archive holds what it may, and every step after it did
+        // its part.
+        if (!madeReady || result.postArchiveFailures.length > 0) {
           if (result.postArchiveFailures.some((f) => f.step === "keepDisabled")) {
             lines.push(
               `  It is archived, but not disabled where it lives: run \`crewhaus daemon disable\` in ${o.harnessDir}.`,

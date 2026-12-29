@@ -1072,17 +1072,21 @@ describe("runChatLoop with a people seam", () => {
         people: {
           ...seam,
           markTouched: ({ session, run, projection: p }) =>
-            appendTouchedRow(harness, {
-              at: new Date().toISOString(),
-              session,
-              ...(run !== undefined ? { run } : {}),
-              grant: p.grant,
-              rev: p.rev,
-              slot: p.slot,
-              purpose: p.purpose,
-              domains: p.domains,
-              claims: p.items.length,
-            }),
+            appendTouchedRow(
+              harness,
+              {
+                at: new Date().toISOString(),
+                session,
+                ...(run !== undefined ? { run } : {}),
+                grant: p.grant,
+                rev: p.rev,
+                slot: p.slot,
+                purpose: p.purpose,
+                domains: p.domains,
+                claims: p.items.length,
+              },
+              { sessionRoot: join(harness, ".crewhaus", "sessions") },
+            ),
         },
       });
       const touched = readTouchedSessions(harness, { sessionRoot: ROOT, grants: [GRANT] });

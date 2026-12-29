@@ -259,16 +259,20 @@ describe("wiki write, archive and rollback", () => {
       });
     await write("Sam opens at eight", 1, noted);
     await write("We open at nine", 2, plain);
-    const written = await appendTouchedRow(cwd, {
-      at: NOW.toISOString(),
-      session: noted,
-      grant: mintId("pgr"),
-      rev: 1,
-      slot: "asker",
-      purpose: "communication",
-      domains: ["work"],
-      claims: 1,
-    });
+    const written = await appendTouchedRow(
+      cwd,
+      {
+        at: NOW.toISOString(),
+        session: noted,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      },
+      { sessionRoot: join(cwd, ".crewhaus", "sessions") },
+    );
     expect(written).toBe(true);
     const back = (to: number, expected: number) =>
       runWikiRollback(
@@ -306,16 +310,20 @@ describe("wiki write, archive and rollback", () => {
     const start = { kind: "sub_agent_start", payload: { childSessionId: child } };
     const named = join(cwd, "data", "sessions", `${noted}.jsonl`);
     writeFileSync(named, `${JSON.stringify(start)}\n`);
-    const written = await appendTouchedRow(cwd, {
-      at: NOW.toISOString(),
-      session: noted,
-      grant: mintId("pgr"),
-      rev: 1,
-      slot: "asker",
-      purpose: "communication",
-      domains: ["work"],
-      claims: 1,
-    });
+    const written = await appendTouchedRow(
+      cwd,
+      {
+        at: NOW.toISOString(),
+        session: noted,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      },
+      { sessionRoot: join(cwd, ".crewhaus", "sessions") },
+    );
     expect(written).toBe(true);
     await expect(
       runWikiRollback(wikiArgs(["rollback", "faq", "--to", "1", "--expect", "2"]), io()),

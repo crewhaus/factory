@@ -112,16 +112,20 @@ describe("a run whose lineage holds a marked run", () => {
   test("a conversation on record as having used profile notes, whatever its runs say", async () => {
     const h = harness();
     const session = h.session();
-    const written = await appendTouchedRow(h.dir, {
-      at: new Date(START).toISOString(),
-      session,
-      grant: mintId("pgr"),
-      rev: 1,
-      slot: "asker",
-      purpose: "communication",
-      domains: ["work"],
-      claims: 1,
-    });
+    const written = await appendTouchedRow(
+      h.dir,
+      {
+        at: new Date(START).toISOString(),
+        session,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      },
+      { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+    );
     expect(written).toBe(true);
     expect(h.asks([h.run({ session })], [session])).toBe(true);
     expect(h.asks([h.run()], [h.session()])).toBe(false);

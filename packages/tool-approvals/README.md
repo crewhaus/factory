@@ -346,6 +346,11 @@ under that evidence, reports the harness as unreadable rather than as idle. The
 probe is one-directional: a hit is evidence, a miss is not proof — a shared
 `manager.envFiles` entry or a tenant-scoped root is outside what it can see.
 
+`PermissionsSuggest` learns nothing from a conversation that used a person's
+profile, or from one it started. It counts them (`mined.conversationsLeftOut`)
+and says that their asks are missing from the counts; when which ones they are
+can't be told, it mines none.
+
 Finally: `mined.available` and the `sessions: N` window count **session
 transcripts only**. The `approvals.jsonl` ledger and the `<id>.events.jsonl`
 watch-me sibling share that directory and are excluded, because ranking by mtime
