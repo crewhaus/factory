@@ -635,6 +635,24 @@ describe("a typed token", () => {
     expect(steps).toEqual(["hidden", "read", "shown"]);
   });
 
+  test("is asked for on standard error, in two lines, and what is typed is not in them", async () => {
+    const { deps } = typing(async () => cf.apiToken);
+    const said: string[] = [];
+    const stderr = spyOn(process.stderr, "write").mockImplementation((text) => {
+      said.push(String(text));
+      return true;
+    });
+    try {
+      expect((await run(OPEN, { ...deps, prompt: undefined })).exitCode).toBe(0);
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(said).toEqual([
+      expect.stringMatching(/^It needs [^\n]+\.\nCloudflare API token \(not shown\): $/),
+      "\n",
+    ]);
+  });
+
   test("typing is shown again when reading fails, and when nothing is typed", async () => {
     const broken = typing(() => Promise.reject(new Error("the terminal went away")));
     await expect(run(OPEN, broken.deps)).rejects.toThrow("the terminal went away");

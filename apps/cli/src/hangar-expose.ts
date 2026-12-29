@@ -55,7 +55,7 @@ import { type FamilyArgs, parseFamilyArgs } from "./family-args";
 import { CLOUDFLARE_TOKEN_ENV, cloudflareTokenDotenvRefusal } from "./hangar-env";
 import { hideTypedInput, stdinReader } from "./hidden-input";
 import { homeOwnerCheck } from "./owner-check";
-import { jsonOut } from "./printable";
+import { jsonOut, printableLines } from "./printable";
 
 export const EXPOSE_FLAGS = {
   hostname: "value",
@@ -237,7 +237,8 @@ async function cloudflareAuth(
       return refused("invalid", `this terminal can't hide a typed token: ${how[0]}`, how[1]);
     }
     const reader = deps.readLine === undefined ? stdinReader() : undefined;
-    const prompt = deps.prompt ?? ((text: string) => void process.stderr.write(text));
+    const prompt =
+      deps.prompt ?? ((text: string) => void process.stderr.write(printableLines(text)));
     try {
       prompt(`${TOKEN_NEEDS}\nCloudflare API token (not shown): `);
       token = (await (deps.readLine ?? reader?.read)?.())?.trim() ?? "";
