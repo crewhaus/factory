@@ -57,9 +57,11 @@ A command under an owner's rule for Home's assistant is checked against that rul
 (`assistantRules.allows`), and against `assistantMayAct` where a head passes one: it runs only while
 the rule stands at that revision, on that harness, for that operation, and the assistant may act. A
 managed run queued under one waits for its daemon, which asks nothing, so Home cancels it once the rule or
-the assistant no longer lets it start (`rule-ended`), or its receipt can't be read (`rule-unreadable`): as
-either is turned off, and otherwise on its next pass, within about a minute (`assistantRules.ruledOut`).
-While Home is not running, such a run goes by the rule's end date, and Home asks again as soon as it runs.
+the assistant no longer lets it start (`rule-ended`): as either is turned off, and otherwise on its next
+pass, within about a minute (`assistantRules.ruledOut`). On a harness that a rule covers or covered, any
+waiting run whose receipt can't be read is cancelled too (`rule-unreadable`), since nothing says whether it
+is under one. While Home is not running, or the harness is not on Home's list, such a run goes by the rule's
+end date, and Home asks again as soon as it can.
 
 ## Receipts
 

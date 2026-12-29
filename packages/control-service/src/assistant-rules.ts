@@ -16,8 +16,8 @@
  * - **A command under one** may start only while the rule still stands and the assistant may
  *   act: `allows` is asked wherever a receipt's command is checked before it runs. A run that
  *   waits for a daemon is ended by Home (`ruledOut`), since the daemon that starts it asks
- *   nothing. While Home is not running, such a run goes by the rule's end date (`endOf`), and
- *   Home asks again as soon as it runs.
+ *   nothing. While Home is not running, or the harness is not on Home's list, such a run goes
+ *   by the rule's end date (`endOf`), and Home asks again as soon as it can.
  *
  * Who turned a rule on or off is the actor that command's own receipt names, handed on by its
  * effect. Whose use is counted is who Home itself says the member is, on every harness alike.

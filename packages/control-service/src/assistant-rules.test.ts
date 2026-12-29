@@ -31,7 +31,7 @@ import {
   type AssistantRules,
   createAssistantRules,
 } from "./assistant-rules";
-import { createCommands } from "./commands";
+import { type SubmitterCheck, createCommands } from "./commands";
 import type { ControlCore } from "./context";
 import type { DelegationRefusal } from "./delegations";
 import type { DelegationAuditRecord } from "./executor";
@@ -962,6 +962,53 @@ describe("a run that waits for a daemon, which asks nothing itself", () => {
     expect(await until(await token(2 * DAY), id)).toBe(NOW + DAY);
     // An end that can't be read has passed.
     expect(await until(owner, mintId("rule"))).toBe(NOW);
+  });
+
+  test("may wait until the rule's end on a Home with no sign-in too", async () => {
+    const r = rig();
+    const submit = async <T>(
+      request: Omit<Parameters<typeof r.service.commands.submit>[0], "via">,
+      value: (receipt: CommandReceipt, check: SubmitterCheck) => T,
+    ): Promise<T> => {
+      const sent = await r.service.commands.submit<T>(
+        { via: "home", ...request },
+        async (receipt, check) => ({
+          settle: { state: "succeeded" },
+          value: value(receipt, check),
+        }),
+      );
+      if (!sent.ok || sent.replayed) throw new Error("refused");
+      return sent.value as T;
+    };
+    const owner = await submit(
+      { kind: "home.delegations.enable", ledger: "workspace" },
+      (receipt) => receipt.actor,
+    );
+    const asked = {
+      terms: terms({ operations: ["runs.retry"] }, 1),
+      harnessOf: harnessOf(r.harness),
+    };
+    const page = await r.service.assistantRules.preview(asked);
+    if (!page.ok) throw new Error(page.reason);
+    const { id } = viewOf(
+      await r.service.assistantRules.enable({
+        ...asked,
+        consequencesDigest: page.page.consequencesDigest as string,
+        confirm: "Home",
+        owner,
+        cmd: mintId("cmd"),
+      }),
+    );
+    const until = await submit(
+      {
+        kind: "runs.retry",
+        target: `${HRN}/run/${mintRunId()}`,
+        ledger: { harness: r.harness },
+        authority: { kind: "assistant-rule", rule: id, revision: 1 },
+      },
+      (_receipt, check) => check.until?.("h.run.submit"),
+    );
+    expect(until).toBe(NOW + DAY);
   });
 });
 
