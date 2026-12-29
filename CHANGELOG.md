@@ -219,9 +219,10 @@ these on: they reach every harness that uses what each one names.
   paths, each string that reads as a path, an object's keys and the path a `file:`
   URL names included, is compared where it lands: from the working directory, or
   from the home directory when it starts with `~/`, with every link along it
-  followed. Input too large or too deeply nested to check whole is refused. `Bash`
-  and `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
-  this up.
+  followed. Input too large or too deeply nested to check whole is refused. Each
+  name in a path is read as the system reads it: on macOS and Linux a `\` is part of
+  a name. `Bash` and `RunCommand` remain outside what the floor can see. Recompile a
+  daemon to pick this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's
   records out of an agent's reach wherever the spec lives.** When the CLI's eval

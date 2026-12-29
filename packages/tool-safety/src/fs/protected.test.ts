@@ -148,6 +148,8 @@ describe("foldedName: a name as a filesystem that does not tell names apart comp
       ["settings.json .", "settings.json"],
       ["settings.json::$DATA", "settings.json"],
       ["run:$I30:$INDEX_ALLOCATION", "run"],
+      // Composed after such a code point is left out.
+      ["a\u0301\u00AD\u0323", "\u1EA1\u0301"],
       // Only dots and spaces, or a leading colon: nothing to trim to.
       ["..", ".."],
       ["...", "..."],
@@ -159,6 +161,22 @@ describe("foldedName: a name as a filesystem that does not tell names apart comp
       ["..\u200C", "..\u200C"],
     ] as const) {
       expect({ name, folded: foldedName(name) }).toEqual({ name, folded });
+    }
+  });
+
+  test("a kept place is found by a name that holds a code point nobody sees", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "tool-safety-unseen-")));
+    try {
+      for (const unseen of ["\u00AD", "\u034F", "\u200B", "\u2060", "\uFE0F"]) {
+        const path = join(dir, `han${unseen}gar`, "x");
+        const held = protectedRootHolding(path, [join(dir, "hangar")], dir);
+        expect({ unseen, held }).toEqual({ unseen, held: join(dir, "hangar") });
+      }
+      expect(protectedRootHolding(join(dir, "han-gar"), [join(dir, "hangar")], dir)).toBe(
+        undefined,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
