@@ -14,7 +14,8 @@
  * A decision counts by who makes it: the local user, as the member Home's access
  * records link them to. `--by` is a label shown with the decision and grants no
  * authority. A command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set) decides
- * nothing: a person decides approvals.
+ * nothing: a person decides approvals. So does one Home runs for someone it did not decide
+ * is the owner (`notAPerson`).
  *
  * A request for the settings someone chose for a new harness is listed and shown with what
  * each setting would be and what it is now, to who may decide it, and `grant` shows them
@@ -74,6 +75,8 @@ import {
 import { cliAgreementSettings } from "./agreement-port";
 import {
   DEFER_REASON_CODES,
+  PRIVATE_INPUT,
+  type PrintedApproval,
   SUPERSEDE_REASON_CODES,
   alreadyDecidedMessage,
   formatApprovalDetail,
@@ -81,6 +84,7 @@ import {
   invalidReasonMessage,
   listedApprovals,
   withdrawnMessage,
+  withoutPrivateInput,
 } from "./approvals-cli";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 import { notAPerson } from "./owner-check";
@@ -256,8 +260,18 @@ function str(args: ParsedArgs, name: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** Every way a change to a request or a rule can end, so that a new one is named here. */
+type Outcome =
+  | ResolveAnswer["outcome"]
+  | "superseded"
+  | "deferred"
+  | "revoked"
+  | "removed"
+  | "ended"
+  | "recorded";
+
 /** How a decision ends, as its receipt records it. */
-function settlementOf(answer: { readonly outcome: string }): Settlement {
+function settlementOf(answer: { readonly outcome: Outcome }): Settlement {
   switch (answer.outcome) {
     case "decided":
     case "superseded":
@@ -279,7 +293,7 @@ function settlementOf(answer: { readonly outcome: string }): Settlement {
       return { state: "rejected", outcome: outcomeOf("conflict") };
     case "expired":
       return { state: "rejected", outcome: outcomeOf("precondition_failed") };
-    default:
+    case "unavailable":
       return { state: "failed", outcome: outcomeOf("unavailable") };
   }
 }
@@ -466,7 +480,7 @@ function matchRoot(
 /** Run `change` as a receipted command, after this process's one recovery of the harness. */
 const recovered = new Set<string>();
 
-async function receipted<T extends { readonly outcome: string }>(
+async function receipted<T extends { readonly outcome: Outcome }>(
   deps: ApprovalsDeps,
   harnessDir: string | undefined,
   kind: "decisions.resolve" | "decisions.supersede" | "decisions.defer" | "rules.revoke",
@@ -567,12 +581,11 @@ function widenPreview(
   });
   return {
     count: covered.length,
-    first: covered
-      .slice(0, 5)
-      .map(
-        (record) =>
-          `  ${record.id}  ${escapeControls(JSON.stringify(masked(record.input ?? null)))}`,
-      ),
+    first: withoutPrivateInput(covered.slice(0, 5), { harnessDir, rootDir }).map((record) =>
+      record.inputWithheld === true
+        ? `  ${record.id}  ${PRIVATE_INPUT}`
+        : `  ${record.id}  ${escapeControls(JSON.stringify(masked(record.input ?? null)))}`,
+    ),
   };
 }
 
@@ -640,16 +653,6 @@ async function settingsRequests(
     asked.push({ row, state, ...(read !== undefined ? { read } : {}) });
   }
   return asked.sort((a, b) => (a.row.createdAt < b.row.createdAt ? 1 : -1));
-}
-
-/** Whether `id` is a request for settings here: one whose record cannot be read counts as one. */
-export function isAgreement(harnessDir: string | undefined, id: string): boolean {
-  if (harnessDir === undefined) return false;
-  const ledger = readAgreementApprovals(harnessDir);
-  return (
-    ledger.state === "unreadable" ||
-    (ledger.state === "present" && ledger.rows.some((r) => r.id === id))
-  );
 }
 
 /** Each setting in a line, with what it names under it; credentials hidden. */
@@ -734,6 +737,9 @@ export async function runApprovalsCommand(
   if (CHANGES.has(action) && agentTool !== undefined && agentTool !== "") {
     return fail(EXIT_FOR_ERROR.forbidden, AGENT_TOOL_REFUSAL);
   }
+  // Home runs its jobs as this computer's user, who may not be who asked for the job.
+  const notPerson = CHANGES.has(action) ? notAPerson(deps.env) : undefined;
+  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   const json = args.flags["json"] === true;
   const now = deps.now ?? (() => Date.now());
 
@@ -752,6 +758,11 @@ export async function runApprovalsCommand(
     str(args, "dir") !== undefined || harnessDir !== resolve(deps.cwd) ? harnessDir : undefined;
   const display = str(args, "by") ?? deps.env["CREWHAUS_USER"] ?? "cli";
   const actor: DecisionActor = { kind: "local", identity: deps.identity, display };
+  /** A record as it is printed: without its input when its conversation used private notes. */
+  const printed = (record: PendingApproval | null | undefined) =>
+    record === null || record === undefined
+      ? record
+      : withoutPrivateInput([record], { harnessDir, rootDir })[0];
   const UNREAD = "the requests for this harness's owner cannot be read; run `crewhaus doctor` here";
 
   if (action === "list" || action === "show") {
@@ -767,7 +778,8 @@ export async function runApprovalsCommand(
       const requests = await settingsRequests(harnessDir, actor, deps, now());
       const open = (requests ?? []).filter((r) => r.state === "pending" || r.state === "granted");
       if (json) {
-        out(`${jsonOut([...list, ...open.map(requestJson)])}\n`);
+        const rows = withoutPrivateInput(list, { harnessDir, rootDir });
+        out(`${jsonOut([...rows, ...open.map(requestJson)])}\n`);
       } else {
         if (list.length > 0 || open.length === 0) out(formatApprovalsTable(list));
         if (open.length > 0) {
@@ -794,10 +806,11 @@ export async function runApprovalsCommand(
     }
     const found = folded.records.find((a: PendingApproval) => a.id === id);
     if (found === undefined) return fail(1, `no approval "${id}" under ${rootDir}`);
+    const shown = printed(found) as PrintedApproval;
     out(
       json
-        ? `${jsonOut(found)}\n`
-        : formatApprovalDetail(found, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
+        ? `${jsonOut(shown)}\n`
+        : formatApprovalDetail(shown, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
     );
     return 0;
   }
@@ -847,6 +860,9 @@ export async function runApprovalsCommand(
     if (answer.outcome === "forbidden") {
       return fail(exitFor(answer.outcome), answer.reason ?? "not allowed to replace this request");
     }
+    if (answer.outcome === "unavailable") {
+      return fail(exitFor(answer.outcome), answer.reason ?? `${id} was not replaced`);
+    }
     const withdrawn =
       answer.record !== null ? withdrawnMessage(id, answer.winner ?? answer.record) : undefined;
     if (withdrawn !== undefined) return fail(EXIT_FOR_REJECTED_RECEIPT, withdrawn);
@@ -873,8 +889,8 @@ export async function runApprovalsCommand(
     out(
       json
         ? `${jsonOut({
-            record: answer.record,
-            fresh: answer.fresh,
+            record: printed(answer.record),
+            fresh: printed(answer.fresh),
             ...(answer.derivedRules !== undefined ? { derivedRules: answer.derivedRules } : {}),
           })}\n`
         : `superseded ${id} — ${answer.fresh.toolName}; ${answer.fresh.id} now waits for a decision: crewhaus approvals grant|deny ${answer.fresh.id}${ruleNotes}\n`,
@@ -916,6 +932,9 @@ export async function runApprovalsCommand(
     if (answer.outcome === "forbidden") {
       return fail(exitFor(answer.outcome), answer.reason ?? "not allowed to defer this request");
     }
+    if (answer.outcome === "unavailable") {
+      return fail(exitFor(answer.outcome), answer.reason ?? `${id} was not deferred`);
+    }
     if (answer.outcome === "expired") return fail(exitFor(answer.outcome), `${id} has expired`);
     if (answer.outcome === "already-decided") {
       return fail(
@@ -925,7 +944,7 @@ export async function runApprovalsCommand(
     }
     out(
       json
-        ? `${jsonOut(answer.record)}\n`
+        ? `${jsonOut(printed(answer.record))}\n`
         : `deferred ${id} until ${answer.record?.deferredUntil ?? until} (${reason})\n`,
     );
     return 0;
@@ -976,10 +995,6 @@ export async function runApprovalsCommand(
     ).trim();
   }
 
-  // Home runs its jobs as this computer's user, who may not be who asked for the job.
-  const notPerson =
-    isId("dec", id) && isAgreement(harnessDir, id) ? notAPerson(deps.env) : undefined;
-  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   if (choice === "grant" && isId("dec", id)) {
     const request = (await settingsRequests(harnessDir, actor, deps, now(), id))?.[0];
     // Who may not decide it, and one already settled, are answered by the decision itself.
@@ -1079,7 +1094,7 @@ export async function runApprovalsCommand(
                   proposal: answer.proposal,
                   ...(answer.rule !== undefined ? { rule: answer.rule } : {}),
                 }
-              : answer.record,
+              : printed(answer.record),
       )}\n`,
     );
   } else if (answer.adoption !== undefined) {

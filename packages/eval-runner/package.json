@@ -6,7 +6,8 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./rehearsal": "./src/rehearsal.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -15,6 +16,8 @@
     "@crewhaus/adapter-anthropic": "workspace:*",
     "@crewhaus/agent-context-isolation": "workspace:*",
     "@crewhaus/compiler": "workspace:*",
+    "@crewhaus/control-contract": "workspace:*",
+    "@crewhaus/cost-tracker": "workspace:*",
     "@crewhaus/embedder": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-dataset": "workspace:*",
@@ -45,6 +48,7 @@
     "@crewhaus/run-context": "workspace:*",
     "@crewhaus/runtime-core": "workspace:*",
     "@crewhaus/sandbox": "workspace:*",
+    "@crewhaus/session-store": "workspace:*",
     "@crewhaus/skills-registry": "workspace:*",
     "@crewhaus/slash-commands": "workspace:*",
     "@crewhaus/spec": "workspace:*",
@@ -53,6 +57,7 @@
     "@crewhaus/tool-bash": "workspace:*",
     "@crewhaus/tool-catalog": "workspace:*",
     "@crewhaus/tool-categories": "workspace:*",
+    "@crewhaus/tool-executor": "workspace:*",
     "@crewhaus/tool-fetch": "workspace:*",
     "@crewhaus/tool-fs": "workspace:*",
     "@crewhaus/tool-image": "workspace:*",
@@ -60,6 +65,7 @@
     "@crewhaus/tool-safety": "workspace:*",
     "@crewhaus/tool-task": "workspace:*",
     "@crewhaus/tool-todo": "workspace:*",
+    "@crewhaus/tool-validate": "workspace:*",
     "@crewhaus/tool-web": "workspace:*",
     "@crewhaus/trace-event-bus": "workspace:*",
     "@crewhaus/wiki-store": "workspace:*",

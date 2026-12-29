@@ -32,23 +32,33 @@ export {
   type LedgerRecord,
   type LockedAppend,
   type PublishAnswer,
+  type StandingFold,
   append,
   appendAllLocked,
   appendClaim,
   appendClaimLocked,
   casAppend,
   casAppendEachLocked,
+  casAppendForLine,
+  casAppendForLineLocked,
   casAppendLocked,
+  foldStanding,
   foldStates,
   ledgerAppendRefusal,
+  movedSince,
+  moveRefusal,
   publishClaim,
+  publishForLine,
   readClaim,
   withLedgerLock,
+  withLedgerLockOrRefusal,
   withdrawClaimLocked,
+  writeOwedMoves,
   expireClaim,
   expireClaimHeldBy,
   listClaims,
 } from "./ledger";
+export { lockProblem, namedFromInside } from "./places";
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
@@ -160,6 +170,7 @@ export {
   runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
+export { type RunInProgress, runMayHoldPeople } from "./run-people";
 export {
   type EventIdOf,
   type EventIdTap,
@@ -233,6 +244,14 @@ export {
   writeSubjects,
 } from "./connections";
 export {
+  OPERATOR_WORDS,
+  type TroubleWords,
+  type WriteTrouble,
+  connectionsTrouble,
+  troubleOf,
+  warnTrouble,
+} from "./trouble";
+export {
   type ProjectEvent,
   type ProjectEventCounts,
   type ProjectEventLine,
@@ -266,6 +285,7 @@ export {
   type HeldLease,
   type LeaseHead,
   type LeaseHolder,
+  type LeaseJob,
   type LeaseOptions,
   type LeaseProbe,
   type LeaseRead,
@@ -307,6 +327,7 @@ export {
   type OpenClaim,
   appendDelegationLog,
   claimedLog,
+  commitRefOf,
   logComplete,
   SEGMENT_UNREADABLE,
   createDelegationReader,
@@ -318,10 +339,20 @@ export {
   openClaims,
   readDelegationLog,
   readDelegations,
+  refusingGateOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";
 export type { CachedReader } from "./fail-closed";
+export {
+  type RehearsalHolder,
+  type RehearsalRow,
+  type RehearsalsRead,
+  type RehearsalState,
+  readRehearsals,
+  rehearsalOf,
+  rehearsalsLedger,
+} from "./rehearsals";
 export {
   ACTION_DECISION_TTL_MS,
   type ActionDecisionRow,
@@ -334,6 +365,7 @@ export {
   actionDecisionOverdue,
   actionDecisionState,
   openActionDecision,
+  openActionDecisionLocked,
   readActionDecisions,
   type ChangeAdoptionRow,
   type ChangeAdoptionSubjectRow,

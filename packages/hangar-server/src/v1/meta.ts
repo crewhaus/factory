@@ -33,7 +33,7 @@ import { specRevision } from "@crewhaus/ir/policy";
 import { foldApprovals } from "../approvals";
 import { readSpecFile } from "../spec-read";
 import type { RefResolver, V1Context, V1Handler } from "./context";
-import { decisionRefIn, peopleReleased } from "./decisions";
+import { decisionRefIn } from "./decisions";
 import { V1Error } from "./errors";
 import {
   type FoundCommand,
@@ -247,11 +247,11 @@ const resolveExec: RefResolver = async (ctx, ref) => {
 };
 
 /**
- * A decision's ref, whichever kind it is. A tool approval about a
- * person that the caller may not see answers the same 404 as one that does not exist.
+ * A decision's ref, whichever kind it is, in the harness it is in. It serves a state and a
+ * tool's name, and no input.
  */
 const resolveDecision: RefResolver = async (ctx, ref) => {
-  const { id, dir } = harnessDirOf(ctx, ref.scope);
+  const { dir } = harnessDirOf(ctx, ref.scope);
   if (isId("dec", ref.id)) {
     const found = decisionRefIn(dir, ref.id, ctx.deps.now());
     if (found === undefined) throw notFound("decision");
@@ -267,9 +267,6 @@ const resolveDecision: RefResolver = async (ctx, ref) => {
   }
   const record = foldApprovals(dir).approvals.find((a) => a.id === ref.id);
   if (record === undefined) throw notFound("decision");
-  if (!peopleReleased(ctx, id, ref.id, (record as { sensitivity?: unknown }).sensitivity)) {
-    throw notFound("decision");
-  }
   const digest =
     typeof record.bindingDigest === "string" ? `:${record.bindingDigest.slice(0, 12)}` : "";
   const state =

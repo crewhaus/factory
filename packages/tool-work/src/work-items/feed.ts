@@ -77,6 +77,7 @@ export const TRIGGER_WORDS: Readonly<Record<string, string>> = Object.freeze({
   heartbeat: "Scheduled checks",
   api: "Requests from the app",
   managed: "Requests from the app",
+  federation: "Requests from other deployments",
   cli: "Runs from the command line",
   queue: "Queued jobs",
   resume: "Resumed runs",

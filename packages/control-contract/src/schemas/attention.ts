@@ -112,6 +112,7 @@ export const attentionItem = z
     previous: attentionRef.optional(),
     body: z.unknown(),
     bodyWithheld: z.literal(true).optional(),
+    hidden: z.array(z.literal("people")).optional(),
     sensitivity: z.literal("people").optional(),
     assignee: storedActor.optional(),
     deferral: z

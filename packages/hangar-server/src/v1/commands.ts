@@ -7,6 +7,7 @@
 import { HOME_HISTORY_NOTE } from "@crewhaus/control-service";
 import type { V1Handler } from "./context";
 import { V1Error } from "./errors";
+import { receiptFor } from "./host-name";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { commandLedgerOf, harnessOf, liveDirOf, receiptVisible } from "./resolve";
 
@@ -20,7 +21,7 @@ const get: V1Handler = async (ctx) => {
     message: "No command has that id here.",
   });
   if (found === undefined || !receiptVisible(ctx.deps, ctx.access.caller, found)) throw missing;
-  return { status: 200, body: found.receipt };
+  return { status: 200, body: receiptFor(found.receipt, ctx.access) };
 };
 
 const list: V1Handler = async (ctx) => {
@@ -45,7 +46,7 @@ const list: V1Handler = async (ctx) => {
   return {
     status: 200,
     body: {
-      items: page.items,
+      items: page.items.map((receipt) => receiptFor(receipt, ctx.access)),
       ...(page.next !== undefined ? { next: nextCursor("commands", page.next) } : {}),
       snapshotAt: snapshotCursor("commands", page.snapshotAt),
       ...(page.gaps.length > 0

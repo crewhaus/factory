@@ -61,10 +61,11 @@ import {
   type FoldedObject,
   type Ledger,
   expireClaimHeldBy,
-  foldStates,
+  foldStanding,
   publishClaim,
   readClaim,
   readOperatorRecord,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
 import {
   type CommandsInternals,
@@ -229,12 +230,14 @@ export function createRecover(
     };
 
     for (const { ledger, dir } of targets) {
-      const fold = foldStates(ledger);
+      const fold = foldStanding(ledger);
       if (!fold.ok) {
         if (fold.code !== "not-found")
           core.warn(`control-service: recovery skipped a ledger: ${fold.reason}`);
         continue;
       }
+      // An end that is claimed is an end: what is left to do for it is its line.
+      if (fold.owed.length > 0) await writeOwedMoves(ledger);
       const superseded = supersededControls(fold.objects.values(), dir !== undefined);
       for (const object of fold.objects.values()) {
         if (object.state !== "accepted" && object.state !== "running") continue;

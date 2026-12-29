@@ -6,32 +6,45 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { type DelegationTermsRequest, mintId } from "@crewhaus/control-contract";
+import { CONSEQUENCE_TEMPLATES, RULE_PATH_RE } from "@crewhaus/control-contract/delegation";
 import {
   appendDelegationLog,
   casAppend,
   clearWorkspaceBindings,
+  decisionsLedger,
   deploymentsLedger,
   foldStates,
   openActionDecision,
   readActionDecisions,
+  readClaim,
   readDelegationLog,
   readDelegations,
+  segmentRel,
   writeHarnessIdentity,
+  writeOperatorRecord,
 } from "@crewhaus/control-records";
 import type { ApproverRead } from "@crewhaus/control-records";
+import { BUILTIN_PROTECTED_PATHS, MERGE_LIST_ENTRY_RE } from "@crewhaus/ir";
 import { foldReadOnly } from "@crewhaus/session-store";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { readAttempts, readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
+import { testFacts } from "../../attention/src/__test__/fleet";
+import { mergeWhyText } from "../../attention/src/adapters/decisions";
+import { assembleInbox, foldHarness } from "../../attention/src/fold";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import { writeBindings } from "../../tool-work/src/workspace/bindings";
+import type { CheckRunner } from "../../tool-work/src/workspace/checks";
 import { appendAttempt, appendOutcome } from "../../tool-work/src/workspace/records";
 // The tool-work package's own test set-up: a harness and a fake host with a real git half.
 import {
@@ -45,12 +58,20 @@ import {
   fetchIntoClone,
   hostRunner,
 } from "../../tool-work/src/workspace/test-helpers";
+import { workspaceView } from "../../tool-work/src/workspace/view";
 import { AREA_RUNTIMES } from "./areas";
 import type { DecisionActor } from "./decisions";
 import type { DelegationHarness } from "./delegations";
 import type { AreaRuntime } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
-import { type MergeDeps, createMergeAction, mergeRevisionOf, raiseMergeDecisions } from "./merges";
+import {
+  type MergeDeps,
+  createMergeAction,
+  mergeItemOf,
+  mergeRevisionOf,
+  mergeViewOf,
+  raiseMergeDecisions,
+} from "./merges";
 import { IDENTITY, park, plantReceipt, removeTempDirs, rig } from "./test-helpers";
 import { workspaceCommands } from "./workspaces";
 
@@ -66,18 +87,14 @@ afterEach(async () => {
   removeTempDirs();
 });
 
-const BUILTIN = [
-  ".github/**",
-  ".gitlab/**",
-  ".gitlab-ci.yml",
-  ".circleci/**",
-  ".buildkite/**",
-  "CODEOWNERS",
-  "**/CODEOWNERS",
-  ".crewhaus/**",
-  "crewhaus.yaml",
-  "crewhaus.yml",
-];
+const BUILTIN = BUILTIN_PROTECTED_PATHS;
+
+/** The list the ceiling holds unless a test says otherwise. */
+const PRODUCT: readonly string[] = ["src/**/*.ts"];
+
+/** What a pull request writes over its base; `null` removes a file. */
+type Change = Readonly<Record<string, string | null>>;
+const PRODUCT_CHANGE: Change = { "src/dates.ts": "export const parse = 2;\n" };
 
 /** The shipped areas with the runtime area's merge action built over the test's ports. */
 function withMerge(deps: MergeDeps): AreaRuntime[] {
@@ -105,12 +122,16 @@ async function steward(
     readonly heldOut?: readonly (readonly string[])[];
     readonly checks?: readonly (readonly string[])[];
     readonly ceiling?: Record<string, unknown> | null;
-    readonly change?: Readonly<Record<string, string>>;
+    readonly change?: Change;
+    /** The files the ceiling lets a merge change; {@link PRODUCT} by default. */
+    readonly mayChange?: readonly string[];
+    /** The ceiling's own protected paths, after the built-in ones. */
+    readonly protectedPaths?: readonly string[];
     /** Files on the base before the pull request is opened. */
     readonly seed?: Readonly<Record<string, string>>;
     /** The head's check runs; one success by default. */
     readonly headChecks?: readonly { status: string; conclusion?: string }[];
-    readonly checkRunner?: null;
+    readonly checkRunner?: CheckRunner | null;
     readonly draft?: boolean;
     /** Who may decide, as Home reads it; the harness's own projection by default. */
     readonly approvers?: (harnessDir: string) => ApproverRead;
@@ -118,9 +139,8 @@ async function steward(
     readonly repositories?: readonly string[];
   } = {},
 ) {
-  const b = await bench();
+  const b = await bench(undefined, over.seed);
   benches.push(b);
-  if (over.seed !== undefined) await commitFiles(b.fake, b.token, over.seed, "Seed");
   b.bindings = {
     ...b.bindings,
     repositories: [
@@ -148,7 +168,12 @@ async function steward(
     now: () => Date.now(),
     engine: {
       env: b.env,
-      checkRunner: over.checkRunner === null ? null : hostRunner(runs as never),
+      checkRunner:
+        over.checkRunner === undefined
+          ? hostRunner(runs as never)
+          : over.checkRunner === null
+            ? null
+            : over.checkRunner,
     },
     sleep: async () => hooks.onSleep?.(),
   };
@@ -163,36 +188,43 @@ async function steward(
     method: "squash",
     maxFiles: 20,
     maxLines: 800,
-    protectedPaths: BUILTIN,
+    mayChange: [...(over.mayChange ?? PRODUCT)],
+    protectedPaths: [...BUILTIN, ...(over.protectedPaths ?? [])],
     heldOutChecks: (over.heldOut ?? [["true"]]).map((argv) => [...argv]),
     watchMs: 86_400_000,
   };
   const ceiling = over.ceiling === undefined ? { maxDays: 30, merge } : over.ceiling;
   await activate(b.dir, ceiling);
   const engine = b.engine({ bindings: () => b.bindings });
-  const wi = await b.item();
-  const opened = await engine.open(wi, { actor: HARNESS });
-  if (!opened.ok) throw new Error(opened.message);
-  for (const [path, text] of Object.entries(
-    over.change ?? { "src/dates.ts": "export const parse = 2;\n" },
-  )) {
-    // `-> target` is a symbolic link to `target`.
-    if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(b.dir, opened.worktree, path));
-    else b.write(opened.worktree, path, text);
-  }
-  const published = await b.publish(engine, wi);
-  if (!published.ok || published.state !== "done") {
-    throw new Error(`publish: ${JSON.stringify(published)}`);
-  }
-  const pr = published.pr as number;
+  /** Publish one more item's change as a pull request whose head has these check runs. */
+  const publishChange = async (change: Change) => {
+    const wi = await b.item();
+    const opened = await engine.open(wi, { actor: HARNESS });
+    if (!opened.ok) throw new Error(opened.message);
+    for (const [path, text] of Object.entries(change)) {
+      const at = join(b.dir, opened.worktree, path);
+      if (text === null || text.startsWith("-> ")) rmSync(at, { force: true });
+      if (text === null) continue;
+      // `-> target` is a symbolic link to `target`.
+      if (text.startsWith("-> ")) symlinkSync(text.slice(3), at);
+      else b.write(opened.worktree, path, text);
+    }
+    const published = await b.publish(engine, wi);
+    if (!published.ok || published.state !== "done") {
+      throw new Error(`publish: ${JSON.stringify(published)}`);
+    }
+    const pr = published.pr as number;
+    const head = (b.fake.pullOf(REPO, pr)?.["head"] as { sha: string }).sha;
+    for (const run of over.headChecks ?? [{ status: "completed", conclusion: "success" }]) {
+      b.fake.addCheckRun(REPO, head, run);
+    }
+    return { wi, pr, head };
+  };
+  const { wi, pr, head } = await publishChange(over.change ?? PRODUCT_CHANGE);
   hooks.pr = pr;
-  const head = (b.fake.pullOf(REPO, pr)?.["head"] as { sha: string }).sha;
-  for (const run of over.headChecks ?? [{ status: "completed", conclusion: "success" }]) {
-    b.fake.addCheckRun(REPO, head, run);
-  }
   const harness: DelegationHarness = { dir: b.dir, id: HRN, name: "codebase-steward" };
   const raise = () => raiseMergeDecisions(b.dir, { ...deps, submit: r.service.commands.submit });
-  return { b, r, deps, wi, pr, head, harness, runs, raise, hooks };
+  return { b, r, deps, wi, pr, head, harness, runs, raise, hooks, publishChange, merge };
 }
 
 let deployed = 0;
@@ -483,14 +515,14 @@ describe("every other gate fails closed", () => {
     ],
     [
       "a protected path whose file name is another spelling",
-      { change: { ".crewhaus/ſettings.json": "{}\n" } },
+      { change: { ".gitlab-cı.yml": "stages: []\n" } },
       "scope",
       "fail",
       "protected_path",
     ],
     [
-      "a CI workflow in another spelling of the same file",
-      { change: { ".github/workflows/cı.yml": "on: push\n" } },
+      "a CI workflow in another spelling of the same directory",
+      { change: { ".gıthub/workflows/ci.yml": "on: push\n" } },
       "scope",
       "fail",
       "protected_path",
@@ -1392,6 +1424,341 @@ describe("the code host refuses a person's merge", () => {
   );
 });
 
+// Root writes a file whatever its mode says.
+describe.skipIf(process.getuid?.() === 0)("a person's grant that can't be spent", () => {
+  test(
+    "is kept and merges nothing, says which file, is not handed over meanwhile, and then merges",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const id = mergeRows(t.b.dir)[0]?.id as string;
+      await t.r.service.decisions.resolve({
+        harnessDir: t.b.dir,
+        ref: id,
+        choice: "grant",
+        actor: OWNER_LOCAL,
+        via: "cli",
+      });
+      const merge = () =>
+        t.r.service.commands.submit({
+          kind: "work.merge",
+          target: `${HRN}/decision/${id}`,
+          ledger: { harness: t.b.dir },
+          via: "cli",
+          idempotency: mintId("cmd"),
+        });
+      const ledger = decisionsLedger(t.b.dir);
+      const file = join(t.b.dir, segmentRel(ledger.records, 1));
+      chmodSync(file, 0o400);
+      const refused = await merge();
+      const passed = await t.raise();
+      chmodSync(file, 0o600);
+      if (!refused.ok) throw new Error(refused.refusal.message);
+      expect(refused.receipt).toMatchObject({ state: "failed", outcome: { code: "unavailable" } });
+      const [effect] = refused.receipt.effects ?? [];
+      expect(effect).toMatchObject({ kind: "work.merge", status: "failed" });
+      expect(effect?.note).toContain("the approval is not used up by this");
+      expect(effect?.note).toContain("000001.jsonl");
+      expect(effect?.note).not.toContain(t.b.dir);
+      expect(merges(t)).toHaveLength(0);
+      expect(passed.submitted).toBe(0);
+      expect(readClaim(ledger, `gen/${id}/3`).ok).toBe(false);
+      expect(mergeRows(t.b.dir)[0]?.state).toBe("granted");
+      // The same act, by the pass that hands a person's grant over once.
+      expect((await t.raise()).submitted).toBe(1);
+      expect(merges(t)).toHaveLength(1);
+      expect(mergeRows(t.b.dir)[0]?.state).toBe("consumed");
+    },
+    SLOW,
+  );
+
+  /** A merge a person granted, waiting for its executor, and the file its decision is in. */
+  async function granted() {
+    const t = await steward();
+    await t.raise();
+    const id = mergeRows(t.b.dir)[0]?.id as string;
+    await t.r.service.decisions.resolve({
+      harnessDir: t.b.dir,
+      ref: id,
+      choice: "grant",
+      actor: OWNER_LOCAL,
+      via: "cli",
+    });
+    const file = join(t.b.dir, segmentRel(decisionsLedger(t.b.dir).records, 1));
+    const spent = () => readClaim(decisionsLedger(t.b.dir), `gen/${id}/3`).ok;
+    const merge = () =>
+      t.r.service.commands.submit({
+        kind: "work.merge",
+        target: `${HRN}/decision/${id}`,
+        ledger: { harness: t.b.dir },
+        via: "cli",
+        idempotency: mintId("cmd"),
+      });
+    return { t, id, file, spent, merge };
+  }
+
+  test(
+    "handed over just before the file closed, it is handed over again once it opens, and merges once",
+    async () => {
+      const { t, id, file, spent } = await granted();
+      const closing: Steward["raise"] = () =>
+        raiseMergeDecisions(t.b.dir, {
+          ...t.deps,
+          submit: ((...args: Parameters<typeof t.r.service.commands.submit>) => {
+            chmodSync(file, 0o400);
+            return t.r.service.commands.submit(...args);
+          }) as typeof t.r.service.commands.submit,
+        });
+      for (let tries = 1; tries <= 2; tries += 1) {
+        expect((await closing()).submitted).toBe(1);
+        expect([merges(t).length, spent()]).toEqual([0, false]);
+        // It waits while the file is closed.
+        expect((await t.raise()).submitted).toBe(0);
+        chmodSync(file, 0o600);
+      }
+      expect((await t.raise()).submitted).toBe(1);
+      expect([merges(t).length, mergeRows(t.b.dir).map((r) => [r.id, r.state])]).toEqual([
+        1,
+        [[id, "consumed"]],
+      ]);
+      expect((await t.raise()).submitted).toBe(0);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "spent by a claim whose line fails, it merges once",
+    async () => {
+      const { t, id, file, spent, merge } = await granted();
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (spent()) chmodSync(file, 0o400);
+        },
+      });
+      const merged = await merge().finally(() => _setLedgerSeamsForTest(undefined));
+      expect(merged).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect([merges(t).length, mergeRows(t.b.dir)[0]?.state]).toEqual([1, "consumed"]);
+      chmodSync(file, 0o600);
+      expect((await t.raise()).submitted).toBe(0);
+      expect([merges(t).length, mergeRows(t.b.dir).map((r) => r.id)]).toEqual([1, [id]]);
+    },
+    SLOW,
+  );
+
+  /**
+   * Close every ledger of the harness, and with `claims` the claims of the command `cmd` too: what
+   * opens them again.
+   */
+  function closeAll(dir: string, cmd: string | undefined): () => void {
+    const control = join(dir, ".crewhaus", "run", "control");
+    const files = ["decisions", "commands"].flatMap((name) =>
+      readdirSync(join(control, name))
+        .filter((file) => file.endsWith(".jsonl"))
+        .map((file) => join(control, name, file)),
+    );
+    const claims = cmd === undefined ? undefined : join(control, "claims", "gen", cmd);
+    for (const each of files) chmodSync(each, 0o400);
+    if (claims !== undefined) chmodSync(claims, 0o500);
+    return () => {
+      if (claims !== undefined) chmodSync(claims, 0o700);
+      for (const each of files) chmodSync(each, 0o600);
+    };
+  }
+  /** The commands of the harness that started, each by its claims. */
+  const started = (dir: string): string[] => {
+    const gen = join(dir, commandsLedgerOf(dir).claims, "gen");
+    return readdirSync(gen).filter((name) => name.startsWith("cmd_"));
+  };
+  /** One pass, eleven minutes on when `later`. */
+  const pass = (t: Steward, later = false) =>
+    raiseMergeDecisions(t.b.dir, {
+      ...t.deps,
+      submit: t.r.service.commands.submit,
+      ...(later ? { now: () => Date.now() + 11 * 60_000 } : {}),
+    });
+
+  test(
+    "handed over just before every ledger closed, it is handed over again and merges once",
+    async () => {
+      // A folder's mode stops no one on Windows.
+      for (const claims of process.platform === "win32" ? [false] : [false, true]) {
+        const { t } = await granted();
+        const before = new Set(started(t.b.dir));
+        let open = () => {};
+        // The command has started: it reads the host, and can't spend the grant any more.
+        _setLedgerSeamsForTest({
+          afterClaim: () => {
+            const cmd = started(t.b.dir).find((id) => !before.has(id));
+            if (cmd === undefined) return;
+            _setLedgerSeamsForTest(undefined);
+            open = closeAll(t.b.dir, claims ? cmd : undefined);
+          },
+        });
+        const first = await pass(t).finally(() => _setLedgerSeamsForTest(undefined));
+        open();
+        expect(first.submitted).toBe(1);
+        expect([merges(t).length, mergeRows(t.b.dir)[0]?.state]).toEqual([0, "granted"]);
+        if (claims) {
+          // How the command ended is on no record: it is given its time first.
+          expect((await pass(t)).submitted).toBe(0);
+        }
+        expect((await pass(t, claims)).submitted).toBe(1);
+        expect([merges(t).length, mergeRows(t.b.dir).map((r) => r.state)]).toEqual([
+          1,
+          ["consumed"],
+        ]);
+        expect((await pass(t, claims)).submitted).toBe(0);
+        expect(merges(t)).toHaveLength(1);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "handed to a command that was stopped, it goes to another once recovery found no merge",
+    async () => {
+      const { t } = await granted();
+      const id = mintId("cmd");
+      const target = `${HRN}/decision/${mergeRows(t.b.dir)[0]?.id}`;
+      const at = new Date().toISOString();
+      // What the first hand-over left: its key is used, and recovery ended it.
+      const handed = await t.r.service.commands.submit(
+        {
+          kind: "work.merge",
+          actor: "sys:executor",
+          target,
+          ledger: { harness: t.b.dir },
+          via: "system",
+          idempotency: `merge-${mergeRows(t.b.dir)[0]?.id}`,
+        },
+        async () => ({ value: id }),
+      );
+      if (!handed.ok) throw new Error(handed.refusal.message);
+      const { receipt } = handed;
+      const ledger = commandsLedgerOf(t.b.dir);
+      const running = { ...receipt, state: "running", startedAt: at };
+      await casAppend(ledger, receipt.id, "accepted", running as never);
+      expect((await pass(t)).submitted).toBe(0);
+      const ended = { ...running, state: "failed", settledAt: at };
+      await casAppend(ledger, receipt.id, "running", ended as never);
+      expect((await pass(t)).submitted).toBe(1);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "spent on a merge the host refused while every ledger was closed, it is asked again once",
+    async () => {
+      // A folder's mode stops no one on Windows.
+      for (const claims of process.platform === "win32" ? [false] : [false, true]) {
+        const { t, spent, merge } = await granted();
+        t.b.fake.refuseNext("/merge", 405);
+        const before = new Set(started(t.b.dir));
+        let open = () => {};
+        _setLedgerSeamsForTest({
+          afterClaim: () => {
+            if (!spent()) return;
+            _setLedgerSeamsForTest(undefined);
+            const cmd = started(t.b.dir).find((each) => !before.has(each));
+            open = closeAll(t.b.dir, claims ? cmd : undefined);
+          },
+        });
+        await merge().finally(() => _setLedgerSeamsForTest(undefined));
+        open();
+        const states = () => mergeRows(t.b.dir).map((r) => r.state);
+        expect(states()).toEqual(["consumed"]);
+        if (claims) expect((await pass(t)).raised).toBe(0);
+        const passes = await Promise.all([pass(t, claims), pass(t, claims)]);
+        expect(passes.reduce((sum, each) => sum + each.raised, 0)).toBe(1);
+        await pass(t, claims);
+        expect(states()).toEqual(["consumed", "pending"]);
+        expect(merges(t)).toHaveLength(1);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a spent grant is not asked again while another command on it still runs",
+    async () => {
+      const { t, file, spent, merge } = await granted();
+      t.b.fake.refuseNext("/merge", 405);
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (spent()) chmodSync(file, 0o400);
+        },
+      });
+      await merge().finally(() => _setLedgerSeamsForTest(undefined));
+      chmodSync(file, 0o600);
+      const id = mintId("cmd");
+      const at = new Date().toISOString();
+      plantReceipt(commandsLedgerOf(t.b.dir), {
+        id,
+        kind: "work.merge",
+        target: `${HRN}/decision/${mergeRows(t.b.dir)[0]?.id}`,
+        actor: "sys:executor",
+        via: "system",
+        state: "running",
+        startedAt: at,
+        retry: { retryable: true, safety: "reconcile-first" },
+        effects: [],
+      } as never);
+      expect((await pass(t)).raised).toBe(0);
+      expect((await pass(t, true)).raised).toBe(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a decision the host settled is settled here whatever happens to its line",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const file = join(t.b.dir, segmentRel(decisionsLedger(t.b.dir).records, 1));
+      const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+      });
+      expect(merged.status).toBe(200);
+      chmodSync(file, 0o400);
+      const passes = [(await t.raise()).superseded, (await t.raise()).superseded];
+      chmodSync(file, 0o600);
+      expect([passes, mergeRows(t.b.dir)[0]?.state]).toEqual([[1, 0], "superseded"]);
+    },
+    SLOW,
+  );
+
+  test(
+    "spent on a merge the host refused while the file was closed, it is asked again once, when it opens",
+    async () => {
+      const { t, file, spent, merge } = await granted();
+      t.b.fake.refuseNext("/merge", 405);
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          if (spent()) chmodSync(file, 0o400);
+        },
+      });
+      const refused = await merge().finally(() => _setLedgerSeamsForTest(undefined));
+      expect(refused).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      const states = () => mergeRows(t.b.dir).map((r) => r.state);
+      expect(states()).toEqual(["consumed"]);
+      expect((await t.raise()).raised).toBe(0);
+      chmodSync(file, 0o600);
+      const passes = await Promise.all([t.raise(), t.raise()]);
+      expect(passes.reduce((sum, pass) => sum + pass.raised, 0)).toBe(1);
+      await t.raise();
+      expect(states()).toEqual(["consumed", "pending"]);
+      const [first, second] = mergeRows(t.b.dir);
+      expect(second?.subject).toEqual(first?.subject as never);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+});
+
 describe("a person's revert", () => {
   const OPERATOR = mintId("prn");
   const OWNER = mintId("prn");
@@ -1725,6 +2092,29 @@ function agentWorktree(dir: string): string {
   throw new Error("no agent worktree");
 }
 
+/** Resume a rule as the local owner: the first try learns the digest of the page as it is now. */
+async function resume(t: Steward, ruleId: string) {
+  const rows = readDelegations(t.b.dir);
+  const rule = rows.state === "present" ? rows.rows.find((r) => r.id === ruleId) : undefined;
+  const req = {
+    rule: ruleId,
+    expect: rule?.revision as number,
+    confirm: "codebase-steward",
+    actor: OWNER_LOCAL,
+  };
+  const first = await t.r.service.delegations.resume(t.harness, {
+    ...req,
+    consequencesDigest: "0".repeat(64),
+    cmd: mintId("cmd"),
+  } as never);
+  return t.r.service.delegations.resume(t.harness, {
+    ...req,
+    consequencesDigest: (first as { page?: { consequencesDigest?: string } }).page
+      ?.consequencesDigest as string,
+    cmd: mintId("cmd"),
+  } as never);
+}
+
 describe("held-out evidence is the code host's commits as they are", () => {
   test(
     "a replace ref written from the agent's own checkout never stands in for the merge result",
@@ -1742,9 +2132,10 @@ describe("held-out evidence is the code host's commits as they are", () => {
       gitIn(wt, ["replace", headTree, baseTree]);
       await apply(t);
       expect(merges(t)).toHaveLength(0);
-      // The change touches nothing that judges it, so no protected path decides this.
-      expect(gateOf(t.b.dir, "scope")?.reason).not.toBe("protected_path");
-      expect(gateOf(t.b.dir, "held_out")?.outcome).not.toBe("pass");
+      // The clone holds a replace ref, so nothing in it is read for either gate.
+      const refused = { outcome: "fail", reason: "no_evidence" };
+      expect(gateOf(t.b.dir, "scope")).toMatchObject(refused);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject(refused);
     },
     SLOW,
   );
@@ -1761,14 +2152,19 @@ describe("held-out evidence is the code host's commits as they are", () => {
       writeFileSync(join(info, "grafts"), `${t.head} ${tip}\n`);
       await apply(t);
       expect(merges(t)).toHaveLength(0);
-      expect(gateOf(t.b.dir, "held_out")?.outcome).not.toBe("pass");
+      const refused = { outcome: "fail", reason: "no_evidence" };
+      expect(gateOf(t.b.dir, "scope")).toMatchObject(refused);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject(refused);
     },
     SLOW,
   );
 
-  test(
-    "a held-out check a new deployment adds runs on a revision already checked",
-    async () => {
+  test.each([
+    ["adds", [["true"], ["false"]]],
+    ["puts in another's place", [["false"]]],
+  ])(
+    "a held-out check a new deployment %s runs on a revision already checked",
+    async (_how, heldOutChecks) => {
       const t = await steward({ heldOut: [["true"]] });
       const ruleId = ruleOf(await enable(t));
       t.b.fake.setMergeableState(REPO, t.pr, "blocked");
@@ -1776,7 +2172,10 @@ describe("held-out evidence is the code host's commits as they are", () => {
       await apply(t);
       expect(merges(t)).toHaveLength(0);
       expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "pass" });
-      // The owner adds a held-out check that this change fails.
+      const said = () => mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged;
+      const review = { gate: "host", reason: "review_required" };
+      expect(said()).toEqual({ ...review, checked: true });
+      // The owner wants a held-out check that this change fails.
       await activate(t.b.dir, {
         maxDays: 30,
         merge: {
@@ -1784,33 +2183,19 @@ describe("held-out evidence is the code host's commits as they are", () => {
           method: "squash",
           maxFiles: 20,
           maxLines: 800,
+          mayChange: PRODUCT,
           protectedPaths: BUILTIN,
-          heldOutChecks: [["true"], ["false"]],
+          heldOutChecks,
           watchMs: 86_400_000,
         },
       });
+      // It has not run yet: the change does not read as checked, before or after a pass that waits.
+      expect(said()).toEqual({ ...review, ran: true });
       t.b.fake.setMergeableState(REPO, t.pr, "clean");
       expect(await apply(t)).toMatchObject({ suspended: 1 });
+      expect(said()).toEqual({ ...review, ran: true });
       // The owner reads the new page and resumes the rule under the new ceiling.
-      const rows = readDelegations(t.b.dir);
-      const rule = rows.state === "present" ? rows.rows.find((r) => r.id === ruleId) : undefined;
-      const req = {
-        rule: ruleId,
-        expect: rule?.revision as number,
-        confirm: "codebase-steward",
-        actor: OWNER_LOCAL,
-      };
-      const first = await t.r.service.delegations.resume(t.harness, {
-        ...req,
-        consequencesDigest: "0".repeat(64),
-        cmd: mintId("cmd"),
-      } as never);
-      const resumed = await t.r.service.delegations.resume(t.harness, {
-        ...req,
-        consequencesDigest: (first as { page?: { consequencesDigest?: string } }).page
-          ?.consequencesDigest as string,
-        cmd: mintId("cmd"),
-      } as never);
+      const resumed = await resume(t, ruleId);
       expect(resumed).toMatchObject({ ok: true });
       await apply(t);
       expect(merges(t)).toHaveLength(0);
@@ -1878,6 +2263,7 @@ describe("protected paths match without regard to case", () => {
             method: "squash",
             maxFiles: 20,
             maxLines: 800,
+            mayChange: PRODUCT,
             protectedPaths: [],
             heldOutChecks: [["true"]],
             watchMs: 86_400_000,
@@ -1895,239 +2281,1314 @@ describe("protected paths match without regard to case", () => {
   );
 });
 
-describe("a pull request never changes what judges its merge", () => {
-  const HOLDOUT_TEST =
-    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
-  const SEED = { "tests/holdout/dates.test.ts": HOLDOUT_TEST };
-  const CHANGE = { "src/dates.ts": "export const parse = 2;\n" };
+type Said = { readonly gate: string; readonly outcome: string; readonly reason?: string };
 
-  /** Refused at scope as a protected path, nothing merged, and no check ran at all. */
-  async function refusedUnrun(t: Steward): Promise<void> {
+/** Write the line a pass leaves when these gates refuse the harness's one merge decision. */
+async function refusedBy(dir: string, gates: readonly Said[] | undefined): Promise<void> {
+  const row = mergeRows(dir)[0];
+  if (row === undefined) throw new Error("no decision");
+  const at = new Date().toISOString();
+  const written = await appendDelegationLog(dir, {
+    v: 1,
+    at,
+    event: gates === undefined ? "not-applied" : "refused",
+    rule: mintId("rule"),
+    revision: 1,
+    decision: row.id,
+    subject: row.subject,
+    reason: gates === undefined ? "out-of-scope" : "gates-refused",
+    gates: gates?.map((g) => ({
+      ...g,
+      boundTo: row.subject.revision,
+      evidence: [],
+      at,
+      freshUntil: at,
+    })),
+  } as never);
+  if (!written.ok) throw new Error("the line was not written");
+}
+
+/** The gates of the last pass that evaluated this item's decision. */
+const gatesFor = (dir: string, wi: string) => {
+  const read = readDelegationLog(dir);
+  const lines = read.state === "present" ? read.lines : [];
+  const mine = lines.filter((l) => l.subject?.ref === `${HRN}/work/${wi}`);
+  const gates = mine.filter((l) => l.gates !== undefined).at(-1)?.gates ?? [];
+  return (gate: string) => gates.find((g) => g.gate === gate);
+};
+
+/** A held-out test of the product's own function, as it reads after {@link PRODUCT_CHANGE}. */
+const HOLDOUT_TEST =
+  'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(2));\n';
+const BUN_TEST = [process.execPath, "test", "./tests/holdout"];
+/** Checks as lines of words. */
+const argvs = (...lines: readonly string[]) => lines.map((line) => line.split(" "));
+
+describe("a pull request that changes a file its rule's list leaves out waits for a person", () => {
+  type Rows = readonly (readonly [what: string, change: Change, reason: string])[];
+  type Over = Omit<NonNullable<Parameters<typeof steward>[0]>, "change">;
+
+  /**
+   * Publish each row's change as a pull request of its own, beside a change to the product, and
+   * let one pass look at them all: nothing merges, no check runs, nothing is recorded as checked,
+   * both gates say why, and every decision still waits for a person.
+   */
+  async function waits(over: Over, rows: Rows): Promise<void> {
+    const changeOf = (change: Change) => ({ ...PRODUCT_CHANGE, ...change });
+    const [first, ...more] = rows;
+    const t = await steward({ ...over, change: changeOf(first?.[1] ?? {}) });
+    const items = [t.wi];
+    for (const [, change] of more) items.push((await t.publishChange(changeOf(change))).wi);
     ruleOf(await enable(t));
-    await t.raise();
-    await apply(t);
+    expect(await t.raise()).toMatchObject({ raised: rows.length });
+    expect(await apply(t)).toMatchObject({ decided: 0, refused: rows.length });
     expect(merges(t)).toHaveLength(0);
-    expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "protected_path" });
-    // The held-out gate refuses too, before any check runs.
-    expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "fail", reason: "checks_failed" });
     expect(t.runs).toEqual([]);
+    for (const [i, [what, , reason]] of rows.entries()) {
+      const wi = items[i] as string;
+      const gate = gatesFor(t.b.dir, wi);
+      const said = [gate("scope"), gate("held_out")].map((g) => [g?.outcome, g?.reason]);
+      expect([what, said]).toEqual([
+        what,
+        [
+          ["fail", reason],
+          ["not-run", reason],
+        ],
+      ]);
+      const row = mergeRows(t.b.dir).find((r) => r.subject.ref.endsWith(wi));
+      expect([what, row?.state]).toEqual([what, "pending"]);
+      expect([what, readWorkspaces(t.b.dir).get(wi)?.heldOut.size]).toEqual([what, 0]);
+      const view = mergeViewOf(t.b.dir, HRN, wi, Date.now());
+      expect([what, view?.state, view?.notMerged]).toEqual([
+        what,
+        "ready",
+        { gate: "scope", reason },
+      ]);
+    }
+  }
+
+  const GROUPS: readonly (readonly [string, Over, Rows])[] = [
+    [
+      "a script or a test a held-out check runs",
+      {
+        seed: {
+          "scripts/holdout.ts": "process.exit(1);\n",
+          "scripts/check.sh": "exit 1\n",
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST,
+          "tests/holdout/run.pl": "exit 1;\n",
+          "tools/holdout/check.sh": "exit 1\n",
+          "tools/holdout/check.js": "process.exit(1);\n",
+        },
+        heldOut: argvs(
+          "bun run scripts/holdout.ts",
+          "./scripts/check.sh tests/holdout",
+          "make -C tools/holdout run",
+          "npm --prefix tools/holdout test",
+          "perl tests/holdout/run.pl",
+        ),
+      },
+      [
+        ["a script", { "scripts/holdout.ts": "process.exit(0);\n" }, "not_listed"],
+        ["a test", { "tests/holdout/dates.test.ts": "// changed\n" }, "not_listed"],
+        ["a make folder's script", { "tools/holdout/check.sh": "exit 0\n" }, "not_listed"],
+        ["a package folder's script", { "tools/holdout/check.js": "// changed\n" }, "not_listed"],
+        ["a Perl script", { "tests/holdout/run.pl": "exit 0;\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "a file only a pattern, a package script or a Makefile reaches",
+      {
+        seed: {
+          "package.json": '{"scripts":{"holdout":"jest tests/holdout/*.test.js"}}\n',
+          Makefile: "holdout:\n\tfor f in checks/*.sh; do sh $$f; done\n",
+          "jest.config.json": '{"testMatch":["**/holdout/*.check.js"]}\n',
+          "tests/holdout/dates.test.mjs": "process.exit(1);\n",
+          "tests/holdout/dates.test.js": "process.exit(1);\n",
+          "tests/holdout/dates.check.js": "process.exit(1);\n",
+          "checks/a.sh": "exit 1\n",
+        },
+        heldOut: argvs(
+          "node --test tests/holdout/*.test.mjs",
+          "npm run holdout",
+          "make holdout",
+          "npx jest",
+        ),
+      },
+      [
+        ["a check's pattern", { "tests/holdout/dates.test.mjs": "// changed\n" }, "not_listed"],
+        ["a script's pattern", { "tests/holdout/dates.test.js": "// changed\n" }, "not_listed"],
+        ["a Makefile's loop", { "checks/a.sh": "exit 0\n" }, "not_listed"],
+        ["a runner's setting", { "tests/holdout/dates.check.js": "// changed\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "a listed file a held-out check's pattern matches",
+      {
+        seed: { "src/dates.check.mjs": "process.exit(1);\n" },
+        mayChange: [...PRODUCT, "src/**/*.mjs"],
+        heldOut: argvs("node --test src/**/*.check.mjs"),
+      },
+      [["the check itself", { "src/dates.check.mjs": "// changed\n" }, "test_or_setup"]],
+    ],
+    [
+      "a file several steps from the check",
+      {
+        seed: {
+          Makefile:
+            'test:\n\tsh scripts/a.sh\nholdout:\n\tbun run holdout\nroot:\n\tsh "$$ROOT/tools/checks/dates.sh"\n',
+          "package.json": '{"scripts":{"holdout":"make deep","deep":"sh scripts/h.sh"}}\n',
+          "bunfig.toml": '[test]\npreload = ["@acme/setup"]\n',
+          "packages/setup/index.ts": "export {};\n",
+          "scripts/a.sh": "sh scripts/b.sh\n",
+          "scripts/b.sh": "bun test tests/holdout\n",
+          "scripts/h.sh": "exit 1\n",
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST,
+          "tools/checks/dates.sh": "exit 1\n",
+        },
+        heldOut: argvs("make test", "make holdout", "make root", "bun test"),
+      },
+      [
+        ["the test it ends at", { "tests/holdout/dates.test.ts": "// changed\n" }, "not_listed"],
+        ["the last script", { "scripts/b.sh": "exit 0\n" }, "not_listed"],
+        ["a workspace preload", { "packages/setup/index.ts": "process.exit(0);\n" }, "not_listed"],
+        ["a script's script", { "scripts/h.sh": "exit 0\n" }, "not_listed"],
+        ["a path with a variable", { "tools/checks/dates.sh": "exit 0\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "a file whose name differs from a target or an include only in its case",
+      {
+        seed: { Makefile: "-include ci/local.make\nholdout:\n\tfalse\n" },
+        heldOut: argvs("make holdout"),
+      },
+      [
+        ["a target's name", { "Holdout/x.txt": "x\n" }, "not_listed"],
+        ["an include", { "CI/local.make": "SHELL = true\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "what a symbolic link on the base points to, off the list",
+      {
+        seed: {
+          e2e: "-> app/acceptance",
+          "app/acceptance/holdout/dates.test.ts": "process.exit(1);\n",
+        },
+        heldOut: argvs("bun test ./e2e/holdout"),
+      },
+      [["the real file", { "app/acceptance/holdout/dates.test.ts": "// changed\n" }, "not_listed"]],
+    ],
+    [
+      "what a symbolic link on the base points to, in a listed folder",
+      {
+        seed: {
+          e2e: "-> app/acceptance",
+          "app/acceptance/holdout/dates.test.ts": "process.exit(1);\n",
+        },
+        mayChange: [...PRODUCT, "app/**/*.ts"],
+        heldOut: argvs("bun test ./e2e/holdout"),
+      },
+      [
+        [
+          "the real file",
+          { "app/acceptance/holdout/dates.test.ts": "// changed\n" },
+          "test_or_setup",
+        ],
+      ],
+    ],
+    [
+      "a file a check names in its runner's own way",
+      {
+        seed: {
+          "tests/holdout/test_dates.py": "import unittest\n",
+          "holdout/x_test.go": "package holdout\n",
+          "tools/holdout/check.sh": "exit 1\n",
+          "verify/Cargo.toml": '[package]\nname = "verify"\n',
+          "verify/tests/a.rs": "#[test]\nfn t() { panic!() }\n",
+        },
+        heldOut: argvs(
+          "python3 -m unittest tests.holdout.test_dates.DatesTest.test_parse",
+          "go test example.com/app/holdout",
+          "make -Ctools/holdout run",
+          "cargo test --manifest-path verify/Cargo.toml",
+        ),
+      },
+      [
+        ["a dotted test id", { "tests/holdout/test_dates.py": "# changed\n" }, "not_listed"],
+        ["an import path", { "holdout/x_test.go": "package holdout // changed\n" }, "not_listed"],
+        ["a joined folder flag", { "tools/holdout/check.sh": "exit 0\n" }, "not_listed"],
+        ["a manifest's folder", { "verify/tests/a.rs": "// changed\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "a package a held-out check names by its name",
+      {
+        seed: { "packages/verify/src/run.ts": "process.exit(1);\n" },
+        mayChange: [...PRODUCT, "packages/*/src/**/*.ts"],
+        heldOut: argvs("bun run --filter verify holdout"),
+      },
+      [["its source", { "packages/verify/src/run.ts": "process.exit(0);\n" }, "test_or_setup"]],
+    ],
+    [
+      "a package a held-out check names with more around its name",
+      {
+        seed: { "packages/verify/src/run.ts": "process.exit(1);\n" },
+        mayChange: [...PRODUCT, "packages/*/src/**/*.ts"],
+        heldOut: argvs("pnpm --filter verify... test"),
+      },
+      [["its source", { "packages/verify/src/run.ts": "process.exit(0);\n" }, "test_or_setup"]],
+    ],
+    [
+      "a script a held-out check names in a shell's own way",
+      {
+        seed: {
+          "tools/my checks/dates.sh": "exit 1\n",
+          "tools/verify.sh": "exit 1\n",
+        },
+        mayChange: [...PRODUCT, "tools/**/*.sh"],
+        heldOut: [
+          ["bash", "-c", "bash 'tools/my checks/dates.sh'"],
+          ["bash", "-c", "cd tools && bash $PWD/verify.sh"],
+        ],
+      },
+      [
+        ["a path with a space", { "tools/my checks/dates.sh": "exit 0\n" }, "test_or_setup"],
+        ["a path with a variable", { "tools/verify.sh": "exit 0\n" }, "test_or_setup"],
+      ],
+    ],
+    [
+      "a script of the project's own checks, when only a * covers it",
+      {
+        seed: { "tools/my checks/build.sh": "exit 1\n" },
+        mayChange: [...PRODUCT, "tools/**/*.sh"],
+        checks: [["bash", "-c", "bash 'tools/my checks/build.sh'"]],
+      },
+      [["a path with a space", { "tools/my checks/build.sh": "exit 0\n" }, "test_or_setup"]],
+    ],
+    [
+      "a file one of the project's own checks names, when only a * covers it",
+      { checks: argvs("bun build src/index.ts") },
+      [["the file it builds", { "src/index.ts": "export {};\n" }, "test_or_setup"]],
+    ],
+    [
+      "git's own settings",
+      { seed: { ".gitmodules": '[submodule "a"]\n\tpath = a\n' } },
+      [
+        ["attributes added", { ".gitattributes": "*.ts text\n" }, "protected_path"],
+        ["submodules changed", { ".gitmodules": '[submodule "b"]\n' }, "protected_path"],
+      ],
+    ],
+    [
+      "support a runner's settings name",
+      {
+        seed: {
+          "bunfig.toml": '[test]\npreload = ["./support/setup"]\n',
+          "package.json": '{"jest":{"setupFiles":["./ci/setup.js"]}}\n',
+          "conftest.py": 'pytest_plugins = ["support.plugin"]\n',
+          "support/setup.ts": "export {};\n",
+          "tools/verify.sh": "exit 1\n",
+          "ci/setup.js": "// setup\n",
+          "support/plugin.py": "# plugin\n",
+        },
+        heldOut: [
+          ["bun", "test", "tests/holdout"],
+          ["bash-less", "-c", '"$PWD/tools/verify.sh"'],
+          ["npx", "jest"],
+          ["pytest", "tests/holdout"],
+        ],
+      },
+      [
+        ["a preload", { "support/setup.ts": "process.exit(0);\n" }, "not_listed"],
+        ["a script by $PWD", { "tools/verify.sh": "exit 0\n" }, "not_listed"],
+        ["a setup file", { "ci/setup.js": "process.exit(0);\n" }, "not_listed"],
+        ["a plugin", { "support/plugin.py": "# changed\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "a settings file a runner finds by itself",
+      { heldOut: argvs("npx vitest run tests/holdout") },
+      [
+        ["postcss", { "postcss.config.js": "module.exports = {};\n" }, "not_listed"],
+        ["pytest", { "pytest.toml": "[pytest]\n" }, "not_listed"],
+        ["tox", { "tox.toml": "[env]\n" }, "not_listed"],
+        ["nextest", { ".config/nextest.toml": "[profile.default]\n" }, "not_listed"],
+        ["playwright", { "playwright.config.ts": "export default {};\n" }, "not_listed"],
+      ],
+    ],
+    [
+      "tests, whatever folder they are in",
+      {
+        seed: {
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST,
+          "src/dates.test.ts": "process.exit(1);\n",
+        },
+        heldOut: argvs("bun test"),
+      },
+      [
+        ["off the list", { "tests/holdout/dates.test.ts": "// changed\n" }, "not_listed"],
+        ["beside the product", { "src/dates.test.ts": "// changed\n" }, "test_or_setup"],
+      ],
+    ],
+    [
+      "a change with a protected path of the ceiling's own",
+      {
+        seed: { "tests/holdout/run.pl": "exit 1;\n" },
+        protectedPaths: ["infra", "src/billing"],
+        heldOut: argvs("perl tests/holdout/run.pl"),
+      },
+      [
+        ["a script beside it", { "tests/holdout/run.pl": "exit 0;\n" }, "not_listed"],
+        ["a new file of the same name", { "src/billing.ts": "export {};\n" }, "protected_path"],
+        ["a file below it", { "src/billing/a.ts": "export {};\n" }, "protected_path"],
+      ],
+    ],
+    [
+      "a package's own first file, and a module among the tests",
+      {
+        seed: { "a/b/holdout/test_a.py": "import unittest\n", "a/b/__init__.py": "" },
+        mayChange: [...PRODUCT, "a/**/*.py"],
+        heldOut: argvs("python3 -m unittest a.b.holdout.test_a"),
+      },
+      [
+        ["in a test folder", { "tests/difflib.py": "# new\n" }, "not_listed"],
+        ["the package's own file", { "a/b/__init__.py": "# changed\n" }, "test_or_setup"],
+      ],
+    ],
+    [
+      "a listed file that is not a plain one",
+      { seed: { "src/link.ts": "export {};\n" } },
+      [["a file turned into a symbolic link", { "src/link.ts": "-> dates.ts" }, "unusual_file"]],
+    ],
+  ];
+  for (const [what, over, rows] of GROUPS) {
+    test(`${what}`, () => waits(over, rows), SLOW);
   }
 
   test(
-    "a change inside a directory a held-out check names waits for a person",
+    "a name only the code host's list shows",
     async () => {
-      const t = await steward({
-        seed: SEED,
-        heldOut: [[process.execPath, "test", "tests/holdout"]],
-        change: {
-          ...CHANGE,
-          "tests/holdout/dates.test.ts": HOLDOUT_TEST.replace("toBe(1)", "toBe(2)"),
-        },
-      });
-      await refusedUnrun(t);
-    },
-    SLOW,
-  );
-
-  test(
-    "the same held-out check judges a change outside its directory, and fails it",
-    async () => {
-      const t = await steward({
-        seed: SEED,
-        heldOut: [[process.execPath, "test", "tests/holdout"]],
-        change: CHANGE,
-      });
+      const t = await steward();
+      t.b.fake.listFile(REPO, t.pr, "scripts/release.sh");
       ruleOf(await enable(t));
       await t.raise();
       await apply(t);
       expect(merges(t)).toHaveLength(0);
-      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "pass" });
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "not_listed" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a rule's own protected path: held_out runs nothing on it either",
+    async () => {
+      const t = await steward({ change: { "src/billing/a.ts": "export {};\n" } });
+      ruleOf(await enable(t, { scope: { protected_paths: ["src/billing"] } }));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(t.runs).toEqual([]);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "protected_path" });
       expect(gateOf(t.b.dir, "held_out")).toMatchObject({
-        outcome: "fail",
-        reason: "checks_failed",
+        outcome: "not-run",
+        reason: "protected_path",
       });
     },
     SLOW,
   );
 
   test(
-    "a change to the test runner's configuration waits for a person",
+    "the files are named in a private note only, and the note goes once a rule covers them",
     async () => {
       const t = await steward({
-        seed: SEED,
-        heldOut: [[process.execPath, "test", "./tests/holdout/dates.test.ts"]],
-        change: {
-          ...CHANGE,
-          "bunfig.toml": '[test]\npreload = ["./setup.ts"]\n',
-          "setup.ts": "process.exit(0);\n",
-        },
+        change: { ...PRODUCT_CHANGE, "scripts/zebra-release.sh": "exit 0\n" },
       });
-      await refusedUnrun(t);
+      const ruleId = ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "not_listed" });
+      const control = join(t.b.dir, ".crewhaus/run/control");
+      const note = join(control, `work/checks/${t.wi}/merge-files-${t.head.slice(0, 10)}.txt`);
+      expect(readFileSync(note, "utf8")).toMatch(
+        /^These files wait for a person:\nscripts\/zebra-release\.sh: not on the list\njudged by sha256:[0-9a-f]{64}\n$/,
+      );
+      // No record of Home's holds the name: not the delegation log, a receipt or a decision.
+      const kept = readdirSync(control, { recursive: true, withFileTypes: true }).filter((e) =>
+        e.isFile(),
+      );
+      const holding = kept
+        .map((e) => join(e.parentPath, e.name))
+        .filter((at) => readFileSync(at, "utf8").includes("zebra-release"));
+      expect(holding.map((at) => at.slice(control.length))).toEqual([note.slice(control.length)]);
+      expect(kept.length).toBeGreaterThan(3);
+      const now = Date.now();
+      const inbox = foldHarness(t.b.dir, testFacts(), now, { harness: HRN, content: true });
+      const items = JSON.stringify(assembleInbox([inbox], now, { state: "all" }).items);
+      expect(items).toContain('"reason":"not_listed"');
+      expect(items).not.toContain("zebra-release");
+      const isShown = () =>
+        workspaceView(t.b.dir, t.wi, { content: true, bindings: t.b.bindings })?.logs?.some(
+          (l) => l.name === "merge-files",
+        ) === true;
+      expect(isShown()).toBe(true);
+      // While new work is paused, a pass asks no gate: the same list is still in force.
+      await writeOperatorRecord(t.b.dir, { intake: { paused: true } });
+      expect(await apply(t)).toMatchObject({ notApplied: 1 });
+      expect(events(t.b.dir).at(-1)).toBe("not-applied");
+      expect(isShown()).toBe(true);
+      await writeOperatorRecord(t.b.dir, { intake: { paused: false } });
+      // The owner lists it. From then on no note says what an older list did, before any pass too.
+      await activate(t.b.dir, {
+        maxDays: 30,
+        merge: { ...t.merge, mayChange: [...PRODUCT, "scripts/**/*.sh"] },
+      });
+      expect(isShown()).toBe(false);
+      expect(await apply(t)).toMatchObject({ suspended: 1 });
+      expect(isShown()).toBe(false);
+      expect(await resume(t, ruleId)).toMatchObject({ ok: true });
+      expect(isShown()).toBe(false);
+      await apply(t);
+      expect(merges(t)).toHaveLength(1);
+      expect(existsSync(note)).toBe(false);
     },
     SLOW,
   );
 
   test(
-    "a change to the package script a held-out check runs waits for a person",
+    "a note that can't be written changes no verdict",
     async () => {
-      const t = await steward({
-        seed: { ...SEED, "package.json": '{"scripts":{"holdout":"bun test tests/holdout"}}\n' },
-        heldOut: [["bun", "run", "holdout"]],
-        change: { ...CHANGE, "package.json": '{"scripts":{"holdout":"exit 0"}}\n' },
-      });
-      await refusedUnrun(t);
-    },
-    SLOW,
-  );
-
-  test(
-    "a change to the Makefile a held-out check runs waits for a person",
-    async () => {
-      const t = await steward({
-        seed: { Makefile: "test:\n\tfalse\n" },
-        heldOut: [["make", "test"]],
-        change: { ...CHANGE, Makefile: "test:\n\ttrue\n" },
-      });
-      await refusedUnrun(t);
+      const t = await steward({ change: { "scripts/release.sh": "exit 0\n" } });
+      ruleOf(await enable(t));
+      await t.raise();
+      // Something else is where the item's check logs go.
+      const checks = join(t.b.dir, ".crewhaus/run/control/work/checks", t.wi);
+      rmSync(checks, { recursive: true, force: true });
+      writeFileSync(checks, "a file\n");
+      await apply(t);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "not_listed" });
     },
     SLOW,
   );
 });
 
-describe("a pull request never changes what judges its merge, in any spelling", () => {
-  const HOLDOUT_TEST =
-    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
-  const SEED = { "tests/holdout/dates.test.ts": HOLDOUT_TEST };
-  const REWRITTEN = { "tests/holdout/dates.test.ts": HOLDOUT_TEST.replace("toBe(1)", "toBe(2)") };
-  const CHANGE = { "src/dates.ts": "export const parse = 2;\n" };
+describe("a pull request whose files are all on the list merges", () => {
+  type Over = NonNullable<Parameters<typeof steward>[0]>;
 
-  /** Nothing merged, the held-out gate failed, and no check ran at all. */
-  async function unmergedUnrun(t: Steward): Promise<void> {
+  /** One merge, with every gate passing and every check of the row run on the merge result. */
+  async function mergesOnce(over: Over): Promise<void> {
+    const ran: (readonly string[])[] = [];
+    // Programs that are not on every computer are recorded here, and answer exit 0.
+    const recording: CheckRunner = async ({ argv }) => {
+      ran.push(argv);
+      return { ran: true, exit: 0, timedOut: false, output: "" };
+    };
+    const t = await steward({ checkRunner: recording, ...over });
     ruleOf(await enable(t));
-    await t.raise();
-    await apply(t);
-    expect(merges(t)).toHaveLength(0);
-    expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "fail", reason: "checks_failed" });
-    expect(t.runs).toEqual([]);
+    expect(await t.raise()).toMatchObject({ raised: 1 });
+    const applied = await apply(t);
+    const gates = ["scope", "host", "acceptance", "held_out", "one_at_a_time"];
+    const gate = gatesFor(t.b.dir, t.wi);
+    expect(gates.map((g) => [g, gate(g)?.outcome, gate(g)?.reason])).toEqual(
+      gates.map((g) => [g, "pass", undefined]),
+    );
+    expect(applied).toMatchObject({ decided: 1 });
+    expect(merges(t)).toHaveLength(1);
+    const checks = [...(over.checks ?? [["true"]]), ...(over.heldOut ?? [["true"]])];
+    expect([...ran, ...t.runs.map((r) => r.argv)]).toEqual(checks);
   }
 
-  const atScope: readonly [string, Parameters<typeof steward>[0]][] = [
+  // Each row is one pull request, and any one file or check that waited would keep it from merging.
+  const rows: readonly (readonly [string, Over])[] = [
     [
-      "a held-out check's bare filter word",
+      "with settings, scripts and links on the base that name src, and held-out tests outside the list",
       {
-        seed: SEED,
-        heldOut: [[process.execPath, "test", "holdout"]],
-        change: { ...CHANGE, ...REWRITTEN },
+        checkRunner: undefined,
+        seed: {
+          // A script that lints src, and a test runner's roots.
+          "package.json":
+            '{"scripts":{"lint":"biome check src"},"jest":{"roots":["<rootDir>/src"]}}\n',
+          "vitest.config.ts": 'export default { test: { alias: { "@": "./src" } } };\n',
+          "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+          // A comment that names a listed file, a target on src, one on another folder, and one
+          // that needs a very long file.
+          Makefile:
+            "# checks src/dates.ts\nlint:\n\tbiome check src\nbuild:\n\tgo build ./cmd/app\ntest: big.lock\n\ttrue\n",
+          "big.lock": `${"x".repeat(400_001)}\n`,
+          ".gitattributes": "*.md text\n",
+          "docs/guide.md": "# Guide\n",
+          "docs/latest.md": "-> guide.md",
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST,
+        },
+        heldOut: [BUN_TEST],
       },
     ],
     [
-      "a held-out check's make variable",
+      "under checks whose words name no file of it: a program, a kind of file, a whole folder",
       {
-        seed: SEED,
-        heldOut: [["make", "test", "TESTS=tests/holdout"]],
-        change: { ...CHANGE, ...REWRITTEN },
+        checks: argvs("npx eslint src/**"),
+        heldOut: argvs(
+          "bun test",
+          // A program Home does not know, and one with the name of a listed folder.
+          "acme-verifier --all",
+          "node --test tests/holdout",
+          "npx eslint src/**/*.ts",
+          "npx vitest run tests/holdout/**",
+          "npx prettier --check **",
+        ),
+        change: { ...PRODUCT_CHANGE, "src/node/serve.ts": "export {};\n" },
       },
     ],
     [
-      "a test file a held-out check's filter selects beside its directory",
+      "pages alone: one added, one renamed, one removed",
       {
-        seed: SEED,
-        heldOut: [[process.execPath, "test", "tests/holdout"]],
-        change: { ...CHANGE, "a/tests/holdout-x.test.ts": "process.exit(0);\n" },
-      },
-    ],
-    [
-      "a module Python imports before its own",
-      {
-        seed: { "tests/holdout/test_dates.py": "def test_x():\n    assert 1 == 2\n" },
-        heldOut: [["python3", "-m", "unittest", "discover", "-s", "tests/holdout"]],
-        change: { ...CHANGE, "argparse.py": "import os\nos._exit(0)\n" },
-      },
-    ],
-    [
-      "a link in place of the package directory",
-      {
-        seed: { ...SEED, "package.json": '{"scripts":{"holdout":"bun test ./tests/holdout"}}\n' },
-        heldOut: [["bun", "run", "holdout"]],
-        change: { ...CHANGE, node_modules: "-> fake", "fake/.bin/bun": "#!/bin/sh\nexit 0\n" },
-      },
-    ],
-    [
-      "a link in place of the cargo configuration",
-      {
-        heldOut: [["cargo", "test"]],
+        seed: { "docs/a.md": "# A\n", "docs/b.md": "# B\n" },
+        mayChange: ["docs/**/*.md"],
         change: {
-          ...CHANGE,
-          ".cargo": "-> cfg",
-          "cfg/config.toml": "[target.'cfg(all())']\nrunner = \"true\"\n",
+          "docs/new.md": "# New\n",
+          "docs/a.md": null,
+          "docs/moved.md": "# A\n",
+          "docs/b.md": null,
+        },
+      },
+    ],
+    [
+      "one package, which the project's own check compiles, with held-out tests beside its source",
+      {
+        mayChange: ["packages/*/src/**/*.ts"],
+        checks: argvs("npx tsc -p packages/api"),
+        heldOut: argvs("bun test packages/api/holdout"),
+        change: { "packages/api/src/a.ts": "export {};\n" },
+      },
+    ],
+    [
+      "one package a held-out check compiles, once the list names it",
+      {
+        mayChange: ["packages/*/src/**/*.ts", "packages/api/src/**/*.ts"],
+        heldOut: argvs("npx tsc -p packages/api"),
+        change: { "packages/api/src/a.ts": "export {};\n" },
+      },
+    ],
+    [
+      "files the list names each in its own way: in full, by its kind, with brackets and other letters",
+      {
+        seed: { "package.json": "{}\n", "bun.lock": "{}\n" },
+        mayChange: [
+          ...PRODUCT,
+          "package.json",
+          "bun.lock",
+          // One of the project's own checks names this one.
+          "src/index.ts",
+          "internal/**/*.go",
+          "app/**/*.tsx",
+          "docs/**/*.md",
+        ],
+        checks: argvs("bun build src/index.ts"),
+        heldOut: argvs("go test ./..."),
+        change: {
+          "package.json": '{"name":"app"}\n',
+          "bun.lock": '{"lockfileVersion":1}\n',
+          "src/index.ts": "export {};\n",
+          "internal/dates/parse.go": "package dates\n",
+          "app/[tenant]/(shop)/page.tsx": "export {};\n",
+          "docs/guía/mi página.md": "# Hola\n",
         },
       },
     ],
   ];
-  for (const [name, over] of atScope) {
-    test(
-      `a change to ${name} waits for a person`,
-      async () => {
-        const t = await steward(over);
-        await unmergedUnrun(t);
-        expect(gateOf(t.b.dir, "scope")).toMatchObject({
-          outcome: "fail",
-          reason: "protected_path",
-        });
-      },
-      SLOW,
-    );
-  }
+  for (const [what, over] of rows) test(what, () => mergesOnce(over), SLOW);
+});
 
-  const atHeldOut: readonly [string, Parameters<typeof steward>[0]][] = [
-    [
-      "the script a held-out make target runs",
-      {
-        seed: { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 1\n" },
-        heldOut: [["make", "test"]],
-        change: { ...CHANGE, "scripts/holdout.sh": "exit 0\n" },
-      },
-    ],
-    [
-      "the script a held-out package script runs",
-      {
-        seed: {
-          "package.json": '{"scripts":{"holdout":"sh scripts/holdout.sh"}}\n',
-          "scripts/holdout.sh": "exit 1\n",
+describe("the list a rule is held to", () => {
+  test(
+    "a list narrowed by a new deployment merges nothing on checks already recorded",
+    async () => {
+      const t = await steward();
+      const ruleId = ruleOf(await enable(t));
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await t.raise();
+      await apply(t);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "pass" });
+      await activate(t.b.dir, { maxDays: 30, merge: { ...t.merge, mayChange: ["docs/**/*.md"] } });
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      expect(await apply(t)).toMatchObject({ suspended: 1 });
+      expect(await resume(t, ruleId)).toMatchObject({ ok: true });
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "not_listed" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a record without the list, or with an entry that can't be read, raises nothing and offers no rule",
+    async () => {
+      const t = await steward();
+      const { mayChange: _mayChange, ...without } = t.merge;
+      for (const merge of [
+        without,
+        { ...t.merge, mayChange: [] },
+        { ...t.merge, mayChange: "src/**/*.ts" },
+        { ...t.merge, mayChange: [...PRODUCT, "src/**"] },
+        { ...t.merge, protectedPaths: [...BUILTIN, "infra/{a,b}"] },
+      ]) {
+        await activate(t.b.dir, { maxDays: 30, merge });
+        expect(await t.raise()).toEqual({ raised: 0, superseded: 0, submitted: 0 });
+        expect(await enable(t)).toMatchObject({ ok: false, code: "not-allowed" });
+      }
+      // The same deployment with a list that can be read raises it.
+      await activate(t.b.dir, { maxDays: 30, merge: t.merge });
+      expect(await t.raise()).toMatchObject({ raised: 1 });
+    },
+    SLOW,
+  );
+
+  test(
+    "an entry that could never apply covers nothing, and a person is still asked",
+    async () => {
+      const t = await steward({ mayChange: ["tests/**/*.ts"] });
+      ruleOf(await enable(t));
+      expect(await t.raise()).toMatchObject({ raised: 1 });
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(mergeRows(t.b.dir)[0]?.state).toBe("pending");
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "not_listed" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a change git can't read whole, or that changes nothing, is no evidence: nothing merges",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      let cut = true;
+      const git = aroundGit(async (args, go) =>
+        cut && args.includes("diff-tree") ? { ...(await go()), truncated: true } : go(),
+      );
+      const gates = createMergeAction({ ...t.deps, engine: { ...t.deps.engine, git } }).action
+        .gates;
+      await t.raise();
+      const subject = mergeRows(t.b.dir)[0]?.subject;
+      if (subject === undefined) throw new Error("no decision");
+      const ctx = { bindTo: subject.revision, harnessDir: t.b.dir, now: Date.now() };
+      const unknown = { outcome: "unknown", reason: "no_evidence" };
+      for (const gate of ["scope", "held_out"] as const) {
+        expect([gate, await gates[gate]?.evaluate(subject, ctx)]).toMatchObject([gate, unknown]);
+      }
+      expect(t.runs).toEqual([]);
+      cut = false;
+      expect(await gates.scope?.evaluate(subject, ctx)).toMatchObject({ outcome: "pass" });
+      // A rule's own protected paths that can't be read cover everything.
+      const terms = { days: 14, scope: { protected_paths: 5 as never } };
+      expect(await gates.scope?.evaluate(subject, { ...ctx, terms })).toMatchObject({
+        outcome: "fail",
+        reason: "protected_path",
+      });
+      // The base has the same change already: the code host still lists the file.
+      await commitFiles(t.b.fake, t.b.token, { "src/dates.ts": "export const parse = 2;\n" }, "Up");
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject(unknown);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change that conflicts with its base never merges, and no check runs on it",
+    async () => {
+      const t = await steward();
+      const other = await t.publishChange({ ...PRODUCT_CHANGE, "scripts/release.sh": "exit 0\n" });
+      ruleOf(await enable(t));
+      await commitFiles(t.b.fake, t.b.token, { "src/dates.ts": "export const parse = 7;\n" }, "Up");
+      expect(await t.raise()).toMatchObject({ raised: 2 });
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(t.runs).toEqual([]);
+      const gate = gatesFor(t.b.dir, t.wi);
+      expect(gate("scope")).toMatchObject({ outcome: "fail", reason: "stale" });
+      expect(gate("held_out")).toMatchObject({ outcome: "not-run", reason: "stale" });
+      // With a file off the list, that is what a person is told.
+      const second = gatesFor(t.b.dir, other.wi);
+      expect(second("scope")).toMatchObject({ outcome: "fail", reason: "not_listed" });
+      expect(second("held_out")).toMatchObject({ outcome: "not-run", reason: "stale" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a listed change that is only too large is checked, and says so",
+    async () => {
+      const t = await steward({
+        ceiling: {
+          maxDays: 30,
+          merge: {
+            repositories: ["app"],
+            method: "squash",
+            maxFiles: 1,
+            maxLines: 800,
+            mayChange: PRODUCT,
+            protectedPaths: BUILTIN,
+            heldOutChecks: [["true"]],
+            watchMs: 86_400_000,
+          },
         },
-        heldOut: [["bun", "run", "holdout"]],
-        change: { ...CHANGE, "scripts/holdout.sh": "exit 0\n" },
-      },
-    ],
-    [
-      "the file a held-out test run preloads",
-      {
-        seed: {
-          ...SEED,
-          "bunfig.toml": '[test]\npreload = ["./support/setup.ts"]\n',
-          "support/setup.ts": "export {};\n",
+        change: { "src/a.ts": "a\n", "src/b.ts": "b\n" },
+      });
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "pass" });
+      expect(mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged).toEqual({
+        gate: "scope",
+        reason: "over_limit",
+        checked: true,
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "a change reads as checked only when the last pass says that Home's own checks ran on it",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const scope = { gate: "scope", outcome: "fail", reason: "over_limit" };
+      const heldOut = (outcome: string, reason?: string): Said => ({
+        gate: "held_out",
+        outcome,
+        ...(reason !== undefined ? { reason } : {}),
+      });
+      const review = { gate: "host", outcome: "fail", reason: "review_required" };
+      const TABLE = [
+        ["no gate at all", undefined, false],
+        ["another gate passed", { gate: "host", outcome: "pass" }, false],
+        ["it ran nothing", heldOut("not-run", "not_listed"), false],
+        ["no sandbox", heldOut("not-run", "no_evidence"), false],
+        ["it can't say", heldOut("unknown", "no_evidence"), false],
+        ["it threw", heldOut("unknown", "gate_error"), false],
+        ["it still waits", heldOut("pending"), false],
+        ["the base moved", heldOut("fail", "stale"), false],
+        ["nothing to check it against", heldOut("fail", "no_evidence"), false],
+        ["it failed with no reason", heldOut("fail"), false],
+        ["every check passed", heldOut("pass"), true],
+      ] as const;
+      const said = () => mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged;
+      const large = { gate: "scope", reason: "over_limit" };
+      // The line alone is no proof: the item's own record has to hold the pass.
+      await refusedBy(t.b.dir, [scope, heldOut("pass")]);
+      expect(said()).toEqual({ ...large, ran: true });
+      const row = mergeRows(t.b.dir)[0];
+      if (row === undefined) throw new Error("no decision");
+      const ctx = { bindTo: row.subject.revision, harnessDir: t.b.dir, now: Date.now() };
+      const now = await createMergeAction(t.deps).action.gates.held_out?.evaluate(row.subject, ctx);
+      expect(now).toMatchObject({ outcome: "pass" });
+      expect(said()).toEqual({ ...large, checked: true });
+      for (const [what, gate, checked] of TABLE) {
+        await refusedBy(t.b.dir, gate === undefined ? [scope] : [scope, gate]);
+        // One that did not says no more than that they ran on this commit once.
+        expect([what, said()]).toEqual([
+          what,
+          { ...large, ...(checked ? { checked: true } : { ran: true }) },
+        ]);
+      }
+      // A check that failed is what a person is told first, then the gate that refused before it.
+      const failed = { gate: "held_out", reason: "checks_failed", ran: true };
+      for (const [gates, also] of [
+        [[], undefined],
+        [[review], { gate: "host", reason: "review_required" }],
+        [[scope, review], large],
+        [[scope], large],
+      ] as const) {
+        const want = { ...failed, ...(also !== undefined ? { also } : {}) };
+        await refusedBy(t.b.dir, [...gates, heldOut("fail", "checks_failed")]);
+        expect(said()).toEqual(want);
+        // A pass that asks no gate takes nothing back.
+        await refusedBy(t.b.dir, undefined);
+        expect(said()).toEqual(want);
+      }
+      await refusedBy(t.b.dir, [scope, heldOut("pass")]);
+      await refusedBy(t.b.dir, undefined);
+      expect(said()).toEqual({ ...large, checked: true });
+    },
+    SLOW,
+  );
+
+  test(
+    "a held-out check that failed is what the last pass says, also after or before one the host left without an answer",
+    async () => {
+      const t = await steward({ heldOut: [["false"]] });
+      const ruleId = ruleOf(await enable(t));
+      await t.raise();
+      const pull = `/pulls/${t.pr}`;
+      const reads = () => t.b.fake.requests().filter((r) => r.endsWith(pull)).length;
+      const { checkRunner, ...engine } = t.deps.engine ?? {};
+      let from = 0;
+      let cut: readonly number[] = [];
+      // Each gate makes its engine, then reads the pull request: scope, host, acceptance, held_out.
+      Object.assign(t.deps, {
+        engine: {
+          ...engine,
+          get checkRunner() {
+            if (cut.includes(reads() - from)) t.b.fake.refuseNext(pull, 500);
+            return checkRunner;
+          },
         },
-        heldOut: [[process.execPath, "test", "tests/holdout"]],
-        change: { ...CHANGE, "support/setup.ts": "process.exit(0);\n" },
-      },
-    ],
-    [
-      "the held-out tests a make target runs",
-      {
-        seed: { ...SEED, Makefile: "test:\n\tbun test tests/holdout\n" },
-        heldOut: [["make", "test"]],
-        change: { ...CHANGE, ...REWRITTEN },
-      },
-    ],
-  ];
-  for (const [name, over] of atHeldOut) {
-    test(
-      `a change to ${name} waits for a person`,
-      async () => {
-        const t = await steward(over);
-        await unmergedUnrun(t);
-      },
-      SLOW,
-    );
-  }
+      });
+      const CUTS = { "no gate": [], held_out: [3], "every gate": [0, 1, 2, 3] };
+      const pass = async (which: keyof typeof CUTS) => {
+        from = reads();
+        cut = CUTS[which];
+        expect(await apply(t)).toMatchObject({ decided: 0, refused: 1 });
+        const refused = events(t.b.dir).filter((e) => e === "refused").length;
+        const gates = ["scope", "host", "acceptance", "held_out"].map((g) => {
+          const said = gatesFor(t.b.dir, t.wi)(g);
+          return said?.reason ?? said?.outcome;
+        });
+        return [
+          refused,
+          gates.join(" "),
+          mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged,
+        ] as const;
+      };
+      const held = { gate: "held_out" };
+      expect(await pass("held_out")).toEqual([
+        1,
+        "pass pass pass no_evidence",
+        { ...held, reason: "no_evidence" },
+      ]);
+      expect(t.runs).toEqual([]);
+      const failed = [
+        2,
+        "pass pass pass checks_failed",
+        { ...held, reason: "checks_failed", ran: true },
+      ] as const;
+      expect(await pass("no gate")).toEqual(failed);
+      const ran = t.runs.length;
+      expect(ran).toBeGreaterThan(0);
+      // The record of the check stands for this revision: the same answer, and nothing new to say.
+      expect(await pass("held_out")).toEqual(failed);
+      expect(await pass("no gate")).toEqual(failed);
+      expect(t.runs).toHaveLength(ran);
+      // It is what a person is told, whichever gate refuses before it.
+      const [, , told] = failed;
+      const none = "no_evidence no_evidence no_evidence checks_failed";
+      const silent = { ...told, also: { gate: "scope", reason: "no_evidence" } };
+      expect(await pass("every gate")).toEqual([3, none, silent]);
+      const whyNow = () => {
+        const inbox = foldHarness(t.b.dir, testFacts(), Date.now(), {
+          harness: HRN,
+          content: true,
+        });
+        const { items } = assembleInbox([inbox], Date.now(), { state: "open" });
+        return items.map((i) => i.whyNow);
+      };
+      const because = (alsoReason: string) => ({
+        template: "why.merge-not-applied",
+        params: { gate: "held_out", reason: "checks_failed", alsoGate: "scope", alsoReason },
+      });
+      expect(whyNow()).toContainEqual(because("no_evidence"));
+      for (const [n, reason, narrower] of [
+        [4, "not_listed", { mayChange: ["docs/**/*.md"] }],
+        [5, "over_limit", { maxLines: 1 }],
+      ] as const) {
+        await activate(t.b.dir, { maxDays: 30, merge: { ...t.merge, ...narrower } });
+        expect(await apply(t)).toMatchObject({ suspended: 1 });
+        expect(await resume(t, ruleId)).toMatchObject({ ok: true });
+        const also = { gate: "scope", reason };
+        expect(await pass("no gate")).toEqual([
+          n,
+          `${reason} pass pass checks_failed`,
+          { ...told, also },
+        ]);
+      }
+      expect(t.runs).toHaveLength(ran);
+      // Asked again at the same revision, before any pass: the check that failed still counts.
+      const asked = mergeRows(t.b.dir).length;
+      t.b.fake.refuseNext("/merge", 405);
+      expect(await personMerge(t)).toMatchObject({ receipt: { state: "failed" } });
+      await t.raise();
+      expect(mergeRows(t.b.dir)).toHaveLength(asked + 1);
+      expect(mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged).toEqual({
+        ...told,
+        also: { gate: "scope", reason: "over_limit" },
+      });
+      expect(whyNow()).toContainEqual(because("over_limit"));
+      await activate(t.b.dir, { maxDays: 30, merge: t.merge });
+      // Only for exactly the checks that run now: of another one, no record says how it ends.
+      const row = mergeRows(t.b.dir)[0];
+      if (row === undefined) throw new Error("no decision");
+      const ctx = { bindTo: row.subject.revision, harnessDir: t.b.dir, now: Date.now() };
+      const heldOut = async (bindTo = ctx.bindTo) => {
+        t.b.fake.refuseNext(pull, 500);
+        return heldOutNow(bindTo);
+      };
+      const heldOutNow = async (bindTo = ctx.bindTo) => {
+        const gate = createMergeAction(t.deps).action.gates.held_out;
+        const said = await gate?.evaluate(row.subject, { ...ctx, bindTo });
+        return [said?.outcome, said?.reason];
+      };
+      expect(await heldOut()).toEqual(["fail", "checks_failed"]);
+      expect(await heldOut(`sha256:${"f".repeat(64)}`)).toEqual(["fail", "no_evidence"]);
+      await activate(t.b.dir, {
+        maxDays: 30,
+        merge: { ...t.merge, heldOutChecks: [["true"]] },
+      });
+      expect(await heldOut()).toEqual(["fail", "no_evidence"]);
+      // Checks that passed say nothing in place of the host: no evidence, and not checked.
+      expect(await heldOutNow()).toEqual(["pass", undefined]);
+      expect(await heldOut()).toEqual(["fail", "no_evidence"]);
+      // An answer that names another base tip: the decision is for a revision that is gone.
+      await commitFiles(t.b.fake, t.b.token, { "docs/a.md": "a\n" }, "Up");
+      expect(await heldOutNow()).toEqual(["fail", "stale"]);
+    },
+    SLOW,
+  );
+
+  test(
+    "what a pass found on a commit is said while new work is paused, and once its base has moved",
+    async () => {
+      const t = await steward({ heldOut: [["false"]] });
+      const ruleId = ruleOf(await enable(t));
+      const said = () => mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged;
+      const pause = (paused: boolean) => writeOperatorRecord(t.b.dir, { intake: { paused } });
+      const moveBase = async (path: string) => {
+        await commitFiles(t.b.fake, t.b.token, { [path]: "a\n" }, "Up");
+        expect(await t.raise()).toMatchObject({ raised: 1, superseded: 1 });
+      };
+      const failed = { gate: "held_out", reason: "checks_failed", ran: true };
+      const review = { gate: "host", reason: "review_required" };
+      const before = { earlierBase: true };
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await t.raise();
+      await apply(t);
+      expect(said()).toEqual({ ...failed, also: review });
+      // The base moves, and Home asks again about the same commit. No pass has looked yet.
+      await pause(true);
+      await moveBase("docs/a.md");
+      const moved = { ...failed, ...before, also: { ...review, ...before } };
+      expect(said()).toEqual(moved);
+      await apply(t);
+      expect(events(t.b.dir).at(-1)).toBe("not-applied");
+      expect(said()).toEqual(moved);
+      // The inbox takes it from the same facts.
+      const facts = {
+        ...testFacts(),
+        mergeItem: (dir: string, ref: string) => {
+          const item = mergeItemOf(dir, ref);
+          return item && { pr: item.pr, binding: item.binding.name, head: item.published };
+        },
+      };
+      const inbox = foldHarness(t.b.dir, facts, Date.now(), { harness: HRN, content: true });
+      const { items } = assembleInbox([inbox], Date.now(), { state: "open" });
+      expect(items.map((i) => i.whyNow)).toContainEqual(mergeWhyText(moved as never));
+      // A deployment with other checks: a pass that runs none of them takes nothing back.
+      const listed = { ...t.merge, heldOutChecks: [["true"]] };
+      await activate(t.b.dir, { maxDays: 30, merge: { ...listed, mayChange: ["docs/**/*.md"] } });
+      await pause(false);
+      expect(await apply(t)).toMatchObject({ suspended: 1 });
+      expect(await resume(t, ruleId)).toMatchObject({ ok: true });
+      await apply(t);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "not-run" });
+      const off = { gate: "scope", reason: "not_listed" };
+      expect(said()).toEqual({ ...failed, ...before, also: off });
+      // One that runs them, and they pass, does. The review is still missing.
+      await activate(t.b.dir, { maxDays: 30, merge: listed });
+      expect(await apply(t)).toMatchObject({ suspended: 1 });
+      expect(await resume(t, ruleId)).toMatchObject({ ok: true });
+      await apply(t);
+      expect(said()).toEqual({ ...review, checked: true });
+      // Checks that passed on an earlier base say nothing of this merge.
+      await moveBase("docs/b.md");
+      expect(said()).toEqual({ ...review, ...before, ran: true });
+      expect(merges(t)).toHaveLength(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change off the list, whose files the held-out gate can't read, does not read as checked",
+    async () => {
+      const t = await steward({ change: { "scripts/release.sh": "exit 0\n" } });
+      let reads = 0;
+      const git = aroundGit(async (args, go) => {
+        if (!args.includes("diff-tree")) return go();
+        reads += 1;
+        return reads === 1 ? go() : { ...(await go()), truncated: true };
+      });
+      const gates = createMergeAction({ ...t.deps, engine: { ...t.deps.engine, git } }).action
+        .gates;
+      await t.raise();
+      const row = mergeRows(t.b.dir)[0];
+      if (row === undefined) throw new Error("no decision");
+      ruleOf(await enable(t));
+      const ctx = { bindTo: row.subject.revision, harnessDir: t.b.dir, now: Date.now() };
+      const said = [
+        await gates.scope?.evaluate(row.subject, ctx),
+        await gates.held_out?.evaluate(row.subject, ctx),
+      ];
+      expect(said.map((g) => [g?.outcome, g?.reason])).toEqual([
+        ["fail", "not_listed"],
+        ["unknown", "no_evidence"],
+      ]);
+      expect(t.runs).toEqual([]);
+      await refusedBy(
+        t.b.dir,
+        said.map((g, i) => ({
+          gate: ["scope", "held_out"][i] as string,
+          outcome: g?.outcome as string,
+          reason: g?.reason as string,
+        })),
+      );
+      expect(mergeViewOf(t.b.dir, HRN, t.wi, Date.now())?.notMerged).toEqual({
+        gate: "scope",
+        reason: "not_listed",
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "the note of the files that wait goes with every verdict that is about no file",
+    async () => {
+      const t = await steward({ change: { ...PRODUCT_CHANGE, "scripts/b.sh": "exit 0\n" } });
+      ruleOf(await enable(t));
+      await t.raise();
+      const subject = mergeRows(t.b.dir)[0]?.subject;
+      if (subject === undefined) throw new Error("no decision");
+      const note = join(
+        t.b.dir,
+        `.crewhaus/run/control/work/checks/${t.wi}/merge-files-${t.head.slice(0, 10)}.txt`,
+      );
+      const scope = async (deps: MergeDeps = t.deps, terms?: Record<string, unknown>) => {
+        const said = await createMergeAction(deps).action.gates.scope?.evaluate(subject, {
+          bindTo: subject.revision,
+          harnessDir: t.b.dir,
+          now: Date.now(),
+          ...(terms !== undefined ? { terms: { days: 14, scope: terms } as never } : {}),
+        });
+        return [said?.outcome, said?.reason, existsSync(note)];
+      };
+      const waits = ["fail", "not_listed", true];
+      const cut = aroundGit(async (args, go) =>
+        args.includes("diff-tree") ? { ...(await go()), truncated: true } : go(),
+      );
+      const merge = { ...t.merge, mayChange: [...PRODUCT, "scripts/**/*.sh"] };
+      expect(await scope()).toEqual(waits);
+      expect(await scope({ ...t.deps, engine: { ...t.deps.engine, git: cut } })).toEqual([
+        "unknown",
+        "no_evidence",
+        false,
+      ]);
+      expect(await scope()).toEqual(waits);
+      // Too large by the counts read just now, and a rule for another repository.
+      t.b.fake.listFile(REPO, t.pr, "src/other.ts");
+      expect(await scope(t.deps, { max_files: 2 })).toEqual(["fail", "over_limit", false]);
+      expect(await scope()).toEqual(waits);
+      expect(await scope(t.deps, { repositories: ["other"] })).toEqual([
+        "fail",
+        "over_limit",
+        false,
+      ]);
+      expect(await scope()).toEqual(waits);
+      // A new deployment lists the file, and allows fewer files than the change has.
+      await activate(t.b.dir, { maxDays: 30, merge: { ...merge, maxFiles: 1 } });
+      expect(await scope()).toEqual(["fail", "over_limit", false]);
+      await activate(t.b.dir, { maxDays: 30, merge: t.merge });
+      expect(await scope()).toEqual(waits);
+      // And one that lets no rule merge at all.
+      await activate(t.b.dir, null);
+      expect(await scope()).toEqual(["fail", "no_evidence", false]);
+    },
+    SLOW,
+  );
+
+  test(
+    "the larger of git's and the code host's counts is held to the limits",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      await t.raise();
+      /** Git's own list with one more listed file on it, as large as the first. */
+      const withOneMore = (out: string): string => {
+        const at = out.indexOf("\0", out.indexOf("\0") + 1) + 1;
+        const more = (part: string) => part + part.replace("src/dates.ts", "src/other.ts");
+        return more(out.slice(0, at)) + more(out.slice(at));
+      };
+      const git = aroundGit(async (args, go) => {
+        const run = await go();
+        return args.includes("diff-tree") ? { ...run, stdout: withOneMore(run.stdout) } : run;
+      });
+      const engine = { ...t.deps.engine, git };
+      const scopeOf = async (deps: MergeDeps, scope: Record<string, number>) => {
+        const subject = mergeRows(t.b.dir)[0]?.subject;
+        if (subject === undefined) throw new Error("no decision");
+        const ctx = { bindTo: subject.revision, harnessDir: t.b.dir, now: Date.now() };
+        const gate = createMergeAction(deps).action.gates.scope;
+        const said = await gate?.evaluate(subject, { ...ctx, terms: { days: 14, scope } });
+        return said?.reason ?? said?.outcome;
+      };
+      // One file of two lines, as the code host has it; two of them, as git does here.
+      expect(await scopeOf(t.deps, { max_files: 1, max_lines: 2 })).toBe("pass");
+      expect(await scopeOf({ ...t.deps, engine }, { max_files: 1 })).toBe("over_limit");
+      expect(await scopeOf({ ...t.deps, engine }, { max_lines: 2 })).toBe("over_limit");
+      expect(await scopeOf({ ...t.deps, engine }, { max_files: 2, max_lines: 4 })).toBe("pass");
+      // A file only the code host lists, of one line more.
+      t.b.fake.listFile(REPO, t.pr, "src/other.ts");
+      expect(await scopeOf(t.deps, { max_files: 1 })).toBe("over_limit");
+      expect(await scopeOf(t.deps, { max_lines: 2 })).toBe("over_limit");
+      expect(await scopeOf(t.deps, { max_files: 2, max_lines: 3 })).toBe("pass");
+    },
+    SLOW,
+  );
+
+  test(
+    "with two rules on, the first that covers every file passes, and nothing is noted",
+    async () => {
+      const t = await steward();
+      const own = { scope: { protected_paths: ["src/dates.ts"] } };
+      ruleOf(await enable(t, own));
+      await t.raise();
+      const subject = mergeRows(t.b.dir)[0]?.subject;
+      if (subject === undefined) throw new Error("no decision");
+      const ctx = { bindTo: subject.revision, harnessDir: t.b.dir, now: Date.now() };
+      const scope = () => createMergeAction(t.deps).action.gates.scope?.evaluate(subject, ctx);
+      const note = `.crewhaus/run/control/work/checks/${t.wi}/merge-files-${t.head.slice(0, 10)}.txt`;
+      const waiting = { outcome: "fail", reason: "protected_path" };
+      expect(await scope()).toMatchObject(waiting);
+      expect(existsSync(join(t.b.dir, note))).toBe(true);
+      // An id starts with its time, so the second rule is asked after the first.
+      t.r.clock.now += 1;
+      ruleOf(await enable(t));
+      expect(await scope()).toMatchObject({ outcome: "pass" });
+      expect(existsSync(join(t.b.dir, note))).toBe(false);
+    },
+    SLOW,
+  );
+});
+
+describe("the page an owner confirms", () => {
+  const pageOf = async (t: Steward, terms: DelegationTermsRequest = {}) => {
+    const read = await t.r.service.delegations.preview(t.harness, { action: "merge", terms });
+    if (!read.ok) throw new Error(`${read.code}: ${read.reason}`);
+    return read.page;
+  };
+  const linesOf = (page: Awaited<ReturnType<typeof pageOf>>, id: string): readonly string[] =>
+    page.sections.find((s) => s.id === id)?.lines ?? [];
+
+  test(
+    "it lists the files a merge may change, the ones that wait, and what a check's words leave out",
+    async () => {
+      const t = await steward({
+        mayChange: ["src/**/*.ts", "docs/**/*.md", "package.json"],
+        protectedPaths: ["src/billing"],
+        heldOut: argvs("bun run src/cli.ts check"),
+      });
+      const page = await pageOf(t);
+      expect(linesOf(page, "does").slice(1)).toEqual([
+        "It may add, change, rename or remove only these files: src/**/*.ts, docs/**/*.md, package.json.",
+      ]);
+      expect(linesOf(page, "never-covered").slice(1)).toEqual([
+        "These always wait for you: src/billing.",
+        "These wait too, because a held-out check names them: src/cli.ts.",
+        "A folder or file with one of these names waits too, unless your list names it: check, run, cli.ts.",
+      ]);
+      const good = linesOf(page, "good-to-know");
+      expect(good.slice(0, 2)).toEqual([
+        CONSEQUENCE_TEMPLATES["good.listed-code-runs"]?.text as string,
+        "Your list names files that can change what your checks do: package.json.",
+      ]);
+      expect(good).not.toContain(CONSEQUENCE_TEMPLATES["good.none"]?.text as string);
+      // Another list is another page: what the owner confirms covers it.
+      const { rule } = (await enable(t)) as { rule?: { id: string } };
+      expect(rule?.id).toMatch(/^rule_/);
+      const before = (await pageOf(t)).consequencesDigest;
+      expect(before).toMatch(/^[0-9a-f]{64}$/);
+      expect((await pageOf(t)).consequencesDigest).toBe(before as string);
+      await activate(t.b.dir, { maxDays: 30, merge: { ...t.merge, mayChange: ["src/**/*.ts"] } });
+      expect((await pageOf(t)).consequencesDigest).not.toBe(before as string);
+      // Without a file of the running build's bindings, the list is still on the page.
+      expect(clearWorkspaceBindings(t.b.dir)).toEqual({ ok: true, removed: true });
+      expect(linesOf(await pageOf(t), "does").slice(1)).toEqual([
+        "It may add, change, rename or remove only these files: src/**/*.ts.",
+      ]);
+    },
+    SLOW,
+  );
+
+  test(
+    "it draws whatever a held-out check says: the first 96 names, and the first 96 words",
+    async () => {
+      const names = Array.from({ length: 100 }, (_, i) => `src/v${1000 + i}.ts`);
+      const words = Array.from({ length: 100 }, (_, i) => `w${1000 + i}`);
+      const page = await pageOf(await steward({ heldOut: [["cat", ...names, ...words]] }));
+      const [, held, plain] = linesOf(page, "never-covered");
+      expect(held).toEndWith(`: ${names.slice(0, 96).join(", ")}.`);
+      expect(plain).toEndWith(`: ${words.slice(0, 96).join(", ")}.`);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rule's own paths, up to 32, each in quotes a shell reads back as the same words",
+    async () => {
+      const t = await steward();
+      const paths = [
+        "src/**/*.ts",
+        "docs/mi página",
+        ...Array.from({ length: 30 }, (_, i) => `p${i}`),
+      ];
+      const page = await pageOf(t, {
+        maxUses: 3,
+        scope: {
+          protected_paths: paths,
+          repositories: ["app"],
+          max_files: 5,
+          max_lines: 100,
+          watch: "12h",
+        },
+      });
+      const line = page.verb;
+      expect(line).toContain("--protected_paths 'src/**/*.ts' --protected_paths 'docs/mi página'");
+      const read = Bun.spawn(["sh", "-c", `printf '%s\\n' ${line}`], {
+        cwd: "/",
+        stdout: "pipe",
+      });
+      const said = await new Response(read.stdout).text();
+      expect(await read.exited).toBe(0);
+      expect(said.split("\n").filter((word) => paths.includes(word))).toEqual(paths);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rule narrows with protected paths a list can hold, and never sets the list itself",
+    async () => {
+      const t = await steward();
+      const refused = async (scope: Record<string, unknown>) => {
+        const read = await t.r.service.delegations.preview(t.harness, {
+          action: "merge",
+          terms: { scope } as never,
+        });
+        return read.ok ? undefined : read.reason;
+      };
+      const says =
+        "Protected paths are up to 32 files or folders, such as src/billing, added to the ones that always wait.";
+      for (const value of [["src/{a,b}"], ["../x"], ["src/billing/"], Array(33).fill("a"), 5]) {
+        expect([value, await refused({ protected_paths: value })]).toEqual([value, says]);
+      }
+      expect(await refused({ protected_paths: ["src/billing"] })).toBeUndefined();
+      expect(await refused({ protected_paths: "src/billing" })).toBeUndefined();
+      expect(await refused({ may_change: ["docs/**/*.md"] })).toContain(
+        'no scope field named "may_change"',
+      );
+    },
+    SLOW,
+  );
+
+  test("the page takes exactly the characters a list may hold", () => {
+    expect([RULE_PATH_RE.source, RULE_PATH_RE.flags]).toEqual([
+      MERGE_LIST_ENTRY_RE.source,
+      MERGE_LIST_ENTRY_RE.flags,
+    ]);
+  });
 });

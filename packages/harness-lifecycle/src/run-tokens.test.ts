@@ -17,6 +17,7 @@ import {
   peopleArtifactsIn,
   peopleArtifactsOf,
   removePeopleArtifacts,
+  removeRehearsalCopies,
   removeRunTokens,
   withoutSessionApprovals,
 } from "./index";
@@ -208,4 +209,38 @@ describe("an archived state directory holds no people record", () => {
       `${lines[1]}\n`,
     );
   });
+});
+
+describe("an archived state directory holds no rehearsal's copy", () => {
+  test("each goes whole, and what rehearsals showed stays", () => {
+    const stateDir = join(tmp, "crewhaus-state");
+    mkdirSync(join(stateDir, "rehearsal-work", "rh_1", ".crewhaus", "run"), { recursive: true });
+    writeFileSync(join(stateDir, "rehearsal-work", "rh_1", "notes.md"), "a copy\n");
+    mkdirSync(join(stateDir, "run", "rehearsals", "rh_1"), { recursive: true });
+    writeFileSync(join(stateDir, "run", "rehearsals", "rh_1", "result.json"), "{}");
+    expect(removeRehearsalCopies(stateDir)).toEqual(["rh_1"]);
+    expect(existsSync(join(stateDir, "rehearsal-work"))).toBe(false);
+    expect(existsSync(join(stateDir, "run", "rehearsals", "rh_1", "result.json"))).toBe(true);
+    expect(removeRehearsalCopies(stateDir)).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a link at its name, or in it, is never followed",
+    () => {
+      const outside = join(tmp, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "theirs.md"), "kept\n");
+      const linked = join(tmp, "linked");
+      mkdirSync(linked);
+      symlinkSync(outside, join(linked, "rehearsal-work"));
+      expect(removeRehearsalCopies(linked)).toEqual(["rehearsal-work"]);
+      const inside = join(tmp, "inside");
+      mkdirSync(join(inside, "rehearsal-work"), { recursive: true });
+      symlinkSync(outside, join(inside, "rehearsal-work", "rh_1"));
+      expect(removeRehearsalCopies(inside)).toEqual(["rh_1"]);
+      for (const dir of [linked, inside])
+        expect(existsSync(join(dir, "rehearsal-work"))).toBe(false);
+      expect(existsSync(join(outside, "theirs.md"))).toBe(true);
+    },
+  );
 });

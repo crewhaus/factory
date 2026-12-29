@@ -425,6 +425,21 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
     anchor: PEOPLE_BLOCK_TEMPLATE,
     window: 4000,
   },
+  // Home's assistant: every stored record it shows a model, a row at a time and the rows
+  // of one answer side by side, is classified at TrustOrigin "record" with the local layers
+  // only, and the records kept are tagged into the conversation's lineage.
+  {
+    name: "hangar-assistant-records",
+    path: "packages/hangar-server/src/assistant/pieces.ts",
+    requireTag: true,
+  },
+  // The member's own question to it: classified at "api" before the first model call (a
+  // malicious one is refused and never sent), then tagged.
+  {
+    name: "hangar-assistant-question",
+    path: "packages/hangar-server/src/assistant/turn.ts",
+    requireTag: true,
+  },
 ];
 
 /**
@@ -607,6 +622,14 @@ const DRIFT_SIGNALS: ReadonlyArray<DriftSignal> = [
     origin: "people",
     description: "builds the block that puts a person's profile notes in front of a model",
     contentNeedle: PEOPLE_BLOCK_TEMPLATE,
+  },
+  // A harness's stored records read back into a model call: a package that wraps
+  // them for a model classifies them again, at "record".
+  {
+    symbol: "record-origin-ingress",
+    origin: "record",
+    description: "puts a harness's stored records in front of a model",
+    contentNeedle: "<stored_record",
   },
 ];
 

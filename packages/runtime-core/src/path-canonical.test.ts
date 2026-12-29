@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lchmodSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -19,15 +20,25 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import * as path from "node:path";
-import { type PermissionRule, emptyRuleSet, evaluate } from "@crewhaus/permission-engine";
+import {
+  type PermissionRule,
+  emptyRuleSet,
+  evaluate,
+  evaluateWithReason,
+} from "@crewhaus/permission-engine";
 import { operativeValuesOf } from "@crewhaus/tool-executor";
 import { PATH_MAX, resolveContained } from "@crewhaus/tool-safety/fs";
 import {
   MAX_PATH_CHARS,
+  MOST_NAMES_OF_TEXTS,
   canonicalWorkspacePath,
+  homeRootSpellings,
   placeRecordingCanonicalizer,
+  textLandingReader,
+  textReadingOptions,
+  windowsSpelling,
   workspacePathCanonicalizer,
 } from "./path-canonical";
 import { linkToDirectoryOfLength } from "./test-helpers";
@@ -1841,4 +1852,547 @@ describe("placeRecordingCanonicalizer — a directory many words are read from i
     expect(perWord(64)).toBeLessThanOrEqual(4);
     expect(perWord(128)).toBe(perWord(64));
   }, 60_000);
+});
+
+describe("where a text from a tool that declares no paths lands", () => {
+  let base: string;
+  let root: string;
+  beforeEach(() => {
+    // base/{ws,inner,hangar/x}, and links in ws that lead up, out, to a file and to nothing.
+    base = realpathSync(mkdtempSync(path.join(tmpdir(), "text-landing-")));
+    root = path.join(base, "ws");
+    mkdirSync(path.join(root, "src"), { recursive: true });
+    mkdirSync(path.join(base, "inner"));
+    mkdirSync(path.join(base, "hangar"));
+    writeFileSync(path.join(base, "hangar", "x"), "x");
+    writeFileSync(path.join(root, "src", "app.ts"), "app");
+    for (const [link, to] of [
+      ["up", ".."],
+      ["lnk", path.join(base, "inner")],
+      ["notes", path.join("src", "app.ts")],
+      ["gone", path.join("..", "hangar", "later")],
+      ["loop", "loop"],
+      ["round", path.join("loop", "x")],
+    ] as const) {
+      symlinkSync(to, path.join(root, link));
+    }
+  });
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+  const lands = (text: string, at = root) => textLandingReader(at)(text);
+  const inBase = (...names: string[]) => names.map((name) => path.join(base, name));
+  /** The entry at `at`, not followed; `undefined` where there is none. */
+  const entryOf = (at: string) => {
+    try {
+      return lstatSync(at);
+    } catch {
+      return undefined;
+    }
+  };
+
+  test("every link along it is followed, before the `..` after it, and `..` is collapsed too", () => {
+    for (const [text, ...places] of [
+      ["up/hangar/x", "hangar/x"],
+      ["lnk/../hangar/x", "hangar/x", "ws/hangar/x"],
+      [`${"src/../".repeat(50)}up//hangar/./x/`, "hangar/x"],
+      ["../hangar/x", "hangar/x"],
+      ["src/new/a.ts", "ws/src/new/a.ts"],
+      ["missing/../up/hangar/x", "hangar/x"],
+      [".", "ws"],
+      ["src/..", "ws"],
+      ["hello world", "ws/hello world"],
+    ] as const) {
+      expect({ text, places: lands(text) }).toEqual({ text, places: inBase(...places) });
+      const absolute = `${root}/${text}`;
+      expect({ absolute, places: new Set(lands(absolute)) }).toEqual({
+        absolute,
+        places: new Set(inBase(...places)),
+      });
+    }
+    expect(lands("/")).toEqual(["/"]);
+  });
+
+  test("a link as its last name is a place, and so is where it leads", () => {
+    expect(lands("up")).toEqual(inBase("ws/up", ""));
+    expect(lands("up/")).toEqual(inBase("ws/up", ""));
+    expect(lands("notes")).toEqual(inBase("ws/notes", "ws/src/app.ts"));
+    expect(lands("gone")).toEqual(inBase("ws/gone", "hangar/later"));
+    // So is each link it leads on to: whatever opens the text goes through it.
+    symlinkSync("notes", path.join(root, "again"));
+    expect(lands("up/ws/again")).toEqual(inBase("ws/again", "ws/notes", "ws/src/app.ts"));
+  });
+
+  test("a loop of links opens nothing", () => {
+    expect(lands("loop/x")).toEqual([]);
+    expect(lands("round/x")).toEqual([]);
+    // The link that loops is an entry still: a tool may replace it.
+    expect(lands("loop")).toEqual(inBase("ws/loop"));
+  });
+
+  /** What the engine decides of `input`, from a tool that declares no paths, with `kept` in `base`. */
+  const decide = (input: unknown, readOnly: boolean, ...kept: string[]) =>
+    evaluateWithReason(
+      { toolName: "Remote", input, readOnly, destructive: false },
+      "auto",
+      { ...emptyRuleSet, yaml: [{ type: "alwaysAllow", pattern: "Remote", source: "yaml" }] },
+      {
+        [readOnly ? "credentialRoots" : "protectedRoots"]: inBase(...kept),
+        ...textReadingOptions(root),
+      },
+    );
+  /** Both kinds of call are refused, each for the kept place it names. */
+  const refused = (input: unknown, ...kept: string[]): void => {
+    for (const [readOnly, says] of [
+      [true, "names a credential file"],
+      [false, "names a path where"],
+    ] as const) {
+      const { decision, reason } = decide(input, readOnly, ...kept);
+      expect({ input, readOnly, decision }).toEqual({ input, readOnly, decision: "deny" });
+      expect(reason).toContain(says);
+      expect(reason).toContain("no rule can allow that");
+      expect(reason).not.toContain("cannot be told");
+    }
+  };
+
+  test("a directory that may not be searched ends the walk at what was reached", () => {
+    const locked = path.join(base, "hangar", "locked");
+    mkdirSync(path.join(locked, "in"), { recursive: true });
+    mkdirSync(path.join(base, "shut", "in"), { recursive: true });
+    symlinkSync(path.join("..", "hangar", "locked"), path.join(root, "lk"));
+    symlinkSync(path.join("..", "hangar"), path.join(root, "h"));
+    // Links in the kept directory, and to one of them, that lead behind the other.
+    symlinkSync(path.join("..", "shut", "in", "f"), path.join(base, "hangar", "out"));
+    symlinkSync(path.join("..", "hangar", "out"), path.join(root, "far"));
+    chmodSync(locked, 0o000);
+    chmodSync(path.join(base, "shut"), 0o000);
+    try {
+      for (const platform of [process.platform, "win32"] as const) {
+        onPlatform(platform, () => {
+          expect(lands("lk/x/y")).toEqual(inBase("hangar/locked/x/y"));
+          expect(lands("lk/x/../y")).toEqual(inBase("hangar/locked/y"));
+          expect(lands("up/hangar/out")).toEqual(inBase("hangar/out", "shut/in/f"));
+          expect(lands("far")).toEqual(inBase("ws/far", "hangar/out", "shut/in/f"));
+          expect(lands("up/shut/a")).toEqual(inBase("shut/a"));
+          for (const text of ["lk", "lk/x", "lk/x/y", "up/hangar/out", "h/out", "far"]) {
+            refused({ text }, "hangar");
+          }
+          refused("up/hangar/out", "shut/in");
+          expect(decide("up/shut/a", false, "hangar").decision).toBe("allow");
+        });
+      }
+    } finally {
+      chmodSync(locked, 0o700);
+      chmodSync(path.join(base, "shut"), 0o700);
+    }
+  });
+
+  test("where a link this process may not read leads cannot be told", () => {
+    // Only macOS gives a link a mode of its own, and the superuser reads every one.
+    if (process.platform !== "darwin" || process.getuid?.() === 0) return;
+    symlinkSync(path.join("..", "hangar"), path.join(root, "closed"));
+    symlinkSync("closed", path.join(root, "on"));
+    lchmodSync(path.join(root, "closed"), 0o000);
+    // The system goes through it.
+    expect(existsSync(path.join(root, "closed", "x"))).toBe(true);
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      onPlatform(platform, () => {
+        for (const text of ["closed", "closed/x", "closed/new/y", "on/x", "up/ws/closed/x"]) {
+          expect({ platform, text, places: lands(text) }).toEqual({
+            platform,
+            text,
+            places: undefined,
+          });
+          for (const readOnly of [true, false]) {
+            const { decision, reason } = decide({ text }, readOnly, "hangar");
+            expect({ text, decision }).toEqual({ text, decision: "deny" });
+            expect(reason).toContain("where a path in the call leads cannot be told");
+          }
+        }
+      });
+    }
+  });
+
+  test("a name that holds a `\\` is one name, and a key further in may be a link's", () => {
+    if (process.platform === "win32") return;
+    const name = "a\\..\\..\\b";
+    writeFileSync(path.join(base, "hangar", name), "b");
+    symlinkSync(path.join("..", "hangar"), path.join(root, "h"));
+    for (const at of [`h/${name}`, `up/hangar/${name}`, `${base}/hangar/${name}`]) {
+      refused({ at }, "hangar");
+    }
+    refused("up/hangar/zz\\..\\..\\new", "hangar");
+    refused({ files: { h: "v" } }, "hangar");
+    for (const readOnly of [true, false]) {
+      expect(decide({ h: "v" }, readOnly, "hangar").decision).toBe("allow");
+    }
+  });
+
+  test("a link that leads through a file the credential check knows by name is refused", () => {
+    mkdirSync(path.join(root, "pkg"));
+    symlinkSync(path.join("..", "..", "vault"), path.join(root, "pkg", ".env"));
+    symlinkSync(path.join("pkg", ".env"), path.join(root, "x"));
+    for (const text of ["pkg/.env", "x"]) {
+      const { decision, reason } = decide(text, true, "hangar");
+      expect({ text, decision }).toEqual({ text, decision: "deny" });
+      expect(reason).toContain("names a credential file");
+    }
+  });
+
+  test("a `~`, and any name after it, is read from the home directory", () => {
+    const kept = `no-such-${crypto.randomUUID()}.env`;
+    for (const start of ["~", "~some-account", "~Some Full Name", "~some-account/.."]) {
+      const { decision, reason } = evaluateWithReason(
+        {
+          toolName: "Remote",
+          input: `${start}/${start.endsWith("..") ? `${path.basename(homedir())}/` : ""}${kept}`,
+          readOnly: true,
+          destructive: false,
+        },
+        "auto",
+        emptyRuleSet,
+        { credentialRoots: [path.join(homedir(), kept)], ...textReadingOptions(root) },
+      );
+      expect({ start, decision }).toEqual({ start, decision: "deny" });
+      expect(reason).toContain("names a credential file");
+    }
+  });
+
+  test("ordinary messages stay as they are written, whatever they hold and however long", () => {
+    for (const text of [
+      "hello world ".repeat(400),
+      "x".repeat(5_000),
+      Buffer.from("a message of many bytes ".repeat(500)).toString("base64"),
+      JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ id: i, at: "a/b" }))),
+      "é".repeat(300),
+      "日本語の文章".repeat(40),
+      "日本語の文章".repeat(400),
+      "one\0two",
+      "src/\0/app.ts",
+      `src/${"n".repeat(256)}/x`,
+      "/.well-known/acme",
+      "/.well-known/../.other/x",
+      "a/".repeat(100_000),
+    ]) {
+      const shown = { text: text.slice(0, 40), length: text.length };
+      const written = text.startsWith("/") ? path.resolve(text) : path.join(root, text);
+      const whole = written.endsWith("/") ? written.slice(0, -1) : written;
+      expect({ ...shown, same: lands(text)?.map((at) => at === whole) }).toEqual({
+        ...shown,
+        same: [true],
+      });
+    }
+  });
+
+  test("on macOS, where a name right below `/` starts with a dot and is there, what follows it cannot be told", () => {
+    expect(lands("/.well-known/acme")).toEqual(["/.well-known/acme"]);
+    expect(lands("notes/.vol/x")).toEqual(inBase("ws/src/app.ts/.vol/x"));
+    if (process.platform !== "darwin") {
+      expect(lands("/.vol/1/2")).toEqual(["/.vol/1/2"]);
+      return;
+    }
+    const dotted = readdirSync("/").filter((name) => name.startsWith("."));
+    expect(dotted.length).toBeGreaterThan(0);
+    for (const text of ["/.file/id=1.2", "/.VOL/1/2", ...dotted.map((name) => `/${name}/1/2`)]) {
+      expect({ text, places: lands(text) }).toEqual({ text, places: undefined });
+      expect(lands(`src/../../../${"../".repeat(40)}${text.slice(1)}`)).toBeUndefined();
+      for (const input of [text, `file://${text}`]) {
+        for (const readOnly of [true, false]) {
+          const { decision, reason } = decide({ input }, readOnly, "hangar");
+          expect({ input, decision }).toEqual({ input, decision: "deny" });
+          expect(reason).toContain("where a path in the call leads cannot be told");
+        }
+      }
+    }
+    // With nothing behind it, it is the entry it is.
+    expect(lands("/.file")).toEqual(["/.file"]);
+    expect(decide("/.well-known/acme", false, "hangar").decision).toBe("allow");
+  });
+
+  test("a link the system keeps for a running program leads where it says", () => {
+    if (process.platform !== "linux") return;
+    const above = path.dirname(realpathSync(process.cwd()));
+    expect(lands("/proc/self/cwd/../x")).toContain(path.join(above, "x"));
+    expect(lands(`/proc/self/root${base}/hangar/x`)).toContain(path.join(base, "hangar", "x"));
+    refused(`/proc/self/root${base}/hangar/x`, "hangar");
+  });
+
+  test("a Windows path to a share on another computer is a place as written, and nothing is looked up", () => {
+    // Read with this system's names: the first of `base` stands for the other computer, so a
+    // link along the path would be followed if anything were looked up.
+    onPlatform("win32", () => {
+      const share = `/${root}/up/hangar/x`;
+      expect(lands(share)).toEqual([path.normalize(share)]);
+      expect(lands(`/${root}/lnk/../x`)).toEqual([path.join(root, "x")]);
+      // Any other path is followed.
+      expect(lands(`${root}/up/hangar/x`)).toEqual(inBase("hangar/x"));
+      expect(lands("again/../up")).toEqual(inBase("ws/up", ""));
+    });
+  });
+
+  test("a share on the computer the workspace itself lies on is walked as any path is", () => {
+    // As above, the first name of `base` stands for that computer.
+    onPlatform("win32", () => {
+      const share = `/${root}`;
+      expect(lands(`${share}/up/hangar/x`, share)).toEqual(inBase("hangar/x"));
+      const [first] = root.split("/").filter((name) => name !== "");
+      expect(lands(`//${first}2/up/x`, share)).toEqual([`/${first}2/up/x`]);
+    });
+  });
+
+  test("on Windows a path is compared by the drive it is on, however it is spelled", () => {
+    const none = new Set<string | undefined>();
+    const from = (text: string, cwd = "C:\\base\\ws", hosts = none) => {
+      const spelled = windowsSpelling(text, cwd, hosts);
+      return spelled === undefined ? undefined : path.win32.resolve(cwd, spelled);
+    };
+    for (const [text, place] of [
+      ["/Users/me/x", "C:\\Users\\me\\x"],
+      ["\\Users\\me\\x", "C:\\Users\\me\\x"],
+      ["C:notes\\x", "C:\\base\\ws\\notes\\x"],
+      ["c:..\\x", "C:\\base\\x"],
+      ["C:", "C:\\base\\ws"],
+      ["E:x", "E:\\x"],
+      ["\\\\?\\C:\\Users\\x", "C:\\Users\\x"],
+      ["\\\\.\\C:\\Users\\x", "C:\\Users\\x"],
+      ["\\??\\C:\\Users\\x", "C:\\Users\\x"],
+      ["//?/C:/Users/x", "C:\\Users\\x"],
+      ["\\\\?\\UNC\\host\\share\\x", "\\\\host\\share\\x"],
+      ["\\\\localhost\\C$\\Users\\x", "C:\\Users\\x"],
+      ["\\\\?\\UNC\\127.0.0.1\\c$", "c:\\"],
+      [`//${hostname()}/C$/Users/x`, "C:\\Users\\x"],
+      ["\\\\host\\C$\\x", "\\\\host\\C$\\x"],
+      ["\\\\localhost\\share\\x", "\\\\localhost\\share\\x"],
+      ["src/x.ts", "C:\\base\\ws\\src\\x.ts"],
+      ["D:\\x", "D:\\x"],
+      ["\\\\.\\pipe\\x", undefined],
+      ["\\\\?\\Volume{0}\\Users\\x", undefined],
+    ] as const) {
+      expect({ text, place: from(text) }).toEqual({ text, place });
+    }
+    // The `..` stay: a link in front of one is followed first.
+    expect(windowsSpelling("/lnk/../x", "C:\\ws", none)).toBe("C:/lnk/../x");
+    expect(windowsSpelling("C:lnk/../x", "C:\\ws", none)).toBe("./lnk/../x");
+    // A workspace on a share, whose places are spelled by it.
+    const share = "\\\\localhost\\C$\\ws";
+    expect(from("/x", share)).toBe("\\\\localhost\\C$\\x");
+    const own = new Set<string | undefined>(["localhost"]);
+    expect(from("\\\\localhost\\C$\\x", share, own)).toBe("\\\\localhost\\C$\\x");
+    // The directory kept for another drive.
+    process.env["=E:"] = "E:\\there";
+    try {
+      expect(from("E:x")).toBe("E:\\there\\x");
+    } finally {
+      Reflect.deleteProperty(process.env, "=E:");
+    }
+    onPlatform("win32", () => {
+      expect(lands("//?/C:/x")).toEqual(inBase("ws/C:/x"));
+      expect(lands("//./pipe/x")).toBeUndefined();
+      expect(lands("//./pipe/a\0b")).toBeUndefined();
+    });
+  });
+
+  test("a second name macOS keeps for a directory is no place of its own", () => {
+    if (process.platform !== "darwin") return;
+    expect(lands("/System/Volumes/Data/Users/no-such-user")).toEqual(["/Users/no-such-user"]);
+  });
+
+  test("below the longest path the system takes, an entry that is there cannot be told", () => {
+    // `deep` is a directory with room for a name of one letter and no more.
+    linkToDirectoryOfLength(root, "deep", PATH_MAX - 3);
+    const deep = realpathSync(path.join(root, "deep"));
+    writeFileSync(path.join(root, "deep", "a"), "a");
+    writeFileSync(path.join(root, "deep", "bc"), "bc");
+    expect(Buffer.byteLength(path.join(deep, "bc"))).toBe(PATH_MAX);
+    expect(lands("deep/a")).toEqual([`${deep}/a`]);
+    expect(lands("deep/bc")).toBeUndefined();
+    expect(lands("deep/BC/x")).toBeUndefined();
+    // One that is not there is where it is written, and so is a message of a tool that runs there.
+    expect(lands("deep/de")).toEqual([`${deep}/de`]);
+    expect(lands("deep/def/x")).toEqual([`${deep}/def/x`]);
+    for (const text of ["日本語の文章".repeat(40), "é".repeat(300), "hello world"]) {
+      expect(lands(text, path.join(root, "deep"))).toEqual([`${deep}/${text}`]);
+    }
+    linkToDirectoryOfLength(root, "past", PATH_MAX + 5);
+    writeFileSync(path.join(root, "past", "a"), "a");
+    expect(lands("past/a")).toBeUndefined();
+    expect(lands("past/none")).toBeUndefined();
+  });
+
+  test("a workspace opened through a link is read from where it is named and from where it lies", () => {
+    mkdirSync(path.join(base, "far"));
+    const opened = path.join(base, "far", "opened");
+    symlinkSync(root, opened);
+    expect(new Set(lands("../hangar/x", opened))).toEqual(
+      new Set(inBase("hangar/x", "far/hangar/x")),
+    );
+    // With its `..` collapsed, from both of them too.
+    expect(new Set(lands("src/../../hangar/x", opened))).toEqual(
+      new Set(inBase("hangar/x", "far/hangar/x")),
+    );
+    expect(lands("lnk/../../hangar/x", opened)).toContain(inBase("hangar/x")[0] as string);
+    expect(lands("src/app.ts", opened)).toEqual(inBase("ws/src/app.ts"));
+    expect(lands(`${opened}/up/hangar/x`, opened)).toEqual(inBase("hangar/x"));
+  });
+
+  test("each path is looked up once in a call, and nothing below a name that is not there", () => {
+    const asked: string[] = [];
+    const read = textLandingReader(root, (at) => {
+      asked.push(at);
+      return entryOf(at);
+    });
+    read("up/hangar/x");
+    const first = [...asked];
+    expect(new Set(first).size).toBe(first.length);
+    read("up/hangar/x");
+    read(`${root}/../ws/up/hangar/x`);
+    read("src");
+    const known = asked.length;
+    // The one that is not there, and nothing of what is written below it.
+    read(`none/${"a/".repeat(50_000)}`);
+    expect(asked.slice(known)).toEqual([path.join(root, "none")]);
+    read("none/other");
+    read("src/../none");
+    expect(asked.slice(known)).toEqual([path.join(root, "none")]);
+    // A name no volume holds is not asked for at all.
+    for (const name of ["n".repeat(256), "日本".repeat(3_000), "a\0b"]) read(`${name}/x`);
+    expect(asked.slice(known)).toEqual([path.join(root, "none")]);
+    expect(new Set(asked).size).toBe(asked.length);
+  });
+
+  test("a call asks for so many names, and where the texts after them land cannot be told", () => {
+    let names = 0;
+    const read = textLandingReader(root, (at) => {
+      names += at.split("/").length - 1;
+      return entryOf(at);
+    });
+    const each = path.join(root, "w").split("/").length - 1;
+    const most = Math.floor(MOST_NAMES_OF_TEXTS / each);
+    const texts = Array.from({ length: most + 10 }, (_, i) => `w${i}`);
+    expect(texts.filter((text) => read(text) === undefined)).toEqual(texts.slice(most));
+    expect(names).toBe(most * each);
+    // What has been looked up is known, and a reader of another call starts anew.
+    expect(read("w0/x")).toEqual([path.join(root, "w0", "x")]);
+    expect(read("other")).toBeUndefined();
+    expect(names).toBe(most * each);
+    expect(lands("other")).toEqual(inBase("ws/other"));
+    // Slow by construction: as many paths as one call may look up.
+  }, 20_000);
+
+  test("a call past what it may look up is refused with what to send in its place", () => {
+    const words = Array.from({ length: MOST_NAMES_OF_TEXTS / 2 }, (_, i) => `w${i}`);
+    const reading = {
+      ...textReadingOptions(root),
+      textLanding: textLandingReader(root, () => undefined),
+    };
+    const { decision, reason } = evaluateWithReason(
+      { toolName: "Remote", input: { words }, readOnly: false, destructive: false },
+      "auto",
+      emptyRuleSet,
+      { protectedRoots: inBase("hangar"), ...reading },
+    );
+    expect(decision).toBe("deny");
+    expect(reason).toContain("where a path in the call leads cannot be told");
+    expect(reason).toEndWith("or send the input in smaller parts");
+    // Slow by construction: more paths than one call may look up.
+  }, 20_000);
+
+  test("wherever the system opens a text, the place it opened is among the answers", () => {
+    const seed = Math.floor(Math.random() * 2 ** 31);
+    let state = seed;
+    const random = (below: number): number => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % below;
+    };
+    const oneOf = <T>(list: readonly T[]): T => list[random(list.length)] as T;
+    const entry = (at: string) => {
+      const { dev, ino } = statSync(at);
+      return `${dev}:${ino}`;
+    };
+    let opened = 0;
+    for (let round = 0; round < 40; round++) {
+      const tree = path.join(base, `tree${round}`);
+      const ws = path.join(tree, "a", "ws");
+      mkdirSync(ws, { recursive: true });
+      const NAMES = ["a", "b", "c", "ws", "l", "m"];
+      const text = (): string => {
+        const written = Array.from({ length: 1 + random(6) }, () => oneOf([...NAMES, "..", "."]));
+        const relative = written.join(oneOf(["/", "/", "//"])) + oneOf(["", "", "/"]);
+        return oneOf(["", "", `${tree}/`, `${ws}/`]) + relative;
+      };
+      const dirs = [tree, path.join(tree, "a"), ws];
+      for (let i = 0; i < 24; i++) {
+        const at = path.join(oneOf(dirs), oneOf(NAMES));
+        if (entryOf(at) !== undefined) continue;
+        const kind = random(3);
+        if (kind === 0) {
+          mkdirSync(at);
+          dirs.push(at);
+        } else if (kind === 1) writeFileSync(at, "");
+        else symlinkSync(text(), at);
+      }
+      const read = textLandingReader(ws);
+      for (let i = 0; i < 60; i++) {
+        const written = text();
+        const places = read(written);
+        // By the text as the system is handed it, and by one a tool collapsed first.
+        for (const at of [
+          written.startsWith("/") ? written : `${ws}/${written}`,
+          path.resolve(ws, written),
+        ]) {
+          let there: string;
+          try {
+            there = entry(at);
+          } catch {
+            continue;
+          }
+          opened++;
+          const found = (places ?? []).some((place) => {
+            const own = entryOf(place);
+            return own !== undefined && !own.isSymbolicLink() && `${own.dev}:${own.ino}` === there;
+          });
+          expect({ seed, round, written, at, places, found }).toEqual({
+            seed,
+            round,
+            written,
+            at,
+            places,
+            found: true,
+          });
+        }
+      }
+    }
+    expect({ seed, enough: opened > 200 }).toEqual({ seed, enough: true });
+    // Slow by construction: forty directory trees.
+  }, 20_000);
+
+  test("what the engine places a text by: the workspace, the home directory, and a reader of its own", () => {
+    const opened = path.join(base, "opened");
+    symlinkSync(root, opened);
+    const reading = textReadingOptions(opened);
+    expect(reading.workspaceRoots).toEqual([opened, root]);
+    expect(reading.homeRoots).toEqual(homeRootSpellings());
+    // A link that leads elsewhere since is read again by the next evaluation.
+    expect(reading.textLanding("up/x")).toEqual(inBase("x"));
+    unlinkSync(path.join(root, "up"));
+    symlinkSync(path.join("..", "inner"), path.join(root, "up"));
+    expect(reading.textLanding("up/x")).toEqual(inBase("x"));
+    expect(textReadingOptions(opened).textLanding("up/x")).toEqual(inBase("inner/x"));
+  });
+
+  test("the home directory by its absolute spellings, and by none where the system names no such one", () => {
+    const home = path.join(base, "home");
+    symlinkSync(path.join(base, "inner"), home);
+    expect(homeRootSpellings(() => home)).toEqual([home, path.join(base, "inner")]);
+    expect(homeRootSpellings(() => root)).toEqual([root]);
+    for (const at of ["", "me", "./me"]) expect(homeRootSpellings(() => at)).toEqual([]);
+    expect(
+      homeRootSpellings(() => {
+        throw new Error("no home directory");
+      }),
+    ).toEqual([]);
+    expect(homeRootSpellings()[0]).toBe(path.resolve(homedir()));
+  });
 });

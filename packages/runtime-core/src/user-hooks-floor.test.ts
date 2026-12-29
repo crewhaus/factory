@@ -325,7 +325,17 @@ describe("the user-level hooks file on the runtime-state floor", () => {
     mkdirSync(hangar, { recursive: true });
     const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
     for (const cwd of ["../..", home]) {
-      expect(decideAt(ws, "typecheck", { cwd }, { protectedRoots: roots }).decision).toBe("deny");
+      const [key, input] = ["typecheck", { cwd }] as const;
+      const verdict = decideAt(ws, key, input, { protectedRoots: roots });
+      expect({ key, input, decision: verdict.decision }).toEqual({ key, input, decision: "deny" });
+      expect({ key, input, above: verdict.reason?.includes("acts on everything beneath") }).toEqual(
+        { key, input, above: true },
+      );
+      expect({ key, input, floor: verdict.reason?.includes("no rule can allow that") }).toEqual({
+        key,
+        input,
+        floor: true,
+      });
     }
     // `projects` holds the workspace and no root outside it: the rules decide.
     expect(decideAt(ws, "typecheck", { cwd: ".." }, { protectedRoots: roots }).decision).toBe(

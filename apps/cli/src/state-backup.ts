@@ -74,6 +74,7 @@ import { dirname, join, resolve } from "node:path";
 import {
   APPROVALS_FILE_REL,
   PEOPLE_ARTIFACT_DIRS,
+  REHEARSAL_COPIES_DIR,
   RUN_TOKEN_FILES,
   peopleArtifactsIn,
   withoutSessionApprovals,
@@ -86,6 +87,7 @@ export {
   peopleArtifactsIn,
   peopleArtifactsOf,
   removePeopleArtifacts,
+  removeRehearsalCopies,
   removeRunTokens,
 } from "@crewhaus/harness-lifecycle";
 
@@ -96,11 +98,13 @@ export const MANIFEST_FILENAME = "backup-manifest.json";
  * What a backup leaves out by default, relative to the state directory: the
  * run tokens (exactly those files; `--include` keeps one, and a restore loses
  * nothing without them), and the people records (an entry ending in `/` is
- * every file under that directory; only `--include-people` keeps them).
+ * every file under that directory; only `--include-people` keeps them), and the copy a
+ * rehearsal that is running works in.
  */
 export const DEFAULT_BACKUP_EXCLUDES: readonly string[] = [
   ...RUN_TOKEN_FILES,
   ...PEOPLE_ARTIFACT_DIRS.map((dir) => `${dir}/`),
+  `${REHEARSAL_COPIES_DIR}/`,
 ];
 
 /** Whether a state-dir-relative path is one {@link DEFAULT_BACKUP_EXCLUDES} names. */

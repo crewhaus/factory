@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { approvalItemRef } from "@crewhaus/attention";
 import { makeFixtureHarness } from "./fixture";
+import { MENU_ACTION_PROVIDERS } from "./menu/actions";
 import {
   type IndexHarness,
   type OmniEntry,
@@ -446,16 +447,33 @@ describe("GET /api/search", () => {
 describe("the controls the menu proposes", () => {
   test("pause and resume run the API's own controls, each with a twin that names the harness", () => {
     const harnesses = [{ id: "hrn_1", specName: "support-bot", dir: "/h/support" }];
-    const pause = matchActions("pause support", harnesses);
+    const holds = () => true;
+    const pause = matchActions("pause support", harnesses, 5, holds);
     expect(pause).toHaveLength(1);
     expect(pause[0]?.operation).toBe("controls.pause");
     expect(pause[0]?.params).toEqual({ id: "hrn_1" });
     expect(pause[0]?.cliTwin).toBe("crewhaus daemon pause '/h/support'");
-    const resume = matchActions("resume support", harnesses);
+    const resume = matchActions("resume support", harnesses, 5, holds);
     expect(resume[0]?.operation).toBe("controls.resume");
     // Finishing current work stays the one process drain: one verb, one action.
     const drain = matchActions("drain support", harnesses);
     expect(drain.map((a) => [a.route, a.operation])).toEqual([["procDrain", undefined]]);
+  });
+
+  test("an action that needs a permission is offered only to someone known to hold it", () => {
+    const harnesses = [
+      { id: "hrn_1", specName: "support-bot", dir: "/h/support", groups: [], tags: [] },
+    ];
+    const guarded = MENU_ACTION_PROVIDERS.filter((action) => action.permission !== undefined);
+    expect(guarded.length).toBeGreaterThan(1);
+    const index = createOmniIndex({ build: () => [], token: () => "same" });
+    for (const { verb } of guarded) {
+      expect(matchActions(`${verb} support`, harnesses)).toEqual([]);
+      expect(index.search(`${verb} support`, harnesses).actions).toEqual([]);
+      expect(matchActions(`${verb} support`, harnesses, 5, () => true)).toHaveLength(1);
+    }
+    // An action that declares no permission is decided by its own route.
+    expect(matchActions("start support", harnesses)).toHaveLength(1);
   });
 
   test("through search: offered only where the caller holds h.control", async () => {
@@ -482,6 +500,48 @@ describe("the controls the menu proposes", () => {
       expect(ownerPause.map((x) => x.params.id).sort()).toEqual([a.id, b.id].sort());
       // The process verbs keep their own reach.
       expect((await search(operator.secret, "drain paws-alpha")).length).toBe(1);
+    } finally {
+      await home.t.stop();
+    }
+  }, 30_000); // two members' device sign-ins
+
+  test("the assistant's row: last, only while it answers, and only for someone who may ask", async () => {
+    const { assistantHome } = await import("./assistant/__test__/assistant-home");
+    const home = await assistantHome({ off: true });
+    try {
+      const a = await home.harness("asks-alpha");
+      await home.harness("asks-bravo");
+      const operator = await home.member("Ozzie", "operator", { scope: `harness:${a.id}` });
+      const viewer = await home.member("Vinnie", "viewer");
+      const actions = async (secret: string | undefined, q: string) =>
+        (
+          await home.call("GET", `/api/search?q=${encodeURIComponent(q)}`, {
+            ...(secret !== undefined ? { secret } : {}),
+          })
+        ).body["actions"] as Record<string, unknown>[];
+      expect(await actions(undefined, "why is it slow")).toEqual([]);
+      const on = await home.settings({ enabled: true, provider: "anthropic" });
+      expect(on.status).toBe(200);
+      const row = {
+        id: "ask",
+        label: "Ask the assistant: “why is it slow”",
+        route: "assistant.ask",
+        operation: "assistant.ask",
+        params: {},
+        cliTwin: null,
+        confirm: false,
+      };
+      expect(await actions(undefined, "why is it slow")).toEqual([row]);
+      expect(await actions(operator.secret, "why is it slow")).toEqual([row]);
+      expect(await actions(viewer.secret, "why is it slow")).toEqual([]);
+      const both = await actions(undefined, "pause asks-alpha");
+      expect(both.map((action) => action["operation"])).toEqual([
+        "controls.pause",
+        "assistant.ask",
+      ]);
+      expect(both.map((action) => action["confirm"])).toEqual([true, false]);
+      expect(await actions(undefined, "")).toEqual([]);
+      expect(home.model.requests).toHaveLength(0);
     } finally {
       await home.t.stop();
     }

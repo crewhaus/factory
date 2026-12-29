@@ -5,21 +5,29 @@
  * from a decision are read and ended under that same lock.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   type StandingRuleRow,
   casAppendLocked,
+  foldStates,
   readStandingRules,
+  segmentRel,
   standingRulesLedger,
   withLedgerLock,
 } from "@crewhaus/control-records";
 import { readSpecText } from "@crewhaus/harness-supervisor";
 import { specRevision } from "@crewhaus/ir/policy";
-import { appendSettingsRule } from "@crewhaus/permission-engine";
+import { appendSettingsRule, loadSettingsRules } from "@crewhaus/permission-engine";
 import { generateApprovalId } from "@crewhaus/session-store";
-import { SPEC_MAX_BYTES, createStandingRule, endDerivedRules, endExpiredRules } from "./rules";
+import {
+  SPEC_MAX_BYTES,
+  createStandingRule,
+  endDerivedRules,
+  endExpiredRules,
+  revokeStandingRule,
+} from "./rules";
 import { NOW, removeTempDirs, settingsOf, tempDir, treeBytes } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -296,4 +304,120 @@ describe("a rule made from a decision", () => {
     expect(asked).toBe(0);
     expect(allows(harness)).toEqual(["Write(notes/a.md)"]);
   });
+});
+
+// Root writes a file whatever its mode says.
+describe.skipIf(process.getuid?.() === 0)("a rule that ends while its record is closed", () => {
+  /** Three rules, one of them due to end first: their ids by pattern, and the record's file. */
+  async function three() {
+    const harness = tempDir();
+    await ruleEnding(harness, "Write(revoked.txt)", NOW + 10 * HOUR);
+    await ruleEnding(harness, "Write(ending.txt)", NOW + HOUR);
+    await ruleEnding(harness, "Write(kept.txt)", NOW + 10 * HOUR);
+    const read = readStandingRules(harness);
+    if (read.state !== "present") throw new Error(read.state);
+    const ids = new Map(read.rows.map((row) => [row.pattern, row.id]));
+    const file = join(harness, segmentRel(standingRulesLedger(harness).records, 1));
+    const revoke = (pattern: string) =>
+      revokeStandingRule({
+        harnessDir: harness,
+        id: ids.get(pattern) as string,
+        revokedBy: ACTOR,
+        now: NOW + 2 * HOUR,
+      });
+    const loaded = () =>
+      loadSettingsRules(harness, { now: () => NOW + 2 * HOUR }).map((rule) => rule.pattern);
+    const states = () => {
+      const now = readStandingRules(harness);
+      return now.state === "present" ? now.rows.map((row) => row.state) : [now.state];
+    };
+    return { harness, ids, file, revoke, loaded, states };
+  }
+
+  test("one revoked and one past its end allow nothing from then on, and stay ended", async () => {
+    const t = await three();
+    let now = NOW;
+    const running = loadSettingsRules(t.harness, { now: () => now });
+    chmodSync(t.file, 0o400);
+    const answer = await t.revoke("Write(revoked.txt)");
+    expect(answer).toMatchObject({ outcome: "revoked", settingsRemoved: true });
+    const during = [t.states(), t.loaded(), allows(t.harness)];
+    // Asked again, each has ended already, and nothing is due.
+    expect(await t.revoke("Write(revoked.txt)")).toMatchObject({ outcome: "ended" });
+    expect(await t.revoke("Write(ending.txt)")).toMatchObject({ outcome: "ended" });
+    expect(await endExpiredRules(t.harness, NOW + 2 * HOUR)).toBe(0);
+    chmodSync(t.file, 0o600);
+    const ended = [["revoked", "expired", "active"], ["Write(kept.txt)"], ["Write(kept.txt)"]];
+    expect(during).toEqual(ended);
+    expect([t.states(), t.loaded(), allows(t.harness)]).toEqual(ended);
+    // An entry that comes back by hand is not loaded, and a run already going stopped using it.
+    appendSettingsRule(t.harness, { type: "alwaysAllow", pattern: "Write(revoked.txt)" });
+    expect(t.loaded()).toEqual(["Write(kept.txt)"]);
+    now += 2_000;
+    expect(running.map((rule) => [rule.pattern, rule.live?.()])).toEqual([
+      ["Write(revoked.txt)", false],
+      ["Write(ending.txt)", false],
+      ["Write(kept.txt)", true],
+    ]);
+    const byLines = foldStates(standingRulesLedger(t.harness));
+    expect(byLines.ok && [...byLines.objects.values()].map((o) => o.state)).toEqual([
+      "active",
+      "active",
+      "active",
+    ]);
+  });
+
+  // A folder's mode stops no one on Windows.
+  test.skipIf(process.platform === "win32")(
+    "one that may be due and whose claims can't be read is named, and the others end",
+    async () => {
+      const t = await three();
+      const id = t.ids.get("Write(ending.txt)") as string;
+      const claims = join(t.harness, standingRulesLedger(t.harness).claims);
+      const own = join(claims, "gen", id);
+      const end = () => endExpiredRules(t.harness, NOW + 11 * HOUR);
+      chmodSync(claims, 0);
+      const none = await end().then(String, String);
+      chmodSync(claims, 0o700);
+      expect(none).toContain(`${id}: this rule was not stopped`);
+      expect(t.states()).toEqual(["active", "active", "active"]);
+      chmodSync(own, 0);
+      const some = await end().then(String, String);
+      // What a decision made is asked for the same way: which rules can't be read is said.
+      const derived = await endDerivedRules({
+        harnessDir: t.harness,
+        ref: generateApprovalId(),
+        end: true,
+        revokedBy: async () => ACTOR,
+        now: () => NOW,
+      });
+      chmodSync(own, 0o700);
+      expect(some).toContain(`${id}: this rule was not stopped`);
+      expect(some).not.toContain(t.harness);
+      expect(derived).toMatchObject({ state: "read", anomalies: true, unread: [id] });
+      expect(t.states()).toEqual(["expired", "active", "expired"]);
+      expect(await end()).toBe(1);
+    },
+  );
+
+  // A folder's mode stops no one on Windows.
+  test.skipIf(process.platform === "win32")(
+    "one whose claims can't be read is not revoked, and the answer says so and why",
+    async () => {
+      const t = await three();
+      const id = t.ids.get("Write(revoked.txt)") as string;
+      const claims = join(t.harness, standingRulesLedger(t.harness).claims);
+      for (const folder of [join(claims, "gen", id), claims]) {
+        chmodSync(folder, 0);
+        const answer = await t.revoke("Write(revoked.txt)").finally(() => chmodSync(folder, 0o700));
+        expect(answer.outcome).toBe("unavailable");
+        const { reason } = answer as { reason: string };
+        expect(reason).toContain("this rule was not stopped");
+        expect(reason).toContain(`gen/${id}/2`);
+        expect(reason).not.toContain(t.harness);
+      }
+      expect(t.states()[0]).toBe("active");
+      expect(await t.revoke("Write(revoked.txt)")).toMatchObject({ outcome: "revoked" });
+    },
+  );
 });

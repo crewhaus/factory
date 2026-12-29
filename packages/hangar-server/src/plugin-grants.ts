@@ -29,10 +29,12 @@ import {
   mintId,
 } from "@crewhaus/control-contract";
 import {
+  type CasAnswer,
   type Ledger,
   type LedgerRecord,
+  casAppendForLineLocked,
   casAppendLocked,
-  foldStates,
+  foldStanding,
   withLedgerLock,
 } from "@crewhaus/control-records";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
@@ -143,11 +145,12 @@ function grantRowOf(record: LedgerRecord): PluginGrantRow | undefined {
 }
 
 /**
- * Fold the grants ledger: each plugin's newest grant object. A read: it opens the
+ * Fold the grants ledger: each plugin's newest grant object, as its newest move leaves it, also
+ * while that move has no line yet. A read: it opens the
  * ledger's segments read-only and writes nothing, so an absent ledger is no grants.
  */
 export function readPluginGrants(hangarRoot: string): PluginGrantsRead {
-  const fold = foldStates(pluginGrantsLedger(hangarRoot));
+  const fold = foldStanding(pluginGrantsLedger(hangarRoot));
   if (!fold.ok) {
     if (fold.code === "not-found") return { ok: true, grants: new Map() };
     return { ok: false, reason: fold.reason };
@@ -157,6 +160,10 @@ export function readPluginGrants(hangarRoot: string): PluginGrantsRead {
   for (const object of fold.objects.values()) {
     const row = grantRowOf(object.record);
     if (row === undefined) continue;
+    const why = fold.unread.get(object.id);
+    if (why !== undefined) {
+      return { ok: false, reason: `the newest move of ${object.id} cannot be read: ${why}` };
+    }
     grants.set(row.plugin, {
       id: object.id,
       state: row.state,
@@ -654,8 +661,13 @@ export async function grantPlugin(
       by: input.by,
       cmd: input.cmd,
     };
-    const cas = await casAppendLocked(ledger, id, live === undefined ? null : "granted", row);
-    if (!cas.ok) return { ok: false, code: "io", reason: cas.reason };
+    const from = live === undefined ? null : "granted";
+    const cas = await casAppendForLineLocked(ledger, id, from, row);
+    if (!cas.ok) {
+      // No line names a new grant yet, so it is not one: nothing is served.
+      const reason = from === null ? `nothing was granted: ${cas.reason}` : unwritten(cas);
+      return { ok: false, code: "io", reason };
+    }
     if (!cas.applied) {
       const current = cas.current === null ? null : (grantRowOf(cas.current) ?? null);
       return { ok: false, code: "stale", gen: live?.gen ?? null, current };
@@ -667,6 +679,12 @@ export async function grantPlugin(
     servedOf(applied, asksOf(loadedBy.row)),
   );
 }
+
+/** Why a grant or a revoke has no line: it was not made, or it stands and its line is owed. */
+const unwritten = (cas: Extract<CasAnswer, { readonly ok: false }>): string =>
+  cas.claimed === true
+    ? `this is done and that stands, but its line can't be written yet: ${cas.reason}`
+    : cas.reason;
 
 /** A lock or directory refusal, as an outcome. */
 function ioOutcome(failure: { readonly reason?: string }): GrantOutcome {
@@ -706,7 +724,7 @@ export async function revokePlugin(
       claim?: unknown;
     };
     const cas = await casAppendLocked(ledger, live.id, "granted", next);
-    if (!cas.ok) return { ok: false, code: "io", reason: cas.reason };
+    if (!cas.ok) return { ok: false, code: "io", reason: unwritten(cas) };
     if (!cas.applied) return { ok: false, code: "no-live-grant" };
     return { ok: true, id: live.id, gen: cas.gen, row };
   });

@@ -246,7 +246,7 @@ describe("federation.maxBodyBytes sets how much of a POST /federation body is re
     await withServer({ federation: federationWith(counts, 2 * 1024 * 1024) }, async (base) => {
       const res = await fetch(`${base}/federation`, { method: "POST", body: large });
       expect(res.status).toBe(403);
-      expect(await res.json()).toEqual({ error: "federation denied: not allowlisted" });
+      expect(await res.json()).toEqual({ error: "federation denied" });
       expect(counts).toEqual({ authorized: 1, dispatched: 0 });
     });
   }, 20_000); // sends 1.5 MiB through a real socket; slow on a loaded CI runner

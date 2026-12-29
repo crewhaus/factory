@@ -6,6 +6,7 @@
  */
 import { mkdirSync, statSync } from "node:fs";
 import {
+  GITHUB_LOGIN_RE,
   ISSUED_SECRET_RES,
   LOCAL_ACTOR_RE,
   PERMISSION_DECLS,
@@ -38,6 +39,8 @@ import { type AccessChange, diffAccess } from "./changes";
 import {
   EMPTY_SUBJECTS,
   type Subjects,
+  forgetLink,
+  namesOf,
   readBootstrapToken,
   readRevision,
   writeRevision,
@@ -190,13 +193,6 @@ function isRefusal(value: unknown): value is Refusal {
   return typeof value === "object" && value !== null && (value as Refusal).ok === false;
 }
 
-function withNamesOf(subjects: Subjects): {
-  principals: Record<string, Subjects["principals"][string]>;
-  links: Record<string, string>;
-} {
-  return { principals: { ...subjects.principals }, links: { ...subjects.links } };
-}
-
 /** Resolve `prn_…` or a display name to one active principal. */
 function resolvePrincipal(
   snapshot: AccessSnapshot,
@@ -291,7 +287,7 @@ function newPrincipal(
   state: Planning,
   kind: PrincipalKind,
   displayName: string,
-  subjects: ReturnType<typeof withNamesOf>,
+  subjects: ReturnType<typeof namesOf>,
 ): PrincipalRow {
   const row: PrincipalRow = {
     id: mintId("prn"),
@@ -309,7 +305,7 @@ function memberFor(
   state: Planning,
   ref: string,
   create: boolean,
-  subjects: ReturnType<typeof withNamesOf>,
+  subjects: ReturnType<typeof namesOf>,
 ): { row: PrincipalRow; created: boolean } | Refusal {
   const snapshot = requireSnapshot(state);
   if (create) {
@@ -431,7 +427,7 @@ export async function ensureAccessSetUp(
     undefined,
     async (state) => {
       const snapshot = state.snapshot;
-      const subjects = withNamesOf(snapshot?.subjects ?? EMPTY_SUBJECTS);
+      const subjects = namesOf(snapshot?.subjects ?? EMPTY_SUBJECTS);
       const rows: Change<SetUpResult>["rows"][number][] = [];
       const created: SetUpResult["created"][number][] = [];
       const owner = snapshot?.owner ?? (minted as string);
@@ -801,7 +797,7 @@ async function grantRole(
       if (input.expiresAt !== undefined && hasPassed(input.expiresAt, state.now)) {
         return refusal("invalid", "The expiry has already passed.");
       }
-      const subjects = withNamesOf(snapshot.subjects);
+      const subjects = namesOf(snapshot.subjects);
       const member = memberFor(state, input.member, input.create === true, subjects);
       if (isRefusal(member)) return member;
       const row: GrantRow = {
@@ -1082,9 +1078,9 @@ function planRemoval(
   );
   const links = snapshot.links.filter((row) => row.principal === target.id);
   const invites = openInvitesBy(snapshot, target.id, state);
-  const subjects = withNamesOf(snapshot.subjects);
+  const subjects = namesOf(snapshot.subjects);
   delete subjects.principals[target.id];
-  for (const link of links) delete subjects.links[link.id];
+  for (const link of links) forgetLink(subjects, link.id);
   const rows: PlannedRow[] = [
     ...grants.map((row) => ({ kind: "grants" as const, row: ended(row, state) })),
     ...credentials.map((row) => ({ kind: "credentials" as const, row: ended(row, state) })),
@@ -1284,11 +1280,18 @@ export type LinkResult = {
   readonly createdMember: boolean;
 };
 
+/** What GitHub itself said of the account a person signed in to. */
+export type SelfVerified = {
+  readonly verifiedVia: "github";
+  /** The account's name there. One that is no GitHub login is not kept. */
+  readonly login?: string;
+};
+
 async function linkSubject(
   ctx: AccessContext,
   actor: AccessActor,
   input: LinkInput,
-  self?: { readonly verifiedVia: "github" },
+  self?: SelfVerified,
 ): Promise<Done<LinkResult> | Refusal> {
   const provider = parseLinkSubject(input.subject);
   if (self !== undefined && provider !== "github") {
@@ -1321,7 +1324,7 @@ async function linkSubject(
             : { holder: holder.principal === actor.principal ? "self" : "other" },
         );
       }
-      const subjects = withNamesOf(snapshot.subjects);
+      const subjects = namesOf(snapshot.subjects);
       const member = memberFor(
         state,
         self !== undefined ? actor.principal : input.member,
@@ -1340,6 +1343,9 @@ async function linkSubject(
         by: state.by,
       };
       subjects.links[row.id] = normalizeLinkSubject(input.subject);
+      if (self?.login !== undefined && GITHUB_LOGIN_RE.test(self.login)) {
+        subjects.logins[row.id] = self.login;
+      }
       const rows: Change<LinkResult>["rows"][number][] = [];
       if (member.created) rows.push({ kind: "principals", row: member.row });
       rows.push({ kind: "links", row });
@@ -1391,8 +1397,8 @@ async function unlinkSubject(
       if (link === undefined) return refusal("not-found", "Nothing is linked to that identity.");
       if (link.state !== "active") return refusal("ended", "That link is already removed.");
       if (link.provider === "local") return refusal("home-owner", HOME_OWNER_REASON);
-      const subjects = withNamesOf(snapshot.subjects);
-      delete subjects.links[link.id];
+      const subjects = namesOf(snapshot.subjects);
+      forgetLink(subjects, link.id);
       const row = ended(link, state);
       return {
         rows: [{ kind: "links", row }],
@@ -1473,7 +1479,7 @@ async function mintServiceToken(
     actor,
     async (state) => {
       const snapshot = requireSnapshot(state);
-      const subjects = withNamesOf(snapshot.subjects);
+      const subjects = namesOf(snapshot.subjects);
       let principal: PrincipalRow;
       let created = false;
       const existing = resolvePrincipal(snapshot, name, "service");
@@ -1807,7 +1813,7 @@ export type AccessHandle = {
   linkSelf(
     actor: AccessActor,
     subject: string,
-    verified: { readonly verifiedVia: "github" },
+    verified: SelfVerified,
   ): Promise<Done<LinkResult> | Refusal>;
   unlink(actor: AccessActor, ref: string): Promise<Done<{ readonly link: LinkView }> | Refusal>;
   mintServiceToken(actor: AccessActor, input: MintInput): Promise<Done<MintResult> | Refusal>;

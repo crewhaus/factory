@@ -1094,8 +1094,9 @@ export type PatchSymlink = { readonly path: string; readonly target: string };
  *
  * The path is the post-image side (`+++ b/…`, or `rename to …`) with `strip`
  * leading components dropped, as git drops them when it applies — so it is the
- * path relative to the directory git runs in, ready to be contained. Both
- * paths and the target are un-C-quoted the way git quotes them.
+ * path relative to the repository's top level, ready to be contained: git reads
+ * a name under a `diff --git` header from there, whatever directory it runs in.
+ * Both paths and the target are un-C-quoted the way git quotes them.
  */
 export function symlinksCreatedByPatch(patchText: string, strip: number): PatchSymlink[] {
   const dropComponents = (p: string, n: number): string | undefined => {

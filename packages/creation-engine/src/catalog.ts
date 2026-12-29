@@ -1,3 +1,5 @@
+import { gateBy } from "@crewhaus/control-service/agreement-view";
+import { placesIn, valueAt } from "@crewhaus/control-service/spec-places";
 /**
  * What a person can create: the outcomes Home and `crewhaus create` offer, the
  * shapes the console's wizard seeds from, and the rule that turns an outcome
@@ -17,9 +19,7 @@
 import { SPEC_NAME_RE, isCheckCommand } from "@crewhaus/spec";
 import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
-import { gateBy } from "./agreement";
 import { DEFAULT_NEW_HARNESS_MODEL, DEFAULT_TENANT_BUDGET } from "./model";
-import { placesIn, valueAt } from "./places";
 
 const SPEC_FILE = "crewhaus.yaml";
 

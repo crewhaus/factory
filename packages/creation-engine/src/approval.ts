@@ -6,16 +6,17 @@
  * session or a spec that changed since is refused as stale.
  */
 import { join } from "node:path";
-import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
-import { parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
-import { RECORD_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 import {
   type AgreementRow,
   type AgreementRowId,
   agreementToEdits,
+  approvalSnapshotText,
   projectAgreement,
   withValues,
-} from "./agreement";
+} from "@crewhaus/control-service/agreement-view";
+import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
+import { parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
+import { RECORD_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { digestOf, readApprovalSnapshot } from "./session/store";
 
 /** The rows as they were chosen, with the spec they were chosen for. */
@@ -48,7 +49,7 @@ export function approvalText(
     specRev: specRev(yaml),
     rows: pending.map((id) => ({ id, value: chosen.find((r) => r.id === id)?.value ?? null })),
   };
-  return `${JSON.stringify(snapshot, null, 2)}\n`;
+  return approvalSnapshotText(snapshot);
 }
 
 /** The snapshot a text holds, or `undefined` when it is not one. */

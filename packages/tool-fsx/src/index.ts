@@ -47,6 +47,7 @@ import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
   type CopyResult,
+  type KeptPlaces,
   RELOCATE_DEFAULTS,
   type SafeFsFailure,
   beginAtomicWrite,
@@ -60,6 +61,7 @@ import {
   protectedRootsOf,
   protectedWriteRefusal,
   resolveContained,
+  samePlace,
   unplacedRefusal,
   unresolvedReason,
   writeFileSafe,
@@ -1023,6 +1025,12 @@ export const touchFile: RegisteredTool = buildTool({
   },
 });
 
+/** Would removing or replacing what is at `path` change a place the run keeps: one it lies in, is, or holds? */
+function changesKept(kept: KeptPlaces, path: string): boolean {
+  const at = kept.placed(path);
+  return kept.holding(at) !== undefined || kept.beneath(at) !== undefined;
+}
+
 const TEMP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** Where TempDir makes its directory when the call names no `base`. */
@@ -1054,18 +1062,24 @@ export const tempDir: RegisteredTool = buildTool({
     clear: z.boolean().optional().describe("empty the directory first if it already exists"),
   }),
   destructive: true,
-  execute: async (input) => {
+  execute: async (input, ctx) => {
     if (!TEMP_NAME.test(input.name)) {
       return `"${input.name}" is not a usable directory name — letters, digits, '.', '-' and '_' only, and it may not start with a dot`;
     }
     const base = input.base ?? TEMP_BASE;
     const target = resolveSafe("TempDir", path.join(base, input.name));
+    if (samePlace(target.real, workspaceRoot())) {
+      return "refusing to use the workspace root as a scratch directory";
+    }
     const existing = peek(entryOf(target));
     if (existing !== undefined && existing.kind !== "dir") {
       return `${target.rel} already exists and is a ${existing.kind}, not a directory`;
     }
     let cleared = false;
     if (existing !== undefined && input.clear === true) {
+      if (changesKept(keptPlaces(protectedRootsOf(ctx)), target.abs)) {
+        return protectedWriteRefusal("TempDir", `clearing ${target.rel}`);
+      }
       rmSync(target.real, { recursive: true, force: true });
       cleared = true;
     }
@@ -1374,16 +1388,15 @@ export const movePath: RegisteredTool = buildTool({
     // whole (replacing what is there): a runtime-state root under either is
     // removed or written.
     const kept = keptPlaces(protectedRootsOf(ctx));
-    if (
-      [source.abs, destination.abs]
-        .map(kept.placed)
-        .some((at) => kept.holding(at) !== undefined || kept.beneath(at) !== undefined)
-    ) {
-      return protectedWriteRefusal(
-        "MovePath",
-        `moving ${source.rel === "" ? "." : source.rel} to ${destination.rel === "" ? "." : destination.rel}`,
-      );
-    }
+    const keptRefusal = (...changed: string[]): string | undefined =>
+      changed.some((at) => changesKept(kept, at))
+        ? protectedWriteRefusal(
+            "MovePath",
+            `moving ${source.rel === "" ? "." : source.rel} to ${destination.rel === "" ? "." : destination.rel}`,
+          )
+        : undefined;
+    const refused = keptRefusal(source.abs, destination.abs);
+    if (refused !== undefined) return refused;
     if (source.abs === destination.abs) return "source and destination are the same path";
     if (isInside(source.abs, destination.abs)) {
       return `refusing to move ${source.rel} into itself (${destination.rel})`;
@@ -1404,6 +1417,10 @@ export const movePath: RegisteredTool = buildTool({
     if (!dstAt.ok) return refusal("moved", dstAt, "; nothing was moved");
     const srcTop = srcAt.real;
     const dstTop = dstAt.real;
+    // What moves and what is replaced are these entries, a link there too, so
+    // each is asked about as itself and not only by where its name leads.
+    const entryRefused = keptRefusal(srcTop, dstTop);
+    if (entryRefused !== undefined) return entryRefused;
     if (srcTop === dstTop) return "source and destination are the same path";
     // The workspace root holds everything; the link check below names that
     // case ("names the workspace root") better than an overlap would.
@@ -1590,8 +1607,7 @@ export const removePath: RegisteredTool = buildTool({
     if (target.abs === workspaceRoot()) return "refusing to delete the workspace root";
     // Deleting a directory deletes a runtime-state root beneath it.
     const kept = keptPlaces(protectedRootsOf(ctx));
-    const at = kept.placed(target.abs);
-    if (kept.holding(at) !== undefined || kept.beneath(at) !== undefined) {
+    if (changesKept(kept, target.abs)) {
       return protectedWriteRefusal("RemovePath", `removing ${target.rel}`);
     }
     // What is deleted is the name, in the directory it is really in.
@@ -1599,6 +1615,10 @@ export const removePath: RegisteredTool = buildTool({
     if (!name.ok) throw new ToolPermissionError("RemovePath", input.path, unresolvedReason(name));
     const entry = name.real;
     if (entry === realpathSync(workspaceRoot())) return "refusing to delete the workspace root";
+    // Asked about as itself too: a link there is what goes, not where it leads.
+    if (changesKept(kept, entry)) {
+      return protectedWriteRefusal("RemovePath", `removing ${target.rel}`);
+    }
     const existing = peek(entry);
     if (existing === undefined) {
       if (input.missingOk === true) {

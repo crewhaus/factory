@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -14,7 +15,7 @@ import type { LocalIdentity } from "@crewhaus/access-control";
 import type { ApproverRead } from "@crewhaus/control-records";
 import type { ControlService } from "@crewhaus/control-service";
 import { BASELINES_FILENAME, type RunIndexEntry, pinRun } from "@crewhaus/eval-report";
-import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
+import { RESERVED_ENV_NAMES, homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { INTAKE_PAUSE_IGNORED_ENV } from "@crewhaus/runtime-core";
 import { upsertEnvVar as upsertServiceEnvVar } from "@crewhaus/service-setup";
 import { agentChildEnv } from "@crewhaus/tool-safety/env";
@@ -33,6 +34,7 @@ import {
   NOT_THE_OWNER,
   UNNAMED_HOME,
   homeOwnerCheck,
+  notAPerson,
   ownerCheck,
 } from "./owner-check";
 import { SERVER_ENV, envServerOf, writeMarkerRefusal } from "./remote-homes";
@@ -197,6 +199,44 @@ describe("ownerCheck", () => {
   });
 });
 
+describe("what Home tells the commands it starts, as the owner check reads it", () => {
+  test("a job that carries the owner's part passes; any other job, and an API run, does not", () => {
+    const owners = homeSpawnEnv({ needs: ["h.spec.edit.security"] }, "ref-1", {});
+    expect(notAPerson(owners)).toBeUndefined();
+    for (const env of [
+      homeSpawnEnv({ needs: ["h.eval.run"], decider: "owner" }, "ref-1", {}),
+      homeSpawnEnv({}, undefined, {}),
+    ]) {
+      expect(notAPerson(env)).toContain("run by Home for someone it did not decide is the owner");
+    }
+    // Home started by an agent's tool tells its jobs so, and the check refuses there first.
+    const byTool = { CREWHAUS_AGENT_TOOL: "Bash" };
+    expect(
+      notAPerson(homeSpawnEnv({ needs: ["h.spec.edit.security"] }, "ref-1", byTool)),
+    ).toContain("started by an agent's tool");
+  });
+});
+
+describe("every command that decides a request or changes a delegation asks who runs it", () => {
+  test("each file of the command line that calls one of these asks notAPerson itself", () => {
+    const calls =
+      /\bdecisions\s*\.\s*(?:resolve|supersede|defer)\(|\bdelegations\s*\.\s*(?:enable|update|resume|propose|pause|revoke)\(|\bgraphResume: \{/;
+    const files = readdirSync(import.meta.dir)
+      .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
+      .map((name) => ({ name, text: readFileSync(join(import.meta.dir, name), "utf8") }))
+      .filter(({ text }) => calls.test(text));
+    expect(files.map(({ name }) => name).sort()).toEqual([
+      "approvals-cmd.ts",
+      "delegations-cmd.ts",
+      "graph-resume.ts",
+      "work-cmd.ts",
+    ]);
+    for (const { name, text } of files) {
+      expect([name, /\bnotAPerson\(/.test(text)]).toEqual([name, true]);
+    }
+  });
+});
+
 describe("the names CrewHaus sets for the commands it starts are one set", () => {
   test("every owner's constant is in the set the env writers refuse", () => {
     for (const name of [AGENT_TOOL_ENV, LEASE_REF_ENV, INTAKE_PAUSE_IGNORED_ENV, SERVER_ENV]) {
@@ -205,7 +245,11 @@ describe("the names CrewHaus sets for the commands it starts are one set", () =>
   });
 
   test("the names an agent's tool sets on what it starts are the ones these commands read", () => {
-    expect(agentChildEnv({}, "Lint")).toEqual({ [AGENT_TOOL_ENV]: "Lint", [SERVER_ENV]: "" });
+    expect(agentChildEnv({}, "Lint")).toEqual({
+      [AGENT_TOOL_ENV]: "Lint",
+      [SERVER_ENV]: "",
+      [LEASE_REF_ENV]: "",
+    });
     expect(writeMarkerRefusal(agentChildEnv({}, "Lint"))).toContain("started by an agent's tool");
     expect(envServerOf(agentChildEnv({ [SERVER_ENV]: "https://home.example" }, "Lint"))).toBe(
       undefined,

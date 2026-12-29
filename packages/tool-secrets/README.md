@@ -74,6 +74,14 @@ is written through a temp file created at mode 0600 — `writeFileSync`'s `mode`
 applies at creation only, and a chmod afterwards is a race the plaintext loses —
 and a `.env` never comes back more permissive than it went in.
 
+`EnvFileUpsert` and `SecretRotate` refuse the names CrewHaus sets for the
+commands it starts (`RESERVED_ENV_NAMES` in
+`@crewhaus/harness-supervisor/job-kinds`), in any letter case; an `EnvFileUpsert`
+with `action: "unset"` still comments such a line out. `SecretRotate` rotates one
+variable of an env file (`envfile:<path>#KEY`). As a `file:` reference it refuses
+a `.env` or `.env.<name>` file, also when a link leads there or its kept copy
+(`<path>.previous`) would be one.
+
 `EnvFileUpsert` names a file other than the working directory's `.env*`: the
 runtime-state floor keeps those.
 

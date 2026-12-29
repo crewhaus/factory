@@ -349,7 +349,13 @@ describe("where the last publish stands", () => {
 describe("the workspace", () => {
   test("its branch, where it started, and each check in words", () => {
     const model = workspaceModel(
-      workspace({ reasons: "It fits.", logs: [{ name: "bun test", text: "ok" }] }),
+      workspace({
+        reasons: "It fits.",
+        logs: [
+          { name: "bun test", text: "ok" },
+          { name: "merge-files", title: "Files that wait for a person", text: "a.sh" },
+        ],
+      }),
       HRN,
     );
     expect(model).toMatchObject({
@@ -363,7 +369,11 @@ describe("the workspace", () => {
       ],
       hidden: false,
       reasons: "It fits.",
-      logs: [{ name: "bun test", text: "ok" }],
+      // A check's log is its output; anything else says what it is.
+      logs: [
+        { name: "bun test", title: "Output of bun test", text: "ok" },
+        { name: "merge-files", title: "Files that wait for a person", text: "a.sh" },
+      ],
     });
     expect(
       workspaceModel(workspace({ state: "closed", wip: true, hidden: ["content"] }), HRN),
@@ -491,8 +501,95 @@ describe("a pull request's merge", () => {
     expect(ready?.action?.confirm?.lead).toContain("the held-out checks did not pass");
     const clean = mergeModel(merged({ state: "ready", base: "main" }), item, can, HRN);
     expect(clean).toMatchObject({ word: "Ready to merge", action: { label: "Merge…" } });
-    expect(clean?.action?.confirm?.lead).toContain("main");
+    // No record says that Home's own checks ran on it, so nothing here says that it was checked.
+    expect(clean?.detail).toBe("Its acceptance check passed for this exact commit.");
+    expect(clean?.action?.confirm?.lead).toBe("This merges it into main, at exactly this commit.");
     expect(mergeModel(merged({ state: "ready" }), item, {}, HRN)?.action).toBeNull();
+  });
+
+  test("a change its rule does not cover: why, and whether Home's own checks ran on it", () => {
+    const dialog = (notMerged: Record<string, unknown>) => {
+      const model = mergeModel(merged({ state: "ready", base: "main", notMerged }), item, can, HRN);
+      return model?.action?.confirm;
+    };
+    const REASONS = {
+      not_listed: "it changes a file that isn't on the rule's list",
+      test_or_setup: "it changes a test, a setup file or a file its checks use",
+      unusual_file:
+        "it changes a symbolic link, a submodule, or a file that isn't plain text or has an unusual name",
+      protected_path: "it changes a file that always waits for a person",
+      over_limit: "it is too large",
+    };
+    for (const [reason, words] of Object.entries(REASONS)) {
+      const title = "Merge this pull request yourself";
+      const action = "Merge anyway";
+      expect(dialog({ gate: "scope", reason })).toEqual({
+        title,
+        lead: `The merge rule doesn't cover it: ${words}. Home did not run its own checks on it. Merging now merges it into main, at exactly this commit.`,
+        action,
+      });
+      expect(dialog({ gate: "scope", reason, checked: true })).toEqual({
+        title,
+        lead: `The merge rule doesn't cover it: ${words}. Merging now merges it into main, at the commit that was checked.`,
+        action,
+      });
+    }
+    // Any other gate, and any other reason, is a check that did not pass.
+    for (const other of [
+      { gate: "scope", reason: "no_evidence" },
+      { gate: "held_out", reason: "not_listed" },
+      { gate: "host", reason: "checks_failed" },
+      { gate: "scope" },
+    ]) {
+      expect(dialog(other)?.title).toBe("Merge without a passing check");
+      expect(dialog(other)?.lead).toStartWith("A check did not pass: ");
+      expect(dialog(other)?.lead).toEndWith(
+        ". Home did not run its own checks on it. Merging now merges it into main anyway, at exactly this commit.",
+      );
+      const ran = dialog({ ...other, checked: true })?.lead;
+      expect(ran).toEndWith(
+        ". Merging now merges it into main anyway, at the commit that was checked.",
+      );
+      expect(ran).not.toContain("did not run");
+    }
+    // Its checks ran, and did not all pass or not on this base: neither is said.
+    for (const said of [
+      { gate: "scope", reason: "over_limit", ran: true },
+      { gate: "held_out", reason: "checks_failed", ran: true },
+      {
+        gate: "held_out",
+        reason: "checks_failed",
+        ran: true,
+        earlierBase: true,
+        also: { gate: "scope", reason: "not_listed" },
+      },
+    ]) {
+      const lead = dialog(said)?.lead;
+      expect(lead).toEndWith("at exactly this commit.");
+      expect(lead).not.toContain("did not run");
+      expect(lead).not.toContain("checked");
+    }
+    expect(
+      dialog({
+        gate: "held_out",
+        reason: "checks_failed",
+        ran: true,
+        also: { gate: "scope", reason: "over_limit" },
+      }),
+    ).toEqual({
+      title: "Merge without a passing check",
+      lead: "A check did not pass: the held-out checks did not pass (checks failed), and the change is outside the rule's limits (it is too large). Merging now merges it into main anyway, at exactly this commit.",
+      action: "Merge anyway",
+    });
+    expect(dialog({ gate: "scope", reason: "over_limit", earlierBase: true })?.lead).toStartWith(
+      "The merge rule doesn't cover it: it is too large, on an earlier base. ",
+    );
+    // Only the record itself says so: nothing else a reader is sent does.
+    for (const checked of [undefined, false, "true", 1]) {
+      expect(dialog({ gate: "scope", reason: "over_limit", checked })?.lead).toContain(
+        "Home did not run its own checks on it.",
+      );
+    }
   });
 
   test("merged by a rule: how, and the watch; after it, that the base stayed green", () => {
@@ -555,7 +652,7 @@ describe("a pull request's merge", () => {
     expect(
       mergeAnswerWords("work.merge", answer({ state: "failed", outcome: { code: "conflict" } }))
         ?.text,
-    ).toBe("The pull request changed after it was checked. The new commit gets its own decision.");
+    ).toBe("The pull request changed after this was asked. The new commit gets its own decision.");
     expect(
       mergeAnswerWords(
         "work.merge",
@@ -575,6 +672,17 @@ describe("a pull request's merge", () => {
       text: "Revert pull request #13 was opened but couldn't merge. Finish it on GitHub.",
       href: "https://github.com/acme/app/pull/13",
     });
+    // One that was not carried out, and whose approval is kept, says which file is closed.
+    const note = 'nothing was done and the approval is not used up by this: "000001.jsonl"';
+    for (const [op, said] of [
+      ["work.merge", "Not merged"],
+      ["work.revert", "Not reverted"],
+    ] as const) {
+      const undone = { state: "failed", outcome: { code: "unavailable", message: "Try again." } };
+      const effects = [{ kind: op, status: "failed", note }];
+      expect(mergeAnswerWords(op, answer({ ...undone, effects }))?.text).toBe(`${said}: ${note}`);
+      expect(mergeAnswerWords(op, answer(undone))?.text).toBe(`${said}: Try again.`);
+    }
     // A revert that was tried and one with no merge to undo are told apart.
     const conflict = (effects: readonly unknown[]) =>
       mergeAnswerWords(

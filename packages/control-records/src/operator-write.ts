@@ -25,6 +25,7 @@ import {
   readOperatorRecord,
 } from "./operator";
 import { controlPaths } from "./paths";
+import { OPERATOR_WORDS, troubleOf } from "./trouble";
 
 const OPERATOR_MAX_BYTES = 64 * 1024;
 
@@ -37,7 +38,8 @@ export type OperatorChange = {
 
 export type OperatorWrite =
   | { readonly ok: true; readonly record: OperatorRecord }
-  | { readonly ok: false; readonly reason: string }
+  /** `reason` is for a person at this computer; `worded` is for an answer anyone may read. */
+  | { readonly ok: false; readonly reason: string; readonly worded: string }
   /** `unless` answered a reason on the record as it was under the lock: nothing was written. */
   | { readonly ok: false; readonly skipped: true; readonly reason: string };
 
@@ -52,6 +54,13 @@ export type OperatorWriteOptions = {
 function unreadable(rel: string, read: Extract<OperatorRead, { state: "unreadable" }>): string {
   return `${rel} can't be read (${read.reason}), so it was left as it is; repair or remove it by hand`;
 }
+
+/** `reason` names a place of this computer's only when `err` does; `worded` never does. */
+const notWritten = (reason: string, err?: unknown) => ({
+  ok: false as const,
+  reason,
+  worded: err === undefined ? reason : troubleOf(err, OPERATOR_WORDS).reason,
+});
 
 const KNOWN = new Set(["v", "rev", "intake", "deployment", "desired"]);
 
@@ -85,15 +94,15 @@ export async function writeOperatorRecord(
   // Judged before anything is created, so a record that cannot be read (a file where its
   // directory goes among them) is refused by its own reason and nothing is made beside it.
   const before = readOperatorRecord.refresh(harnessDir);
-  if (before.state === "unreadable") return { ok: false, reason: unreadable(rel, before) };
+  if (before.state === "unreadable") return notWritten(unreadable(rel, before));
   const dir = ensureDirContained(harnessDir, paths.controlDir, { mode: 0o700 });
-  if (!dir.ok) return { ok: false, reason: `${rel} can't be written: ${dir.reason}` };
+  if (!dir.ok) return notWritten(`${rel} can't be written: ${dir.reason}`, dir);
   try {
     return await withControlLock(
       join(dir.real, basename(paths.lockFile)),
       async (): Promise<OperatorWrite> => {
         const read = readOperatorRecord.refresh(harnessDir);
-        if (read.state === "unreadable") return { ok: false, reason: unreadable(rel, read) };
+        if (read.state === "unreadable") return notWritten(unreadable(rel, read));
         const skip = options.unless?.(read.state === "present" ? read.record : undefined);
         if (skip !== undefined) return { ok: false, skipped: true, reason: skip };
         const base: OperatorRecord =
@@ -114,16 +123,16 @@ export async function writeOperatorRecord(
           `${JSON.stringify({ ...record, ...kept }, null, 2)}\n`,
           { overwrite: true, mode: 0o600 },
         );
-        if (!written.ok) return { ok: false, reason: `${rel} can't be written: ${written.reason}` };
+        if (!written.ok) return notWritten(`${rel} can't be written: ${written.reason}`, written);
         readOperatorRecord.refresh(harnessDir);
         return { ok: true, record };
       },
     );
   } catch (err) {
     // The lock is refused or held past its wait: its message names the path and the holder.
-    return {
-      ok: false,
-      reason: `${rel} can't be written: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    return notWritten(
+      `${rel} can't be written: ${err instanceof Error ? err.message : String(err)}`,
+      err,
+    );
   }
 }

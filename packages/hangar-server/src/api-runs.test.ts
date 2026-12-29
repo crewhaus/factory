@@ -6,9 +6,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { mintRunId } from "@crewhaus/control-contract";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, controlPaths, foldStates, runsLedger } from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
+import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureHarness } from "./fixture";
 import { type ProcessLayer, createProcessLayer } from "./process";
 import { type TestServer, bootTestServer } from "./testkit";
@@ -20,13 +21,17 @@ afterEach(async () => {
 
 type Child = NonNullable<TestServer["ops"]>["children"][number];
 
-/** A Home whose own process layer the test drives directly. */
-function layered(limits: { perHarness?: number; perHome?: number }): {
+/** A Home whose own process layer the test drives directly, its environment given or its own. */
+function layered(
+  limits: { perHarness?: number; perHome?: number },
+  env?: Record<string, string>,
+): {
   readonly t: TestServer;
   readonly layer: () => ProcessLayer;
 } {
   let captured: ProcessLayer | undefined;
   const t = bootTestServer({
+    ...(env !== undefined ? { env } : {}),
     apiRunLimits: limits,
     wrapProcessLayer: (layer) => {
       captured = layer;
@@ -349,6 +354,90 @@ describe("API runs on the process layer", () => {
       expect(failing.apiRunCapacity?.(entry)).toEqual({ ok: true });
     } finally {
       failing.close();
+    }
+  });
+
+  test("the run a start spawns reads Home's value for every reserved name", async () => {
+    const planted = {
+      CREWHAUS_HOME_JOB_OWNER: "1",
+      CREWHAUS_HOME_JOB_DECIDER: "owner",
+      CREWHAUS_HOME_JOB_COMMAND: mintId("cmd"),
+      CREWHAUS_LEASE_REF: "x",
+      CREWHAUS_SERVER: "https://home.example",
+      CREWHAUS_INTAKE_PAUSE_IGNORED: "1",
+      CREWHAUS_HOME_JOB: "",
+    };
+    for (const tool of [undefined, "Bash"]) {
+      const { t, layer } = layered(
+        {},
+        { ...planted, ...(tool !== undefined ? { CREWHAUS_AGENT_TOOL: tool } : {}) },
+      );
+      const entry = await harness(t, "marked");
+      const lines = Object.entries({
+        ...planted,
+        CREWHAUS_AGENT_TOOL: "planted",
+        FROM_FILE: "read",
+      });
+      writeFileSync(join(entry.dir, ".env"), lines.map(([k, v]) => `${k}=${v}\n`).join(""));
+      const start = layer().startApiRun;
+      if (start === undefined) throw new Error("no startApiRun");
+      expect((await start(entry, queued(entry), MAY)).ok).toBe(true);
+      const job = (t.ops?.children ?? []).filter(isJob)[0];
+      const told = [...RESERVED_ENV_NAMES].map((name) => [name, job?.request.env[name]]);
+      expect(Object.fromEntries(told)).toEqual({
+        CREWHAUS_HOME_JOB: "1",
+        CREWHAUS_HOME_JOB_OWNER: "",
+        CREWHAUS_HOME_JOB_DECIDER: "",
+        CREWHAUS_HOME_JOB_COMMAND: "",
+        CREWHAUS_LEASE_REF: "",
+        CREWHAUS_SERVER: "",
+        CREWHAUS_INTAKE_PAUSE_IGNORED: "",
+        CREWHAUS_AGENT_TOOL: tool ?? "",
+      });
+      expect(job?.request.env["FROM_FILE"]).toBe("read");
+    }
+  });
+
+  test("the hooks that prepare a run are told what the run is told", async () => {
+    const planted = {
+      CREWHAUS_HOME_JOB: "",
+      CREWHAUS_HOME_JOB_OWNER: "1",
+      CREWHAUS_HOME_JOB_DECIDER: "owner",
+      CREWHAUS_HOME_JOB_COMMAND: mintId("cmd"),
+      CREWHAUS_LEASE_REF: "x",
+      CREWHAUS_SERVER: "https://home.example",
+      CREWHAUS_INTAKE_PAUSE_IGNORED: "1",
+    };
+    const { t, layer } = layered({}, planted);
+    const entry = await harness(t, "prepared");
+    writeFileSync(
+      join(entry.dir, ".crewhaus", "settings.json"),
+      JSON.stringify({
+        manager: { hooks: { postCompile: ["/bin/echo"], preSpawn: ["/usr/bin/false"] } },
+      }),
+    );
+    const lines = Object.entries({ ...planted, CREWHAUS_AGENT_TOOL: "planted", FROM_FILE: "read" });
+    writeFileSync(join(entry.dir, ".env"), lines.map(([k, v]) => `${k}=${v}\n`).join(""));
+    const start = layer().startApiRun;
+    if (start === undefined) throw new Error("no startApiRun");
+    const children = () => t.ops?.children ?? [];
+    const started = start(entry, queued(entry), MAY);
+    for (const [at, program] of ["/bin/echo", "/usr/bin/false"].entries()) {
+      await until(() => children().length, at + 1);
+      expect(children()[at]?.request.argv[0]).toBe(program);
+      children()[at]?.exit(0);
+    }
+    expect((await started).ok).toBe(true);
+    expect(children()).toHaveLength(3);
+    expect(children().filter(isJob)).toHaveLength(1);
+    for (const child of children()) {
+      const { env } = child.request;
+      const told = [...RESERVED_ENV_NAMES].map((name) => [name, env[name]]);
+      expect(Object.fromEntries(told)).toEqual({
+        ...Object.fromEntries([...RESERVED_ENV_NAMES].map((name) => [name, ""])),
+        CREWHAUS_HOME_JOB: "1",
+      });
+      expect(env["FROM_FILE"]).toBe("read");
     }
   });
 });

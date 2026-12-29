@@ -22,8 +22,13 @@ import {
   yourListWords,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/access.js";
-// @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { controlsModel, receiptWords, retireLines } from "../assets/js/views/harness-controls.js";
+import {
+  controlsModel,
+  receiptWords,
+  renderHarnessControls,
+  retireLines,
+  // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+} from "../assets/js/views/harness-controls.js";
 import {
   SPEND_LIMITS_UNREAD,
   SPEND_UNTRACKED,
@@ -31,6 +36,14 @@ import {
   spendTotalLine,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/spend.js";
+import {
+  type FakeNode,
+  fakeBody,
+  fakeDocument,
+  installFakeDom,
+  settled,
+  under,
+} from "./__test__/fake-dom";
 
 const ROW = {
   harness: "hrn_000000000000000a",
@@ -271,12 +284,53 @@ describe("the header's controls", () => {
     ]);
     expect(retireLines({ ok: false, error: { message: "You may not." } })).toEqual([]);
     expect(retireLines({ ok: true, body: {} })).toEqual([]);
-    // The retire itself is shown that way, not only its dry run.
-    const source = readFileSync(
-      join(import.meta.dir, "..", "assets", "js", "views", "harness-controls.js"),
-      "utf8",
-    );
-    expect(source).toMatch(/retireLines\(\s*await send\(control, \{\s*dryRun: false/);
+  });
+
+  test("once a harness is retired, focus is on what the retire did, with what still stands under it", async () => {
+    const restore = installFakeDom();
+    try {
+      const stands = "Another Home still has GitHub access on record as app.";
+      const sent: unknown[] = [];
+      const panel = renderHarnessControls(
+        { slug: "support", display: { state: "stopped" }, you: { retire: true } },
+        { id: "hrn_000000000000000a" },
+        {
+          deps: {
+            createAction: (_op: string, { body }: { body: { dryRun: boolean } }) => ({
+              run: async () => {
+                sent.push(body);
+                return {
+                  ok: true,
+                  body: body.dryRun
+                    ? { nonce: "n1", steps: [{ kind: "archive", note: "Its files stay." }] }
+                    : { steps: [{ kind: "github-access", status: "skipped", note: stands }] },
+                };
+              },
+            }),
+          },
+        },
+      ) as FakeNode;
+      fakeBody.appendChild(panel);
+      const button = (text: string) =>
+        under(fakeBody).find((n) => n.tag === "button" && n.textContent === text) as FakeNode;
+      button("Retire…").click();
+      await settled();
+      const input = under(fakeBody).find((n) => n.tag === "input") as FakeNode;
+      input.value = "support";
+      button("Retire").focus();
+      button("Retire").click();
+      await settled();
+      expect(sent.at(-1)).toEqual({ dryRun: false, confirmName: "support", nonce: "n1" });
+      const on = fakeDocument.activeElement;
+      expect([on.tag, on.textContent, on.getAttribute("tabindex")]).toEqual([
+        "h3",
+        "What the retire did",
+        "-1",
+      ]);
+      expect(on.parentNode?.textContent).toContain(stands);
+    } finally {
+      restore();
+    }
   });
 });
 
@@ -515,6 +569,16 @@ describe("Access", () => {
     );
     expect(lines[0]).toBe("Home runs on studio, reached over the local network.");
     expect(lines.at(-1)).toContain("isn't supported on Windows yet");
+  });
+
+  test("Hosts without a name says how Home is reached, and names no computer", () => {
+    const first = (host: Record<string, unknown>) =>
+      hostLines({ host, version: "0.9.0", service: { installed: "unknown" } })[0];
+    expect(first({ loopback: true, reachedBy: "loopback" })).toBe("Home runs on this computer.");
+    expect(first({ loopback: false, reachedBy: "lan" })).toBe(
+      "You reach Home over the local network.",
+    );
+    expect(first({ loopback: false, reachedBy: "proxy" })).toBe("You reach Home through a proxy.");
   });
 });
 

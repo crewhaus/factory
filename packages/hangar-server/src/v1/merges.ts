@@ -9,6 +9,7 @@ import { actionDecisionState, readActionDecisions } from "@crewhaus/control-reco
  * engine's own credential; neither is an agent tool.
  */
 import { mergeItemOf } from "@crewhaus/control-service";
+import { namedFromInside } from "@crewhaus/harness-supervisor";
 import type { V1Handler } from "./context";
 import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
@@ -79,6 +80,14 @@ const merge: V1Handler = async (ctx) => {
       actor: actorOf(ctx),
       via: ctx.via,
     } as never);
+    if (decided.outcome === "unavailable") {
+      throw new V1Error({
+        status: 503,
+        code: "unavailable",
+        reason: "not_written",
+        message: namedFromInside(found.dir, decided.reason ?? "This could not be written now."),
+      });
+    }
     if (decided.outcome !== "decided" && decided.outcome !== "already-decided") {
       throw new V1Error({
         status: decided.outcome === "forbidden" ? 403 : 409,

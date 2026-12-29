@@ -38,7 +38,7 @@ import {
   runsLedger,
   subjectRefOf,
 } from "@crewhaus/control-records";
-import { InMemoryBudgetStore } from "@crewhaus/durable-state";
+import { type BudgetStore, InMemoryBudgetStore } from "@crewhaus/durable-state";
 import { EXIT_CODES, type FailureReport, RunFailedError } from "@crewhaus/errors";
 import { type ControlPlane, createControlPlane } from "@crewhaus/gateway-protocol/control";
 import {
@@ -46,6 +46,7 @@ import {
   type RunScope,
   currentSubject,
   isRunHeld,
+  retainRun,
   runWithScope,
 } from "@crewhaus/run-context";
 import { type Tenant, buildTenant, currentTenantContext, withTenant } from "@crewhaus/tenancy";
@@ -1349,6 +1350,15 @@ describe("queued runs", () => {
     ]);
   });
 
+  test("a daemon told of no deployment starts a queued run that names one", async () => {
+    for (const env of [{}, { CREWHAUS_DEPLOYMENT_ID: "" }]) {
+      const s = setup({ env });
+      const id = queue(s.harnessDir, { deployment: mintId("dep") });
+      await s.runs.claimQueued();
+      expect(statesOf(s.harnessDir, id)).toEqual(["queued", "running", "succeeded"]);
+    }
+  });
+
   test("a queued run's tenant is looked up by its own declaration: `constructor` is an ordinary undeclared id", async () => {
     const s = setup();
     const runId = queue(s.harnessDir, { tenant: "constructor" });
@@ -1824,6 +1834,289 @@ describe("the subject", () => {
     for (const file of controlFiles(s.harnessDir)) {
       expect(`${file.path}:${file.text.includes(SUB)}`).toBe(`${file.path}:false`);
     }
+  });
+});
+
+describe("federated runs", () => {
+  const TRIGGER = { kind: "federation" };
+  const ESTIMATE = { input: Math.ceil(CLEAN.length / 4), output: 4096 };
+
+  /** A budget store that keeps what is reserved and released, in order. */
+  function recordingBudget(): {
+    readonly store: BudgetStore;
+    readonly seen: Array<readonly [string, string, { input: number; output: number }]>;
+  } {
+    const inner = new InMemoryBudgetStore();
+    const seen: Array<readonly [string, string, { input: number; output: number }]> = [];
+    const store: BudgetStore = {
+      tryReserve: (tenantId, delta, limits) => {
+        seen.push(["reserve", tenantId, delta]);
+        return inner.tryReserve(tenantId, delta, limits);
+      },
+      release: (tenantId, delta) => {
+        seen.push(["release", tenantId, delta]);
+        return inner.release(tenantId, delta);
+      },
+      recordUsage: (tenantId, delta) => inner.recordUsage(tenantId, delta),
+      usage: (tenantId) => inner.usage(tenantId),
+      clearReservations: () => inner.clearReservations(),
+      clear: () => inner.clear(),
+      close: () => inner.close(),
+    };
+    return { store, seen };
+  }
+
+  /** What the call rejected with, as text; fails when it answers. */
+  const refusalOf = (call: Promise<string>): Promise<string> =>
+    call.then(
+      (reply) => {
+        throw new Error(`the call answered: ${reply}`);
+      },
+      (err: Error) => err.message,
+    );
+
+  /** The control plane pieces a daemon hands over, with the count read back. */
+  function counted(): {
+    readonly control: NonNullable<CreateManagedRunsOptions["control"]>;
+    readonly active: () => number | undefined;
+  } {
+    let count: (() => number) | undefined;
+    return {
+      control: {
+        onClaim: () => undefined,
+        onActiveRuns: (counter) => {
+          count = counter;
+        },
+        counters: { turns: 0 },
+      },
+      active: () => count?.(),
+    };
+  }
+
+  test("recorded running, then succeeded, with the tenant and what started it", async () => {
+    const usage: unknown[] = [];
+    const inside: unknown[] = [];
+    let harness = "";
+    const s = setup(
+      { recordUsage: async (tenantId, delta) => void usage.push([tenantId, delta]) },
+      async ({ runContext }) => {
+        inside.push(statesOf(harness, runContext.runId));
+        return { reply: "Done." };
+      },
+    );
+    harness = s.harnessDir;
+    expect(await s.runs.runFederated({ tenant: s.tenantA, input: CLEAN })).toBe("Done.");
+    expect(inside).toEqual([["running"]]);
+    expect(s.calls).toHaveLength(1);
+    const call = s.calls[0] as ManagedTurnArgs;
+    expect(call.input).toBe(CLEAN);
+    expect(call.isResume).toBe(false);
+    expect(call.sessionId).toMatch(/^sess_[0-9a-f]{16}$/);
+    expect(call.runContext.runId).toMatch(CANONICAL_RUN_ID_RE);
+    expect(call.runContext.sessionId).toBe(call.sessionId);
+    expect(call.runContext.trigger).toEqual(TRIGGER);
+    expect(call.runContext.resumeScope).toBe(`session:${call.sessionId}`);
+    expect(call.log).toBe(await s.gateway.getAuditLog(s.tenantA));
+    // A federated call names a deployment, so its run serves no person.
+    expect(s.subjects).toEqual([undefined]);
+    const rows = rowsAt(s.harnessDir);
+    expect(rows.map((r) => r["state"])).toEqual(["running", "succeeded"]);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        id: call.runContext.runId,
+        tenant: "tenant-a",
+        trigger: TRIGGER,
+      });
+      expect("subjectRef" in row).toBe(false);
+    }
+    expect(rows[0]).toMatchObject({
+      session: call.sessionId,
+      resumeScope: `session:${call.sessionId}`,
+    });
+    expect(usage).toEqual([
+      ["tenant-a", { input: ESTIMATE.input, output: Math.ceil("Done.".length / 4) }],
+    ]);
+    const kinds: string[] = [];
+    for await (const row of call.log.read()) kinds.push(row.kind);
+    expect(kinds).toEqual(["policy_decision", "model_call"]);
+  });
+
+  test("each call is a run and a conversation of its own, in its tenant's scope whatever scope it is made in", async () => {
+    const tenants: unknown[] = [];
+    const s = setup({}, async () => {
+      tenants.push(currentTenantContext()?.tenant);
+      return { reply: "Done." };
+    });
+    const call = () => s.runs.runFederated({ tenant: s.tenantA, input: CLEAN });
+    await call();
+    await withTenant(s.tenantB, call);
+    expect(tenants).toEqual([s.tenantA, s.tenantA]);
+    expect(new Set(s.calls.map((c) => c.sessionId)).size).toBe(2);
+    expect(new Set(s.calls.map((c) => c.runContext.runId)).size).toBe(2);
+    expect(rowsAt(s.harnessDir).map((r) => r["tenant"])).toEqual(Array(4).fill("tenant-a"));
+  });
+
+  test("a turn that throws ends its run by its class, and the error reaches the caller", async () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      for (const [failureClass, state, recorded] of [
+        ["provider_auth", "failed", "provider_auth"],
+        ["approval_pending", "waiting-for-approval", undefined],
+      ] as const) {
+        const error = new RunFailedError({
+          class: failureClass,
+          title: failureClass,
+          detail: "It ended.",
+          exitCode: 1,
+        });
+        const s = setup({}, async () => {
+          throw error;
+        });
+        const thrown = await s.runs
+          .runFederated({ tenant: s.tenantA, input: CLEAN })
+          .catch((err: unknown) => err);
+        expect(thrown).toBe(error);
+        const rows = rowsAt(s.harnessDir);
+        expect(rows.map((r) => r["state"])).toEqual(["running", state]);
+        expect(rows[1]?.["failureClass"]).toBe(recorded as string);
+        expect(rows[1]).toMatchObject({ tenant: "tenant-a", trigger: TRIGGER });
+      }
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  test("it is counted while it runs; its own tenant's cancel stops it, and another tenant's stops nothing", async () => {
+    const { control, active } = counted();
+    const entered = deferred<RunContext>();
+    const s = setup({ control }, awaitingAbort(entered.resolve));
+    expect(active()).toBe(0);
+    const pending = s.runs.runFederated({ tenant: s.tenantA, input: CLEAN });
+    // From before its first await on.
+    expect(active()).toBe(1);
+    const { runId, abortSignal } = await entered.promise;
+    expect(active()).toBe(1);
+    const foreign = await s.call("runs.cancel", { runId }, { tenant: "tenant-b" });
+    expect(foreign.result).toEqual({ ok: false });
+    expect(abortSignal.aborted).toBe(false);
+    const own = await s.call("runs.cancel", { runId });
+    expect(own.result).toEqual({ ok: true });
+    // The turn returned "stopped": the caller gets none of it.
+    expect(await refusalOf(pending)).toBe(`run ${runId} was cancelled`);
+    expect(statesOf(s.harnessDir, runId)).toEqual(["running", "cancelled"]);
+    expect(active()).toBe(0);
+  });
+
+  test("an accepted cancel keeps the reply back however late it comes, and however the turn ended", async () => {
+    const { store } = recordingBudget();
+    const cancelNow = async (): Promise<void> => {
+      const { runId } = (s.calls.at(-1) as ManagedTurnArgs).runContext;
+      expect((await s.call("runs.cancel", { runId })).result).toEqual({ ok: true });
+    };
+    let during: "turn" | "usage" | "release" = "turn";
+    const s = setup(
+      {
+        budgetStore: {
+          ...store,
+          release: async (tenantId, delta) => {
+            // The gateway releases for `runs.cancel` too, with nothing reserved.
+            if (during === "release" && delta.output > 0) await cancelNow();
+            return store.release(tenantId, delta);
+          },
+        },
+        recordUsage: async () => {
+          if (during === "usage") await cancelNow();
+        },
+      },
+      async ({ runContext }) => {
+        if (during === "turn") {
+          await cancelNow();
+          throw new Error("the model said: partial");
+        }
+        // As the loop does when it ends: a later cancel no longer aborts the run's signal.
+        retainRun(runContext)();
+        return { reply: "partial" };
+      },
+    );
+    for (const point of ["turn", "usage", "release"] as const) {
+      during = point;
+      const refusal = await refusalOf(s.runs.runFederated({ tenant: s.tenantA, input: CLEAN }));
+      const { runId } = (s.calls.at(-1) as ManagedTurnArgs).runContext;
+      expect(`${point}: ${refusal}`).toBe(`${point}: run ${runId} was cancelled`);
+    }
+    expect(s.calls).toHaveLength(3);
+  });
+
+  test("over its tenant's budget: refused in the gateway's words, with no turn, no row and nothing released", async () => {
+    const { store, seen } = recordingBudget();
+    const { control, active } = counted();
+    const s = setup({ budgetStore: store, control });
+    const tenant: Tenant = {
+      ...s.tenantA,
+      budget: { maxInputTokens: 1_000_000, maxOutputTokens: ESTIMATE.output - 1 },
+    };
+    const refusal = await refusalOf(s.runs.runFederated({ tenant, input: CLEAN }));
+    expect(refusal).toBe(
+      `budget exceeded: output tokens ${ESTIMATE.output}/${ESTIMATE.output - 1}`,
+    );
+    expect(seen).toEqual([["reserve", "tenant-a", ESTIMATE]]);
+    expect(s.calls).toHaveLength(0);
+    expect(rowsAt(s.harnessDir)).toEqual([]);
+    expect(active()).toBe(0);
+  });
+
+  test("a call that succeeds and one that throws each release exactly what they reserved", async () => {
+    const { store, seen } = recordingBudget();
+    let reservedInside = 0;
+    let fail = false;
+    const s = setup({ budgetStore: store }, async () => {
+      reservedInside = seen.length;
+      if (fail) throw new Error("the turn failed");
+      return { reply: "Done." };
+    });
+    for (const failing of [false, true]) {
+      seen.length = 0;
+      fail = failing;
+      const call = s.runs.runFederated({ tenant: s.tenantA, input: CLEAN });
+      if (failing) expect(await refusalOf(call)).toBe("the turn failed");
+      else expect(await call).toBe("Done.");
+      // Held while the turn runs, and given back after it.
+      expect(reservedInside).toBe(1);
+      expect(seen).toEqual([
+        ["reserve", "tenant-a", ESTIMATE],
+        ["release", "tenant-a", ESTIMATE],
+      ]);
+    }
+  });
+
+  test("while the SLO gate is paused: refused in the gateway's words, with no turn, no row and no reservation", async () => {
+    const { store, seen } = recordingBudget();
+    let gate: { paused: boolean; reason?: string } = { paused: true };
+    const s = setup({ budgetStore: store, intakeGate: () => gate });
+    const call = () => s.runs.runFederated({ tenant: s.tenantA, input: CLEAN });
+    expect(await refusalOf(call())).toBe("budget exceeded: intake paused (SLO)");
+    gate = { paused: true, reason: "error rate" };
+    expect(await refusalOf(call())).toBe("budget exceeded: intake paused (SLO) — error rate");
+    expect(seen).toEqual([]);
+    expect(s.calls).toHaveLength(0);
+    expect(rowsAt(s.harnessDir)).toEqual([]);
+    // Open again, the same call runs.
+    gate = { paused: false };
+    expect(await call()).toBe("Done.");
+  });
+
+  test("while intake is closed no row is written, and the turn is still called", async () => {
+    const s = setup({}, async () => ({ reply: "asked" }));
+    writeOperator(s.harnessDir, { desired: "paused" });
+    expect(await s.runs.runFederated({ tenant: s.tenantA, input: CLEAN })).toBe("asked");
+    expect(s.calls).toHaveLength(1);
+    expect(rowsAt(s.harnessDir)).toEqual([]);
+  });
+
+  test("with CREWHAUS_RUN_LEDGER=0: no row, and the reply comes back", async () => {
+    const s = setup({ env: { CREWHAUS_RUN_LEDGER: "0" } });
+    expect(await s.runs.runFederated({ tenant: s.tenantA, input: CLEAN })).toBe("Done.");
+    expect(existsSync(join(s.harnessDir, ".crewhaus"))).toBe(false);
   });
 });
 

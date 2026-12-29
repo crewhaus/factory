@@ -46,7 +46,7 @@ import { type PhysicalOptions, placeOnDisk, resolveContained } from "./resolve";
 export { foldedName } from "./names";
 
 /** An absolute path with each name folded ({@link foldedName}); a drive's letter in one case. */
-function foldedPath(path: string): string {
+export function foldedPath(path: string): string {
   const { root } = parse(path);
   return `${root.toLowerCase()}${path.slice(root.length).split(sep).map(foldedName).join(sep)}`;
 }
@@ -78,6 +78,14 @@ const CREDENTIAL_FILE_NAME = /^(?:\.env(?:\.(?!(?:example|sample|template)$)[^/\
 export function isCredentialFileName(name: string): boolean {
   return CREDENTIAL_FILE_NAME.test(name);
 }
+
+/**
+ * Whether a name is an environment file's or the npm configuration's, in the widest reading:
+ * whatever starts with `.env`, an example file's included.
+ *
+ * First consumers: what a build is, what a rehearsal's copy leaves out and what it may read.
+ */
+export const isCredentialName = (name: string): boolean => /^(?:\.env|\.npmrc$)/i.test(name);
 
 /** Is this name, as a volume that folds names reads it, one {@link isCredentialFileName} matches? */
 function foldsToCredentialName(path: string): boolean {

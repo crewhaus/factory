@@ -116,6 +116,7 @@ describe("policy matrix — every TrustOrigin × SinkScope cell", () => {
     expect(nonUser).toContain("api");
     expect(nonUser).toContain("source");
     expect(nonUser).toContain("people");
+    expect(nonUser).toContain("record");
     expect(nonUser.length).toBe(TRUST_ORIGINS.length - 1);
   });
 

@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { lowerWithWarnings } from "@crewhaus/compiler";
 import { isStoredActor } from "@crewhaus/control-contract";
 import { agreementRevisionsFileOf, appendAgreementRevision } from "@crewhaus/control-records";
+import type { AgreementRowId } from "@crewhaus/control-service/agreement-view";
 import { policyRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
 import { type PostCommitEvent, registerPostCommitHook } from "@crewhaus/spec-patch/commit";
@@ -20,7 +21,6 @@ import {
   RECORD_MAX_BYTES,
   readRegularText,
 } from "@crewhaus/tool-safety/regular-file";
-import type { AgreementRowId } from "./agreement";
 
 /**
  * The agreement row a changed setting belongs to, or `undefined` when it is not one: the same

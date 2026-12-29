@@ -29,7 +29,7 @@ import {
   commandsLedgerOf,
   controlPaths,
   decisionsLedger,
-  foldStates,
+  foldStanding,
   withLedgerLock,
 } from "@crewhaus/control-records";
 import {
@@ -130,8 +130,12 @@ const folderNamed = (row: ResourceRow): string | undefined =>
         ? dirname(row.path)
         : undefined;
 
-/** Every folder a session's harness was in, the present one first. */
-export function harnessFolders(rows: readonly ResourceRow[]): string[] {
+/**
+ * Every folder a session's harness was in, the present one first. One it was only about to
+ * make held nothing of it, so it never gives its name to a harness inside it.
+ */
+export function harnessFolders(given: readonly ResourceRow[]): string[] {
+  const rows = given.filter((r) => !notKnownMade(r));
   const kept = [...rows.filter(isHeld), ...rows.filter((r) => r.state !== "removed"), ...rows];
   return [...new Set(kept.map(folderNamed).filter((dir) => dir !== undefined))];
 }
@@ -188,10 +192,14 @@ function besideRecords(dir: string, rel: string): boolean {
   return files.includes(rel) || within.some((folder) => isBelow(folder, rel));
 }
 
-/** A ledger's objects, or `undefined` when a line in it cannot be read or does not fit. */
+/**
+ * A ledger's objects as their newest moves leave them, or `undefined` when a line or a move in it
+ * cannot be read or does not fit.
+ */
 function objectsOf(ledger: Ledger): readonly FoldedObject[] | undefined {
-  const fold = foldStates(ledger);
-  if (!fold.ok || fold.gaps.length > 0 || fold.anomalies.length > 0) return undefined;
+  const fold = foldStanding(ledger);
+  if (!fold.ok || fold.unread.size > 0) return undefined;
+  if (fold.gaps.length > 0 || fold.anomalies.length > 0) return undefined;
   return [...fold.objects.values()];
 }
 

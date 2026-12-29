@@ -56,7 +56,12 @@ describe("the destinations", () => {
   });
 
   test("the connection kinds with a fleet view, Hosts among them", () => {
-    expect(d.CONNECTION_KINDS.map((k) => k.id)).toEqual(["credentials", "thredz", "hosts"]);
+    expect(d.CONNECTION_KINDS.map((k) => k.id)).toEqual([
+      "credentials",
+      "github",
+      "thredz",
+      "hosts",
+    ]);
   });
 
   test("the Settings pages", () => {

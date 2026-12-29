@@ -30,12 +30,19 @@ import {
 import { advisorItems } from "./adapters/advisor";
 import { approvalBodies, approvalItems, readApprovalsSection } from "./adapters/approvals";
 import { checkpointBodies, checkpointItems, readCheckpointsSection } from "./adapters/checkpoints";
-import { decisionItems, foldDecisionLine } from "./adapters/decisions";
+import { decisionItems, foldDecisionLine, withStandingDecisions } from "./adapters/decisions";
 import { readReviewSection, reviewBodies, reviewItems } from "./adapters/review";
 import { foldRunLine, readFailuresSection, runGroups, signaturesOf } from "./adapters/runs";
 import { credentialFactsOf } from "./causes";
 import { groupAcross } from "./groups";
-import { foldActionLine, hiddenNow, idOfItem, overlaid, overlaidGroup } from "./overlays";
+import {
+  foldActionLine,
+  hiddenNow,
+  idOfItem,
+  overlaid,
+  overlaidGroup,
+  withStandingActions,
+} from "./overlays";
 import { producedItems } from "./producers";
 import { type AttentionReader, DEFAULT_READER, READ_CAPS } from "./read";
 import type {
@@ -121,7 +128,7 @@ export function harnessAttention(
   ctx: ItemContext,
   options: HarnessReadOptions,
 ): HarnessAttention {
-  const model = upgraded(saved);
+  const model = withStandingActions(withStandingDecisions(upgraded(saved), ctx.dir), ctx.dir);
   const reader = options.reader ?? DEFAULT_READER;
   const items: Drafted[] = [];
   const decisions: MetricDecision[] = [];
@@ -224,6 +231,8 @@ export type FoldHarnessOptions = {
   readonly reader?: AttentionReader;
   /** The member reading, as a stored actor. */
   readonly viewer?: string;
+  /** {@link ItemContext.requestShown}; absent, every request counts as private. */
+  readonly requestShown?: ItemContext["requestShown"];
 };
 
 /**
@@ -255,6 +264,7 @@ export function foldHarness(
       freshness,
       runsBehind,
       ...(options.viewer !== undefined ? { viewer: options.viewer } : {}),
+      ...(options.requestShown !== undefined ? { requestShown: options.requestShown } : {}),
     },
     { facts, reader, ...(advisor !== undefined ? { advisor } : {}) },
   );

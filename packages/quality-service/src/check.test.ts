@@ -5,20 +5,24 @@
  * and a rollback restores the saved bytes, or refuses with the diff when the file moved.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   type ChangeAdoptionRow,
   type LedgerRecord,
   casAppend,
   decisionsLedger,
+  readClaim,
+  segmentRel,
 } from "@crewhaus/control-records";
-import { readHeldOutUses } from "@crewhaus/dataset-registry";
-import { adoptChange, createChange, rollbackChange } from "./adopt";
+import { createFileBackedRegistry, readHeldOutUses } from "@crewhaus/dataset-registry";
+import { specRevision } from "@crewhaus/ir/policy";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
+import { adoptChange, createChange, datasetRevision, declineChange, rollbackChange } from "./adopt";
 import { type CheckRunners, checkChange, planCheck, promotionCheck } from "./check";
-import { readAdoptionDecision } from "./decision";
-import { readChange } from "./store";
+import { readAdoptionDecision, spendDecision } from "./decision";
+import { changesLedger, readChange } from "./store";
 import {
   GRADERS,
   NOW,
@@ -622,6 +626,108 @@ describe("a change's content is bound to its record", () => {
     expect(readChange(dir, row.id)?.state).toBe("awaiting-decision");
   });
 
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "an adoption is made only while the change's own record can take it, and one whose spend is claimed goes through",
+    async () => {
+      const dir = await harness();
+      const { row, decision } = await granted(dir);
+      const changes = join(dir, segmentRel(changesLedger(dir).records, 1));
+      chmodSync(changes, 0o400);
+      const refused = await adoptAs(dir, row);
+      chmodSync(changes, 0o600);
+      expect(refused).toMatchObject({ ok: false, code: "unavailable" });
+      const { reason } = refused as { reason: string };
+      expect(reason).toContain(`nothing was adopted and ${decision} is not used up by this`);
+      expect(reason).toContain(basename(changes));
+      expect(reason).not.toContain(dir);
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+      expect(readAdoptionDecision(dir, decision)?.state).toBe("granted");
+      // Both the spend and the change are claimed, and neither has its line.
+      const file = join(dir, segmentRel(decisionsLedger(dir).records, 1));
+      _setLedgerSeamsForTest({
+        afterClaim: () => {
+          chmodSync(file, 0o400);
+          _setLedgerSeamsForTest({ afterClaim: () => chmodSync(changes, 0o400) });
+        },
+      });
+      const adopted = await adoptAs(dir, row).finally(() => _setLedgerSeamsForTest(undefined));
+      expect(adopted.ok).toBe(true);
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(CANDIDATE);
+      expect(readAdoptionDecision(dir, decision)?.state).toBe("consumed");
+      expect(readChange(dir, row.id)?.state).toBe("adopted");
+      // It is undone only while that can be recorded.
+      const undo = () =>
+        rollbackChange({
+          harnessDir: dir,
+          chg: row.id,
+          expect: readChange(dir, row.id)?.adoption?.revision as string,
+          actor: ACTOR,
+          now,
+        });
+      expect(await undo()).toMatchObject({ ok: false, code: "write-failed" });
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(CANDIDATE);
+      for (const each of [file, changes]) chmodSync(each, 0o600);
+      expect((await undo()).ok).toBe(true);
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "an adoption that wrote the spec and could not record the change is finished by adopting it again",
+    async () => {
+      const dir = await harness();
+      const { row, decision } = await granted(dir);
+      const claims = join(dir, changesLedger(dir).claims, "gen", row.id);
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(claims, 0o500) });
+      const first = await adoptAs(dir, row).finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(claims, 0o700);
+      });
+      expect(first).toMatchObject({ ok: false, code: "write-failed" });
+      expect((first as { reason: string }).reason).toContain("the spec is written, but not that");
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(CANDIDATE);
+      expect(readAdoptionDecision(dir, decision)?.state).toBe("consumed");
+      expect(readChange(dir, row.id)?.state).toBe("awaiting-decision");
+      // What is in place has to be what the change proposed.
+      writeFileSync(join(dir, "crewhaus.yaml"), SPEC);
+      expect(await adoptAs(dir, row)).toMatchObject({ ok: false, code: "not-granted" });
+      writeFileSync(join(dir, "crewhaus.yaml"), CANDIDATE);
+      const again = await adoptAs(dir, row);
+      expect(again).toMatchObject({
+        ok: true,
+        row: { state: "adopted", adoption: { revision: specRevision(CANDIDATE) } },
+      });
+      expect(await adoptAs(dir, row)).toMatchObject({ ok: false, code: "stale" });
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a grant that can't be spent is kept and nothing is adopted, and the same adoption then goes through",
+    async () => {
+      const dir = await harness();
+      const { row, decision } = await granted(dir);
+      const ledger = decisionsLedger(dir);
+      const file = join(dir, segmentRel(ledger.records, 1));
+      chmodSync(file, 0o400);
+      const refused = await adoptAs(dir, row);
+      chmodSync(file, 0o600);
+      expect(refused).toMatchObject({ ok: false, code: "unavailable" });
+      const { reason } = refused as { reason: string };
+      expect(reason).toContain(`nothing was adopted and ${decision} is not used up by this`);
+      expect(reason).toContain(basename(file));
+      expect(reason).not.toContain(dir);
+      expect(readClaim(ledger, `gen/${decision}/3`).ok).toBe(false);
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+      expect(readAdoptionDecision(dir, decision)?.state).toBe("granted");
+      expect((await adoptAs(dir, row)).ok).toBe(true);
+      expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(CANDIDATE);
+      expect(readAdoptionDecision(dir, decision)?.state).toBe("consumed");
+    },
+  );
+
   test("a patch.json retargeted after the grant is refused, and nothing is written", async () => {
     const dir = await harness();
     const { row, decision } = await granted(dir);
@@ -1002,6 +1108,143 @@ describe("a holdout verdict says what was checked", () => {
     expect(readChange(dir, created.row.id)?.state).toBe("adopted");
   });
 
+  /** A granted change that adds `cases`, and what adopts it. */
+  async function grantedCases(cases: readonly object[]) {
+    const dir = await harness();
+    const created = await createChange({
+      harnessDir: dir,
+      kind: "dataset",
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "registry:cases",
+      baseText: JSON.stringify({ dataset: "cases@v1" }),
+      candidateText: cases.map((each) => `${JSON.stringify(each)}\n`).join(""),
+      actor: ACTOR,
+      now,
+    });
+    if (!created.ok) throw new Error(created.reason);
+    const { row } = created;
+    const { runners } = fakeRunners((_l, a) => allPass(a));
+    const checked = await checkChange({ harnessDir: dir, chg: row.id, runners, actor: ACTOR, now });
+    if (!checked.ok) throw new Error(checked.reason);
+    const decision = checked.decision as string;
+    await grant(dir, decision);
+    const adopt = (mayDecide: () => boolean = () => true) =>
+      adoptChange({
+        harnessDir: dir,
+        chg: row.id,
+        expect: row.base.revision,
+        actor: ACTOR,
+        mayDecide,
+        instrumentNow: sameInstrument,
+        now,
+      });
+    const registry = createFileBackedRegistry({ rootDir: join(dir, ".crewhaus", "datasets") });
+    /** The next version of the dataset, with `added` beside what its newest one holds. */
+    const put = async (added: readonly object[], without: readonly string[] = []) => {
+      const versions = await registry.list("cases");
+      const { splits } = await registry.getRecord("cases", versions.at(-1) as string);
+      const train = splits.train.filter((s) => !without.includes(s.id));
+      const version = `v${versions.length + 1}`;
+      await registry.put({
+        name: "cases",
+        version,
+        splits: { ...splits, train: [...train, ...added] as never },
+      });
+      return version;
+    };
+    return { dir, row, decision, adopt, registry, put };
+  }
+  const NEW = { id: "n0", input: "new", expected_output: "ok" };
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "an adoption of cases is finished with the version that holds them whole, and with no other",
+    async () => {
+      const other = { ...NEW, expected_output: "no" };
+      const t = await grantedCases([NEW]);
+      const claims = join(t.dir, changesLedger(t.dir).claims, "gen", t.row.id);
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(claims, 0o500) });
+      const first = await t.adopt().finally(() => {
+        _setLedgerSeamsForTest(undefined);
+        chmodSync(claims, 0o700);
+      });
+      expect(first).toMatchObject({ ok: false, code: "write-failed" });
+      expect(readAdoptionDecision(t.dir, t.decision)?.state).toBe("consumed");
+      // A later version changed the case: what the adoption wrote is the version before it.
+      expect(await t.registry.list("cases")).toEqual(["v1", "v2"]);
+      await t.put([other], ["n0"]);
+      // Only who may decide it finishes it.
+      expect(await t.adopt(() => false)).toMatchObject({ ok: false, code: "not-authorized" });
+      expect(readChange(t.dir, t.row.id)?.state).toBe("awaiting-decision");
+      expect(await t.adopt()).toMatchObject({
+        ok: true,
+        row: { state: "adopted", adoption: { revision: datasetRevision("cases", "v2") } },
+      });
+    },
+  );
+
+  test("an adoption that stopped before its cases were written is not finished by others' cases", async () => {
+    for (const theirs of [
+      [{ ...NEW, expected_output: "no" }],
+      [{ ...NEW, metadata: { source: "manual" } }],
+      [{ id: "n9", input: "new", expected_output: "ok" }],
+      [],
+    ]) {
+      const t = await grantedCases([NEW]);
+      const granted = readAdoptionDecision(t.dir, t.decision);
+      if (granted === undefined) throw new Error("no decision");
+      const spent = await spendDecision(t.dir, granted, new Date(now()).toISOString());
+      expect(spent).toMatchObject({ ok: true, applied: true });
+      if (theirs.length > 0) await t.put(theirs);
+      const answer = await t.adopt();
+      expect(answer).toMatchObject({ ok: false, code: "not-granted" });
+      expect((answer as { reason: string }).reason).toContain(
+        "no version of cases holds its cases as they were proposed",
+      );
+      expect(readChange(t.dir, t.row.id)?.state).toBe("awaiting-decision");
+    }
+  });
+
+  test("a change whose case the dataset holds with other content is not adopted, and its grant is kept", async () => {
+    const dir = await harness();
+    const registry = createFileBackedRegistry({ rootDir: join(dir, ".crewhaus", "datasets") });
+    const taken = (await registry.getRecord("cases", "v1")).splits.train[0];
+    if (taken === undefined) throw new Error("no case");
+    const t = await grantedCases([NEW, { ...taken, expected_output: "something else" }]);
+    const answer = await t.adopt();
+    expect(answer).toMatchObject({ ok: false, code: "binding-changed" });
+    expect((answer as { reason: string }).reason).toContain(
+      `another case with the id ${JSON.stringify(taken.id)}`,
+    );
+    expect(await t.registry.list("cases")).toEqual(["v1"]);
+    expect(readAdoptionDecision(t.dir, t.decision)?.state).toBe("granted");
+    // The same case as it is there is no other case.
+    const same = await grantedCases([NEW, taken]);
+    expect((await same.adopt()).ok).toBe(true);
+  });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "declining a change ends its decision whatever happens to the decision's line",
+    async () => {
+      const t = await grantedCases([NEW]);
+      const file = join(t.dir, segmentRel(decisionsLedger(t.dir).records, 1));
+      chmodSync(file, 0o400);
+      const declined = await declineChange({
+        harnessDir: t.dir,
+        chg: t.row.id,
+        reason: "other",
+        actor: ACTOR,
+        now,
+      });
+      chmodSync(file, 0o600);
+      expect(declined.ok).toBe(true);
+      expect(readAdoptionDecision(t.dir, t.decision)?.state).toBe("superseded");
+    },
+  );
+
   test("a graders change recorded with no holdout before is still adopted only with the flag", async () => {
     const dir = await harness();
     const row = await gradersChange(dir);
@@ -1129,5 +1372,74 @@ describe("a candidate that abstains on a case the base measured", () => {
     expect(check.comparison).toBe("fail");
     expect(check.lost).toEqual(["hard"]);
     expect(check.reason).toContain("not measured: hard");
+  });
+});
+
+describe("who may decide is asked again right before the first write", () => {
+  test("a rollback nobody may decide any more writes nothing; one somebody may is made", async () => {
+    const dir = await harness();
+    const row = await propose(dir);
+    const { runners } = fakeRunners((_l, a) => allPass(a));
+    const checked = await checkChange({ harnessDir: dir, chg: row.id, runners, actor: ACTOR, now });
+    if (!checked.ok) throw new Error(checked.reason);
+    await grant(dir, checked.decision as string);
+    const adopted = await adoptChange({
+      harnessDir: dir,
+      chg: row.id,
+      expect: row.base.revision,
+      withoutHoldout: true,
+      actor: ACTOR,
+      mayDecide: () => true,
+      instrumentNow: sameInstrument,
+      now,
+    });
+    if (!adopted.ok) throw new Error(adopted.reason);
+    const back = {
+      harnessDir: dir,
+      chg: row.id,
+      expect: adopted.row.adoption?.revision as string,
+      actor: ACTOR,
+      now,
+    };
+    const asked: string[] = [];
+    const refused = await rollbackChange({
+      ...back,
+      mayDecide: (needed) => {
+        asked.push(needed);
+        return false;
+      },
+    });
+    expect(refused).toMatchObject({ ok: false, code: "not-authorized" });
+    expect(asked).toEqual(["maintainer"]);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(CANDIDATE);
+    expect(readChange(dir, row.id)?.state).toBe("adopted");
+    expect((await rollbackChange({ ...back, mayDecide: () => true })).ok).toBe(true);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+  });
+
+  test("a live check nobody may confirm any more starts nothing; a check that is not live asks nobody", async () => {
+    const dir = await harness();
+    const row = await propose(dir);
+    const { runners, calls } = fakeRunners((_l, a) => allPass(a));
+    const base = { harnessDir: dir, chg: row.id, runners, actor: ACTOR, now };
+    for (const answers of [[false], [true, false]]) {
+      const left = [...answers];
+      const refused = await checkChange({
+        ...base,
+        live: { confirmedBy: ACTOR },
+        mayDecide: () => left.shift() ?? false,
+      });
+      expect(refused).toMatchObject({ ok: false, code: "not-authorized" });
+      expect(left).toEqual([]);
+      expect(calls.evals).toEqual([]);
+      expect(readChange(dir, row.id)?.state).toBe("proposed");
+    }
+    const checked = await checkChange({
+      ...base,
+      mayDecide: () => {
+        throw new Error("asked");
+      },
+    });
+    expect(checked.ok).toBe(true);
   });
 });

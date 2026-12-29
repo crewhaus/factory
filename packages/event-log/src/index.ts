@@ -593,7 +593,8 @@ export type RunStampTriggerKind =
   | "channel"
   | "managed"
   | "resume"
-  | "retry";
+  | "retry"
+  | "federation";
 
 /** Platform refs of a channel message, each 1-128 of `[A-Za-z0-9._:-]`. */
 export type RunStampChannelSource = {

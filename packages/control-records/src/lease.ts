@@ -39,6 +39,14 @@ export type LeaseRecord = {
   readonly kind: string;
   readonly acquiredAt: string;
   readonly leaseRef: string;
+} & LeaseJob;
+
+/** What Home decided of the job it takes the lease for; absent when it decided nothing. */
+export type LeaseJob = {
+  /** The receipt (`cmd_…`) the job carries out. */
+  readonly cmd?: string;
+  /** The class Home decided for the person who asked. */
+  readonly decider?: "maintainer" | "owner";
 };
 
 /**
@@ -112,7 +120,7 @@ export function _setLeaseSeamsForTest(next: LeaseSeams | undefined): void {
 }
 
 function parseLease(body: Record<string, unknown>): LeaseRecord | undefined {
-  const { pid, startedAt, host, head, kind, acquiredAt, leaseRef } = body;
+  const { pid, startedAt, host, head, kind, acquiredAt, leaseRef, cmd, decider } = body;
   if (body["v"] !== 1) return undefined;
   if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return undefined;
   if (startedAt !== undefined && typeof startedAt !== "number") return undefined;
@@ -130,6 +138,9 @@ function parseLease(body: Record<string, unknown>): LeaseRecord | undefined {
     kind,
     acquiredAt,
     leaseRef,
+    // A value that is not one of these says nothing; the lease is held all the same.
+    ...(typeof cmd === "string" && cmd !== "" ? { cmd } : {}),
+    ...(decider === "maintainer" || decider === "owner" ? { decider } : {}),
   };
 }
 
@@ -248,7 +259,7 @@ function unreadableLease(rel: string, reason: string): SafeFsFailure {
  */
 export async function acquireMutatingLease(
   harnessDir: string,
-  who: { readonly head: LeaseHead; readonly kind: string },
+  who: { readonly head: LeaseHead; readonly kind: string } & LeaseJob,
   options: LeaseOptions = {},
 ): Promise<HeldLease | LeaseRefused> {
   const seam = seams;
@@ -271,6 +282,8 @@ export async function acquireMutatingLease(
     kind: who.kind,
     acquiredAt: new Date(now()).toISOString(),
     leaseRef: randomBytes(16).toString("hex"),
+    ...(who.cmd !== undefined ? { cmd: who.cmd } : {}),
+    ...(who.decider !== undefined ? { decider: who.decider } : {}),
   };
   const text = `${JSON.stringify(lease)}\n`;
   const held: HeldLease = {
@@ -321,7 +334,7 @@ export type WithLeaseAnswer<T> = { readonly ok: true; readonly value: T } | Leas
  */
 export async function withMutatingLease<T>(
   harnessDir: string,
-  who: { readonly head: LeaseHead; readonly kind: string },
+  who: { readonly head: LeaseHead; readonly kind: string } & LeaseJob,
   fn: (lease: LeaseRecord) => Promise<T> | T,
   options: LeaseOptions = {},
 ): Promise<WithLeaseAnswer<T>> {

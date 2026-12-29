@@ -77,6 +77,8 @@ describe("the composition", () => {
       "decisions.resolve",
       "decisions.supersede",
       "deployments.activate",
+      "deployments.prepare",
+      "deployments.rollback",
       "rules.create",
       // The run commands run inline; the sweep reads the run ledger.
       "runs.cancel",
@@ -98,6 +100,11 @@ describe("the composition", () => {
     ]);
     expect(activationGates(AREA_RUNTIMES).map((gate) => gate.name)).toEqual([
       "protected-environment",
+      "rehearsal",
+      "connections",
+      "authority",
+      "decisions",
+      "spend",
     ]);
     // The creation area's revoker ends the harness's repository bindings, the delegation
     // area's every rule with the harness, the integrations area's its GitHub leases, and the

@@ -17,6 +17,7 @@ import { HARNESS_ID_RE, mintId, parseRef } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
   casAppend,
+  casAppendForLine,
   deploymentsLedger,
   ensureDigestKey,
   keyedDigest,
@@ -24,6 +25,7 @@ import {
   readDigestKey,
   readHarnessIdentity,
   writeHarnessIdentity,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
 import { evaluateProtectedEnvGate } from "@crewhaus/deployment-controller/approval-gate";
 import { openQuorumDecision, settleQuorumDecision } from "@crewhaus/deployment-controller/quorum";
@@ -31,6 +33,7 @@ import {
   type ActiveDeployment,
   type AdmitAnswer,
   BUILD_NOT_ACTIVE_MESSAGE,
+  type BuildToKeep,
   NO_ACTIVE_BUILD_ACTIVATE_MESSAGE,
   activeDeployment,
   artifactOf,
@@ -39,21 +42,26 @@ import {
   bundleDirOf,
   collectBuildFiles,
   findSpecPath,
+  isKept,
+  keepLockfile,
   linkEntriesOf,
   loadEnvChain,
+  materializeBuild,
   mergedSpawnEnv,
   readBundleStamp,
   readEnvFileText,
   readSpecText,
   resolveBundle,
   resolvedEntryOf,
+  retainBuild,
   verifyActiveBuild,
 } from "@crewhaus/harness-supervisor";
 import { bundleDigest, sameRevision, specRevision } from "@crewhaus/ir/policy";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
-import type { ActivationGate } from "./executor";
-import type { Reconciliation } from "./executor";
+import type { ActivationGate, GateLine, Reconciliation } from "./executor";
+import type { Acknowledgement } from "./gates";
 import type { OutcomeCode } from "./refusal";
+import { isSpent } from "./unwritten";
 
 /**
  * Whether a stored actor is a service principal in this Home's access records. A record
@@ -78,6 +86,28 @@ export const MANAGED_DEFAULT_TENANTS_ROOT = "/tmp/crewhaus-tenants";
 
 /** Where activation gates were not run: a start that recorded and activated what was there. */
 export const GATES_NOT_RUN = "not-run";
+
+/** How a deployment's gates stood when it was activated. */
+export type GatesWord = "passed" | "acknowledged" | typeof GATES_NOT_RUN;
+
+/** One gate's answer as a deployment keeps it: words only, never what was said. */
+export type RecordedGate = Pick<GateLine, "gate" | "result" | "code">;
+
+/**
+ * How a deployment's gates stood, or `undefined` for one that never ran. A record from
+ * before the gates were one word lists the checks of its day: it never ran these, so it
+ * reads as `not-run`.
+ *
+ * First consumers: Home's deployments, `crewhaus deploy list` and {@link rollbackDeployment}.
+ */
+export function gatesOf(record: Readonly<Record<string, unknown>>): GatesWord | undefined {
+  const gates = record["gates"];
+  if (gates === "passed" || gates === "acknowledged") return gates;
+  return gates === undefined ? undefined : GATES_NOT_RUN;
+}
+
+/** Said when a build is neither kept nor in place. */
+export const NOT_KEPT_MESSAGE = "This build isn't kept any more. Build it again.";
 
 /** The spec's `name:`, read from its header, for the approvals file. */
 function specNameOf(harnessDir: string): string | undefined {
@@ -226,9 +256,32 @@ export type ActivationRequest = {
   readonly actorIsService?: boolean;
   /** The receipt id of the command that activates. */
   readonly cmd: string;
+  /** Whether that is the harness's owner: what only an owner may accept or change. */
+  readonly actorIsOwner?: boolean;
+  /** What the owner accepts in place of evidence, for this activation. */
+  readonly acknowledge?: readonly Acknowledgement[];
   /** The activation gates, in composition order; none when the start path activates. */
   readonly gates: readonly ActivationGate[] | typeof GATES_NOT_RUN;
+  /**
+   * The gates' answers of an earlier activation of this build, kept in place of what `gates`
+   * answers here: a rollback's, whose build a person activated before.
+   */
+  readonly carried?: { readonly gates: GatesWord; readonly gateResults?: unknown };
+  /**
+   * Where a person runs it: this computer, or this computer as an installed service. It is
+   * kept on the record, and says whether a reboot starts the build unless `autostart` does.
+   */
+  readonly host?: "here" | "service";
+  /** Home's root, for the gates that read its connections. */
+  readonly hangarRoot?: string;
+  /** This CrewHaus's version, which a build has to be made with. */
+  readonly version?: string;
   readonly environment?: string;
+  /**
+   * What the command that asks decided from: the active deployments it read, by their
+   * generations (`readDeployments`). Others than these by now, and nothing is activated.
+   */
+  readonly decidedOver?: readonly unknown[];
   /** Whether reboot recovery starts this build. Default true. */
   readonly autostart?: boolean;
   /** The registry row's id, when the directory is registered. */
@@ -246,6 +299,8 @@ export type ActivationAnswer =
       readonly current?: LedgerRecord;
       /** The verb that does what was refused, when one does. */
       readonly verb?: string;
+      /** Every gate's answer, when the gates were asked, so all of it is put right at once. */
+      readonly gates?: readonly GateLine[];
     };
 
 /**
@@ -292,9 +347,165 @@ async function activationGateRefusal(
   return undefined;
 }
 
+type AskedGates = {
+  readonly lines: readonly GateLine[];
+  /** The first refusal, which the answer is about. */
+  readonly refused?: { readonly reason: string; readonly verb?: string };
+  readonly quorum?: DeployQuorumSubject;
+};
+
+/** Ask every gate about one activation, whatever an earlier one answered. Writes nothing. */
+async function askGates(
+  gates: readonly ActivationGate[],
+  ctx: Parameters<ActivationGate["check"]>[0],
+): Promise<AskedGates> {
+  const known = new Map<string, Promise<unknown>>();
+  const facts = <T>(name: string, collect: () => Promise<T>): Promise<T> => {
+    const held = known.get(name) ?? collect();
+    known.set(name, held);
+    return held as Promise<T>;
+  };
+  const lines: GateLine[] = [];
+  let refused: AskedGates["refused"];
+  let quorum: DeployQuorumSubject | undefined;
+  for (const gate of gates) {
+    const verdict = await gate.check({ ...ctx, facts });
+    if (verdict.ok) {
+      const code = verdict.code !== undefined ? { code: verdict.code } : {};
+      const result = verdict.acknowledged === true ? "acknowledged" : "passed";
+      lines.push({ gate: gate.name, result, ...code });
+      continue;
+    }
+    const { reason, verb, code, ack, findings } = verdict;
+    refused ??= { reason, ...(verb !== undefined ? { verb } : {}) };
+    quorum ??= verdict.quorum;
+    lines.push({
+      gate: gate.name,
+      result: verdict.result ?? "failed",
+      say: reason,
+      ...(code !== undefined ? { code } : {}),
+      ...(verb !== undefined ? { verb } : {}),
+      ...(ack !== undefined ? { ack } : {}),
+      ...(findings !== undefined ? { findings } : {}),
+    });
+  }
+  return {
+    lines,
+    ...(refused !== undefined ? { refused } : {}),
+    ...(quorum !== undefined ? { quorum } : {}),
+  };
+}
+
 /**
- * Activate a prepared deployment: run the activation gates against it, move it to `active`
- * with a compare-and-set, then move every other active deployment to `superseded`. Each row
+ * What each gate says of activating a prepared deployment now, read-only: nothing is asked
+ * of anybody, and nothing is written.
+ *
+ * First consumers: `crewhaus deploy gates`, and Home's list of what an activation misses.
+ */
+export async function activationGateLines(
+  request: Pick<
+    ActivationRequest,
+    | "harnessDir"
+    | "dep"
+    | "actor"
+    | "actorIsOwner"
+    | "acknowledge"
+    | "environment"
+    | "hangarRoot"
+    | "version"
+  > & { readonly gates: readonly ActivationGate[]; readonly now?: () => number },
+): Promise<
+  | { readonly ok: true; readonly lines: readonly GateLine[] }
+  | { readonly ok: false; readonly code: OutcomeCode; readonly message: string }
+> {
+  const read = readDeployments(request.harnessDir);
+  if (read.state === "unreadable") {
+    const message = `the deployment records can't be read: ${read.reason}`;
+    return { ok: false, code: "unavailable", message };
+  }
+  const record =
+    read.state === "present" ? read.records.find((r) => r["id"] === request.dep) : undefined;
+  if (record === undefined) {
+    const message = `no deployment ${request.dep} in this harness`;
+    return { ok: false, code: "not_found", message };
+  }
+  const environment =
+    request.environment ?? environmentOf(read.state === "present" ? read.active : undefined);
+  const asked = await askGates(request.gates, {
+    harnessDir: request.harnessDir,
+    deployment: { ...record, ...(environment !== undefined ? { environment } : {}) },
+    actor: request.actor,
+    now: (request.now ?? (() => Date.now()))(),
+    ...gateContextOf(request),
+  });
+  return { ok: true, lines: asked.lines };
+}
+
+/** What a gate is told of who activates, and where Home is. */
+const gateContextOf = (
+  request: Pick<ActivationRequest, "actorIsOwner" | "acknowledge" | "hangarRoot" | "version">,
+) => ({
+  ...(request.actorIsOwner !== undefined ? { actorIsOwner: request.actorIsOwner } : {}),
+  ...(request.acknowledge !== undefined ? { acknowledge: request.acknowledge } : {}),
+  ...(request.hangarRoot !== undefined ? { hangarRoot: request.hangarRoot } : {}),
+  ...(request.version !== undefined ? { version: request.version } : {}),
+});
+
+/** The word a list of answers comes to, once none refused. */
+const gatesWordOf = (lines: readonly GateLine[]): GatesWord =>
+  lines.some((line) => line.result === "acknowledged") ? "acknowledged" : "passed";
+
+/**
+ * Put a build in the bundle directory before its record says it runs. One that is not kept
+ * goes on when the directory holds it already, and is kept then. Answers why it cannot.
+ */
+async function putInPlace(
+  harnessDir: string,
+  prepared: LedgerRecord,
+  now: () => number,
+): Promise<string | undefined> {
+  const artifact = artifactOf(prepared);
+  if (artifact === undefined) return NOT_KEPT_MESSAGE;
+  const placed = await materializeBuild(harnessDir, artifact.digest);
+  if (placed.state === "refused") return placed.message;
+  if (placed.state !== "not-kept") return undefined;
+  const files = collectBuildFiles(harnessDir, artifact);
+  if (!Array.isArray(files) || bundleDigest(files) !== artifact.digest) return NOT_KEPT_MESSAGE;
+  const [link] = linkEntriesOf(files);
+  if (link !== undefined) return buildLinkMessage(link);
+  await keepBuild(harnessDir, prepared, now);
+  return undefined;
+}
+
+/** Keep a copy of the build in place. What cannot be kept runs all the same. */
+async function keepBuild(
+  harnessDir: string,
+  record: LedgerRecord,
+  now: () => number,
+): Promise<void> {
+  const artifact = record["artifact"] as (BuildToKeep & { digest?: string }) | undefined;
+  if (artifact === undefined) return;
+  const path = findSpecPath(harnessDir);
+  const saved = path === undefined ? undefined : readSpecText(path);
+  const { digest: _, ...build } = artifact;
+  const own = saved !== undefined && sameRevision(specRevision(saved), artifact.specHash);
+  await retainBuild(harnessDir, build, { now, ...(own ? { specText: saved } : {}) });
+}
+
+/** Put back what the records say runs, after an activation that lost to another one. */
+async function putActiveInPlace(harnessDir: string): Promise<void> {
+  const active = activeDeployment(harnessDir);
+  // What cannot be put back now, the next automatic start puts back.
+  if (active !== undefined) await materializeBuild(harnessDir, active.digest);
+}
+
+/**
+ * Activate a prepared deployment: run every activation gate against it, put its kept build
+ * in the bundle directory, move it to `active` with a compare-and-set, then move every other
+ * active deployment to `superseded`. A refusal names every gate that is not passed. A build
+ * that is no longer kept, and is not the one in place, is refused before anything changes;
+ * an activation that loses to another one puts the winner's build back. A start that runs no
+ * gates puts nothing in place: it runs what is there. Each row
  * restates the whole record. Writes `harness.json` when it is absent. A digest key that
  * cannot be read refuses before anything is written. The environment and the gates are
  * decided from one read of the records, and the compare-and-set applies only while the
@@ -312,6 +523,14 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       message: "activating a deployment is a person's act; a service principal cannot do it",
     };
   }
+  if ((request.acknowledge ?? []).length > 0 && request.actorIsOwner !== true) {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: "only the harness's owner may accept an activation without its evidence",
+    };
+  }
+  await writeOwedMoves(deploymentsLedger(request.harnessDir));
   const read = readDeployments(request.harnessDir);
   if (read.state === "unreadable") {
     return {
@@ -329,12 +548,30 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       message: `no deployment ${request.dep} in this harness`,
     };
   }
+  // Active, and an earlier one is too: its activation stopped between its two moves. Asked for
+  // again, it is finished.
+  const active = read.state === "present" ? read : undefined;
+  if (active?.active?.["id"] === request.dep && active.activeGens.length > 1) {
+    return finishActivation(request.harnessDir, prepared, now());
+  }
   if (prepared["state"] !== "prepared") {
     return {
       ok: false,
       code: "conflict",
       message: `${request.dep} is ${String(prepared["state"])}, not prepared`,
       current: prepared,
+    };
+  }
+  const running = read.state === "present" ? read : { active: undefined, activeGens: [] };
+  if (
+    request.decidedOver !== undefined &&
+    JSON.stringify(request.decidedOver) !== JSON.stringify(running.activeGens)
+  ) {
+    return {
+      ok: false,
+      code: "conflict",
+      message: "Another build was activated meanwhile. Look at it, then try again.",
+      ...(running.active !== undefined ? { current: running.active } : {}),
     };
   }
   const key = await ensureDigestKey(request.harnessDir);
@@ -352,8 +589,11 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
     read.state === "present" ? read.records.filter((r) => r["state"] === "active") : [];
   const environment =
     request.environment ?? environmentOf(read.state === "present" ? read.active : undefined);
+  // How an earlier activation's checks stood is that one's: only `carried`, or the gates asked
+  // now, say it of this one.
+  const { gateResults: _, ...build } = prepared;
   const candidate: LedgerRecord = {
-    ...prepared,
+    ...build,
     ...(environment !== undefined ? { environment } : {}),
   };
   const refused = await activationGateRefusal(
@@ -375,28 +615,42 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       ...(refused.verb !== undefined ? { verb: refused.verb } : {}),
     };
   }
-  const gateNames: string[] = [];
+  let lines: readonly GateLine[] = [];
   if (request.gates !== GATES_NOT_RUN) {
-    for (const gate of request.gates) {
-      const verdict = await gate.check({
-        harnessDir: request.harnessDir,
-        deployment: candidate,
-        actor: request.actor,
-        now: now(),
-      });
-      if (!verdict.ok) {
-        await askQuorum(request.harnessDir, verdict.quorum, now());
-        return {
-          ok: false,
-          code: "conflict",
-          message: verdict.reason,
-          current: prepared,
-          ...(verdict.verb !== undefined ? { verb: verdict.verb } : {}),
-        };
-      }
-      gateNames.push(gate.name);
+    const asked = await askGates(request.gates, {
+      harnessDir: request.harnessDir,
+      deployment: candidate,
+      actor: request.actor,
+      now: now(),
+      ...gateContextOf(request),
+    });
+    lines = asked.lines;
+    if (asked.refused !== undefined) {
+      await askQuorum(request.harnessDir, asked.quorum, now());
+      return {
+        ok: false,
+        code: "conflict",
+        message: asked.refused.reason,
+        current: prepared,
+        ...(asked.refused.verb !== undefined ? { verb: asked.refused.verb } : {}),
+        gates: lines,
+      };
     }
+    const missing = await putInPlace(request.harnessDir, prepared, now);
+    if (missing !== undefined) {
+      return {
+        ok: false,
+        code: "conflict",
+        message: missing,
+        current: prepared,
+        ...(missing === NOT_KEPT_MESSAGE ? { verb: "crewhaus compile crewhaus.yaml --stage" } : {}),
+      };
+    }
+  } else if (prepared["kept"] !== true) {
+    await keepBuild(request.harnessDir, prepared, now);
   }
+  // The packages installed for it, by a compile or by hand, are the ones it goes on with.
+  await keepLockfile(request.harnessDir, String(artifactOf(prepared)?.digest));
 
   const identity = ensureHarnessIdentity(request.harnessDir, request.registryId);
   const artifact = prepared["artifact"] as { shape?: unknown } | undefined;
@@ -407,8 +661,20 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
     state: "active",
     activatedBy: request.actor,
     activatedAt: new Date(now()).toISOString(),
-    autostart: request.autostart ?? true,
-    gates: request.gates === GATES_NOT_RUN ? GATES_NOT_RUN : gateNames,
+    autostart: request.autostart ?? request.host !== "here",
+    ...(request.host !== undefined ? { host: request.host } : {}),
+    kept: isKept(request.harnessDir, String(artifactOf(prepared)?.digest)),
+    ...(request.carried ??
+      (request.gates === GATES_NOT_RUN
+        ? { gates: GATES_NOT_RUN }
+        : {
+            gates: gatesWordOf(lines),
+            gateResults: lines.map(({ gate, result, code }) => ({
+              gate,
+              result,
+              ...(code !== undefined ? { code } : {}),
+            })),
+          })),
     ...(artifact?.shape === "managed" ? { tenantsRoot: tenantsRootOf(request.harnessDir) } : {}),
     envChain,
     cmd: request.cmd,
@@ -416,12 +682,18 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
   Reflect.deleteProperty(next, "gen");
   Reflect.deleteProperty(next, "claim");
   const ledger = deploymentsLedger(request.harnessDir);
-  const moved = await casAppend(ledger, request.dep, "prepared", next, {
+  const moved = await casAppendForLine(ledger, request.dep, "prepared", next, {
     inState: "active",
     exactly: read.state === "present" ? read.activeGens : [],
   });
-  if (!moved.ok) return { ok: false, code: "unavailable", message: moved.reason };
-  if (!moved.applied && moved.precondition === "changed") {
+  if (request.gates !== GATES_NOT_RUN && !isSpent(moved)) {
+    await putActiveInPlace(request.harnessDir).catch(() => undefined);
+  }
+  if (!moved.ok && moved.claimed !== true) {
+    const why = `nothing was activated, since it can't be written down now: ${moved.reason}`;
+    return { ok: false, code: "unavailable", message: why };
+  }
+  if (moved.ok && !moved.applied && moved.precondition === "changed") {
     return {
       ok: false,
       code: "conflict",
@@ -429,7 +701,7 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       ...(moved.current !== null ? { current: moved.current } : {}),
     };
   }
-  if (!moved.applied) {
+  if (moved.ok && !moved.applied) {
     return {
       ok: false,
       code: "conflict",
@@ -437,26 +709,29 @@ export async function activateDeployment(request: ActivationRequest): Promise<Ac
       ...(moved.current !== null ? { current: moved.current } : {}),
     };
   }
-  const superseded = await supersedeEarlier(
-    request.harnessDir,
-    request.dep,
-    String(next["activatedAt"]),
-  );
-  const activatedHash = (prepared["artifact"] as { specHash?: unknown } | undefined)?.specHash;
+  // One that is claimed is active: every reader sees it, and the next writer adds its line.
+  return finishActivation(request.harnessDir, moved.ok ? moved.record : next, now());
+}
+
+/** What follows from an activation that is made: the earlier one ends, and its quorum's question. */
+async function finishActivation(
+  harnessDir: string,
+  record: LedgerRecord,
+  now: number,
+): Promise<ActivationAnswer> {
+  const dep = String(record["id"]);
+  const superseded = await supersedeEarlier(harnessDir, dep, String(record["activatedAt"]));
+  const environment = environmentOf(record);
+  const activatedHash = (record["artifact"] as { specHash?: unknown } | undefined)?.specHash;
   if (environment !== undefined && typeof activatedHash === "string") {
     // The quorum's question is answered: it stops waiting. The activation stands either way.
     await settleQuorumDecision(
-      request.harnessDir,
-      {
-        spec: specNameOf(request.harnessDir) ?? "",
-        environment,
-        version: request.dep,
-        specHash: activatedHash,
-      },
-      { now: now() },
+      harnessDir,
+      { spec: specNameOf(harnessDir) ?? "", environment, version: dep, specHash: activatedHash },
+      { now },
     ).catch(() => false);
   }
-  return { ok: true, record: moved.record, superseded };
+  return { ok: true, record, superseded };
 }
 
 /** A record's `environment`, when it names one. */
@@ -497,7 +772,7 @@ export async function supersedeEarlier(
     if (!activatedBefore({ at, id }, mine)) continue;
     const rest: LedgerRecord = { ...record, state: "superseded" };
     const answer = await casAppend(ledger, id, "active", rest);
-    if (answer.ok && answer.applied) superseded.push(id);
+    if (isSpent(answer)) superseded.push(id);
   }
   return superseded;
 }
@@ -528,7 +803,8 @@ function bootInputsOfSpec(harnessDir: string, specPath: string | undefined): str
   const text = readSpecText(specPath);
   if (text === undefined) return undefined;
   try {
-    const parsed: unknown = Bun.YAML.parse(text);
+    // Bun reads a byte order mark as part of the first key; compile does not.
+    const parsed: unknown = Bun.YAML.parse(text.replace(/^\uFEFF/, ""));
     return bootInputsOf(harnessDir, parsed);
   } catch {
     return undefined;
@@ -547,7 +823,9 @@ function currentBuildRecord(
   harnessDir: string,
   target: string,
   registryId: string | undefined,
-): { readonly record: LedgerRecord } | { readonly message: string } {
+):
+  | { readonly record: LedgerRecord; readonly build: BuildToKeep; readonly specText?: string }
+  | { readonly message: string } {
   const bundle = resolveBundle(harnessDir, target);
   if (bundle === undefined) return { message: "no compiled bundle found" };
   const entry = relative(harnessDir, bundle.entryPath).split("\\").join("/");
@@ -577,23 +855,28 @@ function currentBuildRecord(
       : identity.state === "present"
         ? identity.identity.id
         : undefined;
+  const build = {
+    ...(specHash !== undefined ? { specHash } : {}),
+    ...(compiledWith !== undefined ? { compiledWith } : {}),
+    shape: target,
+    ...artifactBase,
+  };
   return {
     record: {
       state: "prepared",
       ...(harness !== undefined ? { harness } : {}),
-      artifact: {
-        digest: bundleDigest(files),
-        ...(specHash !== undefined ? { specHash } : {}),
-        ...(compiledWith !== undefined ? { compiledWith } : {}),
-        shape: target,
-        ...artifactBase,
-      },
+      artifact: { digest: bundleDigest(files), ...build },
       preparedBy: "start",
     },
+    build,
+    ...(specHash !== undefined && specText !== undefined ? { specText } : {}),
   };
 }
 
-/** Record the build on disk as a `prepared` deployment ({@link currentBuildRecord}). */
+/**
+ * Record the build on disk as a `prepared` deployment ({@link currentBuildRecord}), and keep
+ * a copy of it. A build that cannot be kept is recorded all the same, and says so.
+ */
 async function recordCurrentBuild(
   harnessDir: string,
   target: string,
@@ -602,10 +885,16 @@ async function recordCurrentBuild(
 ): Promise<{ readonly id: string } | { readonly message: string }> {
   const current = currentBuildRecord(harnessDir, target, registryId);
   if ("message" in current) return current;
+  const { build, record, specText } = current;
+  const kept = await retainBuild(harnessDir, build, {
+    now,
+    ...(specText !== undefined ? { specText } : {}),
+  });
   const id = mintId("dep", { now: now() });
   const answer = await casAppend(deploymentsLedger(harnessDir), id, null, {
     id,
-    ...current.record,
+    ...record,
+    kept: kept.kept && kept.digest === artifactOf(record)?.digest,
   });
   if (!answer.ok) return { message: answer.reason };
   if (!answer.applied) return { message: "the deployment could not be recorded" };
@@ -867,4 +1156,21 @@ export function reconcileActivation(
   if (record["state"] === "active" && record["cmd"] === receipt.id) return "done";
   if (record["state"] === "prepared") return "not-done";
   return "unknown";
+}
+
+/**
+ * Did a build a command prepared get recorded? Its row carries the receipt as `preparedCmd`,
+ * whatever became of the build since; a harness whose records cannot be read is `unknown`.
+ *
+ * First consumer: the `deployments.prepare` reconciler.
+ */
+export function reconcilePrepared(
+  receipt: CommandReceipt,
+  ctx: { readonly harnessDir: string | undefined },
+): Reconciliation {
+  if (ctx.harnessDir === undefined) return "unknown";
+  const read = readDeployments(ctx.harnessDir);
+  if (read.state === "unreadable") return "unknown";
+  const records = read.state === "present" ? read.records : [];
+  return records.some((r) => r["preparedCmd"] === receipt.id) ? "done" : "not-done";
 }

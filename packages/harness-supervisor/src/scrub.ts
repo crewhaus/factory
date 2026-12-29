@@ -108,8 +108,10 @@ function replaceValues(text: string, pairs: readonly ScrubPair[]): string {
  *
  * A value that JSON writes with an escape (a line break, a quote, a `/`) is
  * found so too, up to three JSON texts deep, and a value of several lines
- * whatever its line ends are ({@link escapedValues}). That comes first: the
- * lines of such a value may be values of their own, and the longer one wins.
+ * whatever its line ends are ({@link escapedValues}). That comes first, and in
+ * a text with a backslash it looks for every value in every way it may stand
+ * there: a line or another piece of a value may be a value of its own, and the
+ * longer one wins.
  */
 export function createEnvScrubber(
   vars: Readonly<Record<string, string | undefined>>,
@@ -154,7 +156,7 @@ export function createEnvScrubber(
   );
   const inLine = pairs.filter(({ value }) => !value.includes("\n"));
   const bareInLine = bare.filter(({ value }) => !value.includes("\n"));
-  const hideEscaped = escapedValues(pairs);
+  const hideEscaped = escapedValues(pairs, bare);
 
   return (given: string): string => {
     const text = hideEscaped(given);

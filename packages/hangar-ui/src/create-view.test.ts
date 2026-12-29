@@ -1546,6 +1546,70 @@ describe("the screen, used", () => {
       expect([problem().hidden, said.polite.at(-1)]).toEqual([true, "Your harness is made"]);
     });
 
+    test("one refused for an answer goes back to that question, and never draws the page without an agreement", async () => {
+      await open(ready());
+      on["creation.generate"] = () => {
+        const problem = { question: "name", message: "Not that name." };
+        held = session({ ...ready(), agreement: null, problem });
+        return refused(422, "invalid", "Not that name.");
+      };
+      await press("create-it");
+      expect([title(), find("create-it")]).toEqual(["A few questions", null]);
+      expect(find("create-q-name-error").textContent).toBe("Not that name.");
+    });
+
+    test("a card that says something else keeps focus where it was, or gives it to the page's button", async () => {
+      const failed = (remedy: string, state = "needs-user-action") => ({
+        folder: "/srv/a",
+        steps: [{ step: "generate", state, remedy }],
+      });
+      for (const [after, focus] of [
+        [failed("fix-spec"), "create-retry-generate"],
+        [{ steps: [] }, "create-it"],
+      ] as const) {
+        fakeBody.textContent = "";
+        await open({ ...ready(), ...failed("resolve-conflict") });
+        const { promise, resolve } = Promise.withResolvers<Answer>();
+        on["creation.generate"] = () => promise;
+        await press("create-it");
+        const card = find("create-retry-generate");
+        card.focus();
+        held = session({ ...ready(), ...after });
+        resolve(refused(409, "spec_exists", "crewhaus.yaml was changed."));
+        await settled();
+        expect(card.isConnected).toBe(false);
+        expect(focused()).toBe(focus);
+      }
+    });
+
+    test("the way out is named for what the setup has now, and offers what fits it", async () => {
+      await open({ ...startedAt() });
+      const undoIt = find("create-undo");
+      expect(undoIt.textContent).toBe(CREATE_COPY.elsewhere);
+      on["creation.generate"] = () => {
+        held = startedAt({ made: 1 });
+        return refused(409, "spec_exists", "crewhaus.yaml was changed.");
+      };
+      await press("create-it");
+      // The same button, now that something of the setup's can be removed.
+      expect([find("create-undo") === undoIt, undoIt.textContent]).toEqual([
+        true,
+        CREATE_COPY.undo,
+      ]);
+      const kept = [{ kind: "harness-dir", label: "/srv/a", kept: "it holds files" }];
+      on["creation.cleanup"] = () => ok({ dryRun: true, removed: [], kept });
+      await press("create-undo");
+      expect(find("create-leave").textContent).toBe(CREATE_COPY.leave);
+      // Once the setup has started nowhere, there is nothing to leave there.
+      on["creation.generate"] = () => {
+        held = startedAt({ made: 1, folder: null, steps: [] });
+        return refused(409, "spec_exists", "crewhaus.yaml was changed.");
+      };
+      await press("create-it");
+      await press("create-undo");
+      expect(find("create-leave")).toBeNull();
+    });
+
     test("two presses send one request; the button says it is at work and keeps focus", async () => {
       await open(ready());
       const { promise, resolve } = Promise.withResolvers<Answer>();
@@ -1791,6 +1855,27 @@ describe("the screen, used", () => {
       held = session(stuck());
       await press("create-back");
       refusedAt("create-q-repo", message);
+    });
+
+    test("a setup that ended while a question was answered shows its last page, by either button", async () => {
+      for (const button of ["create-save", "create-use-mine"]) {
+        fakeBody.textContent = "";
+        const agreed = { ...q("name", "steward"), agreed: "Named helper." };
+        await open({ sources: [read()], questions: [agreed, q("budget")] });
+        await press("create-back");
+        on["creation.answer"] = () => {
+          held = session({ state: "cancelled" });
+          return ok();
+        };
+        if (find("create-q-name") === null) await press("create-back");
+        type("create-q-name", "other");
+        await press(button);
+        expect([button, title(), focused()]).toEqual([
+          button,
+          CREATE_COPY.cancelled,
+          "create-heading",
+        ]);
+      }
     });
 
     test("the last page is never drawn without an agreement, with or without questions", async () => {

@@ -8,7 +8,13 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { isId } from "@crewhaus/control-contract";
-import { connectionsLedger, readRecordFile, withLedgerLock } from "@crewhaus/control-records";
+import {
+  connectionsLedger,
+  connectionsTrouble,
+  readRecordFile,
+  warnTrouble,
+  withLedgerLock,
+} from "@crewhaus/control-records";
 import type { Secrets } from "@crewhaus/secrets-manager";
 import {
   type CodehostLease,
@@ -134,19 +140,26 @@ export function storeIssued(hangarRoot: string, tokens: readonly IssuedToken[]):
 
 /**
  * Run `step` while Home's connections are held: no bind, unbind, removal or other mint
- * changes a record between what `step` reads and what it writes.
+ * changes a record between what `step` reads and what it writes. `why` says why they were
+ * not, in words an answer may hold; the raw text goes to `onWarn`.
  */
 export async function whileHeld<T>(
   hangarRoot: string,
   step: () => T,
+  onWarn?: (message: string) => void,
 ): Promise<
   { readonly ok: true; readonly value: T } | { readonly ok: false; readonly why: string }
 > {
+  const not = (err: unknown) => {
+    const trouble = connectionsTrouble(err);
+    warnTrouble(trouble, onWarn);
+    return { ok: false as const, why: trouble.reason };
+  };
   try {
     const got = await withLedgerLock(connectionsLedger(hangarRoot), () => ({ value: step() }));
-    return "value" in got ? { ok: true, value: got.value } : { ok: false, why: got.reason };
+    return "value" in got ? { ok: true, value: got.value } : not(got);
   } catch (err) {
-    return { ok: false, why: (err as Error).message };
+    return not(err);
   }
 }
 

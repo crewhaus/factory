@@ -684,14 +684,27 @@ export function readSteps(root: string, crs: string): StepRow[] {
   );
 }
 
-/** A record's rows, oldest first; none when it is not there. */
-function readRows<T>(path: string): T[] {
+/** Said when something the setup keeps is there and cannot be read: never taken for nothing. */
+const KEPT_UNREADABLE = "What this setup keeps cannot be read now.";
+
+/** One of the setup's own files, or `undefined` when it is not there. One nobody can read is refused. */
+function keptText(path: string): string | undefined {
+  const file = readTextFile(path);
+  if (file.state === "unreadable") throw new SessionError("unavailable", KEPT_UNREADABLE);
+  return file.state === "present" ? file.text : undefined;
+}
+
+/** What a kept file's text holds, refused like a file that cannot be read when it holds no such thing. */
+function keptJson<T>(text: string): T {
   try {
-    return rowsIn<T>(readFileSync(path, "utf8"));
+    return JSON.parse(text) as T;
   } catch {
-    return [];
+    throw new SessionError("unavailable", KEPT_UNREADABLE);
   }
 }
+
+/** A record's rows, oldest first; none when it is not there. */
+const readRows = <T>(path: string): T[] => rowsIn<T>(keptText(path) ?? "");
 
 /** The rows in a record's text. A torn line is not a row. */
 function rowsIn<T>(text: string): T[] {
@@ -1133,12 +1146,10 @@ export type SourceRow = {
   readonly addedAt: string;
 };
 
+/** The tray as it is; empty when nothing was added, and refused when it cannot be read. */
 export function readSources(root: string, crs: string): SourceRow[] {
-  try {
-    return JSON.parse(readFileSync(sessionPaths(root, crs).sources, "utf8")) as SourceRow[];
-  } catch {
-    return [];
-  }
+  const text = keptText(sessionPaths(root, crs).sources);
+  return text === undefined ? [] : keptJson<SourceRow[]>(text);
 }
 
 /** Replace the tray under the session's lock: `change` gets the current rows. */
@@ -1179,16 +1190,10 @@ export function writeExcerpts(root: string, crs: string, rows: readonly ExcerptR
 }
 
 export function readExcerpts(root: string, crs: string): ExcerptRow[] {
-  let text: string;
-  try {
-    text = readFileSync(sessionPaths(root, crs).excerpts, "utf8");
-  } catch {
-    return [];
-  }
-  return text
+  return (keptText(sessionPaths(root, crs).excerpts) ?? "")
     .split("\n")
     .filter((l) => l.trim() !== "")
-    .map((l) => JSON.parse(l) as ExcerptRow);
+    .map((l) => keptJson<ExcerptRow>(l));
 }
 
 // ---------------------------------------------------------------------------

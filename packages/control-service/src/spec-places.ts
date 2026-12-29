@@ -3,7 +3,7 @@
  * plan and the catalog read. Some shapes have one list beside `agent`, some under it, and a
  * workflow, a graph and a crew give each step, node or role its own.
  *
- * Pure data and functions. `./session` reaches this module, so it imports no compiler.
+ * Pure data and functions. Creation sessions reach this module, so it imports no compiler.
  */
 import type { Spec } from "@crewhaus/spec";
 
@@ -117,4 +117,18 @@ export function toolListsIn(doc: Doc): SpecPath[] {
   };
   walk(doc, []);
   return found;
+}
+
+/**
+ * What a list named `tools` does, by where it is. An agent's own `grants` what it names. A
+ * `sub-agent`'s is a choice of what its parent has, so a name there that is no tool of a
+ * CrewHaus, such as one the runtime brings (`wiki_search`), adds nothing. A model profile's, a
+ * pool candidate's and a plugin's only `narrows` what another list grants.
+ *
+ * First consumers: what a build can reach, and what an owner decides of it.
+ */
+export function roleOfList(path: SpecPath): "grants" | "sub-agent" | "narrows" {
+  if (path[0] === "models" || path[0] === "plugins") return "narrows";
+  if (path.at(-4) === "model_pool" && path.at(-3) === "candidates") return "narrows";
+  return path.at(-3) === "sub_agents" ? "sub-agent" : "grants";
 }
