@@ -12,7 +12,7 @@
 import { HARNESS_ID_RE } from "@crewhaus/control-contract";
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { decodeStrict, parseObject, readRecordFile } from "./io";
-import { type LedgerRecord, foldStates } from "./ledger";
+import { type LedgerRecord, foldStanding } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
 
 /**
@@ -65,12 +65,14 @@ function activatedAt(record: LedgerRecord): number {
  * The harness's deployment records, read-only: no lock, no repair, nothing created. Two
  * rows `active` at once (an activation that stopped between its two compare-and-sets)
  * answer the later `activatedAt` as `active` and report the other. Records leave the
- * ledger's own fields out; `activeGens` carries the active rows' generations.
+ * ledger's own fields out; `activeGens` carries the active rows' generations. A deployment is as
+ * its newest move leaves it, also while that move has no line yet; while the newest move of an
+ * active one cannot be read, neither can what is active.
  *
  * First consumers: activation, the supervisor's build check, Home's deployments view.
  */
 export function readDeployments(harnessDir: string): DeploymentsRead {
-  const fold = foldStates(deploymentsLedger(harnessDir));
+  const fold = foldStanding(deploymentsLedger(harnessDir));
   if (!fold.ok) {
     return fold.code === "not-found"
       ? { state: "absent" }
@@ -83,6 +85,13 @@ export function readDeployments(harnessDir: string): DeploymentsRead {
   for (const object of fold.objects.values()) {
     const record = deploymentOf(object.record);
     records.push(record);
+    const why = fold.unread.get(object.id);
+    if (object.state === "active" && why !== undefined) {
+      return {
+        state: "unreadable",
+        reason: `the newest move of ${object.id} cannot be read: ${why}`,
+      };
+    }
     if (object.state === "active") {
       actives.push(record);
       activeGens.push({ id: object.id, gen: fold.generations.get(object.id) ?? 0 });

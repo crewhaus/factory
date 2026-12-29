@@ -126,7 +126,10 @@ function deferRefusal(answer: Awaited<ReturnType<ActDeps["decisions"]["defer"]>>
       return refuse("not_found", "decision_unknown", answer.reason ?? "No such request.");
     case "expired":
       return refuse("precondition_failed", "expired", "This request has expired.");
-    default:
+    case "unavailable":
+      return refuse("unavailable", "not_written", answer.reason ?? "Try again in a moment.");
+    case "already-decided":
+    case "deferred":
       return refuse("already_decided", "already_decided", "This was already settled.");
   }
 }
@@ -180,9 +183,9 @@ export function planDefer(
         const first = refusals[0];
         if (first !== undefined && refusals.length === ids.length) return first;
         const detail =
-          refusals.length === 0
+          first === undefined
             ? "Its deadline moved with it."
-            : `${ids.length - refusals.length} of ${ids.length} requests were put off; the others were already settled.`;
+            : `${ids.length - refusals.length} of ${ids.length} requests were put off. The others were not: ${first.message}`;
         return act(request, deps, as.event, "deferred", cmd, extra, detail);
       },
     };

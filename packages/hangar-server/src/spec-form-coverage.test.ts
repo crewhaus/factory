@@ -60,22 +60,22 @@ const PINNED: Readonly<Record<string, readonly [controls: number, json: number]>
   // `repositories:` on cli, workflow, channel, managed and batch is a map of bindings: one JSON node.
   // `permissions.authority` and `permissions.decisions` add 37 controls on every target with
   // `permissions:`; `permissions.authority.tools` places tools by name: one JSON node.
-  // `permissions.delegation.merge` adds 6 controls and one JSON node (`held_out_checks`, a
+  // `permissions.delegation.merge` adds 7 controls and one JSON node (`held_out_checks`, a
   // list of argv lists) on every target with `permissions:`.
-  cli: [216, 25],
-  workflow: [83, 14],
-  channel: [227, 26],
-  graph: [84, 13],
-  managed: [203, 21],
-  pipeline: [113, 9],
-  crew: [130, 17],
-  research: [159, 19],
-  batch: [134, 18],
-  voice: [69, 8],
-  browser: [128, 13],
+  cli: [217, 25],
+  workflow: [84, 14],
+  channel: [228, 26],
+  graph: [85, 13],
+  managed: [204, 21],
+  pipeline: [114, 9],
+  crew: [131, 17],
+  research: [160, 19],
+  batch: [135, 18],
+  voice: [70, 8],
+  browser: [129, 13],
   eval: [15, 3],
-  onchain: [69, 11],
-  "onchain-game": [87, 8],
+  onchain: [70, 11],
+  "onchain-game": [88, 8],
 };
 
 describe("the settings form covers every target's schema", () => {

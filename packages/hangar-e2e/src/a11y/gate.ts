@@ -67,6 +67,7 @@ export const GATE_EXPECTS: Readonly<Record<string, string>> = {
   "#/people": '[data-cause="unsupported"] code',
   "#/connections": ".section-index a",
   "#/connections/credentials": "#view .page-body table.fleet tbody tr",
+  "#/connections/github": "#view #github-step-where",
   "#/connections/thredz": "#view .page-body table.fleet tbody tr",
   "#/connections/hosts": "#view .page-body .twin-cmd",
   "#/settings": ".section-index a",

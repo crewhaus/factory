@@ -270,11 +270,7 @@ import {
   attachRoutingPersistence,
   attachWatchmeCapture,
 } from "./observability";
-import {
-  ANYWHERE_PLACE,
-  placeRecordingCanonicalizer,
-  workspaceRootSpellings,
-} from "./path-canonical";
+import { ANYWHERE_PLACE, placeRecordingCanonicalizer, textReadingOptions } from "./path-canonical";
 import {
   PEOPLE_TOOL_REFUSED,
   type PeopleGuardPlaces,
@@ -366,11 +362,12 @@ import {
   credentialFloorScope,
   relocatingFieldLeftOut,
   runSpecDirScope,
+  runSpecFileScope,
   runtimeRecordRoots,
   runtimeStateRoots,
   storeFileRoots,
 } from "./state-roots";
-export { runSpecDirScope, runtimeStateRoots } from "./state-roots";
+export { runSpecDirScope, runSpecFileScope, runtimeStateRoots } from "./state-roots";
 import {
   type ServingModel,
   type ToolLimitVerdict,
@@ -2337,6 +2334,14 @@ export type RunChatLoopOptions = {
    */
   specDir?: string;
   /**
+   * The path of the spec this run was started from, as the person gave it. When
+   * that file lies at the working directory, `dist`, `build` and `node_modules`
+   * there are on the runtime-state floor for this run and every loop it starts,
+   * whatever the file is called (`./state-roots`).
+   * Absent: the path {@link runSpecFileScope} holds for the run, if any.
+   */
+  specFile?: string;
+  /**
    * 0.6.0 §16 Q6 — `false` keeps this run entirely IN MEMORY: no session
    * `.json`, no event-log `.jsonl`, no watch-me sidecar, no TTL sweep of the
    * sessions dir or the approvals log. Set by the nested single-turn side
@@ -4221,11 +4226,15 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   ) {
     return credentialFloorScope.run(true, () => runChatLoop(opts));
   }
-  // The spec's directory holds for this run and the loops it starts (a sub-agent,
+  // The spec's directory and file hold for this run and the loops it starts (a sub-agent,
   // a workflow step, a crew role), which compute their own floor.
   if (opts.specDir !== undefined && runSpecDirScope.getStore() !== opts.specDir) {
     const specDir = opts.specDir;
     return runSpecDirScope.run(specDir, () => runChatLoop(opts));
+  }
+  if (opts.specFile !== undefined && runSpecFileScope.getStore() !== opts.specFile) {
+    const specFile = opts.specFile;
+    return runSpecFileScope.run(specFile, () => runChatLoop(opts));
   }
   // A conversation that may use profile notes, or that used them before it is resumed
   // here, runs inside its grants' locality fence (inside any fence already around it,
@@ -4578,6 +4587,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     {
       hookCommands: opts.hooks?.map((hook) => hook.command) ?? [],
       ...(opts.specDir !== undefined ? { specDir: opts.specDir } : {}),
+      ...(opts.specFile !== undefined ? { specFile: opts.specFile } : {}),
     },
   );
   // The continuity store's own files: only its tools write them. Files, not
@@ -7524,7 +7534,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         protectedRoots,
         ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
         ...(credentialRoots !== undefined ? { credentialRoots } : {}),
-        workspaceRoots: workspaceRootSpellings(),
+        ...textReadingOptions(),
       },
     );
     const decision = decisionDetails.decision;
@@ -7807,7 +7817,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                     protectedRoots,
                     ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
                     ...(credentialRoots !== undefined ? { credentialRoots } : {}),
-                    workspaceRoots: workspaceRootSpellings(),
+                    ...textReadingOptions(),
                   },
                 )
               : { decision: "deny" as const, reason: approvedSubject.reason };

@@ -46,7 +46,7 @@ import { conflictsOf } from "@crewhaus/hangar-server/knowledge-conflicts";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { systemClock } from "@crewhaus/harness-supervisor";
-import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import { HOME_JOB_ENV, homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { INDEX_PENDING, KNOWLEDGE_PROJECTION } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import {
@@ -269,6 +269,22 @@ describe("every act", () => {
       expect(`${verb}: ${out.exitCode} ${out.lines.join(" ")}`).toBe(
         `${verb}: ${EXIT_FOR_ERROR.forbidden} ${INBOX_AGENT_REFUSAL}`,
       );
+    }
+    expect(treeOf(base)).toEqual(before);
+  });
+
+  test("a decision, and when one is due, is not answered by a command Home runs for someone else", async () => {
+    const id = `att_${"0".repeat(26)}`;
+    const before = treeOf(base);
+    for (const argv of [
+      ["decide", id, "grant"],
+      ["decide", id, "deny"],
+      ["defer", id, "--until", UNTIL, "--reason", "scheduled"],
+      ["undefer", id],
+    ]) {
+      const out = await run(argv, { env: homeSpawnEnv({}, undefined, {}) });
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.forbidden]);
+      expect(out.lines.join("\n")).toContain("run by Home for someone it did not decide");
     }
     expect(treeOf(base)).toEqual(before);
   });

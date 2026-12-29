@@ -197,8 +197,12 @@ comments and line order, promote a `# KEY=` stub in place, never delete a line
 not a variable name, or a value with a newline or a NUL, is refused with an
 `EnvWriteError` that names the variable and never the value. So is a name
 CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES` in `./job-kinds`),
-in any letter case: those come only from the process that starts the command,
-and `unsetEnvVar` can still comment such a line out. Both functions also refuse,
+in any letter case, and `unsetEnvVar` can still comment such a line out. A Home
+job carries every one of those names from the process that starts it
+(`homeSpawnEnv`). So does a run a manager starts in a process of its own for the
+control API or `crewhaus runs` (`API_RUN_SHAPES`), with the compile and the
+hooks that prepare it. Every other supervised start leaves the names out of what
+it takes from the env files. Both functions also refuse,
 with the same error and without changing the file, an env file that is not a
 regular file, and one that is, or would become, larger than the 1 MiB a spawn
 reads. Any other failure is thrown as it came, with nothing written.

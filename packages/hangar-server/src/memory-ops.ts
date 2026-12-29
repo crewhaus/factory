@@ -71,6 +71,7 @@ import {
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { createMemoryStore } from "@crewhaus/memory-store";
+import { currentRequestAccess } from "./access";
 import { currentCommand } from "./command-context";
 import {
   MAX_FACT_FILE_BYTES,
@@ -87,6 +88,7 @@ import { maskDeep, maskFileText, maskText } from "./mask";
 import { resolveInside } from "./safety";
 import { SCAFFOLDED_WORKFLOWS, scaffoldedWorkflowPath } from "./scaffolded-workflows";
 import { readSpecYaml } from "./schedulers";
+import { HarnessGate, mayPutBack } from "./search-gate";
 import { reachableSessionRoot } from "./sessions";
 import { keyedScalar } from "./spec-lines";
 import {
@@ -1278,10 +1280,19 @@ export const continuityRestore: M3Handler = async (ctx) => {
   }
   const crewhaus = containedPath(ctx, [".crewhaus"]);
   if (crewhaus === undefined) throw new HttpError(400, "path escapes the harness directory");
+  // A snapshot that holds a conversation this caller may not read is not there for them.
+  const { entry, harnessDir } = ctx;
+  const mayRestore = async (): Promise<boolean> => {
+    if (entry === null || harnessDir === null) return true;
+    const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+    const at = { hrn: entry.id, dir: harnessDir };
+    return mayPutBack(new HarnessGate(deps, currentRequestAccess(), at), crewhaus, stamp);
+  };
   if (
     !SAFE_SEGMENT_RE.test(stamp) ||
     containedPath(ctx, [".crewhaus", "trash", stamp]) === undefined ||
-    !existsSync(join(crewhaus, "trash", stamp))
+    !existsSync(join(crewhaus, "trash", stamp)) ||
+    !(await mayRestore())
   ) {
     return {
       ok: false,

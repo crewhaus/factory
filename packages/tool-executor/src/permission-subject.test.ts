@@ -1668,6 +1668,32 @@ describe("url, command and id values", () => {
     expect(all.slice(-2).map((v) => v.canonical[0])).toEqual(["src/a.ts", "src/*.ts"]);
   }, 60_000);
 
+  test("a path that is looked up counts by the names in it, so a deep directory allows fewer", () => {
+    // Each name with an escape is looked up up to each of them.
+    const looks = (depth: number) => {
+      const deep = ["linked", ...Array<string>(depth - 1).fill("d")].join("/");
+      const patterns = Array.from({ length: 64 }, (_, i) => `${deep}/x${i}${"\\a".repeat(14)}/*`);
+      const { values, asked } = inWorkspace({ linked: "/w/ws/src" }, { "": ["linked"] });
+      const untold = values(...patterns).filter((v) => v.anywhere === true).length;
+      return { looks: asked.entries.length + asked.names.length, untold };
+    };
+    const shallow = looks(4);
+    expect(shallow.untold).toBe(0);
+    for (const depth of [300, 404]) {
+      // Of a path with `depth` names and one more, for every sixteen of them or part of as many.
+      const each = NAMES_OF_A_LOOKUP * Math.ceil((depth + 1) / 16);
+      const { looks: made, untold } = looks(depth);
+      expect({ depth, within: made <= MOST_NAMES_OF_A_CALL / each }).toEqual({
+        depth,
+        within: true,
+      });
+      expect(made).toBeGreaterThan(MOST_NAMES_OF_A_CALL / each - 2);
+      expect(made).toBeLessThan(shallow.looks);
+      expect(untold).toBeGreaterThan(0);
+    }
+    // Slow by construction: thousands of paths hundreds of names deep.
+  }, 20_000);
+
   test("a pattern that may lead anywhere for want of a directory is told to who records places", () => {
     const list = buildTool({
       name: "List",
@@ -3148,6 +3174,194 @@ describe("a command word that names a file is read where the kernel finds it", (
     expect(at("restrict", "Sh(nothing-like-it)", line("echo y | sh gen.sh"))).toBe(false);
   });
 
+  test("a word is placed wherever the line writes a command: in a list, and in a line inside it", () => {
+    // `link.sh` leads to `a/x.sh`; every other word lands where it reads.
+    const at = decide((word, runsIn, opts) => {
+      const dirs = [ws, runsIn, opts?.prefix].filter((p) => p !== undefined && p !== "");
+      const asWritten = normalizePathLexically([...dirs, word].join("/")).path;
+      const landed = asWritten === "/ws/link.sh" ? "/ws/a/x.sh" : asWritten;
+      return { at: landed, asWritten, inWorkspace: landed.slice(4), writtenInWorkspace: true };
+    });
+    for (const command of [
+      'scripts=(./link.sh ./b/y.sh); for s in "${scripts[@]}"; do bash "$s"; done',
+      'scripts=(./link.sh $x); bash "${scripts[0]}"',
+      "scripts=($'./link.sh'); bash \"${scripts[0]}\"",
+      "eval 'a=(./link.sh); a+=(b); sh ${a[0]}'",
+      // Once a directory cannot be told, a line inside is read from where this one starts.
+      "cd b && cd - >/dev/null && sh -c ./link.sh",
+      'cd "$(git rev-parse --show-toplevel)" && bash -c "./link.sh b"',
+      'cd "$D"; echo "$(./link.sh)"',
+      "pushd b; popd; eval ./link.sh",
+      'env -C "$D" sh -c ./link.sh',
+      "a=({sh,-c,./link.sh})",
+      "a=(env -C a sh -c ./x.sh)",
+      // One this shell reads on its input moves the commands after it.
+      ". /dev/stdin <<'E'\ncd a\nE\n./x.sh",
+      "source /dev/fd/0 <<<'cd a'; ./x.sh",
+      // A builtin has its own name: this one moves nothing.
+      "pu\u017fhd; ./link.sh",
+      "pu\u017fhd; function f { ./link.sh; }; f",
+    ]) {
+      expect({ command, denied: at("restrict", "Sh(**a/x.sh**)", line(command)) }).toEqual({
+        command,
+        denied: true,
+      });
+      const rule = `Sh(${command.split(" ")[0]} **)`;
+      expect({ command, allowed: at("allow", rule, line(command)) }).toEqual({
+        command,
+        allowed: false,
+      });
+    }
+    for (const command of [
+      "scripts=(./x.sh ./b/y.sh); npm test",
+      'cd "$D"; sh -c ./x.sh',
+      "source .venv/bin/activate && pytest",
+    ]) {
+      expect({ command, denied: at("restrict", "Sh(**a/x.sh**)", line(command)) }).toEqual({
+        command,
+        denied: false,
+      });
+    }
+  });
+
+  test("a line that sets an IFS of a line break and a tab fires no deny on another program", () => {
+    for (const command of [
+      "set -e; IFS=$'\\n\\t'; u=jenkins; sudo -u $u npm test",
+      "(IFS=$'\\n'; u=jenkins; sudo -u $u npm test)",
+      "true&&IFS=$'\\n'; u=jenkins; sudo -u $u npm test",
+      "eval \"IFS=\\$'\\\\n'\"; u=jenkins; sudo -u $u npm test",
+      "bash -c \"IFS=\\$'\\\\n'; u=jenkins; sudo -u \\$u npm test\"",
+      "IFS=$'\\n'; cmd='npm test'; eval $cmd",
+      'IFS=$(echo -en "\\n\\b"); u=a.b; sudo -u $u npm test',
+    ]) {
+      for (const [tool, input] of [
+        ["Sh", line(command)],
+        ["Run", argv("sh", "-c", command)],
+      ] as const) {
+        const denied = at("restrict", `${tool}(nothing-like-it)`, input);
+        expect({ command, tool, denied }).toEqual({ command, tool, denied: false });
+      }
+    }
+    // Also for a shell tool that runs in a folder the call names.
+    const there = buildTool({
+      name: "There",
+      description: "d",
+      inputSchema: z.object({ command: z.string(), cwd: z.string() }),
+      operativeArgs: [{ field: "command", kind: "command", shell: true, within: "cwd" }],
+      execute: async () => "ok",
+    });
+    const input = { command: "IFS=$'\\n'; u=jenkins; sudo -u $u npm test", cwd: "sub" };
+    const inSub = (rule: string) =>
+      matchesPattern(compilePattern(rule), "There", input, {
+        polarity: "restrict",
+        operativeValues: operativeValuesFor(there, input) ?? [],
+      });
+    expect([inSub("There(nothing-like-it)"), inSub("There(npm test)")]).toEqual([false, true]);
+    // Such a word is compared with every rule as any other is, its `\` read as a separator too.
+    for (const [rule, command] of [
+      ["Sh(**secrets/x**)", "IFS=,;cat<'secrets\\x'"],
+      ["Sh(cat /a/b)", "cat '\\a\\b'"],
+      ["Sh(**/a/b**)", "cat '\\a\\b'"],
+    ] as const) {
+      const denied = at("restrict", rule, line(command));
+      expect({ rule, command, denied }).toEqual({ rule, command, denied: true });
+    }
+  });
+
+  test("a line with more in it than is read: every deny fires, and only an allow of every command grants it", () => {
+    // `dl` leads to `prod`; every other word lands where it reads.
+    const at = decide((word, runsIn, opts) => {
+      const dirs = [ws, runsIn, opts?.prefix].filter((p) => p !== undefined && p !== "");
+      const asWritten = normalizePathLexically([...dirs, word].join("/")).path;
+      const landed = asWritten.replace("/dl/", "/prod/");
+      return { at: landed, asWritten, inWorkspace: landed.slice(4), writtenInWorkspace: true };
+    });
+    const big = "b".repeat(3000);
+    const evals = (of: (i: number) => string): string =>
+      Array.from({ length: 60 }, (_, i) => `eval '${of(i)}'; `).join("");
+    for (const command of [
+      `alias q='eval "./deploy.sh"'\nq; eval "eval 'cd dl && q'"`,
+      `v=${big}\nalias q='a $v; b $v'\n${evals((i) => `c${i}; q`)}alias d=./deploy.sh\ncd dl; d`,
+      `v=${big}\nalias q='a <(b $v) <(c $v)'\n${evals((i) => `c${i}; q`)}alias d=./deploy.sh\ncd dl; d`,
+    ]) {
+      for (const input of [line(command), argv("sh", "-c", command)]) {
+        const tool = "command" in input ? "Sh" : "Run";
+        const [first] = "command" in input ? command.split(" ") : ["sh"];
+        const says = (polarity: "allow" | "restrict", glob: string) =>
+          at(polarity, `${tool}(${glob})`, input);
+        expect({
+          command: command.slice(0, 60),
+          tool,
+          denied: says("restrict", "**prod/deploy.sh**"),
+          any: says("restrict", "nothing-like-it"),
+          allowed: says("allow", `${first} **`),
+          every: says("allow", "**"),
+        }).toEqual({
+          command: command.slice(0, 60),
+          tool,
+          denied: true,
+          any: true,
+          allowed: false,
+          every: true,
+        });
+      }
+    }
+    // Read to its end, a line whose program is unknown is granted by an allow that writes it out.
+    expect(at("allow", "Sh($(a) b)", line("$(a) b"))).toBe(true);
+    expect(at("restrict", "Sh(nothing-like-it)", line("cd dl; eval ./deploy.sh"))).toBe(false);
+  });
+
+  test("an argv whose options are read two ways: a deny fires on either, and an allow holds for both", () => {
+    // `a/link` leads to `b/deep`, and `dl` to `a`; every other word lands where it reads.
+    const at = decide((word, runsIn, opts) => {
+      const dirs = [ws, runsIn, opts?.prefix].filter((p) => p !== undefined && p !== "");
+      const written = [...dirs, word].join("/");
+      const asWritten = normalizePathLexically(written).path;
+      const landed = normalizePathLexically(
+        written.replace("/a/link/", "/b/deep/").replace("/dl/", "/a/"),
+      ).path;
+      return { at: landed, asWritten, inWorkspace: landed.slice(4), writtenInWorkspace: true };
+    });
+    for (const [words, denied, allow] of [
+      [["env", "-a", "PATH=dl", "x"], "a/x", "env -a PATH=dl **"],
+      [["sudo", "-R", "PATH=dl", "x"], "a/x", "sudo -R PATH=dl **"],
+      [["env", "--chd=dl", "./x.sh"], "a/x.sh", "env --chd=dl **"],
+      [["env", "-a", "./dl/k", "./dl/x"], "a/k", "env -a **"],
+      [["env", "-a", "./dl/k", "./dl/x"], "a/x", "env -a **"],
+      // Its script is opened through the kernel, or may fold its `..` as text.
+      [["bash", "-debug", "a/link/../x.sh"], "b/x.sh", "bash -debug b/**"],
+      [["bash", "-debug", "a/link/../x.sh"], "a/x.sh", "bash -debug b/**"],
+      [["bash", "-login", "dl/x.sh", "dl/x.sh"], "bash -login a/x.sh a/x.sh", "bash -login dl/**"],
+      [["env", "--chd=dl", "sh", "-c", "./x.sh"], "a/x.sh", "env --chd=dl **"],
+      [["env", "-a", "-C", "dl", "sh", "-c", "./x.sh"], "a/x.sh", "env -a **"],
+      [["env", "--chd=dl", "sh", "-c", "sh ./*.sh"], "./x.sh", "env --chd=dl **"],
+      // A name that only a disk which ignores case takes for a shell or a wrapper.
+      [["\u017fh", "dl/x.sh"], "\u017fh a/x.sh", "** a/x.sh"],
+      [["ba\u017fh", "dl/x.sh"], "ba\u017fh a/x.sh", "** a/x.sh"],
+      [["\u017fudo", "dl/x"], "\u017fudo a/x", "** a/x"],
+      [["\u017fudo", "sh", "dl/x.sh"], "a/x.sh", "** a/x.sh"],
+      [["env", "da\u017fh", "dl/x.sh"], "a/x.sh", "** a/x.sh"],
+      // As its words stand with only the program put in place.
+      [["env", "-a", "./dl/k", "./x", "dl/y"], "env -a ./a/k ./x dl/y", "env -a **"],
+      // A PATH too long to read, which only one of them looks the program up on.
+      [["env", "-a", `PATH=${"b:".repeat(100)}`, "x"], "nothing-like-it", "env -a **"],
+    ] as const) {
+      expect({ words, denied: at("restrict", `Run(${denied})`, argv(...words)) }).toEqual({
+        words,
+        denied: true,
+      });
+      expect({ words, allowed: at("allow", `Run(${allow})`, argv(...words)) }).toEqual({
+        words,
+        allowed: false,
+      });
+    }
+    // Where both put the same words in place, an allow names those.
+    expect(at("allow", "Run(bash -debug a/**)", argv("bash", "-debug", "dl/x.sh"))).toBe(true);
+    expect(at("allow", "Run(bash -debug dl/**)", argv("bash", "-debug", "dl/x.sh"))).toBe(false);
+    expect(at("allow", "Run(env -a k ./x)", argv("env", "-a", "k", "./x"))).toBe(true);
+    expect(at("restrict", "Run(nothing-like-it)", argv("env", "--chd=dl", "./x.sh"))).toBe(false);
+  });
+
   // critic9 (0.7.1): node, `bun run` and a `#!/usr/bin/env node` script fold
   // a `..` as text before they open their script (`path.resolve`, then its
   // links followed), so `node lnk/../evil.mjs` with lnk → safe/sub runs
@@ -3419,6 +3633,39 @@ describe("a command's stdin field: the line a shell given no script runs", () =>
     // A pipeline step reads its own.
     const step = { steps: [{ argv: ["sh"], stdin: "rm -f x" }] };
     expect(at("restrict", "Run(rm *)", step)).toBe(true);
+  });
+
+  test("every deny and ask fires on an argv whose program can't be told", () => {
+    for (const argv of [
+      ["env", "-S", "a", "-S", "b"],
+      ["env", "-iS", "a b", "c"],
+      ["env", "-u", "-Sa b", "c"],
+      ["sudo", "env", "--split", "a", "b"],
+    ]) {
+      expect({ argv, fires: at("restrict", "Run(rm *)", { argv }) }).toEqual({ argv, fires: true });
+    }
+    for (const argv of [
+      ["env", "-S", "a b", "c"],
+      ["env", "-S", "-u X", "A=b c", "d"],
+      ["env", "-u", "X", "a", "-S", "b c"],
+      ["env", "A=b c", "d"],
+    ]) {
+      expect({ argv, fires: at("restrict", "Run(rm *)", { argv }) }).toEqual({
+        argv,
+        fires: false,
+      });
+    }
+  });
+
+  test("each word an argv gives an `env -S` stays the one it is", () => {
+    for (const argv of [
+      ["env", "-S", "sh -c", "rm x"],
+      ["env", "-S", "sudo sh -c", "rm x"],
+      ["env", "-S", "-u X", "A=b c", "rm", "x"],
+      ["env", "-S", "sudo", "-p", "#", "rm", "x"],
+    ]) {
+      expect({ argv, fires: at("restrict", "Run(rm *)", { argv }) }).toEqual({ argv, fires: true });
+    }
   });
 
   test("control: text handed to a script or to a program that is no shell is data", () => {

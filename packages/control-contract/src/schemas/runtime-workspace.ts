@@ -86,6 +86,12 @@ export const workspaceSummary = z
   })
   .passthrough();
 
+const workMergeGate = z.object({
+  gate: z.string(),
+  reason: z.string().optional(),
+  earlierBase: z.literal(true).optional(),
+});
+
 export const workMergeView = z
   .object({
     state: oneOf(WORK_MERGE_STATES),
@@ -95,8 +101,12 @@ export const workMergeView = z
     watch: oneOf(WORK_MERGE_WATCHES).optional(),
     watchUntil: timestamp.optional(),
     revertPr: z.number().int().positive().optional(),
-    notMerged: z
-      .object({ gate: z.string(), reason: z.string().optional() })
+    notMerged: workMergeGate
+      .extend({
+        also: workMergeGate.passthrough().optional(),
+        checked: z.literal(true).optional(),
+        ran: z.literal(true).optional(),
+      })
       .passthrough()
       .optional(),
     decision: z.string().optional(),
@@ -112,7 +122,13 @@ export const workspaceView = workspaceSummary
     checks: z.array(workspaceCheckView).optional(),
     attempts: z.array(workPublishView),
     reasons: z.string().optional(),
-    logs: z.array(z.object({ name: z.string(), text: z.string() }).passthrough()).optional(),
+    logs: z
+      .array(
+        z
+          .object({ name: z.string(), title: z.string().optional(), text: z.string() })
+          .passthrough(),
+      )
+      .optional(),
     hidden: z.array(z.literal("content")).optional(),
     merge: workMergeView.optional(),
   })

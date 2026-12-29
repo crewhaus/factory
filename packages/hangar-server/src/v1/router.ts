@@ -74,6 +74,7 @@ const QUERY_NAMES: Readonly<Record<string, readonly string[]>> = {
   attentionListQuery: ["harness", "kind", "band", "state", "limit", "cursor"],
   attentionMetricsQuery: ["harness", "since"],
   exportFormatQuery: ["format"],
+  githubStatusQuery: ["flow"],
   inspectTimelineQuery: ["view", "limit", "before", "after"],
   inspectRawQuery: ["before"],
   knowledgeItemsQuery: ["type", "status", "scope", "backend", "tag", "limit", "cursor"],

@@ -4,6 +4,8 @@
  */
 import { onTestFinished } from "bun:test";
 import {
+  chmodSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -12,9 +14,10 @@ import {
   rmdirSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import { foldStates } from "@crewhaus/control-records";
 import { type ControlService, receiptOf, wireControl } from "@crewhaus/control-service";
@@ -22,7 +25,12 @@ import {
   type OpenVaultOptions,
   type SecretsPort,
   type Vault,
+  harnessKeys,
+  indexAad,
+  openJson,
   openVault,
+  packAad,
+  readHarnessKey,
 } from "@crewhaus/people/vault";
 import {
   type HarnessDataPathEntry,
@@ -30,6 +38,7 @@ import {
   type ReceiptsPort,
   createPeopleAdmin,
 } from "./admin";
+import type { Pack } from "./grants";
 
 const made: string[] = [];
 
@@ -169,6 +178,83 @@ export async function fixture(
       return [...fold.objects.values()].map((found) => receiptOf(found.record));
     },
   };
+}
+
+/** Where a vault is, and what opens its harness keys. */
+export type SealedAt = {
+  readonly vaultRoot: string;
+  /** For keychain custody; without it the key files in the vault are read. */
+  readonly secrets?: SecretsPort;
+};
+
+async function openSealed(at: SealedAt, hrn: string, rel: string, aad: string): Promise<unknown> {
+  const key = await readHarnessKey({
+    root: at.vaultRoot,
+    hrn,
+    ...(at.secrets !== undefined
+      ? { custody: "keychain", secrets: at.secrets }
+      : { custody: "file" }),
+  });
+  if (key.state !== "present") throw new Error(key.reason);
+  const file = JSON.parse(readFileSync(join(at.vaultRoot, "harnesses", hrn, rel), "utf8")) as {
+    iv: string;
+    ct: string;
+  };
+  return openJson((await harnessKeys(key.key)).packs, file, aad);
+}
+
+/** A grant's pack as its harness opens it, `undefined` when it does not open at `rev`. */
+export async function readPack(at: SealedAt, hrn: string, pgr: string, rev: number): Promise<Pack> {
+  return (await openSealed(at, hrn, `packs/${pgr}.sealed`, packAad(hrn, pgr, rev))) as Pack;
+}
+
+/** The grants a harness's index names, sorted; `undefined` when it has no index. */
+export async function readIndex(at: SealedAt, hrn: string): Promise<string[] | undefined> {
+  if (!existsSync(join(at.vaultRoot, "harnesses", hrn, "index.sealed"))) return undefined;
+  const index = (await openSealed(at, hrn, "index.sealed", indexAad(hrn))) as {
+    refs: Record<string, string[]>;
+  };
+  return Object.values(index.refs).flat().sort();
+}
+
+/** `vault`, with `first` run once, just before the next write takes the lock. */
+export function beforeWrite(vault: Vault, first: () => Promise<unknown>): Vault {
+  let armed = true;
+  return {
+    ...vault,
+    write: async (fn) => {
+      if (armed) {
+        armed = false;
+        await first();
+      }
+      return vault.write(fn);
+    },
+  };
+}
+
+/** Whether file modes stop nobody here: Windows has none, and they don't hold for root. */
+export const MODES_IGNORED = process.platform === "win32" || process.getuid?.() === 0;
+
+/** Run `body` while `path` has `mode`, then give it back the one it had. */
+export async function withMode<T>(path: string, mode: number, body: () => Promise<T>): Promise<T> {
+  const before = statSync(path).mode & 0o777;
+  chmodSync(path, mode);
+  try {
+    return await body();
+  } finally {
+    chmodSync(path, before);
+  }
+}
+
+/** Flip one byte of the sealed notes of a profile, so they no longer open. */
+export function damageNotes(vaultRoot: string, person: string): void {
+  const file = filesUnder(vaultRoot).find((path) =>
+    path.split(sep).join("/").includes(`/persons/${person}/claims/`),
+  );
+  if (file === undefined) throw new Error("the profile has no notes to damage");
+  const text = readFileSync(file, "utf8");
+  const at = text.indexOf('"ct":"') + 6;
+  writeFileSync(file, `${text.slice(0, at)}${text[at] === "A" ? "B" : "A"}${text.slice(at + 1)}`);
 }
 
 /** Every regular file under `dir`. */

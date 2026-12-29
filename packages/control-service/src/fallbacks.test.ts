@@ -349,21 +349,29 @@ describe("what can't be written or read holds back nothing else", () => {
   test.skipIf(noFolders)(
     "while the decisions take no line, or can't be locked, the approvals are settled and the pass says why",
     async () => {
-      // Without the lock no other one is tried.
-      for (const [named, ...place] of [[2, "decisions", "000001.jsonl"], [1]] as const) {
+      // Without its line a decision stands all the same; without the lock no other one is tried.
+      for (const [stand, ...place] of [[true, "decisions", "000001.jsonl"], [false]] as const) {
         const { harness } = rig();
         const denied = await parkDue(harness, "deny");
         const merges = [await openDec(harness, "deny"), await openDec(harness, "deny")];
         const first = await closed(controlOf(harness, ...place), () =>
           pass(harness, NOW + DAY + 1),
         );
-        expect(first.applied).toEqual([{ ref: denied.id, outcome: "deny" }]);
+        expect(first.applied).toEqual(
+          [denied, ...(stand ? merges : [])].map(({ id }) => ({ ref: id, outcome: "deny" })),
+        );
         expect(first.problems).toEqual([
-          expect.stringMatching(/^no fallback could be applied to dec_/),
+          stand
+            ? expect.stringContaining("the decisions stand, but their lines can't be written yet: ")
+            : expect.stringMatching(/^no fallback could be applied to dec_/),
         ]);
-        expect(first.problems[0]?.match(/dec_/g)).toHaveLength(named);
+        if (stand) for (const { id } of merges) expect(decRow(harness, id)?.state).toBe("denied");
         await pass(harness, NOW + DAY + 2);
-        for (const { id } of merges) expect(decRow(harness, id)?.state).toBe("denied");
+        // By then each has its line.
+        const fold = foldStates(decisionsLedger(harness));
+        for (const { id } of merges) {
+          expect(fold.ok && fold.objects.get(id)?.state).toBe("denied");
+        }
       }
     },
   );
@@ -674,17 +682,20 @@ describe("the applier reads only the harness's own records", () => {
     }
   });
 
-  test("its module imports nothing that resolves Home's root", () => {
-    const text = readFileSync(join(import.meta.dir, "fallbacks.ts"), "utf8");
-    const specifiers = [...text.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
-    expect(specifiers.length).toBeGreaterThan(2);
-    expect(specifiers.sort()).toEqual([
-      "@crewhaus/control-contract",
-      "@crewhaus/control-records",
-      "@crewhaus/session-store",
-    ]);
-    expect(text).not.toContain("HANGAR_ROOT");
-    expect(text).not.toContain("hangarRoot");
-    expect(text).not.toContain("attentionActionsLedger");
+  test("its module, and what it imports here, import nothing that resolves Home's root", () => {
+    const records = ["@crewhaus/control-contract", "@crewhaus/control-records"];
+    for (const [file, imported] of [
+      ["fallbacks.ts", [...records, "@crewhaus/session-store", "./unwritten"]],
+      ["unwritten.ts", ["@crewhaus/control-records", "@crewhaus/session-store", "./refusal"]],
+      ["refusal.ts", []],
+    ] as const) {
+      const text = readFileSync(join(import.meta.dir, file), "utf8");
+      // A type is gone once the module is built.
+      const loaded = [...text.matchAll(/^(?:import|export)(?! type\b)[^;]*?from\s+"([^"]+)"/gm)];
+      expect([file, loaded.map((m) => m[1]).sort()]).toEqual([file, [...imported].sort()]);
+      expect(text).not.toContain("HANGAR_ROOT");
+      expect(text).not.toContain("hangarRoot");
+      expect(text).not.toContain("attentionActionsLedger");
+    }
   });
 });

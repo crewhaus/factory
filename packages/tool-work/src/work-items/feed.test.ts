@@ -93,6 +93,7 @@ describe("the Work feed", () => {
     const linkedRun = running(dir, "api", { workItem: open.item.id });
     await store.link(open.item.id, linkedRun, PERSON);
     const chat = running(dir, "channel");
+    const peer = running(dir, "federation");
     running(dir, "eval");
     running(dir, "rehearsal");
     const feed = await workFeed(dir, { now: NOW, tools: true, content: true });
@@ -110,6 +111,15 @@ describe("the Work feed", () => {
         trigger: "channel",
         count: 1,
         runs: [chat],
+        statusWord: "Working",
+      },
+      {
+        kind: "runs",
+        id: "trigger:federation",
+        label: "Requests from other deployments",
+        trigger: "federation",
+        count: 1,
+        runs: [peer],
         statusWord: "Working",
       },
     ]);

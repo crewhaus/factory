@@ -114,6 +114,51 @@ describe("a reader gets only what they may read", () => {
     expect(both.total).toBeGreaterThan(alone.total);
   });
 
+  test("a row the caller may find by its name only is found, scored and shown by its name", async () => {
+    const { find } = await fleet();
+    const hidden = marker("contenttitle");
+    registerSearchProvider({
+      kind: "run",
+      async list(read) {
+        return [1, 2].map((n) => ({
+          kind: "run" as const,
+          ref: `${read.hrn}/run/run_${n}`,
+          title: `Run ${n} · succeeded`,
+          words: [`run_${n}`, "succeeded"],
+          contentTitle: `${hidden} ${n}`,
+          body: `${hidden} body`,
+        }));
+      },
+    });
+    const { home, harnesses } = await fleet();
+    const asked = (q: string, names: boolean) =>
+      find(q, {
+        hangarRoot: home,
+        harnesses,
+        ...(names ? { allowDoc: (_h, doc) => (doc.kind === "run" ? "names" : true) } : {}),
+      });
+    expect((await asked(hidden, false)).total).toBe(4);
+    const kept = await asked(hidden, true);
+    expect([kept.items, kept.total, kept.facets]).toEqual([
+      [],
+      0,
+      { kind: {}, harness: {}, status: {} },
+    ]);
+    for (const q of ["succeeded", `succeeded ${hidden}`, "type:run"]) {
+      const answer = await asked(q, true);
+      expect([q, answer.total]).toEqual([q, 4]);
+      expect(answer.items.every((hit) => /^Run \d · succeeded$/.test(hit.title))).toBe(true);
+      expect(JSON.stringify(answer)).not.toContain(hidden);
+    }
+    const order = async (q: string) => (await asked(q, true)).items.map((hit) => hit.ref);
+    expect(await order(`succeeded ${hidden}`)).toEqual(await order("succeeded"));
+    // As for a reader who may not read the content at all.
+    const runs = (answer: Awaited<ReturnType<typeof find>>) => answer.items;
+    expect(runs(await asked("succeeded", true))).toEqual(
+      runs(await find("succeeded", { hangarRoot: home, harnesses, canReadContent: none })),
+    );
+  });
+
   test("a row the caller's own check refuses has no part in the count, the facets or a page", async () => {
     const { find, b } = await fleet();
     const all = await find("refunds manager");

@@ -712,10 +712,16 @@ describe("an allow that covers a setup write never stamps the park as the class'
 
 describe("a linked setup file or directory asks, and parks for the owner, where it lands", () => {
   /** The rules and the park's literal of the agreement `lower()` writes for a spec in `cwd`. */
-  function agreementAt(cwd: string, preset: string, block: string, classes = "") {
+  function agreementAt(
+    cwd: string,
+    preset: string,
+    block: string,
+    classes = "",
+    name = "crewhaus.yaml",
+  ) {
     const yaml = `name: steward\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\ntools: [write, removePath, movePath, bash]\n${block}permissions:\n  authority:\n    preset: ${preset}\n${classes}`;
     const { permissions } = lower(parseSpec(yaml), {
-      specFile: join(cwd, "crewhaus.yaml"),
+      specFile: join(cwd, name),
     }) as unknown as {
       permissions: {
         rules: ReadonlyArray<{ type: "alwaysAllow" | "alwaysAsk"; pattern: string }>;
@@ -734,6 +740,51 @@ describe("a linked setup file or directory asks, and parks for the owner, where 
   const EXAM = (dataset: string) =>
     `memory: {wiki: {enabled: true}}\nlearning:\n  domain: coffee\n  exam: {dataset: ${dataset}, graders: link/exam/graders.yaml}\n`;
   const MCP = "mcp_servers:\n  x: {transport: stdio, command: node, args: [mcp/server.js]}\n";
+
+  test("where a link makes the skills the harness's own directory, a write in any of its directories asks and parks for the owner", () => {
+    for (const linked of [true, false]) {
+      const cwd = tempDir("decision-policy-whole-");
+      mkdirSync(join(cwd, ".crewhaus"));
+      mkdirSync(join(cwd, "foo"));
+      if (linked) symlinkSync("..", join(cwd, ".crewhaus", "skills"));
+      const { rules, lit } = agreementAt(cwd, "prepare", "");
+      const call = realCall(cwd, "Write", { path: "foo/SKILL.md", content: "x" });
+      expect([linked, evaluate(call, "default", rules)]).toEqual([
+        linked,
+        linked ? "ask" : "allow",
+      ]);
+      if (!linked) continue;
+      expect(pick(parkStamps(toolOf("Write"), call, lit, AT))).toEqual({
+        actionClass: "govern",
+        requiredClass: "owner",
+      });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a spec whose name holds a backslash asks under that name, and where a link leads it",
+    () => {
+      const cwd = tempDir("decision-policy-backslash-");
+      const name = "a\\b.yaml";
+      mkdirSync(join(cwd, "v2"));
+      writeFileSync(join(cwd, "v2", "spec.yaml"), "");
+      symlinkSync(join("v2", "spec.yaml"), join(cwd, name));
+      const { rules, lit } = agreementAt(cwd, "prepare", "", "", name);
+      for (const [path, answer] of [
+        [name, "ask"],
+        ["v2/spec.yaml", "ask"],
+        ["b.yaml", "allow"],
+      ] as const) {
+        const call = realCall(cwd, "Write", { path, content: "x" });
+        expect([path, evaluate(call, "default", rules)]).toEqual([path, answer]);
+        if (answer === "allow") continue;
+        expect(pick(parkStamps(toolOf("Write"), call, lit, AT))).toEqual({
+          actionClass: "govern",
+          requiredClass: "owner",
+        });
+      }
+    },
+  );
 
   test("under Prepare and Operate, a write at each landing asks; a write in src runs on its own", () => {
     for (const preset of ["prepare", "operate"]) {

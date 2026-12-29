@@ -11,11 +11,13 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  rmdirSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { openAuditLog, verify } from "@crewhaus/audit-log";
 import {
   AREA_MODULES,
@@ -38,19 +40,26 @@ import {
   acquireMutatingLease,
   appendDelegationLog,
   casAppend,
+  casAppendLocked,
   controlPaths,
   createApproverReader,
   decisionsLedger,
+  delegationsLedger,
   deploymentsLedger,
+  foldStates,
   openActionDecision,
+  publishClaim,
   readActionDecisions,
+  readClaim,
   readDelegationLog,
   readDelegations,
   readProposals,
+  segmentRel,
   writeOperatorRecord,
 } from "@crewhaus/control-records";
 import { writeBudgetState } from "@crewhaus/control-records/budget";
 import { foldReadOnly } from "@crewhaus/session-store";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import { AREA_RUNTIMES } from "./areas";
 import type { DecisionActor } from "./decisions";
 import {
@@ -61,6 +70,7 @@ import {
   createDelegations,
   delegatedExecutor,
   delegatedRollbackExecutor,
+  reask,
 } from "./delegations";
 import type {
   AreaRuntime,
@@ -798,6 +808,34 @@ describe("the delegated path", () => {
     }
   });
 
+  test("the same verdict for another reason is written; for the same one it is not", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    const said: (string | undefined)[] = [];
+    for (const reason of [
+      "review_required",
+      "checks_failed",
+      "checks_failed",
+      undefined,
+      "stale",
+    ]) {
+      t.s.verdicts.held_out = { outcome: "fail", ...(reason !== undefined ? { reason } : {}) };
+      await apply(t);
+      const refused = linesOf(t.r.harness).filter(
+        (l) => l.decision === d.id && l.event === "refused",
+      );
+      said.push(`${refused.length} ${refused.at(-1)?.gates?.[1]?.reason}`);
+    }
+    expect(said).toEqual([
+      "1 review_required",
+      "2 checks_failed",
+      "2 checks_failed",
+      "3 undefined",
+      "4 stale",
+    ]);
+  });
+
   test("first decision wins", async () => {
     const t = await setup();
     ruleOf(await enable(t));
@@ -1406,6 +1444,453 @@ describe("a use is counted when it is claimed", () => {
       ),
     ).toBe(true);
     expect(t.s.effects).toBe(1);
+  });
+});
+
+// Root writes a file whatever its mode says.
+describe.skipIf(process.getuid?.() === 0)("what can't be written down changes nothing", () => {
+  const decisionsFile = (t: Awaited<ReturnType<typeof setup>>) =>
+    join(t.r.harness, segmentRel(decisionsLedger(t.r.harness).records, 1));
+  const claimed = (t: Awaited<ReturnType<typeof setup>>, id: string, gen: number) =>
+    readClaim(decisionsLedger(t.r.harness), `gen/${id}/${gen}`).ok;
+
+  test("a rule decides nothing while the decisions can take no line, and decides once they can", async () => {
+    const t = await setup();
+    const rule = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    const resolve = () =>
+      t.r.service.decisions.resolveDelegated({
+        harnessDir: t.r.harness,
+        ref: d.id,
+        delegation: { rule, revision: 1 },
+        appliedBy: "sys:scheduler",
+      });
+    chmodSync(decisionsFile(t), 0o400);
+    const refused = await resolve();
+    const pass = await apply(t);
+    chmodSync(decisionsFile(t), 0o600);
+    expect(refused.outcome).toBe("unavailable");
+    expect(refused.reason).toContain("nothing was changed");
+    expect(refused.reason).toContain("000001.jsonl");
+    expect(refused.reason).not.toContain(t.r.harness);
+    expect([pass.decided, t.s.effects, claimed(t, d.id, 2)]).toEqual([0, 0, false]);
+    expect(await apply(t)).toMatchObject({ decided: 1 });
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "consumed"]);
+  });
+
+  test("a rule's grant that can't be spent is kept, and the same command then carries it out", async () => {
+    const t = await setup();
+    const rule = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    const delegation = { rule, revision: 1 };
+    await t.r.service.decisions.resolveDelegated({
+      harnessDir: t.r.harness,
+      ref: d.id,
+      delegation,
+      appliedBy: "sys:scheduler",
+    });
+    const execute = () =>
+      t.r.service.commands.submit({
+        kind: KINDS.execute,
+        actor: "sys:executor",
+        target: `${HRN}/decision/${d.id}`,
+        ledger: { harness: t.r.harness },
+        via: "system",
+        authority: { kind: "delegation", ...delegation },
+      });
+    chmodSync(decisionsFile(t), 0o400);
+    const refused = await execute();
+    chmodSync(decisionsFile(t), 0o600);
+    if (!refused.ok) throw new Error(refused.refusal.message);
+    expect(refused.receipt).toMatchObject({ state: "failed", outcome: { code: "unavailable" } });
+    const [effect] = refused.receipt.effects ?? [];
+    expect(effect).toMatchObject({ kind: KINDS.execute, status: "failed" });
+    expect(effect?.note).toContain("the approval is not used up by this");
+    expect(effect?.note).toContain("000001.jsonl");
+    expect(effect?.note).not.toContain(t.r.harness);
+    expect([t.s.effects, claimed(t, d.id, 3)]).toEqual([0, false]);
+    expect(await execute()).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "consumed"]);
+  });
+
+  test("a grant the pass could not spend is asked again by the next pass that can write it", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      chmodSync(decisionsFile(t), 0o400);
+    };
+    expect(await apply(t)).toMatchObject({ decided: 1 });
+    // While it stays closed nothing is claimed for it either.
+    await apply(t);
+    expect([decisionRow(t.r.harness, d.id)?.state, claimed(t, d.id, 3)]).toEqual([
+      "granted",
+      false,
+    ]);
+    chmodSync(decisionsFile(t), 0o600);
+    await apply(t);
+    handedBack(t, d.id, "re-asked");
+    expect(t.s.effects).toBe(0);
+    const read = readActionDecisions(t.r.harness);
+    const asked = read.state === "present" ? read.rows.filter((row) => row.id !== d.id) : [];
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.subject).toEqual(d.subject);
+    // The rule may decide the one that was asked again.
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+  });
+
+  test("a grant that is claimed and has no line yet is carried out, once", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(decisionsFile(t), 0o400) });
+    };
+    await apply(t).finally(() => {
+      _setLedgerSeamsForTest(undefined);
+      chmodSync(decisionsFile(t), 0o600);
+    });
+    expect([t.s.effects, claimed(t, d.id, 3)]).toEqual([1, true]);
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+  });
+
+  /** The rule's file, and the state its own lines leave it in. */
+  const rulesFile = (t: Awaited<ReturnType<typeof setup>>) =>
+    join(t.r.harness, segmentRel(delegationsLedger(t.r.harness).records, 1));
+  const stateByLines = (t: Awaited<ReturnType<typeof setup>>, id: string) => {
+    const fold = foldStates(delegationsLedger(t.r.harness));
+    return fold.ok ? fold.objects.get(id)?.state : fold.reason;
+  };
+  /** Decisions for the same subject as `d`, but for `d`. */
+  const askedAgain = (
+    t: Awaited<ReturnType<typeof setup>>,
+    d: { id: string; subject: unknown },
+  ) => {
+    const read = readActionDecisions(t.r.harness);
+    return read.state === "present"
+      ? read.rows.filter(
+          (row) => row.id !== d.id && JSON.stringify(row.subject) === JSON.stringify(d.subject),
+        )
+      : [];
+  };
+
+  test("a rule paused or revoked while its file is closed decides and does nothing from then on", async () => {
+    for (const [stop, state] of [
+      ["pause", "suspended"],
+      ["revoke", "revoked"],
+    ] as const) {
+      const t = await setup();
+      const id = ruleOf(await enable(t));
+      const d = await decision(t.r.harness);
+      const on = { rule: id, actor: OWNER_LOCAL, cmd: mintId("cmd") };
+      chmodSync(rulesFile(t), 0o400);
+      const stopped = await t.service[stop](t.harness, on);
+      expect(stopped).toMatchObject({ ok: false, code: "unavailable" });
+      expect((stopped as DelegationRefusal).reason).toContain(
+        "the rule is stopped and that stands: it decides nothing from now on",
+      );
+      expect((stopped as DelegationRefusal).reason).toContain("delegations.jsonl");
+      expect((stopped as DelegationRefusal).reason).not.toContain(t.r.harness);
+      expect(stopped).not.toHaveProperty("stood");
+      expect([ruleState(t.r.harness, id)?.state, stateByLines(t, id)]).toEqual([state, "enabled"]);
+      // Asked again it is what it is, never undone.
+      expect(await t.service[stop](t.harness, on)).toMatchObject({ code: "conflict" });
+      await apply(t);
+      chmodSync(rulesFile(t), 0o600);
+      await apply(t);
+      expect([stop, t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([
+        stop,
+        0,
+        "pending",
+      ]);
+      // By then it has its line.
+      expect(stateByLines(t, id)).toBe(state);
+    }
+  });
+
+  // A folder's mode stops no one on Windows.
+  test.skipIf(process.platform === "win32")(
+    "a rule whose file can't be locked is neither turned on nor paused, and the answer says which lock",
+    async () => {
+      const t = await setup();
+      const id = ruleOf(await enable(t));
+      const control = join(t.r.harness, ".crewhaus", "run", "control");
+      chmodSync(control, 0o500);
+      const on = { rule: id, actor: OWNER_LOCAL, cmd: mintId("cmd") };
+      const answers = [await enable(t), await t.service.pause(t.harness, on)];
+      chmodSync(control, 0o700);
+      for (const answer of answers) {
+        expect(answer).toMatchObject({ ok: false, code: "unavailable" });
+        expect((answer as DelegationRefusal).reason).toContain("can't be locked");
+        expect((answer as DelegationRefusal).reason).not.toContain(t.r.harness);
+      }
+      const read = readDelegations(t.r.harness);
+      expect(read.state === "present" && read.rows.map((row) => row.state)).toEqual(["enabled"]);
+      expect(await t.service.pause(t.harness, on)).toMatchObject({ ok: true });
+    },
+  );
+
+  test("a rule stopped without its line stops what was already decided under it", async () => {
+    const t = await setup();
+    const id = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      chmodSync(rulesFile(t), 0o400);
+      await t.service.revoke(t.harness, { rule: id, actor: OWNER_LOCAL, cmd: mintId("cmd") });
+    };
+    await apply(t).finally(() => chmodSync(rulesFile(t), 0o600));
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([0, "superseded"]);
+  });
+
+  test("revoke all stops every rule whatever happens to the lines, and names what it could not stop", async () => {
+    const t = await setup();
+    const ids = [ruleOf(await enable(t)), ruleOf(await enable(t))].sort();
+    const d = await decision(t.r.harness);
+    const all = () =>
+      t.service.revoke(t.harness, { all: true, actor: OWNER_LOCAL, cmd: mintId("cmd") });
+    chmodSync(rulesFile(t), 0o400);
+    // One whose claim can't be made is not stopped, and the answer says so.
+    const [held, other] = ids as [string, string];
+    const claims = join(t.r.harness, delegationsLedger(t.r.harness).claims, "gen", held);
+    if (process.platform !== "win32") {
+      chmodSync(claims, 0o500);
+      const some = (await all()) as DelegationRefusal;
+      chmodSync(claims, 0o700);
+      expect(some.code).toBe("unavailable");
+      expect(some.reason).toContain("the rule is stopped and that stands");
+      expect(some.reason).toContain(`${held} is not stopped and can still act`);
+      expect(ids.map((id) => ruleState(t.r.harness, id)?.state)).toEqual(["enabled", "revoked"]);
+      expect(some.reason).not.toContain(other);
+    }
+    await all();
+    expect(ids.map((id) => ruleState(t.r.harness, id)?.state)).toEqual(["revoked", "revoked"]);
+    await apply(t);
+    chmodSync(rulesFile(t), 0o600);
+    await apply(t);
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([0, "pending"]);
+    expect(ids.map((id) => stateByLines(t, id))).toEqual(["revoked", "revoked"]);
+  });
+
+  test("a grant is asked again also when the rule's own log could not say that it was not spent", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    const logs = () =>
+      readdirSync(join(t.r.harness, ".crewhaus", "run", "control", "delegation-log"))
+        .filter((name) => name.endsWith(".jsonl"))
+        .map((name) => join(t.r.harness, ".crewhaus", "run", "control", "delegation-log", name));
+    // Both files close after the use is claimed, before the spend: nothing else is folded there.
+    let closed: string[] = [];
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      _setLedgerSeamsForTest({
+        afterLock: () => {
+          if (linesOf(t.r.harness).at(-1)?.event !== "decided") return;
+          _setLedgerSeamsForTest(undefined);
+          closed = [decisionsFile(t), ...logs()];
+          for (const file of closed) chmodSync(file, 0o400);
+        },
+      });
+    };
+    await apply(t).finally(() => _setLedgerSeamsForTest(undefined));
+    expect(closed.length).toBeGreaterThan(1);
+    expect(linesOf(t.r.harness).at(-1)?.event).toBe("decided");
+    for (const file of closed) chmodSync(file, 0o600);
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([0, "granted"]);
+    await apply(t);
+    handedBack(t, d.id, "re-asked");
+    await apply(t);
+    await apply(t);
+    expect([t.s.effects, askedAgain(t, d).length]).toEqual([1, 1]);
+  });
+
+  test("a decision the rule made whose line fails is carried out, or asked again: never left", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    _setLedgerSeamsForTest({
+      afterClaim: () => {
+        if (claimed(t, d.id, 2)) chmodSync(decisionsFile(t), 0o400);
+      },
+    });
+    const first = await apply(t).finally(() => {
+      _setLedgerSeamsForTest(undefined);
+      chmodSync(decisionsFile(t), 0o600);
+    });
+    expect([first.decided, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "granted"]);
+    for (let pass = 0; pass < 3; pass += 1) await apply(t);
+    expect([t.s.effects, askedAgain(t, d).length]).toEqual([1, 1]);
+  });
+
+  test("a grant nobody carried out is asked again once it has waited, and not before", async () => {
+    const t = await setup();
+    const rule = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    await t.r.service.decisions.resolveDelegated({
+      harnessDir: t.r.harness,
+      ref: d.id,
+      delegation: { rule, revision: 1 },
+      appliedBy: "sys:scheduler",
+    });
+    await apply(t);
+    expect(decisionRow(t.r.harness, d.id)?.state).toBe("granted");
+    t.r.clock.now += 11 * 60_000;
+    await apply(t);
+    handedBack(t, d.id, "re-asked");
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+  });
+
+  test("two passes at once ask again once for one grant", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      chmodSync(decisionsFile(t), 0o400);
+    };
+    await apply(t);
+    chmodSync(decisionsFile(t), 0o600);
+    await Promise.all([apply(t), apply(t)]);
+    expect(askedAgain(t, d)).toHaveLength(1);
+    for (let pass = 0; pass < 2; pass += 1) await apply(t);
+    expect([t.s.effects, askedAgain(t, d).length]).toEqual([1, 1]);
+  });
+
+  test("asking again for one grant twice opens one decision, and a grant that is spent stays so", async () => {
+    const t = await setup();
+    const rule = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    await t.r.service.decisions.resolveDelegated({
+      harnessDir: t.r.harness,
+      ref: d.id,
+      delegation: { rule, revision: 1 },
+      appliedBy: "sys:scheduler",
+    });
+    const row = decisionRow(t.r.harness, d.id) as NonNullable<ReturnType<typeof decisionRow>>;
+    const again = () => reask(t.r.harness, row, "re-asked", undefined, t.r.clock.now);
+    chmodSync(decisionsFile(t), 0o400);
+    expect(await again()).toBeUndefined();
+    chmodSync(decisionsFile(t), 0o600);
+    expect(decisionRow(t.r.harness, d.id)?.state).toBe("granted");
+    const answers = await Promise.all([again(), again()]);
+    expect(answers.filter((id) => id !== undefined)).toHaveLength(1);
+    expect(askedAgain(t, d)).toHaveLength(1);
+    const e = await decision(t.r.harness);
+    await apply(t);
+    const spent = decisionRow(t.r.harness, e.id) as typeof row;
+    expect(spent.state).toBe("consumed");
+    const both = [1, 2].map(() => reask(t.r.harness, spent, "re-asked", undefined, NOW));
+    expect((await Promise.all(both)).filter((id) => id !== undefined)).toHaveLength(1);
+    expect(decisionRow(t.r.harness, e.id)?.state).toBe("consumed");
+  });
+
+  test("an owner's yes that is claimed makes its rule, and one whose rule has no line yet is finished", async () => {
+    const t = await setup();
+    const ask = async () => {
+      const asked = await t.service.propose(t.harness, {
+        action: "merge",
+        actor: OWNER_LOCAL,
+        cmd: mintId("cmd"),
+      });
+      return asked.ok ? asked.proposal : "";
+    };
+    // The yes is claimed and has no line; the rule is made all the same.
+    const first = await ask();
+    _setLedgerSeamsForTest({
+      afterClaim: () => {
+        if (claimed(t, first, 2)) chmodSync(decisionsFile(t), 0o400);
+      },
+    });
+    const made = await enable(t, {}, OWNER_LOCAL, first).finally(() => {
+      _setLedgerSeamsForTest(undefined);
+      chmodSync(decisionsFile(t), 0o600);
+    });
+    expect(ruleState(t.r.harness, ruleOf(made))?.state).toBe("enabled");
+    // The rule's own line fails after the yes: it is not on, and turning it on again finishes it.
+    const second = await ask();
+    _setLedgerSeamsForTest({
+      afterClaim: () => {
+        if (claimed(t, second, 2)) chmodSync(rulesFile(t), 0o400);
+      },
+    });
+    const refused = await enable(t, {}, OWNER_LOCAL, second).finally(() => {
+      _setLedgerSeamsForTest(undefined);
+      chmodSync(rulesFile(t), 0o600);
+    });
+    expect(refused).toMatchObject({ ok: false, code: "unavailable" });
+    expect((refused as DelegationRefusal).reason).toContain("the rule is not on yet");
+    const read = readProposals(t.r.harness);
+    const yes = read.state === "present" ? read.rows.find((row) => row.id === second) : undefined;
+    expect(yes?.state).toBe("granted");
+    expect(ruleState(t.r.harness, yes?.rule as string)).toBeUndefined();
+    const finished = await enable(t, {}, OWNER_LOCAL, second);
+    expect([ruleOf(finished), ruleState(t.r.harness, yes?.rule as string)?.state]).toEqual([
+      yes?.rule as string,
+      "enabled",
+    ]);
+    expect(await enable(t, {}, OWNER_LOCAL, second)).toMatchObject({ code: "already-decided" });
+  });
+
+  test("an owner's yes to a requested rule is given only when the yes and the rule can both be written", async () => {
+    const t = await setup();
+    await t.service.propose(t.harness, { action: "merge", actor: OWNER_LOCAL, cmd: mintId("cmd") });
+    const read = readProposals(t.r.harness);
+    const proposal = read.state === "present" ? (read.rows[0]?.id as string) : "";
+    const rules = join(t.r.harness, segmentRel(delegationsLedger(t.r.harness).records, 1));
+    mkdirSync(dirname(rules), { recursive: true });
+    writeFileSync(rules, "", { mode: 0o600 });
+    for (const file of [decisionsFile(t), rules]) {
+      chmodSync(file, 0o400);
+      const refused = await enable(t, {}, OWNER_LOCAL, proposal);
+      chmodSync(file, 0o600);
+      expect(refused).toMatchObject({ ok: false, code: "unavailable" });
+      const { reason } = refused as DelegationRefusal;
+      expect(reason).toContain("nothing was changed");
+      expect(reason).toContain(`"${relative(t.r.harness, file).split(sep).join("/")}"`);
+      expect(reason).not.toContain(t.r.harness);
+      expect(claimed(t, proposal, 2)).toBe(false);
+    }
+    expect(await enable(t, {}, OWNER_LOCAL, proposal)).toMatchObject({ ok: true, proposal });
+  });
+
+  test("a rule that can't be resumed for its line stays paused; one that is paused is, whatever its line", async () => {
+    const t = await setup();
+    const id = ruleOf(await enable(t));
+    const rules = join(t.r.harness, segmentRel(delegationsLedger(t.r.harness).records, 1));
+    const pause = () =>
+      t.service.pause(t.harness, { rule: id, actor: OWNER_LOCAL, cmd: mintId("cmd") });
+    const gen = (n: number) => readClaim(delegationsLedger(t.r.harness), `gen/${id}/${n}`).ok;
+    chmodSync(rules, 0o400);
+    const paused = await pause();
+    chmodSync(rules, 0o600);
+    expect(paused).toMatchObject({ ok: false, code: "unavailable" });
+    expect((paused as DelegationRefusal).reason).toContain("that stands");
+    expect(gen(2)).toBe(true);
+    expect(ruleState(t.r.harness, id)?.state).toBe("suspended");
+    const page = await t.service.previewRule(t.harness, { rule: id, mode: "resume" });
+    const digest = page.ok ? (page.page.consequencesDigest as string) : "";
+    const resume = () =>
+      t.service.resume(t.harness, {
+        rule: id,
+        expect: 1,
+        consequencesDigest: digest,
+        confirm: "codebase-steward",
+        actor: OWNER_LOCAL,
+        cmd: mintId("cmd"),
+      });
+    chmodSync(rules, 0o400);
+    const refused = await resume();
+    chmodSync(rules, 0o600);
+    expect(refused).toMatchObject({ ok: false, code: "unavailable" });
+    expect((refused as DelegationRefusal).reason).toContain("nothing was changed");
+    expect(gen(3)).toBe(false);
+    expect(await resume()).toMatchObject({ ok: true });
   });
 });
 
@@ -2631,5 +3116,357 @@ describe("the effect reads who may decide from Home", () => {
       event: "refused",
       reason: "rule-revoked",
     });
+  });
+});
+
+// Root writes a file whatever its mode says.
+describe.skipIf(process.getuid?.() === 0)("while the whole folder of records is closed", () => {
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const control = (t: Setup, ...names: string[]) =>
+    join(t.r.harness, ".crewhaus", "run", "control", ...names);
+  const filesIn = (dir: string) =>
+    readdirSync(dir)
+      .filter((name) => name.endsWith(".jsonl"))
+      .map((name) => join(dir, name));
+  const rulesFile = (t: Setup) =>
+    join(t.r.harness, segmentRel(delegationsLedger(t.r.harness).records, 1));
+  const askedFor = (t: Setup, d: { id: string; subject: unknown }) => {
+    const read = readActionDecisions(t.r.harness);
+    return (read.state === "present" ? read.rows : []).filter(
+      (row) => row.id !== d.id && JSON.stringify(row.subject) === JSON.stringify(d.subject),
+    ).length;
+  };
+  /** Rules by their own lines and claims, by id. */
+  const statesOf = (t: Setup, ids: readonly string[]) =>
+    ids.map((id) => ruleState(t.r.harness, id)?.state);
+  const revoke = (t: Setup, which: { all: true } | { rule: string }) =>
+    t.service.revoke(t.harness, { ...which, actor: OWNER_LOCAL, cmd: mintId("cmd") } as never);
+
+  /**
+   * One pass in which every ledger of the harness closes once the rule's use is claimed, before the
+   * grant is spent; with `claims`, the command can't claim how it ended either.
+   */
+  async function closedAfterTheClaim(claims: boolean) {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    let closed: string[] = [];
+    let folder: string | undefined;
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      _setLedgerSeamsForTest({
+        afterLock: () => {
+          const last = linesOf(t.r.harness).at(-1);
+          if (last?.event !== "decided") return;
+          _setLedgerSeamsForTest(undefined);
+          closed = ["decisions", "delegation-log", "commands"].flatMap((name) =>
+            filesIn(control(t, name)),
+          );
+          for (const file of closed) chmodSync(file, 0o400);
+          if (!claims) return;
+          folder = control(t, "claims", "gen", last.cmd as string);
+          chmodSync(folder, 0o500);
+        },
+      });
+    };
+    await apply(t).finally(() => _setLedgerSeamsForTest(undefined));
+    expect(closed.length).toBeGreaterThan(2);
+    if (folder !== undefined) chmodSync(folder, 0o700);
+    for (const file of closed) chmodSync(file, 0o600);
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([0, "granted"]);
+    expect(linesOf(t.r.harness).at(-1)?.event).toBe("decided");
+    return { t, d };
+  }
+
+  test("a rule's grant it kept from being spent is asked again once, and then carried out once", async () => {
+    const { t, d } = await closedAfterTheClaim(false);
+    await apply(t);
+    handedBack(t, d.id, "re-asked");
+    for (let pass = 0; pass < 3; pass += 1) await apply(t);
+    expect([t.s.effects, askedFor(t, d)]).toEqual([1, 1]);
+  });
+
+  // A folder's mode stops no one on Windows.
+  test.skipIf(process.platform === "win32")(
+    "a use whose command could not say how it ended is handed back once it has waited, and counts no more",
+    async () => {
+      const { t, d } = await closedAfterTheClaim(true);
+      await apply(t);
+      expect([decisionRow(t.r.harness, d.id)?.state, askedFor(t, d)]).toEqual(["granted", 0]);
+      t.r.clock.now += 11 * 60_000;
+      await apply(t);
+      handedBack(t, d.id, "re-asked");
+      const lines = linesOf(t.r.harness).filter((line) => line.decision === d.id);
+      expect(lines.at(-1)).toMatchObject({
+        event: "refused",
+        reason: "not-dispatched",
+        cmd: lines.findLast((line) => line.event === "decided")?.cmd as string,
+      });
+      for (let pass = 0; pass < 3; pass += 1) await apply(t);
+      expect([t.s.effects, askedFor(t, d)]).toEqual([1, 1]);
+    },
+  );
+
+  /** A decision the rule granted and nobody carried out, eleven minutes ago. */
+  async function waiting() {
+    const t = await setup();
+    const rule = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    await t.r.service.decisions.resolveDelegated({
+      harnessDir: t.r.harness,
+      ref: d.id,
+      delegation: { rule, revision: 1 },
+      appliedBy: "sys:scheduler",
+    });
+    const log = {
+      v: 1,
+      at: new Date(NOW).toISOString(),
+      event: "kept",
+      rule,
+      revision: 1,
+    } as const;
+    await appendDelegationLog(t.r.harness, { ...log, cmd: mintId("cmd") });
+    t.r.clock.now += 11 * 60_000;
+    return { t, d };
+  }
+
+  test("nothing is asked again while the rules' log can't be read whole", async () => {
+    const { t, d } = await waiting();
+    // A directory at its name: a file's mode stops no reader on Windows.
+    const [log] = filesIn(control(t, "delegation-log")) as [string];
+    renameSync(log, `${log}.kept`);
+    mkdirSync(log);
+    await apply(t).finally(() => {
+      rmdirSync(log);
+      renameSync(`${log}.kept`, log);
+    });
+    expect([decisionRow(t.r.harness, d.id)?.state, askedFor(t, d)]).toEqual(["granted", 0]);
+    await apply(t);
+    handedBack(t, d.id, "re-asked");
+  });
+
+  test("a grant whose newest move can't be read is left as it is, and opens no decision", async () => {
+    const { t, d } = await waiting();
+    const claim = control(t, "claims", "gen", d.id, "3.json");
+    writeFileSync(claim, "{");
+    for (let pass = 0; pass < 2; pass += 1) await apply(t);
+    expect(askedFor(t, d)).toBe(0);
+    rmSync(claim);
+    await apply(t);
+    expect(askedFor(t, d)).toBe(1);
+  });
+
+  test("a rule past its end is ended by the pass once, whatever happens to its line", async () => {
+    const t = await setup();
+    const id = ruleOf(await enable(t, { days: 1 }));
+    t.r.clock.now += 2 * 86_400_000;
+    chmodSync(rulesFile(t), 0o400);
+    const ended = [(await apply(t)).ended, (await apply(t)).ended];
+    chmodSync(rulesFile(t), 0o600);
+    expect([ended, statesOf(t, [id])]).toEqual([[1, 0], ["expired"]]);
+  });
+
+  test("retire ends each rule whatever happens to its line", async () => {
+    const t = await setup();
+    const ids = [ruleOf(await enable(t)), ruleOf(await enable(t))];
+    const ctx = {
+      harnessDir: t.r.harness,
+      hangarRoot: t.r.hangarRoot,
+      actor: "sys:executor",
+      now: NOW,
+      cmd: mintId("cmd"),
+    } as never;
+    chmodSync(rulesFile(t), 0o400);
+    const effects = await DELEGATIONS_REVOKER.revoke(ctx);
+    chmodSync(rulesFile(t), 0o600);
+    expect(effects).toEqual([
+      { kind: "retire.delegations", status: "done", observed: "2 revoked" },
+    ]);
+    expect(statesOf(t, ids)).toEqual(["revoked", "revoked"]);
+  });
+
+  test("revoke all stops each rule as it is when it is stopped, one that was changed just before too", async () => {
+    for (const mode of [0o600, 0o400]) {
+      const t = await setup();
+      const ids = [ruleOf(await enable(t)), ruleOf(await enable(t))].sort() as [string, string];
+      const row = ruleState(t.r.harness, ids[1]) as Record<string, unknown>;
+      // Changed after the revoke read the rules, just before it holds them.
+      _setLedgerSeamsForTest({
+        afterLock: async () => {
+          _setLedgerSeamsForTest(undefined);
+          const next = { ...row, state: "revised", revision: 2 };
+          const { gen: _gen, claim: _claim, ...rest } = next as Record<string, unknown>;
+          const moved = await casAppendLocked(
+            delegationsLedger(t.r.harness),
+            ids[1],
+            "enabled",
+            rest,
+          );
+          expect(moved).toMatchObject({ applied: true });
+          chmodSync(rulesFile(t), mode);
+        },
+      });
+      const answer = await revoke(t, { all: true }).finally(() =>
+        _setLedgerSeamsForTest(undefined),
+      );
+      chmodSync(rulesFile(t), 0o600);
+      expect(statesOf(t, ids)).toEqual(["revoked", "revoked"]);
+      if (mode === 0o600) expect(answer).toMatchObject({ ok: true, rules: { length: 2 } });
+      else expect((answer as DelegationRefusal).reason).toContain("2 rules are stopped");
+    }
+  });
+
+  test("revoke all names a rule that another writer changes while it is stopped", async () => {
+    const t = await setup();
+    const id = ruleOf(await enable(t));
+    const row = ruleState(t.r.harness, id) as Record<string, unknown>;
+    const { gen: _gen, claim: _claim, ...rest } = row;
+    const ledger = delegationsLedger(t.r.harness);
+    const next = { ...rest, state: "revised", revision: 2, gen: 2, claim: `gen/${id}/2` };
+    _setLedgerSeamsForTest({
+      afterFold: () => {
+        _setLedgerSeamsForTest(undefined);
+        expect(publishClaim(ledger, `gen/${id}/2`, next).ok).toBe(true);
+      },
+    });
+    const answer = await revoke(t, { all: true }).finally(() => _setLedgerSeamsForTest(undefined));
+    expect(answer).toMatchObject({
+      ok: false,
+      code: "unavailable",
+      reason: `${id} is not stopped and can still act. Ask again. It was changed while this was being written`,
+    });
+    expect(await revoke(t, { all: true })).toMatchObject({ ok: true, rules: { length: 1 } });
+    expect(statesOf(t, [id])).toEqual(["revoked"]);
+  });
+
+  // A folder's mode stops no one on Windows.
+  test.skipIf(process.platform === "win32")(
+    "a rule whose claims can't be read is never called stopped or unknown: each act says it was not stopped",
+    async () => {
+      const t = await setup();
+      const [held, other] = [ruleOf(await enable(t)), ruleOf(await enable(t))];
+      const closed = control(t, "claims", "gen", held);
+      const on = { rule: held, actor: OWNER_LOCAL, cmd: mintId("cmd") };
+      const retired = () =>
+        DELEGATIONS_REVOKER.revoke({
+          harnessDir: t.r.harness,
+          hangarRoot: t.r.hangarRoot,
+          actor: "sys:executor",
+          now: NOW,
+          cmd: mintId("cmd"),
+        } as never);
+      chmodSync(closed, 0);
+      for (const answer of [
+        await revoke(t, { rule: held }),
+        await t.service.pause(t.harness, on),
+        t.service.get(t.harness, held),
+      ]) {
+        expect(answer).toMatchObject({ ok: false, code: "unavailable" });
+        expect((answer as DelegationRefusal).reason).toContain(`gen/${held}/2`);
+        expect((answer as DelegationRefusal).reason).not.toContain(t.r.harness);
+      }
+      const all = (await revoke(t, { all: true })) as DelegationRefusal;
+      expect(all).toMatchObject({ ok: false, code: "unavailable" });
+      expect(all.reason).toContain("the rule is stopped and that stands");
+      expect(all.reason).toContain(`${held} is not stopped and can still act`);
+      expect(all.reason).toContain("What was last changed about it can't be read");
+      expect(all.reason).not.toContain(t.r.harness);
+      // With none it can read, it says the same, and so does a retire.
+      const none = (await revoke(t, { all: true })) as DelegationRefusal;
+      expect(none).toMatchObject({ ok: false, code: "unavailable" });
+      expect(none.reason).toStartWith(`${held} is not stopped`);
+      const ctx = { harnessDir: t.r.harness, actor: "sys:executor", now: NOW } as never;
+      expect(await DELEGATIONS_REVOKER.plan(ctx)).toMatchObject([
+        { status: "planned", note: "1 delegation rule(s) end" },
+      ]);
+      expect(await retired()).toMatchObject([
+        { status: "failed", note: expect.stringContaining(held) },
+      ]);
+      // The whole folder of claims.
+      chmodSync(closed, 0o700);
+      chmodSync(control(t, "claims"), 0);
+      const whole = [await revoke(t, { all: true }), await revoke(t, { rule: held })];
+      const last = await retired();
+      chmodSync(control(t, "claims"), 0o700);
+      for (const answer of whole) expect(answer).toMatchObject({ ok: false, code: "unavailable" });
+      expect(last).toMatchObject([{ status: "failed" }]);
+      expect(statesOf(t, [held, other])).toEqual(["enabled", "revoked"]);
+      expect(await revoke(t, { all: true })).toMatchObject({ ok: true });
+      expect(statesOf(t, [held, other])).toEqual(["revoked", "revoked"]);
+    },
+  );
+
+  // A folder's mode stops no one on Windows.
+  test.skipIf(process.platform === "win32")(
+    "a pass names the rules whose claims it can't read, and ends the others that are due",
+    async () => {
+      const t = await setup();
+      const [held, other] = [
+        ruleOf(await enable(t, { days: 1 })),
+        ruleOf(await enable(t, { days: 1 })),
+      ];
+      t.r.clock.now += 2 * 86_400_000;
+      chmodSync(control(t, "claims", "gen", held), 0);
+      const some = await apply(t);
+      chmodSync(control(t, "claims", "gen", held), 0o700);
+      expect(some).toMatchObject({ ran: true, ended: 1, unread: [held] });
+      expect(statesOf(t, [held, other])).toEqual(["enabled", "expired"]);
+      t.r.clock.now += 2_000;
+      chmodSync(control(t, "claims"), 0);
+      const none = await apply(t);
+      chmodSync(control(t, "claims"), 0o700);
+      expect(none).toMatchObject({ ended: 0, unread: [held] });
+      t.r.clock.now += 2_000;
+      const last = await apply(t);
+      expect([last.ended, last.unread]).toEqual([1, undefined]);
+    },
+  );
+
+  test("what a command did to a rule or a request is seen by its claim alone", async () => {
+    const t = await setup();
+    const id = ruleOf(await enable(t));
+    const cmd = mintId("cmd");
+    const area = AREA_RUNTIMES.find((runtime) => runtime.area === "delegation");
+    const seen = (receipt: string) =>
+      area?.reconcilers?.["delegations.resume"]?.(
+        { id: receipt } as never,
+        { harnessDir: t.r.harness } as never,
+      );
+    chmodSync(rulesFile(t), 0o400);
+    await t.service.pause(t.harness, { rule: id, actor: OWNER_LOCAL, cmd });
+    chmodSync(rulesFile(t), 0o600);
+    expect([await seen(cmd), await seen(mintId("cmd"))]).toEqual(["done", "unknown"]);
+  });
+
+  test("an end that a command claims is its end for every reader, and its line follows", async () => {
+    const t = await setup();
+    const file = () => filesIn(control(t, "commands")).at(-1) as string;
+    const submitted = await t.r.service.commands.submit(
+      {
+        kind: KINDS.execute,
+        actor: "sys:executor",
+        ledger: { harness: t.r.harness },
+        via: "system",
+      },
+      async () => {
+        chmodSync(file(), 0o400);
+        return { value: 1, settle: { state: "succeeded" } };
+      },
+    );
+    if (!submitted.ok) throw new Error(submitted.refusal.message);
+    const { id } = submitted.receipt;
+    const get = () => t.r.service.commands.get({ harness: t.r.harness }, id)?.state;
+    const byLines = () => {
+      const fold = foldStates(commandsLedgerOf(t.r.harness));
+      return fold.ok ? fold.objects.get(id)?.state : fold.reason;
+    };
+    expect([submitted.receipt.state, get(), byLines()]).toEqual([
+      "succeeded",
+      "succeeded",
+      "accepted",
+    ]);
+    chmodSync(file(), 0o600);
+    await t.r.service.commands.recover({ harness: t.r.harness });
+    expect([get(), byLines()]).toEqual(["succeeded", "succeeded"]);
   });
 });

@@ -1,5 +1,5 @@
 /**
- * The two pieces the gateway and `./managed-runs` share, in a module of their
+ * What the gateway and `./managed-runs` share, in a module of their
  * own so `./managed-runs` never loads the server to use them.
  */
 import { CrewhausError } from "@crewhaus/errors";
@@ -76,5 +76,13 @@ export class GatewayCodedError extends CrewhausError {
     super("config", message);
     this.wireCode = wireCode;
     this.data = data;
+  }
+}
+
+/** A run its tenant cancelled, which therefore has no reply. Told by its `name`. */
+export class RunCancelledError extends CrewhausError {
+  override readonly name = "RunCancelledError";
+  constructor(runId: string) {
+    super("config", `run ${runId} was cancelled`);
   }
 }

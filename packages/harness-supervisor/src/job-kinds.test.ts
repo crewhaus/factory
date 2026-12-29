@@ -25,6 +25,7 @@ import {
   WORKSPACE_JOB_KINDS,
   exportHarnessArgv,
   homeJobEnv,
+  homeSpawnEnv,
   isJobKind,
   isReservedEnvName,
   jobArgv,
@@ -276,6 +277,70 @@ describe("the names CrewHaus sets for the commands it starts", () => {
       expect(env[HOME_JOB_OWNER_ENV]).toBe(owner);
       expect(env[HOME_JOB_DECIDER_ENV]).toBe(decider);
       expect(env[LEASE_REF_ENV]).toBe(ref);
+    }
+  });
+});
+
+describe("every reserved name, set by the process that starts a Home job or an API run", () => {
+  const PLANTED = {
+    [AGENT_TOOL_ENV]: "planted",
+    [INTAKE_PAUSE_IGNORED_ENV]: "1",
+    [REMOTE_SERVER_ENV]: "https://home.example",
+  };
+  const FULL = { needs: ["h.spec.edit.security"], decider: "owner", commandId: mintId("cmd") };
+
+  test("its names are exactly the reserved set, for a job with every field and for one with none", () => {
+    for (const [job, lease] of [
+      [FULL, "ref-1"],
+      [{}, undefined],
+    ] as const) {
+      for (const own of [{}, PLANTED]) {
+        const env = homeSpawnEnv(job, lease, own);
+        expect(Object.keys(env).sort()).toEqual([...RESERVED_ENV_NAMES].sort());
+        expect(env).toMatchObject(homeJobEnv(job, lease));
+      }
+    }
+  });
+
+  test("the agent-tool marker is the starter's own or empty; the pause marker and the remote Home are empty", () => {
+    expect(homeSpawnEnv(FULL, "ref-1", PLANTED)).toMatchObject({
+      [AGENT_TOOL_ENV]: "planted",
+      [INTAKE_PAUSE_IGNORED_ENV]: "",
+      [REMOTE_SERVER_ENV]: "",
+    });
+    for (const own of [{}, { [AGENT_TOOL_ENV]: undefined }, { [AGENT_TOOL_ENV]: "" }]) {
+      expect(homeSpawnEnv({}, undefined, own)[AGENT_TOOL_ENV]).toBe("");
+    }
+  });
+
+  test("on Windows the agent-tool marker is found in any letter case, elsewhere as written", () => {
+    const own = { Crewhaus_Agent_Tool: "Bash" };
+    expect(homeSpawnEnv({}, undefined, own, "win32")[AGENT_TOOL_ENV]).toBe("Bash");
+    expect(homeSpawnEnv({}, undefined, own, "linux")[AGENT_TOOL_ENV]).toBe("");
+    // An empty spelling never hides one that holds a value.
+    const both = { CREWHAUS_AGENT_TOOL: "", ...own };
+    expect(homeSpawnEnv({}, undefined, both, "win32")[AGENT_TOOL_ENV]).toBe("Bash");
+  });
+
+  test("a creation job carries every reserved name, in one spelling", () => {
+    const env = {
+      PATH: "/bin",
+      ...PLANTED,
+      Crewhaus_Server: "https://home.example",
+      Crewhaus_Lease_Ref: "x",
+    };
+    const reserved = (out: Record<string, string>) =>
+      Object.keys(out).filter((name) => RESERVED_ENV_NAMES.has(name.toUpperCase()));
+    const job = { kind: "creation-discover", needs: ["h.x"], commandId: mintId("cmd") };
+    const out = workspaceJobEnv(job, env, undefined, "win32");
+    expect(reserved(out).sort()).toEqual([...RESERVED_ENV_NAMES].sort());
+    expect(out["PATH"]).toBe("/bin");
+    for (const kind of WORKSPACE_JOB_KINDS) {
+      const plain = workspaceJobEnv({ kind }, env, undefined, "linux");
+      for (const name of RESERVED_ENV_NAMES) expect([name, name in plain]).toEqual([name, true]);
+      expect(plain[AGENT_TOOL_ENV]).toBe("planted");
+      expect(plain[INTAKE_PAUSE_IGNORED_ENV]).toBe("");
+      expect(plain[REMOTE_SERVER_ENV]).toBe("");
     }
   });
 });

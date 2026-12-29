@@ -4,20 +4,27 @@
  * same managed clone, credential provider, settings guard and check runner as a publish),
  * handed in as a port so the engine's own steps stay where they are.
  *
- * - {@link MergeOps.runHeldOutChecks} merges the base and the head in the managed clone
+ * - {@link MergeOps.mergeChange} merges the base and the head in the managed clone
  *   (`git merge-tree --write-tree`), makes that tree a commit with a fixed identity and
- *   date, and runs the declared checks and then the held-out ones, each list in a
- *   throwaway export of exactly that commit of its own, never in the agent's worktree. The
+ *   date, and reads what it changes from git: every path added, changed or removed, with its
+ *   modes and its counted lines. It needs no check runner and runs nothing of the project's.
+ * - {@link MergeOps.runHeldOutChecks} makes the same merge result and reads the same change. A
+ *   change the owner's list does not cover (`mergeWaits`, `@crewhaus/ir`) runs nothing, writes
+ *   nothing and records nothing. For any other it runs the declared checks and then the
+ *   held-out ones, each list in a throwaway export of exactly that commit of its own, never in
+ *   the agent's worktree. The
  *   clone's own files are read again before each export and before the results are
  *   recorded: once its `info/attributes` says anything, its configuration holds a key that
  *   is not one git writes or does not say it is bare, or a part git needs is missing, no
- *   further check runs and nothing is recorded. A change that edits what decides how a
- *   check judges it (see `merge-judge.ts`) fails without anything run. The clone's objects are shared with the
+ *   further check runs and nothing is recorded. The clone's objects are shared with the
  *   agent's worktree, so every git call turns replace refs, grafts and shallow lists off,
  *   and a clone that holds one is refused before any call. Each export is removed
  *   afterwards, and a check that changed its git link or left a git directory in it fails.
  *   One workspace line records the results for that `{baseSha, headSha}` and that exact
  *   check list; with no check to run, nothing is recorded and nothing passes.
+ * - {@link MergeOps.noteMergeFiles} keeps the names of the files that wait beside the item's
+ *   check logs, for a reader who may see content, with the digest of the lists and limits they
+ *   were put to, and removes them when nothing waits.
  * - {@link MergeOps.mergePullRequest} asks the host to merge at exactly `headSha` (the
  *   host's own `sha` check), and comments once from a closed template.
  * - {@link MergeOps.openRevert} reverts the whole merged pull request: one commit on the
@@ -31,6 +38,13 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import {
+  type MergeFile,
+  type MergeList,
+  type MergeWait,
+  type MergeWaitReason,
+  mergeWaits,
+} from "@crewhaus/ir";
 import {
   type CallCtx,
   type MergeMethod,
@@ -62,9 +76,15 @@ import {
   runDeclaredChecks,
 } from "./checks";
 import { DIFF_MAX_CHARS, type GitCall, type NetworkGit, SHA_RE, exactPatch } from "./git";
-import { judgeEdited } from "./merge-judge";
 import { mergeComment, revertBody, revertTitle } from "./pr-body";
-import { appendWorkspace, removeContainedDir, writeCheckFile } from "./records";
+import {
+  JUDGED_BY,
+  appendWorkspace,
+  mergeFilesNote,
+  removeCheckFile,
+  removeContainedDir,
+  writeCheckFile,
+} from "./records";
 
 /** Who asks, as the records keep it. */
 export type MergeActor = { readonly by: string; readonly via: string; readonly run?: string };
@@ -131,7 +151,8 @@ export type HeldOutAnswer =
       readonly checkSet?: string;
       /**
        * Why the checks did not run (`no-checks`: neither the binding nor the ceiling names
-       * one), or why the result failed without a failing check.
+       * one; `waits`: the owner's list does not cover the change), or why the result failed
+       * without a failing check.
        */
       readonly why?:
         | "no-sandbox"
@@ -139,9 +160,23 @@ export type HeldOutAnswer =
         | "conflict"
         | "export-changed"
         | "no-checks"
-        /** The change edits a file that decides how a check judges it: no check ran. */
-        | "judge-changed";
+        | "waits";
+      /** Why the change waits for a person, when it does. */
+      readonly reason?: MergeWaitReason;
     }
+  | MergeRefusal;
+
+/** What a merge would change, as git says it at the two commits. */
+export type MergeChange =
+  | {
+      readonly ok: true;
+      readonly state: "read";
+      /** Every path; a rename is one removed and one added. */
+      readonly files: readonly MergeFile[];
+      /** The lines added and removed, over the files git can count. */
+      readonly lines: number;
+    }
+  | { readonly ok: true; readonly state: "conflict" }
   | MergeRefusal;
 
 export type MergeAnswer =
@@ -164,7 +199,23 @@ export type RevertAnswer =
   | { readonly state: "unknown"; readonly message: string }
   | { readonly state: "refused"; readonly refusal: MergeRefusal };
 
+/** The files that wait, and the {@link mergeJudgeDigest} of what they were put to. */
+export type MergeFilesNote = {
+  readonly files: MergeWait["files"];
+  readonly judgedBy: string;
+};
+
 export type MergeOps = {
+  mergeChange(
+    wi: string,
+    input: {
+      readonly baseSha: string;
+      readonly headSha: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<MergeChange>;
+  /** Write the names of the files that wait at this head, and by what; with none, remove the note. */
+  noteMergeFiles(wi: string, headSha: string, note: MergeFilesNote | undefined): void;
   runHeldOutChecks(
     wi: string,
     input: {
@@ -172,6 +223,9 @@ export type MergeOps = {
       readonly headSha: string;
       /** The held-out checks, after the binding's declared ones. */
       readonly extra: readonly (readonly string[])[];
+      /** The files the owner lets a merge change, and the ones that wait although they do. */
+      readonly mayChange: MergeList["mayChange"];
+      readonly protectedPaths: MergeList["protectedPaths"];
       readonly actor: MergeActor;
       readonly signal?: AbortSignal;
     },
@@ -223,6 +277,68 @@ const EXPORT_WALK_MAX = 50_000;
 
 /** A merge result's commit: the same tree and parents make the same commit. */
 const HELD_OUT_DATE = "@0 +0000";
+
+/** One path of `git diff-tree --raw`: its modes on both sides, and what became of it. */
+const RAW_RE = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [AMDT]$/;
+/** One path of `--numstat`: its lines, or two dashes when git can't count them; then its name. */
+const COUNT_RE = /^(?:(\d+)\t(\d+)|-\t-)\t([\s\S]+)$/;
+
+/**
+ * What `git diff-tree -r -z --raw --numstat` printed: a record and a path for every file, then a
+ * count for every file, each ended by a NUL. `undefined` unless it reads to its end, with one
+ * count for each record, in order, under the same name.
+ */
+export function readChange(
+  text: string,
+): { readonly files: readonly MergeFile[]; readonly lines: number } | undefined {
+  if (text === "") return { files: [], lines: 0 };
+  const said = text.split("\0");
+  if (said.pop() !== "") return undefined;
+  const raw: { readonly path: string; readonly before: string; readonly after: string }[] = [];
+  let at = 0;
+  for (; said[at]?.startsWith(":") === true; at += 2) {
+    const modes = RAW_RE.exec(said[at] as string);
+    const path = said[at + 1];
+    if (modes === null || path === undefined) return undefined;
+    raw.push({ path, before: modes[1] as string, after: modes[2] as string });
+  }
+  const counts = said.slice(at);
+  if (counts.length !== raw.length) return undefined;
+  let lines = 0;
+  const files: MergeFile[] = [];
+  for (const [i, file] of raw.entries()) {
+    const count = COUNT_RE.exec(counts[i] as string);
+    if (count === null || count[3] !== file.path) return undefined;
+    const uncounted = count[1] === undefined;
+    if (!uncounted) lines += Number(count[1]) + Number(count[2]);
+    files.push(uncounted ? { ...file, uncounted } : file);
+  }
+  return Number.isSafeInteger(lines) ? { files, lines } : undefined;
+}
+
+/** What a waiting file's line in the private note says of it. */
+function noteLine({ reason, cause }: MergeWait["files"][number]): string {
+  switch (reason) {
+    case "not_listed":
+      return "not on the list";
+    case "protected_path":
+      return "always waits for a person";
+    case "unusual_file":
+      return "a symbolic link (a file that only points to another file), a submodule, or a file that isn't plain text or has an unusual name";
+    case "test_or_setup":
+      break;
+  }
+  switch (cause) {
+    case "test":
+      return "a test";
+    case "check":
+      return "a held-out check names it";
+    case "own-check":
+      return "a check names this file. To include it, write its whole path on the list, with no *";
+    default:
+      return "a * leaves this name out. To include it, write that folder or file name in full on the list";
+  }
+}
 
 function isRefusal(value: unknown): value is MergeRefusal {
   return typeof value === "object" && value !== null && (value as { ok?: unknown }).ok === false;
@@ -338,12 +454,11 @@ export function createMergeOps(port: MergePort): MergeOps {
     );
   }
 
-  async function runHeldOutChecks(
+  /** The item's workspace, once the two SHAs are whole and its clone's own files are git's. */
+  async function mergeableOf(
     wi: string,
-    input: Parameters<MergeOps["runHeldOutChecks"]>[1],
-  ): Promise<HeldOutAnswer> {
-    assertHarnessCwd(harnessDir);
-    const { baseSha, headSha, signal } = input;
+    { baseSha, headSha }: Parameters<MergeOps["mergeChange"]>[1],
+  ): Promise<ReturnType<typeof workspaceOf>> {
     if (!SHA_RE.test(baseSha) || !SHA_RE.test(headSha)) {
       return {
         ok: false,
@@ -355,19 +470,21 @@ export function createMergeOps(port: MergePort): MergeOps {
     if (unready !== undefined) return unready;
     const found = workspaceOf(wi);
     if (isRefusal(found)) return found;
-    const { ws, binding, repoDir } = found;
-    const guarded = await port.entryGuard(repoDir, binding);
-    if (guarded !== undefined) return guarded;
-    const checks = [...binding.checks, ...input.extra].map((argv) => [...argv]);
-    const checkSet = checkSetDigest(checks);
-    // Nothing to run is never a result: no line is written, and nothing passes on it.
-    if (checks.length === 0) {
-      return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-checks" };
-    }
-    const runner = port.runner();
-    if (runner === undefined)
-      return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-sandbox" };
-    // Both commits are this clone's, fetched and verified, before anything is merged.
+    return (await port.entryGuard(found.repoDir, found.binding)) ?? found;
+  }
+
+  /**
+   * The merge result of a base and a head: one commit in the managed clone. Both commits are the
+   * clone's, fetched and verified, before anything is merged.
+   */
+  async function mergeResultOf(
+    { ws, binding, repoDir }: Exclude<ReturnType<typeof workspaceOf>, MergeRefusal>,
+    { baseSha, headSha, signal }: Parameters<MergeOps["mergeChange"]>[1],
+  ): Promise<
+    | { readonly state: "made"; readonly tree: string; readonly commit: string }
+    | { readonly state: "conflict" }
+    | MergeRefusal
+  > {
     if (!(await present(repoDir, baseSha)) || !(await present(repoDir, headSha))) {
       const host = await port.hostFor(binding, signal, "read");
       if (isRefusal(host)) return host;
@@ -407,9 +524,7 @@ export function createMergeOps(port: MergePort): MergeOps {
       args: ["merge-tree", "--write-tree", "--no-messages", baseSha, headSha],
     });
     const tree = merged.stdout.split("\n")[0]?.trim() ?? "";
-    if (merged.code === 1) {
-      return { ok: true, outcome: "fail", results: [], checkSet, why: "conflict" };
-    }
+    if (merged.code === 1) return { state: "conflict" };
     if (merged.code !== 0 || !SHA_RE.test(tree)) {
       return {
         ok: false,
@@ -432,51 +547,106 @@ export function createMergeOps(port: MergePort): MergeOps {
         message: "The merge result could not be made.",
       };
     }
-    // A change that edits what decides how a check judges it is never judged by that check:
-    // every check fails without running, and the merge waits for a person.
-    const judged = await judgeEdited({
-      step: port.step,
+    return { state: "made", tree, commit };
+  }
+
+  /** What the merge result changes in its base, or a refusal when git did not say all of it. */
+  async function changeOf(
+    repoDir: string,
+    baseSha: string,
+    commit: string,
+    signal: AbortSignal | undefined,
+  ): Promise<{ readonly files: readonly MergeFile[]; readonly lines: number } | MergeRefusal> {
+    const said = await port.step({
       repoDir,
-      baseSha,
-      commit,
-      declared: binding.checks,
-      heldOut: input.extra,
+      args: [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--raw",
+        "--numstat",
+        "--no-renames",
+        "--no-abbrev",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        baseSha,
+        commit,
+      ],
+      maxOutputChars: DIFF_MAX_CHARS,
+      ...(signal !== undefined ? { signal } : {}),
     });
-    if ("unreadable" in judged) {
-      return {
+    const isWhole = said.code === 0 && !said.timedOut && !said.truncated;
+    return (
+      (isWhole ? readChange(said.stdout) : undefined) ?? {
         ok: false,
         code: "unsupported_host",
         message: "The merge result could not be compared with its base.",
-      };
+      }
+    );
+  }
+
+  async function mergeChange(
+    wi: string,
+    input: Parameters<MergeOps["mergeChange"]>[1],
+  ): Promise<MergeChange> {
+    assertHarnessCwd(harnessDir);
+    const found = await mergeableOf(wi, input);
+    if (isRefusal(found)) return found;
+    const made = await mergeResultOf(found, input);
+    if (isRefusal(made)) return made;
+    if (made.state === "conflict") return { ok: true, state: "conflict" };
+    const change = await changeOf(found.repoDir, input.baseSha, made.commit, input.signal);
+    return isRefusal(change) ? change : { ok: true, state: "read", ...change };
+  }
+
+  function noteMergeFiles(wi: string, headSha: string, note: MergeFilesNote | undefined): void {
+    if (!SHA_RE.test(headSha)) return;
+    const name = mergeFilesNote(headSha);
+    if (note === undefined || note.files.length === 0) {
+      removeCheckFile(harnessDir, wi, name);
+      return;
     }
-    const edited = judged.edited;
+    const lines = note.files.map(
+      (file) => `${file.path.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "?")}: ${noteLine(file)}`,
+    );
+    const text = `These files wait for a person:\n${lines.join("\n")}\n`;
+    // Last, where a note that is cut to its size keeps it.
+    writeCheckFile(harnessDir, wi, name, `${port.redact(text)}${JUDGED_BY}${note.judgedBy}\n`);
+  }
+
+  async function runHeldOutChecks(
+    wi: string,
+    input: Parameters<MergeOps["runHeldOutChecks"]>[1],
+  ): Promise<HeldOutAnswer> {
+    assertHarnessCwd(harnessDir);
+    const { baseSha, headSha, signal } = input;
+    const found = await mergeableOf(wi, input);
+    if (isRefusal(found)) return found;
+    const { ws, binding, repoDir } = found;
+    const checks = [...binding.checks, ...input.extra].map((argv) => [...argv]);
+    const checkSet = checkSetDigest(checks);
+    const notRun = { ok: true, outcome: "not-run", results: [], checkSet } as const;
+    // Nothing to run is never a result: no line is written, and nothing passes on it.
+    if (checks.length === 0) return { ...notRun, why: "no-checks" };
+    const made = await mergeResultOf(found, input);
+    if (isRefusal(made)) return made;
+    if (made.state === "conflict") return { ...notRun, why: "conflict" };
+    const { tree, commit } = made;
+    const change = await changeOf(repoDir, baseSha, commit, signal);
+    if (isRefusal(change)) return change;
+    // A change that waits for a person is told before anything of it is checked out or run.
+    const waits = mergeWaits(change.files, {
+      mayChange: input.mayChange,
+      protectedPaths: input.protectedPaths,
+      checks: binding.checks,
+      heldOutChecks: input.extra,
+    });
+    if (waits !== undefined) return { ...notRun, why: "waits", reason: waits.reason };
+    const runner = port.runner();
+    if (runner === undefined) return { ...notRun, why: "no-sandbox" };
     const head10 = headSha.slice(0, 10);
     const results: HeldOutResult[] = [];
-    if (edited !== undefined) {
-      const shown = edited.replace(/\p{Cc}/gu, "?");
-      for (const [k, argv] of checks.entries()) {
-        const log = `held-out-${head10}-${k}.log`;
-        const check = checkName(argv);
-        writeCheckFile(
-          harnessDir,
-          wi,
-          log,
-          port.redact(
-            `$ ${check}\nNot run: this change edits ${shown}, which decides how this check judges it.\n[exit 1]\n`,
-          ),
-        );
-        results.push({ k, check, exit: 1, log });
-      }
-      await recordResults(wi, ws, input.actor, { baseSha, headSha, tree, checkSet }, results);
-      return {
-        ok: true,
-        outcome: "fail",
-        mergeTree: tree,
-        results,
-        checkSet,
-        why: "judge-changed",
-      };
-    }
     const parent = ensureDirContained(harnessDir, join(bindingDirOf(binding.name), "held-out"), {
       mode: 0o700,
     });
@@ -541,7 +711,7 @@ export function createMergeOps(port: MergePort): MergeOps {
       if (ran.changed) why = "export-changed";
       if (!ran.answer.ran) {
         if (ran.answer.reason === NO_SANDBOX_REMEDY) {
-          return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-sandbox" };
+          return { ...notRun, why: "no-sandbox" };
         }
         why = "sandbox-failed";
         break;
@@ -559,7 +729,7 @@ export function createMergeOps(port: MergePort): MergeOps {
         results.push({ k, check: r.name, exit: r.exit, log });
       }
     }
-    if (why === "sandbox-failed") return { ok: true, outcome: "not-run", results, checkSet, why };
+    if (why === "sandbox-failed") return { ...notRun, results, why };
     // Results count only when the clone's keys, attributes and parts read as they did at first.
     const after = await port.entryGuard(repoDir, binding);
     if (after !== undefined) return after;
@@ -1103,7 +1273,15 @@ export function createMergeOps(port: MergePort): MergeOps {
     }
   }
 
-  return { runHeldOutChecks, mergePullRequest, openRevert, withHost, withBinding };
+  return {
+    mergeChange,
+    noteMergeFiles,
+    runHeldOutChecks,
+    mergePullRequest,
+    openRevert,
+    withHost,
+    withBinding,
+  };
 }
 
 /** A worktree's `.git` link, as text; `undefined` when it is not a plain file. */

@@ -11,6 +11,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -48,7 +49,7 @@ import {
   openHangarRegistry,
   unbindCommand,
 } from "@crewhaus/harness-registry";
-import { readLease } from "@crewhaus/tool-codehost/credentials";
+import { readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
 import {
   REVOKE,
@@ -161,6 +162,37 @@ describe("crewhaus repo", () => {
     expect((await w.repo(["remove", con])).exitCode).toBe(0);
   });
 
+  test("Home's records are changed in no Home a .env file in the folder names, and nothing is written", async () => {
+    const root = tmp("repo-dotenv-");
+    const home = join(root, ".x");
+    writeFileSync(join(root, ".env"), "export CREWHAUS_HANGAR_ROOT=./.x\n");
+    writeFileSync(join(root, "crewhaus.yaml"), "name: x\ntarget: cli\n");
+    const con = mintId("con");
+    for (const argv of [
+      ["add", "acme/app"],
+      ["remove", con],
+      ["bind", "app", con],
+      ["unbind", "app"],
+      ["unbind", "app", "--harness", HRN],
+      ["grant", con, mintId("prn")],
+      ["ungrant", con, mintId("prn")],
+    ]) {
+      const out = await runRepoCommand(argv, {
+        env: {
+          CREWHAUS_HANGAR_ROOT: home,
+          CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+          HOME: root,
+        },
+        cwd: root,
+      });
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.invalid]);
+      expect(out.lines).toEqual([
+        expect.stringContaining(`crewhaus repo ${argv[0]}: CREWHAUS_HANGAR_ROOT is set in ./.env.`),
+      ]);
+    }
+    expect(readdirSync(root).sort()).toEqual([".env", "crewhaus.yaml"]);
+  });
+
   test("list says which server a repository is on when that is not GitHub's own, in text and in --json", async () => {
     const w = world();
     const own = conOf((await w.repo(["add", "acme/widgets"])).lines);
@@ -266,8 +298,8 @@ describe("crewhaus repo", () => {
       ]) {
         const refused = await w.repoIn(copy, argv, seeded.ports);
         expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-        expect(refused.lines.join("\n")).toContain(`crewhaus harness add ${copy}`);
-        expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness add ${copy}`);
+        expect(refused.lines.join("\n")).toContain(`crewhaus harness add ${shellWord(copy)}`);
+        expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness add ${shellWord(copy)}`);
         // The original is where Home lists it, so no command here ends its access.
         expect(refused.lines.join("\n")).not.toContain("--harness");
       }
@@ -293,7 +325,9 @@ describe("crewhaus repo", () => {
       renameSync(w.harness, away);
       const moved = await w.repoIn(copy, ["unbind", "app"], seeded.ports);
       expect(moved.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-      expect(moved.lines.join("\n")).toContain(`crewhaus harness relocate ${HRN} ${copy}`);
+      expect(moved.lines.join("\n")).toContain(
+        `crewhaus harness relocate ${HRN} ${shellWord(copy)}`,
+      );
       renameSync(away, w.harness);
       // Where Home lists it, unbinding ends the token.
       expect((await w.repoIn(w.harness, ["unbind", "app"], seeded.ports)).exitCode).toBe(0);
@@ -521,8 +555,8 @@ describe("crewhaus repo", () => {
           const before = recorded();
           const refused = await w.repoIn(there, ["unbind", "app"], ports);
           expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-          const relocate = `crewhaus harness relocate ${HRN} ${there}`;
-          const add = `crewhaus harness add ${there}`;
+          const relocate = `crewhaus harness relocate ${HRN} ${shellWord(there)}`;
+          const add = `crewhaus harness add ${shellWord(there)}`;
           const copied = what === "copied";
           expect(refused.lines.at(-1)).toBe(`  try: ${copied ? add : relocate}`);
           expect(refused.lines[0]).toContain(`(${add})`);
@@ -572,7 +606,9 @@ describe("crewhaus repo", () => {
           const before = recorded();
           const refused = await w.repoIn(there, ["unbind", "app"], ports);
           expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-          expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness relocate ${HRN} ${there}`);
+          expect(refused.lines.at(-1)).toBe(
+            `  try: crewhaus harness relocate ${HRN} ${shellWord(there)}`,
+          );
           // An ordinary command lists the folder as a harness of its own.
           await harness("add", there);
           expect(rowAt(w, there)?.id).not.toBe(HRN);

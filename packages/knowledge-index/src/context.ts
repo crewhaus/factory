@@ -7,17 +7,27 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  holdsPeopleRecords,
   personalItemDigest,
   readDigestKey,
   readTouchedSessions,
   touchedUndetermined,
 } from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
-import { DEFAULT_TTL_DAYS, containedSessionRoot } from "@crewhaus/session-store";
+import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import {
+  DEFAULT_TTL_DAYS,
+  containedSessionRoot,
+  harnessSessionRoots,
+} from "@crewhaus/session-store";
 import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
 
 /** Which conversations used a person's profile: asked one id at a time. */
-export type TouchedSet = { readonly has: (session: string) => boolean };
+export type TouchedSet = {
+  readonly has: (session: string) => boolean;
+  /** Whether there is any, or may be: false only when the records say there is none. */
+  readonly any: boolean;
+};
 
 /** What an answer could not cover, and why: a code, and how many times. */
 export type CoverageNote = {
@@ -141,20 +151,26 @@ export class HarnessRead {
    * source is listed from them, and what was captured in them is listed only as a
    * content-free row. When the people records cannot be read whole, every conversation
    * counts as one, with a note. Read once per read of the harness.
+   *
+   * The session logs are read in every folder that holds some (session-store
+   * `harnessSessionRoots`). When one of them can't be, on a harness that holds people
+   * records, every conversation counts as one.
    */
   touchedSessions(): TouchedSet {
     if (this.touched === undefined) {
-      const read = readTouchedSessions(this.dir);
-      if (touchedUndetermined(read)) {
+      const sessionRoot = harnessSessionRoots(this.dir, readHarnessEnvFiles(this.dir).vars);
+      const read =
+        sessionRoot === undefined ? undefined : readTouchedSessions(this.dir, { sessionRoot });
+      if (read === undefined ? holdsPeopleRecords(this.dir) : touchedUndetermined(read)) {
         this.note(
           "unreadable",
           "people",
           "The record of which conversations used a person's profile could not be read whole, so every conversation here is treated as one that did.",
         );
-        this.touched = { has: () => true };
+        this.touched = { has: () => true, any: true };
       } else {
-        const named = new Set(read.sessions);
-        this.touched = { has: (id) => named.has(id) };
+        const named = new Set(read?.sessions);
+        this.touched = { has: (id) => named.has(id), any: named.size > 0 };
       }
     }
     return this.touched;

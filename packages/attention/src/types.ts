@@ -37,13 +37,13 @@ export type HarnessFacts = {
   /** What the harness knows that disagrees, as Home last found it; absent before. */
   knowledgeConflicts?(dir: string): ConflictSnapshot | undefined;
   /**
-   * The pull request a merge decision's work item opened, and its repository binding, from
-   * the harness's own records; `undefined` when they do not say.
+   * The pull request a merge decision's work item opened, the commit it was published at, and
+   * its repository binding, from the harness's own records; `undefined` when they do not say.
    */
   mergeItem?(
     dir: string,
     ref: string,
-  ): { readonly pr: number; readonly binding: string } | undefined;
+  ): { readonly pr: number; readonly binding: string; readonly head: string } | undefined;
 };
 
 /**
@@ -108,6 +108,8 @@ export type DecisionFact = {
   readonly id: string;
   readonly kind: string;
   readonly state: string;
+  /** Which of the decision's moves this is; absent from a fact saved before it was kept. */
+  readonly gen?: number;
   readonly createdAt: string;
   readonly expiresAt?: string;
   readonly requiredClass?: DecisionClass;
@@ -174,6 +176,8 @@ export type ItemOverlay = {
   /** Until when each member hid it from themselves. */
   readonly snoozes?: Readonly<Record<string, string>>;
   readonly anomalies?: number;
+  /** Which of the item's actions was folded last; absent from one saved before it was kept. */
+  readonly gen?: number;
 };
 
 /** One run, its newest row, with the session its first row named. */
@@ -328,6 +332,12 @@ export type ItemContext = {
   readonly now: number;
   /** Bodies (tool input, review excerpts) only for a caller who may read the content. */
   readonly content: boolean;
+  /**
+   * Whether this caller may read what a conversation says, asked before one is quoted to a
+   * content reader; `undefined` is one whose id is not known, which could be any. Absent
+   * means shown.
+   */
+  readonly sessionShown?: (session: string | undefined) => boolean;
   readonly freshness: AttentionFreshness;
   /**
    * Whether the read of its run ledger ended before the ledger did; a caller that does not

@@ -115,15 +115,15 @@ import { replacePrivateKeyBlocks } from "./linear-mask";
 import type { M3Context, M3Handler } from "./m3";
 import { requirePermission, requireTypedConfirm } from "./m3";
 import { type TextScrubber, isYamlFile, maskDeep, maskKeyedText, maskProse } from "./mask";
-import { executionShown, runShownOf, sessionWithheld } from "./people-marks";
-import { spawnEnvScrubber } from "./runs";
 import {
-  peopleTouchedIn,
-  peopleWithheld,
-  peopleWithheldMessage,
-  reachableSessionRoot,
-  sessionOfFile,
-} from "./sessions";
+  type PeopleMarks,
+  type PeopleRefusal,
+  conversationRefusal,
+  peopleMarksOf,
+  runRefusal,
+} from "./people-marks";
+import { spawnEnvScrubber } from "./runs";
+import { peopleWithheldMessage, sessionOfFile, touchedKept, touchedOf } from "./sessions";
 
 /** The closed set of named stores the inspector browses. Anything outside it
  *  falls to the generic raw browser (which applies the same exclusions). */
@@ -1516,54 +1516,67 @@ function idsNamed(re: RegExp, segments: readonly string[]): Set<string> {
   return out;
 }
 
+/** Where a research run's report and its proof bundle are, under the harness. */
+const RESEARCH_SEGMENTS = [".crewhaus", "research"] as const;
+
 /**
  * Refuse a file named for a session, a run or a supervisor execution (its own name or a
  * folder it sits in, as asked for and as it really is once every link is followed, in any
- * case) when that session, run or execution read a person's records and they are not
- * released to this caller: the same check the session and run routes make.
+ * case) when the people check (`people-marks.ts`) keeps what that session, run or execution
+ * wrote from this caller, as the session, run and proof routes do. A run with no rows of its
+ * own, a sub-agent's, goes by the run that started it.
  */
 function refuseWithheldRecords(ctx: M3Context, segments: readonly string[], path: string): void {
   if (ctx.entry === null || ctx.harnessDir === null) return;
   const real = realThroughLinks(path);
-  const names = [...segments, ...(segmentsUnder(ctx.harnessDir, real) ?? [basename(real)])];
-  const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+  const within = segmentsUnder(ctx.harnessDir, real) ?? [basename(real)];
+  const names = [...segments, ...within];
   const access = currentRequestAccess();
   const harness = ctx.entry.id;
   const dir = ctx.harnessDir;
-  const refused = (what: string): HttpError =>
-    new HttpError(403, `This ${what} read a person's records, and they are not released to you.`, {
-      code: "forbidden",
-      reason: "people_withheld",
-      hidden: ["people"],
-    });
+  let made: PeopleMarks | undefined;
+  const marks = (): PeopleMarks => {
+    const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+    made ??= peopleMarksOf(deps, access, harness, dir, access ?? ctx);
+    return made;
+  };
+  const refused = ({ message, body }: PeopleRefusal): HttpError =>
+    new HttpError(403, message, body);
   for (const session of idsNamed(SESSION_NAME_RE, names)) {
-    if (sessionWithheld(deps, access, harness, dir, session)) throw refused("conversation");
+    const why = marks().sessionWithheld(session);
+    if (why !== undefined) throw refused(conversationRefusal(why));
   }
-  const runs = idsNamed(RUN_NAME_RE, names);
-  if (runs.size > 0) {
-    const shown = runShownOf(deps, access, harness, dir);
-    for (const run of runs) if (!shown(run)) throw refused("run");
+  for (const run of idsNamed(RUN_NAME_RE, names)) {
+    if (marks().ranFor(run, new Map()) !== undefined) throw refused(runRefusal());
   }
+  const research = [segments, within].some((each) =>
+    RESEARCH_SEGMENTS.every((segment, i) => each[i]?.toLowerCase() === segment),
+  );
   for (const execution of idsNamed(EXECUTION_NAME_RE, names)) {
-    if (!executionShown(deps, access, harness, dir, execution).prose) throw refused("run");
+    const why = research ? marks().proof(execution) : marks().why(execution);
+    if (why !== undefined) throw refused(runRefusal());
   }
 }
 
 /**
  * Refuse a session file of a conversation that used private profile notes (or of any
- * conversation, when that can't be told) with 403 `people_withheld`, as the sessions
- * routes do.
+ * conversation, when that can't be told, as when the sessions folder is unreachable) with
+ * 403 `people_withheld`, as the sessions routes do.
  */
 function refusePeopleWithheld(ctx: M3Context, path: string): void {
-  if (ctx.harnessDir === null) return;
+  if (ctx.entry === null || ctx.harnessDir === null) return;
   const session = sessionOfFile(ctx.harnessDir, realOr(path));
   if (session === undefined) return;
-  const reach = reachableSessionRoot(ctx.harnessDir);
-  if (!reach.reachable) return;
-  const touched = peopleTouchedIn(ctx.harnessDir, reach.root);
-  if (peopleWithheld(touched, session)) {
-    throw new HttpError(403, peopleWithheldMessage(touched), { reason: "people_withheld" });
-  }
+  const access = currentRequestAccess();
+  const why = touchedKept(
+    touchedOf(access ?? ctx, ctx.harnessDir),
+    { session },
+    { access, harness: ctx.entry.id },
+  );
+  if (why === undefined) return;
+  throw new HttpError(403, peopleWithheldMessage({ undetermined: why === "undetermined" }), {
+    reason: "people_withheld",
+  });
 }
 
 /**

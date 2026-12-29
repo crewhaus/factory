@@ -2,7 +2,7 @@ import { CrewhausError } from "@crewhaus/errors";
 import { IPV4_IN_IPV6, hostSpellings } from "./host";
 import { isE164Number, normalizePhoneNumber } from "./phone";
 import { plainNames } from "./plain-names";
-import { type ShellChain, readShellChain, shellRestrictReading } from "./shell";
+import { type ShellChain, foldCase, readShellChain, shellRestrictReading } from "./shell";
 import { withoutTrailingDots } from "./trim";
 
 export {
@@ -809,11 +809,12 @@ function leavesOneOpen(pattern: string): boolean {
 
 /**
  * May some library read a group in `pattern` ({@link GROUPED})? A parenthesis that never closes is
- * one beside a class or a `**`: a library then lists paths with any part of the pattern left out.
+ * one beside a class, a brace list or a `**`: a library then lists paths with any part of the
+ * pattern left out.
  */
 function holdsGroup(pattern: string): boolean {
   if (GROUPED.test(pattern)) return true;
-  if (!/\[|\*\*/.test(pattern)) return false;
+  if (!/[[{]|\*\*/.test(pattern)) return false;
   return leavesOneOpen(pattern);
 }
 
@@ -1309,14 +1310,22 @@ export type OperativeValueKind = "path" | "url" | "command" | "recipient" | "tex
  *   `readShellLine`) — is granted by no scoped allow. A glob that itself
  *   reads as a chain of commands joined the way the line's are is matched
  *   piece by piece: `Bash(cd ** && make *)` grants `cd build && make all`
- *   and not `cd build && rm -rf ~`. A glob that matches every command
- *   without a `/` (`Bash(*)`, `Bash(**)`) still grants the whole line as
- *   before. A deny or ask fires on the whole line and on any
- *   simple command, also read from its program on, unquoted, with the
- *   variables the line sets put in, through wrappers (`env`, `sudo`,
+ *   and not `cd build && rm -rf ~`. `Bash(**)` grants the whole line, and so
+ *   does `Bash(*)` where no `/` is in it, unless the gate says that it could
+ *   not follow the line to its end (`outsideWorkspace`), as with one that
+ *   nests deeper than is read: only an allow for every command grants that.
+ *   A deny or ask fires on the whole line and on any
+ *   simple command, read as each shell `sh` may be reads the line: also
+ *   from its program on, unquoted, with the text the line gives a variable
+ *   put in (a redirection's target too), through wrappers (`env`, `sudo`,
  *   `xargs`, …) and inside an `eval`, a `sh -c` or a substitution; and
  *   every deny or ask fires on a line whose program cannot be told from its
  *   text (`$(…) -rf x`, `read x; $x`; see `shellRestrictReading`).
+ * - `written` — with `shell`: the line as the shell is handed it, where
+ *   `spellings` holds it with its words put another way (a `\` read as a
+ *   separator, a path joined to the directory it runs in). A deny or ask is
+ *   compared with each of them; how each shell reads what it is handed is
+ *   asked of this one alone (`shellRestrictReading`).
  * - `restrictOnly` — a value only a deny or ask reads. The declared default
  *   of a field that only relocates the tool (a store directory, the
  *   repository a branch operation runs in), standing in for a field the
@@ -1369,6 +1378,7 @@ export type OperativeValue = {
   readonly globPattern?: boolean;
   readonly anywhere?: boolean;
   readonly shell?: boolean;
+  readonly written?: string;
   readonly restrictOnly?: boolean;
   readonly relocates?: boolean;
 };
@@ -1482,10 +1492,7 @@ function fallbackValues(toolName: string, input: unknown): OperativeValue[] {
 /** A path as a deny or ask rule compares it: NFC, and case-folded when the filesystem ignores case. */
 function foldPath(value: string, ignoreCase: boolean): string {
   const nfc = value.normalize("NFC");
-  // The full case fold such a filesystem uses: `ſ` is `s`, `ß` is `ss`, `ﬁ` is `fi`.
-  return ignoreCase
-    ? nfc.toLowerCase().toUpperCase().toLowerCase().replaceAll("\u03C2", "\u03C3").normalize("NFC")
-    : nfc;
+  return ignoreCase ? foldCase(nfc) : nfc;
 }
 
 /**
@@ -1849,8 +1856,14 @@ function restrictFolds(
     case "recipient":
       return candidates.flatMap(restrictRecipientSpellings);
     case "id":
-    case "command":
       return candidates.map((c) => c.normalize("NFC").toLowerCase());
+    case "command":
+      // And in the full case fold of a filesystem that looks `ſh` up as `sh`.
+      return candidates.flatMap((c) => {
+        const lower = c.normalize("NFC").toLowerCase();
+        const full = foldCase(c);
+        return full === lower ? [lower] : [lower, full];
+      });
     default:
       return undefined;
   }
@@ -2092,7 +2105,8 @@ function shellRestrictValue(value: OperativeValue): OperativeValue {
     const added = new Set<string>();
     let unknown = false;
     for (const line of own) {
-      const reading = shellRestrictReading(line);
+      const respelled = line !== (value.written ?? line);
+      const reading = shellRestrictReading(line, undefined, respelled);
       if (reading.unknownProgram !== undefined) unknown = true;
       for (const spelling of reading.spellings) {
         if (!own.has(spelling)) added.add(spelling);

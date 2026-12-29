@@ -470,6 +470,8 @@ export type Link = {
   readonly provider: LinkProvider;
   readonly subjectRef: string;
   readonly verifiedVia: string;
+  /** The account's name on GitHub, when Home learned it from GitHub's own sign-in. */
+  readonly login?: string;
   readonly at: string;
   readonly revokedAt?: string;
 };

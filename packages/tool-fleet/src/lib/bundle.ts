@@ -507,8 +507,8 @@ const BASE_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL"
 
 /**
  * The environment `tool` starts a program with: {@link BASE_ENV_KEYS}, the names
- * asked for, and, over both, the marker of an agent's tool and an empty remote
- * Home (`agentChildEnv`). Those two are never the caller's to forward, so neither
+ * asked for, and, over both, the names `agentChildEnv` lays: the marker of an agent's
+ * tool, an empty remote Home and no lease. Those are never the caller's to forward, so none
  * is reported as forwarded. A compile and the `bun install` after it run the
  * harness's own programs. The marker is not a boundary.
  */
