@@ -92,6 +92,7 @@ import {
   currentLocalIdentity,
   harnessesToSweep,
   homeAuthorizeActor,
+  isHarnessOwner,
   isServiceActor,
   planRetry,
   retryActorOf,
@@ -182,13 +183,16 @@ import { advisorSweepItems } from "./advisor";
 import {
   type ApprovalHarness,
   approvalsInbox,
+  inputShown,
   isApprovalId,
   pendingApprovalsOf,
   refusedDecisionMessage,
   resolveApproval,
 } from "./approvals";
+import { type AssistantOptions, createAssistant } from "./assistant/service";
 import { isPerson, mayMoveBars } from "./bars";
 import { bundleFreshness } from "./bundle-freshness";
+import { compileJobArgv } from "./compile-job";
 import { connectionEventsProjection } from "./connection-events";
 import {
   DEFAULT_HANGAR_PORT,
@@ -220,7 +224,7 @@ import {
   evalsView,
   isRunId,
 } from "./evals";
-import { type GithubServing, githubArea, githubCallback, githubPages } from "./github";
+import { type GithubServing, flowResults, githubArea, githubCallback, githubPages } from "./github";
 import {
   GROUP_VERBS,
   type GroupPlan,
@@ -292,6 +296,7 @@ import {
   liveExecutionShown,
   peopleMarksOf,
   proofRefusal,
+  requestShownOf,
   sessionsShownOf,
   sessionsWithheldOf,
 } from "./people-marks";
@@ -368,6 +373,7 @@ import {
   openSettingsStore,
   readOnlyExempt,
   readOnlyRefusal,
+  storedAssistant,
 } from "./settings";
 import { SIGN_IN_ROUTES, isSignInPath, serveSignIn } from "./sign-in-routes";
 import { SPEC_SECURITY_PERMISSION, placeholderIssues } from "./spec-edit";
@@ -434,6 +440,8 @@ export type HangarServerOptions = {
    * broken one refuses boot.
    */
   readonly domains?: Readonly<Record<string, DomainChecker>>;
+  /** How Home's assistant reaches the model the owner connected. Absent: it answers nothing. */
+  readonly assistant?: AssistantOptions;
   /** Prebuilt UI assets served at `/` and exact asset paths. Absent → a
    *  minimal built-in index page listing the API routes. */
   readonly assets?: Readonly<Record<string, StaticAsset>>;
@@ -701,13 +709,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return homeSecrets;
     },
     submit: (request, effect) => controlService.commands.submit(request, effect),
-    ports: opts.github?.ports ?? {},
+    ports: { ...opts.github?.ports, onWarn },
     now,
     registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),
-    linkSelf: async (principal, subject) => {
+    linkSelf: async (principal, subject, login) => {
       const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
         verifiedVia: "github",
+        login,
       });
       return done.ok
         ? { ok: true }
@@ -719,6 +728,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
   };
   const githubDocs = githubPages(githubServing);
+  const githubResults = flowResults(now);
   // Everything Home runs, GitHub's pieces included in the shipped composition, checked
   // before anything is written or bound.
   const areas = opts.areas === undefined ? [...HOME_AREAS, githubArea(githubServing)] : opts.areas;
@@ -868,6 +878,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         harnessDirOf: liveDirOfHarness,
         slugOf: (hrn) => registry.get(hrn)?.slug,
         thredz,
+        assistant: () => storedAssistant(settings.path),
         now,
       }),
       jobEffects: async (receipt, dir) => {
@@ -1917,6 +1928,15 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     };
   };
 
+  /** Whether the current request's caller is the owner of the harness in `dir`. */
+  const ownsHarness = (dir: string): boolean => {
+    const caller = currentRequestAccess()?.caller;
+    if (caller === undefined) return false;
+    const service = caller.via === "service" ? { service: true as const } : {};
+    const actor = { kind: "principal" as const, principal: caller.principal, ...service };
+    return isHarnessOwner(dir, actor, { hangarRoot, now: opts.now ?? (() => Date.now()) });
+  };
+
   /**
    * Activate a prepared build: the activation gates, then the records. A failed gate
    * answers 409 with the deployment as it stands.
@@ -1938,6 +1958,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       dep,
       actor,
       actorIsService: isServiceActor(hangarRoot, actor),
+      actorIsOwner: ownsHarness(liveDirOr404(entry)),
+      hangarRoot,
       cmd: command?.commandId ?? dep,
       gates: activationGates(AREA_RUNTIMES),
       ...(typeof environment === "string" && environment !== "" ? { environment } : {}),
@@ -1967,6 +1989,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         message: answer.message,
         current: answer.current ?? null,
         verb: answer.verb ?? null,
+        gates: answer.gates ?? [],
       },
     };
   };
@@ -2587,13 +2610,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           throw new HttpError(409, refusedDecisionMessage(result.outcome, result.approval));
         }
         // The decision as the v1 API serves it: who decided is never free text, and a
-        // principal id only for a caller who may look people up.
+        // principal id only for a caller who may look people up. Whether its input may be
+        // read is asked now, after the decision.
+        const { approval } = result;
+        const requestShown = requestShownOf({ hangarRoot, now }, currentRequestAccess());
         return jsonMasked({
           ok: true,
           approval: decisionView(
-            result.approval,
+            approval,
             entry.id,
-            contentVisibleToRequest(entry.id),
+            inputShown(approval, contentVisibleToRequest(entry.id), () =>
+              requestShown({ id: entry.id, dir: harnessDir }, approval),
+            ),
             now(),
             requestAllows("home.access.manage"),
           ),
@@ -2653,17 +2681,24 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         if (!requestAllows(needed, entry.id)) throw forbiddenOn(needed, entry.id);
         // The job starts only while its kind's permission still holds.
         noteNeed(needed);
-        let argv: string[];
+        let argv: readonly string[];
         try {
-          argv = jobArgv(
-            kind,
-            kind === "eval"
-              ? evalJobOptions(body, launchOffers(dir, entry.target))
-              : {
-                  ...(typeof body["dataset"] === "string" ? { dataset: body["dataset"] } : {}),
-                  ...(typeof body["graders"] === "string" ? { graders: body["graders"] } : {}),
-                },
-          );
+          argv =
+            kind === "compile"
+              ? compileJobArgv(dir)
+              : jobArgv(
+                  kind,
+                  kind === "eval"
+                    ? evalJobOptions(body, launchOffers(dir, entry.target))
+                    : {
+                        ...(typeof body["dataset"] === "string"
+                          ? { dataset: body["dataset"] }
+                          : {}),
+                        ...(typeof body["graders"] === "string"
+                          ? { graders: body["graders"] }
+                          : {}),
+                      },
+                );
         } catch (err) {
           if (err instanceof JobArgumentError) throw new HttpError(400, err.message);
           throw err;
@@ -3322,6 +3357,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           controlService.approvers,
           scopedNamer(signIn.snapshot(), now()),
         ),
+        assistantAnswers: assistant.now().state === "on",
       });
       return json(maskDeep(answer, fleetScrub()));
     }
@@ -3461,6 +3497,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           approvalsInbox(liveHarnesses(), {
             includeSettled: url.searchParams.get("all") !== null,
             showsContent: contentVisibleToRequest,
+            requestShown: requestShownOf({ hangarRoot, now }, currentRequestAccess()),
             labelOf: scopedNamer(signIn.snapshot(), now()),
           }),
           fleetScrub(),
@@ -3722,6 +3759,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return env["USER"] ?? undefined;
     }
   };
+  const assistant = createAssistant({
+    hangarRoot,
+    now,
+    onWarn,
+    settings: {
+      get: () => storedAssistant(settings.path),
+      set: (next) => settings.setAssistant(next),
+    },
+    ...(opts.assistant !== undefined ? { options: opts.assistant } : {}),
+  });
   // The stream cursor key, made once here; a stream only reads what this resolved to.
   const streamCursorKey = ensureStreamCursorKey(hangarRoot);
   const v1Router = createV1Router({
@@ -3738,7 +3785,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     onWarn,
     version,
     ...(ownerSettings.baseUrl !== undefined ? { baseUrl: ownerSettings.baseUrl } : {}),
-    github: { ...githubServing, issuePage: (page) => githubDocs.issue(page) },
+    github: {
+      ...githubServing,
+      issuePage: (page) => githubDocs.issue(page),
+      flowResult: (ref, principal) => githubResults.read(ref, principal),
+    },
     harnessScrub,
     fleetScrub,
     daemonState: async (entry) => daemonStateOf((await processFor(entry)).snapshot().state),
@@ -3834,6 +3885,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     thredz,
     knowledgeThredz: thredzNames.of,
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
+    viewNow: () => accessView(signIn.snapshot()),
+    assistant,
     streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
   });
@@ -3980,7 +4033,19 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     // back to. Answered before sign-in by necessity; each acts only on a single-use flow
     // Home started, in the browser that started it.
     if (pathname.startsWith("/oauth/github/")) {
-      const answered = githubDocs.open(req) ?? (await githubCallback(req, githubServing));
+      const answered =
+        githubDocs.open(req) ??
+        (await githubCallback(req, githubServing, {
+          // The page carries no session of Home's: a tab keeps its own. So the browser is told
+          // by a proxy's identity, or by the session the flow was started in.
+          signedIn: async (flow) => {
+            if (noAuth) return true;
+            const { answer } = await checkAccess(homeAccess, req, peer);
+            if (answer.kind === "principal" && answer.principal === flow.principal) return true;
+            return flow.session !== undefined && signIn.stands(flow.session, flow.principal);
+          },
+          keep: githubResults.keep,
+        }));
       if (answered !== undefined) return answered;
     }
 

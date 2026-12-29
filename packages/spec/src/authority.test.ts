@@ -184,7 +184,14 @@ describe("permissions.authority", () => {
     expect(told).toContain("by a program that runs others (sh, env, watch)");
     expect(told).toContain("no git, gh, npm, bun, pnpm, yarn or crewhaus command that merges");
     expect(told).toContain("as the last part of a path, counts too");
-    for (const command of ["yarn workspace web publish", "npm publis", "git subtree push"]) {
+    for (const command of [
+      "yarn workspace web publish",
+      "npm publis",
+      "git subtree push",
+      "git-push origin",
+      "git config alias.p",
+      "npm run pull",
+    ]) {
       expect({
         command,
         refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),

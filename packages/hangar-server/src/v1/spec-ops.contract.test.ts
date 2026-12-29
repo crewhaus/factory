@@ -4,7 +4,7 @@
  * nothing; and a draft kept by a conflict is listed and read with hidden values hidden.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
@@ -284,6 +284,42 @@ describe("changing", () => {
     }
     expect(onDisk()).toBe(SPEC);
   });
+
+  test("a preview takes no edit that a commit would find too deep to read", async () => {
+    const at = (depth: number) => {
+      const value = Array.from({ length: depth }).reduce<unknown>((inner) => [inner], "x");
+      return [{ path: ["tool_config", "x"], value }];
+    };
+    const unreadable = "That text is not a spec Home can read.";
+    const proposed = () => {
+      const dir = join(h.dir, ".crewhaus", "proposals");
+      return existsSync(dir) ? readdirSync(dir).length : 0;
+    };
+    /** What each door says, `undefined` for one that takes the edit. */
+    const doors = async (depth: number) => {
+      const edits = at(depth);
+      const legacy = (path: string) =>
+        home.call("POST", `/api/h/${h.id}/spec/${path}`, { body: { edits } });
+      const before = proposed();
+      const diff = await legacy("diff");
+      const propose = await legacy("propose");
+      const staged = proposed() - before;
+      const put = await home.call("PUT", `/api/h/${h.id}/spec`, {
+        body: { expectedRev: await rev(), edits, confirmName: "edited" },
+      });
+      writeFileSync(file, SPEC);
+      const v1 = await commit({ expectedRev: await rev(), edits, confirmName: "edited" });
+      writeFileSync(file, SPEC);
+      const said = (got: typeof diff) =>
+        JSON.stringify(got.body).includes(unreadable) ? unreadable : undefined;
+      return { said: [diff, propose, put, v1].map(said), staged };
+    };
+    expect(await doors(62)).toMatchObject({ said: [undefined, undefined, undefined, undefined] });
+    for (const depth of [63, 64, 65]) {
+      const every = [unreadable, unreadable, unreadable, unreadable];
+      expect([depth, await doors(depth)]).toEqual([depth, { said: every, staged: 0 }]);
+    }
+  }, 20_000);
 
   test("an edit that makes the spec unreadable is refused alike, whoever sends it", async () => {
     const maya = await home.member("maya", "maintainer");

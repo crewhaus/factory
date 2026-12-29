@@ -239,6 +239,16 @@ describe("the GitHub commands, refused before a receipt", () => {
     const elsewhere = await home({ harnesses: () => [{ id, dir: temp("github-other-") }] });
     const moved = githubCommands().refresh(elsewhere.h, { id, dir: harness });
     expect(!moved.ok && moved.refusal.reason).toBe("harness_unregistered");
+    // While Home cannot read its list, the folder may be on it: no command puts it there.
+    const lost = await home({ listUnreadable: () => "/srv/harnesses.json" });
+    const unread = githubCommands().refresh(lost.h, { id, dir: harness });
+    expect(!unread.ok && unread.refusal).toEqual({
+      code: "unavailable",
+      reason: "registry_unreadable",
+      message:
+        "Home cannot read its list of harnesses. Repair it, or move it away to start a new list.",
+      verb: null,
+    });
     const { h, con } = await home({ harnesses: () => [{ id, dir: harness }] });
     const refresh = githubCommands().refresh(h, { id, dir: harness });
     expect(!refresh.ok && refresh.refusal.reason).toBe("needs_connection");

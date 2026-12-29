@@ -15,6 +15,7 @@ import {
   connectionsWouldChange,
   foldConnections,
   readSubjects,
+  warnTrouble,
 } from "@crewhaus/control-records";
 import type { Secrets } from "@crewhaus/secrets-manager";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
@@ -39,6 +40,7 @@ import {
   type Permissions,
   apiBaseOf,
   appSettingsUrl,
+  installationSettingsUrl,
   repositorySubject,
   serverFor,
 } from "./manifest";
@@ -61,6 +63,13 @@ export type GithubHome = {
   };
   readonly now?: () => number;
 };
+
+/** Change Home's connections, and give the raw text of why not to Home's own log. */
+async function change<T>(home: GithubHome, step: (held: HeldConnections) => T) {
+  const done = await changeConnections(home.hangarRoot, step);
+  if (!done.ok) warnTrouble(done, home.ports.onWarn);
+  return done;
+}
 
 const ALL = ["repository", "github-installation", "github-app"] as const;
 
@@ -112,6 +121,24 @@ export function settingsPageOf(
   const { host, slug, login } = subject;
   if (app.accountType !== "organization") return appSettingsUrl({ host, slug });
   return login === undefined ? undefined : appSettingsUrl({ host, slug, org: login });
+}
+
+/**
+ * An installation's settings page on GitHub, when Home knows where it is and can answer it
+ * whole. GitHub installs an app that is not public only on the account that owns it, so the
+ * app says whether that is an organization, and on which server.
+ */
+export function installationPageOf(
+  app: Pick<ConnectionRecord, "accountType">,
+  subject: ConnectionSubject | undefined,
+  installation: Pick<ConnectionRecord, "installationId">,
+  login: string | undefined,
+): string | undefined {
+  const { installationId } = installation;
+  if (subject?.host === undefined || installationId === undefined) return undefined;
+  const at = { host: subject.host, installationId };
+  if (app.accountType !== "organization") return installationSettingsUrl(at);
+  return login === undefined ? undefined : installationSettingsUrl({ ...at, org: login });
 }
 
 /** Where GitHub sends people back to from an app, against the address Home is at now. */
@@ -169,7 +196,7 @@ export async function recordWayBack(
   con: string,
   homeOrigin: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
-  const done = await changeConnections(home.hangarRoot, (held) => {
+  const done = await change(home, (held) => {
     const subject = held.subjects.get(con);
     if (subject === undefined || held.records.get(con)?.state === "removed") return false;
     held.name(con, { ...subject, homeOrigin });
@@ -214,7 +241,7 @@ export async function createAppRecord(
     issuesWrite: opts.issuesWrite,
     webhooks: opts.webhooks,
   };
-  const wrote = await changeConnections(home.hangarRoot, (held) => {
+  const wrote = await change(home, (held) => {
     held.name(con, {
       label: name,
       host: opts.host,
@@ -245,32 +272,29 @@ export async function completeConversion(
   cmd?: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
   const when = at(home);
-  const done = await changeConnections(
-    home.hangarRoot,
-    (held): { readonly ok: boolean; readonly reason?: string } => {
-      const record = held.records.get(con);
-      if (record === undefined || record.kind !== "github-app")
-        return { ok: false, reason: "No app has that id." };
-      if (record.state === "connected" && record.appId === app.id) return { ok: true };
-      if (record.state !== "creating") return { ok: false, reason: `The app is ${record.state}.` };
-      const wrote = held.append(
-        moveLine(record, "connected", when, cmd, {
-          appId: app.id,
-          ...(app.ownerId !== undefined ? { accountId: app.ownerId } : {}),
-          accountType: app.ownerType === "Organization" ? "organization" : "personal",
-        }),
-      );
-      if (!wrote.ok) return { ok: false, reason: wrote.reason };
-      const subject = held.subjects.get(con);
-      held.name(con, {
-        ...subject,
-        label: subject?.label ?? appNameFor(app.ownerLogin),
-        ...(app.slug !== undefined ? { slug: app.slug } : {}),
-        ...(app.ownerLogin !== undefined ? { login: app.ownerLogin } : {}),
-      });
-      return { ok: true };
-    },
-  );
+  const done = await change(home, (held): { readonly ok: boolean; readonly reason?: string } => {
+    const record = held.records.get(con);
+    if (record === undefined || record.kind !== "github-app")
+      return { ok: false, reason: "No app has that id." };
+    if (record.state === "connected" && record.appId === app.id) return { ok: true };
+    if (record.state !== "creating") return { ok: false, reason: `The app is ${record.state}.` };
+    const wrote = held.append(
+      moveLine(record, "connected", when, cmd, {
+        appId: app.id,
+        ...(app.ownerId !== undefined ? { accountId: app.ownerId } : {}),
+        accountType: app.ownerType === "Organization" ? "organization" : "personal",
+      }),
+    );
+    if (!wrote.ok) return { ok: false, reason: wrote.reason };
+    const subject = held.subjects.get(con);
+    held.name(con, {
+      ...subject,
+      label: subject?.label ?? appNameFor(app.ownerLogin),
+      ...(app.slug !== undefined ? { slug: app.slug } : {}),
+      ...(app.ownerLogin !== undefined ? { login: app.ownerLogin } : {}),
+    });
+    return { ok: true };
+  });
   return done.ok ? done.value : { ok: false, reason: done.reason };
 }
 
@@ -364,7 +388,7 @@ export async function endUncreatedApp(
   con: string,
   cmd?: string,
 ): Promise<{ readonly ok: boolean; readonly reason?: string }> {
-  const done = await changeConnections(home.hangarRoot, (held) => {
+  const done = await change(home, (held) => {
     const record = held.records.get(con);
     return record?.kind === "github-app" && record.state === "creating"
       ? held.append(moveLine(record, "removed", at(home), cmd))
@@ -464,7 +488,7 @@ export async function recordWaiting(
     selection: "selected",
     permissions: {},
   };
-  const done = await changeConnections(home.hangarRoot, (held) => {
+  const done = await change(home, (held) => {
     const existing = [...held.records.values()].find(
       (c) => c.kind === "github-installation" && c.app === appCon && c.state === "waiting",
     );
@@ -734,18 +758,14 @@ export async function recordApp(
   harnesses: readonly LeaseHarness[] = [],
 ): Promise<SyncAnswer> {
   const refused: Refused = [];
-  const removed = await changeConnections(home.hangarRoot, (held) =>
-    applyGone(held, seen, cmd, refused),
-  );
+  const removed = await change(home, (held) => applyGone(held, seen, cmd, refused));
   if (removed.ok && removed.value === undefined) return notSynced(NO_APP);
   const gone = removed.ok ? removed.value : undefined;
   const over: Awaited<ReturnType<typeof endLeases>> =
     gone !== undefined && gone.size > 0
       ? await endLeases(home, { under: gone, all: true }, harnesses)
       : { ended: [], left: [] };
-  const recorded = await changeConnections(home.hangarRoot, (held) =>
-    applySeen(held, seen, cmd, refused),
-  );
+  const recorded = await change(home, (held) => applySeen(held, seen, cmd, refused));
   const problem = saidOf([
     removed.ok ? bindingsLeftWords(removed) : removed.reason,
     recorded.ok ? bindingsLeftWords(recorded) : recorded.reason,
@@ -974,7 +994,7 @@ export async function disconnectApp(
   const nothing: LeasesEnded = { ended: [], left: [] };
   const refused: Refused = [];
   const when = at(home);
-  const removed = await changeConnections(home.hangarRoot, (held) => {
+  const removed = await change(home, (held) => {
     const app = held.records.get(appCon);
     if (
       app === undefined ||

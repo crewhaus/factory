@@ -80,6 +80,21 @@ export type HangarSettings = {
   readonly knowledge?: { readonly thredzIndex: false };
 };
 
+/**
+ * What an owner agreed to when they turned Home's assistant on. It is no part of
+ * {@link HangarSettings}, which this process remembers: whether members' questions may be
+ * sent is what the file holds now ({@link storedAssistant}). Absent is off.
+ */
+export type AssistantSettings = {
+  readonly enabled: true;
+  /** The model provider they were shown: questions go to it, and to no other. */
+  readonly connection: string;
+  /** The most one member's answers cost in a day (UTC), in dollars. */
+  readonly dailyCapUsd: number;
+  /** The most answers of unknown cost one member gets in a day (UTC). */
+  readonly dailyCapAnswers: number;
+};
+
 export const DEFAULT_SETTINGS: HangarSettings = {
   version: SETTINGS_VERSION,
   readOnly: false,
@@ -111,6 +126,11 @@ export type SettingsStore = {
   get(): HangarSettings;
   /** Merge a patch and persist. Returns the settings as they now stand. */
   update(patch: SettingsPatch): HangarSettings;
+  /**
+   * Store the assistant's setting, or with `undefined` turn it off. Answers whether the file
+   * now says so.
+   */
+  setAssistant(next: AssistantSettings | undefined): boolean;
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -156,6 +176,25 @@ function storedSmtp(raw: unknown): SmtpSettings | null {
 /** The knowledge block as stored: only what is turned off. */
 function knowledgeBlock(thredzIndex: unknown): Pick<HangarSettings, "knowledge"> {
   return thredzIndex === false ? { knowledge: { thredzIndex: false } } : {};
+}
+
+const within = (value: unknown, min: number, max: number): value is number =>
+  typeof value === "number" && value >= min && value <= max;
+
+/** The assistant's block as stored: kept only when it is whole, so a damaged one is off. */
+function assistantOf(raw: unknown): AssistantSettings | undefined {
+  if (!isRecord(raw) || raw["enabled"] !== true) return undefined;
+  const { connection, dailyCapUsd, dailyCapAnswers } = raw;
+  if (
+    typeof connection !== "string" ||
+    connection === "" ||
+    !within(dailyCapUsd, 0.01, 100) ||
+    !within(dailyCapAnswers, 1, 500) ||
+    !Number.isInteger(dailyCapAnswers)
+  ) {
+    return undefined;
+  }
+  return { enabled: true, connection, dailyCapUsd, dailyCapAnswers };
 }
 
 function coerce(raw: unknown): HangarSettings {
@@ -233,7 +272,10 @@ export function openSettingsStore(
     return { ...next, notifications: { ...notifications, ...unused } };
   };
 
-  const write = (next: HangarSettings): HangarSettings => {
+  const write = (
+    next: HangarSettings,
+    assistant: AssistantSettings | undefined,
+  ): HangarSettings => {
     cached = next;
     try {
       mkdirSync(dirname(path), { recursive: true });
@@ -241,7 +283,7 @@ export function openSettingsStore(
       // as it is NOW and written back untouched, whatever this process read at boot.
       writeFileSync(
         path,
-        `${JSON.stringify({ ...filed(next), ...ownerBlocksOf(path) }, null, 2)}\n`,
+        `${JSON.stringify({ ...filed(next), ...(assistant !== undefined ? { assistant } : {}), ...ownerBlocksOf(path) }, null, 2)}\n`,
         "utf8",
       );
     } catch (err) {
@@ -296,9 +338,29 @@ export function openSettingsStore(
         },
         ...knowledgeBlock(patch.knowledge?.thredzIndex ?? current.knowledge?.thredzIndex),
       };
-      return write(next);
+      // The assistant's as the file holds it now: another change never brings an earlier one back.
+      return write(next, storedAssistant(path));
+    },
+    setAssistant: (next) => {
+      write(read(), next);
+      return Bun.deepEquals(storedAssistant(path), next);
     },
   };
+}
+
+/**
+ * The assistant's setting as the file holds it now; `undefined`, which is off, for a file
+ * that can't be read or a block that isn't whole.
+ *
+ * First consumer: Home's assistant, each time it is asked anything.
+ */
+export function storedAssistant(path: string): AssistantSettings | undefined {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return isRecord(raw) ? assistantOf(raw["assistant"]) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------

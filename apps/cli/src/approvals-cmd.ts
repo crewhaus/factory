@@ -74,6 +74,8 @@ import {
 import { cliAgreementSettings } from "./agreement-port";
 import {
   DEFER_REASON_CODES,
+  PRIVATE_INPUT,
+  type PrintedApproval,
   SUPERSEDE_REASON_CODES,
   alreadyDecidedMessage,
   formatApprovalDetail,
@@ -81,6 +83,7 @@ import {
   invalidReasonMessage,
   listedApprovals,
   withdrawnMessage,
+  withoutPrivateInput,
 } from "./approvals-cli";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 import { displayPattern, escapeControls, jsonOut, printable, printableLines } from "./printable";
@@ -569,12 +572,11 @@ function widenPreview(
   });
   return {
     count: covered.length,
-    first: covered
-      .slice(0, 5)
-      .map(
-        (record) =>
-          `  ${record.id}  ${escapeControls(JSON.stringify(masked(record.input ?? null)))}`,
-      ),
+    first: withoutPrivateInput(covered.slice(0, 5), { harnessDir, rootDir }).map((record) =>
+      record.inputWithheld === true
+        ? `  ${record.id}  ${PRIVATE_INPUT}`
+        : `  ${record.id}  ${escapeControls(JSON.stringify(masked(record.input ?? null)))}`,
+    ),
   };
 }
 
@@ -740,6 +742,11 @@ export async function runApprovalsCommand(
     str(args, "dir") !== undefined || harnessDir !== resolve(deps.cwd) ? harnessDir : undefined;
   const display = str(args, "by") ?? deps.env["CREWHAUS_USER"] ?? "cli";
   const actor: DecisionActor = { kind: "local", identity: deps.identity, display };
+  /** A record as it is printed: without its input when its conversation used private notes. */
+  const printed = (record: PendingApproval | null | undefined) =>
+    record === null || record === undefined
+      ? record
+      : withoutPrivateInput([record], { harnessDir, rootDir })[0];
   const UNREAD = "the requests for this harness's owner cannot be read; run `crewhaus doctor` here";
 
   if (action === "list" || action === "show") {
@@ -755,7 +762,8 @@ export async function runApprovalsCommand(
       const requests = await settingsRequests(harnessDir, actor, deps, now());
       const open = (requests ?? []).filter((r) => r.state === "pending" || r.state === "granted");
       if (json) {
-        out(`${jsonOut([...list, ...open.map(requestJson)])}\n`);
+        const rows = withoutPrivateInput(list, { harnessDir, rootDir });
+        out(`${jsonOut([...rows, ...open.map(requestJson)])}\n`);
       } else {
         if (list.length > 0 || open.length === 0) out(formatApprovalsTable(list));
         if (open.length > 0) {
@@ -782,10 +790,11 @@ export async function runApprovalsCommand(
     }
     const found = folded.records.find((a: PendingApproval) => a.id === id);
     if (found === undefined) return fail(1, `no approval "${id}" under ${rootDir}`);
+    const shown = printed(found) as PrintedApproval;
     out(
       json
-        ? `${jsonOut(found)}\n`
-        : formatApprovalDetail(found, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
+        ? `${jsonOut(shown)}\n`
+        : formatApprovalDetail(shown, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
     );
     return 0;
   }
@@ -864,8 +873,8 @@ export async function runApprovalsCommand(
     out(
       json
         ? `${jsonOut({
-            record: answer.record,
-            fresh: answer.fresh,
+            record: printed(answer.record),
+            fresh: printed(answer.fresh),
             ...(answer.derivedRules !== undefined ? { derivedRules: answer.derivedRules } : {}),
           })}\n`
         : `superseded ${id} — ${answer.fresh.toolName}; ${answer.fresh.id} now waits for a decision: crewhaus approvals grant|deny ${answer.fresh.id}${ruleNotes}\n`,
@@ -919,7 +928,7 @@ export async function runApprovalsCommand(
     }
     out(
       json
-        ? `${jsonOut(answer.record)}\n`
+        ? `${jsonOut(printed(answer.record))}\n`
         : `deferred ${id} until ${answer.record?.deferredUntil ?? until} (${reason})\n`,
     );
     return 0;
@@ -1069,7 +1078,7 @@ export async function runApprovalsCommand(
                   proposal: answer.proposal,
                   ...(answer.rule !== undefined ? { rule: answer.rule } : {}),
                 }
-              : answer.record,
+              : printed(answer.record),
       )}\n`,
     );
   } else if (answer.adoption !== undefined) {

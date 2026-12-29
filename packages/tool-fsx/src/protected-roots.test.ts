@@ -17,6 +17,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -26,7 +27,14 @@ import * as path from "node:path";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { PATH_MAX } from "@crewhaus/tool-safety/fs";
 import { buildTar } from "./archive-fixtures";
-import { _setExtractCommandForTest, archiveExtract, copyPath, movePath, removePath } from "./index";
+import {
+  _setExtractCommandForTest,
+  archiveExtract,
+  copyPath,
+  movePath,
+  removePath,
+  tempDir,
+} from "./index";
 
 const originalCwd = process.cwd();
 let tmp: string;
@@ -332,6 +340,78 @@ describe("a protected place, however the path to it is written", () => {
     );
     expect(readdirSync(tmp)).toContain("back");
     expect(readdirSync(ws)).toEqual(["up"]);
+  });
+
+  test("TempDir never takes the workspace itself, with or without `clear`", async () => {
+    const ws = path.join(tmp, "in");
+    mkdirSync(ws);
+    symlinkSync("..", path.join(ws, "up"));
+    writeFileSync(path.join(ws, "mine.txt"), "mine");
+    process.chdir(ws);
+    const calls = [
+      { base: "up", name: "in" },
+      { base: "..", name: "in" },
+      { base: path.dirname(process.cwd()), name: "in" },
+    ];
+    // Another letter case is the same directory only where the disk folds it.
+    if (existsSync(path.join(tmp, "IN"))) calls.push({ base: "up", name: "IN" });
+    for (const call of calls) {
+      for (const clear of [{ clear: true }, { clear: false }, {}]) {
+        expect(await text(tempDir, { ...call, ...clear }, {} as ToolExecuteContext)).toBe(
+          "refusing to use the workspace root as a scratch directory",
+        );
+        expect(readFileSync(path.join(ws, "mine.txt"), "utf8")).toBe("mine");
+      }
+    }
+  });
+
+  test("TempDir with `clear` leaves a kept place, and a directory that holds one", async () => {
+    write(`${RUN}/kept.json`, "{}");
+    write(`plain/${RUN}/kept.json`, "{}");
+    const roots = [RUN, `plain/${RUN}`];
+    const only = { bridge: { protectedRoots: roots } } as ToolExecuteContext;
+    for (const [base, name] of [
+      [path.dirname(RUN), path.basename(RUN)],
+      [".", "lk"],
+      [".", "plain"],
+    ] as const) {
+      const out = await text(tempDir, { base, name, clear: true }, only);
+      expect(out).toContain(name === "lk" ? "is a symlink" : REFUSED);
+    }
+    for (const root of roots) expect(readdirSync(path.join(tmp, root))).toEqual(["kept.json"]);
+    write("scratch/old.txt", "old");
+    expect(await text(tempDir, { base: ".", name: "scratch", clear: true }, only)).toContain(
+      '"cleared":true',
+    );
+    expect(readdirSync(path.join(tmp, "scratch"))).toEqual([]);
+  });
+
+  test("MovePath and RemovePath ask about the entry itself, a link in a kept place too", async () => {
+    mkdirSync(path.join(tmp, "shared"));
+    mkdirSync(path.join(tmp, "d"));
+    mkdirSync(path.join(tmp, "one", "two"), { recursive: true });
+    const entry = path.join(tmp, RUN, "ext");
+    symlinkSync("../../shared", entry);
+    for (const dryRun of [true, false]) {
+      for (const [tool, input] of [
+        [movePath, { source: "d", destination: "lk/ext", overwrite: true }],
+        // From here the entry's text still leads inside, so nothing else refuses.
+        [movePath, { source: "lk/ext", destination: "one/two/ext" }],
+        [removePath, { path: "lk/ext" }],
+      ] as const) {
+        expect(await text(tool, { ...input, dryRun })).toContain(REFUSED);
+        expect(readlinkSync(entry)).toBe("../../shared");
+      }
+    }
+    expect(existsSync(path.join(tmp, "d"))).toBe(true);
+    // A link outside every kept place is moved, replaced and removed as itself.
+    symlinkSync("shared", path.join(tmp, "l1"));
+    symlinkSync("shared", path.join(tmp, "l2"));
+    expect(await text(movePath, { source: "l1", destination: "l2", overwrite: true })).toContain(
+      '"moved":true',
+    );
+    expect(await text(removePath, { path: "l2" })).toContain('"removed":true');
+    expect(existsSync(path.join(tmp, "shared"))).toBe(true);
   });
 
   test("ArchiveExtract onto a name that cannot be looked up says that", async () => {

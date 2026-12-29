@@ -6,8 +6,10 @@
  * decide (`dec_`): both kinds are read only in harnesses the caller may read, before
  * anything is counted. Every decided row says who decided in the server's words
  * (`decidedByText`): a delegated one names its rule and revision, a person's names the
- * person. The tool input is shown only to a caller who may read the harness's content.
- * A decision about a person is not found by a caller who may not see people's records.
+ * person. The tool input is shown only to a caller who may read the harness's content. A
+ * request of a conversation that used private profile notes, or of a run marked as having
+ * read a person's records, is found and decided like any other, with its input left out for
+ * a caller it is not released to (`requestShownOf`).
  * `?state=pending` keeps only what waits, before the page is cut. On a harness Home
  * governs, who may decide comes from Home's own access records, and a decision is made only
  * while the harness's own list of who may decide is in place. A stored actor id is served
@@ -42,10 +44,11 @@ import {
   containedSessionRoot,
   parseDeferUntil,
 } from "@crewhaus/session-store";
-import { PEOPLE_SENSITIVITY, permissionMessage } from "../access";
-import { foldApprovals } from "../approvals";
+import { permissionMessage } from "../access";
+import { type InputShown, PEOPLE_HIDDEN, foldApprovals, inputShown } from "../approvals";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { maskDeep } from "../mask";
+import { requestShownOf } from "../people-marks";
 import type { V1Context, V1Handler } from "./context";
 import { creationRootOf } from "./creation-sessions";
 import { type DecidedByReader, decidedByReader } from "./decided-by";
@@ -88,11 +91,13 @@ export function idsShownTo(ctx: V1Context): boolean {
 /**
  * One tool approval as the API serves it. Who decided is `decidedByText`; a stored actor id
  * is served only to a caller who may look people up (`ids`), and only when it is a principal.
+ * The input's own digest is served only beside the input. The record's own mark is never
+ * served: a list's exit withholds the row that carries it.
  */
 export function decisionView(
   record: PendingApproval,
   harness: string,
-  content: boolean,
+  shown: InputShown,
   now: number,
   ids: boolean,
   decidedByText?: string,
@@ -105,8 +110,9 @@ export function decisionView(
     id: record.id,
     createdAt: record.createdAt,
     ...pick("toolName"),
-    ...pick("inputHash"),
-    ...(content ? { input: maskDeep(record.input ?? null) } : { inputWithheld: true }),
+    ...(shown === "shown" ? { ...pick("inputHash"), input: maskDeep(record.input ?? null) } : {}),
+    ...(shown === "no-content" ? { inputWithheld: true } : {}),
+    ...(shown === "people" ? PEOPLE_HIDDEN : {}),
     ...pick("runId"),
     ...pick("sessionId"),
     ...pick("surface"),
@@ -123,7 +129,6 @@ export function decisionView(
     ...pick("expiresAt"),
     ...pick("deferredUntil"),
     ...pick("bindingDigest"),
-    ...pick("sensitivity"),
     state: effective.state,
     ...(effective.overdue ? { overdue: true } : {}),
     ...(decidedByText !== undefined ? { decidedByText } : {}),
@@ -357,15 +362,13 @@ function findIn(
   return record === undefined ? undefined : { record };
 }
 
-/** Whether a record marked as about people may be released to this caller. */
-export function peopleReleased(
-  ctx: Pick<V1Context, "access">,
-  harness: string,
-  id: string,
-  sensitivity: unknown,
-): boolean {
-  if (sensitivity !== PEOPLE_SENSITIVITY) return true;
-  return ctx.access.peopleAllowed({ ref: `${harness}/decision/${id}`, sensitivity });
+/** Whether each request's input is served to this caller, from one people check per harness. */
+function inputShownTo(
+  ctx: V1Context,
+): (entry: Pick<HangarHarnessEntry, "id">, dir: string, record: PendingApproval) => InputShown {
+  const shown = requestShownOf(ctx.deps, ctx.access);
+  return ({ id }, dir, record) =>
+    inputShown(record, ctx.access.canReadContent(id), () => shown({ id, dir }, record));
 }
 
 /** The answer for a decision this Home does not have, or the caller may not find. */
@@ -407,8 +410,8 @@ function locate(ctx: V1Context): Located {
  * The decision `{ref}` names, in a harness the caller may read. A bare id is looked up
  * only in the harness `?harness=` names; without one it is 422 `harness_needed` with the
  * candidates the caller may read, never a guess, so every decision is acted on in the
- * harness the request named. A decision about a person that the caller may not see
- * answers the same 404 as one that does not exist.
+ * harness the request named. Whom a request is about changes what is served of it, never
+ * whether it is found.
  */
 function locateAny(ctx: V1Context): Located | QuorumLocated {
   const raw = ctx.params["ref"] ?? "";
@@ -421,11 +424,7 @@ function locateAny(ctx: V1Context): Located | QuorumLocated {
     if (entry === undefined || dir === undefined || !ctx.access.canRead(entry.id)) return undefined;
     const found = findIn(dir, id);
     if (found === undefined) return undefined;
-    if ("record" in found) {
-      const sensitivity = (found.record as { sensitivity?: unknown }).sensitivity;
-      if (!peopleReleased(ctx, entry.id, id, sensitivity)) return undefined;
-      return { entry, dir, record: found.record };
-    }
+    if ("record" in found) return { entry, dir, record: found.record };
     if ("quorum" in found) return { entry, dir, quorum: found.quorum };
     if ("agreement" in found) return { entry, dir, agreement: found.agreement };
     return { entry, dir, action: found.action };
@@ -460,7 +459,10 @@ function locateAny(ctx: V1Context): Located | QuorumLocated {
   });
 }
 
-/** The located decision as the API serves it, with who decided it. */
+/**
+ * The located decision as the API serves it, with who decided it. Whether its input may be
+ * read is asked here, so an answer to a command is checked after the command ran.
+ */
 function viewOf(
   ctx: V1Context,
   located: Located,
@@ -483,7 +485,7 @@ function viewOf(
   return decisionView(
     row,
     entry.id,
-    ctx.access.canReadContent(entry.id),
+    inputShownTo(ctx)(entry, dir, row),
     now,
     ids,
     who.textOf(entry, dir, row as never),
@@ -508,6 +510,16 @@ function sessionRootOf(dir: string): string | undefined {
 
 /** A decision in a sessions folder outside its harness: nothing is decided, and it answers 404. */
 const UNREACHABLE: Settled = { outcome: "not-found", record: null };
+
+/**
+ * One row of the list before the page is cut. A request's view is made only when the row is
+ * served: whether its input may be read can take its conversation's whole transcript.
+ */
+type Listed = {
+  readonly state: unknown;
+  readonly createdAt: string;
+  readonly view: () => Record<string, unknown>;
+};
 
 const list: V1Handler = async (ctx) => {
   const limit = ctx.query["limit"] === undefined ? 50 : Number(ctx.query["limit"]);
@@ -538,28 +550,33 @@ const list: V1Handler = async (ctx) => {
   const harnesses = visibleHarnesses(ctx.deps).filter(
     (entry) => hint === undefined || entry.id === named?.id,
   );
-  const rows: Record<string, unknown>[] = [];
+  const rows: Listed[] = [];
+  const built = (view: Record<string, unknown>): Listed => ({
+    state: view["state"],
+    createdAt: String(view["createdAt"]),
+    view: () => view,
+  });
   const cut: string[] = [];
   const unreachable: string[] = [];
   /** Harnesses whose decisions or quorums record cannot be read: a different cause and fix. */
   const unreadable: string[] = [];
-  let withheld = false;
+  const shownTo = inputShownTo(ctx);
   for (const entry of harnesses) {
     const dir = liveDirOf(entry);
     if (dir === undefined) continue;
     const folded = foldApprovals(dir);
     if (folded.truncated) cut.push(entry.id);
     if (folded.unreachable === true) unreachable.push(entry.id);
-    const content = ctx.access.canReadContent(entry.id);
     for (const record of folded.approvals) {
-      const sensitivity = (record as { sensitivity?: unknown }).sensitivity;
-      if (!peopleReleased(ctx, entry.id, record.id, sensitivity)) {
-        withheld = true;
-        continue;
-      }
-      rows.push(
-        decisionView(record, entry.id, content, now, ids, who.textOf(entry, dir, record as never)),
-      );
+      rows.push({
+        state: effectiveDecisionState(record as never, null, now).state,
+        createdAt: String(record.createdAt),
+        view: () => {
+          const shown = shownTo(entry, dir, record);
+          const text = who.textOf(entry, dir, record as never);
+          return decisionView(record, entry.id, shown, now, ids, text);
+        },
+      });
     }
     const actions = readActionDecisions(dir);
     // A ledger that cannot be read is named, so a short list never reads as complete.
@@ -569,7 +586,7 @@ const list: V1Handler = async (ctx) => {
       const newest = [...actions.rows].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
       if (newest.length > ACTION_DECISIONS_CAP) cut.push(entry.id);
       for (const row of newest.slice(0, ACTION_DECISIONS_CAP)) {
-        rows.push(actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row)));
+        rows.push(built(actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row))));
       }
     }
     // So is a request to the owner for settings a creator chose.
@@ -579,7 +596,8 @@ const list: V1Handler = async (ctx) => {
     }
     for (const row of agreementsIn(dir)) {
       const asked = settingsAsked(ctx, entry, dir, row, now);
-      rows.push(agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row), asked));
+      const text = who.textOf(entry, dir, row);
+      rows.push(built(agreementDecisionView(row, entry.id, now, ids, text, asked)));
     }
     // A protected environment's quorum that waits for a vote is a decision that waits too.
     const quorums = readDeployQuorums(dir);
@@ -588,15 +606,15 @@ const list: V1Handler = async (ctx) => {
     }
     if (quorums.state === "present") {
       for (const row of quorums.rows) {
-        rows.push(quorumDecisionView(row, entry.id, now));
+        rows.push(built(quorumDecisionView(row, entry.id, now)));
       }
     }
   }
   // Only what waits, when asked, before the page is cut: an older request is never lost
   // behind newer settled ones.
-  const kept = wanted === undefined ? rows : rows.filter((row) => row["state"] === wanted);
-  kept.sort((a, b) => (String(a["createdAt"]) < String(b["createdAt"]) ? 1 : -1));
-  const items = kept.slice(0, limit);
+  const kept = wanted === undefined ? rows : rows.filter((row) => row.state === wanted);
+  kept.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  const items = kept.slice(0, limit).map((row) => row.view());
   const read = ctx.deps.home.signIn.snapshot();
   return {
     status: 200,
@@ -617,7 +635,6 @@ const list: V1Handler = async (ctx) => {
       ...(unreachable.length > 0 ? { unreachable } : {}),
       // A harness whose decisions record is damaged: named apart, with its own fix.
       ...(unreadable.length > 0 ? { unreadable } : {}),
-      ...(withheld ? { hidden: [PEOPLE_SENSITIVITY] } : {}),
       ...(items.length === 0
         ? {
             empty:
@@ -854,7 +871,7 @@ function decisionCommand(
               fresh: decisionView(
                 answer.fresh as PendingApproval,
                 located.entry.id,
-                ctx.access.canReadContent(located.entry.id),
+                inputShownTo(ctx)(located.entry, located.dir, answer.fresh as PendingApproval),
                 ctx.deps.now(),
                 idsShownTo(ctx),
               ),

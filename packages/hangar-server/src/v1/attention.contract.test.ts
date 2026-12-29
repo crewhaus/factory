@@ -258,29 +258,24 @@ describe("attention.list", () => {
     expect(unknownField.status).toBe(400);
   });
 
-  test("an item about people is withheld, and the list says so", async () => {
+  test("a request about people is listed with its body withheld, and its item says so", async () => {
     const res = await home.call("GET", "/api/v1/attention");
     expect(res.status).toBe(200);
-    expect(JSON.stringify(itemsOf(res.body))).not.toContain("appr_00000000000000a5");
-    expect(JSON.stringify(itemsOf(res.body))).not.toContain("PeopleLookup");
-    expect(res.body["hidden"]).toEqual(["people"]);
+    const ref = approvalItemRef(a.id, { id: "appr_00000000000000a5", kind: "tool" });
+    const item = itemsOf(res.body).find((each) => each.ref === ref);
+    expect(item).toMatchObject({ bodyWithheld: true, hidden: ["people"] });
+    expect("body" in (item ?? {}) || "sensitivity" in (item ?? {})).toBe(false);
+    expect(res.body["hidden"]).toBeUndefined();
   });
 
-  test("an item about people answers the unknown ref's 404 to get and refs, and search lists nothing for it", async () => {
+  test("a request about people is opened by its item and its ref, and search lists nothing for it", async () => {
     const ref = approvalItemRef(a.id, { id: "appr_00000000000000a5", kind: "tool" });
-    const unknown = await home.call(
-      "GET",
-      `/api/v1/attention/home/attention/att_${"0".repeat(26)}`,
-    );
     const got = await home.call("GET", `/api/v1/attention/${ref}`);
-    expect(got.status).toBe(404);
-    expect(got.body).toEqual(unknown.body);
-    expect(JSON.stringify(got.body)).not.toContain("PeopleLookup");
-    const resolved = await home.call("GET", `/api/v1/refs/${ref}`);
-    const unknownRef = await home.call("GET", `/api/v1/refs/home/attention/att_${"0".repeat(26)}`);
-    expect(resolved.status).toBe(404);
-    expect(resolved.body).toEqual(unknownRef.body);
-    // The other request of the same harness still opens: the 404 is the people exit's.
+    expect(got.status).toBe(200);
+    expect(got.body).toMatchObject({ ref, bodyWithheld: true, hidden: ["people"] });
+    expect("body" in got.body).toBe(false);
+    expect((await home.call("GET", `/api/v1/refs/${ref}`)).status).toBe(200);
+    // The other request of the same harness opens with its body.
     const other = approvalItemRef(a.id, { id: "appr_00000000000000a1", kind: "tool" });
     expect((await home.call("GET", `/api/v1/attention/${other}`)).status).toBe(200);
     const search = await home.call("GET", "/api/search?q=People");
@@ -344,7 +339,9 @@ describe("only what the caller may read", () => {
     const shown = await home.call("GET", "/api/v1/attention?kind=permission", {
       secret: reader.secret,
     });
-    const body = itemsOf(shown.body)[0]?.["body"] as { input: Record<string, unknown> };
+    const ref = approvalItemRef(a.id, { id: "appr_00000000000000a1", kind: "tool" });
+    const mine = itemsOf(shown.body).find((each) => each.ref === ref);
+    const body = mine?.["body"] as { input: Record<string, unknown> };
     expect(body.input["text"]).toBe(SAID);
     expect(body.input["api_key"]).toBe("[redacted]");
     for (const res of [withheld, shown, await home.call("GET", "/api/v1/attention")]) {

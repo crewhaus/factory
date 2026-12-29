@@ -2,10 +2,11 @@
  * The command lines that merge, push, release, publish or promote (#514, #517), and the
  * programs that run another command.
  *
- * A draft class's listed command prefixes run on their own. A prefix that starts with one
- * of these families, or with one of the runners below and does not name the program it
- * runs, is refused: the spec refuses it, the agreement writes no allow for it, and the
- * growth proposals never offer it.
+ * A draft class's listed command prefixes run on their own. A command line that names one of
+ * the families asks a person ({@link SHIP_COMMAND_GLOBS}), whatever is listed. So a prefix
+ * that reads as one of them is refused, and so is one that starts with one of the runners
+ * below and does not name the program it runs: the spec refuses it, the agreement writes no
+ * allow for it, and the growth proposals never offer it.
  *
  * DATA ONLY, like `./builtins.ts`.
  */
@@ -13,6 +14,8 @@
 /** Each family as its program and the words that name the ship action. */
 export const SHIP_COMMAND_FAMILIES: readonly (readonly string[])[] = Object.freeze([
   Object.freeze(["git", "push"]),
+  Object.freeze(["git", "send-pack"]),
+  Object.freeze(["git", "http-push"]),
   Object.freeze(["gh", "pr", "merge"]),
   Object.freeze(["gh", "release"]),
   Object.freeze(["gh", "api"]),
@@ -41,6 +44,71 @@ const SHIP_VERBS: ReadonlyMap<string, readonly string[]> = new Map(
   ]),
 );
 
+/**
+ * What each pattern of {@link SHIP_COMMAND_GLOBS} names, as the words of the commands (a word
+ * that holds `**` is a pattern of its own). Built from {@link SHIP_COMMAND_FAMILIES}.
+ */
+export const SHIP_COMMANDS_BY_GLOB: ReadonlyMap<string, readonly (readonly string[])[]> = (() => {
+  const named = new Map<string, (readonly string[])[]>();
+  const add = (glob: string, words: readonly string[]): void => {
+    named.set(glob, [...(named.get(glob) ?? []), Object.freeze([...words])]);
+  };
+  for (const family of SHIP_COMMAND_FAMILIES) {
+    const [program, last] = [family[0] ?? "", family[family.length - 1] ?? ""];
+    // npm takes the start of a command's name for the command: `npm pu` publishes.
+    add(`**${program}** ${program === "npm" ? "pu" : last}**`, family);
+    // git's own commands are programs too (`git-push`).
+    if (program === "git") add(`**git-${last}**`, [`git-${last}`]);
+  }
+  // A line that gives one of git's commands another name, as a setting for the one call
+  // (`-c`, `--config-env`) or in git's settings. A file called `alias.ts` counts as one only
+  // where a `=` stands behind it in the line.
+  add("**git**alias.**=**", ["git", "-c", "alias.**=**"]);
+  add("**git** config** alias.**", ["git", "config", "alias.**"]);
+  add("**git** config** alias.**", ["git", "config", "set", "alias.**"]);
+  return named;
+})();
+
+/**
+ * The families as a rule names them in a command line, each once: the family's program with
+ * its last word further on (`**git** push**`), wherever in the line the two stand. So a
+ * family is named behind any runner, by a path or at a version of its program, with options
+ * or other commands of the program between the two (`git -C . push`, `yarn workspace web npm
+ * publish`), and inside text handed to another shell. git's are also named as the programs
+ * they are (`git-push`), and a line that sets a git alias (`git -c alias.p=push p`) counts as
+ * one of them.
+ *
+ * A line that only looks like one is named too: `bun test publish.test.ts`, and `npm run
+ * pull`, since npm's is any later word that starts with `pu`.
+ *
+ * An agreement asks on each of these before its allows, and the park of a command tool's
+ * call reads the same list: `@crewhaus/permission-engine/authority`.
+ */
+export const SHIP_COMMAND_GLOBS: readonly string[] = Object.freeze([
+  ...SHIP_COMMANDS_BY_GLOB.keys(),
+]);
+
+/** Each of {@link SHIP_COMMAND_GLOBS} as the texts it holds, in order, and the command it names. */
+const SHIP_TEXTS: ReadonlyArray<{ readonly texts: readonly string[]; readonly command: string }> = [
+  ...SHIP_COMMANDS_BY_GLOB,
+].map(([glob, commands]) => ({
+  texts: glob.split("**").filter((text) => text !== ""),
+  command: (commands[0] ?? []).join(" ").replaceAll("**", "<name>"),
+}));
+
+/** The command `line` reads as under one of {@link SHIP_COMMAND_GLOBS}, or `undefined`. */
+function readsAsShip(line: string): string | undefined {
+  const text = line.toLowerCase();
+  return SHIP_TEXTS.find(({ texts }) => {
+    let from = 0;
+    return texts.every((part) => {
+      const at = text.indexOf(part, from);
+      from = at + part.length;
+      return at >= 0;
+    });
+  })?.command;
+}
+
 /** The GNU runners that Homebrew installs with a `g` in front (`gtimeout`). */
 const G_NAMED: ReadonlySet<string> = new Set([
   "genv",
@@ -65,6 +133,15 @@ function programOf(word: string): string {
   const at = named.indexOf("@", 1);
   const program = at > 0 ? named.slice(0, at) : named;
   return G_NAMED.has(program) ? program.slice(1) : program;
+}
+
+/**
+ * The ship program a command's word names (`/usr/bin/git`, `npm@10` and `"git"` do), or
+ * `undefined` when it names none.
+ */
+export function shipProgramOf(word: string): string | undefined {
+  const program = programOf(word);
+  return SHIP_PROGRAMS.has(program) ? program : undefined;
 }
 
 /** The npm commands read here, by every full name npm knows them under. */
@@ -106,35 +183,50 @@ function wordsOf(prefix: string): string[] {
 
 /**
  * The ship family a command prefix covers, as the words a person reads (`"git push"`), or
- * `undefined` when it covers none. A prefix covers a family when one of the two word lists
- * starts with the other (`git`, `git push`, `git push origin`), when it names a ship
- * program followed by an option, which can come before any verb (`git -C .`, `npm
- * --registry x`), or when a ship program's verb stands further on (`yarn workspace web
- * publish`, `git subtree push`).
+ * `undefined` when it covers none. A prefix covers a family when it starts one
+ * ({@link startsFamily}), and when a line that starts with it asks as a ship command every
+ * time, by {@link SHIP_COMMAND_GLOBS} (`git config alias.p`, `npm run pull`). One that
+ * {@link commandWrapperOf} refuses is left to it (`strace git push`).
  */
 export function shipCommandFamilyOf(prefix: string): string | undefined {
   const words = wordsOf(prefix);
+  const named = startsFamily(words);
+  if (named !== undefined || commandWrapperOf(prefix) !== undefined) return named;
+  const command = readsAsShip(words.join(" "));
+  return command === undefined ? undefined : `a line that reads as ${command}`;
+}
+
+/**
+ * The ship family `words` start with: one of the two word lists starts with the other (`git`,
+ * `git push`, `git push origin`), they name a ship program followed by an option, which can
+ * come before any verb (`git -C .`, `npm --registry x`), or a ship program's verb stands
+ * further on (`yarn workspace web publish`, `git subtree push`). A command of git's run as the
+ * program it is (`git-push`) is the same command.
+ */
+function startsFamily(given: readonly string[]): string | undefined {
+  const own = /^git-(.+)$/.exec(programOf(given[0] ?? ""))?.[1];
+  const words = own === undefined ? given : ["git", own, ...given.slice(1)];
   const first = words[0];
   if (first === undefined) return undefined;
   const program = programOf(first);
   if (!SHIP_PROGRAMS.has(program)) return undefined;
   const second = words[1];
   if (second?.startsWith("-") === true) return `${program} with an option before its command`;
-  const own = [program, ...words.slice(1).map((w) => w.toLowerCase())];
-  if (second !== undefined) own[1] = verbOf(program, second);
+  const read = [program, ...words.slice(1).map((w) => w.toLowerCase())];
+  if (second !== undefined) read[1] = verbOf(program, second);
   for (const family of SHIP_COMMAND_FAMILIES) {
     if (family[0] !== program) continue;
-    const n = Math.min(family.length, own.length);
+    const n = Math.min(family.length, read.length);
     let same = true;
     for (let i = 1; i < n; i++) {
-      if (family[i] !== own[i]) {
+      if (family[i] !== read[i]) {
         same = false;
         break;
       }
     }
     if (same) return family.join(" ");
   }
-  const verb = SHIP_VERBS.get(program)?.find((v) => own.includes(v, 1));
+  const verb = SHIP_VERBS.get(program)?.find((v) => read.includes(v, 1));
   return verb === undefined ? undefined : `${program} with ${verb} after its command`;
 }
 
@@ -211,6 +303,12 @@ export const COMMAND_WRAPPER_PROGRAMS: readonly string[] = Object.freeze([
 ]);
 
 const WRAPPER_PROGRAMS: ReadonlySet<string> = new Set(COMMAND_WRAPPER_PROGRAMS);
+
+/** Whether a runner's, a ship program's or a ship verb's name starts with `start`. */
+const startsRunnerOrShipName = (start: string): boolean =>
+  [...COMMAND_WRAPPER_PROGRAMS, ...SHIP_COMMAND_FAMILIES.flat()].some((name) =>
+    name.startsWith(start.toLowerCase()),
+  );
 
 /**
  * The programs whose second word makes them run another command (`bun x`, `pnpm dlx`), or
@@ -379,12 +477,8 @@ export function commandWrapperOf(prefix: string): string | undefined {
   for (const [i, word] of words.entries()) {
     if (i > 0) {
       // As many words as the longest family has: a whole command line is read once.
-      const here = words.slice(i, i + LONGEST_FAMILY).join(" ");
-      if (
-        word === "--" ||
-        shipVerbs.has(word.toLowerCase()) ||
-        shipCommandFamilyOf(here) !== undefined
-      ) {
+      const here = words.slice(i, i + LONGEST_FAMILY);
+      if (word === "--" || shipVerbs.has(word.toLowerCase()) || startsFamily(here) !== undefined) {
         return runner?.name ?? words.slice(0, i + 1).join(" ");
       }
     }
@@ -399,6 +493,34 @@ export function commandWrapperOf(prefix: string): string | undefined {
     if (!COMPLETE_RUN_COMMANDS.has(words.slice(0, i + 1).join(" "))) return words.join(" ");
   }
   return undefined;
+}
+
+/**
+ * Whether a line of a ship program can go on to a command it runs for another program, where
+ * its words `before` are whole and the next one goes on behind `start` (`npm run g...`, `git
+ * sub...`, `yarn w...`). The program itself has to run others: `gh run` and `crewhaus run`
+ * start none. A word that goes on behind a runner names what runs, so it counts where a
+ * runner or a ship command can start that way: `npm run test:...` does not.
+ */
+export function goesOnToCommand(
+  program: string,
+  before: readonly string[],
+  start: string,
+): boolean {
+  const verbs = runnerVerbsOf(program);
+  if (verbs === undefined) return false;
+  const runs = (own: readonly string[]): boolean =>
+    own.length > 0 && commandWrapperOf([program, ...own].join(" ")) !== undefined;
+  if (start !== "" && runs([...before, start])) return true;
+  if (before.length > 0) return runs(before) && startsRunnerOrShipName(start);
+  // The word is the program's own command: one of those that run another, or for a package
+  // manager one of the run words.
+  const names = [
+    ...verbs,
+    ...(program === "npm" ? NPM_COMMANDS.map(([name]) => name) : []),
+    ...([...RUN_WORDS].some((word) => verbs.has(word)) ? RUN_WORDS : []),
+  ];
+  return names.some((name) => name.startsWith(start.toLowerCase()));
 }
 
 /** The word at `i`, as the program reads it when it stands right after the program. */

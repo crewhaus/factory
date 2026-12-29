@@ -66,6 +66,7 @@ export async function park(
     readonly askDigest?: string;
     readonly kind?: "tool" | "input";
     readonly requiredClass?: "operator" | "maintainer" | "owner";
+    readonly sensitivity?: "people";
   } = {},
 ): Promise<string> {
   const at = opts.at ?? NOW - 10 * MIN;
@@ -88,6 +89,7 @@ export async function park(
     ...(opts.askDigest !== undefined ? { askDigest: opts.askDigest } : {}),
     ...(opts.kind !== undefined ? { kind: opts.kind } : {}),
     ...(opts.requiredClass !== undefined ? { requiredClass: opts.requiredClass } : {}),
+    ...(opts.sensitivity !== undefined ? { sensitivity: opts.sensitivity } : {}),
   } as never);
   return id;
 }

@@ -22,6 +22,7 @@ import {
   collectBuildFiles,
   entryFileFor,
   linkEntriesOf,
+  retainBuild,
 } from "@crewhaus/harness-supervisor";
 import { bundleDigest, intentDigest, policyRevision, specRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
@@ -61,8 +62,17 @@ export type CompileRecordInput = {
   readonly specPath: string;
   readonly outDir: string;
   readonly yamlText: string;
-  /** Paths compile wrote, relative to the output directory (a root bundle records them). */
+  /** Paths compile wrote, relative to the output directory. */
   readonly written: readonly string[];
+  /**
+   * The bundle directory this build is for, when `outDir` is a folder it was staged in: the
+   * build is kept and recorded as if it lay there, and nothing is recorded unless it is kept.
+   */
+  readonly stagedFor?: string;
+  /** Asked once the build is kept: whether it starts. The answer goes on the record. */
+  readonly startCheck?: () => Promise<"passed" | "failed">;
+  /** The receipt of the command that prepares it. */
+  readonly preparedCmd?: string;
   readonly compiledWith?: string;
   /** The registry row's id for a directory, when it is registered. */
   readonly registryIdOf?: (dir: string) => string | undefined;
@@ -109,20 +119,29 @@ function decisionPolicyOf(ir: unknown): {
 }
 
 export type CompileRecordAnswer =
-  | { readonly recorded: true; readonly id: string; readonly digest: string }
+  | {
+      readonly recorded: true;
+      readonly id: string;
+      readonly digest: string;
+      /** Why no copy of the build is kept, when none is. */
+      readonly notKept?: string;
+      readonly startCheck?: "passed" | "failed";
+    }
   | { readonly recorded: false; readonly reason: string };
 
 /**
- * Append the `prepared` row for what compile just wrote. A failure to record is reported,
- * never thrown: the bundle on disk is still the compile's answer. A build whose files hold a
- * link is not recorded, and the reason names the link.
+ * Keep the build compile just wrote, then append its `prepared` row, which says whether a
+ * copy is kept. A failure to record is reported, never thrown: the bundle on disk is still
+ * the compile's answer. A build whose files hold a link is not recorded, and the reason names
+ * the link.
  *
- * First consumer: `crewhaus compile` (`runCompile`).
+ * First consumers: `crewhaus compile` (`runCompile`) and `compile --stage`.
  */
 export async function recordCompiledBundle(
   input: CompileRecordInput,
 ): Promise<CompileRecordAnswer> {
-  const owner = harnessBundleOf(input.specPath, input.outDir);
+  const { stagedFor } = input;
+  const owner = harnessBundleOf(input.specPath, stagedFor ?? input.outDir);
   if (owner === undefined) {
     return { recorded: false, reason: "not one of the harness's bundle directories" };
   }
@@ -138,17 +157,15 @@ export async function recordCompiledBundle(
   }
   const entryName = entryFileFor(ir.target);
   const entry = bundleRel === "." ? entryName : `${bundleRel}/${entryName}`;
-  const files =
-    bundleRel === "."
-      ? [...new Set(input.written.map((f) => f.split("\\").join("/")))].sort()
-      : undefined;
+  const within = (file: string): string => (bundleRel === "." ? file : `${bundleRel}/${file}`);
+  const files = [...new Set(input.written.map((f) => within(f.split("\\").join("/"))))].sort();
   const bootInputs = bootInputsOf(harnessDir, ir);
-  const artifactFiles = {
-    entry,
-    ...(files !== undefined ? { files } : {}),
-    bootInputs,
-  };
-  const collected = collectBuildFiles(harnessDir, artifactFiles);
+  const artifactFiles = { entry, files, bootInputs };
+  const collected = collectBuildFiles(
+    harnessDir,
+    artifactFiles,
+    stagedFor !== undefined ? { bundleAt: input.outDir } : {},
+  );
   if (!Array.isArray(collected)) return { recorded: false, reason: collected.unreadable };
   // A build runs from regular files only, so a build every start would refuse is not recorded.
   const [link] = linkEntriesOf(collected);
@@ -160,18 +177,29 @@ export async function recordCompiledBundle(
   const harness = registryId ?? (identity.state === "present" ? identity.identity.id : undefined);
   const intent = intentDigest((spec as unknown as { intent?: unknown }).intent);
   const now = input.now ?? (() => Date.now());
+  const artifact = {
+    digest: taken.digest,
+    specHash: specRevision(input.yamlText),
+    ...(input.compiledWith !== undefined ? { compiledWith: input.compiledWith } : {}),
+    shape: ir.target,
+    ...artifactFiles,
+  };
+  const kept = await retainBuild(harnessDir, artifact, {
+    specText: input.yamlText,
+    now,
+    ...(stagedFor !== undefined ? { from: input.outDir } : {}),
+  });
+  if (!kept.kept && stagedFor !== undefined) return { recorded: false, reason: kept.reason };
+  const startCheck = await input.startCheck?.();
   const id = mintId("dep", { now: now() });
   const answer = await casAppend(deploymentsLedger(harnessDir), id, null, {
     id,
     state: "prepared",
     ...(harness !== undefined ? { harness } : {}),
-    artifact: {
-      digest: taken.digest,
-      specHash: specRevision(input.yamlText),
-      ...(input.compiledWith !== undefined ? { compiledWith: input.compiledWith } : {}),
-      shape: ir.target,
-      ...artifactFiles,
-    },
+    artifact,
+    kept: kept.kept && kept.digest === taken.digest,
+    ...(startCheck !== undefined ? { startCheck } : {}),
+    ...(input.preparedCmd !== undefined ? { preparedCmd: input.preparedCmd } : {}),
     policyRevision: policyRevision(ir),
     // The agreement's delegation ceiling, read later from the active record only.
     ...delegationCeilingOf(ir),
@@ -182,5 +210,11 @@ export async function recordCompiledBundle(
   });
   if (!answer.ok) return { recorded: false, reason: answer.reason };
   if (!answer.applied) return { recorded: false, reason: "the deployment could not be recorded" };
-  return { recorded: true, id, digest: taken.digest };
+  return {
+    recorded: true,
+    id,
+    digest: taken.digest,
+    ...(kept.kept ? {} : { notKept: kept.reason }),
+    ...(startCheck !== undefined ? { startCheck } : {}),
+  };
 }

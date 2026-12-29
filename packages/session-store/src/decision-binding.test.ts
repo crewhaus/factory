@@ -31,6 +31,7 @@ import {
   createPendingApprovalStore,
   foldReadOnly,
   placesDigestOf,
+  readDecisionLog,
   recordInScope,
 } from "./index";
 import {
@@ -651,5 +652,74 @@ describe("reads never write", () => {
     expect(claimTexts(root)).toEqual(claimsBefore);
     expect(logText(root)).toBe(logBefore);
     expect(foldReadOnly(root).records.find((x) => x.id === late.id)?.consumedAt).toBeDefined();
+  });
+});
+
+describe("a request marked as about people", () => {
+  const MARKED = { sensitivity: "people" } as const;
+
+  test("keeps its mark in the request asked in its place: by a person, by a refused spend, and read from a claim alone", async () => {
+    const root = tempRoot();
+    const store = createPendingApprovalStore({ rootDir: root });
+    const asked = boundPark(MARKED);
+    await store.persist(asked);
+    const replaced = await store.supersede(asked.id, { actor: {}, reason: "other" }, ALLOW);
+    expect(replaced.fresh).toMatchObject(MARKED);
+
+    const granted = await parkedAndGranted(
+      root,
+      boundPark({ ...MARKED, inputHash: "1".repeat(64) }, { specHash: "a" }),
+    );
+    const refused = await store.consume(granted.id, spend({ specHash: "b" }));
+    expect(refused.outcome === "refused" && refused.fresh).toMatchObject(MARKED);
+
+    const cut = boundPark({ ...MARKED, inputHash: "2".repeat(64) });
+    await store.persist(cut);
+    const freshId = pending().id;
+    publishClaim(approvalsLedger(root), `supersede/${cut.id}`, {
+      supersededBy: freshId,
+      reason: "other",
+      parkedAt: new Date().toISOString(),
+    });
+    expect(rendezvousLines(root).some((line) => line["id"] === freshId)).toBe(false);
+    expect(foldReadOnly(root).records.find((r) => r.id === freshId)).toMatchObject(MARKED);
+
+    // Every line of the log carries it, last, and reads back whole.
+    const read = readDecisionLog(root);
+    expect(read.skipped).toBe(0);
+    expect(new Set(read.lines.map(({ line }) => line.event))).toEqual(
+      new Set(["park", "supersede", "decide", "refuse"]),
+    );
+    for (const { line } of read.lines) expect(Object.keys(line).at(-1)).toBe("sensitivity");
+  });
+
+  test("a line built from an earlier read takes away neither the mark nor a deferral", async () => {
+    const root = tempRoot();
+    const store = createPendingApprovalStore({ rootDir: root });
+    const early = boundPark();
+    await store.persist(early);
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    const deferred = await store.defer(
+      early.id,
+      { until, reason: "awaiting-someone", actor: {} },
+      ALLOW,
+    );
+    expect(deferred.outcome).toBe("deferred");
+    await store.persist({ ...early, ...MARKED });
+    await store.persist(early);
+    expect(foldReadOnly(root).records).toMatchObject([
+      { id: early.id, ...MARKED, deferredUntil: until },
+    ]);
+    // Nor does one that says something else of it.
+    await store.persist({ ...early, sensitivity: "internal" } as never);
+    expect(foldReadOnly(root).records).toMatchObject([{ id: early.id, ...MARKED }]);
+    // The mark a waiting request gains adds no line to the log; later lines carry it.
+    expect(logLines(root).map((l) => [l["event"], l["sensitivity"]])).toEqual([
+      ["park", undefined],
+      ["defer", undefined],
+    ]);
+    await store.decide(early.id, { choice: "deny", actor: {} }, ALLOW);
+    expect(logLines(root).at(-1)).toMatchObject({ event: "decide", ...MARKED });
+    expect(foldReadOnly(root).records).toMatchObject([{ decision: "deny", ...MARKED }]);
   });
 });

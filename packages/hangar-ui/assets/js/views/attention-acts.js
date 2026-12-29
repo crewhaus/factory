@@ -106,10 +106,7 @@ export const CHOICES = Object.freeze({
   ],
   "authority-proposal.apply": ["open", "Opens the spec editor, where the owner adds this limit."],
   "authority-proposal.decline": ["act", "Sets the proposal aside."],
-  "merge-ready.merge": [
-    "decide",
-    "Approves the merge. Home merges it at the exact commit that was checked.",
-  ],
+  "merge-ready.merge": ["decide", "Approves the merge. Home merges it at exactly this commit."],
   "merge-ready.not-yet": ["decide", "Leaves it unmerged. A new commit on it asks again."],
   "delegation-alert.acknowledge": ["act", "Marks it seen. The rule stays as it is."],
   "delegation-alert.inspect": ["open", "Opens what happened, with its evidence."],
@@ -143,7 +140,10 @@ export const JOB_CHOICES = Object.freeze({
     "Run the checks",
     "Checks the harness's setup and says what it finds. It changes nothing.",
   ],
-  compile: ["Recompile", "Rebuilds the bundle from the spec."],
+  compile: [
+    "Recompile",
+    "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
+  ],
   optimize: [
     "Queue an optimize run",
     "Starts an optimize run. It uses model credits and proposes changes for you to review.",
@@ -256,7 +256,7 @@ const DONE_WORDS = Object.freeze({
   "wait-for-renewal": "Put off until the budget renews.",
   "keep-setting": "The setting is kept.",
   decline: "Declined.",
-  merge: "Approved. Home merges it at the checked commit and reports here if it can't.",
+  merge: "Approved. Home merges it at exactly this commit and reports here if it can't.",
   "not-yet": "Left unmerged.",
   "prefer-a": "The first is kept.",
   "prefer-b": "The second is kept.",

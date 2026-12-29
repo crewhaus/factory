@@ -278,6 +278,8 @@ export const wizardCreate: M3Handler = async (ctx) => {
   }
   if (!made.ok) {
     const reason = maskText(made.issues[0]?.message ?? "the harness could not be made");
+    // A folder that cannot be used holds no spec, and `crewhaus init` could not write there.
+    if (made.field === "dir") return refusal("not_writable", reason, { dir, crs });
     return made.code === "exists"
       ? refusal("spec_exists", reason, { dir, crs, verb: "crewhaus init" })
       : refusal(made.code, reason, { dir, crs });

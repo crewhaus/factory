@@ -7,7 +7,10 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./approval-resolve": "./src/approval-resolve.ts"
+    "./agreement-view": "./src/agreement-view.ts",
+    "./approval-resolve": "./src/approval-resolve.ts",
+    "./gates": "./src/gates.ts",
+    "./spec-places": "./src/spec-places.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -18,7 +21,9 @@
     "@crewhaus/continuity-store": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
+    "@crewhaus/cost-tracker": "workspace:*",
     "@crewhaus/deployment-controller": "workspace:*",
+    "@crewhaus/errors": "workspace:*",
     "@crewhaus/gateway-protocol": "workspace:*",
     "@crewhaus/gateway-server": "workspace:*",
     "@crewhaus/github-app": "workspace:*",
@@ -27,19 +32,23 @@
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
     "@crewhaus/permission-engine": "workspace:*",
+    "@crewhaus/preflight": "workspace:*",
     "@crewhaus/run-inspect": "workspace:*",
     "@crewhaus/secrets-manager": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
+    "@crewhaus/spec": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
+    "@crewhaus/tool-categories": "workspace:*",
     "@crewhaus/tool-codehost": "workspace:*",
     "@crewhaus/tool-executor": "workspace:*",
+    "@crewhaus/tool-permission-matcher": "workspace:*",
     "@crewhaus/tool-registry-manifest": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",
     "@crewhaus/tool-work": "workspace:*",
-    "@crewhaus/wiki-store": "workspace:*"
+    "@crewhaus/wiki-store": "workspace:*",
+    "yaml": "^2.6.0"
   },
   "devDependencies": {
-    "@crewhaus/errors": "workspace:*",
     "@crewhaus/run-context": "workspace:*",
     "@crewhaus/runtime-core": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",

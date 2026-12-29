@@ -39,6 +39,7 @@ import {
   BUILTIN_TOOLS,
   BuiltinToolError,
   type ToolPackageImporter,
+  type ToolShape,
   checkBuiltinTool,
   registerToolConfigs,
 } from "@crewhaus/tool-categories";
@@ -81,6 +82,13 @@ export type WireRunOnceOptions = {
    * eval bundle passes the modules it imported statically.
    */
   readonly importToolPackage?: ToolPackageImporter;
+  /** The shape the tools are for. An eval's own by default; a rehearsal runs the build's. */
+  readonly shape?: ToolShape;
+  /**
+   * Whether hooks are loaded and MCP servers that are commands are started (default: yes).
+   * Both run programs on this computer.
+   */
+  readonly commands?: boolean;
 };
 
 const defaultImportToolPackage: ToolPackageImporter = (pkg) => import(pkg);
@@ -96,11 +104,12 @@ const defaultImportToolPackage: ToolPackageImporter = (pkg) => import(pkg);
 async function wireBuiltinTools(
   ir: IrV0,
   importPackage: ToolPackageImporter,
+  shape: ToolShape,
 ): Promise<{ tools: RegisteredTool[]; sandbox: boolean }> {
   if (ir.tools.length === 0) return { tools: [], sandbox: false };
   const problems: string[] = [];
   for (const key of ir.tools) {
-    const verdict = checkBuiltinTool(key, "eval");
+    const verdict = checkBuiltinTool(key, shape);
     if (verdict.kind === "unknown" || verdict.kind === "refused") {
       problems.push(`tools: ${verdict.message}`);
     }
@@ -158,17 +167,25 @@ export async function wireRunOnce(
   const cwd = opts.cwd ?? process.cwd();
 
   // Tools.
-  const builtin = await wireBuiltinTools(ir, opts.importToolPackage ?? defaultImportToolPackage);
+  const builtin = await wireBuiltinTools(
+    ir,
+    opts.importToolPackage ?? defaultImportToolPackage,
+    opts.shape ?? "eval",
+  );
   let tools: RegisteredTool[] = builtin.tools;
 
   // MCP servers (shared across samples).
   let mcpHost: McpHost | undefined;
-  if (Object.keys(ir.mcp_servers).length > 0) {
+  const commands = opts.commands ?? true;
+  const servers = Object.entries(ir.mcp_servers).filter(
+    ([, cfg]) => commands || cfg.transport !== "stdio",
+  );
+  if (servers.length > 0) {
     const host = new McpHost({ logger });
     mcpHost = host;
     // 0.3.0 — env/header values are IrSecretRef; resolve from the eval
     // process's environment (fail-fast, names the variable).
-    for (const [name, cfg] of Object.entries(ir.mcp_servers)) {
+    for (const [name, cfg] of servers) {
       // #406 — an optional peer's config resolution + addServer happen inside
       // registerOptionalMcpServer's never-throw boundary below, so an unset
       // env var on one degrades instead of failing the whole eval run.
@@ -178,13 +195,13 @@ export async function wireRunOnce(
     const tempCatalog = new ToolCatalog();
     for (const t of tools) tempCatalog.register(t);
     await Promise.all(
-      Object.entries(ir.mcp_servers)
+      servers
         .filter(([, cfg]) => cfg.required !== false)
         .map(([name]) => registerMcpServer(host, name, tempCatalog)),
     );
     // #406 — optional peers degrade instead of failing the run. Wire-once
     // freezes this tool list for every sample, so degrade-only (retry: false).
-    for (const [name, cfg] of Object.entries(ir.mcp_servers)) {
+    for (const [name, cfg] of servers) {
       if (cfg.required !== false) continue;
       const { required: _requiredFlag, ...wireCfg } = cfg as typeof cfg & { required?: false };
       await registerOptionalMcpServer(host, name, tempCatalog, {
@@ -205,7 +222,7 @@ export async function wireRunOnce(
   // the block passes nothing and discovers exactly what it did before.
   const gateSkills = provabilitySkills(ir.provability);
   const [hooks, skills, slashCommands] = await Promise.all([
-    loadHooks({ cwd }),
+    commands ? loadHooks({ cwd }) : [],
     discoverSkills({ cwd, ...(gateSkills.length > 0 ? { builtinSkills: gateSkills } : {}) }),
     loadCommands({ cwd }),
   ]);

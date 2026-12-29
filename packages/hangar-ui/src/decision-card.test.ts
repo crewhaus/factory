@@ -330,6 +330,28 @@ describe("the decision card", () => {
     expect(card.decisionCardModel(MERGE, 0).input).toBeNull();
   });
 
+  test("input withheld for private notes says so in place of the content words, and is still decided", () => {
+    const { input: _input, ...rest } = TOOL as Record<string, unknown>;
+    const about = { ...rest, inputWithheld: true, hidden: ["people"] };
+    const model = card.decisionCardModel(about, 0);
+    expect(model.input).toEqual({
+      shown: false,
+      note: "Used private profile notes, so what it sent is hidden. It can still be allowed or refused.",
+    });
+    expect(model.choices).toEqual(["grant", "deny"]);
+    const text = (card.renderDecisionCard(about) as FakeNode).textContent;
+    expect(text).toContain("Used private profile notes, so what it sent is hidden.");
+    expect(text).not.toContain("may not read");
+    expect(card.decisionCardModel({ ...about, state: "denied" }, 0).input).toEqual({
+      shown: false,
+      note: "Used private profile notes, so what it sent is hidden.",
+    });
+    expect(card.decisionCardModel({ ...rest, inputWithheld: true }, 0).input).toEqual({
+      shown: false,
+      note: "You may not read this harness's content, so the input is hidden.",
+    });
+  });
+
   test("a choice sends the binding digest as expect, through one action", async () => {
     const sent: unknown[] = [];
     const model = card.decisionCardModel(TOOL, 0);
@@ -475,7 +497,7 @@ describe("the decision card", () => {
 
     test("the labels are the agreement's own", async () => {
       const { projectAgreement } = (await import(
-        join(import.meta.dir, "..", "..", "creation-engine", "src", "agreement.ts")
+        join(import.meta.dir, "..", "..", "control-service", "src", "agreement-view.ts")
       )) as { projectAgreement: (spec: string) => { id: string; label: string }[] };
       const rows = projectAgreement("name: a\ntarget: cli\n").filter((r) => r.id !== "ship");
       expect(rows.length).toBeGreaterThan(7);

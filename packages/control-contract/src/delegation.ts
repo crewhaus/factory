@@ -78,7 +78,10 @@ export const GATE_REASONS = deepFreeze([
   "checks_failed",
   "checks_missing",
   "holdout_absent",
+  "not_listed",
   "protected_path",
+  "test_or_setup",
+  "unusual_file",
   "review_required",
   "over_limit",
   "not_routine",
@@ -527,7 +530,7 @@ export function normalizeRuleTerms(
 // The consequences page
 // ---------------------------------------------------------------------------
 
-type ParamKind = "name" | "names" | "int" | "date" | "glob" | "harness" | "argv";
+type ParamKind = "name" | "names" | "int" | "date" | "glob" | "paths" | "harness" | "argv";
 
 type Template = {
   readonly text: string;
@@ -565,6 +568,10 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
   "does.merge": {
     text: "Merge pull requests this harness opened, once every check below passes.",
   },
+  "does.merge.files": {
+    text: "It may add, change, rename or remove only these files: {paths}.",
+    params: { paths: "paths" },
+  },
   "does.rollout": { text: "Make a prepared build of this harness the active one." },
   "does.adopt": {
     text: "Adopt improvements its checks show are better and routine, then roll them out.",
@@ -573,7 +580,9 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
     text: "Carry out the actions you confirm in a conversation, within your own access.",
   },
 
-  "gate.scope": { text: "the change is one this harness made, within this rule's limits" },
+  "gate.scope": {
+    text: "the change is one this harness made, within this rule's limits, and every file in it is on the list above",
+  },
   "gate.host": { text: "the code host says it is ready, with every required check passing" },
   "gate.acceptance": { text: "the acceptance check the harness ran before asking passes" },
   "gate.held_out": { text: "held-out checks Home runs itself pass" },
@@ -599,7 +608,19 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
   },
 
   "never.merge": {
-    text: "Other repositories, changes to its purpose, permissions or protected checks, deployments, and anything over this rule's limits. Those still ask.",
+    text: "Any file that isn't on the list. Even in a listed folder, these wait: files named like tests, such as dates.test.ts or a code file in a tests folder; symbolic links (files that only point to another file); .github, CODEOWNERS and CrewHaus's own files; and instructions for agents such as AGENTS.md and CLAUDE.md. A file that a held-out check names by its path, with no folder, or behind a command such as $(pwd)/verify.ts waits too. A file that only shares its name with one it names in another folder, or behind a variable such as $DIR/verify.ts, waits until the list spells that name. A file at the top of the repository always waits when a held-out check uses its name. Setup files and folders a held-out check names wait too, unless the list names them. Also other repositories, deployments and anything over this rule's limits. Those still ask.",
+  },
+  "never.merge.paths": {
+    text: "These always wait for you: {paths}.",
+    params: { paths: "paths" },
+  },
+  "never.merge.held-out": {
+    text: "These wait too, because a held-out check names them: {paths}.",
+    params: { paths: "paths" },
+  },
+  "never.merge.words": {
+    text: "A folder or file with one of these names waits too, unless your list names it: {paths}.",
+    params: { paths: "paths" },
   },
   "never.rollout": {
     text: "Builds that change its permissions, checks or purpose, and protected environments. Those still ask.",
@@ -613,6 +634,13 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
 
   "good.none": { text: "Nothing more to know before turning it on." },
   "good.runs-here": { text: "Held-out checks run your project's code on this computer." },
+  "good.listed-code-runs": {
+    text: "Files on the list run inside your checks, so a harmful change there could still pass them. Leave the scripts your checks run off the list. The size limits, your branch rules and the watch after each merge limit the rest.",
+  },
+  "good.names-setup": {
+    text: "Your list names files that can change what your checks do: {paths}.",
+    params: { paths: "paths" },
+  },
   "good.review-required": {
     text: "Pull requests to {binding} wait for a reviewer until you let the app bypass that rule on the code host.",
     params: { binding: "name" },
@@ -670,6 +698,16 @@ const GLOB_RE = /^[A-Za-z0-9._*?/{}[\],!-]{1,200}$/;
 const ARGV_TOKEN_RE = /^(?:--)?[A-Za-z0-9_][A-Za-z0-9._:/=@+,-]{0,199}$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
+/**
+ * A file or a group of files as a merge rule's lists hold it: the characters an entry may have.
+ * This package imports no IR, so the pattern is its own; a control-service test holds it equal
+ * to `MERGE_LIST_ENTRY_RE` in `@crewhaus/ir`.
+ */
+export const RULE_PATH_RE = /^[\p{L}\p{M}\p{N} ._@+()*/-]{1,200}$/u;
+
+/** The most entries a line of the page lists. */
+export const RULE_PATHS_MAX = 96;
+
 const MONTHS = [
   "January",
   "February",
@@ -716,6 +754,13 @@ function paramText(template: string, name: string, kind: ParamKind, value: unkno
       return (typeof value === "string" ? dateWords(value) : undefined) ?? wrong();
     case "glob":
       return typeof value === "string" && GLOB_RE.test(value) ? value : wrong();
+    case "paths":
+      if (!Array.isArray(value) || value.length === 0 || value.length > RULE_PATHS_MAX) {
+        return wrong();
+      }
+      return value.every((item) => typeof item === "string" && RULE_PATH_RE.test(item))
+        ? value.join(", ")
+        : wrong();
     case "argv": {
       const line = Array.isArray(value) ? commandLineOf(value) : undefined;
       return line ?? wrong();
@@ -723,20 +768,25 @@ function paramText(template: string, name: string, kind: ParamKind, value: unkno
   }
 }
 
+/** The most words of a command line: a rule's 32 paths, each under its flag, and every other term. */
+const ARGV_WORDS_MAX = 128;
+
 /**
  * An argv as one line a shell reads back as the same argv, or `undefined` when a token is
- * neither a plain token nor a harness's name. A name with a space is one single-quoted
- * word: the name's grammar admits no quote, so the quoting is exact.
+ * none of a plain token, a harness's name and a rule's path. A name with a space and a path
+ * a shell would read as a pattern (`src/**\/*.ts`) are each one single-quoted word: neither
+ * grammar admits a quote, so the quoting is exact.
  *
  * First consumers: the consequences page's CLI line and the delegation service's `verb`.
  */
 export function commandLineOf(argv: readonly unknown[]): string | undefined {
-  if (argv.length === 0 || argv.length > 40) return undefined;
+  if (argv.length === 0 || argv.length > ARGV_WORDS_MAX) return undefined;
   const words: string[] = [];
   for (const token of argv) {
     if (typeof token !== "string") return undefined;
     if (ARGV_TOKEN_RE.test(token)) words.push(token);
     else if (HARNESS_RE.test(token)) words.push(`'${token}'`);
+    else if (RULE_PATH_RE.test(token) && !token.startsWith("-")) words.push(`'${token}'`);
     else return undefined;
   }
   return words.join(" ");
@@ -797,7 +847,11 @@ export type ConsequencesInput = {
   /** The active deployment's ceiling digest and policy revision the rule binds to. */
   readonly ceiling: { readonly digest: string; readonly policyRevision: string };
   readonly requiredGates: readonly GateId[];
-  /** What the host says, from the action's own templates. None: "nothing more to know". */
+  /**
+   * What the action and the host say, from the action's own templates. The first word of a
+   * template names its section: `does.` and `never.` follow that section's own line, and any
+   * other is good to know. Without one of those: "nothing more to know".
+   */
   readonly host?: readonly ConsequenceLine[];
   /** Counts from the decision record over a window; `null` or absent: no history. */
   readonly evidence?: {
@@ -925,6 +979,12 @@ export function renderConsequences(input: ConsequencesInput): ConsequencesPage {
     return `· ${renderLine({ template: `gate.${gate}` })}`;
   });
   const host = input.host ?? [];
+  const said = host.map((line) => ({ text: renderLine(line), template: line.template }));
+  const saidIn = (word: string): string[] =>
+    said.filter((line) => line.template.startsWith(word)).map((line) => line.text);
+  const good = said
+    .filter((line) => !/^(?:does|never)\./.test(line.template))
+    .map((line) => line.text);
   const evidence = input.evidence;
   const evidenceLines =
     evidence === undefined || evidence === null
@@ -951,13 +1011,16 @@ export function renderConsequences(input: ConsequencesInput): ConsequencesPage {
           params: { date: input.endsOn, days: input.terms.days, uses: input.terms.maxUses },
         });
   const bare: { id: ConsequenceSection; lines: string[] }[] = [
-    { id: "does", lines: [renderLine({ template: `does.${action}` })] },
+    { id: "does", lines: [renderLine({ template: `does.${action}` }), ...saidIn("does.")] },
     { id: "only-when", lines: gates },
     { id: "if-wrong", lines: [renderLine({ template: `if-wrong.${action}` })] },
-    { id: "never-covered", lines: [renderLine({ template: `never.${action}` })] },
+    {
+      id: "never-covered",
+      lines: [renderLine({ template: `never.${action}` }), ...saidIn("never.")],
+    },
     {
       id: "good-to-know",
-      lines: host.length === 0 ? [renderLine({ template: "good.none" })] : host.map(renderLine),
+      lines: good.length === 0 ? [renderLine({ template: "good.none" })] : good,
     },
     { id: "evidence", lines: evidenceLines },
     { id: "ends", lines: [ends] },

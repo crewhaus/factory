@@ -808,6 +808,34 @@ describe("the delegated path", () => {
     }
   });
 
+  test("the same verdict for another reason is written; for the same one it is not", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    const said: (string | undefined)[] = [];
+    for (const reason of [
+      "review_required",
+      "checks_failed",
+      "checks_failed",
+      undefined,
+      "stale",
+    ]) {
+      t.s.verdicts.held_out = { outcome: "fail", ...(reason !== undefined ? { reason } : {}) };
+      await apply(t);
+      const refused = linesOf(t.r.harness).filter(
+        (l) => l.decision === d.id && l.event === "refused",
+      );
+      said.push(`${refused.length} ${refused.at(-1)?.gates?.[1]?.reason}`);
+    }
+    expect(said).toEqual([
+      "1 review_required",
+      "2 checks_failed",
+      "2 checks_failed",
+      "3 undefined",
+      "4 stale",
+    ]);
+  });
+
   test("first decision wins", async () => {
     const t = await setup();
     ruleOf(await enable(t));

@@ -166,6 +166,8 @@ export type DecisionLogLine = {
   readonly resolvedBy?: "policy";
   readonly agreementRevision?: string;
   readonly appliedBy?: string;
+  /** The request's own mark, on every line written once it has it. */
+  readonly sensitivity?: "people";
 };
 
 export type LogLineFields = {
@@ -225,6 +227,7 @@ export async function decisionLogLine(
       ? { agreementRevision: record.agreementRevision }
       : {}),
     ...(fields.appliedBy !== undefined ? { appliedBy: fields.appliedBy } : {}),
+    ...(record.sensitivity === "people" ? { sensitivity: "people" as const } : {}),
   };
 }
 

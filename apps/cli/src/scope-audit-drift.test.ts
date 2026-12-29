@@ -739,3 +739,34 @@ describe("project source boundary sites", () => {
     expect(symbols).not.toContain("source-origin-ingress");
   });
 });
+
+// A harness's stored records, read back into a model call outside the run that wrote them.
+describe("stored records — drift signal", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "drift-records-"));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("a package putting stored records in front of a model is reported until it classifies", () => {
+    const src = join(root, "packages", "my-record-reader", "src");
+    mkdirSync(src, { recursive: true });
+    writeFileSync(
+      join(src, "index.ts"),
+      "export const block = (r: string) => `<stored_record>${r}</stored_record>`;\n",
+    );
+    const findings = detectBoundaryDrift(root);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.symbol).toBe("record-origin-ingress");
+    expect(findings[0]?.reason).toContain("(origin: record)");
+    expect(findings[0]?.pass).toBe(true);
+    expect(findings[0]?.warn).toBe(true);
+    writeFileSync(
+      join(src, "screen.ts"),
+      'import { classifyBoundary } from "@crewhaus/boundary-classifier";\n',
+    );
+    expect(detectBoundaryDrift(root)).toEqual([]);
+  });
+});

@@ -729,9 +729,9 @@ export function deriveAdvisorItems(
       title: `the ${pin.env} pin is newer than the bundle this harness serves`,
       detail: `${pin.env} → ${pin.version}: ${pin.detail}`,
       explain:
-        "nothing propagates a registry pin to a running daemon — a promote ends at the registry, and the daemon keeps serving the bundle it was started with until someone recompiles and restarts",
+        "nothing propagates a registry pin to a running daemon — a promote ends at the registry, and the daemon keeps serving the bundle it was started with until someone recompiles, activates the new build and restarts",
       guidance:
-        "recompile from the pinned version and restart the daemon; the Deployments tab shows both sides of the comparison",
+        "recompile from the pinned version, rehearse and activate the new build, then restart the daemon; the Deployments tab shows both sides of the comparison",
       screen: "deploy",
       source: "deployments",
       action: jobAction("compile", "Recompile the bundle"),

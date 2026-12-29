@@ -20,6 +20,8 @@
  */
 
 import { api } from "../api.js";
+import { readAssistant } from "../assistant/ask.js";
+import { providerWords, stateWords } from "../assistant/model.js";
 import { clear, copyBtn, dot, el, emptyState, scrollRegion, skeleton, toast } from "../dom.js";
 import { notifications } from "../notify.js";
 import {
@@ -34,7 +36,7 @@ import {
 import { hrefFleet, hrefHarness } from "../router.js";
 import { signOut } from "../sign-in.js";
 import { fmtRelativeTime } from "../util.js";
-import { createAction, call as v1Call } from "../v1.js";
+import { createAction, call as v1Call, wasMade, whyNotMade } from "../v1.js";
 import { renderYourAccess } from "./access.js";
 import { HOME_WIDE, writeTwin } from "./control.js";
 
@@ -157,18 +159,144 @@ export function notificationCards(state, groupsPayload, fleetPayload, reload) {
 }
 
 /**
- * Home settings (`#/settings/home`): read-only mode, and the model Home asks while it sets
- * a harness up. Plugins have their own page.
+ * Home settings (`#/settings/home`): read-only mode, the model Home asks, and, where this
+ * release has it, its assistant. Plugins have their own page.
  */
 export async function renderHomeSettings(root) {
   clear(root).appendChild(skeleton(6));
-  const [readOnlyRes, catalog] = await Promise.all([
+  const [readOnlyRes, catalog, status, me] = await Promise.all([
     Promise.allSettled([api.readOnly()]),
     v1Call("creation.catalog"),
+    readAssistant({ call: v1Call }),
+    v1Call("me.get"),
   ]);
   clear(root);
   root.appendChild(readOnlyCard(settled(readOnlyRes[0])));
   root.appendChild(modelCard(catalog));
+  if (status !== null && status.state !== "unavailable") {
+    const manages = me.ok === true && me.body?.can?.["home.settings.manage"] === true;
+    root.appendChild(assistantCard(status, manages));
+  }
+}
+
+/** What the switch does, naming who the questions go to. Pure. */
+export function assistantConsent(provider) {
+  return `Let members ask questions about what they're viewing. Questions and the records shown with them are sent to ${providerWords(provider)}. Nothing is sent to CrewHaus.`;
+}
+
+/** The assistant's state for whoever can change it here: what to do, not whom to ask. Pure. */
+function ownerWords(status) {
+  if (status.state === "off") return { text: "The assistant is off." };
+  if (status.state === "provider-changed") {
+    return { text: "Home's model provider changed. Turn the assistant on again to use it." };
+  }
+  return stateWords(status);
+}
+
+/**
+ * The assistant's card: its state in words for everyone; the switch and the daily limits for
+ * who manages Home's settings. Turning it on sends the provider the switch named, so
+ * another one is never agreed to unseen. Exported for the unit tests.
+ */
+export function assistantCard(status, manages, deps = { createAction, readAssistant }) {
+  const card = el("section", { class: "card assistant-card" });
+  const said = el("p", { class: "muted", role: "status", "aria-live": "polite", tabindex: "-1" });
+  const draw = (now) => {
+    const words = manages ? ownerWords(now) : stateWords(now);
+    const on = now.state === "on" || now.state === "no-credential";
+    const provider = typeof now.provider === "string" ? now.provider : null;
+    // `keeps`: a refusal leaves the form, and what was typed in it, as it is.
+    const send = async (body, control, { keeps = false } = {}) => {
+      control.disabled = true;
+      said.textContent = "Saving…";
+      const answer = await deps.createAction("assistant.settings.set", { body }).run();
+      const made = wasMade(answer);
+      if (!made && keeps) {
+        control.disabled = false;
+        said.textContent = whyNotMade(answer) ?? "Not saved.";
+        said.focus();
+        return;
+      }
+      const next = await deps.readAssistant();
+      draw(next ?? now);
+      said.textContent = made ? "Saved." : (whyNotMade(answer) ?? "Not saved.");
+      said.focus();
+    };
+    const parts = [
+      el("h2", { class: "card-title", text: "Assistant" }),
+      el("p", { text: words === null ? "The assistant is on." : words.text }),
+    ];
+    if (words?.command !== undefined && manages) {
+      parts.push(
+        el("div", { class: "twin" }, [
+          el("code", { class: "twin-cmd", tabindex: "0", text: words.command }),
+          copyBtn(words.command),
+        ]),
+      );
+    }
+    if (manages && provider !== null) {
+      parts.push(el("p", { class: "muted", text: assistantConsent(provider) }));
+      const toggle = el("button", {
+        class: on ? "btn" : "btn btn-primary",
+        type: "button",
+        text: on ? "Turn the assistant off" : "Turn the assistant on",
+        onClick: () => void send(on ? { enabled: false } : { enabled: true, provider }, toggle),
+      });
+      parts.push(el("div", { class: "editor-actions" }, [toggle]));
+      if (on) parts.push(limitsForm(now.caps ?? {}, send));
+    }
+    card.replaceChildren(...parts, said);
+  };
+  draw(status);
+  return card;
+}
+
+/** The two daily limits, for each member. */
+function limitsForm(caps, send) {
+  const usd = el("input", {
+    class: "input",
+    id: "assistant-cap-usd",
+    type: "number",
+    min: "0.01",
+    max: "100",
+    step: "0.01",
+    required: true,
+    value: String(caps.dailyCapUsd ?? 1),
+  });
+  const answers = el("input", {
+    class: "input",
+    id: "assistant-cap-answers",
+    type: "number",
+    min: "1",
+    max: "500",
+    step: "1",
+    required: true,
+    value: String(caps.dailyCapAnswers ?? 20),
+  });
+  const save = el("button", { class: "btn", type: "submit", text: "Save limits" });
+  const form = el("form", { class: "assistant-limits" }, [
+    el("div", { class: "field" }, [
+      el("label", {
+        for: "assistant-cap-usd",
+        text: "Daily limit for each member (US dollars)",
+      }),
+      usd,
+    ]),
+    el("div", { class: "field" }, [
+      el("label", {
+        for: "assistant-cap-answers",
+        text: "Daily limit for each member, in answers, when the cost is unknown",
+      }),
+      answers,
+    ]),
+    save,
+  ]);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const limits = { dailyCapUsd: Number(usd.value), dailyCapAnswers: Number(answers.value) };
+    void send(limits, save, { keeps: true });
+  });
+  return form;
 }
 
 /**
@@ -189,7 +317,7 @@ function modelCard(answer) {
   const { text, note } = modelLines(answer);
   const command = "crewhaus create model set <model>";
   return el("div", { class: "card" }, [
-    el("h2", { class: "card-title", text: "Model for setting up harnesses" }),
+    el("h2", { class: "card-title", text: "Home's model" }),
     el("p", {}, [el("code", { text })]),
     note === null ? null : el("p", { class: "muted", text: note }),
     el("p", {

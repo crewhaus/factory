@@ -119,7 +119,8 @@ these on: they reach every harness that uses what each one names.
   intake gate, watchme's records and each steward workspace's git directory.** Beside
   `.crewhaus/sessions`, `.crewhaus/tool-results` and `.crewhaus/proofs`, no
   permission rule lets an agent's tool write: `.crewhaus/run` (the runfiles, logs
-  and control files a daemon keeps there); the settings file
+  and control files a daemon keeps there); `.crewhaus/rehearsal-work`, the copies
+  its rehearsals run in; the settings file
   `.crewhaus/settings.json`; what a harness's gates and janitors read,
   `.crewhaus/approvals`, `.crewhaus/environments.json`, `.crewhaus/graders`,
   `.crewhaus/judge-calibration.json`, `.crewhaus/evals`, `.crewhaus/datasets`,
@@ -160,7 +161,7 @@ these on: they reach every harness that uses what each one names.
   that script runs in turn); for `crewhaus run` or `crewhaus runs resume` of
   a spec in another directory, that directory's `.crewhaus/run` (its spec
   record, and the period ledger and intake state a declared `budget.period`
-  keeps there); the `approvals.jsonl`
+  keeps there) and its `.crewhaus/rehearsal-work`; the `approvals.jsonl`
   beside session logs that `CREWHAUS_SESSION_DIR` puts at the working directory;
   a managed run's whole tenants root; on a `channel` or `managed` run, and in
   the loops it starts, whose spec at the working directory has that target or
@@ -214,10 +215,12 @@ these on: they reach every harness that uses what each one names.
   root such as `/.vol/…`, or it is far longer than the system takes and reads as
   inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
-  covers the call, so write the file's ordinary path. Read from a tool that
-  declares no paths, a relative path that leads out of the working directory is
-  compared where it lands from there, without following links. `Bash` and
-  `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
+  covers the call, so write the file's ordinary path. From a tool that declares no
+  paths, each string that reads as a path, an object's keys and the path a `file:`
+  URL names included, is compared where it lands: from the working directory, or
+  from the home directory when it starts with `~/`, with every link along it
+  followed. Input too large or too deeply nested to check whole is refused. `Bash`
+  and `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
   this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's
@@ -291,13 +294,27 @@ these on: they reach every harness that uses what each one names.
 - **A failing in-loop `evaluation:` judge leaves an `eval_unmeasured` trace
   event.** The turn still stands, ungraded, as it did.
 
-- **Restarts run the build you activated.** A crash restart, or a start whose
-  compile `manager.autoCompile` decides, starts a harness only when its built
-  files match the active deployment, and otherwise leaves it stopped with the
-  reason; `autoCompile` rebuilds only the active revision. Home's Start runs the
-  active build; after a compile, run `crewhaus deploy activate`, or start it
-  with `crewhaus daemon start`, which records it. A harness with no deployment
-  record is recorded at its next start.
+- **Restarts run the build you activated.** A crash restart, a restart after a
+  reboot, or a start whose compile `manager.autoCompile` decides, runs only the
+  active deployment's build. When a later compile left another one in `dist/`,
+  the active build's kept copy is put back first; with no copy that can be used
+  the harness stays stopped, with the reason. `autoCompile` rebuilds only the
+  active revision, and only when no copy of it is kept. Home's Start runs the
+  active build; after a compile, rehearse it and run `crewhaus deploy activate`,
+  or start it with `crewhaus daemon start`, which records it. A harness with no
+  deployment record is recorded at its next start.
+
+- **Compile keeps a copy of each build** under `.crewhaus/run/artifacts/`, in
+  the harness's own folder: the active build, the one before it, the twenty
+  newest that wait to be activated, and the five newest others. One that was
+  rehearsed, that a rollback made, or that waits for an environment's approval
+  stays beside them. Its installed packages are not copied, only the lockfile
+  they were installed by, and an environment file or `.npmrc` beside it is never
+  part of a build. A build over 5,000 files or 256 MB is not kept, nor is one
+  whose own `bunfig.toml` holds a registry credential, one with an environment
+  file a program can load (`.env.json`), or one whose entry or compiled files
+  `manager.envFiles` names. Whatever a restart finds in `dist/` is kept too,
+  before it is replaced.
 
 - **A protected environment's approval counts only for the spec it names.**
   Every change to a protected environment's pin — `deploy promote`, `rollback`,
@@ -513,6 +530,11 @@ these on: they reach every harness that uses what each one names.
   another's runs or inputs. A run a managed daemon takes from its queue keeps
   its input there only until the daemon reads it, or the run is cancelled.
   Only `bypass` mode skips this. Recompile a daemon to pick this up.
+- **On a `channel` or `managed` harness, a tool call that names a rehearsal's
+  copy is refused.** As with the credential files, `.crewhaus/rehearsal-work` and
+  everything inside it are denied to an agent's tool whatever a rule says, reads
+  included. A rehearsal works in its own copy. Only `bypass` mode skips this.
+  Recompile a daemon to pick this up.
 
 - **A protected quality bar only tightens, and only a person sets its
   protection.** `crewhaus optimize`, `crewhaus advise --apply` and Home's
@@ -1175,8 +1197,8 @@ these on: they reach every harness that uses what each one names.
   of these files is a link, or sits under one, the file it leads to inside the
   harness's directory asks too, and so does what a link kept in `skills/` or in
   an MCP server's directory leads to. Such a request, and a command line that
-  names the harness's own setup, waits for the owner. Recompile a daemon to pick
-  this up.
+  names the harness's own setup, by a file's name alone or by `skills` as well,
+  waits for the owner. Recompile a daemon to pick this up.
 
 - **The message about a refused spec stays short.** It names the first 50
   problems, each with a short path, and says how many more there are. The
@@ -1192,6 +1214,38 @@ these on: they reach every harness that uses what each one names.
   `npm publish` or another of the commands that always ask. List the command
   itself, such as `npx tsc`. Suggestions made from what people approve leave
   these out too.
+
+- **Under an agreement, every built-in tool that runs a command line on this
+  computer runs on its own only what the agreement lists.** `RunTests`,
+  `RunBuild`, `RunPipeline`, `ProcessStart` and `Retry` run the listed commands
+  on their own, as `Bash` and `RunCommand` do, once the owner allowed them on
+  this computer and while drafts run on their own. That holds whether the
+  agreement places such a tool in `research`, `draft`, `publish` or no class.
+  Place it in `ship` to have it ask each time. Anything not listed asks.
+  `Format`, which also writes the files it is given, asks each time. Recompile a
+  daemon to pick this up.
+
+- **Under an agreement, a command line that names a ship command waits for the
+  person the agreement names for shipping,** whichever built-in tool runs it on
+  this computer and wherever in the line the command stands. The ship commands
+  are `git push`, `git send-pack`, `git http-push`, `gh pr merge`, `gh release`,
+  `gh api`, `npm publish`, `bun publish`, `pnpm publish`, `yarn publish`,
+  `yarn npm publish`, `crewhaus deploy`, `crewhaus work merge` and
+  `crewhaus work revert`. A line that sets a git alias counts as one. A line that
+  also names the harness's own setup waits for the owner. A line that only looks
+  like a ship command, such as `bun test publish.test.ts` or `npm run pull`, asks
+  too, and an agreement that lists one is refused when it compiles.
+
+- **Under an agreement, a listed command asks first when its line holds a
+  variable or a substitution,** inside quotes too and whichever tool runs it. A
+  `Bash` line that holds a file pattern, a `~` path or a brace list asks as well,
+  and so does any line that names a shell as a word of its own, with options, such
+  as `find . -exec sh -c 'wc -l' {} +`, or as its last word, such as
+  `ssh host bash`. The line's first word does not count.
+  A listed command that ends in an option, such as `tsc --noEmit`, runs on its
+  own only as written. A line that holds a variable or a substitution, a `Bash`
+  line that holds a `~` path, and one with a file pattern that can be one of the
+  setup's names wait for the owner, listed or not.
 
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
@@ -1305,17 +1359,22 @@ these on: they reach every harness that uses what each one names.
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
 
-- **A delegated merge never changes what judges it.** With
-  `permissions.delegation.merge` set, a pull request waits for a person when it
-  changes a file or directory a check's words select (in any spelling its
-  runner accepts, including a filter such as `bun test tests/holdout`), the
-  files that define how a check runs (such as `package.json`, a lockfile,
-  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
-  scripts and files they name, a top-level module Python would import ahead
-  of its own, a symbolic link, or a protected path in any spelling a
-  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
-  merge result of their own. A held-out check run by a program Home does not
-  know needs the files that define it listed in `protected_paths`.
+- **A request from a conversation that used private notes is shown without its
+  input, and can still be decided.** It is marked when it is parked, and so is
+  one of a run that holds what was read from a person's records, or where that
+  can't be told. `GET /api/approvals`, `decisions.list` and the attention list
+  keep its id, tool, run, state and times, and say `inputWithheld`
+  (`bodyWithheld` on an attention item) and `hidden: ["people"]` in the place of
+  the input. Its channel card, `crewhaus approvals show` and `crewhaus inbox
+  show` leave the input out too. A request marked so is allowed once, never from
+  now on: no standing rule is made from it. For any request, an input's digest
+  (`inputHash`) is served only beside the input, and `inspect/raw` opens neither
+  `approvals.jsonl` nor `approvals.d/`. A harness with no people records and no
+  marked run or request keeps every request's input, except that of a run Home
+  can't place while it has not caught up with the harness's run records. A
+  compiled daemon marks its requests once it is compiled again. In Home the
+  input is withheld the same way for a request of a run marked as having read a
+  person's records, where they are not released to the caller.
 
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
@@ -1387,6 +1446,22 @@ these on: they reach every harness that uses what each one names.
   looked up (too long, a loop of links, a directory that may not be searched, a
   link whose text is not UTF-8) is refused, and the message says why. A tool's own
   checks that keep it out of the run's own files read a path with the same walk.
+
+- **A tool that clears, replaces or deletes asks about the very entry it
+  changes.** `TempDir` refuses the workspace itself, with and without `clear`,
+  and refuses to clear one of the run's own places or a directory that holds one,
+  in every permission mode. `MovePath` and `RemovePath` ask about the entry itself,
+  a link there too. `GitApplyPatch` works out link by link where each new link it
+  reads from the patch leads, together with the others, and refuses the patch for
+  one of these that leads outside the workspace or into a place the run keeps, or
+  whose target cannot be looked up: a loop of links, or a way through a name that
+  some disks hold as one with another name of the patch (`readme.md` beside
+  `README.md`), or where one of the two names is not plain ASCII or has a `~`
+  before a digit, unless the disk holds both already. It refuses a patch whose
+  links take too long to follow. `StateImport` writes one of two names that the
+  disk holds as one file, or that its document holds twice, and lists the other
+  under `refused`; under `sameIfFolded` a dry run names pairs that differ only in
+  letter case or in how an accent is written.
 
 - **An env file is read only when it is a regular file of at most 1 MiB.** This
   covers the shared files `manager.envFiles` names and a harness's own `.env`

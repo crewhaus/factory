@@ -82,6 +82,7 @@ import {
   append,
   controlPaths,
   readPage,
+  runMayHoldPeople,
   runsLedger,
   subjectRefOf,
 } from "@crewhaus/control-records";
@@ -95,6 +96,7 @@ import {
   isCancelReason,
   onRunIdle,
   retainRun,
+  runWithScope,
 } from "@crewhaus/run-context";
 import { currentTenantContext } from "@crewhaus/tenancy";
 import type { CostAccrualEvent, TraceEventBus } from "@crewhaus/trace-event-bus";
@@ -158,10 +160,16 @@ type OpenRun = {
 /** One `runChatLoop` invocation: what it took, so it releases only that. */
 type RunRowsSlot = {
   readonly opts: object;
+  /** The slot of the loop this one runs inside, when there is one. */
+  readonly around?: RunRowsSlot;
+  /** The run id of this loop's context, once it has one. */
+  runId?: string;
   run?: OpenRun;
   release?: () => void;
   /** The run id this loop linked to the open run it descends from. */
   linked?: string;
+  /** Whether what the loop's run holds may come from a person's records ({@link mayHoldPeople}). */
+  people?: () => boolean;
   /** Called once, before the release, when the loop's run was cancelled. */
   onCancel?: { readonly ctx: RunContext; readonly fn: () => Promise<void> };
 };
@@ -188,13 +196,17 @@ export function hasRunRows(opts: object): boolean {
 /**
  * Run one `runChatLoop` invocation under its own slot, record how it ended
  * (its value or its throw, both passed through unchanged) for the run's
- * terminal row, and release the hold its open took, if it took one.
+ * terminal row, and release the hold its open took, if it took one. What the loop asks a
+ * person is marked by what its run holds (run-context's `peopleStamp`), asked then.
  */
 export async function withRunRows<T>(opts: object, fn: () => Promise<T>): Promise<T> {
-  const slot: RunRowsSlot = { opts };
+  const around = slots.getStore();
+  const slot: RunRowsSlot = { opts, ...(around !== undefined ? { around } : {}) };
   let outcome: LoopOutcome = { threw: false };
   try {
-    return await slots.run(slot, fn);
+    return await slots.run(slot, () =>
+      runWithScope({ peopleRun: () => slot.people?.() === true }, fn),
+    );
   } catch (err) {
     outcome = { threw: true, error: err };
     throw err;
@@ -414,6 +426,8 @@ export function openRunRows(args: {
   const { runContext: ctx, opts } = args;
   const slot = slots.getStore();
   if (slot === undefined || slot.opts !== opts || slot.release !== undefined) return;
+  slot.runId ??= ctx.runId;
+  slot.people ??= () => mayHoldPeople(args, slot.around?.runId);
   // A sub-run records no rows of its own, but a park inside it is its top
   // run's park: link it to the open run it descends from while it runs.
   if (ctx.parent !== undefined && slot.linked === undefined) {
@@ -482,6 +496,45 @@ export function openRunRows(args: {
   slot.run = opened;
   slot.release = retainRun(ctx);
   onRunIdle(ctx.runId, (ended) => closeRun(opened, ended));
+}
+
+/**
+ * Whether what the loop on `runContext` holds may come from a person's records, or that
+ * can't be told: by the records of its run, the open run it is or descends from, the runs
+ * these came from, and the conversations they go on in (control-records'
+ * `runMayHoldPeople`), read when it is asked. It answers with the ledger off too: a run
+ * under a supervised job's root holds the job's input either way. `around` is the run of
+ * the loop this one runs inside, which answers for itself (run-context's scope asks both).
+ */
+function mayHoldPeople(
+  args: {
+    readonly runContext: RunContext;
+    readonly opts: RunRowsLoopOptions;
+    readonly harnessRoot: string | null | undefined;
+    readonly sessionId: string;
+    readonly sessionRootDir: string | undefined;
+  },
+  around: string | undefined,
+): boolean {
+  const { runContext: ctx, opts, sessionId } = args;
+  const open = openRunOf(ctx.runId);
+  const root = process.env["CREWHAUS_RUN_ID"];
+  const named = (runs: readonly (string | undefined)[]) => runs.filter((run) => run !== undefined);
+  return runMayHoldPeople(open?.ledger.root ?? ledgerRoot(opts, args.harnessRoot), {
+    own: named([
+      ctx.runId,
+      open?.runId,
+      root !== undefined && CANONICAL_RUN_ID_RE.test(root) ? root : undefined,
+    ]),
+    // A context below an open run came from that run, whatever contexts are between.
+    from: named([
+      open !== undefined ? open.parent : ctx.parent !== around ? ctx.parent : undefined,
+      ctx.continues,
+      open?.continues,
+    ]),
+    sessions: [sessionId, ...(open !== undefined ? [open.ctx.sessionId] : [])],
+    sessionRoot: resolve(args.sessionRootDir ?? DEFAULT_ROOT_DIR),
+  });
 }
 
 /**

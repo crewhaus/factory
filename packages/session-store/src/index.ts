@@ -954,6 +954,13 @@ export type PendingApproval = {
   readonly resolvedBy?: "policy";
   /** The system actor that applied the fallback. It decided nothing. */
   readonly appliedBy?: string;
+  /**
+   * `people` when the conversation that parked it, or one it descends from, used a person's
+   * profile notes, when its run holds what was read from a person's records, or when that
+   * couldn't be told (run-context `peopleStamp`). Every reader then leaves out its input, and
+   * it is still found and decided. A request replaced or asked again keeps the mark.
+   */
+  readonly sensitivity?: "people";
 };
 
 /**

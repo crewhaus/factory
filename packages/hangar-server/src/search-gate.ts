@@ -20,9 +20,13 @@ import { readActionDecisions, readDeployQuorums } from "@crewhaus/control-record
 import type { AskedItem, SearchDoc } from "@crewhaus/knowledge-index";
 import type { RequestAccess } from "./access";
 import { foldApprovals } from "./approvals";
-import { type PeopleMarkDeps, type PeopleMarks, peopleMarksOf } from "./people-marks";
+import {
+  type PeopleMarkDeps,
+  type PeopleMarks,
+  peopleMarksOf,
+  peopleReleased,
+} from "./people-marks";
 import { reachableSessionRoot } from "./sessions";
-import { peopleReleased } from "./v1/decisions";
 
 /** What a row is and which: all the rule below reads of it. */
 type SearchedRow = Pick<
@@ -98,9 +102,7 @@ export class HarnessGate {
     const about = this.decisionsHere().get(id);
     // One that is not in its record any more is nothing to find.
     if (about === undefined || this.access === undefined) return false;
-    if (!peopleReleased({ access: this.access }, this.harness.hrn, id, about.sensitivity)) {
-      return false;
-    }
+    if (!peopleReleased(this.access, this.harness.hrn, id, about.sensitivity)) return false;
     if (about.run !== undefined && !this.run(about.run)) return false;
     return about.session === undefined || this.session(about.session, false);
   }

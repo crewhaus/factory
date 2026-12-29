@@ -809,11 +809,12 @@ function leavesOneOpen(pattern: string): boolean {
 
 /**
  * May some library read a group in `pattern` ({@link GROUPED})? A parenthesis that never closes is
- * one beside a class or a `**`: a library then lists paths with any part of the pattern left out.
+ * one beside a class, a brace list or a `**`: a library then lists paths with any part of the
+ * pattern left out.
  */
 function holdsGroup(pattern: string): boolean {
   if (GROUPED.test(pattern)) return true;
-  if (!/\[|\*\*/.test(pattern)) return false;
+  if (!/[[{]|\*\*/.test(pattern)) return false;
   return leavesOneOpen(pattern);
 }
 
@@ -2353,6 +2354,7 @@ export {
   type ShellWork,
   type WrapperChdir,
   type WrapperPath,
+  INTERPRETER_PROGRAMS,
   SHELL_PROGRAMS,
   WRAPPER_PROGRAMS,
   climbsAfterName,

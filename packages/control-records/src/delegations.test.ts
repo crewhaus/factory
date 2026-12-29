@@ -5,12 +5,14 @@ import { type DelegationLogLine, type DelegationRuleRow, mintId } from "@crewhau
 import {
   appendDelegationLog,
   claimedLog,
+  commitRefOf,
   createDelegationReader,
   delegationLogLedger,
   delegationsLedger,
   openClaims,
   readDelegationLog,
   readDelegations,
+  refusingGateOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";
@@ -480,5 +482,209 @@ describe("decisions a rule may resolve, beside the other kinds", () => {
         terms: { ruleKind: "allow", tool: "Write", pattern: "Write(a)", expiresAt: iso(T0 + 1) },
       }),
     ).toBeDefined();
+  });
+});
+
+describe("why a rule did not merge what a decision is about", () => {
+  const dec = mintId("dec");
+  const HEAD = "a".repeat(40);
+  const subject = { ref: `${HRN}/work/${mintId("wi")}`, revision: SHA };
+  const elsewhere = { ref: `${HRN}/work/${mintId("wi")}`, revision: SHA };
+  const moved = { ...subject, revision: `sha256:${"d".repeat(64)}` };
+  type Gate = NonNullable<DelegationLogLine["gates"]>[number];
+  const gate = (name: string, outcome: string, reason?: string, evidence: string[] = []): Gate =>
+    ({ gate: name, outcome, evidence, ...(reason !== undefined ? { reason } : {}) }) as Gate;
+  const said = (event: DelegationLogLine["event"], gates?: readonly Gate[], decision = dec) =>
+    line({ event, decision, subject, ...(gates !== undefined ? { gates } : {}) });
+  /** The same commit as another decision asked about it, on an earlier base. */
+  const earlier = (gates: readonly Gate[] | undefined, sha = HEAD, about = moved) => ({
+    ...said(
+      gates === undefined ? "not-applied" : "refused",
+      gates?.map((g, i) => (i === 0 ? { ...g, evidence: [commitRefOf(HRN, sha)] } : g)),
+      mintId("dec"),
+    ),
+    subject: about,
+  });
+  const failed = gate("held_out", "fail", "checks_failed");
+  const passed = gate("held_out", "pass");
+  const notRun = gate("held_out", "not-run", "not_listed");
+  const large = gate("scope", "fail", "over_limit");
+  const listed = gate("scope", "pass");
+  const github = gate("host", "fail", "checks_failed");
+  const review = gate("host", "fail", "review_required");
+
+  const FAILED = { gate: "held_out", reason: "checks_failed" };
+  const LARGE = { gate: "scope", reason: "over_limit" };
+  const REVIEW = { gate: "host", reason: "review_required" };
+  const GITHUB = { gate: "host", reason: "checks_failed" };
+  const ran = { ran: true };
+  const before = { earlierBase: true };
+
+  type Table = readonly (readonly [string, readonly DelegationLogLine[], unknown])[];
+  const check = (table: Table, head: string | undefined = HEAD) => {
+    for (const [what, lines, want] of table) {
+      const said = refusingGateOf(lines, { id: dec, subject }, head, true);
+      expect([what, said] as unknown).toEqual([what, want]);
+    }
+  };
+
+  test("a held-out check that failed is named first, and the gate that stops the rule after it", () => {
+    check([
+      ["no line at all", [], undefined],
+      ["the only gate", [said("refused", [failed])], { ...FAILED, ...ran }],
+      [
+        "too large as well",
+        [said("refused", [large, review, failed])],
+        { ...FAILED, ...ran, also: LARGE },
+      ],
+      [
+        "the check first in the line",
+        [said("refused", [failed, listed, review])],
+        { ...FAILED, ...ran, also: REVIEW },
+      ],
+      ["no check failed", [said("refused", [large, review, passed])], { ...LARGE, checked: true }],
+      [
+        "the first that did not pass",
+        [said("refused", [passed, review])],
+        { ...REVIEW, checked: true },
+      ],
+      ["nothing ran", [said("refused", [large, notRun])], LARGE],
+      [
+        "the held-out gate for another reason",
+        [said("refused", [large, gate("held_out", "fail", "stale")])],
+        LARGE,
+      ],
+      [
+        "the held-out gate that can't say",
+        [said("refused", [large, gate("held_out", "unknown", "checks_failed")])],
+        LARGE,
+      ],
+      ["another gate's failed checks", [said("refused", [large, github])], LARGE],
+      ["every gate passed", [said("checked", [listed, passed]), said("refused")], undefined],
+    ]);
+  });
+
+  test("a change reads as checked only while its own record holds a pass of the checks in force", () => {
+    for (const gates of [
+      [large, passed],
+      [passed, large],
+    ]) {
+      const of = (passes?: boolean) =>
+        refusingGateOf([said("refused", gates)], { id: dec, subject }, HEAD, passes);
+      expect(of(true)).toEqual({ ...LARGE, checked: true } as never);
+      expect(of(false)).toEqual({ ...LARGE, ...ran } as never);
+      expect(of()).toEqual({ ...LARGE, ...ran } as never);
+    }
+    // A pass in the record says nothing that the last pass of the rule didn't.
+    check([
+      ["nothing ran", [said("refused", [large, notRun])], LARGE],
+      ["a check failed", [said("refused", [failed])], { ...FAILED, ...ran }],
+    ]);
+  });
+
+  test("a pass that asks no gate takes nothing back, whatever the last one that asked said", () => {
+    const none = said("not-applied");
+    check([
+      [
+        "a failed check",
+        [said("refused", [large, failed]), none],
+        { ...FAILED, ...ran, also: LARGE },
+      ],
+      ["twice", [said("refused", [failed]), none, none], { ...FAILED, ...ran }],
+      ["too large", [said("refused", [large]), none], LARGE],
+      ["GitHub's own check", [said("refused", [listed, github]), none], GITHUB],
+      ["asked anew at the same revision", [said("refused", [large], mintId("dec"))], LARGE],
+      [
+        "asked anew, then no gate",
+        [said("refused", [failed], mintId("dec")), none],
+        { ...FAILED, ...ran },
+      ],
+      [
+        "its own line without a subject",
+        [line({ event: "refused", decision: dec, gates: [failed] }), none],
+        { ...FAILED, ...ran },
+      ],
+      [
+        "another item's",
+        [{ ...said("refused", [failed], mintId("dec")), subject: elsewhere }],
+        undefined,
+      ],
+    ]);
+  });
+
+  test("only a later pass that ran Home's checks takes a failed one back", () => {
+    check([
+      [
+        "a pass that ran none",
+        [said("refused", [failed]), said("refused", [large, notRun])],
+        { ...FAILED, ...ran, also: LARGE },
+      ],
+      [
+        "no sandbox, and nothing else refused",
+        [
+          said("refused", [failed]),
+          said("refused", [listed, gate("held_out", "not-run", "no_evidence")]),
+        ],
+        { ...FAILED, ...ran },
+      ],
+      [
+        "they passed since",
+        [said("refused", [failed]), said("refused", [large, passed])],
+        { ...LARGE, checked: true },
+      ],
+      [
+        "they passed since, and nothing refused",
+        [said("refused", [failed]), said("checked", [passed]), said("refused")],
+        undefined,
+      ],
+      // They ran on it, but the newest pass doesn't say so: neither checked nor unchecked.
+      [
+        "they passed before a pass that ran none",
+        [said("refused", [large, passed]), said("refused", [large, notRun])],
+        { ...LARGE, ...ran },
+      ],
+    ]);
+  });
+
+  test("a pass for an earlier base counts until one for this base has asked the gates", () => {
+    const none = said("not-applied");
+    check([
+      ["a failed check", [earlier([failed])], { ...FAILED, ...before, ...ran }],
+      ["then no gate", [earlier([failed]), none], { ...FAILED, ...before, ...ran }],
+      ["another gate", [earlier([github]), earlier(undefined)], { ...GITHUB, ...before }],
+      [
+        "both",
+        [earlier([review, failed])],
+        { ...FAILED, ...before, ...ran, also: { ...REVIEW, ...before } },
+      ],
+      ["the newest of two", [earlier([large]), earlier([review])], { ...REVIEW, ...before }],
+      // Its checks ran on another base: that is not this merge.
+      ["its checks passed there", [earlier([large, passed])], { ...LARGE, ...before, ...ran }],
+      ["asked here since", [earlier([github]), said("refused", [large])], LARGE],
+      ["asked here before", [said("refused", [large]), earlier([github])], LARGE],
+      ["every gate passed here", [earlier([github]), said("checked", [listed, passed])], undefined],
+      [
+        "the check failed there, and none ran here",
+        [earlier([failed]), said("refused", [large, notRun])],
+        { ...FAILED, ...before, ...ran, also: LARGE },
+      ],
+      [
+        "the check failed there, and passed here",
+        [earlier([failed]), said("refused", [large, passed])],
+        { ...LARGE, checked: true },
+      ],
+      [
+        "the check failed here, and passed there since",
+        [said("refused", [failed]), earlier([passed])],
+        { ...FAILED, ...ran },
+      ],
+      ["another commit", [earlier([failed], "b".repeat(40))], undefined],
+      ["another item at that commit", [earlier([failed], HEAD, elsewhere)], undefined],
+    ]);
+    // No record of the item's commit: only this very revision counts.
+    const of = (lines: readonly DelegationLogLine[]) =>
+      refusingGateOf(lines, { id: dec, subject }, undefined);
+    expect(of([earlier([failed])])).toBeUndefined();
+    expect(of([said("refused", [large])])).toEqual(LARGE);
   });
 });

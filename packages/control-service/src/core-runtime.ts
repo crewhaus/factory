@@ -13,7 +13,7 @@ import {
   readRunfile,
 } from "@crewhaus/harness-supervisor";
 import { DECISION_EXECUTORS, DECISION_RECONCILERS } from "./decision-runtime";
-import { protectedEnvironmentGate, reconcileActivation } from "./deployments";
+import { protectedEnvironmentGate, reconcileActivation, reconcilePrepared } from "./deployments";
 /**
  * The core's own runtime: daemon control. Each executor acts through the supervisor's verbs
  * with their default options (preflight runs, nothing is forced), adopting a daemon this
@@ -44,6 +44,7 @@ import {
 } from "./operator-controls";
 import { NEEDS_DECISION, outcomeOf } from "./refusal";
 import { reconcileRetire } from "./retire";
+import { reconcileRollback } from "./rollback";
 import { RUN_RECONCILERS } from "./runs";
 
 /** A restart refused before it stopped anything: the daemon it would replace still runs. */
@@ -252,6 +253,8 @@ export const CORE_RUNTIME: AreaRuntime = {
     "controls.start": reconcileDaemonStart,
     "controls.restart": reconcileDaemonStart,
     "deployments.activate": (receipt, ctx) => reconcileActivation(receipt, ctx),
+    "deployments.rollback": (receipt, ctx) => reconcileRollback(receipt, ctx),
+    "deployments.prepare": (receipt, ctx) => reconcilePrepared(receipt, ctx),
     ...OPERATOR_RECONCILERS,
     // Retire has no executor: recovery leaves an interrupted one for a person, and the
     // reconcile sweep reads Home's lifecycle record.

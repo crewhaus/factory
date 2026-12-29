@@ -16,6 +16,7 @@ import {
   readConnectionBindings,
   readHomeInstallationBindings,
   readSubjects,
+  warnTrouble,
   writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
 import {
@@ -57,6 +58,7 @@ import {
   type StandsSaid,
   accessAround,
   appBindings,
+  listTrouble,
   listsFolder,
   refusedOffList,
   standsSaid,
@@ -72,8 +74,13 @@ export type GithubCommandHome = GithubHome & {
   readonly harnesses: () => readonly LeaseHarness[];
   /** Every registry entry, archived ones included: the folders ended leases are deleted from. */
   readonly registered: () => readonly LeaseHarness[];
+  /** The list's file while it cannot be read whole, and whether the caller may be told it. */
+  readonly listUnreadable?: AccessRecords["listUnreadable"];
+  readonly paths?: AccessRecords["paths"];
   /** Home's own address, where GitHub sends people back. */
   readonly homeOrigin: string;
+  /** The sign-in session (`crd_…`) the caller came through, when they came through one. */
+  readonly session?: string;
   /** The owner set Home's address, so there is no other one Home could be opened at. */
   readonly addressIsSet?: boolean;
   /** Home's public address for GitHub's webhooks, when the owner set one. */
@@ -195,6 +202,10 @@ function startFrom(
   };
 }
 
+/** What says on the way back whether the browser that started a flow is still signed in. */
+const sessionOf = (home: GithubCommandHome) =>
+  home.session !== undefined ? { session: home.session } : {};
+
 /** Home's own address, as an origin. */
 const addressOf = (home: GithubCommandHome): string => new URL(home.homeOrigin).origin;
 
@@ -230,6 +241,7 @@ export function githubCommands() {
               principal: receipt.actor,
               host: new URL(home.homeOrigin).host,
               connection: created.con,
+              ...sessionOf(home),
             },
             home.now,
           );
@@ -284,6 +296,7 @@ export function githubCommands() {
             principal: receipt.actor,
             host: new URL(home.homeOrigin).host,
             connection: con,
+            ...sessionOf(home),
           },
           home.now,
         );
@@ -333,6 +346,8 @@ export function githubCommands() {
         .harnesses()
         .some((h) => h.id === harness.id && sameFolder(h.dir, harness.dir));
       if (!listed) {
+        const trouble = listTrouble(home);
+        if (trouble !== undefined) return { ok: false, refusal: trouble };
         return refused(
           "precondition_failed",
           "harness_unregistered",
@@ -560,6 +575,7 @@ export function githubCommands() {
             principal: receipt.actor,
             host: new URL(home.homeOrigin).host,
             connection: appId,
+            ...sessionOf(home),
           },
           home.now,
         );
@@ -622,8 +638,8 @@ export function retireRefusal(
  * may be this folder's all the same, by the names of its records, and whether Home had any on
  * record for the harness. Asked before anything is ended, so a dry run says the same.
  *
- * What the folder's own files name decides one thing: under which names another harness's
- * access is mentioned when Home had none on record for this one.
+ * When Home had none on record for this harness, every other harness's is mentioned, whatever
+ * the folder's own files name. Those only decide whether it is said that Home had none.
  */
 function leftByRetire(
   list: Omit<AccessRecords, "hangarRoot">,
@@ -638,7 +654,7 @@ function leftByRetire(
   const none = own.length === 0 && unread.length === 0;
   const said = standsSaid(home, {
     ...around,
-    others: none ? others.filter((r) => names === undefined || names.includes(r.name)) : [],
+    others: none ? others : [],
   });
   const asked = mine.length + others.length > 0 || names === undefined || names.length > 0;
   const nothing = none && asked ? ["Home had no GitHub access on record for this harness."] : [];
@@ -722,10 +738,12 @@ export const GITHUB_LEASES_REVOKER: RetireRevoker = {
           harness: harnessId,
           binding: null,
         });
+        if (!dropped.ok) warnTrouble(dropped, github?.ports.onWarn);
         out.push({
           kind: "retire.github-bindings",
           status: dropped.ok ? "done" : "failed",
           observed: harnessId,
+          ...(dropped.ok ? {} : { note: dropped.reason }),
         });
       }
       const over = await endLeases(

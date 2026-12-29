@@ -133,6 +133,7 @@ function fixture(
           foldHarness(dir, testFacts({}, snapshots), clock.now, {
             harness: HRN,
             content: o.content ?? false,
+            requestShown: () => true,
             ...(o.viewer !== undefined ? { viewer: o.viewer } : {}),
           }),
         ],

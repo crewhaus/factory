@@ -53,6 +53,7 @@ export const PEOPLE_PAGES = Object.freeze([]);
 // biome-ignore format: one row per line, so an area appends its row without touching the shell
 export const CONNECTION_KINDS = Object.freeze([
   { id: "credentials", title: "Credentials", describe: "Which keys each harness has, provider by provider. Values are never shown.", load: () => import("./views/creds.js"), render: (m, root, ctx) => m.renderCredentialsMatrix(root, ctx) },
+  { id: "github", title: "GitHub", describe: "Which repositories your harnesses may use, through your own GitHub App.", load: () => import("./views/github.js"), render: (m, root, ctx) => m.renderGithub(root, ctx) },
   { id: "thredz", title: "Thredz", describe: "The Thredz workspaces your harnesses share.", load: () => import("./views/thredz.js"), render: (m, root, ctx) => m.renderThredzGlobal(root, ctx) },
   { id: "hosts", title: "Hosts", describe: "The computer Home runs on, how it is reached, and whether it starts again after a restart.", load: () => import("./views/access.js"), render: (m, root, ctx) => m.renderHosts(root, ctx) },
 ]);
@@ -62,7 +63,7 @@ export const CONNECTION_KINDS = Object.freeze([
 export const SETTINGS_PAGES = Object.freeze([
   { id: "readability", title: "Readability", describe: "Text size, density, motion, contrast, shortcuts and theme on this device.", load: () => import("./views/settings.js"), render: (m, root, ctx) => m.renderReadabilitySettings(root, ctx) },
   { id: "notifications", title: "Notifications", describe: "What interrupts you, where, and when it stays quiet.", load: () => import("./views/settings.js"), render: (m, root, ctx) => m.renderNotificationSettings(root, ctx) },
-  { id: "home", title: "Home settings", describe: "Read-only mode for this Home.", load: () => import("./views/settings.js"), render: (m, root, ctx) => m.renderHomeSettings(root, ctx) },
+  { id: "home", title: "Home settings", describe: "Read-only mode for this Home, and the model it uses.", load: () => import("./views/settings.js"), render: (m, root, ctx) => m.renderHomeSettings(root, ctx) },
   { id: "account", title: "Your account", describe: "Sign this browser out, or allow a sign-in from another computer.", load: () => import("./views/settings.js"), render: (m, root, ctx) => m.renderAccountSettings(root, ctx) },
   { id: "plugins", title: "Plugins", describe: "What each installed plugin asks for, and what you allow it.", load: () => import("./views/plugins.js"), render: (m, root, ctx) => m.renderPluginSettings(root, ctx) },
   { id: "access", title: "Access", describe: "Who can sign in to this Home, what they can do, and the apps and scripts that use it.", load: () => import("./views/access.js"), render: (m, root, ctx) => m.renderAccess(root, ctx) },

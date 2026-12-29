@@ -63,6 +63,7 @@ import {
 } from "./active-build";
 import { adoptRunning, verifyRunfile } from "./adoption";
 import { namedFromInside } from "./containment";
+import { mergedSpawnEnv } from "./env-file";
 import { readSpecText } from "./env-read";
 import type { GateDecision, GateOptions } from "./gate";
 import {
@@ -77,7 +78,12 @@ import {
   createRestartWindow,
 } from "./policy";
 import { type PortLedger, runfilePortClaims } from "./ports";
-import type { PrepareRefusal, PrepareRunner } from "./prepare";
+import {
+  type PrepareRefusal,
+  type PrepareRunner,
+  type RestoreOutcome,
+  restoreActiveBuild,
+} from "./prepare";
 import { type ProcessOps, type SpawnedProcess, argvFingerprint } from "./process-ops";
 import {
   API_START_NOT_ALLOWED,
@@ -361,6 +367,16 @@ export type SupervisorOptions = {
      *  the head can decide, and record and activate nothing. */
     readonly decideOnly: boolean;
   }) => Promise<AdmitAnswer>;
+  /**
+   * What the head gets ready for a person's start, once nothing refuses it any more: asked
+   * once, after the operator, preflight and build checks and before the spawn, and for a
+   * restart of a running daemon before it is stopped, so the daemon is not down meanwhile.
+   * A start that is refused never asks it. It decides nothing, and one that throws changes
+   * nothing. It writes no part of the build, and the operator's record and the build are
+   * checked again when it is done: for a restart before the daemon is stopped, so what
+   * refuses the start then leaves the daemon running.
+   */
+  readonly beforeSpawn?: () => Promise<void>;
   /**
    * Whether whoever asked for this start may still make it, for a run the control API
    * started (`plan.apiRun`). Asked once more after the last hook, before anything is
@@ -1220,6 +1236,40 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     return { ok: false, reason: "build-not-active", message };
   };
 
+  /** The daemon that is up for this harness, whoever started it. */
+  const liveRunfile = (): DaemonRunfile | undefined => {
+    const existing = readRunfile(options.harnessDir);
+    return verifyRunfile(existing, options.ops).live ? existing : undefined;
+  };
+
+  /** Put the active build back for an automatic start, with the harness's own environment. */
+  const restoreActive = (): Promise<RestoreOutcome> => {
+    if (options.prepare !== undefined) return options.prepare().restore();
+    const { env } = mergedSpawnEnv(process.env, options.harnessDir, options.target);
+    const given = Object.entries(env).filter((e): e is [string, string] => e[1] !== undefined);
+    return restoreActiveBuild({
+      harnessDir: options.harnessDir,
+      target: options.target,
+      ops: options.ops,
+      env: Object.fromEntries(given),
+      crewhausBin: undefined,
+      clock,
+    });
+  };
+
+  /** `ready`: the restart that makes this start has had {@link SupervisorOptions.beforeSpawn}. */
+  type StartKind = { readonly automatic?: boolean; readonly ready?: boolean };
+
+  const getReady = async (): Promise<void> => {
+    try {
+      await options.beforeSpawn?.();
+    } catch (err) {
+      warn(
+        `${options.harnessDir}: not everything was ready before the start: ${toError(err).message}`,
+      );
+    }
+  };
+
   /**
    * One start, and for a person's start of a daemon the record that it should be running.
    * The record waits on a lock, so the start is over before it: a daemon that crashes
@@ -1227,7 +1277,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    */
   const start = async (
     gateOptions: GateOptions = {},
-    internal: { readonly automatic?: boolean } = {},
+    internal: StartKind = {},
   ): Promise<StartResult> => {
     const record: { desired?: ReturnType<typeof recordDesired> } = {};
     const result = await launch(gateOptions, internal, () => {
@@ -1245,7 +1295,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    */
   const launch = async (
     gateOptions: GateOptions,
-    internal: { readonly automatic?: boolean },
+    internal: StartKind,
     daemonUp: () => void,
   ): Promise<StartResult> => {
     if (closed) {
@@ -1291,11 +1341,35 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     starting = true;
     let heldLock: StartLock | undefined;
     try {
-      let plan: SpawnPlan;
+      let plan: SpawnPlan | undefined;
+      let unplanned: unknown;
       try {
         plan = await options.plan();
       } catch (err) {
-        return { ok: false, reason: "plan-failed", stage: "plan", error: toError(err) };
+        // An automatic start may find the build gone, and put it back first.
+        unplanned = err;
+      }
+      if (internal.automatic === true && (plan === undefined || plan.launchMode === "compiled")) {
+        heldLock = await claimStartSlot();
+        if (heldLock === undefined) return { ok: false, reason: "already-running" };
+        const live = liveRunfile();
+        if (live !== undefined) return { ok: false, reason: "already-running", runfile: live };
+        const restored = await restoreActive();
+        if (restored.state === "refused") {
+          return refuseBuild([restored.refusal.message, ...restored.refusal.output].join("\n"));
+        }
+        if (restored.state === "restored") {
+          // The bundle moved, and its entry may be another.
+          plan = undefined;
+          try {
+            plan = await options.plan();
+          } catch (err) {
+            unplanned = err;
+          }
+        }
+      }
+      if (plan === undefined) {
+        return { ok: false, reason: "plan-failed", stage: "plan", error: toError(unplanned) };
       }
 
       // Claim the slot BEFORE the liveness check and before preflight. The
@@ -1306,7 +1380,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // daemon that nothing could stop and that answered every inbound
       // message twice.
       if (plan.kind === "daemon") {
-        heldLock = await claimStartSlot();
+        heldLock ??= await claimStartSlot();
         if (heldLock === undefined) {
           return { ok: false, reason: "already-running" };
         }
@@ -1316,9 +1390,8 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         // of this check — a daemon started from an older spec is still a
         // running daemon for this harness, and starting a second one is the
         // failure mode the runfile exists to prevent.
-        const existing = readRunfile(options.harnessDir);
-        const verdict = verifyRunfile(existing, options.ops);
-        if (verdict.live && existing !== undefined) {
+        const existing = liveRunfile();
+        if (existing !== undefined) {
           return { ok: false, reason: "already-running", runfile: existing };
         }
       }
@@ -1461,6 +1534,22 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         } else {
           const check = verifyActiveBuild(options.harnessDir, options.target, launched);
           deployment = check.ok ? check.deployment : undefined;
+        }
+      }
+      if (
+        options.beforeSpawn !== undefined &&
+        internal.automatic !== true &&
+        internal.ready !== true
+      ) {
+        await getReady();
+        // It may have waited, so what may have changed meanwhile is asked again.
+        const disabledMeanwhile = operatorRefusal(options.harnessDir);
+        if (disabledMeanwhile !== undefined) return refuseDisabled(disabledMeanwhile);
+        if (plan.launchMode === "compiled" && deployment !== undefined) {
+          const launched = launchedEntryOf(options.harnessDir, plan.bundleDir, plan.entry);
+          const check = verifyActiveBuild(options.harnessDir, options.target, launched);
+          if (!check.ok) return refuseBuild(check.message);
+          deployment = check.deployment;
         }
       }
       refusal = undefined;
@@ -1872,10 +1961,10 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // "stop" without a pid is a no-op that used to delete a LIVE daemon's
       // runfile and spawn a duplicate beside it.
       await adoptIfRunfile();
-      // While a daemon runs, the start this restart makes is decided before the stop: a
-      // refusal leaves the daemon running and says so.
-      if (pid !== undefined || verifyRunfile(readRunfile(options.harnessDir), options.ops).live) {
-        const refused = await decideStart({
+      let ready = false;
+      /** Why the start this restart makes would be refused now. Changes nothing. */
+      const refusedNow = async (): Promise<StartRefusal | undefined> => {
+        const decided = await decideStart({
           harnessDir: options.harnessDir,
           target: options.target,
           plan: options.plan,
@@ -1884,18 +1973,31 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
           ...(options.prepare !== undefined ? { prepare: options.prepare } : {}),
           ...(options.admit !== undefined ? { admit: options.admit } : {}),
         });
-        if (refused !== undefined) return { ...refused, kept: true };
+        if (decided !== undefined) return decided;
         // So is whether its run can be written down, and what it prints.
         try {
           requireRunLedger(options.harnessDir);
           requireRunLog(options.harnessDir);
+          return undefined;
         } catch (err) {
-          const error = toError(err);
-          return { ok: false, reason: "plan-failed", stage: "plan", error, kept: true };
+          return { ok: false, reason: "plan-failed", stage: "plan", error: toError(err) };
         }
+      };
+      // While a daemon runs, the start this restart makes is decided before the stop: a
+      // refusal leaves the daemon running and says so.
+      if (pid !== undefined || verifyRunfile(readRunfile(options.harnessDir), options.ops).live) {
+        const refused = await refusedNow();
+        if (refused !== undefined) return { ...refused, kept: true };
+        if (options.beforeSpawn !== undefined) {
+          await getReady();
+          // It may have waited, so what may have changed meanwhile is asked again.
+          const since = await refusedNow();
+          if (since !== undefined) return { ...since, kept: true };
+        }
+        ready = true;
       }
       await stopRun({}, { record: false });
-      return start(gateOptions);
+      return start(gateOptions, { ready });
     },
     drain: async (request, timeoutMs) => {
       if (pid === undefined) {

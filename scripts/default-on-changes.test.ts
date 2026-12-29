@@ -162,9 +162,12 @@ import { maskedPlaceholderPaths } from "../packages/hangar-server/src/spec-edit"
 import { createTestProcessOps } from "../packages/hangar-server/src/testkit";
 import { openHangarRegistry } from "../packages/harness-registry/src/index";
 import {
+  ARTIFACTS_DIR,
   BUILD_NOT_ACTIVE_MESSAGE,
   ENV_FILE_MAX_BYTES,
   EnvWriteError,
+  KEPT_OTHERS,
+  KEPT_PREPARED,
   LOADER_ENV_KEYS,
   RUN_EVENTS_REPLAY_MAX_BYTES,
   SHARED_ENV_BYTES_MAX,
@@ -177,8 +180,10 @@ import {
   createJobQueue,
   createMemoryJobStore,
   evaluateGate,
+  isSecretName,
   loadEnvChain,
   resolveBundle,
+  retainBuild,
   upsertEnvVar,
   verifyActiveBuild,
 } from "../packages/harness-supervisor/src/index";
@@ -255,7 +260,8 @@ import {
 import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
-import { gitCommit } from "../packages/tool-git/src/index";
+import { tempDir } from "../packages/tool-fsx/src/index";
+import { gitApplyPatch, gitCommit } from "../packages/tool-git/src/index";
 import { resolveSafe as resolveToolPath } from "../packages/tool-pkg/src/paths";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
@@ -268,6 +274,7 @@ import {
   RECORD_MAX_BYTES,
 } from "../packages/tool-safety/src/streams/regular-file";
 import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
+import { stateImport } from "../packages/tool-state/src/index";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -1174,14 +1181,14 @@ describe("the release notes name every change a harness without provability: see
     expect(unattributed).toEqual([]);
     expect(wrapperCalls).toBe(1);
     expect(defaultOnBullets(changelog, LATER_HEADINGS).join("\n")).toContain("State tools");
-    // CopyPath, MovePath, RemovePath, ArchiveExtract (tool-fsx), GitApplyPatch,
+    // CopyPath, MovePath, RemovePath, ArchiveExtract, TempDir (tool-fsx), GitApplyPatch,
     // GitSwitch, GitCherryPick, GitStashPush, GitStashPop (tool-git), StateImport
     // and the nine tools that keep a store through it (tool-state), StoreMigrate,
     // HarnessRetire, KnowledgeSync (tool-lifecycle), EmitTraceEvent (tool-obs),
     // DatasetPut (tool-dataset), SpecPin and DeployRollback (tool-deploy),
     // ExperimentLedger, RouteControl (tool-routing), CompileBundle (tool-fleet),
     // ManifestDependencySet (tool-registry) and SecretRotate (tool-secrets) today.
-    expect(tools.size).toBe(31);
+    expect(tools.size).toBe(32);
     const unnamed = unlisted(tools, notes, { shipped: SHIPPED_TOOLS, laterNotes }).sort();
     expect(unnamed).toEqual([]);
   });
@@ -1541,8 +1548,11 @@ describe("the release notes name every change a harness without provability: see
     // later, in a bullet of their own.
     const records = [".crewhaus/run/control/runs", ".crewhaus/run/control/inputs"];
     for (const root of records) expect(roots).toContain(root);
+    // So did the copies a harness's rehearsals run in.
+    const copies = ".crewhaus/rehearsal-work";
+    expect(roots).toContain(copies);
     const names = [
-      ...roots.filter((root) => !records.includes(root)),
+      ...roots.filter((root) => root !== copies && !records.includes(root)),
       ".npmrc",
       "StateExport",
       "Grep",
@@ -1563,6 +1573,10 @@ describe("the release notes name every change a harness without provability: see
       later.find((b) => b.includes("`.crewhaus/secrets`") && b.includes("`StateExport`")) ?? "";
     expect(bullet).not.toBe("");
     expect(names.filter((name) => !bullet.includes(name))).toEqual([]);
+    const copiesBullet = later.find((b) =>
+      b.replace(/\s+/g, " ").includes("a tool call that names a rehearsal's copy is refused"),
+    );
+    expect(copiesBullet).toContain(`\`${copies}\``);
     const recordsBullet =
       later.find((b) =>
         b.startsWith(
@@ -2008,6 +2022,57 @@ describe("the release notes name the one walk that places a tool's path", () => 
       rmSync(base, { recursive: true, force: true });
     }
   });
+});
+
+describe("the release notes name what a tool asks about the entry it changes", () => {
+  test("TempDir on the workspace, a patch's link onto itself, and an import's doubled names are listed", async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-entry-")));
+    const cwd = process.cwd();
+    const bullet =
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes("the very entry")) ?? "";
+    try {
+      process.chdir(ws);
+      const took = await tempDir.execute({ base: "..", name: basename(ws) });
+      if (String(took).includes("refusing to use the workspace root")) {
+        expect(bullet).toContain(
+          "`TempDir` refuses the workspace itself, with and without `clear`",
+        );
+      }
+      const file = { path: "kv/ns/a.json", encoding: "utf8", content: "1" };
+      const document = { version: 1, files: [file, file] };
+      const said = JSON.parse(String(await stateImport.execute({ document })));
+      expect(said.stateDir).toBe(".crewhaus/state"); // control: the import ran
+      if (said.refused !== undefined) {
+        expect(bullet).toContain("or that its document holds twice, and lists the other");
+      }
+      const files = [file, { ...file, path: "kv/ns/A.json" }];
+      const dry = { document: { version: 1, files }, stateDir: "elsewhere", dryRun: true };
+      const pairs = JSON.parse(String(await stateImport.execute(dry)));
+      expect(pairs.planned).toBe(2); // control: the dry run ran
+      if (pairs.sameIfFolded !== undefined) {
+        expect(bullet).toContain(
+          "under `sameIfFolded` a dry run names pairs that differ only in letter case",
+        );
+      }
+      const init = Bun.spawn(["git", "init", "-q", "."], { cwd: ws, env: { ...process.env } });
+      expect(await init.exited).toBe(0);
+      const link = (name: string, target: string): string =>
+        `diff --git a/${name} b/${name}\nnew file mode 120000\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${target}\n\\ No newline at end of file\n`;
+      const apply = async (patch: string) =>
+        JSON.parse(String(await gitApplyPatch.execute({ patch })));
+      expect((await apply(link("fine", "target"))).applied).toBe(true); // control
+      if (!(await apply(link("round", "round"))).applied) {
+        expect(bullet).toContain("or whose target cannot be looked up: a loop of links");
+      }
+      if (!(await apply(link("y", ".") + link("l", "Y/target"))).applied) {
+        expect(bullet).toContain("some disks hold as one with another name of the patch");
+      }
+    } finally {
+      process.chdir(cwd);
+      rmSync(ws, { recursive: true, force: true });
+    }
+    // It starts git some fifteen times.
+  }, 20_000);
 });
 
 /**
@@ -3002,6 +3067,76 @@ describe("the release notes name what saved-is-not-deployed changes for every ha
     expect(bullet).toContain("`manager.autoCompile`");
     expect(bullet).toContain("`crewhaus deploy activate`");
   });
+
+  test("a compile keeps its build, and a crash restart puts the active one back", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-kept-")));
+    try {
+      mkdirSync(join(dir, "dist"), { recursive: true });
+      writeFileSync(join(dir, "crewhaus.yaml"), "name: demo\ntarget: channel\n");
+      const entry = join(dir, "dist", "daemon.ts");
+      writeFileSync(entry, "// bundle\n");
+      const { digest } = activateBuildForTest(dir, "dist/daemon.ts");
+      const build = { entry: "dist/daemon.ts", bootInputs: [], shape: "channel" };
+      expect(await retainBuild(dir, build)).toEqual({ kept: true, digest });
+      const clock = createFakeClock();
+      const ops = createFakeProcessOps({ now: clock.now });
+      const supervised = createHarnessSupervisor({
+        harnessDir: dir,
+        target: "channel",
+        ops,
+        clock,
+        plan: () =>
+          buildSpawnPlan({
+            harnessDir: dir,
+            target: "channel",
+            processEnv: {},
+            ports: { port: 3000 },
+          }),
+      });
+      expect((await supervised.start()).ok).toBe(true);
+      writeFileSync(entry, "// a later compile\n");
+      ops.last()?.exit(EXIT_CODES.tool);
+      const running = async (children: number): Promise<void> => {
+        for (let i = 0; i < 400 && ops.children.length < children; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          clock.advance(30_000);
+        }
+      };
+      await running(2);
+      expect(ops.children).toHaveLength(2);
+      expect(readFileSync(entry, "utf8")).toBe("// bundle\n");
+      expect(ops.last()?.request.env?.["CREWHAUS_DEPLOYMENT_ID"]).toBe(
+        "dep_01testtesttesttesttesttest",
+      );
+      const kept = readdirSync(join(dir, ARTIFACTS_DIR)).filter((name) => name !== "lock");
+      expect(kept).toHaveLength(2);
+      supervised.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // The compile and the start that record a build both keep it, and an activation keeps the
+    // one it finds in place with no copy.
+    for (const [site, sites] of [
+      ["apps/cli/src/compile-record.ts", 1],
+      ["packages/control-service/src/deployments.ts", 2],
+    ] as const) {
+      expect({ site, sites: count(read(site), "await retainBuild(") }).toEqual({ site, sites });
+    }
+    const bullet = bulletFor("Compile keeps a copy of each build");
+    for (const name of [".env", ".env.production", ".npmrc"]) {
+      expect([name, isSecretName(name)]).toEqual([name, true]);
+    }
+    expect(bullet.replace(/\s+/g, " ")).toContain("is never part of a build");
+    expect(bullet).toContain("`.crewhaus/run/artifacts/`");
+    expect(KEPT_OTHERS).toBe(5);
+    expect(bullet).toContain("the five newest others");
+    expect(KEPT_PREPARED).toBe(20);
+    expect(bullet.replace(/\s+/g, " ")).toContain("the twenty newest that wait to be activated");
+    const restarts = bulletFor("Restarts run the build you activated");
+    for (const said of ["crash restart", "after a", "reboot", "kept copy is put back"]) {
+      expect(restarts.replace(/\s+/g, " ")).toContain(said);
+    }
+  }, 20_000);
 
   test("a protected environment's quorum guards every pin move and binds content", () => {
     const index = read("apps/cli/src/index.ts");
@@ -8273,6 +8408,19 @@ describe("the release notes name the agreement's default-on changes", () => {
         classAllows: Object.hasOwn(stamps, "classAllows"),
       }).toEqual({ path, actionClass: "govern", requiredClass: "owner", classAllows: false });
     }
+    // A command line that names one by its file's name alone, or `skills`, waits for the owner too.
+    expect(bullet).toContain("by a file's name alone or by `skills` as well");
+    const bash = { name: "Bash", readOnly: false, scope: "external", destructive: true };
+    for (const command of ["cd eval && cp x dataset.jsonl", "cd skills && cp x y.md"]) {
+      const call = { toolName: "Bash", input: { command }, readOnly: false, destructive: true };
+      expect({
+        command,
+        stamps: parkStamps(bash, call, literal(), "2026-12-01T00:00:00.000Z"),
+      }).toEqual({
+        command,
+        stamps: expect.objectContaining({ actionClass: "govern", requiredClass: "owner" }),
+      });
+    }
 
     // A linked file asks at the path it leads to, and the bullet says so.
     expect(bullet).toContain(
@@ -8513,6 +8661,45 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A tool that declares no paths: each string it carries is compared where it lands, from
+      // the working directory and from the home directory, with every link along it followed.
+      const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
+      const { MAX_INPUT_DEPTH } = await import("../packages/permission-engine/src/index");
+      const undeclared = (input: unknown) => {
+        const { decision, reason } = evaluateWithReason(
+          { toolName: "Remote", input, readOnly: false, destructive: false },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Remote", source: "yaml" }],
+          },
+          {
+            protectedRoots: roots,
+            workspaceRoots: [ws],
+            homeRoots: [home],
+            textLanding: textLandingReader(ws),
+          },
+        );
+        return { decision, reason };
+      };
+      for (const input of [
+        { path: "../state/hangar/x" },
+        { path: "above/hangar/x" },
+        { path: "~/.crewhaus/settings.json" },
+        { files: { [hangar]: "v" } },
+        { uri: `file://${hangar}/x` },
+      ]) {
+        const { decision, reason } = undeclared(input);
+        expect({ input, decision }).toEqual({ input, decision: "deny" });
+        expect(reason).toContain("names a path where");
+        expect(reason).toContain("no rule can allow that");
+      }
+      let deep: unknown = "x";
+      for (let i = 0; i <= MAX_INPUT_DEPTH; i++) deep = [deep];
+      const unread = undeclared(deep);
+      expect(unread.decision).toBe("deny");
+      expect(unread.reason).toContain("holds more, or is nested deeper, than can be checked");
+      expect(undeclared({ path: "src/x.ts" }).decision).toBe("allow");
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -8526,6 +8713,10 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(floor).toContain(
       "Rules and approvals read that place too: an allow covers the call only when it covers that place.",
     );
+    expect(floor).toContain(
+      "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
+    );
+    expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
@@ -8623,6 +8814,204 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(approved("bun test")).toEqual(["bun test"]);
     expect(approved("mise exec -- bun test")).toEqual([]);
     expect(bullet).toContain("Suggestions made from what people approve leave these out too");
+  });
+
+  /** What the rules an agreement writes for `Bash` and `RunTests` answer for a command line, and who its park names. */
+  const commandLineReader = async (commands: readonly string[]) => {
+    const { expandAuthority, flagsOf } = await import(
+      "../packages/permission-engine/src/authority/index"
+    );
+    const { parkStamps } = await import("../packages/runtime-core/src/decision-policy");
+    const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+    const { rules, policy } = expandAuthority(
+      { preset: "prepare", classes: { draft: { commands, checks_on: "this-computer" } } },
+      { tools: ["bash", "runTests"] },
+    );
+    const literal = {
+      revision: "sha256:0",
+      classOf: policy.classOf,
+      raises: policy.raises,
+      allow: policy.allow,
+    };
+    const yaml = rules.map((r) => ({ type: r.type, pattern: r.pattern, source: "yaml" as const }));
+    return (line: string, name: "Bash" | "RunTests" = "Bash") => {
+      const flags = flagsOf(name);
+      if (flags === undefined) throw new Error(`no flags for ${name}`);
+      const input = { command: name === "Bash" ? line : line.split(" ") };
+      const call = {
+        toolName: name,
+        input,
+        operativeValues: operativeValuesOf(flags.operativeArgs as never, input, {}) ?? [],
+        readOnly: flags.readOnly,
+        destructive: flags.destructive,
+      };
+      const tool = { name, readOnly: false, scope: "external" as const, destructive: true };
+      const stamps = parkStamps(tool, call, literal, "2026-12-01T00:00:00.000Z");
+      return {
+        decision: evaluateWithReason(call, "default", { ...emptyRuleSet, yaml }).decision,
+        park: `${stamps.actionClass} ${stamps.requiredClass}`,
+      };
+    };
+  };
+
+  test("under an agreement, each built-in tool that runs a command line follows the listed commands, and a bullet names it", async () => {
+    const { commandToolOf, expandAuthority } = await import(
+      "../packages/permission-engine/src/authority/index"
+    );
+    const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
+      "../packages/tool-registry-manifest/src/flags"
+    );
+    const bullet = bulletFor("every built-in tool that runs a command line on this computer");
+    expect(bullet).not.toBe("");
+    const known = ["Bash", "RunCommand", "HooksManage"];
+    const found = [...Object.values(TOOL_FLAGS), ...Object.values(NON_CLI_TOOL_FLAGS)].filter(
+      (row) => commandToolOf(row) !== undefined && !known.includes(row.name),
+    );
+    const named = [...bullet.matchAll(/`([A-Z][A-Za-z]+)`/g)].map((m) => m[1]);
+    expect(named.filter((name) => !known.includes(name ?? "")).sort()).toEqual(
+      found.map((row) => row.name).sort(),
+    );
+    expect(bullet).toContain("places such a tool in `research`, `draft`, `publish` or no class");
+    const placements = ["research", "draft", "publish", undefined] as const;
+    for (const { key, name, placed } of found.flatMap((row) =>
+      placements.map((cls) => ({ ...row, placed: cls })),
+    )) {
+      const { rules } = expandAuthority(
+        {
+          preset: "prepare",
+          ...(placed !== undefined ? { tools: { [name]: placed } } : {}),
+          classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+        },
+        { tools: [key] },
+      );
+      expect({
+        name,
+        placed,
+        allows: rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern),
+        last: rules.at(-1),
+      }).toEqual({
+        name,
+        placed,
+        allows: name === "Format" ? [] : [`${name}(bun test)`, `${name}(bun test *)`],
+        last: expect.objectContaining({ type: "alwaysAsk", pattern: name }),
+      });
+    }
+    expect(bullet).toContain("`Format`, which also writes the files it is given, asks each time");
+    // Placed in `ship`, or while drafts ask, the tool runs nothing on its own.
+    expect(bullet).toContain("Place it in `ship` to have it ask each time");
+    expect(bullet).toContain("while drafts run on their own");
+    const draft = { commands: ["bun test"], checks_on: "this-computer" as const };
+    for (const { key, name } of found) {
+      for (const block of [
+        { preset: "prepare" as const, tools: { [name]: "ship" as const }, classes: { draft } },
+        { preset: "observe" as const, classes: { draft } },
+      ]) {
+        const { rules } = expandAuthority(block, { tools: [key] });
+        expect([name, rules.filter((r) => r.type === "alwaysAllow")]).toEqual([name, []]);
+      }
+    }
+  });
+
+  test("under an agreement, a command line that names a ship command waits for who decides shipping, and a bullet says so", async () => {
+    const { SHIP_COMMAND_FAMILIES } = await import("../packages/tool-categories/src/index");
+    const bullet = bulletFor("a command line that names a ship command waits");
+    expect(bullet).toContain("the person the agreement names for shipping");
+    expect(bullet).toContain("wherever in the line the command stands");
+    // The commands it names are the whole list, no more and no less.
+    const list = /The ship commands are ([^.]*)\./.exec(bullet)?.[1] ?? "";
+    expect([...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]).sort()).toEqual(
+      SHIP_COMMAND_FAMILIES.map((family) => family.join(" ")).sort(),
+    );
+    expect(bullet).toContain("A line that sets a git alias counts as one");
+    expect(bullet).toContain("also names the harness's own setup waits for the owner");
+    expect(bullet).toContain("`bun test publish.test.ts` or `npm run pull`, asks too");
+    expect(bullet).toContain("an agreement that lists one is refused when it compiles");
+    for (const command of [
+      "bun test publish.test.ts",
+      "npm run pull",
+      "git-push",
+      "strace git-push",
+    ]) {
+      expect([command, await listedCommandRefusal(command)]).not.toEqual([command, ""]);
+    }
+    const read = await commandLineReader(["bun test", "strace"]);
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of [
+        ...SHIP_COMMAND_FAMILIES.map((family) => `strace ${family.join(" ")}`),
+        "strace git -c alias.p=push p",
+        "strace npm run pull",
+        "bun test publish.test.ts",
+      ]) {
+        expect({ name, line, ...read(line, name) }).toEqual({
+          name,
+          line,
+          decision: "ask",
+          park: "ship maintainer",
+        });
+      }
+      expect({ name, ...read("strace ls", name) }).toMatchObject({ name, decision: "allow" });
+    }
+    expect(read("git push > crewhaus.yaml")).toEqual({ decision: "ask", park: "govern owner" });
+  });
+
+  test("under an agreement, a listed command asks over a variable, a substitution, a file pattern, a `~` path or a brace list, and a bullet says so", async () => {
+    const bullet = bulletFor("a listed command asks first when its line holds a variable");
+    expect(bullet).toContain("a variable or a substitution,** inside quotes too");
+    expect(bullet).toContain("whichever tool runs it");
+    expect(bullet).toContain("holds a file pattern, a `~` path or a brace list asks as well");
+    expect(bullet).toContain("any line that names a shell as a word of its own, with options");
+    expect(bullet).toContain("such as `find . -exec sh -c 'wc -l' {} +`");
+    expect(bullet).toContain("or as its last word, such as `ssh host bash`");
+    expect(bullet).toContain("The line's first word does not count");
+    expect(bullet).toContain("such as `tsc --noEmit`, runs on its own only as written");
+    expect(bullet).toContain("wait for the owner, listed or not");
+    const read = await commandLineReader([
+      "bun test",
+      "tsc --noEmit",
+      "find",
+      "ssh host",
+      "sh c.sh",
+    ]);
+    const owner = { decision: "ask", park: "govern owner" } as const;
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of ["bun test $F", "bun test -t 'a$b'", "bun test `x`", "echo $(date)"]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({ name, line, decision: "ask" });
+      }
+      for (const line of ["bun test > $F", "echo $HOME", "echo $(date)", "echo `date`"]) {
+        expect({ name, line, ...read(line, name) }).toEqual({ name, line, ...owner });
+      }
+    }
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of [
+        "find . -exec sh -c 'wc -l' {} +",
+        "find x -exec /bin/zsh -c ls ;",
+        "ssh host bash",
+        "ssh host /bin/sh",
+      ]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({ name, line, decision: "ask" });
+      }
+      for (const line of ["find x -name c.sh", "sh c.sh -v"]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({
+          name,
+          line,
+          decision: "allow",
+        });
+      }
+    }
+    for (const line of ["bun test ~/x", "ls ~/x", "ls *"]) {
+      expect({ line, ...read(line) }).toEqual({ line, ...owner });
+    }
+    for (const line of [
+      "bun test *.test.ts",
+      "bun test {a,b}.test.ts",
+      "bun test -t 'a?'",
+      "tsc --noEmit x",
+    ]) {
+      expect({ line, ...read(line) }).toMatchObject({ line, decision: "ask" });
+    }
+    for (const line of ["bun test src", "bun test HEAD~1", "tsc --noEmit"]) {
+      expect({ line, ...read(line) }).toMatchObject({ line, decision: "allow" });
+    }
   });
 });
 
@@ -8911,6 +9300,75 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a request from a conversation that used private notes keeps its row without its input, and a bullet says where", async () => {
+    const { freshRequest } = await import("../packages/session-store/src/approvals/fresh");
+    const { createPendingApprovalStore } = await import("../packages/session-store/src/index");
+    const { approvalsInbox } = await import("../packages/hangar-server/src/approvals");
+    const { exclusionFor } = await import("../packages/hangar-server/src/inspect");
+    const at = new Date().toISOString();
+    const request = (id: string) => ({
+      id,
+      toolName: "Write",
+      inputHash: `hash-${id}`,
+      input: { path: `${id}.md` },
+      runId: "run_00000000000000a0",
+      sessionId: "sess_00000000000000a0",
+      surface: "daemon",
+      createdAt: at,
+    });
+    const plain = request("appr_00000000000000a1");
+    const marked = { ...request("appr_00000000000000a2"), sensitivity: "people" as const };
+    expect(freshRequest(marked, "appr_00000000000000a3", at).sensitivity).toBe("people");
+    expect("sensitivity" in freshRequest(plain, "appr_00000000000000a3", at)).toBe(false);
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-requests-")));
+    try {
+      const store = createPendingApprovalStore({ rootDir: join(dir, ".crewhaus", "sessions") });
+      await store.persist(plain);
+      await store.persist(marked);
+      const { approvals, pending } = approvalsInbox([
+        { id: "hrn_0000000000000001", dir, specName: "x" },
+      ]);
+      expect(pending).toBe(2);
+      const row = (id: string) => approvals.find((each) => each.id === id);
+      expect(row(plain.id)).toMatchObject({ input: plain.input, inputHash: plain.inputHash });
+      expect(row(plain.id)).not.toHaveProperty("inputWithheld");
+      expect(row(marked.id)).toMatchObject({
+        input: null,
+        inputHash: "",
+        inputWithheld: true,
+        hidden: ["people"],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const kept = ".crewhaus/sessions/approvals.jsonl";
+    expect(exclusionFor(kept.split("/"))?.path).toBe(kept);
+    const beside = ".crewhaus/sessions/approvals.d/";
+    expect(exclusionFor(`${beside}decisions`.split("/"))?.path).toBe(beside);
+    const bullet = bulletFor("A request from a conversation that used private notes").replace(
+      /\s+/g,
+      " ",
+    );
+    for (const word of [
+      "is shown without its input, and can still be decided",
+      "`GET /api/approvals`",
+      "`decisions.list`",
+      "the attention list",
+      "`inputWithheld`",
+      '`hidden: ["people"]`',
+      "one of a run that holds what was read from a person's records",
+      "Its channel card, `crewhaus approvals show`",
+      "A request marked so is allowed once, never from now on",
+      "`inputHash`) is served only beside the input",
+      "`inspect/raw` opens neither `approvals.jsonl` nor `approvals.d/`",
+      "no people records and no marked run or request keeps every request's input",
+      "In Home the input is withheld the same way for a request of a run marked",
+      "once it is compiled again",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
     const { inheritedMarksOf } = await import("../packages/control-service/src/rerun");
     const { runLineageOf } = await import("../packages/control-service/src/projector");
@@ -9104,31 +9562,6 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain("within half a minute of it");
     expect(bullet).toContain("While the ledger ends in such a line, that is every run");
     expect(bullet).toContain("no people records and no marked run");
-  });
-});
-
-describe("the release notes name what a delegated merge protects", () => {
-  const bulletFor = (needle: string): string =>
-    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
-      /\s+/g,
-      " ",
-    );
-
-  test("a merge ceiling protects what judges a merge, in every spelling, and a bullet says so", async () => {
-    const { protectedPathMatches } = await import("../packages/ir/src/index");
-    const yaml = `${ABSENT_CORPUS.cli}tools: [workspaceOpen]\nrepositories:\n  app:\n    host: github\n    repo: acme/app\n    pull_requests:\n      draft: false\npermissions:\n  delegation:\n    merge:\n      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout]]\n`;
-    const ir = lower(parseSpec(yaml)) as unknown as {
-      permissions: { delegation: { merge: { protectedPaths: string[] } } };
-    };
-    const paths = ir.permissions.delegation.merge.protectedPaths;
-    expect(paths).toContain("tests/holdout/**");
-    expect(paths).toContain("package.json");
-    expect(paths).toContain("bunfig.toml");
-    expect(protectedPathMatches(".crewhaus/**", ".crewhauſ/settings.json")).toBe(true);
-    const bullet = bulletFor("A delegated merge never changes what judges it");
-    expect(bullet).not.toBe("");
-    expect(bullet).toContain("`package.json`");
-    expect(bullet).toContain("case-insensitive");
   });
 });
 

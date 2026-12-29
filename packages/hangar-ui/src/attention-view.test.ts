@@ -276,6 +276,33 @@ describe("a card", () => {
   });
 });
 
+describe("what stands for a body that is withheld", () => {
+  const withheld = (over: Record<string, unknown>) =>
+    cardModel(item(over), { nowMs: NOW }).withheld;
+
+  test("private notes are named in place of the content words, and the choices stay", () => {
+    const about = { bodyWithheld: true, hidden: ["people"] };
+    expect(withheld(about)).toBe(
+      "Used private profile notes, so what it sent is hidden. It can still be allowed or refused.",
+    );
+    expect(withheld({ ...about, state: "expired" })).toBe(
+      "Used private profile notes, so what it sent is hidden.",
+    );
+    // A question is answered, never allowed or refused.
+    expect(withheld({ ...about, kind: "question" })).toBe(
+      "Used private profile notes, so what it sent is hidden.",
+    );
+    expect(withheld({ bodyWithheld: true })).toBe(
+      "What it sent is hidden: you can't read this harness's content.",
+    );
+    expect(withheld({})).toBeNull();
+    const choices = [choice("grant"), choice("deny")];
+    const model = cardModel(item({ ...about, choices }), { nowMs: NOW, you: YOU() });
+    expect(model.choices.map((each: { id: string }) => each.id)).toEqual(["grant", "deny"]);
+    expect(SOURCE).toContain('line("muted attention-withheld", m.withheld)');
+  });
+});
+
 /** The contract's choice rows, read from its source. */
 function choiceRows(): Array<{ kind: string; choice: string; does: string }> {
   return [
@@ -462,7 +489,8 @@ describe("the choices", () => {
     });
     expect(act("compile")).toMatchObject({
       label: "Recompile",
-      effect: "Rebuilds the bundle from the spec.",
+      effect:
+        "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
     });
     expect(act("dream-run")?.label).toBe("Run the memory review");
     expect(act("eval")).toMatchObject({
@@ -658,10 +686,10 @@ describe("the choices", () => {
   test("a person's merge choice is announced as an approval: Home merges it later, and may not", () => {
     expect(acts.doneWords("merge")).not.toContain("Merged");
     expect(acts.doneWords("merge")).toBe(
-      "Approved. Home merges it at the checked commit and reports here if it can't.",
+      "Approved. Home merges it at exactly this commit and reports here if it can't.",
     );
     expect(acts.choiceRow("merge-ready", "merge")?.effect).toBe(
-      "Approves the merge. Home merges it at the exact commit that was checked.",
+      "Approves the merge. Home merges it at exactly this commit.",
     );
   });
 

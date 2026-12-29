@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ensureAccessSetUp,
@@ -445,7 +445,11 @@ describe("joining is on record", () => {
     expect(rows.map((row) => row["state"])).toEqual(["accepted", "succeeded"]);
     expect(rows[0]?.["actor"]).toBe(member.answer["principal"]);
     expect(String(rows[0]?.["target"]).startsWith("home/cmd/")).toBe(true);
-    expect((member.answer["receipt"] as Record<string, unknown>)["id"]).toBe(rows[0]?.["id"]);
+    const receipt = member.answer["receipt"] as Record<string, unknown>;
+    expect(receipt["id"]).toBe(rows[0]?.["id"]);
+    // The record says which computer it was; whoever joined is not told its name.
+    expect(rows[0]?.["executor"]).toHaveProperty("host", hostname());
+    expect(receipt["executor"]).toHaveProperty("host", "this Home's computer");
     // A second acceptance of the same code is refused and writes none.
     await acceptInvite(t.fetchRaw, code, "Bo").catch(() => undefined);
     expect(joins(t)).toHaveLength(2);
@@ -459,6 +463,12 @@ describe("joining is on record", () => {
     const rows = joins(t);
     expect(rows.map((row) => row["state"])).toEqual(["accepted", "succeeded"]);
     expect(rows[0]?.["actor"]).toBe(joined.body["principal"]);
+    const receipt = joined.body["receipt"] as Record<string, unknown>;
+    expect(receipt["id"]).toBe(rows[0]?.["id"]);
+    // This answer keeps to the same rule: the record names the computer, the answer does not.
+    expect(rows[0]?.["executor"]).toHaveProperty("host", hostname());
+    expect(receipt["executor"]).toHaveProperty("host", "this Home's computer");
+    expect(JSON.stringify(joined.body)).not.toContain(hostname());
   });
 });
 

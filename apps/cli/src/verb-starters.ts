@@ -289,11 +289,13 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
       railway: "anyone",
       heroku: "anyone",
       promote: "anyone",
-      rollback: "anyone",
+      // With `--to` it runs an earlier build again, and asks for itself.
+      rollback: asks("deploy-rollback-cmd.ts", "agentToolRefusal"),
       canary: "anyone",
       approve: legacy("DEPLOY_APPROVE_SCHEMA"),
-      // Home queues it once a version is approved; it keeps its own check.
-      activate: "anyone",
+      // Home queues it once a version is approved; an agent's tool may not.
+      activate: asks("deploy-activate-cmd.ts", "agentToolRefusal"),
+      gates: "anyone",
       list: "reads",
     },
   },
@@ -506,6 +508,14 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
   },
   rate: legacy("RATE_SCHEMA", unlessAdjudicating),
   redteam: { sub: { "": "reads", generate: "anyone", report: "anyone" } },
+  rehearse: {
+    sub: {
+      // The process it runs the job in (`_run`) has no word: its environment holds no marker.
+      run: asks("rehearse-cmd.ts", "agentToolRefusal"),
+      list: "reads",
+      show: "reads",
+    },
+  },
   repo: {
     sub: {
       list: "reads",

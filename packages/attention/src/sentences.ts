@@ -22,15 +22,29 @@ const GATE_WORDS: Readonly<Record<string, string>> = {
 };
 
 /** Why a gate did not pass, in words. */
-const REASON_WORDS: Readonly<Record<string, string>> = {
+export const REASON_WORDS: Readonly<Record<string, string>> = {
   checks_failed: "checks failed",
   checks_missing: "no checks ran",
-  protected_path: "it changes a protected path",
+  not_listed: "it changes a file that isn't on the rule's list",
+  protected_path: "it changes a file that always waits for a person",
+  test_or_setup: "it changes a test, a setup file or a file its checks use",
+  unusual_file:
+    "it changes a symbolic link, a submodule, or a file that isn't plain text or has an unusual name",
   review_required: "a review is required",
   over_limit: "it is too large",
   stale: "the base or the branch moved",
   no_evidence: "nothing to check it against",
 };
+
+/** A gate that kept a rule from merging, in words, with why and on which base. */
+function gateWords(gate: unknown, reason: unknown, base: unknown): string {
+  const why = [
+    REASON_WORDS[String(reason)],
+    base === "earlier" ? "on an earlier base" : undefined,
+  ].filter((part) => part !== undefined);
+  const said = GATE_WORDS[String(gate)] ?? "a check did not pass";
+  return why.length === 0 ? said : `${said} (${why.join(", ")})`;
+}
 
 /** Why a rule paused, in words. */
 const SUSPEND_WORDS: Readonly<Record<string, string>> = {
@@ -123,9 +137,9 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "merge-ready.pending": (p) =>
     `Pull request #${p["pr"] ?? "?"} in ${p["binding"] ?? "its repository"} is ready to merge`,
   "why.merge-not-applied": (p) =>
-    `Not merged automatically: ${GATE_WORDS[String(p["gate"])] ?? "a check did not pass"}${
-      typeof p["reason"] === "string" && REASON_WORDS[p["reason"]] !== undefined
-        ? ` (${REASON_WORDS[p["reason"]]})`
+    `Not merged automatically: ${gateWords(p["gate"], p["reason"], p["base"])}${
+      p["alsoGate"] !== undefined
+        ? `, and ${gateWords(p["alsoGate"], p["alsoReason"], p["alsoBase"])}`
         : ""
     }.`,
   "delegation-alert.rolled-back": (p) =>
@@ -203,7 +217,7 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "setup.open": "Opens the place that fixes it.",
   "policy-conflict.keep-agreement": "Opens Setup › Authority, which names the setting to remove.",
   "policy-conflict.keep-setting": "Keeps the setting until the agreement or the setting changes.",
-  "merge-ready.merge": "Approves the merge. Home merges it at the exact commit that was checked.",
+  "merge-ready.merge": "Approves the merge. Home merges it at exactly this commit.",
   "merge-ready.not-yet": "Leaves it unmerged. A new commit on it asks again.",
   "delegation-alert.acknowledge": "Marks it seen. The rule stays as it is.",
   "delegation-alert.inspect": "Opens what happened, with its evidence.",
@@ -223,7 +237,8 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
  */
 export const JOB_EFFECTS: Readonly<Record<string, string>> = {
   doctor: "Checks the harness's setup and says what it finds. It changes nothing.",
-  compile: "Rebuilds the bundle from the spec.",
+  compile:
+    "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
   optimize: "Starts an optimize run. It uses model credits and proposes changes for you to review.",
   "dream-run": "Starts the memory review now. It uses model credits.",
   eval: "Starts an eval run. It uses model credits.",

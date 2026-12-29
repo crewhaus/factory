@@ -46,7 +46,7 @@ import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { RUNS_RESUME_JOB_KIND, runsResumeArgv } from "@crewhaus/harness-supervisor/job-kinds";
 import { permissionMessage } from "../access";
-import { ADVISOR_JOB_ARGV, ADVISOR_JOB_PERMISSIONS } from "../advisor";
+import { ADVISOR_JOB_PERMISSIONS, advisorJobArgv } from "../advisor";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { preferSide } from "../knowledge-conflicts";
 import { adjudicateReview } from "../review";
@@ -109,7 +109,7 @@ function advisorJobOf(ctx: V1Context, entry: HangarHarnessEntry, itemId: string)
     (f) => f.id === itemId && f.status === "open",
   );
   const kind = finding?.action?.kind === "job" ? finding.action.jobKind : null;
-  const argv = kind === null ? undefined : ADVISOR_JOB_ARGV[kind];
+  const argv = kind === null ? undefined : advisorJobArgv(entry.dir, kind);
   if (kind === null || argv === undefined) return undefined;
   return { kind, argv, permission: ADVISOR_JOB_PERMISSIONS[kind] ?? "h.job.run" };
 }

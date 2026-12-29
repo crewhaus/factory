@@ -372,3 +372,25 @@ describe("the check order", () => {
     ]);
   });
 });
+
+describe("a spending limit is a number a run can reach", () => {
+  const withBudget = (text: string) =>
+    `name: b\ntarget: cli\nagent:\n  model: claude-sonnet-4-6\n  instructions: x\n${text}`;
+
+  test("`.inf` is refused wherever a limit is written, and a plain number is not", () => {
+    for (const [text, says] of [
+      ["budget: { usd: .inf }\n", "budget"],
+      ["budget: { usd: 5, period: { every: day, usd: .inf } }\n", "budget"],
+      ["models:\n  own: { model: m/x, cost: { max_usd: .inf } }\n", "models"],
+    ] as const) {
+      let said = "";
+      try {
+        parseSpec(withBudget(text));
+      } catch (err) {
+        said = String(err);
+      }
+      expect([text, said.includes(says)]).toEqual([text, true]);
+      expect(() => parseSpec(withBudget(text.replace(".inf", "7")))).not.toThrow();
+    }
+  });
+});

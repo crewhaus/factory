@@ -1,15 +1,16 @@
 /**
- * The floors read an MCP tool's input strings as paths: a relative path that
- * leads out of the working directory is compared where it lands from there.
- * On a `managed` run that keeps a declared environment file outside the
- * workspace, a read-only tool given that file's relative spelling is refused
- * by the credential check, and a tool that is not read-only by the
+ * The floors read the strings of a tool that declares no paths as paths, an
+ * object's keys and the path a `file:` URL names included: each is compared
+ * where it lands, from the working directory or the home directory, with every
+ * link along it followed. On a `managed` run that keeps a declared environment
+ * file outside the workspace, a read-only tool given a spelling of that file is
+ * refused by the credential check, and a tool that is not read-only by the
  * runtime-state floor, before the server sees the call, in auto mode with no
  * rule.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderAdapter, ProviderRequest, StreamEvent } from "@crewhaus/adapter-anthropic";
 import { McpError } from "@crewhaus/errors";
@@ -100,6 +101,71 @@ function oneCall(input: Record<string, unknown>): ProviderAdapter {
   };
 }
 
+/** What one call decided, and the inputs the server received. */
+type Run = {
+  readonly called: ReadonlyArray<Record<string, unknown>>;
+  readonly decision: string | undefined;
+  readonly reason: string | undefined;
+};
+
+/** One call of the server's tool on a managed run in the working directory, in auto mode with no rule. */
+async function runOnce(input: Record<string, unknown>, readOnly: boolean): Promise<Run> {
+  const called: Array<Record<string, unknown>> = [];
+  const catalog = new ToolCatalog();
+  await registerMcpServer(fakeHost(called), "files", catalog, { defaults: { readOnly } });
+  const runContext = createRunContext();
+  const decisions: Array<{ decision: string; reason?: string }> = [];
+  runContext.eventBus.subscribe((e) => {
+    if (e.kind === "permission_decision") {
+      decisions.push(e as unknown as { decision: string; reason?: string });
+    }
+  });
+  await runChatLoop({
+    model: "claude-haiku-4-5",
+    instructions: "test",
+    _adapter: oneCall(input),
+    runContext,
+    sessionRootDir: join(process.cwd(), ".crewhaus", "sessions"),
+    tools: catalog.list(),
+    singleTurn: true,
+    seedMessages: [{ role: "user", content: "go" }],
+    permissionMode: "auto",
+    sessionTarget: "managed",
+    settingsDir: null,
+    permissionRules: { ...emptyRuleSet, builtin: [...BUILTIN_DEFAULT_RULES] },
+    installSigintHandler: false,
+    spinner: false,
+    stdout: () => {},
+  });
+  return { called, decision: decisions[0]?.decision, reason: decisions[0]?.reason };
+}
+
+/**
+ * `body` in a workspace that declares `envFile`, with `../harness.env`, a link `up` to the
+ * directory above and a link `lnk` to one beside the workspace.
+ */
+async function inHarness(envFile: string, body: (base: string) => Promise<void>): Promise<void> {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "mcp-floor-lands-")));
+  const ws = join(base, "ws");
+  mkdirSync(join(ws, ".crewhaus", "sessions"), { recursive: true });
+  writeFileSync(
+    join(ws, ".crewhaus", "settings.json"),
+    JSON.stringify({ manager: { envFiles: [envFile] } }),
+  );
+  writeFileSync(join(base, "harness.env"), "X=1\n");
+  mkdirSync(join(base, "inner"));
+  symlinkSync("..", join(ws, "up"));
+  symlinkSync(join(base, "inner"), join(ws, "lnk"));
+  const before = process.cwd();
+  process.chdir(ws);
+  try {
+    await body(base);
+  } finally {
+    process.chdir(before);
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
 describe("an MCP tool's relative path is compared where it lands", () => {
   test("on a managed run, a declared environment file outside the workspace is refused by its relative spelling", async () => {
     // A base of its own, so `../harness.env` is this test's file and no other.
@@ -167,5 +233,74 @@ describe("an MCP tool's relative path is compared where it lands", () => {
       process.chdir(home);
       rmSync(base, { recursive: true, force: true });
     }
+  }, 20_000);
+
+  test("a string of a tool that declares no paths is compared where it lands, through links, as a URL and as an object's key", async () => {
+    await inHarness("../harness.env", async (base) => {
+      const kept = join(base, "harness.env");
+      for (const input of [
+        { path: "up/harness.env" },
+        { path: "lnk/../harness.env" },
+        { path: `file://${kept}` },
+        { path: "x", [kept]: "v" },
+      ]) {
+        const reader = await runOnce(input, true);
+        expect({ input, decision: reader.decision, called: reader.called }).toEqual({
+          input,
+          decision: "deny",
+          called: [],
+        });
+        expect(reader.reason).toContain("names a credential file");
+        const writer = await runOnce(input, false);
+        expect({ input, decision: writer.decision, called: writer.called }).toEqual({
+          input,
+          decision: "deny",
+          called: [],
+        });
+        expect(writer.reason).toContain("names a path where");
+        expect(writer.reason).toContain("no rule can allow that");
+      }
+      // What names no kept file reaches the server whole, its keys included.
+      const input = { path: "notes/today.txt", [join(base, "other.env")]: "v" };
+      for (const readOnly of [true, false]) {
+        expect(await runOnce(input, readOnly)).toMatchObject({
+          decision: "allow",
+          called: [input],
+        });
+      }
+    });
+    // Ten runs in real loops: slow by construction on CI runners.
+  }, 20_000);
+
+  test("a string of a tool that declares no paths that starts with `~/` is compared from the home directory", async () => {
+    // A name of the test's own: nothing is written in the home directory, and nothing needs to be there.
+    const name = `no-such-${crypto.randomUUID()}.env`;
+    await inHarness(join(homedir(), name), async () => {
+      const reader = await runOnce({ path: `~/${name}` }, true);
+      expect(reader).toMatchObject({ decision: "deny", called: [] });
+      expect(reader.reason).toContain("names a credential file");
+      const writer = await runOnce({ path: "~/.crewhaus/settings.json" }, false);
+      expect(writer).toMatchObject({ decision: "deny", called: [] });
+      expect(writer.reason).toContain("names a path where");
+      expect(writer.reason).toContain("no rule can allow that");
+      const plain = await runOnce({ path: `~/other-${name}` }, true);
+      expect(plain.decision).toBe("allow");
+      expect(plain.called).toHaveLength(1);
+    });
+    // Three runs in real loops: slow by construction on CI runners.
+  }, 20_000);
+
+  test("a long message of a tool that declares no paths reaches the server", async () => {
+    await inHarness("../harness.env", async () => {
+      for (const path of ["hello world ".repeat(400), "\u65e5\u672c\u8a9e ".repeat(400)]) {
+        for (const readOnly of [true, false]) {
+          expect(await runOnce({ path }, readOnly)).toMatchObject({
+            decision: "allow",
+            called: [{ path }],
+          });
+        }
+      }
+    });
+    // Four runs in real loops: slow by construction on CI runners.
   }, 20_000);
 });

@@ -360,6 +360,22 @@ export const CORE_MODULE = {
       cliTwin: TWINS.deployActivate,
     },
     {
+      id: "deployments.rollback",
+      permission: "h.deploy",
+      idempotent: false,
+      effect: "local",
+      cliTwin: TWINS.deployRollback,
+      noRowReason: "crewhaus deploy rollback submits this itself.",
+    },
+    {
+      id: "deployments.prepare",
+      permission: "h.deploy",
+      idempotent: false,
+      effect: "local",
+      cliTwin: TWINS.compileStage,
+      noRowReason: "A build is prepared by a job, which records the receipt it runs under.",
+    },
+    {
       id: "controls.pause",
       permission: "h.control",
       idempotent: true,

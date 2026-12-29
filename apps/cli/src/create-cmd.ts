@@ -1071,6 +1071,55 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
 // Home's own model
 // ---------------------------------------------------------------------------
 
+/** What a `create model` line asks for, or why it is not one. */
+type ModelAsked =
+  | { readonly does: "read" | "clear" }
+  | { readonly does: "set"; readonly connection: ModelConnection }
+  | { readonly problem: string };
+
+function modelAsked({ positional, values, booleans }: FamilyArgs): ModelAsked {
+  const [action, name, ...extra] = positional;
+  if (booleans.has("clear")) {
+    return action === undefined ? { does: "clear" } : { problem: "--clear takes nothing else" };
+  }
+  if (action === undefined) return { does: "read" };
+  const slash = name?.indexOf("/") ?? -1;
+  if (action !== "set" || name === undefined || slash < 1 || extra.length > 0) {
+    return { problem: "name the model as <provider>/<model>: create model set …" };
+  }
+  const provider = name.slice(0, slash);
+  const keyVariable =
+    values.get("key-variable")?.[0] ??
+    (Object.hasOwn(MODEL_CONNECTION_PROVIDERS, provider)
+      ? MODEL_CONNECTION_PROVIDERS[provider as keyof typeof MODEL_CONNECTION_PROVIDERS]
+      : undefined);
+  const block = {
+    provider,
+    model: name.slice(slash + 1),
+    ...(keyVariable !== undefined ? { keyVariable } : {}),
+  };
+  const checked = modelConnectionOf(block);
+  if (checked.state !== "set") {
+    const why = checked.state === "invalid" ? checked.reason : undefined;
+    return { problem: why ?? "that is not a model Home can ask" };
+  }
+  const { keyVariable: held } = checked.connection;
+  return RESERVED_ENV_NAMES.has(held) || held.startsWith("CREWHAUS_")
+    ? { problem: "that name is one CrewHaus sets itself; name your key's own variable" }
+    : { does: "set", connection: checked.connection };
+}
+
+/** Whether `create model` takes this line, asked before one is said to run on Home's computer. */
+export const isModelLine = (args: FamilyArgs): boolean => !("problem" in modelAsked(args));
+
+/** A verb's own usage, as `crewhaus create --help` prints it. */
+export function createUsage(verb: string): readonly string[] {
+  const at = USAGE.findIndex((line) => line.includes(`crewhaus create ${verb} `));
+  if (at < 0) return [];
+  const next = USAGE.slice(at + 1).findIndex((line) => !/^ {20,}\S/.test(line));
+  return USAGE.slice(at, at + 1 + next).map((line) => line.replace(/^usage: | {7}/, ""));
+}
+
 /** Set or clear Home's model connection. Its receipt names the provider, the model and the variable. */
 function saveModel(
   cx: Context,
@@ -1092,9 +1141,8 @@ function saveModel(
 }
 
 function model(cx: Context): CreateOutput | Promise<CreateOutput> {
-  const [action, name, ...extra] = cx.args.positional;
-  const clear = cx.args.booleans.has("clear");
-  if (action === undefined && !clear) {
+  const asked = modelAsked(cx.args);
+  if (!("problem" in asked) && asked.does === "read") {
     const read = readModelConnection(cx.hangarRoot);
     if (cx.json) return { lines: [jsonOut({ model: read })], exitCode: 0 };
     return {
@@ -1114,37 +1162,13 @@ function model(cx: Context): CreateOutput | Promise<CreateOutput> {
   }
   const owner = homeOwnerCheck(cx.env, { identity: cx.identity });
   if (!owner.ok) throw new CreateCmdError(owner.reason, "forbidden");
-  if (clear) {
-    if (action !== undefined) throw new CreateCmdError("--clear takes nothing else");
+  if ("problem" in asked) throw new CreateCmdError(asked.problem);
+  if (asked.does !== "set") {
     return saveModel(cx, undefined, ["Home has no model connection now."]);
   }
-  const slash = name?.indexOf("/") ?? -1;
-  if (action !== "set" || name === undefined || slash < 1 || extra.length > 0) {
-    throw new CreateCmdError("name the model as <provider>/<model>: create model set …");
-  }
-  const provider = name.slice(0, slash);
-  const keyVariable =
-    cx.args.values.get("key-variable")?.[0] ??
-    (Object.hasOwn(MODEL_CONNECTION_PROVIDERS, provider)
-      ? MODEL_CONNECTION_PROVIDERS[provider as keyof typeof MODEL_CONNECTION_PROVIDERS]
-      : undefined);
-  const block = {
-    provider,
-    model: name.slice(slash + 1),
-    ...(keyVariable !== undefined ? { keyVariable } : {}),
-  };
-  const checked = modelConnectionOf(block);
-  if (checked.state !== "set") {
-    throw new CreateCmdError(
-      checked.state === "invalid" ? checked.reason : "that is not a model Home can ask",
-    );
-  }
-  const { keyVariable: held } = checked.connection;
-  if (RESERVED_ENV_NAMES.has(held) || held.startsWith("CREWHAUS_")) {
-    throw new CreateCmdError("that name is one CrewHaus sets itself; name your key's own variable");
-  }
-  return saveModel(cx, checked.connection, [
-    `Home asks ${provider}/${checked.connection.model}.`,
-    `  Its key is read from ${checked.connection.keyVariable} in Home's own environment, each time.`,
+  const { provider, model: name, keyVariable } = asked.connection;
+  return saveModel(cx, asked.connection, [
+    `Home asks ${provider}/${name}.`,
+    `  Its key is read from ${keyVariable} in Home's own environment, each time.`,
   ]);
 }
