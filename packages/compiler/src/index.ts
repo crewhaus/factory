@@ -92,6 +92,7 @@ import type {
   IrWorkflowV0,
 } from "@crewhaus/ir";
 import { VALIDATING_PASSES, applyPasses as applyIrPassesFn } from "@crewhaus/ir-passes";
+import { specRevision } from "@crewhaus/ir/policy";
 import type { ModelProfile, RouteRule } from "@crewhaus/model-plan";
 import {
   HYBRID_FAMILIES_BY_SHAPE,
@@ -396,11 +397,11 @@ export function compile(yamlText: string, opts: CompileOptions = {}): CompileRes
   // Cluster S — the eval-entry variant is chosen at the SAME point in the
   // pipeline as the ordinary emit (post-passes), so the two bundles cannot
   // drift. `undefined` = this shape needs no re-emission.
+  const emitOpts = { readme: opts.readme !== false, specHash: specRevision(yamlText) };
   const emitted =
     opts.evalEntry === true
-      ? (emitSourceBundleWithEvalEntry(ir, { readme: opts.readme !== false }) ??
-        emit(ir, { readme: opts.readme !== false }))
-      : emit(ir, { readme: opts.readme !== false });
+      ? (emitSourceBundleWithEvalEntry(ir, emitOpts) ?? emit(ir, emitOpts))
+      : emit(ir, emitOpts);
   // Whichever variant it is, a spec under another name is named to the floor of its run.
   const bundle = withSpecFileLine(emitted, opts.specFile);
   return {

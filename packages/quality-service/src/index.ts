@@ -18,6 +18,11 @@ export {
   toolCallOf,
 } from "./baseline-moves";
 export {
+  type CalibrationTarget,
+  type GradersRead,
+  calibrationNeedsOwner,
+} from "./calibration-owner";
+export {
   CHANGES_ADOPT_CMD,
   type AdoptAnswer,
   type AdoptOptions,
@@ -39,6 +44,7 @@ export {
   declineChange,
   observeChanges,
   rollbackChange,
+  rollbackClassOf,
   WITHDRAW_FROM,
   withdrawChange,
 } from "./adopt";

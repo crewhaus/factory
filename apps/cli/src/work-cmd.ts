@@ -66,7 +66,11 @@ import {
   viewContext,
   workSpecFacts,
 } from "@crewhaus/tool-work/work-items";
-import { attemptView } from "@crewhaus/tool-work/workspace";
+import {
+  activeBindingsOrProblem,
+  attemptView,
+  noActiveBindings,
+} from "@crewhaus/tool-work/workspace";
 import { parse as parseYaml } from "yaml";
 import {
   type DaemonCommandOptions,
@@ -75,6 +79,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { homeAddress } from "./github-access";
 import { escapeControls, exitLines, jsonOut } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
@@ -318,8 +323,10 @@ async function publishVerb(
   deps: WorkDeps,
   opts: DaemonCommandOptions,
 ): Promise<WorkOutput> {
+  const hangarRoot = resolveHangarRoot(opts.env ?? process.env);
   const plan = workspaceCommands({
-    hangarRoot: resolveHangarRoot(opts.env ?? process.env),
+    hangarRoot,
+    ...homeAddress(hangarRoot, opts.cwd),
     ...deps.workspace,
   }).publish(head, PERSON, wi);
   if (!plan.ok) return refusedOutput("publish", plan.refusal);
@@ -436,6 +443,10 @@ async function mergeVerb(
 ): Promise<WorkOutput> {
   const ref = workRefOf(head.harness, wi);
   if (mergeItemOf(head.harnessDir, ref) === undefined) {
+    const why = noActiveBindings(head.harnessDir);
+    if (why?.state === "not-active") {
+      return { lines: [`work ${verb}: ${why.message}`], exitCode: refusalExit("unavailable") };
+    }
     return {
       lines: [`work ${verb}: ${wi} has no pull request this harness opened`],
       exitCode: EXIT_FOR_ERROR.conflict,
@@ -630,6 +641,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
   const work = workCommands({
     githubIssue: (h, ref) =>
       issueSource(h.harnessDir, ref, {
+        build: activeBindingsOrProblem(h.harnessDir),
         env: loadEnvChain(h.harnessDir).vars,
         hangarRoot: resolveHangarRoot(opts.env ?? process.env),
       }),

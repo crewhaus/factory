@@ -3450,7 +3450,7 @@ describe("the release notes name what guarded spec writes change for every harne
     const run = functionBody(read("apps/cli/src/index.ts"), "async function runRun(");
     const disclose = run.indexOf("discloseSurfaceChange(absSpec, yamlText);");
     expect(disclose).toBeGreaterThan(-1);
-    expect(run.indexOf("runRunCli(args, ir, specPath)")).toBeGreaterThan(disclose);
+    expect(run.indexOf("runRunCli(args, ir, specPath, specHash)")).toBeGreaterThan(disclose);
     expect(run.indexOf("runRunBrowser(args, ir, ")).toBeGreaterThan(disclose);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-disclose-")));
     try {
@@ -4496,7 +4496,9 @@ describe("the release notes name what the decision service changes for every har
     const commonAt = serve.indexOf("const commonOptions = {");
     expect(commonAt).toBeGreaterThan(-1);
     expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n {4}specFile,\n/);
-    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);");
+    expect(cli).toMatch(
+      /await buildServeRuntime\(\s*args,\s*cliIr,\s*runSpecDirOf\(absSpec\),\s*absSpec,\s*specRevision\(yamlText\),?\s*\);/,
+    );
     // `crewhaus changes check` names the real directory of the spec the change targets.
     const quality = readFileSync(join(ROOT, "apps", "cli", "src", "quality-runners.ts"), "utf8");
     const qualityAt = quality.indexOf("runEvalCore({");
@@ -6538,14 +6540,14 @@ describe("the release notes name the spec edits Home refuses for a hidden value'
       "return await commitHomeChange(ctx, file, {",
     );
     const preview = bodyOf("export async function previewHomeEdits(", "\n}\n");
-    expect(commit).toContain("placeholderRefusal(before, yamlText)");
-    expect(preview.split("placeholderPreview(before, edits, preview)")).toHaveLength(3);
+    expect(commit).toContain("placeholderRefusal(before, yamlText, ");
+    expect(preview.split("placeholderPreview(before, edits, preview, ")).toHaveLength(3);
     const bullet = bulletFor(
       "Home refuses a spec edit that would write a hidden value's placeholder.",
     );
     expect(bullet).toContain("`[redacted]`");
     expect(bullet).toContain("`«NAME»`");
-    expect(bullet).toContain("does not already hold at that place");
+    expect(bullet.replace(/\s+/g, " ")).toContain("that the file does not already hold.");
     expect(bullet).toContain("whether or not the name is one of the harness's secrets");
     expect(bullet).not.toContain("placeholder for one of the harness's secrets");
     expect(bullet).toContain("`edit_rejected`");
@@ -10542,6 +10544,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
     const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
     const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
     const { startRefusal } = await import("../apps/cli/src/verb-starters");
+    const { calibrationApplyRefusal } = await import("../apps/cli/src/judge-calibrate");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
     const dir = join(root, "h");
     try {
@@ -10550,6 +10553,19 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         join(dir, "crewhaus.yaml"),
         "name: demo\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\nbudget:\n  usd: 5\n  period: {every: month, usd: 1}\n",
       );
+      // A protected criterion, which a judge calibration could move.
+      mkdirSync(join(dir, "eval"));
+      writeFileSync(
+        join(dir, "eval", "graders.yaml"),
+        "graders:\n  - {name: exact, type: exact_match}\ncriteria:\n  - {id: tone, measured_by: [exact], protected: true}\n",
+      );
+      // Two harnesses that protect nothing, with a checks file and a baseline nobody can read.
+      const unread = ["checks", "baseline"].map((name) => join(root, name));
+      const [unreadChecks = "", unreadBaseline = ""] = unread;
+      mkdirSync(join(unreadChecks, "eval"), { recursive: true });
+      symlinkSync(join(dir, "crewhaus.yaml"), join(unreadChecks, "eval", "graders.yaml"));
+      mkdirSync(join(unreadBaseline, ".crewhaus", "evals"), { recursive: true });
+      writeFileSync(join(unreadBaseline, ".crewhaus", "evals", "baselines.json"), "{");
       const base = {
         harnessDir: dir,
         target: "cli",
@@ -10576,6 +10592,12 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         async (env: Record<string, string>) => ({
           exitCode: (await startRefusal(argv, env))?.exitCode ?? 0,
         });
+      const calibrate = (harnessDir: string) => async (env: Record<string, string>) => ({
+        exitCode:
+          calibrationApplyRefusal({ harnessDir, specName: "demo", env }) === undefined
+            ? 0
+            : EXIT_FOR_ERROR.forbidden,
+      });
       const moves: Record<
         string,
         (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
@@ -10605,6 +10627,9 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         "review next": dispatch("review", "next"),
         "rate --adjudicate": dispatch("rate", "--session", "s", "--thumbs", "up", "--adjudicate"),
         "feedback --adjudicate": dispatch("feedback", "--session", "s", "--adjudicate"),
+        "judge calibrate --apply": calibrate(dir),
+        "judge calibrate --apply, the checks file unreadable": calibrate(unreadChecks),
+        "judge calibrate --apply, a baseline unreadable": calibrate(unreadBaseline),
         "runs resume --decision": (env) =>
           runRunsCommand(
             ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
@@ -10680,6 +10705,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       "there `--ignore-pause` counts for nothing, so a run, an eval or `daemon submit` on a paused harness exits 39",
       "`budget extend`, `deploy approve`, `work merge` and `revert`",
       "`runs resume --decision`",
+      "applying a judge calibration while a criterion is protected, or while the checks file or a baseline can't be read",
       "adopting, rolling back or live-checking a change",
       "setting Home's model",
       "removing a harness a setup made",

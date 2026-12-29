@@ -18,12 +18,12 @@ import {
 } from "@crewhaus/control-contract";
 import { append, fleetChangesLedger, projectEventsLedger, resume } from "@crewhaus/control-records";
 import { createProjectTools } from "@crewhaus/tool-project";
-import { writeBindings } from "../../../tool-work/src/workspace/bindings";
 import {
   type Bench,
   REPO,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
 } from "../../../tool-work/src/workspace/test-helpers";
 import { bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
@@ -50,7 +50,7 @@ beforeAll(async () => {
   } as never);
   h = await home.harness("project-events", { specExtra: "tools: [read]" });
   b = await bench(h.dir);
-  writeBindings(h.dir, b.bindings);
+  await bindActiveBuild(h.dir, b.bindings);
   writeFileSync(join(h.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   folder = realpathSync(mkdtempSync(join(tmpdir(), "project-events-folder-")));
   writeFileSync(join(folder, "README.md"), "# planted-title-text\n");

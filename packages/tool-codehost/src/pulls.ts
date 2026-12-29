@@ -6,7 +6,7 @@
  *
  * - {@link findPullByHead}, {@link createPull}, {@link updatePull}, {@link getPull},
  *   {@link pullReview}, {@link listBaseCommits}, {@link mergePull}, {@link pullFiles},
- *   {@link commitChecks}, {@link pullsOfCommit}, {@link branchTip}, {@link branchRules} and {@link commentOnPull}
+ *   {@link pullCommits}, {@link commitChecks}, {@link pullsOfCommit}, {@link branchTip}, {@link branchRules} and {@link commentOnPull}
  *   each take a {@link CallCtx}, which {@link withPullsCall} builds for one API origin
  *   alone.
  * - A second create for one head answers `{exists: true}`: the 422 GitHub sends then is
@@ -14,6 +14,8 @@
  * - `getPull` sends an `If-None-Match` validator and answers `notModified` on a 304; a
  *   403 with no requests left, or a 429, answers `rateLimited` with the wait the host
  *   asked for.
+ * - {@link mergePull} sends the caller's own commit title and message with a merge and a squash,
+ *   and refuses a text that would make the host skip its checks ({@link skipsChecks}).
  *
  * `PrCreate`, `PrUpdate` and `PrGet` make their GitHub requests through
  * {@link postPull}, {@link patchPull} and {@link fetchPull}, so the tools and this module
@@ -29,6 +31,9 @@ import {
   redactorFor,
   startDeadline,
 } from "./net";
+import { skipsChecks } from "./skip-words";
+
+export { skipsChecks, withoutSkipWords } from "./skip-words";
 
 /** A GitHub repository, `owner/name`. */
 export type RepoName = { readonly owner: string; readonly name: string };
@@ -92,6 +97,7 @@ export type PullInfo = {
   readonly state: "open" | "closed";
   readonly merged: boolean;
   readonly draft: boolean;
+  readonly title?: string;
   readonly headRef: string;
   readonly headSha: string;
   readonly baseRef: string;
@@ -140,6 +146,7 @@ export function pullInfoOf(raw: unknown): PullInfo | undefined {
   const head = rec(r?.["head"]);
   const base = rec(r?.["base"]);
   const state = str(r, "state");
+  const title = str(r, "title");
   const headRef = str(head, "ref");
   const headSha = str(head, "sha");
   const baseRef = str(base, "ref");
@@ -164,6 +171,7 @@ export function pullInfoOf(raw: unknown): PullInfo | undefined {
     state,
     merged: r?.["merged"] === true || mergedAt !== undefined,
     draft: r?.["draft"] === true,
+    ...(title !== undefined ? { title } : {}),
     headRef,
     headSha,
     baseRef,
@@ -332,6 +340,18 @@ export async function pullReview(
 /** One commit on a branch: its SHA and its message. */
 export type CommitLine = { readonly sha: string; readonly message: string };
 
+/** The rows of a list of commits that carry both; any other is left out. */
+function commitLinesOf(json: unknown): CommitLine[] {
+  const commits: CommitLine[] = [];
+  for (const raw of Array.isArray(json) ? json : []) {
+    const r = rec(raw);
+    const sha = str(r, "sha");
+    const message = str(rec(r?.["commit"]), "message");
+    if (sha !== undefined && message !== undefined) commits.push({ sha, message });
+  }
+  return commits;
+}
+
 /** The newest commits on `sha` (a branch) since a time: `GET <repo>/commits?sha&since`. */
 export async function listBaseCommits(
   c: CallCtx,
@@ -348,14 +368,7 @@ export async function listBaseCommits(
     },
   });
   if (!res.ok) return failure(res, "listing commits");
-  const commits: CommitLine[] = [];
-  for (const raw of Array.isArray(res.json) ? res.json : []) {
-    const r = rec(raw);
-    const sha = str(r, "sha");
-    const message = str(rec(r?.["commit"]), "message");
-    if (sha !== undefined && message !== undefined) commits.push({ sha, message });
-  }
-  return { ok: true, commits };
+  return { ok: true, commits: commitLinesOf(res.json) };
 }
 
 // ---------------------------------------------------------------------------
@@ -366,8 +379,33 @@ export async function listBaseCommits(
 export type MergeMethod = "merge" | "squash" | "rebase";
 
 /**
- * Merge a pull request at exactly `sha`: `PUT <repo>/pulls/<n>/merge` with `sha` and
- * `merge_method`. The host checks the head itself, so a head that moved answers
+ * A merge at exactly `sha`. A `merge` and a `squash` make a commit of their own, so they carry
+ * its title and message; a `rebase` lands the author's commits as they are and takes neither.
+ */
+export type MergePullInput =
+  | {
+      readonly sha: string;
+      readonly method: "merge" | "squash";
+      readonly title: string;
+      readonly message: string;
+    }
+  | { readonly sha: string; readonly method: "rebase" };
+
+/** Why a merge's own commit text is not sent, or `undefined`. */
+function mergeTextProblem(input: MergePullInput): string | undefined {
+  if (input.method === "rebase") return undefined;
+  if (input.title.trim() === "" || input.message.trim() === "") {
+    return "merging: the merge's commit needs a title and a message";
+  }
+  return skipsChecks(`${input.title}\n\n${input.message}`)
+    ? "merging: the merge's commit text tells the host to skip its checks"
+    : undefined;
+}
+
+/**
+ * Merge a pull request at exactly `sha`: `PUT <repo>/pulls/<n>/merge` with `sha`,
+ * `merge_method` and, for a merge or a squash, `commit_title` and `commit_message`. A text that
+ * is empty, or would make the host skip its checks, is refused before any request. The host checks the head itself, so a head that moved answers
  * `head-moved` (409) and nothing is merged; a pull request the host will not merge (a
  * required review, a failing required check, a conflict) answers `not-mergeable` (405).
  */
@@ -375,7 +413,7 @@ export async function mergePull(
   c: CallCtx,
   repo: RepoName,
   number: number,
-  input: { readonly sha: string; readonly method: MergeMethod },
+  input: MergePullInput,
 ): Promise<
   | { readonly ok: true; readonly merged: true; readonly sha: string }
   | {
@@ -388,10 +426,18 @@ export async function mergePull(
   if (!SHA_TEXT_RE.test(input.sha)) {
     return { ok: false, status: 0, message: "merging: the head is not a full SHA" };
   }
+  const problem = mergeTextProblem(input);
+  if (problem !== undefined) return { ok: false, status: 0, message: problem };
   const res = await apiRequest(c, {
     method: "PUT",
     path: `${repoPathOf(repo)}/pulls/${number}/merge`,
-    body: { sha: input.sha, merge_method: input.method },
+    body: {
+      sha: input.sha,
+      merge_method: input.method,
+      ...(input.method !== "rebase"
+        ? { commit_title: input.title, commit_message: input.message }
+        : {}),
+    },
   });
   if (res.status === 409) return { ok: false, refused: "head-moved", status: 409 };
   if (res.status === 405) return { ok: false, refused: "not-mergeable", status: 405 };
@@ -455,6 +501,38 @@ export async function pullFiles(
     }
     if (files.length >= PULL_FILES_MAX) return { ok: true, files, complete: false };
     if (list.length < 100) return { ok: true, files, complete: true };
+  }
+}
+
+/** The most commits a host lists for one pull request; at that many the list is not complete. */
+export const PULL_COMMITS_MAX = 250;
+
+/**
+ * The commits a pull request holds, oldest first, page by page. `complete: false` at
+ * {@link PULL_COMMITS_MAX}, where the host stops listing them, and when a row can't be read.
+ */
+export async function pullCommits(
+  c: CallCtx,
+  repo: RepoName,
+  number: number,
+): Promise<
+  | { readonly ok: true; readonly commits: readonly CommitLine[]; readonly complete: boolean }
+  | PullFailure
+> {
+  const commits: CommitLine[] = [];
+  let rows = 0;
+  for (let page = 1; ; page += 1) {
+    const res = await apiRequest(c, {
+      method: "GET",
+      path: `${repoPathOf(repo)}/pulls/${number}/commits`,
+      query: { per_page: 100, page },
+    });
+    if (!res.ok) return failure(res, "listing the pull request's commits");
+    if (!Array.isArray(res.json)) return { ok: true, commits, complete: false };
+    rows += res.json.length;
+    commits.push(...commitLinesOf(res.json));
+    if (rows >= PULL_COMMITS_MAX) return { ok: true, commits, complete: false };
+    if (res.json.length < 100) return { ok: true, commits, complete: commits.length === rows };
   }
 }
 

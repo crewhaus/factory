@@ -8,7 +8,11 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { acquireMutatingLease } from "@crewhaus/control-records";
+import { currentLocalIdentity } from "@crewhaus/control-service";
 import type { Sample } from "@crewhaus/eval-dataset";
+import { createProcessOps } from "@crewhaus/harness-supervisor";
+import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
 import {
   type CalibrationPair,
   DEFAULT_JUDGE_CUT,
@@ -16,6 +20,7 @@ import {
   accuracyAt,
   buildCalibrationCard,
   buildCalibrationFile,
+  calibrationApplyRefusal,
   confusionAt,
   deriveTurnArms,
   dropDuplicateCandidates,
@@ -464,16 +469,18 @@ function newTempRoot(): string {
 }
 afterAll(() => {
   for (const dir of TMP_ROOTS) rmSync(dir, { recursive: true, force: true });
+  removeGovernedDirs();
 });
 
 async function runCli(
   cliArgs: ReadonlyArray<string>,
   cwd: string,
+  env: Readonly<Record<string, string>> = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([process.execPath, CLI_PATH, ...cliArgs], {
     cwd,
     // No ANTHROPIC creds → the judge path must exit cleanly, not fabricate.
-    env: { PATH: process.env["PATH"] ?? "" },
+    env: { PATH: process.env["PATH"] ?? "", ...env },
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -714,4 +721,261 @@ describe("crewhaus judge calibrate × categorical graders (NEW-graders-2)", () =
     // … and the run then stops at the dead judge endpoint, not earlier.
     expect(got.stderr).toContain("produced no usable scores");
   }, 20_000);
+});
+
+// -------- who applies a calibration --------
+
+describe("crewhaus judge calibrate --apply while a criterion is protected", () => {
+  const CHECKS = (isProtected: boolean): string =>
+    [
+      "graders:",
+      "  - name: exact",
+      "    type: exact_match",
+      "criteria:",
+      "  - id: tone",
+      "    measured_by: [exact]",
+      ...(isProtected ? ["    protected: true"] : []),
+      "",
+    ].join("\n");
+  /** What is there before: a refused calibration leaves these bytes. */
+  const PLANTED = '{"calibrations":{"other":{"minScore":0.9}}}\n';
+  const CALIBRATION = join(".crewhaus", "judge-calibration.json");
+  const ANA = { username: "ana", hostname: "laptop" };
+
+  /** A judge on this computer that scores every answer 5 and counts what it is asked. */
+  function judgeServer(onAsk: () => void = () => {}) {
+    const counted = { asked: 0 };
+    const chunk = (delta: unknown, finish: string | null) =>
+      `data: ${JSON.stringify({
+        id: "c",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "judge",
+        choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        counted.asked += 1;
+        onAsk();
+        const score = { score: 5, rationale: "fine", criterion_scores: { answer_quality: 5 } };
+        const call = { name: "submit_score", arguments: JSON.stringify(score) };
+        const said = [
+          chunk(
+            {
+              role: "assistant",
+              tool_calls: [{ index: 0, id: "t1", type: "function", function: call }],
+            },
+            null,
+          ),
+          chunk({}, "tool_calls"),
+          "data: [DONE]\n\n",
+        ];
+        return new Response(said.join(""), { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    return {
+      counted,
+      model: `local/judge@http://127.0.0.1:${server.port}/v1`,
+      stop: () => server.stop(true),
+    };
+  }
+
+  /** A harness with one rated answer, a checks file and a calibration already there. */
+  function rated(checks: string): string {
+    const root = newTempRoot();
+    const put = (rel: string, text: string) => writeFileSync(join(root, rel), text);
+    for (const rel of [join(".crewhaus", "evals"), "eval"]) {
+      mkdirSync(join(root, rel), { recursive: true });
+    }
+    put("crewhaus.yaml", CLI_SPEC);
+    put(join("eval", "graders.yaml"), checks);
+    put(CALIBRATION, PLANTED);
+    const sample = {
+      id: "sess_00000000000000aa_t1",
+      input: "summarize this",
+      expected_output: "a fine summary",
+      metadata: { sessionId: "sess_00000000000000aa", turnNumber: 1, user_rating: 1 },
+    };
+    put("rated.jsonl", `${JSON.stringify(sample)}\n`);
+    return root;
+  }
+  const specName = /name: (\S+)/.exec(CLI_SPEC)?.[1] as string;
+  const pinProtected = (root: string): void =>
+    writeFileSync(
+      join(root, ".crewhaus", "evals", "baselines.json"),
+      `${JSON.stringify({
+        [`${specName}::smoke`]: {
+          specName,
+          datasetName: "smoke",
+          runId: "run_00000000000000a1",
+          outDir: "x",
+          datasetHash: "d",
+          protectedCriteria: [{ id: "dates", digest: "d1" }],
+          ts: "2026-12-01T00:00:00.000Z",
+        },
+      })}\n`,
+    );
+  const text = (root: string): string => readFileSync(join(root, CALIBRATION), "utf8");
+
+  /** A Home's own folders, so no command reads this computer's, and who runs the command. */
+  const homeEnv = (hangarRoot = join(newTempRoot(), "hangar")) => ({
+    USER: currentLocalIdentity().username,
+    CREWHAUS_HANGAR_ROOT: hangarRoot,
+    CREWHAUS_REGISTRY_ROOT: join(newTempRoot(), "registry"),
+    CREWHAUS_NO_REGISTRY: "1",
+  });
+  const argv = (model: string, ...more: string[]) => [
+    "judge",
+    "calibrate",
+    "--dataset",
+    "rated.jsonl",
+    "--model",
+    model,
+    ...more,
+  ];
+  /** A Home that `owner` owns, with this computer's user a member of it when that is another. */
+  async function linked(owner: { username: string; hostname: string }) {
+    const home = await governedHome(owner);
+    const me = currentLocalIdentity();
+    if (owner.username !== me.username) linkMember(home.hangarRoot, me, home.owner);
+    return homeEnv(home.hangarRoot);
+  }
+  /** The local user is a maintainer on the harness's list, and ana its owner. */
+  async function maintained(root: string) {
+    const home = await governedHome(ANA);
+    const me = linkMember(home.hangarRoot, currentLocalIdentity(), home.owner);
+    project(root, home.owner, [{ principal: me, decide: "maintainer" }], home.hangarRoot);
+    return homeEnv(home.hangarRoot);
+  }
+
+  it("is refused before the judge is asked, and the file keeps its bytes, for all but the owner", async () => {
+    const judge = judgeServer();
+    try {
+      const jobs = rated(CHECKS(true));
+      const held = await acquireMutatingLease(
+        jobs,
+        { head: "server", kind: "judge calibrate" },
+        { probe: createProcessOps() },
+      );
+      if (!held.ok) throw new Error("the lease is held");
+      const inJob = {
+        ...homeEnv(),
+        CREWHAUS_HOME_JOB: "1",
+        CREWHAUS_HOME_JOB_OWNER: "",
+        CREWHAUS_LEASE_REF: held.lease.leaseRef,
+      };
+      const agent = rated(CHECKS(true));
+      const listed = rated(CHECKS(false));
+      pinProtected(listed);
+      const unlisted = rated(CHECKS(true));
+      const rows = [
+        ["a job Home did not decide for the owner", jobs, inJob, "criterion tone"],
+        [
+          "an agent's tool",
+          agent,
+          { ...homeEnv(), CREWHAUS_AGENT_TOOL: "Bash" },
+          "started by an agent's tool",
+        ],
+        ["a maintainer, with only a baseline protected", listed, await maintained(listed), "dates"],
+        ["a member of a Home, with no list", unlisted, await linked(ANA), "criterion tone"],
+      ] as const;
+      for (const [who, root, env, said] of rows) {
+        const got = await runCli(argv(judge.model, "--apply"), root, env);
+        expect([who, got.exitCode]).toEqual([who, 1]);
+        expect(got.stderr).toContain("needs this harness's owner");
+        expect(got.stderr).toContain(said);
+        expect([who, text(root)]).toEqual([who, PLANTED]);
+      }
+      expect(judge.counted.asked).toBe(0);
+      held.release();
+    } finally {
+      judge.stop();
+    }
+  }, 90_000); // starts the command line four times
+
+  it("is made by the owner, and by anyone where nothing is protected; a preview writes no calibration", async () => {
+    const judge = judgeServer();
+    try {
+      const me = currentLocalIdentity();
+      const listed = rated(CHECKS(true));
+      const mine = await governedHome(me);
+      project(listed, mine.owner, [], mine.hangarRoot);
+      const owners = [
+        ["on the harness's list", listed, homeEnv(mine.hangarRoot)],
+        ["of the Home, with no list", rated(CHECKS(true)), await linked(me)],
+        ["of a computer whose Home knows nobody", rated(CHECKS(true)), homeEnv()],
+      ] as const;
+      for (const [who, owner, env] of owners) {
+        pinProtected(owner);
+        const ownerRun = await runCli(argv(judge.model, "--apply"), owner, env);
+        expect([who, ownerRun.exitCode, ownerRun.stderr]).toEqual([who, 0, ""]);
+        const written = JSON.parse(text(owner)) as JudgeCalibrationFile;
+        expect(Object.keys(written.calibrations).sort()).toEqual(["other", specName].sort());
+      }
+
+      const open = rated(CHECKS(false));
+      const anyone = await runCli(argv(judge.model, "--apply"), open, await maintained(open));
+      expect(anyone.exitCode).toBe(0);
+      expect(text(open)).toContain(`"${specName}"`);
+
+      const preview = rated(CHECKS(true));
+      const shown = await runCli(argv(judge.model), preview, {
+        ...homeEnv(),
+        CREWHAUS_AGENT_TOOL: "Bash",
+      });
+      expect(shown.exitCode).toBe(0);
+      expect(text(preview)).toBe(PLANTED);
+      expect(judge.counted.asked).toBe(5);
+    } finally {
+      judge.stop();
+    }
+  }, 90_000); // starts the command line five times
+
+  it("is asked again right before the file is written", async () => {
+    const root = rated(CHECKS(false));
+    const judge = judgeServer(() => {
+      writeFileSync(join(root, "eval", "graders.yaml"), CHECKS(true));
+    });
+    try {
+      const got = await runCli(argv(judge.model, "--apply"), root, await maintained(root));
+      expect(judge.counted.asked).toBe(1);
+      expect(got.exitCode).toBe(1);
+      expect(got.stderr).toContain("criterion tone in eval/graders.yaml is protected");
+      expect(text(root)).toBe(PLANTED);
+    } finally {
+      judge.stop();
+    }
+  }, 60_000); // starts the command line
+
+  it("the checks file it names is read once, and one that cannot be read is the owner's too", async () => {
+    const judge = judgeServer();
+    try {
+      const root = rated(CHECKS(false));
+      const env = await maintained(root);
+      writeFileSync(join(root, "mine.yaml"), CHECKS(true));
+      for (const [file, said] of [
+        ["mine.yaml", "criterion tone in the graders file it reads is protected"],
+        ["gone.yaml", "the graders file it reads cannot be read"],
+      ] as const) {
+        const got = await runCli(argv(judge.model, "--apply", "--graders", file), root, env);
+        expect([file, got.exitCode]).toEqual([file, 1]);
+        expect(got.stderr).toContain(said);
+      }
+      expect([text(root), judge.counted.asked]).toEqual([PLANTED, 0]);
+    } finally {
+      judge.stop();
+    }
+  }, 60_000); // starts the command line twice
+
+  it("says nothing where nothing is protected, and nothing to the owner", () => {
+    const env = { ...homeEnv(), CREWHAUS_AGENT_TOOL: "Bash" };
+    const open = rated(CHECKS(false));
+    expect(calibrationApplyRefusal({ harnessDir: open, specName, env })).toBeUndefined();
+    const guarded = rated(CHECKS(true));
+    expect(calibrationApplyRefusal({ harnessDir: guarded, specName, env })).toContain("owner");
+    const person = homeEnv();
+    expect(calibrationApplyRefusal({ harnessDir: guarded, specName, env: person })).toBeUndefined();
+  });
 });

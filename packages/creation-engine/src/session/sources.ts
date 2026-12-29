@@ -433,6 +433,8 @@ export async function discoverSources(
       if (sha === undefined || !SHA_RE.test(sha)) {
         recordResource(root, crs, { kind: "clone", path: clone, state: "created" });
         const synced = await syncBinding(paths.work, name, {
+          // A folder being read for a harness that is not made yet: no build declares anything.
+          build: undefined,
           env: deps.env,
           actor: { by: deps.by, via: "system", role: "system" },
           ...(deps.server !== undefined ? { server: deps.server } : {}),

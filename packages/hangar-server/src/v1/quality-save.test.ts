@@ -77,6 +77,7 @@ function ctxOf(dir: string, between: () => void, allowSecurity: boolean) {
       }),
     },
     deps: {
+      harnessScrub: () => (text: string) => text,
       now: () => Date.now(),
       registry: { get: () => entry, list: () => [entry] },
       control: {

@@ -18,7 +18,6 @@
  * user or its own key, and never by a person it names.
  */
 import type { LocalIdentity } from "@crewhaus/access-control";
-import { loadAccessSnapshot } from "@crewhaus/access-control";
 import {
   AGREEMENT_APPROVAL_KIND,
   type AgreementApprovalSubject,
@@ -39,7 +38,7 @@ import {
 } from "@crewhaus/control-records";
 import { type ApprovalPrincipal, needsClassReason } from "@crewhaus/session-store";
 import type { ResolveAnswer } from "./approval-resolve";
-import { homeRootOf, mayDecideAtClass } from "./decide-class";
+import { homeOwnership, homeRootOf, mayDecideAtClass, readHomeRecords } from "./decide-class";
 import { isSpent, notDecided } from "./unwritten";
 
 /** What the frozen settings would do to the harness's spec now, or did. */
@@ -219,24 +218,17 @@ export function mayApproveAgreement(
 ): boolean {
   if (who.service === true || actor.kind === "anonymous") return false;
   const read = judge.approvers(harnessDir);
-  const root = homeRootOf(judge.hangarRoot);
-  let records: ReturnType<typeof loadAccessSnapshot>;
-  try {
-    records = loadAccessSnapshot(root);
-  } catch {
-    return false;
-  }
-  const owner = records.state === "present" ? records.snapshot.owner : undefined;
-  if (read.state === "absent" && records.state !== "unreadable" && owner === undefined) {
-    return who.principal === undefined;
-  }
+  const records = readHomeRecords(judge.hangarRoot);
+  if (records === "unreadable") return false;
+  if (read.state === "absent") return homeOwnership(records, who.principal) === "owner";
   return mayDecideAtClass({
     read,
     who,
     requiredClass: "owner",
     now: judge.now(),
-    homeRoot: root,
-    homeOwner: () => owner,
+    homeRoot: homeRootOf(judge.hangarRoot),
+    // Asked only where no list exists, which is answered above.
+    homeOwner: () => undefined,
   });
 }
 

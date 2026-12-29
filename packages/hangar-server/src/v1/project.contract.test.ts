@@ -24,11 +24,13 @@ import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier"
 import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
+  type ConnectionBinding,
   appendConnection,
   connectionLineFrom,
   foldConnections,
   projectDirOf,
   readConnectionBindings,
+  writeConnectionBindings,
 } from "@crewhaus/control-records";
 import { openBudgetLedger } from "@crewhaus/control-records/budget";
 import { ensureHarnessIdentity } from "@crewhaus/control-service";
@@ -43,12 +45,15 @@ import {
 } from "@crewhaus/tool-project/repo-discovery";
 import { createWorkTools } from "@crewhaus/tool-work";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
-import { writeBindings } from "../../../tool-work/src/workspace/bindings";
+import { NOT_ACTIVE_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
 import {
   type Bench,
+  OTHER_SPEC_HASH,
   REPO,
+  SPEC_HASH,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
 } from "../../../tool-work/src/workspace/test-helpers";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { exclusionFor } from "../inspect";
@@ -64,7 +69,7 @@ beforeAll(async () => {
   home = await v1Home();
   h = await home.harness("project-a", { specExtra: "tools: [read]" });
   b = await bench(h.dir);
-  writeBindings(h.dir, b.bindings);
+  await bindActiveBuild(h.dir, b.bindings);
   writeFileSync(join(h.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   folder = realpathSync(mkdtempSync(join(tmpdir(), "project-contract-folder-")));
   writeFileSync(join(folder, "README.md"), "# Notes\nThe folder's readme.\n");
@@ -330,7 +335,7 @@ describe("what the last discovery did not read", () => {
         expect(problemsOf("projectSourceList", answer.body)).toEqual([]);
         return answer.body;
       };
-      const deps = { env: {}, actor: { by: mintId("prn") } };
+      const deps = { env: {}, build: undefined, actor: { by: mintId("prn") } };
       expect(await list()).toMatchObject({
         unread: [],
         note: "The project has not been read yet",
@@ -711,7 +716,7 @@ describe("a removed connection", () => {
     "Home's sync and its discovery refuse a binding whose connection its own log holds as removed, whatever the harness's files name, and asks the host nothing",
     async () => {
       const other = await home.harness("project-removed", { specExtra: "tools: [read]" });
-      writeBindings(other.dir, b.bindings);
+      await bindActiveBuild(other.dir, b.bindings);
       // The harness's own files name another registry root; Home's root still decides.
       writeFileSync(
         join(other.dir, ".env"),
@@ -760,6 +765,89 @@ describe("a removed connection", () => {
       expect(JSON.stringify(discover.body)).toContain("connection was removed");
       expect(discover.body["receipt"]).not.toMatchObject({ state: "succeeded" });
       expect(b.fake.requests().length).toBe(before);
+    },
+    SLOW,
+  );
+});
+
+describe("another build's repository bindings", () => {
+  test(
+    "with another build's file, an adoption, a sync and a discovery ask its server nothing and say why, and no next step names its variable",
+    async () => {
+      const other = await home.harness("project-other-build", { specExtra: "tools: [read]" });
+      writeFileSync(join(other.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
+      // Bound to the same repository by a connection of its own, with no credential, on another
+      // server: a public address, so that no name is looked up. It is never asked.
+      const added = await addRepo({ provider: "github", repo: REPO, apiOrigin: "https://8.8.8.8" });
+      const bound = await home.call("POST", `/api/v1/harnesses/${other.id}/connections`, {
+        body: { name: "app", connection: added.body["connection"], scope: "read" },
+      });
+      expect(bound.status).toBe(200);
+      await bindActiveBuild(other.dir, b.bindings);
+      const made = await fetch(`${b.fake.url}/repos/${REPO}/issues`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ title: "Totals drift", body: "Export twice." }),
+      });
+      const n = ((await made.json()) as { number: number }).number;
+      const adopt = async () =>
+        (
+          await home.call("POST", `/api/v1/harnesses/${other.id}/work/adopt`, {
+            headers: key(),
+            body: { source: `github-issue:${REPO}#${n}` },
+          })
+        ).body;
+      const post = (path: string) =>
+        home.call("POST", `/api/v1/harnesses/${other.id}/${path}`, { headers: key(), body: {} });
+      const bindingNow = async () => {
+        const sources = await get(project(other.id, "sources"));
+        return (sources.body["bindings"] as Record<string, unknown>[])[0] ?? {};
+      };
+      const stamped = async (specHash: string) => {
+        writeBindings(other.dir, { ...b.bindings, specHash });
+        const before = b.fake.requests().length;
+        const adopted = await adopt();
+        await post("connections/app/sync");
+        const synced = await bindingNow();
+        await post("project/discover");
+        const discovered = await bindingNow();
+        // A credential the host refused, as a check records it: the next step names a variable.
+        const read = readConnectionBindings(other.dir);
+        if (read.state !== "present") throw new Error("the binding is gone");
+        const binding = {
+          ...(read.file.bindings["app"] as ConnectionBinding),
+          sync: "failed" as const,
+          why: "The code host refused the credential.",
+        };
+        const wrote = await writeConnectionBindings(
+          other.dir,
+          { set: "app", binding },
+          { expectedRev: read.file.rev },
+        );
+        expect(wrote.ok).toBe(true);
+        const step = (await bindingNow())["nextStep"] as { text: string };
+        return {
+          item: adopted["item"] !== undefined,
+          asked: b.fake.requests().length > before,
+          why: [synced["why"], discovered["why"]],
+          names: step.text.includes(TOKEN_VARIABLE),
+          adopted: JSON.stringify(adopted),
+        };
+      };
+      expect(await stamped(OTHER_SPEC_HASH)).toEqual({
+        item: false,
+        asked: false,
+        why: [NOT_ACTIVE_BINDINGS, NOT_ACTIVE_BINDINGS],
+        names: false,
+        adopted: expect.stringContaining(NOT_ACTIVE_BINDINGS),
+      });
+      // The active build's own file is used.
+      expect(await stamped(SPEC_HASH)).toMatchObject({
+        item: true,
+        asked: true,
+        why: [undefined, undefined],
+        names: true,
+      });
     },
     SLOW,
   );

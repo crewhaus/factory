@@ -5,7 +5,7 @@
  * - {@link workspaceCommands}' `publish` is a receipted command with an external effect. It
  *   never calls a model: it publishes only the exact change a run of the harness already
  *   judged and passed, through the same engine, with that run's words. Its binding is the one
- *   the harness's last boot wrote, and its token comes from the harness's own environment
+ *   the active build's boot wrote, and its token comes from the harness's own environment
  *   files, never from this process's environment.
  * - {@link trackHarnessOutcomes} and {@link closeFinishedWorkspaces} are the passes Home's tick
  *   makes: attempts a stopped process left and the pull request tracker, then worktrees of
@@ -14,11 +14,7 @@
  *   as a commit on its branch.
  */
 import { type CommandReceipt, type ErrorCode, starterOf } from "@crewhaus/control-contract";
-import {
-  type LeaseProbe,
-  readApproverProjection,
-  readHarnessIdentity,
-} from "@crewhaus/control-records";
+import { type LeaseProbe, readHarnessIdentity } from "@crewhaus/control-records";
 import { loadEnvChain, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot, createPendingApprovalStore } from "@crewhaus/session-store";
 import {
@@ -31,16 +27,16 @@ import {
 import {
   type EngineDeps,
   type SyncAnswer,
-  WorkspaceConfigError,
   type WorkspaceEngine,
   createWorkspaceEngine,
+  noActiveBindings,
   overLimitsPort,
-  publicHomeLink,
-  readBindings,
+  readActiveBindings,
   syncOutcomes,
 } from "@crewhaus/tool-work/workspace";
 import type { Commands } from "./commands";
 import type { Reconciliation, RetireRevoker, Settlement } from "./executor";
+import { homeLinkOf } from "./home-link";
 import { type RaiseAnswer, raiseMergeDecisions } from "./merges";
 import { outcomeOf } from "./refusal";
 import {
@@ -58,6 +54,8 @@ export type WorkspaceHomeDeps = {
    * Home and the CLI pass their own, so the harness's environment files never decide it.
    */
   readonly hangarRoot?: string;
+  /** Home's own configured address; without it nothing Home posts carries a link. */
+  readonly homeUrl?: string;
   readonly now?: () => number;
   readonly probe?: LeaseProbe;
   readonly engine?: Partial<EngineDeps>;
@@ -71,24 +69,7 @@ export type WorkspaceHomeDeps = {
 const TRACKER_ACTOR: WorkActor = { by: "sys:runtime", via: "system", role: "system" };
 
 /**
- * Home's page for an item, from the harness's identity and the Home it answers to: only when
- * Home's address is a public https one, so a pull request names the work item alone otherwise.
- */
-function homeLink(harnessDir: string): (wi: string) => string | undefined {
-  return (wi) => {
-    try {
-      const identity = readHarnessIdentity(harnessDir);
-      const home = readApproverProjection(harnessDir);
-      if (identity.state !== "present" || home.state !== "present") return undefined;
-      return publicHomeLink(home.projection.homeUrl, identity.identity.id, wi);
-    } catch {
-      return undefined;
-    }
-  };
-}
-
-/**
- * The engine Home works a harness with: the bindings its last boot wrote, the environment
+ * The engine Home works a harness with: the active build's bindings, the environment
  * files its daemon is started with, and no check runner, because Home runs no project code.
  */
 export function homeWorkspaceEngine(
@@ -99,10 +80,10 @@ export function homeWorkspaceEngine(
   const name = identity.state === "present" ? identity.identity.slug : undefined;
   return createWorkspaceEngine({
     harnessDir,
-    bindings: () => readBindings(harnessDir),
+    bindings: () => readActiveBindings(harnessDir),
     env: loadEnvChain(harnessDir).vars,
     checkRunner: null,
-    homeLink: homeLink(harnessDir),
+    homeLink: homeLinkOf(harnessDir, deps.homeUrl),
     ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
     ...(name !== undefined ? { name } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
@@ -177,18 +158,8 @@ export function workspaceCommands(deps: WorkspaceHomeDeps = {}) {
           { verb: `crewhaus work start ${wi}` },
         );
       }
-      try {
-        if (readBindings(harnessDir) === undefined) {
-          return refused(
-            "unavailable",
-            "no_bindings",
-            "This harness has written no repository bindings. Start it once with a build that declares repositories.",
-          );
-        }
-      } catch (err) {
-        if (!(err instanceof WorkspaceConfigError)) throw err;
-        return refused("unavailable", "no_bindings", err.message);
-      }
+      const unbound = noActiveBindings(harnessDir);
+      if (unbound !== undefined) return refused("unavailable", "no_bindings", unbound.message);
       return {
         ok: true,
         effect: async (receipt) => {
@@ -325,12 +296,18 @@ export async function trackHarnessOutcomes(
   } = {},
 ): Promise<TrackAnswer> {
   const { settled, problem } = await settleAttempts(harnessDir, deps);
-  const synced = await syncOutcomes(harnessDir, {
-    env: loadEnvChain(harnessDir).vars,
-    ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
-    ...(deps.now !== undefined ? { now: deps.now } : {}),
-    ...(deps.engine?.provider !== undefined ? { provider: deps.engine.provider } : {}),
-  });
+  // Without the active build's bindings no pull request is looked at.
+  const bindings = readActiveBindings(harnessDir);
+  const synced =
+    bindings === undefined
+      ? { checked: 0, wrote: 0, moved: 0 }
+      : await syncOutcomes(harnessDir, {
+          bindings,
+          env: loadEnvChain(harnessDir).vars,
+          ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
+          ...(deps.now !== undefined ? { now: deps.now } : {}),
+          ...(deps.engine?.provider !== undefined ? { provider: deps.engine.provider } : {}),
+        });
   // A pull request the active ceiling lets a rule merge gets its one merge decision.
   let merges: RaiseAnswer | undefined;
   let mergeProblem: string | undefined;

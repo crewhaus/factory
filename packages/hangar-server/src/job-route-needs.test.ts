@@ -12,6 +12,9 @@
  *   checked on an explicit target, that target is the route's own harness and `noteNeed(P)`
  *   follows in the same function;
  * - a bare `ctx.authorize(P)` is followed by `noteNeed(P)` in the same function;
+ * - the one rule for the owner's moves on a harness's bars (`mayMoveBars` and its refusal
+ *   `barsRefusal`, in `bars.ts`) is asked for the route's own harness, `ctx.entry.id`, and
+ *   `noteNeed(SPEC_SECURITY_PERMISSION)` follows in the same function, before the job;
  * - every check comes before the function queues its job;
  * - a check the guard cannot read is a failure, never a pass: options that are not an inline
  *   literal of known keys, `authorize` reached any way but `ctx.authorize(…)`,
@@ -380,6 +383,9 @@ const NOT_CALLS = new Set([
 /** The expressions that name the route's own harness. */
 const OWN_HARNESS_RE = /^\{\s*harness\s*:\s*ctx\.(?:entry\??\.id|params\.id|params\["id"\])\s*\}$/;
 
+/** The rule for the owner's moves on a harness's bars, and its refusal, in `bars.ts`. */
+const BARS_RULE: ReadonlySet<string> = new Set(["mayMoveBars", "barsRefusal"]);
+
 type Site = {
   readonly kind: "check" | "submit" | "call";
   readonly at: number;
@@ -523,6 +529,20 @@ function unitFacts(mod: Module, unit: Unit, resolve: (local: string) => Resolved
     }
     if (PRIMITIVES.has(name)) continue;
     const callee = resolve(name);
+    // The reviewed rule for the owner's moves: a check like any other where it is asked for
+    // the route's own harness and carried into the job. Asked any other way, it is walked
+    // into, and its check on a harness it is handed is a problem there.
+    if (
+      callee !== undefined &&
+      !("unreadable" in callee) &&
+      callee.module === "bars" &&
+      BARS_RULE.has(callee.name) &&
+      argsAt(src, masked, open)[1] === "ctx.entry.id" &&
+      noteNeedsAfter(at, "SPEC_SECURITY_PERMISSION")
+    ) {
+      sites.push({ kind: "check", at, text: `${name}(ctx.entry.id)` });
+      continue;
+    }
     if (callee !== undefined && "unreadable" in callee) {
       problems.push(
         `${where(at)} calls ${name} from ${callee.unreadable}, which the guard cannot read`,
@@ -1152,6 +1172,52 @@ describe("the checker can fail", () => {
         ),
       ),
     ).toEqual([]);
+  });
+
+  test("the owner's rule is carried into the job for the route's own harness, or it is a violation", () => {
+    const asking = (harness: string, noted: string) =>
+      check(
+        [
+          'import { currentRequestAccess } from "./access";',
+          'import { barsRefusal, mayMoveBars } from "./bars";',
+          PLANTED(
+            [
+              "  const access = currentRequestAccess();",
+              `  if (!mayMoveBars(access, ${harness})) {`,
+              `    throw barsRefusal(access, ${harness}, { message: "no" });`,
+              "  }",
+              ...(noted === "" ? [] : [`  noteNeed(${noted});`]),
+            ].join("\n"),
+          ),
+        ].join("\n"),
+      );
+    expect(asking("ctx.entry.id", "SPEC_SECURITY_PERMISSION")).toEqual([]);
+    for (const [harness, noted] of [
+      ["ctx.entry.id", ""],
+      ["ctx.entry.id", '"h.quality.edit"'],
+      ["other", "SPEC_SECURITY_PERMISSION"],
+    ] as const) {
+      const found = asking(harness, noted);
+      expect([harness, noted, found.length > 0]).toEqual([harness, noted, true]);
+      expect(found.every((v) => v.why.startsWith("bars.ts:"))).toBe(true);
+    }
+    // Noted only once the job is queued.
+    const late = [
+      'import { mayMoveBars } from "./bars";',
+      'import { noteNeed } from "./command-context";',
+      'import type { M3Handler } from "./m3";',
+      "",
+      "export const plantedRun: M3Handler = (ctx) => {",
+      '  if (!mayMoveBars(undefined, ctx.entry.id)) throw new Error("no");',
+      '  const job = ctx.submitJob("doctor", ["doctor"]);',
+      "  noteNeed(SPEC_SECURITY_PERMISSION);",
+      "  return { job };",
+      "};",
+      "",
+    ].join("\n");
+    expect(check(late).map((v) => v.why)).toEqual([
+      "planted.plantedRun checks noteNeed after it queues a job (submitJob)",
+    ]);
   });
 
   test("a check after the job is queued is a violation, also through a helper", () => {

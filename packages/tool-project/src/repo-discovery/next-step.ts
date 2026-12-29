@@ -5,30 +5,22 @@
  */
 import type { ProjectNextStep, ProjectUsageRead } from "@crewhaus/control-contract";
 import type { ConnectionBinding } from "@crewhaus/control-records";
-import { readBindings } from "@crewhaus/tool-work/workspace";
+import type { BindingsFile } from "@crewhaus/tool-work/workspace";
 import { WHY } from "./rules";
 
 const REFUSED =
   /refused the credential|cannot see this repository|authentication failed|access denied/i;
 
-/** The variable the build's own token is in, which a connection with no credential uses. */
-function buildVariable(harnessDir: string): string | undefined {
-  try {
-    return readBindings(harnessDir)?.tokenEnv;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The next step for the binding `name` when its last check failed, or `undefined` when
  * checking again is all there is to do, or its reason says what is. `onHarness` ends each
- * command that is about the harness: ` --harness <h>`, or nothing.
+ * command that is about the harness: ` --harness <h>`, or nothing. `build` is the active build's
+ * bindings: a connection with no credential of its own uses the variable they name.
  *
  * First consumers: Home's list of sources and `crewhaus project sources`.
  */
 export function bindingNextStep(
-  harnessDir: string,
+  build: Pick<BindingsFile, "tokenEnv"> | undefined,
   name: string,
   binding: Pick<ConnectionBinding, "sync" | "why" | "credentialRef">,
   onHarness: string,
@@ -58,7 +50,7 @@ export function bindingNextStep(
       commands: ["crewhaus github status"],
     };
   }
-  const variable = binding.credentialRef?.name ?? buildVariable(harnessDir);
+  const variable = binding.credentialRef?.name ?? build?.tokenEnv;
   return {
     text:
       variable === undefined

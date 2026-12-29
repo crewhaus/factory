@@ -33,6 +33,11 @@ import { OPAQUE_TOKEN_RE, maskCredentialTokens } from "./redact";
  */
 export type EmitReadmeOptions = {
   readonly readme?: boolean;
+  /**
+   * The revision of the spec text the bundle is compiled from. Build provenance, never an IR
+   * field: a bundle prints it only in the call that binds its `repositories`.
+   */
+  readonly specHash?: string;
 };
 
 /**

@@ -842,10 +842,10 @@ these on: they reach every harness that uses what each one names.
   change to `crewhaus.yaml` through Home or its API is refused, and writes or
   stages nothing, when its new value or key holds `[redacted]` or any `«NAME»`
   word of a placeholder's shape (letters, digits, `_`, `.` or `-` between
-  guillemets) that the file does not already hold at that place. The shape
-  alone decides, whether or not the name is one of the harness's secrets, so a
-  single word quoted in guillemets, such as `«Bonjour»`, is refused too; `«two
-  words»` is ordinary text. The spec editor answers `edit_rejected` naming the
+  guillemets) that the file does not already hold. The shape alone decides,
+  whether or not the name is one of the harness's secrets, so a single word
+  quoted in guillemets, such as `«Bonjour»`, is refused too; `«two words»` is
+  ordinary text. The spec editor answers `edit_rejected` naming the
   setting. This holds for the settings form, a patch, a preview, a proposal, an
   advice apply, watch-me and the connector builders. Type the real value, or
   edit `crewhaus.yaml`.
@@ -1608,11 +1608,12 @@ these on: they reach every harness that uses what each one names.
     `budget extend`, `deploy approve`, `work merge` and `revert`, and
     `runs resume --decision`.
   - Re-anchoring a baseline, pinning over or loosening a protected criterion,
-    changing what the spec lets the harness do, adopting, rolling back or
-    live-checking a change, setting Home's model, removing a harness a setup
-    made, erasing what a harness knows (a person's data copied into another
-    harness included), and changing something in a Home with `crewhaus api` or
-    `--server`.
+    applying a judge calibration while a criterion is protected, or while the
+    checks file or a baseline can't be read, changing what the spec lets the
+    harness do, adopting, rolling back or live-checking a change, setting Home's
+    model, removing a harness a setup made, erasing what a harness knows (a
+    person's data copied into another harness included), and changing something
+    in a Home with `crewhaus api` or `--server`.
   - Acting as you: every change with `crewhaus access`, `create`, `github`,
     `inbox`, `people`, `repo` and `work`; `plugins grant` and `revoke`;
     `harness adopt`, `fork`, `remove` and `relocate`; `retire`; `daemon pause`,

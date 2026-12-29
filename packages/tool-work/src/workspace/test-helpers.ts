@@ -35,7 +35,7 @@ import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { type FakeGitHub, type SeedFiles, fakeGitHub, writeFiles } from "service-fakes";
 import { type WorkActor, type WorkInput, openWorkStore } from "../work-items/index";
 import type { AcceptanceJudge } from "./acceptance";
-import type { BindingsFile, RepositoryBinding } from "./bindings";
+import { type BindingsFile, type RepositoryBinding, writeBindings } from "./bindings";
 import type { CheckRunner } from "./checks";
 import {
   type EngineDeps,
@@ -169,6 +169,21 @@ export const noteOf = (
   }),
 });
 
+/** The revision of the spec a test's active build is made from. */
+export const SPEC_HASH = `sha256:${"5".repeat(64)}`;
+
+/** Another build's. */
+export const OTHER_SPEC_HASH = `sha256:${"6".repeat(64)}`;
+
+/**
+ * Write a harness's bindings as its active build's boot does, and activate that build. The
+ * deployment allows no merge: {@link deployCeiling} after it activates one that does.
+ */
+export async function bindActiveBuild(harnessDir: string, bindings: BindingsFile): Promise<void> {
+  writeBindings(harnessDir, { ...bindings, specHash: SPEC_HASH });
+  await deployCeiling(harnessDir, null);
+}
+
 let deployed = 0;
 /** Make this the merge ceiling of the harness's active deployment; `null` allows no merge. */
 export async function deployCeiling(
@@ -180,7 +195,12 @@ export async function deployCeiling(
   const row = {
     id,
     harness: "hrn_0123456789abcdef",
-    artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts" },
+    artifact: {
+      digest: "d".repeat(64),
+      specHash: SPEC_HASH,
+      shape: "cli",
+      entry: "dist/agent.ts",
+    },
     policyRevision: `sha256:${"b".repeat(64)}`,
     ...(merge !== null ? { delegation: { maxDays: 30, merge } } : {}),
   };
@@ -303,6 +323,17 @@ export async function hostHistory(
   } finally {
     rmSync(at, { recursive: true, force: true });
   }
+}
+
+/** The whole message of a commit on the fake host's `main`. */
+export async function hostMessage(b: Bench, sha: string): Promise<string> {
+  const res = await fetch(`${b.fake.url}/repos/${REPO}/commits?sha=main`, {
+    headers: { authorization: `Bearer ${b.token}` },
+  });
+  const rows = (await res.json()) as { sha: string; commit: { message: string } }[];
+  const row = rows.find((r) => r.sha === sha);
+  if (row === undefined) throw new Error(`${sha} is not on main`);
+  return row.commit.message;
 }
 
 /**

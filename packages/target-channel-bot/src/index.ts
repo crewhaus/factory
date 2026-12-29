@@ -49,6 +49,7 @@ import {
   type SpecRepositoryBlocks,
   readmeToolFacts,
   resolveBuiltinTools,
+  stampedBlocks,
 } from "@crewhaus/tool-categories";
 
 /**
@@ -102,10 +103,10 @@ export function emitChannelBot(ir: IrChannelV0, opts: EmitChannelBotOptions = {}
     { path: "agent.ts", content: renderAgent(ir, opts.evalEntry === true) },
     { path: "session-router.ts", content: renderSessionRouter(ir) },
     { path: "gateway.ts", content: renderGateway(ir) },
-    { path: "daemon.ts", content: renderDaemon(ir) },
+    { path: "daemon.ts", content: renderDaemon(ir, opts.specHash) },
   ];
   if (opts.evalEntry === true) {
-    files.push({ path: "eval-entry.ts", content: renderEvalEntry(ir) });
+    files.push({ path: "eval-entry.ts", content: renderEvalEntry(ir, opts.specHash) });
   }
   // Item 42 — generated bundle README; default ON (`crewhaus compile
   // --no-readme` opts out).
@@ -1905,7 +1906,7 @@ function describeSchedule(schedule: IrSchedule): string {
   return schedule.jitterMs !== undefined ? `${base} +/-${schedule.jitterMs}ms jitter` : base;
 }
 
-function renderDaemon(ir: IrChannelV0): string {
+function renderDaemon(ir: IrChannelV0, specHash?: string): string {
   const slack = ir.channels.slack;
   const telegram = ir.channels.telegram;
   const discord = ir.channels.discord;
@@ -1924,7 +1925,7 @@ function renderDaemon(ir: IrChannelV0): string {
     imports: builtinImports,
     inits,
     registrations,
-  } = resolveTools(ir.tools, ir.toolConfigs, ir);
+  } = resolveTools(ir.tools, ir.toolConfigs, stampedBlocks(ir, specHash));
   const mcp = renderMcpServers(ir);
   const knowledge = renderKnowledge(ir);
   const subAgents = renderSubAgents(ir);
@@ -2828,12 +2829,12 @@ main().catch((err) => {
  * root, and the eval runner reads the standing bundle from it
  * (`standingBundleFromTranscript`) for `proof.json` and the graders.
  */
-function renderEvalEntry(ir: IrChannelV0): string {
+function renderEvalEntry(ir: IrChannelV0, specHash?: string): string {
   const {
     imports: builtinImports,
     inits,
     registrations,
-  } = resolveTools(ir.tools, ir.toolConfigs, ir);
+  } = resolveTools(ir.tools, ir.toolConfigs, stampedBlocks(ir, specHash));
   const fabric = memoryFabric(ir);
   const continuityOn = fabric.continuityOn;
   const thredzOn = ir.thredz !== undefined && fabric.wired;
