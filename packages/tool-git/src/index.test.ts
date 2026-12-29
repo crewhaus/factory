@@ -87,12 +87,25 @@ const D3 = "2026-01-04T05:06:07+00:00";
 
 type Ran = { code: number; stdout: string; stderr: string };
 
+/**
+ * `git commit` and some others start maintenance in the background, which goes on writing into the
+ * repository after they have ended. Tests here compare every file of a repository, so a fixture's
+ * git starts none. The tools do not get this setting.
+ */
+const NO_BACKGROUND_MAINTENANCE = {
+  GIT_CONFIG_COUNT: "2",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
+  GIT_CONFIG_KEY_1: "gc.auto",
+  GIT_CONFIG_VALUE_1: "0",
+};
+
 /** Drive the real binary directly, for building fixtures and for cross-checks. */
 function git(args: string[], cwd: string, env: Record<string, string> = {}): Ran {
   const ran = runToEnd({
     cmd: ["git", ...args],
     cwd,
-    env: { ...process.env, ...env },
+    env: { ...process.env, ...NO_BACKGROUND_MAINTENANCE, ...env },
     timeoutMs: Number.POSITIVE_INFINITY,
     maxOutputBytes: 16 * 1024 * 1024,
   });
@@ -207,6 +220,17 @@ afterEach(() => {
 }, 20_000);
 
 // ---------------------------------------------------------------------------
+
+test("a fixture's git leaves nothing running in the background", () => {
+  const trace = join(workspace, "trace.log");
+  git(["commit", "-q", "--allow-empty", "-m", "traced"], repo, {
+    ...FIXTURE_IDENTITY,
+    GIT_TRACE: trace,
+  });
+  const traced = readFileSync(trace, "utf8");
+  expect(traced).toContain("built-in: git commit");
+  expect(traced).not.toMatch(/\b(maintenance run|gc) --auto\b/);
+});
 
 describe("package-wide contract", () => {
   const READ_TOOLS = new Set([
