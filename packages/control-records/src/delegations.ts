@@ -37,7 +37,7 @@ import {
 } from "@crewhaus/control-contract";
 import type { SafeFsFailure } from "@crewhaus/tool-safety/fs";
 import { type CachedReader, cachedPerPath } from "./fail-closed";
-import { type AppendAnswer, type LedgerRecord, foldStates, withLedgerLock } from "./ledger";
+import { type AppendAnswer, type LedgerRecord, foldStanding, withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
 import type { ActionDecisionRow, LedgerRead } from "./standing-rules";
 import { readPage } from "./tail";
@@ -277,9 +277,10 @@ export function delegationLogLineOf(
 }
 
 /**
- * Every delegation rule of a harness (or of the workspace), as its latest legal row says:
- * a tolerant fold that takes no lock and writes nothing. A row with a key outside the
- * closed set, or of another shape, is left out and reported; an illegal move is kept on
+ * Every delegation rule of a harness (or of the workspace), as its newest legal move leaves it,
+ * also while that move has no line yet: a tolerant fold that takes no lock and writes nothing. A
+ * row with a key outside the closed set, or of another shape, and a rule whose newest move cannot
+ * be read, is left out and reported, the last by id in `unread` too; an illegal move is kept on
  * disk and reported, never applied.
  *
  * First consumers: the delegation service, `crewhaus delegations`, Home.
@@ -288,7 +289,7 @@ export function readDelegations(
   root: string,
   scope: DelegationScopeChoice = "harness",
 ): LedgerRead<DelegationRuleRow> {
-  const fold = foldStates(delegationsLedger(root, scope));
+  const fold = foldStanding(delegationsLedger(root, scope));
   if (!fold.ok) {
     return fold.code === "not-found"
       ? { state: "absent" }
@@ -299,7 +300,8 @@ export function readDelegations(
   const anomalies: string[] = [];
   for (const object of fold.objects.values()) {
     const row = delegationRuleOf(object.record);
-    if (row !== undefined) rows.push(row);
+    if (fold.unread.has(object.id)) anomalies.push(`${object.id}: its newest move cannot be read`);
+    else if (row !== undefined) rows.push(row);
     else anomalies.push(`${object.id}: the row is not a delegation rule`);
   }
   for (const anomaly of fold.anomalies) {
@@ -308,7 +310,8 @@ export function readDelegations(
     );
   }
   if (fold.gaps.length > 0) anomalies.push(`${fold.gaps.length} line(s) cannot be read`);
-  return { state: "present", rows, anomalies };
+  const unread = fold.unread.size > 0 ? { unread: fold.unread } : {};
+  return { state: "present", rows, anomalies, ...unread };
 }
 
 /**

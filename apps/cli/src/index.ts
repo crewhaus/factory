@@ -1332,7 +1332,7 @@ import {
   modelsAuditExitCode,
   parseModelsArgs,
 } from "./models-cli";
-import { holdCliMutatingLease } from "./mutating-lease";
+import { holdCliMutatingLease, takeLeaseRef } from "./mutating-lease";
 // Item 66 — `crewhaus onchain tune|sentinel`: mine wallet-engine receipt +
 // simulation history to propose a tuned transaction_policy and flag anomalous
 // spend. Side-effect-free (this entry file reads history + writes patch/report).
@@ -18861,6 +18861,8 @@ async function runFleet(args: ParsedArgs, action: string): Promise<void> {
         );
         const proc = Bun.spawn(spawnArgv, {
           cwd,
+          // Given, so the command gets this process's environment as it is now.
+          env: process.env,
           stdin: "ignore",
           stdout: "pipe",
           stderr: "pipe",
@@ -24541,6 +24543,9 @@ async function runChannel(args: ParsedArgs, action: "provision" | "verify"): Pro
 // A command that changes what a harness may do leaves a row of which settings moved.
 registerAgreementRevisionsHook();
 
+// A job's lease is its command's own: what the command starts finds no name for it, but for
+// the compile and the hooks that prepare a run a job of Home's starts.
+takeLeaseRef();
 const argv = process.argv.slice(2);
 const subcommand = argv[0] ?? "";
 const rest = argv.slice(1);

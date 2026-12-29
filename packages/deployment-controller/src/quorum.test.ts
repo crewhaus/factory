@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -25,11 +26,14 @@ import {
   controlPaths,
   decisionsLedger,
   deployQuorumState,
+  foldStates,
   readActionDecisions,
   readChangeAdoptions,
   readDeployQuorums,
   readProposals,
+  segmentRel,
 } from "@crewhaus/control-records";
+import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
 import { releasedCount, releasedReadApprovals } from "./__test__/released-reader";
 import { decideApproval, distinctApprovers, readApprovals } from "./approval-gate";
 import {
@@ -298,6 +302,185 @@ describe("voting", () => {
     expect(late.outcome).toBe("already-decided");
   });
 
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "while the decisions can take no line, no vote is cast, and the next one counts",
+    async () => {
+      for (const [first, then] of [
+        ["approve", "deny"],
+        ["deny", "approve"],
+      ] as const) {
+        const dir = harness(1);
+        const dec = await opened(dir);
+        const cast = (choice: "approve" | "deny") =>
+          recordQuorumVote(dir, dec, vote(BOB, choice, "Bob"));
+        const ledger = decisionsLedger(dir);
+        const file = join(dir, segmentRel(ledger.records, 1));
+        chmodSync(file, 0o400);
+        const refused = await cast(first);
+        chmodSync(file, 0o600);
+        expect(refused).toMatchObject({ outcome: "unavailable" });
+        expect(readApprovals(dir, SUBJECT.spec, SUBJECT.environment)).toEqual([]);
+        expect(await cast(then)).toMatchObject({ outcome: "recorded" });
+        expect(rowOf(dir, dec)?.state).toBe(then === "deny" ? "denied" : "granted");
+      }
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a vote that is cast while its decision's line fails says so, and the same vote finishes it",
+    async () => {
+      for (const [choice, state] of [
+        ["approve", "granted"],
+        ["deny", "denied"],
+      ] as const) {
+        const dir = harness(1);
+        const dec = await opened(dir);
+        const file = join(dir, segmentRel(decisionsLedger(dir).records, 1));
+        const again = () => recordQuorumVote(dir, dec, vote(BOB, choice, "Bob"));
+        _setLedgerSeamsForTest({ afterClaim: () => chmodSync(file, 0o400) });
+        const first = await again().finally(() => {
+          _setLedgerSeamsForTest(undefined);
+          chmodSync(file, 0o600);
+        });
+        expect(first).toMatchObject({ outcome: "unavailable" });
+        expect((first as { reason: string }).reason).toContain("is cast and stands");
+        expect(rowOf(dir, dec)?.state).toBe(state);
+        // While its line is still missing, the same vote says the same.
+        chmodSync(file, 0o400);
+        const still = await again().finally(() => chmodSync(file, 0o600));
+        expect((still as { reason: string }).reason).toContain("is cast and stands");
+        expect(await again()).toMatchObject({ outcome: "recorded", row: { state } });
+        const fold = foldStates(decisionsLedger(dir));
+        expect(fold.ok && fold.objects.get(dec)?.state).toBe(state);
+        // Another person's vote meets a decision that is made.
+        expect(await recordQuorumVote(dir, dec, vote(ALICE, "approve", "Alice"))).toMatchObject({
+          outcome: "already-decided",
+          row: { state },
+        });
+      }
+    },
+  );
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "after a deny that stands, no approval reaches the file every gate reads",
+    async () => {
+      const dir = harness(1);
+      const dec = await opened(dir);
+      const ledger = decisionsLedger(dir);
+      const file = join(dir, segmentRel(ledger.records, 1));
+      _setLedgerSeamsForTest({ afterClaim: () => chmodSync(file, 0o400) });
+      await recordQuorumVote(dir, dec, vote(BOB, "deny", "Bob")).finally(() =>
+        _setLedgerSeamsForTest(undefined),
+      );
+      const approve = () => recordQuorumVote(dir, dec, vote(ALICE, "approve", "Alice"));
+      // Its line is still missing, then it is there.
+      for (const mode of [0o400, 0o600]) {
+        chmodSync(file, mode);
+        expect(await approve()).toMatchObject({
+          outcome: "already-decided",
+          row: { state: "denied", decidedByPrincipal: BOB },
+        });
+        expect(entries(dir)).toEqual([]);
+      }
+      // Nor while what was decided can't be read.
+      const other = harness(1);
+      const id = await opened(other);
+      const claim = join(other, ledger.claims, "gen", id, "2.json");
+      mkdirSync(dirname(claim), { recursive: true });
+      writeFileSync(claim, "{");
+      expect(await recordQuorumVote(other, id, vote(ALICE, "approve", "Alice"))).toMatchObject({
+        outcome: "unavailable",
+      });
+      expect(entries(other)).toEqual([]);
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a deny that can't end the decision is not cast, and the same person may still approve",
+    async () => {
+      const dir = harness(1);
+      const dec = await opened(dir);
+      const claims = join(dir, decisionsLedger(dir).claims, "gen", dec);
+      chmodSync(claims, 0o500);
+      const refused = await recordQuorumVote(dir, dec, vote(BOB, "deny", "Bob"));
+      chmodSync(claims, 0o700);
+      expect(refused).toMatchObject({ outcome: "unavailable" });
+      expect((refused as { reason: string }).reason).not.toContain("stands");
+      expect((await recordQuorumVote(dir, dec, vote(BOB, "approve", "Bob"))).outcome).toBe(
+        "recorded",
+      );
+    },
+  );
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "an approval the gate's file can't take is not cast, and the same person may still deny",
+    async () => {
+      const dir = harness(1);
+      const dec = await opened(dir);
+      const folder = dirname(approvalsFile(dir));
+      mkdirSync(folder, { recursive: true });
+      chmodSync(folder, 0o500);
+      const refused = await recordQuorumVote(dir, dec, vote(BOB, "approve", "Bob"));
+      chmodSync(folder, 0o700);
+      expect(refused).toMatchObject({ outcome: "unavailable" });
+      expect((await recordQuorumVote(dir, dec, vote(BOB, "deny", "Bob"))).outcome).toBe("recorded");
+      expect(rowOf(dir, dec)?.state).toBe("denied");
+    },
+  );
+
+  test("an approval the gate's file can't be read for is not cast, and names it by its place", async () => {
+    for (const spoil of [
+      (file: string) => {
+        writeFileSync(`${file}.other`, "[]");
+        symlinkSync(`${file}.other`, file);
+      },
+      (file: string) => writeFileSync(file, `[${" ".repeat(5 * 1024 * 1024)}]`),
+      (file: string) => writeFileSync(file, "{"),
+    ]) {
+      const dir = harness(1);
+      const dec = await opened(dir);
+      const file = approvalsFile(dir);
+      mkdirSync(dirname(file), { recursive: true });
+      spoil(file);
+      const refused = await recordQuorumVote(dir, dec, vote(BOB, "approve", "Bob"));
+      expect(refused).toMatchObject({ outcome: "unavailable" });
+      expect((refused as { reason: string }).reason).not.toContain(dir);
+      rmSync(file);
+      expect((await recordQuorumVote(dir, dec, vote(BOB, "deny", "Bob"))).outcome).toBe("recorded");
+      expect(rowOf(dir, dec)?.state).toBe("denied");
+    }
+  });
+
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "who voted already is told so while the gate's folder is closed, and a closed lock is named by its place",
+    async () => {
+      const dir = harness(2);
+      const dec = await opened(dir);
+      const approve = () => recordQuorumVote(dir, dec, vote(BOB, "approve", "Bob"));
+      expect((await approve()).outcome).toBe("recorded");
+      const [folder, control] = [
+        dirname(approvalsFile(dir)),
+        join(dir, dirname(decisionsLedger(dir).lock)),
+      ];
+      chmodSync(folder, 0o500);
+      const again = await approve();
+      chmodSync(folder, 0o700);
+      expect(again.outcome).toBe("already-voted");
+      chmodSync(control, 0o500);
+      const locked = await approve();
+      chmodSync(control, 0o700);
+      expect(locked).toMatchObject({ outcome: "unavailable" });
+      expect((locked as { reason: string }).reason).toContain(decisionsLedger(dir).lock);
+      expect((locked as { reason: string }).reason).not.toContain(dir);
+    },
+  );
+
   test("a person votes: not a service, and on a harness with members not below a maintainer", async () => {
     const dir = harness(1);
     const dec = await opened(dir);
@@ -418,6 +601,22 @@ describe("closing", () => {
     const row = rowOf(other, waiting);
     expect(row === undefined ? undefined : deployQuorumState(row, NOW)).toBe("superseded");
   });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "one whose line can't be written is closed all the same, once",
+    async () => {
+      const dir = harness(1);
+      const dec = await opened(dir);
+      await recordQuorumVote(dir, dec, vote(LOCAL));
+      const file = join(dir, segmentRel(decisionsLedger(dir).records, 1));
+      const settle = () => settleQuorumDecision(dir, SUBJECT, { now: NOW + 5000 });
+      chmodSync(file, 0o400);
+      const settled = [await settle(), await settle()];
+      chmodSync(file, 0o600);
+      expect([settled, rowOf(dir, dec)?.state]).toEqual([[true, false], "consumed"]);
+    },
+  );
 
   test("where nothing was asked, nothing is written or created", async () => {
     const dir = harness(1);

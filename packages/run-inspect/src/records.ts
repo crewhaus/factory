@@ -547,6 +547,7 @@ const TRIGGER_WORDS: Readonly<Record<string, string>> = Object.freeze({
   api: "Started through the API",
   channel: "Started by a channel message",
   managed: "Started as a managed run",
+  federation: "Started by another deployment",
   "approval-resume": "Resumed after an approval",
   resume: "Resumed",
   retry: "Started as a retry",

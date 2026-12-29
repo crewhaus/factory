@@ -409,9 +409,20 @@ describe("the spawn carries the active deployment", () => {
     });
     expect((await supervisor.start()).ok).toBe(true);
     const env = ops.last()?.request.env ?? {};
-    expect(env["CREWHAUS_DEPLOYMENT_ID"]).toBeUndefined();
-    expect(env["CREWHAUS_SPEC_HASH"]).toBeUndefined();
+    expect(env["CREWHAUS_DEPLOYMENT_ID"]).toBe("");
+    expect(env["CREWHAUS_SPEC_HASH"]).toBe("");
     expect(readRunfile(dir)?.deployment).toBeUndefined();
+  });
+
+  test("with the run ledger off and no record, all three stamps are there and empty", async () => {
+    const dir = harness("channel", "CREWHAUS_RUN_LEDGER=0\nCREWHAUS_SPEC_HASH=sha256:forged\n");
+    const { ops, supervisor } = supervise(dir);
+    expect((await supervisor.start()).ok).toBe(true);
+    expect(ops.last()?.request.env).toMatchObject({
+      CREWHAUS_DEPLOYMENT_ID: "",
+      CREWHAUS_SPEC_HASH: "",
+      [INTAKE_PAUSE_IGNORED_ENV]: "",
+    });
   });
 });
 
@@ -421,7 +432,7 @@ describe("the spawn says --ignore-pause only when the start did", () => {
     const inherited = supervise(dir, { processEnv: { CREWHAUS_INTAKE_PAUSE_IGNORED: "1" } });
     expect((await inherited.supervisor.start()).ok).toBe(true);
     const env = inherited.ops.last()?.request.env ?? {};
-    expect(env[INTAKE_PAUSE_IGNORED_ENV]).toBeUndefined();
+    expect(env[INTAKE_PAUSE_IGNORED_ENV]).toBe("");
     inherited.supervisor.close();
 
     const dir2 = harness("channel");
@@ -475,8 +486,8 @@ describe("the spawn carries only a deployment the launch was checked against", (
     const { ops, supervisor } = interpreter(dir);
     expect((await supervisor.start()).ok).toBe(true);
     const env = ops.last()?.request.env ?? {};
-    expect(env["CREWHAUS_DEPLOYMENT_ID"]).toBeUndefined();
-    expect(env["CREWHAUS_SPEC_HASH"]).toBeUndefined();
+    expect(env["CREWHAUS_DEPLOYMENT_ID"]).toBe("");
+    expect(env["CREWHAUS_SPEC_HASH"]).toBe("");
     expect(readRunfile(dir)?.deployment).toBeUndefined();
     supervisor.close();
   });
@@ -488,8 +499,8 @@ describe("the spawn carries only a deployment the launch was checked against", (
     const { ops, supervisor } = supervise(dir);
     expect((await supervisor.start()).ok).toBe(true);
     const env = ops.last()?.request.env ?? {};
-    expect(env["CREWHAUS_DEPLOYMENT_ID"]).toBeUndefined();
-    expect(env["CREWHAUS_SPEC_HASH"]).toBeUndefined();
+    expect(env["CREWHAUS_DEPLOYMENT_ID"]).toBe("");
+    expect(env["CREWHAUS_SPEC_HASH"]).toBe("");
   });
 });
 

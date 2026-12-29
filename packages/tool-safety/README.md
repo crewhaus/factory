@@ -202,7 +202,7 @@ The result's `bytes` is a view of the buffer the file was read into, not a copy,
 
 Each tool package's `resolveSafe` asks `resolveContained` about the path the caller NAMED. The audit's defects were in everything after that: `package.json` joined onto a contained directory and read through a planted link, `baselines.json` written through a dangling one, a temp name like `<golden>.tmp-<pid>` that a link was already waiting at, and a copy that wrote through a symlinked directory under its destination. Every function here takes a root and a path relative to it (or absolute inside it). Each one resolves the path the way the kernel does, links included, and requires the place it physically lands to be inside the root's realpath.
 
-Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `reason` names the caller's path and why (`escapes-root`, `is-symlink`, `not-regular-file` with its `kind`, `exists`, `changed` …). It never names where an escaping path led or what is there, because a tool result is also a transcript, a trace and an eval report.
+Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `reason` names the caller's path, a relative one with `/` on every system (`quotePath` writes it so for a caller's own refusals), and why (`escapes-root`, `is-symlink`, `not-regular-file` with its `kind`, `exists`, `changed` …). It never names where an escaping path led or what is there, because a tool result is also a transcript, a trace and an eval report.
 
 ### Resolving: `resolveContained(root, path, { followLeaf? })`
 
@@ -324,7 +324,7 @@ One heuristic for "this name holds a credential": KEY, TOKEN, SECRET, PASSWORD, 
 
 ### `agentChildEnv(env, tool)`
 
-A tool that starts a program the project chooses (a linter, a test suite, a git hook, the agent's own command) passes the finished environment through this, last. The copy it returns has `CREWHAUS_AGENT_TOOL` set to the tool's name and `CREWHAUS_SERVER` set to an empty string, in every spelling `env` already had. `crewhaus` reads the first to refuse what a person decides, and an empty second means it acts on this computer. Both are set rather than removed, because Bun fills a missing name from the `.env` files of the folder a program starts in. It is a marker, not a boundary: a program can change either name for what it starts itself. `scripts/agent-started-programs.test.ts` lists every file in the tool packages that starts a process, and how each one marks it or why it needs no marker.
+A tool that starts a program the project chooses (a linter, a test suite, a git hook, the agent's own command) passes the finished environment through this, last. The copy it returns has `CREWHAUS_AGENT_TOOL` set to the tool's name, and `CREWHAUS_SERVER` and `CREWHAUS_LEASE_REF` set to an empty string, in every spelling `env` already had. `crewhaus` reads the first to refuse what a person decides; an empty `CREWHAUS_SERVER` means it acts on this computer, and an empty `CREWHAUS_LEASE_REF` that it runs under no lease of Home's. They are set rather than removed, because Bun fills a missing name from the `.env` files of the folder a program starts in. It is a marker, not a boundary: a program can change any of them for what it starts itself. `scripts/agent-started-programs.test.ts` lists every file in the tool packages that starts a process, and how each one marks it or why it needs no marker.
 
 ### Redaction
 

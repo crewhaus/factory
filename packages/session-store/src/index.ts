@@ -1266,6 +1266,7 @@ export {
   type ApprovalAuthorizer,
   type ApprovalDecisions,
   type ApprovalOp,
+  ApprovalsUnavailableError,
   type AuthorizeAnswer,
   type AuthorizeRequest,
   type DecideAnswer,

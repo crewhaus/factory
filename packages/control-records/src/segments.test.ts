@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { closeSync, existsSync, readFileSync, readdirSync, statSync, truncateSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { appendContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import { resume, snapshotAt } from "./cursor";
@@ -55,7 +55,7 @@ describe("a segment past the size that is read of one", () => {
       ok: false,
       code: "too-large",
       path: rel,
-      reason: `${JSON.stringify(rel)} is larger than the 256 MiB that are read of it`,
+      reason: `"${rel.split(sep).join("/")}" is larger than the 256 MiB that are read of it`,
     });
   });
 

@@ -85,7 +85,8 @@ import {
   actionDecisionOverdue,
   actionDecisionState,
   appendDelegationLog,
-  casAppend,
+  casAppendForLine,
+  casAppendForLineLocked,
   casAppendLocked,
   claimedLog,
   createApproverReader,
@@ -94,11 +95,12 @@ import {
   delegationRuleOf,
   delegationsLedger,
   ensureDigestKey,
-  foldStates,
+  foldStanding,
   intakeVerdict,
   keyedDigest,
+  ledgerAppendRefusal,
   logComplete,
-  openActionDecision,
+  openActionDecisionLocked,
   openClaims,
   proposalState,
   readActionDecisions,
@@ -112,6 +114,8 @@ import {
   ruleUses,
   withDelegationLog,
   withLedgerLock,
+  withLedgerLockOrRefusal,
+  writeOwedMoves,
 } from "@crewhaus/control-records";
 import { shipDecisionPolicy } from "./agreement";
 import { type Commands, type SettleAnswer, receiptOf } from "./commands";
@@ -129,8 +133,14 @@ import type {
 } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
 import { outcomeOf } from "./refusal";
+import { isSpent, notDecided, notSpent } from "./unwritten";
 
 const DAY_MS = 86_400_000;
+/**
+ * How long a grant that is handed to its executor waits for the spend before a pass takes it for
+ * not carried out: the effect runs only after the spend.
+ */
+export const UNANSWERED_MS = 10 * 60_000;
 /** The window a consequences page's evidence counts over. */
 const EVIDENCE_DAYS = 30;
 /** A view of the application log reads at most this many lines. */
@@ -208,6 +218,11 @@ export type ApplySummary = {
   readonly rolledBack: number;
   readonly rollbackFailed: number;
   readonly kept: number;
+  /**
+   * The rules whose newest move can't be read, when there are any: none of them allows anything,
+   * and none that was due to end was ended.
+   */
+  readonly unread?: readonly string[];
   /** Why the pass could not run, when it could not. */
   readonly reason?: string;
 };
@@ -467,9 +482,9 @@ export function ruleViewOf(
   };
 }
 
-/** A receipt in the harness's own ledger, folded now; `undefined` when there is none. */
+/** A receipt in the harness's own ledger, as its newest move leaves it now; `undefined`: none. */
 export function readReceipt(harnessDir: string, id: string): CommandReceipt | undefined {
-  const fold = foldStates(commandsLedgerOf(harnessDir));
+  const fold = foldStanding(commandsLedgerOf(harnessDir));
   if (!fold.ok) return undefined;
   const found = fold.objects.get(id);
   return found === undefined ? undefined : receiptOf(found.record);
@@ -565,11 +580,17 @@ export function withShipPolicy(harnessDir: string): { readonly policy?: OpenActi
   return policy === undefined ? {} : { policy };
 }
 
-type OpenActionDecisionPolicy = NonNullable<Parameters<typeof openActionDecision>[1]["policy"]>;
+type OpenActionDecisionPolicy = NonNullable<
+  Parameters<typeof openActionDecisionLocked>[1]["policy"]
+>;
 
 /**
- * Supersede a grant a person must now decide, and ask again in its place: a fresh pending
- * decision for the same subject, at its current revision when it is known.
+ * Supersede a grant that is not carried out, and ask again in its place: a fresh pending decision
+ * for the same subject, at its current revision when it is known. A person decides it, or a rule
+ * that still applies. Both are one step under the control lock, so that of two callers one asks
+ * again. While the new decision can't be written down, nothing is changed and the grant is kept: the
+ * next pass asks again for one that nobody carried out. A decision that is spent stays so, and is
+ * asked again once.
  */
 export async function reask(
   harnessDir: string,
@@ -578,7 +599,8 @@ export async function reask(
   revision: string | undefined,
   now: number,
 ): Promise<string | undefined> {
-  const fresh = await openActionDecision(harnessDir, {
+  const ledger = decisionsLedger(harnessDir);
+  const fresh: Parameters<typeof openActionDecisionLocked>[1] = {
     kind: row.kind,
     subject: {
       ref: row.subject.ref,
@@ -590,17 +612,42 @@ export async function reask(
     now,
     // The active agreement's deadline for ship decisions, when it declares one.
     ...withShipPolicy(harnessDir),
-  });
-  const next: ActionDecisionRow = {
-    ...row,
-    state: "superseded",
-    supersededAt: iso(now),
-    supersededReason: reason,
-    ...(fresh.ok ? { supersededBy: fresh.row.id } : {}),
   };
-  await casAppend(decisionsLedger(harnessDir), row.id, row.state, next as unknown as LedgerRecord);
-  return fresh.ok ? fresh.row.id : undefined;
+  const end = (ended: ActionDecisionRow, by?: string) =>
+    casAppendLocked(ledger, ended.id, ended.state, {
+      ...ended,
+      state: "superseded",
+      supersededAt: iso(now),
+      supersededReason: reason,
+      ...(by !== undefined ? { supersededBy: by } : {}),
+    } as unknown as LedgerRecord);
+  try {
+    const asked = await withLedgerLock(ledger, async () => {
+      const read = readActionDecisions(harnessDir);
+      const rows = read.state === "present" ? read.rows : [];
+      // What was last done with it is not known: it is left as it is.
+      if (read.state === "present" && read.unread?.has(row.id)) return undefined;
+      const at = rows.findIndex((r) => r.id === row.id);
+      if (rows[at]?.state !== row.state) return undefined;
+      const spent = row.state === "consumed";
+      if (spent && rows.slice(at + 1).some((r) => sameQuestion(r, row))) return undefined;
+      const opened = await openActionDecisionLocked(harnessDir, fresh);
+      if (!opened.ok) return undefined;
+      if (spent || isSpent(await end(row, opened.row.id))) return opened.row.id;
+      // The one it replaces could not be ended, so it is not replaced.
+      await end(opened.row);
+      return undefined;
+    });
+    return typeof asked === "string" ? asked : undefined;
+  } catch {
+    // The lock can't be taken now: nothing is changed.
+    return undefined;
+  }
 }
+
+/** Whether two decisions are about the same thing at the same revision. */
+const sameQuestion = (a: ActionDecisionRow, b: ActionDecisionRow): boolean =>
+  a.kind === b.kind && a.subject.ref === b.subject.ref && a.subject.revision === b.subject.revision;
 
 /**
  * One content-free record in the harness's audit log, where it has one: ids, codes and
@@ -855,14 +902,16 @@ export function delegatedExecutor(
         outcome: outcomeOf(row === undefined ? "not_found" : "conflict"),
       };
     }
-    const consumed = await casAppend(decisionsLedger(harnessDir), row.id, "granted", {
+    const consumed = await casAppendForLine(decisionsLedger(harnessDir), row.id, "granted", {
       ...row,
       state: "consumed",
       consumedAt: iso(now),
     } as unknown as LedgerRecord);
-    if (!consumed.ok || !consumed.applied) {
-      await log("refused", "already-spent");
-      return { state: "rejected", outcome: outcomeOf("already_decided") };
+    if (!isSpent(consumed)) {
+      // The use is given back. A grant that could not be spent is asked again by the next pass that
+      // finds its decisions can be written.
+      await log("refused", consumed.ok ? "already-spent" : "not-dispatched");
+      return notSpent(consumed, receipt.kind, row.subject.ref);
     }
     let settle: Settlement;
     try {
@@ -979,7 +1028,63 @@ type RuleWrite =
   | {
       readonly id: string;
       readonly rebase: (current: DelegationRuleRow) => DelegationRuleRow | undefined;
-    };
+    }
+  /** Every rule of the harness, each as it is under the lock. */
+  | { readonly every: (current: DelegationRuleRow) => DelegationRuleRow | undefined };
+
+/** A write of rules that was refused, with the rows that stand all the same. */
+type Unwritten = DelegationRefusal & { readonly stood?: readonly DelegationRuleRow[] };
+
+/** The refusal a caller answers with: without what it kept for itself. */
+function refusedAs({ stood: _stood, ...refused }: Unwritten): DelegationRefusal {
+  return refused;
+}
+
+/** Why a request to the owner was not filed. */
+const notFiled = (why: string): string =>
+  `the request can't be written down now, so nobody was asked: ${why}`;
+
+/** Why a new rule was not turned on: the yes to a request for it may be given already. */
+const notOn = (why: string): string =>
+  `the rule is not on yet, since it can't be written down now: ${why}. Turn it on again.`;
+
+const NONE_UNREAD: ReadonlyMap<string, string> = new Map();
+
+/** Why a rule is neither shown, changed nor stopped while its newest move can't be read. */
+const notKnown = (why: string): string =>
+  `what was last changed about this rule can't be read, so nothing was done with it: ${why}`;
+
+/** What stands of a write that is not done for every rule, which rules can still act, and why. */
+function stoodWords(
+  stood: readonly DelegationRuleRow[],
+  open: readonly string[],
+  why: ReadonlySet<string>,
+): string {
+  const [first] = stood;
+  const stands =
+    first === undefined
+      ? undefined
+      : isLive(first.state)
+        ? "this is decided and that stands"
+        : `${stood.length === 1 ? "the rule is stopped" : `${stood.length} rules are stopped`} and that stands: ${stood.length === 1 ? "it decides" : "they decide"} nothing from now on`;
+  const still =
+    open.length === 0
+      ? undefined
+      : `${open.join(", ")} ${open.length === 1 ? "is" : "are"} not stopped and can still act. Ask again`;
+  return [stands, still, ...why].filter((part) => part !== undefined).join(". ");
+}
+
+/** Whether a rule in this state can act, or be made to act again: what stops rules ends it. */
+const mayActAgain = (rule: DelegationRuleRow): boolean =>
+  isLive(rule.state) || rule.state === "suspended";
+
+/** Whether an earlier, unfinished try made this same rule: turning it on again finishes it. */
+const sameRule = (earlier: DelegationRuleRow | undefined, row: DelegationRuleRow): boolean =>
+  earlier !== undefined &&
+  earlier.id === row.id &&
+  isLive(earlier.state) &&
+  earlier.decision === row.decision &&
+  earlier.termsDigest === row.termsDigest;
 
 /** Whether two reads of a rule are the same row: same state, revision, time and receipt. */
 function sameRow(a: DelegationRuleRow, b: DelegationRuleRow): boolean {
@@ -1109,19 +1214,33 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
 
   /**
    * A request that waits for a delegation rule of this action, and the terms it asked for
-   * as `propose` stored them; a refusal when there is none, or it was answered.
+   * as `propose` stored them; a refusal when there is none, or it was answered. One whose yes was
+   * given and whose rule was never recorded (`owed`) is finished by turning the rule on again.
    */
   const askedOf = (
     dir: string,
     id: string,
     action: DelegationAction,
-  ): { readonly proposal: ProposalRow; readonly terms: DelegationTerms } | DelegationRefusal => {
+  ):
+    | {
+        readonly proposal: ProposalRow;
+        readonly terms: DelegationTerms;
+        readonly owed?: string;
+      }
+    | DelegationRefusal => {
     if (!isId("dec", id)) return refusal("not-found", "No request for this rule waits here.");
     const read = readProposals(dir);
     const proposal = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
     const terms = proposal?.terms;
     if (proposal === undefined || terms?.ruleKind !== "delegate" || terms.action !== action) {
       return refusal("not-found", "No request for this rule waits here.");
+    }
+    if (proposal.state === "granted" && proposal.rule !== undefined) {
+      const rules = readDelegations(dir);
+      const whole =
+        rules.state === "absent" || (rules.state === "present" && !rules.anomalies.length);
+      const kept = rules.state === "present" && rules.rows.some((r) => r.id === proposal.rule);
+      if (whole && !kept) return { proposal, terms: terms.terms, owed: proposal.rule };
     }
     if (proposalState(proposal, deps.now()) !== "pending") {
       return refusal("already-decided", "That request has already been answered.");
@@ -1255,26 +1374,50 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
    * a row (`from`) lands only while that row is still the current one, at the same
    * revision; a row that moved since answers `conflict`. A pass's write (`rebase`) is
    * built from the current row itself, and skipped when what it records no longer holds.
+   *
+   * What lets a rule act is written down or not done. What stops one is claimed whatever happens to
+   * its line, for each of the rules, and a claimed stop is one every reader of the rules sees. A
+   * refusal names those that stand all the same (`stood`) and those that are still on, a rule whose
+   * newest move can't be read among them.
    */
   const writeRules = async (
     dir: string,
     writes: readonly RuleWrite[],
     before?: () => Promise<DelegationRefusal | undefined>,
-  ): Promise<DelegationWrite | DelegationRefusal> => {
+  ): Promise<DelegationWrite | Unwritten> => {
     for (const write of writes) {
       if ("row" in write && delegationRuleOf(write.row as unknown as LedgerRecord) === undefined) {
         return refusal("invalid", "The rule would hold something a rule may not.");
       }
     }
-    const answer = await withLedgerLock(delegationsLedger(dir), async () => {
+    const answer = await withLedgerLockOrRefusal(delegationsLedger(dir), async () => {
       const first = await before?.();
       if (first !== undefined) return first;
       const read = readDelegations(dir);
       if (read.state === "unreadable") return refusal("unavailable", read.reason);
       const rows = read.state === "present" ? read.rows : [];
+      const unread = (read.state === "present" ? read.unread : undefined) ?? NONE_UNREAD;
+      const each = writes.flatMap((write) =>
+        "every" in write
+          ? [...rows.map((r) => r.id), ...unread.keys()].map((id) => ({ id, rebase: write.every }))
+          : [write],
+      );
       const written: DelegationRuleRow[] = [];
-      for (const write of writes) {
+      const claimed: DelegationRuleRow[] = [];
+      const moved: string[] = [];
+      const open: string[] = [];
+      const why = new Set<string>();
+      for (const write of each) {
         const id = "row" in write ? write.row.id : write.id;
+        const hidden = unread.get(id);
+        if (hidden !== undefined) {
+          if ("row" in write && isLive(write.row.state)) {
+            return refusal("unavailable", notKnown(hidden));
+          }
+          open.push(id);
+          why.add(`What was last changed about it can't be read: ${hidden}`);
+          continue;
+        }
         const current = rows.find((r) => r.id === id);
         let row: DelegationRuleRow;
         if ("row" in write) {
@@ -1283,10 +1426,8 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
               ? current === undefined
               : current !== undefined && sameRow(current, write.from);
           if (!holds) {
-            return refusal(
-              "conflict",
-              "The rule changed while this was being written; read it again.",
-            );
+            moved.push(id);
+            continue;
           }
           row = write.row;
         } else {
@@ -1298,20 +1439,46 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
           }
           row = next;
         }
-        const cas = await casAppendLocked(
+        const put = isLive(row.state) ? casAppendForLineLocked : casAppendLocked;
+        const cas = await put(
           delegationsLedger(dir),
           row.id,
           current?.state ?? null,
           row as unknown as LedgerRecord,
         );
-        if (!cas.ok) return refusal("unavailable", cas.reason);
-        if (!cas.applied) {
-          return refusal(
-            "conflict",
-            "The rule changed while this was being written; read it again.",
-          );
+        if (!cas.ok) {
+          // No line names a new rule yet, so no reader knows it: it is not on.
+          if (cas.claimed === true && current !== undefined) claimed.push(row);
+          else if (isLive(row.state)) {
+            return refusal(
+              "unavailable",
+              current === undefined ? notOn(cas.reason) : notDecided(cas).reason,
+            );
+          } else open.push(id);
+          why.add(`The record can't be written now: ${cas.reason}`);
+          continue;
         }
-        written.push(row);
+        const earlier =
+          cas.applied || cas.current === null ? undefined : delegationRuleOf(cas.current);
+        if (!cas.applied && (current !== undefined || !sameRule(earlier, row))) {
+          // One that another writer ended meanwhile needs no stop.
+          if ("row" in write) moved.push(id);
+          else if (earlier === undefined || mayActAgain(earlier)) {
+            open.push(id);
+            why.add("It was changed while this was being written");
+          }
+          continue;
+        }
+        written.push(earlier ?? row);
+      }
+      if (claimed.length + open.length + moved.length > 0) {
+        const stood = [...written, ...claimed];
+        return {
+          ...(claimed.length + open.length > 0
+            ? refusal("unavailable", stoodWords(stood, open, why))
+            : refusal("conflict", "The rule changed while this was being written; read it again.")),
+          ...(stood.length > 0 ? { stood } : {}),
+        };
       }
       return {
         ok: true as const,
@@ -1330,6 +1497,8 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     | DelegationRefusal => {
     const read = readDelegations(dir);
     if (read.state === "unreadable") return refusal("unavailable", read.reason);
+    const hidden = read.state === "present" ? read.unread?.get(id) : undefined;
+    if (hidden !== undefined) return refusal("unavailable", notKnown(hidden));
     const rule = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
     if (rule === undefined)
       return refusal("not-found", "This harness has no delegation rule by that id.");
@@ -1377,18 +1546,26 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
    * command settled, and an `outcome-unknown` one, for any registered action. Its receipt
    * says how the effect ended: `succeeded` writes `acted`, `failed` or `rejected` writes
    * `refused` (`effect-failed`), each with the claim's own command, under the log's lock.
-   * A receipt still running, accepted or unknown leaves the claim counted.
+   * A receipt still running, accepted or unknown leaves the claim counted, unless its decision
+   * ended unspent: the effect runs only after the spend, so nothing was done (`not-dispatched`).
    */
   const settleOpenClaims = async (dir: string, lines: DelegationLogLine[]): Promise<void> => {
     const served = new Set(deps.actions.map((a) => a.executeKind));
-    for (const [decision, claim] of openClaims(lines)) {
+    const open = openClaims(lines);
+    const decisions = open.size === 0 ? undefined : readActionDecisions(dir);
+    const unspent = new Set(
+      (decisions?.state === "present" ? decisions.rows : [])
+        .filter((row) => row.state !== "granted" && row.state !== "consumed")
+        .map((row) => row.id),
+    );
+    for (const [decision, claim] of open) {
       if (claim.cmd === undefined) continue;
       const receipt = readReceipt(dir, claim.cmd);
-      if (receipt === undefined || !served.has(receipt.kind)) continue;
+      if (receipt !== undefined && !served.has(receipt.kind)) continue;
       const ended =
-        receipt.state === "succeeded"
+        receipt?.state === "succeeded"
           ? "acted"
-          : receipt.state === "failed" || receipt.state === "rejected"
+          : receipt?.state === "failed" || receipt?.state === "rejected" || unspent.has(decision)
             ? "refused"
             : undefined;
       if (ended === undefined) continue;
@@ -1407,13 +1584,15 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             ...(claimed.subject !== undefined ? { subject: claimed.subject } : {}),
             cmd: claim.cmd,
             ...(claimed.appliedBy !== undefined ? { appliedBy: claimed.appliedBy } : {}),
-            ...(ended === "refused" ? { reason: "effect-failed" } : {}),
+            ...(ended === "refused"
+              ? { reason: unspent.has(decision) ? "not-dispatched" : "effect-failed" }
+              : {}),
           });
         });
       } catch {
         // Left counted: the next pass settles it.
       }
-      if (ended === "acted") {
+      if (ended === "acted" && receipt !== undefined) {
         await auditDelegation(deps.audit, dir, {
           event: "act",
           rule: claimed.rule,
@@ -1484,8 +1663,9 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
           },
         },
       ]);
-      if (!written.ok || written.rule === undefined) return false;
-      rules.set(rule.id, written.rule);
+      const row = written.ok ? written.rule : written.stood?.[0];
+      if (row === undefined) return false;
+      rules.set(rule.id, row);
       return true;
     };
     /** Whether a suspension's reason still holds for a rule's current row. */
@@ -1555,6 +1735,24 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     // The decisions an active rule may resolve, oldest first.
     const operator = intakeVerdict(dir, { read: refreshOperatorRecord });
     const decisions = readActionDecisions(dir);
+    // A rule's grant that was not carried out is asked again, once that can be written: one refused
+    // after it was given, and one not spent for a while since, also when a command claimed its use:
+    // it can't be spent any more once it is replaced. A log that can't be read whole may hide the
+    // claim of one that is being carried out.
+    if (plan.complete && ledgerAppendRefusal(decisionsLedger(dir)) === undefined) {
+      const open = openClaims(lines);
+      let inUse = false;
+      for (const row of decisions.state === "present" ? decisions.rows : []) {
+        if (row.state !== "granted" || row.delegation === undefined) continue;
+        const last = lines.filter((line) => line.decision === row.id).at(-1);
+        const refused = last?.event === "refused" && !open.has(row.id);
+        const waited = now - Date.parse(row.decidedAt ?? "");
+        if (!refused && !(waited >= UNANSWERED_MS)) continue;
+        const asked = await reask(dir, row, "re-asked", undefined, now);
+        if (asked !== undefined && open.has(row.id)) inUse = true;
+      }
+      if (inUse) await settleOpenClaims(dir, lines);
+    }
     const pending =
       decisions.state === "present"
         ? decisions.rows
@@ -2100,11 +2298,13 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       // A request is answered only on its own terms: found and checked before the page.
       let proposal: ProposalRow | undefined;
       let asked: DelegationTerms | undefined;
+      let owed: string | undefined;
       if (request.proposal !== undefined) {
         const found = askedOf(dir, request.proposal, request.action);
         if ("ok" in found) return found;
         proposal = found.proposal;
         asked = found.terms;
+        owed = found.owed;
       }
       const parts = await pageFor(
         harness,
@@ -2135,7 +2335,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       if (confirm !== undefined) return confirm;
       const now = deps.now();
       const owner = await deps.decisions.storedActorOf(dir, request.actor);
-      const id = mintId("rule", { now });
+      const id = owed ?? mintId("rule", { now });
       const row: DelegationRuleRow = {
         v: 1,
         at: iso(now),
@@ -2159,9 +2359,12 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         cmd: request.cmd,
       };
       const written = await writeRules(dir, [{ from: null, row }], async () => {
-        if (proposal === undefined) return undefined;
+        if (proposal === undefined || owed !== undefined) return undefined;
+        // The rule is what the owner's yes is for: it is not given while none can be recorded.
+        const closed = ledgerAppendRefusal(delegationsLedger(dir));
+        if (closed !== undefined) return refusal("unavailable", notDecided(closed).reason);
         // The first decision on the request wins, here as from any other surface.
-        const granted = await casAppendLocked(decisionsLedger(dir), proposal.id, "pending", {
+        const granted = await casAppendForLineLocked(decisionsLedger(dir), proposal.id, "pending", {
           ...proposal,
           state: "granted",
           decision: "grant",
@@ -2169,17 +2372,18 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
           decidedByPrincipal: owner,
           rule: id,
         } as unknown as LedgerRecord);
-        if (!granted.ok) return refusal("unavailable", granted.reason);
-        return granted.applied
-          ? undefined
-          : refusal("already-decided", "That request has already been answered.");
+        if (isSpent(granted)) return undefined;
+        return granted.ok
+          ? refusal("already-decided", "That request has already been answered.")
+          : refusal("unavailable", notDecided(granted).reason);
       });
-      if (!written.ok) return written;
-      await ruleAudit(dir, "enable", row);
+      if (!written.ok) return refusedAs(written);
+      const made = written.rule ?? row;
+      await ruleAudit(dir, "enable", made);
       return {
         ok: true,
-        rule: row,
-        view: ruleViewOf(row, [], now),
+        rule: made,
+        view: ruleViewOf(made, [], now),
         ...(proposal !== undefined ? { proposal: proposal.id } : {}),
       };
     },
@@ -2215,8 +2419,9 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         state: "pending",
         cmd: request.cmd,
       };
-      const cas = await casAppend(decisionsLedger(dir), id, null, row as unknown as LedgerRecord);
-      if (!cas.ok) return refusal("unavailable", cas.reason);
+      const filed = row as unknown as LedgerRecord;
+      const cas = await casAppendForLine(decisionsLedger(dir), id, null, filed);
+      if (!cas.ok) return refusal("unavailable", notFiled(cas.reason));
       if (!cas.applied) return refusal("conflict", "The request's id was taken; ask again.");
       return { ok: true, proposal: id };
     },
@@ -2279,10 +2484,10 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         cmd: request.cmd,
       };
       const written = await writeRules(dir, [{ from: rule, row }]);
-      if (written.ok) await ruleAudit(dir, "change", row);
+      if (written.ok || written.stood !== undefined) await ruleAudit(dir, "change", row);
       return written.ok
         ? { ok: true, rule: row, view: ruleViewOf(row, wholeLog(dir), now) }
-        : written;
+        : refusedAs(written);
     },
 
     async pause(harness, request) {
@@ -2311,7 +2516,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const written = await writeRules(dir, [{ from: rule, row }]);
       return written.ok
         ? { ok: true, rule: row, view: ruleViewOf(row, wholeLog(dir), now) }
-        : written;
+        : refusedAs(written);
     },
 
     async resume(harness, request) {
@@ -2370,10 +2575,10 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         cmd: request.cmd,
       };
       const written = await writeRules(dir, [{ from: rule, row }]);
-      if (written.ok) await ruleAudit(dir, "resume", row);
+      if (written.ok || written.stood !== undefined) await ruleAudit(dir, "resume", row);
       return written.ok
         ? { ok: true, rule: row, view: ruleViewOf(row, wholeLog(dir), now) }
-        : written;
+        : refusedAs(written);
     },
 
     async revoke(harness, request) {
@@ -2385,16 +2590,18 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const rows = read.state === "present" ? read.rows : [];
       const now = deps.now();
       const lines = wholeLog(dir);
-      const ending = (rule: DelegationRuleRow) => isLive(rule.state) || rule.state === "suspended";
-      let targets: DelegationRuleRow[];
+      const unread = (read.state === "present" ? read.unread : undefined) ?? NONE_UNREAD;
+      let rule: DelegationRuleRow | undefined;
       if (request.all === true) {
-        targets = rows.filter(ending);
+        if (!rows.some(mayActAgain) && unread.size === 0) return { ok: true, rules: [] };
       } else {
-        const rule = rows.find((r) => r.id === request.rule);
+        const hidden = unread.get(request.rule);
+        if (hidden !== undefined) return refusal("unavailable", notKnown(hidden));
+        rule = rows.find((r) => r.id === request.rule);
         if (rule === undefined)
           return refusal("not-found", "This harness has no delegation rule by that id.");
         const state = effectiveRuleState(rule, now, ruleUses(lines, rule.id));
-        if (!ending(rule) || state.state === "revoked")
+        if (!mayActAgain(rule) || state.state === "revoked")
           return refusal("conflict", "This rule has already ended.");
         if (request.expect !== undefined && request.expect !== rule.revision) {
           return refusal(
@@ -2402,30 +2609,41 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             `This rule is at revision ${rule.revision} now; read it again.`,
           );
         }
-        targets = [rule];
       }
       const by = await deps.decisions.storedActorOf(dir, request.actor);
-      const writes = targets.map((rule) => ({
-        from: rule,
-        row: { ...carried(rule), at: iso(now), state: "revoked" as const, by, cmd: request.cmd },
-      }));
-      if (writes.length === 0) return { ok: true, rules: [] };
-      const written = await writeRules(dir, writes);
-      if (written.ok) for (const write of writes) await ruleAudit(dir, "revoke", write.row);
+      const revoked = (current: DelegationRuleRow): DelegationRuleRow => ({
+        ...carried(current),
+        at: iso(now),
+        state: "revoked",
+        by,
+        cmd: request.cmd,
+      });
+      const written = await writeRules(dir, [
+        rule === undefined
+          ? { every: (current) => (mayActAgain(current) ? revoked(current) : undefined) }
+          : { from: rule, row: revoked(rule) },
+      ]);
+      const ended = written.ok ? written.rules : written.stood;
+      for (const row of ended ?? []) await ruleAudit(dir, "revoke", row);
       return written.ok
         ? {
             ...written,
-            ...(writes.length === 1 && writes[0] !== undefined
-              ? { view: ruleViewOf(writes[0].row, lines, now) }
+            ...(written.rules?.length === 1 && written.rule !== undefined
+              ? { view: ruleViewOf(written.rule, lines, now) }
               : {}),
           }
-        : written;
+        : refusedAs(written);
     },
 
     async apply(harness, options) {
       if (!HARNESS_ID_RE.test(harness.id)) return { ran: false, ...ZERO, reason: "no-harness-id" };
       const read = cached(harness.dir);
-      if (read.state !== "present" || read.rows.length === 0) return { ran: false, ...ZERO };
+      if (read.state !== "present") return { ran: false, ...ZERO };
+      const unread = read.unread === undefined ? {} : { unread: [...read.unread.keys()] };
+      if (read.rows.length === 0) return { ran: false, ...ZERO, ...unread };
+      // The lines that earlier moves still miss, once they can be written.
+      await writeOwedMoves(delegationsLedger(harness.dir));
+      await writeOwedMoves(decisionsLedger(harness.dir));
       const logRead = readDelegationLog(harness.dir);
       const plan: Plan = {
         rules: [...read.rows],
@@ -2469,7 +2687,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       if (mine && opened !== undefined) {
         await deps.commands.settle?.({ harness: harness.dir }, opened, { state: "succeeded" });
       }
-      return { ...summary, ...(opened !== undefined ? { cmd: opened } : {}) };
+      return { ...summary, ...unread, ...(opened !== undefined ? { cmd: opened } : {}) };
     },
 
     async keepWatch(harness, request) {
@@ -2612,17 +2830,15 @@ export const DELEGATIONS_REVOKER: RetireRevoker = {
   name: "delegations",
   async plan(ctx) {
     const read = readDelegations(ctx.harnessDir);
-    const live =
-      read.state === "present"
-        ? read.rows.filter((rule) => isLive(rule.state) || rule.state === "suspended")
-        : [];
-    return live.length === 0
+    const live = read.state === "present" ? read.rows.filter(mayActAgain).length : 0;
+    const ending = live + (read.state === "present" ? (read.unread?.size ?? 0) : 0);
+    return ending === 0
       ? []
       : [
           {
             kind: "retire.delegations",
             status: "planned",
-            note: `${live.length} delegation rule(s) end`,
+            note: `${ending} delegation rule(s) end`,
           },
         ];
   },
@@ -2631,12 +2847,12 @@ export const DELEGATIONS_REVOKER: RetireRevoker = {
     if (read.state === "unreadable") {
       return [{ kind: "retire.delegations", status: "failed", note: "the rules cannot be read" }];
     }
-    const live =
-      read.state === "present"
-        ? read.rows.filter((rule) => isLive(rule.state) || rule.state === "suspended")
-        : [];
+    const live = read.state === "present" ? read.rows.filter(mayActAgain) : [];
+    const unread = [
+      ...((read.state === "present" ? read.unread : undefined) ?? NONE_UNREAD).keys(),
+    ];
     // No rule to end: no effect, so a harness that never had one retires as before.
-    if (live.length === 0) return [];
+    if (live.length + unread.length === 0) return [];
     if (ctx.cmd === undefined) {
       return [{ kind: "retire.delegations", status: "failed", note: "no receipt to name" }];
     }
@@ -2659,16 +2875,19 @@ export const DELEGATIONS_REVOKER: RetireRevoker = {
           rule.state,
           next as unknown as LedgerRecord,
         );
-        if (cas.ok && cas.applied) revoked += 1;
+        if (isSpent(cas)) revoked += 1;
       }
       return revoked;
     });
-    const ok = !lockRefused(answer) && revoked === live.length;
+    const ok = !lockRefused(answer) && revoked === live.length && unread.length === 0;
     return [
       {
         kind: "retire.delegations",
         status: ok ? "done" : "failed",
         observed: `${revoked} revoked`,
+        ...(unread.length > 0
+          ? { note: `not ended, since what was last changed can't be read: ${unread.join(", ")}` }
+          : {}),
       },
     ];
   },

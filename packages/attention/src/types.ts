@@ -108,6 +108,8 @@ export type DecisionFact = {
   readonly id: string;
   readonly kind: string;
   readonly state: string;
+  /** Which of the decision's moves this is; absent from a fact saved before it was kept. */
+  readonly gen?: number;
   readonly createdAt: string;
   readonly expiresAt?: string;
   readonly requiredClass?: DecisionClass;
@@ -174,6 +176,8 @@ export type ItemOverlay = {
   /** Until when each member hid it from themselves. */
   readonly snoozes?: Readonly<Record<string, string>>;
   readonly anomalies?: number;
+  /** Which of the item's actions was folded last; absent from one saved before it was kept. */
+  readonly gen?: number;
 };
 
 /** One run, its newest row, with the session its first row named. */

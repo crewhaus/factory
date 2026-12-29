@@ -9,15 +9,23 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import { EXIT_CODES } from "@crewhaus/errors";
+import { specRevision } from "@crewhaus/ir/policy";
 import { verifyRunfile } from "./adoption";
 import { type ProcessOps, argvFingerprint, createPosixProcessOps } from "./process-ops";
 import { ensureRunDir, readRunLedger, runLogPath } from "./runfiles";
-import type { SpawnPlan } from "./spawn-contracts";
-import { createHarnessSupervisor } from "./supervisor";
+import { type SpawnPlan, findSpecPath } from "./spawn-contracts";
+import {
+  DEPLOYMENT_ID_ENV,
+  INTAKE_PAUSE_IGNORED_ENV,
+  SPEC_HASH_ENV,
+  createHarnessSupervisor,
+} from "./supervisor";
+import { activateBuildForTest } from "./testkit";
 import { RUNFILE_VERSION } from "./types";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures");
@@ -97,6 +105,55 @@ describe.skipIf(process.platform === "win32")("real spawns", () => {
       expect(readRunLedger(dir)).toHaveLength(1);
       expect(readRunLedger(dir)[0]?.exitCode).toBe(EXIT_CODES.billing);
       supervisor.close();
+    },
+    TIMEOUT_MS,
+  );
+
+  test(
+    "a child reads its deployment, spec revision and pause mark from its supervisor, not from its directory's env file",
+    async () => {
+      const names = [DEPLOYMENT_ID_ENV, SPEC_HASH_ENV, INTAKE_PAUSE_IGNORED_ENV];
+      const spec = "name: demo\ntarget: cli\n";
+      const specHash = specRevision(spec);
+      for (const active of [false, true]) {
+        const dir = tempHarness();
+        writeFileSync(join(dir, "crewhaus.yaml"), spec);
+        writeFileSync(
+          join(dir, ".env"),
+          `${DEPLOYMENT_ID_ENV}=${mintId("dep")}\n${SPEC_HASH_ENV}=sha256:${"b".repeat(64)}\n${INTAKE_PAUSE_IGNORED_ENV}=1\nFROM_FILE=read\n`,
+        );
+        let id = "";
+        if (active) {
+          mkdirSync(join(dir, "dist"), { recursive: true });
+          writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+          id = activateBuildForTest(dir, "dist/agent.ts", { specHash }).id;
+        }
+        const supervisor = createHarnessSupervisor({
+          harnessDir: dir,
+          target: "cli",
+          ops: createPosixProcessOps(),
+          plan: () =>
+            fixturePlan(dir, "print-env.ts", [...names, "FROM_FILE"], {
+              launchMode: "interpreter",
+              specPath: findSpecPath(dir) as string,
+              supervised: false,
+            }),
+          pumpIntervalMs: 50,
+        });
+        const started = await supervisor.start();
+        if (!started.ok) throw new Error(started.reason);
+        const log = runLogPath(dir, started.runId);
+        await waitFor(() => readFileSync(log, "utf8").includes("}\n"), 10_000, "the child's line");
+        const line = readFileSync(log, "utf8").trim().split("\n").at(-1) ?? "";
+        expect(JSON.parse(line)).toEqual({
+          [DEPLOYMENT_ID_ENV]: id,
+          [SPEC_HASH_ENV]: active ? specHash : "",
+          [INTAKE_PAUSE_IGNORED_ENV]: "",
+          // The file was there to be read.
+          FROM_FILE: "read",
+        });
+        supervisor.close();
+      }
     },
     TIMEOUT_MS,
   );
