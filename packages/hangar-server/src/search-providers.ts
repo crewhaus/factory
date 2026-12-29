@@ -175,7 +175,7 @@ export const RUN_PROVIDER: SearchProvider = {
       const start = entries.get(row.ref.slice(row.ref.lastIndexOf("/") + 1))?.start ?? {};
       const work = text(start["workItem"]);
       const session = text(start["session"]);
-      const named = session !== undefined && marks.session(session, false) === undefined;
+      const named = session !== undefined && marks.listRow(session, false) === undefined;
       const name = named ? sessionNameOf(read, names, session) : undefined;
       if (name !== undefined) return { ...row, contentTitle: name };
       const title = work !== undefined ? titles(work) : undefined;
@@ -276,7 +276,10 @@ export const DECISION_PROVIDER: SearchProvider = {
   },
 };
 
-/** The shipped session rows, without the sessions a run about a person was in. */
+/**
+ * The shipped session rows, without the conversations that are about a person: each decided as
+ * its row in the sessions list is.
+ */
 function sessionsByHome(shipped: SearchProvider): SearchProvider {
   return {
     kind: "session",
@@ -285,9 +288,9 @@ function sessionsByHome(shipped: SearchProvider): SearchProvider {
       ...ledgerMarks(read, runsLedger(read.dir)),
     }),
     async list(read, ctx) {
-      const withheld = sessionsWithheldOf(depsOf(read), undefined, read.hrn, read.dir);
+      const marks = marksOf(read);
       return (await shipped.list(read, ctx)).filter(
-        (row) => !withheld(row.ref.slice(row.ref.lastIndexOf("/") + 1), false),
+        (row) => marks.listRow(row.ref.slice(row.ref.lastIndexOf("/") + 1), false) === undefined,
       );
     },
   };

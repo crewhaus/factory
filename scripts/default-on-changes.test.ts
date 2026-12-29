@@ -9300,6 +9300,69 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a saved summary says who started its conversation, and a bullet names who is shown it", async () => {
+    const { runStartersIn } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { summarizeSession, touchedSummaries } = await import(
+      "../packages/session-store/src/index"
+    );
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-summary-")));
+    try {
+      const child = "sess_00000000000000b2";
+      const [run, parent] = [mintRunId(), mintRunId()];
+      const summary = summarizeSession(child, [{ kind: "run_stamp", payload: { run, parent } }]);
+      expect(summary.runs).toEqual([{ run, parent }]);
+      const summaries = join(dir, "sessions-index");
+      mkdirSync(summaries);
+      writeFileSync(join(summaries, `${child}.json`), JSON.stringify(summary));
+      const found = runStartersIn(join(dir, "sessions"), { summaries });
+      expect(found.starts.get(run)).toEqual([{ run: parent, session: child }]);
+      const sessions = join(dir, "sessions");
+      const [started, unsaid] = [mintRunId(), mintRunId()];
+      const saved = [
+        { sessions: [child], summary },
+        // Its sub-agent, and one whose starter can't be told.
+        { sessions: ["sess_00000000000000b3"], summary: { runs: [{ run: started, parent: run }] } },
+        { sessions: ["sess_00000000000000b4"], summary: { runs: [{ run: unsaid, parent: "" }] } },
+        { sessions: ["sess_00000000000000b5"], summary: { runs: [{ run: mintRunId() }] } },
+      ];
+      const leftOut = () => {
+        const read = touchedSummaries(summaries, sessions, saved);
+        return saved.map((each) => read.leftOut(each));
+      };
+      expect(leftOut()).toEqual([false, false, false, false]);
+      const people = join(dir, "run", "control", "people");
+      mkdirSync(people, { recursive: true });
+      const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000b1" };
+      writeFileSync(join(people, "touched.jsonl"), `${JSON.stringify({ ...row, run: parent })}\n`);
+      expect(leftOut()).toEqual([true, true, true, false]);
+      // One run of a conversation is enough: what its other runs started is left out too.
+      const [other, next] = [mintRunId(), mintRunId()];
+      saved.push(
+        { sessions: [child], summary: { runs: [{ run: other }] } },
+        { sessions: ["sess_00000000000000b6"], summary: { runs: [{ run: next, parent: other }] } },
+        { sessions: ["sess_00000000000000b7"], summary: { runs: "x" } },
+      );
+      expect(leftOut()).toEqual([true, true, true, false, true, true, true]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("whose transcript is gone is shown only to whom").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "(`runs`)",
+      "A summary saved by an earlier release names none",
+      "is decided by the runs Home knows",
+      "Session recall and the knowledge index leave out",
+      "over any number of steps",
+      "names a starter which can't be told",
+      "it is the conversation that is kept",
+      "whose record of its runs can't be read",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a request from a conversation that used private notes keeps its row without its input, and a bullet says where", async () => {
     const { freshRequest } = await import("../packages/session-store/src/approvals/fresh");
     const { createPendingApprovalStore } = await import("../packages/session-store/src/index");
@@ -9366,6 +9429,170 @@ describe("the release notes name where a run's people mark decides what Home ser
       "once it is compiled again",
     ]) {
       expect(bullet).toContain(word);
+    }
+  });
+
+  test("the lists leave out the words of a conversation kept from the caller, and two bullets name them", async () => {
+    const { append, runsLedger } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { feedback } = await import("../packages/hangar-server/src/feedback-ops");
+    const { sessionsListed } = await import("../packages/hangar-server/src/people-marks");
+    const { listSessions } = await import("../packages/hangar-server/src/sessions");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-lists-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const now = () => Date.parse(at);
+      const hrn = "hrn_0000000000000001";
+      const [marked, plain] = ["sess_00000000000000b1", "sess_00000000000000b2"] as const;
+      const sessions = join(dir, ".crewhaus", "sessions");
+      mkdirSync(sessions, { recursive: true });
+      const ratingOf = (session: string, i: number) => ({
+        schemaVersion: 1,
+        id: `fb_${i}`,
+        sessionId: session,
+        turnNumber: 1,
+        modality: "binary",
+        rating: { thumbs: "up" },
+        comment: "what they said",
+        source: "cli",
+        ts: at,
+      });
+      type Rated = {
+        readonly items: { sessionId: string; comment: string; hidden?: unknown }[];
+        readonly note: string | null;
+        readonly unsure: boolean;
+      };
+      /** The ratings browser of a harness that holds these, for one who may read content or not. */
+      const rated = (harnessDir: string, records: readonly unknown[], allow: boolean): Rated => {
+        const ratings = join(harnessDir, ".crewhaus", "feedback");
+        mkdirSync(ratings, { recursive: true });
+        writeFileSync(
+          join(ratings, "web.jsonl"),
+          records.map((each) => `${JSON.stringify(each)}\n`).join(""),
+        );
+        return feedback({
+          entry: { id: hrn, specName: "x" },
+          harnessDir,
+          hangarRoot: join(dir, "home"),
+          now,
+          contain: (segments: readonly string[]) => join(harnessDir, ...segments),
+          authorize: () => ({ allow }),
+        } as never) as unknown as Rated;
+      };
+      const lines = [marked, plain].map((session, i) => {
+        const run = mintRunId();
+        const start = { id: run, state: "running", at, trigger: { kind: "api" }, session };
+        const people = i === 0 ? { peopleProjection: [person] } : {};
+        expect(append(runsLedger(dir), { ...start, ...people }).ok).toBe(true);
+        const stamp = { kind: "run_stamp", payload: { run } };
+        writeFileSync(join(sessions, `${session}.jsonl`), `${JSON.stringify(stamp)}\n`);
+        const record = { name: "a peer", target: i === 0 ? "cli" : "channel", updatedAt: at };
+        writeFileSync(join(sessions, `${session}.json`), JSON.stringify(record));
+        return ratingOf(session, i);
+      });
+      const asked = (allow: boolean) =>
+        rated(dir, lines, allow)
+          .items.map((item) => [item.sessionId, item.comment, item.hidden])
+          .sort();
+      expect(asked(true)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "what they said", undefined],
+      ]);
+      expect(asked(false)).toEqual([
+        [marked, "", ["content"]],
+        [plain, "", ["content"]],
+      ]);
+      const deps = { hangarRoot: join(dir, "home"), now };
+      const rows = (content: boolean) =>
+        sessionsListed(deps, undefined, hrn, dir, listSessions(dir, now()), { content })
+          .sessions.map((each) => [each.id, "name" in each ? each.name : null, each.hidden])
+          .sort();
+      expect(rows(false)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "", ["content"]],
+      ]);
+      expect(rows(true)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "a peer", undefined],
+      ]);
+      // More run rows than one read takes, on a harness with no people records: Home is behind.
+      const { READ_CAPS } = await import("../packages/control-service/src/projector");
+      const { peopleMarksOf, runRowsShown } = await import(
+        "../packages/hangar-server/src/people-marks"
+      );
+      const bare = mkdtempSync(join(dir, "bare-"));
+      const [run, execution] = [mintRunId(), "run_00000000000000d1"];
+      const start = { id: run, state: "running", at, trigger: { kind: "api" }, session: plain };
+      expect(append(runsLedger(bare), { ...start, execution }).ok).toBe(true);
+      const folder = join(bare, ".crewhaus", "sessions");
+      mkdirSync(folder, { recursive: true });
+      const record = { name: "a talk", target: "cli", updatedAt: at };
+      writeFileSync(join(folder, `${plain}.json`), JSON.stringify(record));
+      const stamp = { kind: "run_stamp", payload: { run } };
+      writeFileSync(join(folder, `${plain}.jsonl`), `${JSON.stringify(stamp)}\n`);
+      const served = () => {
+        const list = sessionsListed(deps, undefined, hrn, bare, listSessions(bare, now()), {
+          content: true,
+        });
+        const kind = "interactive" as const;
+        const more = { argv: ["crewhaus", "run"], startedAt: at, logFile: "logs/x.log" };
+        const rowOf = { runId: execution, kind, sessionId: plain, ...more };
+        const [shown] = runRowsShown([rowOf], peopleMarksOf(deps, undefined, hrn, bare));
+        const [first] = list.sessions;
+        return [first && "name" in first ? first.name : null, list.note === null, shown?.sessionId];
+      };
+      expect(served()).toEqual(["a talk", true, plain]);
+      const open = rated(bare, [ratingOf(plain, 0)], true);
+      expect(open.items.map((item) => [item.comment, item.hidden])).toEqual([
+        ["what they said", undefined],
+      ]);
+      expect([open.unsure, open.note]).toEqual([false, null]);
+      const more = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at }),
+      );
+      appendFileSync(
+        join(bare, ".crewhaus", "run", "control", "runs", "000001.jsonl"),
+        `${more.join("\n")}\n`,
+      );
+      expect(served()).toEqual(["", false, undefined]);
+      const kept = rated(bare, [ratingOf(plain, 0)], true);
+      expect(kept.items.map((item) => [item.comment, item.hidden])).toEqual([["", ["people"]]]);
+      expect([kept.unsure, kept.note === null]).toEqual([true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    for (const [headline, words] of [
+      [
+        "The ratings browser and the list of mined cases show text only",
+        [
+          "`h.read.content`",
+          "`GET /api/h/:id/feedback`",
+          "`GET /api/h/:id/data/quarantine`",
+          "`.crewhaus/feedback/`",
+          "`.crewhaus/datasets/_quarantine/`",
+          "Every row, score and count stays",
+          "with who wrote it",
+          "when nothing left says which runs were in it or what started it",
+          "With or without people records, for as long as Home has not caught up with a harness's run records",
+          "in their note and with `unsure`",
+          "older version that was written with private profile notes is not listed",
+        ],
+      ],
+      [
+        "The sessions list carries summary text and channel peer names only",
+        [
+          "`h.read.content`",
+          '`hidden: ["content"]`',
+          '`hidden: ["people"]`',
+          "Search follows the list",
+          "leaves out which conversation it ran",
+          "With or without people records, for as long as Home has not caught up with a harness's run records",
+        ],
+      ],
+    ] as const) {
+      const bullet = bulletFor(headline).replace(/\s+/g, " ");
+      expect([headline, bullet !== ""]).toEqual([headline, true]);
+      for (const word of words) expect(bullet).toContain(word);
     }
   });
 

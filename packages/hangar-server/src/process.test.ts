@@ -352,6 +352,54 @@ describe("process control", () => {
     }
   }, 20_000);
 
+  test("which conversation a daemon runs goes with it, in the process view and its feed", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const seen: unknown[] = [];
+      for (const touched of [false, true]) {
+        const dir = daemonHarness(t, `proc-session-${touched}`);
+        const id = await register(t, dir);
+        const started = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+        const execution = started.body["runId"] as string;
+        const [run, session] = [mintRunId(), "sess_00000000000009a2"];
+        const at = new Date(NOW).toISOString();
+        const row = { id: run, state: "running", at, trigger: { kind: "api" }, session, execution };
+        expect(append(runsLedger(dir), row).ok).toBe(true);
+        if (touched) {
+          const used = { at, session, run, grant: mintId("pgr"), rev: 1, slot: "asker" };
+          const written = { ...used, purpose: "work", domains: [], claims: 0 };
+          expect(await appendTouchedRow(dir, written)).toBe(true);
+        }
+        const line = { kind: "turn_end", runId: run, sessionId: session };
+        t.ops?.last()?.writeLog(`${JSON.stringify(line)}\n`);
+        t.clock?.advance(300); // one pump tick
+        const { body: view } = await t.api(`/api/h/${id}/proc`);
+        expect([view["state"], view["runId"]]).toEqual(["running", execution]);
+        const feed = await openRunFeed(t, id, execution);
+        await feed.until((text) => text.includes("event: replay"));
+        await t.api(`/api/h/${id}/proc/drain`, { method: "POST", body: "{}" });
+        await feed.until((text) => text.includes("event: done"));
+        const states = feed
+          .text()
+          .split("\n\n")
+          .filter((each) => each.includes("event: state"));
+        expect(states.length).toBeGreaterThan(0);
+        seen.push([
+          view["sessionId"],
+          JSON.stringify(view).includes(session),
+          states.some((each) => each.includes(session)),
+          feed.text().includes(session),
+        ]);
+      }
+      expect(seen).toEqual([
+        ["sess_00000000000009a2", true, true, true],
+        [null, false, false, false],
+      ]);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
   test("a drain with no control plane degrades to the signal path and says so", async () => {
     const t = bootTestServer({ now: () => NOW });
     try {
