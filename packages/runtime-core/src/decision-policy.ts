@@ -26,8 +26,11 @@ import {
   type DecisionPolicyLiteral,
   type ToolCallContext,
   allowedByRules,
+  asksForItsText,
   levelFor,
   resolveActionClass,
+  runsCommand,
+  shipsByCommand,
   touchesHarnessSetup,
 } from "@crewhaus/permission-engine";
 import type { FallbackAnswer, PendingApproval } from "@crewhaus/session-store";
@@ -82,17 +85,31 @@ export function requiredClassOf(
   return higher(higher(requiredClassFor(tool), CLASS_DEFAULT_DECIDER[cls]), policy?.raises[cls]);
 }
 
+/** Whether a tool runs a command line on this computer, by the fields it declares. */
+const takesCommand = (tool: Pick<RegisteredTool, "requiresSandbox" | "operativeArgs">): boolean =>
+  tool.requiresSandbox !== true && (tool.operativeArgs ?? []).some((arg) => arg.kind === "command");
+
 /**
  * The stamps for a fresh park of `call` on `tool`, made at `createdAt`. Under an
  * agreement, a call that changes the harness's own setup (its spec, `.crewhaus/`, skills,
  * memory files or eval inputs, a file the policy's `setupFiles` carries, or a path outside
- * the workspace, which may be any of them), and a command line that names that setup, is
- * `govern`, and the owner decides it.
+ * the workspace, which may be any of them), and a command line that names that setup or
+ * may name it, is `govern`, and the owner decides it. Any other command line that names one
+ * of the ship commands (`git push`, `gh pr merge`, `npm publish` and the rest of
+ * `SHIP_COMMAND_GLOBS` in `@crewhaus/tool-categories`) is `ship`, whichever tool runs it on
+ * this computer: the person the agreement names for shipping decides it, under that class's
+ * deadline and escalation. A tool whose own class is `govern` keeps it.
  */
 export function parkStamps(
   tool: Pick<
     RegisteredTool,
-    "name" | "readOnly" | "scope" | "destructive" | "requireJustification" | "requiresSandbox"
+    | "name"
+    | "readOnly"
+    | "scope"
+    | "destructive"
+    | "requireJustification"
+    | "requiresSandbox"
+    | "operativeArgs"
   >,
   call: ToolCallContext & { readonly writtenValues?: ToolCallContext["operativeValues"] },
   policy: DecisionPolicyLiteral | undefined,
@@ -101,16 +118,17 @@ export function parkStamps(
   if (policy === undefined) {
     return { actionClass: classOfTool(tool, policy), requiredClass: requiredClassOf(tool, policy) };
   }
-  const setup =
-    tool.readOnly !== true &&
-    touchesHarnessSetup(
-      { ...call, ...(tool.requiresSandbox === true ? { requiresSandbox: true } : {}) },
-      policy.setupFiles,
-    );
-  const actionClass: ActionClass = setup ? "govern" : classOfTool(tool, policy);
+  const read = { ...call, ...(tool.requiresSandbox === true ? { requiresSandbox: true } : {}) };
+  const own = classOfTool(tool, policy);
+  const setup = tool.readOnly !== true && touchesHarnessSetup(read, policy.setupFiles);
+  const ships = !setup && tool.readOnly !== true && own !== "govern" && shipsByCommand(read);
+  const actionClass: ActionClass = setup ? "govern" : ships ? "ship" : own;
+  const least = requiredClassOf(tool, policy);
   const requiredClass: DecisionClass = setup
-    ? higher("owner", requiredClassOf(tool, policy))
-    : requiredClassOf(tool, policy);
+    ? higher("owner", least)
+    : ships
+      ? higher(higher(least, CLASS_DEFAULT_DECIDER.ship), policy.raises.ship)
+      : least;
   const level = levelFor(policy, actionClass);
   const at = Date.parse(createdAt);
   const iso = (ms: number): string => new Date(at + ms).toISOString();
@@ -125,8 +143,16 @@ export function parkStamps(
       ? { escalation: { at: iso(level.escalate.afterMs), toClass: level.escalate.toClass } }
       : {}),
     agreementRevision: policy.revision,
-    // A change to the harness's own setup is the owner's, whatever the class allows.
-    ...(!setup && allowedByRules(call, policy.allow) ? { classAllows: true as const } : {}),
+    // Not the class's to allow: a change to the harness's own setup, which is the owner's, a
+    // ship command, a line whose own text made it ask, and a call of a tool that runs a
+    // command line which gives none (a directory can have a listed command's name).
+    ...(!setup &&
+    !ships &&
+    !asksForItsText(read) &&
+    (runsCommand(read) || !takesCommand(tool)) &&
+    allowedByRules(call, policy.allow)
+      ? { classAllows: true as const }
+      : {}),
   };
 }
 
@@ -165,7 +191,13 @@ export function writtenArgsOf<
 export function stampsAtPark(
   tool: Pick<
     RegisteredTool,
-    "name" | "readOnly" | "scope" | "destructive" | "requireJustification" | "requiresSandbox"
+    | "name"
+    | "readOnly"
+    | "scope"
+    | "destructive"
+    | "requireJustification"
+    | "requiresSandbox"
+    | "operativeArgs"
   >,
   subject: {
     readonly input: unknown;

@@ -8262,6 +8262,19 @@ describe("the release notes name the agreement's default-on changes", () => {
         classAllows: Object.hasOwn(stamps, "classAllows"),
       }).toEqual({ path, actionClass: "govern", requiredClass: "owner", classAllows: false });
     }
+    // A command line that names one by its file's name alone, or `skills`, waits for the owner too.
+    expect(bullet).toContain("by a file's name alone or by `skills` as well");
+    const bash = { name: "Bash", readOnly: false, scope: "external", destructive: true };
+    for (const command of ["cd eval && cp x dataset.jsonl", "cd skills && cp x y.md"]) {
+      const call = { toolName: "Bash", input: { command }, readOnly: false, destructive: true };
+      expect({
+        command,
+        stamps: parkStamps(bash, call, literal(), "2026-12-01T00:00:00.000Z"),
+      }).toEqual({
+        command,
+        stamps: expect.objectContaining({ actionClass: "govern", requiredClass: "owner" }),
+      });
+    }
 
     // A linked file asks at the path it leads to, and the bullet says so.
     expect(bullet).toContain(
@@ -8612,6 +8625,204 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(approved("bun test")).toEqual(["bun test"]);
     expect(approved("mise exec -- bun test")).toEqual([]);
     expect(bullet).toContain("Suggestions made from what people approve leave these out too");
+  });
+
+  /** What the rules an agreement writes for `Bash` and `RunTests` answer for a command line, and who its park names. */
+  const commandLineReader = async (commands: readonly string[]) => {
+    const { expandAuthority, flagsOf } = await import(
+      "../packages/permission-engine/src/authority/index"
+    );
+    const { parkStamps } = await import("../packages/runtime-core/src/decision-policy");
+    const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+    const { rules, policy } = expandAuthority(
+      { preset: "prepare", classes: { draft: { commands, checks_on: "this-computer" } } },
+      { tools: ["bash", "runTests"] },
+    );
+    const literal = {
+      revision: "sha256:0",
+      classOf: policy.classOf,
+      raises: policy.raises,
+      allow: policy.allow,
+    };
+    const yaml = rules.map((r) => ({ type: r.type, pattern: r.pattern, source: "yaml" as const }));
+    return (line: string, name: "Bash" | "RunTests" = "Bash") => {
+      const flags = flagsOf(name);
+      if (flags === undefined) throw new Error(`no flags for ${name}`);
+      const input = { command: name === "Bash" ? line : line.split(" ") };
+      const call = {
+        toolName: name,
+        input,
+        operativeValues: operativeValuesOf(flags.operativeArgs as never, input, {}) ?? [],
+        readOnly: flags.readOnly,
+        destructive: flags.destructive,
+      };
+      const tool = { name, readOnly: false, scope: "external" as const, destructive: true };
+      const stamps = parkStamps(tool, call, literal, "2026-12-01T00:00:00.000Z");
+      return {
+        decision: evaluateWithReason(call, "default", { ...emptyRuleSet, yaml }).decision,
+        park: `${stamps.actionClass} ${stamps.requiredClass}`,
+      };
+    };
+  };
+
+  test("under an agreement, each built-in tool that runs a command line follows the listed commands, and a bullet names it", async () => {
+    const { commandToolOf, expandAuthority } = await import(
+      "../packages/permission-engine/src/authority/index"
+    );
+    const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
+      "../packages/tool-registry-manifest/src/flags"
+    );
+    const bullet = bulletFor("every built-in tool that runs a command line on this computer");
+    expect(bullet).not.toBe("");
+    const known = ["Bash", "RunCommand", "HooksManage"];
+    const found = [...Object.values(TOOL_FLAGS), ...Object.values(NON_CLI_TOOL_FLAGS)].filter(
+      (row) => commandToolOf(row) !== undefined && !known.includes(row.name),
+    );
+    const named = [...bullet.matchAll(/`([A-Z][A-Za-z]+)`/g)].map((m) => m[1]);
+    expect(named.filter((name) => !known.includes(name ?? "")).sort()).toEqual(
+      found.map((row) => row.name).sort(),
+    );
+    expect(bullet).toContain("places such a tool in `research`, `draft`, `publish` or no class");
+    const placements = ["research", "draft", "publish", undefined] as const;
+    for (const { key, name, placed } of found.flatMap((row) =>
+      placements.map((cls) => ({ ...row, placed: cls })),
+    )) {
+      const { rules } = expandAuthority(
+        {
+          preset: "prepare",
+          ...(placed !== undefined ? { tools: { [name]: placed } } : {}),
+          classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+        },
+        { tools: [key] },
+      );
+      expect({
+        name,
+        placed,
+        allows: rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern),
+        last: rules.at(-1),
+      }).toEqual({
+        name,
+        placed,
+        allows: name === "Format" ? [] : [`${name}(bun test)`, `${name}(bun test *)`],
+        last: expect.objectContaining({ type: "alwaysAsk", pattern: name }),
+      });
+    }
+    expect(bullet).toContain("`Format`, which also writes the files it is given, asks each time");
+    // Placed in `ship`, or while drafts ask, the tool runs nothing on its own.
+    expect(bullet).toContain("Place it in `ship` to have it ask each time");
+    expect(bullet).toContain("while drafts run on their own");
+    const draft = { commands: ["bun test"], checks_on: "this-computer" as const };
+    for (const { key, name } of found) {
+      for (const block of [
+        { preset: "prepare" as const, tools: { [name]: "ship" as const }, classes: { draft } },
+        { preset: "observe" as const, classes: { draft } },
+      ]) {
+        const { rules } = expandAuthority(block, { tools: [key] });
+        expect([name, rules.filter((r) => r.type === "alwaysAllow")]).toEqual([name, []]);
+      }
+    }
+  });
+
+  test("under an agreement, a command line that names a ship command waits for who decides shipping, and a bullet says so", async () => {
+    const { SHIP_COMMAND_FAMILIES } = await import("../packages/tool-categories/src/index");
+    const bullet = bulletFor("a command line that names a ship command waits");
+    expect(bullet).toContain("the person the agreement names for shipping");
+    expect(bullet).toContain("wherever in the line the command stands");
+    // The commands it names are the whole list, no more and no less.
+    const list = /The ship commands are ([^.]*)\./.exec(bullet)?.[1] ?? "";
+    expect([...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]).sort()).toEqual(
+      SHIP_COMMAND_FAMILIES.map((family) => family.join(" ")).sort(),
+    );
+    expect(bullet).toContain("A line that sets a git alias counts as one");
+    expect(bullet).toContain("also names the harness's own setup waits for the owner");
+    expect(bullet).toContain("`bun test publish.test.ts` or `npm run pull`, asks too");
+    expect(bullet).toContain("an agreement that lists one is refused when it compiles");
+    for (const command of [
+      "bun test publish.test.ts",
+      "npm run pull",
+      "git-push",
+      "strace git-push",
+    ]) {
+      expect([command, await listedCommandRefusal(command)]).not.toEqual([command, ""]);
+    }
+    const read = await commandLineReader(["bun test", "strace"]);
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of [
+        ...SHIP_COMMAND_FAMILIES.map((family) => `strace ${family.join(" ")}`),
+        "strace git -c alias.p=push p",
+        "strace npm run pull",
+        "bun test publish.test.ts",
+      ]) {
+        expect({ name, line, ...read(line, name) }).toEqual({
+          name,
+          line,
+          decision: "ask",
+          park: "ship maintainer",
+        });
+      }
+      expect({ name, ...read("strace ls", name) }).toMatchObject({ name, decision: "allow" });
+    }
+    expect(read("git push > crewhaus.yaml")).toEqual({ decision: "ask", park: "govern owner" });
+  });
+
+  test("under an agreement, a listed command asks over a variable, a substitution, a file pattern, a `~` path or a brace list, and a bullet says so", async () => {
+    const bullet = bulletFor("a listed command asks first when its line holds a variable");
+    expect(bullet).toContain("a variable or a substitution,** inside quotes too");
+    expect(bullet).toContain("whichever tool runs it");
+    expect(bullet).toContain("holds a file pattern, a `~` path or a brace list asks as well");
+    expect(bullet).toContain("any line that names a shell as a word of its own, with options");
+    expect(bullet).toContain("such as `find . -exec sh -c 'wc -l' {} +`");
+    expect(bullet).toContain("or as its last word, such as `ssh host bash`");
+    expect(bullet).toContain("The line's first word does not count");
+    expect(bullet).toContain("such as `tsc --noEmit`, runs on its own only as written");
+    expect(bullet).toContain("wait for the owner, listed or not");
+    const read = await commandLineReader([
+      "bun test",
+      "tsc --noEmit",
+      "find",
+      "ssh host",
+      "sh c.sh",
+    ]);
+    const owner = { decision: "ask", park: "govern owner" } as const;
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of ["bun test $F", "bun test -t 'a$b'", "bun test `x`", "echo $(date)"]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({ name, line, decision: "ask" });
+      }
+      for (const line of ["bun test > $F", "echo $HOME", "echo $(date)", "echo `date`"]) {
+        expect({ name, line, ...read(line, name) }).toEqual({ name, line, ...owner });
+      }
+    }
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of [
+        "find . -exec sh -c 'wc -l' {} +",
+        "find x -exec /bin/zsh -c ls ;",
+        "ssh host bash",
+        "ssh host /bin/sh",
+      ]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({ name, line, decision: "ask" });
+      }
+      for (const line of ["find x -name c.sh", "sh c.sh -v"]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({
+          name,
+          line,
+          decision: "allow",
+        });
+      }
+    }
+    for (const line of ["bun test ~/x", "ls ~/x", "ls *"]) {
+      expect({ line, ...read(line) }).toEqual({ line, ...owner });
+    }
+    for (const line of [
+      "bun test *.test.ts",
+      "bun test {a,b}.test.ts",
+      "bun test -t 'a?'",
+      "tsc --noEmit x",
+    ]) {
+      expect({ line, ...read(line) }).toMatchObject({ line, decision: "ask" });
+    }
+    for (const line of ["bun test src", "bun test HEAD~1", "tsc --noEmit"]) {
+      expect({ line, ...read(line) }).toMatchObject({ line, decision: "allow" });
+    }
   });
 });
 

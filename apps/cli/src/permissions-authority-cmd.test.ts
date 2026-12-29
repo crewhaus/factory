@@ -213,7 +213,7 @@ describe("crewhaus permissions preview", () => {
     const text = out.lines.join("\n");
     expect(text).toContain("alwaysAllow Bash(bun test *)");
     expect(text).toContain("alwaysAsk DeployRollback");
-    expect(text).toContain("alwaysAsk Bash(gh pr merge *)");
+    expect(text).toContain("alwaysAsk Bash(**gh** merge**)");
     const observe = permissionsPreview(["--harness", dir, "--preset", "observe", "--json"], {
       env,
     });

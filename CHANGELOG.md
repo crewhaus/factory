@@ -1171,8 +1171,8 @@ these on: they reach every harness that uses what each one names.
   of these files is a link, or sits under one, the file it leads to inside the
   harness's directory asks too, and so does what a link kept in `skills/` or in
   an MCP server's directory leads to. Such a request, and a command line that
-  names the harness's own setup, waits for the owner. Recompile a daemon to pick
-  this up.
+  names the harness's own setup, by a file's name alone or by `skills` as well,
+  waits for the owner. Recompile a daemon to pick this up.
 
 - **The message about a refused spec stays short.** It names the first 50
   problems, each with a short path, and says how many more there are. The
@@ -1188,6 +1188,38 @@ these on: they reach every harness that uses what each one names.
   `npm publish` or another of the commands that always ask. List the command
   itself, such as `npx tsc`. Suggestions made from what people approve leave
   these out too.
+
+- **Under an agreement, every built-in tool that runs a command line on this
+  computer runs on its own only what the agreement lists.** `RunTests`,
+  `RunBuild`, `RunPipeline`, `ProcessStart` and `Retry` run the listed commands
+  on their own, as `Bash` and `RunCommand` do, once the owner allowed them on
+  this computer and while drafts run on their own. That holds whether the
+  agreement places such a tool in `research`, `draft`, `publish` or no class.
+  Place it in `ship` to have it ask each time. Anything not listed asks.
+  `Format`, which also writes the files it is given, asks each time. Recompile a
+  daemon to pick this up.
+
+- **Under an agreement, a command line that names a ship command waits for the
+  person the agreement names for shipping,** whichever built-in tool runs it on
+  this computer and wherever in the line the command stands. The ship commands
+  are `git push`, `git send-pack`, `git http-push`, `gh pr merge`, `gh release`,
+  `gh api`, `npm publish`, `bun publish`, `pnpm publish`, `yarn publish`,
+  `yarn npm publish`, `crewhaus deploy`, `crewhaus work merge` and
+  `crewhaus work revert`. A line that sets a git alias counts as one. A line that
+  also names the harness's own setup waits for the owner. A line that only looks
+  like a ship command, such as `bun test publish.test.ts` or `npm run pull`, asks
+  too, and an agreement that lists one is refused when it compiles.
+
+- **Under an agreement, a listed command asks first when its line holds a
+  variable or a substitution,** inside quotes too and whichever tool runs it. A
+  `Bash` line that holds a file pattern, a `~` path or a brace list asks as well,
+  and so does any line that names a shell as a word of its own, with options, such
+  as `find . -exec sh -c 'wc -l' {} +`, or as its last word, such as
+  `ssh host bash`. The line's first word does not count.
+  A listed command that ends in an option, such as `tsc --noEmit`, runs on its
+  own only as written. A line that holds a variable or a substitution, a `Bash`
+  line that holds a `~` path, and one with a file pattern that can be one of the
+  setup's names wait for the owner, listed or not.
 
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
