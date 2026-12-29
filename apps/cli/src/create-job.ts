@@ -48,11 +48,11 @@ export function jobLine(answer: JobAnswer): string {
 
 export type CreateJobOutput = { readonly lines: readonly string[]; readonly exitCode: number };
 
-/** What a command that changes a session answers when an agent's tool started it. */
-export function agentToolRefusal(verb: string, env: Env): CreateJobOutput | undefined {
+/** What the job answers when an agent's tool started it. */
+function agentToolRefusal(env: Env): CreateJobOutput | undefined {
   if ((env[AGENT_TOOL_ENV] ?? "") === "") return undefined;
   return {
-    lines: [`create ${verb}: this command was started by an agent's tool; a person does this`],
+    lines: [`create _job: this command was started by an agent's tool; a person does this`],
     exitCode: EXIT_FOR_ERROR.forbidden,
   };
 }
@@ -62,7 +62,7 @@ export async function runCreateJob(
   deps: { readonly env?: Env } = {},
 ): Promise<CreateJobOutput> {
   const env = deps.env ?? process.env;
-  const byTool = agentToolRefusal("_job", env);
+  const byTool = agentToolRefusal(env);
   if (byTool !== undefined) return byTool;
   const cmd = env[HOME_JOB_COMMAND_ENV];
   if (env[HOME_JOB_ENV] !== "1" || cmd === undefined || !isId("cmd", cmd)) {

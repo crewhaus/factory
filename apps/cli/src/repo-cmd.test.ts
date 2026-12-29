@@ -65,6 +65,7 @@ import {
   bench,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runHarnessCommand } from "./harness-cmd";
 import { runProjectCommand } from "./project-cmd";
@@ -115,12 +116,14 @@ function world() {
     /** In the Home's own folder, with GitHub reached as `github` says. */
     deps: (github: RepoDeps["github"]): RepoDeps => ({ ...deps({}, hangarRoot), github }),
     repo: (argv: readonly string[], extra: Record<string, string> = {}) =>
-      runRepoCommand(argv, deps(extra)),
+      atDispatch(["repo", ...argv], deps(extra).env, () => runRepoCommand(argv, deps(extra))),
     /** In `cwd`, with GitHub reached as `github` says. */
     repoIn: (cwd: string, argv: readonly string[], github: RepoDeps["github"] = {}) =>
       runRepoCommand([...argv, "--harness", cwd], { ...deps({}, cwd), github }),
     project: (argv: readonly string[], extra: Record<string, string> = {}) =>
-      runProjectCommand([...argv, "--harness", harness], deps(extra)),
+      atDispatch(["project", ...argv, "--harness", harness], deps(extra).env, () =>
+        runProjectCommand([...argv, "--harness", harness], deps(extra)),
+      ),
   };
 }
 

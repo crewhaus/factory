@@ -41,7 +41,6 @@ import { terminalSafe } from "@crewhaus/run-inspect";
 import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -102,16 +101,6 @@ const USAGE = [
   "  access on record for, on its list or not.",
 ];
 
-const WRITES: ReadonlySet<Sub> = new Set([
-  "add",
-  "remove",
-  "bind",
-  "unbind",
-  "sync",
-  "grant",
-  "ungrant",
-]);
-
 const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
   add: "connections.repositories.add",
   remove: "connections.remove",
@@ -154,14 +143,6 @@ async function repoCommandLines(argv: readonly string[], deps: RepoDeps): Promis
     );
   }
   const verb = sub as Sub;
-  const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`repo ${verb}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
   try {
     return await runVerb(verb, argv.slice(1), deps);
   } catch (err) {

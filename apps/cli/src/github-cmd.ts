@@ -4,7 +4,7 @@
  * picking its repositories need a browser sign-in on Home's GitHub page, which this
  * version of Home does not have: `connect` and `install` say so and exit `unsupported`. The
  * verbs run through the same control service Home uses, so they work with Home stopped, and
- * they are a person's: an agent's tool cannot run the writes.
+ * the writes are a person's in `./verb-starters`, which the dispatch asks.
  */
 import { existsSync } from "node:fs";
 import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
@@ -19,7 +19,6 @@ import { connectionsById, subjectOfCon } from "@crewhaus/github-app";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -73,8 +72,6 @@ const USAGE = [
   "  and install say so and exit non-zero. <h> is a harness id or its directory; without",
   "  it, the current directory.",
 ];
-
-const WRITES: ReadonlySet<Sub> = new Set(["sync", "refresh", "disconnect"]);
 
 const KIND: Readonly<Record<"sync" | "refresh" | "disconnect", string>> = {
   sync: "github.installations.sync",
@@ -142,13 +139,6 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
   const verb = sub as Sub;
   const label = `github ${verb}`;
   const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`${label}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
   const args = parseArgs(label, argv.slice(1), CLI_FAMILY.sub[verb].flags);
   const json = args.booleans.has("json");
   const hangarRoot = resolveHangarRoot(env);

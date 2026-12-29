@@ -13,9 +13,8 @@
  *
  * A decision counts by who makes it: the local user, as the member Home's access
  * records link them to. `--by` is a label shown with the decision and grants no
- * authority. A command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set) decides
- * nothing: a person decides approvals. So does one Home runs for someone it did not decide
- * is the owner (`notAPerson`).
+ * authority. A person decides approvals: every change is a person's verb in
+ * `./verb-starters`, which the dispatch asks before the verb runs.
  *
  * A request for the settings someone chose for a new harness is listed and shown with what
  * each setting would be and what it is now, to who may decide it, and `grant` shows them
@@ -84,7 +83,6 @@ import {
   withdrawnMessage,
 } from "./approvals-cli";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
-import { notAPerson } from "./owner-check";
 import { displayPattern, escapeControls, jsonOut, printable, printableLines } from "./printable";
 import { maskedValue } from "./runs-inspect";
 import { shellQuote } from "./schedule-generate";
@@ -94,12 +92,8 @@ export { displayPattern } from "./printable";
 /** Where the store lives under a harness. */
 const SESSIONS_SUBDIR = join(".crewhaus", "sessions");
 
-/** The variable a tool's child carries; under it, nothing is decided. */
+/** The variable a tool's child carries. */
 export { AGENT_TOOL_ENV };
-
-/** What a command started by an agent's tool is told. */
-export const AGENT_TOOL_REFUSAL =
-  "This command was started by an agent's tool; a person decides approvals.";
 
 /** The line printed when a session root found through the environment names several harnesses. */
 export const NO_HARNESS_LINE =
@@ -116,9 +110,6 @@ export const NO_HARNESS_FOLDER_LINE =
 export function decidedHereLine(harnessDir: string): string {
   return `These approvals are kept outside the harness's own sessions folder. ${harnessDir} decides them: its approver list applies, and a standing rule made here covers every run of that harness.`;
 }
-
-/** The sub-verbs that change something, and so refuse under an agent's tool. */
-const CHANGES: ReadonlySet<string> = new Set(["grant", "deny", "supersede", "defer", "revoke"]);
 
 /** `path` with its links followed, or as resolved when it cannot be. */
 function realOrResolved(path: string): string {
@@ -731,13 +722,6 @@ export async function runApprovalsCommand(
     out(`${HELP.join("\n")}\n`);
     return 0;
   }
-  const agentTool = deps.env[AGENT_TOOL_ENV];
-  if (CHANGES.has(action) && agentTool !== undefined && agentTool !== "") {
-    return fail(EXIT_FOR_ERROR.forbidden, AGENT_TOOL_REFUSAL);
-  }
-  // Home runs its jobs as this computer's user, who may not be who asked for the job.
-  const notPerson = CHANGES.has(action) ? notAPerson(deps.env) : undefined;
-  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   const json = args.flags["json"] === true;
   const now = deps.now ?? (() => Date.now());
 

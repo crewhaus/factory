@@ -227,6 +227,22 @@ describe("buildHookEnv (T8 security)", () => {
     expect(env["PATH"]).toBe("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
   });
 
+  test("says who started the run, as the run has it, and always says it", () => {
+    const ours = (env: NodeJS.ProcessEnv) =>
+      Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith("CREWHAUS")));
+    expect(ours(buildHookEnv({ CREWHAUS_OTHER: "not passed on" }))).toEqual({
+      CREWHAUS_HOME_JOB: "",
+      CREWHAUS_HOME_JOB_OWNER: "",
+      CREWHAUS_AGENT_TOOL: "",
+    });
+    const run = {
+      CREWHAUS_HOME_JOB: "1",
+      CREWHAUS_HOME_JOB_OWNER: "",
+      CREWHAUS_AGENT_TOOL: "Bash",
+    };
+    expect(ours(buildHookEnv(run))).toEqual(run);
+  });
+
   test("PATH is always safe path even when parent has none", () => {
     const env = buildHookEnv({});
     expect(env["PATH"]).toBe("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");

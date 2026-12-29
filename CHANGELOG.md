@@ -432,11 +432,15 @@ these on: they reach every harness that uses what each one names.
   `FormatCheck` and `Diagnostics`; the Git tools, hooks included, and `DiffLint`;
   `WorkspaceCheck` and `WorkspacePublish`, for checks that run on this computer;
   `ArchiveCreate`, `ArchiveExtract` and `MediaProbe`; `CompileBundle` and
-  `CliVersionPin`. `crewhaus approvals` refuses to decide, supersede, defer or
-  revoke under it (exit 51). The same programs get an empty `CREWHAUS_SERVER`, so
-  a `crewhaus` command in them acts on this computer unless it names a Home with
-  `--server`. It marks a tool's child; it is not a boundary. A test suite that
-  runs `crewhaus approvals` itself passes that command an environment of its own.
+  `CliVersionPin`. A local MCP server has it set to `mcp__<server>`, whatever its
+  `env` says, and a hook has it as the run that starts it does. The commands
+  listed under "These refuse inside a run" refuse under it, and so does
+  `delegations apply` (exit 51). The programs of those tools and a local MCP server
+  also get an empty `CREWHAUS_SERVER`, so a `crewhaus` command in them acts on this
+  computer unless it names a Home with `--server`. It marks a tool's child; it is
+  not a boundary.
+  A test suite that runs a command that acts as you passes that command an
+  environment of its own.
   `Bash` hands its command the environment as it is when the command starts, so a
   variable the run set after it started reaches it too.
 
@@ -1429,20 +1433,35 @@ these on: they reach every harness that uses what each one names.
   or `.env.<name>` file as a `file:` reference.
 
 - **These refuse inside a run that the API or `crewhaus runs` starts as its own
-  process.** Such a run, with the hooks that prepare it, counts as a Home job that
-  acts for nobody Home decided. They refuse in any other job Home runs too, its
-  hooks included, unless Home decided that whoever asked for the job may make
-  them. Make the change in Home, or run the command itself in your own terminal.
+  process, and when an agent's tool starts them.** Such a run, with the hooks that
+  prepare it, counts as a Home job that acts for nobody Home decided. They refuse
+  in any other job Home runs too, its hooks included, unless Home decided that
+  whoever asked for the job may make them. A run's own hooks count as the run
+  does, and its local MCP servers as an agent's tool. Make the change in Home, or
+  run the command itself in your own terminal.
   - Deciding a request: `crewhaus approvals grant`, `deny`, `supersede`, `defer`
     and `revoke`, `inbox decide`, `defer` and `undefer`, every change with
-    `delegations` but `apply`, `budget extend`, `deploy approve`, `work merge`
-    and `revert`, and `runs resume --decision`.
+    `delegations` (`apply` refuses only when an agent's tool starts it),
+    `budget extend`, `deploy approve`, `work merge` and `revert`, and
+    `runs resume --decision`.
   - Re-anchoring a baseline, pinning over or loosening a protected criterion,
     changing what the spec lets the harness do, adopting, rolling back or
     live-checking a change, setting Home's model, removing a harness a setup
     made, erasing what a harness knows (a person's data copied into another
     harness included), and changing something in a Home with `crewhaus api` or
     `--server`.
+  - Acting as you: every change with `crewhaus access`, `create`, `github`,
+    `inbox`, `people`, `repo` and `work`; `plugins grant` and `revoke`;
+    `harness adopt`, `fork`, `remove` and `relocate`; `retire`; `daemon pause`,
+    `resume`, `disable` and `enable`; `hangar`, `hangar serve`, `open`, `qr`,
+    `rotate-token`, `install` and `uninstall`; `login` and `logout`; `runs create`,
+    `cancel` and `retry`; `changes decline` and `withdraw`; `project discover` and
+    `exclude`, and connecting or disconnecting a usage file; `review next` and
+    `resolve`; `rate` and `feedback` with `--adjudicate`; and `knowledge reindex`.
+    Help, the lists, `hangar serve --smoke`, and the dry runs of `retire`,
+    `people export` and `people erase` still answer.
+  - Running past a pause: there `--ignore-pause` counts for nothing, so a run, an
+    eval or `daemon submit` on a paused harness exits 39.
 
 ## [0.8.3] - 2026-11-15
 
