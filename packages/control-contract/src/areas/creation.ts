@@ -19,6 +19,7 @@
 import type { CommandReceipt } from "../commands.js";
 import type { ListEnvelope } from "../lists.js";
 import { NO_VERB, READ, WORKSPACE_COMMAND } from "../operations/shared.js";
+import type { Deployment } from "../shapes.js";
 import { deepFreeze } from "../util.js";
 import type { AreaModule, CommandKindDecl } from "./types.js";
 
@@ -972,7 +973,7 @@ export const CREATION_OUTCOMES = deepFreeze([
 ] as const);
 export type CreationOutcome = (typeof CREATION_OUTCOMES)[number];
 
-/** A session's steps. `build`, `rehearse` and `activate` stay `pending` until they ship. */
+/** A session's steps, in the order a person takes them. */
 export const CREATION_STEPS = deepFreeze([
   "context",
   "discover",
@@ -1098,6 +1099,10 @@ export const REHEARSAL_MACHINE = {
   },
 } as const;
 
+/** Why a rehearsal recorded a call instead of doing it. */
+export const REHEARSAL_HELD_BACK = ["outside", "asked", "code", "external", "unplaced"] as const;
+export type RehearsalHeldBack = (typeof REHEARSAL_HELD_BACK)[number];
+
 /** Why a rehearsal failed, or was skipped. */
 export const REHEARSAL_REASONS = [
   "model",
@@ -1119,7 +1124,25 @@ export type RehearsableShape = (typeof REHEARSABLE_SHAPES)[number];
 export const REHEARSAL_CODE = ["none", "sandbox", "host"] as const;
 export type RehearsalCode = (typeof REHEARSAL_CODE)[number];
 
-/** A session's lifecycle. `ready` and `activated` arrive with build and rehearse. */
+/** One case of a harness's own examples, by its id: `rehearsal_01`. */
+export const EXAMPLE_CASE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** What a harness's owner may accept for one activation, in place of the evidence. */
+export const ACTIVATION_ACKNOWLEDGEMENTS = [
+  "rehearsal-unsupported",
+  "unbounded-spend",
+  "cost-unknown",
+] as const;
+export type ActivationAcknowledgement = (typeof ACTIVATION_ACKNOWLEDGEMENTS)[number];
+
+/** Where a person runs a build: this computer, or this computer as an installed service. */
+export const ACTIVATION_HOSTS = ["here", "service"] as const;
+export type ActivationHost = (typeof ACTIVATION_HOSTS)[number];
+
+/**
+ * A session's lifecycle. It is `ready` once its build was rehearsed, or its owner accepted
+ * one that cannot be, and `activated` once a person activated it.
+ */
 export const CREATION_SESSION_MACHINE = {
   states: [...CREATION_SESSION_STATES],
   entry: ["open"],
@@ -1405,6 +1428,36 @@ export type CreationProblemView = {
   readonly message: string;
 };
 
+/**
+ * What became of the harness a session made, from the harness's own records: the build an
+ * activation would take, and how rehearsing it went.
+ */
+export type CreationBuiltView = {
+  /** The newest prepared build, else the active one; `null` before the first. */
+  readonly build: {
+    readonly deployment: string;
+    readonly state: "prepared" | "active";
+    /** How starting it once ended, when that was asked for. */
+    readonly startCheck?: "passed" | "failed";
+    /** The saved spec is another one than this build's: it has to be built again. */
+    readonly stale: boolean;
+  } | null;
+  /** The newest rehearsal of that build; `null` when there was none. */
+  readonly rehearsal: {
+    readonly id: string;
+    readonly state: "running" | "completed" | "failed" | "skipped" | "cancelled";
+    readonly reason?: RehearsalReason;
+  } | null;
+  /** Whether a harness of this shape can be rehearsed at all. */
+  readonly rehearsable: boolean;
+  /** Whether it keeps running once it is started. */
+  readonly runsContinuously: boolean;
+  /** Whether code can run in a sandbox here. */
+  readonly sandbox: boolean;
+  /** The job the setup made for a rehearsal; `null` when that case is not there. */
+  readonly example: { readonly id: string; readonly text: string } | null;
+};
+
 /** `creation.get`: one session, as its owner reads it. */
 export type CreationSessionView = CreationSummary & {
   readonly rev: number;
@@ -1422,6 +1475,8 @@ export type CreationSessionView = CreationSummary & {
   readonly claims: readonly CreationClaimView[];
   readonly agreement: CreationAgreementView | null;
   readonly deployment: CreationDeploymentView | null;
+  /** Its harness's build and rehearsal, once it is made and while its folder is there. */
+  readonly built: CreationBuiltView | null;
   readonly reflection: CreationReflectionView;
   readonly cost: {
     /** Millionths of a dollar; `null` when a call had no known price. */
@@ -1498,6 +1553,116 @@ export type CreationAgreementRequest = {
 
 export type CreationGenerateRequest = { readonly dir?: string };
 
+/** `check` also starts the build once, which runs its code on Home's computer. */
+export type CreationBuildRequest = { readonly check?: boolean };
+
+export type CreationRehearseRequest = {
+  /** A case of the harness's own examples. Absent, with no `input`: the one the setup made. */
+  readonly case?: string;
+  /** A job in a person's own words, in place of a case. */
+  readonly input?: string;
+  /** Whether it may run code: `none` unless said. */
+  readonly code?: RehearsalCode;
+  readonly jobsPerWeek?: number;
+};
+
+export type CreationActivateRequest = {
+  readonly host: ActivationHost;
+  /** Also start it, when it is one that keeps running. */
+  readonly start: boolean;
+  readonly acknowledge?: readonly ActivationAcknowledgement[];
+};
+
+/** What became of the start an activation asked for. It never undoes the activation. */
+export type CreationStartView = {
+  /** Asked to start, its packages are installed first, or not started, with why. */
+  readonly state: "starting" | "installing" | "not-started";
+  readonly receipt?: CommandReceipt;
+  readonly message?: string;
+  /** The command that starts it, or puts right what stopped it. */
+  readonly verb?: string;
+};
+
+export type CreationActivateAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly session: string;
+  readonly harness?: string;
+  readonly deployment?: Deployment;
+  readonly start?: CreationStartView;
+};
+
+/** What a rehearsal should have answered, kept as one of the harness's own examples. */
+export type CreationCorrectionRequest = { readonly rh: string; readonly expected: string };
+
+export type CreationCorrectionAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly session: string;
+  /** The example it added, by id. */
+  readonly case?: string;
+};
+
+/** One rehearsal of a build, as a list and its own page show it: ids, codes, counts and a cost. */
+export type RehearsalView = {
+  readonly id: string;
+  readonly harness: string;
+  readonly state: "running" | "completed" | "failed" | "skipped" | "cancelled";
+  readonly deployment: string;
+  readonly artifactDigest: string;
+  readonly input: { readonly kind: "case" | "text"; readonly ref?: string };
+  /** Calls recorded instead of done, and calls that changed the copy only. */
+  readonly effects: { readonly captured: number; readonly local: number };
+  /** How often it would have asked a person. */
+  readonly asks: number;
+  readonly code: RehearsalCode;
+  /** `usdMicros` is `null` when the cost is not known. */
+  readonly cost: { readonly usdMicros: number | null; readonly unpriced: boolean };
+  readonly reason?: RehearsalReason;
+  readonly run?: string;
+  readonly startedAt: string;
+  readonly endedAt?: string;
+};
+
+/** One call a rehearsal recorded, with what it was given, masked and cut to a length. */
+export type RehearsalCallView = {
+  readonly tool: string;
+  readonly preview: string;
+  readonly why?: RehearsalHeldBack;
+};
+
+/** What a rehearsal showed: only for a caller who may read the harness's content. */
+export type RehearsalShown = {
+  /** What it was asked, when that was kept. */
+  readonly job?: string;
+  readonly answer: string;
+  readonly effects: readonly RehearsalCallView[];
+  readonly asked: readonly RehearsalCallView[];
+  readonly sources: readonly { readonly tool: string; readonly what: string }[];
+  /** The change its pull request would have held; `null` when there was none. */
+  readonly diff: string | null;
+};
+
+/** `rehearsals.get`: one rehearsal, what it means in cost, and what it showed. */
+export type RehearsalAnswer = {
+  readonly rehearsal: RehearsalView;
+  /** What it could not show, or did as if, in sentences. */
+  readonly notes: readonly string[];
+  readonly estimate: {
+    readonly jobsPerWeek: number;
+    readonly from: "given" | "schedule" | "default";
+    readonly usdMicrosPerWeek: number | null;
+  } | null;
+  readonly shown: RehearsalShown | null;
+  /** Why nothing is shown; `null` when something is. */
+  readonly note: string | null;
+  /** The permission that shows it, when that is why. */
+  readonly needs?: string;
+};
+
+export type RehearsalCreateRequest = CreationRehearseRequest & {
+  /** The build to rehearse. */
+  readonly deployment: string;
+};
+
 export type CreationCleanupRequest = {
   /** Only `false` removes anything. */
   readonly dryRun?: boolean;
@@ -1531,6 +1696,8 @@ export type CreationCommandAnswer = {
   readonly decision?: string;
   /** `creation.resume`: the step to try again. */
   readonly retry?: string | null;
+  /** `creation.build` and `creation.rehearse`: the job that does it. */
+  readonly job?: string;
   /** `creation.cleanup`: what was, or would be, removed and kept. */
   readonly dryRun?: boolean;
   /** A dry run whose cleanup would be refused; `kept` says why, and what ends that. */
@@ -1609,6 +1776,13 @@ const CREATE_TWINS = {
   cleanup: {
     argv: ["create", "cleanup", "{crs}", "--yes", "--confirm-name", "{folderName}"],
   },
+  build: { argv: ["create", "build", "{crs}"] },
+  rehearse: { argv: ["create", "rehearse", "{crs}"] },
+  gates: { argv: ["create", "gates", "{crs}"] },
+  activate: { argv: ["create", "activate", "{crs}"] },
+  rehearsals: { argv: ["rehearse", "list", "--harness", "{hrn}"] },
+  rehearsal: { argv: ["rehearse", "show", "{rh}", "--harness", "{hrn}"] },
+  rehearseBuild: { argv: ["rehearse", "run", "--deployment", "{dep}", "--harness", "{hrn}"] },
   specRev: { argv: ["spec", "rev", "--harness", "{hrn}"] },
   specDrafts: { argv: ["spec", "drafts", "--harness", "{hrn}"] },
   specDraft: { argv: ["spec", "drafts", "{draft}", "--harness", "{hrn}"] },
@@ -1646,12 +1820,23 @@ const CHOSEN_FOR_THE_SPEC = {
     "Written to the spec as the person's own choices. A row can hold text they wrote, such as what a scheduled run should do, and the spec holds it as their words.",
 } as const;
 
+/** A job in a person's own words: the rehearsal's process checks it where it enters the run. */
+const REHEARSED = { origin: "api", at: "run-entry" } as const;
+const KEPT_AS_AN_EXAMPLE = {
+  none: true,
+  reason:
+    "Written to the harness's own examples as what a job should answer. An evaluation compares answers with it.",
+} as const;
+
 const SESSION_COMMAND = {
   ...WORKSPACE_COMMAND,
   permission: "home.registry.manage",
   response: "creationCommandAnswer",
   qualifiers: [],
 } as const;
+
+/** A session command that acts on the harness it made: its receipt is in that harness's history. */
+const MADE_COMMAND = { ...SESSION_COMMAND, receipt: "harness" } as const;
 
 const ADD_SOURCE_VERB =
   "`crewhaus create add <session> <folder, link or connection>` adds a source from the terminal.";
@@ -1814,6 +1999,91 @@ export const CREATION_SESSION_OPERATIONS = [
     },
   },
   {
+    ...MADE_COMMAND,
+    id: "creation.build",
+    method: "POST",
+    path: `${SESSION}/build`,
+    request: "creationBuildRequest",
+    cliTwin: CREATE_TWINS.build,
+  },
+  {
+    ...MADE_COMMAND,
+    id: "creation.rehearse",
+    method: "POST",
+    path: `${SESSION}/rehearse`,
+    idempotency: "required",
+    request: "creationRehearseRequest",
+    cliTwin: CREATE_TWINS.rehearse,
+    modelBound: { input: REHEARSED },
+  },
+  {
+    ...READ,
+    id: "creation.gates",
+    method: "GET",
+    path: `${SESSION}/gates`,
+    permission: "home.read",
+    request: "noBody",
+    response: "deploymentGatesAnswer",
+    cliTwin: CREATE_TWINS.gates,
+    qualifiers: ["filtered"],
+  },
+  {
+    ...MADE_COMMAND,
+    id: "creation.activate",
+    method: "POST",
+    path: `${SESSION}/activate`,
+    request: "creationActivateRequest",
+    response: "creationActivateAnswer",
+    cliTwin: CREATE_TWINS.activate,
+    qualifiers: ["human-only"],
+  },
+  {
+    ...MADE_COMMAND,
+    id: "creation.corrections.add",
+    method: "POST",
+    path: `${SESSION}/corrections`,
+    request: "creationCorrectionRequest",
+    response: "creationCorrectionAnswer",
+    cliTwin: null,
+    noTwinReason: "`crewhaus api creation.corrections.add` sends this from the terminal.",
+    modelBound: { expected: KEPT_AS_AN_EXAMPLE },
+  },
+  {
+    ...READ,
+    id: "rehearsals.list",
+    method: "GET",
+    path: "/api/v1/harnesses/{h}/rehearsals",
+    permission: "h.read",
+    request: "listQuery",
+    response: "rehearsalList",
+    cliTwin: CREATE_TWINS.rehearsals,
+    qualifiers: [],
+  },
+  {
+    ...READ,
+    id: "rehearsals.get",
+    method: "GET",
+    path: "/api/v1/harnesses/{h}/rehearsals/{rh}",
+    permission: "h.read",
+    request: "noBody",
+    response: "rehearsalAnswer",
+    cliTwin: CREATE_TWINS.rehearsal,
+    qualifiers: [],
+  },
+  {
+    receipt: "harness",
+    idempotency: "required",
+    id: "rehearsals.create",
+    method: "POST",
+    path: "/api/v1/harnesses/{h}/rehearsals",
+    permission: "h.eval.run",
+    request: "rehearsalCreateRequest",
+    response: "commandAccepted",
+    cliTwin: CREATE_TWINS.rehearseBuild,
+    qualifiers: [],
+    modelBound: { input: REHEARSED },
+  },
+  {
     ...READ,
     id: "specs.get",
     method: "GET",
@@ -1904,6 +2174,22 @@ export const CREATION_COMMAND_KINDS = [
   sessionKind("creation.resume", CREATE_TWINS.resume),
   sessionKind("creation.cancel", CREATE_TWINS.cancel),
   sessionKind("creation.cleanup", CREATE_TWINS.cleanup, { idempotent: false }),
+  // Each acts once on the harness the session made, and is looked up there after a stop.
+  sessionKind("creation.build", CREATE_TWINS.build, { idempotent: false }),
+  // It asks the harness's own model, and reads for real.
+  sessionKind("creation.rehearse", CREATE_TWINS.rehearse, {
+    idempotent: false,
+    effect: "external",
+  }),
+  sessionKind("creation.activate", CREATE_TWINS.activate, { idempotent: false }),
+  sessionKind("creation.corrections.add", null, { idempotent: false }),
+  {
+    id: "rehearsals.create",
+    permission: "h.eval.run",
+    idempotent: false,
+    effect: "external",
+    cliTwin: CREATE_TWINS.rehearseBuild,
+  },
   {
     id: "creation.model.set",
     permission: "home.settings.manage",
@@ -1932,8 +2218,21 @@ export const CREATION_EVENT_FAMILIES = [
       { type: "creation.step.changed", sensitivity: "internal" },
       { type: "creation.needs-you", sensitivity: "internal" },
       { type: "creation.generated", sensitivity: "internal" },
+      { type: "creation.built", sensitivity: "internal" },
+      { type: "creation.rehearsed", sensitivity: "internal" },
+      { type: "creation.activated", sensitivity: "internal" },
       { type: "creation.cancelled", sensitivity: "internal" },
       { type: "creation.cleaned", sensitivity: "internal" },
+    ],
+  },
+  {
+    // One rehearsal's moves, on its harness's own stream.
+    family: "rehearsal",
+    types: [
+      { type: "rehearsal.started", sensitivity: "internal" },
+      { type: "rehearsal.completed", sensitivity: "internal" },
+      { type: "rehearsal.failed", sensitivity: "internal" },
+      { type: "rehearsal.skipped", sensitivity: "internal" },
     ],
   },
   {

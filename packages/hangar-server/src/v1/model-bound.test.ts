@@ -24,6 +24,7 @@ import { createMemoryStore } from "@crewhaus/memory-store";
 import { runChatLoop } from "@crewhaus/runtime-core";
 import { createWorkTools } from "@crewhaus/tool-work";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { readyBuild } from "../../../control-service/src/test-helpers";
 // gateway-server's published entries export no test seam; this is the module managed-runs loads.
 import { _setManagedClassifierForTest } from "../../../gateway-server/src/managed-classify";
 // runtime-core's package entry exports no test seam; this resolves to the module the run loads.
@@ -150,9 +151,10 @@ describe("every free-text request field says whether it reaches a model", () => 
     // typed harness name, the two GitHub rows that take an app's typed name and its key,
     // Home's notification settings (a URL and two secrets), the six creation and spec rows
     // that take an answer, a source, a file's name or a spec, the five knowledge rows that
-    // take text (a correction, a reason, a typed name), the search, and the question a member
-    // asks Home's assistant.
-    expect(walked.checked).toBe(45);
+    // take text (a correction, a reason, a typed name), the search, the question a member asks
+    // Home's assistant, and the three about a rehearsal (its job, from a setup and from a
+    // harness, and what it should have answered).
+    expect(walked.checked).toBe(48);
   });
 
   test("a planted undeclared field is caught", () => {
@@ -165,7 +167,7 @@ describe("every free-text request field says whether it reaches a model", () => 
     ]);
   });
 
-  test("the only fields that reach a model: the run input at its entry, work text when a tool reads it and a question to the assistant, all at api, what is corrected in memory and in Thredz when a run recalls it, and a person's notes at people", () => {
+  test("the only fields that reach a model: the run input and a rehearsal's job at their entry, work text when a tool reads it and a question to the assistant, all at api, what is corrected in memory and in Thredz when a run recalls it, and a person's notes at people", () => {
     const bound = OPERATIONS.flatMap((op) =>
       Object.entries(op.modelBound ?? {})
         .filter(([, decl]) => "origin" in decl)
@@ -177,6 +179,8 @@ describe("every free-text request field says whether it reaches a model", () => 
     expect(bound).toEqual([
       `runs.create.input {"origin":"api","at":"run-entry"}`,
       `runs.create.work ${write}`,
+      `creation.rehearse.input {"origin":"api","at":"run-entry"}`,
+      `rehearsals.create.input {"origin":"api","at":"run-entry"}`,
       `assistant.ask.question ${write}`,
       ...["text", "tags"].map((f) => `knowledge.facts.correct.${f} ${recalled}`),
       ...["title", "body", "tags"].map((f) => `knowledge.wiki.revise.${f} ${recalled}`),
@@ -293,22 +297,8 @@ describe("the canary: a run's input is classified at api before it reaches a mod
     expect(order).toEqual(["classified api", "turn"]);
   });
 
-  test("a cli run started through Home: its seed check classifies the record's input before the first model call", async () => {
-    const canary = canaryOf();
-    const h = await home.harness("canary-cli");
-    const bin = join(h.dir, "node_modules", ".bin");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "crewhaus"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(bin, "crewhaus"), 0o755);
-    const res = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
-      body: { input: canary },
-    });
-    expect(res.status).toBe(202);
-    const runId = String((res.body["run"] as Record<string, unknown>)["id"]);
-    const record = JSON.parse(
-      readFileSync(join(h.dir, controlPaths(h.dir).inputsDir, `${runId}.json`), "utf8"),
-    ) as { input: string };
-    // The job runs `crewhaus run --input-file`, which seeds one turn with the record's input.
+  /** One turn seeded with `input`, as a job at the `api` origin runs it: what came first. */
+  async function seeded(canary: string, input: string): Promise<string[]> {
     const order: string[] = [];
     _resetInputOriginForTest();
     _setInputOriginClassifierForTest(async (text, opts) => {
@@ -326,7 +316,7 @@ describe("the canary: a run's input is classified at api before it reaches a mod
         model: "test-model",
         instructions: "canary",
         singleTurn: true,
-        seedMessages: [{ role: "user", content: record.input }],
+        seedMessages: [{ role: "user", content: input }],
         permissionMode: "bypass",
         installSigintHandler: false,
         spinner: false,
@@ -343,10 +333,57 @@ describe("the canary: a run's input is classified at api before it reaches a mod
       else process.env["CREWHAUS_INPUT_ORIGIN"] = previous;
       _resetInputOriginForTest();
     }
+    return order;
+  }
+
+  test("a cli run started through Home: its seed check classifies the record's input before the first model call", async () => {
+    const canary = canaryOf();
+    const h = await home.harness("canary-cli");
+    const bin = join(h.dir, "node_modules", ".bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "crewhaus"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(bin, "crewhaus"), 0o755);
+    const res = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: canary },
+    });
+    expect(res.status).toBe(202);
+    const runId = String((res.body["run"] as Record<string, unknown>)["id"]);
+    const record = JSON.parse(
+      readFileSync(join(h.dir, controlPaths(h.dir).inputsDir, `${runId}.json`), "utf8"),
+    ) as { input: string };
+    // The job runs `crewhaus run --input-file`, which seeds one turn with the record's input.
+    const order = await seeded(canary, record.input);
     expect(order[0]).toBe("classified api");
     expect(order.indexOf("model call")).toBeGreaterThan(-1);
     expect(order.indexOf("classified api")).toBeLessThan(order.indexOf("model call"));
   });
+
+  test("a job typed for a rehearsal: Home hands it to the rehearsal's command, which seeds one turn with it at api", async () => {
+    const canary = canaryOf();
+    const files: string[] = [];
+    const asked = await v1Home({
+      runJob: async (job) => {
+        const at = job.argv.indexOf("--input-file");
+        files.push(readFileSync(join(String(job.harnessDir), job.argv[at + 1] ?? ""), "utf8"));
+        return { exitCode: 0 };
+      },
+    });
+    try {
+      const h = await asked.harness("canary-rehearsed");
+      const { dep } = await readyBuild(h.dir, { rehearsal: null });
+      const res = await asked.call("POST", `/api/v1/harnesses/${h.id}/rehearsals`, {
+        body: { deployment: dep, input: canary },
+        headers: { "Idempotency-Key": "canary-rehearsed" },
+      });
+      expect(res.status).toBe(202);
+      for (let i = 0; i < 2_000 && files.length === 0; i += 1) await Bun.sleep(5);
+      expect(files).toEqual([canary]);
+      // `crewhaus rehearse run` sets the origin for a job from a file; its own tests hold that.
+      expect((await seeded(canary, files[0] ?? ""))[0]).toBe("classified api");
+    } finally {
+      await asked.t.stop();
+    }
+  }, 30_000); // a Home of its own, and a job it runs
 
   test("work text added through Home: WorkGet classifies it at api before the tool returns", async () => {
     const canary = canaryOf();

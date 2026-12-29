@@ -1219,6 +1219,7 @@ describe("every twin maps to exactly one request", () => {
     sess: "sess_00000000000000a1",
     crs: mintId("crs"),
     csrc: mintId("csrc"),
+    rh: mintId("rh"),
     draft: "20261201T090000Z-0a1b2c3d",
     item: "wiki~support~-~billing-faq",
     fact: "mem_0123456789abcdef",
@@ -1335,7 +1336,7 @@ describe("every twin maps to exactly one request", () => {
     expect(Object.keys(REMOTE_UNSUPPORTED).sort()).toEqual(
       [...new Set([...failing, ...atHome, ...ALWAYS_REFUSED])].sort(),
     );
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(68);
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(69);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 

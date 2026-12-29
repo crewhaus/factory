@@ -98,6 +98,7 @@ const CREATION = {
   question: "cadence",
   answer: "weekly",
   folderName: "steward",
+  rh: "rh_01m9d71tf97bs89yc8be9e9zsg",
   preset: "prepare",
   draft: "20261218T000000Z-0a1b2c3d",
 };
@@ -357,6 +358,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{week}",
     "{crs}",
     "{csrc}",
+    "{rh}",
     "{outcome}",
     "{question}",
     "{answer}",

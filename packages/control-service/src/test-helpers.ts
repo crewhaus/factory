@@ -128,6 +128,7 @@ export function plantRehearsal(
     readonly deployment: string;
     readonly digest: string;
     readonly state: RehearsalRow["state"];
+    readonly over?: Partial<RehearsalRow>;
   },
 ): string {
   const id = mintId("rh");
@@ -143,6 +144,7 @@ export function plantRehearsal(
     cost: { usdMicros: 1000, unpriced: false },
     holder: { pid: 1, host: HOST, startedAt: "2026-11-01T00:00:00.000Z", head: "cli" },
     startedAt: "2026-11-01T00:00:00.000Z",
+    ...of.over,
   });
   const states = of.state === "running" ? ["running" as const] : ["running" as const, of.state];
   for (const state of states) {

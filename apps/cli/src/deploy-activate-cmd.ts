@@ -20,6 +20,7 @@ import {
 import { type LedgerRecord, readDeployments } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
+  type ActivationRequest,
   type GateLine,
   type Settlement,
   activateDeployment,
@@ -39,10 +40,9 @@ import {
   artifactOf,
   bundleDirOf,
   createProcessOps,
-  needsInstall,
+  installCommand,
   readRunfile,
   runtimePackagesDiffer,
-  verifyKept,
 } from "@crewhaus/harness-supervisor";
 import { cliAuthorizeActor } from "./control-authority";
 import { agentToolRefusal } from "./create-job";
@@ -229,7 +229,16 @@ const STANDS: Readonly<Record<GateLine["result"], string>> = {
  * the owner may accept something, the last lines are the one command that accepts all of it,
  * with everything this call was given.
  */
-function gateLines(gates: readonly GateLine[], dep: string, args: Flags, here: FromHere): string[] {
+function gateLines(
+  gates: readonly GateLine[],
+  asked: {
+    /** The command that activates it, and the `--ack`s and the flags it was given. */
+    readonly again: string;
+    readonly acks: readonly string[];
+    readonly given: string;
+  },
+  here: FromHere,
+): string[] {
   const lines = gates.flatMap((line) => {
     const head = `  ${line.gate.padEnd(22)} ${STANDS[line.result]}`;
     if (line.result === "passed" || line.result === "acknowledged") return [head];
@@ -247,27 +256,22 @@ function gateLines(gates: readonly GateLine[], dep: string, args: Flags, here: F
       ...(accept !== "" ? [`      Its owner accepts it with ${accept}`] : []),
     ];
   });
-  const asked = gates.flatMap((line) => (line.result === "needs-owner" ? (line.ack ?? []) : []));
-  if (asked.length === 0) return lines;
+  const waiting = gates.flatMap((line) => (line.result === "needs-owner" ? (line.ack ?? []) : []));
+  if (waiting.length === 0) return lines;
   const rest = gates.some(
     (line) =>
       line.result !== "passed" && line.result !== "acknowledged" && (line.ack ?? []).length === 0,
   );
-  const accepted = [...new Set([...args.acks, ...asked])].map((name) => ` --ack ${name}`).join("");
-  const others = ["environment", "host"].flatMap((name) => {
-    const value = args.flags.get(name);
-    return typeof value === "string" ? [` --${name} ${shellQuote(value)}`] : [];
-  });
-  const still = args.flags.has("no-autostart") ? " --no-autostart" : "";
+  const acks = [...new Set([...asked.acks, ...waiting])].map((name) => ` --ack ${name}`).join("");
   return [
     ...lines,
     rest ? "  Once the rest is put right, its owner runs:" : "  Its owner runs:",
-    `    ${here(`crewhaus deploy activate ${dep}${accepted}${others.join("")}${still}`)}`,
+    `    ${here(`${asked.again}${acks}${asked.given}`)}`,
   ];
 }
 
-function acksOf(args: Flags): readonly Acknowledgement[] {
-  const names = [...new Set(args.acks)];
+function acksOf(given: readonly string[]): readonly Acknowledgement[] {
+  const names = [...new Set(given)];
   const unknown = names.find((name) => !(ACKNOWLEDGEMENTS as readonly string[]).includes(name));
   if (unknown !== undefined) {
     throw new Error(`deploy: --ack is one of ${ACKNOWLEDGEMENTS.join(", ")} (got "${unknown}")`);
@@ -312,7 +316,7 @@ export async function deployGates(
     dep: dep ?? "",
     actor: "sys:reader",
     actorIsOwner: localOwner(dir, options),
-    acknowledge: acksOf(args),
+    acknowledge: acksOf(args.acks),
     gates: activationGates(AREA_RUNTIMES),
     hangarRoot: resolveHangarRoot(options.env ?? process.env),
     ...(typeof environment === "string" ? { environment } : {}),
@@ -326,7 +330,15 @@ export async function deployGates(
     return { lines: [JSON.stringify({ deployment: dep, gates: asked.lines }, null, 2)], exitCode };
   }
   const here = fromHere(dir, args.flags.get("harness"), options.cwd);
-  return { lines: [`${dep}:`, ...gateLines(asked.lines, String(dep), args, here)], exitCode };
+  const host = args.flags.get("host");
+  const again = `crewhaus deploy activate ${dep}`;
+  const given = askedFlags({
+    ...(typeof environment === "string" ? { environment } : {}),
+    ...(typeof host === "string" ? { host } : {}),
+    ...(args.flags.has("no-autostart") ? { autostart: false } : {}),
+  });
+  const lines = gateLines(asked.lines, { again, acks: args.acks, given }, here);
+  return { lines: [`${dep}:`, ...lines], exitCode };
 }
 
 /** What a deployment command says when it ends, and what `--json` prints. */
@@ -409,11 +421,9 @@ export function nextToRun(dir: string, record: LedgerRecord, here: FromHere): st
   const artifact = artifactOf(record);
   const lines: string[] = [];
   const bundle = artifact === undefined ? "." : bundleDirOf(artifact.entry);
-  if (artifact !== undefined && needsInstall(dir, artifact.digest, resolve(dir, bundle))) {
-    const kept = verifyKept(dir, artifact.digest);
-    const isLocked = kept.state === "kept" && kept.manifest.lockfile !== undefined;
-    const frozen = isLocked ? " --frozen-lockfile" : "";
-    const install = here(`bun install${frozen} --cwd ${bundle}`);
+  const command = artifact === undefined ? undefined : installCommand(dir, artifact);
+  if (command !== undefined) {
+    const install = here(command);
     lines.push(
       runtimePackagesDiffer(resolve(dir, bundle))
         ? `  its packages are not installed: ${install}`
@@ -436,7 +446,7 @@ export async function deployActivate(
   const args = parse(argv);
   if (args.flags.has("help")) return { lines: DEPLOY_ACTIVATE_USAGE, exitCode: 0 };
   if (args.positional.length > 1) throw new Error("deploy activate: at most one <dep>");
-  const acknowledge = acksOf(args);
+  const acknowledge = acksOf(args.acks);
   const host = args.flags.get("host");
   if (host === "server") return { lines: SERVER_HOST, exitCode: EXIT_FOR_ERROR.unsupported };
   if (host !== undefined && !(HOSTS as readonly unknown[]).includes(host)) {
@@ -461,7 +471,6 @@ export async function deployActivate(
   const environmentFlag = args.flags.get("environment");
   const environment = typeof environmentFlag === "string" ? environmentFlag : undefined;
   const autostart = args.flags.has("no-autostart") ? false : undefined;
-  const version = cliVersion();
 
   const identity = ensureHarnessIdentity(dir, registryId);
   if (!identity.ok) {
@@ -476,70 +485,132 @@ export async function deployActivate(
     autostart: autostart ?? host !== "here",
   };
   const json = args.flags.has("json");
+  const ask = {
+    acknowledge,
+    ...(environment !== undefined ? { environment } : {}),
+    ...(host !== undefined ? { host: host as (typeof HOSTS)[number] } : {}),
+    ...(autostart !== undefined ? { autostart } : {}),
+  };
   return runDeployCommand(
     options,
     { dir, kind: "deployments.activate", target, body, json },
-    async (receipt) => {
-      const activated = await activateDeployment({
-        harnessDir: dir,
-        dep,
-        actor: receipt.actor,
-        actorIsOwner: localOwner(dir, options),
-        acknowledge,
-        cmd: receipt.id,
-        gates: activationGates(AREA_RUNTIMES),
-        hangarRoot: resolveHangarRoot(options.env ?? process.env),
-        ...(version !== undefined ? { version } : {}),
-        ...(environment !== undefined ? { environment } : {}),
-        ...(host !== undefined ? { host: host as (typeof HOSTS)[number] } : {}),
-        ...(autostart !== undefined ? { autostart } : {}),
+    (receipt) =>
+      activateAs(dir, dep, receipt, ask, here, options, {
         ...(registryId !== undefined ? { registryId } : {}),
-        ...(options.now !== undefined ? { now: options.now } : {}),
-      });
-      if (!activated.ok) {
-        const gates = activated.gates ?? [];
-        return {
-          settle: refusedAs(activated.code),
-          value: {
-            lines: [
-              `not activated: ${activated.message}`,
-              ...(gates.length > 0
-                ? gateLines(gates, dep, args, here)
-                : activated.verb !== undefined
-                  ? [`  ${here(activated.verb)}`]
-                  : []),
-            ],
-            json: {
-              ok: false,
-              code: activated.code,
-              message: activated.message,
-              current: activated.current ?? null,
-              verb: activated.verb ?? null,
-              gates,
-            },
-          },
-        };
-      }
-      const effects: ReceiptEffect[] = [{ kind: "deployment", status: "done", ref: target }];
-      const starts = activated.record["autostart"] !== false;
-      return {
-        settle: { state: "succeeded", effects },
-        value: {
-          lines: [
-            `activated ${dep}${environment !== undefined ? ` in ${environment}` : ""} — ${
-              starts
-                ? "automatic starts run this build"
-                : "it stays stopped after a restart until you start it"
-            }`,
-            ...activated.superseded.map((id) => `  superseded ${id}`),
-            ...(host === "service"
-              ? ["  this needs Home's service. If it is not installed yet: crewhaus hangar install"]
-              : []),
-            ...nextToRun(dir, activated.record, here),
-          ],
-          json: { ok: true, deployment: activated.record, superseded: activated.superseded },
-        },
-      };
-    },
+      }),
   );
+}
+
+/** What an activation is asked for beside its build. */
+export type ActivationAsk = Pick<
+  ActivationRequest,
+  "acknowledge" | "environment" | "host" | "autostart"
+>;
+
+/** `--host server` in words, which changes nothing here; `undefined` for any other place. */
+export const serverHostLines = (host: string): DeployActivateResult | undefined =>
+  host === "server" ? { lines: SERVER_HOST, exitCode: EXIT_FOR_ERROR.unsupported } : undefined;
+
+/** `--host` and every `--ack`, checked. */
+export function activationAsk(host: string, acks: readonly string[]): ActivationAsk {
+  if (!(HOSTS as readonly unknown[]).includes(host)) {
+    throw new Error("deploy activate: --host is here, service or server");
+  }
+  const acknowledge = acksOf(acks);
+  return {
+    host: host as (typeof HOSTS)[number],
+    ...(acknowledge.length > 0 ? { acknowledge } : {}),
+  };
+}
+
+/** The ask as the flags a person typed, for the command that asks again with more accepted. */
+const askedFlags = ({
+  environment,
+  host,
+  autostart,
+}: Pick<ActivationAsk, "environment" | "autostart"> & { readonly host?: string }): string =>
+  [
+    ...(environment !== undefined ? [` --environment ${shellQuote(environment)}`] : []),
+    ...(host !== undefined ? [` --host ${shellQuote(host)}`] : []),
+    ...(autostart === false ? [" --no-autostart"] : []),
+  ].join("");
+
+/**
+ * Activate one build as `receipt`'s command, and say how that went: what runs now and what to do
+ * next, or every check that is not passed with what fixes it.
+ *
+ * First consumers: `crewhaus deploy activate` and `crewhaus create activate`.
+ */
+export async function activateAs(
+  dir: string,
+  dep: string,
+  receipt: CommandReceipt,
+  ask: ActivationAsk,
+  here: FromHere,
+  options: DeployActivateOptions,
+  {
+    registryId,
+    again = `crewhaus deploy activate ${dep}`,
+  }: { readonly registryId?: string; readonly again?: string } = {},
+): Promise<{ readonly settle: Settlement; readonly value: DeployOutcome }> {
+  const version = cliVersion();
+  const { environment, host } = ask;
+  const activated = await activateDeployment({
+    ...ask,
+    harnessDir: dir,
+    dep,
+    actor: receipt.actor,
+    actorIsOwner: localOwner(dir, options),
+    cmd: receipt.id,
+    gates: activationGates(AREA_RUNTIMES),
+    hangarRoot: resolveHangarRoot(options.env ?? process.env),
+    ...(version !== undefined ? { version } : {}),
+    ...(registryId !== undefined ? { registryId } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
+  if (!activated.ok) {
+    const gates = activated.gates ?? [];
+    return {
+      settle: refusedAs(activated.code),
+      value: {
+        lines: [
+          `not activated: ${activated.message}`,
+          ...(gates.length > 0
+            ? gateLines(gates, { again, acks: ask.acknowledge ?? [], given: askedFlags(ask) }, here)
+            : activated.verb !== undefined
+              ? [`  ${here(activated.verb)}`]
+              : []),
+        ],
+        json: {
+          ok: false,
+          code: activated.code,
+          message: activated.message,
+          current: activated.current ?? null,
+          verb: activated.verb ?? null,
+          gates,
+        },
+      },
+    };
+  }
+  const target = `${String(activated.record["harness"])}/deployment/${dep}`;
+  const effects: ReceiptEffect[] = [{ kind: "deployment", status: "done", ref: target }];
+  const starts = activated.record["autostart"] !== false;
+  return {
+    settle: { state: "succeeded", effects },
+    value: {
+      lines: [
+        `activated ${dep}${environment !== undefined ? ` in ${environment}` : ""} — ${
+          starts
+            ? "automatic starts run this build"
+            : "it stays stopped after a restart until you start it"
+        }`,
+        ...activated.superseded.map((id) => `  superseded ${id}`),
+        ...(host === "service"
+          ? ["  this needs Home's service. If it is not installed yet: crewhaus hangar install"]
+          : []),
+        ...nextToRun(dir, activated.record, here),
+      ],
+      json: { ok: true, deployment: activated.record, superseded: activated.superseded },
+    },
+  };
 }

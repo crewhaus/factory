@@ -623,6 +623,7 @@ describe("a harness's stream", () => {
       "outcomes",
       "project",
       "publish",
+      "rehearsals",
       "runs",
       "work",
       "workspaces",

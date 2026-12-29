@@ -144,6 +144,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { EXPORT_JOB_KIND } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PortChecker, runPreflight } from "@crewhaus/preflight";
+import { sandboxAvailableFromEnv } from "@crewhaus/sandbox";
 import { type HomeSecrets, type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import {
   type AccessView,
@@ -3857,11 +3858,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         harnessId: entry.id,
         kind: job.kind,
         argv: job.argv,
-        commandId: command.commandId,
+        ...(command.commandId !== undefined ? { commandId: command.commandId } : {}),
         by: command.by,
         ...(job.needs.length > 0 ? { needs: [...job.needs] } : {}),
         ...(job.decider !== undefined ? { decider: job.decider } : {}),
       }),
+    jobEnded: async (jobId) => {
+      await processes.jobs.ended(jobId);
+      await controlService.jobs.idle();
+      return processes.jobs.recent(Number.MAX_SAFE_INTEGER).find((job) => job.jobId === jobId);
+    },
+    cancelJob: (jobId) => void processes.jobs.cancel(jobId),
+    sandboxFor: (dir) => sandboxAvailableFromEnv(mergedSpawnEnv(env, dir).env),
     ...(processes.apiRunCapacity !== undefined
       ? { apiRunCapacity: processes.apiRunCapacity.bind(processes) }
       : {}),

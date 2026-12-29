@@ -11,7 +11,14 @@
  * one release.
  */
 import { isAbsolute } from "node:path";
-import { GRAPH_CHECKPOINT_ID_RE, GRAPH_RUN_ID_RE, isId } from "@crewhaus/control-contract";
+import {
+  EXAMPLE_CASE_RE,
+  GRAPH_CHECKPOINT_ID_RE,
+  GRAPH_RUN_ID_RE,
+  REHEARSAL_CODE,
+  type RehearsalCode,
+  isId,
+} from "@crewhaus/control-contract";
 
 /** Job kinds the M2 action faces submit. Anything else is a 400. */
 export const JOB_KINDS = ["doctor", "compile", "eval", "dream-run"] as const;
@@ -230,6 +237,83 @@ export function qualityChangeArgv(job: QualityChangeJob): string[] {
   }
   return ["changes", "rollback", job.chg, "--expect", job.expect];
 }
+
+/**
+ * The jobs that make a harness ready to run: a build beside the running one, a rehearsal of a
+ * build, and the packages of the build a person activated. Like the export, none is one of
+ * {@link JOB_KINDS}: only the operations that name them queue them, after deciding who may.
+ */
+export const BUILD_JOB_KIND = "harness-build";
+export const REHEARSE_JOB_KIND = "harness-rehearse";
+export const INSTALL_JOB_KIND = "harness-install";
+
+/**
+ * The variable the key of a harness's records about people is in: `@crewhaus/people`'s
+ * `HARNESS_KEY_ENV`, copied as plain data because this package opens no such record. A test
+ * holds the two equal. A rehearsal's command never gets it.
+ */
+export const PEOPLE_KEY_ENV = "CREWHAUS_PEOPLE_HARNESS_KEY";
+
+/** The argv a build job runs: always a staged build, and with `check` one that is started once. */
+export function buildJobArgv(job: { readonly check?: boolean } = {}): string[] {
+  return ["compile", "crewhaus.yaml", "--stage", ...(job.check === true ? ["--check"] : [])];
+}
+
+/** The folder a rehearsal's typed job waits in, one `0600` file per command, below the harness. */
+export const REHEARSAL_INPUT_DIR = ".crewhaus/run/rehearsal-inputs";
+
+/** Where the job a person typed waits for the command `cmd`, relative to the harness. */
+export function rehearsalInputFile(cmd: string): string {
+  if (!isId("cmd", cmd)) {
+    throw new JobArgumentError("rehearse: a typed job is named by the command that sent it");
+  }
+  return `${REHEARSAL_INPUT_DIR}/${cmd}.txt`;
+}
+
+export type RehearseJob = {
+  readonly deployment: string;
+  /** One of the harness's own examples, by id. */
+  readonly case?: string;
+  /** The command whose file holds the job a person typed: never the job itself. */
+  readonly inputOf?: string;
+  readonly code?: RehearsalCode;
+  readonly jobsPerWeek?: number;
+};
+
+/** The argv a rehearsal job runs: a deployment id, a case id or a file Home named, and words of closed lists. */
+export function rehearseJobArgv(job: RehearseJob): string[] {
+  if (!isId("dep", job.deployment)) {
+    throw new JobArgumentError("rehearse: the build must be a deployment id");
+  }
+  if (job.case !== undefined && job.inputOf !== undefined) {
+    throw new JobArgumentError("rehearse: give a case or a typed job, not both");
+  }
+  if (job.case !== undefined && (typeof job.case !== "string" || !EXAMPLE_CASE_RE.test(job.case))) {
+    throw new JobArgumentError("rehearse: the case must be an example's id");
+  }
+  const { code = "none", jobsPerWeek } = job;
+  if (!(REHEARSAL_CODE as readonly unknown[]).includes(code)) {
+    throw new JobArgumentError(
+      "rehearse: code runs not at all, in the sandbox or on this computer",
+    );
+  }
+  if (jobsPerWeek !== undefined && !(Number.isInteger(jobsPerWeek) && jobsPerWeek >= 1)) {
+    throw new JobArgumentError("rehearse: the jobs a week are a whole number");
+  }
+  return [
+    "rehearse",
+    "run",
+    "--deployment",
+    job.deployment,
+    ...(job.case !== undefined ? ["--case", job.case] : []),
+    ...(job.inputOf !== undefined ? ["--input-file", rehearsalInputFile(job.inputOf)] : []),
+    ...(code !== "none" ? ["--allow-code", code] : []),
+    ...(jobsPerWeek !== undefined ? ["--jobs-per-week", String(jobsPerWeek)] : []),
+  ];
+}
+
+/** The argv that installs the packages of the build a harness runs. It takes nothing. */
+export const installJobArgv = (): string[] => ["deploy", "_install"];
 
 /**
  * The jobs a creation session runs: reading its sources, its links and what the person

@@ -88,6 +88,33 @@ const CORE_ROWS = [
     "commandAccepted",
   ],
   [
+    "deployments.gates",
+    "GET",
+    "/api/v1/harnesses/{h}/deployments/{dep}/gates",
+    "h.read",
+    "none",
+    "noBody",
+    "deploymentGatesAnswer",
+  ],
+  [
+    "deployments.prepare",
+    "POST",
+    "/api/v1/harnesses/{h}/builds",
+    "h.deploy",
+    "harness",
+    "deploymentPrepareRequest",
+    "commandAccepted",
+  ],
+  [
+    "deployments.rollback",
+    "POST",
+    "/api/v1/harnesses/{h}/deployments/rollback",
+    "h.deploy",
+    "harness",
+    "deploymentRollbackRequest",
+    "deploymentRollbackAnswer",
+  ],
+  [
     "controls.pause",
     "POST",
     "/api/v1/harnesses/{h}/controls/pause",
@@ -597,9 +624,8 @@ describe("the table holds together", () => {
     expect(OPERATIONS.length).toBeGreaterThanOrEqual(66);
   });
 
-  test("the core has exactly 67 rows, and rollback is not one of them", () => {
-    expect(CORE).toHaveLength(67);
-    expect(CORE.some((op) => op.id === "deployments.rollback")).toBe(false);
+  test("the core has exactly 70 rows", () => {
+    expect(CORE).toHaveLength(70);
   });
 
   // A kind another surface carries (the inbox) holds its twin itself, so its vocabulary is used.
@@ -615,8 +641,6 @@ describe("the table holds together", () => {
     expect(cliFirst.map((op) => op.id).sort()).toEqual([
       "creation.model.set",
       "deployments.approve",
-      "deployments.prepare",
-      "deployments.rollback",
       "github.callback",
       "github.delivery",
       "graphs.resume",
@@ -820,7 +844,7 @@ describe("rows, pinned", () => {
       op.response,
     ]);
     expect(actual).toEqual(CORE_ROWS.map((cells) => [...cells]));
-    expect(actual).toHaveLength(67);
+    expect(actual).toHaveLength(70);
   });
 
   test("each core command kind's permission, written apart from its row", () => {
@@ -908,7 +932,12 @@ describe("rows, pinned", () => {
       "maintainer-or-above": ["decisions.supersede"],
       "subject-assert": ["runs.create"],
       "creating-service": ["runs.cancel", "runs.get", "runs.list"],
-      "human-only": ["deployments.activate", "rules.create", "rules.revoke"],
+      "human-only": [
+        "deployments.activate",
+        "deployments.rollback",
+        "rules.create",
+        "rules.revoke",
+      ],
       self: [
         "access.devices.list",
         "access.devices.revoke",
@@ -993,6 +1022,9 @@ describe("rows, pinned", () => {
       ["harnesses.get", "harness show {hrn}"],
       ["deployments.list", "deploy list --harness {hrn}"],
       ["deployments.activate", "deploy activate {dep} --harness {hrn}"],
+      ["deployments.gates", "deploy gates {dep} --harness {hrn}"],
+      ["deployments.prepare", "compile crewhaus.yaml --stage"],
+      ["deployments.rollback", "deploy rollback --to {dep} --harness {hrn}"],
       ["controls.pause", "daemon pause {hrn}"],
       ["controls.resume", "daemon resume {hrn}"],
       ["controls.drain", "daemon drain {hrn}"],
@@ -1071,8 +1103,7 @@ describe("rows, pinned", () => {
       ].sort(),
     );
     const receipted = CORE.filter((op) => op.receipt !== "none");
-    expect(receipted).toHaveLength(31);
-    // A build is prepared, and gone back to, by a command with no row of its own yet.
+    expect(receipted).toHaveLength(33);
     expect(CORE_MODULE.commandKinds).toHaveLength(33);
     expect(CORE_MODULE.commandKinds.every((kind) => kind.effect === "local")).toBe(true);
   });
@@ -1109,6 +1140,7 @@ describe("path params", () => {
         "lnk",
         "prn",
         "ref",
+        "rh",
         "rule",
         "run",
         "psn",
@@ -1318,6 +1350,14 @@ describe("the creation area's rows", () => {
       "creation.resume",
       "creation.cancel",
       "creation.cleanup",
+      "creation.build",
+      "creation.rehearse",
+      "creation.gates",
+      "creation.activate",
+      "creation.corrections.add",
+      "rehearsals.list",
+      "rehearsals.get",
+      "rehearsals.create",
       "specs.get",
       "specs.commit",
       "specs.drafts.list",

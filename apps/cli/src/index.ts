@@ -25649,6 +25649,15 @@ switch (subcommand) {
       }
       break;
     }
+    if (action === "_install") {
+      // Home's own step before it starts a build that never ran here (./deploy-install-cmd).
+      const { deployInstall } = await import("./deploy-install-cmd");
+      const out = await deployInstall(rest.slice(1));
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+      break;
+    }
     const rollback = await import("./deploy-rollback-cmd");
     const goesBack = action === "rollback" && rollback.isBuildRollback(rest.slice(1));
     if (action === "activate" || action === "gates" || action === "list" || goesBack) {

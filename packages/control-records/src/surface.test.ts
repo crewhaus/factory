@@ -280,6 +280,7 @@ describe("what the package exports", () => {
         "readOperatorRecord",
         "readPage",
         "readProposals",
+        "readRehearsalEvidence",
         "readRehearsals",
         "readStandingRules",
         "readTail",

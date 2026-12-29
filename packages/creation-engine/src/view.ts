@@ -58,6 +58,7 @@ import { COST_UNKNOWN } from "./reflect";
 import { REFLECTION_RELEASED } from "./release";
 import { type Drafts, readAgreement, readAnswers, readIntent } from "./session/drafts";
 import { startedFolder } from "./session/harness-folder";
+import { builtView, seenStep } from "./session/making";
 import {
   type CleanupItem,
   type ResumePlan,
@@ -445,6 +446,8 @@ export function sessionView(
     readonly released?: boolean;
     /** Why folders are hidden from this caller, and the permission that shows them. */
     readonly hidden?: { readonly note: string; readonly needs: string };
+    /** Whether a harness's code can run in a sandbox here, as the head that asks knows it. */
+    readonly sandboxFor?: (harnessDir: string) => boolean;
   },
 ): CreationSessionView & NextStep {
   let { head } = readSession(root, crs);
@@ -477,7 +480,12 @@ export function sessionView(
   const problem =
     planned !== undefined && "problem" in planned && head.state === "open" ? planned.problem : null;
   const removed = harnessRemoved(root, crs);
-  const made = cleanupPlan(root, crs).length;
+  // What was activated is retired, never cleaned up.
+  const made = head.state === "activated" ? 0 : cleanupPlan(root, crs).length;
+  const built = builtView(root, head, {
+    ...(plan !== undefined ? { shape: plan.shape } : {}),
+    sandbox: head.harness !== undefined && opts.sandboxFor?.(head.harness.dir) === true,
+  });
   const over = removed || (head.state === "cancelled" && made === 0);
   return {
     ...sessionSummary(root, head, viewer),
@@ -486,6 +494,9 @@ export function sessionView(
       const remedy = head.remedies?.[step];
       // Left `working` by a command that stopped. The next change records that; a read says it.
       const stopped = state === "working" && busy === null;
+      // What it did on the harness is on the harness's record all the same.
+      const seen = stopped || state === "unknown" ? seenStep(root, head, step) : undefined;
+      if (seen !== undefined) return { step, ...seen };
       return {
         step,
         state: stopped ? "unknown" : state,
@@ -507,6 +518,7 @@ export function sessionView(
     claims: claimViews(claims, sources),
     agreement: plan === undefined ? null : agreementView(root, head, plan, claims, sources),
     deployment: plan?.deployment ?? null,
+    built,
     reflection: reflectionView(opts.model, opts.released),
     cost: {
       usdMicros: head.cost.usdMicros,

@@ -831,12 +831,63 @@ export const deployment = z
     kept: z.boolean().optional(),
     /** How starting it once ended, when that was asked for. */
     startCheck: z.enum(["passed", "failed"]).optional(),
+    preparedAt: timestamp.optional(),
+    activatedAt: timestamp.optional(),
   })
   .passthrough();
 
 export const deploymentList = listOf(deployment);
 
-export const deploymentActivateRequest = z.object({ deployment: deploymentId }).strict();
+const activationAcks = z
+  .array(z.enum(["rehearsal-unsupported", "unbounded-spend", "cost-unknown"]))
+  .max(3);
+
+export const deploymentActivateRequest = z
+  .object({
+    deployment: deploymentId,
+    acknowledge: activationAcks.optional(),
+    host: z.enum(["here", "service"]).optional(),
+  })
+  .strict();
+
+export const deploymentPrepareRequest = z.object({ check: z.boolean().optional() }).strict();
+
+export const deploymentRollbackAnswer = z
+  .object({
+    receipt: commandReceipt,
+    deployment: deployment.optional(),
+    restores: deploymentId.optional(),
+    savedSpecDiffers: z.boolean().optional(),
+  })
+  .passthrough();
+
+export const deploymentRollbackRequest = z
+  .object({ to: z.union([z.literal("previous"), deploymentId]) })
+  .strict();
+
+/** What activating a build still needs: one row per check, each with what puts it right. */
+export const deploymentGatesAnswer = z
+  .object({
+    harness: harnessId,
+    deployment: deploymentId,
+    owner: z.boolean(),
+    gates: z.array(
+      z
+        .object({
+          gate: z.string(),
+          result: z.enum(["passed", "acknowledged", "failed", "needs-owner", "not-run"]),
+          code: z.string().optional(),
+          say: z.string().optional(),
+          verb: z.string().optional(),
+          ack: z.array(z.string()).optional(),
+          findings: z
+            .array(z.object({ say: z.string(), verb: z.string().optional() }).passthrough())
+            .optional(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
 
 export const pauseRequest = z.object({ quiet: z.boolean().optional() }).strict();
 
@@ -1351,7 +1402,11 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   decisionSupersedeRequest,
   deployment,
   deploymentActivateRequest,
+  deploymentGatesAnswer,
   deploymentList,
+  deploymentPrepareRequest,
+  deploymentRollbackAnswer,
+  deploymentRollbackRequest,
   device,
   deviceDecideRequest,
   deviceJwk,

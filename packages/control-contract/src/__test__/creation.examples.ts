@@ -63,6 +63,22 @@ const SUMMARY = {
   next: "discover",
   harness: null,
 } as const;
+const DEP = mintId("dep");
+const RH = mintId("rh");
+const REHEARSAL = {
+  id: RH,
+  harness: HRN,
+  state: "completed",
+  deployment: DEP,
+  artifactDigest: `sha256:${"b".repeat(64)}`,
+  input: { kind: "case", ref: "rehearsal_01" },
+  effects: { captured: 1, local: 0 },
+  asks: 1,
+  code: "none",
+  cost: { usdMicros: null, unpriced: true },
+  startedAt: AT,
+  endedAt: AT,
+} as const;
 const REFLECTION = { available: false, model: null, reason: "Not part of this release yet." };
 const SESSION = {
   ...SUMMARY,
@@ -114,6 +130,14 @@ const SESSION = {
     install: [],
     tenantsRoot: ".crewhaus/tenants",
     credentialNames: ["ANTHROPIC_API_KEY"],
+  },
+  built: {
+    build: { deployment: DEP, state: "prepared", startCheck: "passed", stale: false },
+    rehearsal: { id: RH, state: "failed", reason: "credentials" },
+    rehearsable: true,
+    runsContinuously: true,
+    sandbox: false,
+    example: { id: "rehearsal_01", text: "Fix the rounding." },
   },
   reflection: REFLECTION,
   cost: { usdMicros: 0, capUsdMicros: 500_000, label: "$0.00" },
@@ -167,6 +191,32 @@ const SESSION_EXAMPLES = {
   creationAnswerRequest: { choice: "weekly" },
   creationAgreementRequest: { expectedRev: 0, preset: "prepare" },
   creationGenerateRequest: {},
+  creationBuildRequest: { check: true },
+  creationRehearseRequest: { case: "rehearsal_01", code: "none", jobsPerWeek: 5 },
+  creationActivateRequest: { host: "here", start: true, acknowledge: ["unbounded-spend"] },
+  creationActivateAnswer: {
+    receipt: RECEIPT,
+    session: CRS,
+    start: { state: "not-started", message: "Its packages are not installed." },
+  },
+  creationCorrectionRequest: { rh: RH, expected: "Nothing to fix." },
+  creationCorrectionAnswer: { receipt: RECEIPT, session: CRS, case: "corrected_01" },
+  rehearsalView: REHEARSAL,
+  rehearsalList: { items: [REHEARSAL], snapshotAt: CURSOR },
+  rehearsalAnswer: {
+    rehearsal: REHEARSAL,
+    notes: ["Rehearsed without its memory."],
+    estimate: { jobsPerWeek: 5, from: "default", usdMicrosPerWeek: null },
+    shown: {
+      answer: "Done.",
+      effects: [{ tool: "WorkspacePublish", preview: "{}", why: "external" }],
+      asked: [],
+      sources: [{ tool: "Read", what: "README.md" }],
+      diff: null,
+    },
+    note: null,
+  },
+  rehearsalCreateRequest: { deployment: DEP, input: "Fix the rounding." },
   creationCleanupRequest: { dryRun: true },
   creationCommandAnswer: { receipt: RECEIPT, session: CRS },
   specFileView: {

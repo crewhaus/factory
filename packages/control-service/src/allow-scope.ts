@@ -14,7 +14,9 @@
  *
  * The runners are the ones this release knows, not every program that can run another. And a
  * program that is named may do with its own arguments whatever it does: `git *` and `find *`
- * name one.
+ * name one. A name below which many people register their own (`*.github.io`) counts as a name
+ * like any other: what makes an added allow safe to activate is the owner's approval of the
+ * change, not this table.
  *
  * Pure.
  */

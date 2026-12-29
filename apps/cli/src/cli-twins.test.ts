@@ -389,6 +389,7 @@ describe("the server's twins, by import", () => {
     const CREATE = {
       crs: mintId("crs"),
       csrc: mintId("csrc"),
+      rh: mintId("rh"),
       outcome: "maintain-project",
       question: "result",
       answer: "yes",

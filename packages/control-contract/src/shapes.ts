@@ -1,3 +1,4 @@
+import type { ActivationAcknowledgement, ActivationHost } from "./areas/creation.js";
 import type { WorkCreateSpec } from "./areas/runtime-work.js";
 /**
  * The wire shapes of `crewhaus.hangar.v1` that have no other home. Types only.
@@ -92,10 +93,6 @@ export type RetireRequest = {
   readonly nonce?: string;
   /** Defaults to `false`. */
   readonly stop?: boolean;
-};
-
-export type DeploymentActivateRequest = {
-  readonly deployment: string;
 };
 
 export type RunCreateRequest = {
@@ -418,6 +415,58 @@ export type Deployment = {
   readonly kept?: boolean;
   /** How starting the build once ended, when that was asked for. */
   readonly startCheck?: "passed" | "failed";
+  /** When it was built, and when it was activated. */
+  readonly preparedAt?: string;
+  readonly activatedAt?: string;
+};
+
+/** One check of an activation: how it stands, in words, and what puts it right. */
+export type DeploymentGate = {
+  readonly gate: string;
+  readonly result: "passed" | "acknowledged" | "failed" | "needs-owner" | "not-run";
+  readonly code?: string;
+  readonly say?: string;
+  /** The command that puts it right. */
+  readonly verb?: string;
+  /** What its owner would have to accept, by name. */
+  readonly ack?: readonly string[];
+  /** Each problem it found, with its own command. */
+  readonly findings?: readonly { readonly say: string; readonly verb?: string }[];
+};
+
+/** `deployments.gates` and `creation.gates`: what activating one build still needs. */
+export type DeploymentGatesAnswer = {
+  readonly harness: string;
+  readonly deployment: string;
+  /** Whether the caller is the harness's owner, whose word some checks need. */
+  readonly owner: boolean;
+  readonly gates: readonly DeploymentGate[];
+};
+
+/** `deployments.activate`: the build, what its owner accepts, and where it runs. */
+export type DeploymentActivateRequest = {
+  readonly deployment: string;
+  readonly acknowledge?: readonly ActivationAcknowledgement[];
+  readonly host?: ActivationHost;
+};
+
+export type DeploymentPrepareRequest = {
+  /** Also start the build once, which runs its code on Home's computer. */
+  readonly check?: boolean;
+};
+
+export type DeploymentRollbackRequest = {
+  /** `previous`, or the deployment whose build runs again. */
+  readonly to: string;
+};
+
+export type DeploymentRollbackAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly deployment?: Deployment;
+  /** The deployment whose build runs again. */
+  readonly restores?: string;
+  /** Whether the saved spec is another one than this build's: the next build uses it. */
+  readonly savedSpecDiffers?: boolean;
 };
 
 export type RetireStep = {

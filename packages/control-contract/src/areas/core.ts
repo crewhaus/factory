@@ -365,7 +365,6 @@ export const CORE_MODULE = {
       idempotent: false,
       effect: "local",
       cliTwin: TWINS.deployRollback,
-      noRowReason: "crewhaus deploy rollback submits this itself.",
     },
     {
       id: "deployments.prepare",
@@ -373,7 +372,6 @@ export const CORE_MODULE = {
       idempotent: false,
       effect: "local",
       cliTwin: TWINS.compileStage,
-      noRowReason: "A build is prepared by a job, which records the receipt it runs under.",
     },
     {
       id: "controls.pause",

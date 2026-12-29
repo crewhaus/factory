@@ -1,3 +1,4 @@
+import { join } from "node:path";
 /**
  * The rehearsals of a harness's builds, as rows on control-contract's `rehearsal` machine:
  * `running`, then once how it ended. Every row restates the whole record. A row holds ids, a
@@ -13,6 +14,7 @@ import {
   SPEC_REVISION_RE,
   isId,
 } from "@crewhaus/control-contract";
+import { parseObject, readRecordFile } from "./io";
 import type { LeaseHead } from "./lease";
 import { type LedgerRecord, foldStates } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
@@ -141,4 +143,66 @@ export function readRehearsals(harnessDir: string): RehearsalsRead {
     else rows.push(row);
   }
   return { state: "present", rows, unread };
+}
+
+/** The largest file of a rehearsal's folder a reader takes. */
+const EVIDENCE_MAX_BYTES = 4 * 1024 * 1024;
+
+/** One call as its line in a rehearsal's folder says it: the tool, and what it was given. */
+export type RehearsedCall = {
+  readonly tool: string;
+  /** What it was given, masked and cut to a length when it was kept. */
+  readonly preview: string;
+  readonly why?: string;
+};
+
+/** What a rehearsal's folder still holds of what it showed. */
+export type RehearsalEvidence = {
+  /** How it ended, as it was written once: its answer, notes, cost and estimate. */
+  readonly result?: Readonly<Record<string, unknown>>;
+  /** The calls it recorded instead of doing, and the ones it would have asked about. */
+  readonly effects: readonly RehearsedCall[];
+  readonly asks: readonly RehearsedCall[];
+  /** The change its pull request would have held. */
+  readonly diff?: string;
+};
+
+/** The calls in one file of lines. A line that is no call is left out. */
+function callsIn(text: string | undefined): RehearsedCall[] {
+  return (text ?? "").split("\n").flatMap((line) => {
+    const row = line.trim() === "" ? undefined : parseObject(line);
+    if (row === undefined || typeof row["tool"] !== "string") return [];
+    const { tool, preview, why } = row;
+    return [
+      {
+        tool,
+        preview: typeof preview === "string" ? preview : "",
+        ...(typeof why === "string" ? { why } : {}),
+      },
+    ];
+  });
+}
+
+/**
+ * What one rehearsal showed, read-only and inside the harness's own folder. Every part that is
+ * not there, or cannot be read, is left out: an older rehearsal keeps its row and not its folder.
+ *
+ * First consumers: Home's page of a rehearsal, and the example a person makes of one.
+ */
+export function readRehearsalEvidence(harnessDir: string, rh: string): RehearsalEvidence {
+  if (!isId("rh", rh)) return { effects: [], asks: [] };
+  const dir = join(controlPaths(harnessDir).rehearsalsDir, rh);
+  const textOf = (name: string): string | undefined => {
+    const read = readRecordFile(harnessDir, join(dir, name), EVIDENCE_MAX_BYTES);
+    return read.ok ? read.text : undefined;
+  };
+  const written = textOf("result.json");
+  const result = written === undefined ? undefined : parseObject(written);
+  const diff = textOf("diff.patch");
+  return {
+    ...(result !== undefined ? { result } : {}),
+    effects: callsIn(textOf("effects.jsonl")),
+    asks: callsIn(textOf("asks.jsonl")),
+    ...(diff !== undefined ? { diff } : {}),
+  };
 }

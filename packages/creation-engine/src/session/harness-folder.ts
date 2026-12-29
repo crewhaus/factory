@@ -6,9 +6,10 @@
  * through a link: a folder that was swapped for one is somewhere else.
  *
  * CrewHaus keeps a harness's history in the harness's own folder, and making a harness
- * already leaves some there: the receipt of the generate, and the request to the owner. While
- * that is all there is, it is about this setup and goes with it. A run, a granted request or
- * a later change is the harness's history, and stays.
+ * already leaves some there: the receipt of the generate, the request to the owner, the builds
+ * that were kept and the rehearsals of them. While that is all there is, it is about this
+ * setup and goes with it. A build that was activated, a run, a granted request or a later
+ * change is the harness's history, and stays.
  */
 import {
   type Dirent,
@@ -29,9 +30,14 @@ import {
   commandsLedgerOf,
   controlPaths,
   decisionsLedger,
+  deploymentsLedger,
   foldStanding,
+  readDeployments,
+  rehearsalsLedger,
+  runsLedger,
   withLedgerLock,
 } from "@crewhaus/control-records";
+import { specRevision } from "@crewhaus/ir/policy";
 import {
   LOG_MAX_BYTES,
   readRegularFile,
@@ -171,16 +177,41 @@ export const KEPT = {
 } as const;
 
 const CREWHAUS_DIR = ".crewhaus";
-const SPEC_STATE = join(CREWHAUS_DIR, "run", "spec");
+const RUN_STATE = join(CREWHAUS_DIR, "run");
+const SPEC_STATE = join(RUN_STATE, "spec");
 const SPEC_COMMITS = join(SPEC_STATE, "commits.jsonl");
 
 const listed = (dir: string): Dirent[] => readdirSync(dir, { withFileTypes: true });
 
+/**
+ * What building and rehearsing leave: kept builds and what each rehearsal showed, whole, and the
+ * working files of a job. What the ledgers beside them say is judged by {@link aboutThisSetup}.
+ */
+const MADE_FOLDERS = ["artifacts", "stage", "rehearsals", "rehearsal-inputs", "logs"].map((name) =>
+  join(RUN_STATE, name),
+);
+const REHEARSAL_WORK = join(CREWHAUS_DIR, "rehearsal-work");
+/** The versions of the spec a build registers, one folder per name. */
+const SPEC_VERSIONS = join(CREWHAUS_DIR, "specs");
+
 /** Whether CrewHaus keeps this file beside a setup's own records. */
 function besideRecords(dir: string, rel: string): boolean {
   const at = controlPaths(dir);
-  const within = [at.claimsDir, at.decisionsDir, at.attentionDir, join(at.controlDir, "commands")];
+  const within = [
+    at.claimsDir,
+    at.decisionsDir,
+    at.attentionDir,
+    at.runsDir,
+    join(at.controlDir, "commands"),
+    dirname(at.mutatingLeaseFile),
+    ...MADE_FOLDERS,
+    REHEARSAL_WORK,
+    SPEC_VERSIONS,
+  ];
   const files = [
+    at.deploymentsFile,
+    at.rehearsalsFile,
+    at.harnessIdentityFile,
     at.lockFile,
     at.digestKeyFile,
     at.dedupeKeyFile,
@@ -219,8 +250,79 @@ function linesOf(path: string): Record<string, unknown>[] | undefined {
   }
 }
 
+/**
+ * Whether a build of the harness in this folder is known to have been activated: its records then
+ * say what it did, and nothing of it is a setup's to remove. A folder whose records nobody can
+ * read stays for that reason, as {@link folderKept} says.
+ */
+export function wasActivated(dir: string): boolean {
+  const read = readDeployments(dir);
+  return read.state === "present" && read.records.some((row) => row["state"] !== "prepared");
+}
+
+/** The commands a setup sends its own harness before anybody activates a build of it. */
+const SETUP_COMMANDS: ReadonlySet<unknown> = new Set([
+  "creation.generate",
+  "creation.build",
+  "creation.rehearse",
+  "deployments.prepare",
+  "rehearsals.create",
+]);
+
+/** The ones that change nothing when they are refused. */
+const REFUSABLE: ReadonlySet<unknown> = new Set(["creation.activate", "deployments.activate"]);
+
+/**
+ * Whether every registered version of the spec is the text of one of these builds, and none was
+ * pinned: a version a person put there, or chose, is the harness's history.
+ */
+function registeredByBuilds(dir: string, builds: readonly FoldedObject[]): boolean {
+  const top = join(dir, SPEC_VERSIONS);
+  if (!isThere(top)) return true;
+  const own = new Set(
+    builds.map(({ record }) => (record["artifact"] as { specHash?: unknown } | null)?.specHash),
+  );
+  try {
+    return listed(top).every(({ name }) => {
+      const at = join(top, name);
+      const read = (file: string): string => readRegularText(join(at, file), LOG_MAX_BYTES);
+      const { pins } = isThere(join(at, "manifest.json"))
+        ? (JSON.parse(read("manifest.json")) as { readonly pins?: object })
+        : { pins: {} };
+      const versions = listed(at).filter((entry) => entry.name.endsWith(".yaml"));
+      return (
+        Object.keys(pins ?? {}).length === 0 &&
+        versions.every((entry) => own.has(specRevision(read(entry.name))))
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the harness only ever rehearsed: no build of it was activated, each of its runs is a
+ * rehearsal's, and its spec was registered by its builds alone.
+ */
+function onlyRehearsed(dir: string): boolean {
+  const [builds, rehearsals, runs] = [
+    objectsOf(deploymentsLedger(dir)),
+    objectsOf(rehearsalsLedger(dir)),
+    objectsOf(runsLedger(dir)),
+  ];
+  if (!builds || !rehearsals || !runs) return false;
+  const isRehearsals = ({ record }: FoldedObject): boolean =>
+    (record["trigger"] as { readonly kind?: unknown } | undefined)?.kind === "rehearsal";
+  return (
+    builds.every(({ state }) => state === "prepared") &&
+    runs.every(isRehearsals) &&
+    registeredByBuilds(dir, builds)
+  );
+}
+
 /** Whether the records in the folder are all about this setup, and nobody granted it anything. */
 function aboutThisSetup(dir: string, crs: string): boolean {
+  if (!onlyRehearsed(dir)) return false;
   const requests = objectsOf(decisionsLedger(dir));
   const receipts = objectsOf(commandsLedgerOf(dir));
   const inbox = objectsOf(attentionActionsLedger(dir));
@@ -246,8 +348,9 @@ function aboutThisSetup(dir: string, crs: string): boolean {
   const made = new Set(commits.map((row) => row["toRev"]));
   return (
     receipts.every(
-      ({ id, record }) =>
-        record["kind"] === "creation.generate" ||
+      ({ id, state, record }) =>
+        SETUP_COMMANDS.has(record["kind"]) ||
+        (REFUSABLE.has(record["kind"]) && state === "rejected") ||
         refusals.has(id) ||
         requests.some((asked) => String(record["target"]).endsWith(`/decision/${asked.id}`)),
     ) &&
@@ -341,9 +444,11 @@ async function removeSetupRecords(dir: string, crs: string): Promise<string | un
     if ("why" in records) return records.why;
     // What names another record goes first, so a stop part way leaves nothing unexplained.
     const { decisionsDir, attentionDir } = controlPaths(dir);
-    const named = [decisionsDir, attentionDir, SPEC_STATE];
-    const last = (path: string) => named.some((at) => isBelow(join(dir, at), path));
-    const ordered = [...records.files.filter((p) => !last(p)), ...records.files.filter(last)];
+    const turn = (path: string): number => {
+      const isIn = (at: string) => isBelow(join(dir, at), path);
+      return isIn(SPEC_VERSIONS) ? 0 : [decisionsDir, attentionDir, SPEC_STATE].some(isIn) ? 2 : 1;
+    };
+    const ordered = [...records.files].sort((x, y) => turn(x) - turn(y));
     for (const path of ordered) {
       if (linkBetween(dir, path)) return KEPT.others;
       if (relative(dir, path) !== lockFile) unlinkSync(path);

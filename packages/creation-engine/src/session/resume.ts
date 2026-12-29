@@ -42,7 +42,9 @@ import {
   partWritten,
   removeEmptyParents,
   removeHarnessFolder,
+  wasActivated,
 } from "./harness-folder";
+import { type MadeStep, followMade, nextMade } from "./making";
 import { unread } from "./sources";
 import {
   type LeaseOptions,
@@ -114,7 +116,7 @@ export function registryReconciler(registry: {
   };
 }
 
-/** The steps a session runs, in order: the first not done is the one to retry. */
+/** The steps an open session runs, in order: the first not done is the one to retry. */
 const ORDER = ["context", "discover", "reflect", "agreement", "generate"] as const;
 
 const done = (state: string | undefined): boolean =>
@@ -133,12 +135,15 @@ export type ResumePlan = {
   readonly reused: readonly ResourceRow[];
   readonly absent: readonly ResourceRow[];
   /** The first step that is not done, or `null` when every one is. */
-  readonly retry: (typeof ORDER)[number] | null;
+  readonly retry: (typeof ORDER)[number] | MadeStep | null;
 };
 
-/** The first step of an open session that is not done, or `null` when every one is. */
+/**
+ * The first step of a session that is not done, or `null` when every one is. Once it made its
+ * harness, that is what the harness as it is now still needs before it runs.
+ */
 export function nextStep(root: string, crs: string, head: SessionHead): ResumePlan["retry"] {
-  if (head.state !== "open") return null;
+  if (head.state !== "open") return nextMade(root, head);
   // One that was asked to make the harness and did not finish goes on there.
   if (UNFINISHED.has(head.steps["generate"])) return "generate";
   const sources = readSources(root, crs).filter((s) => s.included);
@@ -156,8 +161,10 @@ export function nextStep(root: string, crs: string, head: SessionHead): ResumePl
 }
 
 /**
- * Reconcile the session's unfinished resources, then name the step to retry. A resource
- * that is there is recorded finished (reused); one that is absent is left to its step.
+ * Reconcile the session's unfinished resources, and the steps on its harness that a stop left
+ * open, then name the step to retry. A resource that is there is recorded finished (reused);
+ * one that is absent is left to its step. A build or a rehearsal that ended is read back from
+ * the harness's own records and never started a second time.
  * Refused `busy` while the command that was changing the session still runs.
  */
 export async function resume(
@@ -194,6 +201,10 @@ export async function resume(
           absent.push(resource);
         }
       }
+      followMade(root, crs, {
+        ...(cmd !== undefined ? { cmd } : {}),
+        ...(opts.now !== undefined ? { now: opts.now } : {}),
+      });
       const { head } = readSession(root, crs);
       return { head, reused, absent, retry: nextStep(root, crs, head) };
     },
@@ -481,6 +492,10 @@ export function harnessRemoved(root: string, crs: string): boolean {
   );
 }
 
+/** Why nothing of a harness that ran goes with a cleanup, and what ends it. */
+export const RETIRE_INSTEAD =
+  "It was activated, so it has a history of its own. Retire it instead.";
+
 /** What the head that asks knows of the harness a cleanup would remove. */
 export type HarnessChecks = {
   /** Whether the folder's harness is in the registry now. */
@@ -598,9 +613,15 @@ async function cleanupUnderLease(
   const whole = judged(root, crs, all).go.every(asks);
   const items = whole ? all : made.filter(asks);
   const folders = harnessFolders(readResources(root, crs));
+  const isActivated = readSession(root, crs).head.state === "activated";
   const holds = new Map<string, string>();
   for (const dir of new Set(items.map((item) => folderOf(item, folders)))) {
-    const hold = dir !== undefined ? opts.harness?.held?.(dir) : undefined;
+    const hold =
+      dir === undefined
+        ? undefined
+        : isActivated || wasActivated(dir)
+          ? RETIRE_INSTEAD
+          : opts.harness?.held?.(dir);
     if (dir !== undefined && hold !== undefined) holds.set(dir, hold);
   }
   const { go, kept: stays } = judged(root, crs, items, whole, holds);

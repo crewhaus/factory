@@ -26,6 +26,7 @@
     "@crewhaus/eval-dataset": "workspace:*",
     "@crewhaus/feedback-distill": "workspace:*",
     "@crewhaus/harness-registry": "workspace:*",
+    "@crewhaus/harness-supervisor": "workspace:*",
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/memory-service": "workspace:*",
     "@crewhaus/permission-engine": "workspace:*",

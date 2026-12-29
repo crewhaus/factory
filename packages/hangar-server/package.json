@@ -55,6 +55,7 @@
     "@crewhaus/routing-store": "workspace:*",
     "@crewhaus/run-context": "workspace:*",
     "@crewhaus/run-inspect": "workspace:*",
+    "@crewhaus/sandbox": "workspace:*",
     "@crewhaus/secrets-manager": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/spec": "workspace:*",

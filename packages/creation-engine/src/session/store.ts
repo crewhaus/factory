@@ -365,7 +365,8 @@ export function sessionHolder(
 /** A command that changes a creation session, by its receipt's kind. */
 export type SessionCommandKind = Exclude<
   Extract<(typeof CREATION_COMMAND_KINDS)[number]["id"], `creation.${string}`>,
-  "creation.model.set"
+  // The first is Home's own setting, and the second changes the harness and not the session.
+  "creation.model.set" | "creation.corrections.add"
 >;
 
 /** A command that did what it was asked: never what it was asked or what it wrote. */

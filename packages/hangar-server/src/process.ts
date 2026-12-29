@@ -115,10 +115,14 @@ import {
   writeRunfile,
 } from "@crewhaus/harness-supervisor";
 import {
+  BUILD_JOB_KIND,
   HOME_JOB_COMMAND_ENV,
   HOME_JOB_DECIDER_ENV,
+  INSTALL_JOB_KIND,
   JobArgumentError,
   LEASE_REF_ENV,
+  PEOPLE_KEY_ENV,
+  REHEARSE_JOB_KIND,
   homeJobEnv,
   homeSpawnEnv,
   isWorkspaceJobKind,
@@ -582,6 +586,24 @@ function lastLine(path: string): string | undefined {
   }
 }
 
+/** The jobs a person watches for: each one's own words say why it stopped. */
+const SAYS_WHY: ReadonlySet<string> = new Set([
+  BUILD_JOB_KIND,
+  REHEARSE_JOB_KIND,
+  INSTALL_JOB_KIND,
+]);
+
+/** The last line of a job's log that is no hint of the line above it, bounded. */
+function lastSaid(path: string): string | undefined {
+  try {
+    const lines = readFileSync(path, "utf8").slice(-8_192).split("\n");
+    const line = lines.findLast((text) => text.trim() !== "" && !text.startsWith("  "));
+    return line?.trim().slice(0, WORKSPACE_REASON_CAP);
+  } catch {
+    return undefined;
+  }
+}
+
 async function runJobChild(
   ops: ProcessOps,
   bin: readonly string[],
@@ -605,7 +627,11 @@ async function runJobChild(
     buildSpawnEnv({
       harnessRoot: job.harnessDir,
       processEnv: process.env,
-      extra: homeSpawnEnv(job, leaseRef, process.env),
+      extra: {
+        ...homeSpawnEnv(job, leaseRef, process.env),
+        // A rehearsal uses no person's records, so it never gets the key that opens them.
+        ...(job.kind === REHEARSE_JOB_KIND ? { [PEOPLE_KEY_ENV]: "" } : {}),
+      },
     }).env,
   );
   const child = ops.spawn({
@@ -621,6 +647,9 @@ async function runJobChild(
   // the orphan M4 exists to stop, reintroduced through the console path.
   ctx.register(processOpsChild(ops, child.pid));
   const { code } = await child.exited;
+  if (code !== 0 && SAYS_WHY.has(job.kind)) {
+    return { exitCode: code ?? 1, error: lastSaid(logFile) ?? "the job stopped early" };
+  }
   if (code !== 0 || job.kind !== "compile") return { exitCode: code ?? 1 };
 
   // A manager-initiated compile replaces the bundle, which SILENTLY

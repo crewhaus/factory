@@ -172,6 +172,8 @@ const ERRORS_MAX_BYTES = 64 * 1024;
 const OUTCOME_MAX_BYTES = 512 * 1024 * 1024;
 /** What a job's own deadline is given to end by itself. */
 const DEADLINE_GRACE_MS = 60_000;
+/** How much of what it was asked is kept beside what it showed. */
+const JOB_KEPT = 64 * 1024;
 /** How many rehearsals keep what they showed, beside the ones a build rests on. */
 const EVIDENCE_KEPT = 10;
 
@@ -568,6 +570,7 @@ type Ran = {
   readonly outcome?: RehearsalOutcome;
   readonly scratch?: Scratch;
   readonly item?: string;
+  readonly job?: Result["job"];
   /** What to say in place of an outcome. */
   readonly said?: string;
 };
@@ -683,6 +686,8 @@ async function runJob(
       env,
       repositories.map((r) => r.name),
     );
+    const text = previewOf(job.text, scrub, JOB_KEPT);
+    const asked = { text, whole: text === job.text };
     const own = limits?.deadlineMs;
     const ended = await spawnBounded({
       cmd: [...self, "rehearse", "_run", rh],
@@ -704,9 +709,10 @@ async function runJob(
       ending: { state: "failed", reason, ...cutOff(harnessDir, rh) },
       said,
       scratch,
+      job: asked,
     });
     if (ended.aborted) {
-      return { ending: { state: "cancelled", ...cutOff(harnessDir, rh) }, scratch };
+      return { ending: { state: "cancelled", ...cutOff(harnessDir, rh) }, scratch, job: asked };
     }
     if (ended.timedOut) return cut("timeout");
     if (ended.signal !== null) return cut("interrupted");
@@ -714,11 +720,11 @@ async function runJob(
       followLinks: false,
     });
     if (ended.exitCode !== 0 || file.kind !== "read") return cut("error");
-    const text = file.text.slice(file.text.indexOf("\n") + 1);
-    if (signed(text, task.seal) !== file.text) {
+    const answered = file.text.slice(file.text.indexOf("\n") + 1);
+    if (signed(answered, task.seal) !== file.text) {
       return { ...cut("error"), said: "What it answered was changed before it was read." };
     }
-    const outcome = keptOutcome(JSON.parse(text) as RehearsalOutcome, scrub);
+    const outcome = keptOutcome(JSON.parse(answered) as RehearsalOutcome, scrub);
     return {
       ending: {
         state: outcome.outcome,
@@ -729,6 +735,7 @@ async function runJob(
       },
       outcome,
       scratch,
+      job: asked,
       ...(item !== undefined ? { item } : {}),
     };
   } catch (err) {
@@ -798,6 +805,7 @@ function resultOf(
     v: 1,
     id: row.id,
     state: row.state,
+    ...(ran.job !== undefined ? { job: ran.job } : {}),
     ...(row.reason !== undefined ? { reason: row.reason, why: words(row.reason) } : {}),
     answer: outcome?.answer ?? ran.said ?? "",
     sources: outcome?.sources ?? [],
@@ -955,6 +963,8 @@ const newExecution = (): string => {
 
 type Result = {
   readonly v: 1;
+  /** What it was asked, and whether that is all of it: a secret in it is taken out. */
+  readonly job?: { readonly text: string; readonly whole: boolean };
   readonly id: string;
   readonly state: RehearsalRow["state"];
   readonly reason?: RehearsalReason;
@@ -1084,6 +1094,9 @@ function show(harnessDir: string, args: FamilyArgs): RehearseOutput {
       ...(result?.notes ?? []).map((note) => `  ${note}`),
       ...(result === undefined && row.state !== "skipped" && row.state !== "running"
         ? ["  What it showed is not kept any more."]
+        : []),
+      ...(result?.job
+        ? ["", "It was asked:", ...result.job.text.split("\n").map((l) => `  ${l}`)]
         : []),
       ...(result?.answer
         ? ["", "It answered:", ...result.answer.split("\n").map((l) => `  ${l}`)]

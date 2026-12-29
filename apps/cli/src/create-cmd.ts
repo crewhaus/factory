@@ -12,6 +12,7 @@
  * | `discover` · `reflect` | read the sources; read them with Home's model, when that is released |
  * | `answer <session> <question> <answer>` · `agree` | the questions, and what the harness may do |
  * | `generate` · `resume` · `cancel` · `cleanup` | make it; go on after a stop; close it; remove what it made |
+ * | `build` · `rehearse` · `gates` · `activate` | build it, run one job on that build, see what activating it needs, activate it (`./create-made`) |
  * | `model` | the model Home itself may ask; only Home's owner sets it |
  *
  * Every name and text a source, a person or a file supplies is printed escaped.
@@ -30,6 +31,7 @@ import {
   AGREEMENT_PRESETS,
   type CommandReceipt,
   type CreationAgreementView,
+  type CreationBuiltView,
   type CreationSessionView,
   EXIT_FOR_ERROR,
   type ErrorCode,
@@ -104,10 +106,13 @@ import {
 import { demoAvailability } from "@crewhaus/hangar-server/onboarding";
 import { placeholderIssues } from "@crewhaus/hangar-server/spec-commit";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
+import { mergedSpawnEnv } from "@crewhaus/harness-supervisor";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { terminalSafe } from "@crewhaus/run-inspect";
+import { sandboxAvailableFromEnv } from "@crewhaus/sandbox";
 import { approvalsCommand } from "./approvals-cmd";
 import { agentToolRefusal, creationDeps, jobLine } from "./create-job";
+import type { RunSelf } from "./create-made";
 import { directControl } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
 import { type TemplateOffer, signedTemplates } from "./marketplace-cli";
@@ -136,6 +141,18 @@ export const CLI_FAMILY = {
       flags: { ...COMMON, preset: "value", check: "values", "checks-on-this-computer": "boolean" },
     },
     generate: { flags: { ...COMMON, dir: "value" } },
+    build: { flags: { ...COMMON, check: "boolean" } },
+    rehearse: {
+      flags: {
+        ...COMMON,
+        case: "value",
+        "input-file": "value",
+        "allow-code": "value",
+        "jobs-per-week": "value",
+      },
+    },
+    gates: { flags: COMMON },
+    activate: { flags: { ...COMMON, host: "value", ack: "values" } },
     resume: { flags: COMMON },
     cancel: { flags: COMMON },
     cleanup: {
@@ -155,6 +172,8 @@ export type CreateDeps = {
   readonly now?: () => number;
   /** The signed templates the catalog offers. Absent: the registry the environment names. */
   readonly templates?: () => Promise<TemplateOffer>;
+  /** Runs `crewhaus` in a harness's folder. Absent: this program, in a process of its own. */
+  readonly runSelf?: RunSelf;
 };
 
 export type CreateOutput = { readonly lines: readonly string[]; readonly exitCode: number };
@@ -169,6 +188,11 @@ const USAGE = [
   "       crewhaus create agree <session> [--preset observe|prepare|operate]",
   "                             [--check '<command>']... [--checks-on-this-computer]",
   "       crewhaus create generate <session> [--dir <folder>]",
+  "       crewhaus create build <session> [--check]",
+  "       crewhaus create rehearse <session> [--case <id> | --input-file <file>]",
+  "                             [--allow-code sandbox|host] [--jobs-per-week <n>]",
+  "       crewhaus create gates <session>",
+  "       crewhaus create activate <session> [--host here|service] [--ack <name>]...",
   "       crewhaus create resume | cancel <session>",
   "       crewhaus create cleanup <session> [--yes] [--only <id>]... [--confirm-name <folder>]",
   "       crewhaus create model [set <provider>/<model> [--key-variable NAME]] [--clear]",
@@ -176,9 +200,9 @@ const USAGE = [
   "  here or in Home. Nothing runs until you start the harness. --json prints the record.",
 ];
 
-const READS: ReadonlySet<Sub> = new Set(["catalog", "list", "show"]);
+const READS: ReadonlySet<Sub> = new Set(["catalog", "list", "show", "gates"]);
 
-class CreateCmdError extends Error {
+export class CreateCmdError extends Error {
   constructor(
     message: string,
     readonly code: ErrorCode = "invalid",
@@ -250,7 +274,7 @@ async function commandLines(argv: readonly string[], deps: CreateDeps): Promise<
   }
 }
 
-type Context = {
+export type Context = {
   readonly verb: Sub;
   readonly args: FamilyArgs;
   readonly json: boolean;
@@ -264,6 +288,8 @@ type Context = {
   readonly control: () => ControlService;
   readonly now: () => number;
   readonly templates: () => Promise<TemplateOffer>;
+  /** Runs this `crewhaus` in a harness's folder: a build and a rehearsal are its own commands. */
+  readonly runSelf: RunSelf;
 };
 
 function contextOf(
@@ -294,11 +320,13 @@ function contextOf(
     control: () => deps.control?.() ?? directControl({ env, identity }),
     now: deps.now ?? Date.now,
     templates: deps.templates ?? signedTemplates(env),
+    runSelf:
+      deps.runSelf ?? (async (argv, opts) => (await import("./create-made")).runSelf(argv, opts)),
   };
 }
 
 /** The session the first argument names. */
-function sessionArg(cx: Context): string {
+export function sessionArg(cx: Context): string {
   const crs = cx.args.positional[0];
   if (crs === undefined) {
     throw new CreateCmdError("name a session, crs_…", "invalid", "crewhaus create list");
@@ -327,7 +355,7 @@ type Refused = {
   /** It started and could not be finished, so its receipt says failed. */
   readonly failed?: true;
 };
-type Ended = Made | Refused;
+export type Ended = Made | Refused;
 
 /**
  * One change to a session as a receipted command in Home's ledger. A session another command
@@ -355,19 +383,20 @@ async function act(
   });
 }
 
-/** Run one change under a receipt in Home's ledger, whatever it answers. */
-async function receipted(
+/** Run one change under a receipt, in Home's ledger unless it names a harness's own. */
+export async function receipted(
   cx: Context,
   command: {
     readonly kind: string;
     readonly target?: string;
+    readonly ledger?: { readonly harness: string };
     readonly body: Readonly<Record<string, unknown>>;
   },
   run: (receipt: CommandReceipt) => Ended | Promise<Ended>,
 ): Promise<CreateOutput> {
   const answer = await cx
     .control()
-    .commands.submit<Ended>({ ...command, ledger: "workspace", via: "cli" }, async (receipt) => {
+    .commands.submit<Ended>({ ledger: "workspace", ...command, via: "cli" }, async (receipt) => {
       let value: Ended;
       try {
         value = await run(receipt);
@@ -442,6 +471,14 @@ async function runVerb(
       return agree(cx);
     case "generate":
       return generate(cx);
+    case "build":
+      return (await import("./create-made")).buildVerb(cx);
+    case "rehearse":
+      return (await import("./create-made")).rehearseVerb(cx);
+    case "gates":
+      return (await import("./create-made")).gatesVerb(cx);
+    case "activate":
+      return (await import("./create-made")).activateVerb(cx);
     case "resume": {
       const crs = sessionArg(cx);
       return act(cx, "creation.resume", crs, {}, async (receipt) => {
@@ -580,13 +617,16 @@ export type NextOf = Pick<
   | "problem"
   | "folder"
   | "removed"
+  | "harness"
+  | "built"
 >;
 
-/** The next command of a setup with no step left: compile what it made, or start again. */
+/** The next command of a setup with no step left: run what it made, or start again. */
 function afterLast(view: NextOf): string {
-  if (view.state !== "cancelled" && !view.removed && view.folder !== null) {
-    const at = (name: string) => shellQuote(join(view.folder ?? "", name));
-    return `crewhaus compile ${at("crewhaus.yaml")} -o ${at("dist")}`;
+  if (view.state === "activated" && !view.removed && view.folder !== null) {
+    return view.built?.runsContinuously === true && view.harness !== null
+      ? `crewhaus daemon start ${view.harness}`
+      : `crewhaus run ${shellQuote(join(view.folder, "crewhaus.yaml"))}`;
   }
   if (view.template !== null) return `crewhaus create start --template ${view.template}`;
   if (view.outcome !== null) return `crewhaus create start --outcome ${view.outcome}`;
@@ -616,6 +656,9 @@ export function nextCommand(view: NextOf, step: ResumePlan["retry"]): string {
     }
     case "discover":
     case "reflect":
+    case "build":
+    case "rehearse":
+    case "activate":
       return `crewhaus create ${step} ${view.id}`;
     case "generate": {
       const [missing] = view.missing;
@@ -625,7 +668,7 @@ export function nextCommand(view: NextOf, step: ResumePlan["retry"]): string {
 }
 
 /** The line that names the next command of a session as it is now. */
-function nextLine(cx: Context, crs: string): string {
+export function nextLine(cx: Context, crs: string): string {
   const say = (command: string) => `  next: ${command}`;
   try {
     const view = sessionView(cx.root, crs, cx.viewer, { model: null });
@@ -676,9 +719,32 @@ function agreementLines(agreement: CreationAgreementView): string[] {
   ];
 }
 
+/** The build a setup has, and how rehearsing it went. */
+function builtLines({ build, rehearsal, rehearsable }: CreationBuiltView): string[] {
+  if (build === null) return ["Not built yet."];
+  const check =
+    build.startCheck === undefined
+      ? "not checked"
+      : build.startCheck === "passed"
+        ? "starts cleanly"
+        : "does not start cleanly";
+  return [
+    `Build ${build.deployment}: ${build.state}, ${check}`,
+    ...(build.stale ? ["  crewhaus.yaml changed since: build it again."] : []),
+    !rehearsable
+      ? "  A harness of this shape can't be rehearsed."
+      : rehearsal === null
+        ? "  Not rehearsed yet."
+        : `  Rehearsal ${rehearsal.id}: ${rehearsal.state}`,
+  ];
+}
+
 function showLines(cx: Context): CreateOutput {
   const crs = sessionArg(cx);
-  const view = sessionView(cx.root, crs, cx.viewer, { model: modelOf(cx.hangarRoot) });
+  const view = sessionView(cx.root, crs, cx.viewer, {
+    model: modelOf(cx.hangarRoot),
+    sandboxFor: (dir) => sandboxAvailableFromEnv(mergedSpawnEnv(cx.env, dir).env),
+  });
   if (cx.json) return { lines: [jsonOut({ session: view })], exitCode: 0 };
   const lines = [
     `${view.id}  ${view.state}  ${view.name !== null ? `${view.name}: ` : ""}${startedFrom(view)}`,
@@ -718,6 +784,7 @@ function showLines(cx: Context): CreateOutput {
     lines.push("", "What it may do", ...agreementLines(view.agreement));
     if (view.state === "open") lines.push(`  ${view.agreement.footer}`);
   }
+  if (view.built !== null) lines.push("", ...builtLines(view.built));
   if (view.missing.length > 0) lines.push("", `Still needed: ${view.missing.join(", ")}`);
   if (view.problem !== null) {
     const { question, message } = view.problem;

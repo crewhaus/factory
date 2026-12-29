@@ -4,6 +4,8 @@
  */
 import { z } from "zod";
 import {
+  ACTIVATION_ACKNOWLEDGEMENTS,
+  ACTIVATION_HOSTS,
   AGREEMENT_PRESETS,
   CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
@@ -20,6 +22,7 @@ import {
   CREATION_SESSION_STATES,
   CREATION_STEPS,
   CREATION_STEP_STATES,
+  EXAMPLE_CASE_RE,
   ISO_WEEK_RE,
   PROJECT_OMISSION_REASONS,
   PROJECT_OUTCOMES,
@@ -30,11 +33,21 @@ import {
   PROJECT_UNREAD_PARTS,
   PROJECT_USAGE_FORMATS,
   PROJECT_USAGE_PARTS,
+  REHEARSAL_CODE,
+  REHEARSAL_HELD_BACK,
+  REHEARSAL_REASONS,
   REPO_SLUG_RE,
   SPEC_DRAFT_ID_RE,
   isProjectReportTarget,
 } from "../areas/creation.js";
-import { commandReceipt, harnessId, listEnvelope, storedActor } from "./core.js";
+import {
+  commandReceipt,
+  deployment,
+  deploymentId,
+  harnessId,
+  listEnvelope,
+  storedActor,
+} from "./core.js";
 
 const count = z.number().int().nonnegative();
 
@@ -552,6 +565,34 @@ const resourceView = z
   })
   .passthrough();
 
+const rehearsalState = z.enum(["running", "completed", "failed", "skipped", "cancelled"]);
+
+const builtView = z
+  .object({
+    build: z
+      .object({
+        deployment: deploymentId,
+        state: z.enum(["prepared", "active"]),
+        startCheck: z.enum(["passed", "failed"]).optional(),
+        stale: z.boolean(),
+      })
+      .passthrough()
+      .nullable(),
+    rehearsal: z
+      .object({
+        id: ulidOf("rh"),
+        state: rehearsalState,
+        reason: oneOf(REHEARSAL_REASONS).optional(),
+      })
+      .passthrough()
+      .nullable(),
+    rehearsable: z.boolean(),
+    runsContinuously: z.boolean(),
+    sandbox: z.boolean(),
+    example: z.object({ id: z.string(), text: z.string() }).passthrough().nullable(),
+  })
+  .passthrough();
+
 export const creationSessionView = z
   .object({
     ...summaryFields,
@@ -601,6 +642,7 @@ export const creationSessionView = z
     ),
     agreement: agreementView.nullable(),
     deployment: deploymentView.nullable(),
+    built: builtView.nullable(),
     reflection: reflectionView,
     cost: z
       .object({ usdMicros: count.nullable(), capUsdMicros: count, label: z.string() })
@@ -673,6 +715,111 @@ export const creationGenerateRequest = z
   .object({ dir: z.string().min(1).max(4096).optional() })
   .strict();
 
+export const creationBuildRequest = z.object({ check: z.boolean().optional() }).strict();
+
+/** The longest job a person may type for a rehearsal. */
+const REHEARSED_TEXT_MAX = 20_000;
+const rehearseFields = {
+  case: z.string().regex(EXAMPLE_CASE_RE).optional(),
+  input: z.string().min(1).max(REHEARSED_TEXT_MAX).optional(),
+  code: oneOf(REHEARSAL_CODE).optional(),
+  jobsPerWeek: z.number().int().min(1).max(999_999).optional(),
+};
+export const creationRehearseRequest = z.object(rehearseFields).strict();
+export const rehearsalCreateRequest = z
+  .object({ deployment: deploymentId, ...rehearseFields })
+  .strict();
+
+export const creationActivateRequest = z
+  .object({
+    host: oneOf(ACTIVATION_HOSTS),
+    start: z.boolean(),
+    acknowledge: z.array(oneOf(ACTIVATION_ACKNOWLEDGEMENTS)).max(3).optional(),
+  })
+  .strict();
+
+export const creationActivateAnswer = z
+  .object({
+    receipt: commandReceipt,
+    session: ulidOf("crs"),
+    harness: harnessId.optional(),
+    deployment: deployment.optional(),
+    start: z
+      .object({
+        state: z.enum(["starting", "installing", "not-started"]),
+        receipt: commandReceipt.optional(),
+        message: z.string().optional(),
+        verb: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+export const creationCorrectionRequest = z
+  .object({ rh: ulidOf("rh"), expected: z.string().min(1).max(REHEARSED_TEXT_MAX) })
+  .strict();
+
+export const creationCorrectionAnswer = z
+  .object({ receipt: commandReceipt, session: ulidOf("crs"), case: z.string().optional() })
+  .passthrough();
+
+export const rehearsalView = z
+  .object({
+    id: ulidOf("rh"),
+    harness: harnessId,
+    state: rehearsalState,
+    deployment: deploymentId,
+    artifactDigest: z.string(),
+    input: z.object({ kind: z.enum(["case", "text"]), ref: z.string().optional() }).passthrough(),
+    effects: z.object({ captured: count, local: count }).passthrough(),
+    asks: count,
+    code: oneOf(REHEARSAL_CODE),
+    cost: z.object({ usdMicros: count.nullable(), unpriced: z.boolean() }).passthrough(),
+    reason: oneOf(REHEARSAL_REASONS).optional(),
+    run: z.string().optional(),
+    startedAt: timestamp,
+    endedAt: timestamp.optional(),
+  })
+  .passthrough();
+export const rehearsalList = listEnvelope.extend({ items: z.array(rehearsalView) });
+
+const rehearsalCall = z
+  .object({
+    tool: z.string(),
+    preview: z.string(),
+    why: oneOf(REHEARSAL_HELD_BACK).optional(),
+  })
+  .passthrough();
+
+export const rehearsalAnswer = z
+  .object({
+    rehearsal: rehearsalView,
+    notes: z.array(z.string()),
+    estimate: z
+      .object({
+        jobsPerWeek: count,
+        from: z.enum(["given", "schedule", "default"]),
+        usdMicrosPerWeek: count.nullable(),
+      })
+      .passthrough()
+      .nullable(),
+    shown: z
+      .object({
+        job: z.string().optional(),
+        answer: z.string(),
+        effects: z.array(rehearsalCall),
+        asked: z.array(rehearsalCall),
+        sources: z.array(z.object({ tool: z.string(), what: z.string() }).passthrough()),
+        diff: z.string().nullable(),
+      })
+      .passthrough()
+      .nullable(),
+    note: z.string().nullable(),
+    needs: z.string().optional(),
+  })
+  .passthrough();
+
 export const creationCleanupRequest = z
   .object({
     dryRun: z.boolean().optional(),
@@ -690,6 +837,7 @@ export const creationCommandAnswer = z
     harness: harnessId.optional(),
     decision: ulidOf("dec").optional(),
     retry: z.string().nullable().optional(),
+    job: z.string().optional(),
     dryRun: z.boolean().optional(),
     blocked: z.boolean().optional(),
     removed: z.array(resourceView).optional(),
@@ -793,6 +941,16 @@ export const CREATION_SCHEMAS = {
   creationAnswerRequest,
   creationAgreementRequest,
   creationGenerateRequest,
+  creationBuildRequest,
+  creationRehearseRequest,
+  creationActivateRequest,
+  creationActivateAnswer,
+  creationCorrectionRequest,
+  creationCorrectionAnswer,
+  rehearsalView,
+  rehearsalList,
+  rehearsalAnswer,
+  rehearsalCreateRequest,
   creationCleanupRequest,
   creationCommandAnswer,
   specFileView,
