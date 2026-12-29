@@ -1033,3 +1033,29 @@ test("a large ledger is folded within a budget that a loaded CI box can also mee
   expect(out["totalsAreComplete"]).toBe(true);
   expect(out["approvals"]).toHaveLength(5);
 }, 60_000);
+
+test("a request about people is listed and looked up without its input or a digest of it", async () => {
+  const canary = ["CANARY", "ROW", "8802"].join("-");
+  const [marked, plain] = [1, 2].map((n) =>
+    approval({
+      id: approvalId(n),
+      toolName: "Bash",
+      input: { command: `cat ${canary}` },
+      inputHash: `hash-${canary}-${n}`,
+    }),
+  );
+  writeApprovals(makeHarness(tmp, "h"), [{ ...marked, sensitivity: "people" }, plain]);
+  const out = await callJson(approvalsInbox, {});
+  const rows = out["approvals"] as Record<string, unknown>[];
+  const row = (n: number) => rows.find((each) => each["id"] === approvalId(n));
+  expect(rows).toHaveLength(2);
+  expect(JSON.stringify(row(1))).not.toContain(canary);
+  expect(JSON.stringify(row(2))).toContain(canary);
+  for (const n of [1, 2]) {
+    const one = JSON.stringify(
+      await callJson(approvalStatus, { approvalId: approvalId(n), dir: "h" }),
+    );
+    expect(one).toContain(approvalId(n));
+    expect([n, one.includes(canary)]).toEqual([n, n === 2]);
+  }
+});

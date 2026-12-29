@@ -37,7 +37,8 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { specRevision } from "@crewhaus/ir/policy";
 import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
-import { AREA_RUNTIMES, activationGates } from "./areas";
+import { activationGates } from "./areas";
+import { CORE_RUNTIME } from "./core-runtime";
 import {
   ACTIVATION_RACED_MESSAGE,
   ROOT_BUNDLE_UNRECORDED_MESSAGE,
@@ -94,7 +95,8 @@ async function prepare(
   return id;
 }
 
-const gates = activationGates(AREA_RUNTIMES);
+/** The core's own gate; the five a build is judged by have tests of their own. */
+const gates = activationGates([CORE_RUNTIME]);
 
 function stateOf(dir: string, id: string): unknown {
   const read = readDeployments(dir);
@@ -247,7 +249,10 @@ describe("activateDeployment", () => {
     if (read.state !== "present") throw new Error("absent");
     expect(read.active?.["id"]).toBe(second);
     expect(read.active?.["autostart"]).toBe(false);
-    expect(read.active?.["gates"]).toEqual(["protected-environment"]);
+    expect(read.active?.["gates"]).toBe("passed");
+    expect(read.active?.["gateResults"]).toEqual([
+      { gate: "protected-environment", result: "passed" },
+    ]);
     expect(read.active?.["envChain"]).toMatchObject({ files: [] });
     const old = read.records.find((r) => r["id"] === first);
     expect(old?.["state"]).toBe("superseded");
@@ -761,7 +766,8 @@ describe("a build runs from regular files only", () => {
     linked(dir);
     const dep = await prepare(dir);
     expect(
-      (await activateDeployment({ harnessDir: dir, dep, actor: ACTOR, cmd: CMD, gates })).ok,
+      (await activateDeployment({ harnessDir: dir, dep, actor: ACTOR, cmd: CMD, gates: "not-run" }))
+        .ok,
     ).toBe(true);
     const answer = await admitExplicitStart(dir, "channel", { head: "home", actor: ACTOR });
     expect(answer).toEqual({ ok: false, message: buildLinkMessage("dist/lib.ts") });
@@ -921,23 +927,24 @@ describe("admitExplicitStart", () => {
   });
 
   test("a start's record covers the local files the spec's stdio MCP servers run", async () => {
-    const dir = harness();
-    put(
-      dir,
-      "crewhaus.yaml",
-      `${SPEC}mcp_servers:\n  local:\n    transport: stdio\n    command: bun\n    args: ["./tools/server.ts"]\n`,
-    );
-    put(dir, "tools/server.ts", "// a local server\n");
-    const answer = await admitExplicitStart(dir, "channel", { head: "home", actor: ACTOR });
-    expect(answer.ok).toBe(true);
-    const read = readDeployments(dir);
-    if (read.state !== "present") throw new Error("absent");
-    expect((read.active?.["artifact"] as { bootInputs?: unknown }).bootInputs).toEqual([
-      "tools/server.ts",
-    ]);
-    expect(verifyActiveBuild(dir, "channel").ok).toBe(true);
-    put(dir, "tools/server.ts", "// edited after the start recorded it\n");
-    expect(verifyActiveBuild(dir, "channel")).toMatchObject({ ok: false, reason: "mismatch" });
+    const servers =
+      'mcp_servers:\n  local:\n    transport: stdio\n    command: bun\n    args: ["./tools/server.ts"]\n';
+    // A mark at the start of the file is no part of its first key.
+    for (const text of [`${SPEC}${servers}`, `\uFEFF${servers}${SPEC}`]) {
+      const dir = harness();
+      put(dir, "crewhaus.yaml", text);
+      put(dir, "tools/server.ts", "// a local server\n");
+      const answer = await admitExplicitStart(dir, "channel", { head: "home", actor: ACTOR });
+      expect(answer.ok).toBe(true);
+      const read = readDeployments(dir);
+      if (read.state !== "present") throw new Error("absent");
+      expect((read.active?.["artifact"] as { bootInputs?: unknown }).bootInputs).toEqual([
+        "tools/server.ts",
+      ]);
+      expect(verifyActiveBuild(dir, "channel").ok).toBe(true);
+      put(dir, "tools/server.ts", "// edited after the start recorded it\n");
+      expect(verifyActiveBuild(dir, "channel")).toMatchObject({ ok: false, reason: "mismatch" });
+    }
   });
 
   test("a start never records a bundle at the harness root; compile does", async () => {
@@ -1182,16 +1189,20 @@ test.skipIf(process.platform === "win32")(
     writeFileSync(
       script,
       `import { AREA_RUNTIMES, activationGates } from ${from("areas.ts")};
+import { CORE_RUNTIME } from ${from("core-runtime.ts")};
 import { activateDeployment } from ${from("deployments.ts")};
-const answer = await activateDeployment({
-  harnessDir: ${JSON.stringify(dir)},
-  dep: ${JSON.stringify(dep)},
-  environment: "staging",
-  actor: ${JSON.stringify(ACTOR)},
-  cmd: ${JSON.stringify(CMD)},
-  gates: activationGates(AREA_RUNTIMES),
-});
-console.log(JSON.stringify(answer.ok));
+const activate = (areas) =>
+  activateDeployment({
+    harnessDir: ${JSON.stringify(dir)},
+    dep: ${JSON.stringify(dep)},
+    environment: "staging",
+    actor: ${JSON.stringify(ACTOR)},
+    cmd: ${JSON.stringify(CMD)},
+    gates: activationGates(areas),
+  });
+const every = await activate(AREA_RUNTIMES);
+const core = await activate([CORE_RUNTIME]);
+console.log(JSON.stringify([every.ok, core.ok]));
 process.exit(0);
 `,
     );
@@ -1200,7 +1211,8 @@ process.exit(0);
       env: { ...process.env },
       timeout: 15_000,
     });
-    expect(child.stdout.toString().trim()).toBe("true");
+    // What the build was made from is not known, and every check says so instead of waiting.
+    expect(child.stdout.toString().trim()).toBe("[false,true]");
     expect(stateOf(dir, dep)).toBe("active");
   },
   25_000, // a child process, bounded by its own deadline

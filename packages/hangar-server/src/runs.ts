@@ -41,7 +41,6 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ExitClassification,
-  type RunForensics,
   type SupervisionState,
   type SupervisorEvent,
   type SupervisorSnapshot,
@@ -302,25 +301,18 @@ export type RunStreamOptions = {
   /** Called once when the stream finishes, for every reason: what the caller set up for
    *  this stream (its re-check, its session listener) ends with it. */
   readonly dispose?: () => void;
-  /** What this caller may read of the live run's output: each trace event, and the prose.
-   *  A live `output` frame carries only what it allows, and says `hidden: ["people"]`
-   *  when it left something out. Absent, every frame is sent whole. */
-  readonly shown?: { event(event: unknown): boolean; prose(): boolean };
-  /** What this caller may read of what the supervisor kept of a run that failed, this one or
-   *  the one before it: a `state` frame's snapshot carries it so. Absent, it is sent whole. */
-  readonly forensics?: (kept: RunForensics) => RunForensics;
+  /** What this caller may read of the live run: each trace event, the prose, and a `state`
+   *  frame's snapshot, with what the supervisor kept of a run that failed, this one or the one
+   *  before it. A live `output` frame carries only what it allows, and says
+   *  `hidden: ["people"]` when it left something out. Absent, every frame is sent whole. */
+  readonly shown?: {
+    event(event: unknown): boolean;
+    prose(): boolean;
+    snapshot(snapshot: SupervisorSnapshot): SupervisorSnapshot;
+  };
 };
 
 export const MAX_SSE_FRAMES = 5_000;
-
-/** A supervisor's snapshot as a caller may read it: only what it kept of a failed run differs. */
-function snapshotShown(
-  snapshot: SupervisorSnapshot,
-  forensics: RunStreamOptions["forensics"],
-): SupervisorSnapshot {
-  if (snapshot.forensics === undefined || forensics === undefined) return snapshot;
-  return { ...snapshot, forensics: forensics(snapshot.forensics) };
-}
 
 /**
  * Bridge `supervisor.subscribe()` onto an SSE body.
@@ -406,7 +398,7 @@ export function runEventStream(options: RunStreamOptions): Response {
         switch (event.type) {
           case "state":
             send("state", {
-              snapshot: maskDeep(snapshotShown(event.snapshot, options.forensics), scrub),
+              snapshot: maskDeep(options.shown?.snapshot(event.snapshot) ?? event.snapshot, scrub),
             });
             if (event.snapshot.runId === options.runId && !isLiveFeedState(event.snapshot.state)) {
               finish("state-terminal");

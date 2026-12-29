@@ -1845,6 +1845,27 @@ export function holdsDisplayControl(text: string): boolean {
   return DISPLAY_CONTROL_RE.test(text);
 }
 
+/** Every character {@link DISPLAY_CONTROL_RE} names, matched throughout a string. */
+const DISPLAY_CONTROLS = new RegExp(DISPLAY_CONTROL_RE.source, "gu");
+
+/** One code point as `\uXXXX`, or `\u{XXXXX}` above U+FFFF, in lowercase hex. */
+function escapeCodePoint(char: string): string {
+  const code = char.codePointAt(0) ?? 0;
+  const hex = code.toString(16);
+  return code > 0xffff ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
+}
+
+/**
+ * `text` as a terminal can show it: each character of {@link DISPLAY_CONTROL_RE} that is
+ * not in `keep` is written as `\uXXXX`, or as `\u{XXXXX}` above U+FFFF, in lowercase hex.
+ * A second pass changes nothing.
+ */
+export function escapeDisplayControls(text: string, keep = ""): string {
+  return text.replace(DISPLAY_CONTROLS, (char) =>
+    keep.includes(char) ? char : escapeCodePoint(char),
+  );
+}
+
 /**
  * The pattern for `value`, when the rule it writes grants the call it came
  * from. A parenthesis is refused: the pattern is split at its first `(`, and
@@ -1889,6 +1910,9 @@ export {
   HARNESS_SETUP_ASK,
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_TEXT,
+  asksForItsText,
+  runsCommand,
+  shipsByCommand,
   touchesHarnessSetup,
 } from "./authority/setup-paths";
 

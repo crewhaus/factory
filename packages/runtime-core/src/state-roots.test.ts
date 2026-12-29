@@ -99,6 +99,7 @@ const ENV_FILES = [
 const START_CONFIG = ["bunfig.toml", ".npmrc"];
 const CONTROL = [
   join(".crewhaus", "run"),
+  join(".crewhaus", "rehearsal-work"),
   join(".crewhaus", "settings.json"),
   ...GATE_RECORDS,
   ...ENV_FILES,
@@ -1711,6 +1712,7 @@ describe("the credential file roots", () => {
     join(".crewhaus", "run", "control", "keys"),
     join(".crewhaus", "run", "control", "inputs"),
     join(".crewhaus", "run", "control", "runs"),
+    join(".crewhaus", "rehearsal-work"),
   ];
   const settle = (cwd: string, envFiles: readonly string[]): void => {
     mkdirSync(join(cwd, ".crewhaus"), { recursive: true });
@@ -2050,5 +2052,58 @@ describe("watchme's records, the ratings and the few-shot pools", () => {
       expect(verdict.decision).toBe("deny");
       expect(verdict.reason).toContain("no rule can allow that");
     }
+  });
+});
+
+describe("the copies a harness's rehearsals run in", () => {
+  const COPY = join(".crewhaus", "rehearsal-work", "rh_1");
+  const ALLOWS: RuleSet = {
+    ...emptyRuleSet,
+    yaml: [{ type: "alwaysAllow", pattern: "*", source: "yaml" }],
+  };
+  const answer = (cwd: string, toolName: string, path: string, daemon: boolean) => {
+    const readOnly = toolName === "Read";
+    const value = { kind: "path", canonical: [path, join(cwd, path)] } as const;
+    const ctx = {
+      toolName,
+      input: { path },
+      operativeValues: [value],
+      floorValues: [value],
+      readOnly,
+      destructive: !readOnly,
+    } as ToolCallContext;
+    return evaluateWithReason(ctx, "auto", ALLOWS, {
+      protectedRoots: runtimeStateRoots(undefined, undefined, cwd, {}),
+      ...(daemon ? { credentialRoots: credentialFileRoots(cwd) } : {}),
+    }).decision;
+  };
+
+  test("are written by none of its runs, and read by none that answers other people", () => {
+    const cwd = tempDir("crewhaus-rehearsal-copy-");
+    for (const rel of [
+      "crewhaus.yaml",
+      join(".crewhaus", "settings.json"),
+      join(".crewhaus", "run", "rehearsal-outcome.json"),
+      "notes.md",
+    ]) {
+      expect([rel, answer(cwd, "Write", join(COPY, rel), false)]).toEqual([rel, "deny"]);
+      expect([rel, answer(cwd, "Read", join(COPY, rel), true)]).toEqual([rel, "deny"]);
+    }
+    const lease = join(".crewhaus", "run", "control", "keys", "codehost", "app.json");
+    expect(answer(cwd, "Read", join(COPY, lease), true)).toBe("deny");
+    // The harness's own files beside them are its rules' to decide.
+    expect(answer(cwd, "Write", "notes.md", false)).toBe("allow");
+    expect(answer(cwd, "Read", "notes.md", true)).toBe("allow");
+  });
+
+  test("are written by no run of its spec started elsewhere, and hold back nothing of their own run", () => {
+    const live = tempDir("crewhaus-rehearsal-live-");
+    const elsewhere = tempDir("crewhaus-rehearsal-elsewhere-");
+    const more = { specDir: live };
+    const from = (cwd: string) => runtimeStateRoots(undefined, undefined, cwd, {}, undefined, more);
+    expect(from(elsewhere)).toContain(join(live, ".crewhaus", "rehearsal-work"));
+    const own = join(live, COPY);
+    mkdirSync(own, { recursive: true });
+    expect(protectedRootHolding(join(own, "notes.md"), from(own), own)).toBeUndefined();
   });
 });

@@ -36,6 +36,10 @@
  * nothing here either. An argv the schema refuses is checked anyway, in the verb's
  * strictest mode: the dispatch dies on the same parse error.
  *
+ * A pause is a person's, and so is lifting it for one run: `--ignore-pause` counts only when
+ * a person started the command, or a job whose owner's part Home decided
+ * ({@link mayIgnorePause}).
+ *
  * Side-effect-free on import: `index.ts` calls {@link gateEntryPoint} once, before its
  * dispatch switch.
  */
@@ -70,9 +74,18 @@ import {
   selectTier,
   specForEntry,
 } from "./eval-suite";
+import { notAPerson } from "./owner-check";
 
 /** What a run that `--ignore-pause` let through prints on stderr. */
 export const IGNORE_PAUSE_NOTICE = "Running although new work is paused (--ignore-pause).";
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/**
+ * Whether `--ignore-pause` counts in a command started with `env`. First consumers:
+ * {@link gateEntryPoint} and `crewhaus daemon submit`.
+ */
+export const mayIgnorePause = (env: Env): boolean => notAPerson(env) === undefined;
 
 /** The `eval` read verbs the dispatch sends to `eval-report`. */
 const EVAL_REPORT_ALIASES = new Set(["history", "baseline", "baselines", "diff"]);
@@ -171,7 +184,7 @@ function parsedFor(branch: Gated): ParsedArgs | undefined {
   }
 }
 
-/** What the gate decides for one invocation: its mode, and whether a pause is lifted. */
+/** What the gate decides for one invocation: its mode, and whether it asks to lift a pause. */
 function decide(
   subcommand: string,
   rest: readonly string[],
@@ -211,7 +224,8 @@ function harnessName(harnessDir: string): string {
 /**
  * The one line a refused entry point prints. A used-up budget names the day
  * its period renews (`renewsAt`, read in the period's `timezone`) and the verb
- * that raises it.
+ * that raises it. A pause names `--ignore-pause` only where it counts
+ * (`mayIgnore`, {@link mayIgnorePause}).
  *
  * First consumers: {@link gateEntryPoint} and `crewhaus daemon submit`.
  */
@@ -219,6 +233,7 @@ export function entryRefusalLine(
   name: string,
   reason: Extract<RunnableVerdict, { ok: false }>["reason"],
   harnessDir: string,
+  mayIgnore: boolean,
   renewsAt?: string,
   timezone?: string,
 ): string {
@@ -232,7 +247,9 @@ export function entryRefusalLine(
     case "disabled":
       return `${name} is disabled by its operator, so this doesn't run. \`crewhaus daemon enable\` allows it again.`;
     case "paused":
-      return `New work is paused on ${name}. \`crewhaus daemon resume\` reopens it, or pass --ignore-pause to run this once.`;
+      return mayIgnore
+        ? `New work is paused on ${name}. \`crewhaus daemon resume\` reopens it, or pass --ignore-pause to run this once.`
+        : `New work is paused on ${name}. A person reopens it with \`crewhaus daemon resume\`.`;
     case "unreadable": {
       const read = readOperatorRecord(harnessDir);
       const why = read.state === "unreadable" ? read.reason : "it is not a record";
@@ -339,12 +356,15 @@ export function gateEntryPoint(
   rest: readonly string[],
   io: {
     readonly cwd: string;
+    /** The environment the command was started with. */
+    readonly env: Env;
     readonly write: (line: string) => void;
     readonly exit: (code: number) => void;
   },
 ): { readonly pauseIgnored: boolean } {
   const decided = decide(subcommand, rest, io.cwd);
   if (decided === undefined) return { pauseIgnored: false };
+  const mayIgnore = mayIgnorePause(io.env);
   const dirs = [io.cwd, ...specDirsOf(subcommand, rest, io.cwd)];
   let refused:
     | { readonly dir: string; readonly verdict: RunnableVerdict & { ok: false } }
@@ -353,7 +373,7 @@ export function gateEntryPoint(
   for (const dir of dirs) {
     const verdict = assertRunnable(dir, {
       mode: decided.mode,
-      ignorePause: decided.ignorePause,
+      ignorePause: decided.ignorePause && mayIgnore,
     });
     if (verdict.ok) {
       if (verdict.pauseIgnored === true) pauseIgnored = true;
@@ -370,7 +390,7 @@ export function gateEntryPoint(
     return { pauseIgnored };
   }
   io.write(
-    `${entryRefusalLine(harnessName(refused.dir), refused.verdict.reason, refused.dir, refused.verdict.renewsAt, refused.verdict.timezone)}\n`,
+    `${entryRefusalLine(harnessName(refused.dir), refused.verdict.reason, refused.dir, mayIgnore, refused.verdict.renewsAt, refused.verdict.timezone)}\n`,
   );
   io.exit(EXIT_FOR_ERROR[refused.verdict.exitName]);
   return { pauseIgnored: false };

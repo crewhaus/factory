@@ -50,6 +50,7 @@ const READERS: Readonly<Record<string, readonly [number, string]>> = {
   "models.ts": [1, "compared, never shown"],
   "plugin-grants.ts": [1, "read for its plugins, never shown"],
   "proofs.ts": [2, "parsed as JSON"],
+  "quoted-text.ts": [1, "judged line by line, never shown"],
   "spec-edit.ts": [5, "maskSpecYaml: spec, versions, drafts; the change log: maskText"],
   "spec-read.ts": [1, "the spec, for whoever asks"],
   "watchme-ops.ts": [2, "edited, never shown; maskSpecYaml: watchme/synthesized"],

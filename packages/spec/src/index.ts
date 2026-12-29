@@ -749,7 +749,7 @@ const failureTaxonomyBlock = z.array(failureTaxonomyEntrySchema).optional();
  */
 const budgetBlock = z
   .object({
-    usd: z.number().positive(),
+    usd: z.number().positive().finite(),
     on_exceed: z
       .discriminatedUnion("action", [
         z.object({ action: z.literal("stop") }).strict(),
@@ -1364,7 +1364,7 @@ const modelProfileFields = {
   /** Per-profile spend cap INSIDE a run: ineligible when spent, never ends the run. */
   cost: z
     .object({
-      max_usd: z.number().positive(),
+      max_usd: z.number().positive().finite(),
     })
     .strict()
     .optional(),

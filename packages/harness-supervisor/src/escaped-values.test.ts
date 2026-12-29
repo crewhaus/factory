@@ -116,6 +116,21 @@ describe("a value that JSON writes with escapes", () => {
     expect(first('{"a":"one\\/two\\/three\\/four"}')).toBe('{"a":"«LONG»"}');
   });
 
+  test("a piece of a longer value may be a value of its own, wherever the text has a backslash", () => {
+    const piece = `k${chars(9, ALNUM)}`;
+    const whole = `${piece}#\\b\\t\\"\\q${chars(8, ALNUM)}\\u0041${chars(4, ALNUM)}`;
+    const both = createEnvScrubber({ PIECE: piece, WHOLE: whole });
+    /** With an invisible character after each of its own, as a reader never sees it. */
+    const split = (text: string): string => [...text].join("\u200b");
+    for (const shown of [whole, split(whole), `${piece}#${split(whole.slice(piece.length + 1))}`]) {
+      for (let depth = 0; depth <= 3; depth += 1) {
+        const text = writtenBy(JSON.stringify, `it is ${shown}\u200b, C:\\new`, depth);
+        const got = readBack(both(text), depth);
+        expect([shown, depth, got]).toEqual([shown, depth, "it is «WHOLE»\u200b, C:\\new"]);
+      }
+    }
+  });
+
   test("two that overlap are replaced as one", () => {
     const pair = createEnvScrubber({ FIRST: "one/two/three", SECOND: "three/four/five" });
     expect(pair('{"a":"one\\/two\\/three\\/four\\/five."}')).toBe('{"a":"«FIRST»."}');

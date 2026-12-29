@@ -113,6 +113,7 @@ import {
 } from "./shell-reader";
 
 export {
+  INTERPRETER_PROGRAMS,
   MAX_SHELL_DIRS,
   MAX_SHELL_NESTING,
   type ProgramWords,

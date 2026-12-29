@@ -49,7 +49,6 @@ import { managerHookArgv } from "../../../packages/runtime-core/src/hook-targets
 import { _setApprovalSeamsForTest } from "../../../packages/session-store/src/approvals/decide";
 import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
-  AGENT_TOOL_REFUSAL,
   type ApprovalsDeps,
   NO_HARNESS_FOLDER_LINE,
   NO_HARNESS_LINE,
@@ -61,6 +60,7 @@ import {
   settingsApplyGate,
 } from "./approvals-cmd";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { startRefusal } from "./verb-starters";
 
 const TMP: string[] = [];
 afterAll(() => {
@@ -202,6 +202,10 @@ function rig(hangarRoot: string, harness = tmp("approvals-harness-")): Rig {
           flags[name] = rest[i + 1] ?? "";
           i += 1;
         }
+      }
+      const refused = await startRefusal(["approvals", ...argv], over.env ?? env);
+      if (refused !== undefined) {
+        return { code: refused.exitCode, stdout, stderr: `${refused.line}\n` };
       }
       const code = await runApprovalsCommand({ positional: words, flags }, action, {
         env,
@@ -1161,6 +1165,24 @@ describe("standing rules and requests to the owner", () => {
     );
   }, 30_000);
 
+  test("the question for a wider rule prints the tool's name with controls as escapes", async () => {
+    const { hangarRoot, owner } = await home();
+    const r = rig(hangarRoot);
+    project(r.harness, owner, [], hangarRoot);
+    const p = await park(sessionsOf(r.harness), `Write${PLANTED_TEXT}`);
+    let asked = "";
+    await r.run(["grant", p.id, "--always", "--pattern", "Write(notes/**)"], {
+      isTTY: () => true,
+      ask: async (question) => {
+        asked = question;
+        return "";
+      },
+    });
+    expect(asked).toStartWith("Type the tool's name (Writestart\\u001b]52;c;");
+    expect(asked).toEndWith("\\u{e0041}end) to make this wider rule: ");
+    expect(rawMarks(asked)).toEqual([...noneRaw]);
+  }, 30_000);
+
   test("revoking a rule is the owner's, and ends it", async () => {
     const { hangarRoot, owner } = await home();
     const r = rig(hangarRoot);
@@ -1261,7 +1283,7 @@ describe("a command an agent's tool started", () => {
     ]) {
       const refused = await r.run(argv, { env });
       expect([argv[0], refused.code]).toEqual([argv[0], 51]);
-      expect(refused.stderr).toContain(AGENT_TOOL_REFUSAL);
+      expect(refused.stderr).toContain("started by an agent's tool");
     }
     expect(readFileSync(join(root, "approvals.jsonl")).equals(before)).toBe(true);
     expect(decisionClaims(root)).toEqual([]);

@@ -238,7 +238,8 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
  */
 export const JOB_EFFECTS: Readonly<Record<string, string>> = {
   doctor: "Checks the harness's setup and says what it finds. It changes nothing.",
-  compile: "Rebuilds the bundle from the spec.",
+  compile:
+    "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
   optimize: "Starts an optimize run. It uses model credits and proposes changes for you to review.",
   "dream-run": "Starts the memory review now. It uses model credits.",
   eval: "Starts an eval run. It uses model credits.",

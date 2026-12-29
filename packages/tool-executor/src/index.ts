@@ -16,6 +16,7 @@ export {
   type ProgramPathReader,
   type ProgramPathReaderOptions,
   type ProgramPathReading,
+  fieldsARuleReads,
   lexicalPathValues,
   operativeValuesFor,
   operativeValuesOf,

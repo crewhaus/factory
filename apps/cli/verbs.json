@@ -1326,6 +1326,10 @@
           "takesValue": false
         },
         {
+          "name": "stage",
+          "takesValue": false
+        },
+        {
           "name": "no-readme",
           "takesValue": false
         },
@@ -3570,6 +3574,18 @@
               "name": "help",
               "short": "h",
               "takesValue": false
+            },
+            {
+              "name": "to",
+              "takesValue": true
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
             }
           ]
         },
@@ -3706,6 +3722,47 @@
               "takesValue": true
             },
             {
+              "name": "host",
+              "takesValue": true
+            },
+            {
+              "name": "ack",
+              "takesValue": true
+            },
+            {
+              "name": "no-autostart",
+              "takesValue": false
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "help",
+              "short": "h",
+              "takesValue": false
+            }
+          ]
+        },
+        "gates": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "environment",
+              "takesValue": true
+            },
+            {
+              "name": "host",
+              "takesValue": true
+            },
+            {
+              "name": "ack",
+              "takesValue": true
+            },
+            {
               "name": "no-autostart",
               "takesValue": false
             },
@@ -3728,6 +3785,14 @@
             },
             {
               "name": "environment",
+              "takesValue": true
+            },
+            {
+              "name": "host",
+              "takesValue": true
+            },
+            {
+              "name": "ack",
               "takesValue": true
             },
             {
@@ -10396,6 +10461,71 @@
           "takesValue": false
         }
       ]
+    },
+    {
+      "verb": "rehearse",
+      "kind": "family",
+      "since": "0.9.0",
+      "status": "stable",
+      "sub": {
+        "run": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "deployment",
+              "takesValue": true
+            },
+            {
+              "name": "case",
+              "takesValue": true
+            },
+            {
+              "name": "input-file",
+              "takesValue": true
+            },
+            {
+              "name": "allow-code",
+              "takesValue": true
+            },
+            {
+              "name": "jobs-per-week",
+              "takesValue": true
+            }
+          ]
+        },
+        "list": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            }
+          ]
+        },
+        "show": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            }
+          ]
+        }
+      },
+      "flags": null
     },
     {
       "verb": "repo",

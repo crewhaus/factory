@@ -27,10 +27,12 @@ export function activateBuildForTest(
     readonly specHash?: string;
     readonly at?: string;
     readonly bootInputs?: readonly string[];
+    readonly files?: readonly string[];
   } = {},
 ): { readonly id: string; readonly digest: string } {
   const bootInputs = [...(options.bootInputs ?? [])];
-  const taken = buildDigest(harnessDir, { entry, bootInputs });
+  const files = options.files !== undefined ? { files: options.files } : {};
+  const taken = buildDigest(harnessDir, { entry, bootInputs, ...files });
   if ("unreadable" in taken) throw new Error(taken.unreadable);
   const id = options.id ?? "dep_01testtesttesttesttesttest";
   const record = {
@@ -42,6 +44,7 @@ export function activateBuildForTest(
       compiledWith: "0.0.0-test",
       shape: "test",
       entry,
+      ...files,
       bootInputs,
     },
     policyRevision: `sha256:${"0".repeat(64)}`,

@@ -398,10 +398,13 @@ function childInstructions(
  * Spawn one sub-agent run.
  *
  * Failure semantics (v0.3.0 §7.1):
- *   - The parent's abort cascading into the child is reported as a
- *     `sub_agent_end` with `isError: true` and the legacy cancellation
- *     message in `finalMessage` (nothing to classify — the parent is
- *     stopping anyway).
+ *   - A stop that reaches the child (Ctrl-C, the end of the parent's run) is
+ *     reported as a `sub_agent_end` with `isError: true`, a span that closes
+ *     as `aborted`, and a result with `stopped: true` and the cancellation
+ *     message in `finalMessage`, which the Task tool surfaces as `is_error`.
+ *     It is not classified. It holds whether the child's loop throws or
+ *     returns. A time limit is the next case: the child ends with class
+ *     `timeout`.
  *   - Any other child terminal error is CLASSIFIED (see
  *     `classifyChildFailure`). Non-fatal classes return a result whose
  *     `failure` carries `{failureClass, report}` and whose `finalMessage`
@@ -518,6 +521,7 @@ export async function spawnSubAgent(
   const t0SubAgent = performance.now();
   let finalMessage = "";
   let isError = false;
+  let stopped = false;
   let errorMessage: string | undefined;
   let childFailure: SubAgentFailure | undefined;
   let escalation: RunFailedError | undefined;
@@ -617,12 +621,19 @@ export async function spawnSubAgent(
       ...(parent.egressAuditSink !== undefined ? { egressAuditSink: parent.egressAuditSink } : {}),
       ...(opts._client !== undefined ? { _adapter: opts._client as ProviderAdapter } : {}),
     });
+    // A stopped loop returns like a finished one, with what the child had said by then.
+    if (child.runContext.abortSignal.aborted) {
+      isError = true;
+      stopped = true;
+      errorMessage = "stopped before it was done";
+      finalMessage = `[sub-agent error] ${errorMessage}`;
+    }
   } catch (err) {
     isError = true;
     errorMessage = (err as Error).message ?? String(err);
     if (!isRunFailedError(err) && classify(err) === "user_aborted") {
-      // The parent's abort cascaded into the child — nothing to classify;
-      // keep the legacy cancellation shape (the parent is stopping anyway).
+      // The parent's stop cascaded into the child — nothing to classify.
+      stopped = true;
       finalMessage = `[sub-agent error] ${errorMessage}`;
     } else {
       // v0.3.0 §7.1 — classify instead of swallowing into a string. The
@@ -813,6 +824,7 @@ export async function spawnSubAgent(
     toolCalls,
     usage: { input_tokens: childInputTokens, output_tokens: childOutputTokens },
     ...(childFailure !== undefined ? { failure: childFailure } : {}),
+    ...(stopped ? { stopped } : {}),
   };
 }
 

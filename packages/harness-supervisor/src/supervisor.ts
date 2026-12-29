@@ -68,6 +68,7 @@ import {
 } from "./active-build";
 import { adoptRunning, verifyRunfile } from "./adoption";
 import { namedFromInside } from "./containment";
+import { mergedSpawnEnv } from "./env-file";
 import { readSpecText } from "./env-read";
 import type { GateDecision, GateOptions } from "./gate";
 import {
@@ -82,7 +83,12 @@ import {
   createRestartWindow,
 } from "./policy";
 import { type PortLedger, runfilePortClaims } from "./ports";
-import type { PrepareRefusal, PrepareRunner } from "./prepare";
+import {
+  type PrepareRefusal,
+  type PrepareRunner,
+  type RestoreOutcome,
+  restoreActiveBuild,
+} from "./prepare";
 import { type ProcessOps, type SpawnedProcess, argvFingerprint } from "./process-ops";
 import {
   API_START_NOT_ALLOWED,
@@ -1235,6 +1241,27 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     return { ok: false, reason: "build-not-active", message };
   };
 
+  /** The daemon that is up for this harness, whoever started it. */
+  const liveRunfile = (): DaemonRunfile | undefined => {
+    const existing = readRunfile(options.harnessDir);
+    return verifyRunfile(existing, options.ops).live ? existing : undefined;
+  };
+
+  /** Put the active build back for an automatic start, with the harness's own environment. */
+  const restoreActive = (): Promise<RestoreOutcome> => {
+    if (options.prepare !== undefined) return options.prepare().restore();
+    const { env } = mergedSpawnEnv(process.env, options.harnessDir, options.target);
+    const given = Object.entries(env).filter((e): e is [string, string] => e[1] !== undefined);
+    return restoreActiveBuild({
+      harnessDir: options.harnessDir,
+      target: options.target,
+      ops: options.ops,
+      env: Object.fromEntries(given),
+      crewhausBin: undefined,
+      clock,
+    });
+  };
+
   /** `ready`: the restart that makes this start has had {@link SupervisorOptions.beforeSpawn}. */
   type StartKind = { readonly automatic?: boolean; readonly ready?: boolean };
 
@@ -1319,11 +1346,35 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     starting = true;
     let heldLock: StartLock | undefined;
     try {
-      let plan: SpawnPlan;
+      let plan: SpawnPlan | undefined;
+      let unplanned: unknown;
       try {
         plan = await options.plan();
       } catch (err) {
-        return { ok: false, reason: "plan-failed", stage: "plan", error: toError(err) };
+        // An automatic start may find the build gone, and put it back first.
+        unplanned = err;
+      }
+      if (internal.automatic === true && (plan === undefined || plan.launchMode === "compiled")) {
+        heldLock = await claimStartSlot();
+        if (heldLock === undefined) return { ok: false, reason: "already-running" };
+        const live = liveRunfile();
+        if (live !== undefined) return { ok: false, reason: "already-running", runfile: live };
+        const restored = await restoreActive();
+        if (restored.state === "refused") {
+          return refuseBuild([restored.refusal.message, ...restored.refusal.output].join("\n"));
+        }
+        if (restored.state === "restored") {
+          // The bundle moved, and its entry may be another.
+          plan = undefined;
+          try {
+            plan = await options.plan();
+          } catch (err) {
+            unplanned = err;
+          }
+        }
+      }
+      if (plan === undefined) {
+        return { ok: false, reason: "plan-failed", stage: "plan", error: toError(unplanned) };
       }
 
       // Claim the slot BEFORE the liveness check and before preflight. The
@@ -1334,7 +1385,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // daemon that nothing could stop and that answered every inbound
       // message twice.
       if (plan.kind === "daemon") {
-        heldLock = await claimStartSlot();
+        heldLock ??= await claimStartSlot();
         if (heldLock === undefined) {
           return { ok: false, reason: "already-running" };
         }
@@ -1344,9 +1395,8 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         // of this check — a daemon started from an older spec is still a
         // running daemon for this harness, and starting a second one is the
         // failure mode the runfile exists to prevent.
-        const existing = readRunfile(options.harnessDir);
-        const verdict = verifyRunfile(existing, options.ops);
-        if (verdict.live && existing !== undefined) {
+        const existing = liveRunfile();
+        if (existing !== undefined) {
           return { ok: false, reason: "already-running", runfile: existing };
         }
       }

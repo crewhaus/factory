@@ -23,6 +23,7 @@ import {
   approvalItemRef,
   attRefOf,
   checkpointKeyOf,
+  registerProducer,
 } from "@crewhaus/attention";
 import { ATTENTION_MODULE, mintId, mintRunId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
@@ -419,11 +420,59 @@ describe("who may act, and on what", () => {
     expect(tree(h.dir)).toEqual(before);
   });
 
-  test("an item about people answers the unknown ref's 404 to every write", async () => {
+  test("a request about people is discussed, put off and refused by who may not read its input", async () => {
     const h = await harness({
       approvals: [approval("appr_00000000000000a4", { sensitivity: "people" })],
     });
     const ref = approvalItemRef(h.id, { id: "appr_00000000000000a4", kind: "tool" });
+    for (const [verb, body, status] of [
+      ["messages", { text: "hello" }, 200],
+      ["defer", { until: AHEAD(DAY), reason: "scheduled" }, 200],
+      ["dismiss", { reasonCode: "known" }, 409],
+      ["resolve", { choice: "deny" }, 200],
+    ] as const) {
+      const res = await home.call("POST", path(h.id, ref, verb), { body });
+      expect([verb, res.status]).toEqual([verb, status]);
+      expect(JSON.stringify(res.body)).not.toContain(SAID);
+    }
+    expect(foldReadOnly(join(h.dir, ".crewhaus", "sessions")).records).toMatchObject([
+      { decision: "deny", sensitivity: "people" },
+    ]);
+  });
+
+  test("an item about people that is no request answers the unknown ref's 404 to every write", async () => {
+    const h = await harness();
+    // Registered for the process, so it answers for this one harness only.
+    registerProducer("security", {
+      templates: ["advisor.other"],
+      fold: (dir) =>
+        dir !== h.dir
+          ? []
+          : [
+              {
+                key: "finding",
+                item: {
+                  kind: "security",
+                  harness: h.id,
+                  source: { kind: "producer", id: "finding" },
+                  title: { template: "advisor.other", params: {} },
+                  whyNow: { template: "advisor.other", params: {} },
+                  affected: { runs: [], count: 0 },
+                  evidence: [],
+                  choices: [{ id: "act", needs: "operator" }],
+                  requiredClass: "operator",
+                  state: "open",
+                  evidenceRev: "0123456789abcdef",
+                  since: AGO(60_000),
+                  sensitivity: "people",
+                  freshness: { asOf: AGO(0), mode: "projection" },
+                },
+              },
+            ],
+    });
+    const ref = attRefOf(h.id, "security", "finding");
+    const items = await home.call("GET", `/api/v1/attention?harness=${h.id}`);
+    expect(items.body["hidden"]).toEqual(["people"]);
     for (const [verb, body] of WRITES) {
       const res = await home.call("POST", path(h.id, ref, verb), { body });
       expect([verb, res.status]).toEqual([verb, 404]);

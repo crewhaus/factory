@@ -551,6 +551,7 @@ describe("a disabled harness runs no compile, no hook and no daemon", () => {
         return { ok: true, replan: false, notes: [] };
       },
       forecast: () => ({ compileMayRun: true, activeOnly: false }),
+      restore: async () => ({ state: "as-is" }),
       configured: { compile: true, compileMode: "explicit", hooks: [] },
     }));
     const result = await h.supervisor.start();

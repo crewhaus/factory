@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import {
   append,
   controlPaths,
@@ -37,6 +38,7 @@ import {
 } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { atDispatch } from "./__test__/at-dispatch";
 import { checkLine, realInventory } from "./__test__/twin-check";
 import {
   KNOWLEDGE_ACTIONS,
@@ -682,9 +684,13 @@ describe("reindex", () => {
     identity();
     const before = snapshot();
     env = { ...env, CREWHAUS_AGENT_TOOL: "Bash" };
-    expect(await refused("reindex")).toBe(
-      "knowledge reindex: this command was started by an agent's tool; a person does this",
-    );
+    const out = await atDispatch(["knowledge", "reindex"], env, async () => ({
+      lines: [await run("reindex")],
+      exitCode: 0,
+    }));
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(out.lines[0]).toStartWith("crewhaus knowledge reindex: ");
+    expect(out.lines[0]).toContain("started by an agent's tool");
     expect(snapshot()).toEqual(before);
   });
 

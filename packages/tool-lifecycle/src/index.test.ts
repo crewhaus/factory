@@ -451,6 +451,7 @@ test("HarnessRetire keeps no people record in its archive, and reports how many 
     ".crewhaus/run/control/people/touched.jsonl",
     `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000aa", grant: "pgr_01jd0000000000000000000000", rev: 1 })}\n`,
   );
+  write(".crewhaus/rehearsal-work/rh_1/notes.md", "a rehearsal's copy\n");
   const r = await callJson(harnessRetire, {
     spec: "demo",
     archiveDir: "archive",
@@ -461,6 +462,7 @@ test("HarnessRetire keeps no people record in its archive, and reports how many 
   expect(at(r, "verification", "ok")).toBe(true);
   const archived = path.join(tmp, "archive", ARCHIVED_STATE_DIRNAME);
   expect(existsSync(path.join(archived, "run", "control", "people"))).toBe(false);
+  expect(existsSync(path.join(archived, "rehearsal-work"))).toBe(false);
   // The conversation that used a profile goes with it; the harness's other state stays.
   expect(existsSync(path.join(archived, "sessions/sess_00000000000000aa.json"))).toBe(false);
   expect(existsSync(path.join(archived, "memories/demo.jsonl"))).toBe(true);

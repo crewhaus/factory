@@ -29,7 +29,7 @@ import {
 } from "./__test__/fleet";
 import { assembleInbox, foldHarness, foldModel, harnessAttention } from "./fold";
 import { idOfItem } from "./overlays";
-import type { DecisionFact } from "./types";
+import type { DecisionFact, ItemContext } from "./types";
 
 const HRN = "hrn_0123456789abcdef";
 const OTHER = "hrn_fedcba9876543210";
@@ -46,7 +46,13 @@ function root(): string {
 
 const inboxOf = (dir: string, opts: { content?: boolean; state?: "open" | "all" } = {}) =>
   assembleInbox(
-    [foldHarness(dir, testFacts(), NOW, { harness: HRN, content: opts.content ?? false })],
+    [
+      foldHarness(dir, testFacts(), NOW, {
+        harness: HRN,
+        content: opts.content ?? false,
+        requestShown: () => true,
+      }),
+    ],
     NOW,
     { state: opts.state ?? "open" },
   );
@@ -140,6 +146,57 @@ describe("tool approvals and questions", () => {
     const shown = inboxOf(dir, { content: true }).items[0];
     expect(shown?.body).toEqual({ input: { question: "which branch?" } });
     expect(shown?.bodyWithheld).toBeUndefined();
+  });
+
+  test("a request withheld from its reader is listed without its body, says why, and is allowed once or refused", async () => {
+    const dir = harnessDir(root(), "people");
+    const marked = await park(dir, { sensitivity: "people" });
+    const plain = await park(dir, {});
+    const [one, two] = [await park(dir, { askDigest: "d1" }), await park(dir, { askDigest: "d1" })];
+    const read = (content: boolean, requestShown?: ItemContext["requestShown"]) => {
+      const { items } = harnessAttention(
+        foldModel(dir, testFacts()).model,
+        {
+          harness: HRN,
+          dir,
+          now: NOW,
+          content,
+          freshness: { asOf: iso(NOW), mode: "direct-fold" },
+          ...(requestShown !== undefined ? { requestShown } : {}),
+        },
+        { facts: testFacts() },
+      );
+      return (id: string) => {
+        const { item } = items.find(({ item }) =>
+          item.evidence.some((e) => e.ref.endsWith(id)),
+        ) as { item: AttentionItem };
+        const ids = item.choices.map((choice) => choice.id).join();
+        return ["body" in item, item.bodyWithheld, item.hidden, item.sensitivity, ids];
+      };
+    };
+    const [all, once] = ["grant,deny,grant-always,grant-propose", "grant,deny"];
+    // With no check given, each counts as private; only a marked one has the planner's mark.
+    for (const content of [true, false]) {
+      const unasked = read(content);
+      expect(unasked(marked)).toEqual([false, true, ["people"], "people", once]);
+      expect(unasked(plain)).toEqual([false, true, ["people"], undefined, once]);
+    }
+    // One request withheld withholds the whole folded body.
+    const asked: unknown[] = [];
+    const checked = read(true, (request) => {
+      asked.push(request.id);
+      return request.id !== two && request.id !== plain;
+    });
+    expect(new Set(asked)).toEqual(new Set([marked, plain, one, two]));
+    expect(checked(one)).toEqual([false, true, ["people"], undefined, once]);
+    expect(checked(plain)).toEqual([false, true, ["people"], undefined, once]);
+    // Released, its body is served, and it is still allowed once only.
+    expect(checked(marked)).toEqual([true, undefined, undefined, "people", once]);
+    // Without the content the same is asked: a private one is never allowed from now on.
+    const closed = read(false, (request) => request.id === plain);
+    expect(closed(marked)).toEqual([false, true, ["people"], "people", once]);
+    expect(closed(one)).toEqual([false, true, ["people"], undefined, once]);
+    expect(closed(plain)).toEqual([false, true, undefined, undefined, all]);
   });
 
   test("a decided request leaves the open list and is listed, resolved, with state=all", async () => {

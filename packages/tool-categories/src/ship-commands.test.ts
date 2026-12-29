@@ -5,9 +5,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   COMMAND_WRAPPER_PROGRAMS,
+  SHIP_COMMANDS_BY_GLOB,
+  SHIP_COMMAND_FAMILIES,
+  SHIP_COMMAND_GLOBS,
   commandWrapperOf,
+  goesOnToCommand,
   holdsRunWord,
   shipCommandFamilyOf,
+  shipProgramOf,
 } from "./index";
 
 describe("commandWrapperOf", () => {
@@ -377,6 +382,88 @@ describe("shipCommandFamilyOf", () => {
     expect(shipCommandFamilyOf("bun test")).toBeUndefined();
   });
 
+  test("what asks as a ship command is refused, whatever its first word", () => {
+    for (const [prefix, family] of [
+      ["git-push", "git push"],
+      ["git-push origin", "git push"],
+      ["/usr/lib/git-core/git-send-pack o", "git send-pack"],
+      ["GIT-PUSH.EXE", "git push"],
+      ["git config alias.p", "a line that reads as git config alias.<name>"],
+      ["git config set alias.p", "a line that reads as git config alias.<name>"],
+      ["bun test publish.test.ts", "a line that reads as bun publish"],
+      ["npm run pull", "a line that reads as npm publish"],
+    ] as const) {
+      expect([prefix, shipCommandFamilyOf(prefix)]).toEqual([prefix, family]);
+    }
+    // Every command a pattern names, behind another word and on its own.
+    for (const words of [...SHIP_COMMANDS_BY_GLOB.values()].flat()) {
+      const line = words.join(" ").replaceAll("**", "p");
+      for (const prefix of [line, `strace ${line}`, `strace ${line} x`]) {
+        const refused = shipCommandFamilyOf(prefix) ?? commandWrapperOf(prefix);
+        expect({ prefix, refused: refused !== undefined }).toEqual({ prefix, refused: true });
+      }
+    }
+    expect(commandWrapperOf("strace git-push")).toBe("strace git-push");
+    for (const prefix of [
+      "git-lfs ls-files",
+      "git diff alias.ts",
+      "git add src/alias.ts",
+      "push git",
+    ]) {
+      expect([prefix, shipCommandFamilyOf(prefix)]).toEqual([prefix, undefined]);
+    }
+  });
+
+  test("a line cut off inside a word can go on to a command its program runs, or cannot", () => {
+    for (const [program, before, start] of [
+      // Behind a run word: a runner, a ship program or a ship verb can start that way.
+      ["npm", ["run"], "g"],
+      ["npm", ["run"], "PUB"],
+      ["yarn", ["run"], "conc"],
+      ["npm", ["run"], ""],
+      ["bun", ["run"], "git"],
+      // Inside the program's own command.
+      ["npm", [], "r"],
+      ["npm", [], "e"],
+      ["npm", [], "urn"],
+      ["pnpm", [], "rec"],
+      ["bun", [], "ru"],
+      ["yarn", [], "W"],
+      ["git", [], "su"],
+      ["git", [], "b"],
+      ["yarn", ["workspace"], "w"],
+      ["pnpm", ["git"], "su"],
+    ] as const) {
+      expect([program, before, start, goesOnToCommand(program, before, start)]).toEqual([
+        program,
+        before,
+        start,
+        true,
+      ]);
+    }
+    for (const [program, before, start] of [
+      ["npm", ["run"], "test:"],
+      ["bun", ["run"], "lint"],
+      ["yarn", ["run"], "build:"],
+      ["npm", ["test"], ""],
+      ["npm", [], "t"],
+      ["pnpm", [], "build"],
+      ["git", [], "log"],
+      ["git", [], "e"],
+      ["gh", ["run"], ""],
+      ["gh", [], "r"],
+      ["crewhaus", ["run"], ""],
+      ["crewhaus", ["eval", "run"], ""],
+    ] as const) {
+      expect([program, before, start, goesOnToCommand(program, before, start)]).toEqual([
+        program,
+        before,
+        start,
+        false,
+      ]);
+    }
+  });
+
   test("reads npm's shortened commands, and a ship verb with other words before it", () => {
     for (const [prefix, family] of [
       ["npm publis", "npm publish"],
@@ -402,6 +489,88 @@ describe("shipCommandFamilyOf", () => {
       "make push",
     ]) {
       expect([prefix, shipCommandFamilyOf(prefix)]).toEqual([prefix, undefined]);
+    }
+  });
+});
+
+describe("SHIP_COMMAND_GLOBS", () => {
+  /** Letters and blanks with a `**` between them, as a regular expression: any run for each. */
+  const matches = (glob: string, line: string): boolean =>
+    new RegExp(`^${glob.replaceAll("**", ".*")}$`).test(line);
+
+  test("each family is named by a glob, and each glob names a family", () => {
+    const families = SHIP_COMMAND_FAMILIES.map((family) => family.join(" "));
+    expect(families.length).toBeGreaterThan(10);
+    for (const family of families) {
+      const by = SHIP_COMMAND_GLOBS.filter((glob) => matches(glob, family));
+      expect({ family, named: by.length > 0 }).toEqual({ family, named: true });
+    }
+    // npm publishes by the start of a command's name, git's commands are programs too, and a
+    // line can give one of them another name.
+    const more = [
+      "npm pu",
+      "npm pu x",
+      "npm pub",
+      "npm publis",
+      "ssh host 'npm pu;ls'",
+      "git-push",
+      "git-send-pack o main",
+      "/usr/lib/git-core/git-http-push o",
+      "git -c alias.p=push p",
+      "git config alias.p push",
+      "git --config-env=alias.p=V p",
+      "git config --global alias.p push",
+    ];
+    for (const line of more) {
+      const by = SHIP_COMMAND_GLOBS.filter((glob) => matches(glob, line));
+      expect({ line, named: by.length > 0 }).toEqual({ line, named: true });
+    }
+    for (const glob of SHIP_COMMAND_GLOBS) {
+      const of = [...families, ...more].filter((line) => matches(glob, line));
+      expect({ glob, names: of.length > 0 }).toEqual({ glob, names: true });
+    }
+    for (const line of [
+      "git log",
+      "git -c user.name=x commit",
+      "git -c core.quotepath=off log",
+      "git diff alias.ts",
+      "git add src/alias.ts",
+      "npm test",
+      "npm run build",
+      "gh pr view 1",
+    ]) {
+      expect([line, SHIP_COMMAND_GLOBS.filter((glob) => matches(glob, line))]).toEqual([line, []]);
+    }
+    expect(new Set(SHIP_COMMAND_GLOBS).size).toBe(SHIP_COMMAND_GLOBS.length);
+    expect(Object.isFrozen(SHIP_COMMAND_GLOBS)).toBe(true);
+  });
+
+  test("each glob says which commands it names, and every family is among them", () => {
+    expect([...SHIP_COMMANDS_BY_GLOB.keys()]).toEqual([...SHIP_COMMAND_GLOBS]);
+    const named = [...SHIP_COMMANDS_BY_GLOB.values()].flat().map((words) => words.join(" "));
+    for (const family of SHIP_COMMAND_FAMILIES) expect(named).toContain(family.join(" "));
+    for (const [glob, commands] of SHIP_COMMANDS_BY_GLOB) {
+      for (const words of commands) {
+        const line = words.join(" ").replaceAll("**", "p");
+        expect({ glob, line, named: matches(glob, line) }).toEqual({ glob, line, named: true });
+      }
+    }
+    expect(SHIP_COMMANDS_BY_GLOB.get("**yarn** publish**")).toEqual([
+      ["yarn", "publish"],
+      ["yarn", "npm", "publish"],
+    ]);
+  });
+
+  test("a ship program is told by a path, at a version and in quotes", () => {
+    for (const [word, program] of [
+      ["/usr/bin/git", "git"],
+      ["npm@10", "npm"],
+      ['"gh"', "gh"],
+      ["GIT.EXE", "git"],
+      ["gitk", undefined],
+      ["strace", undefined],
+    ] as const) {
+      expect([word, shipProgramOf(word)]).toEqual([word, program]);
     }
   });
 });

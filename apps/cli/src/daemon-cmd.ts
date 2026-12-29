@@ -132,7 +132,7 @@ import { type FirstLeaseOptions, mintFirstLeases, notFromHere } from "./first-le
 import { homeAddress, homeRefusal } from "./github-access";
 import { residentState } from "./hangar-service";
 import { homeLeaseOf } from "./mutating-lease";
-import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
+import { IGNORE_PAUSE_NOTICE, entryRefusalLine, mayIgnorePause } from "./operator-gate";
 import { exitLines, jsonOut, printable } from "./printable";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
@@ -1238,7 +1238,9 @@ async function daemonSubmit(
   const args = parseVerbArgs("submit", argv, CLI_FAMILY.sub.submit.flags);
   const harness = resolveHarness(args.positional[0], opts);
   // A submitted run is work with no one at the keyboard: paused or disabled, it does not run.
-  const ignorePause = args.flags.get("ignore-pause") === true;
+  // Only a person lifts the pause for one run, as at the CLI's other entry points.
+  const mayIgnore = mayIgnorePause(opts.env ?? process.env);
+  const ignorePause = mayIgnore && args.flags.get("ignore-pause") === true;
   const runnable = assertRunnable(harness.dir, { mode: "run", ignorePause });
   if (!runnable.ok) {
     return {
@@ -1247,6 +1249,7 @@ async function daemonSubmit(
           harness.specName,
           runnable.reason,
           harness.dir,
+          mayIgnore,
           runnable.renewsAt,
           runnable.timezone,
         ),

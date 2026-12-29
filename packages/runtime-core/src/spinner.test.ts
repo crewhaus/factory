@@ -1,5 +1,10 @@
-import { describe, expect, test } from "bun:test";
-import { type CliOutputOptions, createCliOutput, isSpinnerEnabled } from "./spinner";
+import { describe, expect, spyOn, test } from "bun:test";
+import {
+  type CliOutputOptions,
+  createCliOutput,
+  isSpinnerEnabled,
+  writeToTerminal,
+} from "./spinner";
 
 const HIDE = "\x1b[?25l";
 const SHOW = "\x1b[?25h";
@@ -63,6 +68,8 @@ describe("createCliOutput — disabled", () => {
     const h = harness({ enabled: false });
     h.out.spinner.start("thinking", { prefix: "agent> " });
     h.out.spinner.setLabel("working");
+    h.out.spinner.hold();
+    h.out.spinner.release();
     h.out.write("hello");
     h.out.spinner.stop();
     expect(h.out.spinner.active).toBe(false);
@@ -158,6 +165,230 @@ describe("createCliOutput — write() interplay with a live spinner", () => {
     const base = h.writes.length;
     h.out.write("answer text");
     expect(h.writes.slice(base)).toEqual(["answer text"]);
+  });
+});
+
+describe("createCliOutput — hold() and release()", () => {
+  test("hold erases a live animation and its prefix; release draws both again", () => {
+    const h = harness();
+    h.out.spinner.start("thinking", { prefix: "agent> " });
+    h.out.spinner.hold();
+    expect(h.writes.at(-1)).toBe(`${CLEAR}${SHOW}`);
+    expect(h.hasTimer).toBe(false);
+    expect(h.out.spinner.active).toBe(false);
+    const n = h.writes.length;
+    h.out.spinner.hold(); // a second hold is a no-op
+    expect(h.writes.length).toBe(n);
+    h.out.spinner.release();
+    expect(h.writes.slice(n)).toEqual([HIDE, `${CLEAR}agent> A thinking…`]);
+    expect(h.hasTimer).toBe(true);
+    expect(h.out.spinner.active).toBe(true);
+    h.out.spinner.release(); // and so is a second release
+    expect(h.writes.length).toBe(n + 2);
+  });
+
+  test("while held nothing writes, and release prints what waited and draws the last label", () => {
+    const h = harness();
+    h.out.spinner.hold();
+    h.out.spinner.start("running alpha", { prefix: "agent> " });
+    h.tick();
+    h.out.spinner.setLabel("running 2 tools");
+    h.out.spinner.start("running beta");
+    h.tick();
+    expect(h.writes).toEqual([]);
+    expect(h.hasTimer).toBe(false);
+    h.out.write("[tool: beta]");
+    h.out.write("\n");
+    expect(h.writes).toEqual([]);
+    h.out.spinner.release();
+    expect(h.writes[0]).toBe("[tool: beta]\n");
+    expect(h.writes.slice(1)).toEqual([HIDE, `${CLEAR}agent> A running beta…`]);
+    h.out.spinner.stop();
+    expect(h.writes.at(-1)).toBe(`${CLEAR}agent> ${SHOW}`);
+  });
+
+  test("what waited is printed once, also with the animation disabled", () => {
+    const h = harness({ enabled: false });
+    h.out.spinner.hold();
+    h.out.write("one ");
+    h.out.write("two");
+    h.out.spinner.release();
+    h.out.write(" three");
+    h.out.spinner.release();
+    h.out.spinner.hold();
+    h.out.spinner.release();
+    expect(h.writes).toEqual(["one two", " three"]);
+  });
+
+  test("notice prints at once, held or not", () => {
+    const h = harness();
+    h.out.spinner.start("thinking");
+    h.out.notice("[first]\n");
+    expect(h.writes.slice(-2)).toEqual([CLEAR, "[first]\n"]);
+    h.out.spinner.hold();
+    const n = h.writes.length;
+    h.out.write("text\n");
+    h.out.notice("[second]\n");
+    expect(h.writes.slice(n)).toEqual(["[second]\n"]);
+    h.out.spinner.release();
+    expect(h.writes[n + 1]).toBe("text\n");
+  });
+
+  test("an unfinished line of what waited is not drawn over", () => {
+    // Drawn by release itself.
+    const h = harness();
+    h.out.spinner.start("running alpha");
+    h.out.spinner.hold();
+    const n = h.writes.length;
+    h.out.write("first\nhalf a li");
+    h.out.spinner.release();
+    expect(h.writes.slice(n)).toEqual(["first\nhalf a li", "\n", HIDE, `${CLEAR}A running alpha…`]);
+    // Drawn later, once more has been added to it.
+    const later = harness();
+    later.out.spinner.hold();
+    later.out.write("half a li");
+    later.out.spinner.release();
+    later.out.write("ne");
+    later.out.spinner.start("running beta");
+    expect(later.writes.slice(0, 3)).toEqual(["half a li", "ne", "\n"]);
+    // A line that was finished, and the animation's own prefix, need no other.
+    for (const [text, prefix] of [
+      ["a line\n", ""],
+      ["agent> ", "agent> "],
+    ] as const) {
+      const none = harness();
+      none.out.spinner.hold();
+      none.out.write(text);
+      none.out.spinner.release();
+      none.out.spinner.start("thinking", { prefix });
+      expect(none.writes).toEqual([text, HIDE, `${CLEAR}${prefix}A thinking…`]);
+    }
+  });
+
+  test("hold ends a line that was left unfinished, and only such a line", () => {
+    const h = harness();
+    const held = (): string[] => {
+      const n = h.writes.length;
+      h.out.spinner.hold();
+      return h.writes.slice(n);
+    };
+    expect(held()).toEqual([]);
+    h.out.write("first\nhalf a li");
+    h.out.spinner.release();
+    // What waited ended without a line break.
+    expect(held()).toEqual(["\n"]);
+    h.out.write("half a li");
+    h.out.spinner.release();
+    h.out.write("ne\n"); // finished after the release
+    expect(held()).toEqual([]);
+    h.out.spinner.release();
+    // Written while nothing was held, in two parts.
+    h.out.write("a line\nhalf ");
+    h.out.write("a line");
+    expect(held()).toEqual(["\n"]);
+    h.out.spinner.release();
+    // An animation is erased and leaves nothing on its line.
+    h.out.spinner.start("thinking", { prefix: "agent> " });
+    expect(held()).toEqual([`${CLEAR}${SHOW}`]);
+    h.out.spinner.release();
+    h.out.spinner.stop(); // leaves its prefix
+    expect(held()).toEqual(["\n"]);
+    h.out.spinner.release();
+  });
+
+  test("the terminal's line is ended whoever wrote on it; an output that goes elsewhere stays as it is", () => {
+    const printed: string[] = [];
+    const spy = spyOn(process.stdout, "write").mockImplementation(((s: unknown) => {
+      printed.push(String(s));
+      return true;
+    }) as typeof process.stdout.write);
+    const inside = createCliOutput({ enabled: false });
+    const elsewhere = harness({ enabled: false });
+    try {
+      inside.write("half a li");
+      elsewhere.out.write("half a li");
+      elsewhere.out.spinner.hold();
+      expect(printed).toEqual(["half a li", "\n"]);
+      // Ended once.
+      inside.spinner.hold();
+      expect(printed).toHaveLength(2);
+      expect(elsewhere.writes).toEqual(["half a li"]);
+    } finally {
+      elsewhere.out.spinner.release();
+      inside.spinner.release();
+      spy.mockRestore();
+    }
+  });
+
+  test("every output on the process's stdout waits, until nobody holds", () => {
+    const printed: string[] = [];
+    const spy = spyOn(process.stdout, "write").mockImplementation(((s: unknown) => {
+      printed.push(String(s));
+      return true;
+    }) as typeof process.stdout.write);
+    const [asks, inside] = [0, 1].map(() => createCliOutput({ enabled: false }));
+    // Asks at the terminal too, though what it prints goes elsewhere.
+    const elsewhere = harness({ enabled: false });
+    try {
+      asks?.spinner.hold();
+      elsewhere.out.spinner.hold();
+      inside?.write("one ");
+      asks?.write("two ");
+      writeToTerminal("three\n");
+      elsewhere.out.write("four");
+      asks?.spinner.release();
+      inside?.spinner.release(); // it held nothing
+      expect(printed).toEqual([]);
+      expect(elsewhere.writes).toEqual([]);
+      elsewhere.out.spinner.release();
+      expect(printed).toEqual(["one two three\n"]);
+      expect(elsewhere.writes).toEqual(["four"]);
+      writeToTerminal("five");
+      expect(printed.at(-1)).toBe("five");
+    } finally {
+      asks?.spinner.release();
+      elsewhere.out.spinner.release();
+      spy.mockRestore();
+    }
+  });
+
+  test("an animation of another output on the terminal rests too", () => {
+    const printed: string[] = [];
+    const spy = spyOn(process.stdout, "write").mockImplementation(((s: unknown) => {
+      printed.push(String(s));
+      return true;
+    }) as typeof process.stdout.write);
+    const asks = createCliOutput({ enabled: false });
+    const h = harness({ write: undefined });
+    try {
+      h.out.spinner.start("running alpha");
+      asks.spinner.hold();
+      const n = printed.length;
+      h.tick();
+      h.out.spinner.setLabel("running beta");
+      expect(h.out.spinner.active).toBe(false);
+      h.out.spinner.stop();
+      expect(h.hasTimer).toBe(false);
+      // Only the cursor it hid comes back.
+      expect(printed.slice(n)).toEqual([SHOW]);
+    } finally {
+      asks.spinner.release();
+      spy.mockRestore();
+    }
+  });
+
+  test("stopped while held, there is nothing left to draw", () => {
+    const h = harness();
+    h.out.spinner.start("thinking", { prefix: "agent> " });
+    h.out.spinner.hold();
+    const n = h.writes.length;
+    h.out.spinner.stop();
+    h.out.spinner.release();
+    expect(h.writes.length).toBe(n);
+    expect(h.hasTimer).toBe(false);
+    // The next animation starts without the forgotten prefix.
+    h.out.spinner.start("retrying");
+    expect(h.writes.at(-1)).toBe(`${CLEAR}A retrying…`);
   });
 });
 

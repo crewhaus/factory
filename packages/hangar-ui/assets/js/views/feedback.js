@@ -31,7 +31,7 @@ import {
   skeleton,
   toast,
 } from "../dom.js";
-import { fmtCount, fmtPct, fmtRelativeTime } from "../util.js";
+import { fmtCount, fmtPct, fmtRelativeTime, hiddenWords } from "../util.js";
 import { writeTwin } from "./control.js";
 import { openConflict } from "./spec-edit.js";
 
@@ -234,8 +234,13 @@ function ratingsCard(ctx, res, reload) {
                 ? dot(item.score > 0.5 ? "ok" : "bad", fmtPct(item.score))
                 : dot("unknown", "comment"),
             ]),
-            el("td", { class: "muted", text: String(item.comment || item.correction || "") }),
-            el("td", { class: "muted", text: String(item.source) }),
+            el("td", {
+              class: "muted",
+              text:
+                hiddenWords(item, data.unsure === true) ??
+                String(item.comment || item.correction || ""),
+            }),
+            el("td", { class: "muted", text: item.source ? String(item.source) : "—" }),
             el("td", { class: "cell-caps" }, [
               item.adjudication === true
                 ? el("span", { class: "chip chip-group", text: "adjudicated" })

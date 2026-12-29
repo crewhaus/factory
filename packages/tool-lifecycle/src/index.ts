@@ -55,6 +55,7 @@ import {
   KNOWLEDGE_MARKER_RELPATH,
   PEOPLE_ARTIFACT_DIRS,
   PULL_NEEDS_SPEC_REASON,
+  REHEARSAL_COPIES_DIR,
   RETENTION_CONFIG_RELPATH,
   RETIREMENT_LOG_FILENAME,
   RUN_TOKEN_FILES,
@@ -79,6 +80,7 @@ import {
   readHarnessPrompts,
   readRetractions,
   removePeopleArtifacts,
+  removeRehearsalCopies,
   removeRunTokens,
   runRetentionExport,
   runRetentionPurge,
@@ -553,6 +555,13 @@ export const harnessRetire: RegisteredTool = buildTool({
           );
         }
         try {
+          removeRehearsalCopies(archivedStateDir);
+        } catch (err) {
+          leftOutFollowUps.push(
+            `the copies its rehearsals ran in could not be removed from <archiveDir>/${ARCHIVED_STATE_DIRNAME} (${codeOf(err)}); delete ${REHEARSAL_COPIES_DIR} under it by hand`,
+          );
+        }
+        try {
           peopleArtifactsLeftOut = removePeopleArtifacts(archivedStateDir).length;
         } catch (err) {
           leftOutFollowUps.push(
@@ -561,7 +570,7 @@ export const harnessRetire: RegisteredTool = buildTool({
         }
       } else if (result.removedState) {
         leftOutFollowUps.push(
-          `the state did not move to <archiveDir>/${ARCHIVED_STATE_DIRNAME}; delete ${[...RUN_TOKEN_FILES, ...PEOPLE_ARTIFACT_DIRS].join(", ")} from wherever it moved`,
+          `the state did not move to <archiveDir>/${ARCHIVED_STATE_DIRNAME}; delete ${[...RUN_TOKEN_FILES, ...PEOPLE_ARTIFACT_DIRS, REHEARSAL_COPIES_DIR].join(", ")} from wherever it moved`,
         );
       }
 

@@ -56,6 +56,7 @@ import {
   sideLines,
   verdictOf,
 } from "./attention-acts.js";
+import { privateNotesWords } from "./decision-card.js";
 
 export { classWord, itemIdOf };
 
@@ -464,7 +465,11 @@ export function cardModel(item, ctx = {}) {
     choices: choiceModels(item, ctx.you),
     side: sideActs(item, ctx.you),
     hasBody: item !== null && typeof item === "object" && "body" in item,
-    bodyWithheld: item?.bodyWithheld === true,
+    withheld:
+      item?.bodyWithheld === true
+        ? (privateNotesWords(item.hidden, settled === null && item.kind === "permission") ??
+          "What it sent is hidden: you can't read this harness's content.")
+        : null,
   };
 }
 
@@ -723,12 +728,7 @@ function drawCard(item, ctx) {
             el("summary", { text: "What the harness sent (its own words)" }),
             el("pre", { class: "mono", text: JSON.stringify(item.body, null, 2) }),
           ])
-        : m.bodyWithheld
-          ? line(
-              "muted attention-withheld",
-              "What it sent is hidden: you can't read this harness's content.",
-            )
-          : null,
+        : line("muted attention-withheld", m.withheld),
       m.choices.length === 0
         ? null
         : el(

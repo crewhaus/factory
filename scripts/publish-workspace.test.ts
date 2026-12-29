@@ -27,6 +27,7 @@ import { join } from "node:path";
 import {
   type ViewResult,
   classifyViewFailure,
+  discoverPackages,
   distTagProblems,
   firstPublishRefusal,
   hasPrereleasePart,
@@ -40,6 +41,7 @@ import {
   rerunAdvice,
   splitFirstPublish,
   toViewResult,
+  topoSort,
   unmetDependencies,
   versionState,
   whoamiOf,
@@ -1743,3 +1745,24 @@ withNpm(
   },
   60_000,
 );
+
+test("every published package has a place in the publish order, after what it depends on", () => {
+  const pkgs = discoverPackages(join(import.meta.dir, ".."));
+  expect(pkgs.length).toBeGreaterThan(300);
+  // Two packages that reach each other have no order, and topoSort throws.
+  const at = new Map(topoSort(pkgs).map((pkg, i) => [pkg.name, i]));
+  expect(at.size).toBe(pkgs.length);
+  const early = pkgs.flatMap(({ name, deps }) =>
+    deps
+      .filter((dep) => !((at.get(dep) as number) < (at.get(name) as number)))
+      .map((dep) => `${dep} after ${name}`),
+  );
+  expect(early).toEqual([]);
+});
+
+test("packages that depend on each other are refused by name", () => {
+  const pkg = (name: string, deps: string[]) => ({ name, version: V, dir: name, deps });
+  expect(() => topoSort([pkg("a", ["b"]), pkg("b", ["c"]), pkg("c", ["a"]), pkg("d", [])])).toThrow(
+    "Sorted 1/4. Unsorted: a, b, c",
+  );
+});

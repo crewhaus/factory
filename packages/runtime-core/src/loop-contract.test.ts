@@ -17,7 +17,7 @@
  *    compaction side-call, with the max-tokens ceiling lifted when the
  *    budget crowds it out.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -245,6 +245,59 @@ describe("G10 — wall-clock stops (deadlineMs / turnTimeoutMs / modelCallTimeou
     expect(runFailed[0].class).toBe("timeout");
     expect(runFailed[0].exitCode).toBe(34);
     expect(logged.filter((l) => l.kind === "run_failed").length).toBe(1);
+  });
+
+  test("with streaming on, modelCallTimeoutMs stops a tool that started during the reply", async () => {
+    const { adapter: hanging } = hangingAdapter();
+    const { adapter: calls } = scriptedAdapter([[echoUse("tu_1")]]);
+    const heard: unknown[] = [];
+    // The limit passes once the tool is at work.
+    const LIMIT_MS = 987_654;
+    let limit = (): void => {};
+    const real = globalThis.setTimeout;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+      ...rest: unknown[]
+    ) => {
+      if (ms === LIMIT_MS) limit = fn;
+      return real(fn, ms, ...(rest as []));
+    }) as typeof setTimeout);
+    const { caught } = await runSingleTurnCollecting({
+      // The reply holds a whole call, and never ends.
+      _adapter: {
+        ...calls,
+        stream: async function* (req) {
+          for await (const ev of calls.stream(req)) {
+            if (ev.kind === "message_delta") break;
+            yield ev;
+          }
+          yield* hanging.stream(req);
+        },
+      },
+      tools: [
+        buildTool({
+          name: "echo",
+          description: "works until it is stopped",
+          inputSchema: z.object({ msg: z.string() }),
+          readOnly: true,
+          concurrencySafe: true,
+          execute: (_, ctx) =>
+            new Promise((resolve) => {
+              const { signal } = ctx ?? {};
+              signal?.addEventListener("abort", () => {
+                heard.push(timeoutAbortReason(signal)?.crewhausTimeout);
+                resolve("stopped");
+              });
+              limit();
+            }),
+        }),
+      ],
+      streaming: true,
+      modelCallTimeoutMs: LIMIT_MS,
+    }).finally(() => timers.mockRestore());
+    expect(caught).toBeInstanceOf(RunFailedError);
+    expect(heard).toEqual(["model_call"]);
   });
 
   test("turnTimeoutMs bounds the whole turn and halts singleTurn runs with the turn report", async () => {

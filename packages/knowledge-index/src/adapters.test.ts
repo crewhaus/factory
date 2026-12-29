@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { isKnowledgeStore, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
-import { ensureDigestKey } from "@crewhaus/control-records";
+import { appendTouchedRow, ensureDigestKey } from "@crewhaus/control-records";
 import { isMemoryEntryId } from "@crewhaus/memory-store";
 import {
   GONE_SESS,
@@ -10,6 +11,7 @@ import {
   NOW,
   OTHER_SESS,
   SESS,
+  holding,
   marker,
   memories,
   now,
@@ -33,7 +35,8 @@ import {
   sourceMarks,
 } from "./adapters";
 import { HarnessRead, type ThredzSource } from "./context";
-import { type AskedItem, type ReadItem, readHistory, readItem } from "./items";
+import { type AskedItem, type ReadItem, readHistory, readItem, readItems } from "./items";
+import { buildShard } from "./shard";
 import { whyOf } from "./why";
 
 afterAll(removeTempDirs);
@@ -277,6 +280,88 @@ describe("one golden per adapter", () => {
     await memories(dir, "bot", base).annotate(fact, { category: "person" });
     const after = await foldItems(readOf(dir));
     expect(after.items.some(({ item }) => item.ref.store === "suggestions")).toBe(false);
+  });
+
+  test("a summary is left out with the conversation that started it, as it says itself", async () => {
+    const dir = tempDir();
+    const [run, child, grand, other, earlier, two, plain, lost] = Array.from({ length: 8 }, () =>
+      mintRunId(),
+    );
+    const id = (n: number) => `sess_00000000000001e${n}`;
+    const more = (n: number) => `sess_00000000000001f${n}`;
+    const runs: Readonly<Record<string, unknown>> = {
+      // Read before the one that says who started its own starter.
+      [id(0)]: [{ run: mintRunId(), parent: grand }],
+      [id(1)]: [{ run }],
+      [id(2)]: [{ run: child, parent: run }],
+      [id(3)]: "x",
+      [id(4)]: [{ run: other, parent: earlier }],
+      [id(5)]: undefined,
+      [id(6)]: [{ run: grand, parent: child }],
+      [id(7)]: [{ run: mintRunId(), parent: "" }],
+      [id(8)]: [{ run: mintRunId(), parent: "fedrun_abc1" }],
+      [more(0)]: [{ run: earlier }],
+      // The first run of one was started by a run that used notes, the second by another: what
+      // the second started has read what the first left.
+      [more(1)]: [
+        { run: mintRunId(), parent: run },
+        { run: two, parent: plain },
+      ],
+      [more(2)]: [{ run: mintRunId(), parent: two }],
+      [more(3)]: [{ run: plain }],
+      // Not all of its runs could be read, and the one that could started another.
+      [more(4)]: [{ run: lost }, { run: "" }],
+      [more(5)]: [{ run: mintRunId(), parent: lost }],
+    };
+    // Its file has one conversation's name, and it says another's.
+    const odd = "sess_00000000000001ea";
+    writeJson(dir, join(".crewhaus", "sessions-index", `${odd}.json`), {
+      sessionId: SESS,
+      outcome: "done",
+    });
+    // And one that says another is filed under the name of the one that used notes.
+    writeJson(dir, join(".crewhaus", "sessions-index", `${SESS}.json`), {
+      sessionId: more(9),
+      outcome: "done",
+    });
+    const all = [...Object.keys(runs), odd, SESS].sort();
+    for (const [session, said] of Object.entries(runs)) {
+      const summary = { sessionId: session, outcome: "done", ...(said ? { runs: said } : {}) };
+      writeJson(dir, join(".crewhaus", "sessions-index", `${session}.json`), summary);
+    }
+    const listed = async () => {
+      const { items } = await foldItems(readOf(dir));
+      const list = await readItems({ ...reader(dir), limit: 500 });
+      const ids = items.map(({ item }) => item.ref.localId).sort();
+      expect(list.items.map((item) => item.ref.localId).sort()).toEqual(ids);
+      return ids;
+    };
+    expect(await listed()).toEqual(all);
+    // A customer's summary says it of a conversation too.
+    const customer = { sessionId: id(9), outcome: "done", runs: [{ run: other, parent: child }] };
+    const theirs = join(".crewhaus", "tenants", "acme", "sessions-index");
+    const row = { at: NOW.toISOString(), session: SESS, run, grant: mintId("pgr"), rev: 1 };
+    const why = { slot: "asker", purpose: "support", domains: ["work"], claims: 1 };
+    expect(await appendTouchedRow(dir, { ...row, ...why })).toBe(true);
+    const left = [id(4), id(5), more(0), more(3)];
+    expect(await listed()).toEqual(left);
+    writeJson(dir, join(theirs, `${id(9)}.json`), customer);
+    expect(await listed()).toEqual([id(5), more(0), more(3)]);
+    rmSync(join(dir, theirs), { recursive: true });
+    // Beside those that can't be read whole, one started by a run that none names.
+    rmSync(join(dir, ".crewhaus", "sessions-index", `${more(0)}.json`));
+    expect(await listed()).toEqual([id(5), more(3)]);
+    for (const each of [id(3), more(4), more(5)]) {
+      rmSync(join(dir, ".crewhaus", "sessions-index", `${each}.json`));
+    }
+    expect(await listed()).toEqual([id(4), id(5), more(3)]);
+    writeFileSync(join(dir, ".crewhaus", "sessions-index", `${more(0)}.json`), "{");
+    expect(await listed()).toEqual([id(5), more(3)]);
+    const home = tempDir();
+    const built = await buildShard({ hangarRoot: home, hrn: HRN, harnessDir: dir, now });
+    expect(built.ok).toBe(true);
+    const indexed = all.filter((each) => holding(home, each).length > 0);
+    expect(indexed).toEqual([id(5), more(3)]);
   });
 
   test("a customer's conversation keeps working memory of its own: it is not listed, and the list says so", async () => {
