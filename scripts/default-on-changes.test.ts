@@ -8900,6 +8900,75 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a request from a conversation that used private notes keeps its row without its input, and a bullet says where", async () => {
+    const { freshRequest } = await import("../packages/session-store/src/approvals/fresh");
+    const { createPendingApprovalStore } = await import("../packages/session-store/src/index");
+    const { approvalsInbox } = await import("../packages/hangar-server/src/approvals");
+    const { exclusionFor } = await import("../packages/hangar-server/src/inspect");
+    const at = new Date().toISOString();
+    const request = (id: string) => ({
+      id,
+      toolName: "Write",
+      inputHash: `hash-${id}`,
+      input: { path: `${id}.md` },
+      runId: "run_00000000000000a0",
+      sessionId: "sess_00000000000000a0",
+      surface: "daemon",
+      createdAt: at,
+    });
+    const plain = request("appr_00000000000000a1");
+    const marked = { ...request("appr_00000000000000a2"), sensitivity: "people" as const };
+    expect(freshRequest(marked, "appr_00000000000000a3", at).sensitivity).toBe("people");
+    expect("sensitivity" in freshRequest(plain, "appr_00000000000000a3", at)).toBe(false);
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-requests-")));
+    try {
+      const store = createPendingApprovalStore({ rootDir: join(dir, ".crewhaus", "sessions") });
+      await store.persist(plain);
+      await store.persist(marked);
+      const { approvals, pending } = approvalsInbox([
+        { id: "hrn_0000000000000001", dir, specName: "x" },
+      ]);
+      expect(pending).toBe(2);
+      const row = (id: string) => approvals.find((each) => each.id === id);
+      expect(row(plain.id)).toMatchObject({ input: plain.input, inputHash: plain.inputHash });
+      expect(row(plain.id)).not.toHaveProperty("inputWithheld");
+      expect(row(marked.id)).toMatchObject({
+        input: null,
+        inputHash: "",
+        inputWithheld: true,
+        hidden: ["people"],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const kept = ".crewhaus/sessions/approvals.jsonl";
+    expect(exclusionFor(kept.split("/"))?.path).toBe(kept);
+    const beside = ".crewhaus/sessions/approvals.d/";
+    expect(exclusionFor(`${beside}decisions`.split("/"))?.path).toBe(beside);
+    const bullet = bulletFor("A request from a conversation that used private notes").replace(
+      /\s+/g,
+      " ",
+    );
+    for (const word of [
+      "is shown without its input, and can still be decided",
+      "`GET /api/approvals`",
+      "`decisions.list`",
+      "the attention list",
+      "`inputWithheld`",
+      '`hidden: ["people"]`',
+      "one of a run that holds what was read from a person's records",
+      "Its channel card, `crewhaus approvals show`",
+      "A request marked so is allowed once, never from now on",
+      "`inputHash`) is served only beside the input",
+      "`inspect/raw` opens neither `approvals.jsonl` nor `approvals.d/`",
+      "no people records and no marked run or request keeps every request's input",
+      "In Home the input is withheld the same way for a request of a run marked",
+      "once it is compiled again",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
     const { inheritedMarksOf } = await import("../packages/control-service/src/rerun");
     const { runLineageOf } = await import("../packages/control-service/src/projector");

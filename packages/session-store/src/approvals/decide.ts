@@ -1020,7 +1020,10 @@ export type ApprovalWriter = ApprovalDecisions & {
    * Append a record under the lock: a park line for a new id, a consume line for a
    * spend, a newer line for a pending request. A record that carries a binding is
    * sealed first (`sealBinding`). An undecided line for a request already decided
-   * or withdrawn writes nothing.
+   * or withdrawn writes nothing. One for a request that still waits keeps the request's
+   * `sensitivity` and `deferredUntil` where it has none of its own, so a line built from an
+   * earlier read takes neither away. A request that gains the mark adds no line to the
+   * decision log: the lines written for it from then on carry it.
    */
   persist(approval: ApprovalToPersist): Promise<void>;
 };
@@ -1075,7 +1078,18 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         }
         requireLinesOf(touch, approval.id);
         const at = now().toISOString();
-        const record = await sealed(touch, approval);
+        const record = await sealed(
+          touch,
+          existing !== undefined && approval.decision === undefined
+            ? {
+                ...approval,
+                ...(existing.sensitivity === "people" ? { sensitivity: "people" as const } : {}),
+                ...(approval.deferredUntil === undefined && existing.deferredUntil !== undefined
+                  ? { deferredUntil: existing.deferredUntil }
+                  : {}),
+              }
+            : approval,
+        );
         if (existing === undefined) {
           await touch.log(record, { event: "park", at, surface: record.surface });
         } else if (

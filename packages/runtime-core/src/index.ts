@@ -171,6 +171,7 @@ import {
   createRunContext,
   currentPeopleRule,
   mintRunId,
+  peopleStamp,
   tagContent,
 } from "@crewhaus/run-context";
 import {
@@ -7946,14 +7947,23 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                     parkedAt,
                   ),
                   binding: await bindingFor({ runContext, sessionId, tool, operativeInput }),
+                  // What it holds may come from private profile notes: no reader shows the input.
+                  ...peopleStamp(),
                 };
           if (park !== null) await approvals.store.persist(park);
           // A request re-used under a supervised job's root scope follows the run
           // that waits on it now, the run `crewhaus runs resume` continues.
+          // One whose conversation or run has read a person's records since is marked, in the
+          // same line.
           const rebound = reuse !== null ? reboundToParkingRun(reuse, runContext) : null;
-          if (rebound !== null) await approvals.store.persist(rebound);
+          const stamp = reuse !== null && reuse.sensitivity !== "people" ? peopleStamp() : {};
+          const renewed: ApprovalToPersist | null =
+            reuse !== null && stamp.sensitivity !== undefined
+              ? { ...(rebound ?? reuse), ...stamp }
+              : rebound;
+          if (renewed !== null) await approvals.store.persist(renewed);
           const pending: PendingApproval =
-            (rebound as PendingApproval | null) ?? reuse ?? (park as PendingApproval);
+            (renewed as PendingApproval | null) ?? reuse ?? (park as PendingApproval);
           recordRunPark(runContext, pending.id);
           if (approvals.notify !== undefined) {
             await approvals.notify(pending).catch((err) => {
@@ -8004,7 +8014,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
             class: "approval_pending",
             title: "awaiting tool approval",
             detail: `\`${tu.name}\` requires approval on a non-interactive surface (${approvalSurface})${moved}; the run is parked as approval ${pending.id}`,
-            remediation: `grant or deny approval ${pending.id} out of band (e.g. \`crewhaus approvals grant ${pending.id}\`; add \`--always\` to allow \`${tu.name}\` from now on), then resume the run: \`crewhaus runs resume ${sessionId}\``,
+            // A request about people is allowed once, never from now on.
+            remediation: `grant or deny approval ${pending.id} out of band (e.g. \`crewhaus approvals grant ${pending.id}\`${pending.sensitivity === "people" ? "" : `; add \`--always\` to allow \`${tu.name}\` from now on`}), then resume the run: \`crewhaus runs resume ${sessionId}\``,
             exitCode: EXIT_CODES.approval_pending,
           });
         };

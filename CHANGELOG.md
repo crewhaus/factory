@@ -1301,6 +1301,23 @@ these on: they reach every harness that uses what each one names.
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
 
+- **A request from a conversation that used private notes is shown without its
+  input, and can still be decided.** It is marked when it is parked, and so is
+  one of a run that holds what was read from a person's records, or where that
+  can't be told. `GET /api/approvals`, `decisions.list` and the attention list
+  keep its id, tool, run, state and times, and say `inputWithheld`
+  (`bodyWithheld` on an attention item) and `hidden: ["people"]` in the place of
+  the input. Its channel card, `crewhaus approvals show` and `crewhaus inbox
+  show` leave the input out too. A request marked so is allowed once, never from
+  now on: no standing rule is made from it. For any request, an input's digest
+  (`inputHash`) is served only beside the input, and `inspect/raw` opens neither
+  `approvals.jsonl` nor `approvals.d/`. A harness with no people records and no
+  marked run or request keeps every request's input, except that of a run Home
+  can't place while it has not caught up with the harness's run records. A
+  compiled daemon marks its requests once it is compiled again. In Home the
+  input is withheld the same way for a request of a run marked as having read a
+  person's records, where they are not released to the caller.
+
 - **A delegated merge never changes what judges it.** With
   `permissions.delegation.merge` set, a pull request waits for a person when it
   changes a file or directory a check's words select (in any spelling its

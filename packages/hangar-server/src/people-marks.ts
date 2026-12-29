@@ -1,8 +1,8 @@
 /**
  * The one people check: whether what a conversation, or a run of it, wrote may reach a
  * caller. Asked by Home's session, transcript, raw file, run-detail, proof and review routes,
- * the v1 inspections, proofs and streams, the attention list, search, and the restore of
- * working memory. A route that comes to serve such content asks it too.
+ * the v1 inspections, proofs and streams, the attention list, search, the requests a person
+ * decides, and the restore of working memory. A route that comes to serve such content asks it too.
  *
  * Two rules keep a conversation private, and this answers for both:
  *
@@ -57,7 +57,7 @@ import {
 } from "@crewhaus/control-service";
 import { type RunForensics, readRunLedger } from "@crewhaus/harness-supervisor";
 import { type LoadedRun, loadRun, stampParentsOf } from "@crewhaus/run-inspect";
-import type { RequestAccess } from "./access";
+import { PEOPLE_SENSITIVITY, type RequestAccess } from "./access";
 import { readHarnessEnvFiles } from "./env-file";
 import type { RunDetail } from "./runs";
 import {
@@ -871,6 +871,92 @@ export function sessionWithheld(
   return peopleMarksOf(deps, access, harness, dir).sessionWithheld(session, loaded) !== undefined;
 }
 
+/** A harness, as the checks below are asked about it. */
+type HarnessAsked = { readonly id: string; readonly dir: string };
+
+/** What the people check of a request a person decides goes by. */
+export type RequestAsked = {
+  readonly id: string;
+  readonly runId?: string;
+  readonly sessionId?: string;
+  /** Its own mark, as the record holds it. */
+  readonly sensitivity?: unknown;
+};
+
+/** Whether a record's own mark, when it has one, is released to this caller. */
+export function peopleReleased(
+  access: RequestAccess,
+  harness: string,
+  id: string,
+  sensitivity: unknown,
+): boolean {
+  if (sensitivity !== PEOPLE_SENSITIVITY) return true;
+  return access.peopleAllowed({ ref: `${harness}/decision/${id}`, sensitivity });
+}
+
+/**
+ * {@link sessionsShownOf} and {@link requestShownOf} from one check per harness, for a list
+ * that quotes both conversations and requests.
+ *
+ * First consumer: the attention list.
+ */
+export function peopleShownOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): {
+  readonly session: (harness: HarnessAsked, session: string | undefined) => boolean;
+  readonly request: (harness: HarnessAsked, request: RequestAsked) => boolean;
+} {
+  type Check = {
+    readonly marks: PeopleMarks;
+    readonly sessions: Map<string | undefined, boolean>;
+    readonly requests: Map<string, boolean>;
+  };
+  const checks = new Map<string, Check>();
+  const checkOf = ({ id, dir }: HarnessAsked): Check => {
+    let check = checks.get(id);
+    if (check === undefined) {
+      const marks = peopleMarksOf(deps, access, id, dir);
+      check = { marks, sessions: new Map(), requests: new Map() };
+      checks.set(id, check);
+    }
+    return check;
+  };
+  const kept = <K>(answers: Map<K, boolean>, key: K, decide: () => boolean): boolean => {
+    const answer = answers.get(key) ?? decide();
+    answers.set(key, answer);
+    return answer;
+  };
+  const sessionShown = ({ marks, sessions }: Check, session: string | undefined): boolean =>
+    kept(
+      sessions,
+      session,
+      () =>
+        !marks.keepsSomething ||
+        (session !== undefined && marks.sessionWithheld(session) === undefined),
+    );
+  return {
+    session: (harness, session) => sessionShown(checkOf(harness), session),
+    request(harness, { id, runId, sessionId, sensitivity }) {
+      if (access === undefined || !peopleReleased(access, harness.id, id, sensitivity)) {
+        return false;
+      }
+      const check = checkOf(harness);
+      const { marks, requests } = check;
+      return kept(requests, id, () => {
+        if (runId === undefined || runId === "") return !marks.keepsSomething;
+        return (
+          marks.ranFor(runId, new Map()) === undefined &&
+          // The conversation as its own page is decided, asked by its records first: only one
+          // they say nothing of is read.
+          (sessionId === undefined ||
+            (marks.session(sessionId, false) === undefined && sessionShown(check, sessionId)))
+        );
+      });
+    },
+  };
+}
+
 /**
  * Whether this caller may read what a conversation says, for a list that quotes many: one
  * check per harness, made on its first question, and each conversation decided once. Where
@@ -882,27 +968,29 @@ export function sessionWithheld(
 export function sessionsShownOf(
   deps: PeopleMarkDeps,
   access: RequestAccess | undefined,
-): (
-  harness: { readonly id: string; readonly dir: string },
-  session: string | undefined,
-) => boolean {
-  const checks = new Map<string, { marks: PeopleMarks; shown: Map<string | undefined, boolean> }>();
-  return ({ id, dir }, session) => {
-    let check = checks.get(id);
-    if (check === undefined) {
-      check = { marks: peopleMarksOf(deps, access, id, dir), shown: new Map() };
-      checks.set(id, check);
-    }
-    let answer = check.shown.get(session);
-    if (answer === undefined) {
-      const { marks } = check;
-      answer =
-        !marks.keepsSomething ||
-        (session !== undefined && marks.sessionWithheld(session) === undefined);
-      check.shown.set(session, answer);
-    }
-    return answer;
-  };
+): (harness: HarnessAsked, session: string | undefined) => boolean {
+  return peopleShownOf(deps, access).session;
+}
+
+/**
+ * Whether this caller may read the input of a request a person decides: its own mark is
+ * released to them, and so is all its run and its conversation wrote, the conversation decided
+ * as {@link PeopleMarks.sessionWithheld} decides its transcript. A sub-agent's request
+ * goes by the run that started it. The mark holds when the records are gone, and the records
+ * hold for a request parked before they were written. One with no run id could be any run's,
+ * so it is shown only where nothing is kept from the caller. The request itself is found and
+ * decided either way. One check per harness, made on its first question.
+ *
+ * First consumers: the decisions list and its commands and `GET /api/approvals`, which ask it
+ * for a caller who may read the harness's content only, and the rule made from a decision.
+ * The attention list asks it for every caller, since a private request is never allowed from
+ * now on.
+ */
+export function requestShownOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): (harness: HarnessAsked, request: RequestAsked) => boolean {
+  return peopleShownOf(deps, access).request;
 }
 
 /**

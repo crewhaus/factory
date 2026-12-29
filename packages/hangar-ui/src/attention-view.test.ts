@@ -276,6 +276,33 @@ describe("a card", () => {
   });
 });
 
+describe("what stands for a body that is withheld", () => {
+  const withheld = (over: Record<string, unknown>) =>
+    cardModel(item(over), { nowMs: NOW }).withheld;
+
+  test("private notes are named in place of the content words, and the choices stay", () => {
+    const about = { bodyWithheld: true, hidden: ["people"] };
+    expect(withheld(about)).toBe(
+      "Used private profile notes, so what it sent is hidden. It can still be allowed or refused.",
+    );
+    expect(withheld({ ...about, state: "expired" })).toBe(
+      "Used private profile notes, so what it sent is hidden.",
+    );
+    // A question is answered, never allowed or refused.
+    expect(withheld({ ...about, kind: "question" })).toBe(
+      "Used private profile notes, so what it sent is hidden.",
+    );
+    expect(withheld({ bodyWithheld: true })).toBe(
+      "What it sent is hidden: you can't read this harness's content.",
+    );
+    expect(withheld({})).toBeNull();
+    const choices = [choice("grant"), choice("deny")];
+    const model = cardModel(item({ ...about, choices }), { nowMs: NOW, you: YOU() });
+    expect(model.choices.map((each: { id: string }) => each.id)).toEqual(["grant", "deny"]);
+    expect(SOURCE).toContain('line("muted attention-withheld", m.withheld)');
+  });
+});
+
 /** The contract's choice rows, read from its source. */
 function choiceRows(): Array<{ kind: string; choice: string; does: string }> {
   return [

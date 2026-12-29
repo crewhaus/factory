@@ -142,6 +142,20 @@ describe("mineAuthorityGrowth", () => {
       ...refused,
     ]).map((p) => p.limit.value);
 
+  test("a request about people grows no proposal, and its refusal still holds one back", () => {
+    const grown = approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+      command: "npx tsc --noEmit",
+    });
+    expect(mineAuthorityGrowth(grown)).toHaveLength(1);
+    const marked = (record: GrowthRecord): GrowthRecord => ({ ...record, sensitivity: "people" });
+    expect(mineAuthorityGrowth(grown.map(marked))).toEqual([]);
+    // One of twelve is not counted either.
+    const [first, ...rest] = grown;
+    expect(mineAuthorityGrowth([marked(first as GrowthRecord), ...rest])).toEqual([]);
+    const refused = marked({ ...(first as GrowthRecord), decision: "deny" });
+    expect(mineAuthorityGrowth([...grown, refused])).toEqual([]);
+  });
+
   test("a refusal holds back proposals for the same program", () => {
     for (const [command, value, refusals] of [
       [

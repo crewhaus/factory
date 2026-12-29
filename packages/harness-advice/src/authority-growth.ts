@@ -55,6 +55,8 @@ export type GrowthRecord = {
   readonly decidedAt?: string;
   readonly resolvedBy?: string;
   readonly actionClass?: string;
+  /** `people` when its conversation used private profile notes. */
+  readonly sensitivity?: string;
 };
 
 /** The narrow limit a proposal would add to the agreement. */
@@ -323,6 +325,8 @@ export function mineAuthorityGrowth(records: readonly GrowthRecord[]): GrowthPro
       addRefusal(refusals, record);
       continue;
     }
+    // A proposal quotes the calls it grew from. A refusal above names none.
+    if (record.sensitivity === "people") continue;
     const at = Date.parse(record.decidedAt ?? record.createdAt);
     if (!Number.isFinite(at)) continue;
     const found = limitOf(record);

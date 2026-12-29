@@ -41,8 +41,8 @@ function reboundBinding(record: PendingApproval, rebind: Rebind): ApprovalToPers
  * bound to less, than the one it replaces. With `rebind` (a grant refused at the
  * spend) it is bound to what the spend found instead: the spending run, the
  * revisions it runs under and where the call lands now, since a copy of the old
- * revisions would be refused again on every grant of the replacement. The caller
- * seals the binding.
+ * revisions would be refused again on every grant of the replacement. A mark that it is
+ * about people goes with it. The caller seals the binding.
  */
 export function freshRequest(
   record: PendingApproval,
@@ -69,5 +69,6 @@ export function freshRequest(
     createdAt: at,
     ...(record.requiredClass !== undefined ? { requiredClass: record.requiredClass } : {}),
     ...(binding !== undefined ? { binding } : {}),
+    ...(record.sensitivity === "people" ? { sensitivity: "people" as const } : {}),
   };
 }

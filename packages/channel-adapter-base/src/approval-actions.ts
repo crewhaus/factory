@@ -142,8 +142,13 @@ function currentState(record: PendingApproval | null | undefined, prefix: string
   return "This request is not waiting for a decision.";
 }
 
-/** Where to review a request in full, in words. */
-function reviewAnswer(review: ApprovalReview): string {
+/** Where to review a request in full, in words, or to decide one whose input is private. */
+function reviewAnswer({ id, sensitivity }: PendingApproval, review: ApprovalReview): string {
+  if (sensitivity === "people") {
+    return "url" in review
+      ? `Decide it in Home: ${review.url}`
+      : `Decide it on ${review.host}: \`crewhaus approvals grant ${id}\`, or \`deny\``;
+  }
   return "url" in review
     ? `Review in Home before approving: ${review.url}`
     : `Review on ${review.host} before approving: \`${review.verb}\``;
@@ -378,7 +383,11 @@ export function createApprovalActions<
           interaction.decision === "grant" &&
           before.fitsCard !== true
         ) {
-          answer(adapter, interaction, reviewAnswer(approvalReview(id, harnessDir, approvers)));
+          answer(
+            adapter,
+            interaction,
+            reviewAnswer(before, approvalReview(id, harnessDir, approvers)),
+          );
           return OK();
         }
         // 3. Decide, as the member, on the store's own root.

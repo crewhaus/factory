@@ -10,7 +10,9 @@
  *   group failed runs across those harnesses only. Harnesses are filtered before anything
  *   is counted, so a group never names or counts one the caller may not read.
  * - Tool input and question text (`body`) reach only a caller who may read that harness's
- *   content; the router's one masker masks it on the way out.
+ *   content; the router's one masker masks it on the way out. A request of a conversation
+ *   that used private profile notes is listed, opened and decided with its body left out and
+ *   `hidden: ["people"]` in its place, for a caller it is not released to.
  * - A harness whose sessions folder lies outside it is named in `unreachable` whether or
  *   not anything is listed.
  * - No read gathers Advisor findings: the `attention-advisor` sweep does, a few harnesses
@@ -56,7 +58,7 @@ import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
 import { conflictTextOf } from "../knowledge-conflicts";
-import { sessionsShownOf } from "../people-marks";
+import { type RequestAsked, peopleShownOf } from "../people-marks";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
@@ -107,7 +109,10 @@ export function harnessAttentionOf(
   now: number,
   content: boolean,
   viewer?: string,
-  sessionShown?: (session: string | undefined) => boolean,
+  people: {
+    readonly sessionShown?: (session: string | undefined) => boolean;
+    readonly requestShown?: (request: RequestAsked) => boolean;
+  } = {},
 ): HarnessAttention {
   const read = readModel(hangarRoot, entry.id, dir, ATTENTION_PROJECTION, now);
   const shut = !folderReadable(dir);
@@ -123,7 +128,7 @@ export function harnessAttentionOf(
       freshness: { asOf: iso(now), mode: read.freshness, ...(stale ? { stale: true } : {}) },
       runsBehind: shut || read.behind?.includes("runs") === true,
       ...(viewer !== undefined ? { viewer } : {}),
-      ...(sessionShown !== undefined ? { sessionShown } : {}),
+      ...people,
     },
     { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },
   );
@@ -190,14 +195,30 @@ function scopeOf(ctx: V1Context): Scope {
   return { harnesses, visible: visible.length };
 }
 
+/**
+ * What a harness's read holds, as it is served: a request's item says what is withheld of it
+ * (`hidden`), so its own mark, which the exit withholds a whole item by, stays out.
+ */
+function served(read: HarnessAttention): HarnessAttention {
+  return {
+    ...read,
+    items: read.items.map((drafted) => {
+      if (drafted.item.source.kind !== "approval") return drafted;
+      const { sensitivity: _mark, ...item } = drafted.item;
+      return { ...drafted, item };
+    }),
+  };
+}
+
 async function perHarnessOf(
   ctx: V1Context,
   scope: Scope,
   now: number,
 ): Promise<HarnessAttention[]> {
   const actor = actorOf(ctx);
-  // What a review entry quotes goes with the conversation it is from.
-  const shown = sessionsShownOf(ctx.deps, ctx.access);
+  // What a review entry quotes goes with the conversation it is from, and a request's input
+  // with its run and conversation: one check per harness answers both.
+  const shown = peopleShownOf(ctx.deps, ctx.access);
   return Promise.all(
     scope.harnesses.map(async ({ entry, dir }) => {
       // What a person hid from their own list is hidden from theirs alone: the harness's
@@ -205,14 +226,20 @@ async function perHarnessOf(
       const viewer = await ctx.deps.control.decisions
         .readActorOf(dir, actor)
         .catch(() => undefined);
-      return harnessAttentionOf(
-        ctx.deps.hangarRoot,
-        entry,
-        dir,
-        now,
-        ctx.access.canReadContent(entry.id),
-        viewer,
-        (session) => shown({ id: entry.id, dir }, session),
+      const harness = { id: entry.id, dir };
+      return served(
+        harnessAttentionOf(
+          ctx.deps.hangarRoot,
+          entry,
+          dir,
+          now,
+          ctx.access.canReadContent(entry.id),
+          viewer,
+          {
+            sessionShown: (session) => shown.session(harness, session),
+            requestShown: (request) => shown.request(harness, request),
+          },
+        ),
       );
     }),
   );
@@ -333,7 +360,8 @@ function idOfRef(raw: string): string | undefined {
 /**
  * One item, found among the harnesses the caller may read only, in any state. An unknown
  * ref, one about a harness the caller may not read, and an item about people the caller
- * may not see (the list withholds it) answer the same 404.
+ * may not see (the list withholds it) answer the same 404. A request is never one of those:
+ * it is found, and says what is withheld of it.
  */
 async function findItem(
   ctx: V1Context,

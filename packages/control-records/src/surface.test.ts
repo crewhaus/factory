@@ -54,7 +54,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(35);
+    expect(SOURCES.length).toBe(36);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -197,6 +197,7 @@ describe("what the package exports", () => {
         "readDelegations",
         "ruleUses",
         "runMarkFieldsOf",
+        "runMayHoldPeople",
         "withDelegationLog",
         "CHANNEL_CONVERSATION_LABEL",
         "CHANNEL_MESSAGE_LABEL",

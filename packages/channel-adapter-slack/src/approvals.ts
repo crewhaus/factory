@@ -52,6 +52,11 @@ export type ApprovalPromptContent = {
   readonly requiredClass?: "operator" | "maintainer" | "owner";
   /** 0.9.0 — where to review a request that does not fit: Home's address, or a host and a verb. */
   readonly review?: { readonly url: string } | { readonly host: string; readonly verb: string };
+  /**
+   * 0.9.0 — its input is private, so it is not shown where the request is decided either, and
+   * the request is allowed once, never from now on.
+   */
+  readonly inputHidden?: true;
 };
 
 /** What Always allow does, in one line under the buttons. */
@@ -69,6 +74,14 @@ export type SlackApprovalMessage = {
 function reviewSection(content: ApprovalPromptContent): unknown {
   const review = content.review;
   const verb = `crewhaus approvals show ${content.approvalId}`;
+  if (content.inputHidden === true) {
+    const where =
+      review !== undefined && "url" in review
+        ? `*Decide in Home*: <${review.url}|open the request>`
+        : `*Decide${review !== undefined ? ` on ${review.host}` : ""}*: \`crewhaus approvals grant ${content.approvalId}\`, or \`deny\``;
+    const text = `${where}. What it sent stays hidden.`;
+    return { type: "section", text: { type: "mrkdwn", text } };
+  }
   const text =
     review !== undefined && "url" in review
       ? `*Review in Home*: <${review.url}|open the request> to see all of it before you approve.`
@@ -93,7 +106,8 @@ function classLine(requiredClass: ApprovalPromptContent["requiredClass"]): strin
  * from the owner, makes a 30-day rule for exactly this call (anyone else's
  * allows it once and asks the owner). Both appear only when the whole request
  * fits the card (`fitsCard: true`); otherwise the card links to where it is
- * reviewed in full and keeps Deny. A request above `operator` says which class
+ * reviewed in full and keeps Deny. One whose input is private (`inputHidden`)
+ * says where to decide it instead. A request above `operator` says which class
  * it needs.
  */
 export function buildApprovalMessage(content: ApprovalPromptContent): SlackApprovalMessage {
@@ -158,7 +172,11 @@ export function buildApprovalMessage(content: ApprovalPromptContent): SlackAppro
       elements: [
         {
           type: "mrkdwn",
-          text: `id \`${content.approvalId}\` · or run \`crewhaus approvals grant ${content.approvalId}\` (\`--always\` makes a 30-day rule for exactly this call when the owner runs it; anyone else's allows it once and asks the owner)`,
+          text: `id \`${content.approvalId}\` · or run \`crewhaus approvals grant ${content.approvalId}\` (${
+            content.inputHidden === true
+              ? "it is allowed once, never from now on"
+              : "`--always` makes a 30-day rule for exactly this call when the owner runs it; anyone else's allows it once and asks the owner"
+          })`,
         },
       ],
     },
