@@ -119,7 +119,8 @@ these on: they reach every harness that uses what each one names.
   intake gate, watchme's records and each steward workspace's git directory.** Beside
   `.crewhaus/sessions`, `.crewhaus/tool-results` and `.crewhaus/proofs`, no
   permission rule lets an agent's tool write: `.crewhaus/run` (the runfiles, logs
-  and control files a daemon keeps there); the settings file
+  and control files a daemon keeps there); `.crewhaus/rehearsal-work`, the copies
+  its rehearsals run in; the settings file
   `.crewhaus/settings.json`; what a harness's gates and janitors read,
   `.crewhaus/approvals`, `.crewhaus/environments.json`, `.crewhaus/graders`,
   `.crewhaus/judge-calibration.json`, `.crewhaus/evals`, `.crewhaus/datasets`,
@@ -160,7 +161,7 @@ these on: they reach every harness that uses what each one names.
   that script runs in turn); for `crewhaus run` or `crewhaus runs resume` of
   a spec in another directory, that directory's `.crewhaus/run` (its spec
   record, and the period ledger and intake state a declared `budget.period`
-  keeps there); the `approvals.jsonl`
+  keeps there) and its `.crewhaus/rehearsal-work`; the `approvals.jsonl`
   beside session logs that `CREWHAUS_SESSION_DIR` puts at the working directory;
   a managed run's whole tenants root; on a `channel` or `managed` run, and in
   the loops it starts, whose spec at the working directory has that target or
@@ -293,13 +294,27 @@ these on: they reach every harness that uses what each one names.
 - **A failing in-loop `evaluation:` judge leaves an `eval_unmeasured` trace
   event.** The turn still stands, ungraded, as it did.
 
-- **Restarts run the build you activated.** A crash restart, or a start whose
-  compile `manager.autoCompile` decides, starts a harness only when its built
-  files match the active deployment, and otherwise leaves it stopped with the
-  reason; `autoCompile` rebuilds only the active revision. Home's Start runs the
-  active build; after a compile, run `crewhaus deploy activate`, or start it
-  with `crewhaus daemon start`, which records it. A harness with no deployment
-  record is recorded at its next start.
+- **Restarts run the build you activated.** A crash restart, a restart after a
+  reboot, or a start whose compile `manager.autoCompile` decides, runs only the
+  active deployment's build. When a later compile left another one in `dist/`,
+  the active build's kept copy is put back first; with no copy that can be used
+  the harness stays stopped, with the reason. `autoCompile` rebuilds only the
+  active revision, and only when no copy of it is kept. Home's Start runs the
+  active build; after a compile, rehearse it and run `crewhaus deploy activate`,
+  or start it with `crewhaus daemon start`, which records it. A harness with no
+  deployment record is recorded at its next start.
+
+- **Compile keeps a copy of each build** under `.crewhaus/run/artifacts/`, in
+  the harness's own folder: the active build, the one before it, the twenty
+  newest that wait to be activated, and the five newest others. One that was
+  rehearsed, that a rollback made, or that waits for an environment's approval
+  stays beside them. Its installed packages are not copied, only the lockfile
+  they were installed by, and an environment file or `.npmrc` beside it is never
+  part of a build. A build over 5,000 files or 256 MB is not kept, nor is one
+  whose own `bunfig.toml` holds a registry credential, one with an environment
+  file a program can load (`.env.json`), or one whose entry or compiled files
+  `manager.envFiles` names. Whatever a restart finds in `dist/` is kept too,
+  before it is replaced.
 
 - **A protected environment's approval counts only for the spec it names.**
   Every change to a protected environment's pin — `deploy promote`, `rollback`,
@@ -511,6 +526,11 @@ these on: they reach every harness that uses what each one names.
   another's runs or inputs. A run a managed daemon takes from its queue keeps
   its input there only until the daemon reads it, or the run is cancelled.
   Only `bypass` mode skips this. Recompile a daemon to pick this up.
+- **On a `channel` or `managed` harness, a tool call that names a rehearsal's
+  copy is refused.** As with the credential files, `.crewhaus/rehearsal-work` and
+  everything inside it are denied to an agent's tool whatever a rule says, reads
+  included. A rehearsal works in its own copy. Only `bypass` mode skips this.
+  Recompile a daemon to pick this up.
 
 - **A protected quality bar only tightens, and only a person sets its
   protection.** `crewhaus optimize`, `crewhaus advise --apply` and Home's

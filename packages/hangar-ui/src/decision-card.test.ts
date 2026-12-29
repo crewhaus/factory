@@ -497,7 +497,7 @@ describe("the decision card", () => {
 
     test("the labels are the agreement's own", async () => {
       const { projectAgreement } = (await import(
-        join(import.meta.dir, "..", "..", "creation-engine", "src", "agreement.ts")
+        join(import.meta.dir, "..", "..", "control-service", "src", "agreement-view.ts")
       )) as { projectAgreement: (spec: string) => { id: string; label: string }[] };
       const rows = projectAgreement("name: a\ntarget: cli\n").filter((r) => r.id !== "ship");
       expect(rows.length).toBeGreaterThan(7);

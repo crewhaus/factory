@@ -233,6 +233,28 @@ describe("the core's tables, literally", () => {
     } as never);
   });
 
+  test("a rehearsal", () => {
+    expect(MACHINES.rehearsal).toEqual({
+      states: ["running", "completed", "failed", "skipped", "cancelled"],
+      entry: ["running"],
+      terminal: ["completed", "failed", "skipped", "cancelled"],
+      transitions: {
+        running: ["completed", "failed", "skipped", "cancelled"],
+        completed: [],
+        failed: [],
+        skipped: [],
+        cancelled: [],
+      },
+      recoveryOwner: {
+        running: "operator",
+        completed: "none",
+        failed: "none",
+        skipped: "none",
+        cancelled: "none",
+      },
+    } as never);
+  });
+
   test("the core has these five, and MACHINES holds them as they are", () => {
     expect(Object.keys(CORE_MODULE.machines)).toEqual([
       "run",

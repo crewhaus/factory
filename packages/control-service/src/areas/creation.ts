@@ -121,6 +121,7 @@ import {
   standsEffects,
   standsSaid,
 } from "./access-on-record";
+import { CREATION_ACTIVATION_GATES } from "./creation-gates";
 import { ledgerNames } from "./delegation";
 import { type GithubAccessPorts, NO_GITHUB, leaseEffects } from "./lease-effects";
 import { sameFolder } from "./same-folder";
@@ -1998,6 +1999,7 @@ export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
 
 export const CREATION_RUNTIME: AreaRuntime = {
   area: "creation",
+  activationGates: CREATION_ACTIVATION_GATES,
   executors: {
     "connections.bind": executorFor(onBind),
     "connections.sync": executorFor(onSync),

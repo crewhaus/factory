@@ -56,19 +56,29 @@ export function runLedgerOff(env: Readonly<Record<string, string | undefined>>):
 /** What a supervisor-started root was started by, until a command layer says more. */
 const ROOT_TRIGGER: Trigger = { kind: "cli" };
 
+/** What a root run is besides a job a person started: a rehearsal, and the build it runs. */
+export type RootOf = {
+  readonly trigger: Trigger;
+  readonly deployment: string;
+  readonly artifactDigest: string;
+};
+
 /**
  * Write a job's root run: `queued`, then `preparing`, both naming the
  * execution. Answers whether the root exists now (its `queued` row landed);
  * when it does not, the job runs without one.
+ *
+ * First consumers: the supervisor's one-shot jobs, and `crewhaus rehearse`.
  */
 export function openRootRun(
   harnessDir: string,
   root: string,
   execution: string,
   at: string,
+  of?: RootOf,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   const ledger = runLedgerFor(harnessDir);
-  const base = { id: root, at, trigger: ROOT_TRIGGER, execution };
+  const base = { id: root, at, trigger: ROOT_TRIGGER, execution, ...of };
   const queued = append(ledger, { ...base, state: "queued" });
   if (!queued.ok) return { ok: false, reason: queued.reason };
   const preparing = append(ledger, { ...base, state: "preparing" });

@@ -797,7 +797,7 @@ import {
   statusSummaryLines,
   statusTableRows,
 } from "./datasets-status";
-import { deployActivate, deployList } from "./deploy-activate-cmd";
+import { deployActivate, deployGates, deployList } from "./deploy-activate-cmd";
 // Item 29 — `crewhaus deploy canary` eval-gated ramp orchestration, in a
 // side-effect-free module so it is unit-testable (this entry file runs an
 // argv switch on import). The heavy I/O (per-version eval, registry pins,
@@ -1987,6 +1987,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
     process.stdout.write(
       "usage: crewhaus compile <spec.yaml> [-o <out-dir>] [--emit-ir] [--emit-loop [--json]] [--check]\n" +
         "                        [--emit-as local|cf-worker] [--allow-unmarked-sinks] [--no-readme] [--no-register]\n" +
+        "       crewhaus compile <spec.yaml> --stage [--check]\n" +
         "  --emit-as  local (default) emits the standalone Bun bundle; cf-worker\n" +
         "             emits the Cloudflare-Worker bundle (worker.js + wrangler.toml\n" +
         "             + package.json) — the SAME bundle the studio's remote compiler\n" +
@@ -2009,6 +2010,9 @@ async function runCompile(args: ParsedArgs): Promise<void> {
         "             boot it once credential-free (liveness only — shapes whose\n" +
         "             boot needs live credentials/servers degrade to a reported\n" +
         "             gate). One green/red verdict line; red exits 1.\n" +
+        "  --stage    Build without touching the bundle the harness runs: the build\n" +
+        "             is kept and recorded, ready to rehearse and activate\n" +
+        "             (crewhaus rehearse run, crewhaus deploy activate). Takes no -o.\n" +
         "\n" +
         "  Every local bundle is emitted with a package.json declaring the\n" +
         "  @crewhaus/* packages its entrypoint imports, pinned to this CLI's\n" +
@@ -2160,7 +2164,15 @@ async function runCompile(args: ParsedArgs): Promise<void> {
   // Item 46 — registry auto-put + changelog, DEFAULT-ON; --no-register opts out.
   const register = args.flags["no-register"] !== true;
   if (typeof specPath !== "string") die("missing <spec.yaml>");
-  if (!emitIr && !emitLoop && typeof outDir !== "string") die("missing -o <out-dir>");
+  const stage = args.flags["stage"] === true;
+  if (stage) {
+    const taken = ["out", "emit-ir", "emit-loop", "emit-as", "watch", "with-eval-harness"].find(
+      (name) => args.flags[name] !== undefined && args.flags[name] !== false,
+    );
+    if (taken !== undefined) {
+      die(`--stage cannot combine with ${taken === "out" ? "-o" : `--${taken}`}`);
+    }
+  } else if (!emitIr && !emitLoop && typeof outDir !== "string") die("missing -o <out-dir>");
 
   // Loop contract 0.4 (Batch A) — `--strict` escalates compile warnings
   // (accepted-but-unwired spec keys) to errors. Distinct from the FR-002
@@ -2275,7 +2287,8 @@ async function runCompile(args: ParsedArgs): Promise<void> {
     return;
   }
 
-  const absOut = resolve(outDir as string);
+  // A staged build's directory is made once there is something to write.
+  const absOut = resolve(stage ? dirname(absSpec) : (outDir as string));
 
   const withEvalHarness = args.flags["with-eval-harness"] === true;
   let bundle: ReturnType<typeof compile>;
@@ -2366,6 +2379,16 @@ async function runCompile(args: ParsedArgs): Promise<void> {
   // (Cluster S — the eval-entry bundle variant is selected INSIDE compile()
   // above via `evalEntry`, so `--with-eval-harness` and a plain compile share
   // one pipeline. `--emit-as cf-worker` already refused the flag.)
+
+  if (stage) {
+    const { runStage } = await import("./compile-stage");
+    const staged = await runStage({ specPath: absSpec, yamlText, bundle, check });
+    for (const line of staged.errors) process.stderr.write(`crewhaus: ${line}\n`);
+    for (const line of staged.lines) process.stdout.write(`${line}\n`);
+    if (register && staged.lines.length > 0) await autoRegisterSpec(yamlText);
+    if (staged.exitCode !== 0) process.exit(staged.exitCode);
+    return;
+  }
 
   // A harness's own bundle directory that is a link is refused; every file below is written
   // through the bundle writer, which never follows a link.
@@ -2518,8 +2541,12 @@ async function runCompile(args: ParsedArgs): Promise<void> {
       written,
       ...(compiledWith !== undefined ? { compiledWith } : {}),
     });
-    if (record.recorded)
+    if (record.recorded) {
+      if (record.notKept !== undefined) {
+        process.stdout.write(`no copy of this build is kept: ${record.notKept}\n`);
+      }
       process.stdout.write(`prepared ${record.id} (crewhaus deploy activate ${record.id})\n`);
+    }
   }
 
   // Item 33 — `--check`: verify the just-emitted bundle. Wired at the very
@@ -19975,8 +20002,11 @@ async function runDeploy(args: ParsedArgs, action: string): Promise<void> {
         "  crewhaus deploy approve <spec> --env <env> [--version <v>] [--deny]\n" +
         "       [--harness <hrn|dir>] [--json]               answer a protected env's approval\n" +
         "  crewhaus deploy activate [<dep>] [--harness <hrn|dir>] [--environment <e>]\n" +
-        "       [--no-autostart] [--json]                    make a prepared build the one this\n" +
-        "                                                    harness runs (newest prepared by default)\n" +
+        "       [--host here|service] [--ack <name>]...      make a prepared build the one this\n" +
+        "       [--no-autostart] [--json]                    harness runs (newest prepared by default)\n" +
+        "  crewhaus deploy gates [<dep>] [--harness <hrn|dir>] [--json]   what that still needs\n" +
+        "  crewhaus deploy rollback --to previous|<dep> [--harness <hrn|dir>] [--json]\n" +
+        "                                                    run an earlier build of it again\n" +
         "  crewhaus deploy list [--harness <hrn|dir>] [--json]   this harness's deployments\n" +
         "\n" +
         "  --require-approval  refuse to flip a PROTECTED env's pin (declared in\n" +
@@ -25028,6 +25058,29 @@ switch (subcommand) {
     }
     break;
   }
+  case "rehearse": {
+    // One job on a kept build, with no effect outside a scratch copy (./rehearse-cmd).
+    try {
+      const isJob = rest[0] === "_run";
+      const stop = new AbortController();
+      // The job's own process dies of a signal at once, and what it runs dies with it.
+      if (!isJob) {
+        process.once("SIGINT", () => stop.abort());
+        process.once("SIGTERM", () => stop.abort());
+      }
+      const out = isJob
+        ? await (await import("./rehearse-child")).runRehearsalChild(rest.slice(1))
+        : await (await import("./rehearse-cmd")).runRehearseCommand(rest, { signal: stop.signal });
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      // What the job left running in this process does not hold it open.
+      if (out.exitCode !== 0 || isJob) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
   case "repo":
   case "project": {
     // Repository connections (./repo-cmd) and the project record (./project-cmd), through the
@@ -25596,12 +25649,19 @@ switch (subcommand) {
       }
       break;
     }
-    if (action === "activate" || action === "list") {
-      parseFor(rest.slice(1), DEPLOY_ACTIVATE_SCHEMA);
+    const rollback = await import("./deploy-rollback-cmd");
+    const goesBack = action === "rollback" && rollback.isBuildRollback(rest.slice(1));
+    if (action === "activate" || action === "gates" || action === "list" || goesBack) {
+      if (!goesBack) parseFor(rest.slice(1), DEPLOY_ACTIVATE_SCHEMA);
       let result: { readonly lines: readonly string[]; readonly exitCode: number };
       try {
-        result =
-          action === "activate" ? await deployActivate(rest.slice(1)) : deployList(rest.slice(1));
+        result = goesBack
+          ? await rollback.deployRollback(rest.slice(1))
+          : action === "activate"
+            ? await deployActivate(rest.slice(1))
+            : action === "gates"
+              ? await deployGates(rest.slice(1))
+              : deployList(rest.slice(1));
       } catch (err) {
         if (err instanceof Error) die(err.message);
         throw err;
@@ -25625,7 +25685,7 @@ switch (subcommand) {
     }
     if (action !== "promote" && action !== "rollback" && action !== "canary") {
       die(
-        `deploy action must be one of: fly, render, railway, heroku, promote, rollback, canary, approve, activate, list (got "${action}")`,
+        `deploy action must be one of: fly, render, railway, heroku, promote, rollback, canary, approve, activate, gates, list (got "${action}")`,
       );
     }
     try {

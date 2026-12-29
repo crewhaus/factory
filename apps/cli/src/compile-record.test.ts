@@ -154,6 +154,24 @@ describe("compile records a build of regular files only", () => {
     expect(readDeployments(harness)).toEqual({ state: "absent" });
   });
 
+  test("the files it wrote are on the record of a bundle in dist/, and so part of the build", async () => {
+    const { harness, yamlText } = harnessWithDist();
+    writeFileSync(join(harness, "dist", ".env.example"), "NAME=\n");
+    const answer = await recordCompiledBundle({
+      specPath: join(harness, "crewhaus.yaml"),
+      outDir: join(harness, "dist"),
+      yamlText,
+      written: ["agent.ts", ".env.example"],
+      registryIdOf: () => undefined,
+    });
+    expect(answer).toMatchObject({ recorded: true });
+    const read = readDeployments(harness);
+    const artifact = (read.state === "present" ? read.records[0] : undefined)?.["artifact"];
+    expect(artifact).toMatchObject({ files: ["dist/.env.example", "dist/agent.ts"] });
+    const rows = collectBuildFiles(harness, artifact as never);
+    expect(Array.isArray(rows) && rows.map(({ path }) => path)).toContain("dist/.env.example");
+  });
+
   test("regular files are recorded", async () => {
     const { harness, yamlText } = harnessWithDist();
     expect(await record(harness, yamlText)).toMatchObject({ recorded: true });

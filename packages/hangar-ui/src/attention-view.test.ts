@@ -489,7 +489,8 @@ describe("the choices", () => {
     });
     expect(act("compile")).toMatchObject({
       label: "Recompile",
-      effect: "Rebuilds the bundle from the spec.",
+      effect:
+        "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
     });
     expect(act("dream-run")?.label).toBe("Run the memory review");
     expect(act("eval")).toMatchObject({

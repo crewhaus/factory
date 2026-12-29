@@ -2256,6 +2256,13 @@ export type RunChatLoopOptions = {
   /** Layered rule sources. Defaults to `{ ..., builtin: BUILTIN_DEFAULT_RULES }`. */
   permissionRules?: RuleSet;
   /**
+   * Answers a call the rules would ask about, in place of a person or a park: the tool's
+   * name and the model's input, `true` to go on. For a rehearsal, which records the question
+   * and decides itself what the call may do; an interactive run sets its own. The loops this
+   * run starts do not get it. Absent: an ask is prompted, parked or denied as always.
+   */
+  askApproval?: (toolName: string, input: unknown) => Promise<boolean>;
+  /**
    * #383 — the harness root whose `.crewhaus/settings.json` supplies the
    * `settings`-source permission rules. Every run loads that file at loop
    * start and merges its rules into the `settings` layer (deduped against
@@ -7132,10 +7139,11 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   };
 
   // Permission-ask prompter. Set in REPL mode after the readline interface
-  // exists; remains undefined in single-turn mode (where ask collapses to deny).
+  // exists; in single-turn mode only a caller's `askApproval` sets it, and
+  // without one an ask is parked or denied.
   // The initial assignment makes the second assignment legal under biome's
   // `useConst` rule (which fires on exactly-one-assignment lets).
-  let askApproval: ((toolName: string, input: unknown) => Promise<boolean>) | undefined = undefined;
+  let askApproval = opts.askApproval;
 
   // Loop contract 0.4 (Batch C, G11) — headless ask-approval parking. `askMode`
   // is the lowered `permissions.ask_mode` (absent ⇒ "pause"); `approvals` is

@@ -24,8 +24,10 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -34,6 +36,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { CRITERIA_APPLY_CMD } from "@crewhaus/quality-service/criteria-history";
 import { parseSpec } from "@crewhaus/spec";
 import { DELTA_090_KEYS } from "@crewhaus/spec-patch";
@@ -47,6 +50,7 @@ import {
   scanGraders,
   scanMcpServers,
   sseUrlCredential,
+  wizardCreate,
 } from "./builders";
 import { MAX_TEXT_BYTES } from "./constants";
 import { makeFixtureHarness } from "./fixture";
@@ -1656,6 +1660,46 @@ describe("builders", () => {
       await t.stop();
     }
   });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a folder that passes the look and cannot be made is not said to hold a spec",
+    async () => {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), "wizard-closed-")));
+      const parent = join(base, "parent");
+      mkdirSync(parent);
+      const dir = join(parent, "helper");
+      const roots = { root: join(base, "registry"), watchmeRoot: join(base, "watchme"), env: {} };
+      try {
+        const answer = await wizardCreate({
+          body: {
+            dir,
+            template: "cli",
+            answers: { name: "planned" },
+            dryRun: false,
+            confirmName: "planned",
+          },
+          hangarRoot: join(base, "home"),
+          registry: openHangarRegistry(roots),
+          // Asked once the folder was looked at, as the setup is opened: the parent closes then.
+          now: () => {
+            chmodSync(parent, 0o500);
+            return Date.now();
+          },
+        } as unknown as Parameters<typeof wizardCreate>[0]);
+        expect(answer).toMatchObject({
+          ok: false,
+          code: "not_writable",
+          reason: "A folder cannot be made there. Pick another one.",
+          dir,
+        });
+        expect(answer).not.toHaveProperty("verb");
+        expect(existsSync(dir)).toBe(false);
+      } finally {
+        chmodSync(parent, 0o700);
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("the wizard's plan refuses a folder its confirmed call would, in the same words", async () => {
     const t = boot();
