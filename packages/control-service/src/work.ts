@@ -60,7 +60,7 @@ import {
   workFieldsProblem,
   workSeed,
 } from "@crewhaus/tool-work/work-items";
-import { readBindings } from "@crewhaus/tool-work/workspace";
+import { activeBindingsOrProblem } from "@crewhaus/tool-work/workspace";
 import type { SubmitterCheck } from "./commands";
 import type { Settlement } from "./executor";
 import { outcomeOf } from "./refusal";
@@ -140,20 +140,27 @@ export const ISSUE_ADOPTION_NEEDS_CONNECTION =
 
 const ISSUE_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,9})$/;
 
-/** Whether the harness binds `repo`: a connection's binding, or the build's own. */
-function bindsRepo(harnessDir: string, repo: string): boolean {
+/**
+ * Why an issue of `repo` can't be adopted, or `undefined` when the harness binds it: by a
+ * connection's binding, or as the build declares. While the build's settings are there and
+ * can't be used, that is the reason: they may well declare it.
+ */
+function repoNotBound(harnessDir: string, repo: string): WorkPlan | undefined {
   const read = readConnectionBindings(harnessDir);
   if (
     read.state === "present" &&
     Object.values(read.file.bindings).some((b) => b.provider === "github" && b.repo === repo)
   ) {
-    return true;
+    return undefined;
   }
-  try {
-    return readBindings(harnessDir)?.repositories.some((r) => r.repo === repo) === true;
-  } catch {
-    return false;
+  const build = activeBindingsOrProblem(harnessDir);
+  if (build !== undefined && "problem" in build) {
+    return refused("unavailable", "no_bindings", build.problem);
   }
+  if (build?.repositories.some((r) => r.repo === repo) === true) return undefined;
+  return refused("unsupported", "needs_connection", ISSUE_ADOPTION_NEEDS_CONNECTION, {
+    verb: "crewhaus repo bind",
+  });
 }
 
 /** Why the CLI cannot adopt a Thredz task: Home holds the Thredz session. */
@@ -710,11 +717,8 @@ export function workCommands(ports: WorkSourcePorts = {}) {
         if (ports.githubIssue === undefined) {
           return refused("unsupported", "not_served", ISSUE_ADOPTION_NOT_SERVED, { verb: null });
         }
-        if (!bindsRepo(head.harnessDir, issue[1] as string)) {
-          return refused("unsupported", "needs_connection", ISSUE_ADOPTION_NEEDS_CONNECTION, {
-            verb: "crewhaus repo bind",
-          });
-        }
+        const unbound = repoNotBound(head.harnessDir, issue[1] as string);
+        if (unbound !== undefined) return unbound;
         read = ports.githubIssue(head, id);
       } else if (kind === "thredz-task") {
         if (ports.thredzTask === undefined) {

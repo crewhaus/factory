@@ -1165,6 +1165,24 @@ describe("standing rules and requests to the owner", () => {
     );
   }, 30_000);
 
+  test("the question for a wider rule prints the tool's name with controls as escapes", async () => {
+    const { hangarRoot, owner } = await home();
+    const r = rig(hangarRoot);
+    project(r.harness, owner, [], hangarRoot);
+    const p = await park(sessionsOf(r.harness), `Write${PLANTED_TEXT}`);
+    let asked = "";
+    await r.run(["grant", p.id, "--always", "--pattern", "Write(notes/**)"], {
+      isTTY: () => true,
+      ask: async (question) => {
+        asked = question;
+        return "";
+      },
+    });
+    expect(asked).toStartWith("Type the tool's name (Writestart\\u001b]52;c;");
+    expect(asked).toEndWith("\\u{e0041}end) to make this wider rule: ");
+    expect(rawMarks(asked)).toEqual([...noneRaw]);
+  }, 30_000);
+
   test("revoking a rule is the owner's, and ends it", async () => {
     const { hangarRoot, owner } = await home();
     const r = rig(hangarRoot);

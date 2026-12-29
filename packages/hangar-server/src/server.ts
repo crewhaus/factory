@@ -907,6 +907,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const controlService = wireControl(
     {
       hangarRoot,
+      ...(ownerSettings.baseUrl !== undefined ? { homeUrl: ownerSettings.baseUrl } : {}),
       approvers,
       harnessDirOf: liveDirOfHarness,
       observeExternal: homeObserver({

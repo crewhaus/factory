@@ -47,7 +47,6 @@ import {
   createWorkspaceEngine,
   credentialValues,
   harnessHangarRoot,
-  readBindings,
   removedConnectionMessage,
 } from "@crewhaus/tool-work/workspace";
 import {
@@ -94,6 +93,12 @@ const ISSUE_TIMEOUT_MS = 30_000;
 export type HostDeps = {
   /** The harness's own environment: the variables a credential is read from. */
   readonly env: Readonly<Record<string, string | undefined>>;
+  /**
+   * What the build declares: its repositories, their servers and its token variable. Home and
+   * the CLI pass the active build's, or why they can't be used (`problem`): a step that needed
+   * them answers with that. A harness's own tool passes what its process was started with.
+   */
+  readonly build: BindingsFile | { readonly problem: string } | undefined;
   readonly provider?: CredentialProvider;
   /** The code host for a binding that names no server of its own, when it is not GitHub's. */
   readonly server?: { readonly api: string; readonly git: string };
@@ -107,6 +112,11 @@ export type HostDeps = {
   readonly hangarRoot?: string;
   readonly now?: () => number;
 };
+
+/** The bindings of `deps`, when there are any that can be used. */
+function declaredBy({ build }: Pick<HostDeps, "build">): BindingsFile | undefined {
+  return build !== undefined && "problem" in build ? undefined : build;
+}
 
 /** The Home whose log governs `harnessDir`, as {@link HostDeps.hangarRoot} says. */
 function homeRootOf(harnessDir: string, deps: HostDeps): string | undefined {
@@ -156,14 +166,6 @@ const NO_BINDING: DiscoverRefusal = {
   message: "No repository is connected to this harness.",
   verb: "crewhaus repo bind",
 };
-
-function declaredBindings(harnessDir: string): BindingsFile | undefined {
-  try {
-    return readBindings(harnessDir);
-  } catch {
-    return undefined;
-  }
-}
 
 /** The server a binding is reached at: its two origins, and the base its API answers at. */
 type BoundServer = { readonly api: string; readonly git: string; readonly apiBase: string };
@@ -293,10 +295,10 @@ export async function syncBinding(
     return { ok: false, code: "precondition_failed", message: removedConnectionMessage(name) };
   }
   const now = deps.now ?? Date.now;
-  const declared = declaredBindings(harnessDir);
+  const declared = declaredBy(deps);
   const engine = createWorkspaceEngine({
     harnessDir,
-    bindings: () => declared,
+    bindings: () => deps.build,
     env: deps.env,
     ...(hangarRoot !== undefined ? { hangarRoot } : {}),
     ...(deps.git !== undefined ? { git: deps.git } : {}),
@@ -370,7 +372,6 @@ function issueReader(
   name: string | undefined,
   binding: ConnectionBinding | undefined,
   declared: RepositoryBinding | undefined,
-  build: BindingsFile | undefined,
   deps: HostDeps,
 ): (number: number) => Promise<IssueRead | { readonly problem: string }> {
   return async (number) => {
@@ -379,7 +380,7 @@ function issueReader(
     const provider =
       deps.provider ??
       connectionCredential(harnessDir, name ?? "", {
-        build,
+        build: deps.build,
         env: deps.env,
         repo,
         purpose: "read",
@@ -432,24 +433,22 @@ const ISSUE_REF_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0
 export function bindingForRepo(
   harnessDir: string,
   repo: string,
+  build: BindingsFile | undefined,
 ):
   | {
       readonly name?: string;
       readonly binding?: ConnectionBinding;
       readonly declared?: RepositoryBinding;
-      /** Everything the build declares, when it declares anything. */
-      readonly build?: BindingsFile;
     }
   | undefined {
   const read = readConnectionBindings(harnessDir);
-  const declared = declaredBindings(harnessDir);
   const bound =
     read.state === "present"
       ? Object.entries(read.file.bindings).find(
           ([, b]) => b.provider === "github" && b.repo === repo,
         )
       : undefined;
-  const built = declared?.repositories.find(
+  const built = build?.repositories.find(
     (r) => r.repo === repo && (bound === undefined || r.name === bound[0]),
   );
   if (bound === undefined && built === undefined) return undefined;
@@ -458,7 +457,6 @@ export function bindingForRepo(
     ...(name !== undefined ? { name } : {}),
     ...(bound !== undefined ? { binding: bound[1] } : {}),
     ...(built !== undefined ? { declared: built } : {}),
-    ...(declared !== undefined ? { build: declared } : {}),
   };
 }
 
@@ -481,7 +479,15 @@ export function issueSource(harnessDir: string, ref: string, deps: HostDeps): Ad
     }
     const repo = match[1] as string;
     const number = Number(match[2]);
-    const found = bindingForRepo(harnessDir, repo);
+    const found = bindingForRepo(harnessDir, repo, declaredBy(deps));
+    if (found === undefined && deps.build !== undefined && "problem" in deps.build) {
+      return {
+        ok: false,
+        code: "unavailable",
+        reason: "no_bindings",
+        message: deps.build.problem,
+      };
+    }
     if (found === undefined) {
       return {
         ok: false,
@@ -497,7 +503,6 @@ export function issueSource(harnessDir: string, ref: string, deps: HostDeps): Ad
       found.name,
       found.binding,
       found.declared,
-      found.build,
       deps,
     )(number);
     if ("problem" in read) {
@@ -608,7 +613,7 @@ export async function discoverProject(
     ...(deps.signal !== undefined ? [deps.signal] : []),
   ]);
   const values = credentialValues(deps.env);
-  const declared = declaredBindings(harnessDir);
+  const declared = declaredBy(deps);
   const isExcluded = await store.exclusions();
   const parts: Collected[] = [];
   const maps: Record<string, ProjectMapData> = {};
@@ -695,9 +700,7 @@ export async function discoverProject(
           ...(deps.git !== undefined ? { git: deps.git } : {}),
           signal,
           // The build's token variable is dropped from every child, like a connection's.
-          ...(declaredBindings(harnessDir)?.tokenEnv !== undefined
-            ? { tokenEnv: declaredBindings(harnessDir)?.tokenEnv as string }
-            : {}),
+          ...(declared?.tokenEnv !== undefined ? { tokenEnv: declared.tokenEnv } : {}),
         }),
         sha: synced.baseSha,
       },
@@ -717,7 +720,7 @@ export async function discoverProject(
     ];
     if (numbers.length > 0) {
       const built = declared?.repositories.find((r) => r.name === name);
-      const read = issueReader(harnessDir, repo, name, binding, built, declared, {
+      const read = issueReader(harnessDir, repo, name, binding, built, {
         ...deps,
         signal,
       });

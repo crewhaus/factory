@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ACTION_CLASSES, BUILTIN_TOOLS } from "./builtins";
-import { planRepositoryInits, planToolConfigInits } from "./config";
+import { planRepositoryInits, planToolConfigInits, stampedBlocks } from "./config";
 import { CATEGORIES, leafCategories } from "./registry";
 import {
   BuiltinToolError,
@@ -521,6 +521,19 @@ describe("planRepositoryInits — the repositories block reaches the workspace t
   });
 
   test("a spec listing OutcomesRefresh alone plans tool-work's registrar; one listing SourcesRefresh alone plans none", () => {
+    // The spec's revision is the last key, and absent when it is not known.
+    const stamped = planRepositoryInits(
+      [site],
+      stampedBlocks({ repositories: [binding], intent: { purpose: "x" } }, "sha256:x"),
+    );
+    expect(Object.keys(stamped[0]?.config as object)).toEqual([
+      "repositories",
+      "tokenEnv",
+      "intent",
+      "specHash",
+    ]);
+    const blocks = { repositories: [binding] };
+    expect(stampedBlocks(blocks, undefined)).toBe(blocks);
     const outcomes = planRepositoryInits([{ tools: ["outcomesRefresh"] }], {
       repositories: [binding],
     });

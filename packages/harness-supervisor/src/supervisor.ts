@@ -49,8 +49,13 @@
  * unit tests without spawning a harness.
  */
 import { hostname } from "node:os";
+import { sep } from "node:path";
 import { mintRunId as mintCanonicalRunId } from "@crewhaus/control-contract";
-import { clearWorkspaceBindings, readDeployments } from "@crewhaus/control-records";
+import {
+  WORKSPACE_BINDINGS_FILE,
+  clearWorkspaceBindings,
+  readDeployments,
+} from "@crewhaus/control-records";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
 import { appendRegularFile } from "@crewhaus/tool-safety/regular-file";
 import {
@@ -1575,7 +1580,21 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         requireRunLedger(options.harnessDir);
         // Home publishes and merges only through the running build's repository bindings:
         // the build writes them again as it boots, and a build without the block leaves none.
-        clearWorkspaceBindings(options.harnessDir);
+        // While that file can't be cleared, the start is refused.
+        const cleared = clearWorkspaceBindings(options.harnessDir);
+        if (!cleared.ok) {
+          runId = undefined;
+          setState("stopped");
+          const file = WORKSPACE_BINDINGS_FILE.split(sep).join("/");
+          return {
+            ok: false,
+            reason: "plan-failed",
+            stage: "plan",
+            error: new Error(
+              `the run was not started: ${file} can't be cleared (${namedFromInside(options.harnessDir, cleared.reason)}). Remove it, then start again.`,
+            ),
+          };
+        }
         const logFile = runLogPath(options.harnessDir, id);
         // Touch the log so the pump has a file to stat from the first tick,
         // and so an fd-redirected child appends rather than creates.

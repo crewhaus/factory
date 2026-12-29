@@ -23,6 +23,7 @@ import * as realOtelExporterNS from "@crewhaus/otel-exporter";
 import { createRunContext } from "@crewhaus/run-context";
 import { TraceEventBus } from "@crewhaus/trace-event-bus";
 import type { CostAccrualEvent } from "@crewhaus/trace-event-bus";
+import { createCliOutput } from "./spinner";
 
 const realMetricsCollectorSnapshot = { ...realMetricsCollectorNS };
 const realOtelExporterSnapshot = { ...realOtelExporterNS };
@@ -179,10 +180,19 @@ describe("attachDefaultSubscribers — cost tracking + inline cost line", () => 
       expect(costLines[0]).toContain("$0.0042");
       expect(beforeCost).toBe(0); // turn_start wrote nothing
 
+      // A line that comes while a question is open waits for the answer.
+      const { spinner } = createCliOutput({ enabled: false });
+      spinner.hold();
+      bus.publish(makeAccrual({ costUsdMicros: 5_300 }));
+      const whileOpen = writes.join("");
+      spinner.release();
+      expect(whileOpen).not.toContain("$0.0053");
+      expect(writes.at(-1)).toContain("$0.0053");
+
       // Unsubscribe stops further inline lines.
       subs.costInlineUnsubscribe?.();
       bus.publish(makeAccrual({ costUsdMicros: 9_999 }));
-      expect(writes.filter((w) => w.includes("💸")).length).toBe(1);
+      expect(writes.filter((w) => w.includes("💸")).length).toBe(2);
       await subs.shutdownAll();
     } finally {
       writeSpy.mockRestore();

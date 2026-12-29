@@ -45,6 +45,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { encodeQr, renderQrLines } from "@crewhaus/qr-code";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { SIGNED_TEMPLATE, templateRegistry } from "./__fixtures__/template-registry";
 import { atDispatch } from "./__test__/at-dispatch";
 import {
@@ -2295,6 +2296,23 @@ describe("the service's question at a terminal", () => {
     const third = confirmAtTerminal("Install it?", { input: typed, output: new PassThrough() });
     typed.write("y\n");
     expect(await third).toBe(true);
+  });
+
+  test("the question prints with controls as escapes, and a plain one as it is", async () => {
+    for (const [question, shown] of [
+      [`Install ${PLANTED_TEXT}?`, "Install start\\u001b]52;c;"],
+      ["Install it?", "Install it? [y/N] "],
+    ] as const) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const answer = confirmAtTerminal(question, { input, output });
+      input.end();
+      await answer;
+      const text = String(output.read());
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+      expect(text).toStartWith(shown);
+      expect(text).toEndWith("? [y/N] ");
+    }
   });
 });
 

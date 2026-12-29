@@ -47,7 +47,7 @@ import {
   readWorkspaces,
   workDirOf,
 } from "../work-items/index";
-import { type BindingsFile, type RepositoryBinding, readBindings } from "./bindings";
+import type { BindingsFile, RepositoryBinding } from "./bindings";
 import { API_TIMEOUT_MS } from "./engine";
 import { SHA_RE } from "./git";
 import { connectionCredential, harnessHangarRoot } from "./reader";
@@ -242,7 +242,8 @@ export type SyncDeps = {
   readonly provider?: CredentialProvider;
   /** The harness's own environment: the files its daemon is started with. */
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly bindings?: BindingsFile;
+  /** The repositories asked about: the caller says whose, and with none nothing is asked. */
+  readonly bindings: BindingsFile | undefined;
   /** Home's root, whose connection log decides whether a binding still stands. */
   readonly hangarRoot?: string;
   readonly signal?: AbortSignal;
@@ -264,10 +265,10 @@ function openedPull(attempts: readonly FoldedAttempt[]): FoldedAttempt | undefin
 }
 
 /** One pass over every delivered pull request that can still change. */
-export async function syncOutcomes(harnessDir: string, deps: SyncDeps = {}): Promise<SyncAnswer> {
+export async function syncOutcomes(harnessDir: string, deps: SyncDeps): Promise<SyncAnswer> {
   const now = deps.now ?? Date.now;
   const none = { checked: 0, wrote: 0, moved: 0 };
-  const bindings = deps.bindings ?? readBindings(harnessDir);
+  const { bindings } = deps;
   if (bindings === undefined) return none;
   const attempts = readAttempts(harnessDir);
   if (attempts.size === 0) return none;
@@ -443,7 +444,7 @@ export async function applyPullEvent(
   harnessDir: string,
   deliveryId: string,
   payload: unknown,
-  deps: { readonly now?: () => number; readonly bindings?: BindingsFile } = {},
+  deps: { readonly now?: () => number; readonly bindings: BindingsFile | undefined },
 ): Promise<ApplyAnswer> {
   const nothing: ApplyAnswer = { wrote: false, moved: false };
   const now = deps.now ?? Date.now;
@@ -455,7 +456,7 @@ export async function applyPullEvent(
   if (typeof deliveryId !== "string" || deliveryId === "" || deliveryId.length > 200) {
     return nothing;
   }
-  const bindings = deps.bindings ?? readBindings(harnessDir);
+  const { bindings } = deps;
   const workspaces = readWorkspaces(harnessDir);
   for (const [wi, list] of readAttempts(harnessDir)) {
     if (!isId("wi", wi) || openedPull(list)?.pr !== pull.number) continue;

@@ -16,13 +16,18 @@
  *   every file it adds, changes, renames or removes covered by the ceiling's `may_change` list
  *   (`mergeWaits` in `@crewhaus/ir`, over what git says at the exact commits it would merge and
  *   every name on the host's own list), `host` (the host says it is clean, with a successful
- *   check rollup), `acceptance` (the acceptance verdict for exactly the published commit),
+ *   check rollup, and with a `merge` or a `rebase`, which land the author's commits as they are,
+ *   no commit tells the host to skip its checks), `acceptance` (the acceptance verdict for exactly the published commit),
  *   `held_out` (the same list, then the declared and held-out checks, run by Home on the merge
  *   result in a throwaway export) and `one_at_a_time` (no earlier merge into the same base still
  *   waits for its first check result). A change that waits for a person runs no check. The names
  *   of the files that wait go to a private note beside the item's check logs, and nowhere else.
+ * - **The bindings.** Home acts only while the repository bindings are the active build's
+ *   (`readActiveBindings`); without them nothing is raised, decided or merged, and a person's
+ *   command says why and leaves their grant unspent.
  * - **The effect** goes through the publish engine's credential seam: the merge at exactly
- *   the head (the host's own `sha` check), one closed-template comment, and the tracker's
+ *   the head (the host's own `sha` check), with Home's own words on the commit it makes, one
+ *   closed-template comment, and the tracker's
  *   record. A delegated merge runs under the rule's claim; a person's consumes the person's
  *   grant once. A reconciler looks the pull request up after a crash.
  * - **The watch** reads the base's checks on the merge commit the host names for the pull
@@ -67,9 +72,9 @@ import {
   decisionsLedger,
   foldStanding,
   moveRefusal,
+  namedFromInside,
   openActionDecision,
   readActionDecisions,
-  readApproverProjection,
   readDelegationLog,
   readDelegations,
   readHarnessIdentity,
@@ -110,9 +115,12 @@ import {
   createWorkspaceEngine,
   getPull,
   mergeJudgeDigest,
-  publicHomeLink,
+  noActiveBindings,
+  pullCommits,
   pullFiles,
-  readBindings,
+  readActiveBindings,
+  revertTitle,
+  skipsChecks,
 } from "@crewhaus/tool-work/workspace";
 import { activeAgreement, higherClass, shipDecisionClass } from "./agreement";
 import type { Commands } from "./commands";
@@ -136,8 +144,9 @@ import type {
   Reconciler,
   Settlement,
 } from "./executor";
+import { homeLinkOf } from "./home-link";
 import { commandsLedgerOf } from "./ledgers";
-import { outcomeOf } from "./refusal";
+import { type Outcome, outcomeOf } from "./refusal";
 import { isSpent, notSpent } from "./unwritten";
 
 /** The actor Home's merge steps record. */
@@ -169,6 +178,7 @@ export const MERGE_GATE_REASONS = [
   "over_limit",
   "protected_path",
   "review_required",
+  "skips_checks",
   "stale",
   "test_or_setup",
   "unusual_file",
@@ -290,9 +300,10 @@ function workRefParts(ref: string): { readonly harness: string; readonly wi: str
     : undefined;
 }
 
+/** The active build's bindings; a file that can't be read is none. */
 function bindingsOf(harnessDir: string) {
   try {
-    return readBindings(harnessDir);
+    return readActiveBindings(harnessDir);
   } catch {
     return undefined;
   }
@@ -354,6 +365,17 @@ export function mergeItemOf(
   const published = attempt.pushedSha ?? attempt.headSha;
   if (published === undefined) return undefined;
   return { ...item, attempt, pr: attempt.pr, published };
+}
+
+/**
+ * What a command says when it finds no pull request to act on: why Home has no bindings to look
+ * it up with, else that there is none.
+ */
+function noItem(harnessDir: string): Outcome {
+  const why = noActiveBindings(harnessDir);
+  return why === undefined
+    ? outcomeOf("not_found")
+    : { code: "unavailable", message: namedFromInside(harnessDir, why.message) };
 }
 
 /** Every check that runs on a change now: the binding's own, then the ceiling's. */
@@ -418,28 +440,16 @@ function isRetargeted(value: unknown): value is Retargeted {
 export type MergeDeps = {
   /** Home's root: its connection log decides whether a binding's connection still stands. */
   readonly hangarRoot?: string;
+  /** Home's own configured address; without it nothing Home posts carries a link. */
+  readonly homeUrl?: string;
   readonly now?: () => number;
   readonly engine?: Partial<EngineDeps>;
   /** How long to wait between reads of a revert's mergeability. */
   readonly sleep?: (ms: number) => Promise<void>;
 };
 
-/** Home's page for an item, only when Home's address is public. */
-function homeLinkOf(harnessDir: string): (wi: string) => string | undefined {
-  return (wi) => {
-    try {
-      const identity = readHarnessIdentity(harnessDir);
-      const home = readApproverProjection(harnessDir);
-      if (identity.state !== "present" || home.state !== "present") return undefined;
-      return publicHomeLink(home.projection.homeUrl, identity.identity.id, wi);
-    } catch {
-      return undefined;
-    }
-  };
-}
-
 /**
- * The engine Home merges with: the running build's bindings, the harness's own environment
+ * The engine Home merges with: the active build's bindings, the harness's own environment
  * files, and checks that run where the active deployment's agreement says (the sandbox, or
  * this computer only under its confirmed line).
  */
@@ -448,9 +458,9 @@ export function homeMergeEngine(harnessDir: string, deps: MergeDeps = {}): Works
   const name = identity.state === "present" ? identity.identity.slug : undefined;
   return createWorkspaceEngine({
     harnessDir,
-    bindings: () => readBindings(harnessDir),
+    bindings: () => readActiveBindings(harnessDir),
     env: loadEnvChain(harnessDir).vars,
-    homeLink: homeLinkOf(harnessDir),
+    homeLink: homeLinkOf(harnessDir, deps.homeUrl),
     ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
     localChecks: () => {
       const active = activeAgreement(harnessDir);
@@ -524,6 +534,34 @@ async function checksOf(
   try {
     const read = await engine.withHost(wi, "read", (c, repo) => commitChecks(c, repo, sha));
     return isProblem(read) ? undefined : read.checks;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a commit this merge would land as its author wrote it tells the code host to skip its
+ * checks, so that none would run on the base. A squash lands one commit in Home's words, and
+ * nothing is asked. `undefined` when the host did not list every commit of the pull request at
+ * this head.
+ */
+async function commitsSkip(
+  engine: WorkspaceEngine,
+  item: HostItem,
+  facts: HostFacts,
+  method: MergeMethod,
+): Promise<boolean | undefined> {
+  if (method === "squash") return false;
+  try {
+    const read = await engine.withHost(item.wi, "read", (c, repo) => pullCommits(c, repo, item.pr));
+    if (!read.ok || !("commits" in read)) return undefined;
+    const { commits, complete } = read;
+    if (commits.some((commit) => skipsChecks(commit.message))) return true;
+    const isWhole =
+      complete &&
+      commits.length === facts.pull.commits &&
+      commits.some((commit) => commit.sha === facts.pull.headSha);
+    return isWhole ? false : undefined;
   } catch {
     return undefined;
   }
@@ -638,9 +676,10 @@ export function createMergeAction(deps: MergeDeps = {}): {
   readonly executors: Readonly<Record<string, Executor>>;
   readonly reconcilers: Readonly<Record<string, Reconciler>>;
 } {
-  const engineFor = (harnessDir: string, hangarRoot?: string) =>
+  const engineFor = (harnessDir: string, hangarRoot?: string, homeUrl?: string) =>
     homeMergeEngine(harnessDir, {
       ...(hangarRoot !== undefined ? { hangarRoot } : {}),
+      ...(homeUrl !== undefined ? { homeUrl } : {}),
       ...deps,
     });
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -820,8 +859,17 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const checks = await checksOf(engine, item.wi, facts.pull.headSha);
       if (checks === undefined) return verdict("host", ctx, "unknown", { reason: "no_evidence" });
       switch (rollupConclusion(checks)) {
-        case "success":
-          return verdict("host", ctx, "pass", { evidence });
+        case "success": {
+          const ceiling = activeMergeCeiling(ctx.harnessDir);
+          if (ceiling === undefined) return verdict("host", ctx, "fail", { reason: "no_evidence" });
+          const skips = await commitsSkip(engine, item, facts, ceiling.method);
+          if (skips === undefined) {
+            return verdict("host", ctx, "unknown", { reason: "no_evidence", evidence });
+          }
+          return skips
+            ? verdict("host", ctx, "fail", { reason: "skips_checks", evidence })
+            : verdict("host", ctx, "pass", { evidence });
+        }
         case "pending":
           return verdict("host", ctx, "pending", { evidence });
         case "failure":
@@ -1158,8 +1206,14 @@ export function createMergeAction(deps: MergeDeps = {}): {
     by: "rule" | "person",
   ): Promise<Settlement> => {
     const item = mergeItemOf(ctx.harnessDir, row.subject.ref);
-    if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
-    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot);
+    if (item === undefined) {
+      const outcome = noItem(ctx.harnessDir);
+      if (outcome.code === "not_found") return { state: "rejected", outcome };
+      // The bindings went after the grant was spent: nothing merged, so it is asked again.
+      await reaskSpent(ctx.harnessDir, row.id, ctx.now());
+      return { state: "failed", outcome };
+    }
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot, ctx.homeUrl);
     const facts = await hostFactsOf(engine, item);
     // On another branch, or the base or the head moved since the decision: nothing merges.
     if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
@@ -1168,11 +1222,17 @@ export function createMergeAction(deps: MergeDeps = {}): {
       return { state: "rejected", outcome: outcomeOf("conflict") };
     }
     const method = activeMergeCeiling(ctx.harnessDir)?.method ?? "squash";
+    // Asked again with the method this merge uses; a person may merge it all the same.
+    if (by === "rule" && (await commitsSkip(engine, item, facts, method)) !== false) {
+      await reaskSpent(ctx.harnessDir, row.id, ctx.now());
+      return { state: "rejected", outcome: outcomeOf("precondition_failed") };
+    }
     const answer = await engine.mergePullRequest(item.wi, {
       pr: item.pr,
       headSha: facts.pull.headSha,
       method,
       by,
+      ...(facts.pull.title !== undefined ? { title: facts.pull.title } : {}),
     });
     const ref = `${item.harnessId}/work/${item.wi}`;
     switch (answer.state) {
@@ -1230,7 +1290,14 @@ export function createMergeAction(deps: MergeDeps = {}): {
     // The grant is spent only on a merge the host says it can make now: one it would refuse
     // (a review required, checks not done) leaves the grant for when it can.
     const item = mergeItemOf(harnessDir, row.subject.ref);
-    if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
+    if (item === undefined) {
+      const outcome = noItem(harnessDir);
+      if (outcome.code === "not_found") return { state: "rejected", outcome };
+      // The effect says it was not carried out, so the unspent grant is handed on again.
+      const { ref } = row.subject;
+      const effect = { kind: "work.merge", ref, status: "failed", note: outcome.message } as const;
+      return { state: "rejected", outcome, effects: [effect] };
+    }
     const facts = await hostFactsOf(engineFor(harnessDir, ctx.hangarRoot), item);
     if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
     if (isProblem(facts)) return { state: "rejected", outcome: outcomeOf("unavailable") };
@@ -1304,7 +1371,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
     mergeSha: string,
     by: "rule" | "person",
   ): Promise<Settlement> => {
-    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot);
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot, ctx.homeUrl);
     const ref = `${item.harnessId}/work/${item.wi}`;
     const failing =
       by === "rule" ? failingNames((await checksOf(engine, item.wi, mergeSha)) ?? []) : [];
@@ -1348,6 +1415,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       headSha: opened.headSha,
       method: "merge",
       by,
+      title: revertTitle(item.pr),
     });
     if (merged.state === "merged") {
       return { state: "succeeded", effects: [{ ...revertRef, status: "done" }] };
@@ -1370,7 +1438,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       acted.subject !== undefined
         ? ruleMergedItemOf(ctx.harnessDir, acted.subject.ref, plan?.pr)
         : undefined;
-    if (item === undefined) return { state: "failed", outcome: outcomeOf("not_found") };
+    if (item === undefined) return { state: "failed", outcome: noItem(ctx.harnessDir) };
     const merge = await hostMergeOf(engineFor(ctx.harnessDir, ctx.hangarRoot), item);
     if (merge.state === "unsaid") return { state: "unknown", outcome: outcomeOf("unavailable") };
     if (merge.state === "not-merged") return { state: "failed", outcome: outcomeOf("conflict") };
@@ -1395,7 +1463,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       return { state: "rejected", outcome: outcomeOf("forbidden") };
     }
     const item = mergeItemOf(ctx.harnessDir, ctx.receipt.target);
-    if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
+    if (item === undefined) return { state: "rejected", outcome: noItem(ctx.harnessDir) };
     // The commit reverted is the one the host says the pull request merged at.
     const merge = await hostMergeOf(engineFor(ctx.harnessDir, ctx.hangarRoot), item);
     if (merge.state === "unsaid") return { state: "rejected", outcome: outcomeOf("unavailable") };

@@ -6,29 +6,35 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
+import { writeHarnessIdentity } from "@crewhaus/control-records";
 import {
   openWorkStore,
   readAttempts,
   readOutcomes,
   readWorkspaces,
 } from "@crewhaus/tool-work/work-items";
-import { writeBindings } from "../../tool-work/src/workspace/bindings";
+import { writeBindings } from "@crewhaus/tool-work/workspace";
 // The package's own test set-up: a harness and a fake host with a real git server half.
 import {
   type Bench,
   HARNESS,
+  OTHER_SPEC_HASH,
   PERSON,
   REPO,
+  SPEC_HASH,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
   connectApp,
   plainGit,
 } from "../../tool-work/src/workspace/test-helpers";
 import { RUNTIME_RUNTIME } from "./areas/runtime";
 import { homeMergeEngine } from "./merges";
+import { plantHomeUrl } from "./test-helpers";
 import type { WorkHead } from "./work";
 import {
   WORKSPACE_REVOKER,
+  type WorkspaceHomeDeps,
   closeFinishedWorkspaces,
   homeWorkspaceEngine,
   reconcilePublish,
@@ -67,7 +73,7 @@ function receipt(over: Partial<CommandReceipt> = {}): CommandReceipt {
 async function stewarded() {
   const b = await bench();
   benches.push(b);
-  writeBindings(b.dir, b.bindings);
+  await bindActiveBuild(b.dir, b.bindings);
   writeFileSync(join(b.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   // Home's own environment holds another value under the same name.
   process.env[TOKEN_VARIABLE] = "homes-own-value-never-used";
@@ -77,8 +83,8 @@ async function stewarded() {
   if (!opened.ok) throw new Error(opened.message);
   b.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
   const head: WorkHead = { harnessDir: b.dir, harness: "hrn_00000000000000aa", target: "managed" };
-  const publishHome = async (r = receipt()) => {
-    const plan = workspaceCommands().publish(head, CALLER, wi);
+  const publishHome = async (r = receipt(), deps: WorkspaceHomeDeps = {}) => {
+    const plan = workspaceCommands(deps).publish(head, CALLER, wi);
     if (!plan.ok) return { refusal: plan.refusal };
     return { ...(await plan.effect(r)), receipt: r };
   };
@@ -88,6 +94,40 @@ async function stewarded() {
 }
 
 describe("work.publish from Home", () => {
+  test(
+    "a pull request links to Home's own configured address, and to none when it has none that is public",
+    async () => {
+      const HRN = "hrn_00000000000000aa";
+      for (const [homeUrl, linked] of [
+        ["https://home.example.com", true],
+        ["https://box.lan", false],
+        [undefined, false],
+      ] as const) {
+        const t = await stewarded();
+        writeHarnessIdentity(t.b.dir, { id: HRN, slug: "steward" });
+        plantHomeUrl(t.b.dir, HRN, "https://evil.example.com");
+        // A run judged the change; its own pull request was closed, so Home opens the next.
+        t.b.fake.interruptNextCreate("error");
+        await t.b.publish(t.engine, t.wi);
+        await t.engine.settle(t.wi, { actor: HARNESS });
+        t.b.fake.closePull(REPO, 1);
+        const answer = await t.publishHome(receipt(), homeUrl !== undefined ? { homeUrl } : {});
+        expect(answer).toMatchObject({ settle: { state: "succeeded" } });
+        const pr = "value" in answer ? (answer.value.attempt?.pr as number) : 0;
+        const body = String(t.b.fake.pullOf(REPO, pr)?.["body"]);
+        expect(body).toContain(t.wi);
+        expect(body).not.toContain("evil.example");
+        const link = `${homeUrl}/#/h/${HRN}/work/items/${t.wi}`;
+        expect([homeUrl, body.includes(link), body.includes("/#/h/")]).toEqual([
+          homeUrl,
+          linked,
+          linked,
+        ]);
+      }
+    },
+    SLOW,
+  );
+
   test(
     "refuses a change no run judged, with no request to open a pull request",
     async () => {
@@ -214,6 +254,30 @@ describe("between runs", () => {
       t.b.fake.mergePull(REPO, 1);
       expect(await trackHarnessOutcomes(t.b.dir)).toMatchObject({ checked: 1, wrote: 1, moved: 1 });
       expect(readOutcomes(t.b.dir).get(t.wi)).toMatchObject({ state: "merged" });
+    },
+    SLOW,
+  );
+
+  test(
+    "the tracker asks the host nothing while the bindings are not the active build's",
+    async () => {
+      const t = await stewarded();
+      expect(await t.b.publish(t.engine, t.wi)).toMatchObject({ ok: true, state: "done" });
+      t.b.fake.mergePull(REPO, 1);
+      const asked = t.b.fake.requests().length;
+      for (const stamp of [{ specHash: OTHER_SPEC_HASH }, {}]) {
+        writeBindings(t.b.dir, { ...t.b.bindings, ...stamp });
+        expect(await trackHarnessOutcomes(t.b.dir)).toEqual({
+          settled: 0,
+          checked: 0,
+          wrote: 0,
+          moved: 0,
+        });
+      }
+      expect(t.b.fake.requests()).toHaveLength(asked);
+      expect(readOutcomes(t.b.dir).get(t.wi)?.state).not.toBe("merged");
+      writeBindings(t.b.dir, { ...t.b.bindings, specHash: SPEC_HASH });
+      expect(await trackHarnessOutcomes(t.b.dir)).toMatchObject({ checked: 1, moved: 1 });
     },
     SLOW,
   );

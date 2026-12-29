@@ -382,6 +382,7 @@ export function createCommands(core: ControlCore): CommandsInternals {
           receipt: running,
           harnessDir,
           hangarRoot: core.hangarRoot,
+          ...(core.homeUrl !== undefined ? { homeUrl: core.homeUrl } : {}),
           ...(supervisor !== undefined ? { supervisor } : {}),
           drainRequest: core.drainRequest(harnessDir),
           now: core.now,

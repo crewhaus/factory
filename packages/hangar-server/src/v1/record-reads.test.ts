@@ -13,8 +13,8 @@ import {
   decisionsLedger,
   segmentRel,
 } from "@crewhaus/control-records";
-import { writeBindings } from "@crewhaus/tool-work/workspace";
 import { publishLedger, workspacesLedger } from "../../../tool-work/src/work-items/delivery";
+import { bindActiveBuild } from "../../../tool-work/src/workspace/test-helpers";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 
 const homes: V1Home[] = [];
@@ -50,7 +50,7 @@ async function withMerges(n: number): Promise<{ home: V1Home; id: string }> {
       items.map((wi, i) => ({ ...by, id: `${wi}:1`, wi, attempt: 1, state, pr: 100 + i })),
     ),
   );
-  writeBindings(dir, {
+  await bindActiveBuild(dir, {
     v: 1,
     repositories: [
       {
