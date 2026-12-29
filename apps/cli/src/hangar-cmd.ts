@@ -120,6 +120,7 @@ import { inviteAsLocalUser } from "./access-cmd";
 import { cliAgreementPort } from "./agreement-port";
 import { assistantModel } from "./assistant-model";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
 import { rotateTokenVerb } from "./hangar-rotate";
 import {
@@ -1592,6 +1593,7 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
         control ??= wireControl(
           {
             hangarRoot,
+            ...homeAddress(hangarRoot, opts.cwd),
             identity: opts.identity ?? currentLocalIdentity(),
             ...(opts.now !== undefined ? { now: opts.now } : {}),
             probe: withOwnStartTime(createProcessOps()),

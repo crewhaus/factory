@@ -129,7 +129,7 @@ import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
 import { type FirstLeaseOptions, mintFirstLeases, notFromHere } from "./first-lease";
-import { homeRefusal } from "./github-access";
+import { homeAddress, homeRefusal } from "./github-access";
 import { residentState } from "./hangar-service";
 import { homeLeaseOf } from "./mutating-lease";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
@@ -645,6 +645,7 @@ export function directControl(opts: DaemonCommandOptions): ControlService {
   return wireControl(
     {
       hangarRoot: resolveHangarRoot(env),
+      ...homeAddress(resolveHangarRoot(env), opts.cwd),
       harnessDirOf: (hrn) => openRegistrySafe(opts)?.get(hrn)?.dir,
       supervisorFor: (dir) => supervisorFor(resolveHarness(dir, opts), opts, { enabled: true }),
       releaseSupervisor: (_dir, supervisor) => supervisor.close(),

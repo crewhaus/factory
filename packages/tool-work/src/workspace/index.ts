@@ -17,8 +17,11 @@ export {
 } from "./acceptance";
 export {
   type AcceptanceJudgeConfig,
+  type ActiveBindingsRead,
   type BindingsFile,
   type DeclaredIntent,
+  NOT_ACTIVE_BINDINGS,
+  NO_BINDINGS,
   type RepositoryBinding,
   WORKSPACES_DIR,
   WorkspaceConfigError,
@@ -26,14 +29,19 @@ export {
   acceptanceIntent,
   acceptanceJudgeConfig,
   activeBindings,
+  activeBindingsIfReadable,
+  activeBindingsOrProblem,
+  activeBuildBindings,
   assertHarnessCwd,
   bindWorkspaceRepositories,
   bindingDirOf,
   ensureBindingDir,
   bindingsFileOf,
   isBranch,
+  noActiveBindings,
   parseWorkspaceConfig,
-  readBindings,
+  processBindings,
+  readActiveBindings,
   writeBindings,
 } from "./bindings";
 export {
@@ -107,6 +115,7 @@ export {
   type PublishText,
   type RevertBodyInput,
   mergeComment,
+  mergeCommitText,
   pullBody,
   pullTitle,
   revertBody,
@@ -164,5 +173,7 @@ export {
   branchTip,
   commitChecks,
   getPull,
+  pullCommits,
   pullFiles,
+  skipsChecks,
 } from "@crewhaus/tool-codehost/pulls";

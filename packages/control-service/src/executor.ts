@@ -47,6 +47,8 @@ export type ExecutorContext = {
   readonly harnessDir: string;
   /** Home's root, where the head keeps its records (the connection log among them). */
   readonly hangarRoot?: string;
+  /** Home's own configured address, for the links in what an executor posts. */
+  readonly homeUrl?: string;
   /**
    * The supervisor the head lends for this harness. Absent only for a kind its area
    * declares `unsupervised`: those act on records alone.

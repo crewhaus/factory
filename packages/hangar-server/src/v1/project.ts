@@ -55,6 +55,7 @@ import {
   weekBounds,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
+import { activeBindingsIfReadable, activeBindingsOrProblem } from "@crewhaus/tool-work/workspace";
 import { visibleToRequest } from "../access";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -74,6 +75,7 @@ function portsFor(dir: string, hangarRoot: string): ProjectPorts {
   return {
     sync: async (head, name, cmd) => {
       const answer = await syncBinding(head.harnessDir, name, {
+        build: activeBindingsOrProblem(head.harnessDir),
         env: env(),
         hangarRoot,
         actor: { by: "sys:home", via: "home", role: "system" },
@@ -83,6 +85,7 @@ function portsFor(dir: string, hangarRoot: string): ProjectPorts {
     },
     discover: async (head, opts) => {
       const answer = await discoverProject(head.harnessDir, {
+        build: activeBindingsOrProblem(head.harnessDir),
         env: env(),
         hangarRoot,
         actor: { by: opts.by, cmd: opts.cmd },
@@ -399,10 +402,11 @@ const projectExclude: V1Handler = async (ctx) => {
 function bindingViews(dir: string, harness: string) {
   const read = readConnectionBindings(dir);
   if (read.state !== "present") return [];
+  const build = activeBindingsIfReadable(dir);
   return Object.entries(read.file.bindings)
     .sort(([a], [b]) => (a < b ? -1 : 1))
     .map(([name, b]) => {
-      const step = bindingNextStep(dir, name, b, ` --harness ${harness}`);
+      const step = bindingNextStep(build, name, b, ` --harness ${harness}`);
       return {
         name,
         connection: b.connection,

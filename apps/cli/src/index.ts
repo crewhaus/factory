@@ -528,6 +528,7 @@ import {
   builtinToolsFor,
   categoriesForTool,
   registerToolConfigs,
+  stampedBlocks,
   toolsInCategory,
 } from "@crewhaus/tool-categories";
 import { registerMcpServer, registerOptionalMcpServer } from "@crewhaus/tool-mcp";
@@ -1680,7 +1681,6 @@ import { runSloProbe } from "./slo-doctor";
 import { makeSloRollback } from "./slo-rollback";
 import { buildSloSink, intakeGatePayload } from "./slo-sink";
 import { commitCliSpec, createSpecFile, exitOnOptimizeConflict, specRev } from "./spec-commit";
-import { specRevisionOf } from "./spec-revision-of";
 // Item 69 — `crewhaus state backup|restore` core (tarball snapshot of the
 // cwd `.crewhaus` state dir + full/merge restore), in a module with no
 // import-time side effects so it is unit-testable (this entry file runs an
@@ -3986,7 +3986,8 @@ const runEvalLib: typeof runEvalCore = (args) =>
  * run` makes exactly the registrations the compiled bundle makes. `$VAR`
  * values are read from this process's environment. A block the registrars
  * cannot apply — two different blocks for one package, an unset variable, a
- * malformed origin — stops the run with its message.
+ * malformed origin — stops the run with its message. `specHash` is the revision of the spec
+ * being run, for the repository bindings the run writes down.
  */
 async function applyToolConfigs(
   ir: {
@@ -3994,6 +3995,7 @@ async function applyToolConfigs(
     readonly toolConfigs: Readonly<Record<string, unknown>>;
   } & SpecChainBlocks &
     SpecRepositoryBlocks,
+  specHash?: string,
 ): Promise<void> {
   try {
     await registerToolConfigs(
@@ -4002,7 +4004,7 @@ async function applyToolConfigs(
       {
         env: process.env,
         chains: ir,
-        repositories: ir,
+        repositories: stampedBlocks(ir, specHash),
       },
     );
   } catch (err) {
@@ -4285,7 +4287,10 @@ async function runRun(args: ParsedArgs): Promise<void> {
   // Which security settings changed since the last start, named once.
   discloseSurfaceChange(absSpec, yamlText);
 
-  if (ir.target === "cli") return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath));
+  if (ir.target === "cli") {
+    const specHash = specRevision(yamlText);
+    return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath, specHash));
+  }
   if (ir.target === "browser") {
     return withRunSpecDir(absSpec, () => runRunBrowser(args, ir, runSpecDirOf(absSpec)));
   }
@@ -4465,7 +4470,9 @@ async function runRunsResume(args: ParsedArgs): Promise<void> {
   };
   // The resumed run is recorded as started by a resume, continuing the parked run.
   await runWithScope(runsResumeScope(target), () =>
-    withRunSpecDir(resolve(specPath), () => runRunCli(resumeArgs, ir, specPath)),
+    withRunSpecDir(resolve(specPath), () =>
+      runRunCli(resumeArgs, ir, specPath, specRevision(yamlText)),
+    ),
   );
 }
 
@@ -4504,6 +4511,8 @@ async function runRunCli(
   args: ParsedArgs,
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specPath: string,
+  /** The revision of the text `ir` was read from. */
+  specHash: string,
 ): Promise<void> {
   const resumeFlag = args.flags["resume"];
   const continueFlag = args.flags["continue"] === true;
@@ -4586,7 +4595,7 @@ async function runRunCli(
   if (ir.tools.length > 0) {
     // Section 14 — apply per-tool config (e.g. registerFetchConfig) before
     // loading the tools so first-call execution sees the registered config.
-    await applyToolConfigs(ir);
+    await applyToolConfigs(ir, specHash);
     const toolMap = await loadToolMap();
     tools = ir.tools.map((name) => {
       const tool = toolMap[name];
@@ -5254,7 +5263,7 @@ async function runRunCli(
       // Item 32 — stamp the spec name into any auto-assembled incident capture
       // (gated by CREWHAUS_INCIDENTS inside runtime-core).
       incidentSpec: { name: ir.name },
-      specRevision: specRevisionOf(specPath),
+      specRevision: specHash,
       ...(memoryRunOpt !== undefined ? { memory: memoryRunOpt } : {}),
       // v0.3.0 Goal 1 — the continuity seam (plan tail + requirements ledger
       // + teardown handoff), default-on unless the spec said
@@ -6054,7 +6063,13 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
 
   // The spec's real directory and its path: its record, and what its harness starts from,
   // are on the floor of every served turn.
-  const runtime = await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);
+  const runtime = await buildServeRuntime(
+    args,
+    cliIr,
+    runSpecDirOf(absSpec),
+    absSpec,
+    specRevision(yamlText),
+  );
   const version = cliVersion();
   const handle = createMcpServer({
     invoke: runtime.invoke,
@@ -6150,11 +6165,13 @@ async function buildServeRuntime(
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specDir: string,
   specFile: string,
+  /** The revision of the text `ir` was read from. */
+  specHash: string,
 ): Promise<{ invoke: McpInvoke; cleanup: () => Promise<void> }> {
   // Built-in tools (Section 14 per-tool config applied first).
   let tools: RegisteredTool[] = [];
   if (ir.tools.length > 0) {
-    await applyToolConfigs(ir);
+    await applyToolConfigs(ir, specHash);
     const toolMap = await loadToolMap();
     tools = ir.tools.map((name) => {
       const tool = toolMap[name];

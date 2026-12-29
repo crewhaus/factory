@@ -76,7 +76,7 @@ import { TOOL_FLAGS } from "@crewhaus/tool-registry-manifest/flags";
  */
 export function emitManaged(ir: IrManagedV0, opts: EmitReadmeOptions = {}): Bundle {
   const files = [
-    { path: "agent.ts", content: renderAgent(ir) },
+    { path: "agent.ts", content: renderAgent(ir, opts.specHash) },
     { path: "daemon.ts", content: renderDaemon(ir) },
   ];
   // Item 42 — generated bundle README; default ON (`crewhaus compile
@@ -554,7 +554,7 @@ function renderApprovalFields(ir: IrManagedV0, indent: string): string {
   );
 }
 
-function renderAgent(ir: IrManagedV0): string {
+function renderAgent(ir: IrManagedV0, specHash?: string): string {
   // Loop contract 0.4 (Batch B, G02) / 0.8.0 §4.4 — the in-loop gates
   // (`evaluation:`, `provability:`) through the gate composition root. Empty
   // pieces when the spec declares neither.
@@ -637,6 +637,7 @@ import type { RegisteredTool } from "@crewhaus/tool-catalog";`
         ...(ir.intent !== undefined ? { intent: ir.intent } : {}),
         ...(ir.evaluation !== undefined ? { evaluation: ir.evaluation } : {}),
         permissions: ir.permissions,
+        ...(specHash !== undefined ? { specHash } : {}),
       })
     : { imports: [], inits: [], registrations: [], sandbox: false };
   const thredzImports = thredzOn

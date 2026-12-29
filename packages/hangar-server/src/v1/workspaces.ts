@@ -23,8 +23,10 @@ import {
 } from "@crewhaus/control-service";
 import { outcomesLedger, publishLedger, workspacesLedger } from "@crewhaus/tool-work/work-items";
 import {
+  NO_BINDINGS,
+  activeBindingsIfReadable,
   attemptView,
-  readBindings,
+  noActiveBindings,
   workspaceSummaries,
   workspaceView,
 } from "@crewhaus/tool-work/workspace";
@@ -44,16 +46,23 @@ export const OUTCOMES_EVERY_MS = 10 * 60 * 1000;
 /** How often workspaces are tidied. */
 export const CLEANUP_EVERY_MS = 60 * 60 * 1000;
 
-const NO_REPOSITORIES =
-  "This harness delivers no work to a repository. Declare one under repositories in its crewhaus.yaml.";
+/**
+ * Why there are no bindings to act on, and what to do. Without a file no build has written any.
+ * One that can't be read, or that isn't the active build's, is there and can't be used.
+ */
+function withoutBindings(dir: string): {
+  readonly reason: "unsupported" | "unreachable";
+  readonly message: string;
+} {
+  const why = noActiveBindings(dir);
+  return why === undefined || why.state === "none"
+    ? { reason: "unsupported", message: NO_BINDINGS }
+    : { reason: "unreachable", message: why.message };
+}
 
-/** The bindings the harness's last boot wrote; unreadable reads as none. */
-function bindingsOf(dir: string) {
-  try {
-    return readBindings(dir);
-  } catch {
-    return undefined;
-  }
+function emptyWithoutBindings(items: readonly unknown[], dir: string) {
+  const { reason, message } = withoutBindings(dir);
+  return emptyOf(items, reason, message);
 }
 
 const list: V1Handler = async (ctx) => {
@@ -62,11 +71,10 @@ const list: V1Handler = async (ctx) => {
   const paging = pagingOf(ctx.query, "workspaces");
   const snapshot =
     dir === undefined ? [] : readPage(workspacesLedger(dir), { limit: 1 }).snapshotAt;
-  const bindings = dir === undefined ? undefined : bindingsOf(dir);
+  const bindings = dir === undefined ? undefined : activeBindingsIfReadable(dir);
   const all =
     dir === undefined ? [] : workspaceSummaries(dir, bindings !== undefined ? { bindings } : {});
   const items = all.slice(0, paging.limit);
-  const declares = bindings !== undefined;
   return {
     status: 200,
     body: {
@@ -82,13 +90,13 @@ const list: V1Handler = async (ctx) => {
         : {}),
       ...(dir === undefined
         ? emptyOf(items, "unreachable", "The harness folder is missing.")
-        : emptyOf(
-            items,
-            declares ? "no-data" : "unsupported",
-            declares
-              ? "No workspace yet. A run opens one when it starts on an accepted item."
-              : NO_REPOSITORIES,
-          )),
+        : bindings !== undefined
+          ? emptyOf(
+              items,
+              "no-data",
+              "No workspace yet. A run opens one when it starts on an accepted item.",
+            )
+          : emptyWithoutBindings(items, dir)),
     },
     ...(dir !== undefined ? { scrubDir: dir } : {}),
   };
@@ -96,7 +104,7 @@ const list: V1Handler = async (ctx) => {
 
 const get: V1Handler = async (ctx) => {
   const found = locate(ctx);
-  const bindings = bindingsOf(found.dir);
+  const bindings = activeBindingsIfReadable(found.dir);
   const view = workspaceView(found.dir, found.wi, {
     content: ctx.access.canReadContent(found.entry.id),
     ...(bindings !== undefined ? { bindings } : {}),
@@ -127,11 +135,12 @@ const publish: V1Handler = async (ctx) => {
   } as const;
   const replay = await replayedCommand(ctx, command);
   if (replay !== undefined) return acceptedAnswer(replay, {}, found.dir);
-  const planned = workspaceCommands({ hangarRoot: ctx.deps.hangarRoot }).publish(
-    headOf(ctx, found.entry, found.dir),
-    callerOf(ctx),
-    found.wi,
-  );
+  // The address its owner configured, never the one this request came to.
+  const { hangarRoot, baseUrl } = ctx.deps;
+  const planned = workspaceCommands({
+    hangarRoot,
+    ...(baseUrl !== undefined ? { homeUrl: baseUrl } : {}),
+  }).publish(headOf(ctx, found.entry, found.dir), callerOf(ctx), found.wi);
   if (!planned.ok) throw refusalError(planned.refusal);
   const { effect } = planned;
   const submitted = await submitCommand(ctx, {
@@ -163,9 +172,9 @@ export const WORK_WORKSPACES_CAPABILITY: CapabilityProvider = {
     if (dir === undefined) {
       return { supported: "unknown", reason: "The harness folder is missing." };
     }
-    return bindingsOf(dir) !== undefined
+    return activeBindingsIfReadable(dir) !== undefined
       ? { supported: true }
-      : { supported: false, reason: NO_REPOSITORIES, verb: null };
+      : { supported: false, reason: withoutBindings(dir).message, verb: null };
   },
 };
 

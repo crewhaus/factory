@@ -64,6 +64,7 @@ import {
   openVault,
 } from "@crewhaus/people/vault";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 import { resolveHangarRoot } from "./hangar-cmd";
 import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 import {
@@ -496,6 +497,7 @@ function controlFor(session: Session): ReturnType<typeof wireControl> {
   const control = wireControl(
     {
       hangarRoot: session.hangarRoot,
+      ...homeAddress(session.hangarRoot),
       identity: session.identity,
       now: session.now,
       probe: withOwnStartTime(createProcessOps()),

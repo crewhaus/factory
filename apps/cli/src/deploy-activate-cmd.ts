@@ -29,6 +29,7 @@ import {
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { createProcessOps } from "@crewhaus/harness-supervisor";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 
 export type DeployActivateOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -204,6 +205,7 @@ export async function deployActivate(
   const control = wireControl(
     {
       hangarRoot: resolveHangarRoot(env),
+      ...homeAddress(resolveHangarRoot(env), options.cwd),
       supervisorFor: () => undefined,
       drainRequest: () => async () => undefined,
       identity: currentLocalIdentity(),

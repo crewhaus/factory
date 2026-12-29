@@ -1,13 +1,14 @@
 /**
  * `permissions.delegation` (#514): the delegation ceiling. Absent, the IR carries no
  * `delegation` key and nothing moves; present, it lowers to `{maxDays}` on every shape
- * that has `permissions:`, moves the policy revision, and moves no emitted byte, since
+ * that has `permissions:`, moves the policy revision, and moves no emitted byte but the revision
+ * of the spec text a bundle binds its repositories with, since
  * no bundle reads it.
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { mergeWaits } from "@crewhaus/ir";
-import { policyRevision } from "@crewhaus/ir/policy";
+import { policyRevision, specRevision } from "@crewhaus/ir/policy";
 import { HARNESS_SETUP_PATHS } from "@crewhaus/permission-engine";
 import { parseSpec } from "@crewhaus/spec";
 import { CORPUS_TODAY } from "./__fixtures__/delta-090/regenerate";
@@ -409,12 +410,17 @@ describe("the merge member", () => {
     }
   });
 
-  test("a merge member moves no emitted byte", () => {
+  test("a merge member moves no emitted byte but the spec's own revision", () => {
     const base = `${cli}${REPO(false)}permissions:\n  rules: []\n  delegation:\n    max_days: 20\n`;
     const withMerge = `${cli}${REPO(false)}permissions:\n  rules: []\n  delegation:\n    max_days: 20\n    merge:\n      repositories: [app]\n      may_change: ["src/**/*.ts"]\n      held_out_checks: [[bun, test]]\n`;
     const a = compile(base, opts);
     const b = compile(withMerge, opts);
-    expect(b.files).toEqual(a.files);
+    const unstamped = (text: string, files: typeof a.files) => {
+      const revision = specRevision(text);
+      expect(files.some((f) => f.content.includes(`"specHash":"${revision}"`))).toBe(true);
+      return files.map((f) => ({ ...f, content: f.content.replaceAll(revision, "") }));
+    };
+    expect(unstamped(withMerge, b.files)).toEqual(unstamped(base, a.files));
     expect(b.warnings).toEqual(a.warnings);
   }, 20_000); // Compiles a cli spec twice.
 });

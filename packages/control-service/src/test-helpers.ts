@@ -22,7 +22,13 @@ import {
   openAccess,
 } from "@crewhaus/access-control";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
-import { type ApproverRead, type LeaseProbe, type Ledger, append } from "@crewhaus/control-records";
+import {
+  type ApproverRead,
+  type LeaseProbe,
+  type Ledger,
+  append,
+  readApproverProjection,
+} from "@crewhaus/control-records";
 import type { HarnessSupervisor, StartResult, StopResult } from "@crewhaus/harness-supervisor";
 import {
   type PendingApproval,
@@ -127,6 +133,30 @@ export type Rig = {
   readonly clock: { now: number };
 };
 
+/** An approver projection in the harness's folder that says Home is at `homeUrl`. */
+export function plantHomeUrl(harnessDir: string, harness: string, homeUrl: string): void {
+  const at = new Date().toISOString();
+  const projection = {
+    v: 1,
+    epoch: 1,
+    generatedAt: at,
+    harness,
+    owner: mintId("prn"),
+    governedSince: at,
+    members: [],
+    links: [],
+    homeUrl,
+  };
+  const control = join(harnessDir, ".crewhaus", "run", "control");
+  mkdirSync(control, { recursive: true });
+  writeFileSync(join(control, "approvers.json"), JSON.stringify(projection), { mode: 0o600 });
+  // The projection is one that is read, and it does say so.
+  const read = readApproverProjection(harnessDir);
+  if (read.state !== "present" || read.projection.homeUrl !== homeUrl) {
+    throw new Error(`the projection is not read: ${JSON.stringify(read)}`);
+  }
+}
+
 /** A service over a temp Home and one temp harness, with a fake probe and supervisor. */
 export function rig(
   options: {
@@ -151,6 +181,7 @@ export function rig(
     readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
     readonly agreements?: ControlDeps["agreements"];
     readonly observeExternal?: ControlDeps["observeExternal"];
+    readonly homeUrl?: string;
   } = {},
 ): Rig {
   const hangarRoot = options.hangarRoot ?? tempDir("control-service-home-");
@@ -185,6 +216,7 @@ export function rig(
       ...(options.observeExternal !== undefined
         ? { observeExternal: options.observeExternal }
         : {}),
+      ...(options.homeUrl !== undefined ? { homeUrl: options.homeUrl } : {}),
     },
     {
       mode: options.mode ?? "direct",

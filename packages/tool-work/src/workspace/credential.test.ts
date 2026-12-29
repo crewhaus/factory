@@ -282,6 +282,35 @@ describe("the build's token goes only to the servers the build names", () => {
     }
   });
 
+  test("while what the build declares can't be used, that is why it has none, and a connection's own still goes out", async () => {
+    const problem = "The settings are another build's.";
+    const ask = (dir: string, env: Record<string, string>, ...origins: string[]) =>
+      connectionCredential(dir, "app", {
+        build: { problem },
+        env,
+        repo: REPO,
+        purpose: "read",
+      }).provider({ origins, repo: REPO });
+    const bare = temp("credential-problem-");
+    await bindApp(bare, { credentialRef: undefined });
+    const own = temp("credential-problem-own-");
+    await bindApp(own);
+    const why = { ok: false, code: "credential_unavailable", message: problem } as const;
+    expect(await ask(bare, {}, "https://api.github.com")).toEqual(why);
+    expect(await ask(bare, {}, "https://ghe.example.com")).toEqual(why);
+    expect(await ask(own, {}, "https://ghe.example.com")).toEqual(why);
+    const token = secret();
+    expect(await ask(own, { [VARIABLE]: token }, "https://api.github.com")).toEqual({
+      ok: true,
+      token,
+    });
+    // The connection's own variable is missing: that is its reason.
+    expect(await ask(own, {}, "https://api.github.com")).toMatchObject({
+      ok: false,
+      message: expect.stringContaining(VARIABLE),
+    });
+  });
+
   test("a build that names no repository lends it to GitHub's own server", async () => {
     const build = { repositories: [], tokenEnv: "BUILD_HOST" };
     expect((await ask(none, build, "https://api.github.com")).answer).toEqual(lent);

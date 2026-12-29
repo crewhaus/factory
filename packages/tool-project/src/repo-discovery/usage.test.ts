@@ -44,7 +44,7 @@ function tempDir(prefix: string): string {
 
 const NOW = Date.parse("2026-11-26T12:00:00.000Z");
 const ACTOR = { by: mintId("prn") };
-const deps = { env: {}, actor: ACTOR, now: () => NOW };
+const deps = { env: {}, build: undefined, actor: ACTOR, now: () => NOW };
 
 async function connected(name: string, text: string) {
   const harness = tempDir("tool-project-usage-");

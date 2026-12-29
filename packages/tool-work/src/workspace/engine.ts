@@ -769,8 +769,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     repo: string,
     purpose: CredentialPurpose,
   ): CredentialProvider {
-    const b = deps.bindings();
-    const build = b !== undefined && "repositories" in b ? b : undefined;
+    const build = deps.bindings();
+    const tokenEnv = build !== undefined && "repositories" in build ? build.tokenEnv : undefined;
     const hangarRoot = deps.hangarRoot ?? harnessHangarRoot(harnessDir, env);
     const chosen = connectionCredential(harnessDir, name, {
       build,
@@ -779,7 +779,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       purpose,
       ...(hangarRoot !== undefined ? { hangarRoot } : {}),
     });
-    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== build?.tokenEnv) {
+    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
       credentialEnvs.add(chosen.credentialEnv);
     }
     return chosen.provider;

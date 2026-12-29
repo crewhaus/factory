@@ -977,7 +977,17 @@ export type SpecRepositoryBlocks = {
    * your project's checks on this computer" (#517).
    */
   readonly permissions?: { readonly decisionPolicy?: { readonly localChecks?: true } };
+  /** The revision of the spec text this build is made from ({@link stampedBlocks}). */
+  readonly specHash?: string;
 };
+
+/** A spec's blocks with the revision of its text beside them; the same blocks without one. */
+export function stampedBlocks<T extends object>(
+  blocks: T,
+  specHash: string | undefined,
+): T & Pick<SpecRepositoryBlocks, "specHash"> {
+  return specHash === undefined ? blocks : { ...blocks, specHash };
+}
 
 /** What every `repositories`-sourced registrar receives. */
 export type RepositoryBootConfig = {
@@ -993,6 +1003,11 @@ export type RepositoryBootConfig = {
    * is there. Carried only when the agreement says so.
    */
   readonly localChecks?: true;
+  /**
+   * The revision of the spec text the build was made from. Home acts on the bindings a boot
+   * writes only while this is the active deployment's.
+   */
+  readonly specHash?: string;
 };
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -1056,6 +1071,7 @@ export function planRepositoryInits(
       ...(blocks?.permissions?.decisionPolicy?.localChecks === true
         ? { localChecks: true as const }
         : {}),
+      ...(blocks?.specHash !== undefined ? { specHash: blocks.specHash } : {}),
     };
     out.push({
       key: "repositories",

@@ -31,6 +31,7 @@ export const REASON_WORDS: Readonly<Record<string, string>> = {
   unusual_file:
     "it changes a symbolic link, a submodule, or a file that isn't plain text or has an unusual name",
   review_required: "a review is required",
+  skips_checks: "a commit message tells the code host to skip its checks",
   over_limit: "it is too large",
   stale: "the base or the branch moved",
   no_evidence: "nothing to check it against",

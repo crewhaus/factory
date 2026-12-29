@@ -198,3 +198,9 @@ recorded by managed-runs: the emitted `dispatch` calls `managedRuns.runFederated
 `authority.present.digests.json`, `repositories.present.digests.json`, `schedule-object.digests.json`,
 `schedule-lanes.present.digests.json` and `schedule-catchup.present.digests.json`. No `agent.ts` and no other shape
 moves.
+
+**The build a bundle's repositories come from — the `repositories` specs only.** The one call,
+`bindWorkspaceRepositories({…})`, carries `specHash` as its last key: `specRevision` of the text compiled, the same
+revision the bundle's stamp and the deployment record hold. Moved: the entry file that makes the call, once for each
+of the five shapes of `repositories.present.digests.json` (`daemon.ts` on channel, `agent.ts` on the others). A spec
+that binds no repository prints nothing, so no other digest moves.

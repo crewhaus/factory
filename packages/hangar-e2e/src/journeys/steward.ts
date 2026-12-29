@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
+import { casAppend, deploymentsLedger } from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import {
@@ -41,6 +42,26 @@ export type Steward = {
   stop(): Promise<void>;
 };
 
+/** Leave what the active build's boot does: its deployment, and the bindings with its stamp. */
+async function bootActiveBuild(dir: string, bindings: BindingsFile): Promise<void> {
+  const specHash = `sha256:${"5".repeat(64)}`;
+  const row = {
+    id: mintId("dep"),
+    artifact: { digest: "d".repeat(64), specHash, shape: "cli", entry: "dist/agent.ts" },
+    policyRevision: `sha256:${"b".repeat(64)}`,
+  };
+  const ledger = deploymentsLedger(dir);
+  await casAppend(ledger, row.id, null, { ...row, state: "prepared" });
+  const activatedAt = new Date().toISOString();
+  const done = await casAppend(ledger, row.id, "prepared", {
+    ...row,
+    state: "active",
+    activatedAt,
+  });
+  if (!done.ok) throw new Error(`the deployment was not written: ${done.reason}`);
+  writeBindings(dir, { ...bindings, specHash });
+}
+
 /** Make `dir` (a seeded harness) a steward of one repository with one accepted item. */
 export async function steward(dir: string): Promise<Steward> {
   const token = ["e2e", "host", randomUUID()].join("-");
@@ -70,7 +91,7 @@ export async function steward(dir: string): Promise<Steward> {
       },
     ],
   };
-  writeBindings(dir, bindings);
+  await bootActiveBuild(dir, bindings);
   writeFileSync(join(dir, ".env"), `${TOKEN_VARIABLE}=${token}\n`, { mode: 0o600 });
   const env = { PATH: process.env["PATH"], [TOKEN_VARIABLE]: token };
   const engine = createWorkspaceEngine({
@@ -110,7 +131,7 @@ export async function steward(dir: string): Promise<Steward> {
         rc: createRunContext(),
       });
     },
-    track: () => syncOutcomes(dir, { env }),
+    track: () => syncOutcomes(dir, { env, bindings }),
     creates: () =>
       fake.writes().filter((w) => w.method === "POST" && w.path.endsWith("/pulls")).length,
     stop: () => fake.stop(),

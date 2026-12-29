@@ -41,6 +41,7 @@ import { terminalSafe } from "@crewhaus/run-inspect";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
+import { activeBindingsOrProblem } from "@crewhaus/tool-work/workspace";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
@@ -417,6 +418,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       plan = projectCommands({
         sync: async (h, n, cmd) => {
           const answer = await syncBinding(h.harnessDir, n, {
+            build: activeBindingsOrProblem(h.harnessDir),
             env: harnessEnv,
             // Home's own root decides whether the connection still stands.
             hangarRoot: home.hangarRoot,
