@@ -29,8 +29,10 @@ import {
   type CreationGenerateRequest,
   type CreationIntentRequest,
   type CreationSourceRequest,
+  type CreationStartEnd,
   type CreationStartRequest,
   type CreationStartView,
+  type CreationStartWhy,
   type ErrorCode,
   isId,
   mintId,
@@ -62,6 +64,7 @@ import {
 import {
   type AgreementDraft,
   type BeginStep,
+  HARNESS_AT_WORK,
   type HarnessChecks,
   SESSION_FILES_REFUSED,
   SessionError,
@@ -106,13 +109,9 @@ import {
   createProcessOps,
   installCommand,
   observeRunfile,
+  readRunfile,
 } from "@crewhaus/harness-supervisor";
-import {
-  BUILD_JOB_KIND,
-  INSTALL_JOB_KIND,
-  buildJobArgv,
-  installJobArgv,
-} from "@crewhaus/harness-supervisor/job-kinds";
+import { BUILD_JOB_KIND, buildJobArgv } from "@crewhaus/harness-supervisor/job-kinds";
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import {
   type RequestAccess,
@@ -133,9 +132,15 @@ import {
 } from "./deployments";
 import { V1Error } from "./errors";
 import { addCorrection } from "./examples";
-import { type StartedJob, rehearseAskOf, startHarnessJob, startRehearsal } from "./harness-jobs";
+import {
+  type StartedJob,
+  rehearseAskOf,
+  startHarnessJob,
+  startRehearsal,
+  submitInstall,
+} from "./harness-jobs";
 import { fleetSnapshot } from "./lists";
-import { liveDirOr409 } from "./resolve";
+import { liveDirOf, liveDirOr409 } from "./resolve";
 import {
   type Submitted,
   acceptedAnswer,
@@ -499,7 +504,14 @@ const get: V1Handler = async (ctx) => {
     hidden: HIDDEN,
     ...(sandboxFor !== undefined ? { sandboxFor } : {}),
   });
-  return { status: 200, body: { session } };
+  const { built } = session;
+  const entry = session.harness === null ? undefined : ctx.deps.registry.get(session.harness);
+  if (built === null || built.start === null || entry === undefined) {
+    return { status: 200, body: { session } };
+  }
+  // The session keeps closed words of a start; here they are said, with what puts it right.
+  const start = startSaid(ctx, entry, built.start as CreationStartEnd);
+  return { status: 200, body: { session: { ...session, built: { ...built, start } } } };
 };
 
 // ---------------------------------------------------------------------------
@@ -825,12 +837,25 @@ function buildOf(crs: string, { dir }: Made): LedgerRecord {
   return build;
 }
 
-/** Each session's step on its harness now, by session: the job at work, and its whole end. */
-type Going = { readonly jobId?: string; readonly over: Promise<void> };
+/**
+ * Each session's step on its harness now, by session: the job at work, its whole end, and for an
+ * activation the moment the build runs, after which there is no setup left to cancel.
+ */
+type Going = {
+  readonly jobId?: string;
+  readonly activated?: Promise<void>;
+  readonly over: Promise<void>;
+};
 const going = new Map<string, Going>();
 
 /** Remember a step until it ended, so a cancel can stop it and wait. */
-function track(ctx: V1Context, crs: string, step: Promise<unknown>, job?: StartedJob): void {
+function track(
+  ctx: V1Context,
+  crs: string,
+  step: Promise<unknown>,
+  more: { readonly job?: StartedJob; readonly activated?: Promise<void> } = {},
+): void {
+  const { job, activated } = more;
   const key = `${rootOf(ctx)}:${crs}`;
   const over = step.then(
     () => undefined,
@@ -839,19 +864,27 @@ function track(ctx: V1Context, crs: string, step: Promise<unknown>, job?: Starte
       ctx.deps.onWarn(`hangar-server: a setup's step did not end: ${(err as Error).message}`);
     },
   );
-  const now: Going = { ...(job !== undefined ? { jobId: job.jobId } : {}), over };
+  const now: Going = {
+    ...(job !== undefined ? { jobId: job.jobId } : {}),
+    ...(activated !== undefined ? { activated } : {}),
+    over,
+  };
   going.set(key, now);
   void over.then(() => {
     if (going.get(key) === now) going.delete(key);
   });
 }
 
-/** Stop what this Home runs on a session's harness, and wait until the session is let go. */
+/**
+ * Stop the build or the rehearsal this Home runs on a session's harness, and wait until the
+ * session is let go. An activation is waited for only until its build runs: what comes after it
+ * is the harness's, and a cancel does not stop it.
+ */
 async function stopGoing(ctx: V1Context, crs: string): Promise<void> {
   const now = going.get(`${rootOf(ctx)}:${crs}`);
   if (now === undefined) return;
   if (now.jobId !== undefined) ctx.deps.cancelJob?.(now.jobId);
-  await now.over;
+  await Promise.race([now.over, ...(now.activated !== undefined ? [now.activated] : [])]);
 }
 
 /** Run one step as a job: the session is held until the job ended, and then says how it went. */
@@ -877,7 +910,7 @@ function madeByJob(
           return job.ended.then(() => undefined);
         },
       );
-      track(ctx, crs, stepEnds, job);
+      track(ctx, crs, stepEnds, job !== undefined ? { job } : {});
       return { harness: made.entry.id, ...(job !== undefined ? { job: job.jobId } : {}) };
     },
     { on: made, open: true },
@@ -894,7 +927,7 @@ const build: V1Handler = async (ctx) => {
     needs: ["h.deploy"],
   };
   return madeByJob(ctx, crs, made, "build", (receipt) =>
-    startHarnessJob(ctx, made.entry, job, { receipt, by: receipt.actor }),
+    startHarnessJob(ctx, made.entry, job, receipt),
   );
 };
 
@@ -916,18 +949,56 @@ const gates: V1Handler = async (ctx) => {
   return { status: 200, body, scrubDir: dir };
 };
 
-const NOT_STARTED = "It is activated, and could not be started.";
+const START_SAYS: Readonly<Record<CreationStartWhy, string>> = {
+  "not-made": "It is activated, and could not be started",
+  "runs-this": "It already runs this build.",
+  "runs-another": "It still runs another build. Restart it to run this one.",
+  "runs-unknown":
+    "It runs already, and which build it runs is not known. Restart it to be sure it runs this one.",
+};
+
+/** How a start ended, in words, with the command that puts right what stopped it. */
+function startSaid(
+  ctx: V1Context,
+  entry: HangarHarnessEntry,
+  end: CreationStartEnd,
+): CreationStartView {
+  const { why, cmd } = end;
+  if (end.state === "starting" || why === undefined) return end;
+  if (why === "runs-this") return { ...end, message: START_SAYS[why] };
+  if (why !== "not-made") {
+    return { ...end, message: START_SAYS[why], verb: `crewhaus daemon restart ${entry.id}` };
+  }
+  const dir = liveDirOf(entry);
+  const receipt =
+    cmd === undefined || dir === undefined
+      ? undefined
+      : ctx.deps.control.commands.get({ harness: dir }, cmd);
+  const because = receipt?.outcome?.message;
+  return {
+    ...end,
+    message: `${START_SAYS[why]}${because === undefined ? "" : ` (${because})`}.`,
+    verb: `crewhaus daemon start ${entry.id}`,
+  };
+}
+
+/** Which build a harness that is up runs, beside the active one: by what its start recorded. */
+function runsWhich(dir: string): CreationStartWhy {
+  const active = currentBuild(dir);
+  const runs = readRunfile(dir)?.artifactDigest;
+  const wanted = active === undefined ? undefined : artifactOf(active)?.digest;
+  if (runs === undefined || wanted === undefined) return "runs-unknown";
+  return runs === wanted ? "runs-this" : "runs-another";
+}
 
 /** Ask Home's supervisor to start the harness, as a command of its own. Never throws. */
-async function startNow(ctx: V1Context, { entry, dir }: Made): Promise<CreationStartView> {
-  const verb = `crewhaus daemon start ${entry.id}`;
+async function startNow(ctx: V1Context, { entry, dir }: Made): Promise<CreationStartEnd> {
   // The activation's key is its own: this is another command.
   const { idempotency: _its, ...own } = ctx;
   try {
     const state = await ctx.deps.observedDaemonState(entry);
     if (state === "running" || state === "starting") {
-      const message = "It still runs its earlier build. Restart it to run this one.";
-      return { state: "not-started", message, verb: `crewhaus daemon restart ${entry.id}` };
+      return { state: "not-started", why: runsWhich(dir) };
     }
     const { receipt } = await submitCommand(
       { ...own, body: {} },
@@ -938,14 +1009,11 @@ async function startNow(ctx: V1Context, { entry, dir }: Made): Promise<CreationS
       },
     );
     return receipt.state === "rejected" || receipt.state === "failed"
-      ? { state: "not-started", cmd: receipt.id, message: NOT_STARTED, verb }
+      ? { state: "not-started", cmd: receipt.id, why: "not-made" }
       : { state: "starting", cmd: receipt.id };
   } catch (err) {
-    const message = err instanceof V1Error ? err.message : NOT_STARTED;
-    if (!(err instanceof V1Error)) {
-      ctx.deps.onWarn(`hangar-server: a start was not made: ${(err as Error).message}`);
-    }
-    return { state: "not-started", message, verb };
+    ctx.deps.onWarn(`hangar-server: a start was not made: ${(err as Error).message}`);
+    return { state: "not-started", why: "not-made" };
   }
 }
 
@@ -986,6 +1054,7 @@ const activate: V1Handler = async (ctx) => {
   checkActivation(ctx, dir, ask);
   buildOf(crs, made);
   const move = { now: () => new Date(ctx.deps.now()) };
+  const activated = Promise.withResolvers<void>();
   let confirmed: { readonly build: LedgerRecord; readonly begin: BeginStep } | undefined;
   const hold = async (submit: () => Promise<Submitted<Ended>>) => {
     const submitted = Promise.withResolvers<Submitted<Ended>>();
@@ -1001,7 +1070,7 @@ const activate: V1Handler = async (ctx) => {
         submitted.resolve(await submit());
       },
     );
-    track(ctx, crs, over);
+    track(ctx, crs, over, { activated: activated.promise });
     over.catch(submitted.reject);
     return submitted.promise;
   };
@@ -1024,6 +1093,7 @@ const activate: V1Handler = async (ctx) => {
           record = answer.record;
         }
         markActivated(rootOf(ctx), crs, { cmd: receipt.id, ...move });
+        activated.resolve();
         const deployment = servedDeployment(record, entry);
         const done = (start?: CreationStartView) =>
           answered.resolve({
@@ -1051,17 +1121,13 @@ const activate: V1Handler = async (ctx) => {
           return { state: "succeeded" };
         }
         if (install === undefined) {
-          done(await startNow(ctx, made));
-          return { state: "succeeded" };
+          const start = await startNow(ctx, made);
+          done(startSaid(ctx, entry, start));
+          return { state: "succeeded", start };
         }
-        let job: StartedJob;
+        let queued: Awaited<ReturnType<typeof submitInstall>>;
         try {
-          job = startHarnessJob(
-            ctx,
-            entry,
-            { kind: INSTALL_JOB_KIND, argv: installJobArgv() },
-            { by: receipt.actor },
-          );
+          queued = await submitInstall(ctx, entry, dir);
         } catch {
           done({
             state: "not-started",
@@ -1070,13 +1136,13 @@ const activate: V1Handler = async (ctx) => {
           });
           return { state: "needs-user-action", remedy: "install-runtime-packages" };
         }
-        done({ state: "installing" });
-        const ended = await job.ended;
+        done({ state: "installing", cmd: queued.cmd });
+        const ended = await queued.job.ended;
         if (ended?.state !== "done") {
           return { state: "needs-user-action", remedy: "install-runtime-packages" };
         }
-        await startNow(ctx, made);
-        return { state: "succeeded" };
+        // The answer was given before this: the session keeps how the start went.
+        return { state: "succeeded", start: await startNow(ctx, made) };
       });
       // An error before the answer is the answer; one after it is Home's own to say.
       stepEnds.catch(answered.reject);
@@ -1105,7 +1171,7 @@ const correct: V1Handler = async (ctx) => {
   return act(
     ctx,
     crs,
-    (receipt) => ({ case: addCorrection(made.dir, row, expected, receipt.id) }),
+    async (receipt) => ({ case: await addCorrection(made.dir, row, expected, receipt.id) }),
     { on: made },
   );
 };
@@ -1121,7 +1187,8 @@ const resumeSession: V1Handler = async (ctx) => {
 
 /**
  * Cancelling stops the session's own jobs first, and waits for them to end. What Home did not
- * start, a command in a terminal, is never stopped from here.
+ * start, a command in a terminal, is never stopped from here. A setup whose build was activated
+ * has nothing left to cancel, and is told so at once.
  */
 const cancel: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
@@ -1158,7 +1225,9 @@ function harnessChecks(ctx: V1Context, viewer: SessionViewer): HarnessChecks {
       const state = await ctx.deps.observedDaemonState(entry);
       return state === "running" || state === "starting" || state === "draining";
     },
-    held: (dir) => ctx.deps.registry.heldBy(dir, { forAnyone: true }),
+    held: (dir) =>
+      ctx.deps.registry.heldBy(dir, { forAnyone: true }) ??
+      (ctx.deps.harnessAtWork?.(entryOf(dir)?.dir ?? dir) === true ? HARNESS_AT_WORK : undefined),
   };
 }
 

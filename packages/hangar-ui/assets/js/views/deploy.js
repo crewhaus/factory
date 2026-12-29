@@ -11,20 +11,11 @@
  */
 
 import { api } from "../api.js";
-import {
-  clear,
-  copyBtn,
-  dot,
-  el,
-  emptyState,
-  jsonPre,
-  scrollRegion,
-  skeleton,
-  toast,
-} from "../dom.js";
+import { clear, copyBtn, dot, el, emptyState, jsonPre, scrollRegion, skeleton } from "../dom.js";
 import { actionBar } from "../inspect/actions.js";
 import { deploymentRow } from "../supervision.js";
 import { openDialog } from "../ui/dialog.js";
+import { announce } from "../ui/live.js";
 import { call, createAction } from "../v1.js";
 import {
   BUILD_COPY,
@@ -32,6 +23,7 @@ import {
   gateList,
   gateRows,
   rehearsalCard,
+  rehearsalEnd,
   rehearsalOf,
   rehearseForm,
 } from "./create-build.js";
@@ -293,8 +285,23 @@ export async function renderDeploy(root, ctx) {
 const POLL_MS = 1500;
 
 /**
+ * Draw the page again after something on it changed which build is which, with what came of it in
+ * words at its top: the control that did it is gone, so focus goes to those words, unless the
+ * person went on to something else.
+ */
+async function drawnAgain(root, ctx, words) {
+  await renderDeploy(root, ctx);
+  const line = el("p", { tabindex: "-1", id: "deploy-said", text: words });
+  root.insertBefore(line, root.firstChild);
+  const on = document.activeElement;
+  if (on === null || on === document.body || !on.isConnected) line.focus();
+  else announce(words);
+}
+
+/**
  * Wait for the rehearsal a job runs: the newest one of this build that was not there before, once
- * it ended, or the job's own words when it left none. `null` once the page is gone.
+ * it ended or its job did, whatever its row says by then, or the job's own words when it left
+ * none. `null` once the page is gone.
  */
 async function awaitRehearsal(ctx, dep, before, job, page) {
   for (;;) {
@@ -304,21 +311,26 @@ async function awaitRehearsal(ctx, dep, before, job, page) {
     const row = (listed.ok ? (listed.body?.items ?? []) : []).find(
       (r) => r?.deployment === dep && !before.has(r.id),
     );
-    if (row !== undefined && row.state !== "running") return { rh: String(row.id) };
+    if (row !== undefined && row.state !== "running") {
+      return { rh: String(row.id), said: rehearsalEnd(row) };
+    }
     const jobs = await api.jobs().catch(() => null);
     const ended = (jobs?.recent ?? []).find((j) => j?.jobId === job);
-    if (ended !== undefined && row === undefined) {
-      return { said: typeof ended.error === "string" ? ended.error : BUILD_COPY.notRehearsed };
-    }
+    if (ended === undefined) continue;
+    const why = typeof ended.error === "string" ? ended.error : "";
+    return { said: [BUILD_COPY.notRehearsed, why].filter(Boolean).join(" ") };
   }
 }
 
 /** "Rehearse": what to run and what it may do, above the table, then what it showed. */
 async function rehearseBuild(ctx, dep, above) {
   const heading = el("h3", { class: "card-title", tabindex: "-1", text: `Rehearse ${dep}` });
+  const known = await call("rehearsals.list", { params: { h: ctx.id }, query: { limit: "1" } });
+  if (!above.isConnected) return;
   const form = rehearseForm({
     example: null,
-    sandbox: true,
+    // Offered only where Home says there is one.
+    sandbox: known.ok && known.body?.sandbox === true,
     idBase: "deploy-rehearse",
     radios,
     field,
@@ -342,7 +354,7 @@ async function rehearseBuild(ctx, dep, above) {
       : { said: String(sent.error.message) };
     if (ended === null) return;
     go.setAttribute("aria-disabled", "false");
-    says.textContent = ended.said ?? BUILD_COPY.rehearsed;
+    says.textContent = ended.said;
     if (ended.rh === undefined) return;
     const answer = await call("rehearsals.get", { params: { h: ctx.id, rh: ended.rh } });
     shown.replaceChildren(
@@ -375,6 +387,18 @@ async function rehearseBuild(ctx, dep, above) {
 export const rollbackTwin = (to, from, id) =>
   `crewhaus deploy rollback --to ${to} --from ${from} --harness ${id}`;
 
+/** What is left to do once an earlier build is the active one, by whether the harness is up. */
+async function afterRollback(id) {
+  const now = await call("harnesses.get", { params: { h: id } });
+  const state = now.ok ? now.body?.display?.state : undefined;
+  if (["running", "idle", "paused", "draining"].includes(state)) {
+    return "Restart the harness to run it.";
+  }
+  return ["stopped", "crashed", "disabled"].includes(state)
+    ? "It is used the next time the harness starts."
+    : "A harness that is running keeps its build until it is restarted.";
+}
+
 /** "Roll back to this build": both builds are named and confirmed first. */
 function rollbackControl(root, ctx, to, from) {
   const said = el("div", { role: "status", "aria-live": "polite" });
@@ -382,17 +406,21 @@ function rollbackControl(root, ctx, to, from) {
     class: "btn",
     type: "button",
     text: "Roll back to this build",
-    "aria-label": `Roll back to build ${to.id}`,
+    "aria-label": `Roll back to this build, ${to.id}`,
   });
   open.addEventListener("click", () => {
     const yes = el("button", { class: "btn btn-danger", type: "button", text: "Roll back" });
-    const no = el("button", { class: "btn", type: "button", text: "Keep the build that runs" });
+    const no = el("button", { class: "btn", type: "button", text: "Keep the active build" });
     const dialog = openDialog({
       title: "Roll back to an earlier build?",
       initialFocus: no,
       body: [
-        el("p", null, ["This one runs again: ", el("code", { text: to.id }), `, from ${to.when}.`]),
-        el("p", null, ["It replaces: ", el("code", { text: from.id }), `, from ${from.when}.`]),
+        el("p", null, [
+          "This one becomes active: ",
+          el("code", { text: to.id }),
+          `, from ${to.when}.`,
+        ]),
+        el("p", null, ["Instead of: ", el("code", { text: from.id }), `, from ${from.when}.`]),
         el("p", {
           text: "Your saved settings stay as they are. A running harness keeps its build until it is restarted.",
         }),
@@ -410,9 +438,8 @@ function rollbackControl(root, ctx, to, from) {
       }).run();
       dialog.close();
       if (!answer.ok && answer.error.reason === "build_changed") {
-        // Another build runs than the one that was named: the page shows it, and nothing was done.
-        await renderDeploy(root, ctx);
-        toast(String(answer.error.message));
+        // Another build is active than the one that was named: the page shows it, and nothing was done.
+        await drawnAgain(root, ctx, String(answer.error.message));
         return;
       }
       if (!answer.ok) {
@@ -424,13 +451,14 @@ function rollbackControl(root, ctx, to, from) {
         );
         return;
       }
-      await renderDeploy(root, ctx);
-      toast(
-        answer.body?.savedSpecDiffers === true
-          ? "The earlier build runs again. Your saved settings are other ones: the next build uses them."
-          : "The earlier build runs again.",
-        "info",
-      );
+      const words = [
+        "The earlier build is the active one now.",
+        await afterRollback(ctx.id),
+        ...(answer.body?.savedSpecDiffers === true
+          ? ["Your saved settings are other ones: the next build uses them."]
+          : []),
+      ];
+      await drawnAgain(root, ctx, words.join(" "));
     });
   });
   return el("div", null, [open, said]);
@@ -449,7 +477,7 @@ function activateControl(root, ctx, dep, above) {
     class: "btn btn-primary",
     type: "button",
     text: "Activate this build",
-    "aria-label": `Activate build ${dep}`,
+    "aria-label": `Activate this build, ${dep}`,
     onclick: async () => {
       // Still the focused control while it works: a disabled one would lose focus.
       if (button.getAttribute("aria-disabled") === "true") return;
@@ -457,8 +485,7 @@ function activateControl(root, ctx, dep, above) {
       try {
         const res = await api.deploymentActivate(ctx.id, dep, {});
         if (res && res.ok === true) {
-          toast(`Activated ${dep}`, "info");
-          await renderDeploy(root, ctx);
+          await drawnAgain(root, ctx, `Activated ${dep}.`);
           return;
         }
         refuse(res?.body);
@@ -473,7 +500,7 @@ function activateControl(root, ctx, dep, above) {
     class: "btn",
     type: "button",
     text: "See what's missing",
-    "aria-label": `See what build ${dep} is missing`,
+    "aria-label": `See what's missing for build ${dep}`,
     onclick: async () => {
       const answer = await call("deployments.gates", { params: { h: ctx.id, dep } });
       if (!answer.ok) return refuse({ message: answer.error.message });

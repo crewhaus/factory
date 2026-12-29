@@ -9,6 +9,7 @@ import {
   readRehearsals,
   rehearsalOf,
   rehearsalsLedger,
+  standingRehearsal,
 } from "./rehearsals";
 import { jsonLine, plant, removeTempDirs, snapshotTree, tempDir } from "./test-helpers";
 
@@ -53,6 +54,27 @@ describe("the rehearsals of a harness", () => {
     });
     append(ledger, again as never);
     expect(readRehearsals(root)).toEqual({ state: "present", rows: [done], unread: 0 });
+  });
+
+  test("one whose process is provably gone was interrupted; any other row stands as it is", () => {
+    const at = "2026-11-01T00:00:00.000Z";
+    const probe = (alive: boolean | undefined, started?: number) => ({
+      isAlive: () => alive,
+      startTimeMs: () => started,
+    });
+    const stands = (state: string, p: ReturnType<typeof probe>, host = "here") => {
+      const got = standingRehearsal(row({ state } as never), p, host);
+      return [got.state, got.reason];
+    };
+    const interrupted = ["failed", "interrupted"];
+    expect(stands("running", probe(false))).toEqual(interrupted);
+    // Another process has its number by now.
+    expect(stands("running", probe(true, Date.parse(at) + 60_000))).toEqual(interrupted);
+    expect(stands("running", probe(true, Date.parse(at)))).toEqual(["running", undefined]);
+    // Nobody can say so of another computer's process, or of one that can't be asked.
+    expect(stands("running", probe(false), "elsewhere")).toEqual(["running", undefined]);
+    expect(stands("running", probe(undefined))).toEqual(["running", undefined]);
+    expect(stands("completed", probe(false))).toEqual(["completed", undefined]);
   });
 
   test("a row a reader cannot decide by is counted, and is no rehearsal", () => {

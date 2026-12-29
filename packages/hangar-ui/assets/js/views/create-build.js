@@ -36,11 +36,15 @@ export const BUILD_COPY = Object.freeze({
   building: "Building your harness.",
   built: "It is built.",
   notBuilt: "It was not built.",
+  builtRed: "It is built, but it does not start cleanly.",
+  notRebuilt: "The new build was not made. The earlier one is still here.",
+  buildUnknown: "It is not known whether the build was made. Build it again.",
   rehearse:
     "The rehearsal reads for real. Anything that would change the outside world is recorded instead of done.",
   rehearsing: "Rehearsing it.",
   rehearsed: "The rehearsal is done.",
   notRehearsed: "The rehearsal did not finish.",
+  rehearsalUnknown: "It is not known how the rehearsal ended. Rehearse it again.",
   noRehearsal:
     "A harness of this kind can't be rehearsed. Its owner can activate it without a rehearsal.",
   ownJob: "Another job",
@@ -61,6 +65,13 @@ export const BUILD_COPY = Object.freeze({
   activating: "Activating it.",
   installing: "Its packages are being installed. It starts after that.",
   starting: "It is starting.",
+  startUnknown: "It is not known whether it was started. Below is what is known of it.",
+  confirm: "Tick this to confirm it, then activate.",
+  service: "Home is not installed as a service here yet.",
+  serviceNotYet: "Not installed yet.",
+  serviceHere: "The service is installed.",
+  serviceUnknown: "Home can't tell now whether it is installed as a service here.",
+  checksRead: "The checks are here now.",
   install: "Its packages could not be installed, so it was not started.",
   summary: "Send me a daily summary, and tell me about decisions and failures right away",
   summarySet: "You set your own notifications.",
@@ -70,8 +81,6 @@ export const BUILD_COPY = Object.freeze({
 
 const list = (value) => (Array.isArray(value) ? value : []);
 const text = (value) => (typeof value === "string" ? value : "");
-const POLL_MS = 1500;
-
 // ---------------------------------------------------------------------------
 // The checks of an activation
 // ---------------------------------------------------------------------------
@@ -267,29 +276,59 @@ export function rehearsalModel(answer) {
   };
 }
 
+/** What a call does, for the tools a setup gives a harness, and which of its input says on what. */
+const CALL_SAYS = Object.freeze({
+  Bash: ["Run a command", "command"],
+  Edit: ["Change a file", "path"],
+  Read: ["Read a file", "path"],
+  WebFetch: ["Read a web page", "url"],
+  WebSearch: ["Search the web", "query"],
+  WorkPropose: ["Suggest a piece of work", "title"],
+  WorkspaceCheck: ["Run the project's checks"],
+  WorkspaceOpen: ["Open a copy of the project"],
+  WorkspacePublish: ["Open a pull request", "title"],
+  Write: ["Write a file", "path"],
+});
+/** How much of what a call was about its sentence shows. */
+const ABOUT_SHOWN = 100;
+
+/** A call in a sentence, never its tool's name: that is one of the details. Pure. */
+export function callWords({ tool, preview }) {
+  if (!Object.hasOwn(CALL_SAYS, tool)) return "Use a tool";
+  const [does, on] = CALL_SAYS[tool];
+  try {
+    const about = on === undefined ? "" : text(JSON.parse(preview)?.[on]).split("\n")[0].trim();
+    if (about === "") return does;
+    return `${does}: ${about.length > ABOUT_SHOWN ? `${about.slice(0, ABOUT_SHOWN)}…` : about}`;
+  } catch {
+    // Cut to a length when it was kept, so it is no whole input.
+    return does;
+  }
+}
+
 const callList = (label, calls) =>
   el(
     "ul",
     { "aria-label": label },
     calls.map((c) =>
       el("li", {}, [
-        el("code", { text: c.tool }),
+        el("span", { text: `${callWords(c)}.` }),
         c.why === "" ? null : el("span", { text: ` ${c.why}` }),
-        c.preview === ""
-          ? null
-          : el("details", {}, [
-              el("summary", { text: "What it was given" }),
-              el("pre", { class: "wrap", tabindex: "0", text: c.preview }),
-            ]),
+        el("details", {}, [
+          el("summary", { text: "What it was given" }),
+          el("p", {}, ["Tool: ", el("code", { text: c.tool })]),
+          c.preview === "" ? null : el("pre", { class: "wrap", tabindex: "0", text: c.preview }),
+        ]),
       ]),
     ),
   );
 
 /**
  * What a rehearsal showed: how it ended, what it would have done and asked, what it answered and
- * read, and what it cost. `idBase` keeps its field's id apart from another card's.
+ * read, and what it cost. `idBase` keeps its field's id apart from another card's, and `keep`
+ * puts back what was typed in it when the page is drawn again.
  */
-export function rehearsalCard(answer, idBase = "rehearsal") {
+export function rehearsalCard(answer, idBase = "rehearsal", keep = () => {}) {
   const model = rehearsalModel(answer);
   const jobs = el("input", {
     class: "input",
@@ -299,6 +338,7 @@ export function rehearsalCard(answer, idBase = "rehearsal") {
     id: `${idBase}-jobs`,
     value: String(model.jobs),
   });
+  keep(`rehearsal/${model.id}/jobs`, jobs);
   const once = el("p", { text: costWords(model.cost, model.jobs).once });
   const week = el("p", { role: "status", "aria-live": "polite" });
   const estimate = () => {
@@ -526,6 +566,7 @@ const HOSTS = Object.freeze([
  * that is supported, with the command that installs it where it is not there yet. Pure.
  */
 export function hostChoices(availability) {
+  const isKnown = availability !== null;
   const said = (id) => list(availability?.statements).find((s) => s?.id === id);
   const unsupported = said("windows-unsupported");
   const absent = said("no-restart-after-reboot");
@@ -533,6 +574,7 @@ export function hostChoices(availability) {
     choices: HOSTS.filter((h) => h.id !== "service" || unsupported === undefined),
     unsupported: unsupported === undefined ? null : text(unsupported.text),
     install: absent === undefined ? null : text(absent.verb) || "crewhaus hangar install",
+    isKnown,
   };
 }
 
@@ -540,18 +582,31 @@ export function hostChoices(availability) {
 // Build and rehearse
 // ---------------------------------------------------------------------------
 
-const stepState = (session, id) => list(session?.steps).find((s) => s?.step === id)?.state;
+const stepOf = (session, id) => list(session?.steps).find((s) => s?.step === id);
+const stepState = (session, id) => stepOf(session, id)?.state;
 
-/** What the page says of the build a setup has. Pure. */
+/**
+ * How the last build went, from the setup's step and the build that is there: a build that was
+ * made and does not start is there, and so is an earlier one when the next was not made.
+ */
+function buildEnd(at, build) {
+  if (at === "unknown") return BUILD_COPY.buildUnknown;
+  if (at !== "failed") return null;
+  if (build === null) return BUILD_COPY.notBuilt;
+  return build.byLastStep === true ? BUILD_COPY.builtRed : BUILD_COPY.notRebuilt;
+}
+
+/** What the page says of the build a setup has. `end` is what went wrong, or `null`. Pure. */
 export function buildModel(session, jobs = []) {
   const build = session?.built?.build ?? null;
   const at = stepState(session, "build");
   const last = lastJob(jobs, session?.harness, "harness-build");
+  const end = buildEnd(at, build);
+  const said = at === "failed" ? (last?.said ?? null) : null;
   return {
     working: at === "working",
     build,
-    failed: at === "failed" || at === "unknown",
-    said: at === "failed" ? (last?.said ?? null) : null,
+    end: end === null ? null : [end, said].filter(Boolean).join(" "),
     check:
       build === null
         ? null
@@ -564,6 +619,29 @@ export function buildModel(session, jobs = []) {
   };
 }
 
+/** How a rehearsal that is over is said: only one that completed is done. Pure. */
+export const rehearsalEnd = ({ state, reason } = {}) =>
+  state === "completed" || state === "running"
+    ? BUILD_COPY[state === "running" ? "rehearsing" : "rehearsed"]
+    : [BUILD_COPY.notRehearsed, reason === undefined ? "" : (REHEARSAL_WHY[reason] ?? "")]
+        .filter(Boolean)
+        .join(" ");
+
+/**
+ * What went wrong with a setup's last rehearsal, when it left none that says so itself: the words
+ * of its job, or what it needs; `null` when nothing did. `remedy` words what a step needs. Pure.
+ */
+export function rehearseProblem(session, jobs = [], remedy = () => "") {
+  const step = stepOf(session, "rehearse");
+  // One of an earlier build says nothing of the one that is there.
+  if (session?.built?.triedSinceBuild !== true) return null;
+  if (session.built.rehearsal?.byLastStep === true) return null;
+  if (step?.state === "unknown") return BUILD_COPY.rehearsalUnknown;
+  if (step?.state !== "failed" && step?.state !== "needs-user-action") return null;
+  const said = lastJob(jobs, session?.harness, "harness-rehearse")?.said ?? remedy(step.remedy);
+  return [BUILD_COPY.notRehearsed, said].filter(Boolean).join(" ");
+}
+
 /** Whether a step on the harness is at work: the page looks again until it is not. Pure. */
 export const isWorking = (session) =>
   ["build", "rehearse", "activate"].some((step) => stepState(session, step) === "working");
@@ -571,15 +649,14 @@ export const isWorking = (session) =>
 /**
  * Look again until what is at work has ended, then draw the page as it is, said politely and
  * with focus left where it is. `line` is the page's own: a page that went away stops the looks.
+ * That Home does not answer is said once, and taken back when it does.
  */
 async function watch(kit, line, after) {
+  const look = kit.looks(line);
   for (;;) {
-    await new Promise((done) => setTimeout(done, POLL_MS));
-    if (kit.gone() || !line.isConnected) return;
-    if (kit.isBusy()) continue;
-    const session = await kit.read(() => {});
-    if (kit.gone() || !line.isConnected) return;
-    if (session === null || isWorking(session)) continue;
+    const session = await look();
+    if (session === null) return;
+    if (kit.isBusy() || isWorking(session)) continue;
     await after(session);
     return;
   }
@@ -592,8 +669,11 @@ const jobsNow = () =>
     () => [],
   );
 
-/** The page that builds a harness and rehearses the build. */
-export async function buildPage(kit, session, moved, said = null) {
+/**
+ * The page that builds a harness and rehearses the build. `ended` is the step that was at work
+ * and has ended, whose end is said.
+ */
+export async function buildPage(kit, session, moved, ended = null) {
   const harness = String(session.harness);
   const isAtWork = isWorking(session);
   const [jobs, shown] = await Promise.all([
@@ -654,6 +734,12 @@ export async function buildPage(kit, session, moved, said = null) {
     for (const node of [buildIt, rehearseIt]) node.setAttribute("aria-disabled", "true");
   const isReady = isBuilt && (isRehearsed || !rehearsable);
   const last = shown?.ok === true ? shown.body : null;
+  const problem = isAtWork ? null : rehearseProblem(session, jobs, kit.remedy);
+  // One that can't be read now is still said to have been there, and how it ended.
+  const unread =
+    shown === null || shown.ok
+      ? null
+      : `${rehearsalEnd(rehearsal)} It can't be shown now. ${text(shown.error?.message)}`;
 
   kit.draw(
     "build",
@@ -668,12 +754,9 @@ export async function buildPage(kit, session, moved, said = null) {
         model.stale
           ? el("p", {}, [statusBadge("warn", "Rebuild needed"), ` ${BUILD_COPY.stale}`])
           : null,
-        !model.failed || model.working
+        model.end === null
           ? null
-          : el("p", {
-              class: "reason",
-              text: [BUILD_COPY.notBuilt, model.said].filter(Boolean).join(" "),
-            }),
+          : el("p", { class: "reason", id: "create-build-end", text: model.end }),
         kit.tickRow(check, BUILD_COPY.check, BUILD_COPY.checkSays),
         el("div", { class: "modal-actions" }, [buildIt]),
       ]),
@@ -688,8 +771,12 @@ export async function buildPage(kit, session, moved, said = null) {
             ])
           : el("p", { text: BUILD_COPY.noRehearsal }),
       isAtWork ? line : null,
-      last === null || !isBuilt ? null : rehearsalCard(last, "create-rehearsal"),
-      !isBuilt || (last?.shown ?? null) === null
+      !isBuilt || problem === null
+        ? null
+        : el("p", { class: "reason", id: "create-rehearse-end", text: problem }),
+      !isBuilt || unread === null ? null : el("p", { class: "reason", text: unread }),
+      last === null || !isBuilt ? null : rehearsalCard(last, "create-rehearsal", kit.keep),
+      !isBuilt || !isRehearsed || (last?.shown ?? null) === null
         ? null
         : corrections(kit, harness, String(last.rehearsal.id)),
       el("div", { class: "modal-actions" }, [
@@ -705,17 +792,10 @@ export async function buildPage(kit, session, moved, said = null) {
     ],
     moved,
   );
-  if (said !== null) announce(said);
+  if (ended === "build") announce(model.end ?? BUILD_COPY.built);
+  if (ended === "rehearse") announce(problem ?? rehearsalEnd(rehearsal ?? {}));
   if (!isAtWork) return;
-  void watch(kit, line, async (now) => {
-    const isGood = rehearsing
-      ? now.built?.rehearsal?.state === "completed"
-      : stepState(now, "build") === "succeeded";
-    const words = rehearsing
-      ? [BUILD_COPY.rehearsed, BUILD_COPY.notRehearsed]
-      : [BUILD_COPY.built, BUILD_COPY.notBuilt];
-    await buildPage(kit, now, false, words[isGood ? 0 : 1]);
-  });
+  void watch(kit, line, (now) => buildPage(kit, now, false, rehearsing ? "rehearse" : "build"));
 }
 
 /** "Something's wrong": the answer it should have given, or where to change what it does. */
@@ -735,7 +815,7 @@ function corrections(kit, harness, rh) {
       const done = await kit.act(
         "creation.corrections.add",
         { params: kit.params(), body: { rh, expected } },
-        { to: ({ status }) => ([400, 409].includes(status) ? answer : null) },
+        { to: ({ status }) => ([400, 409, 422].includes(status) ? answer : null) },
       );
       if (done === null) return;
       kit.saved(`corrected/${rh}`);
@@ -780,9 +860,12 @@ export function startWords(start) {
   return null;
 }
 
-/** The page that shows every check, asks where it runs, and activates it. */
-export async function activatePage(kit, session, moved, told = null) {
-  if (session.state === "activated") return activatedPage(kit, session, moved, told);
+/**
+ * The page that shows every check, asks where it runs, and activates it. `looked` is what a
+ * person asked to have looked at again, whose answer is said: the checks, or the service.
+ */
+export async function activatePage(kit, session, moved, looked = null) {
+  if (session.state === "activated") return activatedPage(kit, session, moved, null);
   const harness = String(session.harness);
   const ctx = { id: harness, dir: session.folder ?? "" };
   const [asked, where, prefs] = await Promise.all([
@@ -794,7 +877,12 @@ export async function activatePage(kit, session, moved, told = null) {
   const runs = session.built?.runsContinuously === true;
   const places = hostChoices(where.ok ? where.body : null);
   const choice = summaryChoice(prefs);
+  const lookAgain = (what) => async () => {
+    const now = await kit.read();
+    if (now !== null) await activatePage(kit, now, false, what);
+  };
 
+  /** What the owner has to confirm for the build on the page: its box and its error line. */
   const acks = new Map();
   const isOwner = asked.ok && asked.body.owner === true;
   const extra = (row) => {
@@ -808,8 +896,12 @@ export async function activatePage(kit, session, moved, told = null) {
       {},
       row.ack.map((name) => {
         const box = el("input", { type: "checkbox", id: `create-ack-${name}` });
-        acks.set(name, box);
-        return kit.tickRow(box, ACKNOWLEDGED[name] ?? name);
+        const confirm = kit.confirmRow(box, ACKNOWLEDGED[name] ?? name);
+        // Kept for this build only: another one asks again.
+        kit.keep(`activate/ack/${shown}/${name}`, box, "checked");
+        box.addEventListener("change", drawCommand);
+        acks.set(name, confirm);
+        return confirm.node;
       }),
     );
   };
@@ -817,22 +909,21 @@ export async function activatePage(kit, session, moved, told = null) {
   /** The build whose checks are on the page: the one a press activates, and no other. */
   let shown = asked.ok ? text(asked.body.deployment) : "";
   const command = el("div");
-  const drawCommand = () => {
-    const line = `crewhaus create activate ${kit.crs()} --deployment ${shown} --host here`;
-    command.replaceChildren(...(shown === "" ? [] : [kit.twin(line)]));
-  };
-  drawCommand();
-  const drawChecks = (gates, isAnother = false) => {
-    // What is ticked stays ticked when the checks are read again, for the same build only.
-    const ticked = new Set(
-      isAnother ? [] : [...acks].filter(([, box]) => box.checked).map(([name]) => name),
-    );
+  /** The same activation in a terminal, as the page stands; none where none can be made here. */
+  function drawCommand() {
+    const at = runs ? host.value() : "here";
+    const ticked = [...acks].filter(([, { input }]) => input.checked);
+    const line = [
+      `crewhaus create activate ${kit.crs()} --deployment ${shown} --host ${at}`,
+      ...ticked.map(([name]) => `--ack ${name}`),
+    ].join(" ");
+    command.replaceChildren(...(shown === "" || at === "server" ? [] : [kit.twin(line)]));
+  }
+  const drawChecks = (gates) => {
     acks.clear();
     checks.replaceChildren(gateList(gateRows(gates, ctx), extra));
-    for (const [name, box] of acks) box.checked = ticked.has(name);
+    drawCommand();
   };
-  if (asked.ok) drawChecks(asked.body.gates);
-  else checks.replaceChildren(el("p", { class: "reason", text: asked.error.message }));
 
   const host = kit.kept(
     "activate/host",
@@ -848,11 +939,17 @@ export async function activatePage(kit, session, moved, told = null) {
       BUILD_COPY.serverStarts,
     ]),
   ]);
-  const asService = el("div", { id: "create-service", hidden: true }, [
-    el("p", { text: "Home is not installed as a service here yet." }),
-    places.install === null ? null : commandLine(places.install),
-    kit.button("create-look-service", "Check again", () => kit.show("activate", false)),
-  ]);
+  if (asked.ok) drawChecks(asked.body.gates);
+  else checks.replaceChildren(el("p", { class: "reason", text: asked.error.message }));
+  // Only where something is missing: a button that is there and can't be seen would take focus.
+  const asService =
+    places.isKnown && places.install === null
+      ? null
+      : el("div", { id: "create-service", hidden: true }, [
+          el("p", { text: places.isKnown ? BUILD_COPY.service : BUILD_COPY.serviceUnknown }),
+          places.install === null ? null : commandLine(places.install),
+          kit.button("create-look-service", "Check again", lookAgain("service")),
+        ]);
   const start = el("input", { type: "checkbox", id: "create-start", checked: true });
   kit.keep("activate/start", start, "checked");
   const summary = el("input", {
@@ -864,12 +961,10 @@ export async function activatePage(kit, session, moved, told = null) {
   kit.keep("activate/summary", summary, "checked");
 
   const activate = async () => {
-    const missing = [...acks].find(([, box]) => !box.checked);
-    if (missing !== undefined) {
-      announce("Confirm what the owner has to confirm first.", { assertive: true });
-      missing[1].focus();
-      return;
-    }
+    const missing = [...acks.values()].filter(({ input }) => !input.checked);
+    // Each says so beside its box, and focus goes to the first.
+    for (const { fail } of missing.reverse()) fail(BUILD_COPY.confirm);
+    if (missing.length > 0) return;
     const body = {
       deployment: shown,
       host: runs ? host.value() : "here",
@@ -891,10 +986,8 @@ export async function activatePage(kit, session, moved, told = null) {
     );
     if (refused.answer !== null) {
       const { reason, details } = refused.answer.error;
-      const isAnother = reason === "build_changed" && text(details.deployment) !== "";
-      if (isAnother) shown = details.deployment;
-      drawCommand();
-      drawChecks(details.gates, isAnother);
+      if (reason === "build_changed" && text(details.deployment) !== "") shown = details.deployment;
+      drawChecks(details.gates);
       kit.tell(refused.answer.error);
       return;
     }
@@ -908,7 +1001,7 @@ export async function activatePage(kit, session, moved, told = null) {
   // With no checks to show there is nothing to confirm: they are read again first.
   const button = asked.ok
     ? kit.button("create-activate", "Activate it", activate, kit.PRIMARY)
-    : kit.button("create-look", "Check again", () => kit.show("activate", false), kit.PRIMARY);
+    : kit.button("create-look", "Check again", lookAgain("checks"), kit.PRIMARY);
   const actions = el("div", { class: "modal-actions" }, [
     kit.button("create-back", "Back", () => kit.show("build")),
     button,
@@ -917,9 +1010,10 @@ export async function activatePage(kit, session, moved, told = null) {
   const place = () => {
     const at = runs ? host.value() : "here";
     onServer.hidden = at !== "server";
-    asService.hidden = at !== "service" || places.install === null;
+    if (asService !== null) asService.hidden = at !== "service";
     button.hidden = at === "server";
     startRow.hidden = at === "server";
+    drawCommand();
   };
   const startRow = kit.tickRow(start, BUILD_COPY.start);
   for (const input of host.inputs) input.addEventListener("change", place);
@@ -960,6 +1054,20 @@ export async function activatePage(kit, session, moved, told = null) {
     ],
     moved,
   );
+  if (looked === "checks" && asked.ok) announce(BUILD_COPY.checksRead);
+  if (looked === "checks" && !asked.ok) announce(asked.error.message);
+  if (looked !== "service") return;
+  const isHere = asService === null;
+  announce(
+    isHere
+      ? BUILD_COPY.serviceHere
+      : places.isKnown
+        ? BUILD_COPY.serviceNotYet
+        : BUILD_COPY.serviceUnknown,
+  );
+  // The button that was pressed is gone: its place is the choice it was about.
+  const picked = document.getElementById("create-host-service");
+  if (isHere && document.activeElement?.id === "create-heading") picked?.focus();
 }
 
 /** What it came to: that it is activated, whether it runs, and where. */
@@ -1009,7 +1117,9 @@ async function activatedPage(kit, session, moved, told) {
   if (!isAtWork) return;
   void watch(kit, line, async (now) => {
     const isStopped = list(now.steps).some((s) => s?.remedy === "install-runtime-packages");
-    announce(isStopped ? BUILD_COPY.install : BUILD_COPY.starting);
-    await activatedPage(kit, now, false, { ...told, start: { state: "starting" } });
+    // What became of the start, as Home kept it: never a guess that it went well.
+    const start = now.built?.start ?? { state: "not-started", message: BUILD_COPY.startUnknown };
+    announce(isStopped ? BUILD_COPY.install : startWords(start).text);
+    await activatedPage(kit, now, false, { ...told, start });
   });
 }

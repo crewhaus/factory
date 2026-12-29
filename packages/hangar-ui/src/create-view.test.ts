@@ -685,6 +685,12 @@ class FakeNode {
   get firstChild(): FakeNode | null {
     return this.children[0] ?? null;
   }
+  get tagName(): string {
+    return this.tag.toUpperCase();
+  }
+  querySelectorAll(tagName: string): readonly FakeNode[] {
+    return under(this).filter((n) => n.tag === tagName);
+  }
   setAttribute(name: string, value: string): void {
     this.attrs[name] = value;
     if (name === "checked") this.checked = true;

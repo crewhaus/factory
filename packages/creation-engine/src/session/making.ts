@@ -18,6 +18,7 @@ import {
   type CreationBuiltView,
   type CreationRemedy,
   type CreationSessionState,
+  type CreationStartEnd,
   type CreationStepState,
   REHEARSABLE_SHAPES,
 } from "@crewhaus/control-contract";
@@ -26,6 +27,7 @@ import {
   type RehearsalRow,
   readDeployments,
   readRehearsals,
+  standingRehearsal,
 } from "@crewhaus/control-records";
 import {
   artifactOf,
@@ -84,13 +86,17 @@ type Records = {
   readonly rehearsals: readonly RehearsalRow[];
 };
 
-/** A harness's builds and rehearsals, oldest first; `undefined` when either cannot be read. */
+/**
+ * A harness's builds and rehearsals, oldest first; `undefined` when either cannot be read. A
+ * rehearsal whose process is gone is one that was interrupted, also while its row says it runs.
+ */
 function recordsOf(dir: string): Records | undefined {
   const [built, rehearsed] = [readDeployments(dir), readRehearsals(dir)];
   if (built.state === "unreadable" || rehearsed.state === "unreadable") return undefined;
   return {
     deployments: built.state === "present" ? built.records : [],
-    rehearsals: rehearsed.state === "present" ? rehearsed.rows : [],
+    rehearsals:
+      rehearsed.state === "present" ? rehearsed.rows.map((row) => standingRehearsal(row)) : [],
   };
 }
 
@@ -157,6 +163,15 @@ function setupExample(dir: string): CreationBuiltView["example"] {
   return null;
 }
 
+/** Where in the session's rows a step last began, or -1. */
+const lastBegun = (root: string, crs: string, step: MadeStep): number =>
+  readSteps(root, crs).findLastIndex((row) => row.step === step && row.to === "working");
+
+/** What became of the start the last activation was asked for, or `null` when none was made. */
+const lastStart = (root: string, crs: string): CreationStartEnd | null =>
+  readSteps(root, crs).findLast((row) => row.step === "activate" && row.to !== "working")?.start ??
+  null;
+
 /**
  * What became of the harness a session made, or `null` while it has none, or none that is
  * there. `shape` is the planned one, for a harness nobody built yet. Pure.
@@ -174,6 +189,8 @@ export function builtView(
   const last = build === undefined ? undefined : rehearsalsOf(records, build).at(-1);
   const shape = shapeOf(build) ?? opts.shape ?? "";
   const check = build?.["startCheck"];
+  const isBy = (step: MadeStep, cmd: unknown): boolean =>
+    cmd !== undefined && cmd === lastCommand(root, head.crs, step);
   return {
     build:
       build === undefined
@@ -183,6 +200,7 @@ export function builtView(
             state: build["state"] === "active" ? "active" : "prepared",
             ...(check === "passed" || check === "failed" ? { startCheck: check } : {}),
             stale: isStale(harness.dir, build),
+            byLastStep: isBy("build", build["preparedCmd"]),
           },
     rehearsal:
       last === undefined
@@ -191,11 +209,14 @@ export function builtView(
             id: last.id,
             state: last.state,
             ...(last.reason !== undefined ? { reason: last.reason } : {}),
+            byLastStep: isBy("rehearse", last.cmd),
           },
+    triedSinceBuild: lastBegun(root, head.crs, "rehearse") > lastBegun(root, head.crs, "build"),
     rehearsable: isRehearsable(shape),
     runsContinuously: keepsRunning(shape),
     sandbox: opts.sandbox === true,
     example: setupExample(harness.dir),
+    start: lastStart(root, head.crs),
   };
 }
 
@@ -221,8 +242,15 @@ export function nextMade(root: string, head: SessionHead): MadeStep | null {
 // How a step ended
 // ---------------------------------------------------------------------------
 
-/** How the harness's records say a step's command ended. */
-export type StepEnd = { readonly state: CreationStepState; readonly remedy?: CreationRemedy };
+/**
+ * How the harness's records say a step's command ended. `start` is what became of the start an
+ * activation was asked for: it is said, and changes nothing about the activation.
+ */
+export type StepEnd = {
+  readonly state: CreationStepState;
+  readonly remedy?: CreationRemedy;
+  readonly start?: CreationStartEnd;
+};
 
 /** What a rehearsal that did not complete needs from a person, when that is known. */
 const REHEARSAL_REMEDIES: Readonly<Record<string, CreationRemedy>> = {
@@ -282,6 +310,7 @@ function endStep(root: string, crs: string, step: MadeStep, end: StepEnd, move: 
   transition(root, crs, step, end.state, {
     ...move,
     ...(end.remedy !== undefined ? { remedy: end.remedy } : {}),
+    ...(end.start !== undefined ? { start: end.start } : {}),
   });
 }
 
@@ -317,7 +346,10 @@ export function followMade(root: string, crs: string, move: Move = {}): void {
   for (const step of MADE_STEPS) {
     if (head.steps[step] !== "unknown") continue;
     const seen = seenStep(root, head, step);
-    if (seen !== undefined && seen.state !== "working") endStep(root, crs, step, seen, move);
+    if (seen === undefined || seen.state === "working") continue;
+    // It ended as the command it ran under left it, not as the one that found out.
+    const ran = lastCommand(root, crs, step);
+    endStep(root, crs, step, seen, { ...move, ...(ran !== undefined ? { cmd: ran } : {}) });
   }
   followHarness(root, crs, dir, move);
 }

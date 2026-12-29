@@ -84,6 +84,7 @@ import {
   readRecordFile,
   readRehearsals,
   readSubjects,
+  standingRehearsal,
   systemLeaseProbe,
   warnTrouble,
   writeConnectionBindings,
@@ -92,6 +93,7 @@ import {
   writeSubjects,
 } from "@crewhaus/control-records";
 import { deleteLease, endLeases, repositorySubject } from "@crewhaus/github-app";
+import { activeDeployment, artifactOf, installCommand } from "@crewhaus/harness-supervisor";
 import {
   GITHUB_SERVER,
   codehostServerOf,
@@ -1852,18 +1854,28 @@ const reconcileSession: Reconciler = (receipt, { hangarRoot, harnessDir }) => {
 
 /**
  * What a rehearsal's own record says of the command that started it: `done` once it completed,
- * `not-done` when it ended any other way or never began, `unknown` while it says it runs.
+ * `not-done` when it ended any other way, its process is gone or it never began, `unknown`
+ * while it runs.
  *
  * First consumers: the `creation.rehearse` and `rehearsals.create` reconcilers.
  */
-export const reconcileRehearsal: Reconciler = (receipt, { harnessDir }) => {
+export const reconcileRehearsal: Reconciler = (receipt, { harnessDir, probe }) => {
   if (harnessDir === undefined) return "unknown";
   const read = readRehearsals(harnessDir);
   if (read.state === "unreadable") return "unknown";
   const rows = read.state === "present" ? read.rows : [];
-  const row = rows.find((r) => r.cmd === receipt.id);
+  const found = rows.find((r) => r.cmd === receipt.id);
+  const row = found === undefined ? undefined : standingRehearsal(found, probe);
   if (row?.state === "completed") return "done";
   return row?.state === "running" ? "unknown" : "not-done";
+};
+
+/** An installation is done once the build that runs here has every package it names. */
+const reconcileInstall = ({ harnessDir }: { readonly harnessDir: string | undefined }) => {
+  const active = harnessDir === undefined ? undefined : activeDeployment(harnessDir);
+  const artifact = active === undefined ? undefined : artifactOf(active.record);
+  if (harnessDir === undefined || artifact === undefined) return "unknown";
+  return installCommand(harnessDir, artifact) === undefined ? "done" : "not-done";
 };
 
 /** The largest file of examples a lost correction is looked up in. */
@@ -1887,6 +1899,7 @@ const MADE_RECONCILERS = {
   "creation.rehearse": reconcileRehearsal,
   "rehearsals.create": reconcileRehearsal,
   "creation.activate": (receipt, ctx) => reconcileActivation(receipt, ctx),
+  "deployments.install": (_receipt, ctx) => reconcileInstall(ctx),
   "creation.corrections.add": reconcileCorrection,
 } as const satisfies Readonly<Record<string, Reconciler>>;
 

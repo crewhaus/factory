@@ -358,6 +358,7 @@ export {
   readRehearsals,
   rehearsalOf,
   rehearsalsLedger,
+  standingRehearsal,
 } from "./rehearsals";
 export {
   ACTION_DECISION_TTL_MS,

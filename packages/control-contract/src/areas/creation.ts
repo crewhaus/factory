@@ -1441,13 +1441,19 @@ export type CreationBuiltView = {
     readonly startCheck?: "passed" | "failed";
     /** The saved spec is another one than this build's: it has to be built again. */
     readonly stale: boolean;
+    /** Whether the setup's last build step made it; an earlier one, or another command, did not. */
+    readonly byLastStep: boolean;
   } | null;
   /** The newest rehearsal of that build; `null` when there was none. */
   readonly rehearsal: {
     readonly id: string;
     readonly state: "running" | "completed" | "failed" | "skipped" | "cancelled";
     readonly reason?: RehearsalReason;
+    /** Whether it is the one the setup's last rehearsal step ran. */
+    readonly byLastStep: boolean;
   } | null;
+  /** Whether the setup's last rehearsal step came after its last build: it was of what is there. */
+  readonly triedSinceBuild: boolean;
   /** Whether a harness of this shape can be rehearsed at all. */
   readonly rehearsable: boolean;
   /** Whether it keeps running once it is started. */
@@ -1456,6 +1462,8 @@ export type CreationBuiltView = {
   readonly sandbox: boolean;
   /** The job the setup made for a rehearsal; `null` when that case is not there. */
   readonly example: { readonly id: string; readonly text: string } | null;
+  /** What became of the start the last activation asked for; `null` when it asked for none. */
+  readonly start: CreationStartView | null;
 };
 
 /** `creation.get`: one session, as its owner reads it. */
@@ -1578,12 +1586,33 @@ export type CreationActivateRequest = {
   readonly acknowledge?: readonly ActivationAcknowledgement[];
 };
 
+/**
+ * Why a start that was asked for with an activation was not made: its command was refused or
+ * failed, or the harness runs already, with this build, an earlier one, or one nobody can name.
+ */
+export const CREATION_START_WHY = deepFreeze([
+  "not-made",
+  "runs-this",
+  "runs-another",
+  "runs-unknown",
+] as const);
+export type CreationStartWhy = (typeof CREATION_START_WHY)[number];
+
+/** How the start an activation asked for ended, as the session keeps it: an id and closed words. */
+export type CreationStartEnd = {
+  readonly state: "starting" | "not-started";
+  /** The start's own command, when it got that far. */
+  readonly cmd?: string;
+  readonly why?: CreationStartWhy;
+};
+
 /** What became of the start an activation asked for. It never undoes the activation. */
 export type CreationStartView = {
   /** Asked to start, its packages are installed first, or not started, with why. */
   readonly state: "starting" | "installing" | "not-started";
-  /** The start's own command, by id: `commands.get` answers its receipt. */
+  /** The command that does it (the start, or the installation), by id: see `commands.get`. */
   readonly cmd?: string;
+  readonly why?: CreationStartWhy;
   readonly message?: string;
   /** The command that starts it, or puts right what stopped it. */
   readonly verb?: string;
@@ -1662,6 +1691,12 @@ export type RehearsalAnswer = {
   readonly note: string | null;
   /** The permission that shows it, when that is why. */
   readonly needs?: string;
+};
+
+/** `rehearsals.list`: a page of them, and what the next one could be asked for. */
+export type RehearsalList = ListEnvelope<RehearsalView> & {
+  /** Whether code can run in a sandbox here. */
+  readonly sandbox: boolean;
 };
 
 export type RehearsalCreateRequest = CreationRehearseRequest & {
@@ -1828,11 +1863,11 @@ const CHOSEN_FOR_THE_SPEC = {
 
 /** A job in a person's own words: the rehearsal's process checks it where it enters the run. */
 const REHEARSED = { origin: "api", at: "run-entry" } as const;
-const KEPT_AS_AN_EXAMPLE = {
-  none: true,
-  reason:
-    "Written to the harness's own examples as what a job should answer. An evaluation compares answers with it.",
-} as const;
+/**
+ * What a job should have answered, kept as an example: an evaluation gives it to the model that
+ * judges, and an optimizer may put it in the instructions. It is checked before it is written.
+ */
+const KEPT_AS_AN_EXAMPLE = { origin: "api", at: "write" } as const;
 
 const SESSION_COMMAND = {
   ...WORKSPACE_COMMAND,
@@ -2189,6 +2224,15 @@ export const CREATION_COMMAND_KINDS = [
   }),
   sessionKind("creation.activate", CREATE_TWINS.activate, { idempotent: false }),
   sessionKind("creation.corrections.add", null, { idempotent: false }),
+  {
+    // The packages of the build a person activated, installed before it first starts.
+    id: "deployments.install",
+    permission: "h.deploy",
+    idempotent: false,
+    effect: "external",
+    cliTwin: null,
+    noRowReason: "An activation queues it before the start it was asked for; no caller submits it.",
+  },
   {
     id: "rehearsals.create",
     permission: "h.eval.run",

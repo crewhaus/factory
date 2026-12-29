@@ -15,7 +15,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, openSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { lower } from "@crewhaus/compiler";
 import {
   EXIT_FOR_ERROR,
@@ -35,11 +35,11 @@ import {
   controlPaths,
   ensureDigestKey,
   foldStates,
-  holderProvablyDead,
   readDeployments,
   readRehearsals,
   rehearsalOf,
   rehearsalsLedger,
+  standingRehearsal,
   withLedgerLock,
 } from "@crewhaus/control-records";
 import { currentLocalIdentity, storedActorFor, withOwnStartTime } from "@crewhaus/control-service";
@@ -58,7 +58,11 @@ import {
   runLedgerOff,
   verifyKept,
 } from "@crewhaus/harness-supervisor";
-import { HOME_JOB_COMMAND_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_ENV,
+  rehearsalInputFile,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import type { IrNode, IrRepository, IrSchedule } from "@crewhaus/ir";
 import { HARNESS_KEY_ENV } from "@crewhaus/people/vault";
 import { terminalSafe } from "@crewhaus/run-inspect";
@@ -291,13 +295,35 @@ function caseOf(harnessDir: string, id: string): string | undefined {
 
 type Job = { readonly text: string; readonly input: RehearsalRow["input"] };
 
-function jobFor(harnessDir: string, args: FamilyArgs, cwd: string): Job {
+/**
+ * Whether this is the file Home kept a typed job in for the command it runs here. It is read
+ * once, and goes as it is read: what a person typed stays nowhere but in the masked evidence.
+ */
+function isHomesInput(
+  harnessDir: string,
+  path: string,
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const cmd = env[HOME_JOB_COMMAND_ENV];
+  if (env[HOME_JOB_ENV] !== "1" || !isId("cmd", cmd)) return false;
+  const at = join(realpathSync(dirname(path)), basename(path));
+  return at === join(harnessDir, rehearsalInputFile(cmd as string));
+}
+
+function jobFor(
+  harnessDir: string,
+  args: FamilyArgs,
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Job {
   const [ref, file] = [flag(args, "case"), flag(args, "input-file")];
   if (ref !== undefined && file !== undefined) {
     throw new RehearseError("give --case or --input-file, not both");
   }
   if (file !== undefined) {
-    const read = readRegularFile(resolve(cwd, file), 1 << 20);
+    const path = resolve(cwd, file);
+    const read = readRegularFile(path, 1 << 20);
+    if (isHomesInput(harnessDir, path, env)) rmSync(path, { force: true });
     if (read.kind !== "read" || read.text.trim() === "") {
       throw new RehearseError(`${file} holds no job (a text file of at most 1 MB)`);
     }
@@ -379,11 +405,7 @@ async function begin(harnessDir: string, row: RehearsalRow, now: () => number): 
     for (const object of fold.ok ? fold.objects.values() : []) {
       if (object.state !== "running") continue;
       const other = rehearsalOf({ ...object.record, state: "running" });
-      const at = other === undefined ? undefined : Date.parse(other.holder.startedAt);
-      if (
-        other !== undefined &&
-        !holderProvablyDead({ ...other.holder, startedAtMs: at as number }, probe, hostname())
-      ) {
+      if (other !== undefined && standingRehearsal(other, probe).state === "running") {
         return { ok: false as const, reason: `${other.id} is still running here` };
       }
       const { gen: _g, claim: _c, ...record } = object.record as Record<string, unknown>;
@@ -869,7 +891,7 @@ async function run(
   const ir = lower(parseSpec(specText), { specFile: join(harnessDir, "crewhaus.yaml") }) as IrNode;
   const supported = isRehearsable(ir.target);
   const job: Job = supported
-    ? jobFor(harnessDir, args, deps.cwd ?? process.cwd())
+    ? jobFor(harnessDir, args, deps.cwd ?? process.cwd(), env)
     : { text: "", input: { kind: "text", inputDigest: sha256("") } };
   const rh = mintId("rh", { now: now() });
   const root = { run: mintRunId({ now: now() }), execution: newExecution() };
@@ -1023,7 +1045,8 @@ function rowsOf(harnessDir: string): readonly RehearsalRow[] {
   if (read.state === "unreadable") {
     throw new RehearseError(`the rehearsals can't be read: ${read.reason}`, "unavailable");
   }
-  return read.state === "present" ? [...read.rows].reverse() : [];
+  // One whose process is gone was interrupted, before the next rehearsal records it too.
+  return read.state === "present" ? read.rows.map((row) => standingRehearsal(row)).reverse() : [];
 }
 
 function list(harnessDir: string, args: FamilyArgs, here: FromHere): RehearseOutput {

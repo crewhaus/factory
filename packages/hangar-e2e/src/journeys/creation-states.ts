@@ -21,7 +21,7 @@ const AT = new Date(0).toISOString();
 /** Every state, over `harness` as the one the setup made. */
 export function creationStates(harness: RouteHarness): ScreenState[] {
   const [crs, deployment, rh] = [mintId("crs"), mintId("dep"), mintId("rh")];
-  const build = { deployment, state: "prepared", stale: false } as const;
+  const build = { deployment, state: "prepared", stale: false, byLastStep: true } as const;
   const session: CreationSessionView = {
     id: crs,
     state: "generated",
@@ -51,10 +51,12 @@ export function creationStates(harness: RouteHarness): ScreenState[] {
     built: {
       build,
       rehearsal: null,
+      triedSinceBuild: false,
       rehearsable: true,
       runsContinuously: true,
       sandbox: true,
       example: { id: "rehearsal_01", text: "Keep the currency rounding right." },
+      start: null,
     },
     reflection: { available: false, model: null, reason: null },
     cost: { usdMicros: 0, capUsdMicros: 0, label: "$0.00" },
@@ -138,7 +140,7 @@ export function creationStates(harness: RouteHarness): ScreenState[] {
         next,
         built: {
           ...built,
-          rehearsal: { id: rh, state: over.state ?? "completed" },
+          rehearsal: { id: rh, state: over.state ?? "completed", byLastStep: true },
         },
       }),
       answer(`/api/v1/harnesses/${harness.id}/rehearsals/${rh}`, {

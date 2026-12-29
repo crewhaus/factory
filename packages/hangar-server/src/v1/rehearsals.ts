@@ -17,7 +17,9 @@ import {
   readDeployments,
   readRehearsalEvidence,
   readRehearsals,
+  rehearsalOf,
   rehearsalsLedger,
+  standingRehearsal,
 } from "@crewhaus/control-records";
 import { pageObjects } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
@@ -33,9 +35,14 @@ type Row = Readonly<Record<string, unknown>>;
 const isObject = (value: unknown): value is Row =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A rehearsal's row as served: who ran it and the digest of what it was asked are left out. */
+/**
+ * A rehearsal's row as served: who ran it and the digest of what it was asked are left out, and
+ * one whose process is gone is one that was interrupted.
+ */
 function servedRehearsal(record: Row, entry: HangarHarnessEntry): Row {
-  const { claim: _c, gen: _g, holder: _h, cmd: _cmd, input, ...row } = record;
+  const known = rehearsalOf(record as Parameters<typeof rehearsalOf>[0]);
+  const standing: Row = known === undefined ? record : standingRehearsal(known);
+  const { claim: _c, gen: _g, holder: _h, cmd: _cmd, input, ...row } = standing;
   const { kind, ref } = isObject(input) ? input : {};
   return {
     ...row,
@@ -54,6 +61,7 @@ const list: V1Handler = async (ctx) => {
       body: {
         items: [],
         snapshotAt: snapshotCursor("rehearsals", []),
+        sandbox: false,
         empty: { reason: "unreachable", remedy: "The harness folder is missing." },
       },
     };
@@ -70,6 +78,7 @@ const list: V1Handler = async (ctx) => {
       items: page.items,
       ...(page.next !== undefined ? { next: nextCursor("rehearsals", page.next) } : {}),
       snapshotAt: snapshotCursor("rehearsals", page.snapshotAt),
+      sandbox: ctx.deps.sandboxFor?.(dir) === true,
       ...(page.gaps.length > 0
         ? {
             truncated: {
@@ -148,8 +157,9 @@ const get: V1Handler = async (ctx) => {
     });
   }
   const id = ctx.params["rh"] ?? "";
-  const row = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
-  if (row === undefined) throw UNKNOWN(entry);
+  const found = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
+  if (found === undefined) throw UNKNOWN(entry);
+  const row = standingRehearsal(found);
   const evidence = readRehearsalEvidence(dir, id);
   const notes = evidence.result?.["notes"];
   const mayRead = ctx.access.authorize("h.read.content", { harness: entry.id }).allow;
@@ -209,7 +219,8 @@ const resolveRehearsal: RefResolver = async (ctx: V1Context, ref) => {
   const entry = entryOf(ctx.deps, ref.scope);
   const dir = entry === undefined ? undefined : liveDirOf(entry);
   const read = dir === undefined ? undefined : readRehearsals(dir);
-  const row = read?.state === "present" ? read.rows.find((r) => r.id === ref.id) : undefined;
+  const found = read?.state === "present" ? read.rows.find((r) => r.id === ref.id) : undefined;
+  const row = found === undefined ? undefined : standingRehearsal(found);
   if (entry === undefined || row === undefined) {
     throw new V1Error({
       status: 404,

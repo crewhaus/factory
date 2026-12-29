@@ -302,6 +302,7 @@ describe("what the package exports", () => {
         "runsLedger",
         "segmentRel",
         "snapshotAt",
+        "standingRehearsal",
         "standingRuleOf",
         "standingRulesLedger",
         "storedLocalActor",

@@ -30,7 +30,7 @@ import {
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { generateHarness, newFolderProblem } from "./generation";
-import { ownFolders, startedFolder } from "./session/harness-folder";
+import { RECORDS_UNREADABLE, ownFolders, startedFolder } from "./session/harness-folder";
 import { runCreationJob } from "./session/jobs";
 import {
   type HarnessChecks,
@@ -641,7 +641,7 @@ describe("a folder that cannot be read", () => {
     ["one inside it", "eval"],
     ["the one CrewHaus keeps its records in", ".crewhaus"],
   ] as const) {
-    asPerson(`${what}: the setup is listed, shown and cleaned up all the same`, async () => {
+    asPerson(`${what}: the setup is listed, shown and cleaned up as far as it can be`, async () => {
       const s = setup("unreadable");
       const dir = join(temp("unreadable-in"), "helper");
       expect(await s.said({ dir })).toEqual(["made", dir]);
@@ -652,9 +652,16 @@ describe("a folder that cannot be read", () => {
       expect(s.view().id).toBe(s.crs);
       const plan = cleanupPlan(s.root, s.crs);
       const dry = await cleanup(s.root, s.crs, plan);
+      if (place === ".crewhaus") {
+        // Nobody can say that no build of it was activated, so nothing of it goes.
+        expect([dry.blocked, dry.removed]).toEqual([true, []]);
+        await expect(s.clean("helper")).rejects.toThrow(RECORDS_UNREADABLE);
+        expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+        return;
+      }
       const why = new Map(dry.kept.map((k) => [k.item.kind, k.why]));
       expect(why.get("harness-dir")).toBe("it cannot be read now");
-      if (place !== ".crewhaus") expect(why.get("eval-file")).toBe("it cannot be read now");
+      expect(why.get("eval-file")).toBe("it cannot be read now");
       const done = await s.clean("helper");
       expect(done.kept.map((k) => k.item.kind)).toContain("harness-dir");
     });
@@ -672,14 +679,16 @@ describe("a folder that cannot be read", () => {
 });
 
 describe("what CrewHaus kept in the folder", () => {
-  const receipt = (dir: string, kind: string, id: string) =>
-    casAppend(commandsLedgerOf(dir), id, null, {
-      id,
-      state: "accepted",
-      kind,
-      target: "home/creation",
-      at: new Date().toISOString(),
+  /** The receipt of a command that has ended. */
+  const receipt = async (dir: string, kind: string, id: string) => {
+    const row = { id, kind, target: "home/creation", at: new Date().toISOString() };
+    const ledger = commandsLedgerOf(dir);
+    await casAppend(ledger, id, null, { ...row, state: "accepted" } as unknown as LedgerRecord);
+    return casAppend(ledger, id, "accepted", {
+      ...row,
+      state: "rejected",
     } as unknown as LedgerRecord);
+  };
 
   test("goes with the harness from a folder that was the person's, which stays and takes another", async () => {
     const s = setup("own-cleared");

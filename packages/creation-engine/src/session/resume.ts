@@ -11,7 +11,8 @@
  * bytes are the ones the session wrote: a file a person has edited stays, and so does the
  * registry entry of the harness it is the spec of. It takes the files first, then the folder,
  * then the entry. Anything that is the harness's needs the folder's name typed and, once the
- * harness was registered, someone who may remove it; and it is never removed while it runs,
+ * harness was registered, someone who may remove it; and it is never removed once a build of it
+ * was activated, while it runs or something on it is at work, while its records cannot say so,
  * or while something keeps it as it is, such as GitHub access on record for it. Then nothing
  * goes at all, and the plan says so before anyone confirms.
  * The folder goes only when nothing but this setup's own records is left in it, and a folder
@@ -26,11 +27,13 @@ import { isBelow } from "../contained";
 import { REFLECTION_RELEASED } from "../release";
 import {
   KEPT,
+  RETIRE_INSTEAD,
   cannotRead,
   clearOwnFolder,
   fileDigest,
   folderKept,
   harnessFolders,
+  heldByRecords,
   isFileError,
   isOwnPath,
   isRealFolder,
@@ -42,7 +45,7 @@ import {
   partWritten,
   removeEmptyParents,
   removeHarnessFolder,
-  wasActivated,
+  whileUnheld,
 } from "./harness-folder";
 import { type MadeStep, followMade, nextMade } from "./making";
 import { unread } from "./sources";
@@ -492,10 +495,6 @@ export function harnessRemoved(root: string, crs: string): boolean {
   );
 }
 
-/** Why nothing of a harness that ran goes with a cleanup, and what ends it. */
-export const RETIRE_INSTEAD =
-  "It was activated, so it has a history of its own. Retire it instead.";
-
 /** What the head that asks knows of the harness a cleanup would remove. */
 export type HarnessChecks = {
   /** Whether the folder's harness is in the registry now. */
@@ -619,9 +618,9 @@ async function cleanupUnderLease(
     const hold =
       dir === undefined
         ? undefined
-        : isActivated || wasActivated(dir)
+        : isActivated
           ? RETIRE_INSTEAD
-          : opts.harness?.held?.(dir);
+          : (heldByRecords(dir) ?? opts.harness?.held?.(dir));
     if (dir !== undefined && hold !== undefined) holds.set(dir, hold);
   }
   const { go, kept: stays } = judged(root, crs, items, whole, holds);
@@ -660,25 +659,58 @@ async function cleanupUnderLease(
     recordResource(root, crs, { ...held, state: "released" });
   };
   const own = ownFolders(readResources(root, crs));
+  /** What was tried and how it went, so what is judged by its folder is tried once. */
+  const tried = new Set<CleanupItem>();
+  const wentOrStayed = (item: CleanupItem, why: string | undefined): void => {
+    if (why !== undefined) {
+      kept.push({ item, why });
+      release(item);
+      return;
+    }
+    recordResource(root, crs, {
+      kind: item.kind,
+      ...(item.id !== undefined ? { id: item.id } : { path: item.path as string }),
+      state: "removed",
+    });
+    removed.push(item);
+  };
+  /**
+   * Remove a harness's files in one go, with its records locked and looked at again: what was
+   * activated or began since this cleanup looked keeps every one of them.
+   */
+  const removeFiles = async (dir: string): Promise<void> => {
+    const files = items.filter(
+      (item) => HARNESS_FILES.has(item.kind) && about(item) && folderOf(item, folders) === dir,
+    );
+    const held = await whileUnheld(dir, () => {
+      for (const item of files) {
+        tried.add(item);
+        let why = keptFor(root, crs, item, new Set());
+        try {
+          if (why === undefined) removeFile(root, crs, item);
+        } catch {
+          why = "it could not be removed";
+        }
+        wentOrStayed(item, why);
+      }
+    });
+    if (held !== undefined) throw new SessionError("conflict", held);
+  };
   for (const item of items) {
+    if (tried.has(item)) continue;
     if (!about(item)) {
       kept.push({ item, why: "it is in another folder, which has its own name to type" });
+      continue;
+    }
+    const dir = HARNESS_FILES.has(item.kind) ? folderOf(item, folders) : undefined;
+    if (dir !== undefined) {
+      await removeFiles(dir);
       continue;
     }
     try {
       // Looked at again here: what came before it in this cleanup is gone by now.
       const why = keptFor(root, crs, item, new Set()) ?? (await remove(root, crs, item, opts));
-      if (why !== undefined) {
-        kept.push({ item, why });
-        release(item);
-        continue;
-      }
-      recordResource(root, crs, {
-        kind: item.kind,
-        ...(item.id !== undefined ? { id: item.id } : { path: item.path as string }),
-        state: "removed",
-      });
-      removed.push(item);
+      wentOrStayed(item, why);
     } catch (err) {
       // Access recorded since this cleanup looked: the entry stays, and the words say what ends it.
       const why = err instanceof HarnessHeldError ? err.forAnyone : "it could not be removed";
@@ -726,11 +758,15 @@ async function remove(
       return isThere(path) ? removeHarnessFolder(path, crs, readResources(root, crs)) : undefined;
     case "connection":
       return undefined;
-    default: {
-      if (isThere(path)) unlinkSync(path);
-      const top = folderOf(item, harnessFolders(readResources(root, crs)));
-      if (top !== undefined) removeEmptyParents(top, path);
+    default:
+      removeFile(root, crs, item);
       return undefined;
-    }
   }
+}
+
+/** Remove one file that can go, and the empty folders it leaves in a harness. */
+function removeFile(root: string, crs: string, { kind, path = "" }: CleanupItem): void {
+  if (isThere(path)) unlinkSync(path);
+  const top = folderOf({ kind, path }, harnessFolders(readResources(root, crs)));
+  if (top !== undefined) removeEmptyParents(top, path);
 }

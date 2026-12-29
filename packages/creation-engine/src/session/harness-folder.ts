@@ -20,11 +20,14 @@ import {
   rmdirSync,
   unlinkSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { AGREEMENT_APPROVAL_KIND } from "@crewhaus/control-contract";
 import {
   type FoldedObject,
+  type LeaseProbe,
   type Ledger,
+  type LedgerRecord,
   agreementRevisionsFileOf,
   attentionActionsLedger,
   commandsLedgerOf,
@@ -32,10 +35,14 @@ import {
   decisionsLedger,
   deploymentsLedger,
   foldStanding,
-  readDeployments,
+  holderProvablyDead,
+  rehearsalOf,
   rehearsalsLedger,
   runsLedger,
+  standingRehearsal,
+  systemLeaseProbe,
   withLedgerLock,
+  withLedgerLockOrRefusal,
 } from "@crewhaus/control-records";
 import { specRevision } from "@crewhaus/ir/policy";
 import {
@@ -225,11 +232,12 @@ function besideRecords(dir: string, rel: string): boolean {
 
 /**
  * A ledger's objects as their newest moves leave them, or `undefined` when a line or a move in it
- * cannot be read or does not fit.
+ * cannot be read or does not fit. A ledger that is not there holds none.
  */
 function objectsOf(ledger: Ledger): readonly FoldedObject[] | undefined {
   const fold = foldStanding(ledger);
-  if (!fold.ok || fold.unread.size > 0) return undefined;
+  if (!fold.ok) return fold.code === "not-found" ? [] : undefined;
+  if (fold.unread.size > 0) return undefined;
   if (fold.gaps.length > 0 || fold.anomalies.length > 0) return undefined;
   return [...fold.objects.values()];
 }
@@ -250,14 +258,78 @@ function linesOf(path: string): Record<string, unknown>[] | undefined {
   }
 }
 
+/** Why nothing of a harness that ran goes with a cleanup, and what ends it. */
+export const RETIRE_INSTEAD =
+  "It was activated, so it has a history of its own. Retire it instead.";
+/** Said while nobody can tell whether a build was activated, or whether something still runs. */
+export const RECORDS_UNREADABLE =
+  "Some of its records can't be read now, so nothing of it is removed. Check the folder's permissions and try again, or retire it instead.";
+const REHEARSING = "It is being rehearsed. Wait until that ended, or stop it, then try again.";
+export const HARNESS_AT_WORK =
+  "A command on it is still running or waiting its turn. Wait until it ended, or stop it, then try again.";
+
+/** Whether the process a receipt names is provably gone: what it was doing has ended. */
+function executorGone(record: LedgerRecord, probe: LeaseProbe): boolean {
+  const { pid, host, startedAt } = (record["executor"] ?? {}) as Record<string, unknown>;
+  if (typeof pid !== "number" || typeof host !== "string") return false;
+  const at = Date.parse(String(startedAt));
+  const holder = { pid, host, ...(Number.isFinite(at) ? { startedAtMs: at } : {}) };
+  return holderProvablyDead(holder, probe, hostname());
+}
+
 /**
- * Whether a build of the harness in this folder is known to have been activated: its records then
- * say what it did, and nothing of it is a setup's to remove. A folder whose records nobody can
- * read stays for that reason, as {@link folderKept} says.
+ * Why nothing of the harness in this folder is a setup's to remove now, by the harness's own
+ * records, or `undefined`: a build of it was activated, so they say what it did; a rehearsal or
+ * another command on it is at work, or waits its turn; or they cannot be read, and then nobody
+ * knows that neither is so. What a process that is gone left open holds nothing. Pure.
+ *
+ * First consumer: a cleanup, before it asks anything and again right before its first file goes.
  */
-export function wasActivated(dir: string): boolean {
-  const read = readDeployments(dir);
-  return read.state === "present" && read.records.some((row) => row["state"] !== "prepared");
+export function heldByRecords(
+  dir: string,
+  probe: LeaseProbe = systemLeaseProbe,
+): string | undefined {
+  const builds = foldStanding(deploymentsLedger(dir));
+  // What can be read already says so, also when a later line of it cannot be.
+  const moved = builds.ok && [...builds.objects.values()].some(({ state }) => state !== "prepared");
+  if (moved) return RETIRE_INSTEAD;
+  const [known, rehearsals, receipts] = [
+    objectsOf(deploymentsLedger(dir)),
+    objectsOf(rehearsalsLedger(dir)),
+    objectsOf(commandsLedgerOf(dir)),
+  ];
+  if (!known || !rehearsals || !receipts) return RECORDS_UNREADABLE;
+  const isRehearsing = rehearsals.some(({ state, record }) => {
+    if (state !== "running") return false;
+    const row = rehearsalOf({ ...record, state });
+    return row === undefined || standingRehearsal(row, probe).state === "running";
+  });
+  if (isRehearsing) return REHEARSING;
+  const isAtWork = receipts.some(
+    ({ state, record }) =>
+      (state === "accepted" || state === "running") && !executorGone(record, probe),
+  );
+  return isAtWork ? HARNESS_AT_WORK : undefined;
+}
+
+/**
+ * Run `remove` once nothing holds the harness in this folder, under the lock an activation and
+ * every other writer of its records takes: what was recorded first is seen, and what comes after
+ * finds the files gone. Answers why it is held instead, with nothing removed.
+ */
+export async function whileUnheld(dir: string, remove: () => void): Promise<string | undefined> {
+  // With no records there is no build that anybody could activate, and nothing to lock.
+  if (!existsSync(join(dir, controlPaths(dir).controlDir))) {
+    const why = heldByRecords(dir);
+    if (why === undefined) remove();
+    return why;
+  }
+  const held = await withLedgerLockOrRefusal(deploymentsLedger(dir), () => {
+    const why = heldByRecords(dir);
+    if (why === undefined) remove();
+    return why;
+  });
+  return typeof held === "object" ? RECORDS_UNREADABLE : held;
 }
 
 /** The commands a setup sends its own harness before anybody activates a build of it. */
@@ -383,7 +455,9 @@ function setupRecords(dir: string, crs: string): Records {
   const top = join(dir, CREWHAUS_DIR);
   if (!isThere(top)) return { files, folders };
   if (!lstatSync(top).isDirectory() || !walk(top)) return { why: KEPT.others };
-  return history || !aboutThisSetup(dir, crs) ? { why: KEPT.history } : { files, folders };
+  if (history || !aboutThisSetup(dir, crs)) return { why: KEPT.history };
+  const held = heldByRecords(dir);
+  return held === undefined ? { files, folders } : { why: held };
 }
 
 /**

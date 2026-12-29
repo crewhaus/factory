@@ -20,6 +20,7 @@ import {
   CREATION_RESOURCE_ID_RE,
   CREATION_RESOURCE_KINDS,
   CREATION_SESSION_STATES,
+  CREATION_START_WHY,
   CREATION_STEPS,
   CREATION_STEP_STATES,
   EXAMPLE_CASE_RE,
@@ -568,6 +569,16 @@ const resourceView = z
 
 const rehearsalState = z.enum(["running", "completed", "failed", "skipped", "cancelled"]);
 
+const startView = z
+  .object({
+    state: z.enum(["starting", "installing", "not-started"]),
+    cmd: commandId.optional(),
+    why: oneOf(CREATION_START_WHY).optional(),
+    message: z.string().optional(),
+    verb: z.string().optional(),
+  })
+  .passthrough();
+
 const builtView = z
   .object({
     build: z
@@ -576,6 +587,7 @@ const builtView = z
         state: z.enum(["prepared", "active"]),
         startCheck: z.enum(["passed", "failed"]).optional(),
         stale: z.boolean(),
+        byLastStep: z.boolean(),
       })
       .passthrough()
       .nullable(),
@@ -584,13 +596,16 @@ const builtView = z
         id: ulidOf("rh"),
         state: rehearsalState,
         reason: oneOf(REHEARSAL_REASONS).optional(),
+        byLastStep: z.boolean(),
       })
       .passthrough()
       .nullable(),
+    triedSinceBuild: z.boolean(),
     rehearsable: z.boolean(),
     runsContinuously: z.boolean(),
     sandbox: z.boolean(),
     example: z.object({ id: z.string(), text: z.string() }).passthrough().nullable(),
+    start: startView.nullable(),
   })
   .passthrough();
 
@@ -746,15 +761,7 @@ export const creationActivateAnswer = z
     session: ulidOf("crs"),
     harness: harnessId.optional(),
     deployment: deployment.optional(),
-    start: z
-      .object({
-        state: z.enum(["starting", "installing", "not-started"]),
-        cmd: commandId.optional(),
-        message: z.string().optional(),
-        verb: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
+    start: startView.optional(),
   })
   .passthrough();
 
@@ -784,7 +791,10 @@ export const rehearsalView = z
     endedAt: timestamp.optional(),
   })
   .passthrough();
-export const rehearsalList = listEnvelope.extend({ items: z.array(rehearsalView) });
+export const rehearsalList = listEnvelope.extend({
+  items: z.array(rehearsalView),
+  sandbox: z.boolean(),
+});
 
 const rehearsalCall = z
   .object({

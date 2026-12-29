@@ -11,20 +11,28 @@
  *   model call (a cli job's seed check). What a person corrects in a harness's memory or wiki
  *   is recalled by a later run, and checked at `memory` as it is recalled.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as classifier from "@crewhaus/boundary-classifier";
 import { type BoundaryResult, classifyBoundary } from "@crewhaus/boundary-classifier";
 import { OPERATIONS, type OperationRow } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { controlPaths } from "@crewhaus/control-records";
+import {
+  moveSession,
+  openSession,
+  readSession,
+  recordResource,
+  sessionHolder,
+} from "@crewhaus/creation-engine/session";
 import { createManagedRuns } from "@crewhaus/gateway-server/managed-runs";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { runChatLoop } from "@crewhaus/runtime-core";
 import { createWorkTools } from "@crewhaus/tool-work";
 import { createWikiStore } from "@crewhaus/wiki-store";
-import { readyBuild } from "../../../control-service/src/test-helpers";
+import { plantRehearsal, readyBuild } from "../../../control-service/src/test-helpers";
 // gateway-server's published entries export no test seam; this is the module managed-runs loads.
 import { _setManagedClassifierForTest } from "../../../gateway-server/src/managed-classify";
 // runtime-core's package entry exports no test seam; this resolves to the module the run loads.
@@ -35,6 +43,7 @@ import {
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { assistantHome } from "../assistant/__test__/assistant-home";
 import { _setAssistantClassifierForTest } from "../assistant/pieces";
+import { creationRootOf } from "./creation-sessions";
 
 /** A zod schema as this walk reads it: by its type name, so this suite imports no zod. */
 type Node = {
@@ -167,7 +176,7 @@ describe("every free-text request field says whether it reaches a model", () => 
     ]);
   });
 
-  test("the only fields that reach a model: the run input and a rehearsal's job at their entry, work text when a tool reads it and a question to the assistant, all at api, what is corrected in memory and in Thredz when a run recalls it, and a person's notes at people", () => {
+  test("the only fields that reach a model: the run input and a rehearsal's job at their entry, what a rehearsal should have answered before it is an example, work text when a tool reads it and a question to the assistant, all at api, what is corrected in memory and in Thredz when a run recalls it, and a person's notes at people", () => {
     const bound = OPERATIONS.flatMap((op) =>
       Object.entries(op.modelBound ?? {})
         .filter(([, decl]) => "origin" in decl)
@@ -180,6 +189,7 @@ describe("every free-text request field says whether it reaches a model", () => 
       `runs.create.input {"origin":"api","at":"run-entry"}`,
       `runs.create.work ${write}`,
       `creation.rehearse.input {"origin":"api","at":"run-entry"}`,
+      `creation.corrections.add.expected ${write}`,
       `rehearsals.create.input {"origin":"api","at":"run-entry"}`,
       `assistant.ask.question ${write}`,
       ...["text", "tags"].map((f) => `knowledge.facts.correct.${f} ${recalled}`),
@@ -358,8 +368,56 @@ describe("the canary: a run's input is classified at api before it reaches a mod
     expect(order.indexOf("classified api")).toBeLessThan(order.indexOf("model call"));
   });
 
-  test("a job typed for a rehearsal: Home hands it to the rehearsal's command, which seeds one turn with it at api", async () => {
-    const canary = canaryOf();
+  /** A setup that made the harness in `dir`, as a generate leaves it. */
+  function setupOf(at: V1Home, h: { readonly id: string; readonly dir: string }): string {
+    const root = creationRootOf(at.t.hangarRoot);
+    const { crs } = openSession({ root, outcome: "something-else", createdBy: null, from: "home" });
+    recordResource(root, crs, { kind: "harness-dir", path: h.dir, state: "finished" });
+    const spec = { kind: "spec-file", path: join(h.dir, "crewhaus.yaml") } as const;
+    recordResource(root, crs, { ...spec, state: "finished" });
+    moveSession(root, crs, "generated", { harness: h });
+    return crs;
+  }
+
+  test("what a rehearsal should have answered, and what it was asked: both classified at api before the example is written", async () => {
+    const [asked, expected] = [canaryOf(), canaryOf()];
+    const h = await home.harness("canary-corrected");
+    const { dep, digest } = await readyBuild(h.dir, { rehearsal: null });
+    const file = join(h.dir, "eval", "dataset.jsonl");
+    mkdirSync(join(h.dir, "eval"), { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ id: "rehearsal_01", input: asked })}\n`);
+    const inputDigest = `sha256:${new Bun.CryptoHasher("sha256").update(asked).digest("hex")}`;
+    const input = { kind: "case", ref: "rehearsal_01", inputDigest } as const;
+    const rh = plantRehearsal(h.dir, {
+      deployment: dep,
+      digest,
+      state: "completed",
+      over: { input },
+    });
+    const crs = setupOf(home, h);
+    const seen: string[] = [];
+    const real = classifier.classifyBoundary;
+    const spy = spyOn(classifier, "classifyBoundary").mockImplementation((async (text, opts) => {
+      const which = text === asked ? "asked" : text === expected ? "expected" : "other";
+      const isWritten = readFileSync(file, "utf8").includes(expected);
+      seen.push(`${which} ${opts.origin} ${isWritten ? "after" : "before"}`);
+      return real(text, opts);
+    }) as typeof real);
+    try {
+      const res = await home.call("POST", `/api/v1/creation/${crs}/corrections`, {
+        body: { rh, expected },
+        headers: { "Idempotency-Key": "canary-corrected" },
+      });
+      expect([res.status, res.body["error"]]).toEqual([200, undefined]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(seen).toEqual(["asked api before", "expected api before"]);
+    expect(readFileSync(file, "utf8")).toContain(expected);
+  });
+
+  test("a job typed for a rehearsal, from a setup or a harness: Home hands it to the rehearsal's command, which seeds one turn with it at api", async () => {
+    const [canary, fromSetup] = [canaryOf(), canaryOf()];
     const files: string[] = [];
     const asked = await v1Home({
       runJob: async (job) => {
@@ -380,6 +438,19 @@ describe("the canary: a run's input is classified at api before it reaches a mod
       expect(files).toEqual([canary]);
       // `crewhaus rehearse run` sets the origin for a job from a file; its own tests hold that.
       expect((await seeded(canary, files[0] ?? ""))[0]).toBe("classified api");
+      const crs = setupOf(asked, h);
+      const root = creationRootOf(asked.t.hangarRoot);
+      const again = await asked.call("POST", `/api/v1/creation/${crs}/rehearse`, {
+        body: { input: fromSetup },
+        headers: { "Idempotency-Key": "canary-setup" },
+      });
+      expect([again.status, again.body["error"]]).toEqual([202, undefined]);
+      for (let i = 0; i < 2_000 && sessionHolder(root, crs) !== undefined; i += 1) {
+        await Bun.sleep(5);
+      }
+      expect(files).toEqual([canary, fromSetup]);
+      expect((await seeded(fromSetup, files[1] ?? ""))[0]).toBe("classified api");
+      expect(readSession(root, crs).head.state).toBe("generated");
     } finally {
       await asked.t.stop();
     }

@@ -110,6 +110,11 @@ describe("the page of a harness's builds", () => {
   }
   const labelled = (label: string) =>
     under(fakeBody).find((n) => n.attrs["aria-label"] === label) as FakeNode;
+  /** What the rehearsal's own status line says now. */
+  const status = () =>
+    under(fakeDocument.getElementById("deploy-rehearsal") as FakeNode).find(
+      (n) => n.tag === "p" && n.attrs["role"] === "status",
+    )?.textContent;
   const button = (text: string) =>
     under(fakeBody).find((n) => n.tag === "button" && n.textContent === text) as FakeNode;
   const press = async (node: FakeNode) => {
@@ -142,28 +147,28 @@ describe("the page of a harness's builds", () => {
         ],
       },
     });
-    await press(labelled(`See what build ${dep(5)} is missing`));
+    await press(labelled(`See what's missing for build ${dep(5)}`));
     const text = fakeBody.textContent;
     expect(text).toContain("This build was not rehearsed.");
     expect(text).toContain(`crewhaus rehearse run --harness ${CTX.id}`);
     expect(sent.map((s) => s.id)).toEqual(["deployments.gates"]);
     on["deployments.gates"] = () => ({ body: { gates: [{ gate: "spend", result: "passed" }] } });
-    await press(labelled(`See what build ${dep(5)} is missing`));
+    await press(labelled(`See what's missing for build ${dep(5)}`));
     expect(fakeBody.textContent).toContain("Nothing is missing. It can be activated.");
   });
 
   test("only an earlier build whose copy is kept can be run again, and both are named first", async () => {
     await open();
-    expect(labelled(`Roll back to build ${dep(2)}`)).toBeUndefined();
-    const opener = labelled(`Roll back to build ${dep(3)}`);
+    expect(labelled(`Roll back to this build, ${dep(2)}`)).toBeUndefined();
+    const opener = labelled(`Roll back to this build, ${dep(3)}`);
     await press(opener);
     const dialog = under(fakeBody).find((n) => n.tag === "dialog") as FakeNode;
     for (const named of [dep(3), dep(4), rollbackTwin(dep(3), dep(4), CTX.id)]) {
       expect(dialog.textContent).toContain(named);
     }
     // Focus is on the answer that changes nothing.
-    expect(fakeDocument.activeElement.textContent).toBe("Keep the build that runs");
-    await press(button("Keep the build that runs"));
+    expect(fakeDocument.activeElement.textContent).toBe("Keep the active build");
+    await press(button("Keep the active build"));
     expect([sent, fakeDocument.activeElement]).toEqual([[], opener]);
 
     on["deployments.rollback"] = () => ({
@@ -192,7 +197,7 @@ describe("the page of a harness's builds", () => {
       row(4, "superseded", { gates: "passed", kept: true }),
       ...ROWS.slice(2),
     ];
-    await press(labelled(`Roll back to build ${dep(3)}`));
+    await press(labelled(`Roll back to this build, ${dep(3)}`));
     await press(button("Roll back"));
     expect(sent.at(-1)?.body).toEqual({ from: dep(4), to: dep(3) });
     const shown = fakeBody.textContent;
@@ -200,12 +205,52 @@ describe("the page of a harness's builds", () => {
       true,
       true,
     ]);
+    // The button that was pressed is gone: focus is on what is said of it.
+    expect(fakeDocument.activeElement.textContent).toBe("Another build runs now.");
+  });
+
+  test("a rollback says that the earlier build is active, and what is left to do before it runs", async () => {
+    const active = "The earlier build is the active one now.";
+    for (const [display, body, says] of [
+      [{ state: "running" }, {}, `${active} Restart the harness to run it.`],
+      [{ state: "stopped" }, {}, `${active} It is used the next time the harness starts.`],
+      [
+        undefined,
+        { savedSpecDiffers: true },
+        `${active} A harness that is running keeps its build until it is restarted. Your saved settings are other ones: the next build uses them.`,
+      ],
+    ] as const) {
+      clearFakeDom();
+      rows = ROWS;
+      await open();
+      on["deployments.rollback"] = () => ({ body });
+      on["harnesses.get"] = () => ({ body: { display } });
+      await press(labelled(`Roll back to this build, ${dep(3)}`));
+      const dialog = under(fakeBody).find((n) => n.tag === "dialog") as FakeNode;
+      expect(dialog.textContent).toContain("This one becomes active");
+      await press(button("Roll back"));
+      expect(fakeDocument.activeElement.textContent).toBe(says);
+      expect(fakeBody.textContent).not.toContain("runs again");
+    }
+  });
+
+  test("an activation puts focus on what came of it, and each button's name begins with its words", async () => {
+    await open();
+    for (const node of under(fakeBody).filter((n) => n.tag === "button")) {
+      const name = node.attrs["aria-label"] ?? node.textContent;
+      if (node.textContent !== "") expect(name).toContain(node.textContent);
+    }
+    on["deployments.activate"] = () => ({ body: { ok: true } });
+    await press(labelled(`Activate this build, ${dep(5)}`));
+    expect(fakeDocument.activeElement.textContent).toBe(`Activated ${dep(5)}.`);
   });
 
   test("a rehearsal of a build is typed there, and what it showed is drawn when it ended", async () => {
     await open();
     await press(labelled(`Rehearse build ${dep(5)}`));
     expect(fakeDocument.activeElement.textContent).toBe(`Rehearse ${dep(5)}`);
+    // Home did not say that a sandbox is there, so none is offered.
+    expect(fakeDocument.getElementById("deploy-rehearse-code-sandbox")).toBeNull();
     await press(button("Rehearse it"));
     expect(sent.map((s) => s.id)).not.toContain("rehearsals.create");
     const field = fakeDocument.getElementById("deploy-rehearse-text") as FakeNode;
@@ -239,6 +284,59 @@ describe("the page of a harness's builds", () => {
     expect(fakeBody.textContent).toContain("Tidied.");
     expect(fakeBody.textContent).toContain("Cost unknown");
     expect(fakeBody.textContent).not.toContain("$0");
+    expect(status()).toBe(BUILD_COPY.rehearsed);
+  });
+
+  test("a sandbox is offered only where Home says there is one", async () => {
+    for (const sandbox of [true, false]) {
+      clearFakeDom();
+      on["rehearsals.list"] = () => ({ body: { items: [], sandbox } });
+      await open();
+      await press(labelled(`Rehearse build ${dep(5)}`));
+      const choice = fakeDocument.getElementById("deploy-rehearse-code-sandbox");
+      expect([sandbox, choice !== null]).toEqual([sandbox, sandbox]);
+      expect(fakeDocument.getElementById("deploy-rehearse-code-host")).not.toBeNull();
+    }
+  });
+
+  /** Rehearse the newest build, with this row for it and this job behind it. */
+  const rehearsing = async (row: object, job: object | undefined) => {
+    await open();
+    await press(labelled(`Rehearse build ${dep(5)}`));
+    (fakeDocument.getElementById("deploy-rehearse-text") as FakeNode).value = "Tidy my notes.";
+    let isSent = false;
+    on["rehearsals.create"] = () => {
+      isSent = true;
+      return { status: 202, body: { job: "job_1" } };
+    };
+    on["rehearsals.list"] = () => ({
+      body: { items: isSent ? [{ id: RH, deployment: dep(5), ...row }] : [] },
+    });
+    on["jobs"] = () => ({
+      body: { recent: job === undefined ? [] : [{ jobId: "job_1", ...job }] },
+    });
+    await press(button("Rehearse it"));
+  };
+
+  test("a rehearsal that did not complete is said to be one, with why, and never to be done", async () => {
+    for (const [state, reason, why] of [
+      ["failed", "budget", " Its spending limit is used up."],
+      ["skipped", "rehearsal-unsupported", " A harness of this kind can't be rehearsed."],
+      ["cancelled", undefined, ""],
+    ] as const) {
+      clearFakeDom();
+      await rehearsing({ state, ...(reason !== undefined ? { reason } : {}) }, undefined);
+      expect([state, status()]).toEqual([state, `${BUILD_COPY.notRehearsed}${why}`]);
+    }
+  });
+
+  test("the wait ends with the job, whatever the rehearsal's row still says", async () => {
+    await rehearsing({ state: "running" }, { state: "failed", error: "It was stopped." });
+    expect(status()).toBe(`${BUILD_COPY.notRehearsed} It was stopped.`);
+    expect(button("Rehearse it").attrs["aria-disabled"]).toBe("false");
+    const looked = sent.length;
+    await settled();
+    expect(sent.length).toBe(looked);
   });
 
   test("a job that left no rehearsal says why in its own words", async () => {

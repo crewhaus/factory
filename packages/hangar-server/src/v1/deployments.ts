@@ -299,10 +299,12 @@ const prepare: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOr409(entry);
   const { check } = ctx.body as DeploymentPrepareRequest;
-  const job = { kind: BUILD_JOB_KIND, argv: buildJobArgv({ check: check === true }) };
-  return submitHarnessJob(ctx, entry, dir, (receipt) =>
-    startHarnessJob(ctx, entry, job, { receipt, by: receipt.actor }),
-  );
+  const job = {
+    kind: BUILD_JOB_KIND,
+    argv: buildJobArgv({ check: check === true }),
+    needs: ["h.deploy"],
+  };
+  return submitHarnessJob(ctx, entry, dir, (receipt) => startHarnessJob(ctx, entry, job, receipt));
 };
 
 const rollback: V1Handler = async (ctx) => {

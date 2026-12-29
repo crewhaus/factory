@@ -104,8 +104,7 @@ export type V1Deps = {
       /** The class the command's submit required of the person who asked. */
       readonly decider?: "maintainer" | "owner";
     },
-    /** The receipt it carries out, when it carries one. */
-    command: { readonly commandId?: string; readonly by: string },
+    command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;
   /**
    * Resolves once a job has ended and its receipt says so, with the job as it ended;
@@ -114,6 +113,8 @@ export type V1Deps = {
   readonly jobEnded?: (jobId: string) => Promise<JobRecord | undefined>;
   /** Stop a job: a queued one never starts, a running one is ended. */
   readonly cancelJob?: (jobId: string) => void;
+  /** Whether a job of Home's runs on this harness, or waits its turn. */
+  readonly harnessAtWork?: (harnessDir: string) => boolean;
   /** Whether a harness's code can run in a sandbox here, with the environment it starts in. */
   readonly sandboxFor?: (harnessDir: string) => boolean;
   /**

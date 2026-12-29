@@ -47,7 +47,7 @@ export type CreationSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.creationCorrectionRequest>, T.CreationCorrectionRequest>>,
   Expect<Same<z.infer<typeof S.creationCorrectionAnswer>, T.CreationCorrectionAnswer>>,
   Expect<Same<z.infer<typeof S.rehearsalView>, T.RehearsalView>>,
-  Expect<Same<z.infer<typeof S.rehearsalList>, T.ListEnvelope<T.RehearsalView>>>,
+  Expect<Same<z.infer<typeof S.rehearsalList>, T.RehearsalList>>,
   Expect<Same<z.infer<typeof S.rehearsalAnswer>, T.RehearsalAnswer>>,
   Expect<Same<z.infer<typeof S.rehearsalCreateRequest>, T.RehearsalCreateRequest>>,
   Expect<Same<z.infer<typeof S.creationCleanupRequest>, T.CreationCleanupRequest>>,

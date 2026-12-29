@@ -26,6 +26,7 @@ import {
   REHEARSAL_WHY,
   TOLD_AT_ONCE,
   buildModel,
+  callWords,
   costWords,
   gateRows,
   hostChoices,
@@ -36,7 +37,7 @@ import {
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/create-build.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { renderCreate } from "../assets/js/views/create.js";
+import { CREATE_COPY, renderCreate } from "../assets/js/views/create.js";
 import {
   type FakeNode,
   clearFakeDom,
@@ -68,7 +69,13 @@ const CTX = { id: HRN, dir: "/srv/a harness" };
 
 type Row = Record<string, unknown>;
 const step = (id: string, state: string, rest = {}) => ({ step: id, state, ...rest });
-const build = (over: Row = {}) => ({ deployment: DEP, state: "prepared", stale: false, ...over });
+const build = (over: Row = {}) => ({
+  deployment: DEP,
+  state: "prepared",
+  stale: false,
+  byLastStep: true,
+  ...over,
+});
 const made = (over: Row = {}): Row => ({
   id: "crs_01m76e6f05hp514w9j4v3qymka",
   state: "generated",
@@ -91,10 +98,12 @@ const made = (over: Row = {}): Row => ({
   built: {
     build: null,
     rehearsal: null,
+    triedSinceBuild: true,
     rehearsable: true,
     runsContinuously: true,
     sandbox: false,
     example: { id: "rehearsal_01", text: "Tidy my notes." },
+    start: null,
   },
   ...over,
 });
@@ -176,6 +185,18 @@ describe("a rehearsal in words", () => {
     }
   });
 
+  test("a call is a sentence a newcomer reads, and its tool's name is never in it", () => {
+    const says = (tool: string, input?: unknown) =>
+      callWords({ tool, preview: typeof input === "string" ? input : JSON.stringify(input) });
+    expect(says("WorkspacePublish", { title: "Round it" })).toBe("Open a pull request: Round it");
+    expect(says("Bash", { command: "rm -r old\necho done" })).toBe("Run a command: rm -r old");
+    expect(says("Write", { path: "x".repeat(200) })).toBe(`Write a file: ${"x".repeat(100)}…`);
+    // Cut in the middle when it was kept, and one with nothing to say on what.
+    expect(says("WorkspacePublish", '{"title":"Rou')).toBe("Open a pull request");
+    expect(says("WorkspaceCheck", {})).toBe("Run the project's checks");
+    for (const tool of ["ChatPost", "constructor"]) expect(says(tool, {})).toBe("Use a tool");
+  });
+
   test("what is withheld is said, and nothing is made up in its place", () => {
     const model = rehearsalModel({
       rehearsal: { id: RH, state: "failed", reason: "budget", code: "none", cost: null },
@@ -222,10 +243,27 @@ describe("the build in words", () => {
       job({ kind: "eval", error: "an eval's", enqueuedAt: "2026-12-04" }),
     ];
     const failed = made({ steps: [step("build", "failed")] });
-    expect(buildModel(failed, jobs).said).toBe("there is no tool called wriet");
+    expect(buildModel(failed, jobs).end).toBe(
+      `${BUILD_COPY.notBuilt} there is no tool called wriet`,
+    );
     expect(lastJob([], HRN, "harness-build")).toBeNull();
     const fixed = made({ steps: [step("build", "succeeded")] });
-    expect(buildModel(fixed, jobs).said).toBeNull();
+    expect(buildModel(fixed, jobs).end).toBeNull();
+  });
+
+  test("how a build ended is said of the build that is there: red, an earlier one, or not known", () => {
+    const end = (state: string, over: Row | null) =>
+      buildModel(
+        over === null
+          ? made({ steps: [step("build", state)] })
+          : withBuild({ build: build(over) }, { steps: [step("build", state)] }),
+      ).end;
+    expect(end("failed", null)).toBe(BUILD_COPY.notBuilt);
+    expect(end("failed", { startCheck: "failed" })).toBe(BUILD_COPY.builtRed);
+    expect(end("failed", { startCheck: "failed", byLastStep: false })).toBe(BUILD_COPY.notRebuilt);
+    expect(end("failed", { byLastStep: false })).toBe(BUILD_COPY.notRebuilt);
+    for (const over of [null, {}]) expect(end("unknown", over)).toBe(BUILD_COPY.buildUnknown);
+    expect(end("succeeded", {})).toBeNull();
   });
 });
 
@@ -384,6 +422,10 @@ describe("the pages, used", () => {
     for (const node of group) node.checked = node.id === id;
     find(id).fire("change");
   };
+  const tick = (id: string) => {
+    find(id).checked = true;
+    find(id).fire("change");
+  };
   const sentAs = (id: string) => sent.filter((s) => s.id === id).map((s) => s.body);
 
   describe("build and rehearse", () => {
@@ -420,8 +462,15 @@ describe("the pages, used", () => {
         "true",
       ]);
       expect(find("create-at-work").textContent).toBe(BUILD_COPY.building);
-      // A press while it works sends nothing.
+      // A press while it works sends nothing, on either button, and says that it waits.
       const before = sentAs("creation.build").length;
+      for (const id of ["create-rehearse", "create-build"]) {
+        said.length = 0;
+        await press(id);
+        expect([id, focused(), said.at(-1)]).toEqual([id, id, CREATE_COPY.wait]);
+      }
+      expect(sentAs("creation.build")).toHaveLength(before);
+      expect(sentAs("creation.rehearse")).toEqual([]);
       work.resolve();
       await settled();
       expect([focused(), find("create-at-work"), said.at(-1)]).toEqual([
@@ -430,6 +479,83 @@ describe("the pages, used", () => {
         BUILD_COPY.built,
       ]);
       expect(sentAs("creation.build")).toHaveLength(before);
+    });
+
+    /** The page of a build while a step on it is at work, and what ends that. */
+    async function atWork(name: "build" | "rehearse", from: Row = {}) {
+      await open(withBuild(from, { steps: [step(name, "working")] }));
+      return async (session: Row) => {
+        held = session;
+        await settled();
+      };
+    }
+
+    test("a build that does not start, a rebuild that was not made and one nobody knows of are said as they are", async () => {
+      for (const [state, over, says] of [
+        ["failed", { startCheck: "failed" }, BUILD_COPY.builtRed],
+        ["failed", { byLastStep: false }, BUILD_COPY.notRebuilt],
+        ["unknown", { byLastStep: false }, BUILD_COPY.buildUnknown],
+      ] as const) {
+        const ends = await atWork("build");
+        await ends(withBuild({ build: build(over) }, { steps: [step("build", state)] }));
+        expect([find("create-build-end").textContent, said.at(-1)]).toEqual([says, says]);
+        expect(page()).not.toContain(BUILD_COPY.notBuilt);
+      }
+    });
+
+    test("a rehearsal that left no record says so on the page, in its job's words or what it needs", async () => {
+      jobs = [
+        {
+          kind: "harness-rehearse",
+          harnessId: HRN,
+          state: "failed",
+          error: "Another rehearsal is still running here.",
+        },
+      ];
+      const why = `${BUILD_COPY.notRehearsed} Another rehearsal is still running here.`;
+      for (const before of [null, { id: RH, state: "completed", byLastStep: false }]) {
+        const ends = await atWork("rehearse");
+        await ends(withBuild({ rehearsal: before }, { steps: [step("rehearse", "failed")] }));
+        expect([find("create-rehearse-end").textContent, said.at(-1)]).toEqual([why, why]);
+      }
+      // A build made since has not been tried: what the earlier one ran into is not said of it.
+      const since = { triedSinceBuild: false };
+      await open(withBuild(since, { steps: [step("rehearse", "failed")] }));
+      expect(find("create-rehearse-end")).toBeNull();
+      jobs = [];
+      const ends = await atWork("rehearse");
+      const remedy = { remedy: "set-model-credential" };
+      await ends(withBuild({}, { steps: [step("rehearse", "needs-user-action", remedy)] }));
+      expect(find("create-rehearse-end").textContent).toBe(
+        `${BUILD_COPY.notRehearsed} Set a model key, then try again.`,
+      );
+    });
+
+    test("focus and an open fold stay where a person is when the work ends", async () => {
+      const ends = await atWork("build");
+      const fold = () =>
+        under(fakeBody).find((n) => n.tag === "details" && n.textContent.startsWith("Technical"));
+      const summary = () => fold()?.firstChild as FakeNode;
+      (fold() as FakeNode).open = true;
+      summary().focus();
+      const was = summary();
+      await ends(withBuild({}, { steps: [step("build", "succeeded")] }));
+      expect(summary()).not.toBe(was);
+      expect([fakeDocument.activeElement === summary(), fold()?.open]).toEqual([true, true]);
+    });
+
+    test("Home that does not answer is said once while it works, and taken back when it does", async () => {
+      const ends = await atWork("build");
+      on["creation.get"] = () => refused(503, "unavailable", "Home could not be reached.");
+      await settled();
+      const times = said.filter((words) => words.includes("Home could not be reached."));
+      expect(times).toHaveLength(1);
+      expect(page()).toContain("Home could not be reached.");
+      expect(find("create-at-work").textContent).toBe(BUILD_COPY.building);
+      on = {};
+      await ends(withBuild({}, { steps: [step("build", "succeeded")] }));
+      expect(said.at(-1)).toBe(BUILD_COPY.built);
+      expect(under(fakeBody).some((n) => n.className === "reason" && !n.hidden)).toBe(false);
     });
 
     test("a stale build asks for another, and offers no rehearsal of the old one", async () => {
@@ -484,7 +610,7 @@ describe("the pages, used", () => {
     };
     const rehearsed = () =>
       withBuild(
-        { rehearsal: { id: RH, state: "completed" } },
+        { rehearsal: { id: RH, state: "completed", byLastStep: true } },
         { state: "ready", next: "activate" },
       );
 
@@ -502,6 +628,32 @@ describe("the pages, used", () => {
       expect(page()).toContain("About $0.10 a week for 5 jobs.");
       find("create-rehearsal-jobs").value = "20";
       find("create-rehearsal-jobs").fire("input");
+      expect(page()).toContain("About $0.40 a week for 20 jobs.");
+      // What it would have done leads with a sentence; the tool is one of the details.
+      expect(page()).toContain("Open a pull request: Tidy.");
+      const names = under(fakeBody).filter((n) => n.tag === "code" && n.textContent === "Bash");
+      expect(names).toHaveLength(1);
+      for (let at = names[0]; at !== undefined; at = at.parentNode as FakeNode) {
+        if (at.tag === "details") break;
+        expect(at.tag).not.toBe("li");
+      }
+    });
+
+    test("only a rehearsal that completed can be corrected, and the jobs a week stay as typed", async () => {
+      on["rehearsals.get"] = () =>
+        ok({ ...SHOWN, rehearsal: { ...SHOWN.rehearsal, state: "failed" } });
+      const failed = { id: RH, state: "failed", byLastStep: true };
+      await open(withBuild({ rehearsal: failed }, { steps: [step("rehearse", "failed")] }));
+      expect(find("create-rehearsal-title")).not.toBeNull();
+      expect(find("create-wrong")).toBeNull();
+      on["rehearsals.get"] = () => ok(SHOWN);
+      await open(rehearsed());
+      await press("create-back");
+      find("create-rehearsal-jobs").value = "20";
+      find("create-rehearsal-jobs").fire("input");
+      await press("create-go");
+      await press("create-back");
+      expect(find("create-rehearsal-jobs").value).toBe("20");
       expect(page()).toContain("About $0.40 a week for 20 jobs.");
     });
 
@@ -588,7 +740,20 @@ describe("the pages, used", () => {
       expect(find("create-ack-unbounded-spend").checked).toBe(false);
       await press("create-activate");
       expect([sentAs("creation.activate"), focused()]).toEqual([[], "create-ack-unbounded-spend"]);
-      find("create-ack-unbounded-spend").checked = true;
+      // Why nothing was sent stands beside the box, tied to it, until it is ticked.
+      const box = find("create-ack-unbounded-spend");
+      const error = find("create-ack-unbounded-spend-error");
+      expect([error.textContent, error.hidden, box.attrs["aria-invalid"]]).toEqual([
+        BUILD_COPY.confirm,
+        false,
+        "true",
+      ]);
+      expect(box.attrs["aria-describedby"]).toBe("create-ack-unbounded-spend-error");
+      expect(find("create-checks").contains(error)).toBe(true);
+      expect(page()).not.toContain("--ack");
+      tick("create-ack-unbounded-spend");
+      expect([error.hidden, box.attrs["aria-invalid"]]).toEqual([true, undefined]);
+      expect(page()).toContain("--host here --ack unbounded-spend");
       on["creation.activate"] = activated;
       await press("create-activate");
       expect(sentAs("creation.activate")).toEqual([
@@ -603,7 +768,7 @@ describe("the pages, used", () => {
       on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: needs });
       await open(ready());
       expect(page()).toContain(`--deployment ${DEP}`);
-      find("create-ack-unbounded-spend").checked = true;
+      tick("create-ack-unbounded-spend");
       const says = "A newer build is there now. Look at its checks, then activate it.";
       const newer = [
         line("connections", "failed", { say: "No key is set." }),
@@ -635,7 +800,7 @@ describe("the pages, used", () => {
         1,
         "create-ack-unbounded-spend",
       ]);
-      find("create-ack-unbounded-spend").checked = true;
+      tick("create-ack-unbounded-spend");
       on["creation.activate"] = activated;
       await press("create-activate");
       expect(sentAs("creation.activate").at(-1)).toMatchObject({ deployment: NEWER });
@@ -649,23 +814,52 @@ describe("the pages, used", () => {
       on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: ALL_PASSED });
       await press("create-look");
       expect(find("create-activate").textContent).toBe("Activate it");
+      expect(said.at(-1)).toBe(BUILD_COPY.checksRead);
+    });
+
+    const ABSENT = {
+      id: "no-restart-after-reboot",
+      text: "x",
+      tone: "warn",
+      verb: "crewhaus hangar install",
+    };
+
+    test("the service looked for again: what was found is said, focus has a place, and ticks stay for the build", async () => {
+      const needs = [line("spend", "needs-owner", { say: "No limit.", ack: ["unbounded-spend"] })];
+      let deployment = DEP;
+      on["creation.gates"] = () => ok({ deployment, owner: true, gates: needs });
+      on["harnesses.availability"] = () => ok({ statements: [ABSENT] });
+      await open(ready());
+      tick("create-ack-unbounded-spend");
+      pick("create-host-service");
+      expect(page()).toContain("--host service --ack unbounded-spend");
+      await press("create-look-service");
+      expect([said.at(-1), focused()]).toEqual([BUILD_COPY.serviceNotYet, "create-look-service"]);
+      expect(find("create-ack-unbounded-spend").checked).toBe(true);
+      on["harnesses.availability"] = () => refused(503, "unavailable", "Not now.");
+      await press("create-look-service");
+      expect([said.at(-1), focused()]).toEqual([BUILD_COPY.serviceUnknown, "create-look-service"]);
+      on["harnesses.availability"] = () => ok({ statements: [] });
+      await press("create-look-service");
+      expect([said.at(-1), focused()]).toEqual([BUILD_COPY.serviceHere, "create-host-service"]);
+      expect(find("create-look-service")).toBeNull();
+      expect(find("create-ack-unbounded-spend").checked).toBe(true);
+      // Another build is there by the next look: nobody confirmed that one.
+      on["harnesses.availability"] = () => ok({ statements: [ABSENT] });
+      await open(ready());
+      tick("create-ack-unbounded-spend");
+      pick("create-host-service");
+      deployment = "dep_01m76e6f05hp514w9j4v3qymkb";
+      await press("create-look-service");
+      expect(find("create-ack-unbounded-spend").checked).toBe(false);
     });
 
     test("a server is explained and nothing is sent; a missing service has its command", async () => {
-      on["harnesses.availability"] = () =>
-        ok({
-          statements: [
-            {
-              id: "no-restart-after-reboot",
-              text: "x",
-              tone: "warn",
-              verb: "crewhaus hangar install",
-            },
-          ],
-        });
+      on["harnesses.availability"] = () => ok({ statements: [ABSENT] });
       await open(ready());
       pick("create-host-server");
       expect([find("create-activate").hidden, find("create-server").hidden]).toEqual([true, false]);
+      expect(page()).not.toContain("crewhaus create activate");
       const links = under(find("create-server")).flatMap((n) => n.attrs["href"] ?? []);
       expect(links).toEqual(["#/harnesses"]);
       pick("create-host-service");
@@ -770,6 +964,36 @@ describe("the pages, used", () => {
       expect(sentAs("creation.activate").at(-1)).toMatchObject({ deployment: DEP });
       expect(find("create-start-says").textContent).toBe(BUILD_COPY.starting);
       expect(find("create-start-again")).toBeNull();
+    });
+
+    test("the start after an installation is said as it ended, with its command, and never made up", async () => {
+      const message = "It is activated, and could not be started (refused: not allowed).";
+      const verb = `crewhaus daemon start ${HRN}`;
+      for (const [start, says, command] of [
+        [{ state: "not-started", message, verb }, message, verb],
+        [{ state: "starting" }, BUILD_COPY.starting, ""],
+        [null, BUILD_COPY.startUnknown, ""],
+      ] as const) {
+        await open(ready());
+        const work = Promise.withResolvers<void>();
+        const at = (state: string, kept: object | null) =>
+          ready(
+            { build: build({ state: "active" }), start: kept },
+            { state: "activated", next: null, steps: [step("activate", state)] },
+          );
+        on["creation.activate"] = () => {
+          held = at("working", null);
+          void work.promise.then(() => {
+            held = at("succeeded", start);
+          });
+          return ok({ start: { state: "installing" } });
+        };
+        await press("create-activate");
+        work.resolve();
+        await settled();
+        expect([find("create-start-says").textContent, said.at(-1)]).toEqual([says, says]);
+        expect(page().includes("crewhaus daemon start")).toBe(command !== "");
+      }
     });
   });
 });

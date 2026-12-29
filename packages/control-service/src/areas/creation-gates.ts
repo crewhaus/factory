@@ -21,6 +21,7 @@ import {
   readStandingRules,
   readSubjects,
   ruleIsLive,
+  standingRehearsal,
 } from "@crewhaus/control-records";
 import { DEFAULT_PRICING, declaredPricingKey, resolvePricing } from "@crewhaus/cost-tracker";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
@@ -558,7 +559,7 @@ export async function collectGateFacts(ctx: ActivationGateContext): Promise<Gate
       rehearsals.state === "unreadable"
         ? { unreadable: rehearsals.reason }
         : rehearsals.state === "present"
-          ? rehearsals.rows
+          ? rehearsals.rows.map((row) => standingRehearsal(row))
           : [],
     connections:
       spec === undefined

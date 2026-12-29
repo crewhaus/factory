@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { join } from "node:path";
 /**
  * The rehearsals of a harness's builds, as rows on control-contract's `rehearsal` machine:
@@ -15,9 +16,10 @@ import {
   isId,
 } from "@crewhaus/control-contract";
 import { parseObject, readRecordFile } from "./io";
-import type { LeaseHead } from "./lease";
+import { type LeaseHead, type LeaseProbe, holderProvablyDead } from "./lease";
 import { type LedgerRecord, foldStates } from "./ledger";
 import { type Ledger, controlPaths, harnessLedger } from "./paths";
+import { systemLeaseProbe } from "./process-start";
 
 export type RehearsalState = "running" | "completed" | "failed" | "skipped" | "cancelled";
 
@@ -113,6 +115,27 @@ export function rehearsalOf(record: LedgerRecord): RehearsalRow | undefined {
   if (!isObject(record["holder"]) || typeof record["startedAt"] !== "string") return undefined;
   const { gen: _gen, claim: _claim, ...row } = record;
   return row as unknown as RehearsalRow;
+}
+
+/**
+ * A rehearsal as it stands now: one whose row says `running` while its process is provably gone
+ * was interrupted, whether or not a later command has settled the row yet. Every reader that
+ * waits for a rehearsal, shows one or keeps clear of one asks this. Pure.
+ *
+ * First consumers: `crewhaus rehearse`, a setup's steps and its cleanup, and Home's pages.
+ */
+export function standingRehearsal(
+  row: RehearsalRow,
+  probe: LeaseProbe = systemLeaseProbe,
+  host: string = hostname(),
+): RehearsalRow {
+  if (row.state !== "running") return row;
+  const { pid, host: on, startedAt } = row.holder;
+  const at = Date.parse(startedAt);
+  const holder = { pid, host: on, ...(Number.isFinite(at) ? { startedAtMs: at } : {}) };
+  return holderProvablyDead(holder, probe, host)
+    ? { ...row, state: "failed", reason: "interrupted" }
+    : row;
 }
 
 export type RehearsalsRead =

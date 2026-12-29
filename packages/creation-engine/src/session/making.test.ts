@@ -6,6 +6,8 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,13 +16,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { REHEARSABLE_SHAPES, mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
   append,
   casAppend,
+  commandsLedgerOf,
   controlPaths,
   deploymentsLedger,
   foldStanding,
@@ -31,6 +34,7 @@ import { closeExecution, openRootRun } from "@crewhaus/harness-supervisor";
 import { specRevision } from "@crewhaus/ir/policy";
 import { catalog } from "../catalog";
 import { sessionView } from "../view";
+import { HARNESS_AT_WORK, RECORDS_UNREADABLE, RETIRE_INSTEAD } from "./harness-folder";
 import {
   type MadeStep,
   type StepEnd,
@@ -42,7 +46,8 @@ import {
   runMadeStep,
   seenStep,
 } from "./making";
-import { RETIRE_INSTEAD, cleanup, cleanupPlan, resume } from "./resume";
+import { cleanup, cleanupPlan, resume } from "./resume";
+import { cancelSession } from "./steps";
 import {
   digestOf,
   moveSession,
@@ -161,6 +166,19 @@ const activated = async ({ dir }: Made, id: string, cmd: string): Promise<void> 
   expect(await casAppend(ledger, id, "prepared", next)).toMatchObject({ applied: true });
 };
 
+/** A process that is gone, on this computer, as a record names its holder. */
+async function gone() {
+  const child = Bun.spawn([process.execPath, "--version"], { stdout: "ignore" });
+  await child.exited;
+  return { pid: child.pid, host: hostname(), startedAt: "2026-11-01T00:00:00.000Z" };
+}
+/** This process, as a record names a holder that is alive. */
+const alive = () => ({
+  pid: process.pid,
+  host: hostname(),
+  startedAt: new Date(Date.now() - process.uptime() * 1_000).toISOString(),
+});
+
 /** Every move of one step, in order. */
 const moves = ({ root, crs }: Made, step: MadeStep): string[] =>
   readSteps(root, crs)
@@ -226,6 +244,19 @@ describe("a step ends as the harness's records say", () => {
         remedy,
       ]);
     }
+  });
+
+  test("a rehearsal is told apart from one of an earlier build, also when it left no record", async () => {
+    const s = made("tried");
+    const run = (step: MadeStep) =>
+      runMadeStep(s.root, s.crs, step, { cmd: mintId("cmd") }, async () => ({ state: "failed" }));
+    const tried = () => builtView(s.root, s.head())?.triedSinceBuild;
+    const seen: unknown[] = [tried()];
+    for (const step of ["build", "rehearse", "build"] as const) {
+      await run(step);
+      seen.push(tried());
+    }
+    expect(seen).toEqual([false, false, true, false]);
   });
 
   test("a rehearsal of an earlier build leaves the session as it is", async () => {
@@ -326,6 +357,8 @@ describe("one at a time, and only on a harness that is there", () => {
 });
 
 describe("a stop in between", () => {
+  /** Picked up again as both heads do it: under a receipt of its own. */
+  const pickedUp = ({ root, crs }: Made) => resume(root, crs, [], { cmd: mintId("cmd") });
   /** The step's row says it works, and the process that ran it is gone. */
   const stopped = (s: Made, step: MadeStep, cmd: string) => {
     transition(s.root, s.crs, step, "working", { cmd });
@@ -342,11 +375,11 @@ describe("a stop in between", () => {
         sessionView(s.root, s.crs, ME, { model: null }).steps.map((x) => [x.step, x.state]),
       );
     expect(steps()["build"]).toBe("succeeded");
-    expect((await resume(s.root, s.crs, [])).retry).toBe("rehearse");
+    expect((await pickedUp(s)).retry).toBe("rehearse");
     expect(moves(s, "build")).toEqual(["working", "unknown", "succeeded"]);
     stopped(s, "rehearse", rehearse);
     await rehearsed(s, dep, { cmd: rehearse });
-    expect((await resume(s.root, s.crs, [])).retry).toBe("activate");
+    expect((await pickedUp(s)).retry).toBe("activate");
     expect([moves(s, "rehearse"), s.head().state]).toEqual([
       ["working", "unknown", "succeeded"],
       "ready",
@@ -360,14 +393,34 @@ describe("a stop in between", () => {
     await rehearsed(s, dep);
     stopped(s, "activate", cmd);
     await activated(s, dep, cmd);
-    expect((await resume(s.root, s.crs, [])).retry).toBeNull();
+    expect((await pickedUp(s)).retry).toBeNull();
     expect([s.head().state, s.head().steps["activate"]]).toEqual(["activated", "succeeded"]);
+    // It ended as the command it ran under, whoever found out.
+    const last = readSteps(s.root, s.crs).findLast((row) => row.step === "activate");
+    expect([last?.to, last?.cmd]).toEqual(["succeeded", cmd]);
+  });
+
+  test("the next step finds a lost activation too, and changes nothing of a harness that runs", async () => {
+    const s = made("activation-next");
+    const cmd = mintId("cmd");
+    const dep = await built(s);
+    await rehearsed(s, dep);
+    stopped(s, "activate", cmd);
+    await activated(s, dep, cmd);
+    let ran = false;
+    const next = () =>
+      runMadeStep(s.root, s.crs, "build", { cmd: mintId("cmd") }, async () => {
+        ran = true;
+        return undefined;
+      });
+    expect(next).toThrow(expect.objectContaining({ code: "illegal" }));
+    expect([ran, s.head().state, nextMade(s.root, s.head())]).toEqual([false, "activated", null]);
   });
 
   test("a step the records say nothing of stays to be tried again", async () => {
     const s = made("unknown");
     stopped(s, "build", mintId("cmd"));
-    expect((await resume(s.root, s.crs, [])).retry).toBe("build");
+    expect((await pickedUp(s)).retry).toBe("build");
     expect(s.head().steps["build"]).toBe("unknown");
   });
 
@@ -376,10 +429,30 @@ describe("a stop in between", () => {
     const cmd = mintId("cmd");
     const dep = await built(s);
     stopped(s, "rehearse", cmd);
-    await rehearsed(s, dep, { state: "running", cmd });
+    await rehearsed(s, dep, { state: "running", cmd, holder: { ...alive(), head: "cli" } });
     expect(seenStep(s.root, s.head(), "rehearse")).toEqual({ state: "working" });
-    await resume(s.root, s.crs, []);
+    await pickedUp(s);
     expect(s.head().steps["rehearse"]).toBe("unknown");
+  });
+
+  test("a rehearsal whose process is gone was interrupted: it is said, and can be tried again", async () => {
+    const s = made("gone-rehearsal");
+    const cmd = mintId("cmd");
+    const dep = await built(s);
+    stopped(s, "rehearse", cmd);
+    const rh = await rehearsed(s, dep, {
+      state: "running",
+      cmd,
+      holder: { ...(await gone()), head: "cli" },
+    });
+    const view = () => sessionView(s.root, s.crs, ME, { model: null });
+    const step = () => view().steps.find((x) => x.step === "rehearse")?.state;
+    expect([step(), view().built?.rehearsal]).toEqual([
+      "failed",
+      { id: rh, state: "failed", reason: "interrupted", byLastStep: true },
+    ]);
+    expect((await pickedUp(s)).retry).toBe("rehearse");
+    expect([step(), s.head().steps["rehearse"]]).toEqual(["failed", "failed"]);
   });
 });
 
@@ -397,18 +470,26 @@ describe("what is left before it runs", () => {
     expect([at(), now()]).toEqual([
       "rehearse",
       {
-        build: { deployment: dep, state: "prepared", startCheck: "passed", stale: false },
+        build: {
+          deployment: dep,
+          state: "prepared",
+          startCheck: "passed",
+          stale: false,
+          byLastStep: false,
+        },
         rehearsal: null,
+        triedSinceBuild: false,
         rehearsable: true,
         runsContinuously: false,
         sandbox: true,
         example: { id: "rehearsal_01", text: "Say what you can do." },
+        start: null,
       },
     ]);
     const rh = await rehearsed(s, dep, { state: "failed", reason: "timeout" });
     expect([at(), now()?.rehearsal]).toEqual([
       "rehearse",
-      { id: rh, state: "failed", reason: "timeout" },
+      { id: rh, state: "failed", reason: "timeout", byLastStep: false },
     ]);
     await rehearsed(s, dep);
     expect(at()).toBe("activate");
@@ -534,6 +615,132 @@ describe("cleaning up after a rehearsal, and after an activation", () => {
       expect(existsSync(s.specFile)).toBe(true);
     }
   });
+});
+
+describe("a cleanup keeps clear of what is at work, and of what nobody can read", () => {
+  const spared = ({ dir, specFile }: Made) =>
+    [specFile, join(dir, "eval", "dataset.jsonl")].map((path) => existsSync(path));
+  const clean = (s: Made, running: () => boolean | Promise<boolean> = () => false) =>
+    cleanup(s.root, s.crs, cleanupPlan(s.root, s.crs), {
+      confirm: true,
+      confirmName: "helper",
+      harness: { registered: () => false, mayRemove: () => true, running },
+    });
+  const receipt = (s: Made, state: "accepted" | "running", executor: object) => {
+    const row = {
+      id: mintId("cmd"),
+      v: 1,
+      kind: "deployments.prepare",
+      target: "home/harness/hrn_0123456789abcdef",
+      actor: "local:sys",
+      via: "home",
+      fingerprint: "x",
+      state: "accepted",
+      acceptedAt: "2026-11-01T00:00:00.000Z",
+      executor: { ...executor, head: "server" },
+      effects: [],
+      retry: { safe: false },
+    };
+    const ledger = commandsLedgerOf(s.dir);
+    expect(append(ledger, row as unknown as LedgerRecord)).toMatchObject({ ok: true });
+    if (state === "accepted") return;
+    expect(append(ledger, { ...row, state } as unknown as LedgerRecord)).toMatchObject({
+      ok: true,
+    });
+  };
+
+  test("a rehearsal that runs keeps every file; one whose process is gone keeps none", async () => {
+    for (const [holder, goes] of [
+      [alive(), false],
+      [await gone(), true],
+    ] as const) {
+      const s = made(`clean-rehearsing-${goes}`);
+      const dep = await built(s);
+      await rehearsed(s, dep, { state: "running", holder: { ...holder, head: "cli" } });
+      const done = clean(s);
+      if (goes) expect((await done).kept).toEqual([]);
+      else await expect(done).rejects.toThrow("It is being rehearsed");
+      expect([goes, spared(s), existsSync(s.dir)]).toEqual([goes, [!goes, !goes], !goes]);
+    }
+  });
+
+  test("a build that waits its turn, or runs, keeps every file; one whose process is gone keeps none", async () => {
+    for (const [state, holder, goes] of [
+      ["accepted", alive(), false],
+      ["running", alive(), false],
+      ["accepted", await gone(), true],
+      ["running", await gone(), true],
+    ] as const) {
+      const s = made(`clean-${state}-${goes}`);
+      receipt(s, state, holder);
+      const dry = await cleanup(s.root, s.crs, cleanupPlan(s.root, s.crs), {});
+      expect([state, goes, dry.blocked ?? false]).toEqual([state, goes, !goes]);
+      const done = clean(s);
+      if (goes) expect((await done).kept).toEqual([]);
+      else await expect(done).rejects.toThrow(HARNESS_AT_WORK);
+      expect([state, spared(s), existsSync(s.dir)]).toEqual([state, [!goes, !goes], !goes]);
+    }
+  });
+
+  // File modes say nothing on Windows, or to root.
+  const canRefuse = process.platform !== "win32" && process.getuid?.() !== 0;
+  test.skipIf(!canRefuse)("records nobody can read keep every file", async () => {
+    const s = made("clean-unreadable");
+    const dep = await built(s);
+    await rehearsed(s, dep);
+    await activated(s, dep, mintId("cmd"));
+    const file = join(s.dir, controlPaths(s.dir).deploymentsFile);
+    chmodSync(file, 0o000);
+    try {
+      const dry = await cleanup(s.root, s.crs, cleanupPlan(s.root, s.crs), {});
+      expect([dry.blocked, dry.removed]).toEqual([true, []]);
+      await expect(clean(s)).rejects.toThrow(RECORDS_UNREADABLE);
+      expect(spared(s)).toEqual([true, true]);
+    } finally {
+      chmodSync(file, 0o600);
+    }
+  });
+
+  test("a line of the builds that cannot be read keeps every file: it may be an activation", async () => {
+    const s = made("clean-damaged");
+    await built(s);
+    appendFileSync(join(s.dir, controlPaths(s.dir).deploymentsFile), "{not a line\n");
+    await expect(clean(s)).rejects.toThrow(RECORDS_UNREADABLE);
+    expect(spared(s)).toEqual([true, true]);
+  });
+
+  test("a build activated while the cleanup was asking keeps every file", async () => {
+    const s = made("clean-raced");
+    const dep = await built(s);
+    await rehearsed(s, dep);
+    const done = clean(s, async () => {
+      await activated(s, dep, mintId("cmd"));
+      return false;
+    });
+    await expect(done).rejects.toThrow(RETIRE_INSTEAD);
+    expect([spared(s), existsSync(s.dir)]).toEqual([[true, true], true]);
+  });
+});
+
+test("a setup whose build was activated is not cancelled, and is told how to stop the harness", async () => {
+  const s = made("cancel-activated");
+  markActivated(s.root, s.crs, {});
+  expect(() => cancelSession(s.root, s.crs)).toThrow("crewhaus daemon stop");
+  expect(s.head().state).toBe("activated");
+});
+
+test("how a start went is kept with the activation, in closed words, until the next one", async () => {
+  const s = made("start-kept");
+  const start = { state: "not-started", why: "runs-this" } as const;
+  const activation = (end: StepEnd) =>
+    runMadeStep(s.root, s.crs, "activate", { cmd: mintId("cmd") }, async () => {
+      markActivated(s.root, s.crs, {});
+      return end;
+    });
+  await activation({ state: "succeeded", start });
+  expect(builtView(s.root, s.head())?.start).toEqual(start);
+  await activation({ state: "succeeded" });
+  expect(builtView(s.root, s.head())?.start).toBeNull();
 });
 
 test("a step row never says what was built or asked: a stopped one is read under the lease", () => {
