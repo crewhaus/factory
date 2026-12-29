@@ -15,7 +15,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import {
   chmodSync,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -23,21 +22,23 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import {
   MAX_OUTPUT_CHARS,
   credentialExcludes,
   failure,
+  openRepo,
   runGit,
   skippedPatchPaths,
-  symlinksCreatedByPatch,
   unquoteGitPath,
 } from "./git-run";
 import {
@@ -70,7 +71,15 @@ import {
   gitWorktreeList,
   gitWorktreeRemove,
 } from "./index";
-import { patchLinks } from "./patch-links";
+import { type PatchLinks, type PatchLinksOptions, patchLinks } from "./patch-links";
+import {
+  PatchTrial,
+  Turns,
+  linkNamed,
+  nameBelowName,
+  nameBeyondLink,
+  onTheWayTo,
+} from "./patch-trial";
 
 const D1 = "2026-01-02T03:04:05+00:00";
 const D2 = "2026-01-03T04:05:06+00:00";
@@ -189,12 +198,13 @@ beforeEach(() => {
   mkdirSync(repo);
   mkdirSync(join(workspace, "plain"));
   initRepo(repo);
-});
+  // It starts git eight times.
+}, 20_000);
 
 afterEach(() => {
   process.chdir(originalCwd);
   rmSync(workspace, { recursive: true, force: true });
-});
+}, 20_000);
 
 // ---------------------------------------------------------------------------
 
@@ -1812,33 +1822,42 @@ describe("GitApplyPatch", () => {
       expect(realpathSync(join(repo, "sib2"))).toBe(join(workspace, "plain"));
     });
 
-    test("a new link is read from where its directory really is", () => {
+    test("a link is judged from where its directory really is", async () => {
       mkdirSync(join(workspace, "far", "off"), { recursive: true });
       symlinkSync("../../repo", join(workspace, "far", "off", "alias"));
-      const alias = join(workspace, "far", "off", "alias");
-      for (const base of [repo, alias]) {
-        for (const [target, inside] of [
-          ["../../beside", false],
-          ["../beside", true],
-        ] as const) {
-          expect(patchLinks(linkPatch("up", target), base, 1)?.[0]?.inside).toBe(inside);
-        }
+      const patch = linkPatch("up", "../../beside");
+      for (const cwd of ["repo", "far/off/alias"]) {
+        expect(await refusedWhole(patch, ["up"], undefined, cwd)).toContain("symbolic link (up)");
       }
-    });
+      const inside = { cwd: "far/off/alias", patch: linkPatch("up", "../beside") };
+      expect((await call(gitApplyPatch, inside)).applied).toBe(true);
+    }, 20_000);
+
+    /** Does the disk of these tests open an entry named `a` by the name `b`? */
+    const oneOnDisk = (a: string, b: string): boolean => {
+      const dir = mkdtempSync(join(workspace, "names-"));
+      writeFileSync(join(dir, a), "");
+      return existsSync(join(dir, b));
+    };
 
     test("the links of one patch are judged together", async () => {
-      const cases: ReadonlyArray<readonly [string, string, string, string]> = [
+      const cases: ReadonlyArray<readonly [string, string, string, string, boolean?]> = [
         ["y", ".", "l", "y/../../beside"],
         ["a/b/y", "../..", "a/b/l", "y/../../beside"],
         ["c/y", "..", "a/l", "../c/y/../../beside"],
-        // Spelled another way than the link it goes through.
-        ["a/b/y", "../..", "a/b/l", "Y/../../beside"],
-        ["c/y", "..", "a/l", "../C/y/../../beside"],
-        ["\u00e9", ".", "l", "e\u0301/../../beside"],
+        // Spelled another way than the link it goes through: the disk says whether it does.
+        ["a/b/y", "../..", "a/b/l", "Y/../../beside", oneOnDisk("y", "Y")],
+        ["c/y", "..", "a/l", "../C/y/../../beside", oneOnDisk("c", "C")],
+        ["\u00e9", ".", "l", "e\u0301/../../beside", oneOnDisk("\u00e9", "e\u0301")],
       ];
-      for (const [first, firstText, second, secondText] of cases) {
-        const [one, two] = [linkPatch(first, firstText), linkPatch(second, secondText)];
-        for (const patch of [one + two, two + one]) {
+      for (const [first, firstText, second, secondText, one = true] of cases) {
+        const links = [linkPatch(first, firstText), linkPatch(second, secondText)];
+        if (!one) {
+          const out = await call(gitApplyPatch, { patch: links.join(""), check: true });
+          expect(out.wouldApply).toBe(true);
+          continue;
+        }
+        for (const patch of [links.join(""), links.reverse().join("")]) {
           const reason = await refusedWhole(patch, [first, second]);
           expect(reason).toContain(`symbolic link (${second})`);
         }
@@ -1847,58 +1866,1443 @@ describe("GitApplyPatch", () => {
       expect((await call(gitApplyPatch, { patch: fine })).applied).toBe(true);
       expect(realpathSync(join(repo, "a/b/l"))).toBe(join(repo, "README.md"));
       // Each of these patches starts git several times, checked and applied.
-    }, 20_000);
+    }, 60_000);
 
-    /** Each link of a patch by its path: does it have an answer that is inside? */
-    const judged = (links: ReadonlyArray<readonly [string, string]>): Record<string, boolean> => {
-      const patch = links.map(([path, to]) => linkPatch(path, to)).join("");
-      return Object.fromEntries(patchLinks(patch, repo, 1)?.map((l) => [l.path, l.inside]) ?? []);
+    const renamed = (from: string, to: string, kind = "rename"): string =>
+      `diff --git a/${from} b/${to}\nsimilarity index 100%\n${kind} from ${from}\n${kind} to ${to}\n`;
+    const added = (name: string): string =>
+      `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+x\n`;
+    const removed = (name: string, text: string, mode = "100644"): string =>
+      `diff --git a/${name} b/${name}\ndeleted file mode ${mode}\n--- a/${name}\n+++ /dev/null\n@@ -1 +0,0 @@\n-${text}\n${mode === "100644" ? "" : "\\ No newline at end of file\n"}`;
+    /** The hunk that gives a link another text. */
+    const retargeted = (name: string, from: string, to: string): string =>
+      `--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-${from}\n\\ No newline at end of file\n+${to}\n\\ No newline at end of file\n`;
+    const committedLink = (name: string, text: string): void => {
+      mkdirSync(dirname(join(repo, name)), { recursive: true });
+      symlinkSync(text, join(repo, name));
+      commitAll(repo, `add ${name}`, D3);
     };
 
-    test("a link through a name that some disks hold as another one the patch adds has no answer", () => {
-      // On the disk: a link whose name another spelling of a planned one may be.
-      symlinkSync(".", join(repo, "q."));
-      symlinkSync(".", join(repo, "w"));
-      const y = ["y", "."] as const;
-      const cases: ReadonlyArray<readonly [ReadonlyArray<readonly [string, string]>, string]> = [
-        // By the exact spelling it leads inside; the entry the disk keeps there may be the other.
-        [
-          [
-            ["y", "src"],
-            ["Y", "."],
-          ],
-          "y/../../beside",
+    /** Every entry below the workspace, `.git` included, with what it holds. */
+    const everything = (below = "."): string[] =>
+      readdirSync(join(workspace, below)).flatMap((entry) => {
+        const name = join(below, entry);
+        const at = join(workspace, name);
+        const stats = lstatSync(at);
+        if (stats.isSymbolicLink()) return [`${name} -> ${readlinkSync(at)}`];
+        if (stats.isDirectory()) return [name, ...everything(name)];
+        if (!stats.isFile()) return [`${name} ${stats.mode}`];
+        return [`${name} ${stats.mode} ${Bun.hash(readFileSync(at))}`];
+      });
+
+    type Shape = {
+      readonly how: string;
+      /** The link to look at, and its text when it leads inside and when it leads out. */
+      readonly at: string;
+      readonly inside: string;
+      readonly out: string;
+      readonly setup?: (text: string) => void;
+      readonly patch: (text: string) => string;
+      readonly options?: Record<string, unknown>;
+    };
+    const TEXTS = { inside: "README.md", out: "../../beside" };
+    const changedLink = { ...TEXTS, at: "m", setup: () => committedLink("m", "src") };
+    const withIndexLine = (text: string): string => {
+      const old = git(["rev-parse", "HEAD:m"], repo).stdout.trim();
+      const next = "1".repeat(40);
+      return `diff --git a/m b/m\nindex ${old}..${next} 120000\n${retargeted("m", "src", text)}`;
+    };
+    const shapes: readonly Shape[] = [
+      ...["120000", "120000\r", "0120000", "120000 x", "120777"].map((mode) => ({
+        ...TEXTS,
+        how: `the mode line ${JSON.stringify(mode)}`,
+        at: "n",
+        patch: (text: string) => linkPatch("n", text).replace("mode 120000", `mode ${mode}`),
+      })),
+      {
+        ...TEXTS,
+        how: "the words `deleted file mode` after its hunk",
+        at: "n",
+        patch: (text) => `${linkPatch("n", text)}deleted file mode 120000\n`,
+      },
+      {
+        ...TEXTS,
+        how: "no +++ line",
+        at: "n",
+        patch: (text) =>
+          linkPatch("n", text).replace("index 0000000..1111111\n--- /dev/null\n+++ b/n\n", ""),
+      },
+      { ...changedLink, how: "another target", patch: withIndexLine },
+      {
+        ...changedLink,
+        how: "another target, with index",
+        patch: withIndexLine,
+        options: { index: true },
+      },
+      {
+        ...changedLink,
+        how: "another target, with threeWay",
+        patch: withIndexLine,
+        options: { threeWay: true },
+      },
+      {
+        ...changedLink,
+        how: "another target, without a header",
+        patch: (text) => retargeted("m", "src", text),
+      },
+      ...["rename", "copy"].map((kind) => ({
+        how: `a ${kind} to another depth`,
+        at: "r",
+        inside: "README.md",
+        out: "../../../plain",
+        setup: (text: string) => committedLink("src/deep/r", text),
+        patch: () => renamed("src/deep/r", "r", kind),
+      })),
+      {
+        how: "through a second link, beside one the patch takes away",
+        at: "l",
+        inside: "r2/README.md",
+        out: "r2/../../beside",
+        setup: () => {
+          committedLink("r1", "src");
+          committedLink("r2", ".");
+        },
+        patch: (text) => removed("r1", "src", "120000") + linkPatch("l", text),
+      },
+    ];
+    for (const { how, at, inside, out, setup, patch, options } of shapes) {
+      test(`a link that leads out is refused and one that stays inside applies: ${how}`, async () => {
+        const start = git(["rev-parse", "HEAD"], repo).stdout.trim();
+        setup?.(out);
+        const bad = patch(out);
+        const was = everything();
+        for (const check of [true, false]) {
+          const said = await call(gitApplyPatch, { patch: bad, check, ...options });
+          expect(said).toMatchObject({ applied: false, wouldApply: false });
+          expect(said.reason).toContain(`symbolic link (${at})`);
+          expect(said.reason).toContain("outside the workspace");
+          expect(everything()).toEqual(was);
+        }
+        git(["reset", "-q", "--hard", start], repo);
+        setup?.(inside);
+        const good = patch(inside);
+        expect(await call(gitApplyPatch, { patch: good, check: true, ...options })).toMatchObject({
+          wouldApply: true,
+        });
+        expect((await call(gitApplyPatch, { patch: good, ...options })).applied).toBe(true);
+        expect(readlinkSync(join(repo, at))).toBe(inside);
+      }, 20_000);
+    }
+
+    test("a link through a name the patch takes away or changes has no answer", async () => {
+      committedLink("r1", "src");
+      for (const gone of [removed("r1", "src", "120000"), renamed("r1", "r9")]) {
+        const reason = await refusedWhole(gone + linkPatch("l", "r1/../x"), ["l", "r9"]);
+        expect(reason).toContain("symbolic link (l)");
+        expect(reason).toContain("cannot be looked up");
+      }
+      // Whichever of the two comes first, and wherever its old and its new text lead.
+      const changes = [retargeted("r1", "src", "."), linkPatch("l", "r1/README.md")];
+      for (const patch of [changes.join(""), changes.reverse().join("")]) {
+        const reason = await refusedWhole(patch, ["l"]);
+        expect(reason).toContain("cannot be looked up");
+        expect(reason).toContain("apply that change first");
+      }
+      expect((await call(gitApplyPatch, { patch: changes[1] })).applied).toBe(true);
+      expect((await call(gitApplyPatch, { patch: changes[0] })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "l"))).toBe("r1/README.md");
+    }, 20_000);
+
+    test("a link through a file that becomes a directory, or the other way round, has no answer", async () => {
+      mkdirSync(join(repo, "empty"));
+      mkdirSync(join(repo, "d"));
+      writeFileSync(join(repo, "d", "k"), "k\n");
+      writeFileSync(join(repo, "f"), "f\n");
+      for (const patch of [
+        added("empty") + linkPatch("l", "empty/other"),
+        removed("f", "f") + linkPatch("l", "f/other"),
+      ]) {
+        expect(await refusedWhole(patch, ["l"])).toContain("cannot be looked up");
+      }
+      // Asked of what the trial holds, whatever left it there.
+      const trial = new PatchTrial(repo);
+      try {
+        await trial.copy(["f"]);
+        const at = join(trial.folder, "after", "f");
+        rmSync(at);
+        mkdirSync(at);
+        expect(() => trial.entry("f/other", () => {})).toThrow("a name on the way");
+      } finally {
+        await trial.remove();
+      }
+      // Without a link one patch may do both.
+      const swap = removed("d/k", "k") + added("d") + removed("f", "f") + added("f/x");
+      expect((await call(gitApplyPatch, { patch: swap })).applied).toBe(true);
+      expect(readFileSync(join(repo, "d"), "utf8")).toBe("x\n");
+      expect(readFileSync(join(repo, "f", "x"), "utf8")).toBe("x\n");
+    }, 20_000);
+
+    test("a link written again with the text it had is judged like any other", async () => {
+      const text = "y/../../beside";
+      symlinkSync(text, join(repo, "l"));
+      symlinkSync(text, join(repo, "k"));
+      const gone = removed("l", text, "120000") + linkPatch("y", ".");
+      for (const patch of [gone + linkPatch("l", text), gone + renamed("k", "l")]) {
+        const was = everything();
+        expect(await refusedWhole(patch, ["y"])).toContain("symbolic link (l)");
+        expect(everything()).toEqual(was);
+      }
+    }, 20_000);
+
+    test("a link the patch only copies from is not judged", async () => {
+      committedLink("m", "../../beside");
+      expect((await call(gitApplyPatch, { patch: renamed("m", "a/b/m", "copy") })).applied).toBe(
+        true,
+      );
+      expect(readlinkSync(join(repo, "a/b/m"))).toBe("../../beside");
+      expect(readlinkSync(join(repo, "m"))).toBe("../../beside");
+    });
+
+    const linkOnto = (text: string): string[] =>
+      ["copy", "rename"].map((kind) => {
+        const blob = git(["rev-parse", "HEAD:README.md"], repo).stdout.trim();
+        return [
+          "diff --git a/README.md b/d",
+          "similarity index 50%",
+          `${kind} from README.md`,
+          `${kind} to d`,
+          `index ${blob}..${"1".repeat(40)} 100644`,
+          "--- a/README.md",
+          "+++ b/d",
+          "@@ -1,2 +1,2 @@",
+          " hello",
+          "-world",
+          `+${text}`,
+          "",
+        ].join("\n");
+      });
+
+    test("a link's text is what git writes: its last newline, and the repository's whitespace setting", async () => {
+      const marker = "\\ No newline at end of file\n";
+      const open = linkPatch("n", "README.md").replace(marker, "");
+      expect((await call(gitApplyPatch, { patch: open })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "n"))).toBe("README.md\n");
+      const line = linkPatch("NAME", ".").replaceAll(/([ab])\/NAME/g, '"$1/y\\n"');
+      const through = linkPatch("t", "y").replace(marker, "") + linkPatch("l", "t/../../beside");
+      expect(await refusedWhole(line + through, ["y\n", "t", "l"])).toContain("symbolic link (l)");
+
+      git(["config", "apply.whitespace", "fix"], repo);
+      const blank = linkPatch("l", "src/../../.. ");
+      expect(await refusedWhole(blank, ["l"])).toContain("symbolic link (l)");
+      writeFileSync(join(repo, ".gitattributes"), "l -whitespace\n");
+      expect((await call(gitApplyPatch, { patch: blank })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "l"))).toBe("src/../../.. ");
+    }, 20_000);
+
+    test("a section git passes over says nothing about a link that is there", async () => {
+      symlinkSync(".", join(repo, "y"));
+      const passed = "diff --git a/y b/y\nGARBAGE\nnew file mode 120000\n+++ b/y\n@@ x\n+src\n";
+      const reason = await refusedWhole(linkPatch("l", "y/../../beside") + passed, ["l"]);
+      expect(reason).toContain("symbolic link (l)");
+    });
+
+    test("a directory that holds more than the patch names is not replaced by a link", async () => {
+      const kept = join(repo, "d", "kept");
+      mkdirSync(join(repo, "d"));
+      writeFileSync(join(repo, "d", "k"), "k\n");
+      const swap = linkPatch("d", "src");
+      const emptied = removed("d/k", "k");
+      const refusedAsIs = async (): Promise<void> => {
+        const was = everything();
+        for (const check of [true, false]) {
+          const out = await call(gitApplyPatch, { patch: swap, check });
+          expect(out.applied).toBe(false);
+          expect(out.wouldApply).not.toBe(true);
+          expect(everything()).toEqual(was);
+        }
+      };
+      writeFileSync(kept, "x");
+      await refusedAsIs();
+      expect((await call(gitApplyPatch, { patch: emptied })).applied).toBe(true);
+      await refusedAsIs();
+      rmSync(kept);
+      expect(await Bun.spawn(["mkfifo", kept]).exited).toBe(0);
+      await refusedAsIs();
+      rmSync(kept);
+      expect((await call(gitApplyPatch, { patch: swap })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "d"))).toBe("src");
+    }, 20_000);
+
+    test("a patch git gives up on is refused, whatever its names say", async () => {
+      const dir = "x\nU y";
+      mkdirSync(join(repo, dir));
+      writeFileSync(join(repo, dir, "other"), "x");
+      const named = linkPatch("NAME", "src").replaceAll(/([ab])\/NAME/g, '"$1/x\\nU y"');
+      const patch = added("before") + named;
+      for (const mode of [{}, { index: true }, { threeWay: true }]) {
+        const was = everything();
+        const out = await call(gitApplyPatch, { patch, ...mode });
+        expect(out.applied).toBe(false);
+        expect(out.conflicted).toBeUndefined();
+        expect(everything()).toEqual(was);
+      }
+    }, 20_000);
+
+    /** A link whose text is not UTF-8. */
+    const NOT_TEXT = Buffer.from([0x64, 0xff]);
+
+    test("what else a directory holds is no reason to refuse a patch with a link", async () => {
+      mkdirSync(join(repo, "d"));
+      writeFileSync(join(repo, "d", "k"), "k\n");
+      symlinkSync(NOT_TEXT, join(repo, "d", "beside"));
+      const patch = removed("d/k", "k") + linkPatch("n", "src");
+      expect((await call(gitApplyPatch, { patch })).applied).toBe(true);
+    });
+
+    test("a name beyond a symbolic link is refused in every mode", async () => {
+      const elsewhere = outsideForLinks();
+      const patch = added("d/x") + added("src/x");
+      const modes = [{}, { index: true }, { threeWay: true }];
+      const eachRefused = async (): Promise<void> => {
+        const was = everything();
+        for (const mode of modes) {
+          for (const check of [true, false]) {
+            const out = await call(gitApplyPatch, { patch, check, ...mode });
+            expect(out).toMatchObject({ applied: false, wouldApply: false });
+            expect(out.reason).toContain("is beyond a symbolic link");
+            expect(readdirSync(elsewhere)).toEqual([]);
+            expect(everything()).toEqual(was);
+          }
+        }
+      };
+      symlinkSync(elsewhere, join(repo, "d"));
+      await eachRefused();
+      rmSync(join(repo, "d"));
+      mkdirSync(join(repo, "d"));
+      writeFileSync(join(repo, "d", "k"), "k\n");
+      commitAll(repo, "a directory", D3);
+      rmSync(join(repo, "d"), { recursive: true });
+      symlinkSync(elsewhere, join(repo, "d"));
+      await eachRefused();
+    }, 60_000);
+
+    test("a name beyond a symbolic link is refused, whatever the patch does with the link", async () => {
+      const elsewhere = outsideForLinks();
+      const theirs = join(elsewhere, "x");
+      writeFileSync(theirs, "theirs\n");
+      const above = [
+        () => [
+          removed("d", elsewhere, "120000"),
+          renamed("d", "e"),
+          retargeted("d", elsewhere, "src"),
         ],
-        [[y, ["y.", "src"]], "Y/../../beside"],
-        [[y, ["y ", "src"]], "Y/../../beside"],
-        [[y, ["y:x", "src"]], "Y/../../beside"],
-        [[y, ["y\u200d", "src"]], "Y/../../beside"],
-        [
-          [
-            ["\u00e9", "."],
-            ["\u00c9", "src"],
-          ],
-          "e\u0301/../../beside",
-        ],
-        [[y, ["q", "src"]], "Y/q./../../beside"],
-        [
-          [
-            ["w.", "src"],
-            ["z", "w"],
-          ],
-          "z/../../beside",
-        ],
+        () => linkOnto("there"),
       ];
-      for (const [others, text] of cases) {
-        const all = [...others, ["l", text] as const];
-        for (const links of [all, all.toReversed()]) {
-          expect(judged(links)).toMatchObject({ [others[0]?.[0] ?? ""]: true, l: false });
+      const eachRefused = async (sections: readonly string[]): Promise<void> => {
+        const was = everything();
+        for (const section of sections) {
+          for (const patch of [added("d/x") + section, section + added("d/x")]) {
+            for (const mode of [{}, { index: true }, { threeWay: true }]) {
+              for (const check of [true, false]) {
+                const out = await call(gitApplyPatch, { patch, check, ...mode });
+                expect(out).toMatchObject({ applied: false, wouldApply: false });
+                expect(out.reason).toContain("is beyond a symbolic link");
+                expect(out.reason).toContain("take the link away first");
+              }
+            }
+          }
+        }
+        expect(readdirSync(elsewhere)).toEqual(["x"]);
+        expect(readFileSync(theirs, "utf8")).toBe("theirs\n");
+        expect(everything()).toEqual(was);
+      };
+      symlinkSync(elsewhere, join(repo, "d"));
+      for (const sections of above) await eachRefused(sections());
+      rmSync(join(repo, "d"));
+      writeFileSync(join(repo, "d"), "a plain file\n");
+      commitAll(repo, "a plain file", D3);
+      rmSync(join(repo, "d"));
+      symlinkSync(elsewhere, join(repo, "d"));
+      await eachRefused(linkOnto("there"));
+      // Each patch is sent in three modes, checked and applied.
+    }, 120_000);
+
+    test("a link that git cannot take away counts as there", async () => {
+      // Nothing keeps an administrator from it.
+      if (process.platform === "win32" || process.getuid?.() === 0) return;
+      const elsewhere = outsideForLinks();
+      const at = join(repo, "ro", "d");
+      mkdirSync(join(repo, "ro"));
+      const ways: ReadonlyArray<readonly [() => Promise<void>, () => Promise<void>]> = [
+        [
+          async () => chmodSync(join(repo, "ro"), 0o555),
+          async () => chmodSync(join(repo, "ro"), 0o755),
+        ],
+        ...(process.platform === "darwin"
+          ? [
+              [
+                async () => void (await Bun.spawn(["chflags", "-h", "uchg", at]).exited),
+                async () => void (await Bun.spawn(["chflags", "-h", "nouchg", at]).exited),
+              ] as const,
+            ]
+          : []),
+      ];
+      const l = linkPatch("l", "ro/d/../../beside");
+      for (const [hold, release] of ways) {
+        for (const [text, patch, words] of [
+          [
+            "..",
+            removed("ro/d", "..", "120000") + added("ro/d/x") + l,
+            "is beyond a symbolic link",
+          ],
+          [
+            elsewhere,
+            removed("ro/d", elsewhere, "120000") + added("ro/d/x"),
+            "is beyond a symbolic link",
+          ],
+          ["..", l + retargeted("ro/d", "..", "../src"), "cannot be looked up"],
+          ["..", l + removed("ro/d", "..", "120000"), "cannot be looked up"],
+        ] as const) {
+          symlinkSync(text, at);
+          await hold();
+          try {
+            const was = everything();
+            for (const check of [true, false]) {
+              const out = await call(gitApplyPatch, { patch, check });
+              expect(out).toMatchObject({ applied: false, wouldApply: false });
+              expect(out.reason).toContain(words);
+              expect(everything()).toEqual(was);
+              expect(readdirSync(elsewhere)).toEqual([]);
+            }
+          } finally {
+            await release();
+          }
+          rmSync(at);
         }
       }
-      // Such a pair by itself is no reason: what goes through neither has its answer.
-      const pair = { m: "src", "M.": "src", l: "README.md" };
-      expect(judged(Object.entries(pair))).toEqual({ m: true, "M.": true, l: true });
+    }, 60_000);
+
+    test("a file or a directory that a patch puts a link in place of counts as there", async () => {
+      const at = join(repo, "ro", "d");
+      mkdirSync(at, { recursive: true });
+      // Through the directory this leads out of the workspace; through the new link it stays inside.
+      symlinkSync(".", join(repo, "up"));
+      const swap = linkPatch("ro/d", "../src/deep/er");
+      mkdirSync(join(repo, "src", "deep", "er"), { recursive: true });
+      const l = linkPatch("l", "up/ro/d/../../../../beside");
+      const isRefused = async (put: string): Promise<void> => {
+        for (const patch of [l + put, put + l]) {
+          const was = everything();
+          const reason = await refusedWhole(patch, ["l"]);
+          expect(reason).toContain("symbolic link (l)");
+          expect(reason).toContain("puts in place of a file or a directory");
+          expect(everything()).toEqual(was);
+        }
+      };
+      const isRefusedHowever = async (put: string): Promise<void> => {
+        await isRefused(put);
+        // Nothing keeps an administrator from it.
+        if (process.platform === "win32" || process.getuid?.() === 0) return;
+        chmodSync(join(repo, "ro"), 0o555);
+        try {
+          await isRefused(put);
+        } finally {
+          chmodSync(join(repo, "ro"), 0o755);
+        }
+      };
+      await isRefusedHowever(swap);
+      expect((await call(gitApplyPatch, { patch: swap })).applied).toBe(true);
+      expect(readlinkSync(at)).toBe("../src/deep/er");
+      rmSync(at);
+      writeFileSync(at, "z\n");
+      const instead = removed("ro/d", "z") + swap;
+      await isRefusedHowever(instead);
+      expect((await call(gitApplyPatch, { patch: instead })).applied).toBe(true);
+      expect(readlinkSync(at)).toBe("../src/deep/er");
+    }, 60_000);
+
+    test("a patch with a link that names one entry of the disk in two spellings is refused", async () => {
+      const root = join(repo, ".crewhaus", "run");
+      mkdirSync(root, { recursive: true });
+      for (const [a, b] of [
+        ["c", "C"],
+        ["\u00e9", "e\u0301"],
+        ["c", "c\u200d"],
+      ] as const) {
+        const patch = linkPatch(a, ".") + added(`${b}/.crewhaus/run/x`);
+        for (const mode of [{}, { index: true }, { threeWay: true }]) {
+          const input = { cwd: "repo", patch, check: true, ...mode };
+          const ctx = { bridge: { protectedRoots: [root] } };
+          const checked = JSON.parse(String(await gitApplyPatch.execute(input, ctx)));
+          expect(checked.wouldApply).toBe(!oneOnDisk(a, b));
+          if (checked.wouldApply) continue;
+          const real = { ...input, check: false };
+          const out = JSON.parse(String(await gitApplyPatch.execute(real, ctx)));
+          expect(out.applied).toBe(false);
+          expect(out.reason).toContain("Spell each path one way");
+          expect(lstatExists(join(repo, a))).toBe(false);
+        }
+        expect(readdirSync(root)).toEqual([]);
+      }
+    }, 60_000);
+
+    test("a name that is not UTF-8 is refused", async () => {
+      const patch = added("NAME").replaceAll(/([ab])\/NAME/g, '"$1/n\\377"');
+      expect(await refusedWhole(patch, [])).toContain("a name in it is not UTF-8");
+      expect(git(["status", "--porcelain"], repo).stdout).toBe("");
     });
+
+    /** Run `body` with the system's temporary folder at `dir`. */
+    const withTemporary = async <T>(dir: string, body: () => Promise<T>): Promise<T> => {
+      const saved = process.env["TMPDIR"];
+      process.env["TMPDIR"] = dir;
+      try {
+        return await body();
+      } finally {
+        if (saved === undefined) Reflect.deleteProperty(process.env, "TMPDIR");
+        else process.env["TMPDIR"] = saved;
+      }
+    };
+
+    test("trying a patch leaves nothing behind, in the repository or the temporary folder", async () => {
+      const lines = (third: string): string => `1\n2\n${third}\n4\n5\n`;
+      writeFileSync(join(repo, "f"), lines("3"));
+      commitAll(repo, "five lines", D3);
+      writeFileSync(join(repo, "f"), lines("X"));
+      const change = git(["diff"], repo).stdout;
+      git(["checkout", "-q", "--", "f"], repo);
+      const ran = join(outsideForLinks(), "ran");
+      const own = outsideForLinks();
+      await withTemporary(own, async () => {
+        const out = change + linkPatch("n", "../../beside");
+        const fine = change + linkPatch("n", "src");
+        const refusedUnchanged = async (mode: Record<string, unknown>): Promise<void> => {
+          const was = everything();
+          const said = await call(gitApplyPatch, { patch: out, ...mode });
+          expect(said.reason).toContain("symbolic link (n)");
+          expect(everything()).toEqual(was);
+          expect(existsSync(ran)).toBe(false);
+          expect(readdirSync(own)).toEqual([]);
+        };
+        git(["config", "rerere.enabled", "true"], repo);
+        mkdirSync(join(repo, ".git", "rr-cache"), { recursive: true });
+        git(["config", "core.splitIndex", "true"], repo);
+        git(["update-index", "--split-index"], repo);
+        mkdirSync(join(repo, ".git", "hooks"), { recursive: true });
+        const hook = join(repo, ".git", "hooks", "post-index-change");
+        writeFileSync(hook, `#!/bin/sh\necho ran > '${ran}'\n`, { mode: 0o755 });
+        for (const mode of [{}, { index: true }, { threeWay: true }]) await refusedUnchanged(mode);
+        rmSync(hook);
+        // The same change where the file has another one: a merge with a conflict.
+        writeFileSync(join(repo, "f"), lines("Y"));
+        commitAll(repo, "another third line", D3);
+        await refusedUnchanged({ threeWay: true });
+        git(["reset", "-q", "--hard", "HEAD~1"], repo);
+        // Applied, and one that could not be tried.
+        expect((await call(gitApplyPatch, { patch: fine, index: true })).applied).toBe(true);
+        expect(readdirSync(own)).toEqual([]);
+        symlinkSync(NOT_TEXT, join(repo, "odd"));
+        const reason = await refusedWhole(renamed("odd", "odd2"), ["odd2"]);
+        expect(reason).toContain("tried in a temporary folder");
+        expect(readdirSync(own)).toEqual([]);
+      });
+    }, 60_000);
+
+    test("what is copied to try a patch goes too when the program is asked to stop", async () => {
+      // The clean-up on a signal is for systems that have them.
+      if (process.platform === "win32") return;
+      const own = outsideForLinks();
+      const [started, go] = [join(own, "started"), join(own, "go")];
+      const temporary = join(own, "temporary");
+      mkdirSync(temporary);
+      // Writes nothing back until it is let go, and gives up by itself.
+      const slow = `touch '${started}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; cat`;
+      git(["config", "filter.slow.smudge", slow], repo);
+      writeFileSync(join(repo, ".gitattributes"), "new filter=slow\n");
+      const patch = join(own, "patch");
+      writeFileSync(patch, renamed("README.md", "moved") + added("new") + linkPatch("n", "src"));
+      const program = [
+        `import { gitApplyPatch } from ${JSON.stringify(join(import.meta.dir, "index.ts"))};`,
+        `const patch = await Bun.file(${JSON.stringify(patch)}).text();`,
+        'await gitApplyPatch.execute({ cwd: "repo", patch, check: true });',
+      ].join("\n");
+      const script = join(own, "program.ts");
+      writeFileSync(script, program);
+      const host = Bun.spawn([process.execPath, script], {
+        cwd: workspace,
+        env: { ...process.env, TMPDIR: temporary },
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      try {
+        const until = performance.now() + 25_000;
+        while (!existsSync(started)) {
+          if (host.exitCode !== null) throw new Error("the program ended before the filter ran");
+          if (performance.now() > until) throw new Error("the filter never ran");
+          await Bun.sleep(20);
+        }
+        const tried = readdirSync(temporary).filter((name) => name.startsWith("crewhaus-patch-"));
+        expect(tried).toHaveLength(1);
+        expect(existsSync(join(temporary, tried[0] as string, "after"))).toBe(true);
+        host.kill("SIGTERM");
+        await host.exited;
+        expect(host.signalCode).toBe("SIGTERM");
+        expect(readdirSync(temporary)).toEqual([]);
+      } finally {
+        host.kill("SIGKILL");
+        writeFileSync(go, "");
+      }
+    }, 60_000);
+
+    test("copying what a patch names leaves room for other work, and ends when the call is stopped", async () => {
+      const count = 900;
+      const names = Array.from({ length: count }, (_, i) => `many/${i}`);
+      mkdirSync(join(repo, "many"));
+      for (const name of names) writeFileSync(join(repo, name), "x");
+      /** How many turns other work gets during `body`, whose signal is stopped at turn `stopAt`. */
+      const turnsIn = async (
+        body: (signal: AbortSignal) => Promise<void>,
+        stopAt = Number.POSITIVE_INFINITY,
+      ): Promise<number> => {
+        const stop = new AbortController();
+        let turns = 0;
+        const turn = (): void => {
+          turns += 1;
+          if (turns === stopAt) stop.abort();
+          else next = setImmediate(turn);
+        };
+        let next = setImmediate(turn);
+        try {
+          await body(stop.signal);
+        } finally {
+          clearImmediate(next);
+        }
+        return turns;
+      };
+      const copied = async (stopAt?: number): Promise<{ turns: number; files: number }> => {
+        const trial = new PatchTrial(repo);
+        try {
+          const turns = await turnsIn((signal) => trial.copy(names, signal), stopAt);
+          const at = join(trial.folder, "after", "many");
+          return { turns, files: existsSync(at) ? readdirSync(at).length : 0 };
+        } finally {
+          await trial.remove();
+        }
+      };
+      const whole = await copied();
+      expect(whole.files).toBe(count);
+      // The names are noted in the first half of the turns, and the files copied in the second.
+      const part = await copied(Math.floor(whole.turns * 0.75));
+      expect(part.files).toBeGreaterThan(0);
+      expect(part.files).toBeLessThan(count);
+
+      // A long way counts by its steps, also where they are known by now and no file is there.
+      const deep = Array.from({ length: 40 }, (_, i) => `${"no/".repeat(400)}${i}`);
+      const noted = async (stopAt?: number): Promise<number> => {
+        const trial = new PatchTrial(repo, { limits: { entries: 420 } });
+        try {
+          return await turnsIn((signal) => trial.copy(deep, signal), stopAt);
+        } finally {
+          await trial.remove();
+        }
+      };
+      expect(await noted(10)).toBe(10);
+      // Gone on with, they are too many for this limit.
+      await expect(noted()).rejects.toThrow("too many files");
+
+      // So does looking the names up before there is a trial.
+      mkdirSync(join(repo, "way", "x/".repeat(100)), { recursive: true });
+      const below = Array.from({ length: 40 }, (_, i) => `way/${"x/".repeat(100)}${i}`);
+      let found: unknown;
+      const looks: ReadonlyArray<readonly [(signal: AbortSignal) => Promise<unknown>, unknown]> = [
+        [(signal) => nameBeyondLink(repo, [...below, "l/x"], new Turns(signal)), "l/x"],
+        [async (signal) => (await linkNamed(repo, [...names, "l"], new Turns(signal)))?.name, "l"],
+      ];
+      symlinkSync("src", join(repo, "l"));
+      for (const [look, answer] of looks) {
+        const turns = await turnsIn(async (signal) => {
+          found = await look(signal);
+        });
+        expect(turns).toBeGreaterThan(3);
+        expect(found).toBe(answer);
+      }
+      expect(await linkNamed(repo, ["README.md", "l"], new Turns())).toEqual({
+        name: "l",
+        known: true,
+      });
+      expect(await linkNamed(repo, ["README.md", "none"], new Turns())).toBeUndefined();
+      // A stopped look says nothing of a link beyond which a name lies, nor that no name is one.
+      const stopped = () => new Turns(AbortSignal.abort());
+      expect(await nameBeyondLink(repo, ["l/x"], stopped())).toBeUndefined();
+      expect(await linkNamed(repo, ["README.md"], stopped())).toEqual({
+        name: "README.md",
+        known: false,
+      });
+    }, 20_000);
+
+    test("a patch with a link applies to a file the index is told not to look at", async () => {
+      const readme = "--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n hello\n-world\n+there\n";
+      const patch = readme + linkPatch("n", "src");
+      for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+        git(["update-index", flag, "README.md"], repo);
+        expect((await call(gitApplyPatch, { patch, index: true })).applied).toBe(true);
+        expect(readFileSync(join(repo, "README.md"), "utf8")).toBe("hello\nthere\n");
+        git(["reset", "-q", "--hard"], repo);
+        git(["update-index", "--no-assume-unchanged", "--no-skip-worktree", "README.md"], repo);
+        git(["checkout", "-q", "-f", "HEAD", "--", "."], repo);
+      }
+      // An executable file is copied as one.
+      writeFileSync(join(repo, "tool.sh"), "one\n", { mode: 0o755 });
+      commitAll(repo, "a program", D3);
+      const program = "--- a/tool.sh\n+++ b/tool.sh\n@@ -1 +1 @@\n-one\n+two\n";
+      const both = { patch: program + linkPatch("n", "src"), index: true };
+      expect((await call(gitApplyPatch, both)).applied).toBe(true);
+    }, 20_000);
+
+    test("a link's text is what git writes, also with settings that are named by a relative path", async () => {
+      const patch = linkPatch("sub/l", "../src/../.. ");
+      mkdirSync(join(repo, "sub"));
+      writeFileSync(join(repo, "attrs"), "l whitespace=trailing-space\n");
+      git(["config", "core.whitespace", "-trailing-space"], repo);
+      git(["config", "apply.whitespace", "fix"], repo);
+      expect((await call(gitApplyPatch, { patch, check: true })).wouldApply).toBe(true);
+      git(["config", "core.attributesFile", "attrs"], repo);
+      for (const cwd of ["repo", "repo/sub"]) {
+        const reason = await refusedWhole(linkPatch("sub/l", "../../.. "), ["sub/l"], {}, cwd);
+        expect(reason).toContain("symbolic link (sub/l)");
+      }
+      for (const name of ["core.attributesFile", "apply.whitespace", "core.whitespace"]) {
+        git(["config", "--unset", name], repo);
+      }
+      writeFileSync(join(repo, "settings"), "[apply]\n\twhitespace = fix\n");
+      const saved = process.env["GIT_CONFIG_GLOBAL"] as string;
+      try {
+        process.env["GIT_CONFIG_GLOBAL"] = "settings";
+        for (const cwd of ["repo", "repo/sub"]) {
+          const reason = await refusedWhole(linkPatch("sub/l", "../../.. "), ["sub/l"], {}, cwd);
+          expect(reason).toContain("symbolic link (sub/l)");
+        }
+      } finally {
+        process.env["GIT_CONFIG_GLOBAL"] = saved;
+      }
+    }, 30_000);
+
+    test("a patch that leaves a link is refused where a directory's .gitattributes is a link itself", async () => {
+      mkdirSync(join(repo, "sub"));
+      writeFileSync(join(repo, "attrs"), "l whitespace=trailing-space\n");
+      const patch = linkPatch("sub/l", "../src");
+      for (const [at, to] of [
+        [".gitattributes", "attrs"],
+        ["sub/.gitattributes", "../attrs"],
+      ] as const) {
+        symlinkSync(to, join(repo, at));
+        const reason = await refusedWhole(patch, ["sub/l"]);
+        expect(reason).toContain(`'${at}' is a symbolic link itself`);
+        expect(reason).toContain("Take that link away or make it an ordinary file first");
+        // It says nothing about a patch without a link, or one elsewhere.
+        expect((await call(gitApplyPatch, { patch: added("sub/f"), check: true })).wouldApply).toBe(
+          true,
+        );
+        // Nor about one that leaves no link, so the way the reason names is open.
+        const gone = removed(at, to, "120000");
+        expect(await refusedWhole(gone + patch, ["sub/l"])).toContain("is a symbolic link itself");
+        for (const change of [gone + added(at), gone]) {
+          rmSync(join(repo, at));
+          symlinkSync(to, join(repo, at));
+          for (const check of [true, false]) {
+            expect(await call(gitApplyPatch, { patch: change, check })).toMatchObject({
+              applied: !check,
+              wouldApply: true,
+            });
+          }
+          expect(lstatExists(join(repo, at))).toBe(change !== gone);
+        }
+      }
+      symlinkSync("attrs", join(repo, "src", ".gitattributes"));
+      expect((await call(gitApplyPatch, { patch })).applied).toBe(true);
+    }, 20_000);
+
+    test("a patch without links is not tried first, and answers as git does", async () => {
+      // No temporary folder can be made there.
+      const apply = (patch: string, mode: Record<string, unknown> = {}) =>
+        withTemporary(join(workspace, "missing"), () => call(gitApplyPatch, { patch, ...mode }));
+      // Control: a patch with a link is tried first, and here it can't be.
+      const linked = await apply(linkPatch("n", "src"));
+      expect(linked).toMatchObject({ applied: false, wouldApply: false });
+      expect(linked.reason).toContain(
+        "it makes, changes or takes away a symbolic link, so it is tried in a temporary folder first",
+      );
+
+      writeFileSync(join(repo, "crlf"), "one\r\ntwo\r\n");
+      const crlf = "--- a/crlf\n+++ b/crlf\n@@ -1,2 +1,2 @@\n one\r\n-two\r\n+three\r\n";
+      expect((await apply(crlf)).applied).toBe(true);
+      expect(readFileSync(join(repo, "crlf"), "utf8")).toBe("one\r\nthree\r\n");
+      const moved = renamed("src/app.ts", "app.ts") + added("new/file");
+      for (const mode of [{}, { index: true }]) {
+        expect((await apply(moved, mode)).applied).toBe(true);
+        expect(readFileSync(join(repo, "app.ts"), "utf8")).toBe("export const a = 1;\n");
+        expect(existsSync(join(repo, "src/app.ts"))).toBe(false);
+        git(["reset", "-q", "--hard"], repo);
+        git(["clean", "-qfd"], repo);
+      }
+      // Nor is a patch without git's own headers, whatever it makes and takes away.
+      mkdirSync(join(repo, "d"));
+      for (const name of ["d/k", "f"]) writeFileSync(join(repo, name), `${name}\n`);
+      commitAll(repo, "a directory and a file", D3);
+      const bare = (patch: string): string => patch.replace(/^(?:diff|new|deleted) .*\n/gm, "");
+      const swap = bare(removed("d/k", "d/k") + added("d") + removed("f", "f") + added("f/x"));
+      expect(swap).not.toContain("mode");
+      for (const mode of [{}, { index: true }, { threeWay: true }]) {
+        expect((await apply(swap, mode)).applied).toBe(true);
+        expect(readFileSync(join(repo, "f", "x"), "utf8")).toBe("x\n");
+        git(["reset", "-q", "--hard"], repo);
+        git(["clean", "-qfd"], repo);
+      }
+      // What git's own check refuses isn't tried either.
+      const wrong = await apply(removed("README.md", "nope") + linkPatch("n", "../../beside"));
+      expect(wrong.applied).toBe(false);
+      expect(wrong.reason).toContain("patch does not apply");
+    }, 20_000);
+
+    test("a patch that has nothing to do with a link gets git's own answer in every mode", async () => {
+      const list = (third = "l3", sixth = "l6"): void =>
+        writeFileSync(
+          join(repo, "list"),
+          `l1\nl2\n${third}\nl4\nl5\n${sixth}\nl7\nl8\nl9\nl10\nl11\nl12\n`,
+        );
+      const put = (name: string, text = "same\n"): void => {
+        mkdirSync(dirname(join(repo, name)), { recursive: true });
+        writeFileSync(join(repo, name), text);
+      };
+      const take = (name: string): void => rmSync(join(repo, name), { recursive: true });
+      /** A repository of its own at `name`, which the one around it records as a submodule. */
+      const submodule = (name: string): void => {
+        mkdirSync(join(repo, name));
+        initRepo(join(repo, name));
+        writeFileSync(join(repo, name, "f"), "f\n");
+        commitAll(join(repo, name), "of its own", D3);
+      };
+      const file = [() => put("n"), () => take("n")] as const;
+      const folder = [() => put("n/k"), () => take("n")] as const;
+      const nested = [() => submodule("n"), () => take("n")] as const;
+      const change = (from: typeof file, to: typeof file) =>
+        [
+          from[0],
+          () => {
+            from[1]();
+            to[0]();
+          },
+        ] as const;
+      const letterCase = "a name that changes only in letter case";
+      const cases: Readonly<Record<string, readonly [() => void, () => void]>> = {
+        "a file that becomes a directory": change(file, folder),
+        "a directory that becomes a file": change(folder, file),
+        "a directory that becomes a submodule": change(folder, nested),
+        "a submodule that becomes a directory": change(nested, folder),
+        "a file that becomes a submodule": change(file, nested),
+        "beside a .gitattributes that is a link": [
+          () => {
+            put("n/attrs", "*.png binary\n");
+            symlinkSync("n/attrs", join(repo, ".gitattributes"));
+            symlinkSync("attrs", join(repo, "n", ".gitattributes"));
+          },
+          () => put("n/k"),
+        ],
+        [letterCase]: [
+          () => put("big"),
+          () => {
+            git(["mv", "-f", "big", "Big"], repo);
+          },
+        ],
+        "a large file that moves": [
+          () => {
+            put("large", "");
+            truncateSync(join(repo, "large"), 64 * 1024 * 1024 + 1);
+          },
+          () => renameSync(join(repo, "large"), join(repo, "larger")),
+        ],
+      };
+      const start = git(["rev-parse", "HEAD"], repo).stdout.trim();
+      const back = (to: string): void => {
+        git(["reset", "-q", "--hard", to], repo);
+        git(["clean", "-qffdx"], repo);
+      };
+      /** What the index holds, then the names on the disk with what git makes of them. */
+      const state = (): string => {
+        const index = git(["ls-files", "-s"], repo).stdout;
+        git(["add", "-A"], repo);
+        return `${index}${git(["ls-files", "-s"], repo).stdout}`;
+      };
+      const applied: string[] = [];
+      for (const [how, [before, after]] of Object.entries(cases)) {
+        back(start);
+        list();
+        before();
+        commitAll(repo, "before", D3);
+        const from = git(["rev-parse", "HEAD"], repo).stdout.trim();
+        after();
+        list("l3", "L6");
+        commitAll(repo, "after", D3);
+        const patch = git(["diff", "--full-index", "-M", from, "HEAD"], repo).stdout;
+        for (const drifted of [false, true]) {
+          back(from);
+          if (drifted) {
+            list("three");
+            commitAll(repo, "drifted", D3);
+          }
+          const base = git(["rev-parse", "HEAD"], repo).stdout.trim();
+          for (const mode of [[], ["--index"], ["--3way"]]) {
+            const args = ["-c", "core.hooksPath=/dev/null", "apply", ...mode, "-"];
+            back(base);
+            const ran = Bun.spawn(["git", ...args], {
+              cwd: repo,
+              env: process.env,
+              stdin: new Blob([patch]),
+              stderr: "ignore",
+            });
+            const own = { how, drifted, mode, applied: (await ran.exited) === 0, state: state() };
+            back(base);
+            const input = {
+              patch,
+              ...(mode[0] === "--index" ? { index: true } : {}),
+              ...(mode[0] === "--3way" ? { threeWay: true } : {}),
+            };
+            // No temporary folder can be made there, so none of them is tried first.
+            const said = await withTemporary(join(workspace, "missing"), () =>
+              call(gitApplyPatch, input),
+            );
+            expect({ how, drifted, mode, applied: said.applied, state: state() }).toEqual(own);
+            if (said.applied) applied.push(how);
+            else expect(said.reason).toContain("GitApplyPatch failed (git exit");
+          }
+        }
+      }
+      // Each applies in every mode as it is, and by a merge where the list has moved on. Whether
+      // git changes only the letter case of a name depends on the disk and on the mode.
+      for (const how of Object.keys(cases)) {
+        const count = applied.filter((one) => one === how).length;
+        if (how !== letterCase) expect({ how, count }).toEqual({ how, count: 4 });
+      }
+      // It makes some fifty repositories' worth of states with git.
+    }, 240_000);
+
+    test("a link that only the index holds is one the patch has to do with", async () => {
+      committedLink("m", "src");
+      committedLink("d", "src");
+      committedLink("src/m", "app.ts");
+      writeFileSync(join(repo, "f"), "f\n");
+      commitAll(repo, "a file", D3);
+      for (const name of ["m", "d", "src/m"]) rmSync(join(repo, name));
+      mkdirSync(join(repo, "d"));
+      const was = everything();
+      const changed = `diff --git a/m b/m\nindex 1111111..2222222 120000\n${retargeted("m", "src", "../../beside")}`;
+      const edited = "--- a/m\n+++ b/m\n@@ -1 +1 @@\n-src\n+x\n";
+      for (const mode of [{ index: true }, { threeWay: true }]) {
+        const asked = (patch: string) => call(gitApplyPatch, { patch, check: true, ...mode });
+        // git puts back what is missing on the disk, in the folder where the patch is tried.
+        expect((await asked(changed)).reason).toContain("symbolic link (m)");
+        expect((await asked(edited + added("m/x"))).reason).toContain(
+          "'m' is a symbolic link in the index, and 'm/x' in it lies below 'm'",
+        );
+        // The same for a folder above a name.
+        expect((await asked(added("d/x") + added("d/x/y"))).reason).toContain(
+          "'d' is a symbolic link in the index, and",
+        );
+        expect(everything()).toEqual(was);
+      }
+      // Its names are read from the repository's top, wherever the call runs.
+      const low = `diff --git a/src/m b/src/m\n${edited.replaceAll("/m", "/src/m")}${added("src/m/x")}`;
+      const input = { cwd: "repo/src", patch: low, check: true, index: true };
+      expect((await call(gitApplyPatch, input)).reason).toContain(
+        "'src/m' is a symbolic link in the index, and",
+      );
+      // An index that git did not list to its end may hold such a link.
+      const opened = await openRepo("GitApplyPatch", { cwd: "repo" });
+      if (!opened.ok) throw new Error(opened.message);
+      const { value } = opened;
+      for (const cut of [{ truncated: true }, { code: 1 }]) {
+        const names = new Set(["n", "n/x"]);
+        const said = await patchLinks(
+          {
+            ...value,
+            run: async (args, given) => ({
+              ...(await value.run(args, given)),
+              ...(args[0] === "ls-files" ? cut : {}),
+            }),
+          },
+          {
+            patch: added("n") + added("n/x"),
+            names,
+            written: names,
+            summary: "",
+            strip: [],
+            index: true,
+            threeWay: false,
+            preflight: await value.run(["version"]),
+            ownCheck: () => value.run(["version"]),
+          },
+        );
+        expect(JSON.stringify(said)).toContain("the index could not be read whole");
+      }
+      // Without the index nothing asks it.
+      const swap = removed("f", "f") + added("f/x");
+      expect((await call(gitApplyPatch, { patch: added("d/x") + swap })).applied).toBe(true);
+
+      const above = onTheWayTo(["a/b", "a-b/c", "d", "\u00e9/x"]);
+      for (const path of ["a", "a/b", "a-b", "a-b/c", "d", "\u00e9"])
+        expect(above(path)).toBe(true);
+      for (const path of ["", "a/b/c", "a/", "a-", "b", "d/x", "e", "\u00e9/y", "\u00ea"]) {
+        expect({ path, above: above(path) }).toEqual({ path, above: false });
+      }
+    }, 30_000);
+
+    test("a type that a patch gives an entry only in part makes no link", async () => {
+      // git takes an entry's type from what is there here, so such a patch is git's to refuse.
+      const list = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+      writeFileSync(join(repo, "f"), list);
+      commitAll(repo, "nine lines", D3);
+      const hunk = "--- a/f\n+++ b/f\n@@ -6,4 +6,4 @@\n 6\n 7\n-8\n+../../beside\n 9\n";
+      const oid = git(["rev-parse", "HEAD:f"], repo).stdout.trim();
+      for (const drifted of [false, true]) {
+        if (drifted) {
+          writeFileSync(join(repo, "f"), list.replace("6", "six"));
+          commitAll(repo, "drifted", D3);
+        }
+        for (const head of [
+          "new mode 120000\n",
+          "old mode 100644\nnew mode 120000\n",
+          `index ${oid}..${"1".repeat(40)} 120000\n`,
+          `new mode 120000\nindex ${oid}..${"1".repeat(40)}\n`,
+        ]) {
+          for (const mode of [{}, { index: true }, { threeWay: true }]) {
+            const patch = `diff --git a/f b/f\n${head}${hunk}`;
+            expect((await call(gitApplyPatch, { patch, ...mode })).applied).toBe(false);
+            expect(lstatSync(join(repo, "f")).isFile()).toBe(true);
+          }
+        }
+      }
+    }, 30_000);
+
+    describe("each type in a patch is held against the disk", () => {
+      /** The file `f` holds `text`, and the repository says that its disk keeps no executable bit. */
+      const setUp = (text: string): void => {
+        writeFileSync(join(repo, "f"), "src\n");
+        writeFileSync(join(repo, "g"), text);
+        commitAll(repo, "two files", D3);
+        git(["config", "core.fileMode", "false"], repo);
+      };
+      const ids = "1111111..2222222";
+      const index = `index ${ids} 120000\n`;
+      const modes = "old mode 120000\nnew mode 120000\n";
+      const hunk = (from: string, to: string, text: string): string =>
+        `--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-src\n+${text}\n\\ No newline at end of file\n`;
+      const moving = (kind: string, from: string, to: string): string =>
+        `similarity index 50%\n${kind} from ${from}\n${kind} to ${to}\n`;
+      /** Every way to write it, with the place the link is at. */
+      const forms: ReadonlyArray<readonly [string, string, (text: string) => string]> = [
+        ["index line", "f", (text) => `diff --git a/f b/f\n${index}${hunk("f", "f", text)}`],
+        ["mode lines", "f", (text) => `diff --git a/f b/f\n${modes}${hunk("f", "f", text)}`],
+        ...["rename", "copy"].flatMap((kind) =>
+          [index, modes].flatMap((type): ReadonlyArray<(typeof forms)[number]> => {
+            const how = `${kind}, ${type === index ? "index line" : "mode lines"}`;
+            const head = (from: string): string =>
+              type === index
+                ? `diff --git a/${from} b/n\n${moving(kind, from, "n")}${type}`
+                : `diff --git a/${from} b/n\n${type}${moving(kind, from, "n")}`;
+            return [
+              [how, "n", (text) => `${head("f")}${hunk("f", "n", text)}`],
+              // The text is the file's own.
+              [`${how}, without a hunk`, "n", () => head("g")],
+            ];
+          }),
+        ),
+      ];
+      /** What git by itself says of a patch, from a version that goes by the patch or from another. */
+      const takenByGit = (patch: string): boolean => {
+        const at = join(workspace, "patch");
+        writeFileSync(at, patch);
+        const { code } = git(["apply", "--check", at], repo);
+        rmSync(at);
+        return code === 0;
+      };
+
+      test("a link that leads out is refused and one that stays inside applies", async () => {
+        const start = git(["rev-parse", "HEAD"], repo).stdout.trim();
+        for (const [how, at, patch] of forms) {
+          for (const text of ["../../beside", "README.md"]) {
+            git(["reset", "-q", "--hard", start], repo);
+            git(["clean", "-qfd"], repo);
+            setUp(text);
+            const written = patch(text);
+            const taken = takenByGit(written);
+            const was = everything();
+            if (text === "README.md") {
+              const said = await call(gitApplyPatch, { patch: written, check: true });
+              expect({ how, would: said.wouldApply === true }).toEqual({ how, would: taken });
+              expect(everything()).toEqual(was);
+              const done = await call(gitApplyPatch, { patch: written });
+              expect({ how, applied: done.applied }).toEqual({ how, applied: taken });
+              if (taken) expect(readlinkSync(join(repo, at))).toBe(text);
+              continue;
+            }
+            for (const mode of [{}, { index: true }, { threeWay: true }]) {
+              for (const check of [true, false]) {
+                const said = await call(gitApplyPatch, { patch: written, check, ...mode });
+                expect({ how, mode, applied: said.applied }).toEqual({ how, mode, applied: false });
+                if (taken && Object.keys(mode).length === 0) {
+                  expect(said.wouldApply).toBe(false);
+                  expect(said.reason).toContain(`symbolic link (${at})`);
+                }
+                expect(everything()).toEqual(was);
+              }
+            }
+          }
+        }
+        // It makes twenty repositories' worth of states with git.
+      }, 120_000);
+
+      test("a link into a kept place is refused as that", async () => {
+        mkdirSync(join(repo, "held"));
+        setUp("src\n");
+        for (const [kind, words] of [
+          ["credentialRoots", "credential file"],
+          ["protectedRoots", "own record of the run"],
+        ] as const) {
+          const bridge = { [kind]: [join(repo, "held")] };
+          for (const [, at, patch] of forms.slice(0, 2)) {
+            const was = everything();
+            const written = patch("held/x");
+            const reason = await refusedWhole(written, [], bridge);
+            if (takenByGit(written)) expect(reason).toContain(words);
+            expect(lstatSync(join(repo, at)).isFile()).toBe(true);
+            expect(everything()).toEqual(was);
+          }
+        }
+      }, 30_000);
+
+      test("a patch never writes below a link it makes itself", async () => {
+        const elsewhere = outsideForLinks();
+        setUp("src\n");
+        for (const kind of ["rename", "copy"]) {
+          for (const target of [elsewhere, "src"]) {
+            const patch = [
+              `diff --git a/f b/h\n${moving("rename", "f", "h")}${index}${hunk("f", "h", "README.md")}`,
+              `diff --git a/g b/f\n${moving(kind, "g", "f")}${index}${hunk("g", "f", target)}`,
+              added("f/x"),
+            ].join("");
+            const taken = takenByGit(patch);
+            const was = everything();
+            const reason = await refusedWhole(patch, ["h"]);
+            if (taken) {
+              expect(reason).toContain("git takes the type of an entry in it from the patch here");
+              expect(reason).toContain("'f/x' in it lies below 'f'");
+            }
+            expect(readdirSync(elsewhere)).toEqual([]);
+            expect(everything()).toEqual(was);
+          }
+        }
+      }, 30_000);
+
+      test("any other patch gets git's own answer, and only one that fails is checked again", async () => {
+        const script = join(repo, "run.sh");
+        writeFileSync(script, "one\n", { mode: 0o755 });
+        setUp("src\n");
+        const edit = (from: string): string =>
+          `diff --git a/run.sh b/run.sh\nindex ${ids} 100644\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-${from}\n+two\n`;
+        const bit = (name: string): string =>
+          `diff --git a/${name} b/${name}\nold mode 100644\nnew mode 100755\n`;
+        // No temporary folder can be made there, so none of them is tried first.
+        const apply = (patch: string, mode: Record<string, unknown>) =>
+          withTemporary(join(workspace, "missing"), () => call(gitApplyPatch, { patch, ...mode }));
+        for (const mode of [{}, { index: true }, { threeWay: true }]) {
+          for (const [name, patch] of [
+            ["run.sh", edit("one")],
+            ["f", bit("f")],
+            ["n", renamed("f", "n")],
+          ] as const) {
+            expect((await apply(patch, { check: true, ...mode })).wouldApply).toBe(true);
+            expect((await apply(patch, mode)).applied).toBe(true);
+            expect(lstatSync(join(repo, name)).isFile()).toBe(true);
+            git(["reset", "-q", "--hard"], repo);
+            git(["clean", "-qfd"], repo);
+          }
+          const said = await apply(edit("three"), mode);
+          expect(said.applied).toBe(false);
+          expect(said.reason).toContain("patch does not apply");
+        }
+
+        const opened = await openRepo("GitApplyPatch", { cwd: "repo" });
+        if (!opened.ok) throw new Error(opened.message);
+        const { value } = opened;
+        const [fine, wrong] = [await value.run(["version"]), await value.run(["no-such-command"])];
+        for (const [preflight, inIndex, again] of [
+          [fine, false, 0],
+          [wrong, true, 0],
+          [wrong, false, 1],
+        ] as const) {
+          let asked = 0;
+          const names = new Set(["f"]);
+          const said = await patchLinks(value, {
+            ...{ patch: bit("f"), names, written: names, summary: "", strip: [] },
+            ...{ index: inIndex, threeWay: false, preflight },
+            ownCheck: async () => {
+              asked += 1;
+              return wrong;
+            },
+          });
+          expect(asked).toBe(again);
+          expect(said.kind).toBe(again === 0 ? "links" : "failed");
+        }
+      }, 60_000);
+    });
+
+    test("whatever a repository's settings, no link that a generated patch makes, changes or moves leads out", async () => {
+      // A small form of a longer comparison, always with the same seed.
+      const SEED = 9_113;
+      const COUNT = 60;
+      let state = SEED;
+      const random = (): number => {
+        state = (state * 1_103_515_245 + 12_345) & 0x7fffffff;
+        return state / 0x7fffffff;
+      };
+      const pick = <T>(from: readonly T[]): T => from[Math.floor(random() * from.length)] as T;
+      const NO_NEWLINE = "\\ No newline at end of file\n";
+      for (const name of ["f", "g", "sub/f"]) {
+        mkdirSync(dirname(join(repo, name)), { recursive: true });
+        writeFileSync(join(repo, name), "src\n");
+      }
+      symlinkSync("src", join(repo, "k"));
+      commitAll(repo, "files and a link", D3);
+      const settings: Readonly<Record<string, readonly string[]>> = {
+        "core.fileMode": ["false", "false", "true"],
+        "core.symlinks": ["true", "true", "true", "false"],
+        "core.ignoreCase": ["true", "false"],
+        "core.precomposeUnicode": ["true", "false"],
+        "core.autocrlf": ["false", "false", "true", "input"],
+        "apply.whitespace": ["warn", "fix"],
+      };
+      const texts = [
+        "../../beside",
+        "../../beside",
+        "src",
+        "README.md",
+        "sub/../../../beside",
+        "k/..",
+      ];
+      const section = (): string => {
+        const from = pick(["f", "g", "sub/f", "k"]);
+        const link = from === "k" ? NO_NEWLINE : "";
+        const op = pick(["edit", "edit", "rename", "copy", "new"]);
+        const to = op === "edit" ? from : pick(["n", "sub/n", "d/n", "f"]);
+        const type = from === "k" || random() < 0.7 ? "120000" : pick(["100644", "120777"]);
+        const lines = `${random() < 0.5 ? `old mode ${type}\nnew mode ${type}\n` : ""}`;
+        const ids = random() < 0.7 ? `index 1111111..2222222 ${type}\n` : "";
+        const [text, end] = [pick(texts), random() < 0.8 ? NO_NEWLINE : ""];
+        if (op === "new") {
+          return `diff --git a/${to} b/${to}\nnew file mode ${type}\n--- /dev/null\n+++ b/${to}\n@@ -0,0 +1 @@\n+${text}\n${end}`;
+        }
+        const moved =
+          op === "edit" ? "" : `similarity index 50%\n${op} from ${from}\n${op} to ${to}\n`;
+        return `diff --git a/${from} b/${to}\n${lines}${moved}${ids}--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-src\n${link}+${text}\n${end}`;
+      };
+      let [applied, refused] = [0, 0];
+      for (let i = 0; i < COUNT; i++) {
+        git(["reset", "-q", "--hard"], repo);
+        git(["clean", "-qffd"], repo);
+        const config = join(repo, ".git", "config");
+        const own = readFileSync(config);
+        const chosen = Object.entries(settings).map(([key, values]) => `${key}=${pick(values)}`);
+        const lines = chosen.map((one) => `[${one.replace(".", "]\n\t").replace("=", " = ")}\n`);
+        writeFileSync(config, `${own}${lines.join("")}`);
+        const patch = `${section()}${random() < 0.4 ? section() : ""}${random() < 0.2 ? added(pick(["f/x", "n/x"])) : ""}`;
+        const mode = pick([{}, {}, {}, { index: true }, { threeWay: true }]);
+        const before = everything();
+        const would = await call(gitApplyPatch, { patch, check: true, ...mode });
+        const said = await call(gitApplyPatch, { patch, ...mode });
+        const about = { SEED, i, chosen, mode, patch };
+        expect({ ...about, outside: existsSync(join(workspace, "..", "beside")) }).toEqual({
+          ...about,
+          outside: false,
+        });
+        const after = everything();
+        const out = after
+          .filter((entry) => entry.includes(" -> ") && !before.includes(entry))
+          .map((entry) => entry.split(" -> ") as [string, string])
+          .filter(([at, text]) => relative(workspace, resolve(dirname(at), text)).startsWith(".."));
+        expect({ ...about, out }).toEqual({ ...about, out: [] });
+        if (said.applied) {
+          applied += 1;
+          expect({ ...about, would: would.wouldApply }).toEqual({ ...about, would: true });
+        } else refused += 1;
+        writeFileSync(config, own);
+      }
+      expect(applied).toBeGreaterThan(5);
+      expect(refused).toBeGreaterThan(20);
+      // Each round starts git some fifteen times.
+    }, 120_000);
+
+    /** What the tool's own look says about links a patch makes, with the options only tests pass. */
+    const looked = async (
+      links: ReadonlyArray<readonly [string, string]>,
+      options: PatchLinksOptions = {},
+      others: readonly string[] = [],
+      summary = " create mode 120000 l\n",
+    ): Promise<PatchLinks> => {
+      const opened = await openRepo("GitApplyPatch", { cwd: "repo" });
+      if (!opened.ok) throw new Error(opened.message);
+      const preflight = {
+        code: 0,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        truncated: false,
+        args: [],
+      };
+      const names = new Set([...links.map(([at]) => at), ...others]);
+      return patchLinks(
+        opened.value,
+        {
+          patch: [...links.map(([at, to]) => linkPatch(at, to)), ...others.map(added)].join(""),
+          names,
+          written: names,
+          summary,
+          strip: [],
+          index: false,
+          threeWay: false,
+          preflight,
+          ownCheck: async () => preflight,
+        },
+        options,
+      );
+    };
+    /** Does each of these links have an answer that is inside? */
+    const passes = async (
+      links: ReadonlyArray<readonly [string, string]>,
+      options?: PatchLinksOptions,
+      others?: readonly string[],
+    ): Promise<boolean> => {
+      const said = await looked(links, options, others);
+      return said.kind === "links" && said.links.length > 0 && said.links.every((l) => l.inside);
+    };
+    const reasonOf = (said: PatchLinks): string => (said.kind === "refused" ? said.reason : "");
+
+    test("a patch is tried first unless each mode git names is a file's or a submodule's", async () => {
+      const out = [["l", "../../beside"]] as const;
+      const found = async (summary: string): Promise<boolean> => {
+        const said = await looked(out, {}, [], summary);
+        if (said.kind !== "links") throw new Error(JSON.stringify(said));
+        return said.links.some(({ path, inside }) => path === "l" && !inside);
+      };
+      for (const summary of [
+        " create mode 120000 l\n",
+        " create mode 120777 l\n",
+        " create mode 5120000 l\n",
+        " delete mode 120777 l\n",
+        " mode change 100644 => 120777 l\n",
+        " mode change 120777 => 100644\n",
+        " create mode 100644 a\n rename a => b (100%)\n create mode 120777 l\n",
+        " create mode 040000 l\n",
+        " create mode 1x l\n",
+        " create mode l\n",
+        "something else\n",
+      ]) {
+        expect({ summary, found: await found(summary) }).toEqual({ summary, found: true });
+      }
+      const ordinary = [
+        " create mode 100644 a\n delete mode 100755 b\n mode change 100644 => 100755 c\n",
+        " rename a => b (100%)\n mode change 100644 => 100755\n copy a => 120000 (90%)\n",
+        " create mode 100664  create mode 120000 x\n rewrite a (90%)\n",
+        " create mode 160000 l\n delete mode 160755 m\n",
+        " create a\n delete b\n",
+      ];
+      for (const summary of ordinary) {
+        expect({ summary, found: await found(summary) }).toEqual({ summary, found: false });
+      }
+    }, 30_000);
+
+    test("a patch with a link in which one name lies below another is refused before it is tried", async () => {
+      const elsewhere = outsideForLinks();
+      mkdirSync(join(repo, "dir"));
+      writeFileSync(join(repo, "dir", "k"), "k\n");
+      const was = everything();
+      // Also with names that sort between the two as text, and where the upper one is a file.
+      for (const [link, others] of [
+        ["d", ["d/x"]],
+        ["d", ["d.txt", "d-1", "d/a/b", "d0"]],
+        ["a/b", ["a/b/c/x"]],
+        ["n", ["f", "f/x"]],
+        ["dir", ["dir/x"]],
+        ["n/x", ["n"]],
+      ] as const) {
+        const links = [[link, elsewhere]] as const;
+        for (const options of [{}, { anotherDisk: true }]) {
+          const reason = reasonOf(await looked(links, options, others));
+          expect(reason).toContain("another name in it");
+          expect(reason).toContain("patches of their own");
+        }
+        expect(readdirSync(elsewhere)).toEqual([]);
+        expect(everything()).toEqual(was);
+      }
+      expect(nameBelowName(["d", "d.txt", "d-1", "d/a/b", "d0"])).toEqual({
+        name: "d/a/b",
+        above: "d",
+      });
+      expect(nameBelowName(["d", "d.txt", "d-1", "dd/a", "a/d", "a/d.x/y"])).toBeUndefined();
+      expect(await passes([["d", "src"]], {}, ["d.txt", "d-1", "dd/x", "a/d"])).toBe(true);
+      // The tool gives the same answer, checked and applied: a directory and a link take two patches.
+      const [gone, link] = [removed("dir/k", "k"), linkPatch("dir", "src")];
+      expect(await refusedWhole(gone + link, [])).toContain(
+        "it makes, changes or takes away a symbolic link, and 'dir/k' in it lies below 'dir'",
+      );
+      for (const patch of [gone, link]) {
+        expect((await call(gitApplyPatch, { patch })).applied).toBe(true);
+      }
+      expect(readlinkSync(join(repo, "dir"))).toBe("src");
+      // Also when the link is one that is there, which a patch need not say.
+      const renames = renamed("dir", "e") + added("e/x");
+      expect(await refusedWhole(renames, ["e"])).toContain(
+        "'dir' in it is a symbolic link in the workspace, and 'e/x' in it lies below 'e'",
+      );
+    }, 30_000);
+
+    test("a name longer than any path is refused, and so are names that take too much room together", async () => {
+      const n = [["n", "src"]] as const;
+      const steps = (count: number): string => "abc/".repeat(count);
+      expect(reasonOf(await looked(n, {}, [`${steps(1023)}abcd`]))).not.toContain("longer than");
+      const long = reasonOf(await looked(n, {}, [`${steps(1023)}abcde`]));
+      expect(long).toContain("longer than the 4096 bytes a path can have");
+      expect(reasonOf(await looked(n, {}, ["\u00e9".repeat(2049)]))).toContain("longer than");
+      // Each step of a name counts with the whole way to it.
+      const deep = [`${steps(30)}x`];
+      const room = (30 * 31 * 4) / 2 + 200;
+      expect(await passes(n, { limits: { pathChars: room } }, deep)).toBe(true);
+      expect(reasonOf(await looked(n, { limits: { pathChars: room / 2 } }, deep))).toContain(
+        "names too many files",
+      );
+    }, 20_000);
+
+    test("what is copied to try a patch has a limit, and past it the patch is refused", async () => {
+      const files = Array.from({ length: 10 }, (_, i) => `new${i}`);
+      const bytes = 1_000;
+      expect(await passes([["n", "src"]], { limits: { entries: 20, bytes } }, files)).toBe(true);
+      const few = await looked([["n", "src"]], { limits: { entries: 5, bytes } }, files);
+      expect(reasonOf(few)).toContain("names too many files, or too large ones");
+      expect(reasonOf(few)).toContain("Nothing was applied. Apply it in smaller patches");
+      const big = join(repo, "big");
+      writeFileSync(big, "");
+      truncateSync(big, 64 * 1024 * 1024 + 1);
+      const moved = renamed("big", "big2");
+      const reason = await refusedWhole(moved + linkPatch("n", "src"), ["big2", "n"]);
+      expect(reason).toContain("too large ones");
+      expect((await call(gitApplyPatch, { patch: moved })).applied).toBe(true);
+    }, 20_000);
+
+    test("a patch of many plain files is listed whole", async () => {
+      const dir = "a/directory/with/quite/a/long/name";
+      const patch = Array.from({ length: 13_000 }, (_, i) => added(`${dir}/${i}`)).join("");
+      expect((await call(gitApplyPatch, { patch, check: true })).wouldApply).toBe(true);
+      // git reads 13,000 files' worth of patch four times.
+    }, 60_000);
 
     /** Two names that some disk holds as one. No list of these is complete, and none is needed. */
     const spellings = [
@@ -1910,138 +3314,90 @@ describe("GitApplyPatch", () => {
       ["y.", "y\uf029"],
       ["y", "y:z"],
       ["y\uf022z", "y:z"],
-      ["y%FF", "y\ufffd"],
       // A long name and the short one Windows may give it.
       ["longfilename", "LONGFI~1"],
       ["long name.html", "LONGNA~2.HTM"],
     ] as const;
 
-    test("two names are two only when that is certain, whatever they are", () => {
+    test("where the patch is tried on another disk, two names are two only when that is certain", async () => {
+      const elsewhere = { anotherDisk: true };
       for (const pair of spellings) {
         for (const [a, b] of [pair, pair.toReversed() as [string, string]]) {
-          const named = { a, b };
-          const asked = (links: ReadonlyArray<readonly [string, string]>) => ({
-            named,
-            l: judged(links)[links.at(-1)?.[0] ?? ""],
-          });
-          const none = { named, l: false };
-          // The name of a link.
-          expect(
-            asked([
+          for (const links of [
+            // The name of a link, the directory it is reached through, and the one it sits in.
+            [
               [a, "."],
-              ["l", `${b}/../beside`],
-            ]),
-          ).toEqual(none);
-          // The directory a link is reached through, and the one it sits in.
-          expect(
-            asked([
+              ["l", `${b}/README.md`],
+            ],
+            [
               [`${a}/k`, ".."],
-              ["l", `${b}/k/../beside`],
-            ]),
-          ).toEqual(none);
-          expect(
-            asked([
+              ["l", `${b}/k/README.md`],
+            ],
+            [
               [`${a}/k`, ".."],
               [`${b}/l`, "k/x"],
-            ]),
-          ).toEqual(none);
-          expect(
-            asked([
+            ],
+            // Two names of the patch, whatever goes through them.
+            [
               [`d/${a}`, "../src"],
-              [`d/${b}/l`, "../../README.md"],
-            ]),
-          ).toEqual(none);
-          expect(
-            asked([
-              [`${a}/k`, ".."],
-              [`${b}/e/l`, "../k/x"],
-            ]),
-          ).toEqual(none);
-          // Spelled as the one entry planned there it has its answer.
-          const alone = [`d/${a}`, ".."] as const;
-          expect(asked([alone, ["l", `d/${a}/README.md`]])).toEqual({ named, l: true });
-          expect(asked([alone, ["l", `d/${a}/../../beside`]])).toEqual(none);
+              [`d/${b}`, "../src"],
+            ],
+          ] as const) {
+            expect({ links, passes: await passes(links, elsewhere) }).toEqual({
+              links,
+              passes: false,
+            });
+          }
         }
       }
-    });
-
-    test("a `~` with no digit after it is a name like any other", () => {
-      for (const name of ["a~b", "a~", "~"]) {
-        const beside = judged([
-          ["c", "src"],
-          [name, "."],
-          ["l", `${name}/README.md`],
-          ["m", "c/x"],
-        ]);
-        expect(beside).toEqual({ c: true, [name]: true, l: true, m: true });
+      // Spelled as the one entry the patch names there it has its answer.
+      for (const name of ["y", "\u03ac\u0301\u0345", "a~b", "LONGFI~1"]) {
+        const alone = [`d/${name}`, ".."] as const;
+        expect(await passes([alone, ["l", `d/${name}/README.md`]], elsewhere)).toBe(true);
+        expect(await passes([alone, ["l", `d/${name}/../../beside`]], elsewhere)).toBe(false);
       }
-    });
+      // Plain names that differ are two, and so are names in two directories.
+      const plain = [
+        ["y", "src"],
+        ["a~b", "."],
+        ["l", "a~b/README.md"],
+        ["other/Y", "../README.md"],
+      ] as const;
+      expect(await passes(plain, elsewhere)).toBe(true);
+    }, 60_000);
 
-    test("names the disk holds as two entries are two", () => {
-      for (const name of ["gr\u00f6\u00dfe", "\u6700\u65b0"]) mkdirSync(join(repo, name));
-      const links = [
-        ["gr\u00f6\u00dfe/k", "../\u6700\u65b0/x"],
+    test("where it is tried on the workspace's disk, the disk says which names are one", async () => {
+      expect(await passes([["gr\u00f6\u00dfe.md", "README.md"]])).toBe(true);
+      const two = [
+        ["gr\u00f6\u00dfe/k", "../\u6700\u65b0/l"],
         ["\u6700\u65b0/l", "../README.md"],
       ] as const;
-      expect(judged(links)).toEqual({ "gr\u00f6\u00dfe/k": true, "\u6700\u65b0/l": true });
-      expect(judged([["gr\u00f6\u00dfe/k", "../notes.md"]])).toEqual({
-        "gr\u00f6\u00dfe/k": false,
-      });
-      mkdirSync(join(repo, "SHORT~1"));
-      expect(judged([["SHORT~1/k", "../README.md"]])).toEqual({ "SHORT~1/k": true });
-      // One of them there says nothing, and one entry with two names is one.
-      symlinkSync(".", join(repo, "y%FF"));
-      expect(
-        judged([
-          ["y\ufffd", "src"],
-          ["l", "y%FF/README.md"],
-        ]).l,
-      ).toBe(false);
-      for (const name of ["\u00fc1", "\u00fc2"]) {
-        linkSync(join(repo, "README.md"), join(repo, name));
+      expect(await passes(two)).toBe(true);
+      for (const [a, b] of [
+        ["y", "Y"],
+        ["\u03ac\u0301\u0345", "\u0386\u0301\u0345"],
+      ] as const) {
+        const through = [
+          [a, "."],
+          ["l", `${b}/../../beside`],
+        ] as const;
+        expect(await passes(through)).toBe(!oneOnDisk(a, b));
       }
-      expect(
-        judged([
-          ["\u00fc1", "src"],
-          ["src/l", "../\u00fc2"],
-        ])["src/l"],
-      ).toBe(false);
-    });
+    }, 20_000);
 
-    test("a path the patch gives two links has no answer", () => {
-      const twice = [
-        ["p", "src"],
-        ["p", "."],
-      ] as const;
-      for (const links of [twice, twice.toReversed()]) {
-        expect(judged([...links, ["l", "p/README.md"]]).l).toBe(false);
-      }
-    });
-
-    test("a link the patch adds where something is already has no answer", async () => {
+    test("of two links at one path the one git leaves is judged, and one where something is already is not made", async () => {
+      const [inside, out] = [linkPatch("p", "src"), linkPatch("p", "../../beside")];
+      expect(await refusedWhole(inside + out, ["p"])).toContain("symbolic link (p)");
+      expect((await call(gitApplyPatch, { patch: out + inside })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "p"))).toBe("src");
       symlinkSync(".", join(repo, "y"));
-      mkdirSync(join(repo, "held"));
-      symlinkSync("held", join(repo, "h"));
-      const links = { y: "src", h: "src", l: "y/../../beside", k: "h/x" };
-      expect(judged(Object.entries(links))).toEqual({ y: true, h: true, l: false, k: false });
+      expect((await call(gitApplyPatch, { patch: linkPatch("y", "src") })).applied).toBe(false);
+      expect(readlinkSync(join(repo, "y"))).toBe(".");
       // git's own change of a file into a link is one.
       writeFileSync(join(repo, "swap"), "x\n");
-      const gone =
-        "diff --git a/swap b/swap\ndeleted file mode 100644\n--- a/swap\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
-      const change = gone + linkPatch("swap", "README.md");
+      const change = removed("swap", "x") + linkPatch("swap", "README.md");
       expect((await call(gitApplyPatch, { patch: change })).applied).toBe(true);
       expect(readlinkSync(join(repo, "swap"))).toBe("README.md");
-    });
-
-    test("a pair of names some disks hold as one is refused whole when a link goes through it", async () => {
-      const patches = [
-        linkPatch("y", "."),
-        linkPatch("y.", "src"),
-        linkPatch("l", "Y/../../beside"),
-      ];
-      for (const patch of [patches.join(""), patches.reverse().join("")]) {
-        expect(await refusedWhole(patch, ["y", "y.", "l"])).toContain("symbolic link (l)");
-      }
     }, 20_000);
 
     test("a link is judged where git puts it, whatever directory the call runs in", async () => {
@@ -2065,21 +3421,20 @@ describe("GitApplyPatch", () => {
       // Each of these patches starts git several times, checked and applied.
     }, 20_000);
 
-    test("a link of the patch is met by the workspace's other name too", () => {
+    test("a link of the patch is met by the workspace's other name too", async () => {
       // macOS opens the data volume's directories under a second path; no other system does.
       const other = join("/System/Volumes/Data", repo);
       if (!existsSync(other)) return;
       symlinkSync(other, join(repo, "again"));
       const inside = (text: string) =>
-        judged([
+        passes([
           ["y", "."],
           ["l", text],
-        ]).l;
-      expect(inside("again/y/../../beside")).toBe(false);
-      expect(inside("again/y/README.md")).toBe(true);
-      expect(inside("again/Y/README.md")).toBe(false);
-      expect(inside("again/README.md")).toBe(true);
-    });
+        ]);
+      expect(await inside("again/y/../../beside")).toBe(false);
+      expect(await inside("again/y/README.md")).toBe(true);
+      expect(await inside("again/README.md")).toBe(true);
+    }, 20_000);
 
     test("a link that lands in a kept place is refused as that, however its text gets there", async () => {
       mkdirSync(join(repo, "deep", "er"), { recursive: true });
@@ -2100,6 +3455,24 @@ describe("GitApplyPatch", () => {
       );
     });
 
+    test("a changed or a moved link that lands in a kept place is refused as that", async () => {
+      mkdirSync(join(repo, "held"));
+      committedLink("m", "src");
+      committedLink("src/deep/r", "../held/x");
+      const change = `diff --git a/m b/m\nindex 1111111..2222222 120000\n${retargeted("m", "src", "held/x")}`;
+      for (const [kind, words] of [
+        ["credentialRoots", "credential file"],
+        ["protectedRoots", "own record of the run"],
+      ] as const) {
+        const bridge = { [kind]: [join(repo, "held")] };
+        const was = everything();
+        for (const patch of [change, renamed("src/deep/r", "src/r")]) {
+          expect(await refusedWhole(patch, ["src/r"], bridge)).toContain(words);
+          expect(everything()).toEqual(was);
+        }
+      }
+    }, 20_000);
+
     test("each reading of a link's text has to be inside, and has to have an answer", async () => {
       mkdirSync(join(repo, "deep", "er"), { recursive: true });
       symlinkSync("deep/er", join(repo, "dd"));
@@ -2119,64 +3492,74 @@ describe("GitApplyPatch", () => {
     });
 
     test("following a patch's links takes a bounded amount of work", async () => {
-      const many = (count: number, link: (i: number) => string): string =>
-        Array.from({ length: count }, (_, i) => link(i)).join("");
-      const count = (patch: string, most?: number) => patchLinks(patch, repo, 1, most)?.length;
-      const chain = many(30, (i) => linkPatch(`c${i}`, `${"./".repeat(100)}c${i + 1}`));
-      expect(patchLinks(chain, repo, 1)?.map(({ inside }) => inside)).toEqual(
-        Array.from({ length: 30 }, () => true),
-      );
-      expect(count(chain, 60_000)).toBeUndefined();
+      type Links = ReadonlyArray<readonly [string, string]>;
+      const many = (count: number, link: (i: number) => readonly [string, string]): Links =>
+        Array.from({ length: count }, (_, i) => link(i));
+      const within = async (links: Links, work: number): Promise<boolean> => {
+        const said = await looked(links, { work });
+        if (said.kind === "refused") expect(said.reason).toContain("takes too long");
+        else expect(said.kind).toBe("links");
+        return said.kind === "links";
+      };
+      const chain = many(30, (i) => [`c${i}`, `${"./".repeat(100)}c${i + 1}`]);
+      expect(await passes(chain)).toBe(true);
+      expect(await within(chain, 60_000)).toBe(false);
 
       // Links on the disk: each name on the way is a question, every time.
       const hops = 35;
       for (let i = 0; i < hops; i++) {
         symlinkSync(i + 1 < hops ? `h${i + 1}` : "src", join(repo, `h${i}`));
       }
-      const through = (count: number) => many(count, (i) => linkPatch(`k${i}`, "h0"));
+      const through = (count: number) => many(count, (i) => [`k${i}`, "h0"]);
       const walk = hops * (64 + repo.length);
-      expect(count(through(1), 10 * walk)).toBe(1);
-      expect(count(through(60), 60 * walk)).toBeUndefined();
+      expect(await within(through(1), 10 * walk)).toBe(true);
+      expect(await within(through(60), 60 * walk)).toBe(false);
       // Where the text alone leads is looked up as well, and may be another way.
       mkdirSync(join(repo, "src", "in"), { recursive: true });
       symlinkSync("src/in", join(repo, "aside"));
-      const beside = many(60, (i) => linkPatch(`k${i}`, "aside/../h0"));
-      expect(count(beside, 30 * walk)).toBeUndefined();
+      expect(
+        await within(
+          many(60, (i) => [`k${i}`, "aside/../h0"]),
+          30 * walk,
+        ),
+      ).toBe(false);
 
-      // The directory a link sits in is looked up name by name.
+      // So is each name the trial is asked about, on the way to a link and on the link's own way.
       const deep = "d/".repeat(30);
       mkdirSync(join(repo, deep), { recursive: true });
-      const below = many(60, (i) => linkPatch(`${deep}n${i}/l`, "/"));
-      expect(count(below)).toBe(60);
-      expect(count(below, 60 * 30 * 64)).toBeUndefined();
+      const ask = 64 + repo.length + deep.length / 2;
+      for (const [link, most] of [
+        [[`${deep}l`, "x"], 45],
+        [["l", `${deep}x`], 90],
+      ] as const) {
+        expect(await within([link], most * ask)).toBe(false);
+        expect(await within([link], 400 * ask)).toBe(true);
+      }
+      // The first link that leads out is answer enough.
+      const both = await looked(many(5, (i) => [`o${i}`, "../../beside"]));
+      expect(both.kind === "links" && both.links.map(({ path }) => path)).toEqual(["o0"]);
 
       // What is answered counts as well as what is asked: a link on the disk can have a long text.
       symlinkSync(`none/${"x/".repeat(400)}`, join(repo, "far"));
-      const far = (text: string) => many(200, (i) => linkPatch(`k${i}`, text));
+      const far = (text: string) => many(200, (i) => [`k${i}`, text]);
       const asked = 200 * 9 * (64 + repo.length + 4);
-      expect(count(far("far"), asked + 200 * 1_000)).toBeUndefined();
-      expect(count(far("non"), asked)).toBe(200);
-      expect(count(linkPatch("k", `${"./".repeat(50_000)}x`), 50_000)).toBeUndefined();
-
-      // Each two names that only the disk tells apart are compared.
-      for (let i = 0; i < 400; i++) mkdirSync(join(repo, `\u00fc${i}`));
-      const apart = many(400, (i) => linkPatch(`\u00fc${i}/l`, "x"));
-      expect(count(apart)).toBe(400);
-      const names = 400 * 13 * (64 + repo.length + 6);
-      expect(count(apart, names + 400 * 400 * 4)).toBeUndefined();
+      expect(await within(far("far"), asked + 200 * 1_000)).toBe(false);
+      expect(await within(far("non"), asked)).toBe(true);
 
       // Past the limit the patch is refused before any place is held against the kept ones.
       const roots = { protectedRoots: [join(repo, "src")], credentialRoots: [join(repo, "src")] };
-      expect(await refusedWhole(through(2_500), ["k0"], roots)).toContain("takes too long");
-      expect(await refusedWhole(through(1), ["k0"], roots)).toContain("credential file");
-    }, 20_000);
+      const patchOf = (links: Links) => links.map(([at, to]) => linkPatch(at, to)).join("");
+      const deeper = `${deep}${"d/".repeat(70)}`;
+      mkdirSync(join(repo, deeper), { recursive: true });
+      const costly = many(400, (i) => [`k${i}`, `${deeper}x`]);
+      expect(await refusedWhole(patchOf(costly), ["k0"], roots)).toContain("takes too long");
+      expect(await refusedWhole(patchOf(through(1)), ["k0"], roots)).toContain("credential file");
+    }, 60_000);
 
     test("the escaping-link check honours strip, not a fixed -p1", async () => {
-      // Kills a mutant that always passes strip 1: the patch header carries an
-      // extra component, so only strip 2 gives the real link path `deep/link`
-      // and resolves `../../../outside` out of the workspace. Read with strip
-      // 1 the path and its `..` climb land back inside, and the escape is
-      // missed while git (run with -p2) still creates it.
+      // The patch header carries an extra component, so only strip 2 gives the
+      // link's real path `deep/link`, from which `../../../outside` leaves the
+      // workspace.
       const out = await call(gitApplyPatch, {
         cwd: "repo",
         patch: linkPatch("x/deep/link", "../../../outside"),
@@ -2186,38 +3569,6 @@ describe("GitApplyPatch", () => {
       expect(out.reason).toContain("symbolic link (deep/link)");
       expect(existsSync(join(repo, "deep", "link"))).toBe(false);
     });
-  });
-
-  test("symlinksCreatedByPatch reads targets and honours -p; a deletion contributes none", () => {
-    const patch = [
-      "diff --git a/dir/link b/dir/link",
-      "new file mode 120000",
-      "index 0000000..1111111",
-      "--- /dev/null",
-      "+++ b/dir/link",
-      "@@ -0,0 +1 @@",
-      "+/etc/passwd",
-      "\\ No newline at end of file",
-      "diff --git a/gone b/gone",
-      "deleted file mode 120000",
-      "index 1111111..0000000",
-      "--- a/gone",
-      "+++ /dev/null",
-      "@@ -1 +0,0 @@",
-      "-/was/here",
-      "diff --git a/plain.txt b/plain.txt",
-      "new file mode 100644",
-      "index 0000000..2222222",
-      "--- /dev/null",
-      "+++ b/plain.txt",
-      "@@ -0,0 +1 @@",
-      "+not a link",
-      "",
-    ].join("\n");
-    // -p1 (git's default) drops the a/ or b/ prefix.
-    expect(symlinksCreatedByPatch(patch, 1)).toEqual([{ path: "dir/link", target: "/etc/passwd" }]);
-    // -p2 drops one more component.
-    expect(symlinksCreatedByPatch(patch, 2)).toEqual([{ path: "link", target: "/etc/passwd" }]);
   });
 
   test("git's quoted path names are read back to the file they name", () => {
@@ -2457,6 +3808,24 @@ describe("GitApplyPatch", () => {
       conflicted: undefined,
     });
     expect(readFileSync(join(repo, "README.md"), "utf8")).toBe(before);
+  });
+
+  test("a threeWay apply that fails beside a file already in conflict says nothing was applied", async () => {
+    writeFileSync(join(repo, "README.md"), "hello\nworld\npatched\n");
+    const diff = await call(gitDiff, { mode: "patch" });
+    git(["checkout", "--", "README.md"], repo);
+    writeFileSync(join(repo, "README.md"), "hello\nworld\nsomething else\n");
+    commitAll(repo, "diverge", D3);
+    const first = await call(gitApplyPatch, { patch: diff.patch, threeWay: true });
+    expect(first).toMatchObject({ conflicted: true, conflicts: ["README.md"] });
+    const other =
+      "diff --git a/src/app.ts b/src/app.ts\nindex 0123456..89abcde 100644\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-not what it says\n+changed\n";
+    const was = git(["ls-files", "-u"], repo).stdout;
+    expect(was).toContain("README.md");
+    const out = await call(gitApplyPatch, { patch: other, threeWay: true });
+    expect(out.applied).toBe(false);
+    expect(out.conflicted).toBeUndefined();
+    expect(git(["ls-files", "-u"], repo).stdout).toBe(was);
   });
 
   test("a conflicted file past the size cap is reported, not read into memory", async () => {

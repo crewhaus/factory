@@ -2070,14 +2070,26 @@ describe("the release notes name what a tool asks about the entry it changes", (
       if (!(await apply(link("round", "round"))).applied) {
         expect(bullet).toContain("or whose target cannot be looked up: a loop of links");
       }
-      if (!(await apply(link("y", ".") + link("l", "Y/target"))).applied) {
-        expect(bullet).toContain("some disks hold as one with another name of the patch");
+      symlinkSync(".", join(ws, "aside"));
+      const patch = "--- /dev/null\n+++ b/aside/x\n@@ -0,0 +1 @@\n+x\n";
+      let refused = 0;
+      for (const mode of [{}, { index: true }, { threeWay: true }]) {
+        const out = JSON.parse(String(await gitApplyPatch.execute({ patch, ...mode })));
+        if (!out.applied) refused += 1;
+      }
+      if (refused === 3) {
+        expect(bullet).toContain("beyond a symbolic link");
+        expect(bullet).toContain("refused in every mode");
+      }
+      const both = link("put", "src") + patch.replace("aside/x", "put/x");
+      if (!(await apply(both)).applied) {
+        expect(bullet).toContain("when one name in it lies below another");
       }
     } finally {
       process.chdir(cwd);
       rmSync(ws, { recursive: true, force: true });
     }
-    // It starts git some fifteen times.
+    // It starts git some forty times.
   }, 20_000);
 });
 

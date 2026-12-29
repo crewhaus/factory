@@ -1513,17 +1513,26 @@ these on: they reach every harness that uses what each one names.
   changes.** `TempDir` refuses the workspace itself, with and without `clear`,
   and refuses to clear one of the run's own places or a directory that holds one,
   in every permission mode. `MovePath` and `RemovePath` ask about the entry itself,
-  a link there too. `GitApplyPatch` works out link by link where each new link it
-  reads from the patch leads, together with the others, and refuses the patch for
-  one of these that leads outside the workspace or into a place the run keeps, or
-  whose target cannot be looked up: a loop of links, or a way through a name that
-  some disks hold as one with another name of the patch (`readme.md` beside
-  `README.md`), or where one of the two names is not plain ASCII or has a `~`
-  before a digit, unless the disk holds both already. It refuses a patch whose
-  links take too long to follow. `StateImport` writes one of two names that the
-  disk holds as one file, or that its document holds twice, and lists the other
-  under `refused`; under `sameIfFolded` a dry run names pairs that differ only in
-  letter case or in how an accent is written.
+  a link there too. `GitApplyPatch` asks git itself which symbolic links a patch
+  makes, changes or moves, and refuses the patch for one of these that leads
+  outside the workspace or into a place the run keeps, or whose target cannot be
+  looked up: a loop of links, or a way through a name the patch takes away, a link
+  it changes or a file or directory it puts a link in place of. A patch that names a
+  path beyond a symbolic link (one the patch itself takes away counts too), or a
+  name that is not UTF-8 or is longer than any path, is refused in every mode. A
+  patch that has to do with a symbolic link (it makes, changes or takes away one, or
+  names one that is there) is also refused when one name in it lies below another: to
+  replace a directory by a link, or a link by a directory, takes two patches. Such a
+  patch is tried in a private temporary folder first, so it is refused too when it
+  names one entry of the disk in two spellings (`readme.md` beside `README.md`;
+  where that folder is on another disk, also two names that may be one on some
+  disk), when it leaves a link and a directory it goes through has a `.gitattributes`
+  that is a link itself, when it names too many files or too large ones to copy
+  there, and when its links take too long to follow. Any other patch gets git's own
+  answer. `StateImport` writes one of two names that the disk holds as one file, or
+  that its document holds twice, and lists the other under `refused`; under
+  `sameIfFolded` a dry run names pairs that differ only in letter case or in how an
+  accent is written.
 
 - **An env file is read only when it is a regular file of at most 1 MiB.** This
   covers the shared files `manager.envFiles` names and a harness's own `.env`
