@@ -24,6 +24,7 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { SetupOptions } from "@crewhaus/service-setup";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   InvalidServicesFlagError,
   type SetupContext,
@@ -527,5 +528,21 @@ describe("regression — the CLI must hand the real seams to the package", () =>
 
   test("terminalIo carries an openUrl so the install page can actually open", () => {
     expect(typeof terminalIo().openUrl).toBe("function");
+  });
+
+  test("a step's question prints with controls as escapes, its own line breaks kept", async () => {
+    const asked: Array<[string, boolean]> = [];
+    const io = terminalIo(async (question, secret) => {
+      asked.push([question, secret]);
+      return "value";
+    });
+    expect(await io.prompt?.(`Paste the token\nfor ${PLANTED_TEXT}`, { secret: true })).toBe(
+      "value",
+    );
+    expect(asked).toHaveLength(1);
+    const [question, secret] = asked[0] ?? ["", false];
+    expect(question).toStartWith("Paste the token\nfor start\\u001b]52;c;");
+    expect(rawMarks(question)).toEqual([...noneRaw]);
+    expect(secret).toBe(true);
   });
 });

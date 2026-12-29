@@ -8,6 +8,7 @@
  * So such a file never decides whose list of harnesses is asked, or whose secret store is
  * opened: each command here refuses first, and the store refuses by itself too.
  */
+import { ownerHomeUrl } from "@crewhaus/access-control";
 import type { GithubAccessPorts } from "@crewhaus/control-service";
 import { type HomeSecrets, type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import { dotenvRootRefusal } from "./hangar-env";
@@ -18,6 +19,17 @@ export type HomeAsked = { readonly command: string; readonly cwd?: string | unde
 /** Why Home's folders are not taken from this environment, or `undefined`. */
 export const homeRefusal = ({ command, cwd }: HomeAsked): string | undefined =>
   dotenvRootRefusal({ cwd: cwd ?? process.cwd(), command: `crewhaus ${command}` });
+
+/**
+ * Home's own address, for what a command posts to a code host: the owner's `links.baseUrl`, in
+ * the Home the shell names. Nothing while a file in the folder the command starts in says which
+ * Home that is, so the text then carries no link.
+ */
+export function homeAddress(hangarRoot: string, cwd?: string): { readonly homeUrl?: string } {
+  if (homeRefusal({ command: "work", cwd }) !== undefined) return {};
+  const homeUrl = ownerHomeUrl(hangarRoot);
+  return homeUrl !== undefined ? { homeUrl } : {};
+}
 
 export function githubAccess(
   hangarRoot: string,

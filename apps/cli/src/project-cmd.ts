@@ -54,6 +54,7 @@ import {
   usageNote,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
+import { activeBindingsIfReadable, activeBindingsOrProblem } from "@crewhaus/tool-work/workspace";
 import { readSpecPeriod } from "./budget-cmd";
 import {
   type DaemonCommandOptions,
@@ -170,6 +171,7 @@ function cliPorts(dir: string, hangarRoot: string): ProjectPorts {
   return {
     discover: async (head, opts) => {
       const answer = await discoverProject(head.harnessDir, {
+        build: activeBindingsOrProblem(head.harnessDir),
         env: loadEnvChain(dir).vars,
         hangarRoot,
         actor: { by: opts.by, cmd: opts.cmd },
@@ -266,12 +268,13 @@ async function runVerb(
           exitCode: 0,
         };
       }
+      const build = activeBindingsIfReadable(dir);
       const connections = bindings
         .sort(([a], [b]) => (a < b ? -1 : 1))
         .flatMap(([name, b]) => {
           return [
             `${terminalSafe(name)}  ${b.provider}  ${terminalSafe(b.repo ?? "")}  ${checkedWords(b, now())}`,
-            ...stepLines(bindingNextStep(dir, name, b, onHarness), "    "),
+            ...stepLines(bindingNextStep(build, name, b, onHarness), "    "),
           ];
         });
       if (read.total === 0) {

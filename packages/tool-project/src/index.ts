@@ -32,7 +32,12 @@ import { type RunContext, budgetPeriodOfRun, tagContent } from "@crewhaus/run-co
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
-import { assertHarnessCwd, credentialValues, syncOutcomes } from "@crewhaus/tool-work/workspace";
+import {
+  assertHarnessCwd,
+  credentialValues,
+  processBindings,
+  syncOutcomes,
+} from "@crewhaus/tool-work/workspace";
 import { z } from "zod";
 import {
   type DiscoverDeps,
@@ -201,6 +206,7 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
       const dir = dirOf();
       const answer = await discoverProject(dir, {
         env: process.env,
+        build: processBindings(dir),
         ...deps.discover,
         actor: { by: "sys:runtime" },
         now,
@@ -431,6 +437,7 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
       const answer = await sync(dir, {
         now,
         env: process.env,
+        bindings: processBindings(dir),
         ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
       });
       const counts = { open: 0, merged: 0, "merged-with-changes": 0, declined: 0, reverted: 0 };

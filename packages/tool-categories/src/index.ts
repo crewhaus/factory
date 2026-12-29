@@ -73,6 +73,7 @@ export {
   type RepositoryBootConfig,
   type SpecChainBlocks,
   type SpecRepositoryBlocks,
+  stampedBlocks,
   type ToolConfigCheck,
   type ToolConfigEnv,
   type ToolConfigInit,

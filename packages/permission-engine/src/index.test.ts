@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   BUILTIN_BOOKKEEPING_RULES,
   BUILTIN_DEFAULT_RULES,
+  DISPLAY_CONTROL_RE,
   type EvaluateOptions,
   type JustificationJudge,
   PermissionConfigError,
@@ -15,6 +16,7 @@ import {
   __resetRuleBasedJudgeWarningForTests,
   appendSettingsRule,
   emptyRuleSet,
+  escapeDisplayControls,
   evaluate,
   evaluateJustification,
   evaluateWithReason,
@@ -56,6 +58,43 @@ function rule(
 ): PermissionRule {
   return { type, pattern, source };
 }
+
+describe("escapeDisplayControls", () => {
+  test("each control is written as an escape, in lowercase hex", () => {
+    for (const [raw, shown] of [
+      ["\u0000", "\\u0000"],
+      ["\u001b", "\\u001b"],
+      ["\n", "\\u000a"],
+      ["\t", "\\u0009"],
+      ["\u007f", "\\u007f"],
+      ["\u009b", "\\u009b"],
+      ["\u202e", "\\u202e"],
+      ["\u200b", "\\u200b"],
+      ["\u034f", "\\u034f"],
+      ["\u{E0041}", "\\u{e0041}"],
+    ] as const) {
+      expect(escapeDisplayControls(`a${raw}b${raw}`)).toBe(`a${shown}b${shown}`);
+      expect(DISPLAY_CONTROL_RE.test(escapeDisplayControls(raw))).toBe(false);
+    }
+  });
+
+  test("`keep` keeps what it names and nothing else", () => {
+    expect(escapeDisplayControls("a\tb\nc\u202ed", "\t")).toBe("a\tb\\u000ac\\u202ed");
+  });
+
+  test("ordinary text, an emoji with its selector and other scripts stay, also in a second pass", () => {
+    for (const text of [
+      "",
+      "run_01 caf\u00e9 \\u202e",
+      "ok\u2764\ufe0f",
+      "\u0633\u0644\u0627\u0645",
+    ]) {
+      expect(escapeDisplayControls(text)).toBe(text);
+    }
+    const once = escapeDisplayControls("x\u009b31m\u{E0041}");
+    expect(escapeDisplayControls(once)).toBe(once);
+  });
+});
 
 describe("evaluate — modes", () => {
   test("bypass always allows", () => {

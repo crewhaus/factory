@@ -528,6 +528,7 @@ import {
   builtinToolsFor,
   categoriesForTool,
   registerToolConfigs,
+  stampedBlocks,
   toolsInCategory,
 } from "@crewhaus/tool-categories";
 import { registerMcpServer, registerOptionalMcpServer } from "@crewhaus/tool-mcp";
@@ -778,6 +779,7 @@ import {
   buildContextPressureReport,
   formatContextPressureLines,
 } from "./context-pressure";
+import { candidateQuestion } from "./dataset-review";
 import {
   holdoutCreatedLines,
   releaseGate,
@@ -1692,7 +1694,6 @@ import { runSloProbe } from "./slo-doctor";
 import { makeSloRollback } from "./slo-rollback";
 import { buildSloSink, intakeGatePayload } from "./slo-sink";
 import { commitCliSpec, createSpecFile, exitOnOptimizeConflict, specRev } from "./spec-commit";
-import { specRevisionOf } from "./spec-revision-of";
 // Item 69 — `crewhaus state backup|restore` core (tarball snapshot of the
 // cwd `.crewhaus` state dir + full/merge restore), in a module with no
 // import-time side effects so it is unit-testable (this entry file runs an
@@ -3677,7 +3678,7 @@ function createLineReader(): { ask(prompt: string): Promise<string>; close(): vo
   });
   return {
     ask: (prompt: string): Promise<string> => {
-      process.stdout.write(prompt);
+      process.stdout.write(printableLines(prompt));
       const queued = queue.shift();
       if (queued !== undefined) return Promise.resolve(queued.trim());
       if (ended) return Promise.resolve("");
@@ -4027,7 +4028,8 @@ const runEvalLib: typeof runEvalCore = (args) =>
  * run` makes exactly the registrations the compiled bundle makes. `$VAR`
  * values are read from this process's environment. A block the registrars
  * cannot apply — two different blocks for one package, an unset variable, a
- * malformed origin — stops the run with its message.
+ * malformed origin — stops the run with its message. `specHash` is the revision of the spec
+ * being run, for the repository bindings the run writes down.
  */
 async function applyToolConfigs(
   ir: {
@@ -4035,6 +4037,7 @@ async function applyToolConfigs(
     readonly toolConfigs: Readonly<Record<string, unknown>>;
   } & SpecChainBlocks &
     SpecRepositoryBlocks,
+  specHash?: string,
 ): Promise<void> {
   try {
     await registerToolConfigs(
@@ -4043,7 +4046,7 @@ async function applyToolConfigs(
       {
         env: process.env,
         chains: ir,
-        repositories: ir,
+        repositories: stampedBlocks(ir, specHash),
       },
     );
   } catch (err) {
@@ -4326,7 +4329,10 @@ async function runRun(args: ParsedArgs): Promise<void> {
   // Which security settings changed since the last start, named once.
   discloseSurfaceChange(absSpec, yamlText);
 
-  if (ir.target === "cli") return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath));
+  if (ir.target === "cli") {
+    const specHash = specRevision(yamlText);
+    return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath, specHash));
+  }
   if (ir.target === "browser") {
     return withRunSpecDir(absSpec, () => runRunBrowser(args, ir, runSpecDirOf(absSpec)));
   }
@@ -4506,7 +4512,9 @@ async function runRunsResume(args: ParsedArgs): Promise<void> {
   };
   // The resumed run is recorded as started by a resume, continuing the parked run.
   await runWithScope(runsResumeScope(target), () =>
-    withRunSpecDir(resolve(specPath), () => runRunCli(resumeArgs, ir, specPath)),
+    withRunSpecDir(resolve(specPath), () =>
+      runRunCli(resumeArgs, ir, specPath, specRevision(yamlText)),
+    ),
   );
 }
 
@@ -4545,6 +4553,8 @@ async function runRunCli(
   args: ParsedArgs,
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specPath: string,
+  /** The revision of the text `ir` was read from. */
+  specHash: string,
 ): Promise<void> {
   const resumeFlag = args.flags["resume"];
   const continueFlag = args.flags["continue"] === true;
@@ -4627,7 +4637,7 @@ async function runRunCli(
   if (ir.tools.length > 0) {
     // Section 14 — apply per-tool config (e.g. registerFetchConfig) before
     // loading the tools so first-call execution sees the registered config.
-    await applyToolConfigs(ir);
+    await applyToolConfigs(ir, specHash);
     const toolMap = await loadToolMap();
     tools = ir.tools.map((name) => {
       const tool = toolMap[name];
@@ -5295,7 +5305,7 @@ async function runRunCli(
       // Item 32 — stamp the spec name into any auto-assembled incident capture
       // (gated by CREWHAUS_INCIDENTS inside runtime-core).
       incidentSpec: { name: ir.name },
-      specRevision: specRevisionOf(specPath),
+      specRevision: specHash,
       ...(memoryRunOpt !== undefined ? { memory: memoryRunOpt } : {}),
       // v0.3.0 Goal 1 — the continuity seam (plan tail + requirements ledger
       // + teardown handoff), default-on unless the spec said
@@ -6095,7 +6105,13 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
 
   // The spec's real directory and its path: its record, and what its harness starts from,
   // are on the floor of every served turn.
-  const runtime = await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);
+  const runtime = await buildServeRuntime(
+    args,
+    cliIr,
+    runSpecDirOf(absSpec),
+    absSpec,
+    specRevision(yamlText),
+  );
   const version = cliVersion();
   const handle = createMcpServer({
     invoke: runtime.invoke,
@@ -6191,11 +6207,13 @@ async function buildServeRuntime(
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specDir: string,
   specFile: string,
+  /** The revision of the text `ir` was read from. */
+  specHash: string,
 ): Promise<{ invoke: McpInvoke; cleanup: () => Promise<void> }> {
   // Built-in tools (Section 14 per-tool config applied first).
   let tools: RegisteredTool[] = [];
   if (ir.tools.length > 0) {
-    await applyToolConfigs(ir);
+    await applyToolConfigs(ir, specHash);
     const toolMap = await loadToolMap();
     tools = ir.tools.map((name) => {
       const tool = toolMap[name];
@@ -13882,9 +13900,7 @@ async function reviewCandidatesInteractive(
 ): Promise<MineCandidate[]> {
   const accepted: MineCandidate[] = [];
   for (const c of candidates) {
-    process.stdout.write(
-      `\n[${c.signal}] ${c.sessionId} turn ${c.turnNumber}\n  ${c.input}\n  (${c.reason})\n  [a]ccept / [r]eject / [s]kip? `,
-    );
+    process.stdout.write(candidateQuestion(c));
     let decision: ReturnType<typeof parseReviewKey>;
     // Read whole lines (Enter-terminated) so this works in a piped/scripted
     // TTY too; an unrecognized key re-prompts.
@@ -16120,7 +16136,9 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
     );
   }
   const confirmed = await confirmYesNo(
-    `apply ${diff.additions.length} new permission rule(s) to ${relative(process.cwd(), settingsPath) || settingsPath}? [y/N] `,
+    printable(
+      `apply ${diff.additions.length} new permission rule(s) to ${relative(process.cwd(), settingsPath) || settingsPath}? [y/N] `,
+    ),
   );
   if (!confirmed) {
     process.stdout.write("aborted — settings.json unchanged.\n");
@@ -16181,7 +16199,7 @@ function specGuardRules(cwd: string): {
  */
 async function confirmYesNo(prompt: string): Promise<boolean> {
   const stdin = process.stdin;
-  process.stdout.write(prompt);
+  process.stdout.write(printable(prompt));
   return await new Promise<boolean>((resolveConfirm) => {
     let done = false;
     const finish = (v: boolean): void => {
@@ -16583,13 +16601,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     question: string,
     keys: Record<string, string>,
   ): Promise<string | undefined> => {
-    process.stdout.write(question);
+    process.stdout.write(printableLines(question));
     for (;;) {
       const key = (await readLineFromStdin()).trim().toLowerCase();
       if (key === "s" || key === "") return undefined;
       const verdict = keys[key];
       if (verdict !== undefined) return verdict;
-      process.stdout.write(question);
+      process.stdout.write(printableLines(question));
     }
   };
 
@@ -17727,11 +17745,15 @@ async function runMemory(args: ParsedArgs): Promise<void> {
         );
         return;
       }
-      process.stdout.write(`[memory] will forget ${matches.length} memory(ies) from ${spec}:\n`);
+      process.stdout.write(
+        `[memory] will forget ${matches.length} memory(ies) from ${escapeControls(spec)}:\n`,
+      );
       for (const line of renderMemoryList(spec, matches, nowMs).slice(1)) {
         process.stdout.write(`${line}\n`);
       }
-      const go = await confirmOrDie(`forget ${matches.length} memory(ies) from ${spec}? [y/N] `);
+      const go = await confirmOrDie(
+        printable(`forget ${matches.length} memory(ies) from ${spec}? [y/N] `),
+      );
       if (!go) {
         process.stdout.write("[memory] aborted — nothing forgotten\n");
         return;
@@ -17758,7 +17780,9 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       }
       if (args.flags["compact"] === true) {
         const go = await confirmOrDie(
-          `compact ${specs.length} memory file(s) (rewrites dropping tombstoned/expired lines)? [y/N] `,
+          printable(
+            `compact ${specs.length} memory file(s) (rewrites dropping tombstoned/expired lines)? [y/N] `,
+          ),
         );
         if (!go) {
           process.stdout.write("[memory] compact aborted — files untouched\n");
@@ -18714,7 +18738,9 @@ async function runServices(args: ParsedArgs): Promise<void> {
     );
   }
 
-  for (const line of describePlan(target, options, envFile)) process.stdout.write(`${line}\n`);
+  for (const line of describePlan(target, options, envFile)) {
+    process.stdout.write(`${printable(line)}\n`);
+  }
   process.stdout.write("\n");
 
   if (args.flags["dry-run"]) {
@@ -18998,7 +19024,9 @@ async function runFleet(args: ParsedArgs, action: string): Promise<void> {
       ): Promise<boolean> => {
         if (assumeYes) return true;
         return await promptYesNo(
-          `run mutating \`crewhaus ${argv.join(" ")}\` in ${inv.specName} (${inv.dir})? [y/N] `,
+          printable(
+            `run mutating \`crewhaus ${argv.join(" ")}\` in ${inv.specName} (${inv.dir})? [y/N] `,
+          ),
         );
       };
 
@@ -19472,7 +19500,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
 async function promptYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const answer = await new Promise<string>((res) => rl.question(question, res));
+    const answer = await new Promise<string>((res) => rl.question(printable(question), res));
     return /^y(es)?$/i.test(answer.trim());
   } finally {
     rl.close();

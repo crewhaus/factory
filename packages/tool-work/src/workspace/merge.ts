@@ -26,7 +26,8 @@
  *   check logs, for a reader who may see content, with the digest of the lists and limits they
  *   were put to, and removes them when nothing waits.
  * - {@link MergeOps.mergePullRequest} asks the host to merge at exactly `headSha` (the
- *   host's own `sha` check), and comments once from a closed template.
+ *   host's own `sha` check), with Home's own commit title and message (`mergeCommitText`) for a
+ *   merge and a squash, and comments once from a closed template.
  * - {@link MergeOps.openRevert} reverts the whole merged pull request: one commit on the
  *   base's tip as the host reports it, made from git objects alone, with no checkout. It
  *   goes on only when the clone holds the merge commit and that tip, each as the commit its
@@ -48,6 +49,7 @@ import {
 import {
   type CallCtx,
   type MergeMethod,
+  type MergePullInput,
   type RepoName,
   branchTip,
   commentOnPull,
@@ -76,7 +78,7 @@ import {
   runDeclaredChecks,
 } from "./checks";
 import { DIFF_MAX_CHARS, type GitCall, type NetworkGit, SHA_RE, exactPatch } from "./git";
-import { mergeComment, revertBody, revertTitle } from "./pr-body";
+import { mergeComment, mergeCommitText, revertBody, revertTitle } from "./pr-body";
 import {
   JUDGED_BY,
   appendWorkspace,
@@ -238,6 +240,8 @@ export type MergeOps = {
       readonly method: MergeMethod;
       /** Whose merge it is, for the comment: a rule's, or a person's. */
       readonly by: "rule" | "person";
+      /** The pull request's title, for the commit a merge or a squash makes. */
+      readonly title?: string;
       readonly signal?: AbortSignal;
     },
   ): Promise<MergeAnswer>;
@@ -790,6 +794,31 @@ export function createMergeOps(port: MergePort): MergeOps {
     });
   }
 
+  /**
+   * What the host is asked to merge, and the text of the commit it makes: with the pull
+   * request's title while that may leave, else without it.
+   */
+  async function mergeInputOf(
+    wi: string,
+    input: Parameters<MergeOps["mergePullRequest"]>[1],
+    host: Parameters<typeof port.leaves>[1],
+  ): Promise<MergePullInput | MergeRefusal> {
+    const { method, headSha: sha } = input;
+    if (method === "rebase") return { sha, method };
+    const base = { method, pr: input.pr, by: input.by, wi };
+    let said = mergeCommitText({
+      ...base,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+    });
+    const stays = () => port.leaves(`${said.title}\n\n${said.message}`, host);
+    if ((await stays()) !== undefined) {
+      said = mergeCommitText(base);
+      const refusal = await stays();
+      if (refusal !== undefined) return refusal;
+    }
+    return { sha, method, ...said };
+  }
+
   async function mergePullRequest(
     wi: string,
     input: Parameters<MergeOps["mergePullRequest"]>[1],
@@ -819,11 +848,11 @@ export function createMergeOps(port: MergePort): MergeOps {
       allowLoopback: host.apiLoopback,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     };
+    const merge = await mergeInputOf(wi, input, host);
+    if (isRefusal(merge)) return { state: "refused", refusal: merge };
     let answer: Awaited<ReturnType<typeof mergePull>>;
     try {
-      answer = await withPullsCall(call, (c) =>
-        mergePull(c, host.repo, input.pr, { sha: input.headSha, method: input.method }),
-      );
+      answer = await withPullsCall(call, (c) => mergePull(c, host.repo, input.pr, merge));
     } catch {
       return { state: "unknown", message: "The code host's answer to the merge was lost." };
     }
@@ -1195,9 +1224,21 @@ export function createMergeOps(port: MergePort): MergeOps {
       return { state: "unknown", message: "The code host could not be read before the push." };
     }
     const remoteSha = remote.stdout.trim().split(/\s+/)[0] ?? "";
+    /** A commit's tree, parent and message: all of it but who made it and when. */
+    const saidBy = async (sha: string): Promise<string | undefined> => {
+      const read = await port.step({ repoDir, args: ["cat-file", "commit", sha] });
+      if (read.code !== 0 || read.truncated) return undefined;
+      const end = read.stdout.indexOf("\n\n");
+      if (end === -1) return undefined;
+      const headers = read.stdout.slice(0, end).split("\n");
+      return [
+        ...headers.filter((line) => !/^(?:author|committer) /.test(line)),
+        read.stdout.slice(end),
+      ].join("\n");
+    };
     /**
      * The branch already holds exactly this revert: one commit whose only parent is the
-     * base's tip and whose tree is the revert's.
+     * base's tip, whose tree is the revert's and whose message is the one written here.
      */
     const holdsThisRevert = async (sha: string, ours: string): Promise<boolean> => {
       if (!SHA_RE.test(sha) || !(await present(repoDir, sha))) return false;
@@ -1207,8 +1248,8 @@ export function createMergeOps(port: MergePort): MergeOps {
         .trim()
         .split(/\s+/);
       if (line.length !== 2 || line[0] !== sha || line[1] !== tip) return false;
-      const theirs = await treeOf(sha);
-      return theirs !== undefined && theirs === (await treeOf(ours));
+      const theirs = await saidBy(sha);
+      return theirs !== undefined && theirs === (await saidBy(ours));
     };
     if (
       remoteSha !== "" &&

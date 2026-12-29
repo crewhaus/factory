@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { createAbortTree } from "@crewhaus/abort-controller";
 import { DEFAULT_PRICING } from "@crewhaus/cost-tracker";
 import { createSpendMeter } from "@crewhaus/cost-tracker/spend";
 import { type EventLog, openEventLog } from "@crewhaus/event-log";
@@ -160,6 +161,40 @@ describe("createIsolatedContext", () => {
       expect(child.abortTree.signal.aborted).toBe(true);
       await child.close();
       await eventLog.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("the stop of the call that started it reaches the child, and so does the end of the parent's run", async () => {
+    const root = newTempRoot();
+    try {
+      for (const stopped of ["call", "run"] as const) {
+        const run = createAbortTree();
+        const runContext = createRunContext({ abortSignal: run.signal });
+        const eventLog = await openEventLog(runContext.sessionId, { rootDir: root });
+        const call = run.child();
+        const child = await createIsolatedContext(
+          {
+            runContext,
+            abortSignal: call.signal,
+            eventLog,
+            permissionMode: "default",
+            permissionRules: { ...emptyRuleSet },
+            tools: [],
+            model: "test-model",
+            maxTokens: 1024,
+            sessionRootDir: root,
+          },
+          { name: "stopped-child", instructions: "irrelevant", tools: [] },
+        );
+        expect(child.runContext.abortSignal.aborted).toBe(false);
+        (stopped === "call" ? call : run).abort(new Error("stop"));
+        expect([stopped, child.runContext.abortSignal.aborted]).toEqual([stopped, true]);
+        expect(run.signal.aborted).toBe(stopped === "run");
+        await child.close();
+        await eventLog.close();
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -438,6 +473,7 @@ describe("projectParentHandle (0.6.0 §10.2)", () => {
       };
       const bridge: RuntimeBridge = {
         ...parent,
+        abortSignal: new AbortController().signal,
         routing,
         memory: { autoRecall: true },
         skills: [],
@@ -459,6 +495,7 @@ describe("projectParentHandle (0.6.0 §10.2)", () => {
         pricing: DEFAULT_PRICING,
       };
       const handle = projectParentHandle(bridge);
+      expect(handle.abortSignal).toBe(bridge.abortSignal);
       // The parent's spend meter and pricing reach the child as the same objects.
       expect(handle.spend).toBe(bridge.spend);
       expect(handle.pricing).toBe(DEFAULT_PRICING);

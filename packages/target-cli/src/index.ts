@@ -32,6 +32,7 @@ import {
   builtinToolsFor,
   readmeToolFacts,
   resolveBuiltinTools,
+  stampedBlocks,
 } from "@crewhaus/tool-categories";
 import { renderBannerBoot } from "./banner";
 
@@ -63,7 +64,7 @@ export function emitCli(ir: IrV0, opts: EmitReadmeOptions = {}): Bundle {
   const files = [
     {
       path: "agent.ts",
-      content: renderAgent(ir),
+      content: renderAgent(ir, opts.specHash),
     },
   ];
   // Item 42 — generated bundle README (name/target/model, tool table, MCP
@@ -563,13 +564,13 @@ for (const __t of __plugins.tools) {
   };
 }
 
-function renderAgent(ir: IrV0): string {
+function renderAgent(ir: IrV0, specHash?: string): string {
   const {
     imports: builtinImports,
     inits,
     registrations,
     sandbox: hasSandboxTools,
-  } = resolveTools(ir.tools, ir.toolConfigs, ir);
+  } = resolveTools(ir.tools, ir.toolConfigs, stampedBlocks(ir, specHash));
   const mcp = renderMcpServers(ir);
   const subAgents = renderSubAgents(ir);
   // FR-006 — Pillar 3 sink-side egress matcher. Empty pieces for the

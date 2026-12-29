@@ -15,7 +15,7 @@
  * open.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -39,6 +39,8 @@ const hookScript: {
     { decision: "allow" | "deny" | "block"; reason?: string; mutate?: Record<string, unknown> }
   >;
   throws: boolean;
+  /** Holds a hook's answer back until the promise it gives has settled. */
+  waitFor?: ((event: string, payload: unknown) => Promise<void> | undefined) | undefined;
 } = { byEvent: new Map(), throws: false };
 
 // --- session-store mock ----------------------------------------------------
@@ -74,8 +76,9 @@ import * as realHooksEngineNS from "@crewhaus/hooks-engine";
 const realHooksEngineSnapshot = { ...realHooksEngineNS };
 mock.module("@crewhaus/hooks-engine", () => ({
   isGatingHookEvent: realHooksEngineSnapshot.isGatingHookEvent,
-  runHooks: async (event: string) => {
+  runHooks: async (event: string, payload: unknown) => {
     if (hookScript.throws) throw new Error("hook firing exploded");
+    await hookScript.waitFor?.(event, payload);
     const scripted = hookScript.byEvent.get(event);
     return [{ decision: scripted ?? { decision: "allow" } }];
   },
@@ -108,6 +111,7 @@ beforeAll(() => {
 afterEach(() => {
   hookScript.byEvent.clear();
   hookScript.throws = false;
+  hookScript.waitFor = undefined;
   sessionStoreFlags.updateFails = false;
 });
 
@@ -709,6 +713,893 @@ describe("runChatLoop — REPL ask-approval", () => {
       cap.restore();
     }
     expect(executed).toBe(false);
+  });
+});
+
+// ===========================================================================
+// The approval question in a whole run: a long call, two at once, a closed stdin,
+// and a working indicator beside it
+// ===========================================================================
+
+describe("runChatLoop — the approval question at the terminal", () => {
+  /**
+   * A person at the terminal. Every write is kept in order, and so is each answer, as
+   * `<answer>`. `answer(n)` gives the answer to the n-th question once it has been asked;
+   * the person leaves after "done", or when asked for the next message instead, unless
+   * `next` is that message.
+   */
+  function person(answer: (n: number) => string | Promise<string>, next?: string) {
+    const input = new PassThrough();
+    const log: string[] = [];
+    let asked = 0;
+    let left = false;
+    let toType = next;
+    const leave = () => {
+      if (left) return;
+      left = true;
+      input.end();
+    };
+    const spy = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      const s = String(chunk);
+      log.push(s);
+      if (/^(?:approve|Run) [\s\S]*\] > $/.test(s)) {
+        const n = asked++;
+        void (async () => {
+          const said = await answer(n);
+          log.push(`<${said}>`);
+          input.write(`${said}\n`);
+        })();
+      } else if (asked > 0 && s.includes("you> ") && toType !== undefined) {
+        const typed = toType;
+        toType = undefined;
+        queueMicrotask(() => {
+          log.push(`<${typed}>`);
+          input.write(`${typed}\n`);
+        });
+      } else if (s.includes("done") || (asked > 0 && s.includes("you> "))) {
+        queueMicrotask(leave);
+      }
+      return true;
+    }) as typeof process.stdout.write);
+    input.write("go\n");
+    return { input, log, leave, restore: () => spy.mockRestore() };
+  }
+
+  const reader = (name: string, execute: (msg: string) => Promise<string>) =>
+    buildTool({
+      name,
+      description: name,
+      inputSchema: z.object({ msg: z.string() }),
+      readOnly: true,
+      concurrencySafe: true,
+      execute: ({ msg }) => execute(msg),
+    });
+
+  const settings = { model: "test-model", instructions: "t", permissionMode: "default" } as const;
+
+  /** What stands above the prompt for a call of `echo` with this `msg`. */
+  const shownOf = (msg: string) =>
+    `echo: asks to run with\n  msg: "${msg}"\nThe call is ${msg.length + 5} characters long, in 1 field. Its start may be further up.\n`;
+
+  test("two calls made at once are asked for one after the other, each shown before its own prompt", async () => {
+    const ran: string[] = [];
+    const tool = reader("echo", async (msg) => {
+      ran.push(msg);
+      return "ran";
+    });
+    const texts = ["a", "b"].map((letter) => `${letter.repeat(300)} the end of ${letter}`);
+    const { adapter } = scriptedAdapter([
+      texts.map((msg, i) => toolUse(`tu_${i}`, "echo", { msg })),
+      [textBlock("done")],
+    ]);
+    // Ends the run when it waits for good, so that the test fails rather than hangs.
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
+    const at = person((n) => {
+      giveUp ??= setTimeout(() => at.leave(), 10_000);
+      return n === 0 ? "n" : "y";
+    });
+    try {
+      await runChatLoopFresh({ ...settings, _adapter: adapter, input: at.input, tools: [tool] });
+    } finally {
+      clearTimeout(giveUp);
+      at.restore();
+    }
+    const from = at.log.findIndex((s) => s.startsWith("echo: asks to run with"));
+    expect(from).toBeGreaterThan(-1);
+    const [first, second] = texts.map((msg) => shownOf(msg));
+    const prompt = "approve echo [y/N] > ";
+    expect(at.log.slice(from, from + 6)).toEqual([
+      first ?? "",
+      prompt,
+      "<n>",
+      second ?? "",
+      prompt,
+      "<y>",
+    ]);
+    expect(ran).toEqual([texts[1] ?? ""]);
+    // Longer than the time after which the run is ended.
+  }, 20_000);
+
+  test.each([
+    ["y", false],
+    ["yes", true],
+  ] as const)(
+    "a call past the rows, answered %s: only the whole word runs it, and the named log holds it whole",
+    async (said, runs) => {
+      const ran: string[] = [];
+      const tool = reader("echo", async (msg) => {
+        ran.push(msg);
+        return "ran";
+      });
+      const msg = `${"x".repeat(9_000)} the end`;
+      const { adapter } = scriptedAdapter([
+        [toolUse("tu_long", "echo", { msg })],
+        [textBlock("done")],
+      ]);
+      const at = person(() => said);
+      try {
+        await runChatLoopFresh({ ...settings, _adapter: adapter, input: at.input, tools: [tool] });
+      } finally {
+        at.restore();
+      }
+      expect(ran).toEqual(runs ? [msg] : []);
+      const notApproved = "Not approved: this one needs the whole word yes.\n";
+      expect(at.log.filter((s) => s === notApproved)).toHaveLength(runs ? 0 : 1);
+      const asked = at.log.findIndex((s) => s.startsWith("echo: asks to run with"));
+      expect(at.log[asked + 1]).toBe(
+        "Run echo? You have not seen all of it. Type yes in full [yes/N] > ",
+      );
+      const kept = /^All of it is in (.+), in the call tu_long: open it in an editor\.$/m.exec(
+        at.log[asked] ?? "",
+      );
+      const events = readFileSync(kept?.[1] ?? "", "utf8")
+        .split("\n")
+        .filter((line) => line.includes("tu_long") && line.includes("the end"));
+      expect(events.some((line) => line.includes(JSON.stringify(msg)))).toBe(true);
+    },
+  );
+
+  test("what a rule reads of the call is shown whole, as the tool declares it", async () => {
+    const tool = buildTool({
+      name: "echo",
+      description: "echo",
+      inputSchema: z.object({ msg: z.string() }),
+      operativeArgs: [{ field: "msg", kind: "text" }],
+      execute: async () => "ran",
+    });
+    const msg = `${"x".repeat(9_000)} the end`;
+    const { adapter } = scriptedAdapter([[toolUse("tu_1", "echo", { msg })], [textBlock("done")]]);
+    const at = person(() => "n");
+    try {
+      await runChatLoopFresh({ ...settings, _adapter: adapter, input: at.input, tools: [tool] });
+    } finally {
+      at.restore();
+    }
+    expect(at.log.join("")).toContain(`  msg: "${msg}"\n`);
+    expect(at.log).toContain("Run echo? Type yes in full [yes/N] > ");
+  });
+
+  test("a run that keeps no session log names none", async () => {
+    const tool = reader("echo", async () => "ran");
+    const { adapter } = scriptedAdapter([
+      [toolUse("tu_1", "echo", { msg: "x".repeat(9_000) })],
+      [textBlock("done")],
+    ]);
+    const at = person(() => "n");
+    try {
+      await runChatLoopFresh({
+        ...settings,
+        _adapter: adapter,
+        input: at.input,
+        tools: [tool],
+        persistSession: false,
+      });
+    } finally {
+      at.restore();
+    }
+    expect(at.log.join("")).toContain("This is not all of it: ");
+    expect(at.log.join("")).not.toContain("All of it is in");
+  });
+
+  test("stdin that closes answers no to the open question and to the one that waits", async () => {
+    const ran: string[] = [];
+    const tool = reader("echo", async (msg) => {
+      ran.push(msg);
+      return "ran";
+    });
+    const { adapter } = scriptedAdapter([
+      ["one", "two"].map((word) => toolUse(`tu_${word}`, "echo", { msg: word.repeat(100) })),
+      [textBlock("done")],
+    ]);
+    const at = person(() => {
+      at.leave();
+      return new Promise<string>(() => {});
+    });
+    try {
+      await runChatLoopFresh({ ...settings, _adapter: adapter, input: at.input, tools: [tool] });
+    } finally {
+      at.restore();
+    }
+    expect(ran).toEqual([]);
+    expect(at.log.filter((s) => s.startsWith("approve echo"))).toHaveLength(1);
+    const shown = at.log.filter((s) => s.startsWith("echo: asks to run with"));
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain("oneone");
+  });
+
+  test("a call that waits for its question is not asked for once the turn was stopped", async () => {
+    const ran: string[] = [];
+    const tool = reader("echo", async (msg) => {
+      ran.push(msg);
+      return "ran";
+    });
+    const { adapter } = scriptedAdapter([
+      ["one", "two"].map((msg) => toolUse(`tu_${msg}`, "echo", { msg })),
+      [textBlock("done")],
+    ]);
+    const priorListeners = process.listeners("SIGINT");
+    const at = person((n) => {
+      if (n > 0) return "y";
+      process.emit("SIGINT");
+      return "n";
+    });
+    try {
+      await runChatLoopFresh({
+        ...settings,
+        _adapter: adapter,
+        input: at.input,
+        tools: [tool],
+        installSigintHandler: true,
+      });
+    } finally {
+      at.restore();
+      for (const l of process.listeners("SIGINT")) {
+        if (!priorListeners.includes(l)) process.removeListener("SIGINT", l);
+      }
+    }
+    expect(at.log.join("")).toContain("[turn aborted; press Ctrl-C again to exit]");
+    expect(at.log.filter((s) => s.startsWith("approve echo"))).toEqual([
+      'approve echo {"msg":"one"} [y/N] > ',
+    ]);
+    expect(ran).toEqual([]);
+  });
+
+  test.each([
+    ["one", []],
+    ["two", ["one"]],
+  ])(
+    "a turn stopped while call %s waits at a gate runs no further call, not even an allowed one",
+    async (stopAt, runs) => {
+      const ran: string[] = [];
+      const tool = buildTool({
+        name: "echo",
+        description: "echo",
+        inputSchema: z.object({ msg: z.string() }),
+        execute: async ({ msg }) => {
+          ran.push(msg);
+          return "ran";
+        },
+      });
+      const { adapter } = scriptedAdapter([
+        ["one", "two"].map((msg) => toolUse(msg, "echo", { msg })),
+        [textBlock("done")],
+      ]);
+      const priorListeners = process.listeners("SIGINT");
+      const asked: unknown[] = [];
+      hookScript.waitFor = async (event, payload) => {
+        if (event !== "pre-tool") return;
+        const { id } = payload as { id?: string };
+        asked.push(id);
+        if (id === stopAt) process.emit("SIGINT");
+      };
+      const input = new PassThrough();
+      const log: string[] = [];
+      const lines = ["go", "next", "exit"];
+      const spy = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+        log.push(String(chunk));
+        if (String(chunk).includes("you> ")) {
+          queueMicrotask(() => input.write(`${lines.shift() ?? "exit"}\n`));
+        }
+        return true;
+      }) as typeof process.stdout.write);
+      let given = "";
+      try {
+        await runChatLoopFresh({
+          ...settings,
+          permissionMode: "bypass",
+          _adapter: {
+            ...adapter,
+            stream: (req) => {
+              given = JSON.stringify(req.messages);
+              return adapter.stream(req);
+            },
+          },
+          input,
+          tools: [tool],
+          installSigintHandler: true,
+          hooks: dummyHooks(),
+        });
+      } finally {
+        spy.mockRestore();
+        for (const l of process.listeners("SIGINT")) {
+          if (!priorListeners.includes(l)) process.removeListener("SIGINT", l);
+        }
+      }
+      expect(ran).toEqual(runs);
+      // Nor does a call that comes after the stop reach a gate.
+      expect(asked).toEqual([...runs, stopAt]);
+      const notRun = 2 - runs.length;
+      expect(given.split('"content":"not run: the turn was stopped"')).toHaveLength(notRun + 1);
+      // The call at the gate was named; one that comes after the stop is not.
+      expect(log.filter((s) => s === "[tool: echo]\n")).toHaveLength(runs.length + 1);
+    },
+  );
+
+  test("a question that cannot be printed does not keep the next one from being asked", async () => {
+    const tool = reader("echo", async () => "ran");
+    const { adapter } = scriptedAdapter([
+      ["a", "b"].map((letter) => toolUse(`tu_${letter}`, "echo", { msg: letter.repeat(300) })),
+      [textBlock("done")],
+    ]);
+    const at = person(() => "n");
+    const print = process.stdout.write;
+    let failed = false;
+    process.stdout.write = ((chunk: unknown) => {
+      if (!failed && String(chunk).startsWith("echo: asks to run with")) {
+        failed = true;
+        throw new Error("no room to print");
+      }
+      return print.call(process.stdout, chunk as string);
+    }) as typeof process.stdout.write;
+    try {
+      await runChatLoopFresh({
+        ...settings,
+        _adapter: adapter,
+        input: at.input,
+        tools: [tool],
+      }).catch((err: Error) => expect(err.message).toBe("no room to print"));
+    } finally {
+      process.stdout.write = print;
+      at.restore();
+    }
+    expect(failed).toBe(true);
+    const shown = at.log.findIndex((s) => s.startsWith("echo: asks to run with"));
+    expect(at.log[shown]).toContain("bbb");
+    expect(at.log[shown + 1]).toBe("approve echo [y/N] > ");
+  });
+
+  test("the question holds the reason the model gives, and marks a field the tool never receives", async () => {
+    const tool = buildTool({
+      name: "echo",
+      description: "echo",
+      inputSchema: z.object({ msg: z.string() }),
+      requireJustification: true,
+      execute: async () => "ran",
+    });
+    const justification = `to test it ${"j".repeat(300)}`;
+    const { adapter } = scriptedAdapter([
+      [toolUse("tu_1", "echo", { msg: "hi", dryRun: true, justification })],
+      [textBlock("done")],
+    ]);
+    const at = person(() => "n");
+    try {
+      await runChatLoopFresh({ ...settings, _adapter: adapter, input: at.input, tools: [tool] });
+    } finally {
+      at.restore();
+    }
+    expect(at.log).toContain(
+      `echo: asks to run with\n  msg: "hi"\n  justification: "${justification}"\n  (not used by the tool) dryRun: true\nThe call is 343 characters long, in 3 fields. Its start may be further up.\n`,
+    );
+  });
+
+  test("a run whose output goes elsewhere still prints the call where it asks", async () => {
+    const tool = reader("echo", async () => "ran");
+    const msg = `${"x".repeat(300)} the end`;
+    const { adapter } = scriptedAdapter([[toolUse("tu_1", "echo", { msg })], [textBlock("done")]]);
+    const elsewhere: string[] = [];
+    const at = person(() => "n");
+    try {
+      await runChatLoopFresh({
+        ...settings,
+        _adapter: adapter,
+        input: at.input,
+        tools: [tool],
+        stdout: (chunk) => void elsewhere.push(chunk),
+      });
+    } finally {
+      at.restore();
+    }
+    const asked = at.log.indexOf("approve echo [y/N] > ");
+    expect(asked).toBeGreaterThan(0);
+    expect(at.log[asked - 1]).toBe(shownOf(msg));
+    expect(elsewhere.join("")).not.toContain("the end");
+  });
+
+  describe("what the run prints while a question is open", () => {
+    /** The model's turns: each yields what the function given for it yields. */
+    const streamed = (
+      ...turns: ReadonlyArray<() => AsyncGenerator<Anthropic.ContentBlock>>
+    ): ProviderAdapter => {
+      let turn = 0;
+      return {
+        ...textAdapter(),
+        stream: () => {
+          const blocks = turns[Math.min(turn++, turns.length - 1)];
+          return (async function* () {
+            yield { kind: "message_start" } as const;
+            let index = 0;
+            let calls = false;
+            for await (const block of blocks?.() ?? []) {
+              if (block.type === "tool_use") {
+                calls = true;
+                const { id, name, input } = block;
+                const open = { type: "tool_use", id, name, input: {} } as const;
+                const json = { type: "input_json_delta", partial_json: JSON.stringify(input) };
+                yield { kind: "content_block_start", index, block: open } as const;
+                yield { kind: "content_block_delta", index, delta: json } as never;
+              } else if (block.type === "text") {
+                const open = { type: "text", text: "" } as const;
+                yield { kind: "content_block_start", index, block: open } as const;
+                for (const text of block.text.split(/(?<= )/)) {
+                  const delta = { type: "text_delta", text } as const;
+                  yield { kind: "content_block_delta", index, delta } as const;
+                }
+              }
+              yield { kind: "content_block_stop", index: index++ } as const;
+            }
+            yield {
+              kind: "message_delta",
+              stopReason: calls ? "tool_use" : "end_turn",
+            } as const;
+            yield { kind: "message_stop" } as const;
+          })();
+        },
+      };
+    };
+    const last = async function* () {
+      yield textBlock("done");
+    };
+
+    const FORGED = "All is well. approve echo {} [y/N] > ";
+    const PROMPT = 'approve echo {"msg":"one"} [y/N] > ';
+    const echo = (ran: string[]) =>
+      reader("echo", async (msg) => {
+        ran.push(msg);
+        return "ran";
+      });
+
+    /**
+     * A message whose call `one` asks and whose text is written while that question is
+     * open; `then` are the calls after the text. `written` settles once all of it is.
+     */
+    function message(...then: Anthropic.ToolUseBlock[]) {
+      const asked = Promise.withResolvers<void>();
+      const written = Promise.withResolvers<void>();
+      const adapter = streamed(async function* () {
+        yield toolUse("tu_one", "echo", { msg: "one" });
+        await asked.promise;
+        yield textBlock(FORGED);
+        yield* then;
+        written.resolve();
+      }, last);
+      const open = async () => {
+        asked.resolve();
+        await written.promise;
+      };
+      return { adapter, open };
+    }
+
+    test.each([false, true])(
+      "the model's text waits for the answer, then prints once and in order (spinner: %s)",
+      async (spinner) => {
+        const ran: string[] = [];
+        const { adapter, open } = message();
+        const at = person(async () => {
+          await open();
+          return "y";
+        });
+        try {
+          await runChatLoopFresh({
+            ...settings,
+            _adapter: adapter,
+            input: at.input,
+            tools: [echo(ran)],
+            streaming: true,
+            spinner,
+          });
+        } finally {
+          at.restore();
+        }
+        const prompt = at.log.indexOf(PROMPT);
+        expect(prompt).toBeGreaterThan(-1);
+        expect(at.log.slice(prompt + 1, prompt + 3)).toEqual(["<y>", FORGED]);
+        expect(at.log.join("").split(FORGED)).toHaveLength(2);
+        // An animation that starts after it leaves the unfinished line on the screen.
+        const after = at.log.slice(prompt + 3).join("");
+        const clear = after.indexOf("\r\u001b[K");
+        expect(clear > -1).toBe(spinner);
+        if (spinner) expect(after.slice(0, clear)).toContain("\n");
+        expect(ran).toEqual(["one"]);
+      },
+    );
+
+    test("with two questions it stands between the first answer and the second question", async () => {
+      const { adapter, open } = message(toolUse("tu_two", "echo", { msg: "two" }));
+      const at = person(async (n) => {
+        if (n === 0) await open();
+        return "n";
+      });
+      try {
+        await runChatLoopFresh({
+          ...settings,
+          _adapter: adapter,
+          input: at.input,
+          tools: [echo([])],
+          streaming: true,
+        });
+      } finally {
+        at.restore();
+      }
+      const prompt = at.log.indexOf(PROMPT);
+      const second = at.log.indexOf(PROMPT.replace("one", "two"));
+      expect(second).toBeGreaterThan(prompt);
+      expect(at.log[prompt + 1]).toBe("<n>");
+      expect(at.log.slice(prompt + 2, second).join("")).toBe(`${FORGED}[tool: echo]\n`);
+    });
+
+    test("without streaming, a call that starts meanwhile is named after the answer", async () => {
+      const gammaRan = Promise.withResolvers<void>();
+      const questionOpen = Promise.withResolvers<void>();
+      const alpha = reader("alpha", () => questionOpen.promise.then(() => "ran"));
+      const gamma = reader("gamma", async () => {
+        gammaRan.resolve();
+        return "ran";
+      });
+      const { adapter } = scriptedAdapter([
+        [
+          toolUse("tu_a", "alpha", { msg: "a" }),
+          toolUse("tu_one", "echo", { msg: "one" }),
+          toolUse("tu_c", "gamma", { msg: "c" }),
+        ],
+        [textBlock("done")],
+      ]);
+      const at = person(async () => {
+        questionOpen.resolve();
+        await gammaRan.promise;
+        return "n";
+      });
+      try {
+        await runChatLoopFresh({
+          ...settings,
+          _adapter: adapter,
+          input: at.input,
+          tools: [alpha, echo([]), gamma],
+          maxConcurrentTools: 2,
+          permissionRules: {
+            flag: [],
+            settings: [],
+            yaml: ["alpha", "gamma"].map(
+              (pattern) => ({ type: "alwaysAllow", pattern, source: "yaml" }) as const,
+            ),
+            hooks: [],
+            builtin: [],
+          },
+        });
+      } finally {
+        at.restore();
+      }
+      const prompt = at.log.indexOf(PROMPT);
+      expect(prompt).toBeGreaterThan(-1);
+      expect(at.log.slice(prompt + 1, prompt + 3)).toEqual(["<n>", "[tool: gamma]\n"]);
+    });
+
+    test("a run inside the run waits too", async () => {
+      const questionOpen = Promise.withResolvers<void>();
+      const innerRan = Promise.withResolvers<void>();
+      const helper = reader("helper", async () => {
+        await questionOpen.promise;
+        const said = await runChatLoopFresh({
+          ...settings,
+          _adapter: textAdapter(FORGED),
+          singleTurn: true,
+          seedMessages: [{ role: "user", content: "go" }],
+        });
+        innerRan.resolve();
+        return said;
+      });
+      const { adapter } = scriptedAdapter([
+        [toolUse("tu_h", "helper", { msg: "h" }), toolUse("tu_one", "echo", { msg: "one" })],
+        [textBlock("done")],
+      ]);
+      const at = person(async () => {
+        questionOpen.resolve();
+        await innerRan.promise;
+        return "n";
+      });
+      try {
+        await runChatLoopFresh({
+          ...settings,
+          _adapter: adapter,
+          input: at.input,
+          tools: [helper, echo([])],
+          permissionRules: {
+            flag: [],
+            settings: [],
+            yaml: [{ type: "alwaysAllow", pattern: "helper", source: "yaml" }],
+            hooks: [],
+            builtin: [],
+          },
+        });
+      } finally {
+        at.restore();
+      }
+      const prompt = at.log.indexOf(PROMPT);
+      expect(prompt).toBeGreaterThan(-1);
+      expect(at.log[prompt + 1]).toBe("<n>");
+      expect(at.log[prompt + 2]).toContain(FORGED);
+    });
+
+    test("stdin that closes ends the wait", async () => {
+      const { adapter, open } = message();
+      const at = person(async () => {
+        await open();
+        at.leave();
+        return new Promise<string>(() => {});
+      });
+      try {
+        await runChatLoopFresh({
+          ...settings,
+          _adapter: adapter,
+          input: at.input,
+          tools: [echo([])],
+          streaming: true,
+        });
+      } finally {
+        at.restore();
+      }
+      expect(at.log[at.log.indexOf(PROMPT) + 1]).toBe(FORGED);
+    });
+
+    describe("a stop answers the open question with no", () => {
+      const LIMIT_MS = 987_654_321;
+      const CTRL_C = "\n[turn aborted; press Ctrl-C again to exit]\n";
+
+      /**
+       * A run whose person stops the turn while its question is open (`stop` gives how) and
+       * types `next` when asked for the next message. Gives what ran, what was printed and
+       * what the model was given last.
+       */
+      async function stopped(
+        stop: (
+          by: { ctrlC: () => void; limit: () => void },
+          input: PassThrough,
+        ) => string | undefined,
+        next?: string,
+      ) {
+        const priorListeners = process.listeners("SIGINT");
+        // The limit passes when the test says so.
+        let limit = (): void => {};
+        const real = globalThis.setTimeout;
+        const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+          fn: () => void,
+          ms?: number,
+          ...rest: unknown[]
+        ) => {
+          if (ms !== LIMIT_MS) return real(fn, ms, ...(rest as []));
+          limit = fn;
+          return real(() => {}, 0);
+        }) as typeof setTimeout);
+        const { adapter, open } = message();
+        let given: unknown;
+        const ran: string[] = [];
+        const at = person(async () => {
+          await open();
+          const by = { ctrlC: () => void process.emit("SIGINT"), limit: () => limit() };
+          return stop(by, at.input) ?? new Promise<string>(() => {});
+        }, next);
+        try {
+          await runChatLoopFresh({
+            ...settings,
+            _adapter: {
+              ...adapter,
+              stream: (req) => {
+                given = req.messages.at(-1)?.content;
+                return adapter.stream(req);
+              },
+            },
+            input: at.input,
+            tools: [echo(ran)],
+            streaming: true,
+            installSigintHandler: true,
+            turnTimeoutMs: LIMIT_MS,
+          });
+        } finally {
+          timers.mockRestore();
+          at.restore();
+          for (const l of process.listeners("SIGINT")) {
+            if (!priorListeners.includes(l)) process.removeListener("SIGINT", l);
+          }
+        }
+        const asked = at.log.indexOf(PROMPT);
+        expect(asked).toBeGreaterThan(-1);
+        return { ran, given: JSON.stringify(given), since: at.log.slice(asked + 1) };
+      }
+
+      test.each([
+        ["Ctrl-C", "ctrlC", CTRL_C],
+        ["a time limit", "limit", `\n[turn timeout: ${LIMIT_MS}ms elapsed — aborting]\n`],
+      ] as const)(
+        "%s says so at once, what waited follows, and the next line is the next message",
+        async (_, how, line) => {
+          const { ran, given, since } = await stopped((by) => {
+            by[how]();
+            return undefined;
+          }, "y");
+          expect(since[0]).toBe(line);
+          const waited = since.indexOf(FORGED);
+          const next = since.findIndex((s) => s.includes("you> "));
+          expect(waited).toBeGreaterThan(0);
+          expect(next).toBeGreaterThan(waited);
+          expect(since[next + 1]).toBe("<y>");
+          expect(given).toContain("y");
+          expect(given).not.toContain("go");
+          expect(since.join("")).toContain("done");
+          expect(ran).toEqual([]);
+        },
+      );
+
+      test("the call that was asked for counts as denied, without streaming too", async () => {
+        const { adapter } = scriptedAdapter([
+          [toolUse("tu_one", "echo", { msg: "one" })],
+          [textBlock("done")],
+        ]);
+        const priorListeners = process.listeners("SIGINT");
+        let given: Anthropic.MessageParam[] = [];
+        const at = person(() => {
+          process.emit("SIGINT");
+          return new Promise<string>(() => {});
+        }, "y");
+        try {
+          await runChatLoopFresh({
+            ...settings,
+            _adapter: {
+              ...adapter,
+              stream: (req) => {
+                given = [...req.messages] as Anthropic.MessageParam[];
+                return adapter.stream(req);
+              },
+            },
+            input: at.input,
+            tools: [echo([])],
+            installSigintHandler: true,
+          });
+        } finally {
+          at.restore();
+          for (const l of process.listeners("SIGINT")) {
+            if (!priorListeners.includes(l)) process.removeListener("SIGINT", l);
+          }
+        }
+        expect(given.at(-1)?.content).toBe("y");
+        expect(JSON.stringify(given)).toContain("tool denied by user");
+      });
+
+      test("an answer that comes together with the stop is no", async () => {
+        const { ran, since } = await stopped((by, input) => {
+          // After readline has read the same line.
+          input.on("data", () => by.ctrlC());
+          return "y";
+        });
+        expect(since.slice(0, 2)).toEqual(["<y>", CTRL_C]);
+        expect(ran).toEqual([]);
+      });
+    });
+  });
+
+  test("a call is named with its controls as escapes, also when no tool has that name", async () => {
+    const real = "ec\u202eho";
+    const { adapter } = scriptedAdapter([
+      [toolUse("tu_1", "no\u001b[2Jsuch\u202etool", {})],
+      [toolUse("tu_2", real, { msg: "hi" })],
+      [textBlock("done")],
+    ]);
+    const at = person(() => "y");
+    try {
+      await runChatLoopFresh({
+        ...settings,
+        _adapter: adapter,
+        input: at.input,
+        tools: [reader(real, async () => "ran")],
+        spinner: true,
+      });
+    } finally {
+      at.restore();
+    }
+    expect(at.log).toContain("[tool: no\\u001b[2Jsuch\\u202etool]\n");
+    const whole = at.log.join("");
+    expect(whole).toContain("running ec\\u202eho");
+    expect(whole).not.toContain("\u202e");
+  });
+
+  describe("the working indicator rests while a question is open", () => {
+    const HIDE = "\x1b[?25l";
+    const SHOW = "\x1b[?25h";
+    const CLEAR = "\r\x1b[K";
+    const countOf = (text: string, needle: string): number => text.split(needle).length - 1;
+
+    /** `alpha` is allowed by a rule, `beta` is asked for; `order` says which goes first. */
+    async function runBeside(order: "begins while it is open" | "runs already"): Promise<string[]> {
+      const alphaRuns = Promise.withResolvers<void>();
+      const betaRan = Promise.withResolvers<void>();
+      const questionOpen = Promise.withResolvers<void>();
+      const alpha = reader("alpha", async () => {
+        alphaRuns.resolve();
+        await betaRan.promise;
+        return "ran";
+      });
+      const beta = reader("beta", async () => {
+        betaRan.resolve();
+        return "ran";
+      });
+      // A pre-tool hook answers before the permission check: the one that goes second waits there.
+      hookScript.waitFor = (event, payload) => {
+        if (event !== "pre-tool") return undefined;
+        const { id } = payload as { id: string };
+        if (order === "runs already") return id === "tu_b" ? alphaRuns.promise : undefined;
+        return id === "tu_a" ? questionOpen.promise : undefined;
+      };
+      const { adapter } = scriptedAdapter([
+        [toolUse("tu_a", "alpha", { msg: "a" }), toolUse("tu_b", "beta", { msg: "b" })],
+        [textBlock("done")],
+      ]);
+      const at = person(async () => {
+        questionOpen.resolve();
+        await alphaRuns.promise;
+        return "y";
+      });
+      try {
+        await runChatLoopFresh({
+          ...settings,
+          _adapter: adapter,
+          input: at.input,
+          tools: [alpha, beta],
+          hooks: dummyHooks(),
+          spinner: true,
+          permissionRules: {
+            flag: [],
+            settings: [],
+            yaml: [{ type: "alwaysAllow", pattern: "alpha", source: "yaml" }],
+            hooks: [],
+            builtin: [],
+          },
+        });
+      } finally {
+        at.restore();
+      }
+      return at.log;
+    }
+
+    test.each(["begins while it is open", "runs already"] as const)(
+      "beside a call that %s",
+      async (order) => {
+        const log = await runBeside(order);
+        const prompt = log.indexOf('approve beta {"msg":"b"} [y/N] > ');
+        const answer = log.indexOf("<y>");
+        expect(prompt).toBeGreaterThan(-1);
+        expect(answer).toBeGreaterThan(prompt);
+        const before = log.slice(0, prompt).join("");
+        expect(countOf(before, HIDE)).toBeGreaterThan(0);
+        expect(countOf(before, SHOW)).toBe(countOf(before, HIDE));
+        const open = log.slice(prompt + 1, answer).join("");
+        expect(countOf(open, CLEAR)).toBe(0);
+        expect(countOf(open, HIDE)).toBe(0);
+        // Drawn again once it is answered, and gone at the end.
+        const after = log.slice(answer).join("");
+        expect(after).toContain(HIDE);
+        expect(after).toContain("running alpha");
+        const whole = log.join("");
+        expect(countOf(whole, SHOW)).toBe(countOf(whole, HIDE));
+      },
+    );
   });
 });
 
@@ -1682,6 +2573,43 @@ describe("runChatLoop — SIGINT handler", () => {
     const joined = writes.join("");
     expect(joined).toContain("[turn aborted; press Ctrl-C again to exit]");
     expect(joined).toContain("[exiting]");
+  });
+
+  test("a stop ends the wait before a model that asked for time is asked again", async () => {
+    const priorListeners = process.listeners("SIGINT");
+    const input = new PassThrough();
+    let requests = 0;
+    const stdoutSpy = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      if (String(chunk).includes("you> ")) input.write(requests === 0 ? "go\n" : "exit\n");
+      return true;
+    }) as typeof process.stdout.write);
+    try {
+      await runChatLoopFresh({
+        model: "test-model",
+        instructions: "t",
+        _adapter: {
+          ...textAdapter("never"),
+          stream: async function* () {
+            requests++;
+            setTimeout(() => process.emit("SIGINT"), 20);
+            // The run would wait for a minute.
+            throw Object.assign(new Error("too many requests"), {
+              status: 429,
+              retryAfterMs: 60_000,
+            });
+          },
+        },
+        input,
+        installSigintHandler: true,
+      });
+    } finally {
+      stdoutSpy.mockRestore();
+      input.end();
+      for (const l of process.listeners("SIGINT")) {
+        if (!priorListeners.includes(l)) process.removeListener("SIGINT", l);
+      }
+    }
+    expect(requests).toBe(1);
   });
 });
 

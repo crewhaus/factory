@@ -239,15 +239,17 @@
  * Nothing here touches the filesystem or imports a `node:` builtin: this
  * package is part of the worker runtime's import graph.
  */
-import type {
-  OperativeArg,
-  OperativeArgKind,
-  RegisteredTool,
-  ServiceDefaults,
+import {
+  type OperativeArg,
+  type OperativeArgKind,
+  type RegisteredTool,
+  type ServiceDefaults,
+  inputFieldsOf,
 } from "@crewhaus/tool-catalog";
 import {
   type GlobStart,
   type GlobStarts,
+  OPERATIVE_ARG_FIELDS,
   type OperativeValue,
   type OperativeValueKind,
   type ProgramWords,
@@ -1604,6 +1606,24 @@ function namesWorkspaceRoot(values: ReadonlyArray<OperativeValue>): boolean {
   return (
     values.length > 0 && values.every((v) => v.outsideWorkspace !== true && v.canonical[0] === ".")
   );
+}
+
+/**
+ * The input fields a permission rule on a tool reads by name, in the order they are
+ * declared: every field its `operativeArgs` name. A tool that declares none is read by the
+ * matcher's table of names (a custom tool called `Write`: its path), and one that is not in
+ * the table on all its strings, which no field stands out from: none.
+ */
+export function fieldsARuleReads(
+  toolName: string,
+  operativeArgs: ReadonlyArray<OperativeArg> | undefined,
+): ReadonlyArray<string> {
+  if (operativeArgs !== undefined && operativeArgs.length > 0) {
+    return [...new Set(operativeArgs.flatMap(inputFieldsOf))];
+  }
+  return Object.hasOwn(OPERATIVE_ARG_FIELDS, toolName)
+    ? (OPERATIVE_ARG_FIELDS[toolName] ?? [])
+    : [];
 }
 
 /**

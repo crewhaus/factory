@@ -22,6 +22,7 @@ import {
   type ProgramPathReader,
   type ProgramPathReading,
   executeTool,
+  fieldsARuleReads,
   lexicalPathValues,
   operativeValuesFor,
   operativeValuesOf,
@@ -4582,5 +4583,23 @@ describe("a value of a field that only relocates the tool", () => {
     expect(named.some((v) => v.canonical[0] === "a" && v.relocates !== true)).toBe(true);
     const left = operativeValuesOf(store, { path: "a" }) ?? [];
     expect(left.some((v) => v.relocates === true)).toBe(false);
+  });
+});
+
+describe("fieldsARuleReads", () => {
+  test("every field a tool declares, each once, in its order", () => {
+    const args: OperativeArg[] = [
+      { field: "name", kind: "path", within: "base", beneath: "all", beneathWhen: "clear" },
+      { field: "calls.to", kind: "id", within: "base" },
+    ];
+    expect(fieldsARuleReads("Write", args)).toEqual(["name", "base", "clear", "calls.to"]);
+  });
+
+  test("the matcher's names for a tool that declares none, and none for any other", () => {
+    for (const declared of [undefined, []]) {
+      expect(fieldsARuleReads("Write", declared)).toEqual(["file_path", "path"]);
+      expect(fieldsARuleReads("mcp__shell__run", declared)).toEqual([]);
+      expect(fieldsARuleReads("toString", declared)).toEqual([]);
+    }
   });
 });

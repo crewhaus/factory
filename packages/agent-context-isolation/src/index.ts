@@ -243,6 +243,8 @@ export type SubAgentResult = {
   readonly usage: TokenUsage;
   /** Present iff the child run failed with a non-fatal classified error. */
   readonly failure?: SubAgentFailure;
+  /** Present iff the child was stopped before it was done; `finalMessage` says so. */
+  readonly stopped?: true;
 };
 
 /**
@@ -334,6 +336,12 @@ export type SubAgentProvabilitySeam = {
  */
 export type ParentRunHandle = {
   readonly runContext: RunContext;
+  /**
+   * The signal of the parent's tool call this handle was built for (the Task call that
+   * starts a child). It is aborted when that call's turn is stopped, and the child stops
+   * with it. Absent, the child stops with the parent's run.
+   */
+  readonly abortSignal?: AbortSignal;
   readonly eventLog: EventLog;
   readonly permissionMode: PermissionMode;
   readonly permissionRules: RuleSet;
@@ -639,6 +647,7 @@ export type RuntimeBridge = ParentRunHandle & {
 export function projectParentHandle(bridge: RuntimeBridge): ParentRunHandle {
   return {
     runContext: bridge.runContext,
+    ...(bridge.abortSignal !== undefined ? { abortSignal: bridge.abortSignal } : {}),
     eventLog: bridge.eventLog,
     permissionMode: bridge.permissionMode,
     permissionRules: bridge.permissionRules,
@@ -714,7 +723,7 @@ async function recordedByPeopleRule(child: RunContext): Promise<boolean> {
 }
 
 /**
- * Build an `IsolatedContext` rooted under the parent's abort signal.
+ * Build an `IsolatedContext` rooted under the abort signal of the parent's call.
  *
  * Identity:
  *   - Fresh canonical `runId` (`mintRunId()`) and fresh `sessionId`
@@ -729,8 +738,9 @@ async function recordedByPeopleRule(child: RunContext): Promise<boolean> {
  *   - The state container starts empty — no parent state bleeds in.
  *
  * Cancellation:
- *   - `abortTree.signal` cascades the parent's signal. SIGINT on the parent
- *     aborts the child mid-run.
+ *   - `abortTree.signal` cascades the signal of the call that starts the child
+ *     (`ParentRunHandle.abortSignal`), and so every stop of its turn: SIGINT, a turn's
+ *     time limit, the end of the parent's run. All of them abort the child mid-run.
  *   - The reverse direction is intentionally one-way; see
  *     `abort-controller`'s `attachParent` for the proof: the child's
  *     `abort()` only aborts the child's controller, never reaches up.
@@ -741,7 +751,7 @@ export async function createIsolatedContext(
 ): Promise<IsolatedContext> {
   // Wrap parent's abort signal first so a brand-new abort propagates as
   // soon as we mint the child's RunContext.
-  const abortTree = createAbortTree(parent.runContext.abortSignal);
+  const abortTree = createAbortTree(parent.abortSignal ?? parent.runContext.abortSignal);
 
   // Fresh identity: a canonical run id from the one minter and a
   // sess_<16hex> session id; we let the parent's logger seed the child's logger so
