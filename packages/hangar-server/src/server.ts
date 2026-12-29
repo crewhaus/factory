@@ -269,7 +269,7 @@ import {
 } from "./listeners";
 import { type M3Context, type M3Harness, requireBoolean, requireString } from "./m3";
 import { type M3Match, matchM3 } from "./m3-routes";
-import { type TextScrubber, maskDeep, readyForMask } from "./mask";
+import { type TextScrubber, maskDeep, olderAnswer, readyForMask } from "./mask";
 import {
   dreamView,
   factsView,
@@ -2379,7 +2379,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     // itself, because key-based redaction cannot see into prose — and the
     // scrubber is the only layer that catches a credential with no shape
     // under an innocent key, which is what leaked from twenty routes.
-    return json(maskDeep(result, dir === null ? fleetScrub() : harnessScrub(dir)));
+    return json(olderAnswer(result, dir === null ? fleetScrub() : harnessScrub(dir)));
   };
 
   const handleHarnessSub = async (
@@ -2416,7 +2416,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return scrubMemo;
     };
     const jsonMasked = (value: unknown, status?: number): Response =>
-      json(maskDeep(value, scrubOf()), status);
+      json(olderAnswer(value, scrubOf()), status);
 
     if (head === "relocate" && method === "POST" && tail.length === 0) {
       // Moving a harness decides which directory every route on it reads and writes: a

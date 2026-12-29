@@ -1262,7 +1262,7 @@ export async function finishEvalRun(opts: FinishEvalOptions): Promise<FinishEval
     }
     if (!outcome.ok) {
       write(`[eval] --rebaseline: ${outcome.refusal.reason}`);
-      if (outcome.refusal.code === "receipt") {
+      if (outcome.refusal.code === "receipt" || outcome.refusal.code === "protected") {
         write(`[eval] baseline kept: ${replaced?.runId ?? "(none)"}`);
         return {
           gateFailed: true,

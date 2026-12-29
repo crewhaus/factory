@@ -45,7 +45,7 @@ import {
   withoutPeople,
 } from "../access";
 import { HttpError, json } from "../http";
-import { maskDeep, readyForMask } from "../mask";
+import { versionedAnswer } from "../mask";
 import type { RequestMatch } from "../route-match";
 import {
   HOME_AREAS,
@@ -254,7 +254,7 @@ export function createV1Router(
   const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response => {
     const scrub = scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir);
     const shown = bodyFor(body, currentRequestAccess());
-    return json(maskDeep(readyForMask(shown, scrub), scrub), status, {
+    return json(versionedAnswer(shown, scrub), status, {
       ...protocolHeaders(),
       "cache-control": "no-store",
       ...headers,
@@ -646,7 +646,7 @@ export function createV1Router(
         return {
           ok: true,
           status: answer.status,
-          body: maskDeep(readyForMask(shown, scrub), scrub),
+          body: versionedAnswer(shown, scrub),
         };
       });
     } catch (err) {

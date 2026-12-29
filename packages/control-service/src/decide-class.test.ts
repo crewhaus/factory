@@ -1,7 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { type AccessSnapshot, localActorOf, localPrincipalOf } from "@crewhaus/access-control";
 import { type ApproverProjection, mintId } from "@crewhaus/control-contract";
 import type { ApproverRead } from "@crewhaus/control-records";
-import { type DecideAtClassInput, isChangeDecideClass, mayDecideAtClass } from "./decide-class";
+import {
+  type DecideAtClassInput,
+  type HomeRecordsRead,
+  homeOwnership,
+  isChangeDecideClass,
+  mayDecideAtClass,
+  readHomeRecords,
+} from "./decide-class";
+import { IDENTITY, linkLocalMember, removeTempDirs, setUpOwner, tempDir } from "./test-helpers";
+
+afterAll(removeTempDirs);
 
 const NOW = Date.parse("2026-12-01T00:00:00.000Z");
 const ROOT = "/homes/one";
@@ -113,5 +126,49 @@ describe("who may act at a decision class on a harness", () => {
     expect(isChangeDecideClass(undefined)).toBe(false);
     const operator = "operator" as unknown as "owner";
     expect(decides({ who: { principal: LIST_OWNER }, requiredClass: operator })).toBe(false);
+  });
+});
+
+describe("who owns a Home, by its own access records", () => {
+  /** Records with this owner, or none. Only the owner is read of them. */
+  const present = (owner: string | undefined): HomeRecordsRead => ({
+    state: "present",
+    snapshot: { owner } as unknown as AccessSnapshot,
+  });
+
+  test("the owner on record alone; with none on record, whom no principal names; never when unread", () => {
+    const table: ReadonlyArray<
+      readonly [string, HomeRecordsRead, string | undefined, ReturnType<typeof homeOwnership>]
+    > = [
+      ["its owner", present(OWNER), OWNER, "owner"],
+      ["somebody else", present(OWNER), MAINTAINER, "not-owner"],
+      ["nobody the records name", present(OWNER), undefined, "not-owner"],
+      ["no owner on record, the local user", present(undefined), undefined, "owner"],
+      ["no owner on record, a named person", present(undefined), MAINTAINER, "not-owner"],
+      ["no records, the local user", { state: "absent" }, undefined, "owner"],
+      ["no records, a named person", { state: "absent" }, MAINTAINER, "not-owner"],
+      ["records not read, the owner", { state: "unreadable", reason: "x" }, OWNER, "unreadable"],
+      ["records not read, nobody", { state: "unreadable", reason: "x" }, undefined, "unreadable"],
+      ["a read that threw", "unreadable", undefined, "unreadable"],
+    ];
+    for (const [what, records, principal, want] of table) {
+      expect([what, homeOwnership(records, principal)]).toEqual([what, want]);
+    }
+  });
+
+  test("the records are read from a Hangar root, and what cannot be read says so", async () => {
+    const root = tempDir("decide-class-home-");
+    expect(readHomeRecords(root)).toEqual({ state: "absent" });
+    const owner = await setUpOwner(root);
+    const member = linkLocalMember(root, { username: "rae", hostname: "laptop" }, owner);
+    const read = readHomeRecords(root);
+    if (read === "unreadable" || read.state !== "present") throw new Error("not read");
+    expect(localPrincipalOf(read.snapshot, localActorOf(IDENTITY))).toBe(owner);
+    expect([homeOwnership(read, owner), homeOwnership(read, member)]).toEqual([
+      "owner",
+      "not-owner",
+    ]);
+    writeFileSync(join(root, "access", "grants.jsonl"), "{not json\n");
+    expect(homeOwnership(readHomeRecords(root), owner)).toBe("unreadable");
   });
 });

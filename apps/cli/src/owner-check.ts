@@ -15,8 +15,9 @@
  *    (`.crewhaus/run/control/approvers.json`) in its directory or any
  *    directory above it, links resolved, so a directory inside a governed
  *    harness is governed by it;
- *  - no projection there or above: single-owner mode, so the local user is the
- *    owner;
+ *  - no projection there or above: Home's own records decide, as
+ *    {@link homeOwnerCheck} reads them. Its owner is the owner, a Home that knows
+ *    nobody belongs to its local user, and records that cannot be read refuse;
  *  - a projection that cannot be read, or that does not name the Home that
  *    wrote it: refused until `crewhaus access sync` rewrites it;
  *  - otherwise: allowed only for the owner of the harness that projection
@@ -36,7 +37,11 @@ import {
   localPrincipalOf,
 } from "@crewhaus/access-control";
 import { type ApproverRead, readApproverProjection } from "@crewhaus/control-records";
-import { type ControlService, currentLocalIdentity } from "@crewhaus/control-service";
+import {
+  type ControlService,
+  currentLocalIdentity,
+  homeOwnership,
+} from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV, HOME_JOB_OWNER_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
@@ -108,10 +113,9 @@ export function homeOwnerCheck(
   const who = principal !== undefined ? { principal } : {};
   const reason = notAPerson(env);
   if (reason !== undefined) return { ok: false, reason, ...who };
-  const owner = snapshot.state === "present" ? snapshot.snapshot.owner : undefined;
-  const owns =
-    owner === undefined || owner === null ? principal === undefined : principal === owner;
-  return owns ? { ok: true, ...who } : { ok: false, reason: NOT_THE_HOME_OWNER, ...who };
+  return homeOwnership(snapshot, principal) === "owner"
+    ? { ok: true, ...who }
+    : { ok: false, reason: NOT_THE_HOME_OWNER, ...who };
 }
 
 /** Why a local user who is not the harness's owner may not change what it may do. */
@@ -152,6 +156,13 @@ export function specOwnerCheck(
   };
 }
 
+/**
+ * Whether the local user is the harness's owner, by the rules above. `principal` is who the
+ * deciding records say they are, when they say it.
+ *
+ * First consumers: every owner's move on the command line but the spec's own, which asks
+ * {@link specOwnerCheck} for its words.
+ */
 export function ownerCheck(
   harnessDir: string,
   reader: (harnessDir: string) => ApproverRead = readApproverProjection,
@@ -161,7 +172,13 @@ export function ownerCheck(
   const refused = notAPerson(env);
   if (refused !== undefined) return { ok: false, reason: refused };
   const governing = governingProjection(harnessDir, reader);
-  if (governing === undefined) return { ok: true };
+  const identity = deps.identity ?? currentLocalIdentity();
+  if (governing === undefined) {
+    const home = homeOwnerCheck(env, { identity });
+    if (home.ok) return home;
+    const { reason } = home;
+    return { ok: false, reason: reason === NOT_THE_HOME_OWNER ? NOT_THE_OWNER : reason };
+  }
   const { dir, read } = governing;
   if (read.state === "unreadable") {
     return {
@@ -170,7 +187,6 @@ export function ownerCheck(
     };
   }
   if (read.projection.accessRoot === undefined) return { ok: false, reason: UNNAMED_HOME };
-  const identity = deps.identity ?? currentLocalIdentity();
   const control = deps.control ?? directControl({ env, identity });
   const actor = { kind: "local" as const, identity };
   if (!control.decisions.mayManageRules(dir, actor)) {

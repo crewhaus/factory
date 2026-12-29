@@ -679,6 +679,7 @@ describe("the watch sees a regression", () => {
       chg: row.id,
       expect: row.adoption?.revision as string,
       actor: ACTOR,
+      mayDecide: () => true,
       now: () => NOW,
     });
     if (!rolled.ok) throw new Error(rolled.reason);

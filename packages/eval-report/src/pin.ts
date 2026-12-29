@@ -134,7 +134,8 @@ export type PinOptions = {
    * What else this pin changes about a protected criterion, beside the digests the
    * index rows record: {@link protectedPinChanges}'s answer, or `"from-results"` for
    * {@link pinRun} to compute it from the two runs' results under its evals dir. A
-   * non-empty list is treated like a moved digest: the owner is asked.
+   * non-empty list is treated like a moved digest: the owner is asked. While the baseline
+   * before it cannot be told, {@link pinRun} computes it whatever is given here.
    */
   readonly protectedChanges?: readonly string[] | "from-results";
 };
@@ -194,6 +195,16 @@ function pinSummaryOf(evalsDir: string, runId: string): EvalRunSummary | undefin
 }
 
 /**
+ * What a pin follows on a lineage that is held to a run, when that cannot be told
+ * ({@link clearedPinOf} answers `unknown`). `runId`: the run the record names, when it
+ * names one.
+ */
+export type UntoldPin = { readonly known: false; readonly runId?: string };
+
+/** Said of a baseline nobody can read: what it protected counts as protected. */
+export const UNTOLD_BAR = "what the baseline before it protected cannot be read";
+
+/**
  * What pinning `entry` over `replaced` changes about a protected criterion, read from
  * both runs' results under `evalsDir` (each realpath-contained, a regular file, capped):
  * eval-report's `protectedChanges` (a protected criterion gone, changed or measured
@@ -201,16 +212,25 @@ function pinSummaryOf(evalsDir: string, runId: string): EvalRunSummary | undefin
  * pin lists protected criteria and either run's results cannot be read, the answer
  * says so, and the owner is asked. Empty when nothing is replaced, the run is the one
  * pinned, or nothing protected changes.
+ *
+ * Over a baseline that cannot be told ({@link UntoldPin}), what the named run protected is
+ * read from its results. When they cannot be read, or no run is named, the answer is
+ * {@link UNTOLD_BAR} alone.
  */
 export function protectedPinChanges(
   evalsDir: string,
   entry: Pick<RunIndexEntry, "runId">,
-  replaced: Pick<BaselineEntry, "runId" | "protectedCriteria"> | undefined,
+  replaced: Pick<BaselineEntry, "runId" | "protectedCriteria"> | UntoldPin | undefined,
 ): string[] {
   if (replaced === undefined || replaced.runId === entry.runId) return [];
-  const listsProtected = (replaced.protectedCriteria ?? []).length > 0;
-  const was = pinSummaryOf(evalsDir, replaced.runId);
+  const untold = "known" in replaced;
+  const was = replaced.runId !== undefined ? pinSummaryOf(evalsDir, replaced.runId) : undefined;
   const now = pinSummaryOf(evalsDir, entry.runId);
+  if (was === undefined && untold) return [UNTOLD_BAR];
+  const listed = untold
+    ? (was?.config.criteria ?? []).filter((c) => c.protected === true)
+    : (replaced.protectedCriteria ?? []);
+  const listsProtected = listed.length > 0;
   if (was === undefined) {
     return listsProtected ? ["the replaced run's results cannot be read"] : [];
   }
@@ -225,7 +245,7 @@ export type PinOutcome =
       readonly ok: true;
       readonly pin: BaselineEntry;
       /**
-       * `false` when the pin replaces a run that could not be read to compare how the two
+       * `false` when the pin follows a baseline that could not be read to compare how the two
        * were measured, so its `manual` mark says nothing about the instrument.
        */
       readonly instrumentCompared?: false;
@@ -532,6 +552,15 @@ export function clearedPinOf(
     : { state: "unknown", run: named.run, ...lost };
 }
 
+/**
+ * What a pin follows while a held lineage cannot be told, for {@link protectedPinChanges}.
+ *
+ * First consumers: {@link pinRun}, and Home's pin, which asks before anything is recorded.
+ */
+export function untoldPinOf(held: Extract<ClearedPin, { readonly state: "unknown" }>): UntoldPin {
+  return { known: false, ...(held.run !== undefined ? { runId: held.run } : {}) };
+}
+
 /** The lineages the record of the tool's moves names, each once. */
 export function recordedLineages(evalsDir: string): string[] {
   const { moves, holdsEnded } = readMoveRecord(evalsDir);
@@ -593,7 +622,8 @@ function changedRefusal(entry: RunIndexEntry): PinOutcome {
  * On a lineage with no live pin, `opts.clearedPin` says what the run the lineage is held to
  * ({@link clearedPinOf}) means to this caller; anything but `"replace"` holds the lineage to
  * it. A pin made there is added to the record of the tool's moves, so the lineage is held to
- * the new run from then on.
+ * the new run from then on. While that run, or what it protected, cannot be told, it counts
+ * as protected: the owner is asked, whoever pins and whatever `protectedChanges` says.
  */
 export function pinRun(
   entry: RunIndexEntry,
@@ -620,9 +650,12 @@ export function pinRun(
   // A cleared run the record names and the index cannot show: named, never compared.
   const clearedRun = cleared.state === "unknown" ? cleared.run : undefined;
   let pinOpts: PinOptions = replaced !== undefined ? { ...opts, replaced } : opts;
-  if (opts.protectedChanges === "from-results") {
-    const over = replaced ?? (clearedRun !== undefined ? { runId: clearedRun } : undefined);
-    pinOpts = { ...pinOpts, protectedChanges: protectedPinChanges(dir, entry, over) };
+  if (cleared.state === "unknown") {
+    const told = Array.isArray(opts.protectedChanges) ? opts.protectedChanges : [];
+    const untold = protectedPinChanges(dir, entry, untoldPinOf(cleared));
+    pinOpts = { ...pinOpts, protectedChanges: [...new Set([...told, ...untold])] };
+  } else if (opts.protectedChanges === "from-results") {
+    pinOpts = { ...pinOpts, protectedChanges: protectedPinChanges(dir, entry, replaced) };
   }
   if (opts.rebaselined === undefined) {
     if (opts.sameInstrumentOnly === true) {
@@ -655,7 +688,7 @@ export function pinRun(
       // The pin is written and stands; without the line the record names the run before it.
     }
   }
-  return clearedRun !== undefined && clearedRun !== entry.runId
+  return cleared.state === "unknown" && clearedRun !== entry.runId
     ? { ...outcome, instrumentCompared: false }
     : outcome;
 }

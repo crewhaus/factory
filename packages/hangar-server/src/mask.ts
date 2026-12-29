@@ -140,6 +140,43 @@ export function maskSpecYaml(yamlText: string): string {
   return maskKeyedText(yamlText);
 }
 
+// ---------------------------------------------------------------------------
+// What Home answers with
+// ---------------------------------------------------------------------------
+
+/** A payload as a versioned route or stream sends it. */
+export function versionedAnswer(value: unknown, scrub?: TextScrubber): unknown {
+  return maskDeep(readyForMask(value, scrub), scrub);
+}
+
+/** A payload as an older route sends it. */
+export function olderAnswer(value: unknown, scrub?: TextScrubber): unknown {
+  return maskDeep(value, scrub);
+}
+
+/** Every way Home sends a payload. */
+const ANSWERS = [versionedAnswer, olderAnswer] as const;
+
+/** A YAML file as Home shows it: the text of the file, and its settings as parsed. */
+export type ServedDocument = {
+  readonly texts: readonly string[];
+  readonly trees: readonly unknown[];
+};
+
+/**
+ * What Home shows of a YAML file, by every way it answers: the exits the routes themselves
+ * send through, over the masked text of the file ({@link maskSpecYaml}) and over its tree.
+ *
+ * First consumer: `./masked-values`, which asks it what a person may be sending back.
+ */
+export function servedDocument(text: string, tree: unknown, scrub?: TextScrubber): ServedDocument {
+  const masked = maskSpecYaml(text);
+  return {
+    texts: ANSWERS.map((answer) => String(answer(masked, scrub))),
+    trees: ANSWERS.map((answer) => answer(tree, scrub)),
+  };
+}
+
 /** Whether a file is meant to be YAML or JSON, by its name. */
 export const isYamlFile = (name: string): boolean => /\.(?:ya?ml|json)$/i.test(name);
 

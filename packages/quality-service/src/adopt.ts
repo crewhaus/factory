@@ -38,6 +38,7 @@ import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { checkInFlight, parseCases } from "./check";
 import {
   type ChangePatch,
+  type VerifiedContent,
   candidateNameOf,
   fileRevision,
   patchDigestPayload,
@@ -882,10 +883,10 @@ export type RollbackOptions = {
   readonly actor: string;
   readonly writerActor?: ActorRef;
   /**
-   * Whether the person may decide at the class the change touches, asked right before the
-   * file is written; a head that decided it already and can change its answer passes it.
+   * Whether the person may decide at this class now: the class of what the rollback writes
+   * ({@link rollbackClassOf}), asked right before the file is written.
    */
-  readonly mayDecide?: (requiredClass: "maintainer" | "owner") => boolean;
+  readonly mayDecide: (requiredClass: "maintainer" | "owner") => boolean;
   readonly register?: (yamlText: string) => Promise<{ version: string } | undefined>;
   readonly cmd?: string;
   readonly via?: string;
@@ -912,7 +913,42 @@ export type RollbackAnswer =
     };
 
 /**
- * Apply a change's inverse. The file must still be the revision adoption wrote:
+ * The class undoing a change needs: what going from the adopted text back to its base
+ * touches. A change and its undoing differ: one of them may loosen a protected bar where
+ * the other tightens it. Text that cannot be compared needs the owner.
+ */
+function classOfUndoing(content: VerifiedContent): "maintainer" | "owner" {
+  try {
+    return requiredClassFor(
+      touchesOfContent(content.patch.kind, content.candidateText, content.baseText),
+    );
+  } catch {
+    return "owner";
+  }
+}
+
+/**
+ * Who may roll a change back: the class of what the rollback writes, from the change's own
+ * content read back against its digests. Content that cannot be verified needs the owner.
+ *
+ * First consumers: Home's rollback route, for the caller and for the job, and
+ * `crewhaus changes rollback`.
+ */
+export async function rollbackClassOf(
+  harnessDir: string,
+  row: ChangeRow,
+): Promise<"maintainer" | "owner"> {
+  try {
+    const verified = await verifyContent(harnessDir, row);
+    return verified.ok ? classOfUndoing(verified.content) : "owner";
+  } catch {
+    return "owner";
+  }
+}
+
+/**
+ * Apply a change's inverse, for a person who may decide at the class of what that writes.
+ * The file must still be the revision adoption wrote:
  * otherwise the refusal carries how it moved since. Deployments are untouched: an
  * activated change's restored spec is activated with `crewhaus deploy activate`.
  */
@@ -988,8 +1024,8 @@ export async function rollbackChange(opts: RollbackOptions): Promise<RollbackAns
     const reason = `nothing was rolled back, since that can't be written down now: ${closed.reason}`;
     return { ok: false, code: "write-failed", reason, row };
   }
-  const requiredClass = requiredClassFor(row.touches);
-  if (opts.mayDecide?.(requiredClass) === false) {
+  const requiredClass = classOfUndoing(verified.content);
+  if (!opts.mayDecide(requiredClass)) {
     return {
       ok: false,
       code: "not-authorized",
