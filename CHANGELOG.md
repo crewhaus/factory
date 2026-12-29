@@ -1109,6 +1109,19 @@ these on: they reach every harness that uses what each one names.
   `permission-rule-note` naming the rule where the checks stopped; that rule
   and the rules after it are not checked.
 
+- **A deny or ask rule on a shell command fires on what the shell runs.** A deny
+  or an ask is checked against the programs and files the line names, as each
+  common shell reads it, with the quoting taken off and the text the line itself
+  gives a variable put in. Where the program can't be told from the text, every
+  deny and every ask fires; an argument or a file that can't be told, and a
+  variable the line never sets, are read as written. This holds in `Bash`,
+  `Shell` and a line a command hands to `sh -c`. A scoped allow rule reads the
+  line as written, and covers it only where each of those shells runs the
+  commands the text shows. `Bash(**)`, `Bash(*)` where the line holds no `/`,
+  and an allow that writes out the exact line grant it too. Where the gate cannot
+  read a line to its end, because it nests deeper or its texts come to more than
+  is read, only an allow for every command, such as `Bash(**)`, grants it.
+
 - **`PermissionAudit` matches rules against tools within one bound.** On a very
   large spec, where the bound is reached, it marks each tool it did not decide
   `unverified`, leaves the rules it did not classify out of `unusedRules`,
@@ -1260,17 +1273,35 @@ these on: they reach every harness that uses what each one names.
   summary of a session with no transcript left. Runs started later are
   unaffected, and so is a harness with no people records and no marked run.
 
-- **A delegated merge never changes what judges it.** With
-  `permissions.delegation.merge` set, a pull request waits for a person when it
-  changes a file or directory a check's words select (in any spelling its
-  runner accepts, including a filter such as `bun test tests/holdout`), the
-  files that define how a check runs (such as `package.json`, a lockfile,
-  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
-  scripts and files they name, a top-level module Python would import ahead
-  of its own, a symbolic link, or a protected path in any spelling a
-  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
-  merge result of their own. A held-out check run by a program Home does not
-  know needs the files that define it listed in `protected_paths`.
+- **Home's inspections, run details and streams withhold a conversation that
+  used private profile notes, as its session page does.** The v1 inspections
+  of its session and runs, its run detail and feed, the last output Home shows
+  of a daemon that failed, its files in `inspect/raw` and the trace on its v1
+  streams refuse with `people_withheld`, or leave out what it wrote, for every
+  caller for now. When the records of which
+  conversations used such notes can't be read, or a folder that holds its
+  session logs can't be, every conversation of that harness is withheld. When
+  the records can't say which execution such a conversation ran in, each one
+  that had not ended before its first use is withheld. `runs.create` with
+  `from` and `runs.retry` refuse a run of such a conversation the same way, and
+  a trash snapshot of its working memory is not there for a caller who may not
+  read it. An article is not rolled back, in Home or with `crewhaus wiki
+  rollback`, to a version written in such a conversation. Its runs' rows, ids,
+  states and counts stay. A harness with no people records is unchanged.
+
+- **Proofs, a sub-agent's saved tool results and review excerpts are withheld
+  with the conversation they came from.** `GET /api/runs/:id/proof` and
+  `quality.proof.get` refuse with `people_withheld`; asked of every harness, the
+  first leaves such a harness's bundles out and says `hidden: ["people"]`. A
+  file in `inspect/raw` named for a run with no rows of its own goes by the run
+  that started it, as the session logs say, and is withheld when they can't say
+  and the harness keeps something from the caller. In `GET /api/review` and the
+  attention list, and in the answer to a verdict on it, the entry keeps its row
+  and choices, without the text it quotes; a mined case that does not say which
+  conversation it quotes is withheld where anything is. `inspect/raw` does not
+  open `.crewhaus/review/`. A run's search row leaves out such a conversation's
+  name. Proofs and review excerpts are also withheld, with or without people
+  records, for as long as Home has not caught up with a harness's run records.
 
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
@@ -1379,6 +1410,29 @@ these on: they reach every harness that uses what each one names.
 - **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and
   a larger file is refused. Give `"in-parts"` when it reads a part at a time.
+
+- **`EnvFileUpsert` and `SecretRotate` refuse the names CrewHaus reserves for
+  itself, in any letter case.** These are the names it sets for the commands it
+  starts, such as `CREWHAUS_HOME_JOB` and `CREWHAUS_SERVER`. An `EnvFileUpsert`
+  with `action: "unset"` still comments such a line out. `SecretRotate` rotates
+  one variable of an env file, `envfile:<path>#KEY`, and refuses a whole `.env`
+  or `.env.<name>` file as a `file:` reference.
+
+- **These refuse inside a run that the API or `crewhaus runs` starts as its own
+  process.** Such a run, with the hooks that prepare it, counts as a Home job that
+  acts for nobody Home decided. They refuse in any other job Home runs too, its
+  hooks included, unless Home decided that whoever asked for the job may make
+  them. Make the change in Home, or run the command itself in your own terminal.
+  - Deciding a request: `crewhaus approvals grant`, `deny`, `supersede`, `defer`
+    and `revoke`, `inbox decide`, `defer` and `undefer`, every change with
+    `delegations` but `apply`, `budget extend`, `deploy approve`, `work merge`
+    and `revert`, and `runs resume --decision`.
+  - Re-anchoring a baseline, pinning over or loosening a protected criterion,
+    changing what the spec lets the harness do, adopting, rolling back or
+    live-checking a change, setting Home's model, removing a harness a setup
+    made, erasing what a harness knows (a person's data copied into another
+    harness included), and changing something in a Home with `crewhaus api` or
+    `--server`.
 
 ## [0.8.3] - 2026-11-15
 

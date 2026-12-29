@@ -6,11 +6,12 @@
  * | Verb | What |
  * |---|---|
  * | `list` | each item's workspace: its branch, and where its pull request is |
- * | `show <wi>` | one workspace: its checks, its publish attempts, its pull request |
+ * | `show <wi>` | one workspace: its checks, its publish attempts, its pull request's merge |
  *
  * A check's output, and the acceptance check's reasons, are text a project or a model wrote:
  * control characters are left out before they are printed.
  */
+import { mergeWhyText, sentenceOf } from "@crewhaus/attention";
 import {
   EXIT_FOR_ERROR,
   type ErrorCode,
@@ -19,6 +20,7 @@ import {
   type WorkspaceView,
   isId,
 } from "@crewhaus/control-contract";
+import { mergeViewOf } from "@crewhaus/control-service";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import {
@@ -27,7 +29,7 @@ import {
   workspaceSummaries,
   workspaceView,
 } from "@crewhaus/tool-work/workspace";
-import { type DaemonCommandOptions, resolveHarness } from "./daemon-cmd";
+import { type DaemonCommandOptions, harnessIdOf, resolveHarness } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
@@ -137,6 +139,10 @@ function showLines(view: WorkspaceView): string[] {
     ...(view.headSha !== undefined ? [`  at ${view.headSha}`] : []),
     ...(view.wip === true ? ["  uncommitted work was kept as a commit on the branch"] : []),
     ...(view.outcome !== undefined ? [`  ${pullWords(view.outcome)}`] : []),
+    // Why a rule did not merge it, in the inbox's words, before a person does.
+    ...(view.merge?.notMerged !== undefined
+      ? [`  ${sentenceOf(mergeWhyText(view.merge.notMerged))}`]
+      : []),
   ];
   if (view.checks !== undefined) {
     out.push("  Checks:");
@@ -151,7 +157,9 @@ function showLines(view: WorkspaceView): string[] {
     out.push("  Attempts:");
     for (const a of view.attempts) out.push(`    ${a.at}  ${attemptWords(a)}`);
   }
-  for (const log of view.logs ?? []) out.push(`  Log of ${log.name}:`, ...indented(log.text));
+  for (const log of view.logs ?? []) {
+    out.push(`  ${log.title ?? `Log of ${log.name}`}:`, ...indented(log.text));
+  }
   return out;
 }
 
@@ -240,11 +248,11 @@ function runVerb(verb: Sub, rest: readonly string[], deps: WorkspaceCmdDeps): Wo
   }
   if (args.positional.length > 1)
     throw new Refused("workspace show: unexpected argument", "invalid");
-  const view = workspaceView(dir, wi, {
+  const workspace = workspaceView(dir, wi, {
     content: true,
     ...(bindings !== undefined ? { bindings } : {}),
   });
-  if (view === undefined) {
+  if (workspace === undefined) {
     const known = openWorkStore(dir).get(wi);
     throw new Refused(
       "ok" in known
@@ -253,6 +261,10 @@ function runVerb(verb: Sub, rest: readonly string[], deps: WorkspaceCmdDeps): Wo
       "not_found",
     );
   }
+  // Its pull request's merge, from the same records and by the same reader as the work page.
+  const id = harnessIdOf(dir, opts);
+  const merge = id === undefined ? undefined : mergeViewOf(dir, id, wi, Date.now());
+  const view: WorkspaceView = { ...workspace, ...(merge !== undefined ? { merge } : {}) };
   if (json) return { lines: [jsonOut({ workspace: view })], exitCode: 0 };
   return { lines: showLines(view).map(terminalSafe), exitCode: 0 };
 }

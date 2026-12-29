@@ -32,12 +32,15 @@ import {
   agreementApprovalOf,
   agreementApprovalState,
   casAppend,
+  casAppendForLine,
   decisionsLedger,
+  moveRefusal,
   readAgreementApprovals,
 } from "@crewhaus/control-records";
 import { type ApprovalPrincipal, needsClassReason } from "@crewhaus/session-store";
 import type { ResolveAnswer } from "./approval-resolve";
 import { homeRootOf, mayDecideAtClass } from "./decide-class";
+import { isSpent, notDecided } from "./unwritten";
 
 /** What the frozen settings would do to the harness's spec now, or did. */
 export type AgreementApply =
@@ -110,7 +113,7 @@ export async function withdrawAgreementApprovals(
       supersededReason: RE_ASKED,
     });
     const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", next);
-    if (!cas.ok) {
+    if (!cas.ok && cas.claimed !== true) {
       throw new Error(`control-service: the earlier request was not taken back: ${cas.reason}`);
     }
   }
@@ -150,6 +153,7 @@ export async function fileAgreementApproval(
   if (read.state === "unreadable") {
     throw new Error(`control-service: the owner's decisions cannot be read: ${read.reason}`);
   }
+  const id = mintId("dec", { now: input.now });
   const same =
     read.state === "present"
       ? read.rows.find(
@@ -157,13 +161,19 @@ export async function fileAgreementApproval(
             r.bindingDigest === input.bindingDigest && stillAnswers(r, input.applied, input.now),
         )
       : undefined;
+  if (same === undefined) {
+    // The request that waits is taken back only for one that can be asked in its place.
+    const closed = await moveRefusal(decisionsLedger(harnessDir), id);
+    if (closed !== undefined) {
+      throw new Error(`control-service: the owner could not be asked: ${closed.reason}`);
+    }
+  }
   await withdrawAgreementApprovals(harnessDir, {
     crs: input.subject.crs,
     now: input.now,
     ...(same !== undefined ? { except: input.bindingDigest } : {}),
   });
   if (same !== undefined) return same.id;
-  const id = mintId("dec", { now: input.now });
   const { crs, specRev, rows, rowsDigest } = input.subject;
   const row: AgreementApprovalRow = {
     id,
@@ -179,7 +189,7 @@ export async function fileAgreementApproval(
   if (agreementApprovalOf(row as unknown as LedgerRecord) === undefined) {
     throw new Error("control-service: the owner could not be asked: the request is malformed");
   }
-  const filed = await casAppend(decisionsLedger(harnessDir), id, null, row);
+  const filed = await casAppendForLine(decisionsLedger(harnessDir), id, null, row);
   if (!filed.ok || !filed.applied) {
     throw new Error(
       `control-service: the owner could not be asked${filed.ok ? "" : `: ${filed.reason}`}`,
@@ -241,6 +251,13 @@ async function spend(
   port: AgreementApprovalPort,
   now: () => number,
 ): Promise<ResolveAnswer> {
+  const ledger = decisionsLedger(harnessDir);
+  // The spec is not written while what becomes of this grant can't be recorded.
+  const closed = await moveRefusal(ledger, row.id);
+  if (closed !== undefined) {
+    const reason = `${GRANT_KEPT} (${closed.reason})`;
+    return { outcome: "unavailable", record: null, agreement: row, reason };
+  }
   const done = await port.commit(harnessDir, row);
   if (done.state === "unwritable") {
     return { outcome: "unavailable", record: null, agreement: row, reason: GRANT_KEPT };
@@ -254,10 +271,14 @@ async function spend(
           supersededAt: at,
           supersededReason: done.state === "refused" ? "not-applied" : "revision-changed",
         });
-  const cas = await casAppend(decisionsLedger(harnessDir), row.id, "granted", next);
-  if (!cas.ok) throw new Error(`control-service: the decision cannot be recorded: ${cas.reason}`);
+  const cas = await casAppendForLine(ledger, row.id, "granted", next);
+  if (!cas.ok && cas.claimed !== true) {
+    const saved = done.state === "applied" ? "The settings are saved, but what" : "What";
+    const reason = `${saved} became of this approval can't be recorded yet: ${cas.reason}. Grant it again to finish it.`;
+    return { outcome: "unavailable", record: null, agreement: row, reason };
+  }
   // Another process finished the same grant first: the row says how.
-  const settled = cas.applied ? next : (latest(harnessDir, row.id) ?? next);
+  const settled = isSpent(cas) ? next : (latest(harnessDir, row.id) ?? next);
   return settled.state === "consumed"
     ? { outcome: "decided", record: null, agreement: settled }
     : {
@@ -334,14 +355,17 @@ export async function resolveAgreementApproval(
     decidedByPrincipal: await input.by(),
   });
   // The first decision wins: its generation claim decides.
-  const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", decided);
-  if (!cas.ok) throw new Error(`control-service: the decision cannot be made: ${cas.reason}`);
-  if (!cas.applied) {
-    return {
-      outcome: "already-decided",
-      record: null,
-      agreement: latest(harnessDir, row.id) ?? row,
-    };
+  const cas = await casAppendForLine(decisionsLedger(harnessDir), row.id, "pending", decided);
+  // A grant that is claimed is given, so its settings are written, or it says that they wait.
+  if (!cas.ok && (cas.claimed !== true || input.choice === "deny")) {
+    return { ...notDecided(cas), agreement: row };
+  }
+  if (cas.ok && !cas.applied) {
+    const winner = latest(harnessDir, row.id) ?? row;
+    // Granted meanwhile, and its settings may still wait: finished, as above.
+    return winner.state === "granted" && input.choice === "grant"
+      ? spend(harnessDir, winner, port, now)
+      : { outcome: "already-decided", record: null, agreement: winner };
   }
   if (input.choice === "deny") return { outcome: "decided", record: null, agreement: decided };
   return spend(harnessDir, decided, port, now);

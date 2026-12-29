@@ -71,6 +71,7 @@ export const COMPILER_FEATURE_KEYS = [
   "features.permissions.delegation.merge.method",
   "features.permissions.delegation.merge.max_files",
   "features.permissions.delegation.merge.max_lines",
+  "features.permissions.delegation.merge.may_change",
   "features.permissions.delegation.merge.protected_paths",
   "features.permissions.delegation.merge.held_out_checks",
   "features.permissions.delegation.merge.watch",

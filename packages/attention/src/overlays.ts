@@ -30,7 +30,7 @@ import {
   isId,
   isStoredActor,
 } from "@crewhaus/control-contract";
-import { keepNewest } from "@crewhaus/control-records";
+import { attentionActionsLedger, keepNewest, movedSince } from "@crewhaus/control-records";
 import { msOf, timeOf } from "./items";
 import { effectiveAttentionState } from "./lifecycle";
 import {
@@ -210,9 +210,29 @@ export function foldActionLine(
   if (line === undefined) return state;
   const before = state.overlays[line.id];
   const after = applied(before, line);
-  if (after === undefined || after === before) return state;
-  keepNewest(state.overlays, line.id, after, OVERLAYS_KEPT);
+  if (after === undefined) return state;
+  const gen = Number.isSafeInteger(record["gen"]) ? (record["gen"] as number) : undefined;
+  if (after === before && gen === before?.gen) return state;
+  const { gen: _was, ...rest } = after;
+  const kept: ItemOverlay = gen === undefined ? rest : { ...rest, gen };
+  keepNewest(state.overlays, line.id, kept, OVERLAYS_KEPT);
   return state;
+}
+
+/**
+ * The model with what was done last about each item, also while that has no line yet. Answers
+ * `model` itself when nothing was done since.
+ */
+export function withStandingActions(model: AttentionModel, dir: string): AttentionModel {
+  // A line folded twice is another act, so one whose place is not known is left as it is.
+  const kept = Object.entries(model.overlays).flatMap(([id, { gen }]) =>
+    gen === undefined ? [] : [[id, gen] as const],
+  );
+  const moved = movedSince(attentionActionsLedger(dir), kept);
+  if (moved.size === 0) return model;
+  const next = { ...model, overlays: { ...model.overlays } };
+  for (const record of moved.values()) foldActionLine(next, record);
+  return next;
 }
 
 /**

@@ -16,8 +16,14 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
-import { acquireMutatingLease, controlPaths } from "@crewhaus/control-records";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
+import {
+  acquireMutatingLease,
+  append,
+  appendTouchedRow,
+  controlPaths,
+  runsLedger,
+} from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
 import {
   type JobRecord,
@@ -243,6 +249,104 @@ describe("process control", () => {
         readFileSync(join(dir, ".crewhaus", "run", "daemon.json"), "utf8"),
       );
       expect(runfile.controlPort).toBe(41234);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("a failure that names a touched run is left out, also where what was printed may be read", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    const CANARY = ["CANARY", "NOTE", "7731"].join("-");
+    try {
+      const dir = daemonHarness(t, "proc-failure-elsewhere");
+      const id = await register(t, dir);
+      const started = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+      const execution = started.body["runId"] as string;
+      const at = new Date(NOW).toISOString();
+      const trigger = { kind: "api" };
+      const ledger = runsLedger(dir);
+      const [plain, touched] = [mintRunId(), mintRunId()];
+      const session = "sess_00000000000009a1";
+      const rows = [
+        { id: plain, state: "running", at, trigger, session: "sess_00000000000009b2", execution },
+        { id: touched, state: "running", at, trigger, session, execution: mintRunId() },
+      ];
+      for (const row of rows) expect(append(ledger, row).ok).toBe(true);
+      const use = { at, session, run: touched, grant: mintId("pgr"), rev: 1, slot: "asker" };
+      const written = { ...use, purpose: "work", domains: [], claims: 0 };
+      expect(await appendTouchedRow(dir, written)).toBe(true);
+      const failed = { kind: "run_failed", runId: touched, detail: CANARY };
+      t.ops?.last()?.writeLog(`it stopped\n${JSON.stringify(failed)}\n`);
+      t.ops?.last()?.exit(1, null);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0)); // the exit handler
+      const { forensics } = (await t.api(`/api/h/${id}/proc`)).body as {
+        forensics: Record<string, unknown>;
+      };
+      expect(JSON.stringify(forensics)).toContain("it stopped");
+      expect(forensics["lastRunFailed"]).toBeUndefined();
+      expect(forensics["hidden"]).toEqual(["people"]);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
+  test("what a failed run printed goes with its conversation, in the process view and its feed", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    const CANARY = ["CANARY", "NOTE", "9918"].join("-");
+    const TOKEN = ["ghp", "Ab1".repeat(12)].join("_");
+    try {
+      const seen: unknown[] = [];
+      for (const touched of ["no", "yes", "late"] as const) {
+        const dir = daemonHarness(t, `proc-forensics-${touched}`);
+        const id = await register(t, dir);
+        const started = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+        const execution = started.body["runId"] as string;
+        const run = mintRunId();
+        const at = new Date(NOW).toISOString();
+        const session = "sess_00000000000009a1";
+        const trigger = { kind: "api" };
+        const row = { id: run, state: "running", at, trigger, session, execution };
+        expect(append(runsLedger(dir), row).ok).toBe(true);
+        const use = async (): Promise<void> => {
+          const used = { at, session, run, grant: mintId("pgr"), rev: 1, slot: "asker" };
+          const written = { ...used, purpose: "work", domains: [], claims: 0 };
+          expect(await appendTouchedRow(dir, written)).toBe(true);
+        };
+        if (touched === "yes") await use();
+        const failed = { kind: "run_failed", runId: run, detail: `${CANARY} ${TOKEN}` };
+        t.ops?.last()?.writeLog(`${CANARY} in the prose, ${TOKEN}\n${JSON.stringify(failed)}\n`);
+        t.ops?.last()?.exit(1, null);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0)); // the exit handler
+        const { forensics } = (await t.api(`/api/h/${id}/proc`)).body as {
+          forensics: Record<string, unknown>;
+        };
+        expect([forensics["runId"], forensics["exitCode"]]).toEqual([execution, 1]);
+        // The run that follows it: its feed's state frames carry what was kept of the one before.
+        const next = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+        const feed = await openRunFeed(t, id, next.body["runId"] as string);
+        await feed.until((text) => text.includes("event: replay"));
+        const before = feed.text().length;
+        // A feed that is open goes by the records as they are when it sends.
+        if (touched === "late") await use();
+        await t.api(`/api/h/${id}/proc/drain`, { method: "POST", body: "{}" });
+        await feed.until((text) => text.includes("event: done"));
+        const sent = feed.text().slice(before);
+        expect(sent).toContain('"forensics":{');
+        // Nobody is shown a credential's text, in the view or in the feed.
+        expect([JSON.stringify(forensics), feed.text()].filter((t) => t.includes(TOKEN))).toEqual(
+          [],
+        );
+        seen.push([
+          JSON.stringify(forensics).includes(CANARY),
+          sent.includes(CANARY),
+          forensics["hidden"],
+        ]);
+      }
+      expect(seen).toEqual([
+        [true, true, undefined],
+        [false, false, ["people"]],
+        [true, false, undefined],
+      ]);
     } finally {
       await t.stop();
     }
@@ -1235,6 +1339,10 @@ describe("a mutating job holds the harness's mutating lease", () => {
         `CREWHAUS_HOME_JOB_COMMAND=${OTHER_CMD}`,
         "CREWHAUS_HOME_JOB=",
         "CREWHAUS_LEASE_REF=from-the-file",
+        "CREWHAUS_AGENT_TOOL=planted",
+        "CREWHAUS_INTAKE_PAUSE_IGNORED=1",
+        "CREWHAUS_SERVER=https://home.example",
+        "FROM_FILE=read",
       ],
     });
 
@@ -1268,6 +1376,10 @@ describe("a mutating job holds the harness's mutating lease", () => {
         // The receipt the job carries out, or none: never what a file or Home's shell says.
         expect(env["CREWHAUS_HOME_JOB_COMMAND"]).toBe(decider !== undefined ? CMD : "");
         expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
+        // The lease records what Home decided of the job: its receipt and its class, or neither.
+        expect([lease["cmd"], lease["decider"]]).toEqual(
+          decider !== undefined ? [CMD, decider] : [undefined, undefined],
+        );
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
       }
@@ -1309,23 +1421,56 @@ describe("a mutating job holds the harness's mutating lease", () => {
     expect(await finished).toEqual({ exitCode: 0 });
   });
 
-  test("a real job's command reads Home's values, not its directory's env files", async () => {
+  /** Every reserved name as Home sets it for a job with no class, receipt or lease. */
+  const TOLD: Record<string, string> = Object.fromEntries(
+    [...RESERVED_ENV_NAMES].map((name) => [name, name === "CREWHAUS_HOME_JOB" ? "1" : ""]),
+  );
+
+  /** Run `fn` with `CREWHAUS_AGENT_TOOL` in this process's environment as given. */
+  const withAgentTool = async (value: string | undefined, fn: () => Promise<void>) => {
+    const was = process.env["CREWHAUS_AGENT_TOOL"];
+    const put = (v: string | undefined): void => {
+      if (v !== undefined) process.env["CREWHAUS_AGENT_TOOL"] = v;
+      else Reflect.deleteProperty(process.env, "CREWHAUS_AGENT_TOOL");
+    };
+    put(value);
+    try {
+      await fn();
+    } finally {
+      put(was);
+    }
+  };
+
+  test("a real job's command reads Home's value for every reserved name, not its directory's env files", async () => {
     // Under `bun test` the child gets NODE_ENV=test, so Bun reads `.env` (never `.env.local`).
     const dir = markedHarness("hangar-real-marked-");
     const probeDir = mkdtempSync(join(tmpdir(), "hangar-probe-"));
     const probe = join(probeDir, "probe.ts");
+    const names = [...RESERVED_ENV_NAMES, "FROM_FILE"];
     writeFileSync(
       probe,
-      "console.log(JSON.stringify({ owner: process.env.CREWHAUS_HOME_JOB_OWNER ?? null, lease: process.env.CREWHAUS_LEASE_REF ?? null, home: process.env.CREWHAUS_HOME_JOB ?? null }));\n",
+      `console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(names)}.map((n) => [n, process.env[n] ?? null]))));\n`,
     );
     const runner = defaultJobRunner(createProcessOps(), () => [process.execPath, probe]);
-    const job = { ...jobFor(dir, "job_00000000000000c6"), argv: [], mutating: false };
-    expect(await runner(job, ctx)).toEqual({ exitCode: 0 });
-    const log = readFileSync(runLogPath(dir, "run_00000000000000c6"), "utf8");
-    expect(log).toContain('"owner":""');
-    expect(log).toContain('"lease":""');
-    expect(log).toContain('"home":"1"');
-  }, 20_000); // a real child process
+    for (const [tool, jobId] of [
+      [undefined, "00000000000000c6"],
+      ["Bash", "00000000000000c8"],
+    ] as const) {
+      await withAgentTool(tool, async () => {
+        const job = { ...jobFor(dir, `job_${jobId}`), argv: [], mutating: false };
+        expect(await runner(job, ctx)).toEqual({ exitCode: 0 });
+      });
+      const line = readFileSync(runLogPath(dir, `run_${jobId}`), "utf8")
+        .trim()
+        .split("\n")
+        .at(-1);
+      expect(JSON.parse(line ?? "")).toEqual({
+        ...TOLD,
+        CREWHAUS_AGENT_TOOL: tool ?? "",
+        FROM_FILE: "read",
+      });
+    }
+  }, 20_000); // two real child processes
 
   test("a compile job's postCompile hook is told the same as the job", async () => {
     const clock = createTestClock(NOW);
@@ -1337,21 +1482,21 @@ describe("a mutating job holds the harness's mutating lease", () => {
       JSON.stringify({ manager: { hooks: { postCompile: ["/bin/true"] } } }),
     );
     const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
-    const finished = runner({ ...jobFor(dir, "job_00000000000000c7"), kind: "compile" }, ctx);
-    for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
-    const lease = JSON.parse(readFileSync(leaseFile(dir), "utf8")) as Record<string, unknown>;
-    ops.last()?.exit(0);
-    for (let i = 0; i < 200 && ops.children.length < 2; i++) await Bun.sleep(1);
-    expect(ops.children).toHaveLength(2);
-    const hook = ops.children[1];
-    expect(hook?.request.argv).toEqual(["/bin/true"]);
-    const env = hook?.request.env ?? {};
-    expect(env["CREWHAUS_HOME_JOB"]).toBe("1");
-    expect("CREWHAUS_HOME_JOB_OWNER" in env).toBe(true);
-    expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe("");
-    expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
-    hook?.exit(0);
-    expect(await finished).toEqual({ exitCode: 0 });
+    await withAgentTool(undefined, async () => {
+      const finished = runner({ ...jobFor(dir, "job_00000000000000c7"), kind: "compile" }, ctx);
+      for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
+      const lease = JSON.parse(readFileSync(leaseFile(dir), "utf8")) as Record<string, unknown>;
+      ops.last()?.exit(0);
+      for (let i = 0; i < 200 && ops.children.length < 2; i++) await Bun.sleep(1);
+      expect(ops.children).toHaveLength(2);
+      const hook = ops.children[1];
+      expect(hook?.request.argv).toEqual(["/bin/true"]);
+      const told = { ...TOLD, CREWHAUS_LEASE_REF: lease["leaseRef"] as string };
+      expect(ops.children[0]?.request.env).toMatchObject(told);
+      expect(hook?.request.env).toMatchObject(told);
+      hook?.exit(0);
+      expect(await finished).toEqual({ exitCode: 0 });
+    });
   });
 
   test("Home's lease name is one of the names an env file never sets", () => {

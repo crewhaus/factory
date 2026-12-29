@@ -33,7 +33,7 @@ import {
   readAgreementApprovals,
   readDeployQuorums,
 } from "@crewhaus/control-records";
-import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
+import { type DecisionActor, type ResolveAnswer, outcomeOf } from "@crewhaus/control-service";
 import { approvalSettings } from "@crewhaus/creation-engine";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { namedFromInside, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
@@ -661,7 +661,7 @@ const get: V1Handler = async (ctx) => {
 };
 
 /** How a decision ends, as its receipt records it. */
-function settleOf(outcome: string) {
+function settleOf(outcome: Settled["outcome"]) {
   const rejected = (code: ErrorCode) => ({ state: "rejected" as const, outcome: outcomeOf(code) });
   switch (outcome) {
     case "decided":
@@ -681,14 +681,14 @@ function settleOf(outcome: string) {
       return rejected("conflict");
     case "unavailable":
       return { state: "failed" as const, outcome: outcomeOf("unavailable") };
-    default:
+    case "already-decided":
       return rejected("already_decided");
   }
 }
 
 /** A refused decision, in the API's words; the receipt that recorded it rides along. */
 function refusalOf(
-  outcome: string,
+  outcome: Settled["outcome"],
   located: Located,
   answer: Settled,
   receipt: CommandReceipt,
@@ -751,7 +751,10 @@ function refusalOf(
         current: { state: "expired" },
         details,
       });
-    default: {
+    case "decided":
+    case "superseded":
+    case "deferred":
+    case "already-decided": {
       const winner: PendingApproval | ActionDecisionRow | AgreementApprovalRow | undefined =
         located.agreement !== undefined
           ? (answer.agreement ?? located.agreement)
@@ -790,7 +793,7 @@ function refusalOf(
 const UNSYNCED: Settled = { outcome: "unsynced", record: null };
 
 type Settled = {
-  readonly outcome: string;
+  readonly outcome: ResolveAnswer["outcome"] | "superseded" | "deferred" | "unsynced";
   readonly record: PendingApproval | null;
   readonly reason?: string;
   readonly winner?: PendingApproval;

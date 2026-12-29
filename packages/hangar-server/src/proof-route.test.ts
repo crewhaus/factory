@@ -13,9 +13,22 @@
  * checks every twin against the CLI's own verb inventory.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { DomainChecker } from "@crewhaus/access-control";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
+import { append, appendTouchedRow, runsLedger } from "@crewhaus/control-records";
+import { recordRunSensitivity } from "@crewhaus/control-service";
+import { bearer, signInFromBootLink } from "./__test__/browser";
 import { makeFixtureHarness } from "./fixture";
 import {
   MANAGED_TENANTS_ROOT_DEFAULT,
@@ -524,7 +537,243 @@ describe("GET /api/runs/:id/proof — a research run's report bundle", () => {
   });
 });
 
+describe("the proofs of a conversation that is withheld", () => {
+  const CANARY = ["CANARY", "PROOF", "7731"].join("-");
+  const at = "2026-10-21T12:00:00.000Z";
+  let allow = false;
+  const people: DomainChecker = (request) =>
+    allow && request.ref !== undefined
+      ? { allow: true, grant: "test-people-rule" }
+      : { allow: false, needs: request.permission, role: null };
+  const said = () => {
+    const value = bundle() as { claims: Array<Record<string, unknown>> };
+    const claim = value.claims[0] as { bindings: Array<Record<string, unknown>> } & Record<
+      string,
+      unknown
+    >;
+    claim["text"] = `claims ${CANARY}`;
+    (claim.bindings[0] as Record<string, unknown>)["excerpt"] = `cites ${CANARY}`;
+    return value;
+  };
+  /** A Home whose owner is signed in, and what its proof route answers them. */
+  async function signedIn() {
+    allow = false;
+    const t = bootTestServer({ now: () => NOW, domains: { people } });
+    servers.push(t);
+    const owner = await signInFromBootLink(t.fetchRaw, t.server.bootPath as string);
+    const proof = async (id: string, harness?: string) => {
+      const query = harness !== undefined ? `?harness=${harness}` : "";
+      const res = await t.fetchRaw(`/api/runs/${id}/proof${query}`, {
+        headers: bearer(owner.session),
+      });
+      const text = await res.text();
+      return { status: res.status, text, body: JSON.parse(text) as Record<string, unknown> };
+    };
+    const harness = async (name: string) => {
+      const dir = makeFixtureHarness(join(t.harnessesRoot, name), { specName: name });
+      return { dir, id: await register(t, dir) };
+    };
+    return { t, proof, harness };
+  }
+  const mark = async (dir: string, more: Record<string, unknown>) => {
+    const run = mintRunId();
+    append(runsLedger(dir), { id: run, state: "running", at, ...more });
+    const peopleProjection = [`home/person/${mintId("psn")}`];
+    expect(await recordRunSensitivity(dir, run, { peopleProjection })).toEqual({ ok: true });
+  };
+  const touch = async (dir: string, session: string) =>
+    expect(
+      await appendTouchedRow(dir, {
+        at,
+        session,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      }),
+    ).toBe(true);
+
+  test("are refused by name, left out of the fleet's answer, and served once released", async () => {
+    const { proof, harness } = await signedIn();
+    const [marked, plain] = [await harness("marked"), await harness("plain")];
+    writeBundle(marked.dir, "marked", SESS, 1, said());
+    writeBundle(marked.dir, "marked", SESS, 2, "{");
+    await mark(marked.dir, { session: SESS });
+    // With only that harness holding any, the fleet's answer is the same refusal.
+    for (const scope of [marked.id, undefined]) {
+      const refused = await proof(SESS, scope);
+      expect([scope, refused.status]).toEqual([scope, 403]);
+      expect(refused.body).toMatchObject({
+        error: "This conversation read a person's records, and they are not released to you.",
+        reason: "people_withheld",
+        hidden: ["people"],
+      });
+      expect(refused.text).not.toContain(CANARY);
+    }
+    writeBundle(plain.dir, "plain", SESS, 1, bundle());
+    const fleet = await proof(SESS);
+    expect(fleet.status).toBe(200);
+    expect(fleet.body["hidden"]).toEqual(["people"]);
+    expect(fleet.body["skipped"]).toEqual([]);
+    expect((fleet.body["bundles"] as Array<{ harnessId: string }>).map((b) => b.harnessId)).toEqual(
+      [plain.id],
+    );
+    for (const word of [CANARY, marked.id, "/marked/"]) expect(fleet.text).not.toContain(word);
+    allow = true;
+    for (const scope of [marked.id, undefined]) {
+      const served = await proof(SESS, scope);
+      expect([scope, served.status, served.body["hidden"]]).toEqual([scope, 200, undefined]);
+      expect(served.text).toContain(`claims ${CANARY}`);
+      expect(served.text).toContain(`cites ${CANARY}`);
+    }
+  }, 20_000);
+
+  test("a harness with only files that are no bundle is refused as well", async () => {
+    const { proof, harness } = await signedIn();
+    const { dir } = await harness("torn-only");
+    writeBundle(dir, "torn-only", SESS, 1, "{");
+    await mark(dir, { session: SESS });
+    expect((await proof(SESS)).status).toBe(403);
+  }, 20_000);
+
+  test("a conversation that used profile notes is refused to every caller, and so is each when that can't be told", async () => {
+    const { proof, harness } = await signedIn();
+    const { dir, id } = await harness("noted");
+    writeBundle(dir, "noted", SESS, 1, said());
+    writeBundle(dir, "noted", OTHER_SESS, 1, said());
+    await touch(dir, SESS);
+    for (const released of [false, true]) {
+      allow = released;
+      const refused = await proof(SESS, id);
+      expect([released, refused.status, refused.body["reason"]]).toEqual([
+        released,
+        403,
+        "people_withheld",
+      ]);
+      expect(refused.text).not.toContain(CANARY);
+      expect((await proof(OTHER_SESS, id)).status).toBe(200);
+    }
+    if (process.platform === "win32" || process.getuid?.() === 0) return; // file modes
+    const file = join(dir, ".crewhaus", "run", "control", "people", "touched.jsonl");
+    chmodSync(file, 0o000);
+    const refused = await proof(OTHER_SESS, id);
+    chmodSync(file, 0o600);
+    expect([refused.status, refused.body["reason"]]).toEqual([403, "people_withheld"]);
+    expect(refused.text).not.toContain(CANARY);
+  }, 20_000);
+
+  test("a research run goes by the runs that name it, and by the harness's records when none does", async () => {
+    const { t, proof, harness } = await signedIn();
+    const RESEARCH = "run_00000000000000f7";
+    const plant = (dir: string) => {
+      const at = join(dir, ".crewhaus", "research", RESEARCH);
+      mkdirSync(at, { recursive: true });
+      writeFileSync(join(at, "proof.json"), JSON.stringify(said()));
+    };
+    const [marked, beside, none] = [
+      await harness("r-marked"),
+      await harness("r-beside"),
+      await harness("r-none"),
+    ];
+    for (const { dir } of [marked, beside, none]) plant(dir);
+    await mark(marked.dir, { execution: RESEARCH });
+    await mark(beside.dir, { session: OTHER_SESS });
+    const answers = async () => {
+      const out: number[] = [];
+      for (const { id } of [marked, beside, none]) out.push((await proof(RESEARCH, id)).status);
+      return out;
+    };
+    expect(await answers()).toEqual([403, 403, 200]);
+    // The raw file answers as the route does.
+    const rel = encodeURIComponent(`.crewhaus/research/${RESEARCH}/proof.json`);
+    const raw: number[] = [];
+    for (const { id } of [marked, beside, none]) {
+      raw.push((await t.api(`/api/h/${id}/inspect/raw?path=${rel}`)).status);
+    }
+    expect(raw).toEqual([403, 403, 200]);
+    allow = true;
+    expect(await answers()).toEqual([200, 200, 200]);
+  }, 20_000);
+
+  test("the fleet's answer names no file and no folder of a harness that is left out", async () => {
+    const { proof, harness } = await signedIn();
+    const RESEARCH = "run_00000000000000f8";
+    const [marked, plain] = [await harness("n-marked"), await harness("n-plain")];
+    const outside = mkdtempSync(join(tmpdir(), "proof-left-out-"));
+    scratch.push(outside);
+    writeFileSync(join(outside, "proof.json"), JSON.stringify(said()));
+    for (const { dir } of [marked, plain]) {
+      mkdirSync(join(dir, ".crewhaus", "research", RESEARCH), { recursive: true });
+    }
+    const [linked, own] = [marked, plain].map(({ dir }) =>
+      join(dir, ".crewhaus", "research", RESEARCH, "proof.json"),
+    ) as [string, string];
+    symlinkSync(join(outside, "proof.json"), linked);
+    writeFileSync(own, JSON.stringify(bundle()));
+    await mark(marked.dir, { execution: RESEARCH, session: SESS });
+    const fleet = await proof(RESEARCH);
+    expect([fleet.status, fleet.body["hidden"], fleet.body["skipped"]]).toEqual([
+      200,
+      ["people"],
+      [],
+    ]);
+    for (const word of [marked.id, "/n-marked/"]) expect(fleet.text).not.toContain(word);
+    allow = true;
+    const released = await proof(RESEARCH);
+    expect((released.body["skipped"] as Array<{ harnessId: string }>)[0]?.harnessId).toBe(
+      marked.id,
+    );
+  }, 20_000);
+
+  test("a tenants folder that is not read is not named for a harness that is left out", async () => {
+    const { t, proof, harness } = await signedIn();
+    const outside = mkdtempSync(join(tmpdir(), "proof-left-tenants-"));
+    scratch.push(outside);
+    const dir = makeFixtureHarness(join(t.harnessesRoot, "n-fleet"), {
+      specName: "n-fleet",
+      target: "managed",
+      envLines: [`CREWHAUS_TENANTS_ROOT=${outside}`],
+    });
+    const id = await register(t, dir);
+    writeBundle(dir, "n-fleet", SESS, 1, said());
+    const plain = await harness("n-beside");
+    writeBundle(plain.dir, "n-beside", SESS, 1, bundle());
+    await mark(dir, { session: SESS });
+    const fleet = await proof(SESS);
+    expect([fleet.status, fleet.body["hidden"], fleet.body["tenantRootsNotRead"]]).toEqual([
+      200,
+      ["people"],
+      undefined,
+    ]);
+    for (const word of [id, outside]) expect(fleet.text).not.toContain(word);
+    allow = true;
+    const released = await proof(SESS);
+    expect(released.body["tenantRootsNotRead"]).toEqual([{ harnessId: id, root: outside }]);
+  }, 20_000);
+});
+
 describe("proofView (unit)", () => {
+  test("a harness is asked about once, and only when it holds a bundle file for the id", () => {
+    const dirs = ["holds", "empty"].map((name) => {
+      const dir = mkdtempSync(join(tmpdir(), `proof-asked-${name}-`));
+      scratch.push(dir);
+      return dir;
+    }) as [string, string];
+    writeBundle(dirs[0], "a", SESS, 1, bundle());
+    writeBundle(dirs[0], "a", SESS, 2, bundle());
+    writeBundle(dirs[0], "b", SESS, 1, "{");
+    const harnesses = dirs.map((dir, i) => ({ id: `hrn_${i}`, dir, specName: "x" }));
+    const asked: string[] = [];
+    const view = proofView(harnesses, SESS, ({ id }) => {
+      asked.push(id);
+      return true;
+    });
+    expect(asked).toEqual(["hrn_0"]);
+    expect([view.bundles, view.skipped]).toEqual([[], []]);
+  });
+
   test("refuses a run id that is not a session id or a research run id", () => {
     expect(isProofRunId(SESS)).toBe(true);
     expect(isProofRunId("run_00000000000000cc")).toBe(true);

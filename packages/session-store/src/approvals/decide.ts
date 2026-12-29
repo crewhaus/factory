@@ -520,11 +520,20 @@ type Touch = {
   filed(): ReadonlyMap<string, PendingApproval>;
 };
 
+/**
+ * An act on a request that its records can't take now: they can't be opened or locked, a line it
+ * needs can't be written, or a claim can't be made or read. It is not done, and nothing is wrong
+ * with what was asked.
+ *
+ * First consumer: control-service, which answers such an act as `unavailable`.
+ */
+export class ApprovalsUnavailableError extends RuntimeError {}
+
 /** A line, or the key its digests need, that can't be written or read now. */
-class LineError extends RuntimeError {}
+class LineError extends ApprovalsUnavailableError {}
 
 /** The claim of one request can't be made or read: the trouble of this request, and of no other. */
-export class RequestClaimError extends RuntimeError {}
+export class RequestClaimError extends ApprovalsUnavailableError {}
 
 const decidedFact = (id: string, choice: string): string => `decided\0${id}\0${choice}`;
 const supersededFact = (id: string, by: string): string => `superseded\0${id}\0${by}`;
@@ -550,7 +559,7 @@ function openTouch(rootDir: string, ledger: Ledger, lockedAppend: LockedAppend):
   const read = readApprovalsFile(rootDir);
   if (read.state === "unreadable") {
     // Every locked operation appends to it: refused the way an append is.
-    throw new RuntimeError(
+    throw new ApprovalsUnavailableError(
       `session-store: refusing to append to the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
     );
   }
@@ -637,19 +646,26 @@ async function locked<T>(rootDir: string, fn: (touch: Touch) => Promise<T>): Pro
   const root = resolve(rootDir);
   fencePath(resolve(root, APPROVALS_DIRNAME));
   approvalsFilePath(root);
-  mkdirSync(root, { recursive: true });
   const ledger = approvalsLedger(root);
-  const answer = await withLedgerLock(ledger, async (lockedAppend) => {
-    const touch = openTouch(root, ledger, lockedAppend);
-    try {
-      return { value: await fn(touch) };
-    } finally {
-      sayOwed(root, touch.owed);
-      sayUnmade(root, touch.unmade);
-    }
-  });
-  if (!("value" in answer)) throw refusal("lock", "the approvals log", answer);
-  return answer.value;
+  let entered = false;
+  try {
+    mkdirSync(root, { recursive: true });
+    const answer = await withLedgerLock(ledger, async (lockedAppend) => {
+      entered = true;
+      const touch = openTouch(root, ledger, lockedAppend);
+      try {
+        return { value: await fn(touch) };
+      } finally {
+        sayOwed(root, touch.owed);
+        sayUnmade(root, touch.unmade);
+      }
+    });
+    if (!("value" in answer)) throw refusal("lock", "the approvals log", answer);
+    return answer.value;
+  } catch (err) {
+    // Whatever stops it before the lock is held stops it before anything is read or claimed.
+    throw entered ? err : new ApprovalsUnavailableError(messageOf(err), err);
+  }
 }
 
 /** Why each session root's lines are owed, as it was last said. */
@@ -814,7 +830,7 @@ function requireLinesOf(touch: Touch, id: string): void {
   requireNoneOwed(touch);
   const why = touch.unmade.get(id);
   if (why !== undefined) {
-    throw new RuntimeError(`session-store: the lines of ${id} can't be made: ${why}`);
+    throw new ApprovalsUnavailableError(`session-store: the lines of ${id} can't be made: ${why}`);
   }
 }
 
@@ -1832,6 +1848,27 @@ function foldedRecords(
   }
   if (select === undefined) return foldWithClaims(rootDir, read.objects).records;
   return foldWithClaims(rootDir, read.objects, { select }).records.filter(select);
+}
+
+/**
+ * Whether the approvals log of a root holds a request of these conversations, open or
+ * answered. A read, like {@link openApprovalsIn}.
+ *
+ * First consumer: the person erasure, which leaves no place for another while it holds one.
+ */
+export function holdsApprovalsOf(rootDir: string, sessionIds: readonly string[]): boolean {
+  const read = readApprovalsFile(rootDir);
+  if (read.state === "absent") return false;
+  if (read.state === "unreadable") {
+    throw new RuntimeError(
+      `session-store: refusing to read the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
+    );
+  }
+  const sessions = new Set(sessionIds);
+  const { records } = foldWithClaims(rootDir, read.objects, {
+    select: (a) => sessions.has(a.sessionId),
+  });
+  return records.some((record) => sessions.has(record.sessionId));
 }
 
 /**

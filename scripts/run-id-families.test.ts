@@ -21,6 +21,7 @@ import {
 } from "../packages/control-contract/src/index";
 import { parseGradersConfig } from "../packages/eval-grader/src/index";
 import { runEval } from "../packages/eval-runner/src/index";
+import { type ManagedRuns, createManagedRuns } from "../packages/gateway-server/src/managed-runs";
 import { runIdForJob } from "../packages/hangar-server/src/runtime-ops";
 import { HARNESS_ID_RE as REGISTRY_HARNESS_ID_RE } from "../packages/harness-registry/src/index";
 import {
@@ -30,6 +31,7 @@ import {
 import type { IrV0 } from "../packages/ir/src/index";
 import { createRunContext } from "../packages/run-context/src/index";
 import { parseSpec } from "../packages/spec/src/index";
+import { type Tenant, buildTenant } from "../packages/tenancy/src/index";
 
 const ROOT = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -163,6 +165,33 @@ describe("mints the compiler emits", () => {
   const WORKFLOW_FIXTURE =
     "packages/compiler/src/__fixtures__/model-wiring/workflow-steps.agent.ts.txt";
 
+  /** The ids 20 managed runs are given, as their turns see them; `start` starts one. */
+  async function managedRunIds(
+    start: (runs: ManagedRuns, tenant: Tenant) => Promise<void>,
+  ): Promise<string[]> {
+    const dir = mkdtempSync(join(tmpdir(), "crewhaus-run-id-managed-"));
+    try {
+      const ids: string[] = [];
+      const runs = createManagedRuns({
+        harnessDir: dir,
+        tenantsRoot: dir,
+        env: { CREWHAUS_RUN_LEDGER: "0" },
+        getAuditLog: async () =>
+          ({ append: async () => undefined, read: async function* () {} }) as never,
+        recordUsage: async () => undefined,
+        executeTurn: async ({ runContext }) => {
+          ids.push(runContext.runId);
+          return { reply: "done" };
+        },
+      });
+      const tenant = buildTenant("tenant-a", { tenantsRoot: dir });
+      for (let i = 0; i < 20; i++) await start(runs, tenant);
+      return ids;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   test("a managed run is canonical", async () => {
     // The daemon delegates its runs to managed-runs, which mints with mintRunId unless the
     // client named the run with a canonical id of its own.
@@ -175,40 +204,26 @@ describe("mints the compiler emits", () => {
         `${path}: false`,
       );
     }
-    const { createManagedRuns } = await import("../packages/gateway-server/src/managed-runs");
-    const { buildTenant } = await import("../packages/tenancy/src/index");
-    const dir = mkdtempSync(join(tmpdir(), "crewhaus-run-id-managed-"));
-    try {
-      const runs = createManagedRuns({
-        harnessDir: dir,
-        tenantsRoot: dir,
-        env: { CREWHAUS_RUN_LEDGER: "0" },
-        getAuditLog: async () =>
-          ({ append: async () => undefined, read: async function* () {} }) as never,
-        recordUsage: async () => undefined,
-        executeTurn: async () => ({ reply: "done" }),
-      });
-      const tenant = buildTenant("tenant-a", { tenantsRoot: dir });
-      const ids: string[] = [];
-      for (let i = 0; i < 20; i++) {
-        const result = (await runs.handler({
-          method: "runs.create",
-          params: { spec: "s", input: "go" },
-          tenant,
-        })) as { runId: string };
-        ids.push(result.runId);
-      }
-      expect(new Set(ids.map((id) => classifyRunId(id).family))).toEqual(new Set(["canonical"]));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const ids = await managedRunIds(async (runs, tenant) => {
+      await runs.handler({ method: "runs.create", params: { spec: "s", input: "go" }, tenant });
+    });
+    expect(ids).toHaveLength(20);
+    expect(new Set(ids.map((id) => classifyRunId(id).family))).toEqual(new Set(["canonical"]));
   });
 
-  test("a federated managed run", () => {
-    const plain = 'runId: `fedrun_${randomBytes(4).toString("hex")}`,';
-    expectLine(MANAGED_FIXTURE, plain);
-    expectLine(MANAGED_SOURCE, 'runId: \\`fedrun_\\${randomBytes(4).toString("hex")}\\`,');
-    expect(familyOf(expressionOf(plain))).toEqual(new Set(["federation"]));
+  test("a federated managed run is canonical", async () => {
+    // The daemon hands the call to managed-runs, which mints with mintRunId.
+    for (const path of [MANAGED_FIXTURE, MANAGED_SOURCE]) {
+      const source = read(path);
+      expect(`${path}: ${source.includes("managedRuns.runFederated({")}`).toBe(`${path}: true`);
+      expect(`${path}: ${/fedrun_|fedsess_/.test(source)}`).toBe(`${path}: false`);
+    }
+    const ids = await managedRunIds(async (runs, tenant) => {
+      await runs.runFederated({ tenant, input: "go" });
+    });
+    expect(ids).toHaveLength(20);
+    expect(new Set(ids).size).toBe(20);
+    expect(new Set(ids.map((id) => classifyRunId(id).family))).toEqual(new Set(["canonical"]));
   });
 
   test("a workflow's durable key", () => {

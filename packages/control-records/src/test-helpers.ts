@@ -31,6 +31,11 @@ export function removeTempDirs(): void {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
 
+/** How many files and folders `removeTempDirs` would remove now. */
+export function tempFileCount(): number {
+  return roots.reduce((sum, dir) => sum + snapshotTree(dir).size, 0);
+}
+
 export const noWarn = { onWarn: (): void => undefined };
 
 export function runsLedger(root: string, machine?: MachineName): Ledger {

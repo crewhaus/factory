@@ -42,6 +42,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   lstatSync,
@@ -8063,6 +8064,61 @@ describe("the permission rule checks do a bounded amount of work", () => {
   });
 });
 
+describe("the release notes name how a deny or ask reads a shell command", () => {
+  test("it fires on what any shell runs, an allow reads the line as written, and a bullet says so", async () => {
+    const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+    const { TOOL_FLAGS } = await import("../packages/tool-registry-manifest/src/flags");
+    const decide = (flag: string, tool: string, input: unknown, rules: RuleSet["yaml"]) =>
+      evaluate(
+        {
+          toolName: tool,
+          input,
+          operativeValues: operativeValuesOf(TOOL_FLAGS[flag]?.operativeArgs as never, input),
+          readOnly: false,
+          destructive: true,
+        },
+        "default",
+        { ...emptyRuleSet, yaml: rules },
+      );
+    const rulesFor = (tool: string, allow: string): RuleSet["yaml"] => [
+      { type: "alwaysDeny", pattern: `${tool}(**git push**)`, source: "yaml" },
+      { type: "alwaysDeny", pattern: `${tool}(**secret**)`, source: "yaml" },
+      { type: "alwaysAllow", pattern: `${tool}(${allow})`, source: "yaml" },
+    ];
+    const LINES = [
+      // A descriptor is closed in bash; `&` ends a command in dash.
+      ['bun test; >&- "git" push', "deny"],
+      ['bun test &>/dev/null "git" push', "deny"],
+      ['bun test > "sec"ret.txt', "deny"],
+      ["f=sec; bun test > ${f}ret.txt", "deny"],
+      // The program cannot be told from the text: no rule names one, and each fires.
+      ["source <(kubectl completion bash); bun test", "deny"],
+      ['bun test "$(a "$(b "$(c "$(d)")")")"', "deny"],
+      ["bun test > other.txt", "allow"],
+    ] as const;
+    expect(TOOL_FLAGS["bash"]?.operativeArgs).toBeDefined();
+    expect(TOOL_FLAGS["runCommand"]?.operativeArgs).toBeDefined();
+    for (const [line, decision] of LINES) {
+      const shell = decide("bash", "Bash", { command: line }, rulesFor("Bash", "bun test *"));
+      const argv = { argv: ["sh", "-c", line] };
+      const run = decide("runCommand", "RunCommand", argv, rulesFor("RunCommand", "sh **"));
+      expect({ line, shell, run }).toEqual({ line, shell: decision, run: decision });
+    }
+    // Dash runs the word after `&>` as a program, so no allow rests on the text alone.
+    const asks = decide("bash", "Bash", { command: "bun test &>log a" }, rulesFor("Bash", "bun *"));
+    expect(asks).toBe("ask");
+    const bullets = defaultOnBullets(changelog, LATER_HEADINGS).filter((b) =>
+      b.includes("A deny or ask rule on a shell command fires on what the shell runs"),
+    );
+    expect(bullets.length).toBe(1);
+    const bullet = bullets[0]?.replace(/\s+/g, " ") ?? "";
+    expect(bullet).toContain("A scoped allow rule reads the line as written");
+    expect(bullet).toContain(
+      "Where the program can't be told from the text, every deny and every ask fires;",
+    );
+  });
+});
+
 describe("the release notes name the agreement's default-on changes", () => {
   const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
   const bulletFor = (needle: string): string =>
@@ -8725,6 +8781,168 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a conversation that used private profile notes is withheld with its runs, and a bullet names where", async () => {
+    const { append, appendTouchedRow, runsLedger } = await import(
+      "../packages/control-records/src/index"
+    );
+    const { mintId, mintRunId } = await import("../packages/control-contract/src/index");
+    const { systemAccess } = await import("../packages/hangar-server/src/access");
+    const { peopleMarksOf, sessionWithheld } = await import(
+      "../packages/hangar-server/src/people-marks"
+    );
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-notes-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-notes-root-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const [noted, plain] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+      const runs = [noted, plain].map((session) => {
+        const id = mintRunId();
+        const trigger = { kind: "api" };
+        expect(append(runsLedger(dir), { id, state: "running", at, trigger, session }).ok).toBe(
+          true,
+        );
+        return id;
+      });
+      const written = await appendTouchedRow(dir, {
+        at,
+        session: noted,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["work"],
+        claims: 1,
+      });
+      expect(written).toBe(true);
+      const deps = { hangarRoot: root, now: () => Date.parse(at) };
+      const access = systemAccess("default-on");
+      const hrn = "hrn_0000000000000001";
+      expect(
+        [noted, plain].map((session) => sessionWithheld(deps, access, hrn, dir, session)),
+      ).toEqual([true, false]);
+      const marks = peopleMarksOf(deps, access, hrn, dir);
+      expect(runs.map((run) => [marks.shown(run), marks.listed(run)])).toEqual([
+        [false, true],
+        [true, true],
+      ]);
+      const { HarnessRead, writtenWithProfile } = await import(
+        "../packages/knowledge-index/src/index"
+      );
+      const read = new HarnessRead({ harnessDir: dir, hrn });
+      expect(
+        [noted, plain].map((sessionId) => writtenWithProfile(read, { createdBy: { sessionId } })),
+      ).toEqual([true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("used private profile notes, as its session page does").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`people_withheld`",
+      "for every caller for now",
+      "every conversation of that harness is withheld",
+      "`runs.create` with `from`",
+      "`runs.retry`",
+      "`crewhaus wiki rollback`",
+      "rows, ids, states and counts stay",
+      "A harness with no people records is unchanged",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("what a conversation left elsewhere is withheld with it, and a bullet names each door", async () => {
+    const { runStartersIn } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { reviewInbox } = await import("../packages/hangar-server/src/review");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-kept-with-")));
+    try {
+      const [session, child] = ["sess_00000000000000b1", "sess_00000000000000b2"];
+      const [run, childRunId] = [mintRunId(), mintRunId()];
+      const sessions = join(dir, ".crewhaus", "sessions");
+      mkdirSync(sessions, { recursive: true });
+      writeFileSync(
+        join(sessions, `${session}.jsonl`),
+        [
+          { kind: "run_stamp", payload: { run } },
+          { kind: "sub_agent_start", payload: { childRunId, childSessionId: child } },
+        ]
+          .map((line) => `${JSON.stringify(line)}\n`)
+          .join(""),
+      );
+      expect(runStartersIn(sessions).starts.get(childRunId)).toEqual([{ run, session }]);
+      mkdirSync(join(dir, ".crewhaus", "review"), { recursive: true });
+      writeFileSync(
+        join(dir, ".crewhaus", "review", "queue.jsonl"),
+        `${JSON.stringify({
+          schemaVersion: 1,
+          id: "rev_rater_disagreement_1",
+          kind: "rater_disagreement",
+          sourceRef: { sessionId: session, turn: 1 },
+          ts: "2026-11-20T00:00:00.000Z",
+          status: "open",
+          context: "what they said",
+        })}\n`,
+      );
+      const { items } = reviewInbox([{ id: "hrn_0000000000000001", dir, specName: "x" }], {
+        sessionShown: () => false,
+      });
+      expect(items.map((item) => [item.context, item.contextWithheld, item.adjudicable])).toEqual([
+        [null, true, true],
+      ]);
+      const { exclusionFor } = await import("../packages/hangar-server/src/inspect");
+      expect(exclusionFor([".crewhaus", "review", "queue.jsonl"])?.path).toBe(".crewhaus/review/");
+      // More run rows than one read takes, with nothing saved of them: Home is behind.
+      const { append, runsLedger } = await import("../packages/control-records/src/index");
+      const { READ_CAPS } = await import("../packages/control-service/src/projector");
+      const { systemAccess } = await import("../packages/hangar-server/src/access");
+      const { peopleMarksOf, sessionsShownOf } = await import(
+        "../packages/hangar-server/src/people-marks"
+      );
+      const at = "2026-11-20T00:00:00.000Z";
+      const deps = { hangarRoot: join(dir, "home"), now: () => Date.parse(at) };
+      const hrn = "hrn_0000000000000001";
+      const access = systemAccess("default-on");
+      const served = () => [
+        peopleMarksOf(deps, access, hrn, dir).proof(session) === undefined,
+        sessionsShownOf(deps, access)({ id: hrn, dir }, session),
+      ];
+      expect(append(runsLedger(dir), { id: run, state: "running", at, session }).ok).toBe(true);
+      expect(served()).toEqual([true, true]);
+      const more = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at }),
+      );
+      appendFileSync(
+        join(dir, ".crewhaus", "run", "control", "runs", "000001.jsonl"),
+        `${more.join("\n")}\n`,
+      );
+      expect(served()).toEqual([false, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("saved tool results and review excerpts are withheld").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`GET /api/runs/:id/proof`",
+      "`quality.proof.get`",
+      "`inspect/raw`",
+      "`GET /api/review`",
+      "in the answer to a verdict on it",
+      "`inspect/raw` does not open `.crewhaus/review/`",
+      "search row leaves out such a conversation's name",
+      "for as long as Home has not caught up with a harness's run records",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
     const { inheritedMarksOf } = await import("../packages/control-service/src/rerun");
     const { runLineageOf } = await import("../packages/control-service/src/projector");
@@ -8918,31 +9136,6 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain("within half a minute of it");
     expect(bullet).toContain("While the ledger ends in such a line, that is every run");
     expect(bullet).toContain("no people records and no marked run");
-  });
-});
-
-describe("the release notes name what a delegated merge protects", () => {
-  const bulletFor = (needle: string): string =>
-    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
-      /\s+/g,
-      " ",
-    );
-
-  test("a merge ceiling protects what judges a merge, in every spelling, and a bullet says so", async () => {
-    const { protectedPathMatches } = await import("../packages/ir/src/index");
-    const yaml = `${ABSENT_CORPUS.cli}tools: [workspaceOpen]\nrepositories:\n  app:\n    host: github\n    repo: acme/app\n    pull_requests:\n      draft: false\npermissions:\n  delegation:\n    merge:\n      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout]]\n`;
-    const ir = lower(parseSpec(yaml)) as unknown as {
-      permissions: { delegation: { merge: { protectedPaths: string[] } } };
-    };
-    const paths = ir.permissions.delegation.merge.protectedPaths;
-    expect(paths).toContain("tests/holdout/**");
-    expect(paths).toContain("package.json");
-    expect(paths).toContain("bunfig.toml");
-    expect(protectedPathMatches(".crewhaus/**", ".crewhauſ/settings.json")).toBe(true);
-    const bullet = bulletFor("A delegated merge never changes what judges it");
-    expect(bullet).not.toBe("");
-    expect(bullet).toContain("`package.json`");
-    expect(bullet).toContain("case-insensitive");
   });
 });
 
@@ -9561,4 +9754,170 @@ describe("the release notes say incident and budget notices go when the number r
       expect(bullet).toContain(named);
     }
   });
+});
+
+describe("the names CrewHaus reserves for itself are never written by the .env tools", () => {
+  test("a set of each is refused in upper and lower case, and the bullet names both tools", async () => {
+    const { parseEnvDoc, planUpsert } = await import("../packages/tool-secrets/src/lib/envfile");
+    const { RESERVED_ENV_NAMES } = await import("../packages/harness-supervisor/src/job-kinds");
+    expect(RESERVED_ENV_NAMES.size).toBeGreaterThan(0);
+    for (const name of RESERVED_ENV_NAMES) {
+      for (const key of [name, name.toLowerCase()]) {
+        const planned = planUpsert(parseEnvDoc(""), key, "1");
+        expect([key, planned.ok]).toEqual([key, false]);
+        expect(planned.ok ? "" : planned.message).toContain("is set by CrewHaus");
+      }
+    }
+    // An ordinary name is taken.
+    expect(planUpsert(parseEnvDoc(""), "LOG_LEVEL", "debug").ok).toBe(true);
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("the names CrewHaus reserves for"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of ["`EnvFileUpsert`", "`SecretRotate`", "in any letter case", "unset"]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("a run the API or `crewhaus runs` starts acts for nobody Home decided", () => {
+  test("the moves the bullet names refuse in such a run and not in a person's terminal", async () => {
+    const { buildSpawnPlan } = await import("../packages/harness-supervisor/src/spawn-contracts");
+    const { EXIT_FOR_ERROR, mintId, mintRunId } = await import(
+      "../packages/control-contract/src/index"
+    );
+    const { notAPerson } = await import("../apps/cli/src/owner-check");
+    const { writeMarkerRefusal } = await import("../apps/cli/src/remote-homes");
+    const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
+    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
+    const { runBudgetCommand } = await import("../apps/cli/src/budget-cmd");
+    const { runApprovalsCommand } = await import("../apps/cli/src/approvals-cmd");
+    const { runWorkCommand } = await import("../apps/cli/src/work-cmd");
+    const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
+    const { runInboxCommand } = await import("../apps/cli/src/inbox-cmd");
+    const { runCreateCommand } = await import("../apps/cli/src/create-cmd");
+    const { currentLocalIdentity } = await import("../packages/control-service/src/index");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
+    const dir = join(root, "h");
+    try {
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "crewhaus.yaml"),
+        "name: demo\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\nbudget:\n  usd: 5\n  period: {every: month, usd: 1}\n",
+      );
+      const base = {
+        harnessDir: dir,
+        target: "cli",
+        processEnv: {
+          PATH: "/bin",
+          CREWHAUS_HANGAR_ROOT: join(root, "hangar"),
+          CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+          CREWHAUS_NO_REGISTRY: "1",
+        },
+        crewhausBin: "/bin/crewhaus",
+      };
+      const apiRun = { runId: mintRunId(), inputFile: join(dir, "input.json") };
+      const inRun = buildSpawnPlan({ ...base, apiRun }).env;
+      const terminal = buildSpawnPlan(base).env;
+      expect(notAPerson(inRun)).toContain("the owner makes this change");
+      expect(notAPerson(terminal)).toBeUndefined();
+      expect(writeMarkerRefusal(inRun)).toContain("run by Home for someone it did not decide");
+      expect(writeMarkerRefusal(terminal)).toBeUndefined();
+      const chg = mintId("chg");
+      const rev = `sha256:${"a".repeat(64)}`;
+      const approvals = async (env: Record<string, string>, action: string, ref: string) => {
+        const { directControl } = await import("../apps/cli/src/daemon-cmd");
+        const identity = currentLocalIdentity();
+        const always = action === "grant" ? { always: true } : {};
+        const exitCode = await runApprovalsCommand(
+          { positional: [ref], flags: { dir, ...always } },
+          action,
+          {
+            env,
+            cwd: dir,
+            identity,
+            stdout: () => undefined,
+            stderr: () => undefined,
+            scopedSessionRoot: () => undefined,
+            isTTY: () => false,
+            ask: async () => "",
+            control: directControl({ env, identity }),
+            registryDirs: () => [],
+            harnessIdOf: () => undefined,
+          },
+        );
+        return { exitCode };
+      };
+      const rule = mintId("rule");
+      const moves: Record<
+        string,
+        (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
+      > = {
+        "changes adopt": (env) =>
+          runChangesCommand(["adopt", chg, "--expect", rev], { cwd: dir, env }),
+        "changes rollback": (env) =>
+          runChangesCommand(["rollback", chg, "--expect", rev], { cwd: dir, env }),
+        "changes check --live": (env) =>
+          runChangesCommand(["check", chg, "--live"], { cwd: dir, env }),
+        "delegations enable": (env) =>
+          runDelegationsCommand(["enable", "merge", "--harness", dir], { cwd: dir, env }),
+        "budget extend": (env) =>
+          runBudgetCommand(["extend", "--usd", "0", "--reason", "incident", "--harness", dir], {
+            cwd: dir,
+            env,
+          }),
+        "approvals grant --always": (env) => approvals(env, "grant", "appr_0000000000000000"),
+        "approvals revoke": (env) => approvals(env, "revoke", rule),
+        "approvals defer": (env) => approvals(env, "defer", mintId("dec")),
+        "inbox decide": (env) =>
+          runInboxCommand(["decide", `att_${"0".repeat(26)}`, "grant", "--harness", dir], {
+            cwd: dir,
+            env,
+          }),
+        "work merge": (env) =>
+          runWorkCommand(["merge", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "work revert": (env) =>
+          runWorkCommand(["revert", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "runs resume --decision": (env) =>
+          runRunsCommand(
+            ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
+            { cwd: dir, env },
+          ),
+        "create model set": (env) =>
+          runCreateCommand(["model", "set", "anthropic/claude-opus-4-7"], { cwd: dir, env }),
+      };
+      for (const [move, run] of Object.entries(moves)) {
+        expect([move, (await run(inRun)).exitCode]).toEqual([move, EXIT_FOR_ERROR.forbidden]);
+        const own = await run(terminal).catch(() => ({ exitCode: -1 }));
+        expect([move, own.exitCode === EXIT_FOR_ERROR.forbidden]).toEqual([move, false]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("These refuse inside a run"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "that the API or `crewhaus runs` starts",
+      "counts as a Home job",
+      "Re-anchoring a baseline",
+      "`crewhaus approvals grant`, `deny`, `supersede`, `defer` and `revoke`",
+      "`inbox decide`, `defer` and `undefer`",
+      "every change with `delegations` but `apply`",
+      "`budget extend`, `deploy approve`, `work merge` and `revert`",
+      "`runs resume --decision`",
+      "adopting, rolling back or live-checking a change",
+      "setting Home's model",
+      "removing a harness a setup made",
+      "erasing what a harness knows",
+      "in any other job Home runs too, its hooks included",
+      "`crewhaus api` or `--server`",
+      "in Home, or run the command itself in your own terminal",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  }, 20_000); // drives several commands, each through its own control service
 });

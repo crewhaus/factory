@@ -58,6 +58,13 @@ describe("the delegation ceiling's owner row", () => {
     expect(surfaceFor(["permissions", "delegation", "max_days"])).toBeDefined();
   });
 
+  test("the files a merge may change are the owner's: refused to the optimizer, and a security surface", () => {
+    const path = ["permissions", "delegation", "merge", "may_change"];
+    const refused = refusal(parseSpec(SPEC), path, ["src/**/*.ts"]);
+    expect(refused).toContain(ROW?.reason as string);
+    expect(surfaceFor(path)).toBeDefined();
+  });
+
   test("the optimizer is refused the leaf, and a whole-permissions patch that changes it", () => {
     const spec = parseSpec(SPEC);
     const leaf = refusal(spec, ["permissions", "delegation", "max_days"], 90);

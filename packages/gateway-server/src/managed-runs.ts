@@ -46,6 +46,13 @@
  * started it. It is counted while it runs, and its tenant's `runs.cancel`
  * stops it.
  *
+ * Federated runs ({@link ManagedRuns.runFederated}). An authorized call from
+ * another deployment runs as an API run does: its estimate counts against the
+ * tenant's budget, a paused intake gate refuses it, its rows go `running` and
+ * then how it ended, it is counted while it runs, and its tenant's
+ * `runs.cancel` stops it and keeps back its reply. Its trigger is `federation`;
+ * its run and its session are this deployment's own, under ids minted here.
+ *
  * Admission. The daemon reads none of Home's access records, so it cannot ask
  * whether whoever queued a run may still start it. Home asks, and then admits
  * the run ({@link admitManagedRun}): a run of Home's tenant that a command
@@ -148,6 +155,7 @@ import {
   MANAGED_RUN_HANDLER,
   MANAGED_RUN_PLANE,
   type ManagedRunPlane,
+  RunCancelledError,
   isReservedTenantName,
 } from "./coded";
 import { estimateRunUsage } from "./estimate";
@@ -167,6 +175,9 @@ const API_TRIGGER: Trigger = Object.freeze({ kind: "api" });
 
 /** What started a scheduled run whose scope names no lane. */
 const SCHEDULE_TRIGGER: Trigger = Object.freeze({ kind: "schedule" });
+
+/** What started a run another deployment asked for. */
+const FEDERATION_TRIGGER: Trigger = Object.freeze({ kind: "federation" });
 
 /**
  * What started a run: the API, for a work item when it serves one, through the door its
@@ -316,11 +327,32 @@ export type ManagedRuns = {
    */
   claimQueued(): Promise<void>;
   /**
+   * Run one authorized call of another deployment as a run of `tenant`, in that
+   * tenant's scope (`withTenant`), and answer its reply. It is reserved against the
+   * tenant's budget, recorded, counted and cancelled as an API run is; a paused
+   * `intakeGate` or a spent budget rejects with `budget exceeded: …`, with no row.
+   * A turn that throws ends its run and rejects with the same error. A cancelled run
+   * rejects with "run <id> was cancelled" and answers nothing of what it had written.
+   *
+   * `input` is not classified here: hand it text the gateway already classified at
+   * TrustOrigin "federation", inside that call's `withInboundContent` scope, as the
+   * gateway's federation `dispatch` is called.
+   */
+  runFederated(args: FederatedRunArgs): Promise<string>;
+  /**
    * Run one scheduled turn in its tenant's scope (`withTenant`) and answer its
    * reply, recorded with the tenant, the session and the lane whose scope it is
    * called in. A turn that throws ends its run and rejects with the same error.
    */
   runScheduled(args: ScheduledRunArgs): Promise<string>;
+};
+
+/** One call of another deployment, as {@link ManagedRuns.runFederated} takes it. */
+export type FederatedRunArgs = {
+  /** The tenant the call runs as. */
+  readonly tenant: Tenant;
+  /** The peer's payload, classified at "federation". */
+  readonly input: string;
 };
 
 /** One scheduled turn of a tenant, as {@link ManagedRuns.runScheduled} takes it. */
@@ -760,7 +792,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
   const execution = env["CREWHAUS_EXECUTION_ID"];
   const executionField =
     execution !== undefined && EXECUTION_RUN_ID_RE.test(execution) ? { execution } : {};
-  const deploymentId = env["CREWHAUS_DEPLOYMENT_ID"];
+  const deploymentId = env["CREWHAUS_DEPLOYMENT_ID"] || undefined;
   const resumeTtlMs = Number(env["CREWHAUS_RESUME_IDEM_TTL_MS"] ?? 300_000);
   const resumeStore = createInMemoryIdempotencyStore<ManagedTurn>();
   const live = new Map<string, LiveRun>();
@@ -964,6 +996,8 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     readonly workItem?: string;
     /** The door the command that queued it came through. */
     readonly via?: ReceiptVia;
+    /** What started the run. Absent, what the two fields above say. */
+    readonly trigger?: Trigger;
     readonly rows: RunRows;
     readonly run: LiveRun;
     readonly log: AuditLog;
@@ -975,7 +1009,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
    */
   function runTurn(plan: TurnPlan): Promise<ManagedRunResult> {
     const scope: RunScope = {
-      trigger: triggerFor(plan.workItem, plan.via),
+      trigger: plan.trigger ?? triggerFor(plan.workItem, plan.via),
       ...(plan.resumeScope !== undefined ? { resumeScope: plan.resumeScope } : {}),
       ...(plan.subject !== undefined ? { subject: plan.subject } : {}),
       ...(plan.workItem !== undefined ? { workItem: plan.workItem } : {}),
@@ -1406,6 +1440,91 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     }
   }
 
+  /** Run one federated call: see {@link ManagedRuns.runFederated}. */
+  async function runFederated(args: FederatedRunArgs): Promise<string> {
+    const { tenant, input } = args;
+    const gate = opts.intakeGate?.();
+    if (gate?.paused === true) {
+      throw new Error(
+        `budget exceeded: intake paused (SLO)${gate.reason !== undefined ? ` — ${gate.reason}` : ""}`,
+      );
+    }
+    const runId = mintRunId();
+    const run: LiveRun = { tenantId: tenant.id, cancelled: false };
+    live.set(runId, run);
+    const cancelled = (): boolean =>
+      run.cancelled || (run.ctx !== undefined && isCancelReason(run.ctx.abortSignal));
+    try {
+      const reply = await reservedTurn(tenant, input, runId, run);
+      // Asked last, so every cancel that was accepted keeps the reply here.
+      if (!cancelled()) return reply;
+    } catch (err) {
+      if (!cancelled()) throw err;
+    } finally {
+      live.delete(runId);
+    }
+    throw new RunCancelledError(runId);
+  }
+
+  /** The federated run while its estimate counts against its tenant's budget. */
+  async function reservedTurn(
+    tenant: Tenant,
+    input: string,
+    runId: string,
+    run: LiveRun,
+  ): Promise<string> {
+    const budget = opts.budgetStore;
+    const estimate = estimateUsage({ method: "runs.create", params: { input } });
+    const reservation = await budget?.tryReserve(tenant.id, estimate, tenant.budget);
+    if (reservation?.ok === false) {
+      throw new Error(
+        `budget exceeded: ${reservation.reason} tokens ${reservation.total}/${reservation.limit}`,
+      );
+    }
+    try {
+      return await withTenant(tenant, () => federatedTurn(tenant, input, runId, run));
+    } finally {
+      await budget?.release(tenant.id, estimate);
+    }
+  }
+
+  /**
+   * The federated run itself, in its tenant's scope: a conversation of its own, resumed as
+   * its session, with no subject: a federated call names a deployment, not a person. While
+   * intake is closed no row is written, and the loop refuses the turn itself.
+   */
+  async function federatedTurn(
+    tenant: Tenant,
+    input: string,
+    runId: string,
+    run: LiveRun,
+  ): Promise<string> {
+    const log = await opts.getAuditLog(tenant);
+    await checkPolicy(log, tenant, input);
+    const sessionId = `sess_${randomBytes(8).toString("hex")}`;
+    const resumeScope = sessionScope(sessionId);
+    const trigger = FEDERATION_TRIGGER;
+    const started =
+      intakeVerdict(harnessDir).state === "closed"
+        ? NO_ROWS
+        : claimAndStart(runId, tenant.id, { session: sessionId, resumeScope, trigger }, false);
+    const { reply } = await runTurn({
+      runId,
+      tenant,
+      sessionId,
+      input,
+      isResume: false,
+      resumeScope,
+      subject: undefined,
+      trigger,
+      rows: started === "taken" ? NO_ROWS : started,
+      run,
+      log,
+    });
+    if (reply === undefined) throw new Error(`run ${runId} ended without a reply`);
+    return reply;
+  }
+
   /** Run one scheduled turn in its tenant's scope, whatever scope it is called in. */
   async function runScheduled(args: ScheduledRunArgs): Promise<string> {
     return withTenant(args.tenant, () => scheduledTurn(args));
@@ -1643,6 +1762,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     handler,
     resolveRunEvents,
     claimQueued: () => claimQueued().catch(() => undefined),
+    runFederated,
     runScheduled,
     async start(): Promise<void> {
       if (started) return;

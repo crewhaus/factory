@@ -6,7 +6,12 @@
  */
 import { join } from "node:path";
 import { type AttentionChoice, SESSION_ID_RE } from "@crewhaus/control-contract";
-import { REVIEW_KINDS, isReviewQueueEntry } from "@crewhaus/feedback-distill";
+import {
+  REVIEW_KINDS,
+  type ReviewQueueEntry,
+  isReviewQueueEntry,
+  quotedConversationOf,
+} from "@crewhaus/feedback-distill";
 import { attIdOf } from "../ids";
 import { decideChoice, draftItem, msOf, timeOf } from "../items";
 import { type AttentionReader, READ_CAPS } from "../read";
@@ -77,13 +82,27 @@ export function readReviewSection(
   return { stamp, facts, ...(read.truncated ? { truncated: true as const } : {}) };
 }
 
-/** Each open entry's excerpt, read now, for a caller who may read the content. */
-export function reviewBodies(dir: string, reader: AttentionReader): ReadonlyMap<string, unknown> {
-  const out = new Map<string, unknown>();
-  const read = reader.tail(dir, REVIEW_QUEUE_REL, READ_CAPS);
+/** An entry's excerpt, or that it quotes a conversation this caller may not read. */
+export type ReviewBody = { readonly excerpt: string } | { readonly withheld: true };
+
+/**
+ * Each open entry's excerpt, read now, for a caller who may read the content; one that quotes
+ * a conversation kept from them ({@link ItemContext.sessionShown}) says so in its place.
+ */
+export function reviewBodies(
+  ctx: Pick<ItemContext, "dir" | "sessionShown">,
+  reader: AttentionReader,
+): ReadonlyMap<string, ReviewBody> {
+  const out = new Map<string, ReviewBody>();
+  const read = reader.tail(ctx.dir, REVIEW_QUEUE_REL, READ_CAPS);
   if (read.state !== "read") return out;
   for (const [id, entry] of latestById(read.records)) {
-    if (typeof entry["context"] === "string") out.set(id, entry["context"]);
+    const excerpt = entry["context"];
+    if (typeof excerpt !== "string" || entry["status"] === "resolved") continue;
+    // Each kept line passed the queue's own guard, so it has a kind and a reference.
+    const quoted = quotedConversationOf(entry as unknown as ReviewQueueEntry);
+    const shown = quoted === undefined || (ctx.sessionShown?.(quoted.session) ?? true);
+    out.set(id, shown ? { excerpt } : { withheld: true });
   }
   return out;
 }
@@ -98,7 +117,7 @@ function choicesOf(att: string, fact: ReviewFact): AttentionChoice[] {
 export function reviewItems(
   section: ReviewSection,
   ctx: ItemContext,
-  bodies: ReadonlyMap<string, unknown> | undefined,
+  bodies: ReadonlyMap<string, ReviewBody> | undefined,
 ): Drafted[] {
   const out: Drafted[] = [];
   for (const fact of section.facts) {
@@ -130,8 +149,10 @@ export function reviewItems(
                 at: fact.resolvedTs ?? fact.ts,
               },
             }),
-        ...(body !== undefined ? { body: { excerpt: body } } : {}),
-        ...(open && !ctx.content ? { bodyWithheld: true as const } : {}),
+        ...(body !== undefined && "excerpt" in body ? { body: { excerpt: body.excerpt } } : {}),
+        ...(open && (!ctx.content || (body !== undefined && "withheld" in body))
+          ? { bodyWithheld: true as const }
+          : {}),
         since: fact.ts,
         latestAt: msOf(fact.ts) ?? 0,
         freshness: ctx.freshness,

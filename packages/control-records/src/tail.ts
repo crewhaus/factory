@@ -7,7 +7,7 @@
  */
 import { closeSync } from "node:fs";
 import type { CursorPosition } from "@crewhaus/control-contract";
-import type { SafeFsCode } from "@crewhaus/tool-safety/fs";
+import { type SafeFsCode, quotePath } from "@crewhaus/tool-safety/fs";
 import { openRecordFd, requireCap } from "./io";
 import {
   type RawLine,
@@ -105,7 +105,7 @@ export function readTail(root: string, given: string, options: TailOptions): Tai
     return {
       state: "refused",
       code: "io-error",
-      reason: `${JSON.stringify(given)} could not be read${typeof code === "string" ? `: ${code}` : ""}`,
+      reason: `${quotePath(given)} could not be read${typeof code === "string" ? `: ${code}` : ""}`,
     };
   } finally {
     closeSync(opened.fd);

@@ -117,8 +117,10 @@ import {
   resolveCrewhausBin,
   runClassFor,
   runPreflightGate,
+  stampEnv,
   systemClock,
 } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { runDetail, runLogFile } from "@crewhaus/harness-supervisor/run-detail";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { cliAgreementPort } from "./agreement-port";
@@ -126,6 +128,7 @@ import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
 import { residentState } from "./hangar-service";
+import { homeLeaseOf } from "./mutating-lease";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
 import { exitLines, jsonOut, printable } from "./printable";
 import type { CliFamily } from "./verbs";
@@ -473,8 +476,15 @@ export function supervisorFor(
         ops,
         // The env the SPAWN receives — a prep step patching the bundle needs
         // the same credentials the daemon will run with, which is what the
-        // `run.sh` wrapper it replaces has today.
-        env: mergedSpawnEnv(env, harness.dir).env as Record<string, string>,
+        // `run.sh` wrapper it replaces has today. The compile and the hooks of a run
+        // started for the control API are told the names the run itself is told, and the
+        // lease of the Home job this process is, when it is one: they run under it.
+        env: stampEnv(
+          mergedSpawnEnv(env, harness.dir).env as Record<string, string>,
+          run.apiRun === undefined
+            ? {}
+            : homeSpawnEnv({}, homeLeaseOf(harness.dir, env)?.leaseRef, env),
+        ),
         crewhausBin: resolveCrewhausBin(harness.dir),
         ...(opts.clock !== undefined ? { clock: opts.clock } : {}),
         ...(prep.compile !== undefined ? { compile: prep.compile } : {}),

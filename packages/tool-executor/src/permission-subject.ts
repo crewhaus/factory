@@ -83,7 +83,9 @@
  *      expands is read as every path it can list; a script that is one with
  *      a wildcard before its last name cannot be placed. A word that cannot
  *      be placed — also one with a `..` after a name and no reader (the edge
- *      worker) — is flagged `outsideWorkspace`.
+ *      worker) — is flagged `outsideWorkspace`. So is a line that could not
+ *      be followed to its end, as one that nests deeper than is read: not
+ *      each of its words is there to be placed.
  *    - a field declared `within` another is written `<qualifier>/<value>` —
  *      except a `command`, whose `within` names the directory it runs in:
  *      the program `./build.sh` names is another program in `src/`. A
@@ -572,6 +574,8 @@ function valuesOf(
           // when the program it names is a shell, an eval or an env -S.
           const shellLine = arg.shell === true && words === undefined;
           const shell = shellLine ? { shell: true } : {};
+          // Told apart from its own words put another way, which stand beside it.
+          const written = shellLine ? { written: raw } : {};
           // The lines an argv hands a shell: one it runs with `-c`, and the
           // text the call puts on the input of a shell given no script.
           const shellLines =
@@ -594,18 +598,26 @@ function valuesOf(
           // (the Bash tool's, or one an argv hands to `sh -c`). A string that
           // is neither, and runs nowhere in particular, is code for a sandboxed
           // interpreter (`Python`'s `code`), not a command line.
-          const found = programWords(argv);
+          const readings = programReadings(argv);
           const own = shellLine
             ? readShellPrograms([raw], where)
             : words !== undefined || arg.within !== undefined
-              ? readCommand(argv, found, [{ runsIn, prefix: "" }], where, {
-                  rewrite: true,
-                  shell: false,
-                })
+              ? inEveryReading(
+                  readings.map((found) =>
+                    readCommand(argv, found, [{ runsIn, prefix: "" }], where, {
+                      rewrite: true,
+                      shell: false,
+                    }),
+                  ),
+                )
               : NOTHING_READ;
           // A line an argv hands a shell starts where the wrappers before
           // the shell moved to (`env -C dir sh -c …`).
-          const handed = readShellPrograms(shellLines, where, chdirPrefix(found));
+          const handed = inEveryReading(
+            [...new Set(readings.map(chdirPrefix))].map((prefix) =>
+              readShellPrograms(shellLines, where, prefix),
+            ),
+          );
           // A word that lands elsewhere than it reads is put in its place for
           // an allow. A line an argv hands a shell cannot have it put in, so
           // no scoped allow grants the argv; one the Bash tool runs is
@@ -636,6 +648,7 @@ function valuesOf(
                 ...new Set([raw, ...(words ?? []), ...read.spellings, ...programSpellings]),
               ],
               ...shell,
+              ...written,
               ...(unplaceable ? { outsideWorkspace: true } : {}),
               ...(every === true ? { standsForAny: [""] } : {}),
             });
@@ -655,7 +668,7 @@ function valuesOf(
             values.push({
               kind: "command",
               canonical: [canonical],
-              ...(spellings.length > 0 ? { spellings } : {}),
+              ...(spellings.length > 0 ? { spellings, ...written } : {}),
               ...shell,
               ...(anyAfter !== undefined ? { standsForAny: anyAfter } : {}),
             });
@@ -924,8 +937,9 @@ type ProgramsReading = {
   /** Some word lands elsewhere than it reads. */
   readonly moved: boolean;
   /**
-   * Where some word lands could not be worked out: every deny or ask fires,
-   * and only an allow naming every command grants it.
+   * Where some word lands could not be worked out, or a line has more in it
+   * than is read: every deny or ask fires, and only an allow naming every
+   * command grants it.
    */
   readonly unplaceable: boolean;
   /**
@@ -956,6 +970,42 @@ const NOTHING_READ: ProgramsReading = {
   patterns: [],
   placed: [],
 };
+
+/**
+ * Which words of an argv name code it runs, as a deny reads its options and as
+ * an allow does (`programWords`): one reading where the two agree.
+ */
+function programReadings(argv: ReadonlyArray<string>): ReadonlyArray<ProgramWords> {
+  const deny = programWords(argv);
+  const allow = programWords(argv, undefined, true);
+  return JSON.stringify(deny) === JSON.stringify(allow) ? [deny] : [deny, allow];
+}
+
+/**
+ * The readings of one command as one: a deny or ask fires on what any of them
+ * places, and an allow has to hold for each. One set of words cannot say so
+ * where they put different ones in place, so no scoped allow grants it then.
+ */
+function inEveryReading(readings: ReadonlyArray<ProgramsReading>): ProgramsReading {
+  const [first = NOTHING_READ, ...others] = readings;
+  if (others.length === 0) return first;
+  const inPlace = readings.map((r) => [r.rewritten, r.rewrittenAsText].map((w) => w?.join(" ")));
+  const agree = new Set(inPlace.map((texts) => JSON.stringify(texts))).size === 1;
+  const all = (of: (r: ProgramsReading) => ReadonlyArray<string>): string[] => [
+    ...new Set(readings.flatMap(of)),
+  ];
+  return {
+    ...(agree ? first : {}),
+    moved: readings.some((r) => r.moved),
+    unplaceable: readings.some((r) => r.unplaceable),
+    ungrantable: !agree || readings.some((r) => r.ungrantable),
+    spellings: [
+      ...new Set([...all((r) => r.spellings), ...inPlace.flat().filter((w) => w !== undefined)]),
+    ],
+    patterns: all((r) => r.patterns),
+    placed: all((r) => r.placed),
+  };
+}
 
 /** How {@link readCommand} reads one command's words. */
 type CommandReadingOptions = {
@@ -1345,7 +1395,8 @@ function chdirPrefix(found: ProgramWords): string {
  * at every level a deny reads (`shellProgramWords`), with their quoting
  * taken off, from each directory it may run in. `prefix` is where a wrapper
  * moved the argv that hands the line to a shell (`""` for nowhere,
- * `undefined` when that cannot be told).
+ * `undefined` when that cannot be told). A line that was not read to its end
+ * (`stopped`) holds words that cannot be placed.
  */
 function readShellPrograms(
   lines: ReadonlyArray<string>,
@@ -1359,7 +1410,9 @@ function readShellPrograms(
   let unplaceable = false;
   let ungrantable = false;
   for (const line of lines) {
-    for (const command of shellProgramWords(line)) {
+    const { commands, stopped } = shellProgramWords(line);
+    unplaceable ||= stopped !== undefined;
+    for (const command of commands) {
       // A script an interpreter reads on its input (`sh < x.sh`) is read as
       // the one it is handed, and the `<` kept in front of it. The shell that
       // runs the line opens it, through the kernel, whatever reads it.

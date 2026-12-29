@@ -59,7 +59,7 @@ The fabric has **two symmetric halves**: a source side (classify content coming 
 | MCP tool responses, and tool definitions (name, description, every schema key and string) at registration | `"mcp"` | [packages/tool-mcp](packages/tool-mcp) |
 | Sub-agent `finalMessage` | `"subagent"` | [packages/sub-agent-spawner](packages/sub-agent-spawner) |
 | Inbound channel text | `"channel"` | [packages/channel-adapter-base](packages/channel-adapter-base) (via the generated channel-bot `runTurn`) |
-| Federation peer payloads | `"federation"` | [packages/federation-router](packages/federation-router) |
+| Federation peer payloads | `"federation"` | [packages/federation-router](packages/federation-router) (the caller's side: a peer's reply); [packages/gateway-server](packages/gateway-server) (an inbound call, after the peer is authorized and before `dispatch`: a malicious payload is refused, and kept text tags the run's first `RunContext` through run-context's `withInboundContent`) |
 | Skill bodies | `"skill"` | [packages/skills-registry](packages/skills-registry) |
 | Compaction summaries | `"compaction"` | `packages/compaction-*` |
 | Tool results | `"tool"` | [packages/runtime-core](packages/runtime-core); on a Worker build, [packages/worker-runtime](packages/worker-runtime) (`runWorkerLoop`, before the next model call) |

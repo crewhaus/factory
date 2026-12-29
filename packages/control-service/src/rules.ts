@@ -26,14 +26,19 @@ import {
   type StandingRuleReason,
   type StandingRuleRow,
   casAppendEachLocked,
+  casAppendForLineLocked,
   casAppendLocked,
+  moveRefusal,
+  namedFromInside,
   proposalState,
   readProposals,
   readRecordFile,
   readStandingRules,
   ruleIsLive,
+  standingRuleOf,
   standingRulesLedger,
   withLedgerLock,
+  withLedgerLockOrRefusal,
 } from "@crewhaus/control-records";
 import { specRevision } from "@crewhaus/ir/policy";
 import {
@@ -48,12 +53,14 @@ import {
   removeSettingsRule,
   removeSettingsRules,
   settingsFilePath,
+  settingsWriteRefusal,
 } from "@crewhaus/permission-engine";
 import { CREDENTIAL_FORM_WORDS, type CredentialForm, credentialFormIn } from "@crewhaus/spec-patch";
 import { lexicalPathValues, operativeValuesOf } from "@crewhaus/tool-executor";
 import { TOOL_REGISTRY } from "@crewhaus/tool-registry-manifest";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import type { DecisionActor, Decisions } from "./decisions";
+import { isSpent } from "./unwritten";
 
 export { carriesCredential } from "@crewhaus/spec-patch";
 
@@ -293,7 +300,7 @@ async function endExpiredLocked(harnessDir: string, nowMs: number): Promise<void
   const patterns = new Set<string>();
   for (const [i, row] of due.entries()) {
     const answer = answers[i];
-    if (answer?.ok && answer.applied) patterns.add(row.pattern);
+    if (answer !== undefined && isSpent(answer)) patterns.add(row.pattern);
   }
   for (const row of read.rows) if (ruleIsLive(row, nowMs)) patterns.delete(row.pattern);
   if (patterns.size > 0) removeSettingsRules(harnessDir, { type: "alwaysAllow", patterns });
@@ -306,7 +313,8 @@ async function endExpiredLocked(harnessDir: string, nowMs: number): Promise<void
  * rule ended, with the rows read again under the lock: an `expired` row each, and the
  * settings entry of a pattern no live row still names is removed. A harness with no rules
  * file, or none past its end, is never touched. Answers how many patterns were looked at
- * under the lock (0 when nothing was due).
+ * under the lock (0 when nothing was due). A rule whose newest move can't be read may be due and
+ * is not ended: once the others are, it throws with each of them and why.
  *
  * First consumer: Home's `standing-rules` sweep.
  */
@@ -314,13 +322,15 @@ export async function endExpiredRules(harnessDir: string, nowMs: number): Promis
   const read = readStandingRules(harnessDir);
   if (read.state !== "present") return 0;
   const due = read.rows.filter((row) => row.state === "active" && !ruleIsLive(row, nowMs));
-  if (due.length === 0) return 0;
-  const answer = await withLedgerLock(standingRulesLedger(harnessDir), async () => {
-    await endExpiredLocked(harnessDir, nowMs);
-    return due.length;
-  });
-  if (typeof answer === "number") return answer;
-  throw new Error(answer.reason);
+  if (due.length > 0) {
+    const answer = await withLedgerLock(standingRulesLedger(harnessDir), () =>
+      endExpiredLocked(harnessDir, nowMs),
+    );
+    if (answer !== undefined) throw new Error(answer.reason);
+  }
+  const unread = [...(read.unread ?? [])].map(([id, why]) => `${id}: ${notStopped(why)}`);
+  if (unread.length > 0) throw new Error(unread.join("; "));
+  return due.length;
 }
 
 /** Throw unless the settings file reads: nothing is written beside a file that does not. */
@@ -360,8 +370,27 @@ export type RuleWriteAnswer =
   | { readonly ok: true; readonly rule: StandingRuleRow; readonly settingsPath: string }
   | { readonly ok: false; readonly reason: string };
 
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+/** What an error says, with the harness's files named by their place in it. */
+function reasonIn(harnessDir: string, err: unknown): string {
+  return namedFromInside(harnessDir, err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * Why no standing rule can be made in the harness now, or `undefined`: its record can't be locked or
+ * takes no line or claim, or the settings file its entry goes to can't be read or replaced. It is
+ * asked before the yes a rule is made from. Nothing is written.
+ *
+ * First consumers: an owner's answer to a request for a rule, and an owner's `always`.
+ */
+export async function standingRuleRefusal(harnessDir: string): Promise<string | undefined> {
+  const closed = await moveRefusal(standingRulesLedger(harnessDir), mintId("rule"));
+  if (closed !== undefined) return closed.reason;
+  try {
+    assertSettingsReadable(harnessDir);
+  } catch (err) {
+    return reasonIn(harnessDir, err);
+  }
+  return settingsWriteRefusal(harnessDir);
 }
 
 /**
@@ -369,10 +398,11 @@ function messageOf(err: unknown): string {
  * decision the rule is made from whether it still stands (`derivesFrom`), write the row,
  * then the settings entry. A decision that does not stand, or whose check throws, makes
  * no row and no entry. When the entry cannot be written the row is revoked again, so no
- * rule stands that allows nothing. A pattern or tool holding a control,
- * bidirectional-text or other invisible character, and an end that is not after `now` or
- * is more than {@link MAX_RULE_DAYS} days after it, are refused before anything is
- * written.
+ * rule stands that allows nothing. The row of a rule an owner was asked for stays instead:
+ * their yes is used, and granting the request again writes the entry. A pattern or tool
+ * holding a control, bidirectional-text or other invisible character, and an end that is
+ * not after `now` or is more than {@link MAX_RULE_DAYS} days after it, are refused before
+ * anything is written.
  */
 export async function createStandingRule(write: RuleWrite): Promise<RuleWriteAnswer> {
   const { harnessDir, now } = write;
@@ -382,19 +412,19 @@ export async function createStandingRule(write: RuleWrite): Promise<RuleWriteAns
   const endProblem = ruleEndProblem(write.expiresAt, now);
   if (endProblem !== undefined) return { ok: false, reason: endProblem };
   const ledger = standingRulesLedger(harnessDir);
-  const answer = await withLedgerLock(ledger, async (): Promise<RuleWriteAnswer> => {
+  const answer = await withLedgerLockOrRefusal(ledger, async (): Promise<RuleWriteAnswer> => {
     try {
       assertSettingsReadable(harnessDir);
       await endExpiredLocked(harnessDir, now);
     } catch (err) {
-      return { ok: false, reason: messageOf(err) };
+      return { ok: false, reason: reasonIn(harnessDir, err) };
     }
     if (write.derivedFrom !== undefined) {
       let gone: string | undefined;
       try {
         gone = write.derivesFrom();
       } catch (err) {
-        gone = messageOf(err);
+        gone = reasonIn(harnessDir, err);
       }
       if (gone !== undefined) return { ok: false, reason: gone };
     }
@@ -415,27 +445,46 @@ export async function createStandingRule(write: RuleWrite): Promise<RuleWriteAns
       ...(write.cmd !== undefined ? { cmd: write.cmd } : {}),
       state: "active",
     };
-    const made = await casAppendLocked(ledger, id, null, row);
+    const made = await casAppendForLineLocked(ledger, id, null, row);
     if (!made.ok) return { ok: false, reason: made.reason };
-    if (!made.applied) return { ok: false, reason: "the rule's id was taken" };
+    let rule = row;
+    if (!made.applied) {
+      // The same rule, claimed by an earlier try that could not finish it: it is finished here.
+      const earlier = made.current === null ? undefined : standingRuleOf(made.current);
+      const same =
+        write.proposal !== undefined &&
+        earlier?.state === "active" &&
+        earlier.proposal === write.proposal &&
+        earlier.pattern === row.pattern;
+      if (!same) return { ok: false, reason: "the rule's id was taken" };
+      rule = earlier;
+    }
     try {
       const written = appendSettingsRule(harnessDir, {
         type: "alwaysAllow",
         pattern: write.pattern,
       });
-      return { ok: true, rule: row, settingsPath: written.path };
+      return { ok: true, rule, settingsPath: written.path };
     } catch (err) {
+      if (write.proposal !== undefined) {
+        const reason = `the rule is recorded and allows nothing yet: ${reasonIn(harnessDir, err)}. Grant the request again to finish it`;
+        return { ok: false, reason };
+      }
       await casAppendLocked(ledger, id, "active", {
-        ...row,
+        ...rule,
         state: "revoked",
         revokedAt: iso(now),
         revokedBy: write.createdBy,
       });
-      return { ok: false, reason: messageOf(err) };
+      return { ok: false, reason: reasonIn(harnessDir, err) };
     }
   });
   return lockRefused(answer) ? { ok: false, reason: answer.reason } : answer;
 }
+
+/** Why a rule whose newest move can't be read was not ended. */
+export const notStopped = (why: string): string =>
+  `this rule was not stopped, since what was last changed about it can't be read: ${why}`;
 
 export type RevokeAnswer =
   | {
@@ -459,14 +508,14 @@ export async function revokeStandingRule(input: {
   readonly now: number;
 }): Promise<RevokeAnswer> {
   const { harnessDir, id, now } = input;
-  const answer = await withLedgerLock(
+  const answer = await withLedgerLockOrRefusal(
     standingRulesLedger(harnessDir),
     async (): Promise<RevokeAnswer> => {
       try {
         assertSettingsReadable(harnessDir);
         await endExpiredLocked(harnessDir, now);
       } catch (err) {
-        return { outcome: "unavailable", reason: messageOf(err) };
+        return { outcome: "unavailable", reason: reasonIn(harnessDir, err) };
       }
       return revokeLocked(harnessDir, id, input.revokedBy, now);
     },
@@ -488,6 +537,8 @@ async function revokeLocked(
   const ledger = standingRulesLedger(harnessDir);
   const read = readStandingRules(harnessDir);
   if (read.state === "unreadable") return { outcome: "unavailable", reason: read.reason };
+  const hidden = read.state === "present" ? read.unread?.get(id) : undefined;
+  if (hidden !== undefined) return { outcome: "unavailable", reason: notStopped(hidden) };
   const rows = read.state === "present" ? read.rows : [];
   const current = rows.find((row) => row.id === id);
   if (current === undefined) return { outcome: "not-found" };
@@ -499,8 +550,9 @@ async function revokeLocked(
     revokedBy,
   };
   const moved = await casAppendLocked(ledger, id, "active", revoked);
-  if (!moved.ok) return { outcome: "unavailable", reason: moved.reason };
-  if (!moved.applied) return { outcome: "ended", rule: current };
+  // One that is claimed is revoked, whatever happens to its line.
+  if (!moved.ok && moved.claimed !== true) return { outcome: "unavailable", reason: moved.reason };
+  if (moved.ok && !moved.applied) return { outcome: "ended", rule: current };
   const stillNamed = rows.some(
     (row) => row.id !== id && row.pattern === current.pattern && ruleIsLive(row, now),
   );
@@ -513,7 +565,7 @@ async function revokeLocked(
     return { outcome: "revoked", rule: revoked, settingsRemoved: removed.removed };
   } catch (err) {
     // The row stands revoked, and an entry the record names loads only while a row is live.
-    return { outcome: "unavailable", reason: messageOf(err) };
+    return { outcome: "unavailable", reason: reasonIn(harnessDir, err) };
   }
 }
 
@@ -524,6 +576,8 @@ export type DerivedRulesAnswer =
       readonly state: "read";
       /** Part of the rules file could not be read: a rule made from the decision may stand. */
       readonly anomalies: boolean;
+      /** The rules whose newest move can't be read, by id: each may be made from it, and none is ended. */
+      readonly unread: readonly string[];
       /** Each live rule made from the decision, and what ending it answered when it was ended. */
       readonly rules: ReadonlyArray<{
         readonly row: StandingRuleRow;
@@ -561,17 +615,19 @@ export async function endDerivedRules(input: {
             )
           : [];
       const anomalies = read.state === "present" && read.anomalies.length > 0;
+      const unread = [...((read.state === "present" ? read.unread : undefined)?.keys() ?? [])];
       if (!input.end || live.length === 0) {
-        return { state: "read", anomalies, rules: live.map((row) => ({ row })) };
+        return { state: "read", anomalies, unread, rules: live.map((row) => ({ row })) };
       }
       try {
         assertSettingsReadable(harnessDir);
         await endExpiredLocked(harnessDir, input.now());
       } catch (err) {
-        const reason = messageOf(err);
+        const reason = reasonIn(harnessDir, err);
         return {
           state: "read",
           anomalies,
+          unread,
           rules: live.map((row) => ({ row, ended: { outcome: "failed" as const, reason } })),
         };
       }
@@ -588,14 +644,17 @@ export async function endDerivedRules(input: {
             ended: await revokeLocked(harnessDir, row.id, revokedBy, input.now()),
           });
         } catch (err) {
-          rules.push({ row, ended: { outcome: "failed", reason: messageOf(err) } });
+          rules.push({ row, ended: { outcome: "failed", reason: reasonIn(harnessDir, err) } });
         }
       }
-      return { state: "read", anomalies, rules };
+      return { state: "read", anomalies, unread, rules };
     },
   ).catch(
     // A lock that cannot be taken, or a step that throws: a rule made from `ref` may stand.
-    (err: unknown): DerivedRulesAnswer => ({ state: "unreadable", reason: messageOf(err) }),
+    (err: unknown): DerivedRulesAnswer => ({
+      state: "unreadable",
+      reason: reasonIn(harnessDir, err),
+    }),
   );
   return lockRefused(answer) ? { state: "unreadable", reason: answer.reason } : answer;
 }
@@ -608,8 +667,12 @@ export type LegacyAllow = {
   readonly verb: string;
 };
 
-/** The settings file's `alwaysAllow` patterns, or `undefined` when it cannot be read. */
-function settingsAllows(harnessDir: string): readonly string[] | undefined {
+/**
+ * The settings file's `alwaysAllow` patterns, or `undefined` when it cannot be read.
+ *
+ * First consumers: the list of allows no rule names, and an owner's yes whose rule is not finished.
+ */
+export function settingsAllows(harnessDir: string): readonly string[] | undefined {
   let root: unknown;
   try {
     root = JSON.parse(readRegularText(settingsFilePath(harnessDir), RECORD_MAX_BYTES));
@@ -662,7 +725,7 @@ export async function revokeLegacyAllow(input: {
   readonly pattern: string;
 }): Promise<LegacyRevokeAnswer> {
   const { harnessDir, pattern } = input;
-  const answer = await withLedgerLock(
+  const answer = await withLedgerLockOrRefusal(
     standingRulesLedger(harnessDir),
     async (): Promise<LegacyRevokeAnswer> => {
       const read = readStandingRules(harnessDir);
@@ -676,7 +739,7 @@ export async function revokeLegacyAllow(input: {
           ? { outcome: "removed", path: removed.path }
           : { outcome: "not-found" };
       } catch (err) {
-        return { outcome: "unavailable", reason: messageOf(err) };
+        return { outcome: "unavailable", reason: reasonIn(harnessDir, err) };
       }
     },
   );

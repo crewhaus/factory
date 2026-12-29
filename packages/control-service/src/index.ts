@@ -521,6 +521,7 @@ export {
   runMarksOf,
   runNamesExecutionOf,
   servedOverview,
+  standingOverview,
   servedRunRow,
   wholeRunsRead,
 } from "./projector";
