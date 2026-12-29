@@ -80,6 +80,8 @@ export type ApprovalRecord = {
   readonly deferredUntil?: string;
   /** The lowest class that may decide it; absent counts as `operator`. */
   readonly requiredClass?: string;
+  /** `people` when its conversation used private profile notes: it is read without its input. */
+  readonly sensitivity?: string;
 };
 
 export type ApprovalStatusName =
@@ -135,6 +137,13 @@ export function statusOf(a: ApprovalRecord): ApprovalStatusName {
   return "pending";
 }
 
+/** A record as these tools read it: one about people with no input, and no digest of it. */
+function withoutPrivateInput(record: ApprovalRecord): ApprovalRecord {
+  if (record.sensitivity !== "people") return record;
+  const { input: _input, ...rest } = record;
+  return { ...rest, inputHash: "" };
+}
+
 export type FoldResult = {
   readonly records: readonly ApprovalRecord[];
   /** Lines that parsed as JSON but were not approval records. */
@@ -146,7 +155,8 @@ export type FoldResult = {
  * Fold one approvals log the store's way: first decision wins, and a decision
  * or supersede claim beside the file (`approvals.d/claims/`) outranks it. Never
  * compacts, never evicts, never repairs: a claim that cannot be read leaves the
- * file's record as it is.
+ * file's record as it is. A request of a conversation that used private profile notes comes
+ * back without its input.
  *
  * Output order is FILE order of each id's FIRST record — deterministic for a
  * given file, and re-sorted by every caller before it is shown.
@@ -154,7 +164,8 @@ export type FoldResult = {
 export function foldApprovals(path: string, maxLines?: number, maxBytes?: number): FoldResult {
   const read = readJsonlCapped(path, maxLines, maxBytes);
   const foreignLines = read.objects.filter((obj) => !isApprovalShape(obj)).length;
-  const records: readonly ApprovalRecord[] = foldWithClaims(dirname(path), read.objects).records;
+  const folded: readonly ApprovalRecord[] = foldWithClaims(dirname(path), read.objects).records;
+  const records = folded.map(withoutPrivateInput);
   return { records, foreignLines, read };
 }
 

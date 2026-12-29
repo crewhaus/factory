@@ -182,6 +182,7 @@ import { advisorSweepItems } from "./advisor";
 import {
   type ApprovalHarness,
   approvalsInbox,
+  inputShown,
   isApprovalId,
   pendingApprovalsOf,
   refusedDecisionMessage,
@@ -293,6 +294,7 @@ import {
   liveExecutionShown,
   peopleMarksOf,
   proofRefusal,
+  requestShownOf,
   sessionsShownOf,
   sessionsWithheldOf,
 } from "./people-marks";
@@ -2594,13 +2596,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           throw new HttpError(409, refusedDecisionMessage(result.outcome, result.approval));
         }
         // The decision as the v1 API serves it: who decided is never free text, and a
-        // principal id only for a caller who may look people up.
+        // principal id only for a caller who may look people up. Whether its input may be
+        // read is asked now, after the decision.
+        const { approval } = result;
+        const requestShown = requestShownOf({ hangarRoot, now }, currentRequestAccess());
         return jsonMasked({
           ok: true,
           approval: decisionView(
-            result.approval,
+            approval,
             entry.id,
-            contentVisibleToRequest(entry.id),
+            inputShown(approval, contentVisibleToRequest(entry.id), () =>
+              requestShown({ id: entry.id, dir: harnessDir }, approval),
+            ),
             now(),
             requestAllows("home.access.manage"),
           ),
@@ -3469,6 +3476,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           approvalsInbox(liveHarnesses(), {
             includeSettled: url.searchParams.get("all") !== null,
             showsContent: contentVisibleToRequest,
+            requestShown: requestShownOf({ hangarRoot, now }, currentRequestAccess()),
             labelOf: scopedNamer(signIn.snapshot(), now()),
           }),
           fleetScrub(),

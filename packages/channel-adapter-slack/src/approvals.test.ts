@@ -196,6 +196,31 @@ describe("the whole request on the card, or no grant on it", () => {
     expect(texts(msg)).toContain("`crewhaus approvals show appr_full`");
   });
 
+  test("one whose input is private says where to decide it, not that it is shown there, and offers no rule", () => {
+    const home = "https://home.example.test/#/home/needs-you?type=approvals";
+    const said = [
+      { url: home },
+      { host: "build-box", verb: "crewhaus approvals show appr_full" },
+      undefined,
+    ].map((review) => {
+      const msg = buildApprovalMessage({
+        ...base,
+        fitsCard: false,
+        inputHidden: true,
+        ...(review !== undefined ? { review } : {}),
+      });
+      expect(buttons(msg)).toEqual([DENY_ACTION_ID]);
+      for (const never of ["all of it", "--always", "approvals show", "Review"]) {
+        expect(texts(msg)).not.toContain(never);
+      }
+      expect(texts(msg)).toContain("What it sent stays hidden.");
+      return texts(msg);
+    });
+    expect(said[0]).toContain(`*Decide in Home*: <${home}|open the request>`);
+    expect(said[1]).toContain("*Decide on build-box*: `crewhaus approvals grant appr_full`");
+    expect(said[2]).toContain("*Decide*: `crewhaus approvals grant appr_full`");
+  });
+
   test("an absent fitsCard counts as not fitting", () => {
     const msg = buildApprovalMessage(base);
     expect(buttons(msg)).toEqual([DENY_ACTION_ID]);

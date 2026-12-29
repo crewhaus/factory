@@ -170,6 +170,7 @@ export {
   runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
+export { type RunInProgress, runMayHoldPeople } from "./run-people";
 export {
   type EventIdOf,
   type EventIdTap,

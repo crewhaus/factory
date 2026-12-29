@@ -64,6 +64,7 @@ export {
   hostOfUrl,
   intersectFences,
   isLoopbackHost,
+  peopleStamp,
   proxiesOf,
   proxyVariablesInEffect,
   requestRefusal,

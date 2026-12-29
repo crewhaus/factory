@@ -66,6 +66,16 @@ const KIND_WORDS = Object.freeze({
 
 const text = (value) => (typeof value === "string" && value !== "" ? value : null);
 
+/**
+ * What stands for text withheld because a conversation used private profile notes, as an
+ * answer's `hidden` says; `null` when it does not. `waits` says it can still be decided. Pure.
+ */
+export function privateNotesWords(hidden, waits) {
+  if (!Array.isArray(hidden) || !hidden.includes("people")) return null;
+  const words = "Used private profile notes, so what it sent is hidden.";
+  return waits ? `${words} It can still be allowed or refused.` : words;
+}
+
 /** A deadline as a person reads it: `14 Nov, 14:00`. Pure. */
 export function deadlineWords(iso) {
   const at = Date.parse(String(iso ?? ""));
@@ -189,7 +199,12 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
     runId,
     input:
       d.inputWithheld === true
-        ? { shown: false, note: "You may not read this harness's content, so the input is hidden." }
+        ? {
+            shown: false,
+            note:
+              privateNotesWords(d.hidden, state === "pending") ??
+              "You may not read this harness's content, so the input is hidden.",
+          }
         : Object.hasOwn(d, "input")
           ? { shown: true, value: d.input }
           : null,

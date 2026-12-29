@@ -506,6 +506,9 @@ export const decision = z
     toolName: z.string().optional(),
     inputHash: z.string().optional(),
     input: z.unknown(),
+    // Left out, and its digest with it. `hidden`: because its conversation used private profile notes.
+    inputWithheld: z.literal(true).optional(),
+    hidden: z.array(z.literal("people")).optional(),
     places: z.array(decisionPlace).optional(),
     supersedes: z
       .object({
