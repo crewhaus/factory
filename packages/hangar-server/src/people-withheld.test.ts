@@ -3,7 +3,7 @@
  * the list keeps it to its id, times and counts, and the transcript route refuses it.
  */
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { logLine, makeFixtureHarness } from "./fixture";
 import { bootTestServer } from "./testkit";
@@ -139,8 +139,8 @@ describe("legacy session routes", () => {
   test("with the sessions folder unreachable, every saved summary is withheld: a people mark may be in it", async () => {
     const t = bootTestServer({ now: () => NOW });
     try {
-      for (const holds of [true, false]) {
-        const name = holds ? "far-people" : "far-plain";
+      /** A harness with two saved summaries, and how each is answered. */
+      const summarized = async (name: string) => {
         const dir = makeFixtureHarness(join(t.harnessesRoot, name), {
           sessionIndex: {
             [TOUCHED]: { summarizedAt: "2026-08-02T00:00:00.000Z", lastAnswer: "hello there" },
@@ -152,6 +152,20 @@ describe("legacy session routes", () => {
           body: JSON.stringify({ dir }),
         });
         const id = (reg.body["entry"] as { id: string }).id;
+        const summaries = async (served: boolean) => {
+          for (const session of [TOUCHED, PLAIN]) {
+            const rel = `.crewhaus/sessions-index/${session}.json`;
+            const res = await t.api(`/api/h/${id}/inspect/raw?path=${encodeURIComponent(rel)}`);
+            expect([name, session, res.status]).toEqual([name, session, served ? 200 : 403]);
+            expect(JSON.stringify(res.body).includes("hello there")).toBe(served);
+            if (!served) expect(res.body["reason"]).toBe("people_withheld");
+          }
+        };
+        return { dir, id, summaries };
+      };
+      for (const holds of [true, false]) {
+        const name = holds ? "far-people" : "far-plain";
+        const { dir, id, summaries } = await summarized(name);
         const elsewhere = join(t.workspace, `${name}-elsewhere`);
         renameSync(join(dir, ".crewhaus", "sessions"), elsewhere);
         // What the folder outside holds decides nothing: it is never read.
@@ -168,26 +182,16 @@ describe("legacy session routes", () => {
             `${JSON.stringify({ v: 1, at: "2026-08-02T00:00:00.000Z", session: TOUCHED, grant: GRANT })}\n`,
           );
         }
-        const summaries = async (served: boolean) => {
-          for (const session of [TOUCHED, PLAIN]) {
-            const rel = `.crewhaus/sessions-index/${session}.json`;
-            const res = await t.api(`/api/h/${id}/inspect/raw?path=${encodeURIComponent(rel)}`);
-            expect([holds, session, res.status]).toEqual([holds, session, served ? 200 : 403]);
-            expect(JSON.stringify(res.body).includes("hello there")).toBe(served);
-            if (!served) expect(res.body["reason"]).toBe("people_withheld");
-          }
-        };
         await summaries(false);
         // The list is empty, and its note says why.
         const list = await t.api(`/api/h/${id}/sessions`);
         expect([list.status, list.body["sessions"]]).toEqual([200, []]);
         expect(String(list.body["note"])).toContain("unreachable");
-        // A folder of its own that has no mark says that none did, where there are no records.
-        if (holds) continue;
-        rmSync(join(dir, ".crewhaus", "sessions"));
-        mkdirSync(join(dir, ".crewhaus", "sessions"));
-        await summaries(true);
       }
+      // A folder of its own that has no mark says that none did, where there are no records.
+      const own = await summarized("own-plain");
+      expect(lstatSync(join(own.dir, ".crewhaus", "sessions")).isDirectory()).toBe(true);
+      await own.summaries(true);
     } finally {
       await t.stop();
     }

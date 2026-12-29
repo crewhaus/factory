@@ -10,6 +10,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -264,7 +265,7 @@ test("a copy asks in each folder of the state too, and one that never used a pro
   expect(touchedForCopyOf(dir, { CREWHAUS_SESSION_DIR: "named" }).undetermined).toBe(true);
   expect(touchedForCopyOf(dir, {})).toEqual(nobody);
   rmSync(join(dir, ".env"));
-  rmSync(join(state, "sessions"));
+  renameSync(join(state, "sessions"), join(dir, "led-nowhere"));
   const people = join(state, "run", "control", "people");
   mkdirSync(people, { recursive: true });
   const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: BY_RECORD };
