@@ -4,17 +4,34 @@
  * loaded by path), so a sealed answer here opens exactly as it would in a browser.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { ApiError, api, onUnauthorized } from "../assets/js/api.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { personNow } from "../assets/js/assistant/ask.js";
+import {
+  QUESTION_DRAFT,
+  TRANSCRIPT,
+  keepQuestion,
+  keepTranscript,
+  readQuestion,
+  readTranscript,
+  // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+} from "../assets/js/assistant/model.js";
 import {
   NOT_ENCRYPTED,
   OWN_KEY,
+  acceptInvite,
   boot,
   canonicalJson,
+  exchangeCode,
   parseSignInLink,
+  recover,
   signOut,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/sign-in.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { resetDiscovery } from "../assets/js/v1.js";
 
 type Jwk = { kty: "EC"; crv: "P-256"; x: string; y: string };
 type SealSecret = (seal: Jwk, secret: string, op: string) => Promise<unknown>;
@@ -286,6 +303,149 @@ describe("a Home that answers without a credential", () => {
         : refusal(401, "no_credential");
     expect((await boot()).signedIn).toBe(false);
     expect(calls.some((c) => c.path === "/api/version")).toBe(true);
+  });
+});
+
+describe("two people, one after the other in one tab", () => {
+  const ANA = "prn_01jd000000000000000000000a";
+  const BEN = "prn_01jd000000000000000000000b";
+  const ABOUT = "home/harness/hrn_0123456789abcdef";
+  let now = ANA;
+  /** Home, for whoever is signed in now. */
+  const home: Responder = async (call) => {
+    const sealed: Record<string, string> = {
+      "/api/v1/auth/exchange": "auth.exchange",
+      "/api/v1/auth/accept-invite": "auth.acceptInvite",
+      "/api/v1/auth/session": "auth.session",
+    };
+    const op = sealed[call.path];
+    if (op !== undefined) return await sealedAnswer(call, op);
+    if (call.path === "/api/v1/auth/challenge") {
+      return ok({ nonce: "n", expiresAt: "2026-11-11T00:01:00.000Z" });
+    }
+    if (call.path === "/api/version") return ok({ hangar: "0.9.0", protocolV: 1 });
+    if (call.path === "/api/v1/me") return ok({ principal: { id: now }, grants: [], can: {} });
+    if (call.path === "/api/v1") {
+      return ok({ operations: [{ id: "me.get", method: "GET", path: "/api/v1/me" }] });
+    }
+    return refusal(404, "x");
+  };
+  const wrote = (): void => {
+    const turns = [{ question: "ANA-QUESTION", answer: { text: "ANA-ANSWER" } }];
+    keepTranscript({ principal: ANA, ref: ABOUT, conversation: "cnv_1", turns });
+    keepQuestion(ANA, "ANA-DRAFT");
+  };
+  const kept = (): string[] => [TRANSCRIPT, QUESTION_DRAFT].filter((key) => storage.has(key));
+
+  beforeEach(async () => {
+    resetDiscovery();
+    now = ANA;
+    respond = home;
+    // This browser's key, saved by whoever signed in last here.
+    expect((await exchangeCode("c".repeat(43))).ok).toBe(true);
+    expect(await personNow()).toBe(ANA);
+    wrote();
+  });
+
+  // Each as the page takes it; a sign-in screen and the dialog over a page both trade a code.
+  const ways: [string, () => Promise<unknown>][] = [
+    ["the sign-in screen, or the dialog over a page", () => exchangeCode("d".repeat(43))],
+    ["an invite", () => acceptInvite(`chi_${"e".repeat(43)}`, "Ben")],
+    [
+      "a one-time link",
+      () => {
+        location["hash"] = `#x=${"f".repeat(43)}`;
+        return boot();
+      },
+    ],
+    [
+      "this browser's own key, when the tab is loaded again",
+      () => {
+        storage.delete("hangar.session");
+        return boot();
+      },
+    ],
+    [
+      "a proxy that vouches for someone else",
+      () => {
+        storage.delete("hangar.session");
+        idb.stores.get("device")?.clear();
+        return boot();
+      },
+    ],
+  ];
+  for (const [way, comesIn] of ways) {
+    test(`by ${way}: nothing of the first one's conversation is left`, async () => {
+      now = BEN;
+      expect(await comesIn()).toMatchObject(
+        way.includes("dialog") || way === "an invite" ? { ok: true } : { signedIn: true },
+      );
+      // Not shown even before anything is dropped, and then dropped.
+      expect(readTranscript(ABOUT, BEN)).toMatchObject({ conversation: null, turns: [] });
+      expect(readQuestion(BEN)).toBe("");
+      expect(await personNow()).toBe(BEN);
+      expect(kept()).toEqual([]);
+    });
+
+    test(`by ${way}: the same person finds theirs`, async () => {
+      await comesIn();
+      expect(await personNow()).toBe(ANA);
+      expect(readTranscript(ABOUT, ANA).turns).toHaveLength(1);
+      expect(readQuestion(ANA)).toBe("ANA-DRAFT");
+    });
+  }
+
+  test("by this browser's own key after a 401, without a word", async () => {
+    now = BEN;
+    expect(await recover()).toBe(true);
+    expect(await personNow()).toBe(BEN);
+    expect(kept()).toEqual([]);
+  });
+
+  test("when Home does not say who it is, nothing is shown, and nobody else's is given up", async () => {
+    respond = () => refusal(503, "unavailable");
+    resetDiscovery();
+    expect(await personNow()).toBeNull();
+    expect(readTranscript(ABOUT, null).turns).toEqual([]);
+    expect(kept()).toHaveLength(2);
+  });
+
+  test("a Home nobody has joined is one person's; what it kept goes once someone has", async () => {
+    const error = { code: "unavailable", reason: "no_members", message: "No members yet." };
+    respond = (call) =>
+      call.path === "/api/v1/me" ? Response.json({ error }, { status: 503 }) : home(call);
+    const at = await personNow();
+    expect(at).toBe("home");
+    keepQuestion(at, "before anyone joined");
+    expect(readQuestion(await personNow())).toBe("before anyone joined");
+    respond = home;
+    expect(await personNow()).toBe(ANA);
+    expect(kept()).toEqual([]);
+  });
+
+  test("an entry that names nobody is dropped too", async () => {
+    storage.set(TRANSCRIPT, JSON.stringify({ ref: ABOUT, turns: [{ question: "whose?" }] }));
+    storage.set(QUESTION_DRAFT, "whose?");
+    expect(await personNow()).toBe(ANA);
+    expect(kept()).toEqual([]);
+  });
+
+  test("signing out clears both", async () => {
+    expect(kept()).toHaveLength(2);
+    await signOut();
+    expect(kept()).toEqual([]);
+  });
+
+  test("the page asks who it is each time it is signed in, and in no other place", () => {
+    const app = readFileSync(new URL("../assets/js/app.js", import.meta.url), "utf8");
+    // Every way in ends in one of these two.
+    for (const name of ["start", "resume"]) {
+      expect(app).toMatch(new RegExp(`const ${name} = \\(\\) => \\{[^}]*void meetPerson\\(\\);`));
+    }
+    expect(app.match(/meetPerson\(\)/g)).toHaveLength(3);
+    const ends = [...app.matchAll(/onSignedIn: ([^\n]*)/g)].map(([, to]) => to);
+    expect(ends).toEqual(["() => {", "start });", "start });"]);
+    expect(app).toMatch(/onSignedIn: \(\) => \{\s*signInShowing = false;\s*resume\(\);\s*\}/);
   });
 });
 

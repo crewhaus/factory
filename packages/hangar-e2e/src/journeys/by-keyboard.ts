@@ -71,6 +71,16 @@ function watchSteps(): void {
       pageMoves = false;
     }
   };
+  // The page closes a dialog, and the browser puts focus back where it was opened from.
+  const closeDialog = HTMLDialogElement.prototype.close;
+  HTMLDialogElement.prototype.close = function close(this: HTMLDialogElement, value?: string) {
+    pageMoves = true;
+    try {
+      closeDialog.call(this, value);
+    } finally {
+      pageMoves = false;
+    }
+  };
   // A check that takes focus off a control and puts it back has moved it nowhere.
   let last: EventTarget | null = null;
   const on = (type: string, listener: (event: Event) => void): void =>

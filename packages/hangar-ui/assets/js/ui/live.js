@@ -14,6 +14,9 @@
  *     region announces nothing. While a dialog is open the regions — and any
  *     toast — move into the top one, and back out when it closes.
  *
+ * The regions and the open dialogs are held per document ({@link here}): a node
+ * of one document is never put into another.
+ *
  * Nothing here builds a node or registers a listener when the module is
  * imported (`dom.js` imports this file, and this file imports `el` from
  * `dom.js`; the cycle is safe only while neither side runs at import time).
@@ -24,10 +27,21 @@ import { el } from "../dom.js";
 /** How long a region stays empty before the new words go in. */
 const CLEAR_MS = 60;
 
-let regions = null;
-const timers = { polite: null, assertive: null };
-/** Open dialogs, oldest first; the last one hosts the regions. */
-const dialogs = [];
+/** What each document holds, by the document. */
+const pages = new WeakMap();
+
+/**
+ * What the current document holds: its two regions, the words waiting for each, and its
+ * open dialogs, oldest first; the last one hosts the regions.
+ */
+function here() {
+  let page = pages.get(document);
+  if (page === undefined) {
+    page = { regions: null, timers: { polite: null, assertive: null }, dialogs: [] };
+    pages.set(document, page);
+  }
+  return page;
+}
 
 /** Which region a message of this kind goes to. Pure. */
 export function politenessFor(kind) {
@@ -37,6 +51,7 @@ export function politenessFor(kind) {
 /** Where the live regions and toasts belong right now: the top open dialog,
  *  or the body. */
 export function liveHost() {
+  const { dialogs } = here();
   for (let i = dialogs.length - 1; i >= 0; i -= 1) {
     const dialog = dialogs[i];
     if (dialog.isConnected && dialog.open) return dialog;
@@ -45,10 +60,11 @@ export function liveHost() {
 }
 
 function ensureRegions() {
-  if (regions?.polite.isConnected && regions.assertive.isConnected) {
-    return regions;
+  const page = here();
+  if (page.regions?.polite.isConnected && page.regions.assertive.isConnected) {
+    return page.regions;
   }
-  regions = {
+  const regions = {
     polite: el("div", {
       class: "sr-only",
       role: "status",
@@ -64,6 +80,7 @@ function ensureRegions() {
       "data-live": "assertive",
     }),
   };
+  page.regions = regions;
   const host = liveHost();
   host.appendChild(regions.polite);
   host.appendChild(regions.assertive);
@@ -82,6 +99,7 @@ export function installLive() {
 export function announce(text, opts = {}) {
   const which = opts && opts.assertive === true ? "assertive" : "polite";
   const node = ensureRegions()[which];
+  const { timers } = here();
   const value = String(text ?? "");
   if (timers[which] !== null) clearTimeout(timers[which]);
   node.textContent = "";
@@ -95,6 +113,7 @@ export function announce(text, opts = {}) {
 /** Move the regions and any toast to wherever {@link liveHost} now says. */
 function rehome() {
   const host = liveHost();
+  const { regions } = here();
   if (regions !== null) {
     if (regions.polite.parentNode !== host) host.appendChild(regions.polite);
     if (regions.assertive.parentNode !== host) host.appendChild(regions.assertive);
@@ -106,12 +125,14 @@ function rehome() {
 
 /** A modal dialog opened: it hosts the regions until it closes. */
 export function enterDialog(dialog) {
+  const { dialogs } = here();
   if (!dialogs.includes(dialog)) dialogs.push(dialog);
   rehome();
 }
 
 /** A modal dialog closed: the regions go back to whatever is beneath it. */
 export function leaveDialog(dialog) {
+  const { dialogs } = here();
   const at = dialogs.indexOf(dialog);
   if (at >= 0) dialogs.splice(at, 1);
   rehome();

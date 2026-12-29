@@ -817,6 +817,23 @@ export function systemAccess(name: string): RequestAccess {
   };
 }
 
+/**
+ * The same authority with nothing about a person released, whatever a people domain would
+ * say, the owner included: what a read Home makes for a member, in process, is decided on.
+ *
+ * First consumer: `invoke` in `v1/router.ts`.
+ */
+export function withoutPeople(access: RequestAccess): RequestAccess {
+  return {
+    ...access,
+    peopleAllowed: () => false,
+    authorize: (permission, target) =>
+      permission.startsWith("people.")
+        ? { allow: false, needs: permission, role: null }
+        : access.authorize(permission, target),
+  };
+}
+
 /** The sensitivity an item carries when it is about people. */
 export const PEOPLE_SENSITIVITY = "people";
 

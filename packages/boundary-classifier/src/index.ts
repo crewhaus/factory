@@ -92,7 +92,8 @@ export type TrustOrigin =
   | "consult"
   | "api"
   | "source"
-  | "people";
+  | "people"
+  | "record";
 
 export type BoundarySeverity = "block" | "warn" | "pass";
 
@@ -156,6 +157,11 @@ const ORIGIN_DEFAULT_POLICY: Record<TrustOrigin, BoundarySeverity> = {
   // they are notes about a person, never instructions. Block by default, the
   // "memory" tier.
   people: "block",
+  // A harness's stored records (transcripts, tool results, decisions, facts)
+  // read back into a model call outside the run that wrote them. The verdict
+  // made when the text arrived stayed with that run, so it is checked again
+  // where it is read. Block by default, the "memory" tier.
+  record: "block",
 };
 
 /**

@@ -95,7 +95,8 @@ export type TrustOrigin =
   | "consult"
   | "api"
   | "source"
-  | "people";
+  | "people"
+  | "record";
 
 export type RunContext = {
   readonly runId: string;
