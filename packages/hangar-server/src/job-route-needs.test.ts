@@ -942,7 +942,7 @@ describe("every job route carries what it checked into the job's start-time chec
     // per-harness visibility probe), the one rule for the owner's moves on a harness's bars
     // and its refusal (`bars.ts`, asked with the request's own authority for the harness it
     // names), the menu's one read (`omnibox.ts`), the assistant's question and what it may
-    // suggest, whether an answer may name Home's computer, and the v1 operations, which are not job rows, authorize by other names,
+    // propose, whether an answer may name Home's computer, and the v1 operations, which are not job rows, authorize by other names,
     // outside any M3 handler.
     expect(
       [...new Set(hits(/\b(?:access\??|context)\.authorize\s*(?:\?\.\s*)?\(/g, () => true))].sort(),
@@ -950,8 +950,8 @@ describe("every job route carries what it checked into the job's start-time chec
       [
         "access.ts requestAllows",
         "access.ts withoutPeople",
-        "assistant/scope.ts scopeOf",
-        "assistant/turn.ts runTurn",
+        "assistant/act.ts proposalDeps",
+        "assistant/scope.ts requireAsk",
         "bars.ts barsRefusal",
         "bars.ts mayMoveBars",
         "omnibox.ts searchHome",
@@ -974,6 +974,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/github.ts homeOf",
         "v1/github.ts status",
         "v1/harnesses.ts get",
+        "v1/home-delegations.ts list",
         "v1/home-reads.ts homeHarnessAccess",
         "v1/home.ts seesHostPaths",
         "v1/host-name.ts hostNameFor",

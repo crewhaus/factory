@@ -2014,13 +2014,17 @@ function evalPlan(
 
 const evalsRun: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
-  const argv = evalPlan(ctx, dir, entry, ctx.body);
+  const plan = evalPlan(ctx, dir, entry, ctx.body);
+  // A run under a rule for the assistant moves no bar, whoever confirmed it: it neither sets
+  // the baseline nor replaces it, and is handed no standing to.
+  const confirmed = ctx.authority !== undefined;
   // A run's own promotion over a protected criterion is the owner's: only a caller who
   // may make it hands the job that standing.
+  const moves = !confirmed && mayMoveBars(ctx.access, entry.id);
   return queueJob(ctx, entry, dir, {
     kind: "quality-eval",
-    argv,
-    ...(mayMoveBars(ctx.access, entry.id) ? { needs: [SPEC_SECURITY_PERMISSION] } : {}),
+    argv: confirmed ? [...plan, "--no-promote"] : plan,
+    ...(moves ? { needs: [SPEC_SECURITY_PERMISSION] } : {}),
   });
 };
 

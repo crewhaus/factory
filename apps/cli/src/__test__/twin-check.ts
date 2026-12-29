@@ -23,6 +23,8 @@
  *   - `cd <path> &&` before the command is accepted and skipped, and so is a
  *     `cp -R <from> <to> &&` copy step.
  *
+ * `crewhaus api <operation>` names an operation Home has, by its id.
+ *
  * `--server <home>` on a noun Home's operations name runs the command against that Home
  * (`remote-twin.ts`): the rest of the line has to be the twin of an operation that runs
  * there, and a command the CLI takes here too.
@@ -868,6 +870,12 @@ function checkFamily(family: CliFamily, tokens: readonly Word[]): string | null 
       return `crewhaus ${family.verb} needs a sub-verb (expected: ${keys.join(" | ")})`;
     }
     return checkFamilySub(family, family.bare, tokens);
+  }
+  // `crewhaus api <operation>`: an operation's id stands where a sub-verb would.
+  if (family.verb === "api" && family.bare !== undefined && first.text.includes(".")) {
+    return OPERATIONS.some((row) => row.id === first.text)
+      ? checkFamilySub(family, family.bare, tokens)
+      : `Home has no operation "${first.text}"`;
   }
   const alternatives = first.alternation ? first.text.split("|") : [first.text];
   for (const alternative of alternatives) {

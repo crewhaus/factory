@@ -45,6 +45,10 @@ while its actor still holds the permission over a fresh read of the access recor
 the live credential its receipt names when it names one. A receipt names a credential only together
 with its own principal. A head without domain checkers refuses a domain permission.
 
+A command under an owner's rule for Home's assistant is checked against that rule as well
+(`assistantRules.allows`), and against `assistantMayAct` where a head passes one: it runs only while
+the rule stands at that revision, on that harness, for that operation, and the assistant may act.
+
 ## Receipts
 
 | Ledger | Holds |
@@ -86,6 +90,7 @@ the next touch. A claim whose receipt never landed is completed from the claim o
 | Found | Action |
 |---|---|
 | a job's receipt | the job queue moves it; Home settles one no job row names as `unknown` |
+| one a member confirmed for Home's assistant (its `authority` is an `assistant-rule`) | `unknown`: interrupted, needs a decision, never run again |
 | a control a later control of the same family on the same harness overtook | `unknown`: superseded by a later command, never run |
 | a disable or enable in a harness's ledger after which another command recorded a disable in the operator record | `unknown`: superseded by a later command, never run |
 | a daemon start accepted before the machine booted | `unknown`: not started, the machine restarted |

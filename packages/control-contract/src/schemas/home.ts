@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import {
+  ASSISTANT_ACT_STATES,
   ASSISTANT_QUESTION_MAX,
   ASSISTANT_STATES,
   ASSISTANT_WITHHELD_REASONS,
@@ -11,7 +12,15 @@ import {
   HOME_REACHED_BY,
 } from "../areas/home.js";
 import { isId } from "../ids.js";
-import { commandAccepted, grantId, harnessId, principalId, refString } from "./core.js";
+import {
+  commandAccepted,
+  commandReceipt,
+  grantId,
+  harnessId,
+  principalId,
+  refString,
+  ruleId,
+} from "./core.js";
 
 export const exportFormatQuery = z
   .object({ format: z.enum(EXPORT_FORMATS as unknown as ["csv", "jsonl"]).optional() })
@@ -178,6 +187,7 @@ export const assistantStatus = z
     caps: assistantCaps.optional(),
     usedToday: assistantUsedToday.optional(),
     mayAsk: z.boolean(),
+    actsReleased: z.boolean(),
     note: z.string(),
   })
   .passthrough();
@@ -190,6 +200,10 @@ export const assistantAskRequest = z
   })
   .strict();
 
+const assistantDetails = z.array(
+  z.object({ label: z.string(), text: z.string(), at: z.string().optional() }).passthrough(),
+);
+
 const assistantSuggestion = z
   .object({
     operation: z.string(),
@@ -197,14 +211,36 @@ const assistantSuggestion = z
     body: z.record(z.unknown()),
     title: z.string(),
     consequence: z.string(),
-    details: z.array(
-      z.object({ label: z.string(), text: z.string(), at: z.string().optional() }).passthrough(),
-    ),
+    details: assistantDetails,
     rung: z.enum(["confirm", "typed"]),
     twin: z.string().nullable(),
     mayRun: z.boolean(),
     needs: z.string().optional(),
     reason: z.string(),
+  })
+  .passthrough();
+
+const planNumber = z.number().int().positive();
+const planDigest = z.string().regex(/^[0-9a-f]{64}$/);
+
+const assistantPlan = z
+  .object({
+    plan: planNumber,
+    planDigest,
+    rule: ruleId,
+    revision: z.number().int().positive(),
+    operations: z.array(
+      z
+        .object({
+          operation: z.string(),
+          title: z.string(),
+          consequence: z.string(),
+          details: assistantDetails,
+          twin: z.string().nullable(),
+        })
+        .passthrough(),
+    ),
+    cannot: z.array(z.object({ title: z.string(), needs: z.string() }).passthrough()),
   })
   .passthrough();
 
@@ -231,6 +267,8 @@ export const assistantAnswer = z
     warned: count,
     suggestions: z.array(assistantSuggestion),
     dropped: count,
+    plan: assistantPlan.optional(),
+    actWithheld: z.literal(true).optional(),
     usage: z
       .object({
         in: count,
@@ -241,6 +279,34 @@ export const assistantAnswer = z
       })
       .passthrough(),
     usedToday: assistantUsedToday,
+  })
+  .passthrough();
+
+export const assistantActRequest = z.object({ plan: planNumber, planDigest }).strict();
+
+export const assistantActed = z
+  .object({
+    receipt: commandReceipt,
+    operations: z.array(
+      z
+        .object({
+          operation: z.string(),
+          title: z.string(),
+          state: z.enum(
+            ASSISTANT_ACT_STATES as unknown as [
+              "done",
+              "recorded",
+              "started",
+              "refused",
+              "failed",
+              "unknown",
+              "not-run",
+            ],
+          ),
+          cmd: z.string().optional(),
+        })
+        .passthrough(),
+    ),
   })
   .passthrough();
 
@@ -270,4 +336,6 @@ export const HOME_SCHEMAS = Object.freeze({
   assistantAskRequest,
   assistantAnswer,
   assistantSettingsRequest,
+  assistantActRequest,
+  assistantActed,
 });

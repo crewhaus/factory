@@ -40,9 +40,15 @@ export type ControlCore = {
   /**
    * Whether a receipt's command may still run, checked before it runs: `allowed`,
    * `refused`, or `undecided`. A receipt that names a credential or a session runs only on
-   * `allowed`. `needed` asks about that permission in place of the kind's.
+   * `allowed`. `needed` asks about that permission in place of the kind's. A receipt under
+   * an owner's rule for Home's assistant is `refused` while {@link ruleAllows} says no.
    */
   actorVerdict(receipt: CommandReceipt, needed?: string): ActorVerdict;
+  /**
+   * Whether the rule for Home's assistant that a receipt names still lets its command run:
+   * `true` for a receipt that names none.
+   */
+  ruleAllows(receipt: CommandReceipt): boolean;
   /**
    * When (epoch milliseconds) `actorVerdict` stops allowing a receipt's command by a date
    * its access already carries; `undefined` when no date ends it. See `verdictEnds`.

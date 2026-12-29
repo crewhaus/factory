@@ -152,6 +152,7 @@ export {
   personalItemDigest,
   RUN_SUBJECT_LABEL,
   storedLocalActor,
+  storedLocalActorNow,
   subjectRefOf,
 } from "./digest";
 export {

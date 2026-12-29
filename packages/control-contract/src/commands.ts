@@ -57,9 +57,11 @@ export type ReceiptRetry = {
 };
 
 /**
- * Whose standing authority a command ran under, beside its actor: an owner's delegation
- * rule (or an assistant rule) at one revision. `clause: "rollback"` marks the rule's
- * rollback clause, which outlives a pause or a revoke of the rule.
+ * Whose standing authority a command ran under, beside its actor: an owner's rule at one
+ * revision. Under a `delegation` rule the actor is a system actor. Under an `assistant-rule`
+ * it is the member who confirmed the action: the rule let the assistant carry it out, with
+ * that member's own access. `clause: "rollback"` marks a delegation rule's rollback clause,
+ * which outlives a pause or a revoke of the rule.
  */
 export type ReceiptAuthority = {
   readonly kind: ReceiptAuthorityKind;
@@ -106,6 +108,6 @@ export type CommandReceipt = {
   };
   readonly retry: ReceiptRetry;
   readonly winner?: string;
-  /** The rule a system actor acted under. Absent: the actor's own authority. */
+  /** The rule the command ran under. Absent: the actor's own authority alone. */
   readonly authority?: ReceiptAuthority;
 };

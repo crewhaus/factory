@@ -3,7 +3,11 @@
  * `commands.submit`, then answered with its receipt. 202 while it is still running, 200
  * once it has ended, and a replay of an `Idempotency-Key` answers the receipt it named.
  */
-import { type CommandReceipt, IDEMPOTENT_REPLAYED_HEADER } from "@crewhaus/control-contract";
+import {
+  type CommandReceipt,
+  IDEMPOTENT_REPLAYED_HEADER,
+  type ReceiptAuthority,
+} from "@crewhaus/control-contract";
 import {
   type InlineEffect,
   type LedgerChoice,
@@ -31,9 +35,12 @@ type CommandInput<T> = {
   readonly effect?: InlineEffect<T>;
   /** The kind, when it is not the operation's id. */
   readonly kind?: string;
+  /** The owner's rule it runs under, when it is not the one the whole request does. */
+  readonly authority?: ReceiptAuthority;
 };
 
 function requestOf(ctx: V1Context, input: CommandInput<unknown>): SubmitRequest {
+  const authority = input.authority ?? ctx.authority;
   return {
     kind: input.kind ?? ctx.op.id,
     ...(ctx.actor !== undefined ? { actor: ctx.actor } : {}),
@@ -51,6 +58,7 @@ function requestOf(ctx: V1Context, input: CommandInput<unknown>): SubmitRequest 
     params: ctx.params,
     ...(ctx.op.secretFields !== undefined ? { secretFields: ctx.op.secretFields } : {}),
     ...(ctx.idempotency !== undefined ? { idempotency: ctx.idempotency } : {}),
+    ...(authority !== undefined ? { authority } : {}),
   };
 }
 
@@ -78,6 +86,7 @@ export async function replayedCommand(
   const found = await ctx.deps.control.commands.replayOf(requestOf(ctx, input));
   if (found === undefined) return undefined;
   if (found.kind === "reused") throw refusalOf(found.refusal);
+  ctx.receipted?.(found.receipt, input.ledger);
   return { receipt: found.receipt, replayed: true };
 }
 
@@ -86,8 +95,19 @@ export async function submitCommand<T>(
   ctx: V1Context,
   input: CommandInput<T>,
 ): Promise<Submitted<T>> {
-  const answer = await ctx.deps.control.commands.submit<T>(requestOf(ctx, input), input.effect);
+  const { effect, ledger } = input;
+  const answer = await ctx.deps.control.commands.submit<T>(
+    requestOf(ctx, input),
+    // Told as soon as it is on record, so an effect that throws leaves it known as well.
+    effect === undefined
+      ? undefined
+      : (receipt, check) => {
+          ctx.receipted?.(receipt, ledger);
+          return effect(receipt, check);
+        },
+  );
   if (!answer.ok) throw refusalOf(answer.refusal);
+  ctx.receipted?.(answer.receipt, ledger);
   // The read models of the harness it names are brought up to date first on the next pass.
   const harness = harnessOfTarget(answer.receipt.target);
   if (harness !== undefined) nudge("overview", harness);

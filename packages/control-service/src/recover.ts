@@ -6,6 +6,7 @@
  * | Found | Action |
  * |---|---|
  * | a job's receipt | the job queue moves it; Home alone settles one no job row names |
+ * | one a member confirmed for Home's assistant to carry out | `unknown`: interrupted, needs a decision; never run again |
  * | a control a later control of the same family on the same harness overtook | `unknown`: superseded, never run |
  * | a disable or enable in a harness's ledger after which another command recorded a disable in the operator record | `unknown`: superseded, never run |
  * | a daemon start accepted before the machine booted | `unknown`: not started, the machine restarted; the installed service (`resident`) takes the accepted rows below instead |
@@ -69,6 +70,7 @@ import {
 } from "@crewhaus/control-records";
 import {
   type CommandsInternals,
+  confirmedThen,
   harnessDirOfTarget,
   kindIsIdempotent,
   receiptOf,
@@ -255,6 +257,13 @@ export function createRecover(
             await settle(ledger, receipt, "unknown", NEEDS_DECISION);
             counts.unknown += 1;
           }
+          continue;
+        }
+
+        if (confirmedThen(receipt)) {
+          // It was to be done when it was confirmed, whatever its rule says by now.
+          await settle(ledger, receipt, "unknown", NEEDS_DECISION);
+          counts.unknown += 1;
           continue;
         }
 

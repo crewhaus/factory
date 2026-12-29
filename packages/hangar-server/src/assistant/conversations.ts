@@ -5,11 +5,12 @@
  * conversation has ended".
  *
  * What is kept of a turn is its question and its answer. The records it read are not: a
- * later turn reads them again, as the member's access then stands.
+ * later turn reads them again, as the member's access then stands. A plan it proposed is
+ * kept until the member confirms it, asks something else, or the conversation ends.
  *
  * Whether one has ended is decided from the clock when it is used; no timer runs here.
  */
-import { mintId } from "@crewhaus/control-contract";
+import { type AssistantSuggestionDetail, mintId } from "@crewhaus/control-contract";
 import { type RunContext, createRunContext } from "@crewhaus/run-context";
 import type { Caller } from "../access";
 
@@ -20,6 +21,26 @@ export const OPEN_PER_HOME = 200;
 
 /** One question and what was answered. */
 export type Exchange = { readonly question: string; readonly answer: string };
+
+/** An operation of a plan, exactly as it would be sent and as the member is shown it. */
+export type PlannedOperation = {
+  readonly operation: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly title: string;
+  readonly consequence: string;
+  readonly details: readonly AssistantSuggestionDetail[];
+};
+
+/** A plan Home holds for the member to confirm. Its digest covers all of it. */
+export type HeldPlan = {
+  /** The question it answers, by its number. */
+  readonly plan: number;
+  readonly digest: string;
+  readonly rule: string;
+  readonly revision: number;
+  readonly operations: readonly PlannedOperation[];
+};
 
 export type Conversation = {
   readonly id: string;
@@ -34,6 +55,10 @@ export type Conversation = {
   readonly turns: number;
   /** Something that entered it read suspiciously and was kept. It stays marked. */
   readonly suspicious: boolean;
+  /** What waits for the member to confirm it. */
+  readonly plan?: HeldPlan;
+  /** The last one confirmed: what a repeat of that confirmation is recognized by. */
+  readonly taken?: HeldPlan;
 };
 
 type Held = {
@@ -49,7 +74,13 @@ export type Conversations = {
   open(caller: Caller, about: { readonly ref: string; readonly harness: string }): Conversation;
   /** The caller's own open conversation about this object, or `undefined`. */
   find(caller: Caller, id: string, ref: string): Conversation | undefined;
-  /** Count a question the model was asked; its number, from 1. */
+  /** The caller's own open conversation by its id, whatever it is about. */
+  findOwn(caller: Caller, id: string): Conversation | undefined;
+  /** Keep a plan for the member to confirm, in place of any before it. */
+  hold(id: string, plan: HeldPlan): void;
+  /** The plan that waits, once, and only the one named by its number and its digest. */
+  take(id: string, plan: number, digest: string): HeldPlan | undefined;
+  /** Count a question the model was asked, and drop a plan that waited; its number, from 1. */
   start(id: string): number;
   /** Keep an answered turn. */
   settle(id: string, turn: { readonly exchange?: Exchange; readonly suspicious: boolean }): void;
@@ -79,6 +110,17 @@ export function createConversations(now: () => number): Conversations {
     const list = of().sort((a, b) => a.at - b.at);
     for (const one of list.slice(0, Math.max(0, list.length - max + 1))) held.delete(one.id);
   };
+  const findOwn = (caller: Caller, id: string): Held | undefined => {
+    const one = held.get(id);
+    if (one === undefined || one.member !== caller.principal || one.through !== throughOf(caller)) {
+      return undefined;
+    }
+    if (ended(one)) {
+      held.delete(id);
+      return undefined;
+    }
+    return one;
+  };
   return {
     begin(caller) {
       const member = caller.principal;
@@ -106,27 +148,29 @@ export function createConversations(now: () => number): Conversations {
       held.set(one.id, one);
       return one;
     },
+    findOwn,
     find(caller, id, ref) {
+      const one = findOwn(caller, id);
+      return one?.ref === ref ? one : undefined;
+    },
+    hold(id, plan) {
       const one = held.get(id);
-      if (
-        one === undefined ||
-        one.member !== caller.principal ||
-        one.through !== throughOf(caller) ||
-        one.ref !== ref
-      ) {
-        return undefined;
-      }
-      if (ended(one)) {
-        held.delete(id);
-        return undefined;
-      }
-      return one;
+      if (one !== undefined) one.plan = plan;
+    },
+    take(id, plan, digest) {
+      const one = held.get(id);
+      const waits = one?.plan;
+      if (one === undefined || waits?.plan !== plan || waits.digest !== digest) return undefined;
+      Reflect.deleteProperty(one, "plan");
+      one.taken = waits;
+      return waits;
     },
     start(id) {
       const one = held.get(id);
       if (one === undefined) return 1;
       one.turns += 1;
       one.at = now();
+      Reflect.deleteProperty(one, "plan");
       return one.turns;
     },
     settle(id, turn) {

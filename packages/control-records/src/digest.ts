@@ -6,6 +6,7 @@
  * The digest format is a pin: stored digests join forever. Its label keeps two purposes
  * from joining, and the JSON array keeps `("a", ["bc"])` apart from `("ab", ["c"])`.
  */
+import { createHmac } from "node:crypto";
 import { dirname } from "node:path";
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { decodeStrict, readRecordFile } from "./io";
@@ -50,8 +51,19 @@ export async function readDigestKey(
   harnessDir: string,
   options: DigestKeyOptions = {},
 ): Promise<DigestKeyRead> {
-  const rel = keyRel(harnessDir, options);
-  const read = readRecordFile(harnessDir, rel, KEY_FILE_BYTES);
+  const read = readKeyBytes(harnessDir, options);
+  return read.state === "present" ? { state: "present", hmac: await importHmac(read.raw) } : read;
+}
+
+/** A digest key file's bytes, or why there are none. */
+function readKeyBytes(
+  root: string,
+  options: DigestKeyOptions,
+):
+  | Exclude<DigestKeyRead, { readonly state: "present" }>
+  | { readonly state: "present"; readonly raw: Uint8Array } {
+  const rel = keyRel(root, options);
+  const read = readRecordFile(root, rel, KEY_FILE_BYTES);
   if (!read.ok) {
     return read.code === "not-found"
       ? { state: "absent" }
@@ -61,7 +73,7 @@ export async function readDigestKey(
   if (text === undefined || !KEY_FILE_RE.test(text)) {
     return { state: "unreadable", reason: `${rel} is not a digest key file` };
   }
-  return { state: "present", hmac: await importHmac(Buffer.from(text.trim(), "hex")) };
+  return { state: "present", raw: Buffer.from(text.trim(), "hex") };
 }
 
 /**
@@ -243,4 +255,22 @@ export const DELEGATION_HOST_LABEL = "delegation-host";
  */
 export async function storedLocalActor(key: CryptoKey, localActor: string): Promise<string> {
   return `local:#${await keyedDigest(key, LOCAL_ACTOR_LABEL, [localActor])}`;
+}
+
+/**
+ * What {@link storedLocalActor} answers under a root's own key, told at once, for a check that
+ * can't wait. `undefined`: there is no key, or it can't be read. Creates nothing.
+ *
+ * First consumer: whether the owner of a rule for Home's assistant is still this computer's
+ * own user, asked where a command is about to start.
+ */
+export function storedLocalActorNow(
+  root: string,
+  localActor: string,
+  options: DigestKeyOptions = {},
+): string | undefined {
+  const key = readKeyBytes(root, options);
+  if (key.state !== "present") return undefined;
+  const body = JSON.stringify([LOCAL_ACTOR_LABEL, localActor]);
+  return `local:#${createHmac("sha256", key.raw).update(body, "utf8").digest("hex")}`;
 }

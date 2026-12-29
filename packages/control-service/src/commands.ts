@@ -53,7 +53,7 @@ import {
   idempotencyClaim,
 } from "./idempotency";
 import { type LedgerChoice, ensureLedgerKey, ledgerFor, readLedgerKey } from "./ledgers";
-import { type ControlRefusal, outcomeOf, refuse } from "./refusal";
+import { type ControlRefusal, NEEDS_DECISION, outcomeOf, refuse } from "./refusal";
 import { isCredentialed } from "./verdict";
 
 export type SubmitRequest = {
@@ -109,8 +109,9 @@ export type SubmitRequest = {
   /** The command is carried out by a queued job, which moves the receipt. */
   readonly queued?: boolean;
   /**
-   * The owner's rule a system actor acts under: copied onto the receipt and into its
-   * fingerprint. Only a system actor carries one.
+   * The owner's rule the command runs under: copied onto the receipt and into its
+   * fingerprint. A system actor acts under a delegation rule; a person's own command, one
+   * they confirmed for the assistant to carry out, names the assistant rule that allows it.
    */
   readonly authority?: ReceiptAuthority;
 };
@@ -254,7 +255,7 @@ export type CommandsInternals = Commands & {
    * Run the kind's executor: `accepted → running` first when `from` is `accepted`. `at`
    * says who asks: at `submit` (the default), a receipt whose re-check cannot be decided
    * and that names a credential or session settles `rejected`; in `recovery`, it is left
-   * as it is.
+   * as it is, and one a member confirmed for Home's assistant settles `unknown`, unrun.
    */
   dispatch(
     ledger: Ledger,
@@ -263,6 +264,15 @@ export type CommandsInternals = Commands & {
     options?: { readonly at?: "submit" | "recovery" },
   ): Promise<CommandReceipt>;
 };
+
+/**
+ * Whether a receipt's command ran because a member confirmed it, under an owner's rule for
+ * Home's assistant. What was confirmed was to be done then: interrupted, it is never run
+ * again, and how it ended is for a person to look at.
+ */
+export function confirmedThen(receipt: Pick<CommandReceipt, "authority">): boolean {
+  return receipt.authority?.kind === "assistant-rule";
+}
 
 /** What a request's fingerprint is made of. */
 function fingerprintInputOf(request: SubmitRequest): Parameters<typeof fingerprintOf>[1] {
@@ -341,6 +351,14 @@ export function createCommands(core: ControlCore): CommandsInternals {
     options: { readonly at?: "submit" | "recovery" } = {},
   ): Promise<CommandReceipt> => {
     let running = receipt;
+    if (options.at === "recovery" && confirmedThen(receipt)) {
+      const left = settledRow(
+        receipt,
+        { state: "unknown", outcome: NEEDS_DECISION },
+        iso(core.now()),
+      );
+      return (await move(ledger, receipt.state, left)) ?? receipt;
+    }
     if (receipt.state === "accepted") {
       const verdict = core.actorVerdict(receipt);
       const credentialed = isCredentialed(receipt);
@@ -457,10 +475,19 @@ export function createCommands(core: ControlCore): CommandsInternals {
       if (!authorityIsValid(request.authority)) {
         return { ok: false, refusal: refuse("invalid", "the command's authority is not a rule") };
       }
-      if (request.actor === undefined || parseActor(request.actor)?.form !== "system") {
+      const { kind, clause } = request.authority;
+      const system = request.actor !== undefined && parseActor(request.actor)?.form === "system";
+      if (kind === "delegation" && !system) {
         return {
           ok: false,
           refusal: refuse("invalid", "only a system actor acts under a rule's authority"),
+        };
+      }
+      // Whoever has no `actor` is this computer's own user.
+      if (kind === "assistant-rule" && (system || clause !== undefined)) {
+        return {
+          ok: false,
+          refusal: refuse("invalid", "only a person acts under a rule for the assistant"),
         };
       }
     }

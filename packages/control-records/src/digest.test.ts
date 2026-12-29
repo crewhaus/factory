@@ -13,6 +13,7 @@ import {
   readDigestKey,
   rotateDigestKey,
   storedLocalActor,
+  storedLocalActorNow,
   subjectRefOf,
 } from "./digest";
 import { controlPaths } from "./paths";
@@ -251,6 +252,27 @@ describe("storedLocalActor", () => {
     expect(stored).not.toContain("max");
     const other = await keyOf(harnessWithKey("ff".repeat(32)));
     expect(await storedLocalActor(other, "local:max@laptop")).not.toBe(stored);
+  });
+});
+
+describe("storedLocalActorNow", () => {
+  test("it is what storedLocalActor answers under the same root's key, a named file's included", async () => {
+    const actor = "local:zo\u00eb@laptop";
+    const root = harnessWithKey();
+    expect(storedLocalActorNow(root, actor)).toBe(await storedLocalActor(await keyOf(root), actor));
+    const file = join("other", "named.key");
+    const made = await ensureDigestKey(root, { file });
+    if (made.state !== "present") throw new Error(made.reason);
+    const named = storedLocalActorNow(root, actor, { file });
+    expect(named).toBe(await storedLocalActor(made.hmac, actor));
+    expect(named).not.toBe(storedLocalActorNow(root, actor));
+  });
+
+  test("with no key, or one that can't be read, it tells nothing and makes none", () => {
+    const root = tempDir();
+    expect(storedLocalActorNow(root, "local:sam@laptop")).toBeUndefined();
+    expect(readdirSync(root)).toEqual([]);
+    expect(storedLocalActorNow(harnessWithKey("short"), "local:sam@laptop")).toBeUndefined();
   });
 });
 

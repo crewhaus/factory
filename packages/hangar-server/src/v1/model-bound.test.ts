@@ -150,9 +150,9 @@ describe("every free-text request field says whether it reaches a model", () => 
     // typed harness name, the two GitHub rows that take an app's typed name and its key,
     // Home's notification settings (a URL and two secrets), the six creation and spec rows
     // that take an answer, a source, a file's name or a spec, the five knowledge rows that
-    // take text (a correction, a reason, a typed name), the search, and the question a member
-    // asks Home's assistant.
-    expect(walked.checked).toBe(45);
+    // take text (a correction, a reason, a typed name), the search, the question a member
+    // asks Home's assistant, and what they type to turn its rule on.
+    expect(walked.checked).toBe(46);
   });
 
   test("a planted undeclared field is caught", () => {

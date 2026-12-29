@@ -5,6 +5,9 @@
  * the four that are not safe to repeat (`enable`, `propose`, `update`, `resume`) have a
  * reconciler that does the same. Every kind acts on records alone (`unsupervised`).
  *
+ * Home's own rules for the assistant (`home.delegations.*`) are read the same way from
+ * Home's records: their receipts name no harness, so their kinds are the workspace's.
+ *
  * Retire's `delegations` revoker ends every rule with the harness. No action is
  * registered here: an area that performs an action registers its `DelegatedAction`.
  */
@@ -49,6 +52,9 @@ const onRules: Observe = (receipt, harnessDir) =>
 const onRequests: Observe = (receipt, harnessDir) =>
   movedUnder(decisionsLedger(harnessDir), receipt.id);
 
+const onHomeRules: Observe = (receipt, hangarRoot) =>
+  movedUnder(delegationsLedger(hangarRoot, "workspace"), receipt.id);
+
 const executorFor =
   (observe: Observe): Executor =>
   async ({ receipt, harnessDir }) =>
@@ -73,18 +79,30 @@ const KINDS = {
   "delegations.watches.keep": () => false,
 } as const;
 
+/** Kinds whose receipts and rules are Home's: an executor of one is handed Home's root. */
+const HOME_KINDS = {
+  "home.delegations.enable": onHomeRules,
+  "home.delegations.revoke": onHomeRules,
+} as const;
+
 export const DELEGATION_RUNTIME: AreaRuntime = {
   area: "delegation",
   executors: Object.fromEntries(
-    Object.entries(KINDS).map(([kind, observe]) => [kind, executorFor(observe)]),
+    Object.entries({ ...KINDS, ...HOME_KINDS }).map(([kind, observe]) => [
+      kind,
+      executorFor(observe),
+    ]),
   ),
   reconcilers: {
     "delegations.enable": reconcilerFor(onRules),
     "delegations.update": reconcilerFor(onRules),
     "delegations.resume": reconcilerFor(onRules),
     "delegations.propose": reconcilerFor(onRequests),
+    "home.delegations.enable": (receipt, { hangarRoot }) =>
+      hangarRoot !== undefined && onHomeRules(receipt, hangarRoot) ? "done" : "unknown",
   },
-  unsupervised: Object.keys(KINDS),
+  unsupervised: [...Object.keys(KINDS), ...Object.keys(HOME_KINDS)],
+  workspace: Object.keys(HOME_KINDS),
   retireRevokers: [DELEGATIONS_REVOKER],
   delegatedActions: [],
 };

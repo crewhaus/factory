@@ -96,6 +96,8 @@ export const PATH_PARAMS = deepFreeze({
     segments.length === 1 && CREATION_QUESTION_RE.test(segments[0] ?? ""),
   draft: (segments: readonly string[]): boolean =>
     segments.length === 1 && SPEC_DRAFT_ID_RE.test(segments[0] ?? ""),
+  // A conversation with Home's assistant.
+  cnv: prefixed("cnv"),
   // Something a harness knows, by its item id.
   item: (segments: readonly string[]): boolean =>
     segments.length === 1 && parseKnowledgeId(segments[0]) !== undefined,
