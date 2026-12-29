@@ -2346,6 +2346,9 @@
         "@crewhaus/spec-patch": "workspace:*",
         "yaml": "^2.6.0",
       },
+      "devDependencies": {
+        "service-fakes": "workspace:*",
+      },
     },
     "packages/session-store": {
       "name": "@crewhaus/session-store",

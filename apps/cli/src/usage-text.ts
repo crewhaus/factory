@@ -395,6 +395,8 @@ export function usageText(): string {
     "  hangar open [--print]                sign a browser on this computer in (--print: show the",
     "                                       one-time link instead of opening it)",
     "  hangar rotate-token [--socket-only | --tcp]   replace Home's own key; browsers sign in again",
+    "  hangar expose --hostname <h> --zone <z> | --off   a public address for Home's webhooks, through",
+    "                                       your own Cloudflare account; --off: Home stops listening",
     "  daemon <verb> [<dir|hrn_id>] ...     supervise a harness process from the terminal (M2);",
     "       start [--force] [--ack <ids>]    preflight gates every start — missing channel secrets",
     "       [--no-preflight]                 can NEVER be forced (the daemon exits 2 on them)",

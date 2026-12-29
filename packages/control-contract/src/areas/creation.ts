@@ -1932,7 +1932,7 @@ export const CREATION_MODULE = {
   refKinds: [
     { kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] },
     // One block of Home's own settings that its owner sets, by the block's name.
-    { kind: "settings", scope: "home", ids: [{ pattern: "model" }] },
+    { kind: "settings", scope: "home", ids: [{ pattern: "model" }, { pattern: "ingress" }] },
   ],
   eventFamilies: [...PROJECT_EVENT_FAMILIES, ...CREATION_EVENT_FAMILIES],
   machines: {

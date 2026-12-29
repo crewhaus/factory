@@ -75,6 +75,7 @@ import {
   openAccess,
   openDeviceRequests,
   openSignIn,
+  readIngressSettings,
   readOwnerSettings,
 } from "@crewhaus/access-control";
 import { defaultSenders } from "@crewhaus/attention/notifications";
@@ -242,6 +243,12 @@ import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
 import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
+import { type IngressFetch, ingressHealthSweep } from "./ingress-health";
+import {
+  type IngressAddress,
+  type IngressListener,
+  createIngressListener,
+} from "./ingress-listener";
 import { readJsonCapped } from "./jsonl";
 import { thredzArticlesIndexed } from "./knowledge-backends";
 import { homeObserver } from "./knowledge-observe";
@@ -499,10 +506,13 @@ export type HangarServerOptions = {
   /** Whether the service is installed on this computer; the CLI knows, the server asks. */
   readonly residentUnit?: () => "absent" | "installed";
   /**
-   * A second loopback listener for the receivers the composition holds (`/hooks/…`). It
-   * binds only when this is set and at least one receiver is composed.
+   * The port of the second loopback listener, for the receivers the composition holds
+   * (`/hooks/…`), instead of the one in the owner's settings. The shipped composition
+   * listens only while those settings name a public address.
    */
   readonly ingress?: { readonly port: number };
+  /** How Home asks its own public address whether it is reached; injected in tests. */
+  readonly ingressFetch?: IngressFetch;
   /**
    * This computer's keychain, for Home's own secrets (a GitHub App's key). Absent, they are
    * kept in 0600 files under Home's directory.
@@ -580,8 +590,8 @@ export type HangarServer = {
   /** Home's tick: `tick()` runs every sweep that is due now, as the timer does; `idle()`
    *  resolves once no sweep is running. */
   readonly scheduler: { tick(): Promise<TickReport>; idle(): Promise<void> };
-  /** The ingress listener, when one is bound: loopback only. */
-  readonly ingress?: { readonly url: string; readonly hostname: string; readonly port: number };
+  /** Where the ingress listener is bound now, loopback only; `undefined` while it is not. */
+  readonly ingress?: IngressAddress | undefined;
   stop(): Promise<void>;
 };
 
@@ -689,6 +699,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   if (!ownerRead.ok) throw new Error(`hangar-server: ${ownerRead.reason}`);
   for (const warning of ownerRead.warnings) onWarn(`hangar-server: ${warning}`);
   const ownerSettings = ownerRead.settings;
+  /** Home's public address for webhooks and its port, as the owner's settings say now. */
+  const ownerIngress = () => {
+    const read = readIngressSettings(hangarRoot);
+    return read.state === "set" ? read.ingress : undefined;
+  };
   // ---- GitHub: Home's own app, its browser pages and its leases ----------------------
   let homeSecrets: Promise<HomeSecrets> | undefined;
   const githubServing: GithubServing = {
@@ -704,7 +719,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     ports: { ...opts.github?.ports, onWarn },
     now,
     registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
-    ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),
+    publicUrl: () => ownerIngress()?.publicUrl,
     linkSelf: async (principal, subject, login) => {
       const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
         verifiedVia: "github",
@@ -721,9 +736,24 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   };
   const githubDocs = githubPages(githubServing);
   const githubResults = flowResults(now);
-  // Everything Home runs, GitHub's pieces included in the shipped composition, checked
-  // before anything is written or bound.
-  const areas = opts.areas === undefined ? [...HOME_AREAS, githubArea(githubServing)] : opts.areas;
+  let ingressListener: IngressListener | undefined;
+  const stopping = new AbortController();
+  const ingressArea: HomeAreaRuntime = {
+    area: "integrations",
+    sweeps: [
+      { name: "ingress-listener", everyMs: 5_000, run: () => ingressListener?.follow() },
+      ingressHealthSweep({
+        hangarRoot,
+        now,
+        fetch: opts.ingressFetch ?? ((url, init) => fetch(url, init)),
+        stopping: stopping.signal,
+      }),
+    ],
+  };
+  // Everything Home runs, GitHub's pieces and its public address included in the shipped
+  // composition, checked before anything is written or bound.
+  const areas =
+    opts.areas === undefined ? [...HOME_AREAS, githubArea(githubServing), ingressArea] : opts.areas;
   const compositionRefused = homeCompositionProblems(areas);
   if (compositionRefused.length > 0) {
     throw new Error(
@@ -4392,26 +4422,25 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     );
   }
   // ---- receivers: a loopback listener of their own, never the console's -----
-  // GitHub delivers only to a public address, so the shipped composition's receivers are
-  // served once the owner set one (`ingress` in the owner's settings).
-  const receivers =
-    opts.areas === undefined && ownerSettings.ingress === undefined
-      ? receiversOf(HOME_AREAS)
-      : receiversOf(areas);
-  const ingressPort = opts.ingress?.port ?? ownerSettings.ingress?.port;
-  const ingress =
-    ingressPort !== undefined && receivers.length > 0
-      ? createIngress({ hangarRoot, receivers, control: controlService, now, onWarn })
-      : undefined;
-  const ingressServer =
-    ingress === undefined
-      ? undefined
-      : Bun.serve({
-          port: ingressPort,
-          hostname: "127.0.0.1",
-          development: false,
-          fetch: (req) => withRequestAccess(systemAccess("ingress"), () => ingress.fetch(req)),
-        });
+  // Deliveries come only to a public address, so the shipped composition's receivers are
+  // served while the owner's settings name one: the listener follows them here and, while
+  // Home runs, on its tick.
+  const receivers = receiversOf(areas);
+  if (receivers.length > 0) {
+    const settingsPort = ownerSettings.ingress?.port;
+    ingressListener = createIngressListener({
+      port:
+        opts.areas === undefined
+          ? () => {
+              const set = ownerIngress();
+              return set === undefined ? undefined : (opts.ingress?.port ?? set.port);
+            }
+          : () => opts.ingress?.port ?? settingsPort,
+      ingress: createIngress({ hangarRoot, receivers, control: controlService, now, onWarn }),
+      onWarn,
+    });
+    ingressListener.follow();
+  }
 
   // Live run streams opened with a session close when it ends.
   let stopped = false;
@@ -4523,28 +4552,21 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     openStreamChecks: () => streamChecks.size,
     ready,
     scheduler: { tick: () => scheduler.tick(), idle: () => scheduler.idle() },
-    // Read back from the bound socket, never restated: the address callers are told is the
-    // one the listener holds.
-    ...(ingressServer !== undefined
-      ? {
-          ingress: {
-            url: `http://${ingressServer.hostname ?? ""}:${ingressServer.port ?? 0}`,
-            hostname: ingressServer.hostname ?? "",
-            port: ingressServer.port ?? 0,
-          },
-        }
-      : {}),
+    // Asked of the listener each time: it opens and closes while Home runs.
+    get ingress() {
+      return ingressListener?.current();
+    },
     stop: async () => {
       if (stopped) return;
       stopped = true;
       // The tick first, before any listener or supervisor goes: a sweep in flight ends, no
       // notice starts after, and the ones on their way out get a short while to finish.
       scheduler.stop();
+      stopping.abort();
       const sendsEnded = notifications.stopSending();
       await scheduler.idle();
       await sendsEnded;
-      await ingressServer?.stop(true);
-      await ingress?.idle();
+      await ingressListener?.stop();
       // Release timers and subscriptions; the CHILDREN are deliberately left
       // alone. A detached daemon outliving its manager is the whole point of
       // the runfile — the next boot adopts it.

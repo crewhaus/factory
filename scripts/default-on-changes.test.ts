@@ -223,6 +223,7 @@ import {
   runtimeStateRoots,
   storeFileRoots,
 } from "../packages/runtime-core/src/state-roots";
+import { verifyToken } from "../packages/service-setup/src/index";
 import {
   allowSingleOwner,
   createPendingApprovalStore,
@@ -9973,4 +9974,30 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       expect(bullet).toContain(named);
     }
   }, 20_000); // drives several commands, each through its own control service
+});
+
+describe("the release notes say what a request of `services setup` settles for itself", () => {
+  test("each one checks the certificate and prints nothing, and the list says so", async () => {
+    const sent: RequestInit[] = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sent.push(init);
+      return Response.json({ success: true, result: { status: "active" } });
+    }) as unknown as typeof fetch;
+    await verifyToken({ apiToken: ["not", "a", "token"].join("-") }, { fetchImpl });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ tls: { rejectUnauthorized: true }, verbose: false });
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("`crewhaus services setup` checks"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "the server's certificate on every request",
+      "whatever the environment says",
+      "prints nothing of what it sends",
+      "export `NODE_EXTRA_CA_CERTS`",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
 });

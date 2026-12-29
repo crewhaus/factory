@@ -14,7 +14,8 @@
     "./notifications": "./src/notify-local.ts",
     "./onboarding": "./src/onboarding.ts",
     "./spec-commit": "./src/spec-commit.ts",
-    "./knowledge-conflicts": "./src/knowledge-conflicts.ts"
+    "./knowledge-conflicts": "./src/knowledge-conflicts.ts",
+    "./ingress-health": "./src/ingress-health.ts"
   },
   "scripts": {
     "test": "bun test src"

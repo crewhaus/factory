@@ -979,7 +979,14 @@ describe("Home's directories and dotenv files", () => {
   ])("%s with the value ./%s holds is refused, naming both", async (name, file) => {
     const ws = newWorkspace();
     const value = ws.env[name] as string;
-    for (const verb of [["serve"], ["status"], ["open"], ["qr"], ["rotate-token"]]) {
+    for (const verb of [
+      ["serve"],
+      ["status"],
+      ["open"],
+      ["qr"],
+      ["rotate-token"],
+      ["expose", "--off"],
+    ]) {
       await expect(
         runHangarCommand(verb, {
           env: ws.env,

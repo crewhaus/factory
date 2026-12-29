@@ -7,8 +7,8 @@
  * stopped, and they are a person's: an agent's tool cannot run the writes.
  */
 import { existsSync } from "node:fs";
-import { readOwnerSettings } from "@crewhaus/access-control";
-import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
+import { readIngressSettings, readOwnerSettings } from "@crewhaus/access-control";
+import { EXIT_FOR_ERROR, type ErrorCode, type GithubStatus } from "@crewhaus/control-contract";
 import {
   type ControlService,
   type GithubCommandHome,
@@ -17,6 +17,7 @@ import {
   unfinishedLines,
 } from "@crewhaus/control-service";
 import { connectionsById, subjectOfCon } from "@crewhaus/github-app";
+import { readIngressHealth } from "@crewhaus/hangar-server/ingress-health";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
@@ -104,6 +105,23 @@ export async function runGithubCommand(
   return { ...out, lines: out.lines.map(terminalSafe) };
 }
 
+/** Home's public address for webhooks and what its last check said, as `github.status` has it. */
+function webhookAddress(hangarRoot: string): GithubStatus["address"] {
+  const read = readIngressSettings(hangarRoot);
+  if (read.state !== "set") return null;
+  const { publicUrl: url } = read.ingress;
+  const health = readIngressHealth(hangarRoot, url);
+  return { url, checkedAt: health?.checkedAt ?? null, reached: health?.ok ?? null };
+}
+
+function addressLine({ url, checkedAt, reached }: NonNullable<GithubStatus["address"]>): string {
+  if (reached === null)
+    return `Webhooks come to ${url}. Home has not checked yet that it is reached there.`;
+  return reached
+    ? `Webhooks come to ${url}. Home was reached there (checked ${checkedAt}).`
+    : `Home could not be reached at ${url} (checked ${checkedAt}). Check that cloudflared runs on this computer.`;
+}
+
 function statusLines(hangarRoot: string, json: boolean): GithubOutput {
   const byId = connectionsById(hangarRoot);
   if (typeof byId === "string")
@@ -122,21 +140,27 @@ function statusLines(hangarRoot: string, json: boolean): GithubOutput {
         account: subjectOfCon(hangarRoot, i.id)?.login ?? "",
       })),
   }));
-  if (json) return { lines: [jsonOut({ apps: rows })], exitCode: 0 };
+  const address = webhookAddress(hangarRoot);
+  if (json) return { lines: [jsonOut({ apps: rows, address })], exitCode: 0 };
+  const webhooks = address === null ? [] : [addressLine(address)];
   if (rows.length === 0) {
     return {
       lines: [
         "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
         "  try: crewhaus github connect",
+        ...webhooks,
       ],
       exitCode: 0,
     };
   }
   return {
-    lines: rows.flatMap((app) => [
-      `${app.connection}  ${app.state.padEnd(10)}  ${app.name}`,
-      ...app.installations.map((i) => `  ${i.connection}  ${i.state.padEnd(10)}  ${i.account}`),
-    ]),
+    lines: [
+      ...rows.flatMap((app) => [
+        `${app.connection}  ${app.state.padEnd(10)}  ${app.name}`,
+        ...app.installations.map((i) => `  ${i.connection}  ${i.state.padEnd(10)}  ${i.account}`),
+      ]),
+      ...webhooks,
+    ],
     exitCode: 0,
   };
 }

@@ -46,7 +46,7 @@ import {
 } from "@crewhaus/github-app";
 import { unbindCommand } from "@crewhaus/harness-registry";
 import { leaseProblem, readLease } from "@crewhaus/tool-codehost/credentials";
-import type { GithubServing } from "../github";
+import { type GithubServing, hearsWebhooks, webhookAddress } from "../github";
 import { atLeast09, readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -122,6 +122,7 @@ function servingOf(ctx: V1Context): GithubDeps {
 
 async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
   const github = servingOf(ctx);
+  const publicUrl = github.publicUrl?.();
   const harnesses = () =>
     ctx.deps.registry
       .list()
@@ -146,7 +147,7 @@ async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
     homeOrigin: homeOriginOf(ctx),
     addressIsSet: ctx.deps.baseUrl !== undefined,
     ...(ctx.sessionRef !== undefined ? { session: ctx.sessionRef } : {}),
-    ...(github.publicUrl !== undefined ? { publicUrl: github.publicUrl } : {}),
+    ...(publicUrl !== undefined ? { publicUrl } : {}),
     issuePage: github.issuePage,
   };
 }
@@ -376,6 +377,7 @@ function boundOf(ctx: V1Context): {
 
 const status: V1Handler = async (ctx) => {
   const github = ctx.deps.github;
+  const address = github === undefined ? null : webhookAddress(github);
   const empty = {
     present: false,
     note: "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
@@ -384,6 +386,7 @@ const status: V1Handler = async (ctx) => {
     apps: [],
     bound: [],
     truncated: false,
+    address,
     ...flowOf(ctx),
   };
   if (github === undefined)
@@ -439,7 +442,7 @@ const status: V1Handler = async (ctx) => {
       accountType: app.accountType ?? "personal",
       access: app.access ?? "read",
       issuesWrite: app.issuesWrite === true,
-      updates: app.webhooks === true ? "webhooks" : "polling",
+      updates: hearsWebhooks(app, address) ? "webhooks" : "polling",
       configured: await configuredOf(secrets, app.id),
       settingsUrl: settingsPageOf(app, subject) ?? null,
       uninstalled:
@@ -470,7 +473,7 @@ const status: V1Handler = async (ctx) => {
   }
   return {
     status: 200,
-    body: { present: true, note, verb: null, store, apps, ...reach, ...flowOf(ctx) },
+    body: { present: true, note, verb: null, store, apps, ...reach, address, ...flowOf(ctx) },
   };
 };
 

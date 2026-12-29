@@ -25,6 +25,7 @@ import { randomBytes } from "node:crypto";
 import {
   type GithubFlowOutcome,
   type GithubFlowResult,
+  type GithubStatus,
   type ReceiptEffect,
   isId,
 } from "@crewhaus/control-contract";
@@ -86,6 +87,7 @@ import {
 } from "@crewhaus/github-app";
 import type { HomeSecrets } from "@crewhaus/secrets-manager";
 import type { Receiver } from "./ingress";
+import { readIngressHealth } from "./ingress-health";
 import type { Sweep } from "./scheduler-host";
 import type { HomePorts } from "./sweeps";
 import type { HomeAreaRuntime } from "./v1/areas";
@@ -101,8 +103,8 @@ export type GithubServing = {
   readonly now: () => number;
   /** Every folder Home lists, archived entries included: where an ended lease's file is. */
   readonly registered?: () => readonly LeaseHarness[];
-  /** Home's public address for webhooks, when the owner's `ingress` settings name one. */
-  readonly publicUrl?: string;
+  /** Home's public address for webhooks, while the owner's `ingress` settings name one. */
+  readonly publicUrl?: () => string | undefined;
   /** Link a person's GitHub id to them, with their name there, as GitHub verified it. */
   readonly linkSelf?: (principal: string, subject: string, login: string) => Promise<SelfLinked>;
 };
@@ -153,6 +155,28 @@ const SYNC_EVENTS = new Set([
   "installation_repositories",
   "github_app_authorization",
 ]);
+
+/** Home's public address for webhooks and what its last check said; `null` with none set. */
+export function webhookAddress(
+  serving: Pick<GithubServing, "hangarRoot" | "publicUrl">,
+): GithubStatus["address"] {
+  const url = serving.publicUrl?.();
+  if (url === undefined) return null;
+  const health = readIngressHealth(serving.hangarRoot, url);
+  return { url, checkedAt: health?.checkedAt ?? null, reached: health?.ok ?? null };
+}
+
+/**
+ * Whether an app's changes reach Home as webhooks: it sends them, and Home has an address
+ * whose last check did not fail. One never checked counts as reached. Home asks GitHub about
+ * every other app instead.
+ */
+export function hearsWebhooks(
+  app: { readonly webhooks?: boolean },
+  address: GithubStatus["address"],
+): boolean {
+  return app.webhooks === true && address !== null && address.reached !== false;
+}
 
 /** GitHub's webhook deliveries, on Home's ingress listener at `/hooks/github/<con>`. */
 export function githubReceiver(serving: GithubServing): Receiver {
@@ -866,11 +890,12 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
         return;
       }
       const all = [...byId.values()];
+      const address = webhookAddress(serving);
       const polled = all.filter(
         (app) =>
           app.kind === "github-app" &&
           app.state === "connected" &&
-          (app.webhooks !== true ||
+          (!hearsWebhooks(app, address) ||
             all.some(
               (i) => i.kind === "github-installation" && i.app === app.id && i.state === "waiting",
             )),

@@ -1450,6 +1450,10 @@ these on: they reach every harness that uses what each one names.
     harness included), and changing something in a Home with `crewhaus api` or
     `--server`.
 
+- **`crewhaus services setup` checks the server's certificate on every request,
+  whatever the environment says**, and prints nothing of what it sends. For a
+  proxy with its own certificate, export `NODE_EXTRA_CA_CERTS`.
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers

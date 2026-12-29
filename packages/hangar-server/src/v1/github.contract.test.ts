@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { writeOwnerBlock } from "@crewhaus/access-control";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import {
   changeConnections,
@@ -882,6 +883,129 @@ describe("a running Home", () => {
         expect(own.t.server.ingress).toBeUndefined();
         await own.t.server.scheduler.tick();
         expect(readLease(harness.dir, "app").state).toBe("present");
+      } finally {
+        await own.t.stop();
+        await at.stop();
+      }
+    },
+    SLOW,
+  );
+
+  /** The same Home with a clock the test moves, and the test answering for the public address. */
+  async function moving(reach: { ok: boolean }) {
+    let shift = 0;
+    const now = () => Date.now() + shift;
+    const at = fakeGitHub({ now });
+    const server = { web: at.url, api: at.url };
+    const own = await v1Home({
+      github: { ports: { allowLoopback: true, serverFor: () => server } },
+      ingress: { port: 0 },
+      now,
+      ingressFetch: async (url) =>
+        reach.ok
+          ? Response.json({ n: new URL(url).searchParams.get("n") })
+          : new Response(null, { status: 502 }),
+    });
+    const harness = await own.harness("follows-the-settings");
+    const made = await seedHome(at, {
+      at: { hangarRoot: own.t.hangarRoot, harnessDir: harness.dir, harness: harness.id },
+    });
+    const tickAfter = async (ms: number) => {
+      shift += ms;
+      const tick = await own.t.server.scheduler.tick();
+      expect(tick.failed).toEqual([]);
+      return tick;
+    };
+    const setAddress = (publicUrl: string | undefined) =>
+      writeOwnerBlock(
+        own.t.hangarRoot,
+        "ingress",
+        publicUrl === undefined ? undefined : { publicUrl, port: 7788 },
+      );
+    const status = async () => {
+      const { body } = await own.call("GET", "/api/v1/connections/github");
+      const [app] = body["apps"] as Array<Record<string, unknown>>;
+      return { updates: app?.["updates"], address: body["address"] };
+    };
+    return { at, own, made, tickAfter, setAddress, status };
+  }
+  const HOOKS = "https://hooks.example.test";
+
+  test(
+    "opens its webhook listener when the owner sets an address, and closes it when they take it away",
+    async () => {
+      const { at, own, made, tickAfter, setAddress } = await moving({ ok: true });
+      const { server } = own.t;
+      const deliver = (url: string) =>
+        at.deliverWebhook(
+          `${url}/hooks/github/${made.app.con}`,
+          "installation",
+          { action: "created", installation: { id: 1 } },
+          made.app.webhookSecret,
+        );
+      try {
+        await tickAfter(0);
+        expect(server.ingress).toBeUndefined();
+        setAddress(HOOKS);
+        await tickAfter(5_000);
+        const open = server.ingress;
+        if (open === undefined) throw new Error("no ingress");
+        expect(open.hostname).toBe("127.0.0.1");
+        expect((await deliver(open.url)).status).toBe(200);
+        setAddress(undefined);
+        await tickAfter(5_000);
+        expect(server.ingress).toBeUndefined();
+        await expect(deliver(open.url)).rejects.toThrow();
+        // An address Home cannot use counts as none.
+        setAddress(HOOKS);
+        await tickAfter(5_000);
+        expect(server.ingress).toBeDefined();
+        setAddress("http://hooks.example.test");
+        await tickAfter(5_000);
+        expect(server.ingress).toBeUndefined();
+      } finally {
+        await own.t.stop();
+        await at.stop();
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "asks GitHub about an app with webhooks only while they cannot arrive, and says which it does",
+    async () => {
+      const reach = { ok: true };
+      const { at, own, tickAfter, setAddress, status } = await moving(reach);
+      /** Whether one more tick, a quarter of an hour on, asked GitHub about the app. */
+      const polled = async () => {
+        const before = at.requests().length;
+        await tickAfter(15 * 60_000);
+        return at.requests().slice(before).includes("GET /app/installations");
+      };
+      try {
+        setAddress(HOOKS);
+        expect(await status()).toEqual({
+          updates: "webhooks",
+          address: { url: HOOKS, checkedAt: null, reached: null },
+        });
+        expect(await polled()).toBe(false);
+        expect(await status()).toMatchObject({ updates: "webhooks", address: { reached: true } });
+        expect(await polled()).toBe(false);
+
+        // The check of this tick fails, so the next one asks GitHub.
+        reach.ok = false;
+        await tickAfter(10 * 60_000);
+        const down = await status();
+        expect(down).toMatchObject({ updates: "polling", address: { url: HOOKS, reached: false } });
+        expect(await polled()).toBe(true);
+
+        // Reached again, then closed.
+        reach.ok = true;
+        await tickAfter(10 * 60_000);
+        expect(await status()).toMatchObject({ updates: "webhooks" });
+        setAddress(undefined);
+        expect(await status()).toEqual({ updates: "polling", address: null });
+        expect(await polled()).toBe(true);
       } finally {
         await own.t.stop();
         await at.stop();

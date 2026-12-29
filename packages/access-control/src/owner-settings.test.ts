@@ -10,6 +10,7 @@ import {
   SETTINGS_FILENAME,
   homeAddressOf,
   modelConnectionOf,
+  readIngressSettings,
   readModelConnection,
   readOwnerSettings,
   writeOwnerBlock,
@@ -165,8 +166,48 @@ describe("the ingress block", () => {
       writeFileSync(join(dir, SETTINGS_FILENAME), JSON.stringify({ ingress }));
       const bad = readOwnerSettings(dir);
       expect(bad.ok && bad.settings.ingress).toBeUndefined();
-      expect(bad.ok && bad.warnings.join("\n")).toContain("ingress");
+      expect(bad.ok && bad.warnings).toEqual([
+        `${join(dir, SETTINGS_FILENAME)}: ingress must name an https publicUrl and a port from 1 to 65535; it is ignored`,
+      ]);
+      expect(readIngressSettings(dir)).toEqual({
+        state: "invalid",
+        reason: "ingress must name an https publicUrl and a port from 1 to 65535",
+      });
     }
+  });
+
+  test("read on its own: absent, set, and the tunnel's name when it is one", () => {
+    expect(readIngressSettings(tempDir())).toEqual({ state: "absent" });
+    expect(readIngressSettings(withSettings(OWNER))).toEqual({ state: "absent" });
+    const block = { publicUrl: "https://hooks.example.test", port: 4210 };
+    expect(readIngressSettings(withSettings({ ingress: block }))).toEqual({
+      state: "set",
+      ingress: block,
+    });
+    const named = withSettings({ ingress: { ...block, tunnel: "crewhaus-hooks" } });
+    expect(readIngressSettings(named)).toEqual({
+      state: "set",
+      ingress: { ...block, tunnel: "crewhaus-hooks" },
+    });
+    const read = readOwnerSettings(named);
+    expect(read.ok && read.settings.ingress).toEqual({ ...block, tunnel: "crewhaus-hooks" });
+    for (const tunnel of ["", "a b", "-x", "x".repeat(64), 7]) {
+      expect(readIngressSettings(withSettings({ ingress: { ...block, tunnel } }))).toEqual({
+        state: "set",
+        ingress: block,
+      });
+    }
+  });
+
+  test("it does not depend on the other blocks, and a file that is not settings is invalid", () => {
+    const ingress = { publicUrl: "https://hooks.example.test", port: 4210 };
+    const wrong = withSettings({ access: "yes", ingress });
+    expect(readOwnerSettings(wrong).ok).toBe(false);
+    expect(readIngressSettings(wrong)).toEqual({ state: "set", ingress });
+    const torn = tempDir();
+    writeFileSync(join(torn, SETTINGS_FILENAME), "{");
+    expect(readIngressSettings(torn).state).toBe("invalid");
+    expect(readIngressSettings(withSettings([ingress])).state).toBe("invalid");
   });
 });
 
