@@ -96,15 +96,19 @@ function printedIn(name: string, text: string): Printed[] {
   return [...found.values()];
 }
 
-function sources(): string[] {
+const listFolder = (folder: string, recursive: boolean): string[] =>
+  readdirSync(folder, { recursive }) as string[];
+
+/** Every source file, by name: a folder lists its entries in an order of its own system. */
+function sources(list = listFolder): string[] {
   const roots = [
     "apps/cli/src",
-    ...readdirSync(path.join(ROOT, "packages")).map((name) => `packages/${name}/src`),
+    ...list(path.join(ROOT, "packages"), false).map((name) => `packages/${name}/src`),
   ];
-  return roots.flatMap((root) => {
+  const files = roots.flatMap((root) => {
     let names: string[];
     try {
-      names = readdirSync(path.join(ROOT, root), { recursive: true }) as string[];
+      names = list(path.join(ROOT, root), true);
     } catch {
       return []; // a folder that is no package of sources
     }
@@ -112,6 +116,7 @@ function sources(): string[] {
       .map((name) => `${root}/${name.split(path.sep).join("/")}`)
       .filter((file) => file.endsWith(".ts") && !file.endsWith(".d.ts") && !isTestOnly(file));
   });
+  return files.sort();
 }
 
 describe("a question at a terminal escapes what it asks about", () => {
@@ -138,6 +143,12 @@ describe("a question at a terminal escapes what it asks about", () => {
       "packages/runtime-core/src/approval-question.ts": 3,
       "packages/runtime-core/src/index.ts": 3,
     });
+  }, 20_000);
+
+  test("the scan reads the files in one order, whatever order a folder lists them in", () => {
+    const files = sources();
+    expect(files.length).toBeGreaterThan(20);
+    expect(sources((folder, all) => listFolder(folder, all).reverse())).toEqual(files);
   }, 20_000);
 
   test("the scan sees a question printed in each of these ways", () => {
