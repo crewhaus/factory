@@ -167,6 +167,7 @@ export {
   type AssistantRulesDeps,
   type AssistantUse,
   type AssistantUseEnd,
+  type RuledOutReason,
   createAssistantRules,
 } from "./assistant-rules";
 export {

@@ -932,6 +932,21 @@ describe("a plan", () => {
     expect(held(node)).toEqual(["true", "true"]);
   });
 
+  test("drawn in the panel, one that stopped on the way links the harness it is about", async () => {
+    const reply = answer({ turn: 1, kind: "suggestion", plan: PLAN });
+    const { field, key } = await panel([() => ({ ok: true, status: 200, body: reply })]);
+    field().value = "Please pause it.";
+    await key("Enter");
+    await settle();
+    const node = walk(body).find((n) => n.className.includes("plan")) as FakeNode;
+    expect(node.textContent).not.toContain("Home stopped there.");
+    const action = suggested(ANA, reply, "plan");
+    action.start("act-1");
+    action.end("act-1", "stopped", "Pause new work: failed.");
+    expect(node.textContent).toContain("Home stopped there.");
+    expect(only(node, "a", "support-assistant").attrs["href"]).toBe(`#/h/${HARNESS}`);
+  });
+
   test("asking again leaves what came of a plan that was sent, and another conversation's", async () => {
     const turns = [1, 2, 3].map((turn) => ({
       answer: answer({ turn, plan: PLAN, ...(turn === 3 ? { conversation: "cnv_other" } : {}) }),

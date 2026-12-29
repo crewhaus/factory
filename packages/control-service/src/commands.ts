@@ -143,8 +143,9 @@ function authorityIsValid(authority: unknown): authority is ReceiptAuthority {
  * Whether whoever submitted a command may still do it, asked by its effect as it starts
  * something: `true` while the receipt's re-check (`actorVerdict`) allows it, or cannot be
  * decided for a receipt that names no credential and no session. `needed` asks about that
- * permission in place of the kind's. `until` says when that yes ends by a date their access
- * already carries (epoch milliseconds): for work that starts where nothing can ask again.
+ * permission in place of the kind's. `until` says when that yes ends by a date their access,
+ * or the rule for Home's assistant the command is under, already carries (epoch milliseconds):
+ * for work that starts where nothing can ask again.
  */
 export type SubmitterCheck = {
   (needed?: string): boolean;

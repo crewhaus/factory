@@ -402,6 +402,7 @@ import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { indexedNow } from "./v1/knowledge-index-sweep";
+import { QUEUE_EXPIRY_SWEEP } from "./v1/recovery";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
@@ -3895,6 +3896,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
     viewNow: () => accessView(signIn.snapshot()),
     assistant,
+    endRefusedRuns: async () => {
+      await scheduler.runNow(QUEUE_EXPIRY_SWEEP.name);
+    },
     streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
   });
@@ -4243,6 +4247,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     revocations: { catchUp: () => controlService.revocations.catchUp() },
     mayStart: (harness, asker) => controlService.revocations.mayStart(harness.id, asker),
+    ruledOut: (harness, cmds) => controlService.assistantRules.ruledOut(harness, cmds),
     notifications: { ports: notifications.ports, state: notifications.state },
     delegations: controlService.delegations,
     submitMerge: (request, effect) => controlService.commands.submit(request, effect),

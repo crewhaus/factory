@@ -5,15 +5,22 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type CommandReceipt, type DelegationRuleRow, mintId } from "@crewhaus/control-contract";
+import {
+  type CommandReceipt,
+  type DelegationRuleRow,
+  mintId,
+  mintRunId,
+} from "@crewhaus/control-contract";
 import {
   _setRollBytesForTest,
+  append,
   controlPaths,
   delegationLogLedger,
   delegationsLedger,
   publishClaim,
   readDelegationLog,
   readDelegations,
+  runsLedger,
   segmentRel,
 } from "@crewhaus/control-records";
 import { createJobQueue, createMemoryJobStore } from "@crewhaus/harness-supervisor";
@@ -29,6 +36,8 @@ import type { ControlCore } from "./context";
 import type { DelegationRefusal } from "./delegations";
 import type { DelegationAuditRecord } from "./executor";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
+import { expireQueuedRuns } from "./recovery";
+import { runAdapterFor, runRowOf } from "./runs";
 import {
   type AccessHome,
   ACCESS_HRN as HRN,
@@ -36,6 +45,7 @@ import {
   NOW,
   accessHome,
   addMember,
+  deferred,
   ok,
   plantProjection,
   plantReceipt,
@@ -601,6 +611,63 @@ describe("an interrupted change is settled from Home's records", () => {
   });
 });
 
+/** A run of the checks, queued behind another job, under a rule or by hand. */
+async function queued(b: Bench, authority?: { rule: string; revision: number }) {
+  const { jobs, commands } = b.h.r.service;
+  const started: string[] = [];
+  const ends: (() => void)[] = [];
+  const queue = createJobQueue({
+    store: jobs.wrapStore(createMemoryJobStore()),
+    run: jobs.wrapRun((job) => {
+      started.push(job.jobId);
+      return new Promise((resolve) => ends.push(() => resolve({ exitCode: 0 })));
+    }),
+    concurrency: 1,
+  });
+  const { dir } = b.h.harness;
+  const first = queue.submit({ harnessDir: dir, kind: "eval", argv: ["eval"] });
+  const sent = await commands.submit(
+    {
+      kind: "quality.evals.run",
+      target: `home/harness/${HRN}`,
+      ledger: { harness: dir },
+      via: "home",
+      actor: b.h.owner,
+      ...(authority !== undefined
+        ? { authority: { kind: "assistant-rule" as const, ...authority } }
+        : {}),
+    },
+    async (receipt) => ({
+      value: queue.submit({
+        harnessDir: dir,
+        kind: "quality-eval",
+        argv: ["eval"],
+        commandId: receipt.id,
+        by: receipt.actor,
+      }),
+    }),
+  );
+  if (!sent.ok || sent.replayed || sent.value === undefined) throw new Error("not queued");
+  const { receipt, value: job } = sent;
+  return {
+    /** Let the job in front end, and answer whether this one started. */
+    async turn(): Promise<boolean> {
+      ends.shift()?.();
+      for (let step = 0; step < 6; step += 1) {
+        await Bun.sleep(0);
+        await jobs.idle();
+      }
+      expect(started[0]).toBe(first.jobId);
+      const ran = started.includes(job.jobId);
+      for (const end of ends.splice(0)) end();
+      await queue.idle();
+      await jobs.idle();
+      return ran;
+    },
+    receipt: () => b.h.r.service.commands.get({ harness: dir }, receipt.id),
+  };
+}
+
 describe("a command a member confirmed", () => {
   const receiptOf = (h: AccessHome, id: string) =>
     h.r.service.commands.get({ harness: h.harness.dir }, id);
@@ -682,62 +749,6 @@ describe("a command a member confirmed", () => {
     expect(ran).toBe(1);
   });
 
-  /** A run of the checks, queued behind another job, under a rule or by hand. */
-  async function queued(b: Bench, authority?: { rule: string; revision: number }) {
-    const { jobs, commands } = b.h.r.service;
-    const started: string[] = [];
-    const ends: (() => void)[] = [];
-    const queue = createJobQueue({
-      store: jobs.wrapStore(createMemoryJobStore()),
-      run: jobs.wrapRun((job) => {
-        started.push(job.jobId);
-        return new Promise((resolve) => ends.push(() => resolve({ exitCode: 0 })));
-      }),
-      concurrency: 1,
-    });
-    const { dir } = b.h.harness;
-    const first = queue.submit({ harnessDir: dir, kind: "eval", argv: ["eval"] });
-    const sent = await commands.submit(
-      {
-        kind: "quality.evals.run",
-        target: `home/harness/${HRN}`,
-        ledger: { harness: dir },
-        via: "home",
-        actor: b.h.owner,
-        ...(authority !== undefined
-          ? { authority: { kind: "assistant-rule" as const, ...authority } }
-          : {}),
-      },
-      async (receipt) => ({
-        value: queue.submit({
-          harnessDir: dir,
-          kind: "quality-eval",
-          argv: ["eval"],
-          commandId: receipt.id,
-          by: receipt.actor,
-        }),
-      }),
-    );
-    if (!sent.ok || sent.replayed || sent.value === undefined) throw new Error("not queued");
-    const { receipt, value: job } = sent;
-    return {
-      /** Let the job in front end, and answer whether this one started. */
-      async turn(): Promise<boolean> {
-        ends.shift()?.();
-        for (let step = 0; step < 6; step += 1) {
-          await Bun.sleep(0);
-          await jobs.idle();
-        }
-        expect(started[0]).toBe(first.jobId);
-        const ran = started.includes(job.jobId);
-        for (const end of ends.splice(0)) end();
-        await queue.idle();
-        await jobs.idle();
-        return ran;
-      },
-      receipt: () => receiptOf(b.h, receipt.id),
-    };
-  }
   const checks = terms({ operations: ["quality.evals.run"] });
 
   test("queued as a job, it starts while its rule stands", async () => {
@@ -795,6 +806,246 @@ describe("a command a member confirmed", () => {
     // One that names no rule for the assistant is not this one's to judge.
     expect(allows({ kind: "controls.stop", target: `home/harness/${HRN}` })).toBe(true);
   });
+});
+
+describe("a run that waits for a daemon, which asks nothing itself", () => {
+  const retries = terms({ operations: ["runs.retry"] });
+  const LOCAL = `local:#${"b".repeat(64)}`;
+
+  /** A queued run and the receipt of the command that queued it, under a rule or by hand. */
+  function waiting(b: Bench, rule?: string, by: string = b.h.owner, revision = 1): string {
+    const [run, cmd] = [mintRunId(), mintId("cmd")];
+    const { dir } = b.h.harness;
+    plantReceipt(commandsLedgerOf(dir), {
+      id: cmd,
+      kind: "runs.retry",
+      target: `${HRN}/run/${mintRunId()}`,
+      actor: by,
+      state: "succeeded",
+      ...(rule !== undefined ? { authority: { kind: "assistant-rule", rule, revision } } : {}),
+    });
+    const at = new Date(NOW - 60_000).toISOString();
+    const row = { id: run, state: "queued", at, trigger: { kind: "retry" }, by, cmd };
+    expect(append(runsLedger(dir), row).ok).toBe(true);
+    return run;
+  }
+  const why = new Map<string, unknown>();
+  /** Home's pass, asking about the rules alone; `why` keeps what each run it ended says. */
+  const pass = async (b: Bench): Promise<string[]> => {
+    const { dir } = b.h.harness;
+    const ended = await expireQueuedRuns(dir, b.h.r.clock.now, {
+      ruledOut: (cmds) => b.rules.ruledOut({ id: HRN, dir }, cmds),
+    });
+    for (const run of ended) {
+      const row = runRowOf(dir, run);
+      expect(row).toMatchObject({ state: "cancelled", by: "sys:reconcile" });
+      why.set(run, row?.["reason"]);
+    }
+    return ended.sort();
+  };
+
+  test("goes on while its rule stands, and ends once that is turned off, whoever asked for it", async () => {
+    const b = await bench();
+    const { id } = viewOf(await b.enable({ terms: retries }));
+    // Home's own key stands for this computer's user, who is no principal.
+    const under = [waiting(b, id), waiting(b, id, LOCAL)];
+    const byHand = [waiting(b), waiting(b, undefined, LOCAL)];
+    expect(await pass(b)).toEqual([]);
+    viewOf(await revoke(b, id));
+    // Another rule over the same harness is not the one it was confirmed under.
+    viewOf(await b.enable({ terms: retries }));
+    expect(await pass(b)).toEqual([...under].sort());
+    for (const run of under) expect(why.get(run)).toBe("rule-ended");
+    for (const run of byHand) expect(runRowOf(b.h.harness.dir, run)?.["state"]).toBe("queued");
+    expect(await pass(b)).toEqual([]);
+  });
+
+  test("ends once the assistant may not act, and once the rule's owner may not either", async () => {
+    let may = true;
+    const b = await bench({ assistantMayAct: () => may });
+    const second = await addMember(b.h, "Bo", "owner", "home");
+    const { id } = viewOf(await b.enable({ terms: retries, owner: second.principal }));
+    const first = waiting(b, id);
+    expect(await pass(b)).toEqual([]);
+    may = false;
+    expect(await pass(b)).toEqual([first]);
+    may = true;
+    const next = waiting(b, id);
+    expect(await pass(b)).toEqual([]);
+    await removeMember(b.h, second.principal);
+    expect(await pass(b)).toEqual([next]);
+  });
+
+  test("ends with the rule's own date, and another revision of the rule is not its rule", async () => {
+    const b = await bench();
+    const { id } = viewOf(await b.enable({ terms: terms({ operations: ["runs.retry"] }, 1) }));
+    const run = waiting(b, id);
+    const other = waiting(b, id, b.h.owner, 2);
+    b.h.r.clock.now = NOW + DAY - 1;
+    expect(await pass(b)).toEqual([other]);
+    b.h.r.clock.now = NOW + DAY;
+    expect(await pass(b)).toEqual([run]);
+  });
+
+  test("under a rule this Home never held it is another Home's to end", async () => {
+    const b = await bench();
+    const run = waiting(b, mintId("rule"));
+    expect(await pass(b)).toEqual([]);
+    const { id } = viewOf(await b.enable({ terms: retries }));
+    expect(await pass(b)).toEqual([]);
+    // Where a part of the rules can't be read, it can't be told that this one is not among them.
+    const own = waiting(b, id);
+    const file = join(b.root, "control", "delegations.jsonl");
+    writeFileSync(file, `${readFileSync(file, "utf8")}{"torn\n`);
+    expect(await pass(b)).toEqual([run, own].sort());
+  });
+
+  test("ends where its receipt can't be read, on a harness a rule covered and on no other", async () => {
+    for (const covered of [HRN, OTHER]) {
+      const b = await bench();
+      const { id } = viewOf(
+        await b.enable({ terms: terms({ operations: ["runs.retry"], harnesses: [covered] }) }),
+      );
+      viewOf(await revoke(b, id));
+      const { dir } = b.h.harness;
+      const { cmd: _none, ...row } = runRowOf(dir, waiting(b)) ?? { id: "" };
+      const [lost, terminals] = [mintRunId(), mintRunId()];
+      append(runsLedger(dir), { ...row, id: lost, cmd: mintId("cmd") });
+      append(runsLedger(dir), { ...row, id: terminals });
+      expect(await pass(b)).toEqual(covered === HRN ? [lost] : []);
+      const file = join(dir, controlPaths(dir).controlDir, "commands", "000001.jsonl");
+      renameSync(file, `${file}.away`);
+      mkdirSync(file);
+      // The one a readable receipt let wait; never one that no command queued.
+      expect(await pass(b)).toEqual(covered === HRN ? [String(row.id)] : []);
+      expect(runRowOf(dir, terminals)?.["state"]).toBe("queued");
+      if (covered === HRN) expect(why.get(lost)).toBe("rule-unreadable");
+    }
+  });
+
+  test("may wait until the rule's end or the access's, whichever comes first", async () => {
+    const HOUR = 3_600_000;
+    const b = await bench();
+    const { id } = viewOf(await b.enable({ terms: terms({ operations: ["runs.retry"] }, 1) }));
+    const token = async (ttlMs: number) => {
+      const minted = await b.h.access.mintServiceToken(
+        { principal: b.h.owner },
+        { service: `portal-${ttlMs}`, permissions: ["h.run.submit"], harnesses: [HRN], ttlMs },
+      );
+      const { principal, token } = ok(minted);
+      return { actor: principal, credentialRef: token.id };
+    };
+    const until = async (who: { actor: string; credentialRef?: string }, rule?: string) => {
+      const sent = await b.h.r.service.commands.submit(
+        {
+          kind: "runs.retry",
+          target: `${HRN}/run/${mintRunId()}`,
+          ledger: { harness: b.h.harness.dir },
+          via: "home",
+          ...who,
+          ...(rule !== undefined
+            ? { authority: { kind: "assistant-rule" as const, rule, revision: 1 } }
+            : {}),
+        },
+        async (_receipt, check) => ({
+          settle: { state: "succeeded" },
+          value: check.until?.("h.run.submit"),
+        }),
+      );
+      if (!sent.ok || sent.replayed) throw new Error("refused");
+      return sent.value;
+    };
+    const owner = { actor: b.h.owner };
+    expect(await until(owner)).toBeUndefined();
+    expect(await until(owner, id)).toBe(NOW + DAY);
+    expect(await until(await token(HOUR), id)).toBe(NOW + HOUR);
+    expect(await until(await token(2 * DAY), id)).toBe(NOW + DAY);
+    // An end that can't be read has passed.
+    expect(await until(owner, mintId("rule"))).toBe(NOW);
+  });
+});
+
+describe("whatever waits asks about its rule again before it starts", () => {
+  const RETRY = "runs.retry";
+  const all = terms({ operations: [RETRY, "quality.evals.run"] }, 1);
+
+  /** A run queued under the rule: `turn` lets it start if it may, and answers whether it did. */
+  async function retried(b: Bench, rule: string, target: "cli" | "managed") {
+    const { dir } = b.h.harness;
+    const runId = mintRunId();
+    const [asking, held] = [deferred(), deferred()];
+    if (target === "managed") {
+      mkdirSync(join(dir, "dist"), { recursive: true });
+      writeFileSync(join(dir, "dist", "daemon.ts"), "// bundle\n");
+      const crewhaus = { specHash: "x", compiledWith: "0.9.0" };
+      const manifest = { name: "crewhaus-compiled-bundle", crewhaus };
+      writeFileSync(join(dir, "dist", "package.json"), JSON.stringify(manifest));
+    }
+    const plan = await runAdapterFor(target).createRun({
+      harnessDir: dir,
+      harness: HRN,
+      target,
+      runId,
+      input: "Brief.",
+      admission: "queue",
+      home: {
+        now: () => b.h.r.clock.now,
+        // A start that waits for its turn, as behind another one on the harness.
+        startRunJob: async (_dir, _run, mayStart) => {
+          asking.open();
+          await held.promise;
+          return mayStart()
+            ? { ok: true, runId: "run_0000000000000001", pid: 77 }
+            : { ok: false, reason: "plan-failed", stage: "spawn", error: new Error("refused") };
+        },
+      },
+    });
+    if (!plan.ok) throw new Error(plan.refusal.message);
+    const sent = b.h.r.service.commands.submit(
+      {
+        kind: RETRY,
+        target: `${HRN}/run/${mintRunId()}`,
+        ledger: { harness: dir },
+        via: "home",
+        actor: b.h.owner,
+        authority: { kind: "assistant-rule", rule, revision: 1 },
+      },
+      plan.effect,
+    );
+    await (target === "cli" ? asking.promise : sent);
+    expect(runRowOf(dir, runId)?.["state"]).toBe("queued");
+    return async (): Promise<boolean> => {
+      held.open();
+      const answer = await sent;
+      if (target === "cli") return answer.ok && answer.receipt.state === "succeeded";
+      await expireQueuedRuns(dir, b.h.r.clock.now, {
+        ruledOut: (cmds) => b.rules.ruledOut({ id: HRN, dir }, cmds),
+      });
+      return runRowOf(dir, runId)?.["state"] === "queued";
+    };
+  }
+  const waits: Record<string, (b: Bench, rule: string) => Promise<() => Promise<boolean>>> = {
+    "a managed run its daemon has not taken": (b, rule) => retried(b, rule, "managed"),
+    "a start that waits for its turn": (b, rule) => retried(b, rule, "cli"),
+    "a queued run of the checks": async (b, rule) => {
+      const job = await queued(b, { rule, revision: 1 });
+      return () => job.turn();
+    },
+  };
+  for (const [what, wait] of Object.entries(waits)) {
+    test(`${what}: only while the rule stands and the assistant may act`, async () => {
+      for (const meanwhile of ["kept", "turned off", "ended by its date", "assistant off"]) {
+        let may = true;
+        const b = await bench({ assistantMayAct: () => may });
+        const { id } = viewOf(await b.enable({ terms: all }));
+        const turn = await wait(b, id);
+        if (meanwhile === "turned off") viewOf(await revoke(b, id));
+        if (meanwhile === "ended by its date") b.h.r.clock.now = NOW + DAY;
+        if (meanwhile === "assistant off") may = false;
+        expect([meanwhile, await turn()]).toEqual([meanwhile, meanwhile === "kept"]);
+      }
+    }, 20_000); // four Homes with their access records
+  }
 });
 
 describe("the audit trail, where a harness keeps one", () => {

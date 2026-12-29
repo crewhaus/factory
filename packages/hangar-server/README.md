@@ -550,8 +550,11 @@ on, naming the model provider questions are sent to.
   receipt that names the member and the rule. Before each operation the rule, the owner's
   switch, read-only mode and the member's own credential or session are asked again, and the
   first operation that does not go through ends the plan. A run of the checks started this way
-  never sets or replaces a baseline. What was interrupted is never run again, and a job that
-  waits starts only while its rule stands.
+  never sets or replaces a baseline. What was interrupted is never run again. What waits starts
+  only while its rule stands and the assistant is on: a job is asked about at its turn, and a
+  retry that waits for its daemon is cancelled as either is turned off, or within about a minute
+  of whatever else ends the rule. While Home is not running, such a retry goes by the rule's end
+  date, and Home asks again as soon as it runs.
   Where anything in the conversation read as instructions there is no such tool. This has a
   release switch of its own, `ASSISTANT_ACT_RELEASED`, which ships off; while it is off no rule
   can be turned on, and one on record can be read and turned off.

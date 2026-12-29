@@ -150,6 +150,11 @@ export type V1Deps = {
       readonly reason: string | null;
     }>;
   };
+  /**
+   * End now, instead of within a minute, each queued run that may no longer start: for what
+   * takes that away at once. It never fails. Absent: Home's own pass ends them.
+   */
+  readonly endRefusedRuns?: () => Promise<void>;
   /** Stop the job a run Home started is running in; `false` when Home holds none for it. */
   readonly stopRunJob?: (entry: HangarHarnessEntry, runId: string) => Promise<boolean>;
   /** Whether Home has room for one more API job run on a harness. Absent: no cap is asked. */

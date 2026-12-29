@@ -51,7 +51,8 @@ export type ControlCore = {
   ruleAllows(receipt: CommandReceipt): boolean;
   /**
    * When (epoch milliseconds) `actorVerdict` stops allowing a receipt's command by a date
-   * its access already carries; `undefined` when no date ends it. See `verdictEnds`.
+   * its access already carries (see `verdictEnds`), or the rule for Home's assistant it names;
+   * `undefined` when no date ends it.
    */
   actorUntil(receipt: CommandReceipt, needed?: string): number | undefined;
   /** This process, as a receipt's executor. Stamped once. */

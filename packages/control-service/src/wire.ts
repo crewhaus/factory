@@ -287,9 +287,13 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   };
   const actorUntil = (receipt: CommandReceipt, needed?: string): number | undefined => {
     const read = loadAccessSnapshot(deps.hangarRoot);
-    return read.state === "present"
-      ? verdictEnds(receipt, needed, read.snapshot, now(), verdictDeps)
-      : undefined;
+    const ends = [
+      assistantRules.endOf(receipt),
+      read.state === "present"
+        ? verdictEnds(receipt, needed, read.snapshot, now(), verdictDeps)
+        : undefined,
+    ].filter((at) => at !== undefined);
+    return ends.length > 0 ? Math.min(...ends) : undefined;
   };
   const pid = deps.pid ?? process.pid;
   const host = deps.host ?? hostname();

@@ -175,7 +175,7 @@ const enable: V1Handler = async (ctx) => {
 const revoke: V1Handler = async (ctx) => {
   personHere(ctx);
   const expect = ctx.body["expect"];
-  return changed(ctx, ({ id, actor }) =>
+  const answer = await changed(ctx, ({ id, actor }) =>
     ctx.deps.control.assistantRules.revoke({
       rule: String(ctx.params["rule"]),
       ...(typeof expect === "number" ? { expect } : {}),
@@ -183,6 +183,9 @@ const revoke: V1Handler = async (ctx) => {
       cmd: id,
     }),
   );
+  // What waits under it ends with it: a daemon that starts it asks nothing.
+  await ctx.deps.endRefusedRuns?.();
+  return answer;
 };
 
 export const HOME_DELEGATION_HANDLERS: Readonly<Record<string, V1Handler>> = {

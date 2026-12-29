@@ -24,6 +24,7 @@ import {
   controlPaths,
   delegationLogLedger,
   readDelegationLog,
+  readPage,
   runsLedger,
   segmentRel,
 } from "@crewhaus/control-records";
@@ -149,9 +150,12 @@ async function planned(
 
 let made = 0;
 /** A harness of its own under a rule of its own. */
-async function ruled(scope: Parameters<AssistantHome["allow"]>[1] = {}) {
+async function ruled(
+  scope: Parameters<AssistantHome["allow"]>[1] = {},
+  fixture: Parameters<AssistantHome["harness"]>[1] = {},
+) {
   made += 1;
-  const h = await home.harness(`ruled-${made}`);
+  const h = await home.harness(`ruled-${made}`, fixture);
   const rule = await home.allow([h.id], { operations: [PAUSE, RESUME, DRAIN], ...scope });
   return { ...h, rule, about: aboutHarness(h.id) };
 }
@@ -830,9 +834,19 @@ describe("the operations on one item and on one run", () => {
     });
   });
 
-  /** A cli harness under a rule for retries, with a run that failed and kept its request. */
-  async function failedRun(preSpawn?: readonly string[]) {
-    const h = await ruled({ operations: [RETRY] });
+  /** A harness under a rule for retries, with a run that failed and kept its request. */
+  async function failedRun(
+    preSpawn?: readonly string[],
+    { managed = false, ...scope }: { managed?: boolean; days?: number } = {},
+  ) {
+    const h = await ruled({ operations: [RETRY], ...scope }, managed ? { target: "managed" } : {});
+    if (managed) {
+      mkdirSync(join(h.dir, "dist"), { recursive: true });
+      writeFileSync(join(h.dir, "dist", "daemon.ts"), "// bundle\n");
+      const crewhaus = { specHash: "x", compiledWith: "0.9.0" };
+      const manifest = { name: "crewhaus-compiled-bundle", crewhaus };
+      writeFileSync(join(h.dir, "dist", "package.json"), JSON.stringify(manifest));
+    }
     const bin = join(h.dir, "node_modules", ".bin");
     mkdirSync(bin, { recursive: true });
     writeFileSync(join(bin, "crewhaus"), "#!/bin/sh\nexit 0\n");
@@ -847,6 +861,7 @@ describe("the operations on one item and on one run", () => {
     for (const state of ["queued", "preparing", "running", "failed"]) {
       append(runsLedger(h.dir), {
         ...row,
+        ...(managed ? { tenant: "home" } : {}),
         state,
         ...(state === "queued" ? { by: home.owner } : {}),
       });
@@ -898,6 +913,67 @@ describe("the operations on one item and on one run", () => {
       await Bun.sleep(1);
     }
     await linked(await pending, h.rule, "failed", "failed");
+  });
+
+  /** A retry on a managed harness whose daemon is stopped, confirmed: it waits. */
+  async function waitingRetry(scope: { days?: number } = {}) {
+    const h = await failedRun(undefined, { managed: true, ...scope });
+    await linked(await home.confirm(h.answer), h.rule, "done", "succeeded");
+    const newest = () =>
+      readPage(runsLedger(h.dir), { limit: 1000 }).items.find(
+        ({ record }) => record["attemptOf"] === h.run || record["id"] === id,
+      )?.record;
+    const id = newest()?.["id"];
+    expect(newest()).toMatchObject({ state: "queued", tenant: "home" });
+    return { ...h, newest };
+  }
+  const taken = { state: "cancelled", reason: "rule-ended", by: "sys:reconcile" };
+  const nextPass = async () => {
+    ahead += 61_000;
+    await home.t.server.scheduler.tick();
+    await home.t.server.scheduler.idle();
+  };
+
+  test("a retry that waits for its daemon goes on while its rule stands, and ends as that is turned off", async () => {
+    try {
+      const h = await waitingRetry();
+      const other = await waitingRetry();
+      await nextPass();
+      expect(h.newest()?.["state"]).toBe("queued");
+      await home.forbid(h.rule);
+      expect(h.newest()).toMatchObject(taken);
+      await nextPass();
+      expect(other.newest()?.["state"]).toBe("queued");
+      // Whatever else keeps a rule from allowing anything, Home's next pass finds it.
+      const file = join(home.t.hangarRoot, "control", "delegations.jsonl");
+      const whole = readFileSync(file, "utf8");
+      writeFileSync(file, `${whole}{"torn\n`);
+      try {
+        await nextPass();
+      } finally {
+        writeFileSync(file, whole);
+      }
+      expect(other.newest()).toMatchObject(taken);
+    } finally {
+      ahead = 0;
+    }
+  }, 20_000); // two harnesses of their own and three passes
+
+  test("and ends as the assistant is turned off", async () => {
+    const h = await waitingRetry();
+    expect((await assistantOn(false)).status).toBe(200);
+    try {
+      expect(h.newest()).toMatchObject(taken);
+    } finally {
+      await assistantOn(true);
+    }
+  });
+
+  test("it waits no longer than its rule lasts, with no Home there to ask", async () => {
+    const h = await waitingRetry({ days: 1 });
+    const shown = await home.call("GET", `/api/v1/home/delegations/${h.rule}`);
+    const { endsAt } = shown.body["rule"] as { endsAt: string };
+    expect(h.newest()?.["queuedUntil"]).toBe(new Date(Date.parse(endsAt) - 1).toISOString());
   });
 
   test("one that was retried meanwhile is refused, and is found by its receipt", async () => {

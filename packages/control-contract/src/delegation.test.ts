@@ -862,6 +862,9 @@ describe("the page of a rule for the assistant", () => {
     for (const id of Object.keys(ASSISTANT_ELIGIBLE)) {
       expect(renderLine({ template: `does.assistant.op.${id}` }).length).toBeGreaterThan(5);
     }
+    expect(renderLine({ template: "does.assistant.op.quality.evals.run" })).toBe(
+      "Run the checks. What later checks are compared with stays as it is.",
+    );
   });
 
   test("is Home's, and its command sends a file", () => {

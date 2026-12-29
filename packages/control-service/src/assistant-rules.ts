@@ -14,7 +14,10 @@
  *   the rule's daily limit for that member. The limit counts what every assistant rule carried
  *   out for them that day (UTC), from the moment a plan starts, whatever came of it.
  * - **A command under one** may start only while the rule still stands and the assistant may
- *   act: `allows` is asked wherever a receipt's command is checked before it runs.
+ *   act: `allows` is asked wherever a receipt's command is checked before it runs. A run that
+ *   waits for a daemon is ended by Home (`ruledOut`), since the daemon that starts it asks
+ *   nothing. While Home is not running, such a run goes by the rule's end date (`endOf`), and
+ *   Home asks again as soon as it runs.
  *
  * Who turned a rule on or off is the actor that command's own receipt names, handed on by its
  * effect. Whose use is counted is who Home itself says the member is, on every harness alike.
@@ -56,6 +59,7 @@ import {
   casAppendLocked,
   delegationRuleOf,
   delegationsLedger,
+  foldStanding,
   keyedDigest,
   logComplete,
   readDelegationLog,
@@ -65,6 +69,7 @@ import {
   withLedgerLockOrRefusal,
 } from "@crewhaus/control-records";
 import { homeActorNow } from "./actor";
+import { receiptOf } from "./commands";
 import {
   type DelegationHarness,
   type DelegationRefusal,
@@ -75,7 +80,7 @@ import {
 } from "./delegations";
 import { isServiceActor } from "./deployments";
 import type { AuditSinkFor } from "./executor";
-import { ensureLedgerKey, readLedgerKey } from "./ledgers";
+import { commandsLedgerOf, ensureLedgerKey, readLedgerKey } from "./ledgers";
 import { isSpent } from "./unwritten";
 import type { ControlDeps } from "./wire";
 
@@ -127,6 +132,9 @@ export type AssistantRuleListing = {
   /** What could not be read, one sentence each. */
   readonly unreadable: readonly string[];
 };
+
+/** Why a run that waits is ended for the rule it waits under, as its `cancelled` row says. */
+export type RuledOutReason = "rule-ended" | "rule-unreadable";
 
 /** Whether a reader may see a harness. */
 type MayRead = (harness: string) => boolean;
@@ -186,6 +194,22 @@ export type AssistantRules = {
    * records each time.
    */
   allows(receipt: Pick<CommandReceipt, "authority" | "kind" | "target">): boolean;
+  /**
+   * Which of these commands, each of which queued a run that waits on this harness, no longer
+   * let it start, and why: `rule-ended` where {@link allows} refuses the receipt under the rule
+   * it names, `rule-unreadable` where the receipt can't be read, on a harness a rule covers or
+   * covered. A rule these records never held is another Home's over the same harness, which
+   * ends its own.
+   */
+  ruledOut(
+    harness: { readonly id: string; readonly dir: string },
+    cmds: readonly string[],
+  ): ReadonlyMap<string, RuledOutReason>;
+  /**
+   * When (epoch milliseconds) the rule a receipt names ends by its own date: now, where that
+   * can't be read. `undefined` for a receipt that names no rule for the assistant.
+   */
+  endOf(receipt: Pick<CommandReceipt, "authority">): number | undefined;
   /**
    * Whose uses a caller's are: the member, or this computer's own user as Home's own records
    * name them. No file of a harness has a say in it, so one person is one member on all of
@@ -351,6 +375,35 @@ export function createAssistantRules(deps: AssistantRulesDeps): AssistantRules {
     const { operations, daily } = termsOf(rule);
     return { rule: rule.id, revision: rule.revision, operations, daily };
   };
+
+  const allows: AssistantRules["allows"] = ({ authority, kind, target }) => {
+    if (authority?.kind !== "assistant-rule") return true;
+    try {
+      if (deps.mayAct?.() === false) return false;
+      const harness = harnessOfRef(target);
+      const rule = harness === undefined ? undefined : standingOver(harness);
+      return (
+        rule !== undefined &&
+        rule.rule === authority.rule &&
+        rule.revision === authority.revision &&
+        // The plan's own command, or an operation the rule names.
+        (kind === "assistant.act" || rule.operations.includes(kind))
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Whether the rules were read whole and none of them is one `isIt` finds. False where a part
+   * can't be read: what is asked about may be in it.
+   */
+  const neverHeld = (
+    read: ReturnType<typeof readRules>,
+    isIt: (row: DelegationRuleRow) => boolean,
+  ): boolean =>
+    read.state === "absent" ||
+    (read.state === "present" && read.anomalies.length === 0 && !read.rows.some(isIt));
 
   /** The harnesses of these that a rule which has not ended covers. */
   const coveredBy = (
@@ -692,22 +745,38 @@ export function createAssistantRules(deps: AssistantRulesDeps): AssistantRules {
 
     activeFor: async (harness) => standingOver(harness),
 
-    allows({ authority, kind, target }) {
-      if (authority?.kind !== "assistant-rule") return true;
-      try {
-        if (deps.mayAct?.() === false) return false;
-        const harness = harnessOfRef(target);
-        const rule = harness === undefined ? undefined : standingOver(harness);
-        return (
-          rule !== undefined &&
-          rule.rule === authority.rule &&
-          rule.revision === authority.revision &&
-          // The plan's own command, or an operation the rule names.
-          (kind === "assistant.act" || rule.operations.includes(kind))
-        );
-      } catch {
-        return false;
+    allows,
+
+    ruledOut({ id, dir }, cmds) {
+      const out = new Map<string, RuledOutReason>();
+      const rules = readRules();
+      // Where no rule ever covered the harness, no receipt there is under one of this Home's.
+      if (cmds.length === 0 || neverHeld(rules, (row) => termsOf(row).harnesses.includes(id))) {
+        return out;
       }
+      const fold = foldStanding(commandsLedgerOf(dir));
+      for (const cmd of cmds) {
+        const found = fold.ok ? fold.objects.get(cmd) : undefined;
+        if (found === undefined) {
+          out.set(cmd, "rule-unreadable");
+          continue;
+        }
+        const receipt = receiptOf(found.record);
+        const { authority } = receipt;
+        if (authority?.kind !== "assistant-rule") continue;
+        if (neverHeld(rules, (row) => row.id === authority.rule)) continue;
+        if (!allows(receipt)) out.set(cmd, "rule-ended");
+      }
+      return out;
+    },
+
+    endOf({ authority }) {
+      if (authority?.kind !== "assistant-rule") return undefined;
+      const read = readRules();
+      const rule =
+        read.state === "present" ? read.rows.find((row) => row.id === authority.rule) : undefined;
+      const ends = Date.parse(rule?.expiresAt ?? "");
+      return Number.isFinite(ends) ? ends : now();
     },
 
     memberOf: (principal) => principal ?? homeActorNow(hangarRoot, deps.identity),

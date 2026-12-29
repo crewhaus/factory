@@ -240,6 +240,8 @@ const setSettings: V1Handler = async (ctx) => {
   if (submitted.receipt.state === "failed") {
     throw notWritten("Home could not write its settings.", submitted.receipt);
   }
+  // What a member confirmed and still waits ends with it: a daemon that starts it asks nothing.
+  if (change.to === "off") await ctx.deps.endRefusedRuns?.();
   return acceptedAnswer(submitted);
 };
 

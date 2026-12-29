@@ -85,6 +85,10 @@ describe("an operation of a plan", () => {
         { about: ABOUT[on as keyof typeof ABOUT] },
       );
       expect([operation, answer.ok]).toEqual([operation, true]);
+      // Only a run of the checks could be taken to move what they are compared with.
+      const adds = " What later checks are compared with stays as it is.";
+      const said = answer.ok && answer.operation.consequence.endsWith(adds);
+      expect([operation, said]).toEqual([operation, operation === "quality.evals.run"]);
     }
     expect(
       check(

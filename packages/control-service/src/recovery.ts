@@ -1,7 +1,8 @@
 /**
  * Interrupted and queued work, swept by a head on its tick: which runs Home retries once
  * on its own, and the queued runs that end there: those that waited past their queue limit,
- * and those whose asker may no longer start them.
+ * those whose asker may no longer start them, and those an owner's rule for Home's assistant
+ * no longer lets start.
  *
  * Both read the run ledger's newest lines (`newestRunRows`) and one run's rows there; a
  * queued run is also found by the input that waits for it, however old. The resume of a paused
@@ -28,6 +29,7 @@ import {
 } from "@crewhaus/control-records";
 import { removeApiRunInput } from "@crewhaus/harness-supervisor";
 import { localLinkOn } from "./actor";
+import type { RuledOutReason } from "./assistant-rules";
 import { newestRunLines, newestRunState, runRowsOf } from "./rerun";
 import { type RunCreator, type RunHome, creatorOf, runRowOf } from "./runs";
 
@@ -155,6 +157,12 @@ export type QueuePassHome = Pick<RunHome, "stopRunJob"> & {
    * came through; `undefined` when that cannot be decided. Absent: nobody is asked about.
    */
   readonly mayStart?: (asker: RunCreator) => boolean | undefined;
+  /**
+   * Which of these commands, each of which queued a run that waits here, the owner's rule for
+   * Home's assistant they are under no longer lets start it, and why. Asked once in a pass,
+   * about each command, whoever asked for the runs. Absent: no rule is asked about.
+   */
+  readonly ruledOut?: (cmds: readonly string[]) => ReadonlyMap<string, RuledOutReason>;
 };
 
 /**
@@ -168,6 +176,7 @@ export type QueuePassHome = Pick<RunHome, "stopRunJob"> & {
  * |---|---|
  * | its `queuedUntil` has passed | `queue_expired` |
  * | a command queued it (its row carries `cmd`) for a principal who may no longer start it, by `home.mayStart` | `authority-revoked` |
+ * | the command that queued it is under a rule for Home's assistant that no longer lets it start, by `home.ruledOut` | `rule-ended`; `rule-unreadable` where its receipt can't be read |
  *
  * One whose asker cannot be decided is left as it is, for the next pass. Each asker, with
  * the token and the session they came through, is asked about once in a pass. A run no
@@ -216,16 +225,18 @@ export async function expireQueuedRuns(
     if (!answers.has(key)) answers.set(key, home.mayStart(asker));
     return answers.get(key) === false;
   };
+  const waiting = [...rows].filter(([, newest]) => newest["state"] === "queued");
+  const cmds = waiting.flatMap(([, { cmd }]) => (isId("cmd", cmd) ? [String(cmd)] : []));
+  const ruledOut = cmds.length === 0 ? undefined : home.ruledOut?.(cmds);
   const ended: string[] = [];
-  for (const [id, newest] of rows) {
-    if (newest["state"] !== "queued") continue;
+  for (const [id, newest] of waiting) {
     const until = Date.parse(String(newest["queuedUntil"]));
     const reason =
       Number.isFinite(until) && now > until
         ? "queue_expired"
         : refused(newest)
           ? "authority-revoked"
-          : undefined;
+          : ruledOut?.get(String(newest["cmd"]));
     if (reason === undefined) continue;
     const claimed = publishClaim(ledger, `run/${id}`, { pid: process.pid, host: hostname() });
     if (!claimed.ok) continue;
