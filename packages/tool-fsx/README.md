@@ -71,10 +71,11 @@ files, compiled bundle and dependencies, Hangar's directory).
 The permission engine already denies a write that names a path inside one,
 or that acts beneath a workspace directory holding one, but it leaves a
 write beneath the workspace root itself to the rules, and lets every call
-through in `bypass` mode. So `CopyPath`, `MovePath`, `RemovePath` and
-`ArchiveExtract` check their own targets against the same directories before
-they write, and refuse in every permission mode, `bypass` included. Their
-check is exact. A file copied onto a directory that holds one is refused; a
+through in `bypass` mode. So `CopyPath`, `MovePath`, `RemovePath`,
+`ArchiveExtract` and `TempDir` with `clear` check their own targets against the
+same directories before they write, and refuse in every permission mode,
+`bypass` included. `MovePath` and `RemovePath` check the path as written, where
+it leads, and the entry itself, a link there too. Their check is exact. A file copied onto a directory that holds one is refused; a
 tree is refused only where it has something on the way to one, since a copy
 merges entry by entry; and a copy that lands beside one
 (`CopyPath notes.md .crewhaus/notes.md`) is not refused. A move or removal

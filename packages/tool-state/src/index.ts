@@ -49,6 +49,7 @@ import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolDefinition } from "@crewhaus/tool-catalog";
 import {
   credentialRootsOf,
+  foldedPath,
   gitDirectoryWriteRefusal,
   heldFileRefusal,
   keptPlaces,
@@ -108,6 +109,7 @@ import {
   appendLine,
   createExclusive,
   describeIoError,
+  entryIdentity,
   errorCode,
   fileSize,
   keptForCall,
@@ -1855,6 +1857,35 @@ export const stateExport: RegisteredTool = stateTool({
   },
 });
 
+/**
+ * An entry of a document that an import is about to write, and the place it goes
+ * to: in a merge through the links that are there, in a replace, which takes the
+ * links away first, where its path says.
+ */
+type PlannedImport = { readonly path: string; readonly at: string; readonly body: Buffer };
+
+/**
+ * The planned entries that are one file on a disk that does not tell letter case
+ * or the forms of an accented letter apart, each with the first of its kind. Two
+ * that are there already, as two entries, are left out: this disk told them apart.
+ */
+function pairsIfFolded(planned: readonly PlannedImport[]): Array<{ path: string; other: string }> {
+  const first = new Map<string, { readonly path: string; readonly at: string }>();
+  const pairs: Array<{ path: string; other: string }> = [];
+  for (const { path: name, at } of planned) {
+    const key = foldedPath(at);
+    const other = first.get(key);
+    if (other === undefined) {
+      first.set(key, { path: name, at });
+      continue;
+    }
+    const [mine, theirs] = [entryIdentity(at), entryIdentity(other.at)];
+    if (mine !== undefined && theirs !== undefined && mine !== theirs) continue;
+    pairs.push({ path: name, other: other.path });
+  }
+  return pairs;
+}
+
 export const stateImport: RegisteredTool = stateTool({
   name: "StateImport",
   operativeArgs: [{ field: "stateDir", kind: "path", default: DEFAULT_STATE_DIR, beneath: "all" }],
@@ -1909,7 +1940,7 @@ export const stateImport: RegisteredTool = stateTool({
 
     // Validate every path BEFORE writing anything, so a document with one bad
     // entry cannot leave the state directory half-replaced.
-    const planned: Array<{ path: string; entry: string; body: Buffer }> = [];
+    const planned: PlannedImport[] = [];
     const refused: Array<{ path: string; reason: string }> = [];
     const taken = new Map<string, string>();
     let plannedBytes = 0;
@@ -1946,10 +1977,11 @@ export const stateImport: RegisteredTool = stateTool({
       if (heldRoots.length > 0 && both.some(held.holdsFile)) {
         return heldFileRefusal("StateImport", `importing ${file.path}`);
       }
-      // Two names of the document can lead to one file through a directory that
-      // is a link. `replace` takes the links away first, so there they are two.
-      const other = mode === "merge" ? taken.get(entry) : undefined;
-      if (other !== undefined && other !== file.path) {
+      // The document can hold one name twice, and in a merge two of its names can
+      // lead to one file through a directory that is a link.
+      const at = mode === "merge" ? entry : path.join(root.real, file.path);
+      const other = taken.get(at);
+      if (other !== undefined) {
         refused.push({ path: file.path, reason: `is the same file as "${other}"` });
         continue;
       }
@@ -1965,16 +1997,22 @@ export const stateImport: RegisteredTool = stateTool({
         continue;
       }
       plannedBytes += body.byteLength;
-      taken.set(entry, file.path);
-      planned.push({ path: file.path, entry, body });
+      taken.set(at, file.path);
+      planned.push({ path: file.path, at, body });
     }
     planned.sort((a, b) => compareStrings(a.path, b.path));
 
     const refusedReplace = mode === "replace" ? replaceRefusal(root) : undefined;
     if (refusedReplace !== undefined) return refusedReplace;
 
-    let written = 0;
+    // Whether the disk holds two names as one file is known once a name is there.
+    // A dry run writes nothing, so it names the pairs that may be.
+    const sameIfFolded = dryRun ? pairsIfFolded(planned) : [];
+    let imported = planned;
     if (!dryRun) {
+      imported = [];
+      /** What this call wrote, by the entry itself. */
+      const mine = new Map<string, string>();
       // `replace` empties the directory rather than removing it, so a state
       // directory that is itself a mount point or the process's cwd survives.
       if (mode === "replace") {
@@ -1987,9 +2025,18 @@ export const stateImport: RegisteredTool = stateTool({
         const entry =
           mode === "replace"
             ? stateEntry("StateImport", root, ...file.path.split("/")).entry
-            : file.entry;
+            : file.at;
+        const there = entryIdentity(entry);
+        const other = there === undefined ? undefined : mine.get(there);
+        if (other !== undefined) {
+          refused.push({ path: file.path, reason: `is the same file as "${other}"` });
+          continue;
+        }
         writeBuffer(entry, file.body);
-        written += 1;
+        // Asked after the write, which renames a new file into place.
+        const now = entryIdentity(entry);
+        if (now !== undefined) mine.set(now, file.path);
+        imported.push(file);
       }
     }
 
@@ -1997,11 +2044,12 @@ export const stateImport: RegisteredTool = stateTool({
       stateDir: root.rel,
       mode,
       dryRun,
-      planned: planned.length,
-      written,
-      totalBytes: planned.reduce((sum, file) => sum + file.body.byteLength, 0),
-      files: planned.map((file) => file.path),
+      planned: imported.length,
+      written: dryRun ? 0 : imported.length,
+      totalBytes: imported.reduce((sum, file) => sum + file.body.byteLength, 0),
+      files: imported.map((file) => file.path),
       ...(refused.length > 0 ? { refused } : {}),
+      ...(sameIfFolded.length > 0 ? { sameIfFolded } : {}),
     });
   },
 });

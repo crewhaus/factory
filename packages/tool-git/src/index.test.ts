@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -69,6 +70,7 @@ import {
   gitWorktreeList,
   gitWorktreeRemove,
 } from "./index";
+import { patchLinks } from "./patch-links";
 
 const D1 = "2026-01-02T03:04:05+00:00";
 const D2 = "2026-01-03T04:05:06+00:00";
@@ -1778,6 +1780,396 @@ describe("GitApplyPatch", () => {
       expect(lstatSync(join(repo, "sib")).isSymbolicLink()).toBe(true);
       expect(readlinkSync(join(repo, "sib"))).toBe("../plain");
     });
+
+    /** Apply it, checked first; `at` are the links that must not be there afterwards. */
+    const refusedWhole = async (
+      patch: string,
+      at: readonly string[],
+      bridge?: Record<string, readonly string[]>,
+      cwd = "repo",
+    ): Promise<string> => {
+      let reason = "";
+      for (const check of [true, false]) {
+        const input = { cwd, patch, check };
+        const out = JSON.parse(
+          String(await gitApplyPatch.execute(input, bridge === undefined ? {} : { bridge })),
+        );
+        expect(out).toMatchObject({ applied: false, wouldApply: false });
+        expect(at.filter((name) => lstatExists(join(repo, name)))).toEqual([]);
+        reason = out.reason;
+      }
+      return reason;
+    };
+
+    test("where a new link leads is worked out link by link", async () => {
+      symlinkSync(".", join(repo, "self"));
+      const reason = await refusedWhole(linkPatch("new", "self/../../beside"), ["new"]);
+      expect(reason).toContain("symbolic link (new)");
+      expect(reason).toContain("outside the workspace");
+      // `self/..` is the workspace, and what the link names there is inside.
+      const inside = linkPatch("sib2", "self/../plain");
+      expect((await call(gitApplyPatch, { patch: inside })).applied).toBe(true);
+      expect(realpathSync(join(repo, "sib2"))).toBe(join(workspace, "plain"));
+    });
+
+    test("a new link is read from where its directory really is", () => {
+      mkdirSync(join(workspace, "far", "off"), { recursive: true });
+      symlinkSync("../../repo", join(workspace, "far", "off", "alias"));
+      const alias = join(workspace, "far", "off", "alias");
+      for (const base of [repo, alias]) {
+        for (const [target, inside] of [
+          ["../../beside", false],
+          ["../beside", true],
+        ] as const) {
+          expect(patchLinks(linkPatch("up", target), base, 1)?.[0]?.inside).toBe(inside);
+        }
+      }
+    });
+
+    test("the links of one patch are judged together", async () => {
+      const cases: ReadonlyArray<readonly [string, string, string, string]> = [
+        ["y", ".", "l", "y/../../beside"],
+        ["a/b/y", "../..", "a/b/l", "y/../../beside"],
+        ["c/y", "..", "a/l", "../c/y/../../beside"],
+        // Spelled another way than the link it goes through.
+        ["a/b/y", "../..", "a/b/l", "Y/../../beside"],
+        ["c/y", "..", "a/l", "../C/y/../../beside"],
+        ["\u00e9", ".", "l", "e\u0301/../../beside"],
+      ];
+      for (const [first, firstText, second, secondText] of cases) {
+        const [one, two] = [linkPatch(first, firstText), linkPatch(second, secondText)];
+        for (const patch of [one + two, two + one]) {
+          const reason = await refusedWhole(patch, [first, second]);
+          expect(reason).toContain(`symbolic link (${second})`);
+        }
+      }
+      const fine = linkPatch("a/b/y", "../..") + linkPatch("a/b/l", "y/README.md");
+      expect((await call(gitApplyPatch, { patch: fine })).applied).toBe(true);
+      expect(realpathSync(join(repo, "a/b/l"))).toBe(join(repo, "README.md"));
+      // Each of these patches starts git several times, checked and applied.
+    }, 20_000);
+
+    /** Each link of a patch by its path: does it have an answer that is inside? */
+    const judged = (links: ReadonlyArray<readonly [string, string]>): Record<string, boolean> => {
+      const patch = links.map(([path, to]) => linkPatch(path, to)).join("");
+      return Object.fromEntries(patchLinks(patch, repo, 1)?.map((l) => [l.path, l.inside]) ?? []);
+    };
+
+    test("a link through a name that some disks hold as another one the patch adds has no answer", () => {
+      // On the disk: a link whose name another spelling of a planned one may be.
+      symlinkSync(".", join(repo, "q."));
+      symlinkSync(".", join(repo, "w"));
+      const y = ["y", "."] as const;
+      const cases: ReadonlyArray<readonly [ReadonlyArray<readonly [string, string]>, string]> = [
+        // By the exact spelling it leads inside; the entry the disk keeps there may be the other.
+        [
+          [
+            ["y", "src"],
+            ["Y", "."],
+          ],
+          "y/../../beside",
+        ],
+        [[y, ["y.", "src"]], "Y/../../beside"],
+        [[y, ["y ", "src"]], "Y/../../beside"],
+        [[y, ["y:x", "src"]], "Y/../../beside"],
+        [[y, ["y\u200d", "src"]], "Y/../../beside"],
+        [
+          [
+            ["\u00e9", "."],
+            ["\u00c9", "src"],
+          ],
+          "e\u0301/../../beside",
+        ],
+        [[y, ["q", "src"]], "Y/q./../../beside"],
+        [
+          [
+            ["w.", "src"],
+            ["z", "w"],
+          ],
+          "z/../../beside",
+        ],
+      ];
+      for (const [others, text] of cases) {
+        const all = [...others, ["l", text] as const];
+        for (const links of [all, all.toReversed()]) {
+          expect(judged(links)).toMatchObject({ [others[0]?.[0] ?? ""]: true, l: false });
+        }
+      }
+      // Such a pair by itself is no reason: what goes through neither has its answer.
+      const pair = { m: "src", "M.": "src", l: "README.md" };
+      expect(judged(Object.entries(pair))).toEqual({ m: true, "M.": true, l: true });
+    });
+
+    /** Two names that some disk holds as one. No list of these is complete, and none is needed. */
+    const spellings = [
+      ["y", "Y"],
+      ["y", "y."],
+      ["\u03ac\u0301\u0345", "\u0386\u0301\u0345"],
+      ["\u10d0", "\u10a0"],
+      ["y ", "y\uf028"],
+      ["y.", "y\uf029"],
+      ["y", "y:z"],
+      ["y\uf022z", "y:z"],
+      ["y%FF", "y\ufffd"],
+      // A long name and the short one Windows may give it.
+      ["longfilename", "LONGFI~1"],
+      ["long name.html", "LONGNA~2.HTM"],
+    ] as const;
+
+    test("two names are two only when that is certain, whatever they are", () => {
+      for (const pair of spellings) {
+        for (const [a, b] of [pair, pair.toReversed() as [string, string]]) {
+          const named = { a, b };
+          const asked = (links: ReadonlyArray<readonly [string, string]>) => ({
+            named,
+            l: judged(links)[links.at(-1)?.[0] ?? ""],
+          });
+          const none = { named, l: false };
+          // The name of a link.
+          expect(
+            asked([
+              [a, "."],
+              ["l", `${b}/../beside`],
+            ]),
+          ).toEqual(none);
+          // The directory a link is reached through, and the one it sits in.
+          expect(
+            asked([
+              [`${a}/k`, ".."],
+              ["l", `${b}/k/../beside`],
+            ]),
+          ).toEqual(none);
+          expect(
+            asked([
+              [`${a}/k`, ".."],
+              [`${b}/l`, "k/x"],
+            ]),
+          ).toEqual(none);
+          expect(
+            asked([
+              [`d/${a}`, "../src"],
+              [`d/${b}/l`, "../../README.md"],
+            ]),
+          ).toEqual(none);
+          expect(
+            asked([
+              [`${a}/k`, ".."],
+              [`${b}/e/l`, "../k/x"],
+            ]),
+          ).toEqual(none);
+          // Spelled as the one entry planned there it has its answer.
+          const alone = [`d/${a}`, ".."] as const;
+          expect(asked([alone, ["l", `d/${a}/README.md`]])).toEqual({ named, l: true });
+          expect(asked([alone, ["l", `d/${a}/../../beside`]])).toEqual(none);
+        }
+      }
+    });
+
+    test("a `~` with no digit after it is a name like any other", () => {
+      for (const name of ["a~b", "a~", "~"]) {
+        const beside = judged([
+          ["c", "src"],
+          [name, "."],
+          ["l", `${name}/README.md`],
+          ["m", "c/x"],
+        ]);
+        expect(beside).toEqual({ c: true, [name]: true, l: true, m: true });
+      }
+    });
+
+    test("names the disk holds as two entries are two", () => {
+      for (const name of ["gr\u00f6\u00dfe", "\u6700\u65b0"]) mkdirSync(join(repo, name));
+      const links = [
+        ["gr\u00f6\u00dfe/k", "../\u6700\u65b0/x"],
+        ["\u6700\u65b0/l", "../README.md"],
+      ] as const;
+      expect(judged(links)).toEqual({ "gr\u00f6\u00dfe/k": true, "\u6700\u65b0/l": true });
+      expect(judged([["gr\u00f6\u00dfe/k", "../notes.md"]])).toEqual({
+        "gr\u00f6\u00dfe/k": false,
+      });
+      mkdirSync(join(repo, "SHORT~1"));
+      expect(judged([["SHORT~1/k", "../README.md"]])).toEqual({ "SHORT~1/k": true });
+      // One of them there says nothing, and one entry with two names is one.
+      symlinkSync(".", join(repo, "y%FF"));
+      expect(
+        judged([
+          ["y\ufffd", "src"],
+          ["l", "y%FF/README.md"],
+        ]).l,
+      ).toBe(false);
+      for (const name of ["\u00fc1", "\u00fc2"]) {
+        linkSync(join(repo, "README.md"), join(repo, name));
+      }
+      expect(
+        judged([
+          ["\u00fc1", "src"],
+          ["src/l", "../\u00fc2"],
+        ])["src/l"],
+      ).toBe(false);
+    });
+
+    test("a path the patch gives two links has no answer", () => {
+      const twice = [
+        ["p", "src"],
+        ["p", "."],
+      ] as const;
+      for (const links of [twice, twice.toReversed()]) {
+        expect(judged([...links, ["l", "p/README.md"]]).l).toBe(false);
+      }
+    });
+
+    test("a link the patch adds where something is already has no answer", async () => {
+      symlinkSync(".", join(repo, "y"));
+      mkdirSync(join(repo, "held"));
+      symlinkSync("held", join(repo, "h"));
+      const links = { y: "src", h: "src", l: "y/../../beside", k: "h/x" };
+      expect(judged(Object.entries(links))).toEqual({ y: true, h: true, l: false, k: false });
+      // git's own change of a file into a link is one.
+      writeFileSync(join(repo, "swap"), "x\n");
+      const gone =
+        "diff --git a/swap b/swap\ndeleted file mode 100644\n--- a/swap\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
+      const change = gone + linkPatch("swap", "README.md");
+      expect((await call(gitApplyPatch, { patch: change })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "swap"))).toBe("README.md");
+    });
+
+    test("a pair of names some disks hold as one is refused whole when a link goes through it", async () => {
+      const patches = [
+        linkPatch("y", "."),
+        linkPatch("y.", "src"),
+        linkPatch("l", "Y/../../beside"),
+      ];
+      for (const patch of [patches.join(""), patches.reverse().join("")]) {
+        expect(await refusedWhole(patch, ["y", "y.", "l"])).toContain("symbolic link (l)");
+      }
+    }, 20_000);
+
+    test("a link is judged where git puts it, whatever directory the call runs in", async () => {
+      mkdirSync(join(repo, "sub"));
+      mkdirSync(join(repo, "held"));
+      const out = linkPatch("sub/l", "../../../beside");
+      expect(await refusedWhole(out, ["sub/l"], undefined, "repo/sub")).toContain(
+        "symbolic link (sub/l)",
+      );
+      const held = linkPatch("sub/l", "../held/x");
+      for (const [kind, words] of [
+        ["credentialRoots", "credential file"],
+        ["protectedRoots", "own record of the run"],
+      ] as const) {
+        const bridge = { [kind]: [join(repo, "held")] };
+        expect(await refusedWhole(out, ["sub/l"], bridge, "repo/sub")).toContain("(sub/l)");
+        expect(await refusedWhole(held, ["sub/l"], bridge, "repo/sub")).toContain(words);
+      }
+      expect((await call(gitApplyPatch, { cwd: "repo/sub", patch: held })).applied).toBe(true);
+      expect(readlinkSync(join(repo, "sub", "l"))).toBe("../held/x");
+      // Each of these patches starts git several times, checked and applied.
+    }, 20_000);
+
+    test("a link of the patch is met by the workspace's other name too", () => {
+      // macOS opens the data volume's directories under a second path; no other system does.
+      const other = join("/System/Volumes/Data", repo);
+      if (!existsSync(other)) return;
+      symlinkSync(other, join(repo, "again"));
+      const inside = (text: string) =>
+        judged([
+          ["y", "."],
+          ["l", text],
+        ]).l;
+      expect(inside("again/y/../../beside")).toBe(false);
+      expect(inside("again/y/README.md")).toBe(true);
+      expect(inside("again/Y/README.md")).toBe(false);
+      expect(inside("again/README.md")).toBe(true);
+    });
+
+    test("a link that lands in a kept place is refused as that, however its text gets there", async () => {
+      mkdirSync(join(repo, "deep", "er"), { recursive: true });
+      mkdirSync(join(repo, "deep", "held"));
+      symlinkSync("deep/er", join(repo, "dd"));
+      const root = join(repo, "deep", "held");
+      const patch = linkPatch("k", "dd/../held/x");
+      expect(await refusedWhole(patch, ["k"], { protectedRoots: [root] })).toContain(
+        "own record of the run",
+      );
+      expect(await refusedWhole(patch, ["k"], { credentialRoots: [root] })).toContain(
+        "credential file",
+      );
+      // Through a link of the same patch.
+      const both = linkPatch("y", "deep/er") + linkPatch("k", "y/../held/x");
+      expect(await refusedWhole(both, ["y", "k"], { protectedRoots: [root] })).toContain(
+        "own record of the run",
+      );
+    });
+
+    test("each reading of a link's text has to be inside, and has to have an answer", async () => {
+      mkdirSync(join(repo, "deep", "er"), { recursive: true });
+      symlinkSync("deep/er", join(repo, "dd"));
+      // Followed it stays inside; as text alone it does not.
+      expect(await refusedWhole(linkPatch("t", "dd/../../../beside"), ["t"])).toContain(
+        "symbolic link (t)",
+      );
+      symlinkSync("round", join(repo, "round"));
+      for (const [name, target] of [
+        ["l", "round"],
+        ["m", "m"],
+      ] as const) {
+        const reason = await refusedWhole(linkPatch(name, target), [name]);
+        expect(reason).toContain(`symbolic link (${name})`);
+        expect(reason).toContain("cannot be looked up");
+      }
+    });
+
+    test("following a patch's links takes a bounded amount of work", async () => {
+      const many = (count: number, link: (i: number) => string): string =>
+        Array.from({ length: count }, (_, i) => link(i)).join("");
+      const count = (patch: string, most?: number) => patchLinks(patch, repo, 1, most)?.length;
+      const chain = many(30, (i) => linkPatch(`c${i}`, `${"./".repeat(100)}c${i + 1}`));
+      expect(patchLinks(chain, repo, 1)?.map(({ inside }) => inside)).toEqual(
+        Array.from({ length: 30 }, () => true),
+      );
+      expect(count(chain, 60_000)).toBeUndefined();
+
+      // Links on the disk: each name on the way is a question, every time.
+      const hops = 35;
+      for (let i = 0; i < hops; i++) {
+        symlinkSync(i + 1 < hops ? `h${i + 1}` : "src", join(repo, `h${i}`));
+      }
+      const through = (count: number) => many(count, (i) => linkPatch(`k${i}`, "h0"));
+      const walk = hops * (64 + repo.length);
+      expect(count(through(1), 10 * walk)).toBe(1);
+      expect(count(through(60), 60 * walk)).toBeUndefined();
+      // Where the text alone leads is looked up as well, and may be another way.
+      mkdirSync(join(repo, "src", "in"), { recursive: true });
+      symlinkSync("src/in", join(repo, "aside"));
+      const beside = many(60, (i) => linkPatch(`k${i}`, "aside/../h0"));
+      expect(count(beside, 30 * walk)).toBeUndefined();
+
+      // The directory a link sits in is looked up name by name.
+      const deep = "d/".repeat(30);
+      mkdirSync(join(repo, deep), { recursive: true });
+      const below = many(60, (i) => linkPatch(`${deep}n${i}/l`, "/"));
+      expect(count(below)).toBe(60);
+      expect(count(below, 60 * 30 * 64)).toBeUndefined();
+
+      // What is answered counts as well as what is asked: a link on the disk can have a long text.
+      symlinkSync(`none/${"x/".repeat(400)}`, join(repo, "far"));
+      const far = (text: string) => many(200, (i) => linkPatch(`k${i}`, text));
+      const asked = 200 * 9 * (64 + repo.length + 4);
+      expect(count(far("far"), asked + 200 * 1_000)).toBeUndefined();
+      expect(count(far("non"), asked)).toBe(200);
+      expect(count(linkPatch("k", `${"./".repeat(50_000)}x`), 50_000)).toBeUndefined();
+
+      // Each two names that only the disk tells apart are compared.
+      for (let i = 0; i < 400; i++) mkdirSync(join(repo, `\u00fc${i}`));
+      const apart = many(400, (i) => linkPatch(`\u00fc${i}/l`, "x"));
+      expect(count(apart)).toBe(400);
+      const names = 400 * 13 * (64 + repo.length + 6);
+      expect(count(apart, names + 400 * 400 * 4)).toBeUndefined();
+
+      // Past the limit the patch is refused before any place is held against the kept ones.
+      const roots = { protectedRoots: [join(repo, "src")], credentialRoots: [join(repo, "src")] };
+      expect(await refusedWhole(through(2_500), ["k0"], roots)).toContain("takes too long");
+      expect(await refusedWhole(through(1), ["k0"], roots)).toContain("credential file");
+    }, 20_000);
 
     test("the escaping-link check honours strip, not a fixed -p1", async () => {
       // Kills a mutant that always passes strip 1: the patch header carries an

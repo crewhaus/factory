@@ -255,7 +255,8 @@ import {
 import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
-import { gitCommit } from "../packages/tool-git/src/index";
+import { tempDir } from "../packages/tool-fsx/src/index";
+import { gitApplyPatch, gitCommit } from "../packages/tool-git/src/index";
 import { resolveSafe as resolveToolPath } from "../packages/tool-pkg/src/paths";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
@@ -268,6 +269,7 @@ import {
   RECORD_MAX_BYTES,
 } from "../packages/tool-safety/src/streams/regular-file";
 import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
+import { stateImport } from "../packages/tool-state/src/index";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -1174,14 +1176,14 @@ describe("the release notes name every change a harness without provability: see
     expect(unattributed).toEqual([]);
     expect(wrapperCalls).toBe(1);
     expect(defaultOnBullets(changelog, LATER_HEADINGS).join("\n")).toContain("State tools");
-    // CopyPath, MovePath, RemovePath, ArchiveExtract (tool-fsx), GitApplyPatch,
+    // CopyPath, MovePath, RemovePath, ArchiveExtract, TempDir (tool-fsx), GitApplyPatch,
     // GitSwitch, GitCherryPick, GitStashPush, GitStashPop (tool-git), StateImport
     // and the nine tools that keep a store through it (tool-state), StoreMigrate,
     // HarnessRetire, KnowledgeSync (tool-lifecycle), EmitTraceEvent (tool-obs),
     // DatasetPut (tool-dataset), SpecPin and DeployRollback (tool-deploy),
     // ExperimentLedger, RouteControl (tool-routing), CompileBundle (tool-fleet),
     // ManifestDependencySet (tool-registry) and SecretRotate (tool-secrets) today.
-    expect(tools.size).toBe(31);
+    expect(tools.size).toBe(32);
     const unnamed = unlisted(tools, notes, { shipped: SHIPPED_TOOLS, laterNotes }).sort();
     expect(unnamed).toEqual([]);
   });
@@ -2008,6 +2010,57 @@ describe("the release notes name the one walk that places a tool's path", () => 
       rmSync(base, { recursive: true, force: true });
     }
   });
+});
+
+describe("the release notes name what a tool asks about the entry it changes", () => {
+  test("TempDir on the workspace, a patch's link onto itself, and an import's doubled names are listed", async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-entry-")));
+    const cwd = process.cwd();
+    const bullet =
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes("the very entry")) ?? "";
+    try {
+      process.chdir(ws);
+      const took = await tempDir.execute({ base: "..", name: basename(ws) });
+      if (String(took).includes("refusing to use the workspace root")) {
+        expect(bullet).toContain(
+          "`TempDir` refuses the workspace itself, with and without `clear`",
+        );
+      }
+      const file = { path: "kv/ns/a.json", encoding: "utf8", content: "1" };
+      const document = { version: 1, files: [file, file] };
+      const said = JSON.parse(String(await stateImport.execute({ document })));
+      expect(said.stateDir).toBe(".crewhaus/state"); // control: the import ran
+      if (said.refused !== undefined) {
+        expect(bullet).toContain("or that its document holds twice, and lists the other");
+      }
+      const files = [file, { ...file, path: "kv/ns/A.json" }];
+      const dry = { document: { version: 1, files }, stateDir: "elsewhere", dryRun: true };
+      const pairs = JSON.parse(String(await stateImport.execute(dry)));
+      expect(pairs.planned).toBe(2); // control: the dry run ran
+      if (pairs.sameIfFolded !== undefined) {
+        expect(bullet).toContain(
+          "under `sameIfFolded` a dry run names pairs that differ only in letter case",
+        );
+      }
+      const init = Bun.spawn(["git", "init", "-q", "."], { cwd: ws, env: { ...process.env } });
+      expect(await init.exited).toBe(0);
+      const link = (name: string, target: string): string =>
+        `diff --git a/${name} b/${name}\nnew file mode 120000\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${target}\n\\ No newline at end of file\n`;
+      const apply = async (patch: string) =>
+        JSON.parse(String(await gitApplyPatch.execute({ patch })));
+      expect((await apply(link("fine", "target"))).applied).toBe(true); // control
+      if (!(await apply(link("round", "round"))).applied) {
+        expect(bullet).toContain("or whose target cannot be looked up: a loop of links");
+      }
+      if (!(await apply(link("y", ".") + link("l", "Y/target"))).applied) {
+        expect(bullet).toContain("some disks hold as one with another name of the patch");
+      }
+    } finally {
+      process.chdir(cwd);
+      rmSync(ws, { recursive: true, force: true });
+    }
+    // It starts git some fifteen times.
+  }, 20_000);
 });
 
 /**

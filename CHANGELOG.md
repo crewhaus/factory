@@ -1374,6 +1374,22 @@ these on: they reach every harness that uses what each one names.
   link whose text is not UTF-8) is refused, and the message says why. A tool's own
   checks that keep it out of the run's own files read a path with the same walk.
 
+- **A tool that clears, replaces or deletes asks about the very entry it
+  changes.** `TempDir` refuses the workspace itself, with and without `clear`,
+  and refuses to clear one of the run's own places or a directory that holds one,
+  in every permission mode. `MovePath` and `RemovePath` ask about the entry itself,
+  a link there too. `GitApplyPatch` works out link by link where each new link it
+  reads from the patch leads, together with the others, and refuses the patch for
+  one of these that leads outside the workspace or into a place the run keeps, or
+  whose target cannot be looked up: a loop of links, or a way through a name that
+  some disks hold as one with another name of the patch (`readme.md` beside
+  `README.md`), or where one of the two names is not plain ASCII or has a `~`
+  before a digit, unless the disk holds both already. It refuses a patch whose
+  links take too long to follow. `StateImport` writes one of two names that the
+  disk holds as one file, or that its document holds twice, and lists the other
+  under `refused`; under `sameIfFolded` a dry run names pairs that differ only in
+  letter case or in how an accent is written.
+
 - **An env file is read only when it is a regular file of at most 1 MiB.** This
   covers the shared files `manager.envFiles` names and a harness's own `.env`
   files, links followed. Anything else, such as a named pipe a secrets tool
