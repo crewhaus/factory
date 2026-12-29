@@ -916,8 +916,8 @@ async function startNow(ctx: V1Context, { entry, dir }: Made): Promise<CreationS
       },
     );
     return receipt.state === "rejected" || receipt.state === "failed"
-      ? { state: "not-started", receipt, message: NOT_STARTED, verb }
-      : { state: "starting", receipt };
+      ? { state: "not-started", cmd: receipt.id, message: NOT_STARTED, verb }
+      : { state: "starting", cmd: receipt.id };
   } catch (err) {
     const message = err instanceof V1Error ? err.message : NOT_STARTED;
     if (!(err instanceof V1Error)) {
@@ -1051,7 +1051,12 @@ const correct: V1Handler = async (ctx) => {
       message: "This setup has no rehearsal by that id.",
     });
   }
-  return act(ctx, crs, () => ({ case: addCorrection(made.dir, row, expected) }), { on: made });
+  return act(
+    ctx,
+    crs,
+    (receipt) => ({ case: addCorrection(made.dir, row, expected, receipt.id) }),
+    { on: made },
+  );
 };
 
 const resumeSession: V1Handler = async (ctx) => {

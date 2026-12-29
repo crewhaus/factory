@@ -12,7 +12,7 @@ import { canonicalJson } from "./canonical-json.js";
 import { deepFreeze } from "./util.js";
 
 /** Room for every source at its largest legal position, with a page's two each. */
-export const CURSOR_MAX_LENGTH = 4096;
+export const CURSOR_MAX_LENGTH = 6144;
 
 /** A closed list: a source id is never a path or a person. */
 export const CURSOR_SOURCES = deepFreeze([

@@ -41,6 +41,7 @@ import {
   isProjectReportTarget,
 } from "../areas/creation.js";
 import {
+  commandId,
   commandReceipt,
   deployment,
   deploymentId,
@@ -747,7 +748,7 @@ export const creationActivateAnswer = z
     start: z
       .object({
         state: z.enum(["starting", "installing", "not-started"]),
-        receipt: commandReceipt.optional(),
+        cmd: commandId.optional(),
         message: z.string().optional(),
         verb: z.string().optional(),
       })

@@ -81,6 +81,7 @@ import {
   readConnectionGrants,
   readHomeInstallationBindings,
   readProjectUsage,
+  readRecordFile,
   readRehearsals,
   readSubjects,
   systemLeaseProbe,
@@ -1865,6 +1866,18 @@ export const reconcileRehearsal: Reconciler = (receipt, { harnessDir }) => {
   return row?.state === "running" ? "unknown" : "not-done";
 };
 
+/** The largest file of examples a lost correction is looked up in. */
+const EXAMPLES_MAX_BYTES = 16 * 1024 * 1024;
+
+/** A correction is done once an example of the harness names the command that wrote it. */
+const reconcileCorrection: Reconciler = (receipt, { harnessDir }) => {
+  if (harnessDir === undefined) return "unknown";
+  const read = readRecordFile(harnessDir, join("eval", "dataset.jsonl"), EXAMPLES_MAX_BYTES);
+  if (!read.ok) return read.code === "not-found" ? "not-done" : "unknown";
+  if (read.truncated) return "unknown";
+  return read.text.includes(`"cmd":${JSON.stringify(receipt.id)}`) ? "done" : "not-done";
+};
+
 /**
  * The commands of a session that act on the harness it made, each looked up in that harness's
  * own records. None is ever run again from its receipt: a person picks the session up.
@@ -1874,6 +1887,7 @@ const MADE_RECONCILERS = {
   "creation.rehearse": reconcileRehearsal,
   "rehearsals.create": reconcileRehearsal,
   "creation.activate": (receipt, ctx) => reconcileActivation(receipt, ctx),
+  "creation.corrections.add": reconcileCorrection,
 } as const satisfies Readonly<Record<string, Reconciler>>;
 
 const MADE_KINDS = Object.keys(MADE_RECONCILERS) as (keyof typeof MADE_RECONCILERS)[];

@@ -1577,7 +1577,8 @@ export type CreationActivateRequest = {
 export type CreationStartView = {
   /** Asked to start, its packages are installed first, or not started, with why. */
   readonly state: "starting" | "installing" | "not-started";
-  readonly receipt?: CommandReceipt;
+  /** The start's own command, by id: `commands.get` answers its receipt. */
+  readonly cmd?: string;
   readonly message?: string;
   /** The command that starts it, or puts right what stopped it. */
   readonly verb?: string;

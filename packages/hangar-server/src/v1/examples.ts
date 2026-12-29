@@ -72,9 +72,15 @@ export const correctionId = (rh: string): string => `corrected_${rh.slice(-8)}`;
 
 /**
  * Add the corrected answer to a rehearsal's job as one example, and answer its id. Refused in
- * words, with nothing written, when the job is not known in full or was corrected already.
+ * words, with nothing written, when the job is not known in full or was corrected already. The
+ * line names the command that wrote it (`cmd`), which is how a lost answer is looked up.
  */
-export function addCorrection(dir: string, row: RehearsalRow, expected: string): string {
+export function addCorrection(
+  dir: string,
+  row: RehearsalRow,
+  expected: string,
+  cmd: string,
+): string {
   const { text, rows } = examplesOf(dir);
   const id = correctionId(row.id);
   if (rows.some((example) => example.id === id)) {
@@ -87,7 +93,7 @@ export function addCorrection(dir: string, row: RehearsalRow, expected: string):
     id,
     input: askedIn(dir, row, rows),
     expected_output: expected,
-    metadata: { tags: ["rehearsal", "corrected"] },
+    metadata: { tags: ["rehearsal", "corrected"], cmd },
   };
   const own = text === "" || text.endsWith("\n") ? "" : "\n";
   const wrote = appendContained(dir, join(EXAMPLES), `${own}${JSON.stringify(example)}\n`, {

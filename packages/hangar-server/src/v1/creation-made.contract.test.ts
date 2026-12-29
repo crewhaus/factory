@@ -557,7 +557,7 @@ describe("one example more", () => {
         id: got.body["case"],
         input: asked.input,
         expected_output: "Your notes are tidy.",
-        metadata: { tags: ["rehearsal", "corrected"] },
+        metadata: { tags: ["rehearsal", "corrected"], cmd: (got.body["receipt"] as Job).id },
       });
       const again = await post(at, { body: { rh, expected: "Another." } });
       expect([again.status, errorOf(again.body)["reason"]]).toEqual([409, "already_corrected"]);

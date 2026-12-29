@@ -119,6 +119,9 @@ function onHarness(
 
 const flag = (cx: Context, name: string): string | undefined => cx.args.values.get(name)?.[0];
 
+/** What a harness's own command says to run next: the setup says its own instead. */
+const OWN_NEXT = / \(next: .*\)$/;
+
 /** Run the harness's own command for a step, told which receipt it carries out. */
 async function self(
   cx: Context,
@@ -132,7 +135,8 @@ async function self(
     ),
   );
   const work = join(cx.root, sessionArg(cx), "work");
-  return (await cx.runSelf(argv, { cwd: harness.dir, env, work })).lines;
+  const { lines } = await cx.runSelf(argv, { cwd: harness.dir, env, work });
+  return lines.map((line) => line.replace(OWN_NEXT, ""));
 }
 
 export function buildVerb(cx: Context): Promise<CreateOutput> {
