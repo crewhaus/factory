@@ -419,6 +419,10 @@ export const REQUIRED: Readonly<Record<string, Requirement>> = {
     positionals: { max: 0 },
     pins: [{ file: "hangar-cmd.ts", text: "`hangar rotate-token: unexpected argument" }],
   },
+  "hangar expose": {
+    positionals: { max: 0 },
+    pins: [{ file: "hangar-expose.ts", text: "`${LABEL}: unexpected argument" }],
+  },
   "access members": accessTakesNone("members"),
   "access tokens": accessTakesNone("tokens"),
   "access sync": accessTakesNone("sync"),

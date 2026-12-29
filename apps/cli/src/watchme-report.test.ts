@@ -20,6 +20,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -179,6 +180,7 @@ function makeHarness(): Harness {
 function makeDeps(harness: Harness, overrides: Partial<WatchmeReportDeps> = {}): WatchmeReportDeps {
   return {
     fs: nodeReportFs,
+    touched: () => ({ sessions: new Set(), undetermined: false }),
     now: () => 1_700_000_100_000,
     store: harness.store,
     deriveTurns,
@@ -955,17 +957,140 @@ describe("runWatchmeReport", () => {
     const harness = makeHarness();
     const touched = freshSessionId();
     const plain = freshSessionId();
+    const traced = freshSessionId();
     const turn = [userMsg("What is the refund window?"), assistantMsg("Refunds take 14 days.")];
     writeFileSync(
       join(harness.sessionsDir, `${touched}.jsonl`),
       jsonl([ev("people_projected", { grant: "pgr_x", rev: 1 }), ...turn]),
     );
     writeFileSync(join(harness.sessionsDir, `${plain}.jsonl`), jsonl(turn));
+    // The trace beside a log may be all that says it.
+    writeFileSync(join(harness.sessionsDir, `${traced}.jsonl`), jsonl(turn));
+    const carried = {
+      kind: "people_context",
+      slot: "asker",
+      grant: "pgr_x",
+      rev: 1,
+      items: 1,
+      withheld: 0,
+    };
+    writeFileSync(join(harness.sessionsDir, `${traced}.events.jsonl`), jsonl([carried]));
     const result = await runWatchmeReport(baseOpts(harness), makeDeps(harness));
     expect(result.outcome).toBe("written");
     const seen = harness.store.readObservations().map((o) => o.sessionId);
     expect(seen).toContain(plain);
     expect(seen).not.toContain(touched);
+    expect(seen).not.toContain(traced);
+  });
+
+  /** A harness whose conversations and ratings each say `word`, and a judge that counts. */
+  function judged(words: readonly string[]) {
+    const harness = makeHarness();
+    const ids = words.map(() => freshSessionId());
+    const feedback = join(harness.crewhausDir, "feedback");
+    mkdirSync(feedback, { recursive: true });
+    for (const [n, word] of words.entries()) {
+      const id = ids[n] as string;
+      const turn = [userMsg(`What is the ${word} window?`), assistantMsg(`${word} takes 14 days.`)];
+      // The first turn is rated below, so the second is the judge's.
+      writeFileSync(join(harness.sessionsDir, `${id}.jsonl`), jsonl([...turn, ...turn]));
+      const rating = {
+        schemaVersion: 1,
+        id: `fb_${n}`,
+        sessionId: id,
+        turnNumber: 1,
+        ts: "2026-11-20T00:00:00.000Z",
+        source: "web",
+        modality: "binary",
+        rating: { thumbs: "up" },
+        comment: word,
+      };
+      writeFileSync(join(feedback, `${n}.jsonl`), jsonl([rating]));
+    }
+    const asked: string[] = [];
+    const over: Partial<WatchmeReportDeps> = {
+      judgePhase: {
+        model: "claude-judge",
+        judgeTurn: async ({ sessionId }) => {
+          asked.push(sessionId);
+          return { score: 1, rationale: "fine", spentUsd: 0 };
+        },
+      },
+    };
+    const opts = baseOpts(harness, {
+      judge: { model: "claude-judge", sampleRate: 1, budgetUsd: 1 },
+    });
+    return { harness, ids, asked, over, opts };
+  }
+
+  test("a conversation the harness's records name, and one it started, are never observed or judged", async () => {
+    const words = ["refund", "holiday", "delivery"];
+    const { harness, ids, asked, over, opts } = judged(words);
+    const [parent, child, plain] = ids as [string, string, string];
+    let read = 0;
+    const deps = makeDeps(harness, {
+      ...over,
+      touched: () => {
+        read += 1;
+        return { sessions: new Set([parent, child]), undetermined: false };
+      },
+    });
+    const result = await runWatchmeReport(opts, deps);
+    expect(read).toBe(1);
+    expect(harness.store.readObservations().map((o) => o.sessionId)).toEqual([plain]);
+    expect([...new Set(asked)]).toEqual([plain]);
+    expect(Object.keys(harness.store.state().observed ?? {})).toEqual([plain]);
+    expect(result.report?.quality.ratings).toBe(1);
+    const written = result.files.map((file) => readFileSync(file, "utf8")).join("\n");
+    expect(written).toContain("delivery");
+    for (const word of ["refund", "holiday"]) expect(written).not.toContain(word);
+    // Nor when it is the one asked for.
+    await runWatchmeReport({ ...opts, sessionId: child }, deps);
+    expect(harness.store.readObservations().map((o) => o.sessionId)).toEqual([plain]);
+  });
+
+  test("when which ones used a profile can't be told none is observed, and it says why", async () => {
+    const { harness, ids, asked, over, opts } = judged(["refund"]);
+    const before = harness.store.state();
+    const warned: string[] = [];
+    const deps = makeDeps(harness, {
+      ...over,
+      touched: () => ({ sessions: new Set(), undetermined: true }),
+      warn: (message) => warned.push(message),
+    });
+    const result = await runWatchmeReport(opts, deps);
+    expect([harness.store.readObservations(), asked]).toEqual([[], []]);
+    expect(warned.filter((line) => line.includes("could not be read whole"))).toHaveLength(1);
+    expect(result.report?.quality.ratings ?? 0).toBe(0);
+    const after = harness.store.state();
+    expect([after.watermark, after.observed]).toEqual([before.watermark, before.observed]);
+    // The window was not used up: once it can be told, the same one is judged.
+    await runWatchmeReport(opts, makeDeps(harness, over));
+    expect([...new Set(asked)]).toEqual(ids);
+  });
+
+  test("only the harness's own logs are read", async () => {
+    const { harness, ids } = judged(["refund", "holiday", "delivery"]);
+    const elsewhere = join(harness.crewhausDir, "..", "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    const canary = ["CANARY", "elsewhere", "3391"].join("-");
+    const [, second, third] = ids as [string, string, string];
+    const planted = jsonl([userMsg(canary), assistantMsg(canary)]);
+    writeFileSync(join(elsewhere, "log.jsonl"), planted);
+    const log = (id: string) => join(harness.sessionsDir, `${id}.jsonl`);
+    for (const id of [second, third]) rmSync(log(id));
+    symlinkSync(join(elsewhere, "log.jsonl"), log(second));
+    mkdirSync(log(third));
+    const feedback = join(harness.crewhausDir, "feedback", "0.jsonl");
+    writeFileSync(join(elsewhere, "ui.jsonl"), readFileSync(feedback));
+    rmSync(feedback);
+    symlinkSync(join(elsewhere, "ui.jsonl"), feedback);
+    const warned: string[] = [];
+    const deps = makeDeps(harness, { warn: (message) => warned.push(message) });
+    const result = await runWatchmeReport(baseOpts(harness), deps);
+    expect(harness.store.readObservations().map((o) => o.sessionId)).toEqual([ids[0] as string]);
+    expect(warned).toContain("watchme: left out 3 file(s) that could not be read");
+    expect(result.files.map((file) => readFileSync(file, "utf8")).join("")).not.toContain(canary);
   });
 
   test("a gated session whose every turn stood UNVERIFIED is never read as 100% faithful (review W3-C2)", async () => {

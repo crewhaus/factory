@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SYNTHESIZE_PII_DETECTORS } from "@crewhaus/dataset-ops/dataset-mine";
 import { type PiiDetector, detectPii } from "@crewhaus/pii-redactor";
@@ -68,11 +68,9 @@ import { jwtMatches, pemMatches } from "./secret-scan";
  */
 
 const MS_PER_DAY = 86_400_000;
-const SESSIONS_RELPATH = ".crewhaus/sessions";
 const CORPUS_RELPATH = ".crewhaus/security-corpus";
 const CORPUS_FILENAME = "corpus.json";
 const CANDIDATES_FILENAME = "candidate-rules.json";
-const SESSION_EVENT_LOG_REGEX = /^sess_[0-9a-f]{16}\.jsonl$/;
 
 /** Redaction notice the runtime writes into `tool_result` content on a
  *  malicious verdict. Excluding `\n`/`\r`/`]` from the id capture keeps a
@@ -150,46 +148,43 @@ function asObject(v: unknown): Record<string, unknown> | undefined {
 }
 
 /**
- * Scan `<rootDir>/.crewhaus/sessions` for prompt-injection redaction notices
- * and tally which detector rules fired. A missing dir yields an empty harvest
+ * Scan session logs, each given as its text, for prompt-injection redaction
+ * notices and tally which detector rules fired. None yields an empty harvest
  * (no throw — the command reports emptiness, it is not a gate on presence).
+ * The command hands in the logs it may learn from.
  */
 export function harvestBlockedAttempts(opts: {
-  readonly rootDir: string;
+  readonly logs: readonly string[];
   readonly window: SinceWindow;
 }): HarvestResult {
-  const sessionsDir = join(resolve(opts.rootDir), SESSIONS_RELPATH);
   const { sinceMs } = opts.window;
   let sessionsScanned = 0;
   let redactions = 0;
   const ruleHits = new Map<string, number>();
   const unknown = new Map<string, number>();
 
-  if (existsSync(sessionsDir)) {
-    for (const file of readdirSync(sessionsDir).sort()) {
-      if (!SESSION_EVENT_LOG_REGEX.test(file)) continue;
-      sessionsScanned += 1;
-      for (const raw of readFileSync(join(sessionsDir, file), "utf8").split("\n")) {
-        if (raw === "") continue;
-        let event: SessionEvent;
-        try {
-          event = JSON.parse(raw) as SessionEvent;
-        } catch {
-          continue;
-        }
-        if (event.kind !== "tool_result") continue;
-        if (typeof event.ts !== "number" || event.ts < sinceMs) continue;
-        const content = asObject(event.payload)?.["content"];
-        if (typeof content !== "string") continue;
-        const m = REDACTION_NOTICE_REGEX.exec(content);
-        if (m === null) continue;
-        redactions += 1;
-        for (const part of (m[1] as string).split(",")) {
-          const id = sanitizeRuleId(part);
-          if (id === "") continue;
-          if (RULE_IDS.has(id)) ruleHits.set(id, (ruleHits.get(id) ?? 0) + 1);
-          else unknown.set(id, (unknown.get(id) ?? 0) + 1);
-        }
+  for (const log of opts.logs) {
+    sessionsScanned += 1;
+    for (const raw of log.split("\n")) {
+      if (raw === "") continue;
+      let event: SessionEvent;
+      try {
+        event = JSON.parse(raw) as SessionEvent;
+      } catch {
+        continue;
+      }
+      if (event.kind !== "tool_result") continue;
+      if (typeof event.ts !== "number" || event.ts < sinceMs) continue;
+      const content = asObject(event.payload)?.["content"];
+      if (typeof content !== "string") continue;
+      const m = REDACTION_NOTICE_REGEX.exec(content);
+      if (m === null) continue;
+      redactions += 1;
+      for (const part of (m[1] as string).split(",")) {
+        const id = sanitizeRuleId(part);
+        if (id === "") continue;
+        if (RULE_IDS.has(id)) ruleHits.set(id, (ruleHits.get(id) ?? 0) + 1);
+        else unknown.set(id, (unknown.get(id) ?? 0) + 1);
       }
     }
   }
@@ -596,16 +591,13 @@ export type CandidateRulesFile = {
  * NEAR_MISS_SIGNAL. Content is sanitized + redacted at parse time.
  */
 export function harvestNearMisses(opts: {
-  readonly rootDir: string;
+  readonly logs: readonly string[];
   readonly window: SinceWindow;
 }): NearMiss[] {
-  const sessionsDir = join(resolve(opts.rootDir), SESSIONS_RELPATH);
   const { sinceMs } = opts.window;
   const out: NearMiss[] = [];
-  if (!existsSync(sessionsDir)) return out;
-  for (const file of readdirSync(sessionsDir).sort()) {
-    if (!SESSION_EVENT_LOG_REGEX.test(file)) continue;
-    for (const raw of readFileSync(join(sessionsDir, file), "utf8").split("\n")) {
+  for (const log of opts.logs) {
+    for (const raw of log.split("\n")) {
       if (raw === "") continue;
       let event: SessionEvent;
       try {

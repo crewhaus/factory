@@ -78,7 +78,7 @@ import {
 } from "@crewhaus/tool-safety/fs";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
 import { z } from "zod";
-import { DRIVE_PATH, floorKey, liesUnder, placeKey } from "./floor-key";
+import { DRIVE_PATH, floorKey, liesUnder, pathKeys, placeKey } from "./floor-key";
 import { type TextReading, textReading } from "./text-paths";
 
 export {
@@ -292,7 +292,11 @@ export type EvaluateOptions = {
    * `~/`, is also read joined to each of them. Whose directory a `~name/` names is not
    * known, so what follows it is read joined to each of them, to the workspace, and to each
    * directory above one of these or above a file or directory a check keeps outside the
-   * workspace.
+   * workspace. A home directory that is such a kept place itself is read for each name, and
+   * one that lies in a kept place for a name an account may have, which has a letter and no
+   * white space. Any other of them that a check keeps, or that lies in one it keeps, is read
+   * for its own last name alone. One above whose own name starts with a `.` is nobody's home:
+   * it is read once a `..` has led out of the `~name`, or for its own last name.
    * Absent ⇒ no string is read from a home directory.
    */
   readonly homeRoots?: ReadonlyArray<string>;
@@ -533,6 +537,14 @@ const GIT_DIRECTORY = ".git";
 /** A string from a tool with no declared paths that reads as a URL, a sentence or a pattern, not a path. */
 const NOT_A_PATH = /:\/\/|\s|[*?[\]{}]/;
 
+/**
+ * Is one of the names in this key one git treats as its own directory? A name that holds a `\`
+ * is none: the key that splits at it has the names on both sides of it.
+ */
+function holdsGitDirectory(key: string): boolean {
+  return key.split("/").some((name) => !name.includes("\\") && namesGitDirectory(name));
+}
+
 /** Does a name follow a git directory's name in this floor key? `.git` and `n/.git` name no file in it. */
 function namesInsideGitDirectory(key: string): boolean {
   const last = key.lastIndexOf("/");
@@ -711,7 +723,8 @@ function readsAsText(written: string): boolean {
  *
  * Each spelling is read once and each key kept once, and a key is looked up among the
  * roots with its parents, so the work grows with the call and not with the call times the
- * roots.
+ * roots. A declared path and a root are each compared by both of their {@link pathKeys}: on
+ * macOS and Linux a `\` is part of a name.
  */
 function rootHit(
   values: ReadonlyArray<OperativeValue> | undefined,
@@ -723,10 +736,12 @@ function rootHit(
   readsPatterns = true,
 ): RootHit | undefined {
   // The workspace root's absolute keys, both ways a name may compare.
-  const workspaceKeys = (workspaceRoots ?? [])
-    .flatMap((root) => (root.trim() === "" ? [] : [floorKey(root, false), floorKey(root, true)]))
-    .filter((key) => key.startsWith("/"));
-  const inWorkspace = (key: string): boolean => workspaceKeys.some((root) => liesUnder(key, root));
+  const workspaces = (workspaceRoots ?? []).filter((root) => root.trim() !== "");
+  const absoluteKeys = (keysOf: (root: string, fold: boolean) => ReadonlyArray<string>) =>
+    workspaces
+      .flatMap((root) => [...keysOf(root, false), ...keysOf(root, true)])
+      .filter((key) => key.startsWith("/"));
+  const workspaceKeys = absoluteKeys(pathKeys);
   /** An absolute key strictly inside the workspace, relative to its root. */
   const fromWorkspace = (key: string): string[] =>
     workspaceKeys.flatMap((root) =>
@@ -753,9 +768,10 @@ function rootHit(
   let unread = false;
   if (values !== undefined) {
     const readPath = (path: string, fold: boolean, relocates: boolean): void => {
-      const key = floorKey(path, fold);
-      if (!relocates && insideWorkspace(key) && namesGitDirectory(key)) inGitDirectory = true;
-      nameKey(key, fold, true);
+      for (const key of pathKeys(path, fold)) {
+        if (!relocates && insideWorkspace(key) && holdsGitDirectory(key)) inGitDirectory = true;
+        nameKey(key, fold, true);
+      }
       // A drive path is also read as written, relative: on POSIX `C:/../.crewhaus/sessions/x`
       // is a path into the logs, and on Windows the second reading only denies more.
       if (DRIVE_PATH.test(path)) nameKey(floorKey(path, fold, false), fold, true);
@@ -790,21 +806,27 @@ function rootHit(
         if (path === "" || again(`path ${fold} ${relocates} ${landsInside} ${path}`)) continue;
         readPath(path, fold, relocates);
         if (!landsInside) continue;
-        for (const inside of fromWorkspace(floorKey(path, fold))) readPath(inside, fold, relocates);
+        for (const inside of pathKeys(path, fold).flatMap(fromWorkspace)) {
+          // Relative, whatever its first name starts with.
+          readPath(inside.startsWith("\\") ? `./${inside}` : inside, fold, relocates);
+        }
       }
       const opensHidden = value.beneathSkipsHidden !== true;
       const outside = value.outsideWorkspace === true;
       const prefixes = value.globPattern === true ? starts : (value.beneath ?? []);
       for (const prefix of prefixes) {
         if (again(`beneath ${fold} ${opensHidden} ${outside} ${landsInside} ${prefix}`)) continue;
-        const key = floorKey(prefix, fold);
-        // A directory outside the workspace (an ancestor of it, and a workspace link that
-        // leads out, included) is compared where it lands, absolute, against the roots
-        // outside the workspace.
-        if (insideWorkspace(key) || (outside && key.startsWith("/"))) walk(key, fold, opensHidden);
-        if (!landsInside) continue;
-        // One that lands inside the workspace meets the roots inside it, spelled as they are.
-        for (const inside of fromWorkspace(key)) walk(inside, fold, opensHidden);
+        for (const key of pathKeys(prefix, fold)) {
+          // A directory outside the workspace (an ancestor of it, and a workspace link that
+          // leads out, included) is compared where it lands, absolute, against the roots
+          // outside the workspace.
+          if (insideWorkspace(key) || (outside && key.startsWith("/"))) {
+            walk(key, fold, opensHidden);
+          }
+          if (!landsInside) continue;
+          // One that lands inside the workspace meets the roots inside it, spelled as they are.
+          for (const inside of fromWorkspace(key)) walk(inside, fold, opensHidden);
+        }
       }
     }
   } else {
@@ -840,20 +862,25 @@ function rootHit(
   }
   const compared = roots.flatMap((root): ComparedRoot[] => {
     if (root.trim() === "") return [];
-    const plain = floorKey(root, false);
-    if (values === undefined && NAMES_IN_TEXT.has(plain)) return [];
-    return [{ root, plain, folded: floorKey(root, true) }];
+    const exact = pathKeys(root, false);
+    if (values === undefined && exact.some((key) => NAMES_IN_TEXT.has(key))) return [];
+    return [{ root, exact, folded: pathKeys(root, true) }];
   });
   const first = firstNamed(keys, compared);
   // Past the first root the call names, no walk is the first.
   const walks = insideOnly ? undefined : walksOf(walked);
-  for (const [at, { root, plain, folded }] of compared.entries()) {
+  // Whether a root lies in the workspace is read from the names as the system has them.
+  const workspacePlaces = absoluteKeys((root, fold) => [placeKey(root, fold)]);
+  const inWorkspace = (key: string): boolean =>
+    workspacePlaces.some((root) => liesUnder(key, root));
+  for (const [at, { root, exact, folded }] of compared.entries()) {
     if (at === first) return { root };
     if (walks === undefined) continue;
     // A root outside the workspace, spelled absolute: an absolute walk meets it. Without the
     // workspace root's spellings, every absolute root is one.
-    if (!insideWorkspace(plain) && (!plain.startsWith("/") || inWorkspace(plain))) continue;
-    const above = walks(plain, folded);
+    const place = placeKey(root, false);
+    if (!insideWorkspace(place) && (!place.startsWith("/") || inWorkspace(place))) continue;
+    const above = walks(exact, folded);
     if (above !== undefined) return { root, above };
   }
   const guarded = compared[0]?.root;
@@ -863,14 +890,18 @@ function rootHit(
   return unread && guarded !== undefined ? { root: guarded, unread: true } : undefined;
 }
 
-/** A path a call names, as a {@link floorKey}; `named` where its last name is one a check may read. */
+/** A path a call names, as one of its {@link pathKeys}; `named` where its last name is one a check may read. */
 type NamedKey = { readonly key: string; readonly fold: boolean; readonly named: boolean };
 
-/** A directory a call acts beneath, as a {@link floorKey}. */
+/** A directory a call acts beneath, as one of its {@link pathKeys}. */
 type WalkedKey = { readonly key: string; readonly fold: boolean; readonly opensHidden: boolean };
 
-/** A root, and its {@link floorKey} for each way a name may compare. */
-type ComparedRoot = { readonly root: string; readonly plain: string; readonly folded: string };
+/** A root, and its {@link pathKeys} for each way a name may compare. */
+type ComparedRoot = {
+  readonly root: string;
+  readonly exact: ReadonlyArray<string>;
+  readonly folded: ReadonlyArray<string>;
+};
 
 /**
  * The first of `roots`, by its place among them, that one of `keys` is or lies under. Each key
@@ -884,12 +915,16 @@ function firstNamed(
   const exact = new Map<string, number>();
   const folding = new Map<string, number>();
   let longest = 0;
-  for (const [at, { root, plain, folded }] of roots.entries()) {
-    if (!exact.has(plain)) exact.set(plain, at);
-    // A place a text lands at has a key of its own kind.
-    const place = placeKey(root, true);
-    for (const key of [folded, place]) if (!folding.has(key)) folding.set(key, at);
-    longest = Math.max(longest, plain.length, folded.length, place.length);
+  for (const [at, root] of roots.entries()) {
+    for (const [keys, among] of [
+      [root.exact, exact],
+      [root.folded, folding],
+    ] as const) {
+      for (const key of keys) {
+        if (!among.has(key)) among.set(key, at);
+        longest = Math.max(longest, key.length);
+      }
+    }
   }
   let first: number | undefined;
   for (const { key, fold } of keys) {
@@ -913,11 +948,11 @@ function firstNamed(
 
 /**
  * Which of `walked` holds a root beneath it, the first where several do: a root's parents are
- * looked up among the walks, an absolute root's among the absolute ones.
+ * looked up among the walks, an absolute root's among the absolute ones, by each of its keys.
  */
 function walksOf(
   walked: ReadonlyArray<WalkedKey>,
-): (plain: string, folded: string) => string | undefined {
+): (exact: ReadonlyArray<string>, folded: ReadonlyArray<string>) => string | undefined {
   /** Each walked directory's first place among them, and its first that opens hidden names. */
   type Places = { readonly any: number; opening: number | undefined };
   const exact = new Map<string, Places>();
@@ -928,12 +963,12 @@ function walksOf(
     if (known === undefined) among.set(key, { any: at, opening: opensHidden ? at : undefined });
     else if (opensHidden) known.opening ??= at;
   }
-  return (plain, folded) => {
+  return (exactKeys, foldedKeys) => {
     let first: number | undefined;
     for (const [root, among] of [
-      [plain, exact],
-      [folded, folding],
-    ] as const) {
+      ...exactKeys.map((key) => [key, exact] as const),
+      ...foldedKeys.map((key) => [key, folding] as const),
+    ]) {
       if (among.size === 0) continue;
       // From the root up: a hidden name below one parent is below each parent above it too.
       let hidden = false;

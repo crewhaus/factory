@@ -21,12 +21,16 @@
  *
  * Everything is best-effort: a vanished, truncated or hand-edited file
  * contributes what it can and never throws, because the only callers are an
- * unattended teardown and a daemon janitor tick.
+ * unattended teardown and a daemon janitor tick. Every file is one of the
+ * harness's own ({@link readOwnFile}); one that is not, or cannot be read, is
+ * counted in `filesLeftOut`.
  */
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, existsSync, readSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
-import { isPeopleTouched } from "@crewhaus/event-log";
+import { touchedInHarness } from "@crewhaus/control-records";
+import { saysPeopleUse } from "@crewhaus/event-log";
+import { openForReadFd, resolveContained } from "@crewhaus/tool-safety/fs";
+import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import {
   type FeedbackRecord,
   type LoggedEvent,
@@ -44,6 +48,73 @@ export const FEEDBACK_SUBDIR = join(".crewhaus", "feedback");
 /** The env var the runtime's `resolveSessionRootDir` and the janitor's own
  *  session sweep both honor. */
 export const SESSION_DIR_ENV = "CREWHAUS_SESSION_DIR";
+
+/** One file of a harness, read whole, or not: `absent` when nothing is at its name. */
+export type OwnFile =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly absent: boolean };
+
+/**
+ * Read one of a harness's own session or feedback files whole: a regular file at `name`
+ * inside `folder`, of at most the size a session log may have.
+ *
+ * First consumers: {@link collectFeedbackFromDisk}, the command line's learning verbs and
+ * watch-me.
+ */
+export function readOwnFile(folder: string, name: string): OwnFile {
+  const opened = openForReadFd(folder, name, {
+    followLeafSymlink: false,
+    maxBytes: LOG_MAX_BYTES,
+  });
+  if (!opened.ok) return { ok: false, absent: opened.code === "not-found" };
+  try {
+    const bytes = Buffer.alloc(opened.stats.size);
+    let done = 0;
+    while (done < bytes.length) {
+      const got = readSync(opened.fd, bytes, done, bytes.length - done, done);
+      if (got === 0) break;
+      done += got;
+    }
+    return { ok: true, text: bytes.toString("utf8", 0, done) };
+  } catch {
+    return { ok: false, absent: false };
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
+/**
+ * Where a harness keeps files of one kind, as {@link readOwnFile} takes it: `within` a
+ * `folder` that is its own. The usual folders lie in its `.crewhaus`, wherever that is; one a
+ * person or the environment names is itself the folder, and `within` is empty.
+ */
+export type OwnFolder = { readonly folder: string; readonly within: string };
+
+/** The usual folder of the harness at `rootDir` for its session logs, or its feedback files. */
+export function usualFolder(rootDir: string, kind: "sessions" | "feedback"): OwnFolder {
+  return { folder: resolve(rootDir, ".crewhaus"), within: kind };
+}
+
+/** `dir` as the harness's own usual session folder when it is that, else as one that was named. */
+export function sessionFolderOf(rootDir: string, dir: string): OwnFolder {
+  return resolve(dir) === resolve(rootDir, SESSIONS_SUBDIR)
+    ? usualFolder(rootDir, "sessions")
+    : { folder: resolve(dir), within: "" };
+}
+
+/** The files with this ending in one of a harness's own folders, sorted: none when it is not there, `undefined` when it can't be read as its own. */
+export function ownFileNames({ folder, within }: OwnFolder, ending: string): string[] | undefined {
+  if (!existsSync(folder)) return [];
+  const at = resolveContained(folder, within === "" ? "." : within);
+  if (!at.ok) return at.code === "not-found" ? [] : undefined;
+  try {
+    return readdirSync(at.real)
+      .filter((name) => name.endsWith(ending))
+      .sort();
+  } catch (cause) {
+    return (cause as { code?: unknown } | null)?.code === "ENOENT" ? [] : undefined;
+  }
+}
 
 /** Parse a JSONL body into objects, dropping malformed/non-object lines. */
 export function parseJsonlObjects(text: string): unknown[] {
@@ -91,6 +162,8 @@ export type CollectedFeedback = {
    * unmatchable.
    */
   readonly peopleLeftOut: number;
+  /** Session and feedback files, and folders of them, that could not be read as the harness's own. */
+  readonly filesLeftOut: number;
 };
 
 export type CollectFeedbackOptions = {
@@ -105,6 +178,35 @@ export type CollectFeedbackOptions = {
   /** Env consulted for {@link SESSION_DIR_ENV}; defaults to `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
 };
+
+/** What a conversation's own files say of it. */
+export type OwnConversation =
+  | { readonly says: "plain"; readonly log: string }
+  /** It used a person's profile. */
+  | { readonly says: "used" }
+  /** Its log is not there. */
+  | { readonly says: "absent" }
+  /** Its log could not be read as the harness's own. */
+  | { readonly says: "unread" };
+
+/**
+ * What the files of conversation `id` say of it: its log, which a reader that learns goes by,
+ * and the trace beside it. When either says that a person's profile was used, nothing is
+ * learned from both. A trace that is not there, or can't be read, says nothing.
+ *
+ * First consumers: {@link collectFeedbackFromDisk} and the learning verbs.
+ */
+export function readOwnConversation(
+  own: ReturnType<typeof sessionFolderOf>,
+  id: string,
+): OwnConversation {
+  const file = (ending: string) => readOwnFile(own.folder, join(own.within, `${id}${ending}`));
+  const log = file(".jsonl");
+  if (!log.ok && !log.absent) return { says: "unread" };
+  const trace = file(".events.jsonl");
+  if ([log, trace].some((read) => read.ok && saysPeopleUse(read.text))) return { says: "used" };
+  return log.ok ? { says: "plain", log: log.text } : { says: "absent" };
+}
 
 /** `<tenantsRootDir>/<tenant>/sessions` for every tenant subdirectory. */
 export function listTenantSessionsDirs(tenantsRootDir: string): string[] {
@@ -163,58 +265,69 @@ export function collectFeedbackFromDisk(
   const seenSessions = new Set<string>();
   let sessionCount = 0;
   let peopleLeftOut = 0;
-  // The conversations that used a person's profile, by the harness's people records.
-  const people = readTouchedSessions(
-    rootDir,
-    sessionsDirs.length === 1 ? { sessionRoot: sessionsDirs[0] as string } : {},
-  );
-  const undetermined = touchedUndetermined(people);
-  const named = new Set(people.sessions);
+  let filesLeftOut = 0;
+  // The conversations that used a person's profile, by the harness's people records and by
+  // the logs of every folder that is read here, or that its state holds.
+  const people = touchedInHarness(rootDir, sessionsDirs);
+  /** Conversations nothing is learned from: those, and each whose log could not be read. */
+  const leftOut = new Set(people.sessions);
   for (const sessionsDir of sessionsDirs) {
-    for (const id of listSessionIds(sessionsDir)) {
+    const own = sessionFolderOf(rootDir, sessionsDir);
+    const names = ownFileNames(own, ".jsonl");
+    if (names === undefined) {
+      filesLeftOut += 1;
+      continue;
+    }
+    for (const name of names) {
+      const id = name.slice(0, -".jsonl".length);
       // One session id can only have one transcript; a duplicate across roots
       // would double every turn (and therefore every distilled sample).
-      if (seenSessions.has(id)) continue;
-      let events: LoggedEvent[];
-      try {
-        events = parseJsonlObjects(
-          readFileSync(join(sessionsDir, `${id}.jsonl`), "utf-8"),
-        ) as LoggedEvent[];
-      } catch {
-        continue; // Evicted between listing and read — skip, never abort.
+      if (!SESSION_ID_REGEX.test(id) || seenSessions.has(id)) continue;
+      const read = readOwnConversation(own, id);
+      // One evicted between listing and read is not there — skip, never abort.
+      if (read.says === "absent") continue;
+      if (read.says === "unread") {
+        filesLeftOut += 1;
+        leftOut.add(id);
+        continue;
       }
       seenSessions.add(id);
-      if (undetermined || named.has(id) || isPeopleTouched(events)) {
+      if (read.says === "used" || people.undetermined || leftOut.has(id)) {
+        leftOut.add(id);
         peopleLeftOut += 1;
         continue;
       }
+      const events = parseJsonlObjects(read.log) as LoggedEvent[];
       sessionCount += 1;
       for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
       records.push(...extractFeedbackRecords(events));
     }
   }
-  records.push(...readFeedbackDir(join(rootDir, FEEDBACK_SUBDIR)));
-  return { turns, records, sessionCount, sessionsDirs, peopleLeftOut };
+  const filed = readFeedbackDir(rootDir);
+  // A rating of such a conversation is learned from no more than the conversation is.
+  records.push(...filed.records.filter((r) => !people.undetermined && !leftOut.has(r.sessionId)));
+  filesLeftOut += filed.filesLeftOut;
+  return { turns, records, sessionCount, sessionsDirs, peopleLeftOut, filesLeftOut };
 }
 
-/** Bare `FeedbackRecord`s from `<feedbackDir>/*.jsonl` (the web-UI / gateway
- *  sink, which has no event-log handle). */
-export function readFeedbackDir(feedbackDir: string): FeedbackRecord[] {
-  if (!existsSync(feedbackDir)) return [];
+/**
+ * Bare `FeedbackRecord`s from the harness's `.crewhaus/feedback/*.jsonl` (the web-UI /
+ * gateway sink, which has no event-log handle), and how many of its files, or the folder,
+ * could not be read as the harness's own.
+ */
+export function readFeedbackDir(rootDir: string): {
+  readonly records: FeedbackRecord[];
+  readonly filesLeftOut: number;
+} {
+  const own = usualFolder(rootDir, "feedback");
+  const names = ownFileNames(own, ".jsonl");
+  if (names === undefined) return { records: [], filesLeftOut: 1 };
   const objects: unknown[] = [];
-  let files: string[];
-  try {
-    files = readdirSync(feedbackDir);
-  } catch {
-    return [];
+  let filesLeftOut = 0;
+  for (const name of names) {
+    const read = readOwnFile(own.folder, join(own.within, name));
+    if (read.ok) objects.push(...parseJsonlObjects(read.text));
+    else if (!read.absent) filesLeftOut += 1;
   }
-  for (const f of files) {
-    if (!f.endsWith(".jsonl")) continue;
-    try {
-      objects.push(...parseJsonlObjects(readFileSync(join(feedbackDir, f), "utf-8")));
-    } catch {
-      // Unreadable sink file — skip it.
-    }
-  }
-  return extractFeedbackRecords(objects);
+  return { records: extractFeedbackRecords(objects), filesLeftOut };
 }

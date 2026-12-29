@@ -307,6 +307,9 @@ export function bootTestServer(opts: BootOptions = {}): TestServer {
   const server = startHangarServer({
     // Home's tick never fires on its own in a test: a test drives `scheduler.tick()`.
     schedulerTimers: MANUAL_TIMERS,
+    // Nor does it ask a public address whether Home is reached there: a test that sets one
+    // answers for it.
+    ingressFetch: () => Promise.reject(new Error("no network in a test")),
     ...rest,
     port: 0,
     root: hangarRoot,

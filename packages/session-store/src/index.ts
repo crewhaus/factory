@@ -49,13 +49,15 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type SummaryRun,
+  type TouchedAnswer,
   isOwnRunId,
   readTouchedSessions,
   summaryRunsOf,
-  touchedUndetermined,
+  touchedAnswerOf,
+  touchedInHarness,
 } from "@crewhaus/control-records";
 import { RuntimeError } from "@crewhaus/errors";
-import { isPeopleTouched } from "@crewhaus/event-log";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import {
   type ContainedRead,
   type SafeFsFailure,
@@ -844,7 +846,8 @@ export function touchedAmong(
  * Which of `summaries` a reader leaves out: those of a conversation that used a person's
  * profile, and of each one that counts as one ({@link touchedAmong}). `undetermined` when that
  * can't be told: then each is left out. The records are those of the state directory `indexDir`
- * is in, read once here; none is left out where there are none.
+ * is in, read once here; none is left out where there are none. No summary is opened: what they
+ * say of who started whom is taken from `summaries`.
  *
  * First consumer: session recall.
  */
@@ -861,8 +864,9 @@ export function touchedSummaries(
     layout: "state",
     sessionRoot: resolve(sessionRoot),
   });
-  if (touchedUndetermined(read)) return { undetermined: true, leftOut: () => true };
-  const [named, runs] = [new Set(read.sessions), new Set(read.runs)];
+  const { sessions: named, undetermined } = touchedAnswerOf(read);
+  if (undetermined) return { undetermined: true, leftOut: () => true };
+  const runs = new Set(read.runs);
   if (named.size === 0) return { undetermined: false, leftOut: () => false };
   const touched = { has: (id: string) => named.has(id), ran: (run: string) => runs.has(run) };
   const kept = touchedAmong(touched, summaries);
@@ -931,8 +935,21 @@ function losesStamp(text: string): boolean {
 }
 
 /**
+ * Which conversations of `sessionRoot` are not summarized into `indexDir`: a caller with
+ * several to summarize asks once, before the first of them and before any log is evicted, and
+ * hands the answer to each {@link summarizeSessionIntoIndex}.
+ *
+ * First consumers: `crewhaus sessions` and the dream engine.
+ */
+export function touchedForSummaries(indexDir: string, sessionRoot: string): TouchedAnswer {
+  return touchedInHarness(dirname(resolve(indexDir)), [resolve(sessionRoot)], "state");
+}
+
+/**
  * Summarize the session whose `.jsonl` lives at `logPath` into `indexDir`,
  * returning the written summary (or undefined when the log is missing/empty).
+ * No summary of a conversation that used a person's profile is written, and none at
+ * all when `touched` ({@link touchedForSummaries}, asked here when absent) could not be told.
  * Idempotent: re-writing the same session overwrites its entry rather than
  * duplicating, and keeps the runs the entry named: a log that was let go of and
  * begun again no longer says who started the conversation. `now` is injectable
@@ -953,20 +970,20 @@ export function summarizeSessionIntoIndex(
   logPath: string,
   indexDir: string,
   now: () => Date = () => new Date(),
+  options: { readonly touched?: TouchedAnswer } = {},
 ): SessionSummary | undefined {
   const text = readSessionLog(logPath);
   if (text === undefined) return undefined;
   const events = parseSessionLog(text);
   if (events.length === 0) return undefined;
   // A conversation that used a person's profile is never summarized: nothing derived
-  // outlives it. Neither is one the state directory's people records name (a sub-agent a
-  // touched conversation started among them).
-  if (isPeopleTouched(events)) return undefined;
-  const touched = readTouchedSessions(dirname(resolve(indexDir)), {
-    layout: "state",
-    sessionRoot: dirname(resolve(logPath)),
-  });
-  if (touched.sessions.includes(sessionId)) return undefined;
+  // outlives it. Its own log, and the trace beside it, are asked too: an answer read for
+  // several may be older than they are.
+  // Neither is one the state directory's people records name (a sub-agent a touched
+  // conversation started among them), nor any when they could not be read whole.
+  if (saysPeopleUse(text) || saysPeopleUse(traceBeside(logPath))) return undefined;
+  const touched = options.touched ?? touchedForSummaries(indexDir, dirname(resolve(logPath)));
+  if (touched.undetermined || touched.sessions.has(sessionId)) return undefined;
   const dir = resolve(indexDir);
   const root = dirname(dir);
   mkdirSync(root, { recursive: true });
@@ -985,6 +1002,15 @@ export function summarizeSessionIntoIndex(
   );
   if (!written.ok) throw refusal("write", "the session summary", target, written);
   return summary;
+}
+
+/** The text of the trace beside a session log; empty when there is none, or it can't be read. */
+function traceBeside(logPath: string): string {
+  try {
+    return readSessionLog(logPath.replace(/\.jsonl$/, ".events.jsonl")) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -1593,6 +1619,7 @@ export {
   SESSION_DIR_ENV,
   closedSessionRoot,
   containedSessionRoot,
+  harnessHoldsPeople,
   harnessSessionPlaces,
   harnessSessionRoots,
   resolveHarnessSessionRoot,

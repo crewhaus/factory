@@ -61,6 +61,13 @@ const FOLDS_CASE = ((): boolean => {
   }
 })();
 
+/** Every regular file under `dir`, at its whole path, sorted. */
+const filesUnder = (dir: string): string[] =>
+  readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath, entry.name))
+    .sort();
+
 let tmp: string;
 const outside: string[] = [];
 
@@ -364,7 +371,7 @@ test("HarnessRetire archives the state, verifies every byte, and removes the liv
   expect(ran).toEqual(preview["steps"] as unknown[]);
 }, 20_000);
 
-test("HarnessRetire keeps the harness's state in its archive without its run tokens", async () => {
+test("HarnessRetire keeps the harness's state in its archive without its run tokens or a rehearsal's copy", async () => {
   harness();
   // Fresh random contents, so no token-shaped literal sits in the source.
   const tokens: Record<string, string> = {};
@@ -373,6 +380,7 @@ test("HarnessRetire keeps the harness's state in its archive without its run tok
     write(`.crewhaus/${rel}`, tokens[rel] as string);
   }
   write(".crewhaus/run/.gitignore", "*\n");
+  write(".crewhaus/rehearsal-work/rh_1/notes.md", "a rehearsal's copy\n");
 
   const r = await callJson(harnessRetire, {
     spec: "demo",
@@ -394,6 +402,7 @@ test("HarnessRetire keeps the harness's state in its archive without its run tok
   for (const rel of Object.keys(tokens)) expect(existsSync(path.join(archived, rel))).toBe(false);
   expect(existsSync(path.join(archived, "sessions/sess_00000000000000aa.json"))).toBe(true);
   expect(existsSync(path.join(archived, "run/.gitignore"))).toBe(true);
+  expect(existsSync(path.join(archived, "rehearsal-work"))).toBe(false);
   const archive = path.join(tmp, "archive");
   const files = tree(archive);
   expect(files.length).toBeGreaterThan(0);
@@ -445,28 +454,41 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   20_000,
 );
 
-test("HarnessRetire keeps no people record in its archive, and reports how many it left out", async () => {
+/** One row of the harness's people records: this conversation used a person's profile. */
+const usedAProfile = (session: string): string =>
+  `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session, grant: "pgr_01jd0000000000000000000000", rev: 1 })}\n`;
+
+test("HarnessRetire leaves a harness that holds people records to a person, as a preview and for real", async () => {
   harness();
-  write(
-    ".crewhaus/run/control/people/touched.jsonl",
-    `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000aa", grant: "pgr_01jd0000000000000000000000", rev: 1 })}\n`,
-  );
-  write(".crewhaus/rehearsal-work/rh_1/notes.md", "a rehearsal's copy\n");
-  const r = await callJson(harnessRetire, {
-    spec: "demo",
-    archiveDir: "archive",
-    dryRun: false,
-    acceptUnverified: true,
-  });
-  expect(r["status"]).toBe("applied");
-  expect(at(r, "verification", "ok")).toBe(true);
-  const archived = path.join(tmp, "archive", ARCHIVED_STATE_DIRNAME);
-  expect(existsSync(path.join(archived, "run", "control", "people"))).toBe(false);
-  expect(existsSync(path.join(archived, "rehearsal-work"))).toBe(false);
-  // The conversation that used a profile goes with it; the harness's other state stays.
-  expect(existsSync(path.join(archived, "sessions/sess_00000000000000aa.json"))).toBe(false);
-  expect(existsSync(path.join(archived, "memories/demo.jsonl"))).toBe(true);
-  expect(r["peopleArtifactsLeftOut"]).toBe(2);
+  const real = { dryRun: false, acceptUnverified: true };
+  const asked = async (input: object) => {
+    const r = await callJson(harnessRetire, { spec: "demo", archiveDir: "archive", ...input });
+    expect(existsSync(path.join(tmp, "archive"))).toBe(false);
+    return [r["status"], String(r["reason"]).includes("`crewhaus retire`")];
+  };
+  // By the directory, and by the mark in any folder of the state.
+  for (const rel of [
+    "run/control/people/touched.jsonl",
+    "sessions/.people",
+    "older/chats/.people",
+  ]) {
+    write(`.crewhaus/${rel}`, rel.endsWith(".jsonl") ? usedAProfile("sess_00000000000000aa") : "");
+    for (const input of [{}, real])
+      expect([rel, await asked(input)]).toEqual([rel, ["refused", true]]);
+    rmSync(path.join(tmp, ".crewhaus", rel));
+    if (rel.startsWith("run/")) rmSync(path.join(tmp, ".crewhaus", "run"), { recursive: true });
+  }
+  // One that is written while the steps run stops the move.
+  _setRetireSeamsForTest({ beforeMove: () => write(".crewhaus/sessions/.people", "") });
+  try {
+    const r = await callJson(harnessRetire, { spec: "demo", archiveDir: "archive", ...real });
+    expect([r["status"], r["liveStateIntact"]]).toEqual(["refused", true]);
+    expect(String(r["reason"])).toContain("`crewhaus retire`");
+    expect(existsSync(path.join(tmp, "archive", ARCHIVED_STATE_DIRNAME))).toBe(false);
+  } finally {
+    _setRetireSeamsForTest(undefined);
+  }
+  expect(existsSync(path.join(tmp, ".crewhaus", "memories", "demo.jsonl"))).toBe(true);
 }, 20_000);
 
 test("HarnessRetire removes nothing from a state that did not move where it looks, and says what to delete", async () => {
@@ -489,13 +511,47 @@ test("HarnessRetire removes nothing from a state that did not move where it look
     });
     expect(r["status"]).toBe("applied");
     expect(r["runTokensLeftOut"]).toBeUndefined();
-    expect(r["peopleArtifactsLeftOut"]).toBeUndefined();
-    const followUp = (r["followUps"] as string[]).find((f) => f.includes("did not move"));
+    const followUp = (r["followUps"] as string[]).find((f) => f.includes("wherever the state"));
     expect(followUp).toContain("run/control-token");
-    expect(followUp).toContain("run/control/people");
     expect(existsSync(path.join(tmp, "archive", "moved-elsewhere", "run", "control-token"))).toBe(
       true,
     );
+  } finally {
+    _setRetireSeamsForTest(undefined);
+  }
+}, 20_000);
+
+test("HarnessRetire follows no link at the state it archived: where it leads keeps every byte", async () => {
+  harness();
+  write(".crewhaus/run/control-token", randomBytes(24).toString("hex"));
+  const live = path.join(tmp, "another", ".crewhaus");
+  write("another/.crewhaus/run/control-token", "still in use");
+  write("another/.crewhaus/run/control/people/touched.jsonl", "not a row\n");
+  write("another/.crewhaus/sessions/sess_00000000000000bb.jsonl", "{}\n");
+  write("another/.crewhaus/memories/demo.jsonl", "{}\n");
+  const bytes = () => filesUnder(live).map((file) => [file, readFileSync(file, "utf8")]);
+  const before = bytes();
+  _setRetireSeamsForTest({
+    afterRetirement: (archiveDir) => {
+      const at = path.join(archiveDir, ARCHIVED_STATE_DIRNAME);
+      renameSync(at, path.join(archiveDir, "moved-elsewhere"));
+      symlinkSync(live, at);
+    },
+  });
+  try {
+    const r = await callJson(harnessRetire, {
+      spec: "demo",
+      archiveDir: "archive",
+      dryRun: false,
+      acceptUnverified: true,
+    });
+    expect(r["status"]).toBe("applied");
+    expect(bytes()).toEqual(before);
+    // Nor is what it leads to taken for the archive.
+    expect(at(r, "verification", "performed")).toBe(false);
+    expect(r["runTokensLeftOut"]).toBeUndefined();
+    const followUp = (r["followUps"] as string[]).find((f) => f.includes("wherever the state"));
+    expect(followUp).toContain("run/control-token");
   } finally {
     _setRetireSeamsForTest(undefined);
   }
@@ -797,6 +853,27 @@ test("StoreMigrate copies the store byte-for-byte, verifies it, and leaves the s
   expect(existsSync(path.join(src, "memories/demo.jsonl"))).toBe(true);
 }, 20_000);
 
+test("StoreMigrate leaves the sessions of conversations that used a profile where they are", async () => {
+  harness();
+  write(".crewhaus/sessions/sess_00000000000000aa.jsonl", "what was said\n");
+  write(".crewhaus/sessions/sess_00000000000000bb.json", '{"id":"b"}');
+  write(".crewhaus/run/control/people/touched.jsonl", usedAProfile("sess_00000000000000aa"));
+  const moved = async (to: string) => {
+    const preview = await callJson(storeMigrate, { to });
+    const r = await callJson(storeMigrate, { to, dryRun: false });
+    expect(preview["conversationsLeftOut"]).toEqual(r["conversationsLeftOut"]);
+    const dir = path.join(tmp, to, "sessions");
+    return [r["conversationsLeftOut"], existsSync(dir) ? readdirSync(dir).sort() : []] as const;
+  };
+  const [left, copied] = await moved("one");
+  expect([at({ left }, "left", "sessions"), copied]).toEqual([1, ["sess_00000000000000bb.json"]]);
+  // When which ones did can't be told, none is copied, and it says why.
+  write(".crewhaus/run/control/people/touched.jsonl", "not a row\n");
+  const [untold, none] = await moved("two");
+  expect([at({ untold }, "untold", "sessions"), none]).toEqual([2, []]);
+  expect(JSON.stringify(untold)).toContain("could not be read whole");
+}, 20_000);
+
 test("StoreMigrate never migrates onto the run's own record (0.8.0, I12)", async () => {
   store();
   // The run logs its sessions under a relocated root (CREWHAUS_SESSION_DIR,
@@ -1035,6 +1112,24 @@ test("KnowledgeSync refuses to push without the PII pass being acknowledged", as
   expect(r["status"]).toBe("refused");
   expect(String(r["reason"])).toContain("@crewhaus/pii-redactor");
   expect(existsSync(path.join(tmp, ".crewhaus-shared"))).toBe(false);
+});
+
+test("KnowledgeSync shares no fact of a conversation from a harness that holds people records, and says so", async () => {
+  knowledgeHarness();
+  const said = JSON.parse(fact(3, "said in a conversation")) as object;
+  const provenance = { sessionId: "sess_00000000000000bb" };
+  write(
+    ".crewhaus/memories/demo.jsonl",
+    `${fact(1, "prefer the cached path")}\n${JSON.stringify({ ...said, provenance })}\n`,
+  );
+  const plan = async () => {
+    const r = await callJson(knowledgeSync, { direction: "push", allowWithoutPiiRedaction: true });
+    const of = (field: string) => at(r, "plan", field);
+    return [of("memories"), of("peopleLeftOut"), String(of("peopleNote")).includes("--push")];
+  };
+  expect(await plan()).toEqual([2, undefined, false]);
+  write(".crewhaus/older/.people", "");
+  expect(await plan()).toEqual([1, 1, true]);
 });
 
 test("KnowledgeSync pushes, dedupes a second push, and verifies what landed", async () => {

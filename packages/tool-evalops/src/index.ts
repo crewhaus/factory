@@ -868,7 +868,9 @@ export const evalCoverage: RegisteredTool = buildTool({
             ? `"${renderPath(sessionsRel)}" could not be listed: ${loaded.value.listingFailed} — this is not "no sessions were recorded", and coverage over zero sessions would read as full coverage`
             : loaded.value.available === 0
               ? `no session logs under "${renderPath(sessionsRel)}" — with no record of what production does there is nothing to compare the dataset against, and an empty comparison would read as full coverage`
-              : `all ${loaded.value.available} session file(s) under "${renderPath(sessionsRel)}" failed to read (${loaded.value.skipped[0]?.reason ?? "unknown"}) — coverage over zero sessions would read as full coverage`,
+              : loaded.value.conversationsLeftOut > 0
+                ? `none of the session logs under "${renderPath(sessionsRel)}" can be learned from: ${loaded.value.conversationsLeftOut} are of conversations that used a person's profile, or may have, and coverage over zero sessions would read as full coverage`
+                : `all ${loaded.value.available} session file(s) under "${renderPath(sessionsRel)}" failed to read (${loaded.value.skipped[0]?.reason ?? "unknown"}) — coverage over zero sessions would read as full coverage`,
       });
     }
 
@@ -953,6 +955,9 @@ export const evalCoverage: RegisteredTool = buildTool({
       readAccounting: {
         ...cappedField("sessionsSkipped", loaded.value.skipped),
         sessionsSkippedCount: loaded.value.skipped.length,
+        ...(loaded.value.conversationsLeftOut > 0
+          ? { conversationsLeftOut: loaded.value.conversationsLeftOut }
+          : {}),
         malformedSessionLines: loaded.value.malformedLines,
         sessionsTruncated: loaded.value.truncated,
         // The message names the cap that ACTUALLY applied. It used to quote

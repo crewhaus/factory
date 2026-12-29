@@ -81,6 +81,7 @@ describe("github.status", () => {
         apps: [],
         bound: [],
         truncated: false,
+        address: null,
       });
     },
     SLOW,

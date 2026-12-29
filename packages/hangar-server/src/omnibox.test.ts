@@ -637,16 +637,20 @@ describe("one caller's answer", () => {
         });
         await aboutSomeone(h.dir, PEOPLE);
         expect(
-          await appendTouchedRow(h.dir, {
-            at: new Date().toISOString(),
-            session: PEOPLE,
-            grant: mintId("pgr"),
-            rev: 1,
-            slot: "person",
-            purpose: "support",
-            domains: ["work"],
-            claims: 1,
-          }),
+          await appendTouchedRow(
+            h.dir,
+            {
+              at: new Date().toISOString(),
+              session: PEOPLE,
+              grant: mintId("pgr"),
+              rev: 1,
+              slot: "person",
+              purpose: "support",
+              domains: ["work"],
+              claims: 1,
+            },
+            { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+          ),
         ).toBe(true);
         const at = { specName: name, now: () => new Date() };
         const store = createMemoryStore({ ...at, rootDir: join(h.dir, ".crewhaus", "memories") });

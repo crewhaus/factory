@@ -4,7 +4,7 @@
  * (`_setOpenHooksForTest` in `./fs`), which a test uses to change a directory between
  * the check and the open.
  */
-import { type Stats, lstatSync, readSync } from "node:fs";
+import { type BigIntStats, type Stats, fstatSync, lstatSync, readSync } from "node:fs";
 import { type AcquireFileLockOptions, withFileLock } from "@crewhaus/infra-utils";
 import {
   type AppendResult,
@@ -97,6 +97,36 @@ export function readAt(fd: number, into: Uint8Array, length: number, position: n
     done += got;
   }
   return done;
+}
+
+/**
+ * Which file this is and as of when: its device, inode, size and both its times, so another
+ * file at the name, more of it, or a change that kept its size and time each say another.
+ */
+function identityOf(stats: BigIntStats): string {
+  const { dev, ino, size, mtimeNs, ctimeNs } = stats;
+  return [dev, ino, size, mtimeNs, ctimeNs].join(":");
+}
+
+/** {@link identityOf} an open file. */
+export function descriptorIdentity(fd: number): string {
+  return identityOf(fstatSync(fd, { bigint: true }));
+}
+
+/**
+ * {@link identityOf} the regular file at `path`, by one `lstat`; `undefined` for a link or
+ * anything else there, for nothing, and when it can't be looked at. Opens nothing.
+ *
+ * First consumers: this package's readers that keep what a file said, and ask here whether it
+ * is still that file.
+ */
+export function fileIdentity(path: string): string | undefined {
+  try {
+    const stats = lstatSync(path, { bigint: true });
+    return stats.isFile() ? identityOf(stats) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A refusal in tool-safety's own shape, for the reasons only this package can give. */

@@ -2915,3 +2915,214 @@ describe("the floor: a directory outside the workspace that a call acts beneath"
     }
   });
 });
+
+/**
+ * On macOS and Linux a `\` is an ordinary character of a name, so what stands between two `/`
+ * is one name whatever it holds. The values are spelled as the runtime's canonicaliser spells
+ * them there.
+ */
+describe("a name with a backslash in it is one name", () => {
+  const WS = "/srv/ws";
+  const allowAll: RuleSet = { ...emptyRuleSet, flag: [rule("alwaysAllow", "*", "flag")] };
+  type Value = NonNullable<ToolCallContext["operativeValues"]>[number];
+
+  /** A path in the workspace at `ws`. */
+  const inside = (rel: string, ws = WS, over: Partial<Value> = {}): Value => ({
+    kind: "path",
+    canonical: [rel, `./${rel}`, `${ws}/${rel}`],
+    spellings: [rel, `${ws}/${rel}`],
+    ...over,
+  });
+  /** A path read from its absolute spelling alone. */
+  const outside = (at: string, over: Partial<Value> = {}): Value => ({
+    kind: "path",
+    canonical: [],
+    spellings: [at],
+    outsideWorkspace: true,
+    ...over,
+  });
+
+  /** The three checks, each keeping one place. */
+  const CHECKS = [
+    {
+      name: "runtime state",
+      readOnly: false,
+      keeping: (kept: string): EvaluateOptions => ({ protectedRoots: [kept] }),
+      says: "the runtime keeps its own record of the run",
+    },
+    {
+      name: "store file",
+      readOnly: false,
+      keeping: (kept: string): EvaluateOptions => ({ protectedFiles: [kept] }),
+      says: "a file a store keeps for itself",
+    },
+    {
+      name: "credential",
+      readOnly: true,
+      keeping: (kept: string): EvaluateOptions => ({ credentialRoots: [kept] }),
+      says: "names a credential file this run keeps from its tools",
+    },
+  ] as const;
+  type Check = (typeof CHECKS)[number];
+
+  const decide = (value: Value, readOnly: boolean, opts: EvaluateOptions) =>
+    evaluateWithReason(
+      { toolName: "SomeTool", input: {}, operativeValues: [value], readOnly, destructive: false },
+      "auto",
+      allowAll,
+      { workspaceRoots: [WS], ...opts },
+    );
+  const refused = (value: Value, check: Check, opts: EvaluateOptions) => {
+    const { decision, reason } = decide(value, check.readOnly, opts);
+    const at = { check: check.name, value };
+    expect({ ...at, decision }).toEqual({ ...at, decision: "deny" });
+    expect(reason).toContain(check.says);
+    expect(reason).toContain("no rule can allow that");
+    return reason;
+  };
+  const kept = (value: Value, check: Check, opts: EvaluateOptions) => {
+    const at = { check: check.name, value };
+    expect({ ...at, decision: decide(value, check.readOnly, opts).decision }).toEqual({
+      ...at,
+      decision: "allow",
+    });
+  };
+
+  const NAMES = ["x\\..\\..\\..\\..\\y", "x\\..\\..\\..\\..\\y/SKILL.md", "x\\y.txt"];
+
+  test("in a kept directory, in the workspace and outside it", () => {
+    for (const check of CHECKS) {
+      for (const name of NAMES) {
+        for (const caseInsensitive of [true, false]) {
+          const over = caseInsensitive ? { caseInsensitive } : {};
+          for (const dir of [".crewhaus/run", ".crewhaus/state/s/plans", "keys"]) {
+            refused(inside(`${dir}/${name}`, WS, over), check, check.keeping(dir));
+          }
+          // By the relative spelling alone, and by the absolute one.
+          const rel = { kind: "path" as const, canonical: [`keys/${name}`], ...over };
+          refused(rel, check, check.keeping("keys"));
+          const abs = { kind: "path" as const, canonical: [`${WS}/keys/${name}`], ...over };
+          refused(abs, check, check.keeping(`${WS}/keys`));
+        }
+        refused(outside(`/srv/hangar/${name}`), check, check.keeping("/srv/hangar"));
+        // Flagged outside, and in the workspace all the same.
+        refused(outside(`${WS}/keys/${name}`), check, check.keeping("keys"));
+      }
+    }
+  });
+
+  test("a directory a call acts beneath, in a kept directory", () => {
+    for (const check of CHECKS) {
+      for (const name of NAMES) {
+        const rel = `keys/${name}`;
+        const beneath = [`${rel}/`, `./${rel}/`, `${WS}/${rel}/`];
+        refused(inside(rel, WS, { beneath }), check, check.keeping("keys"));
+        const at = `/srv/hangar/${name}`;
+        refused(outside(at, { beneath: [`${at}/`] }), check, check.keeping("/srv/hangar"));
+      }
+    }
+  });
+
+  test("a directory a call acts beneath that holds a kept place, either with such a name", () => {
+    for (const check of CHECKS) {
+      for (const [dir, root] of [
+        ["lib", "lib/k\\..\\..\\x"],
+        ["li\\..\\..\\b", "li\\..\\..\\b/k\\..\\..\\..\\..\\x"],
+      ] as const) {
+        const opts = check.keeping(root);
+        const walked = { beneath: [`${dir}/`, `./${dir}/`, `${WS}/${dir}/`] };
+        refused(inside(dir, WS, walked), check, opts);
+        refused(inside(dir, WS, { ...walked, caseInsensitive: true }), check, opts);
+        // Known by its absolute place alone, in the workspace and outside it.
+        refused(outside(`${WS}/${dir}`, { beneath: [`${WS}/${dir}/`] }), check, opts);
+        const away = check.keeping(`/srv/o/${root}`);
+        refused(outside(`/srv/o/${dir}`, { beneath: [`/srv/o/${dir}/`] }), check, away);
+        kept(inside("src", WS, { beneath: ["src/", "./src/", `${WS}/src/`] }), check, opts);
+      }
+    }
+  });
+
+  test("a kept place, and a workspace, with such a name of its own", () => {
+    const ws = "/srv/w\\..\\s";
+    for (const check of CHECKS) {
+      const at = { workspaceRoots: [ws] };
+      for (const name of NAMES) {
+        for (const root of ["/srv/ke\\pt", "/srv/ke\\..\\pt"]) {
+          refused(outside(`${root}/${name}`), check, check.keeping(root));
+          const exact = { kind: "path" as const, canonical: [`${root}/${name}`] };
+          refused(exact, check, check.keeping(root));
+        }
+        refused(inside(`keys/${name}`, ws), check, { ...at, ...check.keeping("keys") });
+        refused(outside(`${ws}/keys/${name}`), check, { ...at, ...check.keeping("keys") });
+      }
+      kept(inside("src/x.ts", ws), check, { ...at, ...check.keeping("keys") });
+      // A directory that holds the workspace is not refused for the workspace's own places,
+      // and is for one beside it.
+      const above = outside("/srv", { beneath: ["/srv/"] });
+      kept(above, check, { ...at, ...check.keeping(`${ws}/keys`) });
+      kept(above, check, { ...at, ...check.keeping("keys") });
+      refused(above, check, { ...at, ...check.keeping("/srv/s/keys") });
+    }
+  });
+
+  test("a pattern is listed from the directory whose name it is", () => {
+    const [floor, store] = CHECKS;
+    for (const check of [floor, store]) {
+      for (const name of ["x\\\\..\\\\..\\\\..\\\\..\\\\y", "x\\..\\..\\..\\..\\y"]) {
+        const pattern = (at: string): Value => ({
+          kind: "path",
+          canonical: [at],
+          globPattern: true,
+        });
+        refused(pattern(`keys/${name}/*.ts`), check, check.keeping("keys"));
+        refused(pattern(`/srv/hangar/${name}/*.ts`), check, check.keeping("/srv/hangar"));
+        kept(pattern(`src/${name}/*.ts`), check, check.keeping("keys"));
+      }
+      // A kept place in the directory a pattern lists, whose name the pattern spells with its
+      // own escapes.
+      for (const [at, root] of [
+        ["li\\\\..\\\\..\\\\b", "li\\..\\..\\b/k"],
+        [`${WS}/li\\\\..\\\\..\\\\..\\\\b`, "li\\..\\..\\..\\b/k"],
+      ] as const) {
+        const listed: Value = { kind: "path", canonical: [`${at}/*.ts`], globPattern: true };
+        refused(listed, check, check.keeping(root));
+        kept(listed, check, check.keeping(root.replace("b/k", "c/k")));
+      }
+    }
+  });
+
+  test("git's own directory is one by its name, and not by a part of another name", () => {
+    const opts = { protectedRoots: [".crewhaus/run"] };
+    for (const value of [
+      inside(".git/x\\..\\..\\y"),
+      inside("vendor/a/.git/x\\..\\..\\y"),
+      outside(`${WS}/.git/x\\..\\..\\y`),
+      inside("\\x/.git/y"),
+      outside(`${WS}/\\x\\..\\..\\..\\..\\z/.git/y`),
+    ]) {
+      const { decision, reason } = decide(value, false, opts);
+      expect({ value, decision }).toEqual({ value, decision: "deny" });
+      expect(reason).toContain("inside a repository's git directory");
+    }
+    for (const value of [inside("x\\..\\..\\.git\\y"), outside("/srv/o/.git/x\\y")]) {
+      expect({ value, decision: decide(value, false, opts).decision }).toEqual({
+        value,
+        decision: "allow",
+      });
+    }
+  });
+
+  test("anywhere else it keeps its decision", () => {
+    for (const check of CHECKS) {
+      for (const root of ["keys", `${WS}/keys`, "/srv/hangar"]) {
+        for (const value of [
+          inside("src/x\\y.ts"),
+          inside("src/x\\..\\y.ts", WS, { caseInsensitive: true }),
+          outside("/srv/other/x\\y"),
+        ]) {
+          kept(value, check, check.keeping(root));
+        }
+      }
+    }
+  });
+});

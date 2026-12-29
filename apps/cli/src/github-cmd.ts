@@ -7,8 +7,8 @@
  * stopped, and the writes are a person's in `./verb-starters`, which the dispatch asks.
  */
 import { existsSync } from "node:fs";
-import { readOwnerSettings } from "@crewhaus/access-control";
-import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
+import { readIngressSettings, readOwnerSettings } from "@crewhaus/access-control";
+import { EXIT_FOR_ERROR, type ErrorCode, type GithubStatus } from "@crewhaus/control-contract";
 import {
   type ControlService,
   type GithubCommandHome,
@@ -17,6 +17,7 @@ import {
   unfinishedLines,
 } from "@crewhaus/control-service";
 import { connectionsById, subjectOfCon } from "@crewhaus/github-app";
+import { webhookAddressOf, webhookAddressProblem } from "@crewhaus/hangar-server/ingress-health";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
@@ -101,7 +102,37 @@ export async function runGithubCommand(
   return { ...out, lines: out.lines.map(terminalSafe) };
 }
 
-function statusLines(hangarRoot: string, json: boolean): GithubOutput {
+/** Home's public address for webhooks as `github.status` has it, and in a line for a person. */
+function webhooksOf(
+  hangarRoot: string,
+  now: number,
+): Pick<GithubStatus, "address" | "addressNote"> & { readonly lines: readonly string[] } {
+  const problem = webhookAddressProblem(hangarRoot);
+  if (problem !== undefined) return { address: null, addressNote: problem, lines: [problem] };
+  const read = readIngressSettings(hangarRoot);
+  if (read.state !== "set") return { address: null, lines: [] };
+  const { publicUrl, port } = read.ingress;
+  const address = webhookAddressOf(hangarRoot, publicUrl, now);
+  return { address, lines: [addressLine(address, port)] };
+}
+
+function addressLine(
+  { url, checkedAt, reached }: NonNullable<GithubStatus["address"]>,
+  port: number,
+): string {
+  if (reached === true)
+    return `Webhooks come to ${url}. Home was reached there (checked ${checkedAt}).`;
+  if (reached === null) {
+    return checkedAt === null
+      ? `Webhooks come to ${url}. Home has not checked yet that it is reached there.`
+      : `Webhooks come to ${url}. Home has not checked since ${checkedAt} that it is reached there; it does every ten minutes while it runs.`;
+  }
+  return checkedAt === null
+    ? `Webhooks come to ${url}. Home's record of whether it is reached there cannot be read.`
+    : `Home could not be reached at ${url} (checked ${checkedAt}). Check that cloudflared runs on this computer and on no other, and that no other program uses port ${port}.`;
+}
+
+function statusLines(hangarRoot: string, json: boolean, now: number): GithubOutput {
   const byId = connectionsById(hangarRoot);
   if (typeof byId === "string")
     return { lines: [`github status: ${byId}`], exitCode: exitFor("unavailable") };
@@ -119,21 +150,26 @@ function statusLines(hangarRoot: string, json: boolean): GithubOutput {
         account: subjectOfCon(hangarRoot, i.id)?.login ?? "",
       })),
   }));
-  if (json) return { lines: [jsonOut({ apps: rows })], exitCode: 0 };
+  const { lines: webhooks, ...address } = webhooksOf(hangarRoot, now);
+  if (json) return { lines: [jsonOut({ apps: rows, ...address })], exitCode: 0 };
   if (rows.length === 0) {
     return {
       lines: [
         "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
         "  try: crewhaus github connect",
+        ...webhooks,
       ],
       exitCode: 0,
     };
   }
   return {
-    lines: rows.flatMap((app) => [
-      `${app.connection}  ${app.state.padEnd(10)}  ${app.name}`,
-      ...app.installations.map((i) => `  ${i.connection}  ${i.state.padEnd(10)}  ${i.account}`),
-    ]),
+    lines: [
+      ...rows.flatMap((app) => [
+        `${app.connection}  ${app.state.padEnd(10)}  ${app.name}`,
+        ...app.installations.map((i) => `  ${i.connection}  ${i.state.padEnd(10)}  ${i.account}`),
+      ]),
+      ...webhooks,
+    ],
     exitCode: 0,
   };
 }
@@ -192,7 +228,7 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
   if (refusal !== undefined) return { lines: [refusal], exitCode: exitFor("invalid") };
   const json = args.booleans.has("json");
   const hangarRoot = resolveHangarRoot(env);
-  if (verb === "status") return statusLines(hangarRoot, json);
+  if (verb === "status") return statusLines(hangarRoot, json, (deps.now ?? Date.now)());
   const ask = githubPageAsk(["github", verb, ...args.positional]);
   if (ask !== undefined) return pageLines(label, ask, hangarRoot, deps, json);
   const opts: DaemonCommandOptions = {

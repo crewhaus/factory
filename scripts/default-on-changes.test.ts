@@ -44,6 +44,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -234,6 +235,7 @@ import {
   runtimeStateRoots,
   storeFileRoots,
 } from "../packages/runtime-core/src/state-roots";
+import { verifyToken } from "../packages/service-setup/src/index";
 import {
   allowSingleOwner,
   createPendingApprovalStore,
@@ -4698,13 +4700,21 @@ describe("the release notes name what permission suggestions and state backups l
     expect(retire.split('join(plan.archiveDir, "crewhaus-state")')).toHaveLength(2);
     // `crewhaus retire` runs its steps in `retire-cmd.ts`, which `runRetire` calls.
     const cli = readFileSync(join(ROOT, "apps", "cli", "src", "retire-cmd.ts"), "utf8");
-    expect(
-      cli.split('removeRunTokens(join(plan.archiveDir, "crewhaus-state"))').slice(1),
-    ).toHaveLength(1);
-    expect(
-      cli.split('peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople)').slice(1),
-    ).toHaveLength(1);
-    expect(cli.split("removePeopleArtifacts(stateDir)").slice(1)).toHaveLength(1);
+    expect(cli.split('const archived = join(plan.archiveDir, "crewhaus-state");')).toHaveLength(2);
+    expect(cli.split("removeRunTokens(archived)")).toHaveLength(2);
+    // What goes is what the live state said before it moved: the archive is asked nothing.
+    expect(cli.split("peopleLines(archived, leftOut)")).toHaveLength(2);
+    expect(cli.split("leaveOutOfArchive(stateDir, found)")).toHaveLength(2);
+    expect(cli.split("await askForArchive(o.harnessDir, env)")).toHaveLength(3);
+    const copies = readFileSync(join(ROOT, "apps", "cli", "src", "state-backup.ts"), "utf8");
+    const steps = [
+      'leaveOutConversations(archived, found, { unreadPart: "refuse" })',
+      'leaveOutConversationLines(archived, found, { unreadPart: "refuse" })',
+      "removePeopleArtifacts(archived, found)",
+    ].map((call) => [copies.split(call).length, copies.indexOf(call)] as const);
+    expect(steps.map(([times]) => times)).toEqual([2, 2, 2]);
+    const order = steps.map(([, at]) => at);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
 
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-retire-")));
     try {
@@ -4760,11 +4770,12 @@ describe("the release notes name what permission suggestions and state backups l
     expect(verifyAt).toBeGreaterThan(-1);
     expect(tool.indexOf("removeRunTokens(archivedStateDir)")).toBeGreaterThan(verifyAt);
     // Only from the archived state where the tool finds it.
-    const guardAt = tool.indexOf("result.removedState && isDirectory(archivedStateDir)");
+    const guardAt = tool.indexOf("result.removedState && isOwnDirectory(archivedStateDir)");
     expect(guardAt).toBeGreaterThan(verifyAt);
     expect(tool.indexOf("removeRunTokens(archivedStateDir)")).toBeGreaterThan(guardAt);
-    expect(tool.split("removePeopleArtifacts(archivedStateDir)")).toHaveLength(2);
-    expect(tool.indexOf("removePeopleArtifacts(archivedStateDir)")).toBeGreaterThan(guardAt);
+    // A harness that holds people records is a person's to retire: asked before the plan is
+    // shown, and again right before the state moves.
+    expect(tool.split("stateHoldsPeople(realpathSync(stateDir))")).toHaveLength(3);
     const imports = tool.slice(0, tool.indexOf('} from "@crewhaus/harness-lifecycle";'));
     expect(imports.slice(imports.lastIndexOf("import {"))).toContain("RUN_TOKEN_FILES,");
 
@@ -4818,7 +4829,7 @@ describe("the release notes name where profile data is left out by default", () 
       const facts = await readHarnessFactStates(dir);
       expect(facts.live.map((f) => f.text)).toEqual(["an ordinary fact"]);
       expect(facts.peopleLeftOut).toBe(1);
-      // The state a retire keeps (both retire paths call this on it).
+      // The state a retire keeps.
       expect(removePeopleArtifacts(stateDir)).toEqual(["run/control/people/touched.jsonl"]);
       expect(existsSync(join(stateDir, "run", "control", "people"))).toBe(false);
     } finally {
@@ -4832,6 +4843,81 @@ describe("the release notes name where profile data is left out by default", () 
       "`crewhaus retire`",
       "`HarnessRetire`",
       "`knowledge sync --push`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("a default backup and a retired archive leave out what a conversation that used one saved", async () => {
+    const { createStateBackup, leaveOutConversationLines, leaveOutConversations } = await import(
+      "../apps/cli/src/state-backup"
+    );
+    const { createMemoryStore } = await import("../packages/memory-store/src/index");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-saved-")));
+    try {
+      const stateDir = join(dir, ".crewhaus");
+      const [used, plain] = ["sess_00000000000000a1", "sess_00000000000000b2"];
+      const run = "run_00000000000000a1";
+      const put = (rel: string, text: string): void => {
+        mkdirSync(dirname(join(stateDir, rel)), { recursive: true });
+        writeFileSync(join(stateDir, rel), text);
+      };
+      put(
+        "run/control/people/touched.jsonl",
+        `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: used, run })}\n`,
+      );
+      const rating = (sessionId: string) => `${JSON.stringify({ sessionId, turnNumber: 1 })}\n`;
+      put("feedback/web.jsonl", rating(used as string) + rating(plain as string));
+      put(`run/control/inputs/${run}.txt`, "what was asked\n");
+      const facts = createMemoryStore({ specName: "bot", rootDir: join(stateDir, "memories") });
+      for (const sessionId of [used, plain] as string[]) {
+        await facts.remember(`said in ${sessionId}`, [], { provenance: { sessionId } });
+      }
+      const left = { facts: 1, ratings: 1 };
+      // The backup, by its file list, its bytes and its counts.
+      const outFile = join(dir, "b.tar.gz");
+      const backup = await createStateBackup({ stateDir, outFile, crewhausVersion: "test" });
+      expect(backup.conversationsLeftOut).toMatchObject(left);
+      expect(backup.peopleLeftOut).toContain(`run/control/inputs/${run}.txt`);
+      const tar = Bun.spawn(["tar", "-xzOf", outFile], { stdout: "pipe" });
+      const packed = await new Response(tar.stdout).text();
+      expect(await tar.exited).toBe(0);
+      expect(packed).toContain(`said in ${plain}`);
+      expect(packed).not.toContain(used as string);
+      // A copied state, as a retire filters the one it keeps.
+      const copy = join(dir, "crewhaus-state");
+      cpSync(stateDir, copy, { recursive: true });
+      const touched = { sessions: new Set([used as string]), undetermined: false };
+      expect({
+        ...(await leaveOutConversations(copy, touched)),
+        ...leaveOutConversationLines(copy, touched),
+      }).toMatchObject(left);
+      expect(readFileSync(join(copy, "feedback", "web.jsonl"), "utf8")).toBe(
+        rating(plain as string),
+      );
+      expect(readFileSync(join(copy, "memories", "bot.jsonl"), "utf8")).not.toContain(
+        used as string,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("what a conversation that used a profile saved").replace(/\s+/g, " ");
+    for (const word of [
+      "`crewhaus state backup`",
+      "the archive `crewhaus retire` keeps",
+      "facts, wiki versions, a conversation's own working state",
+      "ratings, review entries, run inputs",
+      "`KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost` and `CheckpointSave` wrote",
+      "the incidents that name it",
+      "the output captured",
+      "`--include-people` keeps them",
+      "Where a backup names something, `crewhaus retire` refuses before it changes anything",
+      "Locks and what an operating system leaves beside the stores' files and the session logs are left out",
+      "`DatasetPut`, `SpecPin`, `HooksManage`, `RouteControl`'s freeze and `ExperimentLedger` write nothing",
+      "`crewhaus retention export`",
+      "`StoreMigrate`",
+      "A harness that never used a profile sees no change in its copies",
+      "leads outside it can't be told",
     ]) {
       expect(bullet).toContain(word);
     }
@@ -8681,6 +8767,26 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A `\` is part of a name on macOS and Linux, so this is one file in Hangar's directory.
+      if (process.platform !== "win32") {
+        const named = evaluateWithReason(
+          {
+            toolName: "Write",
+            input: { path: `${hangar}/x\\..\\..\\y` },
+            operativeValues: canonicalWorkspacePath(`${hangar}/x\\..\\..\\y`, ws),
+            readOnly: false,
+            destructive: true,
+          },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Write", source: "yaml" }],
+          },
+          { protectedRoots: roots, workspaceRoots: [ws] },
+        );
+        expect(named.decision).toBe("deny");
+        expect(named.reason).toContain("no rule can allow that");
+      }
       // A tool that declares no paths: each string it carries is compared where it lands, from
       // the working directory and from the home directory, with every link along it followed.
       const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
@@ -8737,6 +8843,9 @@ describe("the release notes name the agreement's default-on changes", () => {
       "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
     );
     expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
+    expect(floor).toContain(
+      "Each name in a path is read as the system reads it: on macOS and Linux a `\\` is part of a name.",
+    );
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
@@ -9180,16 +9289,20 @@ describe("the release notes name where a run's people mark decides what Home ser
         );
         return id;
       });
-      const written = await appendTouchedRow(dir, {
-        at,
-        session: noted,
-        grant: mintId("pgr"),
-        rev: 1,
-        slot: "asker",
-        purpose: "communication",
-        domains: ["work"],
-        claims: 1,
-      });
+      const written = await appendTouchedRow(
+        dir,
+        {
+          at,
+          session: noted,
+          grant: mintId("pgr"),
+          rev: 1,
+          slot: "asker",
+          purpose: "communication",
+          domains: ["work"],
+          claims: 1,
+        },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      );
       expect(written).toBe(true);
       const deps = { hangarRoot: root, now: () => Date.parse(at) };
       const access = systemAccess("default-on");
@@ -10624,6 +10737,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         retire: dispatch("retire", "crewhaus.yaml"),
         hangar: dispatch("hangar"),
         "hangar serve": dispatch("hangar", "serve", "--no-open"),
+        "hangar expose": dispatch("hangar", "expose", "--off"),
         "review next": dispatch("review", "next"),
         "rate --adjudicate": dispatch("rate", "--session", "s", "--thumbs", "up", "--adjudicate"),
         "feedback --adjudicate": dispatch("feedback", "--session", "s", "--adjudicate"),
@@ -10717,7 +10831,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       "`harness adopt`, `fork`, `remove` and `relocate`",
       "`retire`",
       "`daemon pause`, `resume`, `disable` and `enable`",
-      "`hangar`, `hangar serve`, `open`, `qr`, `rotate-token`, `install` and `uninstall`",
+      "`hangar`, `hangar serve`, `open`, `qr`, `rotate-token`, `expose`, `install` and `uninstall`",
       "`login` and `logout`",
       "`runs create`, `cancel` and `retry`",
       "`changes decline` and `withdraw`",
@@ -10729,4 +10843,30 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       expect(bullet).toContain(named);
     }
   }, 20_000); // drives several commands, each through its own control service
+});
+
+describe("the release notes say what a request of `services setup` settles for itself", () => {
+  test("each one checks the certificate and prints nothing, and the list says so", async () => {
+    const sent: RequestInit[] = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sent.push(init);
+      return Response.json({ success: true, result: { status: "active" } });
+    }) as unknown as typeof fetch;
+    await verifyToken({ apiToken: ["not", "a", "token"].join("-") }, { fetchImpl });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ tls: { rejectUnauthorized: true }, verbose: false });
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("`crewhaus services setup` checks"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "the server's certificate on every request",
+      "whatever the environment says",
+      "prints nothing of what it sends",
+      "export `NODE_EXTRA_CA_CERTS`",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
 });

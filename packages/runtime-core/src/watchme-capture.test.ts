@@ -13,6 +13,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import { createRunContext } from "@crewhaus/run-context";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { TraceEvent } from "@crewhaus/trace-event-bus";
@@ -140,6 +141,16 @@ describe("attachWatchmeCapture — sibling contents", () => {
     const path = join(sessionRoot, `${runContext.sessionId}.events.jsonl`);
     return { runContext, bus: runContext.eventBus, attached, path };
   }
+
+  test("a model call that carried a person's profile notes is said in the trace", () => {
+    const { bus, attached, path } = attachOnFreshBus();
+    bus.publish({ ...bus.envelope(), kind: "cache_rotation", rotatedAt: 1 });
+    expect(saysPeopleUse(readFileSync(path, "utf8"))).toBe(false);
+    const notes = { slot: "asker", grant: "pgr_x", rev: 1, items: 1, withheld: 0 };
+    bus.publish({ ...bus.envelope(), kind: "people_context", ...notes });
+    attached.unsubscribe();
+    expect(saysPeopleUse(readFileSync(path, "utf8"))).toBe(true);
+  });
 
   test("bus-only kinds land as one JSON line each, envelope included", async () => {
     const { bus, attached, path, runContext } = attachOnFreshBus();

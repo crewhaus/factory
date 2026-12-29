@@ -150,6 +150,12 @@ instead of reporting: a version written from a partial read is a version that si
 - **They do not synthesize samples.** `crewhaus dataset synthesize`'s paraphrase path is
   model-backed; only the deterministic half would belong here, and half a feature is worse than a
   pointer to the CLI.
+- **`DatasetMine` learns from no conversation that used a person's profile**, nor from one it
+  started. It counts them (`conversationsLeftOut`) and names each in `sessionsSkipped`; when which
+  ones they are can't be read, it mines none and says so (`conversationsUntold`). A session asked
+  for by name is named by its id, `sess_` and 16 lowercase hex digits.
+- **`DatasetPut` writes nothing for such a conversation**, also when it can't be told whether the
+  one that calls it is one: a dataset outlives it, is copied and is learned from.
 - **`DatasetMine` writes nothing.** Candidates come back for review and `DatasetPut` is the only
   writer, so there is one write path to reason about. Hand `candidates[].sample` straight to
   `DatasetPut`.

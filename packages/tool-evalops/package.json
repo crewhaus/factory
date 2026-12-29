@@ -12,11 +12,13 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@crewhaus/control-records": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",
     "@crewhaus/eval-ops": "workspace:*",
     "@crewhaus/eval-report": "workspace:*",
     "@crewhaus/eval-runner": "workspace:*",
+    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/tool-builder": "workspace:*",
     "@crewhaus/tool-catalog": "workspace:*",
     "@crewhaus/tool-math": "workspace:*",

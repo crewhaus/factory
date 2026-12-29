@@ -6,7 +6,13 @@
   },
   "references": [
     {
+      "path": "../control-records"
+    },
+    {
       "path": "../errors"
+    },
+    {
+      "path": "../event-log"
     },
     {
       "path": "../tool-builder"

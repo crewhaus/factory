@@ -138,6 +138,7 @@ describe("a question at a terminal escapes what it asks about", () => {
       "apps/cli/src/approvals-cmd.ts": 1,
       "apps/cli/src/dataset-review.ts": 1,
       "apps/cli/src/hangar-cmd.ts": 1,
+      "apps/cli/src/hangar-expose.ts": 1,
       "apps/cli/src/index.ts": 12,
       "apps/cli/src/people-cmd.ts": 1,
       "packages/runtime-core/src/approval-question.ts": 3,

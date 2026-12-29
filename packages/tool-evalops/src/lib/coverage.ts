@@ -16,7 +16,9 @@
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
+import { isBesideLogs, leavesConversation, touchedForLogsIn } from "@crewhaus/control-records";
 import type { CoverageSample } from "@crewhaus/eval-ops";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import {
   type Loaded,
   compareStrings,
@@ -42,6 +44,8 @@ export type SessionLoad = {
   readonly available: number;
   /** Files that could not be read or parsed, with the reason. */
   readonly skipped: ReadonlyArray<{ readonly file: string; readonly reason: string }>;
+  /** How many conversations used a person's profile, or may have: none of them is read here. */
+  readonly conversationsLeftOut: number;
   /** Non-blank lines across every session that were not JSON objects. */
   readonly malformedLines: number;
   /** Files whose mtime could not be read, so their place in the
@@ -87,23 +91,43 @@ export function loadSessions(
   const wanted = want === "all" ? limits.maxFiles : Math.min(want, limits.maxFiles);
   const capSource: "requested" | "tool-ceiling" =
     want !== "all" && want <= limits.maxFiles ? "requested" : "tool-ceiling";
-  const chosen = listing.names.slice(0, wanted);
+  const names = listing.names.filter((name) => !isBesideLogs(name));
+  const chosen = names.slice(0, wanted);
+  // Nothing is learned from a conversation that used a person's profile, nor from one it
+  // started; when which ones did can't be told, from none.
+  const people = touchedForLogsIn(dirRel, process.cwd(), process.env);
+  let conversationsLeftOut = 0;
   const sessions: LoadedSession[] = [];
   const skipped: Array<{ file: string; reason: string }> = [];
   let malformedLines = 0;
   let truncated = false;
   for (const name of chosen) {
+    const sessionId = name.replace(/\.jsonl$/, "");
+    if (leavesConversation(people, sessionId)) {
+      conversationsLeftOut += 1;
+      continue;
+    }
     const rel = joinRel(dirRel, name);
     const read = readContained(toolName, rel, limits.maxFileBytes);
     if (!read.ok) {
       skipped.push({ file: name, reason: read.message });
       continue;
     }
+    // Its log or the trace beside it may say it.
+    const trace = readContained(
+      toolName,
+      joinRel(dirRel, `${sessionId}.events.jsonl`),
+      limits.maxFileBytes,
+    );
+    if (saysPeopleUse(read.value.text) || (trace.ok && saysPeopleUse(trace.value.text))) {
+      conversationsLeftOut += 1;
+      continue;
+    }
     const parsed = parseJsonlObjects(read.value.text, limits.maxEventsPerFile);
     malformedLines += parsed.malformedLines.length + parsed.nonObjectLines.length;
     if (parsed.truncated) truncated = true;
     sessions.push({
-      sessionId: name.replace(/\.jsonl$/, ""),
+      sessionId,
       events: parsed.rows as ReadonlyArray<{ kind?: string; payload?: unknown }>,
     });
   }
@@ -111,15 +135,14 @@ export function loadSessions(
     ok: true,
     value: {
       sessions,
-      available: listing.names.length,
+      available: names.length,
       skipped: skipped.sort((a, b) => compareStrings(a.file, b.file)),
+      conversationsLeftOut,
       malformedLines,
       unorderable: listing.unstatable,
       truncated,
-      fileCapApplied: listing.names.length > wanted,
-      ...(listing.names.length > wanted
-        ? { capApplied: { limit: wanted, source: capSource } }
-        : {}),
+      fileCapApplied: names.length > wanted,
+      ...(names.length > wanted ? { capApplied: { limit: wanted, source: capSource } } : {}),
       ...(listing.listingFailed !== undefined ? { listingFailed: listing.listingFailed } : {}),
     },
   };

@@ -5,6 +5,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
+import { recordRunSensitivity } from "@crewhaus/control-records";
 import {
   LogBuilder,
   NOW,
@@ -104,6 +106,32 @@ describe("the run's lines", () => {
     expect(answer).toMatchObject({ ok: false, code: "not_found" });
     expect(!answer.ok && answer.verb).toContain("crewhaus runs inspect");
   });
+});
+
+test("a run whose last row is a sensitivity mark loads with its last state and its times", async () => {
+  const run = runId(7);
+  const b = new LogBuilder();
+  simpleRun(b, run, 0x700);
+  const [began, ended] = ["2026-11-14T11:58:00.000Z", "2026-11-14T11:59:30.000Z"];
+  const { dir } = harnessWith({
+    log: b.text(),
+    rows: [
+      { id: run, state: "running", session: SESSION, at: began },
+      { id: run, state: "succeeded", at: ended },
+    ],
+  });
+  const read = () => loaded(loadRun({ harnessDir: dir, ref: run, envVars: {}, now: NOW }));
+  const before = foldSummary(read());
+  const peopleProjection = [`home/person/${mintId("psn")}`];
+  expect(await recordRunSensitivity(dir, run, { peopleProjection })).toEqual({ ok: true });
+  const after = read();
+  expect(after.rows.map((row) => [row["state"], row["at"]])).toEqual([
+    ["running", began],
+    ["succeeded", ended],
+  ]);
+  const { status } = foldSummary(after);
+  expect(status.value).toMatchObject({ state: "succeeded" });
+  expect(foldSummary(after)).toEqual(before);
 });
 
 describe("the run that goes on from a paused one", () => {

@@ -65,6 +65,7 @@
 import { randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import * as path from "node:path";
+import { callerLeftOut } from "@crewhaus/control-records";
 import {
   HARNESS_ID_RE,
   type HangarHarnessEntry,
@@ -1625,7 +1626,7 @@ export const hooksManage: RegisteredTool = buildTool({
     dryRun: dryRunField,
   }),
   destructive: true,
-  execute: async (input) => {
+  execute: async (input, ctx) => {
     const tool = "HooksManage";
     const dryRun = input.dryRun ?? true;
     const safe = harnessDir(tool, input.dir ?? ".");
@@ -1734,6 +1735,9 @@ export const hooksManage: RegisteredTool = buildTool({
       if (input.command === undefined) {
         return refusal(tool, "bad-input", "`set` needs `command`", base);
       }
+      // The settings keep the command as the caller gives it.
+      const leftOut = callerLeftOut(ctx, process.cwd(), process.env);
+      if (leftOut !== undefined) return refusal(tool, "refused", leftOut, base);
       // Parse with the supervisor's OWN parser, then act on the parsed argv
       // — never on the spelling. A declaration its parser drops is silently
       // NO hook at all.

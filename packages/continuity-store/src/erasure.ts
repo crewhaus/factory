@@ -10,6 +10,9 @@
  *   of each scope it changed (the store renders it again). A step proven by such an excerpt
  *   keeps its status and has no proof on record.
  *
+ * {@link stateConversations} says which conversations a spec's working memory names, and
+ * removes nothing.
+ *
  * Each path is resolved inside its root before anything is unlinked, each scope is changed
  * under its own lock, and a re-run finds nothing.
  */
@@ -24,7 +27,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { SESSION_ID_RE } from "@crewhaus/control-contract";
+import { SESSION_ID_PATTERN, SESSION_ID_RE } from "@crewhaus/control-contract";
 import { type ErasureGrant, erasureTargets } from "@crewhaus/control-contract/knowledge";
 import { openForReadSync, resolveContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import YAML from "yaml";
@@ -32,8 +35,10 @@ import { NONE_LINE, REQUIREMENTS_MARKER, REQ_LINE_REGEX } from "./focus-format";
 import {
   ContinuityStoreError,
   FOCUS_MARKER,
+  GOAL_ID_REGEX,
   HANDOFF_MARKER,
   STATE_FILE_MAX_BYTES,
+  THREDZ_GOAL_MAP_FILE,
   TRASH_DIR_NAME,
   parseTrashTimestamp,
   withLock,
@@ -51,6 +56,7 @@ export type ContinuityErasure = {
 
 const SPEC_NAME_RE = /^[a-zA-Z0-9_\-.]+$/;
 const PLAN_FILE_RE = /^plan-\d{4}-.*\.md$/;
+const SESSION_IDS_RE = new RegExp(SESSION_ID_PATTERN, "g");
 
 function sameDir(a: string, b: string): boolean {
   try {
@@ -128,8 +134,15 @@ export type TrashHolding = {
   readonly unread: number;
 };
 
-/** What the trash holds of these conversations, and what of it could not be read. Reads only. */
-export function trashHolding(crewhausDir: string, sessions: readonly string[]): TrashHolding {
+/**
+ * What the trash holds of these conversations, and what of it could not be read. A file whose
+ * name `passes` answers true for is not asked. Reads only.
+ */
+export function trashHolding(
+  crewhausDir: string,
+  sessions: readonly string[],
+  passes: (name: string) => boolean = () => false,
+): TrashHolding {
   if (sessions.length === 0) return { stamps: [], unread: 0 };
   const root = resolve(crewhausDir);
   const stamps: string[] = [];
@@ -138,7 +151,8 @@ export function trashHolding(crewhausDir: string, sessions: readonly string[]): 
   if (trash === "absent") return { stamps, unread };
   if (trash === "unread") return { stamps, unread: 1 };
   for (const entry of trash) {
-    const seen = lookIn(root, join(TRASH_DIR_NAME, entry.name), sessions);
+    if (entry.isFile() && passes(entry.name)) continue;
+    const seen = lookIn(root, join(TRASH_DIR_NAME, entry.name), sessions, passes);
     unread += seen.unread;
     if (!seen.holds) continue;
     if (parseTrashTimestamp(entry.name) !== null) stamps.push(entry.name);
@@ -165,6 +179,7 @@ function lookIn(
   root: string,
   rel: string,
   sessions: readonly string[],
+  passes: (name: string) => boolean,
 ): { readonly holds: boolean; readonly unread: number } {
   let holds = sessions.some((id) => rel.includes(id));
   let stats: Stats;
@@ -183,7 +198,8 @@ function lookIn(
   if (entries === "unread") return { holds, unread: 1 };
   let unread = 0;
   for (const entry of entries) {
-    const seen = lookIn(root, join(rel, entry.name), sessions);
+    if (entry.isFile() && passes(entry.name)) continue;
+    const seen = lookIn(root, join(rel, entry.name), sessions, passes);
     holds ||= seen.holds;
     unread += seen.unread;
   }
@@ -422,6 +438,107 @@ export function stateUnread(at: ContinuityErasureAt, sessions: readonly string[]
     unread += files.filter((rel) => readText(scope, rel) === undefined).length;
   }
   return unread;
+}
+
+/** The conversations a spec's working memory names, and what of it could not be read. */
+export type StateConversations = {
+  /** Every one with a state of its own, a requirement, a frozen proof or a handoff here, sorted. */
+  readonly sessions: readonly string[];
+  /** How many of its files are not in the form the store writes, so what they say can't be told. */
+  readonly unread: number;
+};
+
+/** Whether a text of the store has its marker; an empty one says nothing. */
+const isMarked = (text: string, marker: string): boolean =>
+  text.trim() === "" || text.trimStart().startsWith(marker);
+
+/** The conversations a proof list names. */
+function proofSessions(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((proof) => {
+    const session = (proof as { sessionId?: unknown } | null)?.sessionId;
+    return typeof session === "string" && SESSION_ID_RE.test(session) ? [session] : [];
+  });
+}
+
+/**
+ * A plan's or the goals' proofs by step or by goal, each a list; `undefined` when the file is
+ * not one the store reads.
+ */
+function proofLists(rel: string, text: string): readonly unknown[] | undefined {
+  const yaml = rel === "goals.yaml" ? text : /^---\n([\s\S]*?)\n---\n?/.exec(text)?.[1];
+  if (yaml === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = YAML.parse(yaml);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const { goals, proofs } = parsed as { goals?: unknown; proofs?: unknown };
+  if (rel !== "goals.yaml") return Object.values((proofs ?? {}) as object);
+  return Array.isArray(goals)
+    ? goals.map((goal) => (goal as { proofs?: unknown } | null)?.proofs)
+    : undefined;
+}
+
+/** Whether a goal map is one: each of the store's goal ids with the id it has elsewhere. */
+function isGoalMap(text: string): boolean {
+  try {
+    const map: unknown = JSON.parse(text);
+    if (typeof map !== "object" || map === null || Array.isArray(map)) return false;
+    return Object.entries(map).every(
+      ([goal, id]) =>
+        GOAL_ID_REGEX.test(goal) && typeof id === "string" && /^[\w-]{1,128}$/.test(id),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Which conversations left something in this spec's working memory. Reads only. What can't be
+ * opened at all is {@link stateUnread}'s to count.
+ *
+ * First consumer: the erasure door's filter for a copy of a state directory, which leaves out
+ * what any conversation left when it can't be told which of them used a person's profile.
+ */
+export function stateConversations(at: ContinuityErasureAt): StateConversations {
+  const specDir = specDirOf(at);
+  if (!existsSync(specDir)) return { sessions: [], unread: 0 };
+  const scopes = scopeDirs(specDir);
+  const named = new Set<string>(scopes.sessions);
+  let unread = 0;
+  for (const dir of scopes.dirs) {
+    const scope = join(specDir, dir);
+    // Each as the store writes it: nobody can say of another text whose it is.
+    const focus = readText(scope, "focus.md") ?? "";
+    const handoff = readText(scope, "handoff.md") ?? "";
+    const goalMap = readText(scope, THREDZ_GOAL_MAP_FILE);
+    if (!isMarked(focus, FOCUS_MARKER)) unread += 1;
+    if (!isMarked(handoff, HANDOFF_MARKER)) unread += 1;
+    if (goalMap !== undefined ? !isGoalMap(goalMap) : found(scope, THREDZ_GOAL_MAP_FILE)) {
+      unread += 1;
+    }
+    for (const line of focus.split("\n")) {
+      const session = REQ_LINE_REGEX.exec(line.trim())?.[4];
+      if (session !== undefined) named.add(session);
+    }
+    const plans = found(scope, "plans");
+    const files = plans?.stats.isDirectory() === true ? readdirSync(plans.real) : [];
+    for (const rel of [
+      "goals.yaml",
+      ...files.filter((name) => PLAN_FILE_RE.test(name)).map((name) => join("plans", name)),
+    ]) {
+      const text = readText(scope, rel);
+      const lists = text === undefined || text.trim() === "" ? [] : proofLists(rel, text);
+      if (lists === undefined) unread += 1;
+      for (const list of lists ?? []) for (const id of proofSessions(list)) named.add(id);
+    }
+    // The store writes a handoff out of the rest, in words: an id in it is one it names.
+    for (const [id] of handoff.matchAll(SESSION_IDS_RE)) named.add(id);
+  }
+  return { sessions: [...named].sort(), unread };
 }
 
 /** Remove what these conversations left in this spec's working memory. */

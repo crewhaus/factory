@@ -7,7 +7,10 @@
  * fetch fails with a DNS error instead of quietly reaching a real provider.
  */
 import { describe, expect, test } from "bun:test";
+import { verifyToken } from "./cloudflare";
 import { DEFAULT_TIMEOUT_MS, asRecord, readString, requestJson } from "./http";
+import { authTest } from "./slack";
+import { listSpaces } from "./thredz";
 
 const URL_UNDER_TEST = "https://api.example.invalid/v1/thing";
 const HOST = "api.example.invalid";
@@ -51,6 +54,31 @@ function only(calls: readonly Call[]): Call {
 }
 
 const JSON_OK: ResponseInit = { status: 200, headers: { "content-type": "application/json" } };
+
+describe("what each provider's requests settle for themselves", () => {
+  const token = ["a", "provider", "credential"].join("-");
+  const cases: Record<string, (deps: { fetchImpl: typeof fetch }) => Promise<unknown>> = {
+    cloudflare: (deps) => verifyToken({ apiToken: token }, deps),
+    slack: (deps) => authTest(token, deps),
+    thredz: (deps) => listSpaces({ apiKey: token }, deps),
+  };
+  test.each(Object.entries(cases))(
+    "%s: the certificate is checked, and nothing is printed",
+    async (_name, ask) => {
+      const sent: Array<Record<string, unknown>> = [];
+      const fetchImpl = (async (_url: string, init: RequestInit) => {
+        sent.push({ ...init });
+        return new Response(`{"ok":true,"success":true,"result":{"status":"active"}}`, JSON_OK);
+      }) as unknown as typeof fetch;
+      // What the provider's answer is taken for is each client's own test.
+      await ask({ fetchImpl }).catch(() => undefined);
+      expect(sent.length).toBeGreaterThan(0);
+      for (const init of sent) {
+        expect(init).toMatchObject({ tls: { rejectUnauthorized: true }, verbose: false });
+      }
+    },
+  );
+});
 
 describe("requestJson — the request it builds", () => {
   test("a GET with no body sends method GET and no content-type", async () => {

@@ -115,8 +115,9 @@ export type PeopleSeam = {
    * Write the `touched.jsonl` row for this conversation, in the harness directory the
    * loop's control records live in (`ledgerRoot` in `./run-ledger`: `runLedgerDir` when it
    * is given, else the directory its settings file is read from): a resumed conversation is
-   * looked up there. Answers whether it was written: a projection whose row could not be
-   * written sends no notes.
+   * looked up there. control-records' `appendTouchedRow` writes it, given the session root
+   * this conversation's log is in, which it marks first. Answers whether it was written: a
+   * projection whose row could not be written sends no notes.
    */
   readonly markTouched: (input: {
     readonly session: string;

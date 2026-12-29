@@ -61,7 +61,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
+import {
+  type TouchedAnswer,
+  holdsPeopleRecords,
+  touchedInHarness,
+} from "@crewhaus/control-records";
 import {
   type MemoryEntry,
   createMemoryStore,
@@ -74,7 +78,9 @@ import {
   RECORD_MAX_BYTES,
   readRegularFile,
 } from "@crewhaus/tool-safety/regular-file";
+import { type SessionFolders, stateHoldsPeople } from "./run-tokens";
 import { type SecretMatch, hasHighEntropyToken, jwtMatches, pemBlockMatches } from "./secret-scan";
+import { realOr } from "./state-directory";
 
 /** Thrown for operational failures. The CLI routes the message through
  *  `die()`; tests assert on `.message`. */
@@ -374,8 +380,14 @@ const LEGACY_SHARED_FILE = "shared.jsonl";
  * store's archive. A fact captured in a conversation that used a person's
  * profile is never read for sharing: `peopleLeftOut` counts them. When the
  * people records cannot be read whole, no fact captured in any conversation is.
+ * `sessionRoots` is every folder the harness's settings put its session logs in, or
+ * `"unreadable"` when they can't all be read; by default the usual one. Each folder of its
+ * state that holds session files is asked too.
  */
-export async function readHarnessFactStates(harnessDir: string): Promise<{
+export async function readHarnessFactStates(
+  harnessDir: string,
+  options: { readonly sessionRoots?: SessionFolders } = {},
+): Promise<{
   readonly live: HarnessFact[];
   readonly dead: DeadFact[];
   readonly peopleLeftOut: number;
@@ -384,11 +396,9 @@ export async function readHarnessFactStates(harnessDir: string): Promise<{
   if (!existsSync(dir)) return { live: [], dead: [], peopleLeftOut: 0 };
   const live: HarnessFact[] = [];
   const dead: DeadFact[] = [];
-  const read = readTouchedSessions(harnessDir);
   // When the people records cannot be read whole, any conversation may have used a profile:
   // no fact captured in one is shared.
-  const undetermined = touchedUndetermined(read);
-  const touched = new Set(read.sessions);
+  const { sessions: touched, undetermined } = touchedForPush(harnessDir, options.sessionRoots);
   let peopleLeftOut = 0;
   for (const f of readdirSync(dir).sort()) {
     if (!f.endsWith(".jsonl")) continue;
@@ -417,6 +427,17 @@ export async function readHarnessFactStates(harnessDir: string): Promise<{
     dead.push(...archivedDeadFacts(spec, await store.history(), inFile));
   }
   return { live, dead, peopleLeftOut };
+}
+
+/** Which conversations' facts a push leaves out. */
+function touchedForPush(harnessDir: string, folders: SessionFolders | undefined): TouchedAnswer {
+  if (folders === "unreadable") {
+    // Nothing to tell in a harness that holds no people records.
+    const undetermined =
+      holdsPeopleRecords(harnessDir) || stateHoldsPeople(realOr(join(harnessDir, ".crewhaus")));
+    return { sessions: new Set(), undetermined };
+  }
+  return touchedInHarness(harnessDir, folders ?? [join(harnessDir, ".crewhaus", "sessions")]);
 }
 
 /**

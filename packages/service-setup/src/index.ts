@@ -81,6 +81,14 @@ export {
   verifyToken,
 } from "./cloudflare";
 
+export type { HomeIngressInput, HomeIngressPlan, HomeIngressResult } from "./home-ingress";
+export {
+  HOOKS_PATH_RULE,
+  applyHomeIngress,
+  homeIngressRules,
+  planHomeIngress,
+} from "./home-ingress";
+
 export type {
   CreatedApp,
   InstalledBot,

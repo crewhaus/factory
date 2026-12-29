@@ -33,6 +33,15 @@ tools:
 | `IncidentBundle` | One failed run assembled into a contained JSON file a human can be handed |
 | `EmitTraceEvent` | One custom event appended to a session log, so a tool-only run leaves a record the readers above pick up |
 
+The tools that hand on what a log says (`EventQuery`, `EventCounts`,
+`ToolCallStats`, `ErrorCluster`, `RunTimeline` and `IncidentBundle`) leave out a
+conversation that used a person's profile, and one that it started, with the
+trace beside its log. They count these as `conversationsLeftOut`; when which ones
+they are can't be told, they read none and say so. `CostReport` hands on numbers
+and adds them all up. `EmitTraceEvent` writes nothing into another conversation's
+log for such a conversation, or when it can't be told whether the caller is one,
+only into its own.
+
 Every path goes through the same workspace containment as `@crewhaus/tool-fs`,
 including the symlink-aware check, so an in-workspace link pointing at `/etc` is
 refused. Every file is size-checked **on disk before a byte is read**, and every

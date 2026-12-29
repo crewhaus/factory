@@ -381,6 +381,17 @@ describe("a text is compared where it lands, every link along it followed", () =
   });
 });
 
+test("a name with a backslash in it is one name in a text, with nothing looked up", () => {
+  for (const check of CHECKS) {
+    const opts = { workspaceRoots: [WS], ...check.keeping("keys", "/srv/hangar") };
+    for (const text of ["keys/x\\..\\..\\y", "../hangar/x\\..\\..\\y"]) denied(text, check, opts);
+    for (const text of ["src/x\\y", "../other/x\\..\\y"]) {
+      const { decision } = decide(text, check.readOnly, opts);
+      expect({ text, decision }).toEqual({ text, decision: "allow" });
+    }
+  }
+});
+
 describe("a text from the home directory", () => {
   const home = { workspaceRoots: [WS], homeRoots: ["/home/me"] };
   const [floor, store, credential] = CHECKS;
@@ -482,6 +493,103 @@ describe("a text from the home directory", () => {
     ] as const) {
       for (const check of CHECKS) denied(text, check, { ...opts, ...check.keeping(kept) });
     }
+    // Behind each `..` that leads out, and not behind the last one alone.
+    const far = {
+      ...home,
+      textLanding: landingBy({ "/home/me/l": "/opt/z/b/c/d", "/opt/z/k": "/srv/hangar" }),
+    };
+    for (const check of CHECKS) {
+      denied("~bob/../me/l/../../../k/x", check, { ...far, ...check.keeping("/srv/hangar") });
+    }
+  });
+
+  test("a directory whose own name starts with a `.` is nobody's home", () => {
+    for (const check of CHECKS) {
+      const opts = { ...home, textLanding: landingBy({}) };
+      for (const [text, kept] of [
+        ["~2/run", "/srv/other/.crewhaus/run"],
+        ["~2/run/x", "/srv/other/.crewhaus/run"],
+        ["~2/hangar", "/home/me/.crewhaus/hangar"],
+      ] as const) {
+        const { decision } = decide(text, check.readOnly, { ...opts, ...check.keeping(kept) });
+        expect({ text, decision }).toEqual({ text, decision: "allow" });
+      }
+      // The directory above it may be one, and the workspace is read from whatever its name.
+      const other = check.keeping("/srv/other/.crewhaus/run");
+      denied("~2/.crewhaus/run", check, { ...opts, ...other });
+      const ws = { ...opts, workspaceRoots: ["/srv/.ws"], ...check.keeping("run") };
+      denied("~2/run", check, ws);
+    }
+  });
+
+  test("homes may lie in one whose name starts with a `.`: a `..` that leads out may lead to it", () => {
+    for (const check of CHECKS) {
+      const opts = {
+        workspaceRoots: [WS],
+        homeRoots: ["/home/.users/alice"],
+        ...check.keeping("/home/.users/alice/.ssh", "/srv/hangar"),
+      };
+      const followed = {
+        ...opts,
+        textLanding: landingBy({
+          "/home/.users/l": "/srv/hangar/in",
+        }),
+      };
+      const long = "a/../../".repeat(2 ** 10);
+      for (const text of [
+        "~bob/../alice/.ssh/id",
+        "~bob/x/../../alice/.ssh/id",
+        "~.users/alice/.ssh/id",
+        `~bob/${long}alice/.ssh/id`,
+      ]) {
+        denied(text, check, opts);
+        denied(text, check, followed);
+      }
+      // And where it lands from there.
+      for (const text of ["~bob/../l/../x", "~bob/x/../../l", `~bob/${long}l/x`]) {
+        denied(text, check, followed);
+      }
+      // Until a `..` has led out, nothing is read from there.
+      for (const text of ["~bob/alice/.ssh/id", "~bob/l/x", "~bob/x/../l", "~bob/l/../../x"]) {
+        const { decision } = decide(text, check.readOnly, followed);
+        expect({ text, decision }).toEqual({ text, decision: "allow" });
+      }
+    }
+  });
+
+  test("a directory a check keeps is read from for a name it may have", () => {
+    for (const check of CHECKS) {
+      const at = { workspaceRoots: [WS], textLanding: landingBy({}) };
+      const decided = (text: string, opts: EvaluateOptions) => {
+        const { decision } = decide(text, check.readOnly, opts);
+        expect({ text, decision }).toEqual({ text, decision: "allow" });
+      };
+      // A home directory in it, for a name an account may have.
+      const inKept = { ...at, homeRoots: ["/srv/hangar/home/me"], ...check.keeping("/srv/hangar") };
+      for (const text of ["~me/notes", "~svc/notes", "~/notes", "~", "~me", "~home/notes"]) {
+        denied(text, check, inKept);
+      }
+      for (const text of ["~5 minutes left/x", "~5 minutes left", "~2/run", "~10%/x"]) {
+        decided(text, inKept);
+      }
+      const spaced = { ...at, homeRoots: ["C:\\Users\\John Smith"] };
+      denied("~john smith/x", check, { ...spaced, ...check.keeping("C:\\Users") });
+      decided("~jane smith/x", { ...spaced, ...check.keeping("C:\\Users") });
+      // The kept place itself, and one above another that lies in it, for its own last name.
+      const beside = {
+        ...at,
+        homeRoots: ["/home/me"],
+        ...check.keeping("/srv/hangar", "/srv/hangar/svc/keys"),
+      };
+      for (const text of ["~hangar/state.json", "~HANGAR", "~svc/state.json", "~keys/x"]) {
+        denied(text, check, beside);
+      }
+      for (const text of ["~other/state.json", "~hangars/x", "~2/x"]) decided(text, beside);
+    }
+  });
+
+  test("a home directory that is a kept place is read from for each name", () => {
+    denied("~5 minutes left", floor, { ...home, protectedRoots: ["/home/me"] });
   });
 
   test("a `~name` keeps its decision where none of them holds what it spells", () => {
@@ -532,16 +640,230 @@ describe("a text from the home directory", () => {
     }
   });
 
-  test("a `~name` whose `..` lead out again and again leads where cannot be told", () => {
-    const climbs = (times: number) => `~bob/${"a/../../".repeat(times)}x`;
+  test("a list of paths behind a `~` keeps its decision, in one line or in many", () => {
+    const opts = {
+      workspaceRoots: ["/home/me/code/ws"],
+      homeRoots: ["/home/me"],
+      textLanding: landingBy({}),
+    };
+    const kept = ["/home/me/.crewhaus/settings.json", "/srv/hangar", ".crewhaus/run"];
+    for (const start of ["~10 files changed:", "~10 files changed in src/:", "~~~", "~~~ a/b"]) {
+      for (const [times, between] of [
+        [10, " "],
+        [10, "\n"],
+        [300, "\n"],
+        [2_000, "\n"],
+      ] as const) {
+        const text = `${start}${between}${`../../../f.md${between}`.repeat(times)}`;
+        for (const check of CHECKS) {
+          const { decision } = decide({ text }, check.readOnly, {
+            ...opts,
+            ...check.keeping(...kept),
+          });
+          expect({ start, times, decision }).toEqual({ start, times, decision: "allow" });
+        }
+      }
+    }
+    // Slow by construction: each of a few hundred `..` is followed from each directory.
+  }, 20_000);
+
+  test("a `~name` is followed however often its `..` lead out", () => {
+    const opts = { ...home, textLanding: landingBy({ "/home/me/l": "/srv/hangar/in" }) };
     for (const check of CHECKS) {
-      const opts = { ...home, ...check.keeping("/srv/kept") };
-      expect(decide(climbs(8), check.readOnly, opts).decision).toBe("allow");
-      const { decision, reason } = decide(climbs(9), check.readOnly, opts);
+      for (const name of ["a", "a b"]) {
+        for (const times of [3, 12, 40]) {
+          const text = (last: string) => `~bob/${`${name}/../../`.repeat(times)}${last}`;
+          denied(text("l/../x"), check, { ...opts, ...check.keeping("/srv/hangar") });
+          const { decision } = decide(text("m/../x"), check.readOnly, {
+            ...opts,
+            ...check.keeping("/srv/hangar"),
+          });
+          expect({ name, times, decision }).toEqual({ name, times, decision: "allow" });
+        }
+      }
+    }
+    // Slow by construction: each part is read from every directory, for each of the checks.
+  }, 20_000);
+
+  test("a `~name` is followed however long it is, and whatever else the call holds", () => {
+    const at = "/data/vol/a/b/c/d/e/f";
+    const opts = {
+      workspaceRoots: [`${at}/home/me/ws`],
+      homeRoots: [`${at}/home/me`],
+      textLanding: landingBy({ [`${at}/home/me/ws/l`]: `${at}/lib/hangar/sub` }),
+    };
+    const long = (last: string) => `~me/${"a/../".repeat(820)}ws/${last}/../state.json`;
+    const climbs = `~x/${"a/../../".repeat(86)}`;
+    const other = `${climbs}${"x".repeat(4_004 - climbs.length)}`;
+    const longer = (last: string) =>
+      `~me/${"a/../../".repeat(12)}${"a/../".repeat(8_000)}ws/${last}/../state.json`;
+    for (const check of CHECKS) {
+      const kept = { ...opts, ...check.keeping(`${at}/lib/hangar`) };
+      for (const paths of [[long("l")], [other, long("l")], [longer("l")]]) {
+        expect(denied({ paths }, check, kept)).not.toContain("cannot be told");
+      }
+      const paths = [other, long("m"), longer("m")];
+      expect(decide({ paths }, check.readOnly, kept).decision).toBe("allow");
+    }
+    // Slow by construction: texts of thousands of names, each read from every directory.
+  }, 20_000);
+
+  test("a part of a `~name` text that leads where cannot be told: so does the text", () => {
+    const textLanding = (path: string) => (path.includes("me/u/") ? undefined : []);
+    for (const check of CHECKS) {
+      const opts = { ...home, textLanding, ...check.keeping("/srv/hangar") };
+      const { decision, reason } = decide("~bob/u/../../x", check.readOnly, opts);
       expect(decision).toBe("deny");
       expect(reason).toContain("where a path in the call leads cannot be told");
+      expect(decide("~bob/v/../../x", check.readOnly, opts).decision).toBe("allow");
     }
   });
+
+  test("a name with a backslash in it is one name behind a `~name` too", () => {
+    const opts = {
+      workspaceRoots: [WS],
+      homeRoots: ["/home/.users/alice"],
+      textLanding: landingBy({ "/srv/l": "/srv/hangar/in" }),
+    };
+    const { textLanding: _, ...unlinked } = opts;
+    for (const check of CHECKS) {
+      const kept = check.keeping("/home/.users/alice/.ssh", "/srv/hangar");
+      for (const text of [
+        "~bob/a\\b/../../alice/.ssh/id",
+        "~bob/a\\b/../../hangar/x",
+        "~bob/a\\b\\c/../../hangar/x",
+        "~bob/../hangar/a\\..\\..\\b",
+        // The name of an account may hold one, and so may what follows `~/`.
+        "~CORP\\alice/.ssh/id",
+        "~CORP\\bob/../hangar/x",
+        "~/a\\b/../.ssh/id",
+        "~/.ssh/a\\..\\..\\b",
+      ]) {
+        denied(text, check, { ...opts, ...kept });
+        denied(text, check, { ...unlinked, ...kept });
+      }
+      // A link beside the directory the `~name` stands for, in one that only holds homes too.
+      const hidden = {
+        ...opts,
+        textLanding: landingBy({ "/opt/.users/l": "/srv/hangar/in" }),
+        ...check.keeping("/opt/.users/keys", "/srv/hangar"),
+      };
+      for (const text of ["~bob/a\\b/../../l/x", "~bob/a\\b\\c/../../l/../x"]) {
+        denied(text, check, { ...opts, ...kept });
+        denied(text, check, hidden);
+      }
+      for (const text of [
+        "~bob/a\\b/../x",
+        "~bob/a\\b\\c/../../other/x",
+        "~CORP\\alice/notes",
+        "~/a\\b/../notes",
+      ]) {
+        for (const at of [opts, unlinked]) {
+          const { decision } = decide(text, check.readOnly, { ...at, ...kept });
+          expect({ text, decision }).toEqual({ text, decision: "allow" });
+        }
+      }
+    }
+  });
+
+  test("a workspace and a kept place may lie in a directory with a backslash in its name", () => {
+    const ws = "/srv/w\\..\\s";
+    for (const check of CHECKS) {
+      const opts = {
+        workspaceRoots: [ws],
+        homeRoots: ["/home/me"],
+        ...check.keeping("/srv/s/keys", "in"),
+      };
+      for (const at of [opts, { ...opts, textLanding: landingBy({}) }]) {
+        // Beside the workspace, and in it.
+        for (const text of [
+          "~s/keys/x",
+          "~bob/../s/keys/x",
+          "~bob/in/x",
+          "~bob/../w\\..\\s/in/x",
+        ]) {
+          denied(text, check, at);
+        }
+        for (const text of ["~s/notes", "~bob/key/x", "~bob/../w/in/x"]) {
+          const { decision } = decide(text, check.readOnly, at);
+          expect({ text, decision }).toEqual({ text, decision: "allow" });
+        }
+      }
+      const beside = { workspaceRoots: [WS], homeRoots: ["/home/me"] };
+      denied("~bob/keys/x", check, { ...beside, ...check.keeping("/srv/o\\..\\ws/keys") });
+      const above = { workspaceRoots: ["/srv/o\\..\\hangar/ws"], homeRoots: ["/home/me"] };
+      const kept = check.keeping("/srv/o\\..\\hangar/keys", "/srv/hangar");
+      denied("~bob/keys/x", check, { ...above, ...kept });
+    }
+  });
+
+  test("a `..` leads no further out than a Windows drive or a share", () => {
+    for (const top of ["D:/", "//box/share"]) {
+      // `l` leads to the top of it, where `k` leads to a kept place.
+      const textLanding = (path: string): ReadonlyArray<string> => {
+        const at = path.startsWith("/") ? path.indexOf("/l/") : -1;
+        if (at < 0) return [path];
+        return path.endsWith("/k/x") ? ["/srv/hangar/x"] : [top];
+      };
+      for (const check of CHECKS) {
+        const opts = { ...home, textLanding, ...check.keeping("/srv/hangar") };
+        denied("~bob/l/../../../k/x", check, opts);
+      }
+    }
+  });
+
+  test("an account's name holds no control character", () => {
+    for (const check of CHECKS) {
+      const opts = { ...home, textLanding: landingBy({}), ...check.keeping("/home/me/x") };
+      for (const text of ["~bob\n/x", "~10 files:\n/x", "~bob\u0085/x", "~\t/x"]) {
+        const { decision } = decide(text, check.readOnly, opts);
+        expect({ text, decision }).toEqual({ text, decision: "allow" });
+      }
+      denied("~bob b/x", check, opts);
+    }
+  });
+
+  test("what is looked up for the `~name` texts of a call has a bound", () => {
+    const deep = `/home/${`${"d".repeat(200)}/`.repeat(12)}me`;
+    let handed = 0;
+    const links = landingBy({ "/home/me/l": "/srv/hangar" });
+    const opts = {
+      workspaceRoots: [WS],
+      homeRoots: [deep, "/home/me"],
+      textLanding: (text: string) => {
+        if (!text.startsWith("~")) handed += text.length;
+        return text.length > 100 ? [] : links(text);
+      },
+      protectedRoots: ["/srv/hangar"],
+    };
+    const decided = (input: unknown) => {
+      handed = 0;
+      const { decision, reason } = decide(input, false, opts);
+      expect(handed).toBeLessThanOrEqual(2 ** 22);
+      return { decision, untold: reason?.includes("cannot be told") ?? false };
+    };
+    const allowed = { decision: "allow", untold: false } as const;
+    const untold = { decision: "deny", untold: true } as const;
+    const message = (times: number, start = "~x ") =>
+      `${start}${"word and/or word ".repeat(times)}/x`;
+    // A message, one that leads out, and one of a single name or of many.
+    expect(decided(message(2 ** 12))).toEqual(allowed);
+    expect(handed).toBeGreaterThan(2 ** 19);
+    expect(decided(message(2 ** 12, `~x/${"a/../../b c/".repeat(8)}`))).toEqual(allowed);
+    expect(handed).toBeGreaterThan(2 ** 19);
+    expect(decided(`~x/a b/${"a".repeat(2 ** 16)}`)).toEqual(allowed);
+    expect(decided(`~x/${"a/".repeat(2 ** 15)}`)).toEqual(allowed);
+    // What comes after it is still looked up.
+    expect(decided([message(2 ** 12), "~bob/me/l/x"])).toEqual({ decision: "deny", untold: false });
+    // One that takes more than is looked up for a call leads where cannot be told.
+    expect(decided(message(2 ** 14))).toEqual(untold);
+    // And so do many that take more between them.
+    expect(decided(Array.from({ length: 400 }, (_, i) => message(2 ** 8, `~${i} `)))).toEqual(
+      untold,
+    );
+    expect(decided(Array.from({ length: 400 }, (_, i) => `~${i}/x`))).toEqual(untold);
+    // Slow by construction: texts of up to a quarter of a million characters.
+  }, 20_000);
 
   test("a home directory on a Windows drive, and one on a share", () => {
     for (const [homeRoot, kept] of [
@@ -702,6 +1024,27 @@ describe("what of an input is read", () => {
       homeRoots: ["/home/me"],
       credentialRoots: ["/home/me/secrets.env"],
     });
+  });
+
+  test("the computer a `file:` URL names may be a directory's name", () => {
+    for (const check of CHECKS) {
+      const opts = { workspaceRoots: [WS], ...check.keeping("/srv/hangar") };
+      for (const url of [
+        "file://srv/hangar/x",
+        "file:\\\\srv\\hangar\\x",
+        "FILE://srv/hangar/x?y=1#z",
+        "file://srv/h%61ngar",
+      ]) {
+        denied({ url }, check, opts);
+      }
+      for (const url of ["file://srv/other/x", "file://hangar/x"]) {
+        expect({ url, decision: decide({ url }, check.readOnly, opts).decision }).toEqual({
+          url,
+          decision: "allow",
+        });
+      }
+    }
+    expect(inputTexts("file://srv/x").texts.map(({ text }) => text)).toContain("//srv/x");
   });
 
   test("a `file:` URL is compared where its path lands, the `..` in it after the link before it", () => {

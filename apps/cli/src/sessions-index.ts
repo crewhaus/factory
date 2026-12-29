@@ -17,4 +17,5 @@ export {
   SESSIONS_INDEX_DIRNAME,
   parseSessionLog,
   summarizeSessionIntoIndex,
+  touchedForSummaries,
 } from "@crewhaus/session-store";
