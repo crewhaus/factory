@@ -354,11 +354,10 @@ describe("the lease's name is for the job's own command", () => {
       }
     }
     expect(seen).toBeGreaterThan(12);
-    // These run nothing of a harness: a browser opened at an address, the terminal's own
-    // settings, and `tar`, which packs a backup.
+    // These run nothing of a harness: a browser opened at an address, and `tar`, which packs
+    // a backup.
     expect(without.sort()).toEqual([
       'hangar-cmd.ts: spawn(cmd, [url], { stdio: "ignore", detached: true })',
-      'people-cmd.ts: spawnSync("stty", [setting], { stdio: ["inherit", "ignore", "ignore"] })',
       'services-cmd.ts: spawn(cmd as string, [...prefix, url], { stdio: "ignore", detached: true })',
       'state-backup.ts: Bun.spawn(["tar", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })',
     ]);

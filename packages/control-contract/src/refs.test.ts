@@ -73,6 +73,15 @@ describe("refs", () => {
     expect(new Set(good.map(([, kind]) => kind)).size).toBe(CORE_MODULE.refKinds.length);
   });
 
+  test("a block of Home's own settings is named exactly, and only one a command sets", () => {
+    for (const id of ["model", "ingress"]) {
+      expect(parseRef(`home/settings/${id}`)).toEqual({ scope: "home", kind: "settings", id });
+    }
+    for (const id of ["access", "modelx", "xingress"]) {
+      expect(parseRef(`home/settings/${id}`)).toEqual({ error: "id" } as never);
+    }
+  });
+
   const bad: readonly (readonly [string, unknown, string])[] = [
     ["not a string", 7, "not-a-string"],
     ["over 200 characters", `home/knowledge/${"a".repeat(186)}`, "too-long"],

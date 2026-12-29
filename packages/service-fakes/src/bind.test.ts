@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { listeningAddresses, parseLsofListeners, parseSsListeners } from "./bind-check";
+import { fakeCloudflare } from "./cloudflare";
 import { fakeGitHub } from "./github";
 import { fakeModel } from "./model";
 import type { FakeService } from "./serve";
@@ -22,6 +23,7 @@ describe("the operating system sees each fake on 127.0.0.1 only", () => {
     ["fakeModel", () => fakeModel()],
     ["fakeSlack", () => fakeSlack()],
     ["fakeGitHub", () => fakeGitHub()],
+    ["fakeCloudflare", () => fakeCloudflare()],
     ["fakeThredz", () => fakeThredz()],
     ["fakeSmtp", () => fakeSmtp()],
   ] as const)("%s", (_name, start) => {

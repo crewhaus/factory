@@ -33,6 +33,7 @@
  * Everything here goes through `requestJson`, so the whole surface is
  * exercised in tests with an injected `fetchImpl` and no credentials.
  */
+import { domainToASCII } from "node:url";
 import { type JsonResponse, asRecord, readString, requestJson } from "./http";
 import type { ServiceDeps } from "./types";
 import { ServiceSetupError } from "./types";
@@ -306,6 +307,21 @@ export async function createTunnel(
   return tunnel;
 }
 
+/** Why a tunnel its connector's own config file manages is refused: {@link ensureTunnel}. */
+export function locallyManaged(tunnel: TunnelSummary): ServiceSetupError {
+  const { name } = tunnel;
+  const message = [
+    `tunnel "${name}" (${tunnel.id}) is locally managed (config_src: "local"),`,
+    "so ingress rules written through the API would be ignored",
+  ].join(" ");
+  const fix = [
+    "Either delete and re-create the tunnel as remotely managed (crewhaus will do that",
+    `if you remove "${name}" in Zero Trust → Networks → Tunnels), or keep managing it`,
+    "in the connector's own config.yml and add the ingress rule there.",
+  ].join(" ");
+  return new ServiceSetupError("cloudflare", message, { code: "config_src_local", fix });
+}
+
 /**
  * Find-or-create, with the one assertion that makes the rest of this module
  * safe: a REUSED tunnel must already be remotely managed.
@@ -324,18 +340,7 @@ export async function ensureTunnel(
 ): Promise<{ tunnel: TunnelSummary; created: boolean }> {
   const existing = await findTunnelByName(auth, accountId, name, deps);
   if (existing !== undefined) {
-    if (existing.configSrc !== "cloudflare") {
-      const message = [
-        `tunnel "${name}" (${existing.id}) is locally managed (config_src: "local"),`,
-        "so ingress rules written through the API would be ignored",
-      ].join(" ");
-      const fix = [
-        "Either delete and re-create the tunnel as remotely managed (crewhaus will do that",
-        `if you remove "${name}" in Zero Trust → Networks → Tunnels), or keep managing it`,
-        "in the connector's own config.yml and add the ingress rule there.",
-      ].join(" ");
-      throw new ServiceSetupError("cloudflare", message, { code: "config_src_local", fix });
-    }
+    if (existing.configSrc !== "cloudflare") throw locallyManaged(existing);
     return { tunnel: existing, created: false };
   }
 
@@ -567,6 +572,49 @@ export async function putTunnelConfiguration(
 }
 
 /**
+ * One spelling of a host name: lower case, its Unicode labels as `xn--`, no trailing dot.
+ * Cloudflare and cloudflared take each of these for the same name. `undefined` for a text
+ * that names no host.
+ */
+export function canonicalHost(name: string): string | undefined {
+  const ascii = domainToASCII(name.toLowerCase()).toLowerCase().replace(/\.$/, "");
+  return ascii === "" ? undefined : ascii;
+}
+
+/** One DNS record, as far as telling whose name it is needs. */
+export type DnsRecord = { readonly type: string; readonly content: string };
+
+/** What a CNAME that serves a tunnel points at. */
+export const tunnelTarget = (tunnelId: string): string => `${tunnelId}.cfargotunnel.com`;
+
+/**
+ * Every DNS record of exactly this name, of any type. The query names it, so whatever comes
+ * back is this name's, in whichever spelling the record holds it.
+ */
+export async function dnsRecordsOf(
+  auth: CloudflareAuth,
+  zoneId: string,
+  fqdn: string,
+  deps: CloudflareDeps = {},
+): Promise<readonly DnsRecord[]> {
+  const query = new URLSearchParams({ name: fqdn });
+  const res = await call(auth, deps, {
+    path: `/zones/${encodeURIComponent(zoneId)}/dns_records?${query.toString()}`,
+  });
+  const list = asArray(
+    unwrap(
+      res,
+      `Cloudflare DNS lookup for ${fqdn} failed`,
+      "The token needs Zone · DNS · Edit on the zone that owns this hostname.",
+    ),
+  );
+  return list.map((record) => ({
+    type: readString(record, "type") ?? "",
+    content: readString(record, "content") ?? "",
+  }));
+}
+
+/**
  * Point `fqdn` at the tunnel, idempotently.
  *
  * Idempotency is achieved by READING first, not by catching a duplicate-record
@@ -587,7 +635,7 @@ export async function upsertDnsCname(
   tunnelId: string,
   deps: CloudflareDeps = {},
 ): Promise<DnsUpsertResult> {
-  const content = `${tunnelId}.cfargotunnel.com`;
+  const content = tunnelTarget(tunnelId);
   const query = new URLSearchParams({ type: "CNAME", name: fqdn });
   const listRes = await call(auth, deps, {
     path: `/zones/${encodeURIComponent(zoneId)}/dns_records?${query.toString()}`,
@@ -600,10 +648,10 @@ export async function upsertDnsCname(
     ),
   );
 
-  const wanted = fqdn.toLowerCase();
+  const wanted = canonicalHost(fqdn) ?? fqdn.toLowerCase();
   const found = list
     .map(asRecord)
-    .find((record) => (readString(record, "name") ?? "").toLowerCase() === wanted);
+    .find((record) => canonicalHost(readString(record, "name") ?? "") === wanted);
 
   if (found === undefined) {
     const createRes = await call(auth, deps, {
