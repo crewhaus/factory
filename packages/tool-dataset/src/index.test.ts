@@ -51,8 +51,12 @@ afterEach(() => {
 // biome-ignore lint/suspicious/noExplicitAny: a tool returns JSON text; the tests read it as data
 type Json = any;
 
-async function call(tool: (typeof DATASET_TOOLS)[number], input: unknown): Promise<string> {
-  return String(await tool.execute(input as never));
+async function call(
+  tool: (typeof DATASET_TOOLS)[number],
+  input: unknown,
+  ctx?: unknown,
+): Promise<string> {
+  return String(await tool.execute(input as never, ctx as never));
 }
 
 /** Drive a tool and parse its JSON result, failing loudly on a refusal. */
@@ -810,6 +814,113 @@ describe("DatasetMine", () => {
     expect(candidate.sample.metadata.source).toBe("production_log");
     expect(candidate.sample.metadata.status).toBe("quarantine");
     expect(candidate.sample.input).toBe("why does the invoice total not match");
+  });
+
+  describe("a conversation that used a person's profile, and one it started", () => {
+    const [USED, CHILD, PLAIN] = ["a1", "c1", "f1"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const RECORDS = path.join(".crewhaus", "run", "control", "people");
+    const struggled = (about: string) => [userTurn(`where is ${about}`), errorEvent("boom")];
+    beforeEach(() => {
+      const start = { kind: "sub_agent_start", payload: { childSessionId: CHILD } };
+      writeSession(USED, [...struggled("the used one"), start]);
+      writeSession(CHILD, struggled("the child"));
+      writeSession(PLAIN, struggled("the shop"));
+      mkdirSync(path.join(tmp, RECORDS), { recursive: true });
+      const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: USED };
+      writeFileSync(path.join(tmp, RECORDS, "touched.jsonl"), `${JSON.stringify(row)}\n`);
+      writeFileSync(path.join(tmp, ".crewhaus", "sessions", ".people"), "");
+    });
+    const said = (result: Json): string[] => result.candidates.map((c: Json) => c.sample.input);
+
+    test("are left out and counted, asked for by name too", async () => {
+      for (const asked of [{}, { sessions: [USED, CHILD, PLAIN] }]) {
+        const result = await ok(datasetMine, asked);
+        expect(said(result)).toEqual(["where is the shop"]);
+        expect(result.conversationsLeftOut).toBe(2);
+        expect(
+          result.sessionsSkipped
+            .filter((s: Json) => /used a person's profile/.test(s.reason))
+            .map((s: Json) => s.session),
+        ).toEqual([USED, CHILD]);
+        expect(JSON.stringify(result)).not.toMatch(/the used one|the child/);
+      }
+      // One whose own log says it, where no record is kept.
+      rmSync(path.join(tmp, RECORDS), { recursive: true });
+      rmSync(path.join(tmp, ".crewhaus", "sessions", ".people"));
+      const copied = path.join(tmp, "copied");
+      mkdirSync(copied);
+      const lines = [...struggled("the used one"), { kind: "people_projected", payload: {} }];
+      writeFileSync(
+        path.join(copied, `${PLAIN}.jsonl`),
+        lines.map((line) => `${JSON.stringify(line)}\n`).join(""),
+      );
+      const other = await ok(datasetMine, { sessionsDir: "copied" });
+      expect([said(other), other.conversationsLeftOut]).toEqual([[], 1]);
+    });
+
+    test("are mined under no other spelling of an id, and by none of their files", async () => {
+      const trace = {
+        kind: "people_context",
+        slot: "asker",
+        grant: "pgr_x",
+        rev: 1,
+        items: 1,
+        withheld: 0,
+      };
+      for (const id of [CHILD.toUpperCase(), CHILD.replace("sess", "Sess"), `${CHILD}.events`]) {
+        writeSession(`${CHILD}.events`, struggled("the trace"));
+        const out = await call(datasetMine, { sessions: [id] });
+        expect([id, out]).toEqual([id, expect.stringContaining("is not a session id")]);
+      }
+      // A log under a name that is no conversation's: nobody can say whose it is.
+      writeSession("copy-of-it", struggled("somebody"));
+      // One whose trace alone says it.
+      writeSession(`${PLAIN}.events`, [trace]);
+      const result = await ok(datasetMine, {});
+      expect([said(result), result.conversationsLeftOut]).toEqual([[], 4]);
+      expect(await ok(datasetMine, { sessions: [PLAIN] })).toMatchObject({
+        candidates: [],
+        conversationsLeftOut: 1,
+      });
+    });
+
+    test("write no version of a dataset, while another conversation does", async () => {
+      const put = { name: "qa", samples: [sample(1)] };
+      const by = (sessionId: string) => ({ runContext: { sessionId } });
+      const refused = [
+        await call(datasetPut, put, by(USED)),
+        await call(datasetPut, put, { bridge: by(CHILD) }),
+        await call(datasetPut, { ...put, dryRun: true }, by(CHILD)),
+        // Nobody says whose call it is.
+        await call(datasetPut, put),
+      ];
+      for (const out of refused) expect(out).toMatch(/nothing was written: .*profile/);
+      expect(versionFiles("qa")).toEqual([]);
+      expect((await call(datasetPut, put, by(PLAIN))).startsWith("{")).toBe(true);
+      expect(versionFiles("qa").length).toBeGreaterThan(0);
+      const other = { ...put, name: "bridged" };
+      expect((await call(datasetPut, other, { bridge: by(PLAIN) })).startsWith("{")).toBe(true);
+      rmSync(path.join(tmp, RECORDS, "touched.jsonl"));
+      expect(await call(datasetPut, { ...put, name: "later" }, by(PLAIN))).toContain(
+        "can't be told",
+      );
+      expect(versionFiles("later")).toEqual([]);
+    });
+
+    test("none is mined when which ones they are can't be told, and the result says why", async () => {
+      rmSync(path.join(tmp, RECORDS, "touched.jsonl"));
+      const result = await ok(datasetMine, {});
+      expect([said(result), result.sessionsScanned, result.conversationsLeftOut]).toEqual([
+        [],
+        0,
+        3,
+      ]);
+      expect(result.conversationsUntold).toContain("could not be read whole");
+    });
   });
 
   test("it writes nothing — the registry is untouched", async () => {

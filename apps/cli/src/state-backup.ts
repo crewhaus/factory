@@ -40,11 +40,16 @@
  * the tarball is readable only by its owner (mode 0600) from the moment it
  * exists.
  *
- * PEOPLE: a backup leaves out the harness's people records and every file of a
- * conversation that used a person's profile (`peopleArtifactsOf`) unless
- * `--include-people` keeps them; `--include` never brings one back. A backup
- * made with them is recorded in the people vault before the tarball exists, so
- * erasing that person names it.
+ * PEOPLE: a backup leaves out the harness's people records, the files of a
+ * conversation that used a person's profile (`peopleArtifactsIn`), and what
+ * such a conversation saved: facts, wiki versions, working state, trash and
+ * quotes (`leaveOutConversations`), approval requests, ratings and review
+ * entries (`leaveOutConversationLines`). Where there is such a conversation, a
+ * place that no filter goes through and that is not known to hold no word of
+ * one is left out whole and named. All of it is taken out of the staged
+ * copies, never of a live file. `--include-people` keeps it; `--include` never brings
+ * any of it back. A backup made with them is recorded in the people vault
+ * before the tarball exists, so erasing that person names it.
  *
  * Deliberately OUT OF SCOPE: S3/R2 upload (sync the tarball with your own
  * tooling — `aws s3 cp`, rclone, …) and a scheduled-cron template (a
@@ -63,6 +68,7 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   rmdirSync,
@@ -72,24 +78,37 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
-  APPROVALS_FILE_REL,
+  type CopyAnswer,
+  type LeftOutLines,
   PEOPLE_ARTIFACT_DIRS,
+  PEOPLE_ARTIFACT_FILES,
+  type PeopleArtifacts,
   REHEARSAL_COPIES_DIR,
   RUN_TOKEN_FILES,
+  leaveOutConversationLines,
   peopleArtifactsIn,
-  withoutSessionApprovals,
+  removePeopleArtifacts,
+  touchedForCopy,
 } from "@crewhaus/harness-lifecycle";
+import { leaveOutConversations, unreadForConversations } from "@crewhaus/knowledge-index/erasure";
 import { type FeedbackRecord, extractFeedbackRecords, mergeFeedback } from "./feedback";
 
 export {
+  COPY_FILTERED_PLACES,
+  type CopyAnswer,
   PEOPLE_ARTIFACT_DIRS,
+  PEOPLE_ARTIFACT_FILES,
+  REHEARSAL_COPIES_DIR,
   RUN_TOKEN_FILES,
+  leaveOutConversationLines,
   peopleArtifactsIn,
   peopleArtifactsOf,
   removePeopleArtifacts,
   removeRehearsalCopies,
   removeRunTokens,
+  undecidedIn,
 } from "@crewhaus/harness-lifecycle";
+export { leaveOutConversations, unreadForConversations };
 
 /** Manifest file name at the archive root (NOT restored into `.crewhaus`). */
 export const MANIFEST_FILENAME = "backup-manifest.json";
@@ -98,12 +117,13 @@ export const MANIFEST_FILENAME = "backup-manifest.json";
  * What a backup leaves out by default, relative to the state directory: the
  * run tokens (exactly those files; `--include` keeps one, and a restore loses
  * nothing without them), and the people records (an entry ending in `/` is
- * every file under that directory; only `--include-people` keeps them), and the copy a
- * rehearsal that is running works in.
+ * every file under that directory; only `--include-people` keeps them), and the copies its
+ * rehearsals run in, which nothing keeps.
  */
 export const DEFAULT_BACKUP_EXCLUDES: readonly string[] = [
   ...RUN_TOKEN_FILES,
   ...PEOPLE_ARTIFACT_DIRS.map((dir) => `${dir}/`),
+  ...PEOPLE_ARTIFACT_FILES,
   `${REHEARSAL_COPIES_DIR}/`,
 ];
 
@@ -490,6 +510,12 @@ export type BackupOptions = {
    * backup at all.
    */
   includePeople?: { readonly record: () => Promise<boolean> };
+  /**
+   * Which conversations of the live harness used a person's profile, asked before the first
+   * file is staged and again after the last. Default: of the folders of session files in the
+   * state directory (`touchedForCopy`).
+   */
+  touched?: () => CopyAnswer;
   /** Stamped into the manifest. */
   crewhausVersion: string;
   /** Test seam: clock. */
@@ -503,11 +529,144 @@ export type BackupResult = {
   excluded: string[];
   /** Files `DEFAULT_BACKUP_EXCLUDES` names, or a touched conversation's, that were left out, sorted. */
   defaultExcluded: string[];
+  /** How many of them are of the copies its rehearsals ran in, which nothing keeps. */
+  rehearsalFiles: number;
   /** The people files among them: what `--include-people` would keep. */
   peopleLeftOut: string[];
+  /** What such conversations saved among other things, which `--include-people` would keep too. */
+  conversationsLeftOut: ConversationsLeftOut;
+  /**
+   * Places left out whole because such a conversation may have left something there: no filter
+   * goes through them, and they are not known to hold no word of one. Sorted.
+   */
+  placesLeftOut: string[];
   /** Non-fatal warnings (skipped symlinks, raw-copied sqlite files). */
   warnings: string[];
 };
+
+/** What was taken out of the stores of a copy. */
+type LeftOutCounts = Awaited<ReturnType<typeof leaveOutConversations>>;
+
+/** What a copy left out of what conversations that used a person's profile saved. */
+export type ConversationsLeftOut = LeftOutCounts & Omit<LeftOutLines, "damaged">;
+
+/** The two counts of one copy as one, with every part that could not be read in one list. */
+function leftOutOf(
+  stores: LeftOutCounts,
+  { damaged, ...lines }: LeftOutLines,
+  unread: readonly string[],
+): ConversationsLeftOut {
+  const unreadPlaces = [...new Set([...stores.unreadPlaces, ...damaged, ...unread])].sort();
+  return { ...stores, ...lines, unread: unreadPlaces.length, unreadPlaces };
+}
+
+/**
+ * Make the state a retire archived ready to keep: what conversations that used a person's
+ * profile left goes, by the answer the live harness gave (`found`) before it moved. That copy
+ * is the only one left, so where a part can't be read this throws, and the part stays.
+ *
+ * First consumer: `crewhaus retire`.
+ */
+export async function leaveOutOfArchive(
+  archived: string,
+  found: PeopleArtifacts,
+): Promise<{ readonly left: ConversationsLeftOut; readonly removed: readonly string[] }> {
+  const stores = await leaveOutConversations(archived, found, { unreadPart: "refuse" });
+  const lines = leaveOutConversationLines(archived, found, { unreadPart: "refuse" });
+  return { left: leftOutOf(stores, lines, []), removed: removePeopleArtifacts(archived, found) };
+}
+
+/** The parts of a {@link ConversationsLeftOut}, as a person reads them. */
+const LEFT_OUT_WORDS: readonly (readonly [
+  Exclude<keyof ConversationsLeftOut, "unread" | "unreadPlaces">,
+  string,
+])[] = [
+  ["facts", "fact(s)"],
+  ["wikiVersions", "wiki version(s)"],
+  ["workingMemory", "working-memory item(s)"],
+  ["trash", "trash snapshot(s)"],
+  ["evidenceQuotes", "quote(s) in work items"],
+  ["approvals", "approval request(s)"],
+  ["ratings", "rating line(s)"],
+  ["reviews", "review entr(ies)"],
+];
+
+/** The most names one line lists, and the most of one name it shows. */
+const NAMED_AT_MOST = 20;
+const NAME_SHOWN = 200;
+
+/** Names from a harness's folders for one line: no control character, and not without end. */
+export function namesShown(names: readonly string[]): string {
+  const shown = names.slice(0, NAMED_AT_MOST).map((name) => {
+    const plain = name.replace(
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`,
+    );
+    return plain.length > NAME_SHOWN ? `${plain.slice(0, NAME_SHOWN)}…` : plain;
+  });
+  const more = names.length - shown.length;
+  return `${shown.join(", ")}${more > 0 ? `, and ${more} more` : ""}`;
+}
+
+/** Where a copy reads which conversations used a person's profile, and whose own records can't tell. */
+export function peopleSourcesOf({ untold = [] }: Pick<CopyAnswer, "untold">): string {
+  const sources = `${PEOPLE_ARTIFACT_DIRS[0]}/touched.jsonl, the session logs and their summaries`;
+  return untold.length === 0
+    ? sources
+    : `${sources}: they don't say who started ${namesShown(untold)}, or not every run of theirs`;
+}
+
+/** The lines that say what a copy left out, none when it was nothing. */
+export function conversationsLeftOutLines(left: ConversationsLeftOut): string[] {
+  const parts = LEFT_OUT_WORDS.flatMap(([field, words]) =>
+    left[field] > 0 ? [`${left[field]} ${words}`] : [],
+  );
+  return [
+    ...(parts.length > 0
+      ? [
+          `left out what conversations that used a profile saved: ${parts.join(", ")} (--include-people keeps them)`,
+        ]
+      : []),
+    ...(left.unread > 0
+      ? [
+          `warning: left out what could not be read in ${left.unread} place(s), so they may hold more of it: ${namesShown(left.unreadPlaces)} (--include-people keeps them)`,
+        ]
+      : []),
+  ];
+}
+
+const NONE_LEFT_OUT: ConversationsLeftOut = {
+  facts: 0,
+  wikiVersions: 0,
+  workingMemory: 0,
+  trash: 0,
+  evidenceQuotes: 0,
+  unread: 0,
+  unreadPlaces: [],
+  approvals: 0,
+  ratings: 0,
+  reviews: 0,
+};
+
+type BackupSeams = {
+  /** After the last file is staged, before what the copy leaves out is asked for again. */
+  readonly afterStaging?: () => void | Promise<void>;
+};
+let backupSeams: BackupSeams = {};
+
+/** Test seam: run code once a backup's files are staged. Pass `undefined` to restore. */
+export function _setBackupSeamsForTest(next: BackupSeams | undefined): void {
+  backupSeams = next ?? {};
+}
+
+/** Remove a staged file, and each folder that holds nothing without it. */
+function unstage(staging: string, rel: string): void {
+  rmSync(join(staging, rel), { force: true });
+  for (let dir = dirname(rel); dir !== "."; dir = dirname(dir)) {
+    if (readdirSync(join(staging, dir)).length > 0) return;
+    rmdirSync(join(staging, dir));
+  }
+}
 
 /**
  * Archive `stateDir` to a gzipped tarball. Every regular file is staged as
@@ -515,33 +674,44 @@ export type BackupResult = {
  * the file header), a manifest is written at the archive root, and the
  * system `tar` packs the staging dir. Source files are never modified.
  * A file `DEFAULT_BACKUP_EXCLUDES` names is left out unless `includeGlobs`
- * keeps it, and the tarball is mode 0600 from the moment it exists.
+ * keeps it, and the tarball is mode 0600 from the moment it exists. What
+ * conversations that used a person's profile left is taken out of the staged
+ * files unless `includePeople` keeps it; which ones did is asked again once
+ * the last file is staged, since one may use its first note meanwhile.
  */
 export async function createStateBackup(opts: BackupOptions): Promise<BackupResult> {
-  const stateDir = resolve(opts.stateDir);
-  if (!existsSync(stateDir) || !statSync(stateDir).isDirectory()) {
-    throw new StateBackupError(`no state directory at ${stateDir} — nothing to back up`);
+  const sourceDir = resolve(opts.stateDir);
+  if (!existsSync(sourceDir) || !statSync(sourceDir).isDirectory()) {
+    throw new StateBackupError(`no state directory at ${sourceDir} — nothing to back up`);
   }
+  // A harness may keep its state folder somewhere else and link to it.
+  const stateDir = realpathSync(sourceDir);
   const globs = opts.excludeGlobs ?? [];
   const warnings: string[] = [];
-  const { files, dirs, symlinks } = walkFiles(stateDir);
+  const live = walkFiles(stateDir);
+  // What a rehearsal works in is no part of the state, so nothing asks to keep it.
+  const isWorkedIn = (rel: string): boolean => `${rel}/`.startsWith(`${REHEARSAL_COPIES_DIR}/`);
+  const [files, dirs, symlinks] = [live.files, live.dirs, live.symlinks].map((names) =>
+    names.filter((rel) => !isWorkedIn(rel)),
+  ) as [string[], string[], string[]];
   for (const s of symlinks) {
     warnings.push(`skipped symlink ${s} (backups archive regular files only)`);
   }
 
   const includeGlobs = opts.includeGlobs ?? [];
   const excluded: string[] = [];
-  const defaultExcluded: string[] = [];
+  const rehearsalFiles = live.files.filter(isWorkedIn);
+  const defaultExcluded: string[] = [...rehearsalFiles];
   const peopleLeftOut: string[] = [];
   const peopleKept: string[] = [];
   const kept: string[] = [];
-  const found = peopleArtifactsIn(stateDir);
+  const asked = opts.touched ?? (() => touchedForCopy(stateDir));
+  const found = peopleArtifactsIn(stateDir, asked());
+  const linked = new Set(symlinks);
+  const placesLeftOut = new Set(
+    opts.includePeople === undefined ? found.unplaced.filter((rel) => !linked.has(rel)) : [],
+  );
   const people = new Set(found.files);
-  if (found.undetermined && opts.includePeople === undefined) {
-    warnings.push(
-      `left out every conversation's files: ${PEOPLE_ARTIFACT_DIRS[0]}/touched.jsonl could not be read whole, so any of them may have used a person's profile`,
-    );
-  }
   for (const f of files) {
     if (people.has(f) || PEOPLE_ARTIFACT_DIRS.some((dir) => f.startsWith(`${dir}/`))) {
       if (opts.includePeople === undefined) {
@@ -563,7 +733,6 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
     }
     (isExcluded(f, globs) ? excluded : kept).push(f);
   }
-  defaultExcluded.sort();
   // A copy kept with its people records is recorded before it exists: no row, no archive.
   if (opts.includePeople !== undefined && peopleKept.length > 0) {
     let recorded: boolean;
@@ -662,27 +831,72 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
       const dst = join(staging, rel);
       if (!snapshottedSet.has(rel)) {
         mkdirSync(dirname(dst), { recursive: true });
-        if (
-          rel === APPROVALS_FILE_REL &&
-          opts.includePeople === undefined &&
-          found.sessions.size > 0
-        ) {
-          // The requests of a conversation that used a profile stay out, tool input and all.
-          writeFileSync(
-            dst,
-            withoutSessionApprovals(readFileSync(join(stateDir, rel), "utf8"), found.sessions),
-            { mode: 0o600 },
-          );
-        } else {
-          copyFileSync(join(stateDir, rel), dst);
+        copyFileSync(join(stateDir, rel), dst);
+      }
+    }
+    await backupSeams.afterStaging?.();
+    let conversationsLeftOut: ConversationsLeftOut = NONE_LEFT_OUT;
+    if (opts.includePeople === undefined) {
+      // What either answer names goes, by what was staged: a file may have left the harness since.
+      const again = asked();
+      const both = {
+        sessions: new Set([...found.sessions, ...again.sessions]),
+        undetermined: found.undetermined || again.undetermined,
+        runs: [...new Set([...found.runs, ...again.runs])],
+        startedBy: [...new Set([...found.startedBy, ...again.startedBy])],
+        untold: [...new Set([...(found.untold ?? []), ...(again.untold ?? [])])],
+      };
+      // No link is staged, so what one leads to is asked of the state it is in.
+      const inStaging = walkFiles(staging).files;
+      for (const rel of peopleArtifactsIn(stateDir, both).unplaced) {
+        const left = inStaging.filter((file) => file === rel || file.startsWith(`${rel}/`));
+        if (left.length > 0) placesLeftOut.add(rel);
+        for (const file of left) {
+          unstage(staging, file);
+          peopleLeftOut.push(file);
+          defaultExcluded.push(file);
         }
       }
-      archived.push({ relPath: rel, bytes: statSync(dst).size });
+      const staged = peopleArtifactsIn(staging, both);
+      for (const rel of staged.files) {
+        unstage(staging, rel);
+        peopleLeftOut.push(rel);
+        defaultExcluded.push(rel);
+      }
+      // Nor does it need a lock, or what a system left in a folder: nothing to tell of.
+      for (const rel of staged.leftBehind) unstage(staging, rel);
+      for (const rel of staged.unplaced) placesLeftOut.add(rel);
+      if (staged.undetermined) {
+        warnings.push(
+          `left out what names a conversation: which ones used a person's profile could not be read whole (${peopleSourcesOf(staged)}); --include-people keeps it`,
+        );
+      }
+      if (placesLeftOut.size > 0) {
+        warnings.push(
+          `left out ${placesLeftOut.size} place(s) that may hold what conversations that used a person's profile said: ${namesShown([...placesLeftOut].sort())} (--include-people keeps them)`,
+        );
+      }
+      try {
+        conversationsLeftOut = leftOutOf(
+          await leaveOutConversations(staging, staged),
+          leaveOutConversationLines(staging, staged),
+          [...found.unread, ...staged.unread],
+        );
+      } catch (err) {
+        throw new StateBackupError(
+          `no backup was made: what conversations that used a person's profile saved could not be left out of it (${(err as Error).message})`,
+        );
+      }
     }
+    for (const rel of walkFiles(staging).files) {
+      archived.push({ relPath: rel, bytes: statSync(join(staging, rel)).size });
+    }
+    peopleLeftOut.sort();
+    defaultExcluded.sort();
 
     const manifest = buildManifest(archived, {
       createdAt: (opts.now?.() ?? new Date()).toISOString(),
-      sourceDir: stateDir,
+      sourceDir,
       crewhausVersion: opts.crewhausVersion,
       sqliteConsistent,
       sqlite: {
@@ -694,7 +908,17 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
     writeFileSync(join(staging, MANIFEST_FILENAME), `${JSON.stringify(manifest, null, 2)}\n`);
 
     await packOwnerOnly(outFile, staging);
-    return { manifest, outFile, excluded, defaultExcluded, peopleLeftOut, warnings };
+    return {
+      manifest,
+      outFile,
+      excluded,
+      defaultExcluded,
+      rehearsalFiles: rehearsalFiles.length,
+      peopleLeftOut,
+      conversationsLeftOut,
+      placesLeftOut: [...placesLeftOut].sort(),
+      warnings,
+    };
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

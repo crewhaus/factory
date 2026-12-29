@@ -973,7 +973,12 @@ export const permissionsSuggest: RegisteredTool = buildTool({
 
     const unknowns = new Unknowns();
     const limit = input.sessions ?? DEFAULT_SESSION_LIMIT;
-    const read = readRecentSessions(sessionsDir.value.real, limit);
+    const read = readRecentSessions(
+      sessionsDir.value.real,
+      limit,
+      undefined,
+      sessionsDir.value.rel,
+    );
 
     if (read.unreadableDir !== undefined) {
       unknowns.add("mined.available", `list ${sessionsDir.value.rel}`, read.unreadableDir);
@@ -1000,6 +1005,16 @@ export const permissionsSuggest: RegisteredTool = buildTool({
         "mined.tornLines",
         "parsed the mined session logs",
         `${read.tornLines} line(s) did not parse, so the ask/deny counts below are a floor — a "never denied" verdict may be an artefact of the lines that went missing`,
+      );
+    }
+
+    if (read.conversationsLeftOut > 0) {
+      unknowns.add(
+        "mined.conversationsLeftOut",
+        "asked which conversations used a person's profile",
+        read.conversationsUntold
+          ? "which conversations used a person's profile could not be read whole (.crewhaus/run/control/people/touched.jsonl, and the session logs), so none was mined"
+          : `${read.conversationsLeftOut} conversation(s) used a person's profile, or may have, so none of their asks is counted and earlier denials may be missing from the counts`,
       );
     }
 
@@ -1178,6 +1193,9 @@ export const permissionsSuggest: RegisteredTool = buildTool({
         unreadable: read.failures,
         truncatedFiles: read.truncatedFiles,
         tornLines: read.tornLines,
+        ...(read.conversationsLeftOut > 0
+          ? { conversationsLeftOut: read.conversationsLeftOut }
+          : {}),
       },
       thresholds,
       asks: askRows,

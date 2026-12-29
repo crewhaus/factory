@@ -47,13 +47,12 @@
  *      operations that depend on it are refused rather than approximated.
  */
 
-import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
 import {
   AUDIT_CHAIN_EXCLUSION_REASON,
   InvalidRetentionDateError,
   KNOWLEDGE_MARKER_RELPATH,
-  PEOPLE_ARTIFACT_DIRS,
   PULL_NEEDS_SPEC_REASON,
   REHEARSAL_COPIES_DIR,
   RETENTION_CONFIG_RELPATH,
@@ -79,13 +78,13 @@ import {
   readHarnessMemories,
   readHarnessPrompts,
   readRetractions,
-  removePeopleArtifacts,
   removeRehearsalCopies,
   removeRunTokens,
   runRetentionExport,
   runRetentionPurge,
   runRetentionSweep,
   runRetirement,
+  stateHoldsPeople,
 } from "@crewhaus/harness-lifecycle";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
@@ -205,6 +204,29 @@ function isDirectory(abs: string): boolean {
   }
 }
 
+/** Why a harness that holds people records is not retired from here, and what does it. */
+const HOLDS_PEOPLE =
+  "this harness holds people records: what an archive keeps of a person is a person's decision. Ask them to run `crewhaus retire` in its directory";
+
+/** What a push says when it left facts of conversations out. */
+const PEOPLE_FACTS_NOTE =
+  "this harness holds people records, so no fact captured in a conversation was shared; `crewhaus knowledge sync --push` leaves out only those of conversations that used a profile";
+
+/** What a migration says of the sessions it left where they are. */
+const PEOPLE_SESSIONS_STAY =
+  "these conversations used a person's profile, or may have; their sessions stay at the source";
+const PEOPLE_UNTOLD =
+  "which conversations used a person's profile could not be read whole, so every session stays at the source";
+
+/** Whether a directory of its own is at `abs`: a link to one is not. */
+function isOwnDirectory(abs: string): boolean {
+  try {
+    return lstatSync(abs).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * What the state directory's NAME actually is, keeping the three answers
  * apart.
@@ -253,6 +275,8 @@ function probeStateDir(abs: string): Loaded<"directory" | "absent"> {
 // ---------------------------------------------------------------------------
 
 type RetireSeams = {
+  /** After every step before the move, before the harness is asked for people records again. */
+  readonly beforeMove?: () => void;
   /** After the retirement moved the state, before what the archive keeps is checked. */
   readonly afterRetirement?: (archiveDir: string) => void | Promise<void>;
 };
@@ -271,7 +295,7 @@ export const harnessRetire: RegisteredTool = buildTool({
     { field: "registryDir", kind: "path" },
   ],
   description:
-    "Decommission a harness: fingerprint its durable state, archive it, and remove the live copy, writing a retirement log into the archive that records every step and its outcome. Use it when a harness is finished for good; the orchestration, ordering and active-pin refusal are @crewhaus/harness-lifecycle's own. It REFUSES while the spec still has an environment pinned to a registered version, when the registry manifest cannot be read (never treated as 'no pins'), when the archive directory already holds an archived state (it would be replaced), and when the archive directory overlaps the state directory. It does NOT verify the audit chain (run AuditVerify first) or collect a compliance-evidence bundle, and reports both as not performed, so a real run needs acceptUnverified:true. dryRun defaults to true and touches nothing; the preview fingerprints the state so it can warn in advance about files it will not be able to read.",
+    "Decommission a harness: fingerprint its durable state, archive it, and remove the live copy, writing a retirement log into the archive that records every step and its outcome. Use it when a harness is finished for good; the orchestration, ordering and active-pin refusal are @crewhaus/harness-lifecycle's own. It REFUSES while the spec still has an environment pinned to a registered version, when the registry manifest cannot be read (never treated as 'no pins'), when the archive directory already holds an archived state (it would be replaced), when it overlaps the state directory, and when the harness holds people records (a person runs `crewhaus retire`). It does NOT verify the audit chain (run AuditVerify first) or collect a compliance-evidence bundle, and reports both as not performed, so a real run needs acceptUnverified:true. dryRun defaults to true and touches nothing; the preview fingerprints the state, so it warns of files it cannot read.",
   inputSchema: z.object({
     spec: z
       .string()
@@ -422,6 +446,12 @@ export const harnessRetire: RegisteredTool = buildTool({
     const stateKind = probeStateDir(stateDir);
     if (!stateKind.ok) return refusal(tool, stateKind.code, stateKind.reason);
 
+    // A harness that holds people records is a person's to retire: what an archive keeps of
+    // them is that person's to decide.
+    if (stateKind.value === "directory" && stateHoldsPeople(realpathSync(stateDir))) {
+      return refusal(tool, "refused", HOLDS_PEOPLE);
+    }
+
     // Fingerprint the live state. Done identically on the preview and the real
     // run: it is the selection, and it is also what makes the archive
     // checkable afterwards.
@@ -499,7 +529,15 @@ export const harnessRetire: RegisteredTool = buildTool({
     try {
       const result = await runRetirement({
         plan,
-        steps,
+        steps: {
+          ...steps,
+          // One may have been written since the first look.
+          beforeMove: async () => {
+            retireSeams.beforeMove?.();
+            const ok = !(existsSync(stateDir) && stateHoldsPeople(realpathSync(stateDir)));
+            return { step: "beforeMove", ok, detail: HOLDS_PEOPLE };
+          },
+        },
         dryRun: false,
         // The audit/compliance gate is being overridden KNOWINGLY: the two
         // steps reported that they did not run, which is not the same as
@@ -507,6 +545,7 @@ export const harnessRetire: RegisteredTool = buildTool({
         forceUnverified: true,
       });
 
+      await retireSeams.afterRetirement?.(archive.value.real);
       const archivedStateDir = path.join(archive.value.real, ARCHIVED_STATE_DIRNAME);
       let verification: Record<string, unknown>;
       if (!result.removedState) {
@@ -516,12 +555,12 @@ export const harnessRetire: RegisteredTool = buildTool({
         };
       } else if (stateTree === undefined) {
         verification = { performed: false, reason: "no fingerprint was taken before the move" };
-      } else if (!isDirectory(archivedStateDir)) {
+      } else if (!isOwnDirectory(archivedStateDir)) {
         // The library moved the state somewhere this tool did not expect. Say
         // that; do not report an unverified archive as a verified one.
         verification = {
           performed: false,
-          reason: `the archived state was not found at <archiveDir>/${ARCHIVED_STATE_DIRNAME}, so the archive could not be checked against the fingerprint`,
+          reason: `no directory of its own was found at <archiveDir>/${ARCHIVED_STATE_DIRNAME}, so the archive could not be checked against the fingerprint`,
         };
       } else {
         const verified = verifyAgainst(archivedStateDir, stateTree.entries, stateTree.complete);
@@ -537,16 +576,13 @@ export const harnessRetire: RegisteredTool = buildTool({
       }
 
       // The archived state keeps no run bearer secret (a daemon makes each again at
-      // start) and no people record: this tool takes no option that keeps one.
-      // Removed after the verification, which checks the whole move, and only from
-      // the archived state where this tool finds it. The retirement has happened by
-      // now, so a failure here is a follow-up, never a failed retirement.
-      await retireSeams.afterRetirement?.(archive.value.real);
+      // start) and no copy a rehearsal ran in. Removed after the verification, which checks the whole move, and only from
+      // the archived state where this tool finds it, a directory of its own. The retirement
+      // has happened by now, so a failure here is a follow-up, never a failed retirement.
       let runTokensLeftOut: string[] | undefined;
-      let peopleArtifactsLeftOut: number | undefined;
       const leftOutFollowUps: string[] = [];
       const codeOf = (err: unknown): string => (err as NodeJS.ErrnoException).code ?? "an error";
-      if (result.removedState && isDirectory(archivedStateDir)) {
+      if (result.removedState && isOwnDirectory(archivedStateDir)) {
         try {
           runTokensLeftOut = removeRunTokens(archivedStateDir);
         } catch (err) {
@@ -561,16 +597,9 @@ export const harnessRetire: RegisteredTool = buildTool({
             `the copies its rehearsals ran in could not be removed from <archiveDir>/${ARCHIVED_STATE_DIRNAME} (${codeOf(err)}); delete ${REHEARSAL_COPIES_DIR} under it by hand`,
           );
         }
-        try {
-          peopleArtifactsLeftOut = removePeopleArtifacts(archivedStateDir).length;
-        } catch (err) {
-          leftOutFollowUps.push(
-            `the people records could not be removed from <archiveDir>/${ARCHIVED_STATE_DIRNAME} (${codeOf(err)}); delete ${PEOPLE_ARTIFACT_DIRS.join(", ")} under it by hand`,
-          );
-        }
       } else if (result.removedState) {
         leftOutFollowUps.push(
-          `the state did not move to <archiveDir>/${ARCHIVED_STATE_DIRNAME}; delete ${[...RUN_TOKEN_FILES, ...PEOPLE_ARTIFACT_DIRS, REHEARSAL_COPIES_DIR].join(", ")} from wherever it moved`,
+          `no directory of its own is at <archiveDir>/${ARCHIVED_STATE_DIRNAME}; delete ${[...RUN_TOKEN_FILES, REHEARSAL_COPIES_DIR].join(", ")} from wherever the state moved`,
         );
       }
 
@@ -589,7 +618,6 @@ export const harnessRetire: RegisteredTool = buildTool({
         state: stateReport,
         verification,
         ...(runTokensLeftOut !== undefined ? { runTokensLeftOut } : {}),
-        ...(peopleArtifactsLeftOut !== undefined ? { peopleArtifactsLeftOut } : {}),
         followUps: [
           pinState.state === "absent"
             ? "no registry entry existed for this spec"
@@ -631,7 +659,7 @@ export const storeMigrate: RegisteredTool = buildTool({
     { field: "to", kind: "path", beneath: "all" },
   ],
   description:
-    "Migrate a harness's durable store to another store root: sessions and audit day files copied VERBATIM by @crewhaus/harness-lifecycle's own export path, every copied file then re-hashed at the destination, and a store-migration.json receipt written recording each file with its sha256. The source is not modified (beyond the audit evidence record the export appends), so the rollback is the source itself and re-running is safe: a second run reports what was already there. It REFUSES a destination that overlaps a live store, a destination already holding a receipt from a DIFFERENT source, and an overwrite of existing files unless overwrite is set. It also refuses a version-CHANGING migration outright rather than quietly copying records unchanged: the record transforms live in apps/cli, not here. What the export path does not carry — memories, prompts, graders, the registry, the policy files — is listed under notMigrated instead of being left silent. dryRun defaults to true.",
+    "Migrate a harness's durable store to another store root: sessions and audit day files copied VERBATIM by @crewhaus/harness-lifecycle's own export path, every copied file then re-hashed at the destination, and a store-migration.json receipt written recording each file with its sha256. The source is not modified (beyond the audit evidence record the export appends), so the rollback is the source itself and re-running is safe: a second run reports what was already there. It REFUSES a destination that overlaps a live store, a destination already holding a receipt from a DIFFERENT source, and an overwrite of existing files unless overwrite is set. Sessions that used a person's profile stay at the source, counted; all stay when that cannot be read. It also refuses a version-CHANGING migration: the record transforms live in apps/cli, not here. What the export path does not carry — memories, prompts, graders, the registry, the policy files — is listed under notMigrated. dryRun defaults to true.",
   inputSchema: z.object({
     to: z.string().min(1).describe("the destination store root, inside the workspace"),
     dir: z.string().optional().describe("the harness directory (default: the working directory)"),
@@ -831,6 +859,14 @@ export const storeMigrate: RegisteredTool = buildTool({
       chainTail: { copied: preview.chainTailCopied, note: chainNote },
       notMigrated,
       ...(preview.skipped.length > 0 ? { skipped: sample([...preview.skipped], 20) } : {}),
+      ...(preview.conversationsLeftOut > 0
+        ? {
+            conversationsLeftOut: {
+              sessions: preview.conversationsLeftOut,
+              reason: preview.undetermined ? PEOPLE_UNTOLD : PEOPLE_SESSIONS_STAY,
+            },
+          }
+        : {}),
       ...(previousReceipt !== undefined
         ? {
             previousMigration: {
@@ -1363,9 +1399,12 @@ export const knowledgeSync: RegisteredTool = buildTool({
       }
       // A push shares live, non-personal facts only, read through the
       // harness's memory stores; corrected or expired ones are retracted.
+      // On a harness that holds people records, no fact captured in a
+      // conversation is shared from here: which ones used a profile is for
+      // the CLI to tell.
       let facts: Awaited<ReturnType<typeof readHarnessFactStates>>;
       try {
-        facts = await readHarnessFactStates(harnessDir.value.real);
+        facts = await readHarnessFactStates(harnessDir.value.real, { sessionRoots: "unreadable" });
       } catch (err) {
         return refusal(
           tool,
@@ -1399,7 +1438,9 @@ export const knowledgeSync: RegisteredTool = buildTool({
         // into the caller's transcript.
         droppedForSecrets: plan.droppedSecrets.length,
         // Facts from conversations that used a person's profile are never shared.
-        ...(facts.peopleLeftOut > 0 ? { peopleLeftOut: facts.peopleLeftOut } : {}),
+        ...(facts.peopleLeftOut > 0
+          ? { peopleLeftOut: facts.peopleLeftOut, peopleNote: PEOPLE_FACTS_NOTE }
+          : {}),
         redaction: {
           credentialMasking: "applied",
           piiPass: "not performed",

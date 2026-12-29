@@ -20,6 +20,7 @@
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",
+    "@crewhaus/feedback-distill": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"

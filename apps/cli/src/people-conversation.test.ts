@@ -28,10 +28,11 @@ import type {
   SubAgentDefinition,
 } from "@crewhaus/agent-context-isolation";
 import { openAuditLog, verify } from "@crewhaus/audit-log";
-import { mintId } from "@crewhaus/control-contract";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { appendTouchedRow, readTouchedSessions } from "@crewhaus/control-records";
 import { wireControl } from "@crewhaus/control-service";
-import { peopleArtifactsIn } from "@crewhaus/harness-lifecycle";
+import { peopleArtifactsIn, readHarnessFactStates } from "@crewhaus/harness-lifecycle";
+import { createMemoryStore } from "@crewhaus/memory-store";
 import { createPeopleAdmin } from "@crewhaus/people-service";
 import { openVault } from "@crewhaus/people/vault";
 import { createRunContext } from "@crewhaus/run-context";
@@ -46,6 +47,7 @@ import { buildTool } from "@crewhaus/tool-builder";
 import { createTaskTool } from "@crewhaus/tool-task";
 import type { TraceEvent } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
+import { touchedIn, withoutTouched } from "./people-touched";
 import { createStateBackup } from "./state-backup";
 
 const dirs: string[] = [];
@@ -218,17 +220,21 @@ function seamOver(
     },
     fence: { mode: "this-computer" },
     markTouched: ({ session, run, projection }) =>
-      appendTouchedRow(dir, {
-        at: new Date().toISOString(),
-        session,
-        ...(run !== undefined ? { run } : {}),
-        grant: projection.grant,
-        rev: projection.rev,
-        slot: projection.slot,
-        purpose: projection.purpose,
-        domains: projection.domains,
-        claims: projection.items.length,
-      }),
+      appendTouchedRow(
+        dir,
+        {
+          at: new Date().toISOString(),
+          session,
+          ...(run !== undefined ? { run } : {}),
+          grant: projection.grant,
+          rev: projection.rev,
+          slot: projection.slot,
+          purpose: projection.purpose,
+          domains: projection.domains,
+          claims: projection.items.length,
+        },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      ),
     ...over,
   };
 }
@@ -242,60 +248,68 @@ function holding(dir: string, at = ""): string[] {
   });
 }
 
+/** `answer`'s value, or a failure that says why. */
+const ok = <T>(answer: { ok: true; value: T } | { ok: false; message: string }): T => {
+  if (!answer.ok) throw new Error(answer.message);
+  return answer.value;
+};
+
+/** A harness, a person whose profile it may use under one grant, and who may erase them. */
+async function scene() {
+  const base = tempDir();
+  const dir = join(base, "harness");
+  const state = join(dir, ".crewhaus");
+  mkdirSync(join(state, "sessions"), { recursive: true });
+  const hangarRoot = join(base, "hangar");
+  const hrn = "hrn_00000000000000a1";
+  const owner = mintId("prn");
+  const vault = openVault({
+    root: join(hangarRoot, "people"),
+    env: { CREWHAUS_PEOPLE_SPACE_KEY: "ab".repeat(32) },
+  });
+  if (!vault.ok) throw new Error(vault.reason);
+  const control = wireControl(
+    {
+      hangarRoot,
+      identity: { username: "sam", hostname: "laptop" },
+      now: Date.now,
+      probe: { isAlive: () => true, startTimeMs: () => undefined },
+      supervisorFor: () => undefined,
+      drainRequest: () => async () => undefined,
+    },
+    { mode: "direct" },
+  );
+  const admin = createPeopleAdmin({
+    vault,
+    receipts: (request, effect) => control.commands.submit(request, effect),
+    actor: owner,
+    now: Date.now,
+    erasure: {
+      harnesses: () => [{ hrn, dir, name: "harness" }],
+      cancelRun: async () => {},
+      supersede: async () => {},
+      hangarRoot,
+      mayManage: () => true,
+    },
+  });
+  ok(await admin.setup({ custody: "environment" }));
+  const { person } = ok(await admin.createPerson({ kind: "personal", label: "Sam" }));
+  const grant = mintId("pgr");
+  mkdirSync(join(hangarRoot, "people", "grants"), { recursive: true });
+  writeFileSync(
+    join(hangarRoot, "people", "grants", `${grant}.json`),
+    `${JSON.stringify({ pgr: grant, person, harness: hrn })}\n`,
+  );
+  return { base, dir, state, admin, person, grant };
+}
+
 describe("what the sub-agents of a conversation that used notes leave", () => {
   for (const [when, turns, from] of [
     ["a sub-agent started after the notes were first used", [[TASK]], 1],
     ["a sub-agent started before", [[TASK], [{ name: "Lookup", input: LOOKUP.input }]], 2],
   ] as const) {
     test(`${when} is part of it with both logs gone: not in a default backup, and erased with the person`, async () => {
-      const base = tempDir();
-      const dir = join(base, "harness");
-      const state = join(dir, ".crewhaus");
-      mkdirSync(join(state, "sessions"), { recursive: true });
-      const hangarRoot = join(base, "hangar");
-      const hrn = "hrn_00000000000000a1";
-      const owner = mintId("prn");
-      const vault = openVault({
-        root: join(hangarRoot, "people"),
-        env: { CREWHAUS_PEOPLE_SPACE_KEY: "ab".repeat(32) },
-      });
-      if (!vault.ok) throw new Error(vault.reason);
-      const control = wireControl(
-        {
-          hangarRoot,
-          identity: { username: "sam", hostname: "laptop" },
-          now: Date.now,
-          probe: { isAlive: () => true, startTimeMs: () => undefined },
-          supervisorFor: () => undefined,
-          drainRequest: () => async () => undefined,
-        },
-        { mode: "direct" },
-      );
-      const admin = createPeopleAdmin({
-        vault,
-        receipts: (request, effect) => control.commands.submit(request, effect),
-        actor: owner,
-        now: Date.now,
-        erasure: {
-          harnesses: () => [{ hrn, dir, name: "harness" }],
-          cancelRun: async () => {},
-          supersede: async () => {},
-          hangarRoot,
-          mayManage: () => true,
-        },
-      });
-      const ok = <T>(answer: { ok: true; value: T } | { ok: false; message: string }): T => {
-        if (!answer.ok) throw new Error(answer.message);
-        return answer.value;
-      };
-      ok(await admin.setup({ custody: "environment" }));
-      const { person } = ok(await admin.createPerson({ kind: "personal", label: "Sam" }));
-      const grant = mintId("pgr");
-      mkdirSync(join(hangarRoot, "people", "grants"), { recursive: true });
-      writeFileSync(
-        join(hangarRoot, "people", "grants", `${grant}.json`),
-        `${JSON.stringify({ pgr: grant, person, harness: hrn })}\n`,
-      );
+      const { base, dir, state, admin, person, grant } = await scene();
 
       const parent = await converse(dir, turns, seamOver(dir, { person, grant }, from));
       const touched = readTouchedSessions(dir);
@@ -329,6 +343,84 @@ describe("what the sub-agents of a conversation that used notes leave", () => {
       expect(holding(state)).toEqual([]);
     }, 30_000);
   }
+
+  test("each of a chain is part of it by the logs that are left, whichever one is gone", async () => {
+    const [PARENT, CHILD, GRANDCHILD, OTHER] = ["a1", "b2", "c3", "d4"].map(
+      (end) => `sess_00000000000000${end}`,
+    ) as [string, string, string, string];
+    const runs = Object.fromEntries(
+      [PARENT, CHILD, GRANDCHILD, OTHER].map((id) => [id, mintRunId()]),
+    );
+    const at = Date.now();
+    const line = (kind: string, payload: unknown) =>
+      `${JSON.stringify({ ts: at, kind, payload })}\n`;
+    const turn =
+      line("user_message", { content: `tell ${CANARY}` }) +
+      line("assistant_message", { content: [{ type: "text", text: CANARY }] });
+    const starts = (id: string) =>
+      line("sub_agent_start", { name: "helper", childSessionId: id, childRunId: runs[id] });
+    const job = mintRunId();
+    const logs: Record<string, string> = {
+      [PARENT]: line("run_stamp", { run: runs[PARENT], parent: job }) + turn + starts(CHILD),
+      [CHILD]:
+        line("run_stamp", { run: runs[CHILD], parent: runs[PARENT] }) + turn + starts(GRANDCHILD),
+      [GRANDCHILD]: line("run_stamp", { run: runs[GRANDCHILD], parent: runs[CHILD] }) + turn,
+      // The same job's other conversation: nothing of it is anybody's here.
+      [OTHER]: line("run_stamp", { run: runs[OTHER], parent: job }) + turn,
+    };
+    for (const gone of [PARENT, CHILD]) {
+      const { base, dir, state, admin, person, grant } = await scene();
+      const chain = [PARENT, CHILD, GRANDCHILD];
+      const facts = createMemoryStore({ specName: "bot", rootDir: join(state, "memories") });
+      for (const [id, log] of Object.entries(logs)) {
+        if (id !== gone) writeFileSync(join(state, "sessions", `${id}.jsonl`), log);
+        const spilled = join(state, "tool-results", runs[id] as string);
+        mkdirSync(spilled, { recursive: true });
+        writeFileSync(join(spilled, "toolu_1.txt"), CANARY);
+        await facts.remember(`${CANARY} by ${id}`, [], { provenance: { sessionId: id } });
+      }
+      const places = { sessionRoot: join(state, "sessions") };
+      const row = {
+        at: new Date(at).toISOString(),
+        session: PARENT,
+        run: runs[PARENT] as string,
+        grant,
+        rev: 1,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["communication"],
+        claims: 1,
+      };
+      expect(await appendTouchedRow(dir, row, places)).toBe(true);
+
+      // Left out of a default backup, and of what learning and a push read.
+      const backup = await createStateBackup({
+        stateDir: state,
+        outFile: join(base, "backup.tgz"),
+        crewhausVersion: "0.0.0",
+      });
+      const spills = (ids: readonly string[]) =>
+        ids.map((id) => `tool-results/${runs[id]}/toolu_1.txt`).sort();
+      const leftOut = (prefix: string) => backup.peopleLeftOut.filter((f) => f.startsWith(prefix));
+      expect([gone, leftOut("tool-results/")]).toEqual([gone, spills(chain)]);
+      expect(leftOut("sessions/sess_")).toEqual(
+        chain.filter((id) => id !== gone).map((id) => `sessions/${id}.jsonl`),
+      );
+      expect(backup.conversationsLeftOut.facts).toBe(3);
+      const listed = Object.keys(logs).filter((id) => id !== gone);
+      expect(withoutTouched(dir, places.sessionRoot, listed).kept).toEqual([OTHER]);
+      expect([...touchedIn(dir, places.sessionRoot).sessions].sort()).toEqual(chain);
+      const pushed = (await readHarnessFactStates(dir)).live.map((fact) => fact.text);
+      expect(pushed).toEqual([`${CANARY} by ${OTHER}`]);
+
+      const plan = ok(await admin.planErasure(person));
+      ok(await admin.runErasure(person, { nonce: plan.nonce, confirm: "Sam" }));
+      expect([gone, holding(state).sort()]).toEqual([
+        gone,
+        ["memories/bot.jsonl", `sessions/${OTHER}.jsonl`, ...spills([OTHER])].sort(),
+      ]);
+    }
+  }, 30_000);
 
   test("a sub-agent that can't be recorded is not started, and the model is told why", async () => {
     const dir = tempDir();

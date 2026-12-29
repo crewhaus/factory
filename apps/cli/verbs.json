@@ -6201,6 +6201,30 @@
             }
           ]
         },
+        "expose": {
+          "flags": [
+            {
+              "name": "hostname",
+              "takesValue": true
+            },
+            {
+              "name": "zone",
+              "takesValue": true
+            },
+            {
+              "name": "tunnel",
+              "takesValue": true
+            },
+            {
+              "name": "off",
+              "takesValue": false
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
         "install": {
           "flags": [
             {

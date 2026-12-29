@@ -568,6 +568,79 @@ describe("knowledge sync integrity", () => {
     expect(readSharedMemories(shared).map((m) => m.text)).toEqual(["deploys run at 9am"]);
   });
 
+  test("session folders named by the caller are asked, and one that can't be read shares no such fact", async () => {
+    const bot = harness("bot", "bot");
+    const [touched, child] = ["sess_00000000000000a1", "sess_00000000000000c3"];
+    const people = join(bot, ".crewhaus", "run", "control", "people");
+    const moved = join(bot, "talks");
+    mkdirSync(moved, { recursive: true });
+    writeFileSync(
+      join(moved, `${touched}.jsonl`),
+      `${JSON.stringify({ kind: "sub_agent_start", payload: { childSessionId: child } })}\n`,
+    );
+    const store = createMemoryStore({
+      specName: "bot",
+      rootDir: join(bot, ".crewhaus", "memories"),
+    });
+    await store.remember("Sam's invoice is late", [], { provenance: { sessionId: child } });
+    await store.remember("the office is closed on Fridays", []);
+    const live = async (sessionRoots?: readonly string[] | "unreadable") => {
+      const read = await readHarnessFactStates(bot, {
+        ...(sessionRoots !== undefined ? { sessionRoots } : {}),
+      });
+      return read.live.length;
+    };
+    // With no people records, folders that can't be read say nothing.
+    expect(await live("unreadable")).toBe(2);
+    mkdirSync(people, { recursive: true });
+    writeFileSync(
+      join(people, "touched.jsonl"),
+      `${JSON.stringify({ v: 1, at: "2026-07-01T00:00:00.000Z", session: touched })}\n`,
+    );
+    expect([await live(), await live([moved]), await live("unreadable")]).toEqual([2, 1, 1]);
+    // The mark alone, in whatever folder of the state, says that there were records.
+    rmSync(people, { recursive: true });
+    expect(await live("unreadable")).toBe(2);
+    mkdirSync(join(bot, ".crewhaus", "older"));
+    writeFileSync(join(bot, ".crewhaus", "older", ".people"), "");
+    expect([await live("unreadable"), await live()]).toEqual([1, 1]);
+    // In the usual folder it can't be told, and nor can it when that one leads nowhere.
+    const usual = join(bot, ".crewhaus", "sessions");
+    rmSync(join(bot, ".crewhaus", "older"), { recursive: true });
+    mkdirSync(usual, { recursive: true });
+    writeFileSync(join(usual, ".people"), "");
+    expect(await live()).toBe(1);
+    rmSync(usual, { recursive: true });
+    symlinkSync(join(root, "gone"), usual);
+    expect(await live()).toBe(1);
+  });
+
+  test("what a log in a folder no setting names any more says was started is not shared", async () => {
+    const bot = harness("bot", "bot");
+    const [touched, child, plain] = ["a1", "c3", "b2"].map((end) => `sess_00000000000000${end}`);
+    const put = (rel: string, value: unknown) => {
+      mkdirSync(join(bot, ".crewhaus", rel, ".."), { recursive: true });
+      writeFileSync(join(bot, ".crewhaus", rel), `${JSON.stringify(value)}\n`);
+    };
+    const start = { kind: "sub_agent_start", payload: { childSessionId: child } };
+    put(`chats/${touched}.jsonl`, start);
+    put("run/control/people/touched.jsonl", {
+      v: 1,
+      at: "2026-07-01T00:00:00.000Z",
+      session: touched,
+    });
+    const rootDir = join(bot, ".crewhaus", "memories");
+    const store = createMemoryStore({ specName: "bot", rootDir });
+    for (const session of [child, plain] as string[]) {
+      await store.remember(`said in ${session}`, [], { provenance: { sessionId: session } });
+    }
+    for (const options of [{}, { sessionRoots: [join(bot, ".crewhaus", "sessions")] }]) {
+      const facts = await readHarnessFactStates(bot, options);
+      expect(facts.live.map((fact) => fact.text)).toEqual([`said in ${plain}`]);
+      expect(facts.peopleLeftOut).toBe(1);
+    }
+  });
+
   test("people records that cannot be read whole share no fact captured in any conversation", async () => {
     const bot = harness("bot", "bot");
     const touched = "sess_00000000000000a1";

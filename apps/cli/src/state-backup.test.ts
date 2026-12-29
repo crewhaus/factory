@@ -938,8 +938,7 @@ describe("a backup leaves people records out unless they are included", () => {
     );
     expect(JSON.stringify(result.manifest)).not.toContain(TOUCHED);
     // Restored, it brings back neither the people records, nor the conversation's files, nor
-    // its approval requests. (Knowledge a conversation saved on purpose, a remembered fact or
-    // a wiki page, is the harness's knowledge, and a backup keeps it.)
+    // its approval requests. (What it saved in the harness's stores: conversation-copies.test.ts.)
     const restored = join(tmp, "restored");
     mkdirSync(restored);
     await restoreStateArchive({ archiveFile: out, intoDir: restored });
@@ -963,9 +962,11 @@ describe("a backup leaves people records out unless they are included", () => {
     symlinkSync(real, file);
     const out = join(tmp, "b.tar.gz");
     const result = await createStateBackup({ stateDir, outFile: out, crewhausVersion: "test" });
+    // The approvals file is there without a request.
     const entries = await tarEntries(out);
-    expect(entries.filter((e) => e.startsWith("sessions/"))).toEqual([]);
+    expect(entries.filter((e) => e.startsWith("sessions/"))).toEqual(["sessions/approvals.jsonl"]);
     expect(archiveText(out).includes(MARKER)).toBe(false);
+    expect(archiveText(out).includes("appr_")).toBe(false);
     expect(result.warnings.some((w) => w.includes("could not be read whole"))).toBe(true);
   });
 

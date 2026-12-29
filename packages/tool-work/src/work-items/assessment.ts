@@ -18,6 +18,7 @@ import {
   EVIDENCE_LABELS,
   type EvidenceKind,
   type EvidenceLabel,
+  SESSION_ID_PATTERN,
   WORK_BASES,
   type WorkAssessment,
   type WorkBasis,
@@ -287,4 +288,51 @@ export function checkProposal(input: {
 /** Whether any evidence was observed: the one thing that lets a feature be accepted by policy. */
 export function hasObservedEvidence(assessment: WorkAssessment | undefined): boolean {
   return (assessment?.evidence ?? []).some((e) => e.label === "observed" && !isHypothesis(e));
+}
+
+const QUOTED_SESSION_RE = new RegExp(`^session:(${SESSION_ID_PATTERN})(?:#|$)`);
+
+/** One list of evidence without the quotes of the conversations `names` picks. */
+function unquoted(
+  list: readonly WorkEvidence[],
+  names: (session: string) => boolean,
+): { readonly list: readonly WorkEvidence[]; readonly removed: number } {
+  let removed = 0;
+  const kept = list.map((entry) => {
+    const { quote, ref } = (isRecord(entry) ? entry : {}) as Partial<WorkEvidence>;
+    const session = typeof ref === "string" ? QUOTED_SESSION_RE.exec(ref)?.[1] : undefined;
+    if (quote === undefined || session === undefined || !names(session)) return entry;
+    removed += 1;
+    const { quote: _, ...rest } = entry;
+    return rest;
+  });
+  return { list: kept, removed };
+}
+
+/**
+ * A content revision without the words its evidence quotes from the conversations `names`
+ * picks: each such entry, for or against, loses its `quote` and keeps the rest, its `ref` and
+ * the harness's own `note` among it. The same object when it quotes none of them. Changes
+ * nothing it is given.
+ *
+ * First consumer: the knowledge index's filter for a copy of a state directory.
+ */
+export function withoutEvidenceQuotes<T extends { readonly assessment?: WorkAssessment }>(
+  revision: T,
+  names: (session: string) => boolean,
+): { readonly revision: T; readonly removed: number } {
+  const { assessment } = revision;
+  if (!isRecord(assessment)) return { revision, removed: 0 };
+  const lists: Partial<Record<"evidence" | "counterEvidence", readonly WorkEvidence[]>> = {};
+  let removed = 0;
+  for (const field of ["evidence", "counterEvidence"] as const) {
+    const list: unknown = assessment[field];
+    if (!Array.isArray(list)) continue;
+    const left = unquoted(list as readonly WorkEvidence[], names);
+    if (left.removed === 0) continue;
+    lists[field] = left.list;
+    removed += left.removed;
+  }
+  if (removed === 0) return { revision, removed };
+  return { revision: { ...revision, assessment: { ...assessment, ...lists } }, removed };
 }

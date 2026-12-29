@@ -41,6 +41,8 @@
 import { Buffer } from "node:buffer";
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
+import { callerLeftOut, conversationsLeftOut } from "@crewhaus/control-records";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import {
@@ -197,6 +199,9 @@ type LoadedEvents = {
   readonly malformedLines: number;
   readonly truncated: boolean;
   readonly skipped: readonly string[];
+  /** How many conversations were left out, and whether that is because it can't be told. */
+  readonly conversationsLeftOut: number;
+  readonly conversationsUntold: boolean;
 };
 
 /**
@@ -207,12 +212,18 @@ type LoadedEvents = {
  * one. A single unreadable file inside a directory sweep is recorded in
  * `skipped` and the sweep continues, because one corrupt transcript should not
  * hide the other ninety-nine during an incident.
+ *
+ * What the logs say reaches the caller, and a file with `IncidentBundle`, so a conversation
+ * that used a person's profile, or that one that did started, is left out and counted; when
+ * which ones did can't be told, every one is. `"numbers"` is for a tool that hands on ids,
+ * times and amounts and nothing else, and reads them all.
  */
 function loadEvents(
   toolName: string,
   dirRel: string,
   sessionId: string | undefined,
   maxEvents: number,
+  handsOn: "words" | "numbers" = "words",
 ): Loaded<LoadedEvents> {
   let dir: SafePath;
   try {
@@ -252,13 +263,32 @@ function loadEvents(
   const skipped: string[] = [];
   let malformedLines = 0;
   let truncated = false;
+  // The last file read is kept: the one asked about is the one read next.
+  let last: { readonly name: string; readonly read: Loaded<string> } | undefined;
+  const readLog = (name: string): Loaded<string> => {
+    if (last?.name !== name) {
+      const rel = toPosix(path.join(dirRel, name));
+      last = { name, read: readContained(toolName, rel, MAX_LOG_BYTES) };
+    }
+    return last.read;
+  };
+  const people =
+    handsOn === "numbers"
+      ? undefined
+      : conversationsLeftOut(dirRel, workspaceRoot(), process.env, (name) => {
+          const read = readLog(name);
+          return read.ok && saysPeopleUse(read.value);
+        });
   for (const name of names) {
     if (events.length >= maxEvents) {
       truncated = true;
       break;
     }
-    const rel = toPosix(path.join(dirRel, name));
-    const read = readContained(toolName, rel, MAX_LOG_BYTES);
+    if (people?.leaves(name) === true) {
+      if (sessionId !== undefined) return { ok: false, message: leftOutMessage(people) };
+      continue;
+    }
+    const read = readLog(name);
     if (!read.ok) {
       if (sessionId !== undefined) return read;
       skipped.push(`${name}: ${read.message}`);
@@ -270,7 +300,30 @@ function loadEvents(
     malformedLines += parsed.malformedLines;
     if (parsed.truncated) truncated = true;
   }
-  return { ok: true, value: { events, files, malformedLines, truncated, skipped } };
+  const conversations = people?.count() ?? 0;
+  const conversationsUntold = conversations > 0 && people?.undetermined === true;
+  return {
+    ok: true,
+    value: {
+      events,
+      files,
+      malformedLines,
+      truncated,
+      skipped,
+      conversationsLeftOut: conversations,
+      conversationsUntold,
+    },
+  };
+}
+
+const PEOPLE_UNTOLD =
+  "which conversations used a person's profile could not be read whole (.crewhaus/run/control/people/touched.jsonl, and the session logs), so nothing was read";
+
+/** Why a session that is asked for by name is not read. */
+function leftOutMessage(people: { readonly undetermined: boolean }): string {
+  return people.undetermined
+    ? PEOPLE_UNTOLD
+    : "that conversation used a person's profile, or one that did may have started it, so its log is not read here";
 }
 
 /** The read-provenance fields every local result carries. */
@@ -281,6 +334,10 @@ function sourceOf(loaded: LoadedEvents): Record<string, unknown> {
     ...(loaded.truncated ? { truncated: true } : {}),
     ...(loaded.malformedLines > 0 ? { malformedLines: loaded.malformedLines } : {}),
     ...(loaded.skipped.length > 0 ? { skipped: loaded.skipped } : {}),
+    ...(loaded.conversationsLeftOut > 0
+      ? { conversationsLeftOut: loaded.conversationsLeftOut }
+      : {}),
+    ...(loaded.conversationsUntold ? { conversationsUntold: PEOPLE_UNTOLD } : {}),
   };
 }
 
@@ -584,6 +641,7 @@ export const costReport: RegisteredTool = buildTool({
       input.dir ?? DEFAULT_SESSIONS_DIR,
       input.sessionId,
       input.maxEvents ?? DEFAULT_MAX_EVENTS,
+      "numbers",
     );
     if (!loaded.ok) return loaded.message;
     const matched = filterEvents(loaded.value.events, filterFrom(input));
@@ -766,6 +824,8 @@ export const incidentBundle: RegisteredTool = buildTool({
       input.maxEvents ?? DEFAULT_MAX_EVENTS,
     );
     if (!loaded.ok) return loaded.message;
+    // No file is written of a run nothing can be said about.
+    if (loaded.value.conversationsUntold) return PEOPLE_UNTOLD;
 
     let out: SafePath;
     try {
@@ -1018,6 +1078,11 @@ export const emitTraceEvent: RegisteredTool = buildTool({
     // call that was really asking for the default session and did not get it.
     if (canonicalSession === "" || canonicalSession.startsWith(".")) {
       return `"${renderPath(sessionId)}" is not a session id — it names a hidden file rather than a session`;
+    }
+    if (canonicalSession !== ambient.context?.sessionId) {
+      // The caller's own words, in a log that is another conversation's.
+      const leftOut = callerLeftOut(ctx, workspaceRoot(), process.env);
+      if (leftOut !== undefined) return leftOut;
     }
     const dirRel = input.dir ?? DEFAULT_SESSIONS_DIR;
     const rel = toPosix(path.join(dirRel, file.value));

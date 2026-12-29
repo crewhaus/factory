@@ -18,6 +18,9 @@
       "path": "../data-retention-engine"
     },
     {
+      "path": "../feedback-distill"
+    },
+    {
       "path": "../memory-store"
     },
     {

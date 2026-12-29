@@ -173,7 +173,7 @@ function instantOf(timestamp: string): number | undefined {
  */
 export const ARTICLE_MAX_BYTES = 16 * 1024 * 1024;
 /** index.json is a derived cache: past this it is rebuilt from the articles instead of read. */
-const INDEX_MAX_BYTES = 64 * 1024 * 1024;
+export const INDEX_MAX_BYTES = 64 * 1024 * 1024;
 
 export class WikiStoreError extends CrewhausError {
   override readonly name: string = "WikiStoreError";

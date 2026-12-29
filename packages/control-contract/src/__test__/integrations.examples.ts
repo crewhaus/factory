@@ -96,6 +96,11 @@ export const EXAMPLES = {
       },
     ],
     truncated: false,
+    address: {
+      url: "https://hooks.example.test",
+      checkedAt: "2026-12-09T14:30:00.000Z",
+      reached: true,
+    },
     flow: {
       ref: CMD,
       outcome: "installed",

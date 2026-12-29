@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type IngressSettings, writeOwnerBlock } from "@crewhaus/access-control";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
   appendConnection,
@@ -16,10 +17,15 @@ import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import {
   type GithubCommandHome,
   type GithubPage,
+  INGRESS_SETTINGS_REF,
+  INGRESS_SET_KIND,
   INTEGRATIONS_RUNTIME,
   githubCommands,
+  ingressSetBody,
 } from "./areas/integrations";
 import { syncEffects, unfinishedLines } from "./areas/lease-effects";
+import { wireControl } from "./index";
+import { IDENTITY, fakeProbe } from "./test-helpers";
 
 const made: string[] = [];
 const temp = (p: string) => {
@@ -299,5 +305,76 @@ describe("the GitHub commands, refused before a receipt", () => {
     const state = new URL(pages[0]?.target ?? "").searchParams.get("state") as string;
     expect(state.length).toBeGreaterThan(40);
     expect(JSON.stringify(value)).not.toContain(state);
+  });
+});
+
+describe("Home's public address", () => {
+  test("setting it is done while the settings hold exactly that, and asked about once they changed", async () => {
+    const hangarRoot = temp("ingress-set-");
+    const service = wireControl(
+      {
+        hangarRoot,
+        supervisorFor: () => undefined,
+        drainRequest: () => async () => undefined,
+        identity: IDENTITY,
+        probe: fakeProbe(),
+      },
+      { mode: "direct" },
+    );
+    const settings = () => readFileSync(join(hangarRoot, "settings.json"), "utf8");
+    const submitted = async (ingress?: IngressSettings) => {
+      const answer = await service.commands.submit(
+        {
+          kind: INGRESS_SET_KIND,
+          target: INGRESS_SETTINGS_REF,
+          ledger: "workspace",
+          via: "cli",
+          body: ingressSetBody(ingress),
+        },
+        async () => {
+          writeOwnerBlock(hangarRoot, "ingress", ingress);
+          return { settle: { state: "succeeded" }, value: undefined };
+        },
+      );
+      if (!answer.ok) throw new Error(answer.refusal.message);
+      return answer.receipt;
+    };
+    const look = async (receipt: CommandReceipt) => {
+      const before = settings();
+      const seen = await INTEGRATIONS_RUNTIME.reconcilers?.[INGRESS_SET_KIND]?.(receipt, {
+        hangarRoot,
+        now: Date.now(),
+      } as never);
+      const ran = await INTEGRATIONS_RUNTIME.executors?.[INGRESS_SET_KIND]?.({
+        receipt,
+        harnessDir: hangarRoot,
+      } as never);
+      expect(settings()).toBe(before);
+      return [seen, ran?.state];
+    };
+    const open = { publicUrl: "https://hooks.example.test", port: 4210, tunnel: "crewhaus-hooks" };
+    expect(ingressSetBody(open)).toEqual({
+      hostname: "hooks.example.test",
+      tunnel: "crewhaus-hooks",
+      port: 4210,
+    });
+    expect(ingressSetBody(undefined)).toEqual({ off: true });
+    const set = await submitted(open);
+    expect(await look(set)).toEqual(["done", "succeeded"]);
+    for (const since of [
+      { ...open, port: 4211 },
+      { ...open, tunnel: "another" },
+      { ...open, publicUrl: "https://other.example.test" },
+      { publicUrl: open.publicUrl, port: open.port },
+    ]) {
+      writeOwnerBlock(hangarRoot, "ingress", since);
+      expect(await look(set)).toEqual(["unknown", "unknown"]);
+    }
+    const closed = await submitted();
+    expect(await look(closed)).toEqual(["done", "succeeded"]);
+    expect(await look(set)).toEqual(["unknown", "unknown"]);
+    // A block Home cannot use is neither what was set nor a closed address.
+    writeOwnerBlock(hangarRoot, "ingress", { publicUrl: "http://hooks.example.test" });
+    expect(await look(closed)).toEqual(["unknown", "unknown"]);
   });
 });

@@ -501,7 +501,18 @@ describe("sessions", () => {
       const checked = checkSessionId(bad);
       expect({ bad, ok: checked.ok }).toEqual({ bad, ok: false });
     }
-    expect(checkSessionId("sess-1").ok).toBe(true);
+    // Nor is another spelling of one, or the name of a file.
+    const id = "sess_00000000000000c1";
+    for (const bad of [
+      "sess-1",
+      id.toUpperCase(),
+      `Sess${id.slice(4)}`,
+      `${id}.events`,
+      `${id}.jsonl`,
+    ]) {
+      expect([bad, checkSessionId(bad).ok]).toEqual([bad, false]);
+    }
+    expect(checkSessionId(id)).toEqual({ ok: true, value: id });
   });
 });
 

@@ -192,6 +192,15 @@ export const githubStatus = z
     bound: z.array(githubBoundView),
     boundNote: z.string().optional(),
     truncated: z.boolean(),
+    address: z
+      .object({
+        url: z.string(),
+        checkedAt: z.string().nullable(),
+        reached: z.boolean().nullable(),
+      })
+      .passthrough()
+      .nullable(),
+    addressNote: z.string().optional(),
     flow: githubFlowResult.nullable().optional(),
   })
   .passthrough();

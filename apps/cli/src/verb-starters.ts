@@ -356,6 +356,8 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
       open: "person",
       qr: "person",
       "rotate-token": "person",
+      // Opening Home's public address and closing it: either is its owner's.
+      expose: "person",
       install: "person",
       uninstall: "person",
     },

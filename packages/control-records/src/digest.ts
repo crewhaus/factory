@@ -6,9 +6,9 @@
  * The digest format is a pin: stored digests join forever. Its label keeps two purposes
  * from joining, and the JSON array keeps `("a", ["bc"])` apart from `("ab", ["c"])`.
  */
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
-import { decodeStrict, readRecordFile } from "./io";
+import { decodeStrict, fileIdentity, readRecordFile } from "./io";
 import { withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths } from "./paths";
 
@@ -62,6 +62,46 @@ export async function readDigestKey(
     return { state: "unreadable", reason: `${rel} is not a digest key file` };
   }
   return { state: "present", hmac: await importHmac(Buffer.from(text.trim(), "hex")) };
+}
+
+/**
+ * A digest key for a reader that goes on for a while, always the one its file holds now: each
+ * call takes one look at the file (an `lstat`), and `read` is asked only at the first call and
+ * when it is another file than it was, or was changed. A key that is gone, is a link or can't
+ * be read gives `undefined`, never the key from before. `file` is where the key is, as
+ * {@link readDigestKey}'s. `read` is told whether it is the first call: a reader that makes a
+ * missing key makes it there, and never makes one again that is gone later.
+ *
+ * First consumers: the runtime's action digests, and the fingerprints of its context.
+ */
+export function followDigestKey(
+  options: DigestKeyOptions & {
+    readonly root: string;
+    readonly read: (first: boolean) => Promise<DigestKeyRead>;
+  },
+): () => Promise<CryptoKey | undefined> {
+  const path = resolve(options.root, keyRel(options.root, options));
+  let held: { readonly at: string | undefined; readonly key: Promise<CryptoKey | undefined> };
+  let first = true;
+  const readKey = async (isFirst: boolean): Promise<CryptoKey | undefined> => {
+    try {
+      const answer = await options.read(isFirst);
+      return answer.state === "present" ? answer.hmac : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  return () => {
+    // Before the read: a key that changes meanwhile is read again by the next call.
+    const at = fileIdentity(path);
+    if (first) {
+      held = { at, key: readKey(true) };
+      first = false;
+    } else if (held.at !== at) {
+      held = { at, key: at === undefined ? Promise.resolve(undefined) : readKey(false) };
+    }
+    return held.key;
+  };
 }
 
 /**

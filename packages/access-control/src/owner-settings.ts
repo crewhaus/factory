@@ -1,11 +1,12 @@
 /**
  * The owner's blocks of the Hangar settings file (`<hangarRoot>/settings.json`):
  * `access` (a trusted reverse proxy, extra host names), `links` (the address Home is
- * reached at) and `model` (the model Home itself may ask). Only the owner writes them, by
- * hand or with `crewhaus access proxy` and `crewhaus create model`; Home never writes
- * them, and its own settings writes carry them through untouched.
+ * reached at), `ingress` (Home's public address for webhooks) and `model` (the model Home
+ * itself may ask). Only the owner writes them, by hand or with `crewhaus access proxy`,
+ * `crewhaus hangar expose` and `crewhaus create model`; Home never writes them, and its own
+ * settings writes carry them through untouched.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { constants, type Stats, accessSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { isLoopbackAddress, parseCidr } from "./addresses";
@@ -28,16 +29,28 @@ export const OWNER_BLOCKS = ["access", "links", "ingress", "model"] as const;
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+/** Home's public address for webhooks, and where its own listener for them is. */
+export type IngressSettings = {
+  /** The https origin the outside world reaches. */
+  readonly publicUrl: string;
+  /** The loopback port Home's ingress listener binds. */
+  readonly port: number;
+  /** The Cloudflare tunnel that serves it, when `crewhaus hangar expose` set the address. */
+  readonly tunnel?: string;
+};
+
+export type IngressSettingsRead =
+  | { readonly state: "absent" }
+  | { readonly state: "set"; readonly ingress: IngressSettings }
+  | { readonly state: "invalid"; readonly reason: string };
+
 export type OwnerSettings = {
   readonly trustedProxy?: TrustedProxy;
   readonly allowedHosts: readonly string[];
   /** `links.baseUrl`: https, or http on a loopback host. */
   readonly baseUrl?: string;
-  /**
-   * `ingress`: Home's public address for webhooks (https only) and the loopback port its
-   * ingress listener binds, as the owner writes them in `settings.json`.
-   */
-  readonly ingress?: { readonly publicUrl: string; readonly port: number };
+  /** `ingress`: Home's public address for webhooks ({@link readIngressSettings}). */
+  readonly ingress?: IngressSettings;
 };
 
 export type OwnerSettingsRead =
@@ -89,6 +102,66 @@ export function homeAddressOf(candidate: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * A tunnel's name as Home takes one: letters, digits, `.`, `_` and `-`, at most 63.
+ *
+ * First consumer: `crewhaus hangar expose`.
+ */
+export const TUNNEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/** The `ingress` block as the owner's settings hold it, checked. */
+function ingressOf(value: unknown): IngressSettingsRead {
+  if (value === undefined) return { state: "absent" };
+  const { publicUrl, port, tunnel } = isRecord(value) ? value : {};
+  const url =
+    typeof publicUrl === "string" && URL.canParse(publicUrl) ? new URL(publicUrl) : undefined;
+  if (
+    url === undefined ||
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    typeof port !== "number" ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    return {
+      state: "invalid",
+      reason: "ingress must name an https publicUrl and a port from 1 to 65535",
+    };
+  }
+  return {
+    state: "set",
+    ingress: {
+      publicUrl: url.origin,
+      port,
+      ...(typeof tunnel === "string" && TUNNEL_NAME_RE.test(tunnel) ? { tunnel } : {}),
+    },
+  };
+}
+
+/**
+ * Home's public address for webhooks as the owner's settings hold it now, whatever the
+ * other blocks say. A file that cannot be read as settings is `invalid`; a missing one is
+ * `absent`.
+ *
+ * First consumers: Home's ingress listener and its check of the address, and
+ * `crewhaus hangar expose`.
+ */
+export function readIngressSettings(hangarRoot: string): IngressSettingsRead {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(hangarRoot, SETTINGS_FILENAME), "utf8"));
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT"
+      ? { state: "absent" }
+      : { state: "invalid", reason: `${SETTINGS_FILENAME} cannot be read as JSON` };
+  }
+  return isRecord(raw)
+    ? ingressOf(raw["ingress"])
+    : { state: "invalid", reason: `${SETTINGS_FILENAME} is not a JSON object` };
+}
+
 function fieldFault(path: string, field: string, problem: string): OwnerSettingsRead {
   return { ok: false, reason: `${path}: ${field} ${problem}` };
 }
@@ -119,9 +192,9 @@ function onlyKeys(
 }
 
 /**
- * Read and check the owner's `access` and `links` blocks. An `access` block that is not
- * right refuses boot with one line naming the file and the field; a `links.baseUrl` that
- * is not right is warned about and ignored. A file that is missing or not JSON holds no
+ * Read and check the owner's `access`, `links` and `ingress` blocks. An `access` block that
+ * is not right refuses boot with one line naming the file and the field; a `links.baseUrl` or
+ * an `ingress` that is not right is warned about and ignored. A file that is missing or not JSON holds no
  * owner settings (the settings store already says so).
  *
  * First consumer: Home's boot (`startHangarServer`).
@@ -215,42 +288,15 @@ export function readOwnerSettings(hangarRoot: string): OwnerSettingsRead {
       }
     }
   }
-  let ingress: { publicUrl: string; port: number } | undefined;
-  const ingressRaw = raw["ingress"];
-  if (ingressRaw !== undefined) {
-    let parsed: URL | undefined;
-    try {
-      parsed =
-        isRecord(ingressRaw) && typeof ingressRaw["publicUrl"] === "string"
-          ? new URL(ingressRaw["publicUrl"])
-          : undefined;
-    } catch {
-      parsed = undefined;
-    }
-    const port = isRecord(ingressRaw) ? ingressRaw["port"] : undefined;
-    const ok =
-      parsed !== undefined &&
-      parsed.protocol === "https:" &&
-      parsed.username === "" &&
-      parsed.password === "" &&
-      typeof port === "number" &&
-      Number.isInteger(port) &&
-      port >= 1 &&
-      port <= 65535;
-    if (ok && parsed !== undefined) ingress = { publicUrl: parsed.origin, port: port as number };
-    else {
-      warnings.push(
-        `${path}: ingress must name an https publicUrl and a port from 1 to 65535; it is ignored`,
-      );
-    }
-  }
+  const ingress = ingressOf(raw["ingress"]);
+  if (ingress.state === "invalid") warnings.push(`${path}: ${ingress.reason}; it is ignored`);
   return {
     ok: true,
     settings: {
       ...(trustedProxy !== undefined ? { trustedProxy } : {}),
       allowedHosts: allowed,
       ...(baseUrl !== undefined ? { baseUrl } : {}),
-      ...(ingress !== undefined ? { ingress } : {}),
+      ...(ingress.state === "set" ? { ingress: ingress.ingress } : {}),
     },
     warnings,
   };
@@ -339,6 +385,55 @@ export function readModelConnection(hangarRoot: string): ModelConnectionRead {
   return modelConnectionOf(isRecord(raw) ? raw["model"] : undefined);
 }
 
+/** The settings file as a write starts from it: what it holds, or why it is not changed. */
+function ownerFileForWrite(
+  hangarRoot: string,
+):
+  | { readonly ok: true; readonly current: Readonly<Record<string, unknown>> }
+  | { readonly ok: false; readonly reason: string } {
+  const path = join(hangarRoot, SETTINGS_FILENAME);
+  const bad = (reason: string) => ({ ok: false, reason: `${path} ${reason}` }) as const;
+  const missing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
+  try {
+    // The new text is made beside the file and moved into place.
+    accessSync(hangarRoot, constants.W_OK);
+  } catch (err) {
+    if (!missing(err)) return bad("cannot be written: its folder is not writable");
+  }
+  let there: Stats;
+  try {
+    there = lstatSync(path);
+  } catch (err) {
+    return missing(err)
+      ? { ok: true, current: {} }
+      : bad("cannot be looked at; fix it by hand first");
+  }
+  if (there.isSymbolicLink()) {
+    return bad("is a symbolic link, which is not written through; put the file itself there first");
+  }
+  if (!there.isFile()) return bad("is not a regular file; fix it by hand first");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return bad("cannot be read as JSON; fix it by hand first");
+  }
+  return isRecord(raw)
+    ? { ok: true, current: raw }
+    : bad("is not a JSON object; fix it by hand first");
+}
+
+/**
+ * Why {@link writeOwnerBlock} would refuse to change the settings file as it is now, or
+ * `undefined`. For a caller that does something elsewhere before it writes the block.
+ *
+ * First consumer: `crewhaus hangar expose`.
+ */
+export function ownerSettingsProblem(hangarRoot: string): string | undefined {
+  const file = ownerFileForWrite(hangarRoot);
+  return file.ok ? undefined : file.reason;
+}
+
 /**
  * Set (or, with `undefined`, remove) one owner block, keeping every other key of the
  * file as it is. Written through a randomly named temp file in the Hangar root, then moved
@@ -352,12 +447,9 @@ export function writeOwnerBlock(
   value: Readonly<Record<string, unknown>> | undefined,
 ): void {
   const path = join(hangarRoot, SETTINGS_FILENAME);
-  let current: Record<string, unknown> = {};
-  if (existsSync(path)) {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (!isRecord(raw)) throw new Error(`${path} is not a JSON object; fix it by hand first`);
-    current = raw;
-  }
+  const file = ownerFileForWrite(hangarRoot);
+  if (!file.ok) throw new Error(file.reason);
+  const { current } = file;
   const { [key]: _old, ...rest } = current;
   const next: Record<string, unknown> = value === undefined ? rest : { ...current, [key]: value };
   mkdirSync(hangarRoot, { recursive: true, mode: 0o700 });

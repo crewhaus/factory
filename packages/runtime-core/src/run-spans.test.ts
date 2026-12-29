@@ -17,13 +17,15 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderAdapter, ProviderRequest, StreamEvent } from "@crewhaus/adapter-anthropic";
 import type { RuntimeBridge } from "@crewhaus/agent-context-isolation";
-import { ensureDigestKey } from "@crewhaus/control-records";
+import { ensureDigestKey, rotateDigestKey } from "@crewhaus/control-records";
 import { _clearEgressCache } from "@crewhaus/egress-classifier";
 import { RunFailedError } from "@crewhaus/errors";
 import type {
@@ -1192,35 +1194,44 @@ describe("the action digest a tool verdict carries", () => {
     expect(requestedDigest).not.toBe(approvedDigest);
   });
 
-  test("the key is read at most once per call while absent, and never again once present", async () => {
+  test("each digest is under the key the root has now, read once until its file changes", async () => {
+    const root = join(tempDir(), "sessions");
+    mkdirSync(root, { recursive: true });
+    const file = { file: APPROVALS_DIGEST_KEY_FILE };
     let reads = 0;
-    let present = false;
-    const hmac = await crypto.subtle.importKey(
-      "raw",
-      new Uint8Array(32).fill(7),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
-    const digests = actionDigests("/nowhere", async () => {
+    const digests = actionDigests(root, (at) => {
       reads += 1;
-      return present ? { state: "present", hmac } : { state: "absent" };
+      return approvalsDigestKey(at);
     });
-    const first = digests.forCall();
-    expect(await first("T", { a: 1 })).toBeUndefined();
-    expect(await first("T", { a: 2 })).toBeUndefined();
-    expect(reads).toBe(1);
-    const second = digests.forCall();
-    expect(await second("T", { a: 1 })).toBeUndefined();
-    expect(reads).toBe(2);
-    present = true;
-    const third = digests.forCall();
-    const digest = await third("T", { a: 1 });
-    expect(digest).toBe(await inputDigestOf(hmac, hashApprovalInput("T", { a: 1 })));
-    expect(reads).toBe(3);
-    await digests.forCall()("T", { a: 1 });
+    const one = digests.forCall();
+    const digest = () => one("T", { a: 1 });
+    const under = async (): Promise<string> => {
+      const key = await approvalsDigestKey(root);
+      if (key.state !== "present") throw new Error("no key");
+      return inputDigestOf(key.hmac, hashApprovalInput("T", { a: 1 }));
+    };
+    // None yet, and no file is asked for again until there is one.
+    expect([await digest(), await digest(), reads]).toEqual([undefined, undefined, 1]);
+    // A park in this loop makes it: the same call's next digest has it.
+    await ensureDigestKey(root, file);
+    const before = await digest();
+    expect(before).toBe(await under());
     await digests.forCall()("T", { a: 2 });
-    expect(reads).toBe(3);
+    expect([await digest(), reads]).toEqual([before, 2]);
+    expect(await rotateDigestKey(root, file)).toEqual({ rotated: true });
+    const after = await digest();
+    expect([after, reads]).toEqual([await under(), 3]);
+    expect(after).not.toBe(before);
+    // Gone, or a link in its place: no digest, and none under the key from before.
+    const key = join(root, APPROVALS_DIGEST_KEY_FILE);
+    const kept = `${key}.kept`;
+    renameSync(key, kept);
+    expect(await digest()).toBeUndefined();
+    symlinkSync(kept, key);
+    expect(await digest()).toBeUndefined();
+    rmSync(key);
+    renameSync(kept, key);
+    expect(await digest()).toBe(after);
     // A reader that throws gives no digest, never a failure.
     const broken = actionDigests("/nowhere", async () => {
       throw new Error("disk gone");

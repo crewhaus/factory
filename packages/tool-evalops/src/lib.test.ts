@@ -14,7 +14,7 @@
  *     assertions are on the counts and the reasons.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { wilsonCI95 } from "@crewhaus/eval-runner";
 import { statsKernel } from "@crewhaus/tool-math";
@@ -449,6 +449,56 @@ test("a row cap truncates and SAYS it truncated", () => {
   // The count of lines seen is the whole file, so a caller can tell how much
   // it is missing rather than only that it is missing something.
   expect(parsed.lines).toBe(3);
+});
+
+test("a conversation that used a person's profile is not read, and is counted", () => {
+  const [used, child, plain] = ["a1", "c1", "f1"].map((end) => `sess_00000000000000${end}`) as [
+    string,
+    string,
+    string,
+  ];
+  const start = { kind: "sub_agent_start", payload: { childSessionId: child } };
+  writeSession(root, used, { tools: [["Read"]], extraLines: [JSON.stringify(start)] });
+  for (const id of [child, plain]) writeSession(root, id, { tools: [["Read"]] });
+  const people = join(root, ".crewhaus", "run", "control", "people");
+  mkdirSync(people, { recursive: true });
+  const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: used };
+  const load = (text: string) => {
+    writeFileSync(join(people, "touched.jsonl"), text);
+    const limits = { maxFileBytes: 1024 * 1024, maxEventsPerFile: 1000, maxFiles: 10 };
+    const loaded = loadSessions("T", SESSIONS_DIR, "all", limits);
+    if (!loaded.ok) throw new Error(loaded.message);
+    const { sessions, conversationsLeftOut } = loaded.value;
+    return [sessions.map((s) => s.sessionId), conversationsLeftOut];
+  };
+  expect(load(`${JSON.stringify(row)}\n`)).toEqual([[plain], 2]);
+  // Its trace alone may say it, or its own log where no record names it.
+  const said = `${JSON.stringify({ kind: "people_projected", payload: {} })}\n`;
+  const trace = join(root, SESSIONS_DIR, `${plain}.events.jsonl`);
+  const carried = {
+    kind: "people_context",
+    slot: "asker",
+    grant: "pgr_x",
+    rev: 1,
+    items: 1,
+    withheld: 0,
+  };
+  writeFileSync(trace, `${JSON.stringify(carried)}\n`);
+  expect(load(`${JSON.stringify(row)}\n`)).toEqual([[], 3]);
+  rmSync(trace);
+  expect(load("not a row\n")).toEqual([[], 3]);
+  rmSync(people, { recursive: true });
+  const log = join(root, SESSIONS_DIR, `${child}.jsonl`);
+  appendFileSync(log, said);
+  const all = loadSessions("T", SESSIONS_DIR, "all", {
+    maxFileBytes: 1024 * 1024,
+    // A cap on what is mined hides no line that says it.
+    maxEventsPerFile: 1,
+    maxFiles: 10,
+  });
+  if (!all.ok) throw new Error(all.message);
+  expect(all.value.sessions.map((s) => s.sessionId).sort()).toEqual([used, plain]);
+  expect(all.value.conversationsLeftOut).toBe(1);
 });
 
 test("the session FILE ceiling caps the read and says it capped", () => {
