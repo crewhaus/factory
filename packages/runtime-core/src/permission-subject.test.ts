@@ -47,6 +47,7 @@ import {
 } from "@crewhaus/session-store";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { write } from "@crewhaus/tool-fs";
 import type { TraceEvent } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
 import { REPLAYABLE_GRANT_MAX_AGE_MS, landsWhereApproved, runChatLoop } from "./index";
@@ -222,6 +223,7 @@ async function run(
   call: Call,
   ruleSet: RuleSet,
   mode: PermissionMode,
+  tools: RegisteredTool[] = TOOLS,
 ): Promise<{ ran: boolean; decision: string | undefined; reason: string | undefined }> {
   const runContext = createRunContext();
   const events: TraceEvent[] = [];
@@ -235,7 +237,7 @@ async function run(
     seedMessages: [{ role: "user", content: "go" }],
     permissionMode: mode,
     permissionRules: ruleSet,
-    tools: TOOLS,
+    tools,
     _adapter: adapterFor(call),
   });
   const first = events.find((e) => e.kind === "permission_decision" && e.toolName === call.name);
@@ -403,6 +405,33 @@ describe("`..` traversal and symlinked directories (permission-integration#1)", 
       rules(["alwaysAllow", "Write(src/**)"], ["alwaysAllow", "Write"]),
     );
   });
+  // Windows has no name with a `\` in it.
+  test.skipIf(process.platform === "win32")(
+    "floor: a name with a backslash in it is one name, for tool-fs's own Write",
+    async () => {
+      const kept = join(ws, ".crewhaus", "run");
+      mkdirSync(kept, { recursive: true });
+      const allowed = rules(["alwaysAllow", "Write"]);
+      const writes = (path: string) => ({ name: "Write", input: { path, content: "x" } });
+      for (const path of [
+        ".crewhaus/run/x\\..\\..\\..\\y",
+        ".crewhaus/run/x\\..\\..\\..\\y/SKILL.md",
+        `${ws}/.crewhaus/run/x\\y.txt`,
+      ]) {
+        for (const mode of MODES) {
+          const { decision, reason } = await run(writes(path), allowed, mode, [write]);
+          expect({ path, mode, decision }).toEqual({ path, mode, decision: "deny" });
+          expect(reason).toContain("or the files that control it");
+          expect(reason).toContain("no rule can allow that");
+        }
+      }
+      expect(readdirSync(kept).filter((name) => name.startsWith("x"))).toEqual([]);
+      expect((await run(writes("src/x\\y.ts"), allowed, "auto", [write])).decision).toBe("allow");
+      expect(readdirSync(join(ws, "src"))).toEqual(["x\\y.ts"]);
+    },
+    // Ten runs in real loops: slow by construction on CI runners.
+    20_000,
+  );
   test("allow: build/link/ lands in src/, which build/** does not cover", async () => {
     await expectBlocked(
       { name: "Write", input: { path: "build/link/app.ts", content: "x" } },

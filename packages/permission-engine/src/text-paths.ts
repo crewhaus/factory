@@ -8,7 +8,8 @@
  *
  * Nothing here asks the disk: the runtime hands in what follows a link (`textLanding`).
  */
-import { DRIVE_PATH, floorKey, liesUnder, placeKey } from "./floor-key";
+import { foldedName } from "@crewhaus/tool-safety/fs";
+import { DRIVE_PATH, floorKey, liesUnder, pathKeys, placeKey } from "./floor-key";
 
 /** What places a text: these of `EvaluateOptions`, where each is described. */
 export type TextReadingOptions = {
@@ -119,7 +120,8 @@ const SLASH_AND_DRIVE = /^\/[A-Za-z]:(?:[\\/]|$)/;
  * text; a tool that takes the scheme off itself, with the host or without, leaves them to the
  * system, which follows a link first. For such a tool what follows a `?` or a `#` may be part
  * of the path. A space right after `file:` starts a sentence, unless a `..` leads out of the
- * name it starts.
+ * name it starts. Where it names a computer, `//computer/...` is one more path: a system
+ * that knows no computers reads that name as a directory's.
  */
 function pathsOfFileUrl(text: string): ReadonlyArray<string> {
   const scheme = FILE_SCHEME.exec(text);
@@ -127,7 +129,7 @@ function pathsOfFileUrl(text: string): ReadonlyArray<string> {
   const rest = text.slice(scheme[0].length).replace(/[\t\n\r]+/g, "");
   const host = /^[\\/]{2}([^\\/]*)/.exec(rest);
   const written = [host === null ? rest : rest.slice(host[0].length)];
-  if (host !== null && host[1] !== "") written.push(rest.slice(2));
+  if (host !== null && host[1] !== "") written.push(rest.slice(2), `//${rest.slice(2)}`);
   const paths = written.flatMap((path) => [path, path.replace(/[?#].*$/s, "")]);
   try {
     paths.push(new URL(text).pathname);
@@ -153,8 +155,8 @@ function percentDecoded(path: string): string {
 /** A place a text names, and how: as it is written, joined to a directory, or where it lands. */
 export type TextPlace = {
   /**
-   * A {@link floorKey}, or a {@link placeKey} where it `landed`, its names folded: nothing
-   * says how the volume it lies on compares them.
+   * One of the text's {@link pathKeys}, or a {@link placeKey} where it `landed`, its names
+   * folded: nothing says how the volume it lies on compares them.
    */
   readonly key: string;
   readonly how: "written" | "joined" | "landed";
@@ -169,8 +171,15 @@ export type TextPlaces = {
 /** A parameter's name: nothing that a file's name shows by, such as a `.`. */
 const PARAMETER_NAME = /^[\p{L}\p{N}_$-]+$/u;
 
-/** `~` or `~name`, alone or in front of a separator. */
-const HOME_START = /^~([^\\/]*)(?=[\\/]|$)/;
+/**
+ * What stands between two names of a text, and the names. Nothing in it says which system reads
+ * it: a `\` stands between two on Windows and is part of one on macOS and Linux, so a text that
+ * starts with `~` and holds one is read both ways.
+ */
+const READINGS = [
+  { between: /[\\/]/, names: /[^\\/]+/g },
+  { between: /\//, names: /[^/]+/g },
+] as const;
 
 /**
  * The places `text` names, each once:
@@ -179,7 +188,9 @@ const HOME_START = /^~([^\\/]*)(?=[\\/]|$)/;
  * - joined to each spelling of the working directory, where it leads out of it (`../x`), and
  *   to each spelling of the home directory, where it is `~` or starts with `~/`. Nothing here
  *   knows the directory a `~name` stands for, so what follows it is read from each that it may
- *   be ({@link directoriesNamed}), and a `..` that leads out of it leads to another of them;
+ *   be ({@link directoriesNamed}), and a `..` that leads out of it leads to another of them.
+ *   Where that is more than is looked up for one call ({@link MOST_CHARS_FOLLOWED}), the text
+ *   may lead anywhere;
  * - where it lands, and where it does from such a directory, with every link along it
  *   followed (`textLanding`): inside the workspace by its workspace-relative path alone, so
  *   that `dist/app.js` stays the name it is, and by its absolute path anywhere else.
@@ -207,8 +218,19 @@ function withParents(root: string): string[] {
   return named[0] === "/" ? [...found, "/"] : found;
 }
 
-/** A directory with a `/` at the end, and its {@link floorKey} for each way a name may compare. */
-type NamedDirectory = { readonly path: string; readonly folded: string; readonly exact: string };
+/**
+ * A directory with a `/` at the end, its {@link placeKey} for each way a name may compare, and
+ * the names it is read for: any `~name`, one an `account` may have, or its `own` alone. One
+ * read for `holding` homes is no home itself: it is read once a text has led out of the
+ * directory its `~name` stands for. A directory is read for its own last name whichever of
+ * them it is.
+ */
+type NamedDirectory = {
+  readonly path: string;
+  readonly folded: string;
+  readonly exact: string;
+  readonly readFor: "any" | "account" | "holding" | "own";
+};
 
 /** The key of what `names` spells below the directory whose key is `dir`; the directory's own for none. */
 function keyBelow(dir: string, names: string): string {
@@ -216,11 +238,21 @@ function keyBelow(dir: string, names: string): string {
   return dir === "/" ? `/${names}` : `${dir}/${names}`;
 }
 
+/** A directory whose own name starts with a `.`, with a `/` at the end. */
+const HIDDEN_DIRECTORY = /\/\.[^/]*\/$/;
+
 /**
  * The directories a `~name` may stand for, as far as that matters to a check: the home
  * directory and the workspace, and each directory above one of them or above a kept place
- * outside the workspace. One that lies in a kept place is left out, since every such text would
- * be read as a path into it.
+ * outside the workspace.
+ *
+ * - A home directory is read for each name, one that is a kept place itself too. One that lies
+ *   in a kept place is read for a name an account may have: from there, every text is a path
+ *   into what the check keeps.
+ * - For the same reason a kept place outside the workspace, and a directory above that is one
+ *   or lies in one, is read for its own last name alone.
+ * - A directory above whose own name starts with a `.` is nobody's home, but homes may lie in
+ *   it: it is read once a `..` has led out of the `~name`, or for its own last name.
  */
 function directoriesNamed(
   opts: TextReadingOptions,
@@ -232,59 +264,114 @@ function directoriesNamed(
     ...(opts.protectedFiles ?? []),
     ...(opts.credentialRoots ?? []),
   ]);
-  const keysOf = (roots: ReadonlyArray<string>) => roots.map((root) => floorKey(root, true));
-  const within = (at: string, roots: ReadonlyArray<string>): boolean => {
-    const key = floorKey(at, true);
-    return roots.some((root) => liesUnder(key, root));
-  };
-  const own = [...homes, ...workspaces];
+  // By the names as the system has them, as the checks tell whether a root lies in the workspace.
+  const keysOf = (roots: ReadonlyArray<string>) => roots.map((root) => placeKey(root, true));
   const workspaceKeys = keysOf(workspaces);
   const keptKeys = keysOf(kept);
-  const above = [...own, ...kept.filter((root) => !within(root, workspaceKeys))].flatMap((root) =>
-    withParents(root).slice(1),
-  );
-  const paths = new Set([
-    ...own.flatMap((root) => withParents(root).slice(0, 1)),
-    ...above.filter((at) => !within(at, keptKeys)),
-  ]);
-  return [...paths].map((path) => ({
-    path,
-    folded: floorKey(path, true),
-    exact: floorKey(path, false),
-  }));
+  const found = new Map<string, NamedDirectory>();
+  const add = (path: string | undefined, readFor: (key: string) => NamedDirectory["readFor"]) => {
+    if (path === undefined || found.has(path)) return;
+    const folded = placeKey(path, true);
+    found.set(path, { path, folded, exact: placeKey(path, false), readFor: readFor(folded) });
+  };
+  for (const root of workspaces) add(withParents(root)[0], () => "any");
+  for (const root of homes) {
+    const liesInKept = (key: string) => keptKeys.some((at) => key !== at && liesUnder(key, at));
+    add(withParents(root)[0], (key) => (liesInKept(key) ? "account" : "any"));
+  }
+  const keptOutside = kept.filter((root) => {
+    const key = placeKey(root, true);
+    return !workspaceKeys.some((at) => liesUnder(key, at));
+  });
+  for (const root of [...homes, ...workspaces, ...keptOutside]) {
+    for (const above of withParents(root).slice(1)) {
+      const key = placeKey(above, true);
+      const isKept = keptKeys.some((at) => liesUnder(key, at));
+      const readFor = HIDDEN_DIRECTORY.test(above) ? "holding" : "any";
+      add(above, () => (isKept ? "own" : readFor));
+    }
+  }
+  for (const root of keptOutside) add(withParents(root)[0], () => "own");
+  return [...found.values()];
 }
 
-/** The most times the `..` of one text may lead further out than before. No path needs as many. */
-const MAX_CLIMBS = 8;
+/**
+ * Those of `directories` that `~name` may stand for or, where the text has `ledOut` of it, that
+ * it may have led to. No account's name is without a letter or holds white space.
+ */
+function namedBy(
+  name: string,
+  directories: ReadonlyArray<NamedDirectory>,
+  ledOut: boolean,
+): ReadonlyArray<NamedDirectory> {
+  const account = /\p{L}/u.test(name) && !/\s/.test(name);
+  const last = foldedName(name);
+  return directories.filter(
+    ({ folded, readFor }) =>
+      readFor === "any" ||
+      (readFor === "account" && account) ||
+      (readFor === "holding" && ledOut) ||
+      folded.slice(folded.lastIndexOf("/") + 1) === last,
+  );
+}
 
 /**
- * `path`, where it starts with a name, and what is left of it behind each run of `..` that
- * leads further out than the ones before it: from there on it is read from a directory above
- * the one it starts in. `undefined` past {@link MAX_CLIMBS}.
+ * The most characters `textLanding` is handed for the `~name` texts of one call: each is read
+ * from every directory it may stand for, and again behind each `..` that leads out. A text that
+ * takes more than is left of them may lead anywhere.
  */
-function restsOf(path: string): ReadonlyArray<string> | undefined {
-  const rests: string[] = [];
+const MOST_CHARS_FOLLOWED = 2 ** 22;
+
+/**
+ * A part of what follows a `~name`: from the first name behind a `..` that led further out than
+ * the ones before it, up to the next that does. As written, its names lead back to the directory
+ * it starts in.
+ */
+type Part = {
+  readonly start: number;
+  /** Where the `..` behind it begins that leads further out; the last part has none. */
+  end?: number;
+  /** How many of those follow it. */
+  up: number;
+  /** Has a `..` led out of the directory the `~name` stands for? */
+  readonly ledOut: boolean;
+};
+
+/** The {@link Part}s of `path`, the last of them empty where it ends in a `..` that leads out. */
+function partsOf(path: string, names: RegExp): ReadonlyArray<Part> {
+  const parts: Part[] = [];
   let depth = 0;
   let lowest = 0;
-  /** Is what comes next read from another directory than what is in front of it? */
-  let moved = true;
-  for (const { 0: name, index } of path.matchAll(/[^\\/]+/g)) {
+  /** Is the last of them the one the walk is in? */
+  let open = false;
+  for (const { 0: name, index } of path.matchAll(names)) {
     if (name === ".") continue;
-    if (name === "..") {
-      depth--;
-      if (depth < lowest) {
-        lowest = depth;
-        moved = true;
-      }
+    if (name !== "..") {
+      depth++;
+      if (!open) parts.push({ start: index, up: 0, ledOut: lowest < 0 });
+      open = true;
       continue;
     }
-    depth++;
-    if (!moved) continue;
-    if (rests.length > MAX_CLIMBS) return undefined;
-    rests.push(path.slice(index));
-    moved = false;
+    depth--;
+    if (depth >= lowest) continue;
+    lowest = depth;
+    const last = parts.at(-1);
+    if (last !== undefined) {
+      if (open) last.end = index;
+      last.up++;
+    }
+    open = false;
   }
-  return moved ? [...rests, ""] : rests;
+  if (!open) parts.push({ start: path.length, up: 0, ledOut: lowest < 0 });
+  return parts;
+}
+
+/** The {@link placeKey} of the directory `up` above `place`. None is above a drive or a share. */
+function keyAbove(place: string, up: number): string {
+  const key = placeKey(place, false);
+  const pinned = DRIVE_PATH.test(place) ? 1 : /^[\\/]{2}/.test(place) ? 2 : 0;
+  const names = key.split("/").slice(1);
+  return `/${names.slice(0, Math.max(pinned, names.length - up)).join("/")}`;
 }
 
 /** {@link textPlaces}, with what it reads of `opts` worked out once. */
@@ -295,6 +382,38 @@ function placesFrom(opts: TextReadingOptions): (text: InputText) => TextPlaces {
   const exactRoots = workspaces.map((root) => placeKey(root, false));
   const foldedRoots = workspaces.map((root) => placeKey(root, true));
   let directories: ReadonlyArray<NamedDirectory> | undefined;
+  let charsLeft = MOST_CHARS_FOLLOWED;
+  /** What `textLanding` answers for `path`; `undefined` too where that is more than is left. */
+  const lookedUp = (path: string): ReadonlyArray<string> | undefined => {
+    charsLeft -= path.length;
+    return charsLeft < 0 ? undefined : textLanding?.(path);
+  };
+  /**
+   * Hands `land` where `below` leads from each of `dirs`, and from each of `outer` once it has
+   * led out. A part that leads back to where it starts is looked up by itself: what follows it
+   * is read from the directory above, which is another of `outer`. Where a link leads the part
+   * elsewhere, the rest of the text is read from there.
+   */
+  const follow = (
+    below: string,
+    names: RegExp,
+    dirs: ReadonlyArray<NamedDirectory>,
+    outer: ReadonlyArray<NamedDirectory>,
+    land: (landings: ReadonlyArray<string> | undefined) => void,
+  ): void => {
+    const known = new Set(outer.map(({ exact }) => exact));
+    for (const { start, end, up, ledOut } of partsOf(below, names)) {
+      for (const { path } of ledOut ? outer : dirs) {
+        if (end !== undefined) {
+          const back = lookedUp(path + below.slice(start, end));
+          if (back === undefined) land(undefined);
+          else if (back.every((place) => known.has(keyAbove(place, up)))) continue;
+        }
+        land(lookedUp(path + below.slice(start)));
+        if (charsLeft < 0) return;
+      }
+    }
+  };
   return ({ text, from }) => {
     if (from === "parameter" && PARAMETER_NAME.test(text)) return { places: [], anywhere: false };
     const places = new Map<string, TextPlace["how"]>();
@@ -311,40 +430,54 @@ function placesFrom(opts: TextReadingOptions): (text: InputText) => TextPlaces {
       if (!exactRoots.some((root) => liesUnder(exact, root))) add(key, how);
     };
     let anywhere = false;
-    add(floorKey(text, true), "written");
+    for (const key of pathKeys(text, true)) add(key, "written");
     // A drive path is also read as written, relative: on POSIX `C:/../x` is `x`.
     if (DRIVE_PATH.test(text)) add(floorKey(text, true, false), "written");
     if ([...places.keys()].some((key) => key === ".." || key.startsWith("../"))) {
-      for (const workspace of workspaces) add(floorKey(`${workspace}/${text}`, true), "joined");
+      for (const workspace of workspaces) {
+        for (const key of pathKeys(`${workspace}/${text}`, true)) add(key, "joined");
+      }
     }
-    // The text and not its key: `~/../x` is no `x`.
-    const start = homes.length > 0 ? HOME_START.exec(text) : null;
-    const below = start === null ? "" : text.slice(start[0].length + 1);
-    const fromHome = start?.[1] === "" ? homes.map((home) => `${home}/${below}`) : [];
-    for (const path of fromHome) add(floorKey(path, true), "joined");
-    if (start !== null && start[1] !== "") {
+    const land = (landings: ReadonlyArray<string> | undefined): void => {
+      if (landings === undefined) anywhere = true;
+      for (const place of landings ?? []) {
+        addPlace(placeKey(place, true), placeKey(place, false), "landed");
+      }
+    };
+    const asWritten = new Set([text]);
+    const fromTilde = homes.length > 0 && text[0] === "~";
+    const readings = fromTilde ? READINGS.slice(0, text.includes("\\") ? 2 : 1) : [];
+    for (const { between, names } of readings) {
+      // The text and not its key: `~/../x` is no `x`.
+      const cut = text.search(between);
+      const name = text.slice(1, cut < 0 ? text.length : cut);
+      const below = cut < 0 ? "" : text.slice(cut + 1);
+      if (name === "") {
+        for (const home of homes) {
+          const path = `${home}/${below}`;
+          asWritten.add(path);
+          for (const key of pathKeys(path, true)) add(key, "joined");
+        }
+        continue;
+      }
+      // An account's name holds no control character.
+      if (/\p{Cc}/u.test(name)) continue;
       directories ??= directoriesNamed(opts, workspaces, homes);
+      const dirs = namedBy(name, directories, false);
+      const outer = namedBy(name, directories, true);
       // Collapsed, each `..` that leads out of the directory leads to one above it.
-      const collapsed = (fold: boolean): string =>
-        floorKey(`./${below}`, fold).replace(/^(?:\.\.?(?:\/|$))+/, "");
-      const folded = collapsed(true);
-      const exact = collapsed(false);
-      for (const at of directories) {
+      const collapsed = floorKey(`./${below}`, false, true, between);
+      const reached = collapsed === ".." || collapsed.startsWith("../") ? outer : dirs;
+      const inside = (key: string): string => key.replace(/^(?:\.\.?(?:\/|$))+/, "");
+      const folded = inside(floorKey(`./${below}`, true, true, between));
+      const exact = inside(collapsed);
+      for (const at of reached) {
         addPlace(keyBelow(at.folded, folded), keyBelow(at.exact, exact), "joined");
       }
-      const rests = restsOf(below);
-      if (rests === undefined) anywhere = true;
-      for (const rest of rests ?? [])
-        for (const { path } of directories) fromHome.push(path + rest);
+      if (textLanding !== undefined) follow(below, names, dirs, outer, land);
     }
     if (textLanding !== undefined && (from !== "parameter" || /[\\/]/.test(text))) {
-      for (const path of [text, ...fromHome]) {
-        const landings = textLanding(path);
-        if (landings === undefined) anywhere = true;
-        for (const place of landings ?? []) {
-          addPlace(placeKey(place, true), placeKey(place, false), "landed");
-        }
-      }
+      for (const path of asWritten) land(textLanding(path));
     }
     return { places: [...places].map(([key, how]) => ({ key, how })), anywhere };
   };

@@ -8669,6 +8669,26 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A `\` is part of a name on macOS and Linux, so this is one file in Hangar's directory.
+      if (process.platform !== "win32") {
+        const named = evaluateWithReason(
+          {
+            toolName: "Write",
+            input: { path: `${hangar}/x\\..\\..\\y` },
+            operativeValues: canonicalWorkspacePath(`${hangar}/x\\..\\..\\y`, ws),
+            readOnly: false,
+            destructive: true,
+          },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Write", source: "yaml" }],
+          },
+          { protectedRoots: roots, workspaceRoots: [ws] },
+        );
+        expect(named.decision).toBe("deny");
+        expect(named.reason).toContain("no rule can allow that");
+      }
       // A tool that declares no paths: each string it carries is compared where it lands, from
       // the working directory and from the home directory, with every link along it followed.
       const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
@@ -8725,6 +8745,9 @@ describe("the release notes name the agreement's default-on changes", () => {
       "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
     );
     expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
+    expect(floor).toContain(
+      "Each name in a path is read as the system reads it: on macOS and Linux a `\\` is part of a name.",
+    );
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
