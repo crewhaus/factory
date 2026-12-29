@@ -100,7 +100,7 @@ import {
   WorkspaceConfigError,
   ensureBindingDir,
   isBranch,
-  readBindings,
+  readActiveBindings,
 } from "@crewhaus/tool-work/workspace";
 import type { Commands, SubmitRequest } from "../commands";
 import type { AreaRuntime, Executor, Reconciler, RetireRevoker, Settlement } from "../executor";
@@ -922,9 +922,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
         return refused("unavailable", "bindings_unreadable", homes.reason, endsIt);
       if (!narrows && !isFolder(head.harnessDir))
         return folderGone(recorded !== undefined ? endsIt.verb : relocateVerb(head.harness));
-      let declared: ReturnType<typeof readBindings>;
+      let declared: ReturnType<typeof readActiveBindings>;
       try {
-        declared = readBindings(head.harnessDir);
+        declared = readActiveBindings(head.harnessDir);
       } catch (err) {
         if (!(err instanceof WorkspaceConfigError)) throw err;
         if (!narrows)

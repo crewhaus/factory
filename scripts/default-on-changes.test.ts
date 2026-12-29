@@ -3438,7 +3438,7 @@ describe("the release notes name what guarded spec writes change for every harne
     const run = functionBody(read("apps/cli/src/index.ts"), "async function runRun(");
     const disclose = run.indexOf("discloseSurfaceChange(absSpec, yamlText);");
     expect(disclose).toBeGreaterThan(-1);
-    expect(run.indexOf("runRunCli(args, ir, specPath)")).toBeGreaterThan(disclose);
+    expect(run.indexOf("runRunCli(args, ir, specPath, specHash)")).toBeGreaterThan(disclose);
     expect(run.indexOf("runRunBrowser(args, ir, ")).toBeGreaterThan(disclose);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-disclose-")));
     try {
@@ -4484,7 +4484,9 @@ describe("the release notes name what the decision service changes for every har
     const commonAt = serve.indexOf("const commonOptions = {");
     expect(commonAt).toBeGreaterThan(-1);
     expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n {4}specFile,\n/);
-    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);");
+    expect(cli).toMatch(
+      /await buildServeRuntime\(\s*args,\s*cliIr,\s*runSpecDirOf\(absSpec\),\s*absSpec,\s*specRevision\(yamlText\),?\s*\);/,
+    );
     // `crewhaus changes check` names the real directory of the spec the change targets.
     const quality = readFileSync(join(ROOT, "apps", "cli", "src", "quality-runners.ts"), "utf8");
     const qualityAt = quality.indexOf("runEvalCore({");

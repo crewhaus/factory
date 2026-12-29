@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { type DelegationTermsRequest, mintId } from "@crewhaus/control-contract";
 import { CONSEQUENCE_TEMPLATES, RULE_PATH_RE } from "@crewhaus/control-contract/delegation";
 import {
+  _setIoTapForTest,
   appendDelegationLog,
   casAppend,
   clearWorkspaceBindings,
@@ -37,25 +38,34 @@ import {
 import type { ApproverRead } from "@crewhaus/control-records";
 import { BUILTIN_PROTECTED_PATHS, MERGE_LIST_ENTRY_RE } from "@crewhaus/ir";
 import { foldReadOnly } from "@crewhaus/session-store";
+import { type MergeMethod, skipsChecks } from "@crewhaus/tool-codehost/pulls";
 import { runToEnd } from "@crewhaus/tool-safety/run-to-end";
 import { readAttempts, readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
 import { testFacts } from "../../attention/src/__test__/fleet";
 import { mergeWhyText } from "../../attention/src/adapters/decisions";
 import { assembleInbox, foldHarness } from "../../attention/src/fold";
 import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
-import { writeBindings } from "../../tool-work/src/workspace/bindings";
+import {
+  NOT_ACTIVE_BINDINGS,
+  NO_BINDINGS,
+  writeBindings,
+} from "../../tool-work/src/workspace/bindings";
 import type { CheckRunner } from "../../tool-work/src/workspace/checks";
 import { appendAttempt, appendOutcome } from "../../tool-work/src/workspace/records";
 // The tool-work package's own test set-up: a harness and a fake host with a real git half.
 import {
   type Bench,
   HARNESS,
+  OTHER_SPEC_HASH,
   REPO,
+  SPEC_HASH,
+  TEXT,
   TOKEN_VARIABLE,
   aroundGit,
   bench,
   commitFiles,
   fetchIntoClone,
+  hostMessage,
   hostRunner,
 } from "../../tool-work/src/workspace/test-helpers";
 import { workspaceView } from "../../tool-work/src/workspace/view";
@@ -72,7 +82,7 @@ import {
   mergeViewOf,
   raiseMergeDecisions,
 } from "./merges";
-import { IDENTITY, park, plantReceipt, removeTempDirs, rig } from "./test-helpers";
+import { IDENTITY, park, plantHomeUrl, plantReceipt, removeTempDirs, rig } from "./test-helpers";
 import { workspaceCommands } from "./workspaces";
 
 const SLOW = 90_000; // real git children, a loopback host and every gate
@@ -83,6 +93,7 @@ const OWNER_LOCAL: DecisionActor = { kind: "local", identity: IDENTITY };
 
 const benches: Bench[] = [];
 afterEach(async () => {
+  _setIoTapForTest(undefined);
   for (const b of benches.splice(0)) await b.stop();
   removeTempDirs();
 });
@@ -137,6 +148,12 @@ async function steward(
     readonly approvers?: (harnessDir: string) => ApproverRead;
     /** The repositories the ceiling allows merging into; `app` by default. */
     readonly repositories?: readonly string[];
+    /** How the ceiling merges; a squash by default. */
+    readonly method?: MergeMethod;
+    /** The title the harness gives its pull request, which its commit starts with too. */
+    readonly title?: string;
+    /** Home's own configured address. */
+    readonly homeUrl?: string;
   } = {},
 ) {
   const b = await bench(undefined, over.seed);
@@ -150,7 +167,7 @@ async function steward(
       }),
     ],
   };
-  writeBindings(b.dir, b.bindings);
+  writeBindings(b.dir, { ...b.bindings, specHash: SPEC_HASH });
   writeFileSync(join(b.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   writeHarnessIdentity(b.dir, { id: HRN, slug: "codebase-steward" });
   const runs: { argv: readonly string[]; worktree: string }[] = [];
@@ -181,11 +198,12 @@ async function steward(
     harness: b.dir,
     areas: withMerge(deps),
     ...(over.approvers !== undefined ? { approvers: over.approvers } : {}),
+    ...(over.homeUrl !== undefined ? { homeUrl: over.homeUrl } : {}),
   });
   r.clock.now = Date.now();
   const merge = {
     repositories: [...(over.repositories ?? ["app"])],
-    method: "squash",
+    method: over.method ?? "squash",
     maxFiles: 20,
     maxLines: 800,
     mayChange: [...(over.mayChange ?? PRODUCT)],
@@ -209,7 +227,8 @@ async function steward(
       if (text.startsWith("-> ")) symlinkSync(text.slice(3), at);
       else b.write(opened.worktree, path, text);
     }
-    const published = await b.publish(engine, wi);
+    const text = over.title !== undefined ? { ...TEXT, title: over.title } : TEXT;
+    const published = await b.publish(engine, wi, { text });
     if (!published.ok || published.state !== "done") {
       throw new Error(`publish: ${JSON.stringify(published)}`);
     }
@@ -234,7 +253,12 @@ async function activate(dir: string, ceiling: Record<string, unknown> | null): P
   const row = {
     id,
     harness: HRN,
-    artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts" },
+    artifact: {
+      digest: "d".repeat(64),
+      specHash: SPEC_HASH,
+      shape: "cli",
+      entry: "dist/agent.ts",
+    },
     policyRevision: POLICY,
     ...(ceiling !== null ? { delegation: ceiling } : {}),
   };
@@ -1246,7 +1270,239 @@ function ruleOf(answer: Awaited<ReturnType<typeof enable>>): string {
   return answer.rule?.id as string;
 }
 
+/** Write the bindings again as a boot of the build with this revision does, or of an unknown one. */
+const boot = (t: Steward, specHash: string | undefined = SPEC_HASH) =>
+  writeBindings(t.b.dir, {
+    ...t.b.bindings,
+    ...(specHash !== UNSTAMPED ? { specHash } : {}),
+  });
+const UNSTAMPED = "no stamp";
+
+/** What a command answers while the bindings are not the active build's. */
+const NOT_ACTIVE = { code: "unavailable", message: NOT_ACTIVE_BINDINGS };
+
+/** Decide the item's one merge decision as the owner; answers its id. */
+async function grant(t: Steward): Promise<string> {
+  const id = mergeRows(t.b.dir).at(-1)?.id as string;
+  const granted = await t.r.service.decisions.resolve({
+    harnessDir: t.b.dir,
+    ref: id,
+    choice: "grant",
+    actor: OWNER_LOCAL,
+  } as never);
+  expect(granted).toMatchObject({ outcome: "decided" });
+  return id;
+}
+
+/** A person's command on a decision or a work item, as a terminal submits it. */
+const command = (t: Steward, kind: "work.merge" | "work.revert", target: string) =>
+  t.r.service.commands.submit({
+    kind,
+    target: `${HRN}/${target}`,
+    ledger: { harness: t.b.dir },
+    via: "cli",
+    idempotency: mintId("cmd"),
+  });
+
+/** The revision a merge of this head into the base's tip is decided at. */
+const revisionAt = (t: Steward, head = t.head) =>
+  mergeRevisionOf("main", t.b.fake.branchSha(REPO, "main") as string, head);
+
+/**
+ * Do `act` once, at the first open of a record after the log holds a line of this event: between
+ * the steps of a command that makes no request and starts no program there.
+ */
+function onceLogged(t: Steward, event: string, act: () => void): { readonly done: () => boolean } {
+  let state: "waiting" | "looking" | "done" = "waiting";
+  _setIoTapForTest({
+    open: () => {
+      if (state !== "waiting") return;
+      state = "looking";
+      const isThere = events(t.b.dir).includes(event);
+      state = isThere ? "done" : "waiting";
+      if (isThere) act();
+    },
+  });
+  return { done: () => state === "done" };
+}
+
 describe("only the running build's bindings act", () => {
+  for (const [what, stamp] of [
+    ["another build", OTHER_SPEC_HASH],
+    ["a build that left no stamp", UNSTAMPED],
+  ] as const) {
+    test(
+      `a file of ${what}: a publish, a person's merge and a revert say so, and the grant stays for the active build`,
+      async () => {
+        const t = await steward();
+        await t.raise();
+        const id = await grant(t);
+        boot(t, stamp);
+        const plan = workspaceCommands().publish(
+          { harnessDir: t.b.dir, harness: HRN, target: "cli" } as never,
+          { role: "person" },
+          t.wi,
+        );
+        expect(plan).toMatchObject({
+          ok: false,
+          refusal: { ...NOT_ACTIVE, reason: "no_bindings" },
+        });
+        for (const target of [`decision/${id}`, `work/${t.wi}`]) {
+          const answer = await command(t, "work.merge", target);
+          expect([target, answer]).toMatchObject([
+            target,
+            { ok: true, receipt: { state: "failed", outcome: NOT_ACTIVE } },
+          ]);
+        }
+        expect(await command(t, "work.revert", `work/${t.wi}`)).toMatchObject({
+          receipt: { state: "failed", outcome: NOT_ACTIVE },
+        });
+        expect(merges(t)).toHaveLength(0);
+        expect(mergeRows(t.b.dir)).toMatchObject([{ id, state: "granted" }]);
+        // The active build boots: the same grant merges.
+        boot(t);
+        expect(await command(t, "work.merge", `decision/${id}`)).toMatchObject({
+          receipt: { state: "succeeded" },
+        });
+        expect(merges(t)).toHaveLength(1);
+        expect(mergeRows(t.b.dir)).toMatchObject([{ id, state: "consumed" }]);
+      },
+      SLOW,
+    );
+
+    test(
+      `a file of ${what} under a rule: nothing is raised or merged, and no gate has evidence`,
+      async () => {
+        const t = await steward();
+        ruleOf(await enable(t));
+        boot(t, stamp);
+        const asked = t.b.fake.requests().length;
+        expect(await t.raise()).toEqual({ raised: 0, superseded: 0, submitted: 0 });
+        const row = await plantDecision(t, revisionAt(t));
+        await apply(t);
+        expect(merges(t)).toHaveLength(0);
+        expect(events(t.b.dir)).not.toContain("decided");
+        const { gates } = createMergeAction(t.deps).action;
+        const { revision: bindTo } = row.subject;
+        const ctx = { harnessDir: t.b.dir, now: Date.now(), bindTo } as never;
+        for (const gate of ["scope", "host", "acceptance", "held_out", "one_at_a_time"] as const) {
+          expect([gate, await gates[gate]?.evaluate(row.subject, ctx)]).toMatchObject([
+            gate,
+            { outcome: "fail", reason: "no_evidence" },
+          ]);
+        }
+        expect(t.b.fake.requests()).toHaveLength(asked);
+        expect(mergeRows(t.b.dir)).toMatchObject([{ state: "pending" }]);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "with no file at all a merge and a revert say what to start, and a grant Home handed on goes again",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const id = await grant(t);
+      expect(clearWorkspaceBindings(t.b.dir)).toEqual({ ok: true, removed: true });
+      // Handed on as Home's own pass does: under its actor and its key for this decision.
+      const handed = await t.r.service.commands.submit({
+        kind: "work.merge",
+        actor: "sys:executor",
+        target: `${HRN}/decision/${id}`,
+        ledger: { harness: t.b.dir },
+        via: "system",
+        idempotency: `merge-${id}`,
+      });
+      for (const answer of [handed, await command(t, "work.revert", `work/${t.wi}`)]) {
+        expect(answer).toMatchObject({
+          receipt: { state: "failed", outcome: { code: "unavailable", message: NO_BINDINGS } },
+        });
+      }
+      expect(await t.raise()).toMatchObject({ submitted: 0 });
+      boot(t);
+      expect(await t.raise()).toMatchObject({ submitted: 1 });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a file replaced once a rule's grant is spent merges nothing, and the same revision is asked again",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      await t.raise();
+      const swap = onceLogged(t, "decided", () => boot(t, OTHER_SPEC_HASH));
+      await apply(t);
+      _setIoTapForTest(undefined);
+      expect(swap.done()).toBe(true);
+      expect(merges(t)).toHaveLength(0);
+      const [receipt] = receiptsOf(t.b.dir).filter((r) => r["kind"] === "work.merge");
+      expect(receipt).toMatchObject({ state: "failed", outcome: NOT_ACTIVE });
+      const rows = mergeRows(t.b.dir);
+      expect(rows.map((r) => r.state).sort()).toEqual(["consumed", "pending"]);
+      expect(rows.map((r) => r.subject.revision)).toEqual([revisionAt(t), revisionAt(t)]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a watch reads nothing meanwhile: a signal is unknown, never healthy, and a failure rolls back once the active build is back",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      const watch = {
+        subject: { ref: `${HRN}/work/${t.wi}` },
+        plan: { kind: "revert", pr: t.pr },
+      } as never;
+      const { action } = createMergeAction(t.deps);
+      const signal = () =>
+        action.signals?.(watch, { harnessDir: t.b.dir, now: Date.now() } as never);
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "success" });
+      expect(await signal()).toBe("healthy");
+      boot(t, OTHER_SPEC_HASH);
+      expect(await signal()).toBe("unknown");
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      expect(await signal()).toBe("unknown");
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+      boot(t);
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+    },
+    SLOW,
+  );
+
+  test(
+    "a rollback that finds another build's file once it started opens nothing, and says why",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      const from = t.b.fake.requests().length;
+      let swapped = false;
+      _setIoTapForTest({
+        open: () => {
+          const read = t.b.fake.requests().slice(from);
+          if (swapped || !read.some((r) => r.endsWith(`/commits/${mergeSha}/status`))) return;
+          swapped = true;
+          boot(t, OTHER_SPEC_HASH);
+        },
+      });
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 1 });
+      expect(swapped).toBe(true);
+      const [receipt] = receiptsOf(t.b.dir).filter((r) => r["kind"] === "work.revert");
+      expect(receipt).toMatchObject({ state: "failed", outcome: NOT_ACTIVE });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toBeUndefined();
+    },
+    SLOW,
+  );
+
   test(
     "a boot without a repositories block leaves none: Home's publish and a delegated merge refuse",
     async () => {
@@ -1268,9 +1524,240 @@ describe("only the running build's bindings act", () => {
       await apply(t);
       expect(merges(t)).toHaveLength(0);
       // A boot with the block writes them again.
-      writeBindings(t.b.dir, t.b.bindings);
+      boot(t);
       expect(clearWorkspaceBindings(t.b.dir)).toEqual({ ok: true, removed: true });
       expect(clearWorkspaceBindings(t.b.dir)).toEqual({ ok: true, removed: false });
+    },
+    SLOW,
+  );
+});
+
+describe("what Home posts links to Home's own address", () => {
+  for (const [homeUrl, isLinked] of [
+    ["https://home.example.com", true],
+    ["https://box.lan", false],
+    [undefined, false],
+  ] as const) {
+    test(
+      `with ${homeUrl ?? "no address"} set, a merge's comment and a revert's body ${isLinked ? "link to it" : "hold no link"}, whatever the harness's folder says`,
+      async () => {
+        const t = await steward({
+          approvers: () => ({ state: "absent" }) as never,
+          ...(homeUrl !== undefined ? { homeUrl } : {}),
+        });
+        plantHomeUrl(t.b.dir, HRN, "https://evil.example.com");
+        await t.raise();
+        const id = await grant(t);
+        expect(await command(t, "work.merge", `decision/${id}`)).toMatchObject({
+          receipt: { state: "succeeded" },
+        });
+        expect(await command(t, "work.revert", `work/${t.wi}`)).toMatchObject({
+          receipt: { state: "succeeded" },
+        });
+        const posted = {
+          comment: t.b.fake.commentsOn(REPO, t.pr).join("\n"),
+          body: String(t.b.fake.pullOf(REPO, t.pr + 1)?.["body"]),
+          "revert's comment": t.b.fake.commentsOn(REPO, t.pr + 1).join("\n"),
+        };
+        const link = `${homeUrl}/#/h/${HRN}/work/items/${t.wi}`;
+        for (const [name, text] of Object.entries(posted)) {
+          expect([name, text]).toEqual([name, expect.stringMatching(/Merged from|Reverts #/)]);
+          expect([name, text.includes(link), text.includes("/#/h/")]).toEqual([
+            name,
+            isLinked,
+            isLinked,
+          ]);
+          expect(text).not.toContain("evil.example");
+        }
+        expect(posted.body).toContain(t.wi);
+        // The commit the revert's merge makes is in Home's words too.
+        const reverted = t.b.fake.pullOf(REPO, t.pr + 1)?.["merge_commit_sha"] as string;
+        expect(await hostMessage(t.b, reverted)).toBe(
+          `Merge pull request #${t.pr + 1}\n\nRevert #${t.pr}\n\nMerged from CrewHaus Home.\n\nWork item: ${t.wi}`,
+        );
+      },
+      SLOW,
+    );
+  }
+});
+
+// A word that makes the code host skip its checks, built from parts.
+const SKIP = `[${"skip ci"}]`;
+
+describe("a commit that tells the code host to skip its checks", () => {
+  /** Change the pull request's title on the host, as its author can. */
+  const retitle = async (t: Steward, title: string) => {
+    const done = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    expect(done.status).toBe(200);
+  };
+  /** The message of the commit the pull request merged at. */
+  const landed = (t: Steward) =>
+    hostMessage(t.b, t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string);
+  const lastPut = (t: Steward) =>
+    t.b.fake
+      .writes()
+      .filter((w) => w.method === "PUT")
+      .at(-1)?.body as Record<string, unknown> | undefined;
+  const BY_RULE = "Merged under a delegation rule set in CrewHaus Home.";
+
+  test(
+    "a squash lands one commit in Home's words, whatever the title and the commits hold",
+    async () => {
+      const t = await steward({ title: `Fix the dates ${SKIP}` });
+      expect(t.b.fake.pullOf(REPO, t.pr)?.["title"]).toContain(SKIP);
+      ruleOf(await enable(t));
+      await t.raise();
+      expect(await apply(t)).toMatchObject({ decided: 1 });
+      const message = await landed(t);
+      expect(message).toBe(
+        `Fix the dates (skip ci) (#${t.pr})\n\n${BY_RULE}\n\nWork item: ${t.wi}`,
+      );
+      expect(skipsChecks(message)).toBe(false);
+      // The commits themselves are not asked for.
+      expect(t.b.fake.requests().some((r) => r.endsWith(`/pulls/${t.pr}/commits`))).toBe(false);
+    },
+    SLOW,
+  );
+
+  test(
+    "a merge whose title alone holds one goes through, with Home's words on its commit",
+    async () => {
+      const t = await steward({ method: "merge" });
+      await retitle(t, `Fix the dates ${SKIP}`);
+      ruleOf(await enable(t));
+      await t.raise();
+      expect(await apply(t)).toMatchObject({ decided: 1 });
+      expect(await landed(t)).toBe(
+        `Merge pull request #${t.pr}\n\nFix the dates (skip ci)\n\n${BY_RULE}\n\nWork item: ${t.wi}`,
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "a merge that would land a commit that holds one waits, and a person's goes through",
+    async () => {
+      const t = await steward({ method: "merge", title: `Fix the dates ${SKIP}` });
+      await retitle(t, "Fix the dates");
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(gateOf(t.b.dir, "host")).toMatchObject({ outcome: "fail", reason: "skips_checks" });
+      expect(merges(t)).toHaveLength(0);
+      const id = await grant(t);
+      expect(await command(t, "work.merge", `decision/${id}`)).toMatchObject({
+        receipt: { state: "succeeded" },
+      });
+      expect(await landed(t)).toBe(
+        `Merge pull request #${t.pr}\n\nFix the dates\n\nMerged from CrewHaus Home.\n\nWork item: ${t.wi}`,
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "a rebase waits while its last commit holds one, or an earlier one does",
+    async () => {
+      const t = await steward({ method: "rebase", title: `Fix the dates [${"netlify skip"}]` });
+      await retitle(t, "Fix the dates");
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      const waits = { outcome: "fail", reason: "skips_checks" };
+      expect(gateOf(t.b.dir, "host")).toMatchObject(waits);
+      // A second commit on top of it says nothing of the kind.
+      const branch = (t.b.fake.pullOf(REPO, t.pr)?.["head"] as { ref: string }).ref;
+      const head = t.b.fake.writeOnBranch(REPO, branch, { "src/b.ts": "b\n" }, "Second");
+      t.b.fake.addCheckRun(REPO, head, { status: "completed", conclusion: "success" });
+      const revision = revisionAt(t, head);
+      await plantDecision(t, revision);
+      await apply(t);
+      expect(gateOf(t.b.dir, "host")).toMatchObject({ ...waits, boundTo: revision });
+      expect(merges(t)).toHaveLength(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rebase whose commits hold none merges, and sends no text of its own",
+    async () => {
+      // Words that only look like one say nothing to the host.
+      const t = await steward({ method: "rebase", title: "Fix [skipped tests] (skip ci)" });
+      ruleOf(await enable(t));
+      await t.raise();
+      expect(await apply(t)).toMatchObject({ decided: 1 });
+      expect(lastPut(t)).toEqual({ sha: t.head, merge_method: "rebase" });
+    },
+    SLOW,
+  );
+
+  for (const [what, set] of [
+    ["can't be read", (t: Steward) => t.b.fake.refuseNext(`/pulls/${t.pr}/commits`, 502)],
+    [
+      "is not as long as the host says",
+      (t: Steward) => {
+        t.b.fake.setPullHead(REPO, t.pr, t.head);
+        (t.b.fake.pullOf(REPO, t.pr) as Record<string, unknown>)["commits"] = 2;
+      },
+    ],
+    [
+      "has no count to compare with",
+      (t: Steward) => {
+        t.b.fake.setPullHead(REPO, t.pr, t.head);
+        (t.b.fake.pullOf(REPO, t.pr) as Record<string, unknown>)["commits"] = null;
+      },
+    ],
+  ] as const) {
+    test(
+      `a list of commits that ${what} is not known, and nothing merges`,
+      async () => {
+        const t = await steward({ method: "rebase" });
+        ruleOf(await enable(t));
+        await t.raise();
+        set(t);
+        await apply(t);
+        expect(gateOf(t.b.dir, "host")).toMatchObject({
+          outcome: "unknown",
+          reason: "no_evidence",
+        });
+        expect(merges(t)).toHaveLength(0);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "the method is read again right before the merge, and its commits are asked about again",
+    async () => {
+      const t = await steward({ title: `Fix the dates ${["***NO", "CI***"].join("_")}` });
+      ruleOf(await enable(t));
+      await t.raise();
+      let activating: Promise<void> | undefined;
+      const git = aroundGit(async (_args, run) => {
+        if (activating === undefined && events(t.b.dir).includes("decided")) {
+          activating = activate(t.b.dir, {
+            maxDays: 30,
+            merge: { ...t.merge, method: "rebase" },
+          });
+        }
+        await activating;
+        return run();
+      });
+      Object.assign(t.deps.engine as object, { git });
+      await apply(t);
+      expect(activating).toBeDefined();
+      expect(merges(t)).toHaveLength(0);
+      const [receipt] = receiptsOf(t.b.dir).filter((r) => r["kind"] === "work.merge");
+      expect(receipt).toMatchObject({
+        state: "failed",
+        outcome: { code: "precondition_failed" },
+      });
+      const rows = mergeRows(t.b.dir);
+      expect(rows.map((r) => r.state).sort()).toEqual(["consumed", "pending"]);
     },
     SLOW,
   );

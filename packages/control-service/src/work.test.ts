@@ -7,11 +7,12 @@
  * run's own loop resumes as the item once the supervisor holds its root.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type CommandReceipt, mintId, mintRunId } from "@crewhaus/control-contract";
 import {
+  WORKSPACE_BINDINGS_FILE,
   append,
   controlPaths,
   foldStates,
@@ -24,8 +25,10 @@ import { createRunContext } from "@crewhaus/run-context";
 import { runChatLoop } from "@crewhaus/runtime-core";
 import { WORK_HOME_TENANT } from "@crewhaus/tool-work";
 import { openWorkStore, workLedger } from "@crewhaus/tool-work/work-items";
+import { NOT_ACTIVE_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
 // runtime-core's package entry exports no test seam; this is the module the loop loads.
 import { _resetRunLedgerForTest } from "../../runtime-core/src/run-ledger";
+import { OTHER_SPEC_HASH, REPO, bindActiveBuild } from "../../tool-work/src/workspace/test-helpers";
 import { AREA_RUNTIMES, compositionProblems } from "./areas";
 import { RUNTIME_RUNTIME, WORK_RECONCILERS, WORK_UNSUPERVISED } from "./areas/runtime";
 import { type RunHome, runAdapterFor } from "./runs";
@@ -536,6 +539,30 @@ describe("adopting an issue", () => {
         }
       ).refusal?.reason,
     ).toBe("not_served");
+  });
+});
+
+test("adopting an issue while the build's settings can't be used says what to do, not to bind it", async () => {
+  const r = rig();
+  const work = workCommands({ githubIssue: () => async () => Promise.reject(new Error("asked")) });
+  const refusalOf = () => {
+    const plan = work.adopt(headOf(r), PERSON, `github-issue:${REPO}#7`);
+    return plan.ok ? undefined : plan.refusal;
+  };
+  const declares = { v: 1, repositories: [], tokenEnv: "ACME_HOST" } as const;
+  await bindActiveBuild(r.harness, declares);
+  expect(refusalOf()).toMatchObject({ code: "unsupported", reason: "needs_connection" });
+  writeBindings(r.harness, { ...declares, specHash: OTHER_SPEC_HASH });
+  expect(refusalOf()).toEqual({
+    code: "unavailable",
+    reason: "no_bindings",
+    message: NOT_ACTIVE_BINDINGS,
+  });
+  writeFileSync(join(r.harness, WORKSPACE_BINDINGS_FILE), "{");
+  expect(refusalOf()).toMatchObject({
+    code: "unavailable",
+    reason: "no_bindings",
+    message: expect.stringContaining("bindings.json is not readable"),
   });
 });
 

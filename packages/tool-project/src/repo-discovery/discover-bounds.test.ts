@@ -95,6 +95,7 @@ function bindingOf(harness: string, name: string): ConnectionBinding | undefined
 
 const depsFor = (b: Bench) => ({
   env: b.env,
+  build: undefined,
   actor: ACTOR,
   server: { api: b.fake.url, git: b.fake.url },
   allowPrivateTarget: true as const,
@@ -331,7 +332,9 @@ describe("one deadline bounds a whole discovery", () => {
     );
     try {
       // The signal it made has ended already, so this discovery ends with it.
-      expect(await discoverProject(harness, { env: {}, actor: ACTOR })).toMatchObject({
+      expect(
+        await discoverProject(harness, { env: {}, build: undefined, actor: ACTOR }),
+      ).toMatchObject({
         ok: true,
         bindings: [{ name: "site", sync: "failed", why: "The check took too long" }],
       });
@@ -348,7 +351,7 @@ describe("one deadline bounds a whole discovery", () => {
     writeFileSync(join(folder, "README.md"), "Two.\n");
     await bind(harness, "site", { path: folder });
     const failed = { name: "site", sync: "failed", why: "The check took too long" };
-    const deps = { env: {}, actor: ACTOR };
+    const deps = { env: {}, build: undefined, actor: ACTOR };
     expect(
       await discoverProject(harness, { ...deps, deadlineSignal: AbortSignal.abort() }),
     ).toMatchObject({ ok: true, included: 0, bindings: [failed] });
@@ -387,7 +390,7 @@ describe("a folder is read only while a folder, and no link, is at the path that
     mkdirSync(folder);
     writeFileSync(join(folder, "README.md"), "# Site\n");
     await bind(harness, "site", { path: folder });
-    const deps = { env: {}, actor: ACTOR };
+    const deps = { env: {}, build: undefined, actor: ACTOR };
     expect(await discoverProject(harness, deps)).toMatchObject({
       ok: true,
       included: 1,
@@ -481,7 +484,7 @@ describe("what cannot be listed is a failed check, never an empty project", () =
       mkdirSync(folder);
       writeFileSync(join(folder, "README.md"), "# Site\n");
       await bind(harness, "site", { path: folder });
-      const deps = { env: {}, actor: ACTOR };
+      const deps = { env: {}, build: undefined, actor: ACTOR };
       await discoverProject(harness, deps);
       const okAt = bindingOf(harness, "site")?.okAt;
       const [before, map] = [rowsOf(harness), projectStore(harness).map()?.maps];
@@ -563,7 +566,7 @@ describe("a person's exclusion holds for the life of the harness", () => {
     await bind(harness, "site", { path: folder });
     const week1 = Date.parse("2026-11-18T12:00:00.000Z");
     const week2 = Date.parse("2026-11-26T12:00:00.000Z");
-    const deps = { env: {}, actor: ACTOR };
+    const deps = { env: {}, build: undefined, actor: ACTOR };
     await discoverProject(harness, { ...deps, now: () => week1 });
     const first = rowsOf(harness);
     const readme = first.find((r) => r.ref === "README.md")?.id as string;

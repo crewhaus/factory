@@ -5,6 +5,7 @@
  * decision's note, a model's thinking or a profile, and no link in it holds a token.
  */
 import type { WorkPublishVerdict } from "@crewhaus/control-contract";
+import { withoutSkipWords } from "@crewhaus/tool-codehost/pulls";
 import type { CheckResult } from "./checks";
 
 export const TITLE_MAX = 120;
@@ -44,19 +45,28 @@ const ACCEPTANCE_WORDS: Readonly<Record<WorkPublishVerdict["acceptance"], string
   "not-run": "did not run",
 };
 
-/** A mention notifies a person: an unseen space after the `@` keeps the words and tells nobody. */
+/**
+ * A mention notifies a person: an unseen space after the `@` keeps the words and tells nobody.
+ * Half a character or a control character is replaced first, so nothing on either side of it is
+ * joined.
+ */
 function withoutMentions(text: string): string {
-  return text.replace(/@(?=[A-Za-z0-9])/g, `@${String.fromCodePoint(0x200b)}`);
+  return text
+    .toWellFormed()
+    .replace(/[^\P{Cc}\t\n\r]/gu, " ")
+    .replace(/@(?=[A-Za-z0-9])/g, `@${String.fromCodePoint(0x200b)}`);
 }
 
 /** One line of text. */
 function plain(text: string): string {
-  return withoutMentions(text.replace(/\s+/g, " ").trim());
+  return withoutMentions(text).replace(/\s+/g, " ").trim();
 }
 
-/** A title as it is published: one line, bounded. */
+/** A title as it is published: one line, bounded, and cut between two characters. */
 export function pullTitle(title: string): string {
-  return plain(title).slice(0, TITLE_MAX);
+  return plain(title)
+    .slice(0, TITLE_MAX)
+    .replace(/\p{Surrogate}$/u, "");
 }
 
 export function pullBody(input: PullBodyInput): string {
@@ -149,4 +159,30 @@ export function mergeComment(input: {
       ? "Merged under a delegation rule set in CrewHaus Home."
       : "Merged from CrewHaus Home.";
   return input.homeLink !== undefined ? `${said} ${input.homeLink}\n` : `${said}\n`;
+}
+
+/**
+ * The commit a merge or a squash makes on the base, in Home's words: the pull request's title as
+ * plain text that notifies nobody and no code host reads as "skip the checks", whose merge it is,
+ * and the work item. The harness's commit messages and the pull request's body are never in it.
+ */
+export function mergeCommitText(input: {
+  readonly method: "merge" | "squash";
+  readonly pr: number;
+  readonly title?: string;
+  readonly by: "rule" | "person";
+  readonly wi: string;
+}): { readonly title: string; readonly message: string } {
+  // Mentions last, on the text as it is sent: what the filter takes out can make one.
+  const named = pullTitle(withoutSkipWords(input.title ?? ""));
+  const merge = `Merge pull request #${input.pr}`;
+  const isSquash = input.method === "squash";
+  return {
+    title: isSquash && named !== "" ? `${named} (#${input.pr})` : merge,
+    message: [
+      ...(!isSquash && named !== "" ? [named] : []),
+      mergeComment({ by: input.by }).trim(),
+      `Work item: ${input.wi}`,
+    ].join("\n\n"),
+  };
 }

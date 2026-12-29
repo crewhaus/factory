@@ -76,6 +76,7 @@ import {
   declaredSchedules,
   foldMissedTicks,
 } from "@crewhaus/tool-work/work-items";
+import { activeBindingsOrProblem } from "@crewhaus/tool-work/workspace";
 import { declaredCadences } from "../schedulers";
 import { readYamlLoose } from "../yaml-scan";
 import type { HomeAreaRuntime } from "./areas";
@@ -425,8 +426,8 @@ function thredzTaskSource(
 
 /**
  * The work commands for one request: an adoption reads Thredz through this harness's port,
- * and an issue through the repository's binding, with the credential the harness's own
- * environment files name.
+ * and an issue through the repository's binding, a connection's or the active build's, with
+ * the credential the harness's own environment files name.
  */
 function commandsFor(ctx: V1Context, entry: HangarHarnessEntry): WorkCommands {
   const deps = ctx.deps.thredzTasks;
@@ -435,6 +436,7 @@ function commandsFor(ctx: V1Context, entry: HangarHarnessEntry): WorkCommands {
     thredzTask: (_head, id) => thredzTaskSource(read, id),
     githubIssue: (head, ref) =>
       issueSource(head.harnessDir, ref, {
+        build: activeBindingsOrProblem(head.harnessDir),
         env: loadEnvChain(head.harnessDir).vars,
         hangarRoot: ctx.deps.hangarRoot,
       }),

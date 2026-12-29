@@ -40,7 +40,7 @@ import type { CheckRunner } from "./checks";
 import { type GitPort, git } from "./git";
 import { publicHomeLink, publicHomeOrigin } from "./home-link";
 import { overLimitsPort } from "./limits";
-import { mergeComment, revertBody } from "./pr-body";
+import { mergeComment, revertBody, revertTitle } from "./pr-body";
 import { cloneReader, rewritesHistory } from "./reader";
 import { appendOutcome } from "./records";
 import {
@@ -54,6 +54,7 @@ import {
   commitFiles,
   deployCeiling,
   fetchIntoClone,
+  hostMessage,
   hostRunner,
   noteOf,
   openMergeDecision,
@@ -1307,6 +1308,54 @@ describe("the merge and the revert", () => {
   );
 
   test(
+    "the commit a merge makes is in Home's words: the pull request's title as plain text, and never a commit's own message",
+    async () => {
+      const word = `[${"skip ci"}]`;
+      for (const method of ["squash", "merge"] as const) {
+        const b = await fresh();
+        const p = await published(b);
+        const merged = await p.engine.mergePullRequest(p.wi, {
+          pr: p.pr,
+          headSha: p.head,
+          method,
+          by: "person",
+          title: `Fix the dates ${word}`,
+        });
+        if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+        const message = await hostMessage(b, merged.mergeSha);
+        const own = `Merged from CrewHaus Home.\n\nWork item: ${p.wi}`;
+        expect(message).toBe(
+          method === "squash"
+            ? `Fix the dates (skip ci) (#${p.pr})\n\n${own}`
+            : `Merge pull request #${p.pr}\n\nFix the dates (skip ci)\n\n${own}`,
+        );
+        await b.stop();
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a title that holds a credential is left out of the commit, and the merge goes on without it",
+    async () => {
+      const b = await fresh();
+      const p = await published(b);
+      const merged = await p.engine.mergePullRequest(p.wi, {
+        pr: p.pr,
+        headSha: p.head,
+        method: "squash",
+        by: "rule",
+        title: `Fix ${b.token}`,
+      });
+      if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+      const message = await hostMessage(b, merged.mergeSha);
+      expect(message).toStartWith(`Merge pull request #${p.pr}\n\nMerged under a delegation rule`);
+      expect(message).not.toContain(b.token);
+    },
+    SLOW,
+  );
+
+  test(
     "a revert is exactly the merge's inverse, on a branch of its own, with a closed body",
     async () => {
       const b = await fresh();
@@ -1550,7 +1599,9 @@ describe("a revert reverts only what the pull request merged", () => {
       const b = await fresh();
       const p = await mergedPull(b, b.engine(), "squash");
       await fetchIntoClone(b, "main");
-      expect(inClone(b, ["log", "-1", "--format=%s", p.mergeSha])).toBe("Fix the CSV dates");
+      expect(inClone(b, ["log", "-1", "--format=%s", p.mergeSha])).toBe(
+        `Merge pull request #${p.pr}`,
+      );
       const reverted = await revertOf(p);
       if (reverted.state !== "opened") throw new Error(JSON.stringify(reverted));
       expect(inClone(b, ["log", "-1", "--format=%B", reverted.headSha])).toBe(
@@ -2266,7 +2317,7 @@ describe("a revert reverts only what the pull request merged", () => {
         REPO,
         branch,
         { "src/dates.ts": "export const parse = 1;\n" },
-        "Undo",
+        `${revertTitle(p.pr)}\n\nThis reverts commit ${p.mergeSha}.`,
         "main",
       );
       await fetchIntoClone(b, branch);
@@ -2280,6 +2331,41 @@ describe("a revert reverts only what the pull request merged", () => {
       });
       expect(reverted).toMatchObject({ state: "opened", headSha: theirs, branch });
       expect(sent(b).pushes).toBe(pushes);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its commit says what the revert's says",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      const own = `${revertTitle(p.pr)}\n\nThis reverts commit ${p.mergeSha}.`;
+      for (const message of ["Undo", `${own}\n\n[${"skip ci"}]`, own.replace("Revert", "revert")]) {
+        // The revert's own tree, directly on the tip.
+        b.fake.writeOnBranch(
+          REPO,
+          branch,
+          { "src/dates.ts": "export const parse = 1;\n" },
+          message,
+          "main",
+        );
+        await fetchIntoClone(b, branch);
+        const before = sent(b);
+        const reverted = await p.engine.openRevert(p.wi, {
+          pr: p.pr,
+          mergeSha: p.mergeSha,
+          by: "rule",
+          failing: [],
+          actor: ACTOR,
+        });
+        expect([message, reverted]).toEqual([
+          message,
+          { state: "conflict", message: `${branch} already holds another change.` },
+        ]);
+        expect(sent(b)).toEqual(before);
+      }
     },
     SLOW,
   );
@@ -2741,7 +2827,7 @@ describe("what a revert pull request says", () => {
 });
 
 describe("Home's address in what a code host publishes", () => {
-  test("only a public https origin is named; a loopback, private or shared address never is", () => {
+  test("an https origin is named; a local name, and a loopback, private or shared address, never is", () => {
     for (const url of [
       "http://home.example.com",
       "https://localhost:4321",
@@ -2757,6 +2843,28 @@ describe("Home's address in what a code host publishes", () => {
       "https://[::1]:4321",
       "https://[fd00::1]",
       "https://hostname",
+      "https://home.home.arpa",
+      "https://box.lan",
+      "https://home.CORP.",
+      "https://home.intranet",
+      "https://home.private",
+      "https://box.home",
+      "https://box.localdomain",
+      "https://box.test",
+      "https://box.invalid",
+      "https://box.example",
+      "https://box.onion",
+      // Each name alone is as local as what is under it.
+      "https://home.arpa",
+      "https://home.arpa.:8443",
+      "https://10.0.0.5.nip.io",
+      "https://192-168-1-2.sslip.io",
+      "https://home.10.0.0.5.nip.io",
+      "https://home-10-0-0-5.nip.io",
+      "https://10-0-0-5-home.nip.io:8443",
+      // The private address is the second of the overlapping ones.
+      "https://8.10.0.0.5.nip.io",
+      "https://8-192-168-1-2.sslip.io",
     ]) {
       expect([url, publicHomeOrigin(url)]).toEqual([url, undefined]);
       const link = publicHomeLink(url, "hrn_0123456789abcdef", "wi_x");
@@ -2769,6 +2877,20 @@ describe("Home's address in what a code host publishes", () => {
     expect(publicHomeLink("https://home.example.com/", "hrn_0123456789abcdef", "wi_x")).toBe(
       "https://home.example.com/#/h/hrn_0123456789abcdef/work/items/wi_x",
     );
+    for (const url of [
+      "https://8.8.8.8.nip.io",
+      "https://home.example.com",
+      "https://lan.example.com",
+      "https://myhome.arpa",
+      "https://box.home.example.com",
+      "https://v1-2-3.example.com",
+      "https://10.0.0.example.com",
+      "https://10-0.0-5.example.com",
+      "https://v10-0-0-5.example.com",
+      "https://10.0.0.256.example.com",
+    ]) {
+      expect([url, publicHomeOrigin(url)]).toEqual([url, url]);
+    }
   });
 });
 

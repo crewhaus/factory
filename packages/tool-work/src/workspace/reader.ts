@@ -495,7 +495,8 @@ function noCredentialMessage(
  *   repository, and is lent to no other: there the answer says that this connection has no
  *   credential, and how to add the repository again with one. When the build's gives none, a
  *   propose step on a read-scoped connection is refused naming the command that binds it for
- *   proposals.
+ *   proposals. When what the build declares can't be used (`problem`), nobody can say which
+ *   servers its token is for, so the answer is that problem.
  *
  * With `hangarRoot`, a binding whose connection Home's log holds as removed, or never held,
  * is refused before any variable is read. Each variable is read from `env`, the harness's
@@ -507,7 +508,7 @@ export function connectionCredential(
   binding: string,
   opts: {
     /** What the build declares: its repositories, and the variable that holds its token. */
-    readonly build: BuildBindings | undefined;
+    readonly build: BuildBindings | { readonly problem: string } | undefined;
     readonly env: Readonly<Record<string, string | undefined>>;
     /** The repository the step reaches, `owner/name`. */
     readonly repo: string;
@@ -520,7 +521,10 @@ export function connectionCredential(
   const bound = read.state === "present" ? read.file.bindings[binding] : undefined;
   const ref = bound !== undefined && bound.repo === opts.repo ? bound.credentialRef : undefined;
   const envName = ref?.kind === "env" ? ref.name : undefined;
-  const tokenEnv = opts.build?.tokenEnv;
+  const problem =
+    opts.build !== undefined && "problem" in opts.build ? opts.build.problem : undefined;
+  const build = opts.build !== undefined && "problem" in opts.build ? undefined : opts.build;
+  const tokenEnv = build?.tokenEnv;
   if (bindingConnectionRemoved(harnessDir, binding, opts.hangarRoot)) {
     const message = removedConnectionMessage(binding);
     return {
@@ -530,15 +534,18 @@ export function connectionCredential(
   }
   // The one way to the build's token, so no branch below lends it to a server it is not for.
   const ofBuild = tokenEnvProvider({ tokenEnv, env: opts.env });
-  const fallback: CredentialProvider = async (query) =>
-    buildServerHolds(opts.build, query.origins)
-      ? ofBuild(query)
-      : {
-          ok: false,
-          code: "credential_unavailable",
-          why: "other_server",
-          message: noCredentialMessage(binding, opts.repo, bound?.connection, query.origins[0]),
-        };
+  const fallback: CredentialProvider = async (query) => {
+    if (problem !== undefined) {
+      return { ok: false, code: "credential_unavailable", message: problem };
+    }
+    if (buildServerHolds(build, query.origins)) return ofBuild(query);
+    return {
+      ok: false,
+      code: "credential_unavailable",
+      why: "other_server",
+      message: noCredentialMessage(binding, opts.repo, bound?.connection, query.origins[0]),
+    };
+  };
   const allowed = ref !== undefined && (opts.purpose === "read" || bound?.scope === "propose");
   if (ref !== undefined && bound !== undefined && !allowed) {
     // Bound for reading only: a proposal goes out only with the build's own credential.

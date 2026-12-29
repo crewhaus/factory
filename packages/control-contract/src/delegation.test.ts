@@ -756,6 +756,7 @@ describe("the area module", () => {
       "test_or_setup",
       "unusual_file",
       "review_required",
+      "skips_checks",
       "over_limit",
       "not_routine",
       "stale",

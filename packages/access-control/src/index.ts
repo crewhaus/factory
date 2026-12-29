@@ -132,6 +132,7 @@ export {
   type ProjectionReport,
   approverReadFromRecords,
   decideClassOf,
+  ownerHomeUrl,
 } from "./projection";
 export type {
   CredentialRow,

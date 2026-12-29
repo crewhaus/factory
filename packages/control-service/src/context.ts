@@ -18,6 +18,8 @@ export type ControlMode = "server" | "resident" | "direct" | "client";
 export type ControlCore = {
   readonly mode: ControlMode;
   readonly hangarRoot: string;
+  /** Home's own configured address, when its owner set one. */
+  readonly homeUrl?: string;
   readonly identity: LocalIdentity;
   readonly now: () => number;
   readonly probe: LeaseProbe;

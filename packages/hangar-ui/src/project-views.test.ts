@@ -192,7 +192,7 @@ describe("a connection that could not be checked", () => {
 
   test("a failure another check would not fix says what would, as Home answered it", () => {
     const next = bindingNextStep(
-      "/nowhere",
+      undefined,
       "app",
       { sync: "failed", why: WHY.otherFolder },
       ` --harness ${HRN}`,

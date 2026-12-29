@@ -27,6 +27,7 @@ import {
   type ToolSite,
   readmeToolFacts,
   resolveBuiltinTools,
+  stampedBlocks,
 } from "@crewhaus/tool-categories";
 
 /**
@@ -96,7 +97,7 @@ export function emitWorkflow(ir: IrWorkflowV0, opts: EmitWorkflowOptions = {}): 
   const files = [
     {
       path: "agent.ts",
-      content: renderAgent(ir, opts.evalEntry === true),
+      content: renderAgent(ir, opts.evalEntry === true, opts.specHash),
     },
   ];
   // Item 42 — generated bundle README; default ON (`crewhaus compile
@@ -977,8 +978,8 @@ const EVAL_EXIT_CONST = `
 const __EVAL_EXIT: number = (EXIT_CODES as Record<string, number>)["evaluation"] ?? 35;
 `;
 
-function renderAgent(ir: IrWorkflowV0, evalEntry = false): string {
-  const tools = resolveStepTools(ir.steps, ir);
+function renderAgent(ir: IrWorkflowV0, evalEntry = false, specHash?: string): string {
+  const tools = resolveStepTools(ir.steps, stampedBlocks(ir, specHash));
   const importBlock = tools.imports.length > 0 ? `${tools.imports.join("\n")}\n` : "";
   // `tool_config` registrations run once, at module load, before any step.
   const toolInitBlock = tools.inits.length > 0 ? `${tools.inits.join("\n")}\n` : "";

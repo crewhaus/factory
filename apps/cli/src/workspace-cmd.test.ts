@@ -10,15 +10,18 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
-import { writeHarnessIdentity } from "@crewhaus/control-records";
+import { WORKSPACE_BINDINGS_FILE, writeHarnessIdentity } from "@crewhaus/control-records";
 import { readAttempts } from "@crewhaus/tool-work/work-items";
+import { NOT_ACTIVE_BINDINGS, NO_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
 // The package's own test set-up: a fake code host with a real git server half.
-import { writeBindings } from "../../../packages/tool-work/src/workspace/bindings";
 import { appendOutcome } from "../../../packages/tool-work/src/workspace/records";
 import {
   type Bench,
   HARNESS,
+  OTHER_SPEC_HASH,
+  SPEC_HASH,
   bench,
+  bindActiveBuild,
   deployCeiling,
   hostRunner,
   judgeThat,
@@ -65,7 +68,7 @@ async function delivering() {
       }),
     ],
   };
-  writeBindings(w.harness, b.bindings);
+  await bindActiveBuild(w.harness, b.bindings);
   const engine = b.engine({ checkRunner: hostRunner() });
   const wi = await b.item();
   const opened = await engine.open(wi, { actor: HARNESS });
@@ -91,17 +94,26 @@ function tree(dir: string): Record<string, string> {
 
 describe("crewhaus workspace", () => {
   test(
-    "an empty list says which: nothing declared, or nothing opened yet",
+    "an empty list says which: no settings written, or nothing opened yet",
     async () => {
       const w = await world();
-      expect((await w.run(["list"])).lines[0]).toContain("delivers no work to a repository");
+      expect(await w.run(["list"])).toEqual({ lines: [NO_BINDINGS], exitCode: 0 });
       const b = await bench(w.harness);
       benches.push(b);
-      writeBindings(w.harness, b.bindings);
+      await bindActiveBuild(w.harness, b.bindings);
       expect(await w.run(["list"])).toEqual({
         lines: ["No workspace yet. A run opens one when it starts on an accepted item."],
         exitCode: 0,
       });
+      // Another build's bindings are none, and the list says what to do.
+      writeBindings(w.harness, { ...b.bindings, specHash: OTHER_SPEC_HASH });
+      expect(await w.run(["list"])).toEqual({ lines: [NOT_ACTIVE_BINDINGS], exitCode: 0 });
+      // A file that can't be read is named, with what to do.
+      writeFileSync(join(w.harness, WORKSPACE_BINDINGS_FILE), "{");
+      const unread = await w.run(["list"]);
+      expect(unread.exitCode).toBe(0);
+      expect(unread.lines[0]).toMatch(/bindings\.json is not readable; start the harness again/);
+      writeBindings(w.harness, { ...b.bindings, specHash: SPEC_HASH });
       const wi = await b.item();
       const none = await w.run(["show", wi]);
       expect(none.exitCode).toBe(EXIT_FOR_ERROR.not_found);
