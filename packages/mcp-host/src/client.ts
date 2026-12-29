@@ -237,7 +237,7 @@ export class McpClient {
       return [{ build: () => factory(this.config) }];
     }
     if (this.config.transport !== "sse") {
-      return [{ build: () => defaultTransportFactory(this.config) }];
+      return [{ build: () => defaultTransportFactory(this.config, this.name) }];
     }
     const all = httpTransportCandidates(this.config);
     // Already know which wire this endpoint speaks — go straight to it.
@@ -712,24 +712,29 @@ function defaultClientFactory(info: { name: string; version: string }): Client {
   return new Client(info, { capabilities: {} });
 }
 
-function defaultTransportFactory(config: McpServerConfig): McpClientLikeTransport {
+function defaultTransportFactory(config: McpServerConfig, server: string): McpClientLikeTransport {
   if (config.transport === "stdio") {
     const launch = stdioLaunch(config.command, config.args);
     return new StdioClientTransport({
       command: launch.command,
       args: launch.args,
-      // `env: undefined` makes the SDK fall back to its safe default
-      // (DEFAULT_INHERITED_ENV_VARS). When the config DOES declare env,
-      // merge it ON TOP of that same default set — the SDK treats an
+      // The SDK's safe default set (DEFAULT_INHERITED_ENV_VARS), the config's
+      // own env ON TOP of it, and who started the server — the SDK treats an
       // explicit `env` as the child's ENTIRE environment, so passing the
       // overrides alone used to strip PATH/HOME AND meant an explicitly
       // configured secret (e.g. THREDZ_API_KEY, not on the allowlist)
       // was the child's only variable while still losing everything a
       // spawned `npx`/`node` needs to run. This spread is the actual
       // secret-delivery fix: explicit keys survive the SDK allowlist.
-      ...(config.env !== undefined ? { env: buildStdioChildEnv(config.env) } : {}),
+      env: buildStdioChildEnv(config.env ?? {}, server),
     });
   }
+  return legacySseTransport(config);
+}
+
+function legacySseTransport(
+  config: Extract<McpServerConfig, { transport: "sse" }>,
+): McpClientLikeTransport {
   // SSE — the SDK accepts a URL and request init; we layer headers via
   // requestInit so the SSE GET and the POST messages both carry them.
   const sseOpts: ConstructorParameters<typeof SSEClientTransport>[1] = {};
@@ -770,7 +775,7 @@ export function httpTransportCandidates(
 ): ReadonlyArray<{ readonly wire: HttpMcpWire; readonly build: () => McpClientLikeTransport }> {
   return [
     { wire: "streamable-http", build: () => streamableHttpTransport(config) },
-    { wire: "http-sse", build: () => defaultTransportFactory(config) },
+    { wire: "http-sse", build: () => legacySseTransport(config) },
   ];
 }
 
@@ -809,15 +814,48 @@ export function stdioLaunch(
 }
 
 /**
+ * What a server is told about who started it, as `crewhaus` reads it. Its tools are an
+ * agent's, so the agent's tool is the server, named as its tools carry it
+ * (`mcp__<server>`); a job of Home's or an API run, and whether Home decided its owner's
+ * part, are as this process has them; and no remote Home and no lease is named, as for any
+ * program an agent's tool starts (`agentChildEnv`, `@crewhaus/tool-safety/env`). Literal
+ * copies of names `@crewhaus/harness-supervisor/job-kinds` exports, because this package
+ * does not depend on the supervisor; apps/cli's `run-programs.test.ts` holds them equal.
+ */
+const startedBy = (
+  server: string,
+  parent: Readonly<Record<string, string | undefined>>,
+): Readonly<Record<string, string>> => ({
+  CREWHAUS_HOME_JOB: parent["CREWHAUS_HOME_JOB"] ?? "",
+  CREWHAUS_HOME_JOB_OWNER: parent["CREWHAUS_HOME_JOB_OWNER"] ?? "",
+  CREWHAUS_AGENT_TOOL: `mcp__${server}`,
+  CREWHAUS_SERVER: "",
+  CREWHAUS_LEASE_REF: "",
+});
+
+/**
  * Merge the SDK's safe default child environment (`getDefaultEnvironment()`
  * — HOME/PATH/SHELL/… per `DEFAULT_INHERITED_ENV_VARS`) with the config's
- * explicit `env`, explicit keys winning. Extracted (and exported) so the
- * merge is unit-testable without spawning a real subprocess.
+ * explicit `env`, explicit keys winning, and lay {@link startedBy} over both.
+ * Those names are always there, empty ones included: Bun fills a missing name
+ * from the env files of the folder a program starts in. Every spelling of them
+ * in `env` gets the same value, since they are one name on Windows. Extracted
+ * (and exported) so the merge is unit-testable without spawning a subprocess.
  *
  * @internal exported for tests only; not part of the public package surface.
  */
-export function buildStdioChildEnv(env: Readonly<Record<string, string>>): Record<string, string> {
-  return { ...getDefaultEnvironment(), ...env };
+export function buildStdioChildEnv(
+  env: Readonly<Record<string, string>>,
+  server: string,
+  parent: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = { ...getDefaultEnvironment(), ...env };
+  const marks = startedBy(server, parent);
+  for (const name of Object.keys(out)) {
+    const mark = marks[name.toUpperCase()];
+    if (mark !== undefined) out[name] = mark;
+  }
+  return { ...out, ...marks };
 }
 
 /**

@@ -25,6 +25,7 @@ import { settingsFilePath } from "@crewhaus/permission-engine";
 import { publishLedger, workLedger } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "@crewhaus/tool-work/workspace";
 import { readWorkspaces, workspacesLedger } from "../../tool-work/src/work-items/delivery";
+import { SPEC_HASH, bindActiveBuild } from "../../tool-work/src/workspace/test-helpers";
 import { raiseMergeDecisions } from "./merges";
 import { retryOnceCandidates } from "./recovery";
 import { endExpiredRules } from "./rules";
@@ -140,7 +141,12 @@ async function mergesOf(n: number, decided?: object) {
   const deployed = {
     id: mintId("dep", { now: NOW }),
     harness: HRN,
-    artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts" },
+    artifact: {
+      digest: "d".repeat(64),
+      specHash: SPEC_HASH,
+      shape: "cli",
+      entry: "dist/agent.ts",
+    },
     policyRevision: `sha256:${"1".repeat(64)}`,
     delegation: {
       maxDays: 30,
@@ -159,7 +165,7 @@ async function mergesOf(n: number, decided?: object) {
   const deployments = deploymentsLedger(harness);
   await casAppend(deployments, deployed.id, null, { ...deployed, state: "prepared" });
   await casAppend(deployments, deployed.id, "prepared", { ...deployed, state: "active" });
-  writeBindings(harness, BINDINGS as never);
+  writeBindings(harness, { ...BINDINGS, specHash: SPEC_HASH } as never);
   const ids = each(n, (i) => mintId("wi", { now: NOW + i }));
   plant(harness, workspacesLedger(harness), ids.map(workspace));
   // Published, and not judged yet: nothing is asked of the code host.
@@ -293,7 +299,7 @@ describe("one pass opens each record as often for thirty entries as for three", 
 
 test("a worktree stays open when its item was opened again while the one before it was closed", async () => {
   const harness = tempDir();
-  writeBindings(harness, BINDINGS as never);
+  await bindActiveBuild(harness, BINDINGS as never);
   const ids = each(2, (i) => mintId("wi", { now: NOW + i }));
   plant(
     harness,

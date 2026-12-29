@@ -344,7 +344,11 @@ describe("declined", () => {
     const store = openWorkStore(dir, { now: () => NOW + DAY });
     expect((await store.declineReason(wi, { reason: "other" }, PERSON)).ok).toBe(true);
     const before = store.get(wi);
-    const swept = await syncOutcomes(dir, { now: () => NOW + 2 * DAY, env: {} });
+    const swept = await syncOutcomes(dir, {
+      now: () => NOW + 2 * DAY,
+      env: {},
+      bindings: undefined,
+    });
     expect(swept).toMatchObject({ moved: 0 });
     expect(store.get(wi)).toEqual(before);
   });

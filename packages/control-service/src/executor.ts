@@ -30,6 +30,7 @@ import { type ApproverRead, type LeaseProbe, holderProvablyDead } from "@crewhau
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import type { AccessRecords } from "./areas/access-on-record";
 import type { GithubAccessPorts } from "./areas/lease-effects";
+import type { Acknowledgement, GateOutcome } from "./gates";
 import type { Outcome } from "./refusal";
 
 /**
@@ -47,6 +48,8 @@ export type ExecutorContext = {
   readonly harnessDir: string;
   /** Home's root, where the head keeps its records (the connection log among them). */
   readonly hangarRoot?: string;
+  /** Home's own configured address, for the links in what an executor posts. */
+  readonly homeUrl?: string;
   /**
    * The supervisor the head lends for this harness. Absent only for a kind its area
    * declares `unsupervised`: those act on records alone.
@@ -117,21 +120,57 @@ export type ActivationGateContext = {
   /** The stored actor ref that activates. */
   readonly actor: string;
   readonly now: number;
+  /** Whether that is the harness's owner, and what they accept in place of evidence. */
+  readonly actorIsOwner?: boolean;
+  readonly acknowledge?: readonly Acknowledgement[];
+  /** Home's root, whose connections and people the checks read; the environment's by default. */
+  readonly hangarRoot?: string;
+  /** This CrewHaus's version; the one this package was released with by default. */
+  readonly version?: string;
+  /**
+   * What several gates read, read once per activation: the first gate that names a fact
+   * collects it, and every other is given the same one. Absent: a gate collects its own.
+   */
+  readonly facts?: <T>(name: string, collect: () => Promise<T>) => Promise<T>;
 };
 
 /** A check every activation passes, in composition order. */
 export type ActivationGate = {
   readonly name: string;
   check(ctx: ActivationGateContext): Promise<
-    | { readonly ok: true }
+    | {
+        readonly ok: true;
+        /** The owner accepted what is missing: `code` says what. */
+        readonly acknowledged?: true;
+        readonly code?: string;
+      }
     | {
         readonly ok: false;
         readonly reason: string;
         readonly verb?: string;
         /** The quorum whose answer would lift the refusal, when one would. */
         readonly quorum?: DeployQuorumSubject;
+        /** How it stands, when that is not a plain failure, and why as a closed word. */
+        readonly result?: Exclude<GateOutcome, "passed" | "acknowledged">;
+        readonly code?: string;
+        /** What the owner would have to accept. */
+        readonly ack?: readonly Acknowledgement[];
+        /** Each problem with its own command, when there may be several. */
+        readonly findings?: GateLine["findings"];
       }
   >;
+};
+
+/** One gate's answer about one activation, as every head lists it. */
+export type GateLine = {
+  readonly gate: string;
+  readonly result: GateOutcome;
+  readonly code?: string;
+  readonly say?: string;
+  readonly verb?: string;
+  readonly ack?: readonly Acknowledgement[];
+  /** Each problem it found, with what puts that one right. */
+  readonly findings?: readonly { readonly say: string; readonly verb?: string }[];
 };
 
 /** What a retire shows each revoker: the harness, who retires it, and when. */

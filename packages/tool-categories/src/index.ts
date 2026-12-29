@@ -59,16 +59,21 @@ export { DISPLAY_CONTROL_SOURCE } from "./display-controls";
 export {
   COMMAND_WRAPPER_PROGRAMS,
   SHIP_COMMAND_FAMILIES,
+  SHIP_COMMANDS_BY_GLOB,
+  SHIP_COMMAND_GLOBS,
   SHIP_PROGRAM_NAMES,
   commandWrapperOf,
+  goesOnToCommand,
   holdsRunWord,
   shipCommandFamilyOf,
+  shipProgramOf,
 } from "./ship-commands";
 export {
   type RepositoryBindingConfig,
   type RepositoryBootConfig,
   type SpecChainBlocks,
   type SpecRepositoryBlocks,
+  stampedBlocks,
   type ToolConfigCheck,
   type ToolConfigEnv,
   type ToolConfigInit,

@@ -140,7 +140,10 @@ export const JOB_CHOICES = Object.freeze({
     "Run the checks",
     "Checks the harness's setup and says what it finds. It changes nothing.",
   ],
-  compile: ["Recompile", "Rebuilds the bundle from the spec."],
+  compile: [
+    "Recompile",
+    "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
+  ],
   optimize: [
     "Queue an optimize run",
     "Starts an optimize run. It uses model credits and proposes changes for you to review.",

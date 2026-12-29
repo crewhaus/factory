@@ -39,7 +39,7 @@
  * gate — so a structurally-correct spec is green whatever it declares, and
  * "gated" (exit 0) vs "failed" (exit 1) is the distinction a caller reads.
  */
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { CompilerError } from "@crewhaus/errors";
@@ -446,7 +446,9 @@ function bundlePathRefusal(root: string, path: string): string | undefined {
  * written when the bundle ships none, and the same three steps run through
  * `runner`. Every path is checked before anything is written: one that is
  * absolute or leaves the directory is refused with a `CompilerError`, and no
- * directory is made.
+ * directory is made. The directory is gone when this answers, whichever way.
+ *
+ * First consumer: `crewhaus compile --stage --check`.
  */
 export async function checkBuild(
   files: Bundle["files"],
@@ -458,27 +460,31 @@ export async function checkBuild(
     if (refusal !== undefined) throw new CompilerError(`checkBuild: ${refusal}`);
   }
   const outDir = mkdtempSync(join(opts.tmpRoot, "crewhaus-check-build-"));
-  for (const file of files) {
-    const target = resolve(outDir, file.path);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, file.content);
+  try {
+    for (const file of files) {
+      const target = resolve(outDir, file.path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, file.content);
+    }
+    const ensureManifest = (bundleFiles: Bundle["files"], dir: string): void => {
+      if (bundleFiles.some((f) => f.path === "package.json")) return;
+      if (existsSync(join(dir, "package.json"))) return;
+      writeFileSync(
+        join(dir, "package.json"),
+        buildBundlePackageJson(collectCrewhausDeps(bundleFiles), opts.compiledWith, opts.stamp),
+      );
+    };
+    return await runCompileCheck({
+      target: opts.target,
+      bundle: { files },
+      outDir,
+      runner: opts.runner,
+      ensureManifest,
+      ...(opts.env !== undefined ? { env: opts.env } : {}),
+      ...(opts.bootTimeoutMs !== undefined ? { bootTimeoutMs: opts.bootTimeoutMs } : {}),
+      ...(opts.installTimeoutMs !== undefined ? { installTimeoutMs: opts.installTimeoutMs } : {}),
+    });
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
   }
-  const ensureManifest = (bundleFiles: Bundle["files"], dir: string): void => {
-    if (bundleFiles.some((f) => f.path === "package.json")) return;
-    if (existsSync(join(dir, "package.json"))) return;
-    writeFileSync(
-      join(dir, "package.json"),
-      buildBundlePackageJson(collectCrewhausDeps(bundleFiles), opts.compiledWith, opts.stamp),
-    );
-  };
-  return runCompileCheck({
-    target: opts.target,
-    bundle: { files },
-    outDir,
-    runner: opts.runner,
-    ensureManifest,
-    ...(opts.env !== undefined ? { env: opts.env } : {}),
-    ...(opts.bootTimeoutMs !== undefined ? { bootTimeoutMs: opts.bootTimeoutMs } : {}),
-    ...(opts.installTimeoutMs !== undefined ? { installTimeoutMs: opts.installTimeoutMs } : {}),
-  });
 }

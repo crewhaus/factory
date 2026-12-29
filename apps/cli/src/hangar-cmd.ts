@@ -120,6 +120,7 @@ import { inviteAsLocalUser } from "./access-cmd";
 import { cliAgreementPort } from "./agreement-port";
 import { assistantModel } from "./assistant-model";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
 import { rotateTokenVerb } from "./hangar-rotate";
 import {
@@ -138,6 +139,7 @@ import {
 } from "./lan-address";
 import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
+import { printable } from "./printable";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
 import {
   openResidentLog,
@@ -917,6 +919,9 @@ function parseServeFlags(argv: readonly string[]): ServeFlags {
   return flags;
 }
 
+/** Whether `serve`'s tokens boot nothing but the throwaway console `--smoke` checks. */
+export const onlySmokes = (argv: readonly string[]): boolean => parseServeFlags(argv).smoke;
+
 /** A marker the embedded UI shell must carry — asserted by `--smoke` so a
  *  compiled binary that lost the static-asset embedding fails loudly. */
 const UI_SHELL_MARKER = "Hangar — CrewHaus";
@@ -1537,7 +1542,9 @@ export async function confirmAtTerminal(
     return await new Promise<boolean>((resolve) => {
       rl.once("close", () => resolve(false));
       rl.once("SIGINT", () => resolve(false));
-      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+      rl.question(printable(`${question} [y/N] `), (answer) =>
+        resolve(/^y(es)?$/i.test(answer.trim())),
+      );
     });
   } finally {
     rl.close();
@@ -1592,6 +1599,7 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
         control ??= wireControl(
           {
             hangarRoot,
+            ...homeAddress(hangarRoot, opts.cwd),
             identity: opts.identity ?? currentLocalIdentity(),
             ...(opts.now !== undefined ? { now: opts.now } : {}),
             probe: withOwnStartTime(createProcessOps()),

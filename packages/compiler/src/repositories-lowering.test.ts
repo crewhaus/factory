@@ -5,6 +5,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { specRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
 import { CORPUS_TODAY, corpusFileDigests } from "./__fixtures__/delta-090/regenerate";
 import { ABSENT_CORPUS } from "./absent-corpus";
@@ -21,9 +22,12 @@ const present = JSON.parse(
 
 const filesOf = (yaml: string) => compile(yaml, { today: CORPUS_TODAY }).files;
 
-/** The one call the block compiles to, its keys in the order the IR gives them. */
-const CALL =
-  'bindWorkspaceRepositories({"repositories":[{"name":"app","host":"github","repo":"acme/budget-app","base":"trunk","branchPrefix":"steward/","checks":[["bun","install","--frozen-lockfile"],["bun","test"]],"checkTimeoutMs":300000,"checkImage":"oven/bun:1","pullRequests":{"draft":false,"maxFiles":10,"maxLines":400,"revalidate":"refresh","require":["checks","acceptance"]},"server":{"api":"http://127.0.0.1:8098","git":"http://127.0.0.1:8099"},"allowPrivateTarget":true},{"name":"zeta","host":"github","repo":"acme/zeta","base":"main","branchPrefix":"crewhaus/","checks":[],"checkTimeoutMs":600000,"pullRequests":{"draft":true,"maxFiles":20,"maxLines":800,"revalidate":"rebase","require":["acceptance"]},"server":{"api":"https://api.github.com","git":"https://github.com"}}],"tokenEnv":"GITHUB_TOKEN","intent":{"purpose":"Keep the budgeting app reliable and fast.","excludes":["UI redesigns"]}});';
+/**
+ * The one call the block compiles to: its keys in the order the IR gives them, then the
+ * revision of the spec text.
+ */
+const callOf = (yaml: string) =>
+  `bindWorkspaceRepositories({"repositories":[{"name":"app","host":"github","repo":"acme/budget-app","base":"trunk","branchPrefix":"steward/","checks":[["bun","install","--frozen-lockfile"],["bun","test"]],"checkTimeoutMs":300000,"checkImage":"oven/bun:1","pullRequests":{"draft":false,"maxFiles":10,"maxLines":400,"revalidate":"refresh","require":["checks","acceptance"]},"server":{"api":"http://127.0.0.1:8098","git":"http://127.0.0.1:8099"},"allowPrivateTarget":true},{"name":"zeta","host":"github","repo":"acme/zeta","base":"main","branchPrefix":"crewhaus/","checks":[],"checkTimeoutMs":600000,"pullRequests":{"draft":true,"maxFiles":20,"maxLines":800,"revalidate":"rebase","require":["acceptance"]},"server":{"api":"https://api.github.com","git":"https://github.com"}}],"tokenEnv":"GITHUB_TOKEN","intent":{"purpose":"Keep the budgeting app reliable and fast.","excludes":["UI redesigns"]},"specHash":"${specRevision(yaml)}"});`;
 
 describe("repositories", () => {
   test("the present golden covers exactly the five specs", () => {
@@ -44,9 +48,10 @@ describe("repositories", () => {
     test(`${name}: one call, its keys in order, and the intent nowhere else`, () => {
       const files = filesOf(yaml);
       const code = files.map((f) => f.content).join("\n");
-      expect(code).toContain(CALL);
+      const call = callOf(yaml);
+      expect(code).toContain(call);
       for (const file of files) {
-        const rest = file.content.split(CALL).join("");
+        const rest = file.content.split(call).join("");
         expect({ path: file.path, holds: rest.includes(INTENT_MARKER) }).toEqual({
           path: file.path,
           holds: false,
@@ -61,6 +66,13 @@ describe("repositories", () => {
       expect(readme).not.toContain("acme/budget-app");
       // The token's variable is named; nothing reads it at boot.
       expect(code).not.toContain("process.env.GITHUB_TOKEN");
+    });
+
+    test(`${name}: the entry an evaluation runs carries the same revision`, () => {
+      const files = compile(yaml, { today: CORPUS_TODAY, evalEntry: true }).files;
+      const calls = files.flatMap((f) => f.content.match(/bindWorkspaceRepositories\(\{.*/g) ?? []);
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) expect(call).toEndWith(`"specHash":"${specRevision(yaml)}"});`);
     });
 
     test(`${name}: no warning says the block or the codehost key does nothing`, () => {
@@ -141,13 +153,13 @@ describe("repositories", () => {
       filesOf(one)
         .map((f) => f.content)
         .join("\n"),
-    ).toContain('"judge":{"model":"claude-sonnet-5"}});');
+    ).toContain('"judge":{"model":"claude-sonnet-5"},"specHash":"');
     const panel = `${yaml}evaluation: {grader: {type: llm_judge, criteria: good, judges: [claude-opus-4-7, claude-sonnet-5]}}\n`;
     expect(
       filesOf(panel)
         .map((f) => f.content)
         .join("\n"),
-    ).toContain('"judge":{"model":"claude-opus-4-7"}});');
+    ).toContain('"judge":{"model":"claude-opus-4-7"},"specHash":"');
   });
 
   test("a token variable written with a $ is not copied, and two that differ stop the compile", () => {

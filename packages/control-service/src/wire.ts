@@ -96,6 +96,11 @@ export type AuthorizeHow = {
 export type ControlDeps = {
   /** Home's root: its own command ledger and the access records. */
   readonly hangarRoot: string;
+  /**
+   * Home's own address, as its owner configured it: the only one that what Home posts to a code
+   * host links to. Never one a request or a harness's folder names.
+   */
+  readonly homeUrl?: string;
   /** The live directory of a registered harness. */
   readonly harnessDirOf?: (hrn: string) => string | undefined;
   /** Every registered harness's live directory, for Home's recovery. The CLI has none. */
@@ -309,6 +314,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   const core: ControlCore = {
     mode: options.mode,
     hangarRoot: deps.hangarRoot,
+    ...(deps.homeUrl !== undefined ? { homeUrl: deps.homeUrl } : {}),
     identity: deps.identity,
     now,
     probe: deps.probe,

@@ -183,7 +183,7 @@ describe("resolveMcpServerConfig carries the spec's tool_flags (0.7.1)", () => {
 
 describe("buildStdioChildEnv (SDK allowlist delivery fix)", () => {
   test("explicit keys are merged ON TOP of getDefaultEnvironment()", () => {
-    const merged = buildStdioChildEnv({ THREDZ_API_KEY: "sk-789" });
+    const merged = buildStdioChildEnv({ THREDZ_API_KEY: "sk-789" }, "thredz");
     // The explicit key survives…
     expect(merged["THREDZ_API_KEY"]).toBe("sk-789");
     // …AND the SDK's safe default set is still present (PATH is on
@@ -193,7 +193,57 @@ describe("buildStdioChildEnv (SDK allowlist delivery fix)", () => {
   });
 
   test("explicit keys win over inherited defaults on collision", () => {
-    const merged = buildStdioChildEnv({ PATH: "/custom/bin" });
+    const merged = buildStdioChildEnv({ PATH: "/custom/bin" }, "tools");
     expect(merged["PATH"]).toBe("/custom/bin");
+  });
+
+  /** The names of ours in an environment. */
+  const ours = (env: Readonly<Record<string, string>>) =>
+    Object.fromEntries(Object.entries(env).filter(([k]) => k.toUpperCase().startsWith("CREWHAUS")));
+  const AS_A_TOOL = {
+    CREWHAUS_AGENT_TOOL: "mcp__notes",
+    CREWHAUS_SERVER: "",
+    CREWHAUS_LEASE_REF: "",
+  };
+
+  test("a server is told that an agent's tool starts it, and which job it runs in", () => {
+    expect(ours(buildStdioChildEnv({}, "notes", {}))).toEqual({
+      ...AS_A_TOOL,
+      CREWHAUS_HOME_JOB: "",
+      CREWHAUS_HOME_JOB_OWNER: "",
+    });
+    expect(
+      ours(
+        buildStdioChildEnv({}, "notes", {
+          CREWHAUS_HOME_JOB: "1",
+          CREWHAUS_HOME_JOB_OWNER: "1",
+          CREWHAUS_AGENT_TOOL: "Bash",
+          CREWHAUS_SERVER: "studio",
+          CREWHAUS_LEASE_REF: "lease_x",
+          CREWHAUS_OTHER: "not passed on",
+        }),
+      ),
+    ).toEqual({ ...AS_A_TOOL, CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "1" });
+  });
+
+  test("the configured env changes none of it, in any letter case", () => {
+    const merged = buildStdioChildEnv(
+      {
+        CREWHAUS_AGENT_TOOL: "",
+        crewhaus_agent_tool: "",
+        Crewhaus_Home_Job: "",
+        CREWHAUS_HOME_JOB_OWNER: "1",
+        CREWHAUS_SERVER: "studio",
+      },
+      "notes",
+      { CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "" },
+    );
+    expect(ours(merged)).toEqual({
+      ...AS_A_TOOL,
+      crewhaus_agent_tool: "mcp__notes",
+      Crewhaus_Home_Job: "1",
+      CREWHAUS_HOME_JOB: "1",
+      CREWHAUS_HOME_JOB_OWNER: "",
+    });
   });
 });

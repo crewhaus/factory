@@ -82,6 +82,7 @@ export {
   createDecisions,
   governedAncestorsOf,
   harnessForSessionRoot,
+  isHarnessOwner,
   principalOfActor,
   settingsWriteClass,
 } from "./decisions";
@@ -266,6 +267,7 @@ export {
   type ExecutorStamp,
   type Gate,
   type GateContext,
+  type GateLine,
   type ReconcileContext,
   type Reconciler,
   type Reconciliation,
@@ -283,16 +285,29 @@ export {
   type ActivationRequest,
   type AdmitOptions,
   GATES_NOT_RUN,
+  type GatesWord,
+  NOT_KEPT_MESSAGE,
   PROTECTED_ENVIRONMENT_GATE,
+  type RecordedGate,
   type StartHead,
   activateDeployment,
+  activationGateLines,
   admitExplicitStart,
   deploymentIdOf,
   ensureHarnessIdentity,
+  gatesOf,
   isServiceActor,
   protectedEnvironmentGate,
   reconcileActivation,
+  reconcilePrepared,
 } from "./deployments";
+export {
+  type RollbackAnswer,
+  type RollbackRequest,
+  reconcileRollback,
+  rollbackDeployment,
+} from "./rollback";
+export { CREATION_ACTIVATION_GATES, collectGateFacts } from "./areas/creation-gates";
 export {
   FINGERPRINT_LABEL,
   IDEMPOTENCY_TTL_MS,

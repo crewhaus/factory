@@ -13,9 +13,8 @@
  *
  * A decision counts by who makes it: the local user, as the member Home's access
  * records link them to. `--by` is a label shown with the decision and grants no
- * authority. A command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set) decides
- * nothing: a person decides approvals. So does one Home runs for someone it did not decide
- * is the owner (`notAPerson`).
+ * authority. A person decides approvals: every change is a person's verb in
+ * `./verb-starters`, which the dispatch asks before the verb runs.
  *
  * A request for the settings someone chose for a new harness is listed and shown with what
  * each setting would be and what it is now, to who may decide it, and `grant` shows them
@@ -75,6 +74,8 @@ import {
 import { cliAgreementSettings } from "./agreement-port";
 import {
   DEFER_REASON_CODES,
+  PRIVATE_INPUT,
+  type PrintedApproval,
   SUPERSEDE_REASON_CODES,
   alreadyDecidedMessage,
   formatApprovalDetail,
@@ -82,9 +83,9 @@ import {
   invalidReasonMessage,
   listedApprovals,
   withdrawnMessage,
+  withoutPrivateInput,
 } from "./approvals-cli";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
-import { notAPerson } from "./owner-check";
 import { displayPattern, escapeControls, jsonOut, printable, printableLines } from "./printable";
 import { maskedValue } from "./runs-inspect";
 import { shellQuote } from "./schedule-generate";
@@ -94,12 +95,8 @@ export { displayPattern } from "./printable";
 /** Where the store lives under a harness. */
 const SESSIONS_SUBDIR = join(".crewhaus", "sessions");
 
-/** The variable a tool's child carries; under it, nothing is decided. */
+/** The variable a tool's child carries. */
 export { AGENT_TOOL_ENV };
-
-/** What a command started by an agent's tool is told. */
-export const AGENT_TOOL_REFUSAL =
-  "This command was started by an agent's tool; a person decides approvals.";
 
 /** The line printed when a session root found through the environment names several harnesses. */
 export const NO_HARNESS_LINE =
@@ -116,9 +113,6 @@ export const NO_HARNESS_FOLDER_LINE =
 export function decidedHereLine(harnessDir: string): string {
   return `These approvals are kept outside the harness's own sessions folder. ${harnessDir} decides them: its approver list applies, and a standing rule made here covers every run of that harness.`;
 }
-
-/** The sub-verbs that change something, and so refuse under an agent's tool. */
-const CHANGES: ReadonlySet<string> = new Set(["grant", "deny", "supersede", "defer", "revoke"]);
 
 /** `path` with its links followed, or as resolved when it cannot be. */
 function realOrResolved(path: string): string {
@@ -578,12 +572,11 @@ function widenPreview(
   });
   return {
     count: covered.length,
-    first: covered
-      .slice(0, 5)
-      .map(
-        (record) =>
-          `  ${record.id}  ${escapeControls(JSON.stringify(masked(record.input ?? null)))}`,
-      ),
+    first: withoutPrivateInput(covered.slice(0, 5), { harnessDir, rootDir }).map((record) =>
+      record.inputWithheld === true
+        ? `  ${record.id}  ${PRIVATE_INPUT}`
+        : `  ${record.id}  ${escapeControls(JSON.stringify(masked(record.input ?? null)))}`,
+    ),
   };
 }
 
@@ -731,13 +724,6 @@ export async function runApprovalsCommand(
     out(`${HELP.join("\n")}\n`);
     return 0;
   }
-  const agentTool = deps.env[AGENT_TOOL_ENV];
-  if (CHANGES.has(action) && agentTool !== undefined && agentTool !== "") {
-    return fail(EXIT_FOR_ERROR.forbidden, AGENT_TOOL_REFUSAL);
-  }
-  // Home runs its jobs as this computer's user, who may not be who asked for the job.
-  const notPerson = CHANGES.has(action) ? notAPerson(deps.env) : undefined;
-  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   const json = args.flags["json"] === true;
   const now = deps.now ?? (() => Date.now());
 
@@ -756,6 +742,11 @@ export async function runApprovalsCommand(
     str(args, "dir") !== undefined || harnessDir !== resolve(deps.cwd) ? harnessDir : undefined;
   const display = str(args, "by") ?? deps.env["CREWHAUS_USER"] ?? "cli";
   const actor: DecisionActor = { kind: "local", identity: deps.identity, display };
+  /** A record as it is printed: without its input when its conversation used private notes. */
+  const printed = (record: PendingApproval | null | undefined) =>
+    record === null || record === undefined
+      ? record
+      : withoutPrivateInput([record], { harnessDir, rootDir })[0];
   const UNREAD = "the requests for this harness's owner cannot be read; run `crewhaus doctor` here";
 
   if (action === "list" || action === "show") {
@@ -771,7 +762,8 @@ export async function runApprovalsCommand(
       const requests = await settingsRequests(harnessDir, actor, deps, now());
       const open = (requests ?? []).filter((r) => r.state === "pending" || r.state === "granted");
       if (json) {
-        out(`${jsonOut([...list, ...open.map(requestJson)])}\n`);
+        const rows = withoutPrivateInput(list, { harnessDir, rootDir });
+        out(`${jsonOut([...rows, ...open.map(requestJson)])}\n`);
       } else {
         if (list.length > 0 || open.length === 0) out(formatApprovalsTable(list));
         if (open.length > 0) {
@@ -798,10 +790,11 @@ export async function runApprovalsCommand(
     }
     const found = folded.records.find((a: PendingApproval) => a.id === id);
     if (found === undefined) return fail(1, `no approval "${id}" under ${rootDir}`);
+    const shown = printed(found) as PrintedApproval;
     out(
       json
-        ? `${jsonOut(found)}\n`
-        : formatApprovalDetail(found, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
+        ? `${jsonOut(shown)}\n`
+        : formatApprovalDetail(shown, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
     );
     return 0;
   }
@@ -880,8 +873,8 @@ export async function runApprovalsCommand(
     out(
       json
         ? `${jsonOut({
-            record: answer.record,
-            fresh: answer.fresh,
+            record: printed(answer.record),
+            fresh: printed(answer.fresh),
             ...(answer.derivedRules !== undefined ? { derivedRules: answer.derivedRules } : {}),
           })}\n`
         : `superseded ${id} — ${answer.fresh.toolName}; ${answer.fresh.id} now waits for a decision: crewhaus approvals grant|deny ${answer.fresh.id}${ruleNotes}\n`,
@@ -935,7 +928,7 @@ export async function runApprovalsCommand(
     }
     out(
       json
-        ? `${jsonOut(answer.record)}\n`
+        ? `${jsonOut(printed(answer.record))}\n`
         : `deferred ${id} until ${answer.record?.deferredUntil ?? until} (${reason})\n`,
     );
     return 0;
@@ -982,7 +975,9 @@ export async function runApprovalsCommand(
     );
     for (const line of preview.first) out(`${line}\n`);
     confirm = (
-      await deps.ask(`Type the tool's name (${record.toolName}) to make this wider rule: `)
+      await deps.ask(
+        printable(`Type the tool's name (${record.toolName}) to make this wider rule: `),
+      )
     ).trim();
   }
 
@@ -1085,7 +1080,7 @@ export async function runApprovalsCommand(
                   proposal: answer.proposal,
                   ...(answer.rule !== undefined ? { rule: answer.rule } : {}),
                 }
-              : answer.record,
+              : printed(answer.record),
       )}\n`,
     );
   } else if (answer.adoption !== undefined) {
@@ -1276,7 +1271,7 @@ export function settingsWriteRefusal(
 async function askAtTerminal(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return await new Promise<string>((done) => rl.question(question, done));
+    return await new Promise<string>((done) => rl.question(printable(question), done));
   } finally {
     rl.close();
   }

@@ -251,18 +251,20 @@ function stateOf(fact: ApprovalFact, now: number) {
 
 /**
  * What may be done about a request: allow or refuse it, and for one request alone, allow
- * it from now on (an owner's narrow rule) or allow it once and ask the owner for that. A
- * question is answered, never allowed or refused.
+ * it from now on (an owner's narrow rule) or allow it once and ask the owner for that. One
+ * about people, or private to the reader (`once`), is allowed once and never from now on,
+ * since a rule holds the call's own words. A question is answered, never allowed or refused.
  */
 function choicesOf(
   kind: AttentionKind,
   att: string,
   count: number,
   needs: DecisionClass,
+  once: boolean,
 ): AttentionChoice[] {
   if (kind === "question") return [];
   const ids =
-    count === 1
+    count === 1 && !once
       ? (["grant", "deny", "grant-always", "grant-propose"] as const)
       : (["grant", "deny"] as const);
   return ids.map((id) => decideChoice(att, id, id === "grant-always" ? "owner" : needs));
@@ -357,9 +359,13 @@ export function approvalItems(
       : undefined;
     const fallback = shown.find((fact) => fact.ifUnanswered !== undefined)?.ifUnanswered;
     const binding = shown.length === 1 ? first.bindingDigest : undefined;
-    // An ask about people carries the mark Home's exit withholds such items by.
+    // An ask about people carries the mark the notice planner and the search index go by.
     const people = shown.some((fact) => fact.sensitivity === "people");
-    const content = ctx.content && open;
+    // One request withheld withholds the whole body, which holds them all.
+    const { requestShown } = ctx;
+    const hidden =
+      open && (requestShown === undefined || !shown.every((fact) => requestShown(fact)));
+    const content = ctx.content && open && !hidden;
     const body =
       content && bodies !== undefined
         ? shown.length === 1
@@ -398,7 +404,13 @@ export function approvalItems(
         state: stateOf(fact, now).state,
       })),
       choices: open
-        ? choicesOf(kind, attIdOf(harness, kind, approvalKeyOf(first)), shown.length, needs)
+        ? choicesOf(
+            kind,
+            attIdOf(harness, kind, approvalKeyOf(first)),
+            shown.length,
+            needs,
+            people || hidden,
+          )
         : [],
       ...(open && kind === "permission" && refused !== undefined && needs !== "owner"
         ? {
@@ -434,7 +446,8 @@ export function approvalItems(
           }
         : {}),
       ...(body !== undefined ? { body } : {}),
-      ...(ctx.content || !open ? {} : { bodyWithheld: true as const }),
+      ...(open && (!ctx.content || hidden) ? { bodyWithheld: true as const } : {}),
+      ...(hidden ? { hidden: ["people"] as const } : {}),
       since,
       latestAt,
       freshness: ctx.freshness,

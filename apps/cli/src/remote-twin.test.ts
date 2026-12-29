@@ -46,6 +46,7 @@ import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runCreateCommand } from "./create-cmd";
 import { DOTENV_FILES } from "./hangar-env";
 import { exitLines } from "./printable";
 import { type SecretsStore, remoteStore } from "./remote-homes";
@@ -725,6 +726,8 @@ describe("what is refused before anything is sent", () => {
       [["create", "add", crs], ["creation.sources.add", "creation.uploads.add"], false],
       [["create", "model"], [], true],
       [["create", "model", "set", "openai/gpt-5"], [], true],
+      [["create", "model", "--clear"], [], true],
+      [["create", "agree", crs], ["creation.agreement.edit"], true],
       [["create", "agree"], ["creation.agreement.edit"], false],
       [["create", "agree", crs, "--chek", "bun test"], ["creation.agreement.edit"], false],
       [["create", "start"], [], false],
@@ -747,21 +750,56 @@ describe("what is refused before anything is sent", () => {
       });
     }
 
+    test("a line the local verb does not take is answered with what it takes, and never repeated", async () => {
+      const home = await signedIn(FAKE, TOKEN);
+      for (const [argv, usage] of [
+        [["model", "bogus", "x"], "create model [set <provider>/<model>"],
+        [["model", "openai/gpt-5"], "create model [set <provider>/<model>"],
+        [["model", "set"], "create model [set <provider>/<model>"],
+        [["model", "set", "openai"], "create model [set <provider>/<model>"],
+        [["model", "set", "openai/gpt-5", "--clear"], "create model [set <provider>/<model>"],
+        [["model", "set", "openai/gpt-5", "--key-variable", "CREWHAUS_X"], "create model [set"],
+        [["add", crs], "create add <session> <owner/name"],
+        [["agree"], "create agree <session> [--preset"],
+      ] as const) {
+        const out = await runRemoteTwin(["create", ...argv, "--server", FAKE], home);
+        const lines = out?.lines ?? [];
+        expect([argv, lines.filter((l) => l.includes("On Home's computer: "))]).toEqual([argv, []]);
+        const at = lines.indexOf("  Its usage on Home's computer:");
+        expect([argv, at > 0]).toEqual([argv, true]);
+        expect(lines[at + 1]).toStartWith(`    crewhaus ${usage}`);
+        expect(lines.filter((l) => l.startsWith("    crewhaus create "))).toHaveLength(1);
+        // The local verb refuses the same line.
+        const local = await runCreateCommand(["create", ...argv].slice(1), {
+          env: { CREWHAUS_HANGAR_ROOT: join(tmpdir(), "crewhaus-no-such-home") },
+        }).catch(() => ({ exitCode: 1 }));
+        expect([argv, local.exitCode === 0]).toEqual([argv, false]);
+      }
+    });
+
     test("a mistyped verb is not said to run on Home's computer", async () => {
       expect((await said(["create", "generat", crs])).here).toEqual([]);
     });
 
     test("--dir is said to name a folder here, with the call that names one there", async () => {
-      for (const argv of [
-        ["create", "generate", crs, "--dir", "/srv/x"],
-        ["create", "start", "--outcome", "code.review", "--dir=/srv/x"],
-      ]) {
-        const got = await said(argv);
-        expect([got.exit, got.first]).toEqual([55, "--dir names a folder on this computer."]);
-        expect(got.api).toEqual(["creation.generate"]);
-        expect(got.here).toEqual([]);
-      }
       const home = await signedIn(FAKE, TOKEN);
+      for (const [argv, api] of [
+        [["generate", crs, "--dir", "/srv/x"], ["creation.generate"]],
+        [["start", "--outcome", "code.review", "--dir=/srv/x"], []],
+        [["cleanup", crs, "--dir", "/srv/x"], []],
+        [["resume", crs, "--dir", "/srv/x"], []],
+        [["list", "--dir", "/srv/x"], []],
+      ] as const) {
+        const got = await said(["create", ...argv]);
+        expect([got.exit, got.first]).toEqual([55, "--dir names a folder on this computer."]);
+        expect([argv, got.api]).toEqual([argv, [...api]]);
+        expect(got.here).toEqual([]);
+        if (api.length > 0) continue;
+        const out = await runRemoteTwin(["create", ...argv, "--server", FAKE], home);
+        expect(out?.lines.slice(1)).toEqual([
+          "  Leave it out: only create generate makes a folder.",
+        ]);
+      }
       const out = await runRemoteTwin(
         ["create", "generate", crs, "--dir", "/srv/x", "--server", FAKE],
         home,

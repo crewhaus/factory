@@ -51,6 +51,7 @@ import {
 } from "@crewhaus/harness-registry";
 import { readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
+import { NOT_ACTIVE_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
 import {
   REVOKE,
   interrupting,
@@ -59,13 +60,15 @@ import {
   timeOf,
 } from "../../../packages/github-app/src/test-helpers";
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
-import { writeBindings } from "../../../packages/tool-work/src/workspace/bindings";
 import {
+  OTHER_SPEC_HASH,
   REPO,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runHarnessCommand } from "./harness-cmd";
 import { runProjectCommand } from "./project-cmd";
@@ -116,12 +119,14 @@ function world() {
     /** In the Home's own folder, with GitHub reached as `github` says. */
     deps: (github: RepoDeps["github"]): RepoDeps => ({ ...deps({}, hangarRoot), github }),
     repo: (argv: readonly string[], extra: Record<string, string> = {}) =>
-      runRepoCommand(argv, deps(extra)),
+      atDispatch(["repo", ...argv], deps(extra).env, () => runRepoCommand(argv, deps(extra))),
     /** In `cwd`, with GitHub reached as `github` says. */
     repoIn: (cwd: string, argv: readonly string[], github: RepoDeps["github"] = {}) =>
       runRepoCommand([...argv, "--harness", cwd], { ...deps({}, cwd), github }),
     project: (argv: readonly string[], extra: Record<string, string> = {}) =>
-      runProjectCommand([...argv, "--harness", harness], deps(extra)),
+      atDispatch(["project", ...argv, "--harness", harness], deps(extra).env, () =>
+        runProjectCommand([...argv, "--harness", harness], deps(extra)),
+      ),
   };
 }
 
@@ -829,7 +834,7 @@ describe("crewhaus repo", () => {
         { expectedRev: 0 },
       );
       expect(bound.ok).toBe(true);
-      writeBindings(w.harness, b.bindings);
+      await bindActiveBuild(w.harness, b.bindings);
       // The harness's own files name another registry root; Home's root still decides.
       writeFileSync(
         join(w.harness, ".env"),
@@ -863,6 +868,37 @@ describe("crewhaus repo", () => {
       await b.stop();
     }
   }, 20_000); // Two whole discoveries against a loopback host.
+
+  test("while the settings are another build's, a sync and a discovery say so and name no variable to set", async () => {
+    const w = world();
+    const con = conOf((await w.repo(["add", "acme/app"])).lines);
+    expect((await w.repo(["bind", "app", con, "--harness", w.harness])).exitCode).toBe(0);
+    const declares = { v: 1, repositories: [], tokenEnv: TOKEN_VARIABLE } as const;
+    await bindActiveBuild(w.harness, declares);
+    writeBindings(w.harness, { ...declares, specHash: OTHER_SPEC_HASH });
+    const bound = () => {
+      const read = readConnectionBindings(w.harness);
+      const binding = read.state === "present" ? read.file.bindings["app"] : undefined;
+      if (read.state !== "present" || binding === undefined) throw new Error("app is not bound");
+      return { rev: read.file.rev, binding };
+    };
+    for (const run of [
+      () => w.repo(["sync", "app", "--harness", w.harness]),
+      () => w.project(["discover"]),
+    ]) {
+      // A public address, so that no name is looked up. With no credential it is never asked.
+      const { why: _why, ...rest } = bound().binding;
+      const binding = { ...rest, apiOrigin: "https://8.8.8.8" };
+      const wrote = await writeConnectionBindings(
+        w.harness,
+        { set: "app", binding },
+        { expectedRev: bound().rev },
+      );
+      expect(wrote.ok).toBe(true);
+      await run();
+      expect(bound().binding.why).toBe(NOT_ACTIVE_BINDINGS);
+    }
+  }, 20_000); // a sync and a discovery, each with git children
 
   test("every change refuses under an agent's tool, and writes nothing", async () => {
     const w = world();

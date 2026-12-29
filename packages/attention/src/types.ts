@@ -338,6 +338,14 @@ export type ItemContext = {
    * means shown.
    */
   readonly sessionShown?: (session: string | undefined) => boolean;
+  /**
+   * Whether this caller may read what a parked request's conversation and run wrote, asked
+   * whether or not they read the content: a request that is private to them is allowed once,
+   * never from now on. Absent, every request counts as private.
+   */
+  readonly requestShown?: (
+    request: Pick<ApprovalFact, "id" | "runId" | "sessionId" | "sensitivity">,
+  ) => boolean;
   readonly freshness: AttentionFreshness;
   /**
    * Whether the read of its run ledger ended before the ledger did; a caller that does not

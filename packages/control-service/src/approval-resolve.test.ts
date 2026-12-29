@@ -98,6 +98,44 @@ describe("resolveToolApproval, called directly", () => {
     expect(rules.state === "present" ? rules.rows.length : 0).toBe(0);
   });
 
+  test("a request about people is allowed once and never from now on, whoever asks and whatever the pattern", async () => {
+    const r = rig();
+    const owner = mintId("prn");
+    plantProjection(r.harness, owner);
+    const input = { path: "notes/a.md" };
+    const p = await park(r.harness, "Write", input, { sensitivity: "people" });
+    const ask = (more: object) =>
+      resolveToolApproval(
+        {
+          harnessDir: r.harness,
+          rootDir: sessions(r.harness),
+          ref: p.id,
+          choice: "grant",
+          who: { principal: owner },
+          storeActor: { principal: owner },
+          storedBy: async () => owner,
+          via: "cli",
+          ...more,
+        },
+        { now: () => NOW },
+      );
+    const answers = [
+      await ask({ always: true }),
+      await ask({ always: true, who: { principal: mintId("prn") } }),
+      await ask({ always: true, pattern: "Write(notes/**)", confirm: "Write" }),
+      await ask({ always: true, pattern: "Write(other/**)", confirm: "Write" }),
+    ];
+    for (const answer of answers) {
+      expect([answer.outcome, answer.reason]).toEqual([
+        "invalid",
+        "A request from a conversation that used private notes is allowed once, never from now on.",
+      ]);
+      expect(answer.record?.decision).toBeUndefined();
+    }
+    expect(settingsOf(r.harness)).toBeUndefined();
+    expect((await ask({})).outcome).toBe("decided");
+  });
+
   test("a member's always grants once and files one request to the owner", async () => {
     const r = rig();
     const owner = mintId("prn");

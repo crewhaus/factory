@@ -49,7 +49,7 @@ import {
   readHeldOutUses,
   verifySplitHashes,
 } from "@crewhaus/dataset-registry";
-import { MAX_JSONL_LINES } from "./constants";
+import { MAX_JSONL_LINES, SAFE_SEGMENT_RE, SESSION_ID_RE } from "./constants";
 import { readEvalIndexLatest } from "./eval-files";
 import {
   absent,
@@ -67,6 +67,7 @@ import { readJsonlCapped } from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { isDryRun, jobArg, requireString } from "./m3";
 import { maskDeep, maskText } from "./mask";
+import { minedFrom, quotedTextIn } from "./quoted-text";
 import { twinWord } from "./twin-word";
 
 const REGISTRY_SEGMENTS: readonly string[] = [".crewhaus", "datasets"];
@@ -454,6 +455,51 @@ function saturationFor(
   return { runsConsidered: considered, alwaysPassing };
 }
 
+/** The words a sample's `source` can be: `@crewhaus/dataset-ops`' source taxonomy. */
+const KNOWN_SOURCES: ReadonlySet<unknown> = new Set([
+  "human_authored",
+  "production_log",
+  "synthetic",
+  "synthetic_human_verified",
+  "canary",
+]);
+
+/** Why a turn was mined: `@crewhaus/dataset-ops`' `MineSignal`. */
+const KNOWN_SIGNALS: ReadonlySet<unknown> = new Set([
+  "tool-error",
+  "error",
+  "loop",
+  "retry",
+  "egress-block",
+  "eval-fail",
+]);
+
+/** The in-loop judge's own numbers on a mined case: a number or a yes or no each. */
+const EVAL_FIELDS = [
+  "eval_score",
+  "eval_threshold",
+  "eval_retry_index",
+  "eval_retried",
+  "eval_retries_exhausted",
+] as const;
+
+/** What a mined case's metadata says without any text of the conversation it is from. */
+function factsOf(metadata: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const take = (key: string, ok: (value: unknown) => boolean): void => {
+    if (Object.hasOwn(metadata, key) && ok(metadata[key])) out[key] = metadata[key];
+  };
+  take("source", (value) => KNOWN_SOURCES.has(value));
+  take("mined", (value) => typeof value === "boolean");
+  take("signal", (value) => KNOWN_SIGNALS.has(value));
+  take("sessionId", (value) => typeof value === "string" && SESSION_ID_RE.test(value));
+  take("turnNumber", (value) => typeof value === "number");
+  for (const key of EVAL_FIELDS) {
+    take(key, (value) => typeof value === "number" || typeof value === "boolean");
+  }
+  return out;
+}
+
 /**
  * `GET /api/h/:id/data/quarantine` — `.crewhaus/datasets/_quarantine/`.
  *
@@ -461,8 +507,14 @@ function saturationFor(
  * than promoting them straight into a gating dataset. Each entry surfaces
  * WITH its provenance, because a quarantined sample nobody can see is a bug
  * nobody can file.
+ *
+ * What a case quotes goes with the conversation it was mined from: it is served to a caller
+ * who may read content here and that conversation. Any other gets the row, the signal and the
+ * counts, in values of a known kind only, and `hidden` says why the text is not there. `unsure`
+ * says that it may be left out of a case that used no private profile notes; so does the note.
  */
 export const datasetQuarantine: M3Handler = (ctx) => {
+  const quoted = quotedTextIn(ctx);
   const dir = safeContain(ctx, QUARANTINE_SEGMENTS);
   const files = listNames(dir).filter((n) => n.endsWith(".jsonl"));
   const entries: Array<Record<string, unknown>> = [];
@@ -476,9 +528,25 @@ export const datasetQuarantine: M3Handler = (ctx) => {
       const row = asObject(raw);
       if (row === undefined) continue;
       const metadata = asObject(row["metadata"]);
+      const id = str(row["id"]);
+      const hidden = quoted.hidden(minedFrom(metadata));
+      if (hidden !== undefined) {
+        const facts = factsOf(metadata ?? {});
+        entries.push({
+          file,
+          id: id !== undefined && SAFE_SEGMENT_RE.test(id) ? id : null,
+          input: "",
+          expectedOutput: "",
+          source: facts["source"] ?? null,
+          reason: "",
+          metadata: facts,
+          hidden,
+        });
+        continue;
+      }
       entries.push({
         file,
-        id: str(row["id"]) ?? null,
+        id: id ?? null,
         input: maskText(str(row["input"]) ?? ""),
         expectedOutput: maskText(str(row["expected_output"]) ?? ""),
         // Provenance is why it was pulled — the taxonomy plus whatever the
@@ -495,16 +563,18 @@ export const datasetQuarantine: M3Handler = (ctx) => {
         "nothing in quarantine — mined hard cases stage here before anything promotes them",
         "crewhaus dataset mine --sessions all",
       ),
+      unsure: false,
       entries,
       files,
       truncated,
     };
   }
+  const { note, unsure } = quoted.said(
+    truncated ? "the quarantine staging files were read up to the line cap" : null,
+  );
   return {
-    ...found(
-      truncated ? "the quarantine staging files were read up to the line cap" : null,
-      "crewhaus dataset mine --review",
-    ),
+    ...found(note, "crewhaus dataset mine --review"),
+    unsure,
     entries,
     files,
     truncated,

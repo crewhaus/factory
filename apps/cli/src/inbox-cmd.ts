@@ -5,7 +5,7 @@
  * spot; the Advisor's findings are the ones Home last gathered (the CLI runs no
  * preflight). `list`, `show` and `stats` only read: they write, create and compact no
  * file, and work with Home stopped. The other verbs act (`./inbox-acts`), each under a
- * receipt in the harness's own ledger.
+ * receipt in the harness's own ledger, and are a person's in `./verb-starters`.
  *
  * Run as the machine's own user, it shows what a harness asked, masked the way
  * `crewhaus approvals` masks it.
@@ -19,6 +19,7 @@ import {
 import {
   type HarnessAttention,
   type HarnessFacts,
+  type ItemContext,
   assembleInbox,
   attentionListBody,
   attentionProjection,
@@ -61,16 +62,16 @@ import {
   slugOf,
 } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, systemClock } from "@crewhaus/harness-supervisor";
+import { containedSessionRoot } from "@crewhaus/session-store";
+import { PRIVATE_INPUT, privateInputOf } from "./approvals-cli";
 import { masked } from "./approvals-cmd";
 import { type DaemonCommandOptions, directControl, resolveHarness } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
-import { fromAgentTool } from "./graph-resume";
 import {
   type ActAsk,
   type ActContext,
   type ActHarness,
   type ActOutcome,
-  INBOX_AGENT_REFUSAL,
   type InboxAct,
   actIn,
   askProblem,
@@ -80,7 +81,6 @@ import {
   readSmallFile,
   targetsOf,
 } from "./inbox-acts";
-import { notAPerson } from "./owner-check";
 import { jsonSafe, printable } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
@@ -235,6 +235,14 @@ async function readHarness(
   const viewer = await readStoredActor(reader.hangarRoot, harness.dir, reader.identity).catch(
     () => undefined,
   );
+  // Which requests used private notes, read once, when the first one is asked about.
+  let isPrivate: ReturnType<typeof privateInputOf> | undefined;
+  const requestShown: NonNullable<ItemContext["requestShown"]> = (request) => {
+    const rootDir = containedSessionRoot(harness.dir, reader.facts.envVars(harness.dir));
+    if (rootDir === undefined) return false;
+    isPrivate ??= privateInputOf(read.state.approvals.facts, { harnessDir: harness.dir, rootDir });
+    return !isPrivate(request);
+  };
   return harnessAttention(
     read.state,
     {
@@ -242,6 +250,7 @@ async function readHarness(
       dir: harness.dir,
       now,
       content: true,
+      requestShown,
       ...(viewer !== undefined ? { viewer } : {}),
       freshness: {
         asOf: new Date(now).toISOString(),
@@ -504,9 +513,6 @@ function showMessages(
   };
 }
 
-/** The verbs that answer a request, or move when it is answered. */
-const DECIDING: ReadonlySet<InboxAct> = new Set(["decide", "defer", "undefer"]);
-
 /** Act on one item: the verbs that are not `list`, `show` or `stats`. */
 async function actCommand(
   act: InboxAct,
@@ -515,11 +521,6 @@ async function actCommand(
   env: Readonly<Record<string, string | undefined>>,
 ): Promise<Out> {
   const label = `inbox ${act}`;
-  if (fromAgentTool(env)) return fail("forbidden", INBOX_AGENT_REFUSAL);
-  // A decision is a person's, here as by `crewhaus approvals`: Home runs its jobs as this
-  // computer's user, who may not be who asked for the job.
-  const notPerson = DECIDING.has(act) ? notAPerson(env) : undefined;
-  if (notPerson !== undefined) return fail("forbidden", `${label}: ${notPerson}`);
   const value = (name: string) => args.values.get(name)?.[0];
   const now = deps.now ?? Date.now;
   const id = attentionIdOf(args.positional[0]);
@@ -686,7 +687,9 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
                 .split("\n")
                 .map((l) => `    ${l}`),
             ]
-          : []),
+          : view.hidden?.includes("people") === true
+            ? [`  input: ${PRIVATE_INPUT}`]
+            : []),
       ],
       exitCode: 0,
     };

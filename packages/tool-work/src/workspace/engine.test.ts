@@ -1155,6 +1155,34 @@ describe("the acceptance check", () => {
   );
 });
 
+describe("previewing a workspace's change", () => {
+  test(
+    "is what a publish would commit, masked, and nothing is committed or leaves",
+    async () => {
+      const b = await fresh();
+      const none = await b.item();
+      expect(await b.engine().preview(none)).toMatchObject({
+        ok: false,
+        code: "nothing_to_publish",
+      });
+      const secret = ["planted", "words", String(Math.random()).slice(2)].join("_");
+      b.env["STRIPE_API_KEY"] = secret;
+      const { wi, engine, worktree, baseSha } = await opened(b);
+      expect(await engine.preview(wi)).toEqual({ ok: true, diff: "", truncated: false });
+      b.write(worktree, "src/dates.ts", `export const parse = 2; // ${b.token} ${secret}\n`);
+      b.write(worktree, "src/new.ts", "export const added = 1;\n");
+      const change = await engine.preview(wi);
+      if (!change.ok) throw new Error(change.message);
+      expect(change.diff).toContain("-export const parse = 1;");
+      expect(change.diff).toContain("+export const added = 1;");
+      for (const value of [b.token, secret]) expect(change.diff).not.toContain(value);
+      expect(plainGit(join(b.dir, worktree), ["rev-parse", "HEAD"])).toBe(baseSha);
+      expect(b.hostWrites()).toEqual([]);
+    },
+    SLOW,
+  );
+});
+
 describe("closing a workspace", () => {
   test(
     "uncommitted work is kept as one commit on the branch, and the worktree goes",

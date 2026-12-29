@@ -15,6 +15,7 @@ import {
   currentRedrive,
   currentSubject,
   lineageOf,
+  peopleStamp,
   runWithScope,
   withInboundContent,
 } from "./index";
@@ -531,6 +532,39 @@ describe("the people rule", () => {
         const both = await nested(rule(true, a), rule(true, b));
         expect(both?.externalTool("Bash")).toBe(strictness[Math.max(i, j)] as Answer);
       }
+    }
+  });
+
+  test("what a scope asks a person is stamped when either rule says touched, and adds no key otherwise", async () => {
+    const stampIn = (outer: PeopleRule, inner: PeopleRule) =>
+      runWithScope({ peopleRule: outer }, () => runWithScope({ peopleRule: inner }, peopleStamp));
+    expect(peopleStamp()).toEqual({});
+    const [used, plain] = [rule(true, undefined), rule(false, undefined)];
+    expect(Object.keys({ ...stampIn(plain, plain) })).toEqual([]);
+    for (const [outer, inner] of [
+      [used, plain],
+      [plain, used],
+    ] as const) {
+      expect(stampIn(outer, inner)).toEqual({ sensitivity: "people" });
+    }
+  });
+
+  test("and when what is on record of its run, or of the one around it, says so then", () => {
+    let marked = false;
+    const inRuns = (outer: () => boolean, inner: () => boolean) =>
+      runWithScope({ peopleRun: outer }, () => runWithScope({ peopleRun: inner }, peopleStamp));
+    const [now, never] = [() => marked, () => false];
+    expect(Object.keys(inRuns(now, never))).toEqual([]);
+    marked = true;
+    for (const stamp of [
+      inRuns(now, never),
+      inRuns(never, now),
+      runWithScope({ peopleRun: now }, () =>
+        runWithScope({ trigger: { kind: "cli" } }, peopleStamp),
+      ),
+      runWithScope({ peopleRun: now, peopleRule: rule(false, undefined) }, peopleStamp),
+    ]) {
+      expect(stamp).toEqual({ sensitivity: "people" });
     }
   });
 

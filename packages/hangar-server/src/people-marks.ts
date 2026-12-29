@@ -1,8 +1,8 @@
 /**
  * The one people check: whether what a conversation, or a run of it, wrote may reach a
  * caller. Asked by Home's session, transcript, raw file, run-detail, proof and review routes,
- * the v1 inspections, proofs and streams, the attention list, search, and the restore of
- * working memory. A route that comes to serve such content asks it too.
+ * the v1 inspections, proofs and streams, the attention list, search, the requests a person
+ * decides, and the restore of working memory. A route that comes to serve such content asks it too.
  *
  * Two rules keep a conversation private, and this answers for both:
  *
@@ -20,6 +20,10 @@
  * - **One read.** The runs read model is read once per check built here, and every run the
  *   check is asked about is decided from that read. The touched records are read once per
  *   holder, on the first question that needs them, and again only when they changed.
+ * - **Each once.** A conversation is decided with every run that was in it and with what started
+ *   each, as every record of the harness says it (the rows, the session logs, the saved
+ *   summaries). Each run and conversation met on the way is decided with it, once for all that
+ *   is asked of one check, so what a page or a list costs grows with the records it goes by.
  * - **Fail closed.** No request access is no release; a session whose records cannot be
  *   read is withheld; an execution the model cannot vouch for is withheld whole, and so is
  *   each one that had not ended before the first recorded use of a touched run or
@@ -32,14 +36,16 @@
  * The access is the request's own, read once in the route and passed in: a live feed's
  * listener is not sure to run inside the request's scope, so it never reads it per frame.
  */
+import { lstatSync, statSync } from "node:fs";
+import { join } from "node:path";
 import {
   CANONICAL_RUN_ID_RE,
   EXECUTION_RUN_ID_RE,
   type EventSensitivity,
+  SESSION_ID_PATTERN,
   SESSION_ID_RE,
 } from "@crewhaus/control-contract";
 import {
-  type RunStart,
   type RunStarters,
   holdsPeopleRecords,
   type readTouchedSessions,
@@ -55,13 +61,29 @@ import {
   runNamesExecutionOf,
   runRefOf,
 } from "@crewhaus/control-service";
-import { type RunForensics, readRunLedger } from "@crewhaus/harness-supervisor";
+import {
+  type RunForensics,
+  type RunLedgerEntry,
+  type SupervisorSnapshot,
+  readRunLedger,
+} from "@crewhaus/harness-supervisor";
+import { summaryFolders } from "@crewhaus/knowledge-index";
 import { type LoadedRun, loadRun, stampParentsOf } from "@crewhaus/run-inspect";
-import type { RequestAccess } from "./access";
+import { isSessionTarget } from "@crewhaus/session-store";
+import { PEOPLE_SENSITIVITY, type RequestAccess } from "./access";
 import { readHarnessEnvFiles } from "./env-file";
 import type { RunDetail } from "./runs";
+import { resolveContained } from "./safety";
 import {
+  type EvictedSessionRow,
+  PEOPLE_UNDETERMINED_NOTE,
+  PEOPLE_UNPLACED_NOTE,
+  PEOPLE_UNVOUCHED_NOTE,
   type PeopleTouchedRead,
+  QUOTED_UNDETERMINED_NOTE,
+  QUOTED_UNVOUCHED_NOTE,
+  type SessionListing,
+  type SessionRow,
   type TouchedWhy,
   peopleWithheldMessage,
   reachableSessionRoot,
@@ -120,10 +142,10 @@ export type PeopleMarks = {
    */
   ownerOf(run: string, parents: ReadonlyMap<string, string>): string;
   /**
-   * Why what a run wrote is withheld, for a run that may have no rows of its own: decided by
-   * {@link ownerOf} when the model knows that run, else by what the session logs say started
-   * it. One they cannot place is withheld, unless nothing on the harness is kept from this
-   * caller ({@link keepsSomething}).
+   * Why what a run wrote is withheld, for a run that may have no rows of its own: decided by all
+   * that says which conversation it was in and what started it (its rows, the session logs and
+   * the saved summaries), and by {@link ownerOf}. One they cannot place is withheld, unless
+   * nothing on the harness is kept from this caller ({@link keepsSomething}).
    */
   ranFor(run: string, parents: ReadonlyMap<string, string>): PeopleWhy | undefined;
   /** The runs the model holds, or remembers a mark or links of, whose rows name this session. */
@@ -141,22 +163,44 @@ export type PeopleMarks = {
    */
   readonly keepsSomething: boolean;
   /**
-   * Why a conversation is withheld, from the records alone; its transcript is not read.
-   * `evicted`: what stands for one whose transcript may be gone, such as its summary. Where
-   * something is kept from this caller, that one is also decided by the runs the session logs
-   * have a stamp of in it, and by what they say started it, as {@link sessionWithheld} decides
-   * one that is there.
+   * Why a conversation is withheld; its transcript is not read. `evicted`: what stands for one
+   * whose transcript may be gone, such as its summary, decided as {@link listRow} decides it.
+   * Else it goes by the rows that name it and the touched records.
    */
   session(session: string, evicted: boolean): PeopleWhy | undefined;
   /**
+   * Why a conversation is withheld, as its own route decides it ({@link sessionWithheld}): by
+   * the runs that were in it and by what started it, over any number of starts, as the rows, the
+   * session logs and the saved summaries say. Those are read once for every question, and no
+   * transcript is loaded. `evicted`: only its summary is left. One that is listed and has no
+   * transcript is asked as one whose transcript is gone.
+   */
+  listRow(session: string, evicted: boolean): PeopleWhy | undefined;
+  /** Whether which conversations used private profile notes can't be told. */
+  readonly undetermined: boolean;
+  /**
+   * Whether the runs read model can't vouch for any run, because it could not be read or has
+   * not caught up with the harness's run records. Then every run its rows name reads `people`,
+   * on a harness that keeps no people records too.
+   */
+  readonly unvouched: boolean;
+  /**
    * Why a conversation is withheld, its transcript read too: `loaded` when it is already.
    * The runs naming it are those its records name (the transcript's run stamps, then the
-   * runs whose ledger rows name it), every run the model knows of whose rows name it, and,
-   * where something is kept from this caller, whatever the session logs say started it. One
-   * whose own transcript begins with the stamp of a run that names no parent, or the root of a
-   * job, before any message, was started by nothing else, and no other log is asked about it.
+   * runs whose ledger rows name it) and those any other record does. Where something is kept from
+   * this caller, it goes by whatever started it too, whichever record says so. One whose own
+   * transcript begins with the stamp of a run that names no parent, or the root of a job, before
+   * any message, has no start to miss when another log can't be read.
    */
   sessionWithheld(session: string, loaded?: SessionRecords): PeopleWhy | undefined;
+  /**
+   * Why what another file quotes of a conversation is withheld: as {@link sessionWithheld}
+   * decides the conversation; and, where something is kept from this caller, when nothing left
+   * says which runs were in it or what started it: no message or run stamp in a transcript, no
+   * run whose rows name it, no log, and no saved summary that names its runs (one an earlier
+   * release saved names none). A file that quotes a conversation can outlive all of those.
+   */
+  quoted(session: string): PeopleWhy | undefined;
   /**
    * Why the proof bundles filed under an id are withheld: a conversation's by the
    * conversation, a research run's by the runs that name it. A research run no run names is
@@ -227,29 +271,91 @@ export function executionMarksOf(
   };
 }
 
-/** How many starts back a run with no rows of its own is followed. */
+/** Where a harness keeps what is left of its own conversations whose transcripts are gone. */
+const SUMMARIES_REL = join(".crewhaus", "sessions-index");
+
+/** The lines of a transcript that say who ran in the conversation, or what was said in it. */
+const TELLING_LINES: ReadonlySet<string> = new Set([
+  "run_stamp",
+  "user_message",
+  "assistant_message",
+]);
+
+/** How many starts back a touched run with no rows of its own is followed to where it ran. */
 const STARTS_FOLLOWED = 32;
 
-/** {@link RunStarters}, and by a conversation the runs whose stamps are in it. */
+/** The reasons, the one that is given before any other first. */
+const REASONS = ["mark", "touched", "undetermined"] as const satisfies readonly PeopleWhy[];
+
+/** What is read of one run or conversation: why it is kept by itself, and what it comes from. */
+type LookedAt<Why extends PeopleWhy> = {
+  readonly why: Why | undefined;
+  readonly from: Iterable<string>;
+};
+
+/**
+ * Why `id` is kept: the first of {@link REASONS} that `look` gives for it, or for anything it
+ * comes from, over any number of steps. Everything it comes from is decided with it and kept in
+ * `answers`, so each id is looked at once, whoever asks and in whatever order, and the answers
+ * are the same in any order.
+ */
+function decided<Why extends PeopleWhy>(
+  answers: Map<string, Why | undefined>,
+  id: string,
+  look: (id: string) => LookedAt<Why>,
+): Why | undefined {
+  if (answers.has(id)) return answers.get(id);
+  /** Each id met, with those that come from it. What is added while this is walked is walked. */
+  const metFrom = new Map<string, string[]>([[id, []]]);
+  const kept = new Map<PeopleWhy, string[]>();
+  for (const at of metFrom.keys()) {
+    const { why, from } = answers.has(at) ? { why: answers.get(at), from: [] } : look(at);
+    if (why !== undefined) {
+      const held = kept.get(why);
+      if (held === undefined) kept.set(why, [at]);
+      else held.push(at);
+    }
+    for (const by of from) {
+      const met = metFrom.get(by);
+      if (met === undefined) metFrom.set(by, [at]);
+      else met.push(at);
+    }
+  }
+  const whys = new Map<string, Why>();
+  for (const reason of REASONS) {
+    const reached = kept.get(reason) ?? [];
+    for (const at of reached) {
+      if (whys.has(at)) continue;
+      whys.set(at, reason as Why);
+      for (const each of metFrom.get(at) ?? []) reached.push(each);
+    }
+  }
+  for (const at of metFrom.keys()) answers.set(at, whys.get(at));
+  return whys.get(id);
+}
+
+/** {@link RunStarters}, and by a conversation the runs a log or a summary says were in it. */
 type StartersRead = RunStarters & { readonly runsIn: ReadonlyMap<string, readonly string[]> };
 
 /** What the session logs say of who started what, by the touched records it was read beside. */
-const startersRead = new WeakMap<PeopleTouchedRead, StartersRead | null>();
+const startersRead = new WeakMap<PeopleTouchedRead, StartersRead>();
 
 /** When each execution asked about ended, by the touched records it was read beside. */
 const executionsRead = new WeakMap<PeopleTouchedRead, Map<string, number>>();
 
-/** The runs each conversation's log has a stamp of. */
-function runsInOf({ stamps }: RunStarters): ReadonlyMap<string, readonly string[]> {
-  const runsIn = new Map<string, string[]>();
-  for (const [run, { sessions }] of stamps) {
+/** The runs in each conversation: those its stamps name, and those a line that started it does. */
+function runsInOf({ stamps, ranIn }: RunStarters): ReadonlyMap<string, readonly string[]> {
+  const runsIn = new Map<string, Set<string>>();
+  const add = (run: string, sessions: readonly string[]): void => {
     for (const session of sessions) {
       const held = runsIn.get(session);
-      if (held === undefined) runsIn.set(session, [run]);
-      else held.push(run);
+      if (held === undefined) runsIn.set(session, new Set([run]));
+      else held.add(run);
     }
-  }
-  return runsIn;
+  };
+  for (const [run, { sessions }] of stamps) add(run, sessions);
+  for (const [run, sessions] of ranIn) add(run, sessions);
+  return new Map([...runsIn].map(([session, held]) => [session, [...held]]));
 }
 
 /**
@@ -317,6 +423,9 @@ function marksFrom(
     return named.length > 0 || (held !== undefined && held.partial !== true) ? named : undefined;
   };
 
+  /** What a run's kept records say it came from. */
+  const linksOf = (run: string) => own(runs, run)?.links ?? own(goneLinks, run);
+
   const runsTouched = new Map<string, TouchedWhy | undefined>();
   /**
    * Whether a run, a conversation of it, or a run that started it is touched. The records
@@ -325,39 +434,49 @@ function marksFrom(
    */
   const runTouched = (run: string): TouchedWhy | undefined => {
     if (noneTouched()) return undefined;
-    if (runsTouched.has(run)) return runsTouched.get(run);
-    let why: TouchedWhy | undefined;
-    const seen = new Set([run]);
-    for (const at of seen) {
-      if (runsTouched.has(at)) {
-        why = runsTouched.get(at);
-        if (why !== undefined) break;
-        continue;
-      }
-      why = touchedKept(records(), { run: at }, caller);
+    return decided(runsTouched, run, (at) => {
+      let why: TouchedWhy | undefined = touchedKept(records(), { run: at }, caller);
       for (const session of sessionsNamed(at)) why ??= sessionTouched(session);
-      const links = own(runs, at)?.links ?? own(goneLinks, at);
+      const links = linksOf(at);
       // Its rows named more runs than are kept: one of the others may be touched.
       if (links?.over === true) why ??= "undetermined";
-      if (why !== undefined) break;
-      for (const parent of links?.parents ?? []) seen.add(parent);
+      return { why, from: why === undefined ? (links?.parents ?? []) : [] };
+    });
+  };
+
+  let logRoots: { readonly roots: readonly string[]; readonly whole: boolean } | undefined;
+  /**
+   * The folders this harness's session logs are read in, and whether those are all there are.
+   * When another folder can't be read, the one the harness uses may be there all the same.
+   */
+  const logRootsHere = (): NonNullable<typeof logRoots> => {
+    if (logRoots === undefined) {
+      const roots = sessionLogRootsOf(dir);
+      const { reachable, info } = reachableSessionRoot(dir);
+      const own = reachable && !info.overrideIgnored ? [info.root] : [];
+      logRoots = { roots: roots ?? own, whole: roots !== undefined };
     }
-    runsTouched.set(run, why);
-    return why;
+    return logRoots;
   };
 
   /**
-   * Who started each run, as the session logs say; `null` when they cannot be read. Kept with
-   * the touched records they are asked beside, so a feed walks the logs again only when those
-   * changed.
+   * Who started each run, as the session logs say; a folder of them that can't be read counts as
+   * a log that can't be. Kept with the touched records they are asked beside, so a feed walks the
+   * logs again only when those changed.
    */
-  const starters = (): StartersRead | null => {
+  const starters = (): StartersRead => {
     const beside = records();
     let kept = startersRead.get(beside);
     if (kept === undefined) {
-      const roots = sessionLogRootsOf(dir);
-      const found = roots === undefined ? undefined : (deps.readStarters ?? runStartersIn)(roots);
-      kept = found === undefined ? null : { ...found, runsIn: runsInOf(found) };
+      const { roots, whole } = logRootsHere();
+      // The saved summaries say it of a conversation whose log is gone: the harness's own, and
+      // each customer's, in the folders the knowledge index lists.
+      const found: RunStarters =
+        roots.length === 0 && !whole
+          ? { starts: new Map(), stamps: new Map(), ranIn: new Map(), unread: 0, truncated: false }
+          : (deps.readStarters ?? runStartersIn)(roots, { summaries: summaryFolders(dir) });
+      const unread = found.unread + (whole ? 0 : 1);
+      kept = { ...found, unread, runsIn: runsInOf(found) };
       startersRead.set(beside, kept);
     }
     return kept;
@@ -447,13 +566,15 @@ function marksFrom(
     const byParent = endsOf(id, (at) => records().rowless.get(at)?.parents ?? []);
     if (byParent !== undefined) return byParent;
     const logs = starters();
-    if (logs === null || logs.unread > 0 || logs.truncated) return undefined;
+    if (logs.unread > 0 || logs.truncated) return undefined;
     return endsOf(id, (at) => [
       ...(logs.starts.get(at) ?? []).map((start) => start.run ?? start.session),
       ...(logs.runsIn.get(at) ?? []),
     ]);
   };
 
+  /** The supervisor's run ledger by execution, read once for every question asked here. */
+  let ledger: ReadonlyMap<string, RunLedgerEntry> | undefined;
   /**
    * When an execution ended, as the supervisor's run ledger says. One with no row there, no
    * end (Home was gone before it could write one, say), or a start or an end that can't be
@@ -469,7 +590,8 @@ function marksFrom(
     }
     let end = kept.get(execution);
     if (end === undefined) {
-      const row = readRunLedger(dir).find(({ runId }) => runId === execution);
+      ledger ??= new Map(readRunLedger(dir).map((each) => [each.runId, each]));
+      const row = ledger.get(execution);
       if (row === undefined) return Number.POSITIVE_INFINITY;
       const [from, to] = [Date.parse(row.startedAt), Date.parse(row.endedAt ?? "")];
       end = Number.isNaN(from) || Number.isNaN(to) ? Number.POSITIVE_INFINITY : to;
@@ -605,19 +727,31 @@ function marksFrom(
     return found;
   };
 
-  /** {@link PeopleMarks.session}, by the rows and the touched records alone. */
-  const byRows = (id: string, evicted: boolean): PeopleWhy | undefined => {
-    if (evicted && mayMissRuns) return "mark";
-    const named = runsOfSession(id);
-    if (!named.every(listed)) return "mark";
-    return sessionTouched(id) ?? firstOf(named.map(touched));
+  const rowsAsked = new Map<string, PeopleWhy | undefined>();
+  /** Why a conversation is withheld, by the rows and the touched records. */
+  const byRows = (id: string): PeopleWhy | undefined => {
+    if (!rowsAsked.has(id)) {
+      const named = runsOfSession(id);
+      const marked = named.every(listed) ? undefined : "mark";
+      rowsAsked.set(id, marked ?? sessionTouched(id) ?? firstOf(named.map(touched)));
+    }
+    return rowsAsked.get(id);
   };
 
-  const session = (id: string, evicted: boolean): PeopleWhy | undefined =>
-    // A sub-agent's conversation is named by no row: what started it is in the log of the
-    // conversation that did, which may be there when its own is not.
-    byRows(id, evicted) ?? (evicted && keepsSomething() ? startedWhy(id) : undefined);
-
+  let ownSessions: { readonly root: string | undefined } | undefined;
+  /** Whether the harness's own sessions folder holds a conversation's transcript. */
+  const transcriptThere = (id: string): boolean => {
+    if (ownSessions === undefined) {
+      const reach = reachableSessionRoot(dir);
+      ownSessions = { root: reach.reachable ? reach.root : undefined };
+    }
+    if (ownSessions.root === undefined) return false;
+    try {
+      return lstatSync(join(ownSessions.root, `${id}.jsonl`)).isFile();
+    } catch {
+      return false;
+    }
+  };
   /**
    * Whether a run is a job's root, by its rows: they name the execution it ran in and no
    * conversation. A conversation's own run always names its conversation there.
@@ -629,126 +763,160 @@ function marksFrom(
   const startedItself = (id: string): boolean => {
     let answer = startsItself.get(id);
     if (answer === undefined) {
-      let roots = sessionLogRootsOf(dir);
-      if (roots === undefined) {
-        // Another folder can't be read. The one the harness uses may be there all the same.
-        const { reachable, info } = reachableSessionRoot(dir);
-        roots = reachable && !info.overrideIgnored ? [info.root] : [];
-      }
-      answer = startedByNothing(roots, id, isJob);
+      answer = startedByNothing(logRootsHere().roots, id, isJob);
       startsItself.set(id, answer);
     }
     return answer;
   };
 
+  /** Whether any record says where a run ran or what started it: its rows, a log or a summary. */
+  const told = (run: string): boolean =>
+    known(run) || starters().stamps.has(run) || starters().starts.has(run);
+
+  /** What the logs and the summaries say started a run or a conversation. */
+  const startsOf = (id: string): string[] =>
+    (starters().starts.get(id) ?? []).map((by) => by.run ?? by.session);
+
   /**
-   * Why a conversation, or a run the model does not know, is withheld, by what the session
-   * logs say started it, each start they record followed: a run the model knows, or one that
-   * nothing started, is decided by itself, and a conversation by its rows, its runs and what
-   * started it. One of them withheld is enough, and so is a start that cannot be found, or
-   * that may be missing because the logs can't be read whole. What its own transcript says
-   * nothing else started has none to miss.
+   * Why a conversation is kept by itself, and what it comes from: its runs, as its rows, its
+   * log, its summary and the line that started it name them, and what each record says started
+   * it. A start may be missing when the logs can't be read whole, unless its own transcript says
+   * that nothing else started it.
    */
-  const startedWhy = (from: string): PeopleWhy | undefined => {
-    const logs = starters();
-    if (logs === null) return "undetermined";
-    const itself = SESSION_ID_RE.test(from) && startedItself(from);
-    const whole = logs.unread === 0 && !logs.truncated;
-    const seen = new Set([from]);
-    let level = [from];
-    for (let link = 0; level.length > 0; link += 1) {
-      if (link > STARTS_FOLLOWED) return "undetermined";
-      const next: string[] = [];
-      const follow = (each: Iterable<string>): void => {
-        for (const by of each) {
-          if (seen.has(by)) continue;
-          seen.add(by);
-          next.push(by);
-        }
-      };
-      const back = (starts: readonly RunStart[]) => starts.map((by) => by.run ?? by.session);
-      for (const at of level) {
-        const starts = logs.starts.get(at) ?? [];
-        if (SESSION_ID_RE.test(at)) {
-          // The one asked about was decided by its own rows before.
-          const kept = at === from ? undefined : byRows(at, true);
-          if (kept !== undefined) return kept;
-          if (at !== from || !itself) {
-            if (!whole) return "undetermined";
-            follow(back(starts));
-          }
-          follow(logs.runsIn.get(at) ?? []);
-          continue;
-        }
-        if (known(at)) {
-          const kept = why(at);
-          if (kept !== undefined) return kept;
-          continue;
-        }
-        const stamp = logs.stamps.get(at);
-        const kept =
-          touchedKept(records(), { run: at }, caller) ??
-          firstOf(
-            [...(stamp?.sessions ?? []), ...starts.map((s) => s.session)].map(sessionTouched),
-          );
-        if (kept !== undefined) return kept;
-        if (starts.length === 0 && stamp?.first === true) {
-          if (!listed(at)) return "mark";
-          continue;
-        }
-        if (!whole || starts.length === 0) return "undetermined";
-        follow(back(starts));
-      }
-      level = next;
-    }
-    return undefined;
-  };
-
-  const ranFor = (run: string, parents: ReadonlyMap<string, string>): PeopleWhy | undefined => {
-    const by = ownerOf(run, parents);
-    return known(by) || !keepsSomething() ? why(by) : startedWhy(by);
-  };
-
-  const sessionWithheld = (id: string, loaded?: SessionRecords): PeopleWhy | undefined => {
-    let lines: SessionRecords | undefined = loaded;
-    if (lines === undefined) {
-      const found = loadRun({
-        harnessDir: dir,
-        ref: id,
-        envVars: readHarnessEnvFiles(dir).vars,
-        now: deps.now(),
-      });
-      if (found.ok) lines = found;
-      else if (found.code !== "not_found" && found.code !== "unsupported") return "mark";
-    }
-    const parents = stampParentsOf(lines?.lines ?? []);
-    const gone = lines === undefined || lines.gaps.some((gap) => gap.reason === "evicted");
-    const byRecords = session(id, gone);
-    if (byRecords === "mark") return byRecords;
-    const stamped = lines?.sessionRuns ?? [];
-    const marked = (run: string): boolean => {
-      const by = ownerOf(run, parents);
-      return known(by) && !listed(by);
+  const conversationAt = (id: string): LookedAt<PeopleWhy> => {
+    const why = mayMissRuns && !transcriptThere(id) ? "mark" : byRows(id);
+    if (why !== undefined) return { why, from: [] };
+    const { runsIn, unread, truncated } = starters();
+    const whole = unread === 0 && !truncated;
+    return {
+      why: whole || startedItself(id) ? undefined : "undetermined",
+      from: [...startsOf(id), ...(runsIn.get(id) ?? []), ...runsOfSession(id)],
     };
-    if (stamped.some(marked)) return "mark";
-    if (byRecords !== undefined) return byRecords;
-    // Another transcript may name the run that started it, unless its own says that nothing
-    // did. One with no transcript was asked that with its records.
-    const itself = !gone && keepsSomething() && startedItself(id);
-    const started = !gone && !itself && keepsSomething() ? startedWhy(id) : undefined;
-    if (started !== undefined) return started;
-    // A run only the ledger's rows name has rows of its own, so the model says all there is.
-    const inLog = new Set(
-      (lines?.lines ?? []).flatMap(({ kind, payload, run }) => [
-        run,
-        kind === "run_stamp" ? (payload as { run?: unknown } | null)?.run : undefined,
-      ]),
-    );
-    // Nor did anything start a run its stamp here names no start of.
-    const byRowsAlone = (run: string) => !inLog.has(run) || (itself && !parents.has(run));
-    return firstOf(
-      stamped.map((run) => (byRowsAlone(run) ? why(ownerOf(run, parents)) : ranFor(run, parents))),
-    );
+  };
+
+  /**
+   * Why a run is kept by itself, and what it comes from: each conversation it was in, because a
+   * run that carries one on has what the others left there, and what each record says started it.
+   * The rows of one the model knows say all it came from, whatever is left of that. One it
+   * doesn't know is kept when what started it can't be found, unless its own stamp says that
+   * nothing did, or may be missing because the logs can't be read whole.
+   */
+  const runAt = (run: string): LookedAt<PeopleWhy> => {
+    const { stamps, ranIn, unread, truncated } = starters();
+    const stamp = stamps.get(run);
+    const ran = [...(stamp?.sessions ?? []), ...(ranIn.get(run) ?? []), ...sessionsNamed(run)];
+    const by = startsOf(run);
+    if (known(run)) {
+      const kept = why(run);
+      if (kept !== undefined) return { why: kept, from: [] };
+      const cameFrom = [...by, ...(linksOf(run)?.parents ?? [])];
+      const found = cameFrom.filter((each) => SESSION_ID_RE.test(each) || told(each));
+      return { why: undefined, from: [...ran, ...found] };
+    }
+    const from = [...ran, ...by];
+    const kept = touchedKept(records(), { run }, caller);
+    if (kept !== undefined) return { why: kept, from: [] };
+    if (by.length === 0 && stamp?.first === true) {
+      return { why: listed(run) ? undefined : "mark", from };
+    }
+    const whole = unread === 0 && !truncated;
+    return { why: whole && by.length > 0 ? undefined : "undetermined", from };
+  };
+
+  const startsAsked = new Map<string, PeopleWhy | undefined>();
+  /**
+   * Why a conversation, or a run, is withheld, by all that says which runs were in it and what
+   * started it, each start followed. What is kept is the conversation: one of its runs is enough,
+   * and all that any of them started goes with it. The one question behind every page, row and
+   * quote; asked only where something is kept from this caller.
+   */
+  const startedWhy = (id: string): PeopleWhy | undefined =>
+    decided(startsAsked, id, (at) => (SESSION_ID_RE.test(at) ? conversationAt(at) : runAt(at)));
+
+  /** Why a conversation is withheld. `gone`: its transcript may be. */
+  const conversationWhy = (id: string, gone: boolean): PeopleWhy | undefined => {
+    if (!keepsSomething()) return undefined;
+    return gone && mayMissRuns ? "mark" : startedWhy(id);
+  };
+  const session = (id: string, evicted: boolean): PeopleWhy | undefined =>
+    evicted ? conversationWhy(id, true) : byRows(id);
+
+  /**
+   * Why any of `runs` is withheld: each by what says something of it, and by the run `parents`
+   * says started it, back to one the model knows. `alone`: those whose own rows or stamp, read
+   * with the conversation, name nothing that started them. One of them goes by itself where no
+   * other record here tells of it.
+   */
+  const ranWhy = (
+    runs: readonly string[],
+    parents: ReadonlyMap<string, string>,
+    alone: ReadonlySet<string> = new Set(),
+  ): PeopleWhy | undefined => {
+    if (!keepsSomething()) return firstOf(runs.map((run) => why(ownerOf(run, parents))));
+    const reasons: (PeopleWhy | undefined)[] = [];
+    const asked = new Set<string>();
+    for (const run of runs) {
+      const way = new Set<string>();
+      let at: string | undefined = run;
+      while (at !== undefined && !asked.has(at)) {
+        asked.add(at);
+        way.add(at);
+        const by: string | undefined = known(at) ? undefined : parents.get(at);
+        if (told(at)) reasons.push(startedWhy(at));
+        else if (by === undefined || way.has(by)) {
+          reasons.push(alone.has(at) ? why(at) : startedWhy(at));
+        }
+        at = by;
+      }
+    }
+    return firstOf(reasons);
+  };
+  const ranFor = (run: string, parents: ReadonlyMap<string, string>): PeopleWhy | undefined =>
+    ranWhy([run], parents);
+
+  /** A conversation's records; `undefined` when it has none, `null` when they can't be read. */
+  const recordsOf = (id: string): SessionRecords | undefined | null => {
+    const found = loadRun({
+      harnessDir: dir,
+      ref: id,
+      envVars: readHarnessEnvFiles(dir).vars,
+      now: deps.now(),
+    });
+    if (found.ok) return found;
+    return found.code === "not_found" || found.code === "unsupported" ? undefined : null;
+  };
+  const sessionWithheld = (id: string, loaded?: SessionRecords): PeopleWhy | undefined => {
+    const lines = loaded ?? recordsOf(id);
+    return lines === null ? "mark" : withheldBy(id, lines);
+  };
+  /** {@link PeopleMarks.sessionWithheld}, by the records that were read of the conversation. */
+  const withheldBy = (id: string, lines: SessionRecords | undefined): PeopleWhy | undefined => {
+    const gone = lines === undefined || lines.gaps.some((gap) => gap.reason === "evicted");
+    const { lines: log, sessionRuns: ran } = lines ?? { lines: [], sessionRuns: [] };
+    const inLog = new Set<unknown>();
+    const first = new Set<unknown>();
+    for (const line of log) {
+      inLog.add(line.run);
+      if (line.kind !== "run_stamp") continue;
+      const { run, parent } = (line.payload ?? {}) as { run?: unknown; parent?: unknown };
+      inLog.add(run);
+      if (parent === undefined) first.add(run);
+    }
+    // One with rows and no line in the log has nothing more to say than its rows do.
+    const alone = new Set(ran.filter((run) => !inLog.has(run) || first.has(run)));
+    return firstOf([conversationWhy(id, gone), ranWhy(ran, stampParentsOf(log), alone)]);
+  };
+
+  const quoted = (id: string): PeopleWhy | undefined => {
+    const lines = recordsOf(id);
+    if (lines === null) return "mark";
+    const kept = withheldBy(id, lines);
+    if (kept !== undefined || !keepsSomething()) return kept;
+    if (lines?.lines.some(({ kind }) => TELLING_LINES.has(kind)) || runsOfSession(id).length > 0) {
+      return undefined;
+    }
+    const logs = starters();
+    return logs.runsIn.has(id) || logs.starts.has(id) ? undefined : "undetermined";
   };
 
   const execution = (id: string): ExecutionShown => {
@@ -795,7 +963,13 @@ function marksFrom(
       return keepsSomething();
     },
     session,
+    listRow: conversationWhy,
+    get undetermined() {
+      return records().undetermined;
+    },
+    unvouched: read === undefined || read.stale,
     sessionWithheld,
+    quoted,
     proof,
     execution,
   };
@@ -871,48 +1045,338 @@ export function sessionWithheld(
   return peopleMarksOf(deps, access, harness, dir).sessionWithheld(session, loaded) !== undefined;
 }
 
+/** A harness, as the checks below are asked about it. */
+type HarnessAsked = { readonly id: string; readonly dir: string };
+
+/** What the people check of a request a person decides goes by. */
+export type RequestAsked = {
+  readonly id: string;
+  readonly runId?: string;
+  readonly sessionId?: string;
+  /** Its own mark, as the record holds it. */
+  readonly sensitivity?: unknown;
+};
+
+/** Whether a record's own mark, when it has one, is released to this caller. */
+export function peopleReleased(
+  access: RequestAccess,
+  harness: string,
+  id: string,
+  sensitivity: unknown,
+): boolean {
+  if (sensitivity !== PEOPLE_SENSITIVITY) return true;
+  return access.peopleAllowed({ ref: `${harness}/decision/${id}`, sensitivity });
+}
+
 /**
- * Whether this caller may read what a conversation says, for a list that quotes many: one
- * check per harness, made on its first question, and each conversation decided once. Where
- * nothing is kept from the caller no transcript is read. A quoted conversation that is not
- * named (`undefined`) could be any, so it is shown only there.
+ * {@link sessionsShownOf} and {@link requestShownOf} from one check per harness, for a list
+ * that quotes both conversations and requests.
+ *
+ * First consumer: the attention list.
+ */
+export function peopleShownOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): {
+  readonly session: (harness: HarnessAsked, session: string | undefined) => boolean;
+  readonly request: (harness: HarnessAsked, request: RequestAsked) => boolean;
+} {
+  const quotes = quotesOf(deps, access);
+  type Answers = {
+    readonly conversations: Map<string, boolean>;
+    readonly requests: Map<string, boolean>;
+  };
+  const answers = new Map<string, Answers>();
+  const answersOf = (harness: string): Answers => {
+    let made = answers.get(harness);
+    if (made === undefined) {
+      made = { conversations: new Map(), requests: new Map() };
+      answers.set(harness, made);
+    }
+    return made;
+  };
+  const kept = (known: Map<string, boolean>, key: string, decide: () => boolean): boolean => {
+    const answer = known.get(key) ?? decide();
+    known.set(key, answer);
+    return answer;
+  };
+  return {
+    session: (harness, session) => quotes(harness).why(session) === undefined,
+    request(harness, { id, runId, sessionId, sensitivity }) {
+      if (access === undefined || !peopleReleased(access, harness.id, id, sensitivity)) {
+        return false;
+      }
+      const { marks } = quotes(harness);
+      const { conversations, requests } = answersOf(harness.id);
+      return kept(requests, id, () => {
+        if (runId === undefined || runId === "") return !marks.keepsSomething;
+        return (
+          marks.ranFor(runId, new Map()) === undefined &&
+          // The conversation as its own page is decided, asked by its records first: only one
+          // they say nothing of is read.
+          (sessionId === undefined ||
+            (marks.session(sessionId, false) === undefined &&
+              kept(
+                conversations,
+                sessionId,
+                () => !marks.keepsSomething || marks.sessionWithheld(sessionId) === undefined,
+              )))
+        );
+      });
+    },
+  };
+}
+
+/**
+ * Why what is quoted of a conversation is withheld, for a list that quotes many: one check per
+ * harness, made on its first question, and each conversation decided once. Where nothing is
+ * kept from the caller no transcript is read. A quoted conversation that is not named
+ * (`undefined`) could be any, so whether it is one that is kept can't be told.
+ */
+function quotesOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): (harness: { readonly id: string; readonly dir: string }) => {
+  readonly marks: PeopleMarks;
+  why(session: string | undefined): PeopleWhy | undefined;
+} {
+  type Check = { marks: PeopleMarks; why(session: string | undefined): PeopleWhy | undefined };
+  const checks = new Map<string, Check>();
+  return ({ id, dir }) => {
+    const made = checks.get(id);
+    if (made !== undefined) return made;
+    const marks = peopleMarksOf(deps, access, id, dir);
+    const answers = new Map<string | undefined, PeopleWhy | undefined>();
+    const check: Check = {
+      marks,
+      why(session) {
+        if (!marks.keepsSomething) return undefined;
+        if (!answers.has(session)) {
+          answers.set(session, session === undefined ? "undetermined" : marks.quoted(session));
+        }
+        return answers.get(session);
+      },
+    };
+    checks.set(id, check);
+    return check;
+  };
+}
+
+/**
+ * Whether this caller may read what a conversation says, for a list that quotes many
+ * ({@link quotesOf}). One that is not named is shown only where nothing is kept from the
+ * caller, and so is one of which nothing left says which runs were in it or what started it
+ * ({@link PeopleMarks.quoted}).
  *
  * First consumers: the review queue and the attention list, for the text they quote.
  */
 export function sessionsShownOf(
   deps: PeopleMarkDeps,
   access: RequestAccess | undefined,
-): (
+): (harness: HarnessAsked, session: string | undefined) => boolean {
+  return peopleShownOf(deps, access).session;
+}
+
+/**
+ * Whether this caller may read the input of a request a person decides: its own mark is
+ * released to them, and so is all its run and its conversation wrote, the conversation decided
+ * as {@link PeopleMarks.sessionWithheld} decides its transcript. A sub-agent's request
+ * goes by the run that started it. The mark holds when the records are gone, and the records
+ * hold for a request parked before they were written. One with no run id could be any run's,
+ * so it is shown only where nothing is kept from the caller. The request itself is found and
+ * decided either way. One check per harness, made on its first question.
+ *
+ * First consumers: the decisions list and its commands and `GET /api/approvals`, which ask it
+ * for a caller who may read the harness's content only, and the rule made from a decision.
+ * The attention list asks it for every caller, since a private request is never allowed from
+ * now on.
+ */
+export function requestShownOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+): (harness: HarnessAsked, request: RequestAsked) => boolean {
+  return peopleShownOf(deps, access).request;
+}
+
+/** Why a row's text is left out: the caller may not read content here, or not this conversation. */
+export type TextHidden = readonly ["content"] | readonly ["people"];
+
+/** What a list that quotes conversations asks of each row, and then says of them all. */
+export type QuotedText = {
+  /**
+   * Why the text of a row that quotes `session` is left out; `undefined` when it is served. One
+   * that is no session's id could be any.
+   */
+  hidden(session: string | undefined): TextHidden | undefined;
+  /**
+   * What to say when a row asked about was left out and may have used no private profile notes,
+   * because that could not be told; else `null`.
+   */
+  unsure(): string | null;
+};
+
+/**
+ * Whether the text of a row that quotes a conversation reaches this caller, and why not: only
+ * one who may read the harness's content gets any, and of a conversation kept from them none.
+ * Made once per request: each conversation is decided once, and none for a caller without
+ * content.
+ *
+ * First consumers: Home's ratings, the mined cases waiting for a person, and the raw files
+ * both are kept in.
+ */
+export function quotedTextOf(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
   harness: { readonly id: string; readonly dir: string },
-  session: string | undefined,
-) => boolean {
-  const checks = new Map<string, { marks: PeopleMarks; shown: Map<string | undefined, boolean> }>();
-  return ({ id, dir }, session) => {
-    let check = checks.get(id);
-    if (check === undefined) {
-      check = { marks: peopleMarksOf(deps, access, id, dir), shown: new Map() };
-      checks.set(id, check);
-    }
-    let answer = check.shown.get(session);
-    if (answer === undefined) {
-      const { marks } = check;
-      answer =
-        !marks.keepsSomething ||
-        (session !== undefined && marks.sessionWithheld(session) === undefined);
-      check.shown.set(session, answer);
-    }
-    return answer;
+  content: boolean,
+): QuotedText {
+  const quotes = quotesOf(deps, access);
+  const kept = new Set<PeopleWhy>();
+  return {
+    hidden(session) {
+      if (!content) return HIDDEN_CONTENT;
+      const named = session !== undefined && SESSION_ID_RE.test(session) ? session : undefined;
+      const why = quotes(harness).why(named);
+      if (why === undefined) return undefined;
+      kept.add(why);
+      return HIDDEN_PEOPLE;
+    },
+    unsure: () =>
+      kept.size === 0
+        ? null
+        : unsureOf(quotes(harness).marks, kept, {
+            all: QUOTED_UNDETERMINED_NOTE,
+            behind: QUOTED_UNVOUCHED_NOTE,
+            some: QUOTED_UNDETERMINED_NOTE,
+          }),
   };
 }
 
 /**
- * Which sessions of a harness's list are withheld from this caller by a run's people mark,
- * from one read of its runs model: a session some run the model knows of names that is not
- * listed, and, for one with no transcript left, any session whenever the model cannot say
- * that no run it does not know of names it ({@link sessionWithheld}'s rule for the same
- * session). A list asks the touched records itself.
+ * What a list says of the rows it kept back, when whether each of them used private profile
+ * notes could not be told: that none could be (`all`), that Home is behind the harness's run
+ * records (`behind`), or that some could not be (`some`). `null` when each could.
+ */
+function unsureOf(
+  marks: PeopleMarks,
+  kept: ReadonlySet<PeopleWhy | undefined>,
+  notes: { readonly all: string; readonly behind: string; readonly some: string },
+): string | null {
+  if (marks.undetermined) return notes.all;
+  if (marks.unvouched) return notes.behind;
+  return marks.mayMissRuns || kept.has("undetermined") ? notes.some : null;
+}
+
+/** What says of a row that something in it is left out, and why. */
+const HIDDEN_PEOPLE = ["people"] as const;
+const HIDDEN_CONTENT = ["content"] as const;
+
+/** A time a record names, as a time and nothing else; `undefined` when it is none. */
+export function timeIn(value: string): string | undefined {
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : new Date(at).toISOString();
+}
+
+/** When a file under `root` was last written; the epoch when that can't be told. */
+function writtenAt(root: string, rel: string): string {
+  const path = resolveContained(root, rel);
+  try {
+    return new Date(path === undefined ? 0 : statSync(path).mtimeMs).toISOString();
+  } catch {
+    return new Date(0).toISOString();
+  }
+}
+
+const countIn = (value: unknown): number | undefined =>
+  typeof value === "number" ? value : undefined;
+
+/** The counts of a saved summary: all of it a reader who may not read content gets. */
+function countsOf({ turnCount, ratings }: Record<string, unknown>): Record<string, unknown> {
+  const turns = countIn(turnCount);
+  const { positive, negative } = (ratings ?? {}) as Readonly<Record<string, unknown>>;
+  const [up, down] = [countIn(positive), countIn(negative)];
+  return {
+    ...(turns !== undefined ? { turnCount: turns } : {}),
+    ...(up !== undefined && down !== undefined
+      ? { ratings: { positive: up, negative: down } }
+      : {}),
+  };
+}
+
+/**
+ * Home's sessions list as this caller may read it, from one check of the harness.
  *
- * First consumer: Home's sessions list, which leaves out such a session's summary.
+ * - A conversation kept from them ({@link PeopleMarks.listRow}) keeps its id, times and
+ *   counts, and says `hidden: ["people"]`.
+ * - Without `content` (`h.read.content`), an evicted row keeps the counts of its summary, and
+ *   the row of a channel conversation, or of one of no known kind, has no name and no model: a
+ *   channel conversation is named for the person it is with. Such a row says
+ *   `hidden: ["content"]`.
+ *
+ * A row that leaves something out holds no text from the files it is made from: a time is
+ * written anew, and a kind is a known one. When a row is kept back and whether it used private
+ * profile notes could not be told, the note says so ({@link unsureOf}).
+ *
+ * First consumer: `GET /api/h/:id/sessions`.
+ */
+export function sessionsListed(
+  deps: PeopleMarkDeps,
+  access: RequestAccess | undefined,
+  harness: string,
+  dir: string,
+  listing: SessionListing,
+  { content }: { readonly content: boolean },
+): SessionListing {
+  if (listing.sessions.length === 0) return listing;
+  const marks = peopleMarksOf(deps, access, harness, dir);
+  const evictedAt = (row: EvictedSessionRow): string =>
+    timeIn(row.summarizedAt) ?? writtenAt(dir, join(SUMMARIES_REL, `${row.id}.json`));
+  const updatedAt = (row: SessionRow): string =>
+    timeIn(row.updatedAt) ?? writtenAt(listing.sessionRoot.root, `${row.id}.json`);
+  const kept = new Set<PeopleWhy>();
+  const sessions = listing.sessions.map((row): SessionRow | EvictedSessionRow => {
+    const why = marks.listRow(row.id, row.evicted);
+    if (why !== undefined) kept.add(why);
+    const people = why !== undefined;
+    if (row.evicted) {
+      if (!people && content) return row;
+      return {
+        id: row.id,
+        evicted: true,
+        summary: people ? {} : countsOf(row.summary),
+        summarizedAt: evictedAt(row),
+        hidden: people ? HIDDEN_PEOPLE : HIDDEN_CONTENT,
+      };
+    }
+    const known = isSessionTarget(row.target);
+    if (!people && (content || (known && row.target !== "channel"))) return row;
+    return {
+      id: row.id,
+      name: "",
+      model: "",
+      target: known ? row.target : "",
+      updatedAt: updatedAt(row),
+      lastTurnIndex: row.lastTurnIndex,
+      ageDays: row.ageDays,
+      evicted: false,
+      hidden: people ? HIDDEN_PEOPLE : HIDDEN_CONTENT,
+    };
+  });
+  if (kept.size === 0) return { ...listing, sessions };
+  const unsure = unsureOf(marks, kept, {
+    all: PEOPLE_UNDETERMINED_NOTE,
+    behind: PEOPLE_UNVOUCHED_NOTE,
+    some: PEOPLE_UNPLACED_NOTE,
+  });
+  return { ...listing, note: listing.note ?? unsure, sessions };
+}
+
+/**
+ * Whether a run whose rows name this conversation is withheld by its people mark, from one read
+ * of the harness's runs model; and, for a conversation with no transcript left, whether the
+ * model cannot say that no run it does not know of names it.
+ *
+ * First consumer: Home's decision search rows.
  */
 export function sessionsWithheldOf(
   deps: PeopleMarkDeps,
@@ -933,7 +1397,7 @@ export function sessionsWithheldOf(
  * execution (every canonical run naming it); the execution's own output by the execution. An
  * execution the model cannot vouch for is not shown.
  *
- * First consumers: Home's run-detail route and its live feed.
+ * First consumer: Home's live run feed ({@link liveExecutionShown}).
  */
 export function executionShown(
   deps: PeopleMarkDeps,
@@ -952,8 +1416,9 @@ export const LIVE_MARKS_REFRESH_MS = 1_000;
 /**
  * {@link executionShown} for a live feed: a mark can land while the run is live, so the
  * runs model is read again once {@link LIVE_MARKS_REFRESH_MS} has passed on `deps.now`,
- * and never more often. The touched records are read again only when they changed
- * ({@link touchedOf}).
+ * and never more often. A state frame's `snapshot` is decided from one read of its own. The
+ * touched records are read again only when they changed ({@link touchedOf}), once for all that
+ * one feed asks.
  *
  * First consumer: Home's run feed (`runEventStream`'s `shown`).
  */
@@ -963,7 +1428,11 @@ export function liveExecutionShown(
   harness: string,
   dir: string,
   execution: string,
-): { event(record: unknown): boolean; prose(): boolean } {
+): {
+  event(record: unknown): boolean;
+  prose(): boolean;
+  snapshot(snapshot: SupervisorSnapshot): SupervisorSnapshot;
+} {
   // The feed's own: the request that opened it is over long before the feed is.
   const holder = {};
   const look = () => executionShown(deps, access, harness, dir, execution, holder);
@@ -977,27 +1446,108 @@ export function liveExecutionShown(
     }
     return current;
   };
-  return { event: (record) => fresh().event(record), prose: () => fresh().prose };
+  return {
+    event: (record) => fresh().event(record),
+    prose: () => fresh().prose,
+    snapshot: (each) =>
+      each.sessionId === undefined && each.forensics === undefined
+        ? each
+        : snapshotShown(each, peopleMarksOf(deps, access, harness, dir, holder)),
+  };
+}
+
+/** The ids of sessions in a word, in any case. */
+const SESSION_IDS_RE = new RegExp(SESSION_ID_PATTERN, "gi");
+const sessionsIn = (word: unknown): readonly string[] =>
+  typeof word === "string" ? (word.match(SESSION_IDS_RE) ?? []).map((id) => id.toLowerCase()) : [];
+
+/**
+ * Whether this caller may know that an execution ran a conversation: what the execution wrote
+ * may be shown to them ({@link ExecutionShown.prose}), and so may the conversation, which other
+ * executions may have carried on ({@link PeopleMarks.listRow}). With no execution to ask about,
+ * only where nothing is kept from them.
+ *
+ * First consumers: an execution's row and a supervisor's snapshot, wherever Home serves one,
+ * and its process view.
+ */
+export function namesConversation(
+  marks: PeopleMarks,
+  execution: string | undefined,
+  session: string,
+): boolean {
+  if (execution === undefined) return !marks.keepsSomething;
+  return marks.execution(execution).prose && marks.listRow(session, false) === undefined;
+}
+
+/** A run ledger's row as a caller may read it; `hidden` when it leaves a conversation out. */
+export type RunRowShown = RunLedgerEntry & { readonly hidden?: readonly string[] };
+
+/**
+ * An execution's row without each conversation this caller may not know it ran
+ * ({@link namesConversation}): not as its own, and not in its command, where one that was
+ * resumed is named. A row whose output is kept from them says `hidden: ["people"]` whether or
+ * not it names one. The same row when nothing is left out.
+ */
+function rowShown(row: RunLedgerEntry, marks: PeopleMarks): RunRowShown {
+  const { sessionId, argv } = row;
+  const words: readonly unknown[] = Array.isArray(argv) ? argv : [];
+  const kept = new Set(
+    [sessionId, ...words]
+      .flatMap(sessionsIn)
+      .filter((session) => !namesConversation(marks, row.runId, session)),
+  );
+  if (kept.size === 0 && marks.execution(row.runId).prose) return row;
+  const names = (word: unknown): boolean => sessionsIn(word).some((id) => kept.has(id));
+  const { sessionId: _session, ...rest } = row;
+  return {
+    ...(names(sessionId) ? rest : row),
+    ...(words.some(names)
+      ? {
+          argv: argv.filter(
+            (word, i) => !names(word) && !(word === "--resume" && names(argv[i + 1])),
+          ),
+        }
+      : {}),
+    hidden: HIDDEN_PEOPLE,
+  };
 }
 
 /**
- * A run detail as this caller may read it: each trace event it may not read left out, and
- * the prose tail left out when it may not read the execution's own output. A detail that
- * left something out says `hidden: ["people"]`.
+ * A harness's executions as this caller may read them ({@link rowShown}). Its id, state, times
+ * and the rest of its command stay on each row.
+ *
+ * First consumers: Home's run list, the newest runs of its process view, and the runs its dev
+ * and MCP server panels list.
+ */
+export function runRowsShown(
+  rows: readonly RunLedgerEntry[],
+  marks: PeopleMarks,
+): readonly RunRowShown[] {
+  return rows.map((row) => rowShown(row, marks));
+}
+
+/**
+ * A run detail as this caller may read it: each trace event it may not read left out, the
+ * prose tail left out when it may not read the execution's own output, and its row as
+ * {@link rowShown} says. A detail that left something out says `hidden: ["people"]`.
  *
  * First consumers: Home's run-detail route and its feed's `replay` frame.
  */
 export function detailShown(
   detail: RunDetail,
-  shown: ExecutionShown,
+  marks: PeopleMarks,
 ): RunDetail & { readonly hidden?: readonly string[] } {
+  const shown = marks.execution(detail.runId);
   const events = detail.events.filter((event) => shown.event(event));
-  const prose = shown.prose;
-  if (prose && events.length === detail.events.length) return detail;
+  const entry = detail.entry === null ? null : rowShown(detail.entry, marks);
+  if (shown.prose && events.length === detail.events.length && entry === detail.entry) {
+    return detail;
+  }
   return {
     ...detail,
+    entry,
     events,
-    proseTail: prose ? detail.proseTail : [],
+    proseTail: shown.prose ? detail.proseTail : [],
     hidden: ["people"],
   };
 }
@@ -1013,15 +1563,8 @@ export type ForensicsShown = RunForensics & { readonly hidden?: readonly string[
  *
  * First consumers: Home's process view, and the state frames of its live run feed.
  */
-export function forensicsShown(
-  deps: PeopleMarkDeps,
-  access: RequestAccess | undefined,
-  harness: string,
-  dir: string,
-  forensics: RunForensics,
-  holder?: object,
-): ForensicsShown {
-  const shown = executionShown(deps, access, harness, dir, forensics.runId, holder);
+export function forensicsShown(forensics: RunForensics, marks: PeopleMarks): ForensicsShown {
+  const shown = marks.execution(forensics.runId);
   const { lastRunFailed, tail, ...rest } = forensics;
   const event = lastRunFailed === undefined || shown.event(lastRunFailed);
   if (shown.prose && event) return forensics;
@@ -1030,5 +1573,26 @@ export function forensicsShown(
     ...(lastRunFailed !== undefined && event ? { lastRunFailed } : {}),
     tail: shown.prose ? tail : [],
     hidden: ["people"],
+  };
+}
+
+/**
+ * A supervisor's snapshot as a caller may read it: the conversation of the current execution
+ * only where they may know of it ({@link namesConversation}), and what was kept of a failed one
+ * as {@link forensicsShown} says.
+ *
+ * First consumer: the state frames of Home's live run feed.
+ */
+export function snapshotShown(
+  snapshot: SupervisorSnapshot,
+  marks: PeopleMarks,
+): SupervisorSnapshot {
+  const { sessionId, forensics, ...rest } = snapshot;
+  return {
+    ...rest,
+    ...(sessionId !== undefined && namesConversation(marks, snapshot.runId, sessionId)
+      ? { sessionId }
+      : {}),
+    ...(forensics !== undefined ? { forensics: forensicsShown(forensics, marks) } : {}),
   };
 }

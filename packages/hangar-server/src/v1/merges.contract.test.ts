@@ -18,16 +18,22 @@ import {
   readActionDecisions,
   readDelegations,
   segmentRel,
+  writeHarnessIdentity,
 } from "@crewhaus/control-records";
 import { raiseMergeDecisions } from "@crewhaus/control-service";
-import { writeBindings } from "../../../tool-work/src/workspace/bindings";
+import { NOT_ACTIVE_BINDINGS, writeBindings } from "../../../tool-work/src/workspace/bindings";
 // The tool-work package's own test set-up: a fake code host with a real git server half.
 import {
   type Bench,
   HARNESS,
+  MERGE_CEILING,
+  OTHER_SPEC_HASH,
   REPO,
+  SPEC_HASH,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
+  deployCeiling,
 } from "../../../tool-work/src/workspace/test-helpers";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { decidedByReader } from "./decided-by";
@@ -49,14 +55,19 @@ beforeAll(async () => {
     ...b.bindings,
     repositories: [b.binding({ pullRequests: { draft: false } as never })],
   };
-  writeBindings(h.dir, b.bindings);
+  writeBindings(h.dir, { ...b.bindings, specHash: SPEC_HASH });
   writeFileSync(join(h.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   // The active build's ceiling lets a merge be decided here.
   const id = mintId("dep");
   const row = {
     id,
     harness: h.id,
-    artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts" },
+    artifact: {
+      digest: "d".repeat(64),
+      specHash: SPEC_HASH,
+      shape: "cli",
+      entry: "dist/agent.ts",
+    },
     policyRevision: `sha256:${"1".repeat(64)}`,
     delegation: {
       maxDays: 30,
@@ -180,6 +191,84 @@ describe("a person's merge", () => {
         state: "merged",
         by: "person",
       });
+    },
+    SLOW,
+  );
+});
+
+describe("a merge from Home, by the active build's bindings and under Home's own address", () => {
+  /** A Home at a configured address, with one published pull request ready to merge. */
+  async function ready() {
+    const own = await v1Home({
+      prepare: ({ hangarRoot }) =>
+        writeFileSync(
+          join(hangarRoot, "settings.json"),
+          JSON.stringify({ links: { baseUrl: "https://home.example.com" } }),
+        ),
+    });
+    const { id, dir } = await own.harness("merge-linked", { specExtra: TOOLS });
+    writeHarnessIdentity(dir, { id, slug: "merge-linked" });
+    const at = await bench(dir);
+    const stop = async () => {
+      await at.stop();
+      await own.t.stop();
+    };
+    at.bindings = {
+      ...at.bindings,
+      repositories: [at.binding({ pullRequests: { draft: false } as never })],
+    };
+    await bindActiveBuild(dir, at.bindings);
+    await deployCeiling(dir, { ...MERGE_CEILING, heldOutChecks: [] });
+    writeFileSync(join(dir, ".env"), `${TOKEN_VARIABLE}=${at.token}\n`, { mode: 0o600 });
+    const engine = at.engine();
+    const wi = await at.item();
+    const opened = await engine.open(wi, { actor: HARNESS });
+    if (!opened.ok) throw new Error(opened.message);
+    at.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
+    const published = await at.publish(engine, wi);
+    if (!published.ok) throw new Error(published.message);
+    const head = (at.fake.pullOf(REPO, 1)?.["head"] as { sha: string }).sha;
+    at.fake.addCheckRun(REPO, head, { status: "completed", conclusion: "success" });
+    expect(await raiseMergeDecisions(dir, { harnessId: id })).toMatchObject({ raised: 1 });
+    const ask = (verb: "merge" | "revert") =>
+      own.call("POST", `/api/v1/work/${id}/work/${wi}/${verb}`, {
+        body: {},
+        headers: { [IDEMPOTENCY_HEADER]: mintId("cmd"), host: "localhost" },
+      });
+    return { own, id, dir, at, wi, ask, stop };
+  }
+
+  test(
+    "another build's bindings: a merge and a revert are refused before anything is decided; the active build's merge links to Home",
+    async () => {
+      const t = await ready();
+      try {
+        const states = () => {
+          const read = readActionDecisions(t.dir);
+          return read.state === "present" ? read.rows.map((r) => r.state) : [];
+        };
+        writeBindings(t.dir, { ...t.at.bindings, specHash: OTHER_SPEC_HASH });
+        for (const verb of ["merge", "revert"] as const) {
+          const refused = await t.ask(verb);
+          expect([verb, refused.status]).toEqual([verb, 503]);
+          expect(problemsOf("errorEnvelope", refused.body)).toEqual([]);
+          expect(refused.body["error"]).toMatchObject({
+            code: "unavailable",
+            reason: "no_bindings",
+            message: NOT_ACTIVE_BINDINGS,
+          });
+          expect(states()).toEqual(["pending"]);
+        }
+        writeBindings(t.dir, { ...t.at.bindings, specHash: SPEC_HASH });
+        const merged = await t.ask("merge");
+        expect(merged.body["receipt"]).toMatchObject({ state: "succeeded" });
+        expect(states()).toEqual(["consumed"]);
+        expect(t.at.fake.commentsOn(REPO, 1)).toEqual([
+          `Merged from CrewHaus Home. https://home.example.com/#/h/${t.id}/work/items/${t.wi}\n`,
+        ]);
+      } finally {
+        await t.stop();
+      }
     },
     SLOW,
   );

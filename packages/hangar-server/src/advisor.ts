@@ -62,6 +62,7 @@ import { PORTS_NOT_CHECKED, runPreflight } from "@crewhaus/preflight";
 import { appendRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { foldApprovals, statusOf } from "./approvals";
 import { currentCommand } from "./command-context";
+import { compileJobArgv } from "./compile-job";
 import { foldHarnessCosts } from "./costs";
 import { mergedSpawnEnv } from "./env-file";
 import {
@@ -150,6 +151,11 @@ export const ADVISOR_JOB_ARGV: Readonly<Record<string, readonly string[]>> = {
   "models-explain": ["models", "explain", "crewhaus.yaml"],
 };
 
+/** The command an advisor job runs in this harness, or `undefined` for a kind there is none of. */
+export function advisorJobArgv(harnessDir: string, kind: string): readonly string[] | undefined {
+  return kind === "compile" ? compileJobArgv(harnessDir) : ADVISOR_JOB_ARGV[kind];
+}
+
 /** The permission each advisor job kind needs: the one its own route needs. */
 export const ADVISOR_JOB_PERMISSIONS: Readonly<Record<string, string>> = {
   doctor: "h.eval.run",
@@ -180,12 +186,19 @@ export const ADVISOR_CLI_TWINS: Readonly<Record<string, string>> = {
 
 /**
  * Inputs → open items, worst first, with each job action showing the command
- * {@link ADVISOR_CLI_TWINS} names for it. The ranking itself is
+ * {@link ADVISOR_CLI_TWINS} names for it, and a compile the one it runs in `harnessDir`. The ranking itself is
  * `@crewhaus/harness-advice/advisor`'s.
  */
-export function deriveAdvisorItems(inputs: AdvisorInputs): AdvisorItem[] {
-  return deriveWith(inputs, ADVISOR_CLI_TWINS);
+export function deriveAdvisorItems(inputs: AdvisorInputs, harnessDir?: string): AdvisorItem[] {
+  if (harnessDir === undefined) return deriveWith(inputs, ADVISOR_CLI_TWINS);
+  return deriveWith(inputs, { ...ADVISOR_CLI_TWINS, compile: compileTwin(harnessDir) });
 }
+
+/** The command Home's compile of this harness runs, spelled as a person types it. */
+const compileTwin = (harnessDir: string): string =>
+  compileJobArgv(harnessDir).includes("--stage")
+    ? "crewhaus compile crewhaus.yaml --stage"
+    : (ADVISOR_CLI_TWINS["compile"] as string);
 
 // ---------------------------------------------------------------------------
 // The decisions ledger
@@ -481,7 +494,7 @@ export const advisorFeed: M3Handler = async (ctx) => {
   const dir = requireDir(ctx);
   const inputs = await gatherInputs(ctx, dir);
   const { open, dismissed, olderSpec } = assembleFeed(
-    deriveAdvisorItems(inputs),
+    deriveAdvisorItems(inputs, dir),
     readDecisions(ctx),
   );
   const counts = {
@@ -530,7 +543,7 @@ export const advisorAct: M3Handler = async (ctx) => {
   const dir = requireDir(ctx);
   const itemId = ctx.params["itemId"] as string;
   const inputs = await gatherInputs(ctx, dir);
-  const item = deriveAdvisorItems(inputs).find((i) => i.id === itemId);
+  const item = deriveAdvisorItems(inputs, dir).find((i) => i.id === itemId);
   if (item === undefined) {
     // A typed refusal, not a 404: the id was well-formed — the state moved.
     return {
@@ -550,7 +563,7 @@ export const advisorAct: M3Handler = async (ctx) => {
   if (jobKind !== null) requirePermission(ctx, ADVISOR_JOB_PERMISSIONS[jobKind] ?? "h.job.run");
   requireAppendable(advisorLog(ctx, "decisions.jsonl"));
   if (jobKind !== null) {
-    const argv = ADVISOR_JOB_ARGV[jobKind];
+    const argv = advisorJobArgv(requireDir(ctx), jobKind);
     if (argv === undefined) throw new HttpError(500, "advisor action names an unknown job kind");
     const record = ctx.submitJob(jobKind, argv);
     job = record;
@@ -1138,12 +1151,18 @@ export const advisorIssueSubmit: M3Handler = (ctx) => {
   }
   requireAppendable(advisorLog(ctx, "issues.jsonl"));
   if (kind !== "note") {
-    const argv = ADVISOR_JOB_ARGV[kind];
+    const argv = advisorJobArgv(dir, kind);
     if (argv === undefined) throw new HttpError(500, "issue kind names an unknown job kind");
     const record = ctx.submitJob(kind, argv);
     jobRecord = record;
     jobId = (record as { jobId?: string }).jobId ?? null;
   }
+  const twin =
+    kind === "note"
+      ? null
+      : kind === "compile"
+        ? compileTwin(dir)
+        : (ADVISOR_CLI_TWINS[kind] ?? null);
   const issue: IssueRecord = {
     v: 1,
     id: `iss-${ctx.now().toString(36)}`,
@@ -1156,13 +1175,13 @@ export const advisorIssueSubmit: M3Handler = (ctx) => {
       ready: kind !== "note",
       jobId,
       jobKind: kind === "note" ? null : kind,
-      cliTwin: kind === "note" ? null : (ADVISOR_CLI_TWINS[kind] ?? null),
+      cliTwin: twin,
       note:
         kind === "note"
           ? "recorded only — no update was queued; pick a kind to turn it into one"
           : kind === "optimize"
             ? "queued the optimize loop — its patch lands as a reviewable spec update, never an automatic write"
-            : `queued ${ADVISOR_CLI_TWINS[kind] ?? kind} — watch it in the job queue`,
+            : `queued ${twin ?? kind} — watch it in the job queue`,
     },
   };
   appendAdvisorLine(ctx, "issues.jsonl", issue);
@@ -1203,7 +1222,7 @@ export const advisorFleet: M3Handler = async (ctx) => {
   for (const h of ctx.harnesses()) {
     const subCtx = harnessSubContext(ctx, h.dir);
     const inputs = await gatherInputs(subCtx, h.dir);
-    const { open } = assembleFeed(deriveAdvisorItems(inputs), readDecisions(subCtx));
+    const { open } = assembleFeed(deriveAdvisorItems(inputs, h.dir), readDecisions(subCtx));
     const top = open[0];
     rows.push({
       id: h.id,
@@ -1274,7 +1293,7 @@ function harnessSubContext(ctx: M3Context, dir: string): M3Context {
 export async function advisorOpenItems(ctx: M3Context, dir: string): Promise<AdvisorItem[]> {
   const subCtx = harnessSubContext(ctx, dir);
   const inputs = await gatherInputs(subCtx, dir);
-  return assembleFeed(deriveAdvisorItems(inputs), readDecisions(subCtx)).open;
+  return assembleFeed(deriveAdvisorItems(inputs, dir), readDecisions(subCtx)).open;
 }
 
 /** What Home lends the attention sweep's gatherer: no request, no caller, and no command runs. */

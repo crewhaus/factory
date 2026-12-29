@@ -605,6 +605,49 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       .concat(listed.map((filename) => ({ filename, additions: 1, deletions: 0 })));
   };
 
+  /** The commits of a range of `git log`, as the API lists them. */
+  const commitRows = (repo: Repo, range: readonly string[]) =>
+    (bareGit(repo, ["log", "--format=%H%x1f%cI%x1f%B%x1e", ...range]) ?? "")
+      .split("\x1e")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== "")
+      .map((entry) => {
+        const [sha, date, message] = entry.split("\x1f");
+        return { sha, commit: { message: (message ?? "").trim(), committer: { date } } };
+      });
+
+  /** The commits `head` holds past `base`, oldest first. */
+  const commitsPast = (repo: Repo, base: string | undefined, head: string | undefined) =>
+    base === undefined || head === undefined
+      ? []
+      : commitRows(repo, ["--reverse", `${base}..${head}`]);
+
+  /**
+   * The message of the commit a merge makes: the text the request sends, else what GitHub
+   * writes. That is the pull request's title, and for a squash its commits' messages too.
+   */
+  const mergeMessage = (
+    repo: Repo,
+    pull: Json,
+    body: Json,
+    made: { readonly method: string; readonly base: string; readonly head: string },
+  ): string => {
+    const own = String(pull["title"] ?? "");
+    const isMerge = made.method === "merge";
+    const { commit_title: title, commit_message: message } = body;
+    const first = isMerge
+      ? `Merge pull request #${pull["number"]}`
+      : `${own} (#${pull["number"]})`.trim();
+    const rest = isMerge
+      ? own
+      : commitsPast(repo, made.base, made.head)
+          .map((row) => `* ${row.commit.message}`)
+          .join("\n\n");
+    return [typeof title === "string" ? title : first, typeof message === "string" ? message : rest]
+      .filter((part) => part !== "")
+      .join("\n\n");
+  };
+
   /** A commit on `branch` that writes `files` over its parent's tree. */
   const writeOn = (
     repo: Repo,
@@ -878,6 +921,14 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       if (third === "files" && method === "GET") {
         return jsonResponse(200, filesOf(repo, pull));
       }
+      if (third === "commits" && method === "GET") {
+        const head = (pullView(repo, pull)["head"] as Json)["sha"];
+        const base = shaOf(repo, String((pull["base"] as Json)["ref"]));
+        const rows = commitsPast(repo, base, typeof head === "string" ? head : undefined);
+        const per = Number(url.searchParams.get("per_page") ?? "30");
+        const from = (Number(url.searchParams.get("page") ?? "1") - 1) * per;
+        return jsonResponse(200, rows.slice(from, from + per));
+      }
       if (third === "merge" && method === "PUT") {
         if (pull["merged"] === true || pull["state"] !== "open") {
           return jsonResponse(405, { message: "Pull Request is not mergeable" });
@@ -925,9 +976,11 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
                 tree,
                 ...parents.flatMap((p) => ["-p", p]),
                 "-m",
-                methodName === "merge"
-                  ? `Merge pull request #${second}`
-                  : String(pull["title"] ?? ""),
+                mergeMessage(repo, pull, body, {
+                  method: methodName,
+                  base: baseSha,
+                  head: headSha,
+                }),
               ]);
         if (
           sha === undefined ||
@@ -1006,21 +1059,8 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       const branch = url.searchParams.get("sha") ?? "main";
       const since = url.searchParams.get("since");
       if (shaOf(repo, branch) === undefined) return jsonResponse(200, []);
-      const out = bareGit(repo, [
-        "log",
-        "--format=%H%x1f%cI%x1f%B%x1e",
-        ...(since !== null ? [`--since=${since}`] : []),
-        `refs/heads/${branch}`,
-      ]);
-      const rows = (out ?? "")
-        .split("\x1e")
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== "")
-        .map((entry) => {
-          const [sha, date, message] = entry.split("\x1f");
-          return { sha, commit: { message: (message ?? "").trim(), committer: { date } } };
-        });
-      return jsonResponse(200, rows);
+      const range = [...(since !== null ? [`--since=${since}`] : []), `refs/heads/${branch}`];
+      return jsonResponse(200, commitRows(repo, range));
     }
     if (head === "commits" && second !== undefined && third === "pulls" && method === "GET") {
       // GitHub names the pull request that brought a commit to the default branch.

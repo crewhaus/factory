@@ -45,8 +45,15 @@ import {
   type SupersedeReason,
   type VerifyApprovers,
   type VerifyReason,
+  classifyRunId,
 } from "@crewhaus/control-contract";
-import { readTouchedSessions } from "@crewhaus/control-records";
+import {
+  type SummaryRun,
+  isOwnRunId,
+  readTouchedSessions,
+  summaryRunsOf,
+  touchedUndetermined,
+} from "@crewhaus/control-records";
 import { RuntimeError } from "@crewhaus/errors";
 import { isPeopleTouched } from "@crewhaus/event-log";
 import {
@@ -79,6 +86,45 @@ export { APPROVAL_ID_RE, SESSION_ID_RE } from "@crewhaus/control-contract";
 export const DEFAULT_ROOT_DIR = ".crewhaus/sessions";
 export const DEFAULT_TTL_DAYS = 30;
 const MS_PER_DAY = 86_400_000;
+
+/**
+ * Every kind of session the runtime and the emitters create: a spec's `target`, or the kind
+ * of a run that serves one (a sub-agent's, a graph node's, a dream's). Any other word in a
+ * session file's `target` is text, not a kind.
+ *
+ * First consumer: Home's sessions list, which serves no other word on a withheld row.
+ */
+export const SESSION_TARGETS = [
+  "cli",
+  "workflow",
+  "channel",
+  "graph",
+  "managed",
+  "pipeline",
+  "crew",
+  "research",
+  "batch",
+  "voice",
+  "browser",
+  "eval",
+  "onchain",
+  "onchain-game",
+  "graph-node",
+  "dream",
+  "subagent",
+  "guide",
+  "shadow",
+  "committee",
+  "consult",
+  "watchme",
+  "init",
+] as const;
+export type SessionTarget = (typeof SESSION_TARGETS)[number];
+
+/** Whether a value is one of {@link SESSION_TARGETS}. */
+export function isSessionTarget(value: unknown): value is SessionTarget {
+  return (SESSION_TARGETS as readonly unknown[]).includes(value);
+}
 
 export type Session = {
   readonly id: string;
@@ -546,13 +592,58 @@ export type SessionSummary = {
   readonly hadError: boolean;
   /** ISO timestamp the summary was produced. */
   readonly summarizedAt: string;
+  /**
+   * The runs the log's `run_stamp` lines name, first seen first, each with the run its stamp
+   * says started it: who started the conversation, once its log is gone. `parent` is `""` where
+   * the stamp names a start that is no run's id. Absent when the log names no run. Every entry
+   * with a `parent` is kept, and the newest {@link SUMMARY_RUNS_MAX} of the others. A summary
+   * made again keeps the runs the one before it named. A last entry whose `run` is `""` says
+   * that a stamp of the log, or what the summary before it said, could not be read, so there
+   * may be more. Read it with control-records `summaryRunsOf`, which says whether it is whole.
+   */
+  readonly runs?: ReadonlyArray<{ readonly run: string; readonly parent?: string }>;
 };
+
+/** The most runs that name no start a summary keeps: their own rows name the conversation. */
+export const SUMMARY_RUNS_MAX = 256;
 
 export const SESSION_SUMMARY_SCHEMA_VERSION = 1 as const;
 
 function clipLine(s: string, n: number): string {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t;
+}
+
+const isRunId = (value: unknown): value is string =>
+  typeof value === "string" && classifyRunId(value).family !== "unknown";
+
+/**
+ * What a log's `run_stamp` lines say of its runs, as {@link SessionSummary.runs} keeps it, after
+ * those of `earlier` that they don't name.
+ */
+function stampedRuns(
+  events: readonly SessionLogEvent[],
+  earlier: readonly SummaryRun[],
+): NonNullable<SessionSummary["runs"]> {
+  const found = new Map<string, SummaryRun>();
+  const keyOf = ({ run, parent }: SummaryRun): string => JSON.stringify([run, parent ?? null]);
+  for (const { kind, payload } of events) {
+    if (kind !== "run_stamp") continue;
+    const { run, parent } = (payload ?? {}) as { run?: unknown; parent?: unknown };
+    if (!isRunId(run)) continue;
+    // Naming no parent says that nothing started the run, so one that can't be read is kept.
+    const by = parent === undefined ? {} : { parent: isRunId(parent) ? parent : "" };
+    const entry = { run, ...by };
+    const key = keyOf(entry);
+    if (!found.has(key)) found.set(key, entry);
+  }
+  const all = [...earlier.filter((entry) => !found.has(keyOf(entry))), ...found.values()];
+  let over = all.filter(({ parent }) => parent === undefined).length - SUMMARY_RUNS_MAX;
+  return all.filter(({ parent }) => {
+    if (parent !== undefined || over <= 0) return true;
+    over -= 1;
+    return false;
+  });
 }
 
 function firstText(payload: unknown): string {
@@ -573,12 +664,19 @@ function firstText(payload: unknown): string {
  * names the assistant called, tallies positive/negative `user_feedback`
  * ratings, records whether a runtime `error` fired, and keeps the last
  * assistant answer as the outcome plus a few per-turn key facts. `now` is
- * injectable for deterministic tests.
+ * injectable for deterministic tests. `earlier`: the runs an earlier summary of the session
+ * named. `stampLost`: a `run_stamp` line of the log, or part of that summary, could not be read,
+ * so these are not every run of it, and the summary says so.
  */
 export function summarizeSession(
   sessionId: string,
   events: readonly SessionLogEvent[],
-  opts: { now?: () => Date; maxFacts?: number } = {},
+  opts: {
+    now?: () => Date;
+    maxFacts?: number;
+    earlier?: readonly SummaryRun[];
+    stampLost?: boolean;
+  } = {},
 ): SessionSummary {
   const now = opts.now ?? (() => new Date());
   const maxFacts = opts.maxFacts ?? 5;
@@ -649,6 +747,8 @@ export function summarizeSession(
     }
   }
 
+  const stamped = stampedRuns(events, opts.earlier ?? []);
+  const runs = opts.stampLost === true ? [...stamped, { run: "" }] : stamped;
   return {
     schemaVersion: SESSION_SUMMARY_SCHEMA_VERSION,
     sessionId,
@@ -659,7 +759,114 @@ export function summarizeSession(
     keyFacts,
     hadError,
     summarizedAt: now().toISOString(),
+    ...(runs.length > 0 ? { runs } : {}),
   };
+}
+
+/**
+ * A saved summary as a reader holds it: the conversations it goes by, and what it says;
+ * `undefined` for one that is there and can't be read.
+ */
+export type SavedSummary = { readonly sessions: readonly string[]; readonly summary: unknown };
+
+/** Which conversations used a person's profile, and their runs: asked one id at a time. */
+export type TouchedIds = {
+  readonly has: (session: string) => boolean;
+  readonly ran: (run: string) => boolean;
+};
+
+/**
+ * Which of `summaries` are of a conversation that counts as one that used a person's profile,
+ * once what they say of who started whom ({@link SessionSummary.runs}) is followed. That is the
+ * conversation's, not the run's: one run of it that counts is enough, a run carries on what the
+ * runs before it left, and what any of them started counts too, over any number of steps. It
+ * goes from a run to what it started only: the conversation that started one is not one.
+ *
+ * It begins with each summary of a conversation that did, by any of the ids it goes by; with
+ * each that names a run that did, or one such a run started; and with each that can't tell: one
+ * whose record of its runs can't be read whole, one that names a start which is no run of this
+ * harness, and, beside one that can't be read whole, one started by a run that no summary has.
+ *
+ * `summaries` are all the reader has, read before the first is judged. Each link is followed
+ * once. Ask it only where a conversation did use a profile.
+ *
+ * First consumers: {@link touchedSummaries}, for session recall, and the knowledge index.
+ */
+export function touchedAmong(
+  touched: TouchedIds,
+  summaries: readonly SavedSummary[],
+): ReadonlySet<SavedSummary> {
+  /** By a conversation or a run: the summaries that are of it. */
+  const of = new Map<string, SavedSummary[]>();
+  /** By a run: those of what it started. */
+  const startedBy = new Map<string, SavedSummary[]>();
+  const add = (map: Map<string, SavedSummary[]>, id: string, saved: SavedSummary): void => {
+    const held = map.get(id);
+    if (held === undefined) map.set(id, [saved]);
+    else held.push(saved);
+  };
+  const found = new Set<SavedSummary>();
+  let unread = false;
+  for (const saved of summaries) {
+    const { runs, whole } = summaryRunsOf(saved.summary);
+    unread ||= !whole;
+    if (!whole || saved.sessions.some(touched.has)) found.add(saved);
+    for (const session of saved.sessions) add(of, session, saved);
+    for (const { run, parent } of runs) {
+      add(of, run, saved);
+      if (touched.ran(run)) found.add(saved);
+      if (parent === undefined) continue;
+      if (!isOwnRunId(parent) || touched.ran(parent)) found.add(saved);
+      add(startedBy, parent, saved);
+    }
+  }
+  if (unread) {
+    for (const [run, started] of startedBy) {
+      if (!of.has(run)) for (const saved of started) found.add(saved);
+    }
+  }
+  // What is added while a set is walked is walked too. A list is taken once: all in it are found.
+  const take = (map: Map<string, SavedSummary[]>, id: string): void => {
+    for (const saved of map.get(id) ?? []) found.add(saved);
+    map.delete(id);
+  };
+  for (const { sessions, summary } of found) {
+    for (const session of sessions) take(of, session);
+    for (const { run } of summaryRunsOf(summary).runs) {
+      take(of, run);
+      take(startedBy, run);
+    }
+  }
+  return found;
+}
+
+/**
+ * Which of `summaries` a reader leaves out: those of a conversation that used a person's
+ * profile, and of each one that counts as one ({@link touchedAmong}). `undetermined` when that
+ * can't be told: then each is left out. The records are those of the state directory `indexDir`
+ * is in, read once here; none is left out where there are none.
+ *
+ * First consumer: session recall.
+ */
+export function touchedSummaries(
+  indexDir: string,
+  sessionRoot: string,
+  summaries: readonly SavedSummary[],
+): {
+  readonly undetermined: boolean;
+  /** Asked of the objects in `summaries` themselves. */
+  leftOut(saved: SavedSummary): boolean;
+} {
+  const read = readTouchedSessions(dirname(resolve(indexDir)), {
+    layout: "state",
+    sessionRoot: resolve(sessionRoot),
+  });
+  if (touchedUndetermined(read)) return { undetermined: true, leftOut: () => true };
+  const [named, runs] = [new Set(read.sessions), new Set(read.runs)];
+  if (named.size === 0) return { undetermined: false, leftOut: () => false };
+  const touched = { has: (id: string) => named.has(id), ran: (run: string) => runs.has(run) };
+  const kept = touchedAmong(touched, summaries);
+  return { undetermined: false, leftOut: (saved) => kept.has(saved) };
 }
 
 // -------- durable sessions index (item #57 glue, lifted from apps/cli in
@@ -684,11 +891,52 @@ export function parseSessionLog(text: string): Array<{ kind?: string; payload?: 
   return out;
 }
 
+/** More than this is no session summary; its readers take no larger one either. */
+const SESSION_SUMMARY_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The runs the summary saved at `rel` under `root` names, read with no link followed. None where
+ * there is none; one that can't be read is not `whole`.
+ */
+function savedRuns(root: string, rel: string): ReturnType<typeof summaryRunsOf> {
+  const read = openForReadSync(root, rel, {
+    maxBytes: SESSION_SUMMARY_MAX_BYTES,
+    followLeafSymlink: false,
+  });
+  if (!read.ok && read.code === "not-found") return { runs: [], whole: true };
+  try {
+    return summaryRunsOf(read.ok && !read.truncated ? JSON.parse(read.text) : undefined);
+  } catch {
+    return summaryRunsOf(undefined);
+  }
+}
+
+/**
+ * Whether a log holds a `run_stamp` line that can't be read. A last line that was never ended
+ * is no line yet, as every reader of a log takes it: its writer said nothing after it.
+ */
+function losesStamp(text: string): boolean {
+  return text
+    .split("\n")
+    .slice(0, -1)
+    .some((line) => {
+      if (!line.includes("run_stamp")) return false;
+      try {
+        JSON.parse(line);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+}
+
 /**
  * Summarize the session whose `.jsonl` lives at `logPath` into `indexDir`,
  * returning the written summary (or undefined when the log is missing/empty).
  * Idempotent: re-writing the same session overwrites its entry rather than
- * duplicating. `now` is injectable for deterministic tests.
+ * duplicating, and keeps the runs the entry named: a log that was let go of and
+ * begun again no longer says who started the conversation. `now` is injectable
+ * for deterministic tests.
  *
  * 0.7.1: the index entry is written rooted at `indexDir`'s PARENT (the
  * harness `.crewhaus`), with the relative path `sessions-index/<id>.json`, so
@@ -719,11 +967,16 @@ export function summarizeSessionIntoIndex(
     sessionRoot: dirname(resolve(logPath)),
   });
   if (touched.sessions.includes(sessionId)) return undefined;
-  const summary = summarizeSession(sessionId, events, { now });
   const dir = resolve(indexDir);
   const root = dirname(dir);
   mkdirSync(root, { recursive: true });
   const target = resolve(dir, `${sessionId}.json`);
+  const earlier = savedRuns(root, relative(root, target));
+  const summary = summarizeSession(sessionId, events, {
+    now,
+    earlier: earlier.runs,
+    stampLost: !earlier.whole || losesStamp(text),
+  });
   const written = writeFileSafe(
     root,
     relative(root, target),
@@ -954,6 +1207,13 @@ export type PendingApproval = {
   readonly resolvedBy?: "policy";
   /** The system actor that applied the fallback. It decided nothing. */
   readonly appliedBy?: string;
+  /**
+   * `people` when the conversation that parked it, or one it descends from, used a person's
+   * profile notes, when its run holds what was read from a person's records, or when that
+   * couldn't be told (run-context `peopleStamp`). Every reader then leaves out its input, and
+   * it is still found and decided. A request replaced or asked again keeps the mark.
+   */
+  readonly sensitivity?: "people";
 };
 
 /**

@@ -69,6 +69,7 @@ export {
   type RunStart,
   type RunStarters,
   type SessionRoots,
+  type SummaryRun,
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
@@ -77,9 +78,11 @@ export {
   holdsPeopleRecords,
   readTouchedConversation,
   readTouchedSessions,
+  isOwnRunId,
   runStartersIn,
   startedByNothing,
   subAgentsStartedBy,
+  summaryRunsOf,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
@@ -171,6 +174,7 @@ export {
   runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
+export { type RunInProgress, runMayHoldPeople } from "./run-people";
 export {
   type EventIdOf,
   type EventIdTap,
@@ -344,6 +348,15 @@ export {
   withDelegationLog,
 } from "./delegations";
 export type { CachedReader } from "./fail-closed";
+export {
+  type RehearsalHolder,
+  type RehearsalRow,
+  type RehearsalsRead,
+  type RehearsalState,
+  readRehearsals,
+  rehearsalOf,
+  rehearsalsLedger,
+} from "./rehearsals";
 export {
   ACTION_DECISION_TTL_MS,
   type ActionDecisionRow,

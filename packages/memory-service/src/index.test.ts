@@ -299,6 +299,27 @@ describe("wireMemory — sessionRecall (G77)", () => {
     expect(lines.some((l) => l.startsWith("[session:sess-auth"))).toBe(true);
   });
 
+  test("which conversations used private profile notes is asked of the sessions folder in use", async () => {
+    const moved = join(tmp, "elsewhere");
+    const session = "sess_00000000000000d1";
+    writeSessionSummary(session, { outcome: "shipped the CSV export feature" });
+    // Its own log is the only record of the use.
+    mkdirSync(join(tmp, ".crewhaus", "run", "control", "people"), { recursive: true });
+    mkdirSync(moved);
+    const payload = { grant: "pgr_01jx0000000000000000000000", rev: 1 };
+    const line = { kind: "people_projected", payload, ts: 1 };
+    writeFileSync(join(moved, `${session}.jsonl`), `${JSON.stringify(line)}\n`);
+    const recalled = async (more: { sessionRootDir?: string }) => {
+      const wired = await wireMemory(
+        { specName: "sr-moved", memory: { sessionRecall: true } },
+        { ...deps().deps, ...more },
+      );
+      const lines = (await wired.options.memory?.recall?.("csv export", 5)) ?? [];
+      return lines.some((l) => l.startsWith(`[session:${session}`));
+    };
+    expect([await recalled({}), await recalled({ sessionRootDir: moved })]).toEqual([true, false]);
+  });
+
   test("sessionRecall with an empty index recalls only the fact lines", async () => {
     const { deps: d } = deps();
     const wired = await wireMemory(

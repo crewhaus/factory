@@ -10,6 +10,7 @@ import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node
 import { join, relative } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
+import { WORKSPACE_BINDINGS_FILE, writeHarnessIdentity } from "@crewhaus/control-records";
 import {
   openWorkStore,
   publishLedger,
@@ -17,14 +18,16 @@ import {
   readOutcomes,
   readWorkspaces,
 } from "@crewhaus/tool-work/work-items";
+import { NOT_ACTIVE_BINDINGS, NO_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
 import { readLedgerLines } from "../../../tool-work/src/work-items/delivery";
 // The package's own test set-up: a fake code host with a real git server half.
-import { writeBindings } from "../../../tool-work/src/workspace/bindings";
 import {
   type Bench,
   HARNESS,
+  OTHER_SPEC_HASH,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
   hostRunner,
   judgeThat,
 } from "../../../tool-work/src/workspace/test-helpers";
@@ -58,7 +61,7 @@ beforeAll(async () => {
       }),
     ],
   };
-  writeBindings(h.dir, b.bindings);
+  await bindActiveBuild(h.dir, b.bindings);
   writeFileSync(join(h.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
 }, SLOW);
 
@@ -188,7 +191,7 @@ describe("reading workspaces", () => {
   );
 
   test(
-    "an item with none, and a harness that declares no repositories, say so",
+    "an item with none, and a harness with no repository settings, say so",
     async () => {
       const wi = await b.item({ title: "No workspace" });
       const none = await home.call("GET", `/api/v1/work/${h.id}/work/${wi}/workspace`);
@@ -196,12 +199,46 @@ describe("reading workspaces", () => {
       expect(errorOf(none.body)["reason"]).toBe("no_workspace");
       const other = await home.harness("plain-a", { specExtra: "tools: [read]" });
       const empty = await home.call("GET", `/api/v1/harnesses/${other.id}/workspaces`);
-      expect(empty.body).toMatchObject({ items: [], empty: { reason: "unsupported" } });
+      expect(empty.body).toMatchObject({
+        items: [],
+        empty: { reason: "unsupported", remedy: NO_BINDINGS },
+      });
+      const without = await home.call("GET", `/api/v1/harnesses/${other.id}/capabilities`);
+      const all = without.body["capabilities"] as Record<string, unknown>;
+      expect(all["work.workspaces"]).toEqual({ supported: false, reason: NO_BINDINGS, verb: null });
       const caps = await home.call("GET", `/api/v1/harnesses/${h.id}/capabilities`);
       expect(JSON.stringify(caps.body)).toContain("work.workspaces");
     },
     SLOW,
   );
+
+  test("bindings of another build are none, and every read says what to do", async () => {
+    const other = await home.harness("steward-other-build", { specExtra: TOOLS });
+    const ask = async () => {
+      const list = await home.call("GET", `/api/v1/harnesses/${other.id}/workspaces`);
+      expect(problemsOf("workspaceList", list.body)).toEqual([]);
+      const caps = await home.call("GET", `/api/v1/harnesses/${other.id}/capabilities`);
+      const all = caps.body["capabilities"] as Record<string, unknown>;
+      return { empty: list.body["empty"], capability: all["work.workspaces"] };
+    };
+    await bindActiveBuild(other.dir, b.bindings);
+    expect(await ask()).toMatchObject({
+      empty: { reason: "no-data" },
+      capability: { supported: true },
+    });
+    writeBindings(other.dir, { ...b.bindings, specHash: OTHER_SPEC_HASH });
+    expect(await ask()).toEqual({
+      empty: { reason: "unreachable", remedy: NOT_ACTIVE_BINDINGS },
+      capability: { supported: false, reason: NOT_ACTIVE_BINDINGS, verb: null },
+    });
+    // A file that can't be read is named, with what to do.
+    writeFileSync(join(other.dir, WORKSPACE_BINDINGS_FILE), "{");
+    const named = expect.stringMatching(/bindings\.json is not readable; start the harness again/);
+    expect(await ask()).toEqual({
+      empty: { reason: "unreachable", remedy: named },
+      capability: { supported: false, reason: named, verb: null },
+    });
+  });
 
   test("a harness whose folder is gone answers an empty list that says so", async () => {
     const away = await home.harness("moved-away", { specExtra: TOOLS });
@@ -273,6 +310,50 @@ describe("reading workspaces", () => {
 });
 
 describe("publishing", () => {
+  test(
+    "a pull request Home opens links to the address its owner configured, never the one a request came to",
+    async () => {
+      const own = await v1Home({
+        prepare: ({ hangarRoot }) =>
+          writeFileSync(
+            join(hangarRoot, "settings.json"),
+            JSON.stringify({ links: { baseUrl: "https://home.example.com" } }),
+          ),
+      });
+      let there: Bench | undefined;
+      try {
+        const { id, dir } = await own.harness("steward-linked", { specExtra: TOOLS });
+        writeHarnessIdentity(dir, { id, slug: "steward-linked" });
+        there = await bench(dir);
+        await bindActiveBuild(dir, there.bindings);
+        writeFileSync(join(dir, ".env"), `${TOKEN_VARIABLE}=${there.token}\n`, { mode: 0o600 });
+        const engine = there.engine();
+        const wi = await there.item();
+        const opened = await engine.open(wi, { actor: HARNESS });
+        if (!opened.ok) throw new Error(opened.message);
+        there.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
+        // A run judged the change; its own pull request was closed, so Home opens the next.
+        there.fake.interruptNextCreate("error");
+        await there.publish(engine, wi);
+        await engine.settle(wi, { actor: HARNESS });
+        there.fake.closePull("acme/app", 1);
+        const done = await own.call("POST", `/api/v1/work/${id}/work/${wi}/publish`, {
+          body: {},
+          headers: { [IDEMPOTENCY_HEADER]: `publish-${wi}`, host: "localhost" },
+        });
+        expect(done.body["receipt"]).toMatchObject({ state: "succeeded" });
+        const body = String(there.fake.pullOf("acme/app", 2)?.["body"]);
+        expect(body).toContain(`(https://home.example.com/#/h/${id}/work/items/${wi})`);
+        expect(body).not.toContain("localhost");
+        expect(body).not.toContain(`:${own.t.server.port}`);
+      } finally {
+        await there?.stop();
+        await own.t.stop();
+      }
+    },
+    SLOW,
+  );
+
   test(
     "a judged change goes out once; the receipt and the attempt are answered, and a replay is the same",
     async () => {
@@ -384,7 +465,7 @@ describe("the stream and the sweeps", () => {
       expect(warned).toEqual([]);
       // A harness that cannot be read is warned about by its id, and stops no other.
       const broken = await home.harness("steward-broken", { specExtra: TOOLS });
-      writeBindings(broken.dir, b.bindings);
+      await bindActiveBuild(broken.dir, b.bindings);
       writeFileSync(join(broken.dir, ".crewhaus/run/control/work/bindings.json"), "not json");
       const { wi: next } = await judged("After a broken one");
       await outcomes.run({

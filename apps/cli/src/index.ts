@@ -528,6 +528,7 @@ import {
   builtinToolsFor,
   categoriesForTool,
   registerToolConfigs,
+  stampedBlocks,
   toolsInCategory,
 } from "@crewhaus/tool-categories";
 import { registerMcpServer, registerOptionalMcpServer } from "@crewhaus/tool-mcp";
@@ -778,6 +779,7 @@ import {
   buildContextPressureReport,
   formatContextPressureLines,
 } from "./context-pressure";
+import { candidateQuestion } from "./dataset-review";
 import {
   holdoutCreatedLines,
   releaseGate,
@@ -797,7 +799,7 @@ import {
   statusSummaryLines,
   statusTableRows,
 } from "./datasets-status";
-import { deployActivate, deployList } from "./deploy-activate-cmd";
+import { deployActivate, deployGates, deployList } from "./deploy-activate-cmd";
 // Item 29 — `crewhaus deploy canary` eval-gated ramp orchestration, in a
 // side-effect-free module so it is unit-testable (this entry file runs an
 // argv switch on import). The heavy I/O (per-version eval, registry pins,
@@ -1680,7 +1682,6 @@ import { runSloProbe } from "./slo-doctor";
 import { makeSloRollback } from "./slo-rollback";
 import { buildSloSink, intakeGatePayload } from "./slo-sink";
 import { commitCliSpec, createSpecFile, exitOnOptimizeConflict, specRev } from "./spec-commit";
-import { specRevisionOf } from "./spec-revision-of";
 // Item 69 — `crewhaus state backup|restore` core (tarball snapshot of the
 // cwd `.crewhaus` state dir + full/merge restore), in a module with no
 // import-time side effects so it is unit-testable (this entry file runs an
@@ -1739,6 +1740,7 @@ import {
 // beside this entry file rather than in it. `usage()`/`help()` below still own
 // the stream + exit code.
 import { EVAL_LEADERBOARD_USAGE, EVAL_USAGE, usageText } from "./usage-text";
+import { startRefusal } from "./verb-starters";
 // CLI version resolution (embedded --define constant → package.json), shared
 // with bundle-manifest.ts's dependency pinning.
 import { cliVersion } from "./version";
@@ -1987,6 +1989,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
     process.stdout.write(
       "usage: crewhaus compile <spec.yaml> [-o <out-dir>] [--emit-ir] [--emit-loop [--json]] [--check]\n" +
         "                        [--emit-as local|cf-worker] [--allow-unmarked-sinks] [--no-readme] [--no-register]\n" +
+        "       crewhaus compile <spec.yaml> --stage [--check]\n" +
         "  --emit-as  local (default) emits the standalone Bun bundle; cf-worker\n" +
         "             emits the Cloudflare-Worker bundle (worker.js + wrangler.toml\n" +
         "             + package.json) — the SAME bundle the studio's remote compiler\n" +
@@ -2009,6 +2012,9 @@ async function runCompile(args: ParsedArgs): Promise<void> {
         "             boot it once credential-free (liveness only — shapes whose\n" +
         "             boot needs live credentials/servers degrade to a reported\n" +
         "             gate). One green/red verdict line; red exits 1.\n" +
+        "  --stage    Build without touching the bundle the harness runs: the build\n" +
+        "             is kept and recorded, ready to rehearse and activate\n" +
+        "             (crewhaus rehearse run, crewhaus deploy activate). Takes no -o.\n" +
         "\n" +
         "  Every local bundle is emitted with a package.json declaring the\n" +
         "  @crewhaus/* packages its entrypoint imports, pinned to this CLI's\n" +
@@ -2160,7 +2166,15 @@ async function runCompile(args: ParsedArgs): Promise<void> {
   // Item 46 — registry auto-put + changelog, DEFAULT-ON; --no-register opts out.
   const register = args.flags["no-register"] !== true;
   if (typeof specPath !== "string") die("missing <spec.yaml>");
-  if (!emitIr && !emitLoop && typeof outDir !== "string") die("missing -o <out-dir>");
+  const stage = args.flags["stage"] === true;
+  if (stage) {
+    const taken = ["out", "emit-ir", "emit-loop", "emit-as", "watch", "with-eval-harness"].find(
+      (name) => args.flags[name] !== undefined && args.flags[name] !== false,
+    );
+    if (taken !== undefined) {
+      die(`--stage cannot combine with ${taken === "out" ? "-o" : `--${taken}`}`);
+    }
+  } else if (!emitIr && !emitLoop && typeof outDir !== "string") die("missing -o <out-dir>");
 
   // Loop contract 0.4 (Batch A) — `--strict` escalates compile warnings
   // (accepted-but-unwired spec keys) to errors. Distinct from the FR-002
@@ -2275,7 +2289,8 @@ async function runCompile(args: ParsedArgs): Promise<void> {
     return;
   }
 
-  const absOut = resolve(outDir as string);
+  // A staged build's directory is made once there is something to write.
+  const absOut = resolve(stage ? dirname(absSpec) : (outDir as string));
 
   const withEvalHarness = args.flags["with-eval-harness"] === true;
   let bundle: ReturnType<typeof compile>;
@@ -2366,6 +2381,16 @@ async function runCompile(args: ParsedArgs): Promise<void> {
   // (Cluster S — the eval-entry bundle variant is selected INSIDE compile()
   // above via `evalEntry`, so `--with-eval-harness` and a plain compile share
   // one pipeline. `--emit-as cf-worker` already refused the flag.)
+
+  if (stage) {
+    const { runStage } = await import("./compile-stage");
+    const staged = await runStage({ specPath: absSpec, yamlText, bundle, check });
+    for (const line of staged.errors) process.stderr.write(`crewhaus: ${line}\n`);
+    for (const line of staged.lines) process.stdout.write(`${line}\n`);
+    if (register && staged.lines.length > 0) await autoRegisterSpec(yamlText);
+    if (staged.exitCode !== 0) process.exit(staged.exitCode);
+    return;
+  }
 
   // A harness's own bundle directory that is a link is refused; every file below is written
   // through the bundle writer, which never follows a link.
@@ -2518,8 +2543,12 @@ async function runCompile(args: ParsedArgs): Promise<void> {
       written,
       ...(compiledWith !== undefined ? { compiledWith } : {}),
     });
-    if (record.recorded)
+    if (record.recorded) {
+      if (record.notKept !== undefined) {
+        process.stdout.write(`no copy of this build is kept: ${record.notKept}\n`);
+      }
       process.stdout.write(`prepared ${record.id} (crewhaus deploy activate ${record.id})\n`);
+    }
   }
 
   // Item 33 — `--check`: verify the just-emitted bundle. Wired at the very
@@ -3636,7 +3665,7 @@ function createLineReader(): { ask(prompt: string): Promise<string>; close(): vo
   });
   return {
     ask: (prompt: string): Promise<string> => {
-      process.stdout.write(prompt);
+      process.stdout.write(printableLines(prompt));
       const queued = queue.shift();
       if (queued !== undefined) return Promise.resolve(queued.trim());
       if (ended) return Promise.resolve("");
@@ -3986,7 +4015,8 @@ const runEvalLib: typeof runEvalCore = (args) =>
  * run` makes exactly the registrations the compiled bundle makes. `$VAR`
  * values are read from this process's environment. A block the registrars
  * cannot apply — two different blocks for one package, an unset variable, a
- * malformed origin — stops the run with its message.
+ * malformed origin — stops the run with its message. `specHash` is the revision of the spec
+ * being run, for the repository bindings the run writes down.
  */
 async function applyToolConfigs(
   ir: {
@@ -3994,6 +4024,7 @@ async function applyToolConfigs(
     readonly toolConfigs: Readonly<Record<string, unknown>>;
   } & SpecChainBlocks &
     SpecRepositoryBlocks,
+  specHash?: string,
 ): Promise<void> {
   try {
     await registerToolConfigs(
@@ -4002,7 +4033,7 @@ async function applyToolConfigs(
       {
         env: process.env,
         chains: ir,
-        repositories: ir,
+        repositories: stampedBlocks(ir, specHash),
       },
     );
   } catch (err) {
@@ -4285,7 +4316,10 @@ async function runRun(args: ParsedArgs): Promise<void> {
   // Which security settings changed since the last start, named once.
   discloseSurfaceChange(absSpec, yamlText);
 
-  if (ir.target === "cli") return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath));
+  if (ir.target === "cli") {
+    const specHash = specRevision(yamlText);
+    return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath, specHash));
+  }
   if (ir.target === "browser") {
     return withRunSpecDir(absSpec, () => runRunBrowser(args, ir, runSpecDirOf(absSpec)));
   }
@@ -4465,7 +4499,9 @@ async function runRunsResume(args: ParsedArgs): Promise<void> {
   };
   // The resumed run is recorded as started by a resume, continuing the parked run.
   await runWithScope(runsResumeScope(target), () =>
-    withRunSpecDir(resolve(specPath), () => runRunCli(resumeArgs, ir, specPath)),
+    withRunSpecDir(resolve(specPath), () =>
+      runRunCli(resumeArgs, ir, specPath, specRevision(yamlText)),
+    ),
   );
 }
 
@@ -4504,6 +4540,8 @@ async function runRunCli(
   args: ParsedArgs,
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specPath: string,
+  /** The revision of the text `ir` was read from. */
+  specHash: string,
 ): Promise<void> {
   const resumeFlag = args.flags["resume"];
   const continueFlag = args.flags["continue"] === true;
@@ -4586,7 +4624,7 @@ async function runRunCli(
   if (ir.tools.length > 0) {
     // Section 14 — apply per-tool config (e.g. registerFetchConfig) before
     // loading the tools so first-call execution sees the registered config.
-    await applyToolConfigs(ir);
+    await applyToolConfigs(ir, specHash);
     const toolMap = await loadToolMap();
     tools = ir.tools.map((name) => {
       const tool = toolMap[name];
@@ -5254,7 +5292,7 @@ async function runRunCli(
       // Item 32 — stamp the spec name into any auto-assembled incident capture
       // (gated by CREWHAUS_INCIDENTS inside runtime-core).
       incidentSpec: { name: ir.name },
-      specRevision: specRevisionOf(specPath),
+      specRevision: specHash,
       ...(memoryRunOpt !== undefined ? { memory: memoryRunOpt } : {}),
       // v0.3.0 Goal 1 — the continuity seam (plan tail + requirements ledger
       // + teardown handoff), default-on unless the spec said
@@ -6054,7 +6092,13 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
 
   // The spec's real directory and its path: its record, and what its harness starts from,
   // are on the floor of every served turn.
-  const runtime = await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);
+  const runtime = await buildServeRuntime(
+    args,
+    cliIr,
+    runSpecDirOf(absSpec),
+    absSpec,
+    specRevision(yamlText),
+  );
   const version = cliVersion();
   const handle = createMcpServer({
     invoke: runtime.invoke,
@@ -6150,11 +6194,13 @@ async function buildServeRuntime(
   ir: Extract<ReturnType<typeof lower>, { target: "cli" }>,
   specDir: string,
   specFile: string,
+  /** The revision of the text `ir` was read from. */
+  specHash: string,
 ): Promise<{ invoke: McpInvoke; cleanup: () => Promise<void> }> {
   // Built-in tools (Section 14 per-tool config applied first).
   let tools: RegisteredTool[] = [];
   if (ir.tools.length > 0) {
-    await applyToolConfigs(ir);
+    await applyToolConfigs(ir, specHash);
     const toolMap = await loadToolMap();
     tools = ir.tools.map((name) => {
       const tool = toolMap[name];
@@ -13833,9 +13879,7 @@ async function reviewCandidatesInteractive(
 ): Promise<MineCandidate[]> {
   const accepted: MineCandidate[] = [];
   for (const c of candidates) {
-    process.stdout.write(
-      `\n[${c.signal}] ${c.sessionId} turn ${c.turnNumber}\n  ${c.input}\n  (${c.reason})\n  [a]ccept / [r]eject / [s]kip? `,
-    );
+    process.stdout.write(candidateQuestion(c));
     let decision: ReturnType<typeof parseReviewKey>;
     // Read whole lines (Enter-terminated) so this works in a piped/scripted
     // TTY too; an unrecognized key re-prompts.
@@ -16048,7 +16092,9 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
     );
   }
   const confirmed = await confirmYesNo(
-    `apply ${diff.additions.length} new permission rule(s) to ${relative(process.cwd(), settingsPath) || settingsPath}? [y/N] `,
+    printable(
+      `apply ${diff.additions.length} new permission rule(s) to ${relative(process.cwd(), settingsPath) || settingsPath}? [y/N] `,
+    ),
   );
   if (!confirmed) {
     process.stdout.write("aborted — settings.json unchanged.\n");
@@ -16109,7 +16155,7 @@ function specGuardRules(cwd: string): {
  */
 async function confirmYesNo(prompt: string): Promise<boolean> {
   const stdin = process.stdin;
-  process.stdout.write(prompt);
+  process.stdout.write(printable(prompt));
   return await new Promise<boolean>((resolveConfirm) => {
     let done = false;
     const finish = (v: boolean): void => {
@@ -16487,13 +16533,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     question: string,
     keys: Record<string, string>,
   ): Promise<string | undefined> => {
-    process.stdout.write(question);
+    process.stdout.write(printableLines(question));
     for (;;) {
       const key = (await readLineFromStdin()).trim().toLowerCase();
       if (key === "s" || key === "") return undefined;
       const verdict = keys[key];
       if (verdict !== undefined) return verdict;
-      process.stdout.write(question);
+      process.stdout.write(printableLines(question));
     }
   };
 
@@ -17628,11 +17674,15 @@ async function runMemory(args: ParsedArgs): Promise<void> {
         );
         return;
       }
-      process.stdout.write(`[memory] will forget ${matches.length} memory(ies) from ${spec}:\n`);
+      process.stdout.write(
+        `[memory] will forget ${matches.length} memory(ies) from ${escapeControls(spec)}:\n`,
+      );
       for (const line of renderMemoryList(spec, matches, nowMs).slice(1)) {
         process.stdout.write(`${line}\n`);
       }
-      const go = await confirmOrDie(`forget ${matches.length} memory(ies) from ${spec}? [y/N] `);
+      const go = await confirmOrDie(
+        printable(`forget ${matches.length} memory(ies) from ${spec}? [y/N] `),
+      );
       if (!go) {
         process.stdout.write("[memory] aborted — nothing forgotten\n");
         return;
@@ -17659,7 +17709,9 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       }
       if (args.flags["compact"] === true) {
         const go = await confirmOrDie(
-          `compact ${specs.length} memory file(s) (rewrites dropping tombstoned/expired lines)? [y/N] `,
+          printable(
+            `compact ${specs.length} memory file(s) (rewrites dropping tombstoned/expired lines)? [y/N] `,
+          ),
         );
         if (!go) {
           process.stdout.write("[memory] compact aborted — files untouched\n");
@@ -18600,7 +18652,9 @@ async function runServices(args: ParsedArgs): Promise<void> {
     );
   }
 
-  for (const line of describePlan(target, options, envFile)) process.stdout.write(`${line}\n`);
+  for (const line of describePlan(target, options, envFile)) {
+    process.stdout.write(`${printable(line)}\n`);
+  }
   process.stdout.write("\n");
 
   if (args.flags["dry-run"]) {
@@ -18884,7 +18938,9 @@ async function runFleet(args: ParsedArgs, action: string): Promise<void> {
       ): Promise<boolean> => {
         if (assumeYes) return true;
         return await promptYesNo(
-          `run mutating \`crewhaus ${argv.join(" ")}\` in ${inv.specName} (${inv.dir})? [y/N] `,
+          printable(
+            `run mutating \`crewhaus ${argv.join(" ")}\` in ${inv.specName} (${inv.dir})? [y/N] `,
+          ),
         );
       };
 
@@ -19351,7 +19407,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
 async function promptYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const answer = await new Promise<string>((res) => rl.question(question, res));
+    const answer = await new Promise<string>((res) => rl.question(printable(question), res));
     return /^y(es)?$/i.test(answer.trim());
   } finally {
     rl.close();
@@ -19975,8 +20031,11 @@ async function runDeploy(args: ParsedArgs, action: string): Promise<void> {
         "  crewhaus deploy approve <spec> --env <env> [--version <v>] [--deny]\n" +
         "       [--harness <hrn|dir>] [--json]               answer a protected env's approval\n" +
         "  crewhaus deploy activate [<dep>] [--harness <hrn|dir>] [--environment <e>]\n" +
-        "       [--no-autostart] [--json]                    make a prepared build the one this\n" +
-        "                                                    harness runs (newest prepared by default)\n" +
+        "       [--host here|service] [--ack <name>]...      make a prepared build the one this\n" +
+        "       [--no-autostart] [--json]                    harness runs (newest prepared by default)\n" +
+        "  crewhaus deploy gates [<dep>] [--harness <hrn|dir>] [--json]   what that still needs\n" +
+        "  crewhaus deploy rollback --to previous|<dep> [--harness <hrn|dir>] [--json]\n" +
+        "                                                    run an earlier build of it again\n" +
         "  crewhaus deploy list [--harness <hrn|dir>] [--json]   this harness's deployments\n" +
         "\n" +
         "  --require-approval  refuse to flip a PROTECTED env's pin (declared in\n" +
@@ -24555,12 +24614,20 @@ const rest = argv.slice(1);
 if (argv.some((a) => a.startsWith("--server")) || (process.env["CREWHAUS_SERVER"] ?? "") !== "")
   await (await import("./remote-twin")).remoteGuard(argv);
 
+// A verb that acts as this computer's user starts only for a person (./verb-starters).
+const refused = await startRefusal(argv, process.env);
+if (refused !== undefined) {
+  process.stderr.write(`${refused.line}\n`);
+  process.exit(refused.exitCode);
+}
+
 // The run stamp's pause override comes from this gate alone: an inherited value is
 // cleared first, so a shell export never records one.
 Reflect.deleteProperty(process.env, INTAKE_PAUSE_IGNORED_ENV);
 if (
   gateEntryPoint(subcommand, rest, {
     cwd: process.cwd(),
+    env: process.env,
     write: (line) => process.stderr.write(line),
     exit: (code) => process.exit(code),
   }).pauseIgnored
@@ -25022,6 +25089,29 @@ switch (subcommand) {
       const sink = out.exitCode === 0 ? process.stdout : process.stderr;
       for (const line of out.lines) sink.write(`${line}\n`);
       if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
+  case "rehearse": {
+    // One job on a kept build, with no effect outside a scratch copy (./rehearse-cmd).
+    try {
+      const isJob = rest[0] === "_run";
+      const stop = new AbortController();
+      // The job's own process dies of a signal at once, and what it runs dies with it.
+      if (!isJob) {
+        process.once("SIGINT", () => stop.abort());
+        process.once("SIGTERM", () => stop.abort());
+      }
+      const out = isJob
+        ? await (await import("./rehearse-child")).runRehearsalChild(rest.slice(1))
+        : await (await import("./rehearse-cmd")).runRehearseCommand(rest, { signal: stop.signal });
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      // What the job left running in this process does not hold it open.
+      if (out.exitCode !== 0 || isJob) process.exit(out.exitCode);
     } catch (err) {
       if (err instanceof Error) die(err.message);
       throw err;
@@ -25596,12 +25686,19 @@ switch (subcommand) {
       }
       break;
     }
-    if (action === "activate" || action === "list") {
-      parseFor(rest.slice(1), DEPLOY_ACTIVATE_SCHEMA);
+    const rollback = await import("./deploy-rollback-cmd");
+    const goesBack = action === "rollback" && rollback.isBuildRollback(rest.slice(1));
+    if (action === "activate" || action === "gates" || action === "list" || goesBack) {
+      if (!goesBack) parseFor(rest.slice(1), DEPLOY_ACTIVATE_SCHEMA);
       let result: { readonly lines: readonly string[]; readonly exitCode: number };
       try {
-        result =
-          action === "activate" ? await deployActivate(rest.slice(1)) : deployList(rest.slice(1));
+        result = goesBack
+          ? await rollback.deployRollback(rest.slice(1))
+          : action === "activate"
+            ? await deployActivate(rest.slice(1))
+            : action === "gates"
+              ? await deployGates(rest.slice(1))
+              : deployList(rest.slice(1));
       } catch (err) {
         if (err instanceof Error) die(err.message);
         throw err;
@@ -25625,7 +25722,7 @@ switch (subcommand) {
     }
     if (action !== "promote" && action !== "rollback" && action !== "canary") {
       die(
-        `deploy action must be one of: fly, render, railway, heroku, promote, rollback, canary, approve, activate, list (got "${action}")`,
+        `deploy action must be one of: fly, render, railway, heroku, promote, rollback, canary, approve, activate, gates, list (got "${action}")`,
       );
     }
     try {

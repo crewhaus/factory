@@ -4,7 +4,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -214,26 +213,6 @@ describe("what Home tells the commands it starts, as the owner check reads it", 
     expect(
       notAPerson(homeSpawnEnv({ needs: ["h.spec.edit.security"] }, "ref-1", byTool)),
     ).toContain("started by an agent's tool");
-  });
-});
-
-describe("every command that decides a request or changes a delegation asks who runs it", () => {
-  test("each file of the command line that calls one of these asks notAPerson itself", () => {
-    const calls =
-      /\bdecisions\s*\.\s*(?:resolve|supersede|defer)\(|\bdelegations\s*\.\s*(?:enable|update|resume|propose|pause|revoke)\(|\bgraphResume: \{/;
-    const files = readdirSync(import.meta.dir)
-      .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
-      .map((name) => ({ name, text: readFileSync(join(import.meta.dir, name), "utf8") }))
-      .filter(({ text }) => calls.test(text));
-    expect(files.map(({ name }) => name).sort()).toEqual([
-      "approvals-cmd.ts",
-      "delegations-cmd.ts",
-      "graph-resume.ts",
-      "work-cmd.ts",
-    ]);
-    for (const { name, text } of files) {
-      expect([name, /\bnotAPerson\(/.test(text)]).toEqual([name, true]);
-    }
   });
 });
 

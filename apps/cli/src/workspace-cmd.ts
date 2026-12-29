@@ -24,8 +24,8 @@ import { mergeViewOf } from "@crewhaus/control-service";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import {
-  type BindingsFile,
-  readBindings,
+  activeBindingsIfReadable,
+  noActiveBindings,
   workspaceSummaries,
   workspaceView,
 } from "@crewhaus/tool-work/workspace";
@@ -67,15 +67,6 @@ class Refused extends Error {
     readonly code: ErrorCode,
   ) {
     super(message);
-  }
-}
-
-/** The bindings the harness's last boot wrote; unreadable reads as none. */
-function bindingsOf(dir: string): BindingsFile | undefined {
-  try {
-    return readBindings(dir);
-  } catch {
-    return undefined;
   }
 }
 
@@ -204,7 +195,7 @@ function runVerb(verb: Sub, rest: readonly string[], deps: WorkspaceCmdDeps): Wo
     ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
   };
   const { dir } = resolveHarness(args.values.get("harness")?.[0], opts);
-  const bindings = bindingsOf(dir);
+  const bindings = activeBindingsIfReadable(dir);
 
   if (verb === "list") {
     if (args.positional.length > 0) {
@@ -213,11 +204,12 @@ function runVerb(verb: Sub, rest: readonly string[], deps: WorkspaceCmdDeps): Wo
     const items = workspaceSummaries(dir, bindings !== undefined ? { bindings } : {});
     if (json) return { lines: [jsonOut({ items })], exitCode: 0 };
     if (items.length === 0) {
+      const why = noActiveBindings(dir);
       return {
         lines: [
-          bindings === undefined
-            ? "This harness delivers no work to a repository. Declare one under repositories in its crewhaus.yaml."
-            : "No workspace yet. A run opens one when it starts on an accepted item.",
+          why === undefined
+            ? "No workspace yet. A run opens one when it starts on an accepted item."
+            : why.message,
         ],
         exitCode: 0,
       };

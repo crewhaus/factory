@@ -320,10 +320,13 @@ function normalize(content: Content): string {
 }
 
 /**
- * The owner's `links.baseUrl` under the Hangar root, as the projection carries it. Owner
- * settings that cannot be read leave it out; they never fail a projection write.
+ * Home's own address, the owner's `links.baseUrl` under the Hangar root: what the projection
+ * carries, and what a head links to in text it posts. `undefined` when the owner set none or
+ * the settings can't be read, so a projection write never fails by it.
+ *
+ * First consumers: the projection writer, and the CLI where it publishes and merges.
  */
-function ownerHomeUrl(root: string): string | undefined {
+export function ownerHomeUrl(root: string): string | undefined {
   try {
     const read = readOwnerSettings(root);
     return read.ok ? read.settings.baseUrl : undefined;

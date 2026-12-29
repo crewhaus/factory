@@ -97,8 +97,9 @@ export function operatorRefusal(harnessDir: string): StartRefusal | undefined {
  *   2. the preflight gate with the same options, every area but `ports`, which the running
  *      daemon holds until it stops; `workspace.holds-home` decides here like any other;
  *   3. the build: when the start's compile step will not compile, an active-only start
- *      needs the active build, and a person's start of a compiled launch needs its head's
- *      admission, asked in decide-only mode.
+ *      needs the active build in place or a kept copy of it that can be put back, and a
+ *      person's start of a compiled launch needs its head's admission, asked in decide-only
+ *      mode.
  *
  * When the start's compile step may compile, its build is decided only after the compile,
  * as the start always does; operator hooks also run only in the start itself. Answers the
@@ -123,6 +124,12 @@ export async function decideStart(input: StartDecisionInput): Promise<StartRefus
   const runner: PrepareRunner | undefined = input.prepare?.();
   const forecast = runner?.forecast() ?? { compileMayRun: false, activeOnly: false };
   if (forecast.compileMayRun) return undefined;
+  if (forecast.restore !== undefined) {
+    const { restore } = forecast;
+    return restore.ok
+      ? undefined
+      : { ok: false, reason: "build-not-active", message: restore.message };
+  }
   const launched = launchedEntryOf(input.harnessDir, plan.bundleDir, plan.entry);
   if (forecast.activeOnly) {
     const check = verifyActiveBuild(input.harnessDir, input.target, launched);

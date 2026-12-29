@@ -9,7 +9,7 @@
  */
 import { type RunStarter, formatResumeScope, starterOf } from "@crewhaus/control-contract";
 import { readApproverProjection, runsLedger } from "@crewhaus/control-records";
-import type { RunContext } from "@crewhaus/run-context";
+import { type RunContext, peopleStamp } from "@crewhaus/run-context";
 import {
   type PendingApproval,
   type PendingApprovalStore,
@@ -132,9 +132,11 @@ export async function raiseOverLimits(
   const scope = scopeOf(over.wi);
   const existing = await approvals.store.get(OVER_LIMITS_TOOL, hash, { resumeScope: scope });
   if (existing !== null && existing.decision !== "grant") {
-    return existing.decision === "deny"
-      ? { state: "denied", id: existing.id }
-      : { state: "pending", id: existing.id };
+    if (existing.decision === "deny") return { state: "denied", id: existing.id };
+    // One whose conversation or run has read a person's records since is marked.
+    const stamp = existing.sensitivity === "people" ? {} : peopleStamp();
+    if (stamp.sensitivity !== undefined) await approvals.store.persist({ ...existing, ...stamp });
+    return { state: "pending", id: existing.id };
   }
   const spender = spenderOf(harnessDir, rc);
   const id = generateApprovalId();
@@ -159,6 +161,7 @@ export async function raiseOverLimits(
       resourceRevision: over.change,
       resourceRevisionBound: true,
     },
+    ...peopleStamp(),
   });
   rc.eventBus.publish({
     ...rc.eventBus.envelope(),

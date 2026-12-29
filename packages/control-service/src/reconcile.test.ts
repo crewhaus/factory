@@ -9,7 +9,8 @@ import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { casAppend, deploymentsLedger } from "@crewhaus/control-records";
 import { buildDigest } from "@crewhaus/harness-supervisor";
-import { AREA_RUNTIMES, activationGates } from "./areas";
+import { activationGates } from "./areas";
+import { CORE_RUNTIME } from "./core-runtime";
 import { activateDeployment } from "./deployments";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import {
@@ -105,7 +106,7 @@ describe("an activation that names only the harness", () => {
       dep,
       actor: `local:#${"a".repeat(64)}`,
       cmd: id,
-      gates: activationGates(AREA_RUNTIMES),
+      gates: activationGates([CORE_RUNTIME]),
     });
     const counts = await r.service.commands.reconcile("all");
     expect(counts).toEqual({ succeeded: 1, failed: 0, left: 0 });

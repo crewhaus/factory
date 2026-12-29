@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
 import {
@@ -1104,6 +1105,161 @@ describe("spawnSubAgent — §7.1 end-to-end through a parent runChatLoop + Task
         spawnSubAgent(parent, { ...opts, _client: childClient }),
     });
   };
+
+  test("a stop of the parent's turn stops the sub-agent: no further call or request, and the agent reads that it was stopped", async () => {
+    const root = newTempRoot();
+    const listeners = process.listeners("SIGINT");
+    const input = new PassThrough();
+    let steps = 0;
+    let requests = 0;
+    const step = buildTool({
+      name: "Step",
+      description: "one step",
+      inputSchema: z.object({}),
+      execute: async () => {
+        // The person stops the turn while the sub-agent works.
+        if (++steps === 1) process.emit("SIGINT");
+        return "done";
+      },
+    });
+    const use = (name: string, given: object) =>
+      ({ type: "tool_use", id: `tu_${name}`, name, input: given }) as Anthropic.ToolUseBlock;
+    const says = (text: string) => ({ type: "text", text, citations: null }) as Anthropic.TextBlock;
+    const scripted = makeScriptedClient([
+      [use("Step", {})],
+      [use("Step", {})],
+      [use("Step", {})],
+      [says("finished")],
+    ]);
+    const childClient: ProviderAdapter = {
+      ...scripted,
+      stream: (request) => {
+        requests++;
+        return scripted.stream(request);
+      },
+    };
+    const worker = { ...RESEARCHER, tools: ["Step"] };
+    const subAgents = new Map([[worker.name, worker]]);
+    let prompts = 0;
+    const stdout = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      if (String(chunk).includes("you> ")) input.write(["go\n", "next\n"][prompts++] ?? "exit\n");
+      return true;
+    }) as typeof process.stdout.write);
+    const parentClient = makeScriptedClient([
+      [use("Task", { description: "r", prompt: "p", subagent_type: worker.name })],
+      [says("the next answer")],
+    ]);
+    let read = "";
+    let lines: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    try {
+      await runChatLoop({
+        model: "test-model",
+        instructions: "delegate to the researcher",
+        _adapter: {
+          ...parentClient,
+          stream: (request) => {
+            read = JSON.stringify(request.messages);
+            return parentClient.stream(request);
+          },
+        },
+        sessionRootDir: root,
+        tools: [createTaskTool({ subAgents }), step],
+        permissionMode: "bypass",
+        // The sub-agent asks for nothing: a rule allows its tool.
+        permissionRules: {
+          ...emptyRuleSet,
+          yaml: [{ type: "alwaysAllow", pattern: "Step", source: "yaml" }],
+        },
+        input,
+        installSigintHandler: true,
+        subAgents,
+        spawnSubAgent: (parent, opts: SpawnSubAgentOptions) =>
+          spawnSubAgent(parent, { ...opts, _client: childClient }),
+      });
+      lines = readdirSync(root)
+        .filter((file) => file.endsWith(".jsonl"))
+        .flatMap((file) => readFileSync(join(root, file), "utf8").trim().split("\n"))
+        .map((line) => JSON.parse(line));
+    } finally {
+      stdout.mockRestore();
+      input.end();
+      for (const l of process.listeners("SIGINT")) {
+        if (!listeners.includes(l)) process.removeListener("SIGINT", l);
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect([steps, requests]).toEqual([1, 1]);
+    // The turn ended with the stop, and the next messages were asked for.
+    expect(prompts).toBe(3);
+    // In the next turn the agent reads that the sub-agent was stopped, as an error.
+    const said = "[sub-agent error] stopped before it was done";
+    expect(read).toContain(said);
+    const payloads = (kind: string) => lines.filter((l) => l.kind === kind).map((l) => l.payload);
+    expect(payloads("tool_result").find((r) => r["toolUseId"] === "tu_Task")).toMatchObject({
+      content: said,
+      isError: true,
+    });
+    expect(payloads("sub_agent_end")).toMatchObject([
+      { isError: true, errorMessage: "stopped before it was done" },
+    ]);
+    expect(payloads("span_closed").filter((s) => s["kind"] === "subagent")).toMatchObject([
+      { status: "aborted" },
+    ]);
+  });
+
+  test.each([
+    ["the end of the parent's run", "run", undefined, { stopped: true }],
+    ["the stop of the call", "call", undefined, { stopped: true }],
+    [
+      "a time limit",
+      "call",
+      { crewhausTimeout: "turn", limitMs: 5 },
+      { failure: { failureClass: "timeout" } },
+    ],
+  ] as const)("%s ends the sub-agent with an error", async (_, which, reason, told) => {
+    const root = newTempRoot();
+    try {
+      const call = new AbortController();
+      const { parent, parentLog, abort } = await makeParent(root);
+      const step = buildTool({
+        name: "Step",
+        description: "one step",
+        inputSchema: z.object({}),
+        readOnly: true,
+        execute: async () => {
+          if (which === "run") abort();
+          else call.abort(reason);
+          return "half of it";
+        },
+      });
+      const result = await spawnSubAgent(
+        { ...parent, ...(which === "call" ? { abortSignal: call.signal } : {}) },
+        {
+          def: RESEARCHER,
+          prompt: "p",
+          permissionMode: "bypass",
+          permissionRules: emptyRuleSet,
+          childTools: [step],
+          sessionRootDir: root,
+          _client: makeScriptedClient([
+            [
+              { type: "text", text: "starting", citations: null } as Anthropic.TextBlock,
+              { type: "tool_use", id: "tu_1", name: "Step", input: {} } as Anthropic.ToolUseBlock,
+            ],
+            [{ type: "text", text: "finished", citations: null } as Anthropic.TextBlock],
+          ]),
+        },
+      );
+      expect(result).toMatchObject(told);
+      expect(result.finalMessage).not.toContain("starting");
+      const ends: unknown[] = [];
+      for await (const ev of parentLog.read()) if (ev.kind === "sub_agent_end") ends.push(ev);
+      expect(ends).toMatchObject([{ payload: { isError: true } }]);
+      await parentLog.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   test("a billing failure inside the researcher HALTS the parent run with the child's report", async () => {
     const root = newTempRoot();

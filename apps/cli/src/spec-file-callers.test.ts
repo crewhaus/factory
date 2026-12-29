@@ -767,7 +767,7 @@ const LISTED: readonly Listed[] = [
 ];
 
 /** How many calls pass a specFile. */
-const PASSING = 38;
+const PASSING = 41;
 
 const RULE =
   "an entry point that runs the harness's agent or builds its bundle passes specFile (the absolute path of the spec it read); a call that only reads the spec is listed here with its reason";

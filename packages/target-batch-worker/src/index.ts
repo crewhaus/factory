@@ -68,6 +68,7 @@ import {
   type SpecRepositoryBlocks,
   readmeToolFacts,
   resolveBuiltinTools,
+  stampedBlocks,
 } from "@crewhaus/tool-categories";
 
 export class TargetEmitError extends CrewhausError {
@@ -450,7 +451,7 @@ function describeSchedule(schedule: IrSchedule): string {
 }
 
 export function emitBatchWorker(ir: IrBatchV0, opts: EmitReadmeOptions = {}): Bundle {
-  const files = [{ path: "agent.ts", content: renderAgent(ir) }];
+  const files = [{ path: "agent.ts", content: renderAgent(ir, opts.specHash) }];
   // Item 42 — generated bundle README; default ON (`crewhaus compile
   // --no-readme` opts out).
   if (opts.readme !== false) {
@@ -464,7 +465,7 @@ export function emitBatchWorker(ir: IrBatchV0, opts: EmitReadmeOptions = {}): Bu
   return { files };
 }
 
-function renderAgent(ir: IrBatchV0): string {
+function renderAgent(ir: IrBatchV0, specHash?: string): string {
   // 0.6.0 PR 9f (§11.3) — the closure half of the pool: Consult / Escalate,
   // the route classifier, the guide / shadow lanes. Rendered onto the ONE
   // per-job `runChatLoop`, so every pulled job gets the same closures the
@@ -481,7 +482,7 @@ function renderAgent(ir: IrBatchV0): string {
     imports: builtinImports,
     inits,
     registrations,
-  } = resolveTools(ir.tools, ir.toolConfigs, ir);
+  } = resolveTools(ir.tools, ir.toolConfigs, stampedBlocks(ir, specHash));
   const importBlock = builtinImports.length > 0 ? `${builtinImports.join("\n")}\n` : "";
   const initLines = inits.length > 0 ? `${inits.join("\n")}\n` : "";
   const registrationBlock =

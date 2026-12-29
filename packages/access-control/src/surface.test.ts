@@ -114,6 +114,7 @@ describe("what the package exports", () => {
         "ensureToken",
         "isLoopbackAddress",
         "openSignIn",
+        "ownerHomeUrl",
         "parseCidr",
         "readOwnerSettings",
         "rotateBootstrap",

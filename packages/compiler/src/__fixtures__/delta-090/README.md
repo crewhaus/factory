@@ -198,3 +198,19 @@ recorded by managed-runs: the emitted `dispatch` calls `managedRuns.runFederated
 `authority.present.digests.json`, `repositories.present.digests.json`, `schedule-object.digests.json`,
 `schedule-lanes.present.digests.json` and `schedule-catchup.present.digests.json`. No `agent.ts` and no other shape
 moves.
+
+**The build a bundle's repositories come from — the `repositories` specs only.** The one call,
+`bindWorkspaceRepositories({…})`, carries `specHash` as its last key: `specRevision` of the text compiled, the same
+revision the bundle's stamp and the deployment record hold. Moved: the entry file that makes the call, once for each
+of the five shapes of `repositories.present.digests.json` (`daemon.ts` on channel, `agent.ts` on the others). A spec
+that binds no repository prints nothing, so no other digest moves.
+
+**A command line asks by what it names, whichever tool runs it.** Under an agreement a tool that runs a command
+line on this computer asks for a ship command anywhere in the line (`Bash(**git** push**)` and the rest, one glob for
+each family's program and last word, with `git-push` and two for a git alias beside git's). Where listed commands run on this
+computer it also asks for the setup by the names a change of directory leaves (`dataset.jsonl`, `sentinel.jsonl`,
+`sentinel-baseline`, and `skills` wherever that name ends), for a line that holds a variable or a substitution or
+names a shell with options or as its last word, and `Bash` for one that holds `~`, a brace list or a file pattern. Moved: the
+cli spec's `agent.ts` in `authority.present.digests.json` and its lowered rules and `ask` list in
+`authority.present.ir.json` (the one spec in that corpus that carries `bash`). The other shapes' agreement pins and
+every other digest stay as they were, and a spec without `permissions.authority` compiles to the same bytes.

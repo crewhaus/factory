@@ -122,6 +122,7 @@ import {
   peopleMarksOf,
   runRefusal,
 } from "./people-marks";
+import { refuseQuotedText } from "./quoted-text";
 import { spawnEnvScrubber } from "./runs";
 import { peopleWithheldMessage, sessionOfFile, touchedKept, touchedOf } from "./sessions";
 
@@ -293,10 +294,16 @@ export const INSPECT_EXCLUSIONS: readonly InspectExclusion[] = [
     where: "the file itself, on the daemon's machine, or set CREWHAUS_GATEWAY_JWT_SECRET",
   },
   {
-    path: ".crewhaus/sessions/approvals.d/keys/",
+    path: ".crewhaus/sessions/approvals.d/",
     reason:
-      "the key the decision log's digests are made with — a bare value, and with it a digest of a tool input or a user name could be tested by guessing",
-    where: "nowhere: it never leaves the session root",
+      "what is kept beside the requests: who decided each one, a digest of its tool input, and the key the digests are made with",
+    where: "Decisions, or `crewhaus approvals` on this computer; the key never leaves this folder",
+  },
+  {
+    path: ".crewhaus/sessions/approvals.jsonl",
+    reason:
+      "the requests a person decides, each with its tool input — which of them quotes private profile notes is decided per request, and a file is served whole",
+    where: "Needs you, or `crewhaus approvals` on this computer",
   },
   {
     path: ".crewhaus/run/control-token",
@@ -342,7 +349,12 @@ function exclusionAt(path: string): InspectExclusion {
 /** The rows matched by name anywhere in a path rather than by where it sits. */
 const SECRETS_ROW = exclusionAt(".crewhaus/secrets/");
 const ENV_ROW = exclusionAt(".env, .env.*");
-const DECISION_KEYS_ROW = exclusionAt(".crewhaus/sessions/approvals.d/keys/");
+const DECISION_FILES_ROW = exclusionAt(".crewhaus/sessions/approvals.d/");
+const REQUESTS_ROW = exclusionAt(".crewhaus/sessions/approvals.jsonl");
+
+/** The requests file, lower-cased: itself, a copy named after it, and a rewrite's own
+ *  (`.approvals.jsonl.<random>.tmp`). */
+const REQUESTS_FILE_RE = /^\.?approvals\.jsonl(?:\..*)?$/s;
 
 /** A harness-relative path as lower-cased segments, its trailing slash dropped. */
 function segmentsOfPath(path: string): string[] {
@@ -373,7 +385,7 @@ export function moduleExclusions(
 /** Every exclusion matched by place: the fixed rows, then every module's. */
 const PLACED: readonly InspectExclusion[] = [
   ...INSPECT_EXCLUSIONS.filter(
-    (row) => row !== SECRETS_ROW && row !== ENV_ROW && row !== DECISION_KEYS_ROW,
+    (row) => ![SECRETS_ROW, ENV_ROW, DECISION_FILES_ROW, REQUESTS_ROW].includes(row),
   ),
   ...moduleExclusions(AREA_MODULES),
 ];
@@ -385,9 +397,9 @@ const PLACED: readonly InspectExclusion[] = [
  * `secrets` is refused, wherever it sits, and any name that starts `.env`.
  * Over-refusing a browser is recoverable; under-refusing it is not.
  *
- * The decision log's key directory is refused wherever its session root
- * sits (`approvals.d/keys` at any depth), because `CREWHAUS_SESSION_DIR` can
- * move the session root anywhere inside the harness.
+ * The requests file and the folder beside it are refused wherever their session root
+ * sits (`approvals.jsonl` and `approvals.d` at any depth), because
+ * `CREWHAUS_SESSION_DIR` can move the session root anywhere inside the harness.
  *
  * Every other row is matched by place: the path itself and everything below it. A row
  * under `.crewhaus/` matches under EVERY `.crewhaus` segment in the path, so a harness
@@ -408,10 +420,11 @@ export function exclusionFor(
   extra: readonly InspectExclusion[] = [],
 ): InspectExclusion | null {
   const lower = segments.map((s) => s.toLowerCase());
-  for (const [i, segment] of lower.entries()) {
+  for (const segment of lower) {
     if (segment === "secrets") return SECRETS_ROW;
     if (segment === ".env" || segment.startsWith(".env.")) return ENV_ROW;
-    if (segment === "approvals.d" && lower[i + 1] === "keys") return DECISION_KEYS_ROW;
+    if (segment === "approvals.d") return DECISION_FILES_ROW;
+    if (REQUESTS_FILE_RE.test(segment)) return REQUESTS_ROW;
   }
   const roots = lower.flatMap((segment, i) => (segment === ".crewhaus" ? [i] : []));
   for (const row of [...PLACED, ...extra]) {
@@ -1167,7 +1180,8 @@ function approvedRead(
  * bytes are answered, and only once the open file is approved after the open
  * ({@link approvedRead}); anything else reads as empty. Answered as the identity
  * projection when {@link identityAnswer} says it is an identity file, otherwise through
- * `readBody`.
+ * `readBody`. Refused, with nothing of it answered, when it is of a conversation kept from
+ * this caller, or quotes one.
  *
  * First consumers: the store view, a store entry, a skill's `SKILL.md` and the raw read.
  */
@@ -1185,6 +1199,8 @@ function readInspected(
   } finally {
     opened.close();
   }
+  refuseWithheldRecords(ctx, segments, resolved);
+  refuseQuotedText(ctx, [segments, whereItIs(ctx.harnessDir, resolved)], resolved, read);
   const identity = identityAnswer(ctx, segments, resolved, read);
   if (identity !== undefined) return { body: identity, identity: true };
   return { body: readBody(resolved, read, scrubberFor(ctx)), identity: false };
@@ -1519,6 +1535,12 @@ function idsNamed(re: RegExp, segments: readonly string[]): Set<string> {
 /** Where a research run's report and its proof bundle are, under the harness. */
 const RESEARCH_SEGMENTS = [".crewhaus", "research"] as const;
 
+/** Where a file really is once every link is followed, under the harness; else its name. */
+function whereItIs(harnessDir: string | null, path: string): readonly string[] {
+  const real = realThroughLinks(path);
+  return (harnessDir === null ? undefined : segmentsUnder(harnessDir, real)) ?? [basename(real)];
+}
+
 /**
  * Refuse a file named for a session, a run or a supervisor execution (its own name or a
  * folder it sits in, as asked for and as it really is once every link is followed, in any
@@ -1528,8 +1550,7 @@ const RESEARCH_SEGMENTS = [".crewhaus", "research"] as const;
  */
 function refuseWithheldRecords(ctx: M3Context, segments: readonly string[], path: string): void {
   if (ctx.entry === null || ctx.harnessDir === null) return;
-  const real = realThroughLinks(path);
-  const within = segmentsUnder(ctx.harnessDir, real) ?? [basename(real)];
+  const within = whereItIs(ctx.harnessDir, path);
   const names = [...segments, ...within];
   const access = currentRequestAccess();
   const harness = ctx.entry.id;
@@ -1682,7 +1703,6 @@ export const inspectRaw: M3Handler = (ctx) => {
       truncated,
     };
   }
-  refuseWithheldRecords(ctx, segments, path);
   const { body, identity } = readInspected(ctx, segments, path);
   return {
     present: true,

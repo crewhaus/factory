@@ -22,6 +22,10 @@
  *  - otherwise: allowed only for the owner of the harness that projection
  *    belongs to, as the access records of the Home that wrote it link the
  *    local user, and `principal` names them for the record.
+ *
+ * Whether a person started the command at all is {@link notAPerson}'s answer. For a verb that
+ * always acts as one, the dispatch asks it once, before the verb runs (`startRefusal` in
+ * `./verb-starters`); the checks here ask it too, for the verbs that decide by what they read.
  */
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";

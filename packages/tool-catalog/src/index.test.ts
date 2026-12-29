@@ -5,6 +5,7 @@ import {
   JUSTIFICATION_FIELD_DESCRIPTION,
   JUSTIFICATION_INPUT_FIELD,
   MCP_TOOL_NAME_PREFIX,
+  type OperativeArg,
   type RegisteredTool,
   TOOL_CONTRACT_VERSION,
   ToolCatalog,
@@ -12,6 +13,7 @@ import {
   defaultCatalog,
   hasModelChosenDestination,
   hasSelfCheckedOpening,
+  inputFieldsOf,
   legacyMcpToolName,
   markReportsKnowledge,
   mcpToolName,
@@ -406,5 +408,48 @@ describe("the knowledge-reads mark", () => {
     expect(Object.keys(tool)).toEqual(Object.keys(makeTool("Recall")));
     expect(Object.getOwnPropertySymbols(tool)).toHaveLength(1);
     expect(JSON.stringify(tool)).toBe(JSON.stringify(makeTool("Recall")));
+  });
+});
+
+describe("inputFieldsOf", () => {
+  test("names every input field a declaration reads, its own first, and nothing else", () => {
+    const arg: Required<OperativeArg> = {
+      field: "steps.argv",
+      kind: "command",
+      default: "a default",
+      within: "cwd",
+      withinDefault: "a directory",
+      service: "api",
+      overlay: "owner",
+      ignoredWhen: "other",
+      relocates: true,
+      env: "envSet",
+      stdin: "input",
+      prefix: true,
+      beneath: "all",
+      hiddenWhen: "includeHidden",
+      beneathWhen: "clear",
+      opens: [{ path: "a place" }],
+      defaultAtRoot: true,
+      glob: true,
+      shell: true,
+      secretRef: true,
+      source: true,
+      reads: true,
+      readsWhen: "outputDir",
+    };
+    expect(inputFieldsOf(arg)).toEqual([
+      "steps.argv",
+      "cwd",
+      "api",
+      "owner",
+      "envSet",
+      "input",
+      "other",
+      "includeHidden",
+      "clear",
+      "outputDir",
+    ]);
+    expect(inputFieldsOf({ field: "path", kind: "path" })).toEqual(["path"]);
   });
 });

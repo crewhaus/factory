@@ -43,7 +43,7 @@ const DECISION_POLICY = {
   raises: { ship: "owner", govern: "owner" },
   classPolicy: { research: "auto", draft: "auto", publish: "ask", ship: "ask", govern: "owner" },
   allow: ["Read(**)", "Bash(bun test)", "Bash(bun test *)"],
-  ask: ["Bash(gh pr merge)", "Bash", "DeployRollback"],
+  ask: ["Bash(**gh** merge**)", "Bash", "DeployRollback"],
   limits: { commands: ["bun test"] },
   deadlineMs: 86_400_000,
   ifUnanswered: "continue-independent",

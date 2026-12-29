@@ -69,6 +69,7 @@ import {
   type StructuralKey,
 } from "../packages/compiler/src/support-probes";
 import { SHAPE_RUN_CONTROLS } from "../packages/control-contract/src/run-controls";
+import { specRevision } from "../packages/ir/src/policy";
 import {
   type SupportCell,
   type SupportFeature,
@@ -347,9 +348,11 @@ export function compileOutcome(spec: SpecFragment, variant: string): Outcome {
     }
     const result = compile(yamlText, { readme: false, today: CORPUS_TODAY });
     const ir = shape === "cli" ? lower(parsed, { today: CORPUS_TODAY }) : undefined;
+    // The revision of the text itself differs with every setting: it says nothing about one.
+    const revision = specRevision(yamlText);
     return {
       kind: "compiled",
-      files: new Map(result.files.map((f) => [f.path, f.content])),
+      files: new Map(result.files.map((f) => [f.path, f.content.replaceAll(revision, "")])),
       warnings: result.warnings,
       ...(ir !== undefined
         ? { interpreter: JSON.stringify(loopContractRunOptions(ir as never)) }

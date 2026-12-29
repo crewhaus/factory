@@ -20,9 +20,13 @@ import { readActionDecisions, readDeployQuorums } from "@crewhaus/control-record
 import type { AskedItem, SearchDoc } from "@crewhaus/knowledge-index";
 import type { RequestAccess } from "./access";
 import { foldApprovals } from "./approvals";
-import { type PeopleMarkDeps, type PeopleMarks, peopleMarksOf } from "./people-marks";
+import {
+  type PeopleMarkDeps,
+  type PeopleMarks,
+  peopleMarksOf,
+  peopleReleased,
+} from "./people-marks";
 import { reachableSessionRoot } from "./sessions";
-import { peopleReleased } from "./v1/decisions";
 
 /** What a row is and which: all the rule below reads of it. */
 type SearchedRow = Pick<
@@ -77,7 +81,7 @@ export class HarnessGate {
    */
   runName(id: string): boolean {
     const ran = this.runs.conversationsOf(id);
-    return ran?.every((each) => this.runs.session(each, false) === undefined) === true;
+    return ran?.every((each) => this.runs.listRow(each, false) === undefined) === true;
   }
 
   /** `evicted`: what stands for a conversation whose transcript may be gone (its summary). */
@@ -85,6 +89,12 @@ export class HarnessGate {
     // With no sessions folder of its own, whom a conversation is about can't be told.
     this.reachable ??= reachableSessionRoot(this.harness.dir).reachable;
     return this.reachable && this.runs.session(id, evicted) === undefined;
+  }
+
+  /** Whether a conversation may be found by its own row, as the sessions list names it. */
+  row(id: string): boolean {
+    this.reachable ??= reachableSessionRoot(this.harness.dir).reachable;
+    return this.reachable && this.runs.listRow(id, false) === undefined;
   }
 
   /** A thing the harness knows. */
@@ -98,9 +108,7 @@ export class HarnessGate {
     const about = this.decisionsHere().get(id);
     // One that is not in its record any more is nothing to find.
     if (about === undefined || this.access === undefined) return false;
-    if (!peopleReleased({ access: this.access }, this.harness.hrn, id, about.sensitivity)) {
-      return false;
-    }
+    if (!peopleReleased(this.access, this.harness.hrn, id, about.sensitivity)) return false;
     if (about.run !== undefined && !this.run(about.run)) return false;
     return about.session === undefined || this.session(about.session, false);
   }
@@ -149,7 +157,7 @@ export function searchGate(
         if (doc.contentTitle === undefined || doc.ownTitle === true) return true;
         return gate.runName(idOf(doc)) || "names";
       case "session":
-        return gate.session(idOf(doc), false);
+        return gate.row(idOf(doc));
       case "decision":
         return gate.decision(idOf(doc));
       default:

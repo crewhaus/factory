@@ -139,13 +139,13 @@ describe("inspect — pure helpers", () => {
     // is recoverable, under-refusing it is not.
     expect(exclusionFor(["dist", "secrets", "x"])).not.toBeNull();
     expect(exclusionFor([".crewhaus", "skills", "faq"])).toBeNull();
-    // The decision log's key, wherever the session root sits; the log and the
-    // claims beside it hold no secret and stay browsable.
-    const key = [".crewhaus", "sessions", "approvals.d", "keys", "digest.key"];
-    expect(exclusionFor(key)?.path).toBe(".crewhaus/sessions/approvals.d/keys/");
-    expect(exclusionFor([".crewhaus", "sessions", "approvals.d", "keys"])).not.toBeNull();
-    expect(exclusionFor(["state", "approvals.d", "keys", "digest.key"])).not.toBeNull();
-    expect(exclusionFor([".crewhaus", "sessions", "approvals.d", "decisions"])).toBeNull();
+    // What is kept beside the requests (the log, the claims, the key), wherever the
+    // session root sits.
+    for (const below of [[], ["keys"], ["keys", "digest.key"], ["decisions"], ["claims", "x"]]) {
+      const path = [".crewhaus", "sessions", "approvals.d", ...below];
+      expect(exclusionFor(path)?.path).toBe(".crewhaus/sessions/approvals.d/");
+      expect(exclusionFor(["state", "Approvals.D", ...below])).not.toBeNull();
+    }
     expect(exclusionFor([".crewhaus", "sessions", "keys"])).toBeNull();
   });
 
@@ -275,11 +275,11 @@ describe("inspect — the store index", () => {
 
       // The exclusions are DATA, so the console can say why they are absent.
       const excluded = body["excluded"] as Array<Record<string, unknown>>;
-      expect(excluded).toHaveLength(12);
+      expect(excluded).toHaveLength(13);
       expect(excluded.map((e) => e["path"])).toContain(".crewhaus/secrets/");
       expect(excluded.map((e) => e["path"])).toContain(".crewhaus/run/logs/");
       expect(excluded.map((e) => e["path"])).toContain(".crewhaus/run/gateway-jwt-secret");
-      expect(excluded.map((e) => e["path"])).toContain(".crewhaus/sessions/approvals.d/keys/");
+      expect(excluded.map((e) => e["path"])).toContain(".crewhaus/sessions/approvals.d/");
 
       // …and the "we have no rich view for this yet" list names the rest of
       // the tree without pretending it is empty.
@@ -679,6 +679,8 @@ describe("inspect — the generic raw browser", () => {
         ".crewhaus/sessions/approvals.d/keys/digest.key",
         ".crewhaus/sessions/approvals.d/keys",
         ".crewhaus/Sessions/APPROVALS.D/Keys/digest.key",
+        ".crewhaus/sessions/approvals.d/decisions/000001.jsonl",
+        ".crewhaus/sessions/approvals.d",
       ]) {
         const { status, body } = await t.api(
           `/api/h/${id}/inspect/raw?path=${encodeURIComponent(path)}`,

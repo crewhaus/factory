@@ -1691,9 +1691,13 @@ describe("the folder a setup starts in, and cleaning it up", () => {
       const mine = `${readFileSync(edited, "utf8")}# mine\n`;
       writeFileSync(edited, mine);
       const elsewhere = join(parent, "made", "let-go-2");
-      for (const body of [{}, { dir: elsewhere }]) {
+      for (const [body, reason] of [
+        [{}, "spec_exists"],
+        [{ dir: elsewhere }, undefined],
+      ] as const) {
         const got = await post(`/${crs}/generate`, { body });
         expect(got.status).toBe(409);
+        if (reason !== undefined) expect(errorOf(got.body)["reason"]).toBe(reason);
       }
       const refused = await post(`/${crs}/generate`);
       expect(String(errorOf(refused.body)["message"])).toContain(`crewhaus create cleanup ${crs}`);
@@ -1722,6 +1726,11 @@ describe("the folder a setup starts in, and cleaning it up", () => {
             "A folder cannot be made there. Pick another one.",
           ]);
           expect(errorOf(got.body)["details"]).toMatchObject({ field: "dir" });
+          // Nothing is in the way there, so it is not answered as a spec that is.
+          expect(errorOf(got.body)["reason"]).not.toBe("spec_exists");
+          if (dir.startsWith(locked)) {
+            expect([got.status, errorOf(got.body)["reason"]]).toEqual([409, "folder_unusable"]);
+          }
         }
         await generated(crs, { dir: inMade("no-room") });
       } finally {

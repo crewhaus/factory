@@ -100,7 +100,7 @@ import {
   WorkspaceConfigError,
   ensureBindingDir,
   isBranch,
-  readBindings,
+  readActiveBindings,
 } from "@crewhaus/tool-work/workspace";
 import type { Commands, SubmitRequest } from "../commands";
 import type { AreaRuntime, Executor, Reconciler, RetireRevoker, Settlement } from "../executor";
@@ -121,6 +121,7 @@ import {
   standsEffects,
   standsSaid,
 } from "./access-on-record";
+import { CREATION_ACTIVATION_GATES } from "./creation-gates";
 import { ledgerNames } from "./delegation";
 import { type GithubAccessPorts, NO_GITHUB, leaseEffects } from "./lease-effects";
 import { sameFolder } from "./same-folder";
@@ -921,9 +922,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
         return refused("unavailable", "bindings_unreadable", homes.reason, endsIt);
       if (!narrows && !isFolder(head.harnessDir))
         return folderGone(recorded !== undefined ? endsIt.verb : relocateVerb(head.harness));
-      let declared: ReturnType<typeof readBindings>;
+      let declared: ReturnType<typeof readActiveBindings>;
       try {
-        declared = readBindings(head.harnessDir);
+        declared = readActiveBindings(head.harnessDir);
       } catch (err) {
         if (!(err instanceof WorkspaceConfigError)) throw err;
         if (!narrows)
@@ -1998,6 +1999,7 @@ export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
 
 export const CREATION_RUNTIME: AreaRuntime = {
   area: "creation",
+  activationGates: CREATION_ACTIVATION_GATES,
   executors: {
     "connections.bind": executorFor(onBind),
     "connections.sync": executorFor(onSync),

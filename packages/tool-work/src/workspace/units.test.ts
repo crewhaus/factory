@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -9,20 +10,32 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { MACHINES, mintId } from "@crewhaus/control-contract";
+import { casAppend, deploymentsLedger, segmentRel } from "@crewhaus/control-records";
+import { specRevision } from "@crewhaus/ir/policy";
+import { skipsChecks } from "@crewhaus/tool-codehost/pulls";
 import type { WorkRevision } from "../work-items/index";
 import { type AcceptanceInput, JUDGE_DIFF_MAX, acceptanceCheck, changeText } from "./acceptance";
 import {
+  NOT_ACTIVE_BINDINGS,
+  NO_BINDINGS,
   type RepositoryBinding,
   WorkspaceConfigError,
   _resetWorkspaceBindings,
   acceptanceIntent,
   activeBindings,
+  activeBindingsIfReadable,
+  activeBindingsOrProblem,
+  activeBuildBindings,
   assertHarnessCwd,
   bindWorkspaceRepositories,
   bindingDirOf,
+  bindingsFileOf,
+  noActiveBindings,
   parseWorkspaceConfig,
+  processBindings,
+  readActiveBindings,
   readBindings,
   writeBindings,
 } from "./bindings";
@@ -36,7 +49,7 @@ import {
   strangeCloneConfig,
   strangeConfigKeys,
 } from "./git";
-import { pullBody, pullTitle } from "./pr-body";
+import { mergeCommitText, pullBody, pullTitle } from "./pr-body";
 import { appendAttempt, takePublishHold, worktreeNameOf, writeCheckFile } from "./records";
 import { PLANTED, judgeThat, plantedClassifier } from "./test-helpers";
 
@@ -144,6 +157,251 @@ describe("bindings", () => {
     expect(() => bindWorkspaceRepositories(raw)).toThrow(/never inside a workspace/);
     process.chdir(cwd);
     expect(() => assertHarnessCwd(join(dir, bindingDirOf("app")))).toThrow(/never inside/);
+  });
+});
+
+describe("whose build the bindings are", () => {
+  const ACTIVE = specRevision("name: active\n");
+  const OTHER = specRevision("name: other\n");
+  const FILE = { v: 1, repositories: [BINDING] } as const;
+
+  /** Activate a build whose record names this spec revision, or none. */
+  async function activate(dir: string, specHash?: string): Promise<void> {
+    const row = {
+      id: mintId("dep"),
+      artifact: {
+        digest: "d".repeat(64),
+        shape: "cli",
+        entry: "dist/agent.ts",
+        ...(specHash !== undefined ? { specHash } : {}),
+      },
+    };
+    const ledger = deploymentsLedger(dir);
+    await casAppend(ledger, row.id, null, { ...row, state: "prepared" });
+    const activatedAt = new Date().toISOString();
+    await casAppend(ledger, row.id, "prepared", { ...row, state: "active", activatedAt });
+  }
+
+  /** The deployment ledger as a file no reader takes. */
+  function breakLedger(dir: string): void {
+    const file = join(dir, segmentRel(deploymentsLedger(dir).records, 1));
+    rmSync(file, { force: true });
+    mkdirSync(file, { recursive: true });
+  }
+
+  test("the stamp is written and read back; one that is no revision is dropped, the bindings stay", () => {
+    const dir = harness();
+    writeBindings(dir, { ...FILE, specHash: ACTIVE });
+    expect(readBindings(dir)).toEqual({ ...FILE, specHash: ACTIVE });
+    for (const specHash of ["sha256:short", ACTIVE.toUpperCase(), `${ACTIVE}0`, 7, null, {}]) {
+      const parsed = parseWorkspaceConfig({ ...FILE, specHash });
+      expect(parsed).toEqual(FILE as never);
+      writeFileSync(join(dir, bindingsFileOf(dir)), JSON.stringify({ ...FILE, specHash }));
+      expect(readBindings(dir)).toEqual(FILE as never);
+    }
+  });
+
+  test("they are the active build's only while the stamp is its spec's revision", async () => {
+    const said: unknown[] = [];
+    const ask = async (
+      name: string,
+      stamp: string | undefined,
+      active: string | undefined | "none" | "unreadable",
+    ) => {
+      const dir = harness();
+      if (active !== "none") await activate(dir, active === "unreadable" ? ACTIVE : active);
+      if (active === "unreadable") breakLedger(dir);
+      writeBindings(dir, { ...FILE, ...(stamp !== undefined ? { specHash: stamp } : {}) });
+      const read = activeBuildBindings(dir);
+      expect(readActiveBindings(dir)).toEqual(
+        read.state === "active" ? { ...FILE, specHash: ACTIVE } : undefined,
+      );
+      expect(noActiveBindings(dir)).toEqual(
+        read.state === "active" ? undefined : { state: "not-active", message: NOT_ACTIVE_BINDINGS },
+      );
+      expect(activeBindingsOrProblem(dir)).toEqual(
+        read.state === "active" ? read.bindings : { problem: NOT_ACTIVE_BINDINGS },
+      );
+      said.push([name, read.state]);
+    };
+    await ask("the same", ACTIVE, ACTIVE);
+    await ask("another", OTHER, ACTIVE);
+    await ask("no stamp", undefined, ACTIVE);
+    await ask("no deployment", ACTIVE, "none");
+    await ask("a deployment that names no spec", ACTIVE, undefined);
+    await ask("both missing", undefined, undefined);
+    await ask("a ledger that can't be read", ACTIVE, "unreadable");
+    expect(said).toEqual([
+      ["the same", "active"],
+      ["another", "not-active"],
+      ["no stamp", "not-active"],
+      ["no deployment", "not-active"],
+      ["a deployment that names no spec", "not-active"],
+      ["both missing", "not-active"],
+      ["a ledger that can't be read", "not-active"],
+    ]);
+  });
+
+  test("no file is none; a file that is not one is an error that names it", async () => {
+    const dir = harness();
+    await activate(dir, ACTIVE);
+    expect(activeBuildBindings(dir)).toEqual({ state: "none" });
+    expect(readActiveBindings(dir)).toBeUndefined();
+    expect(noActiveBindings(dir)).toEqual({ state: "none", message: NO_BINDINGS });
+    expect(activeBindingsOrProblem(dir)).toBeUndefined();
+    const file = join(dir, bindingsFileOf(dir));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, "{");
+    expect(() => activeBuildBindings(dir)).toThrow(WorkspaceConfigError);
+    expect(activeBindingsIfReadable(dir)).toBeUndefined();
+    expect(activeBindingsOrProblem(dir)).toEqual({
+      problem: expect.stringContaining("is not readable"),
+    });
+    expect(noActiveBindings(dir)).toMatchObject({
+      state: "unreadable",
+      message: expect.stringContaining("bindings.json"),
+    });
+  });
+
+  test("a boot of another build leaves the active build's file as it is, and still binds its own process", async () => {
+    const dir = harness();
+    await activate(dir, ACTIVE);
+    process.chdir(dir);
+    const file = join(dir, bindingsFileOf(dir));
+    bindWorkspaceRepositories({ repositories: [BINDING], specHash: ACTIVE });
+    const written = readFileSync(file, "utf8");
+    const other = { ...BINDING, name: "other", repo: "acme/other" };
+    for (const specHash of [OTHER, undefined]) {
+      bindWorkspaceRepositories({ repositories: [other], specHash });
+      expect(readFileSync(file, "utf8")).toBe(written);
+      expect(activeBindings()).toMatchObject({ repositories: [{ name: "other" }] });
+      expect(processBindings(dir)).toMatchObject({ repositories: [{ name: "other" }] });
+      expect(existsSync(join(dir, bindingDirOf("other")))).toBe(true);
+    }
+    // The active build writes over its own, and over any file that is not the active one's.
+    bindWorkspaceRepositories({ repositories: [BINDING, other], specHash: ACTIVE });
+    expect(readActiveBindings(dir)?.repositories).toHaveLength(2);
+    await activate(dir, OTHER);
+    bindWorkspaceRepositories({ repositories: [other] });
+    expect(readBindings(dir)).toEqual({ v: 1, repositories: [other] });
+    writeFileSync(file, "{");
+    bindWorkspaceRepositories({ repositories: [other], specHash: ACTIVE });
+    expect(readBindings(dir)?.specHash).toBe(ACTIVE);
+  });
+
+  test("a process that declares none reads the active build's, and no other build's", async () => {
+    const dir = harness();
+    await activate(dir, ACTIVE);
+    expect(processBindings(dir)).toBeUndefined();
+    writeBindings(dir, { ...FILE, specHash: ACTIVE });
+    expect(processBindings(dir)).toEqual({ ...FILE, specHash: ACTIVE });
+    writeBindings(dir, { ...FILE, specHash: OTHER });
+    expect(processBindings(dir)).toBeUndefined();
+    writeFileSync(join(dir, bindingsFileOf(dir)), "{");
+    expect(processBindings(dir)).toBeUndefined();
+  });
+});
+
+describe("the commit a merge makes", () => {
+  const WORD = `[${"skip ci"}]`;
+  const said = (method: "merge" | "squash", title?: string, by: "rule" | "person" = "rule") =>
+    mergeCommitText({ method, pr: 7, by, wi: "wi_x", ...(title !== undefined ? { title } : {}) });
+
+  test("a squash is named after the pull request, a merge says its title in the message", () => {
+    expect(said("squash", "Fix the dates")).toEqual({
+      title: "Fix the dates (#7)",
+      message: "Merged under a delegation rule set in CrewHaus Home.\n\nWork item: wi_x",
+    });
+    expect(said("merge", "Fix the dates", "person")).toEqual({
+      title: "Merge pull request #7",
+      message: "Fix the dates\n\nMerged from CrewHaus Home.\n\nWork item: wi_x",
+    });
+  });
+
+  test("a word that skips the host's checks is plain text in it, and a title with nothing left is left out", () => {
+    for (const method of ["merge", "squash"] as const) {
+      for (const title of [
+        `Fix ${WORD}`,
+        `${WORD}`,
+        `x\n\n\n${["skip", "checks"].join("-")}: true`,
+      ]) {
+        const text = said(method, title);
+        expect(skipsChecks(`${text.title}\n\n${text.message}`)).toBe(false);
+        expect(`${text.title}${text.message}`).toContain(
+          title.startsWith("x") ? "x " : "(skip ci)",
+        );
+      }
+      for (const title of [undefined, "", " \n", "**"]) {
+        expect([title, said(method, title).title]).toEqual([title, "Merge pull request #7"]);
+        expect(said(method, title).message).toStartWith("Merged under a delegation rule");
+      }
+    }
+  });
+
+  test("whatever a title is made of, the text mentions nobody and holds no skip word", () => {
+    const parts = ["@", "@*", "@**", "acme", "user", "*", "[", "]", " ", "\n", "-", "skip", "ci"];
+    parts.push("skip-", "checks", ": true", "NO_CI", "***", WORD, "\u0000", "x".repeat(60));
+    // The two halves of a character: alone, or apart, neither is one.
+    const halves = ["\ud83d", "\udd8a"];
+    parts.push(...halves);
+    const seed = Math.floor(Math.random() * 2 ** 31);
+    let state = seed;
+    const next = (n: number) => {
+      state = (Math.imul(state, 1_103_515_245) + 12_345) & 0x7fffffff;
+      return (state >>> 8) % n;
+    };
+    const mixed = Array.from({ length: 5000 }, () =>
+      Array.from({ length: 1 + next(8) }, () => parts[next(parts.length)]).join(""),
+    );
+    // Some hold a mention only once a star is gone.
+    const starred = mixed.filter((title) => /@\*+[a-z]/i.test(title)).length;
+    expect([seed, starred > 50]).toEqual([seed, true]);
+    const split = [...halves, "\u0000"].flatMap((between) => [
+      `Thanks @${between}octocat`,
+      `skip-${between}checks: true`,
+    ]);
+    for (const title of ["@*user", ...split, ...mixed]) {
+      for (const method of ["merge", "squash"] as const) {
+        const text = said(method, title);
+        const whole = `${text.title}\n\n${text.message}`;
+        const published = pullTitle(title);
+        if (
+          skipsChecks(whole) ||
+          /@[A-Za-z0-9]/.test(`${whole}\n${published}`) ||
+          !`${whole}${published}`.isWellFormed()
+        ) {
+          throw new Error(`seed ${seed}: ${JSON.stringify(title)} became ${JSON.stringify(whole)}`);
+        }
+      }
+    }
+    expect(said("squash", "@*user").title).toBe("@\u200buser (#7)");
+  });
+
+  test("a title is cut between two characters, never inside one", () => {
+    const pen = "\u{1f58a}";
+    expect(pullTitle(`${"x".repeat(119)}${pen} more`)).toBe("x".repeat(119));
+    expect(pullTitle(`${"x".repeat(118)}${pen} more`)).toBe(`${"x".repeat(118)}${pen}`);
+  });
+
+  test("half a character or a control character is replaced, so nothing beside it is joined", () => {
+    const pen = "\u{1f58a}";
+    expect(pullTitle(`a${pen[0]}b${pen[1]}c`)).toBe("a\ufffdb\ufffdc");
+    expect(pullTitle(`Thanks @${pen[0]}octocat`)).toBe("Thanks @\ufffdoctocat");
+    expect(pullTitle("Thanks @\u0000octocat\u0007")).toBe("Thanks @ octocat");
+    expect(said("merge", `skip-${pen[1]}checks: true`).message).toStartWith(
+      "skip-\ufffdchecks: true\n\n",
+    );
+    const body = pullBody({
+      text: {
+        title: "T",
+        summary: `One\n\tBy @${pen[0]}octocat and @\u0000octocat`,
+        concerns: [`Ask @${pen[1]}octocat`],
+      },
+      wi: "wi_x",
+      verdict: { checks: "pass", acceptance: "pass", sha: "a".repeat(40) },
+    });
+    expect(body).toStartWith("One\n\tBy @\ufffdoctocat and @ octocat\n");
+    expect(body).toContain("- Ask @\ufffdoctocat\n");
   });
 });
 

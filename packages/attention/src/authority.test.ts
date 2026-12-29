@@ -122,7 +122,12 @@ describe("asks the agreement would have allowed", () => {
 const SNAPSHOT: AuthoritySnapshot = {
   at: at(NOW),
   conflicts: [
-    { setting: "Bash", agreement: "Bash(gh pr merge)", class: "ship", policyRevision: "sha256:a" },
+    {
+      setting: "Bash",
+      agreement: "Bash(**gh** merge**)",
+      class: "ship",
+      policyRevision: "sha256:a",
+    },
     { setting: "Bash", agreement: "Bash", class: "publish", policyRevision: "sha256:a" },
   ],
   proposals: [

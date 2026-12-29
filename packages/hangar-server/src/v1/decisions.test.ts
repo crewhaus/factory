@@ -144,13 +144,16 @@ describe("reading", () => {
     expect(JSON.stringify(owner.body["input"])).toContain("content of appr_00000000000000a3");
   });
 
-  test("an item about people is withheld from the list, which says so", async () => {
+  test("a request about people is in the list with its input withheld, and its row says so", async () => {
     const res = await home.call("GET", "/api/v1/decisions");
     expect(res.status).toBe(200);
-    const ids = (res.body["items"] as { id: string }[]).map((i) => i.id);
-    expect(ids).toContain("appr_00000000000000a3");
-    expect(ids).not.toContain("appr_00000000000000a5");
-    expect(res.body["hidden"]).toEqual(["people"]);
+    const rows = res.body["items"] as Record<string, unknown>[];
+    const row = (id: string) => rows.find((each) => each["id"] === id);
+    expect(row("appr_00000000000000a3")?.["input"]).toBeDefined();
+    const about = row("appr_00000000000000a5");
+    expect(about).toMatchObject({ state: "pending", inputWithheld: true, hidden: ["people"] });
+    expect(JSON.stringify(about)).not.toContain("content of");
+    expect(res.body["hidden"]).toBeUndefined();
   });
 
   test("a bare id needs its harness", async () => {
@@ -447,7 +450,7 @@ describe("merge and rollout decisions, and who decided", () => {
     expect((deferred.body["error"] as Record<string, unknown>)["reason"]).toBe("grant_or_deny");
   });
 
-  test("a decision about a person is not found by a caller who may not see people's records", async () => {
+  test("a request about a person is found, with its input withheld from a caller who may not see people's records", async () => {
     const ghost = "appr_00000000000000ef";
     // Sam reads the harness, but holds no people.derived.read.
     const missingGet = await kinds.call("GET", `/api/v1/decisions/${h.id}/decision/${ghost}`, {
@@ -457,8 +460,9 @@ describe("merge and rollout decisions, and who decided", () => {
       secret: sam.secret,
     });
     expect(missingGet.status).toBe(404);
-    expect(peopleGet.status).toBe(404);
-    expect(peopleGet.body).toEqual(missingGet.body);
+    expect(peopleGet.status).toBe(200);
+    expect(peopleGet.body).toMatchObject({ id: PEOPLE, inputWithheld: true });
+    expect("input" in peopleGet.body).toBe(false);
     const missingRef = await kinds.call("GET", `/api/v1/refs/${h.id}/decision/${ghost}`, {
       secret: sam.secret,
     });
@@ -467,14 +471,16 @@ describe("merge and rollout decisions, and who decided", () => {
     });
     expect(missingRef.status).toBe(404);
     expect((missingRef.body["error"] as Record<string, unknown>)["reason"]).toBe("ref_unknown");
-    expect(peopleRef.status).toBe(404);
-    expect(peopleRef.body).toEqual(missingRef.body);
+    expect(peopleRef.status).toBe(200);
     const samList = await kinds.call("GET", "/api/v1/decisions", { secret: sam.secret });
-    expect(items(samList.body).map((row) => row["id"])).not.toContain(PEOPLE);
+    expect(items(samList.body).find((row) => row["id"] === PEOPLE)).toMatchObject({
+      inputWithheld: true,
+    });
     // The owner of Home may see it, in every route.
     const ownerGet = await kinds.call("GET", `/api/v1/decisions/${h.id}/decision/${PEOPLE}`);
     expect(ownerGet.status).toBe(200);
-    expect(ownerGet.body["sensitivity"]).toBe("people");
+    expect(ownerGet.body["input"]).toBeDefined();
+    expect("sensitivity" in ownerGet.body || "hidden" in ownerGet.body).toBe(false);
     const ownerRef = await kinds.call("GET", `/api/v1/refs/${h.id}/decision/${PEOPLE}`);
     expect(ownerRef.status).toBe(200);
     const ownerList = await kinds.call("GET", "/api/v1/decisions");

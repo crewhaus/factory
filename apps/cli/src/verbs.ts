@@ -22,6 +22,7 @@
  *   - A new sub-verb or flag on a legacy verb edits that verb's row here, or
  *     its `arg-schemas.ts` schema (append-only).
  *   - A new top-level legacy row fails CI (`verbs.test.ts` pins the count).
+ *   - A new verb or sub-verb also gets its row in `verb-starters.ts`: who may start it.
  *
  * `since` is the first release that shipped the verb; "0.8.0" stands for
  * "present in 0.8.0 or earlier". A deprecated verb names its replacement and
@@ -221,10 +222,11 @@ export const LEGACY_VERBS: readonly LegacyVerb[] = deepFreeze<LegacyVerb[]>([
       railway: "CLOUD_DEPLOY_SCHEMA",
       heroku: "CLOUD_DEPLOY_SCHEMA",
       promote: null,
-      rollback: null,
+      rollback: "DEPLOY_ROLLBACK_SCHEMA",
       canary: null,
       approve: "DEPLOY_APPROVE_SCHEMA",
       activate: "DEPLOY_ACTIVATE_SCHEMA",
+      gates: "DEPLOY_ACTIVATE_SCHEMA",
       list: "DEPLOY_ACTIVATE_SCHEMA",
     },
     subCheckedBy: "handler",

@@ -38,6 +38,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { RUNS_SCHEMA } from "./arg-schemas";
 import { directControl, harnessIdOf } from "./daemon-cmd";
 import { readRunInputRecord, resolveRunsResumeTarget } from "./runs";
@@ -506,16 +507,18 @@ describe("crewhaus runs list, show and create", () => {
       ["create", dir, "--from", mintRunId()],
       ["create", "--no-such-flag"],
     ]) {
-      const out = await runRunsCommand(argv, deps);
+      const out = await atDispatch(["runs", ...argv], deps.env, () => runRunsCommand(argv, deps));
       expect(`${argv.join(" ")} ${out.exitCode}`).toBe(
         `${argv.join(" ")} ${EXIT_FOR_ERROR.forbidden}`,
       );
-      expect(out.lines[0]).toContain("a person starts a run");
+      expect(out.lines[0]).toContain("started by an agent's tool");
     }
     expect(starts).toEqual([]);
     expect(ledgerRows()).toHaveLength(rowsBefore);
     // A read still answers.
-    expect((await runRunsCommand(["list", "--harness", dir], deps)).exitCode).toBe(0);
+    const list = ["list", "--harness", dir];
+    const read = await atDispatch(["runs", ...list], deps.env, () => runRunsCommand(list, deps));
+    expect(read.exitCode).toBe(0);
   });
 
   test("refusals exit by their code", async () => {

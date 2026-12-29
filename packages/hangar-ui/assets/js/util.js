@@ -510,3 +510,19 @@ export function barRects(values, width = 140, height = 36, gap = 3) {
     return { x: round(i * (barW + gap)), y: round(height - h), w: round(barW), h: round(h) };
   });
 }
+
+/** Whether a row says that something in it is left out for `why` (`people` or `content`). */
+export function keptFrom(row, why) {
+  return Array.isArray(row?.hidden) && row.hidden.includes(why);
+}
+
+/**
+ * What a row says in place of the words the server left out of it, or null when none are.
+ * `unsure`: which conversations used private profile notes couldn't be checked.
+ */
+export function hiddenWords(row, unsure = false) {
+  if (keptFrom(row, "people")) {
+    return unsure ? "May have used private profile notes" : "Used private profile notes";
+  }
+  return keptFrom(row, "content") ? "Hidden: you can't read this harness's content." : null;
+}

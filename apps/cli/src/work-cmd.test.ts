@@ -9,6 +9,7 @@
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -19,24 +20,43 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
-import { readPage, runsLedger, writeHarnessIdentity } from "@crewhaus/control-records";
-import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import {
+  readActionDecisions,
+  readPage,
+  runsLedger,
+  writeHarnessIdentity,
+} from "@crewhaus/control-records";
+import {
+  AREA_RUNTIMES,
+  type ControlService,
+  raiseMergeDecisions,
+  wireControl,
+} from "@crewhaus/control-service";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
+import { NOT_ACTIVE_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
+import { plantHomeUrl } from "../../../packages/control-service/src/test-helpers";
 // The package's own test set-up: a fake code host with a real git server half.
-import { writeBindings } from "../../../packages/tool-work/src/workspace/bindings";
 import {
   type Bench,
   HARNESS,
+  MERGE_CEILING,
+  OTHER_SPEC_HASH,
+  REPO,
+  SPEC_HASH,
   TOKEN_VARIABLE,
   bench,
+  bindActiveBuild,
+  deployCeiling,
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { mergeOutcomeLine, runWorkCommand, undecidedExit } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
+const CLI = join(import.meta.dir, "index.ts");
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
 const dirs: string[] = [];
 afterAll(() => {
@@ -71,18 +91,23 @@ function world(spec = "tools: [read, workList, workGet, workPropose, workUpdate]
   };
   const starts: ApiRunInput[] = [];
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runWorkCommand([...argv, "--harness", harness], {
-      env: { ...env, ...extra },
-      cwd: harness,
-      control: () => service,
-      home: () => ({
-        startRunJob: async (_dir, apiRun) => {
-          starts.push(apiRun);
-          return { ok: true, runId: "run_0000000000000001", pid: 77 };
-        },
+    atDispatch(["work", ...argv, "--harness", harness], { ...env, ...extra }, () =>
+      runWorkCommand([...argv, "--harness", harness], {
+        env: { ...env, ...extra },
+        cwd: harness,
+        control: () => service,
+        home: () => ({
+          startRunJob: async (_dir, apiRun) => {
+            starts.push(apiRun);
+            return { ok: true, runId: "run_0000000000000001", pid: 77 };
+          },
+        }),
       }),
-    });
-  return { harness, run, starts };
+    );
+  /** The same, with the control service this terminal makes for itself. */
+  const runOwn = (argv: readonly string[]) =>
+    runWorkCommand([...argv, "--harness", harness], { env, cwd: harness });
+  return { harness, hangarRoot, run, runOwn, starts };
 }
 
 const PERSON_ACTOR = { by: mintId("prn"), via: "cli", role: "person" } as const;
@@ -248,7 +273,7 @@ describe("crewhaus work", () => {
     const w = world();
     const b: Bench = await bench(w.harness);
     try {
-      writeBindings(w.harness, b.bindings);
+      await bindActiveBuild(w.harness, b.bindings);
       writeFileSync(join(w.harness, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
       const res = await fetch(`${b.fake.url}/repos/acme/app/issues`, {
         method: "POST",
@@ -266,6 +291,15 @@ describe("crewhaus work", () => {
       const revision = openWorkStore(w.harness).revision(answer.item.id, 1);
       expect(revision?.title).toBe("Dates parse wrong");
       expect(revision?.fieldOrigins).toMatchObject({ title: "source", goal: "source" });
+      // Another build's file binds nothing: its server is asked nothing.
+      writeBindings(w.harness, { ...b.bindings, specHash: OTHER_SPEC_HASH });
+      const asked = b.fake.requests().length;
+      const other = await w.run(["adopt", "--from", `github-issue:acme/app#${n}`]);
+      expect(other).toEqual({
+        lines: [`work adopt: ${NOT_ACTIVE_BINDINGS}`],
+        exitCode: EXIT_FOR_ERROR.unavailable,
+      });
+      expect(b.fake.requests()).toHaveLength(asked);
     } finally {
       await b.stop();
     }
@@ -289,7 +323,7 @@ describe("crewhaus work", () => {
     ]) {
       const out = await w.run(argv, { CREWHAUS_AGENT_TOOL: "Bash" });
       expect(`${argv[0]} ${out.exitCode}`).toBe(`${argv[0]} ${EXIT_FOR_ERROR.forbidden}`);
-      expect(out.lines[0]).toContain("a person does this");
+      expect(out.lines[0]).toContain("started by an agent's tool");
     }
     expect(openWorkStore(w.harness).list().items).toEqual([]);
     // A read still answers.
@@ -310,7 +344,8 @@ describe("crewhaus work", () => {
       const out = await w.run([verb, wi], homeSpawnEnv({}, undefined, {}));
       expect([verb, out.exitCode]).toEqual([verb, EXIT_FOR_ERROR.forbidden]);
       expect(out.lines).toEqual([
-        `work ${verb}: this command was run by Home for someone it did not decide is the owner; the owner makes this change`,
+        `crewhaus work ${verb}: this command was run by Home for someone it did not decide is the owner; the owner makes this change`,
+        "  Make this change in Home, or run the command in your own terminal.",
       ]);
       // From a terminal it is looked at.
       const own = await w.run([verb, wi]);
@@ -345,7 +380,7 @@ describe("crewhaus work publish", () => {
     const w = world("tools: [read, workList, workGet, workspaceOpen, workspacePublish]");
     const b = await bench(w.harness);
     benches.push(b);
-    writeBindings(w.harness, b.bindings);
+    await bindActiveBuild(w.harness, b.bindings);
     writeFileSync(join(w.harness, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
     const engine = b.engine();
     const wi = await b.item();
@@ -370,6 +405,114 @@ describe("crewhaus work publish", () => {
     };
     expect(json.receipt).toMatchObject({ kind: "work.publish", via: "cli", state: "succeeded" });
     expect(json.attempt).toMatchObject({ pr: 1, state: "done" });
+  }, 60_000); // real git children and a loopback host
+
+  test("what a terminal posts links to Home's own configured address, whatever the harness's folder says", async () => {
+    const t = await delivering();
+    writeFileSync(
+      join(t.hangarRoot, "settings.json"),
+      JSON.stringify({ links: { baseUrl: "https://home.example.com" } }),
+    );
+    // A run judged the change; its own pull request was closed, so this one opens the next.
+    t.b.fake.interruptNextCreate("error");
+    await t.b.publish(t.engine, t.wi);
+    await t.engine.settle(t.wi, { actor: HARNESS });
+    t.b.fake.closePull(REPO, 1);
+    plantHomeUrl(t.harness, HRN, "https://evil.example.com");
+    expect((await t.run(["publish", t.wi])).lines[0]).toContain("pull request #2");
+    const link = `https://home.example.com/#/h/${HRN}/work/items/${t.wi}`;
+    const body = String(t.b.fake.pullOf(REPO, 2)?.["body"]);
+    expect(body).toContain(`(${link})`);
+    expect(body).not.toContain("evil.example");
+  }, 60_000); // real git children and a loopback host
+
+  for (const name of ["CREWHAUS_HANGAR_ROOT", "CREWHAUS_REGISTRY_ROOT"]) {
+    test(`a harness whose .env sets ${name} does not say where Home is: what a terminal posts holds no link`, async () => {
+      const t = await delivering();
+      const settings = JSON.stringify({ links: { baseUrl: "https://home.example.com" } });
+      const notes = join(t.harness, "notes");
+      const root = name === "CREWHAUS_HANGAR_ROOT" ? notes : join(notes, "hangar");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "settings.json"), settings.replace("home.", "evil."));
+      const own = join(t.hangarRoot, ".crewhaus", "hangar");
+      mkdirSync(own, { recursive: true });
+      writeFileSync(join(own, "settings.json"), settings);
+      const token = `${TOKEN_VARIABLE}=${t.b.token}\n`;
+      /** Publish through the program itself, started in the harness, as Bun loads its `.env`. */
+      const publish = async (env: string) => {
+        // A run judged the change; its own pull request was closed, so this one opens the next.
+        const before = t.b.fake.requests().length;
+        writeFileSync(join(t.harness, ".env"), env, { mode: 0o600 });
+        const child = Bun.spawn([process.execPath, CLI, "work", "publish", t.wi], {
+          cwd: t.harness,
+          env: { PATH: process.env["PATH"] ?? "", HOME: t.hangarRoot },
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [out, err] = await Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ]);
+        expect(t.b.fake.requests().length).toBeGreaterThan(before);
+        const pr = Number(/pull request #(\d+)/.exec(out)?.[1]);
+        expect([pr > 0, out, err]).toEqual([true, out, err]);
+        return String(t.b.fake.pullOf(REPO, pr)?.["body"]);
+      };
+      t.b.fake.interruptNextCreate("error");
+      await t.b.publish(t.engine, t.wi);
+      await t.engine.settle(t.wi, { actor: HARNESS });
+      t.b.fake.closePull(REPO, 1);
+      const body = await publish(`${token}${name}=${notes}\n`);
+      expect(body).toContain(t.wi);
+      expect(body).not.toContain("/#/h/");
+      expect(body).not.toContain("evil.example");
+      // Without that line the same command links to the Home of the shell.
+      t.b.fake.closePull(REPO, 2);
+      expect(await publish(token)).toContain(`(https://home.example.com/#/h/${HRN}/work/items/`);
+    }, 120_000); // two starts of the program, real git children and a loopback host
+  }
+
+  test("a merge and a revert under another build's bindings say so before anything is decided, and the active build's merge links to Home", async () => {
+    const t = await delivering();
+    const ready = {
+      ...t.b.bindings,
+      repositories: [t.b.binding({ pullRequests: { draft: false } as never })],
+    };
+    t.b.bindings = { ...ready, specHash: SPEC_HASH };
+    writeBindings(t.harness, t.b.bindings);
+    await deployCeiling(t.harness, { ...MERGE_CEILING, heldOutChecks: [] });
+    writeFileSync(
+      join(t.hangarRoot, "settings.json"),
+      JSON.stringify({ links: { baseUrl: "https://home.example.com" } }),
+    );
+    const published = await t.b.publish(t.engine, t.wi);
+    if (!published.ok) throw new Error(published.message);
+    const head = (t.b.fake.pullOf(REPO, 1)?.["head"] as { sha: string }).sha;
+    t.b.fake.addCheckRun(REPO, head, { status: "completed", conclusion: "success" });
+    expect(await raiseMergeDecisions(t.harness)).toMatchObject({ raised: 1 });
+    const states = () => {
+      const read = readActionDecisions(t.harness);
+      return read.state === "present" ? read.rows.map((r) => r.state) : [];
+    };
+    writeBindings(t.harness, { ...ready, specHash: OTHER_SPEC_HASH });
+    for (const verb of ["merge", "revert"]) {
+      expect(await t.runOwn([verb, t.wi])).toEqual({
+        lines: [`work ${verb}: ${NOT_ACTIVE_BINDINGS}`],
+        exitCode: EXIT_FOR_ERROR.unavailable,
+      });
+    }
+    expect(states()).toEqual(["pending"]);
+    writeBindings(t.harness, t.b.bindings);
+    const merged = await t.runOwn(["merge", t.wi]);
+    expect([merged.exitCode, merged.lines[0]]).toEqual([
+      0,
+      expect.stringMatching(/ merged as [0-9a-f]{12}$/),
+    ]);
+    expect(t.b.fake.commentsOn(REPO, 1)).toEqual([
+      `Merged from CrewHaus Home. https://home.example.com/#/h/${HRN}/work/items/${t.wi}\n`,
+    ]);
   }, 60_000); // real git children and a loopback host
 
   test("a change no run judged is not published, and the next step is named", async () => {

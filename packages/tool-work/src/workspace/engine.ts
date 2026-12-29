@@ -273,6 +273,10 @@ export type BindingSyncAnswer =
   | { readonly ok: true; readonly baseSha: string; readonly base: string }
   | WorkspaceRefusal;
 
+export type PreviewAnswer =
+  | { readonly ok: true; readonly diff: string; readonly truncated: boolean }
+  | WorkspaceRefusal;
+
 export type WorkspaceEngine = {
   open(
     wi: string,
@@ -287,6 +291,14 @@ export type WorkspaceEngine = {
     opts: { readonly actor: EngineActor; readonly signal?: AbortSignal },
   ): Promise<CheckAnswer>;
   publish(input: PublishInput): Promise<PublishAnswer>;
+  /**
+   * What an item's worktree holds beside the base it was opened at, credentials masked, as a
+   * publish would commit it. Nothing is committed and nothing leaves; the worktree's index
+   * takes the new files.
+   *
+   * First consumer: a rehearsal, whose pull request is recorded and never opened.
+   */
+  preview(wi: string): Promise<PreviewAnswer>;
   /** Settle one attempt whose outcome is not known: look the pull request up by its branch. */
   reconcile(
     wi: string,
@@ -769,8 +781,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     repo: string,
     purpose: CredentialPurpose,
   ): CredentialProvider {
-    const b = deps.bindings();
-    const build = b !== undefined && "repositories" in b ? b : undefined;
+    const build = deps.bindings();
+    const tokenEnv = build !== undefined && "repositories" in build ? build.tokenEnv : undefined;
     const hangarRoot = deps.hangarRoot ?? harnessHangarRoot(harnessDir, env);
     const chosen = connectionCredential(harnessDir, name, {
       build,
@@ -779,7 +791,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       purpose,
       ...(hangarRoot !== undefined ? { hangarRoot } : {}),
     });
-    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== build?.tokenEnv) {
+    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
       credentialEnvs.add(chosen.credentialEnv);
     }
     return chosen.provider;
@@ -1287,6 +1299,32 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       results: answer.results.map((r) => ({ k: r.k, exit: r.exit })),
     });
     return { ok: true, results: views, ...(headSha !== undefined ? { headSha } : {}) };
+  }
+
+  async function preview(wi: string): Promise<PreviewAnswer> {
+    assertHarnessCwd(harnessDir);
+    const opened = openWorkspace(wi);
+    if ("ok" in opened) return opened;
+    const { ws, binding, paths } = opened;
+    const guarded = await entryGuard(paths.repoDir, binding);
+    if (guarded !== undefined) return guarded;
+    if (ws.baseSha === undefined) {
+      return refuse("nothing_to_publish", "This item's workspace names no base.");
+    }
+    await must({ ...at(paths), args: ["add", "--all", "--", "."] }, "Staging the change");
+    const flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"];
+    const done = await step({
+      ...at(paths),
+      args: ["diff", ...flags, "--cached", ws.baseSha],
+      maxOutputChars: DIFF_MAX_CHARS,
+    });
+    if (done.code !== 0) throw new WorkspaceError("Reading the change failed.");
+    // Its repositories' own credentials too, whatever their variables are called.
+    const { tokenEnv, credentialEnvs = [] } = gitContext();
+    const held = [...(tokenEnv !== undefined ? [tokenEnv] : []), ...credentialEnvs]
+      .map((name) => env[name]?.trim() ?? "")
+      .filter((value) => value !== "");
+    return { ok: true, diff: redact(done.stdout, held), truncated: done.truncated };
   }
 
   type Change = {
@@ -2313,5 +2351,5 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     apiTimeoutMs,
   });
 
-  return { open, check, publish, reconcile, settle, close, sync, ...merges };
+  return { open, check, publish, preview, reconcile, settle, close, sync, ...merges };
 }

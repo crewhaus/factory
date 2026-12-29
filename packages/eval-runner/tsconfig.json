@@ -13,6 +13,12 @@
       "path": "../compiler"
     },
     {
+      "path": "../control-contract"
+    },
+    {
+      "path": "../cost-tracker"
+    },
+    {
       "path": "../errors"
     },
     {
@@ -64,6 +70,9 @@
       "path": "../sandbox"
     },
     {
+      "path": "../session-store"
+    },
+    {
       "path": "../skills-registry"
     },
     {
@@ -88,6 +97,9 @@
       "path": "../tool-categories"
     },
     {
+      "path": "../tool-executor"
+    },
+    {
       "path": "../tool-fetch"
     },
     {
@@ -107,6 +119,9 @@
     },
     {
       "path": "../tool-todo"
+    },
+    {
+      "path": "../tool-validate"
     },
     {
       "path": "../tool-web"

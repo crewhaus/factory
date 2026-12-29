@@ -64,6 +64,7 @@ import {
   openVault,
 } from "@crewhaus/people/vault";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 import { resolveHangarRoot } from "./hangar-cmd";
 import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 import {
@@ -72,6 +73,7 @@ import {
   harnessDataPathFor,
   peopleRuntime,
 } from "./people-runtime";
+import { printableLines } from "./printable";
 import type { CliFamily } from "./verbs";
 
 export type PeopleCommandResult = {
@@ -445,7 +447,7 @@ function sessionFor(opts: PeopleCommandOptions, line: () => Promise<string | und
     isTTY: opts.isTTY ?? process.stdin.isTTY === true,
     stdinIsFile: "stdinIsFile" in opts ? opts.stdinIsFile : isRegularFileFd(0),
     hideInput: opts.hideInput ?? hideTypedInput,
-    prompt: opts.prompt ?? ((text) => void process.stderr.write(text)),
+    prompt: opts.prompt ?? ((text) => void process.stderr.write(printableLines(text))),
     line,
     vault: () => {
       if (vault !== undefined) return vault;
@@ -496,6 +498,7 @@ function controlFor(session: Session): ReturnType<typeof wireControl> {
   const control = wireControl(
     {
       hangarRoot: session.hangarRoot,
+      ...homeAddress(session.hangarRoot),
       identity: session.identity,
       now: session.now,
       probe: withOwnStartTime(createProcessOps()),
