@@ -94,6 +94,8 @@ function setUp(
   extra: {
     readonly revokers?: readonly RetireRevoker[];
     readonly sessionRoot?: string | null;
+    readonly raw?: boolean;
+    readonly onWarn?: (message: string) => void;
   } = {},
 ) {
   const hangarRoot = tempDir("control-service-home-");
@@ -116,6 +118,8 @@ function setUp(
     holder: { pid: 1, host: "h" },
     ...(extra.revokers !== undefined ? { revokers: extra.revokers } : {}),
     ...("sessionRoot" in extra ? { sessionRoot: extra.sessionRoot } : {}),
+    ...(extra.raw !== undefined ? { raw: extra.raw } : {}),
+    ...(extra.onWarn !== undefined ? { onWarn: extra.onWarn } : {}),
   });
   return { hangarRoot, harness, registry, row, receipt, steps };
 }
@@ -386,6 +390,37 @@ describe("retire's own steps", () => {
     expect((await t.steps.revokeConnections()).detail).toBe("1 revoker(s) ran");
   });
 
+  test("a step that could not write says which record it was; its raw text goes to Home's log, or to the person at its computer", async () => {
+    for (const raw of [false, true]) {
+      const warned: string[] = [];
+      const s = setUp({ raw, onWarn: (line) => warned.push(line) });
+      const lock = join(s.hangarRoot, "control", "lock");
+      mkdirSync(join(s.hangarRoot, "control"), { recursive: true });
+      writeFileSync(lock, JSON.stringify({ pid: 424242 }));
+      const held = await s.steps.recordLifecycle();
+      rmSync(lock);
+      // The control folder's place is taken by a file.
+      const operator = join(s.harness, ".crewhaus", "run", "control");
+      mkdirSync(join(s.harness, ".crewhaus", "run"), { recursive: true });
+      writeFileSync(operator, "");
+      const kept = await s.steps.keepDisabled();
+      expect([held.ok, kept.ok]).toEqual([false, false]);
+      if (raw) {
+        expect(held.detail).toContain(`${lock} is held by pid 424242`);
+        expect(warned).toEqual([]);
+        continue;
+      }
+      expect(held.detail).toBe("Home's lifecycle record is in use. Try again.");
+      expect(kept.detail).toEndWith("run `crewhaus daemon disable` in its directory");
+      for (const detail of [held.detail, kept.detail]) {
+        expect(detail).not.toContain(s.hangarRoot);
+        expect(detail).not.toContain(s.harness);
+        expect(detail).not.toContain("424242");
+      }
+      expect(warned[0]).toContain(`${lock} is held by pid 424242`);
+    }
+  }, 20_000); // It waits its whole two seconds for a held lock, twice.
+
   test("an unregistered harness's row is skipped", async () => {
     const s = setUp();
     const other = retireSteps({
@@ -518,6 +553,8 @@ describe("retiring a harness Home issued a GitHub token to", () => {
           readonly homes?: readonly string[];
           readonly sees?: () => boolean;
           readonly paths?: boolean;
+          /** The list's file, while Home cannot read it whole. */
+          readonly unreadable?: string;
         },
       ) => Promise<{
         readonly answer: Awaited<ReturnType<RetireSteps["revokeConnections"]>>;
@@ -537,6 +574,7 @@ describe("retiring a harness Home issued a GitHub token to", () => {
           readonly homes?: readonly string[];
           readonly sees?: () => boolean;
           readonly paths?: boolean;
+          readonly unreadable?: string;
         } = {},
       ) => {
         const asked = {
@@ -548,6 +586,7 @@ describe("retiring a harness Home issued a GitHub token to", () => {
             list: () => listed,
             archive: () => undefined,
             homes: () => more.homes ?? [],
+            unreadable: () => more.unreadable,
           },
           ...(more.sees !== undefined ? { sees: more.sees } : {}),
           paths: more.paths ?? true,
@@ -663,9 +702,29 @@ describe("retiring a harness Home issued a GitHub token to", () => {
         writeFileSync(file, bindings);
         const unseen = await run([here, there], { sees: () => false });
         expect(JSON.stringify(unseen)).not.toContain(HARNESS_ID);
-        expect(unseen.answer.told).toEqual([
-          "Also on record as app, and left alone: 1 other harness.",
+        expect(unseen.answer.told).toEqual(["Also on record, and left alone: 1 other harness."]);
+        // With its file of bindings unreadable, or gone, the other is mentioned all the same,
+        // and to one who may not see it, by a count alone.
+        writeFileSync(file, "{");
+        expect((await run([here, there])).answer.told).toEqual(mention);
+        const any = await run([here, there], { sees: () => false });
+        expect([...any.planned, ...(any.answer.told ?? [])].join("\n")).not.toMatch(/app|hrn_|\//);
+        rmSync(file);
+        rmSync(join(home.harnessDir, ".crewhaus", "run", "control", "keys", "codehost"), {
+          recursive: true,
+          force: true,
+        });
+        const bare = await run([here, there]);
+        expect(bare.answer.told).toEqual(mention);
+        expect(bare.planned).toEqual([none, ...mention]);
+        // A folder that holds only what Home's own controls left there is no harness.
+        const paused = { id: HARNESS_ID, dir: tempDir("control-service-paused-") };
+        mkdirSync(join(paused.dir, ".crewhaus", "run", "control"), { recursive: true });
+        writeFileSync(join(paused.dir, ".crewhaus", "run", "control", "operator.json"), "{}");
+        expect((await run([here, paused])).answer.told).toEqual([
+          expect.stringMatching(new RegExp(`with no harness in it\\. To end it: ${ends}$`)),
         ]);
+        writeFileSync(file, bindings);
         const hidden = await run([here, gone], { sees: () => false });
         expect(JSON.stringify(hidden)).not.toContain(HARNESS_ID);
         expect(JSON.stringify(hidden)).toContain("1 more harness you cannot see");
@@ -715,6 +774,26 @@ describe("retiring a harness Home issued a GitHub token to", () => {
           expect(there?.verb).toStartWith("crewhaus harness add ");
           expect(there?.message).toContain(`left alone: ${HARNESS_ID}`);
           expect(there?.message).not.toContain("repo unbind");
+          // Nor is it while a healthy one's record stands beside one that is off the list.
+          const beside = { id: "hrn_00000000000000f3", dir: tempDir("control-service-there-") };
+          writeFileSync(join(beside.dir, "crewhaus.yaml"), "name: there\n");
+          if (record === "github-tokens.json") {
+            const kept = readHomeInstallationBindings(home.hangarRoot);
+            if (kept.state !== "present") throw new Error("recorded");
+            const binding = kept.bindings[HARNESS_ID]?.["app"] ?? null;
+            const put = (to: typeof binding) =>
+              writeHomeInstallationBinding(home.hangarRoot, {
+                harness: beside.id,
+                name: "app",
+                binding: to,
+              });
+            await put(binding);
+            const both = at([beside]);
+            expect(both?.message).toContain(`left alone: ${beside.id}`);
+            expect(both?.message).toContain(`app for ${HARNESS_ID}, which is not on its list`);
+            expect(both?.verb).toStartWith("crewhaus harness add ");
+            await put(null);
+          }
           writeFileSync(file, "{");
           expect(at([])).toMatchObject({ code: "unavailable", reason: "bindings_unreadable" });
           writeFileSync(file, text);
@@ -728,6 +807,63 @@ describe("retiring a harness Home issued a GitHub token to", () => {
             home.harnessDir,
           ),
         ).toBeUndefined();
+      }),
+    20_000,
+  ); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test(
+    "while Home cannot read its whole list, a refusal says so and names no command, and a retire names what may be listed without one",
+    () =>
+      retiring(async ({ home, fake, run }) => {
+        const list = join(home.hangarRoot, "harnesses.json");
+        const at = (paths: boolean) =>
+          retireRefusal(
+            {
+              hangarRoot: home.hangarRoot,
+              registeredDirs: () => [],
+              listUnreadable: () => list,
+              paths,
+            },
+            home.harnessDir,
+          );
+        const refusal = { code: "unavailable", reason: "registry_unreadable", verb: null };
+        expect(at(true)).toEqual({
+          ...refusal,
+          message: `Home cannot read its list of harnesses (${list}). Repair it, or move it away to start a new list.`,
+        } as never);
+        expect(at(false)).toEqual({
+          ...refusal,
+          message:
+            "Home cannot read its list of harnesses. Repair it, or move it away to start a new list.",
+        } as never);
+        // The harness of a row that was lost is on no list, and may be one that is there.
+        const here = { id: "hrn_00000000000000f1", dir: home.harnessDir };
+        const { answer, planned } = await run([here], { unreadable: list });
+        const line = `Home still has GitHub access on record as app, to propose changes, for ${HARNESS_ID}. Home cannot read its whole list of harnesses, so it may be a harness that is there.`;
+        expect(answer.told).toEqual([line]);
+        expect(planned.at(-1)).toBe(line);
+        expect(fake.revokedTokens()).toEqual([]);
+      }),
+    20_000,
+  ); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test(
+    "a retire of a harness with access of its own mentions no other harness under the same name",
+    () =>
+      retiring(async ({ home, run }) => {
+        const other = { id: "hrn_00000000000000f2", dir: tempDir("control-service-there-") };
+        writeFileSync(join(other.dir, "crewhaus.yaml"), "name: there\n");
+        const kept = readHomeInstallationBindings(home.hangarRoot);
+        if (kept.state !== "present") throw new Error("recorded");
+        const binding = kept.bindings[HARNESS_ID]?.["app"] ?? null;
+        await writeHomeInstallationBinding(home.hangarRoot, {
+          harness: other.id,
+          name: "app",
+          binding,
+        });
+        const { answer, planned } = await run([{ id: HARNESS_ID, dir: home.harnessDir }, other]);
+        expect(answer.ok).toBe(true);
+        expect(JSON.stringify([answer, planned])).not.toContain(other.id);
       }),
     20_000,
   ); // A whole Home and its app are made, and a loopback GitHub is asked.

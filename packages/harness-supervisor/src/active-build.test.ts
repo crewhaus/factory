@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { writeOperatorRecord } from "@crewhaus/control-records";
 import { EXIT_CODES } from "@crewhaus/errors";
 import { specRevision } from "@crewhaus/ir/policy";
 import {
@@ -62,6 +63,7 @@ function supervise(
   dir: string,
   options: {
     admit?: SupervisorOptions["admit"];
+    beforeSpawn?: SupervisorOptions["beforeSpawn"];
     prepare?: () => PrepareRunner;
     processEnv?: Record<string, string>;
     maxRestarts?: number;
@@ -87,6 +89,7 @@ function supervise(
     managerVersion: "0.9.0-test",
     newRunId: () => `run_${String(++seq).padStart(16, "0")}`,
     ...(options.admit !== undefined ? { admit: options.admit } : {}),
+    ...(options.beforeSpawn !== undefined ? { beforeSpawn: options.beforeSpawn } : {}),
     ...(options.prepare !== undefined ? { prepare: options.prepare } : {}),
     ...(options.maxRestarts !== undefined ? { maxRestarts: options.maxRestarts } : {}),
   });
@@ -239,6 +242,100 @@ describe("the build check covers the entry the launch runs", () => {
     });
     expect((await supervisor.start()).ok).toBe(true);
     expect(seen).toEqual([{ entry: "build/daemon.ts", ledgerAbsent: false }]);
+  });
+});
+
+describe("what the head gets ready before the spawn", () => {
+  const checked = (dir: string) => async (): Promise<AdmitAnswer> => {
+    const check = verifyActiveBuild(dir, "channel");
+    return check.ok ? { ok: true, deployment: check.deployment } : check;
+  };
+
+  test("is asked once per start, after the checks and before the spawn, and before a restart stops the daemon", async () => {
+    const dir = harness();
+    activateBuildForTest(dir, "dist/daemon.ts");
+    const seen: number[] = [];
+    const { ops, supervisor } = supervise(dir, {
+      admit: checked(dir),
+      beforeSpawn: async () => {
+        seen.push(ops.children.filter((c) => ops.isAlive(c.pid)).length);
+        // What it could not do stops no start.
+        throw new Error("not reached");
+      },
+    });
+    expect((await supervisor.start()).ok).toBe(true);
+    expect([seen, ops.children.length]).toEqual([[0], 1]);
+    expect((await supervisor.restart()).ok).toBe(true);
+    expect([seen, ops.children.length]).toEqual([[0, 1], 2]);
+  });
+
+  test("is not asked for a start that is refused", async () => {
+    const dir = harness();
+    activateBuildForTest(dir, "dist/daemon.ts");
+    let asked = 0;
+    const { ops, supervisor } = supervise(dir, {
+      admit: checked(dir),
+      beforeSpawn: async () => {
+        asked += 1;
+      },
+    });
+    put(dir, "dist/daemon.ts", "// another build\n");
+    expect(await supervisor.start()).toMatchObject({ ok: false, reason: "build-not-active" });
+    activateBuildForTest(dir, "dist/daemon.ts");
+    await writeOperatorRecord(dir, {
+      deployment: { disabled: true, since: "2026-12-01T00:00:00.000Z", by: "prn_a", cmd: "cmd_x" },
+    });
+    expect(await supervisor.start()).toMatchObject({ ok: false, reason: "disabled" });
+    expect([asked, ops.children.length]).toEqual([0, 0]);
+  });
+
+  /** What may change while it is asked, by the reason a start is then refused for. */
+  const meanwhile = [
+    ["build-not-active", (dir: string) => put(dir, "dist/daemon.ts", "// swapped\n")],
+    [
+      "disabled",
+      (dir: string) =>
+        writeOperatorRecord(dir, {
+          deployment: {
+            disabled: true,
+            since: "2026-12-01T00:00:00.000Z",
+            by: "prn_a",
+            cmd: "cmd_x",
+          },
+        }),
+    ],
+  ] as const;
+
+  test("a restart refused for what changed while it was asked leaves the daemon running, and says so", async () => {
+    for (const [reason, change] of meanwhile) {
+      const dir = harness();
+      activateBuildForTest(dir, "dist/daemon.ts");
+      let restarting = false;
+      const { ops, supervisor } = supervise(dir, {
+        admit: checked(dir),
+        beforeSpawn: async () => {
+          if (restarting) await change(dir);
+        },
+      });
+      expect((await supervisor.start()).ok).toBe(true);
+      restarting = true;
+      expect(await supervisor.restart()).toMatchObject({ ok: false, reason, kept: true });
+      expect(ops.children.map((c) => ops.isAlive(c.pid))).toEqual([true]);
+      expect(supervisor.snapshot().state).toBe("running");
+    }
+  });
+
+  test("a harness disabled, or a build changed, while it was asked does not start", async () => {
+    for (const [reason, change] of meanwhile) {
+      const dir = harness();
+      activateBuildForTest(dir, "dist/daemon.ts");
+      const { ops, supervisor } = supervise(dir, {
+        admit: checked(dir),
+        beforeSpawn: async () => void (await change(dir)),
+      });
+      expect(await supervisor.start()).toMatchObject({ ok: false, reason });
+      expect(ops.children).toHaveLength(0);
+    }
   });
 });
 

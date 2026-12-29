@@ -9,82 +9,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { renderAccess, renderHarnessAccess } from "../assets/js/views/access.js";
-
-class FakeNode {
-  readonly children: FakeNode[] = [];
-  readonly attrs: Record<string, string> = {};
-  readonly dataset: Record<string, string> = {};
-  readonly style = { setProperty: (): void => undefined } as Record<string, unknown>;
-  readonly classList = { add: (): void => undefined, remove: (): void => undefined };
-  className = "";
-  ownText = "";
-  value = "";
-  hidden = false;
-  checked = false;
-  disabled = false;
-  readonly listeners: Record<string, (event: unknown) => unknown> = {};
-  parentNode: FakeNode | null = null;
-  constructor(readonly tag: string) {}
-  get textContent(): string {
-    return this.ownText + this.children.map((c) => c.textContent).join("");
-  }
-  set textContent(value: string) {
-    for (const child of this.children) child.parentNode = null;
-    this.children.length = 0;
-    this.ownText = value;
-  }
-  get firstChild(): FakeNode | null {
-    return this.children[0] ?? null;
-  }
-  setAttribute(name: string, value: string): void {
-    this.attrs[name] = value;
-  }
-  getAttribute(name: string): string | null {
-    return this.attrs[name] ?? null;
-  }
-  removeAttribute(name: string): void {
-    Reflect.deleteProperty(this.attrs, name);
-  }
-  addEventListener(name: string, listener: (event: unknown) => unknown): void {
-    this.listeners[name] = listener;
-  }
-  async click(): Promise<void> {
-    if (!this.disabled) await this.listeners["click"]?.({ target: this });
-  }
-  appendChild<T extends FakeNode>(child: T): T {
-    child.parentNode?.removeChild(child);
-    child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-  removeChild(child: FakeNode): void {
-    this.children.splice(this.children.indexOf(child), 1);
-    child.parentNode = null;
-  }
-  replaceChildren(...nodes: FakeNode[]): void {
-    this.textContent = "";
-    for (const node of nodes) this.appendChild(node);
-  }
-  focus(): void {
-    FakeNode.focused = this;
-  }
-  static focused: FakeNode | null = null;
-}
-
-const fakeDocument = {
-  createElement: (tag: string) => new FakeNode(tag),
-  createTextNode: (value: string) => {
-    const node = new FakeNode("#text");
-    node.ownText = value;
-    return node;
-  },
-  getElementById: (): null => null,
-  querySelectorAll: (): FakeNode[] => [],
-};
-
-const walk = (node: FakeNode): FakeNode[] =>
-  node.children.flatMap((child) => [child, ...walk(child)]);
+import { renderAccess, renderHarnessAccess, renderYourAccess } from "../assets/js/views/access.js";
+import {
+  FakeNode,
+  clearFakeDom,
+  fakeBody,
+  fakeDocument,
+  installFakeDom,
+  settled,
+  under,
+} from "./__test__/fake-dom";
 
 const TABLE = {
   protocol: "crewhaus.hangar.v1",
@@ -112,40 +46,34 @@ const HARNESS = "hrn_00000000000000a1";
 const list = (items: unknown[], extra: Record<string, unknown> = {}) => ({ items, ...extra });
 
 describe("the Access page, rendered", () => {
-  const g = globalThis as Record<string, unknown>;
-  const saved = { document: g["document"], Node: g["Node"], fetch: g["fetch"] };
   let lists: Record<string, () => Response>;
   /** Every request that is not a read, in order. */
   let sent: { path: string; body: unknown }[];
   let manages: boolean;
+  let restore: () => void;
+  const home = async (url: string, init?: { method?: string; body?: string }) => {
+    const path = String(url).split("?")[0] as string;
+    if (init?.method === "POST") sent.push({ path, body: JSON.parse(init.body ?? "null") });
+    if (path === "/api/v1") return Response.json(TABLE);
+    if (path === "/api/v1/me") {
+      return Response.json({
+        principal: { id: OWNER, kind: "member" },
+        grants: [{ role: "owner", scope: "home" }],
+        can: { "home.access.manage": manages },
+      });
+    }
+    const answer = lists[path];
+    return answer === undefined ? Response.json({}, { status: 404 }) : answer();
+  };
   beforeAll(() => {
-    g["document"] = fakeDocument;
-    g["Node"] = FakeNode;
-    g["fetch"] = async (url: string, init?: { method?: string; body?: string }) => {
-      const path = String(url).split("?")[0] as string;
-      if (init?.method === "POST") sent.push({ path, body: JSON.parse(init.body ?? "null") });
-      if (path === "/api/v1") return Response.json(TABLE);
-      if (path === "/api/v1/me") {
-        return Response.json({
-          principal: { id: OWNER, kind: "member" },
-          grants: [{ role: "owner", scope: "home" }],
-          can: { "home.access.manage": manages },
-        });
-      }
-      const answer = lists[path];
-      return answer === undefined ? Response.json({}, { status: 404 }) : answer();
-    };
+    restore = installFakeDom({ fetch: home });
   });
-  afterAll(() => {
-    g["document"] = saved.document;
-    g["Node"] = saved.Node;
-    g["fetch"] = saved.fetch;
-  });
+  afterAll(() => restore());
   beforeEach(() => {
     resetDiscovery();
     sent = [];
     manages = true;
-    FakeNode.focused = null;
+    clearFakeDom();
     lists = {
       "/api/v1/access/members": () =>
         Response.json(
@@ -167,7 +95,7 @@ describe("the Access page, rendered", () => {
   async function rendered() {
     const root = new FakeNode("main");
     await renderAccess(root, {});
-    const nodes = walk(root);
+    const nodes = under(root);
     return {
       text: root.textContent,
       removes: nodes.filter((n) => n.tag === "button" && n.textContent === "Remove"),
@@ -208,6 +136,17 @@ describe("the Access page, rendered", () => {
     expect(page.twins).toContain(`crewhaus access revoke --member ${ANA}`);
   });
 
+  /** An empty main element on the page, where a button can take focus. */
+  const onPage = (): FakeNode => {
+    clearFakeDom();
+    return fakeBody.appendChild(new FakeNode("main"));
+  };
+  /** Press a button, and wait for all it does. */
+  const press = async (button: FakeNode): Promise<void> => {
+    if (button.disabled) return;
+    await Promise.all((button.listeners["click"] ?? []).map((fn) => fn({ target: button })));
+  };
+
   const PREVIEW = "/api/v1/access/revocations/preview";
   const preview = (extra: Record<string, unknown> = {}) => ({
     queuedRuns: 2,
@@ -226,14 +165,14 @@ describe("the Access page, rendered", () => {
       { status: 503 },
     );
   const buttons = (root: FakeNode, words: string): FakeNode[] =>
-    walk(root).filter((n) => n.tag === "button" && n.textContent === words);
+    under(root).filter((n) => n.tag === "button" && n.textContent === words);
   const only = (root: FakeNode, words: string): FakeNode => {
     const found = buttons(root, words);
     expect(`${words}: ${found.length}`).toBe(`${words}: 1`);
     return found[0] as FakeNode;
   };
   const box = (root: FakeNode): FakeNode =>
-    walk(root).find((n) => n.attrs["type"] === "checkbox") as FakeNode;
+    under(root).find((n) => n.attrs["type"] === "checkbox") as FakeNode;
 
   const flows = [
     {
@@ -255,7 +194,7 @@ describe("the Access page, rendered", () => {
           );
         lists["/api/v1/access/tokens"] = () =>
           Response.json(list([{ id: TOKEN, principal: DEPLOYER, prefixHint: "chs_ab12" }]));
-        const root = new FakeNode("main");
+        const root = onPage();
         await renderAccess(root, {});
         return root;
       },
@@ -292,7 +231,7 @@ describe("the Access page, rendered", () => {
             ],
             note: "",
           });
-        const root = new FakeNode("main");
+        const root = onPage();
         await renderHarnessAccess(root, {
           id: HARNESS,
           detail: { inventory: { specName: "support-bot" } },
@@ -311,7 +250,7 @@ describe("the Access page, rendered", () => {
 
       test("a click asks what it settles, shows the counts and the question, and revokes nothing", async () => {
         const root = await flow.page();
-        await only(root, flow.open).click();
+        await press(only(root, flow.open));
         expect(sent).toEqual([{ path: PREVIEW, body: { target: flow.target } }]);
         const said = root.textContent;
         expect(said).toContain(flow.question);
@@ -320,19 +259,19 @@ describe("the Access page, rendered", () => {
         expect(said).toContain("1 run is still running.");
         expect(said).toContain(flow.extra);
         expect(
-          walk(root)
+          under(root)
             .filter((n) => n.tag === "code")
             .map((n) => n.textContent),
         ).toContain(flow.twin);
-        expect(FakeNode.focused).toBe(only(root, flow.confirm));
+        expect(fakeDocument.activeElement).toBe(only(root, flow.confirm));
       });
 
       test("the button that takes focus is named, and described by the question and what it settles", async () => {
         const root = await flow.page();
-        await only(root, flow.open).click();
+        await press(only(root, flow.open));
         const byId = (id: string | undefined) =>
-          walk(root).find((n) => id !== undefined && n.attrs["id"] === id);
-        const yes = FakeNode.focused as FakeNode;
+          under(root).find((n) => id !== undefined && n.attrs["id"] === id);
+        const yes = fakeDocument.activeElement as FakeNode;
         expect(yes.textContent).toBe(flow.confirm);
         const about = byId(yes.attrs["aria-describedby"])?.textContent;
         expect(about).toContain("2 queued runs are cancelled.");
@@ -351,7 +290,7 @@ describe("the Access page, rendered", () => {
         lists[PREVIEW] = (() => held.then(() => Response.json(preview()))) as never;
         const root = await flow.page();
         const ask = only(root, flow.open);
-        const presses = [ask.click(), ask.click()];
+        const presses = [press(ask), press(ask)];
         while (sent.length === 0) await Bun.sleep(0);
         answer();
         await Promise.all(presses);
@@ -360,52 +299,52 @@ describe("the Access page, rendered", () => {
 
       test("confirming with the box ticked sends one revoke that stops running runs too", async () => {
         const root = await flow.page();
-        await only(root, flow.open).click();
+        await press(only(root, flow.open));
         box(root).checked = true;
         const yes = only(root, flow.confirm);
-        await Promise.all([yes.click(), yes.click()]);
+        await Promise.all([press(yes), press(yes)]);
         expect(sent.slice(1)).toEqual([{ path: flow.path, body: { stopRunning: true } }]);
       });
 
       test("confirming with the box clear sends one revoke that leaves runs alone", async () => {
         const root = await flow.page();
-        await only(root, flow.open).click();
-        await only(root, flow.confirm).click();
+        await press(only(root, flow.open));
+        await press(only(root, flow.confirm));
         expect(sent.slice(1)).toEqual([{ path: flow.path, body: {} }]);
       });
 
       test("Cancel sends nothing, and puts the button back with the focus on it", async () => {
         const root = await flow.page();
         const ask = only(root, flow.open);
-        await ask.click();
-        await only(root, "Cancel").click();
+        await press(ask);
+        await press(only(root, "Cancel"));
         expect(sent).toHaveLength(1);
         expect(only(root, flow.open)).toBe(ask);
-        expect(FakeNode.focused).toBe(ask);
+        expect(fakeDocument.activeElement).toBe(ask);
         expect(root.textContent).not.toContain(flow.question);
       });
 
       test("a preview that fails says so, and the question can still be confirmed", async () => {
         lists[PREVIEW] = refused;
         const root = await flow.page();
-        await only(root, flow.open).click();
+        await press(only(root, flow.open));
         expect(root.textContent).toContain("What else this settles couldn't be read.");
-        await only(root, flow.confirm).click();
+        await press(only(root, flow.confirm));
         expect(sent.map((s) => s.path)).toEqual([PREVIEW, flow.path]);
       });
 
       test("a revoke that fails says why beside the question, which stays open", async () => {
         lists[flow.path] = refused;
         const root = await flow.page();
-        await only(root, flow.open).click();
+        await press(only(root, flow.open));
         const yes = only(root, flow.confirm);
-        await yes.click();
+        await press(yes);
         expect(root.textContent).toContain(flow.question);
         expect(root.textContent).toContain("Another change to access is being made.");
         expect(yes.attrs["aria-disabled"]).toBe("false");
         // Never `disabled`, which would drop the focus it holds.
         expect(yes.disabled).toBe(false);
-        expect(FakeNode.focused).toBe(yes);
+        expect(fakeDocument.activeElement).toBe(yes);
       });
     });
   }
@@ -431,10 +370,10 @@ describe("the Access page, rendered", () => {
         note: "",
       });
     lists[PREVIEW] = () => Response.json(preview());
-    const root = new FakeNode("main");
+    const root = onPage();
     await renderHarnessAccess(root, { id: HARNESS });
     only(root, "Remove operator access");
-    await only(root, "Remove viewer access").click();
+    await press(only(root, "Remove viewer access"));
     expect(root.textContent).toContain(`Remove Ana's viewer access to ${HARNESS}?`);
     expect(root.textContent).toContain("Ana can still use it as: operator (on this harness).");
   });
@@ -444,11 +383,11 @@ describe("the Access page, rendered", () => {
     lists[PREVIEW] = () =>
       Response.json(preview({ standingRules: [{ harness: HARNESS, rule: "r1" }] }));
     const root = await grant.page();
-    await only(root, "Remove").click();
+    await press(only(root, "Remove"));
     expect(root.textContent).toContain(
       "1 standing rule they made stays. Review them in Setup › Authority.",
     );
-    const link = walk(root).find((n) => n.tag === "a" && n.textContent === "Setup › Authority");
+    const link = under(root).find((n) => n.tag === "a" && n.textContent === "Setup › Authority");
     expect(link?.attrs["href"]).toBe(`#/h/${HARNESS}/setup/authority`);
   });
 
@@ -459,5 +398,139 @@ describe("the Access page, rendered", () => {
     manages = false;
     resetDiscovery();
     expect(buttons(await grant.page(), "Remove")).toHaveLength(0);
+  });
+});
+
+describe("Your account's linked accounts", () => {
+  const operations = [
+    ...TABLE.operations,
+    { id: "github.status", method: "GET", path: "/api/v1/connections/github" },
+    {
+      id: "me.links.github.start",
+      method: "POST",
+      path: "/api/v1/me/links/github",
+      noTwinReason: "Linking needs a browser sign-in to GitHub.",
+    },
+    { id: "access.links.revoke", method: "POST", path: "/api/v1/access/links/{lnk}/revoke" },
+  ];
+  const LNK = "lnk_01jc0000000000000000000009";
+  const github = (login?: string) => ({
+    id: LNK,
+    provider: "github",
+    principal: ANA,
+    state: "active",
+    ...(login !== undefined ? { login } : {}),
+  });
+  let restore: () => void;
+  let apps: object[];
+  let links: object[];
+  let may: Record<string, boolean>;
+  let posted: string[];
+  let asked: string[];
+  let left: string[];
+  beforeAll(() => {
+    restore = installFakeDom({
+      window: { location: { assign: (path: string) => left.push(path) } },
+      fetch: async (url: string, init: RequestInit = {}) => {
+        const path = String(url).split("?")[0] as string;
+        if (path === "/api/v1") return Response.json({ protocol: TABLE.protocol, operations });
+        if (path === "/api/v1/me") {
+          return Response.json({ principal: { id: ANA }, grants: [], can: may });
+        }
+        asked.push(path);
+        if (path === "/api/v1/connections/github") {
+          return Response.json({ present: apps.length > 0, apps });
+        }
+        if (init.method === "POST") {
+          posted.push(path);
+          if (path.endsWith("/revoke")) links = [];
+          return Response.json({
+            receipt: { state: "succeeded" },
+            url: `/oauth/github/go/${"0c".repeat(24)}`,
+          });
+        }
+        return Response.json({ items: path === "/api/v1/access/links" ? links : [] });
+      },
+    });
+  });
+  afterAll(() => restore());
+  beforeEach(() => {
+    resetDiscovery();
+    clearFakeDom();
+    [apps, links, posted, asked, left] = [[{ state: "connected" }], [], [], [], []];
+    may = { "home.read": true, "self.preferences": true };
+  });
+  const drawn = async () => {
+    const root = new FakeNode("div");
+    fakeBody.appendChild(root);
+    await renderYourAccess(root);
+    return root;
+  };
+  const press = async (label: string) => {
+    under(fakeBody)
+      .find((n) => n.tag === "button" && n.textContent === label)
+      ?.click();
+    await settled(30);
+  };
+
+  test("a member links their own GitHub account, and is told why no command does it", async () => {
+    const root = await drawn();
+    expect(root.textContent).toContain("Linked accounts");
+    expect(root.textContent).toContain("Linking needs a browser sign-in to GitHub.");
+    expect(root.textContent).toContain("Ask the owner of this Home to revoke a device or token.");
+    await press("Link GitHub");
+    expect(posted).toEqual(["/api/v1/me/links/github"]);
+    expect(left).toEqual([`/oauth/github/go/${"0c".repeat(24)}`]);
+  });
+
+  test("a linked one says as whom, with its login or without, and is unlinked by its own member", async () => {
+    links = [github()];
+    expect((await drawn()).textContent).toContain("Linked to a GitHub account");
+    clearFakeDom();
+    links = [github("ana-codes")];
+    const root = await drawn();
+    expect(root.textContent).toContain("Linked as @ana-codes on GitHub");
+    expect(root.textContent).toContain(`crewhaus access unlink ${LNK}`);
+    await press("Unlink");
+    expect(posted).toEqual([`/api/v1/access/links/${LNK}/revoke`]);
+    expect(root.textContent).not.toContain("ana-codes");
+    expect(fakeDocument.activeElement.id).toBe("your-linked-accounts");
+    // Someone who has gone on to another part of the console meanwhile is left there.
+    clearFakeDom();
+    links = [github("ana-codes")];
+    await drawn();
+    const elsewhere = new FakeNode("a");
+    fakeBody.appendChild(elsewhere);
+    const unlink = under(fakeBody).find((n) => n.textContent === "Unlink");
+    unlink?.focus();
+    unlink?.click();
+    elsewhere.focus();
+    await settled(30);
+    expect(posted).toHaveLength(2);
+    expect(fakeDocument.activeElement).toBe(elsewhere);
+  });
+
+  test("one who may not read Home's apps is offered the link, and Home is not asked for them", async () => {
+    may = { "self.preferences": true };
+    const root = await drawn();
+    expect(under(root).some((n) => n.textContent === "Link GitHub")).toBe(true);
+    expect(asked).not.toContain("/api/v1/connections/github");
+  });
+
+  test("with no app connected, the owner is sent to the page and a member to the owner", async () => {
+    apps = [];
+    expect((await drawn()).textContent).toContain("Ask Home's owner to connect GitHub.");
+    clearFakeDom();
+    may = { ...may, "home.settings.manage": true, "home.access.manage": true };
+    const slack = { id: "lnk_2", provider: "slack", principal: ANA, state: "active" };
+    links = [slack];
+    const root = await drawn();
+    const link = under(root).find((n) => n.tag === "a");
+    expect([link?.textContent, link?.attrs["href"]]).toEqual([
+      "Connect GitHub first.",
+      "#/connections/github",
+    ]);
+    // Another provider's link is listed beside it.
+    expect(root.textContent).toContain("slackRevoke");
   });
 });

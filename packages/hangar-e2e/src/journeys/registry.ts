@@ -14,6 +14,7 @@ import { creationRedteam } from "./creation-redteam.journey";
 import { deepLinks } from "./deep-links.journey";
 import { exportJourney } from "./export.journey";
 import { firstHarness } from "./first-harness.journey";
+import { githubConnect } from "./github-connect.journey";
 import { inspectChannelRun } from "./inspect-channel-run.journey";
 import { inspectContext } from "./inspect-context.journey";
 import { inspectEvalProof } from "./inspect-eval-proof.journey";
@@ -100,4 +101,5 @@ export const JOURNEYS: readonly Journey[] = [
   creationApproval,
   stewardSourcesAndReports,
   assistant,
+  githubConnect,
 ];

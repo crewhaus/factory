@@ -261,8 +261,15 @@ export type WorkspaceView = WorkspaceSummaryView & {
   readonly attempts: readonly WorkPublishView[];
   /** The acceptance check's reasons for the newest attempt, for a reader with content access. */
   readonly reasons?: string;
-  /** Each check's log, for a reader with content access, newest attempt's head only. */
-  readonly logs?: readonly { readonly name: string; readonly text: string }[];
+  /**
+   * Each check's log, for a reader with content access, newest attempt's head only. An entry
+   * that is not a check's log says what it is in `title`.
+   */
+  readonly logs?: readonly {
+    readonly name: string;
+    readonly title?: string;
+    readonly text: string;
+  }[];
   readonly hidden?: readonly "content"[];
   /** Its pull request's merge: waiting for one, merged (by a rule or a person), reverted. */
   readonly merge?: WorkMergeView;
@@ -284,6 +291,26 @@ export const WORK_MERGE_WATCHES = deepFreeze([
   "rollback-failed",
 ] as const);
 
+/** One gate that kept a rule from merging, and its reason. */
+export type WorkMergeGate = {
+  readonly gate: string;
+  readonly reason?: string;
+  /** Said of the same commit on an earlier base. */
+  readonly earlierBase?: true;
+};
+
+/**
+ * Why a rule did not merge it: a held-out check that failed on its commit, and in `also` the gate
+ * that stops the rule beside it; else that gate alone.
+ */
+export type WorkNotMerged = WorkMergeGate & {
+  readonly also?: WorkMergeGate;
+  /** Every held-out check in force passed on it. Without this, a reader never says that it was checked. */
+  readonly checked?: true;
+  /** Home's own checks ran on its commit, but not all that are in force passed on this base. */
+  readonly ran?: true;
+};
+
 /** A work item's merge, as the Work card shows it: ids, codes, a SHA and a time. */
 export type WorkMergeView = {
   readonly state: (typeof WORK_MERGE_STATES)[number];
@@ -293,7 +320,7 @@ export type WorkMergeView = {
   readonly watch?: (typeof WORK_MERGE_WATCHES)[number];
   readonly watchUntil?: string;
   readonly revertPr?: number;
-  readonly notMerged?: { readonly gate: string; readonly reason?: string };
+  readonly notMerged?: WorkNotMerged;
   readonly decision?: string;
   /** The branch the pull request merges into, as the binding names it. */
   readonly base?: string;
@@ -341,6 +368,11 @@ const TWINS = {
 
 const ITEM = "/api/v1/work/{ref}";
 const WORK_REF = { kind: "work", param: "ref" } as const;
+
+/** The commit a merge gate judged, by its full SHA. */
+export const WORKSPACE_REF_KINDS = [
+  { kind: "commit", scope: "harness", ids: [{ pattern: "(?:[0-9a-f]{40}|[0-9a-f]{64})" }] },
+] as const satisfies AreaModule["refKinds"];
 
 /** The workspace half of the runtime area's module, spread into `RUNTIME_MODULE`. */
 export const WORKSPACE_OPERATIONS = [

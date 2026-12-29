@@ -205,7 +205,9 @@ function readerOf(
     // A merge decision's pull request and repository, from the harness's own records.
     mergeItem: (dir: string, ref: string) => {
       const item = mergeItemOf(dir, ref);
-      return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
+      return item === undefined
+        ? undefined
+        : { pr: item.pr, binding: item.binding.name, head: item.published };
     },
   };
   return {

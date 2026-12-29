@@ -3422,6 +3422,70 @@ dialog.assistant-full .assistant-body {
   word-break: break-all;
 }
 
+/* GitHub: steps read down the page, and a name, a command or an address wraps on every part
+   of it, and in the account's row where another page shows it. */
+.github-page,
+.github-account {
+  overflow-wrap: anywhere;
+}
+/* An app's name is typed as it is shown, so its letters stay as they are. */
+.card-title.as-named {
+  text-transform: none;
+  letter-spacing: normal;
+}
+/* A link among words is told from them by more than its colour. */
+.github-harnesses a,
+.github-account a,
+.github-key a,
+.github-result a,
+[aria-labelledby="github-result"] a {
+  text-decoration: underline;
+}
+.github-card > p {
+  margin: 4px 0;
+}
+.github-key input[type="file"] {
+  min-height: 28px;
+  margin-bottom: 6px;
+}
+.github-steps {
+  margin: 0;
+  padding-inline-start: 1.5rem;
+}
+.github-steps > li + li,
+.github-act,
+.github-repositories,
+.github-key {
+  margin-top: 14px;
+}
+.github-connect fieldset {
+  margin-inline: 0;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+}
+.github-connect .field {
+  align-items: stretch;
+}
+.github-connect .field[hidden] {
+  display: none;
+}
+.github-connect .field > *,
+.github-key .field > * {
+  max-width: 100%;
+  margin-block: 0;
+}
+.github-result {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--rule-2);
+}
+.github-result p {
+  margin: 0;
+}
+.same-as code {
+  overflow-wrap: anywhere;
+}
+
 /* Quality: a next command or a run id wraps inside its card at any width. */
 .cli-twins code,
 .quality-change code,

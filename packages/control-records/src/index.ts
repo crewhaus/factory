@@ -243,6 +243,14 @@ export {
   writeSubjects,
 } from "./connections";
 export {
+  OPERATOR_WORDS,
+  type TroubleWords,
+  type WriteTrouble,
+  connectionsTrouble,
+  troubleOf,
+  warnTrouble,
+} from "./trouble";
+export {
   type ProjectEvent,
   type ProjectEventCounts,
   type ProjectEventLine,
@@ -318,6 +326,7 @@ export {
   type OpenClaim,
   appendDelegationLog,
   claimedLog,
+  commitRefOf,
   logComplete,
   SEGMENT_UNREADABLE,
   createDelegationReader,
@@ -329,6 +338,7 @@ export {
   openClaims,
   readDelegationLog,
   readDelegations,
+  refusingGateOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";

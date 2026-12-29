@@ -9,6 +9,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   ErrorEnvelope,
+  GithubAppView,
+  GithubInstallationView,
+  GithubStatus,
   QualityCriteria,
   QualityOverview,
   QualityTrends,
@@ -506,6 +509,7 @@ export function screenStates(
       },
     },
     ...runInspectorStates(harness),
+    ...githubStates(harness),
     {
       template: HARNESSES_ROUTE,
       state: "More open",
@@ -858,6 +862,107 @@ function runInspectorStates(harness: RouteHarness): ScreenState[] {
         await waitFor(page, "dialog[open] .it-equivalents", "the Run again dialog");
       }),
     ),
+  ];
+}
+
+const GITHUB_STATUS_PATH = "/api/v1/connections/github";
+
+/**
+ * The GitHub page over a mocked answer, since each of these needs an app on GitHub: a harness
+ * whose access ran out, a request that waits for approval, a permission not granted yet, an
+ * app removed on GitHub, and the typed confirmation of a disconnect.
+ */
+function githubStates(harness: RouteHarness): ScreenState[] {
+  const id = (n: number) => `con_${String(n).repeat(26)}`;
+  const settings = "https://github.com/organizations/acme/settings";
+  const installation: GithubInstallationView = {
+    connection: id(2),
+    state: "connected",
+    account: "acme",
+    selection: "selected",
+    repositories: 2,
+    permissions: { metadata: "read", contents: "write" },
+    lacks: [],
+    settingsUrl: `${settings}/installations/7`,
+  };
+  const app: GithubAppView = {
+    connection: id(1),
+    state: "connected",
+    name: "CrewHaus for acme",
+    host: "github.com",
+    account: "acme",
+    accountType: "organization",
+    access: "propose",
+    issuesWrite: false,
+    updates: "polling",
+    configured: { pem: true, webhook: true, client: true },
+    settingsUrl: `${settings}/apps/crewhaus-for-acme`,
+    uninstalled: false,
+    recording: false,
+    installations: [installation],
+  };
+  const state = (
+    name: string,
+    over: Partial<GithubAppView>,
+    ready: string,
+    then?: (page: Page) => Promise<void>,
+  ): ScreenState => {
+    const body: GithubStatus = {
+      present: true,
+      note: null,
+      verb: null,
+      store: "file",
+      apps: [{ ...app, ...over }],
+      bound: [
+        {
+          harness: harness.id,
+          binding: "app",
+          repo: "acme/app",
+          leaseUntil: null,
+          why: "expired",
+          note: null,
+          verb: `crewhaus github refresh --harness ${harness.id}`,
+        },
+      ],
+      truncated: false,
+    };
+    const at = (url: URL) => url.pathname === GITHUB_STATUS_PATH;
+    return {
+      template: "#/connections/github",
+      state: name,
+      route: "#/connections/github",
+      open: async (page) => {
+        await page.route(at, (route) =>
+          route.fulfill({ contentType: "application/json", body: JSON.stringify(body) }),
+        );
+        await page.reload();
+        await settle(page, `GitHub: ${name}`);
+        await waitFor(page, `.github-card:has-text("${ready}")`, name);
+        if (then !== undefined) await then(page);
+      },
+      leave: (page) => page.unroute(at),
+    };
+  };
+  return [
+    state("access expired", {}, "Connected", (page) =>
+      waitFor(page, ".github-harnesses button", "Refresh now"),
+    ),
+    state(
+      "waiting for approval",
+      { installations: [{ ...installation, state: "waiting", repositories: 0 }] },
+      "Waiting for approval from acme's owners",
+    ),
+    state(
+      "permission missing",
+      { installations: [{ ...installation, lacks: ["pull_requests:write"] }] },
+      "An owner of acme has to accept",
+    ),
+    state("removed on GitHub", { installations: [], uninstalled: true }, "Install it again"),
+    state("key missing", { configured: { pem: false, webhook: true, client: true } }, "new key"),
+    state("disconnect dialog", {}, "Connected", async (page) => {
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await waitFor(page, "dialog[open] input", "the disconnect dialog");
+    }),
   ];
 }
 

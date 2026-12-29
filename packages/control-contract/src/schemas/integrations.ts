@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   GITHUB_ACCESS,
   GITHUB_ACCOUNTS,
+  GITHUB_FLOW_OUTCOMES,
   GITHUB_HOST_RE,
   GITHUB_LOGIN_RE,
   PLUGIN_EVENT_FAMILIES,
@@ -15,7 +16,7 @@ import {
   PLUGIN_REVIEW_STATES,
 } from "../areas/integrations.js";
 import { HARNESS_ID_RE } from "../index.js";
-import { commandReceipt } from "./core.js";
+import { commandId, commandReceipt } from "./core.js";
 
 function oneOf<const T extends readonly [string, ...string[]]>(list: T) {
   return z.enum(list as unknown as [T[number], ...T[number][]]);
@@ -133,6 +134,8 @@ const githubInstallationView = z
     selection: z.enum(["all", "selected"]),
     repositories: z.number().int().nonnegative(),
     permissions: z.record(z.string()),
+    lacks: z.array(z.string()),
+    settingsUrl: z.string().nullable(),
   })
   .passthrough();
 
@@ -149,6 +152,8 @@ const githubAppView = z
     updates: z.enum(["webhooks", "polling"]),
     configured: githubConfigured,
     settingsUrl: z.string().nullable(),
+    uninstalled: z.boolean(),
+    recording: z.boolean(),
     installations: z.array(githubInstallationView),
   })
   .passthrough();
@@ -160,7 +165,20 @@ const githubBoundView = z
     repo: z.string(),
     leaseUntil: z.string().nullable(),
     why: z.string().nullable(),
+    note: z.string().nullable(),
     verb: z.string().nullable(),
+  })
+  .passthrough();
+
+export const githubStatusQuery = z.object({ flow: commandId.optional() }).strict();
+
+const githubFlowResult = z
+  .object({
+    ref: commandId,
+    outcome: oneOf(GITHUB_FLOW_OUTCOMES),
+    connection: z.string().nullable(),
+    heading: z.string(),
+    next: z.string(),
   })
   .passthrough();
 
@@ -172,7 +190,9 @@ export const githubStatus = z
     store: z.enum(["keychain", "file"]).nullable(),
     apps: z.array(githubAppView),
     bound: z.array(githubBoundView),
+    boundNote: z.string().optional(),
     truncated: z.boolean(),
+    flow: githubFlowResult.nullable().optional(),
   })
   .passthrough();
 
@@ -185,5 +205,6 @@ export const INTEGRATIONS_SCHEMAS = Object.freeze({
   githubReplaceKeyRequest,
   githubDisconnectRequest,
   githubLinkStartRequest,
+  githubStatusQuery,
   githubStatus,
 });

@@ -214,7 +214,12 @@ async function retireFlow(control, details, button, name, send) {
             ...(nonce !== null ? { nonce } : {}),
           }),
         );
-        if (lines.length > 0) details.replaceChildren(linesList(lines));
+        if (lines.length === 0) return;
+        // The pressed button goes with the form, so focus moves to what the retire did: this
+        // answer alone names what still stands.
+        const heading = el("h3", { tabindex: "-1", text: "What the retire did" });
+        details.replaceChildren(heading, linesList(lines));
+        heading.focus();
       },
     }),
   );

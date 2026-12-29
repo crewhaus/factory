@@ -20,6 +20,14 @@ export type CompiledWithReader = (entry: HangarHarnessEntry) => string | undefin
 export const readCompiledWith: CompiledWithReader = (entry) =>
   entry.missingSince !== null ? undefined : bundleCompiledWith(entry.dir, entry.target);
 
+/** Whether a `major.minor…` version is at least 0.9; `undefined` when it cannot be read. */
+export function atLeast09(version: string | undefined): boolean | undefined {
+  const match = version === undefined ? null : /^(\d+)\.(\d+)/.exec(version);
+  if (match === null) return undefined;
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  return major > 0 || minor >= 9;
+}
+
 /** One provider per feature key, reading each harness's stamp once per request. */
 export function compilerCapabilityProviders(
   read: CompiledWithReader = readCompiledWith,

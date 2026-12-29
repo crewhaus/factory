@@ -36,6 +36,8 @@ export type BootHomeOptions = {
   readonly hostFacts?: NonNullable<Parameters<typeof startHangarServer>[0]>["hostFacts"];
   /** Home's assistant: how it reaches a model, and whether this Home has it released. */
   readonly assistant?: NonNullable<Parameters<typeof startHangarServer>[0]>["assistant"];
+  /** How Home reaches GitHub: a fake on loopback. No keychain is given, so an app's key is a file of this scratch Home's. */
+  readonly github?: NonNullable<Parameters<typeof startHangarServer>[0]>["github"];
 };
 
 export type Home = HomeAddress & {
@@ -103,6 +105,7 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
     ...(processLayer !== undefined ? { processLayer } : {}),
     ...(opts.hostFacts !== undefined ? { hostFacts: opts.hostFacts } : {}),
     ...(opts.assistant !== undefined ? { assistant: opts.assistant } : {}),
+    ...(opts.github !== undefined ? { github: opts.github } : {}),
   });
   const { bootPath, token } = server;
   if (bootPath === undefined || token === undefined) {

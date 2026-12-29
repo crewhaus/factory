@@ -214,10 +214,12 @@ these on: they reach every harness that uses what each one names.
   root such as `/.vol/…`, or it is far longer than the system takes and reads as
   inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
-  covers the call, so write the file's ordinary path. Read from a tool that
-  declares no paths, a relative path that leads out of the working directory is
-  compared where it lands from there, without following links. `Bash` and
-  `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
+  covers the call, so write the file's ordinary path. From a tool that declares no
+  paths, each string that reads as a path, an object's keys and the path a `file:`
+  URL names included, is compared where it lands: from the working directory, or
+  from the home directory when it starts with `~/`, with every link along it
+  followed. Input too large or too deeply nested to check whole is refused. `Bash`
+  and `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
   this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's
@@ -1301,18 +1303,6 @@ these on: they reach every harness that uses what each one names.
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
 
-- **A delegated merge never changes what judges it.** With
-  `permissions.delegation.merge` set, a pull request waits for a person when it
-  changes a file or directory a check's words select (in any spelling its
-  runner accepts, including a filter such as `bun test tests/holdout`), the
-  files that define how a check runs (such as `package.json`, a lockfile,
-  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
-  scripts and files they name, a top-level module Python would import ahead
-  of its own, a symbolic link, or a protected path in any spelling a
-  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
-  merge result of their own. A held-out check run by a program Home does not
-  know needs the files that define it listed in `protected_paths`.
-
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
 
@@ -1383,6 +1373,22 @@ these on: they reach every harness that uses what each one names.
   looked up (too long, a loop of links, a directory that may not be searched, a
   link whose text is not UTF-8) is refused, and the message says why. A tool's own
   checks that keep it out of the run's own files read a path with the same walk.
+
+- **A tool that clears, replaces or deletes asks about the very entry it
+  changes.** `TempDir` refuses the workspace itself, with and without `clear`,
+  and refuses to clear one of the run's own places or a directory that holds one,
+  in every permission mode. `MovePath` and `RemovePath` ask about the entry itself,
+  a link there too. `GitApplyPatch` works out link by link where each new link it
+  reads from the patch leads, together with the others, and refuses the patch for
+  one of these that leads outside the workspace or into a place the run keeps, or
+  whose target cannot be looked up: a loop of links, or a way through a name that
+  some disks hold as one with another name of the patch (`readme.md` beside
+  `README.md`), or where one of the two names is not plain ASCII or has a `~`
+  before a digit, unless the disk holds both already. It refuses a patch whose
+  links take too long to follow. `StateImport` writes one of two names that the
+  disk holds as one file, or that its document holds twice, and lists the other
+  under `refused`; under `sameIfFolded` a dry run names pairs that differ only in
+  letter case or in how an accent is written.
 
 - **An env file is read only when it is a regular file of at most 1 MiB.** This
   covers the shared files `manager.envFiles` names and a harness's own `.env`

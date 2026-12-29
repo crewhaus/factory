@@ -7,7 +7,7 @@
  * Everything here is pure or fs-read-only; all writing lives in
  * `registry.ts` so there is exactly one write path.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type {
@@ -78,21 +78,35 @@ export type NormalizeCtx = {
   readonly mint: (dir: string, taken: Set<string>) => string;
 };
 
+/**
+ * The id a row answers under while the one it has cannot be read: the same for its folder in
+ * every process, because no read writes it down.
+ */
+function standInId(dir: string, taken: Set<string>, ctx: NormalizeCtx): string {
+  const id = `hrn_${createHash("sha256").update(dir).digest("hex").slice(0, 16)}`;
+  if (taken.has(id)) return ctx.mint(dir, taken);
+  taken.add(id);
+  return id;
+}
+
 /** Normalize one raw harness record; `undefined` for rows with no usable
- *  `dir` (skipped, watchme posture — dropped only when the doc is rewritten). */
+ *  `dir` (skipped, watchme posture — dropped only when the doc is rewritten).
+ *  `damaged` is a row whose `id` is there and is none: it answers under a
+ *  stand-in, and what Home records for the harness is under the one it lost. */
 function normalizeEntry(
   raw: Record<string, unknown>,
   ctx: NormalizeCtx,
   taken: Set<string>,
   liftingV1: boolean,
-): { entry: HangarHarnessEntry; minted: boolean } | undefined {
+): { entry: HangarHarnessEntry; minted: boolean; damaged: boolean } | undefined {
   const dirRaw = asString(raw["dir"]);
   if (dirRaw === undefined || dirRaw.length === 0) return undefined;
   const dir = resolve(dirRaw);
 
   const idRaw = asString(raw["id"]);
   const minted = idRaw === undefined || !HARNESS_ID_RE.test(idRaw);
-  const id = minted ? ctx.mint(dir, taken) : idRaw;
+  const damaged = minted && "id" in raw;
+  const id = !minted ? idRaw : damaged ? standInId(dir, taken, ctx) : ctx.mint(dir, taken);
 
   const originRaw = raw["origin"];
   const origin: HarnessOrigin = ORIGINS.includes(originRaw as HarnessOrigin)
@@ -142,7 +156,7 @@ function normalizeEntry(
       : [],
     missingSince: asString(raw["missingSince"]) ?? null,
   };
-  return { entry, minted };
+  return { entry, minted, damaged };
 }
 
 function normalizeScanRoot(raw: Record<string, unknown>): ScanRoot | undefined {
@@ -175,12 +189,14 @@ export const EMPTY_DOC: HangarRegistryDoc = { v: 2, harnesses: [], scanRoots: []
  * Normalize a parsed document. `lifted` reports whether persisting the
  * normalized form would change the file in a schema-meaningful way (pre-v2
  * document, or entries that needed an id minted) — the signal `list()` uses
- * to heal the file on read.
+ * to heal the file on read. `damaged` counts the harness rows it could not read whole: writing
+ * the normalized form would lose the row, or the id it had. Two rows for one folder are one
+ * row, and a row with no id yet is an old one: neither is damage.
  */
 export function normalizeDoc(
   rawUnknown: unknown,
   ctx: NormalizeCtx,
-): { doc: HangarRegistryDoc; lifted: boolean } {
+): { doc: HangarRegistryDoc; lifted: boolean; damaged: number } {
   const raw = asRecord(rawUnknown) ?? {};
   const liftingV1 = raw["v"] !== 2;
 
@@ -192,13 +208,18 @@ export function normalizeDoc(
     if (typeof id === "string" && HARNESS_ID_RE.test(id)) taken.add(id);
   }
   let minted = false;
+  let damaged = 0;
   const byDir = new Map<string, HangarHarnessEntry>();
   for (const rec of rawHarnesses) {
     const record = asRecord(rec);
-    if (record === undefined) continue;
-    const normalized = normalizeEntry(record, ctx, taken, liftingV1);
-    if (normalized === undefined) continue;
+    const normalized =
+      record === undefined ? undefined : normalizeEntry(record, ctx, taken, liftingV1);
+    if (normalized === undefined) {
+      damaged += 1;
+      continue;
+    }
     minted = minted || normalized.minted;
+    if (normalized.damaged) damaged += 1;
     byDir.set(normalized.entry.dir, normalized.entry); // last-wins per dir
   }
 
@@ -231,7 +252,7 @@ export function normalizeDoc(
     scanRoots,
     groups,
   };
-  return { doc, lifted: liftingV1 || minted };
+  return { doc, lifted: liftingV1 || minted, damaged };
 }
 
 /** Stable on-disk ordering: harnesses/scanRoots by dir, groups by order. */

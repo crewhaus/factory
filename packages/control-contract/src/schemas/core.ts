@@ -909,6 +909,7 @@ export const link = z
     provider: oneOf(LINK_PROVIDERS),
     subjectRef: subjectDigest,
     verifiedVia: z.string(),
+    login: z.string().optional(),
     at: timestamp,
     revokedAt: timestamp.optional(),
   })

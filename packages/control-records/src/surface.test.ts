@@ -54,7 +54,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(35);
+    expect(SOURCES.length).toBe(36);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -123,6 +123,7 @@ describe("what the package exports", () => {
       [
         "ACTION_DECISION_TTL_MS",
         "CACHE_INDEX_DIR",
+        "OPERATOR_WORDS",
         "agreementRevisionsFileOf",
         "appendAgreementRevision",
         "appendAllLocked",
@@ -183,6 +184,7 @@ describe("what the package exports", () => {
         "claimedLog",
         "clearWorkspaceBindings",
         "commandsLedgerOf",
+        "commitRefOf",
         "createDelegationReader",
         "delegationLogLedger",
         "delegationLogLineOf",
@@ -195,6 +197,7 @@ describe("what the package exports", () => {
         "readActionDecisions",
         "readDelegationLog",
         "readDelegations",
+        "refusingGateOf",
         "ruleUses",
         "runMarkFieldsOf",
         "withDelegationLog",
@@ -310,6 +313,9 @@ describe("what the package exports", () => {
         "CONNECTION_SUBJECT_LABEL",
         "appendConnection",
         "changeConnections",
+        "connectionsTrouble",
+        "troubleOf",
+        "warnTrouble",
         "connectionsWouldChange",
         "connectionBindingsFileOf",
         "connectionLineFrom",

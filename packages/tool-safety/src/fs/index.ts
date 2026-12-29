@@ -11,6 +11,9 @@
  *   {@link physicalPlace} returns that as a failure,
  *   {@link unresolvedReason} is why a place could not be looked up, and
  *   {@link resolveAmong} asks for a place inside one root of several.
+ * - {@link physicalFromIn}: where a link's text leads from the directory that
+ *   holds it, and whether that is inside a root. An {@link Overlay} answers for
+ *   entries a plan is about to make; it throws as {@link physicalPath} does.
  * - {@link samePlace} / {@link placeKey} / {@link placesOverlap} /
  *   {@link relativeToPlace}: whether two paths lead to the same entry, or one
  *   beneath the other, however each is spelled.
@@ -42,8 +45,8 @@
  *   {@link keptPlaces} asks the same of many paths and looks the roots up once,
  *   {@link protectedRootLinkedInto} names the root a link carries a path into,
  *   {@link rootsBesideStore} leaves out the root a tool keeps its own store
- *   in, and {@link foldedName} is one name as a filesystem that folds names
- *   compares it.
+ *   in, and {@link foldedName} is one name, {@link foldedPath} an absolute
+ *   path, as a filesystem that folds names compares it.
  * - {@link namesGitDirectory} / {@link landsInGitDirectory}: whether a path
  *   lies in a repository's git directory, which a tool that writes beneath a
  *   directory also refuses to reach ({@link gitDirectoryWriteRefusal}).
@@ -79,11 +82,14 @@ export { homeHeldBy } from "./home";
 export { type KindProbe, assertRegularFile, probeKind } from "./kind";
 export {
   type Contained,
+  type Overlay,
   PATH_MAX,
+  type PlannedEntry,
   type ResolveOptions,
   diskName,
   joinRel,
   lstatEntry,
+  physicalFromIn,
   physicalPath,
   physicalPlace,
   placeOnDisk,
@@ -149,6 +155,7 @@ export {
 export {
   credentialRootsOf,
   foldedName,
+  foldedPath,
   gitDirectoryWriteRefusal,
   type KeptPlaces,
   type PlacedPath,

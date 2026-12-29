@@ -16,5 +16,6 @@ export type IntegrationsSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.githubReplaceKeyRequest>, T.GithubReplaceKeyRequest>>,
   Expect<Same<z.infer<typeof S.githubDisconnectRequest>, T.GithubDisconnectRequest>>,
   Expect<Same<z.infer<typeof S.githubLinkStartRequest>, T.GithubLinkStartRequest>>,
+  Expect<Same<z.infer<typeof S.githubStatusQuery>, T.GithubStatusQuery>>,
   Expect<Same<z.infer<typeof S.githubStatus>, T.GithubStatus>>,
 ];
