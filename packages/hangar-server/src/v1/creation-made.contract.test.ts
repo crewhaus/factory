@@ -140,6 +140,13 @@ async function made(
   return { crs, dir, id, at };
 }
 
+/** What an activation sends: the harness's newest build, as the page was shown it. */
+function confirmed(m: Made, more: object = {}): object {
+  const read = readDeployments(m.dir);
+  const newest = read.state === "present" ? read.records.at(-1)?.["id"] : undefined;
+  return { deployment: newest ?? mintId("dep"), host: "here", start: false, ...more };
+}
+
 /** Wait until nothing holds the session. A wait, never an assertion on time. */
 async function settled(crs: string): Promise<Record<string, unknown>> {
   const root = creationRootOf(home.t.hangarRoot);
@@ -199,7 +206,7 @@ describe("from a made harness to one that runs", () => {
       const gates = await home.call("GET", `${m.at}/gates`);
       parses("deploymentGatesAnswer", gates.body);
       expect(gates.body).toMatchObject({ owner: true, harness: m.id });
-      const refused = await post(`${m.at}/activate`, { body: { host: "here", start: false } });
+      const refused = await post(`${m.at}/activate`, { body: confirmed(m) });
       expect(refused.status).toBe(409);
       const { message, details } = errorOf(refused.body) as {
         message: string;
@@ -218,7 +225,7 @@ describe("from a made harness to one that runs", () => {
       expect([view["state"], view["next"]]).toEqual(["ready", "activate"]);
 
       const key = "one-activation";
-      const body = { host: "here", start: true };
+      const body = confirmed(m, { start: true });
       const done = await post(`${m.at}/activate`, { body, key });
       parses("creationActivateAnswer", done.body);
       expect([done.status, done.body["error"], done.body["start"]]).toEqual([
@@ -265,7 +272,7 @@ describe("from a made harness to one that runs", () => {
       });
       expect(other.status).toBe(200);
       const by = active(m.dir)?.["cmd"];
-      const done = await post(`${m.at}/activate`, { body: { host: "here", start: false } });
+      const done = await post(`${m.at}/activate`, { body: confirmed(m) });
       expect([done.status, active(m.dir)?.["cmd"]]).toEqual([200, by]);
       expect((await settled(m.crs))["state"]).toBe("activated");
     },
@@ -280,7 +287,6 @@ describe("from a made harness to one that runs", () => {
       // A build that never ran here names packages nobody installed.
       const read = readDeployments(m.dir);
       expect(read.state === "present" && read.records).toHaveLength(1);
-      const body = { host: "here", start: true };
       const pinned = { name: "crewhaus-bundle", dependencies: { "left-pad": "1.3.0" } };
       writeFileSync(join(m.dir, "dist", "package.json"), JSON.stringify(pinned));
       // The kept build is the one without it, so it is put back, and built again with it.
@@ -290,6 +296,7 @@ describe("from a made harness to one that runs", () => {
       };
       await readyToActivate(m);
       jobs = [];
+      const body = confirmed(m, { start: true });
       const installing = Promise.withResolvers<Said>();
       next = () => installing.promise;
       const done = await post(`${m.at}/activate`, { body });
@@ -328,7 +335,7 @@ describe("from a made harness to one that runs", () => {
     async () => {
       const m = await made("stopped", { managed: true });
       await readyToActivate(m);
-      const done = await post(`${m.at}/activate`, { body: { host: "here", start: false } });
+      const done = await post(`${m.at}/activate`, { body: confirmed(m) });
       expect(done.body["start"]).toEqual({
         state: "not-started",
         message: "It stays stopped until you start it.",
@@ -344,13 +351,94 @@ describe("from a made harness to one that runs", () => {
       const m = await made("service");
       await readyToActivate(m);
       const before = readFileSync(join(m.dir, controlPaths(m.dir).deploymentsFile), "utf8");
-      const got = await post(`${m.at}/activate`, { body: { host: "service", start: false } });
+      const got = await post(`${m.at}/activate`, { body: confirmed(m, { host: "service" }) });
       expect([got.status, errorOf(got.body)["reason"], errorOf(got.body)["verb"]]).toEqual([
         409,
         "service_absent",
         "crewhaus hangar install",
       ]);
       expect(readFileSync(join(m.dir, controlPaths(m.dir).deploymentsFile), "utf8")).toBe(before);
+    },
+    SLOW,
+  );
+});
+
+describe("what a person confirms is what goes live", () => {
+  /** The commands of the harness's own history that activate, whatever became of them. */
+  const activations = async (m: Made): Promise<number> => {
+    const list = await home.call("GET", `/api/v1/harnesses/${m.id}/commands`);
+    const rows = list.body["items"] as { kind: string }[];
+    return rows.filter((r) => r.kind === "creation.activate").length;
+  };
+  const bytesOf = (m: Made) =>
+    readFileSync(join(m.dir, controlPaths(m.dir).deploymentsFile), "utf8");
+
+  test(
+    "a second build finished meanwhile: refused with that one's checks, and nothing is written",
+    async () => {
+      const m = await made("newer");
+      await readyToActivate(m);
+      const first = confirmed(m);
+      expect((await post(`${m.at}/build`)).status).toBe(202);
+      await settled(m.crs);
+      const before = [await activations(m), bytesOf(m), (await settled(m.crs))["steps"]];
+      const got = await post(`${m.at}/activate`, { body: first });
+      const { deployment, start: _, host: __ } = confirmed(m) as Record<string, unknown>;
+      expect([got.status, errorOf(got.body)["reason"]]).toEqual([409, "build_changed"]);
+      const { details } = errorOf(got.body) as {
+        details: { deployment: string; owner: boolean; gates: { gate: string; result: string }[] };
+      };
+      expect([details.deployment, details.owner]).toEqual([deployment as string, true]);
+      expect(details.gates.find((g) => g.gate === "rehearsal")?.result).toBe("not-run");
+      expect("receipt" in details).toBe(false);
+      expect([await activations(m), bytesOf(m), (await settled(m.crs))["steps"]]).toEqual(before);
+      expect(active(m.dir)).toBeUndefined();
+      // Shown the newer one, and with it rehearsed, that one goes live.
+      await post(`${m.at}/rehearse`);
+      await settled(m.crs);
+      expect((await post(`${m.at}/activate`, { body: confirmed(m) })).status).toBe(200);
+      expect(active(m.dir)?.["id"]).toBe(deployment as never);
+    },
+    SLOW,
+  );
+
+  test(
+    "what was confirmed for the first build counts for nothing on the second",
+    async () => {
+      const m = await made("unbounded");
+      const spec = join(m.dir, "crewhaus.yaml");
+      const text = readFileSync(spec, "utf8").replace(/^budget:\n(?: .*\n)+/m, "");
+      writeFileSync(spec, text);
+      await readyToActivate(m);
+      const first = confirmed(m, { acknowledge: ["unbounded-spend"] });
+      await readyToActivate(m);
+      const got = await post(`${m.at}/activate`, { body: first });
+      expect([got.status, errorOf(got.body)["reason"]]).toEqual([409, "build_changed"]);
+      const again = await post(`${m.at}/activate`, { body: confirmed(m) });
+      const { gates } = errorOf(again.body)["details"] as {
+        gates: { gate: string; result: string }[];
+      };
+      expect(gates.find((g) => g.gate === "spend")?.result).toBe("needs-owner");
+      expect(active(m.dir)).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "two presses at once activate one build once",
+    async () => {
+      const m = await made("twice");
+      await readyToActivate(m);
+      const body = confirmed(m);
+      const both = await Promise.all([1, 2].map(() => post(`${m.at}/activate`, { body })));
+      expect(both.map((r) => r.status)).toContain(200);
+      for (const r of both.filter(({ status }) => status !== 200)) {
+        expect([r.status, errorOf(r.body)["reason"]]).toEqual([409, "session_busy"]);
+      }
+      const moves = bytesOf(m)
+        .split("\n")
+        .filter((row) => row.includes('"state":"active"'));
+      expect(new Set(moves.map((row) => (JSON.parse(row) as { cmd: string }).cmd)).size).toBe(1);
     },
     SLOW,
   );
@@ -437,7 +525,7 @@ describe("who may", () => {
         ["POST", "build", {}],
         ["POST", "rehearse", {}],
         ["GET", "gates", undefined],
-        ["POST", "activate", { host: "here", start: false }],
+        ["POST", "activate", confirmed(m)],
         ["POST", "corrections", { rh: mintId("rh"), expected: "x" }],
       ] as const;
       for (const [method, verb, body] of asks) {
@@ -478,7 +566,7 @@ describe("who may", () => {
         expect([verb, got.status, errorOf(got.body)["needs"]]).toEqual([verb, 403, needs]);
       }
       expect(jobs.length).toBe(before);
-      const act = await post(`${m.at}/activate`, { body: { host: "here", start: false }, secret });
+      const act = await post(`${m.at}/activate`, { body: confirmed(m), secret });
       expect([act.status, errorOf(act.body)["reason"]]).toEqual([403, "human_only"]);
     },
     SLOW,
@@ -491,7 +579,7 @@ describe("who may", () => {
       await readyToActivate(m, mia);
       const before = readFileSync(join(m.dir, controlPaths(m.dir).deploymentsFile), "utf8");
       const got = await post(`${m.at}/activate`, {
-        body: { host: "here", start: false, acknowledge: ["unbounded-spend"] },
+        body: confirmed(m, { acknowledge: ["unbounded-spend"] }),
         secret: mia,
       });
       expect([got.status, errorOf(got.body)["reason"]]).toEqual([403, "owner_only"]);
@@ -682,7 +770,9 @@ describe("a harness's builds and rehearsals", () => {
         (readDeployments(m.dir) as { records: { id: string }[] }).records.map((r) => r.id);
       const [first] = ids();
       expect((await post(`${at}/deployments`, { body: { deployment: first } })).status).toBe(200);
-      const none = await post(`${at}/deployments/rollback`, { body: { to: "previous" } });
+      const none = await post(`${at}/deployments/rollback`, {
+        body: { from: first, to: "previous" },
+      });
       expect([none.status, errorOf(none.body)["reason"]]).toEqual([409, "rollback_unavailable"]);
       jobs = [];
       const built = await post(`${at}/builds`, { body: { check: true } });
@@ -700,12 +790,30 @@ describe("a harness's builds and rehearsals", () => {
       };
       for (let i = 0; i < 2_000 && !isRehearsed(); i += 1) await Bun.sleep(5);
       expect((await post(`${at}/deployments`, { body: { deployment: second } })).status).toBe(200);
-      const back = await post(`${at}/deployments/rollback`, { body: { to: first } });
+      // Another build runs than the one that is named: nothing is written, no receipt either.
+      const file = join(m.dir, controlPaths(m.dir).deploymentsFile);
+      const bytes = readFileSync(file, "utf8");
+      const rollbacks = async () => {
+        const list = await home.call("GET", `${at}/commands`);
+        const rows = list.body["items"] as { kind: string }[];
+        return rows.filter((r) => r.kind === "deployments.rollback").length;
+      };
+      const before = await rollbacks();
+      const other = await post(`${at}/deployments/rollback`, { body: { from: first, to: first } });
+      expect([other.status, errorOf(other.body)]).toMatchObject([
+        409,
+        { reason: "build_changed", current: { id: second } },
+      ]);
+      expect([await rollbacks(), readFileSync(file, "utf8")]).toEqual([before, bytes]);
+      const back = await post(`${at}/deployments/rollback`, { body: { from: second, to: first } });
       parses("deploymentRollbackAnswer", back.body);
       expect(back.body).toMatchObject({ restores: first, savedSpecDiffers: false });
       expect(active(m.dir)).toMatchObject({ restores: first });
       const { secret } = await home.service("ci", [m.id], { permissions: ["h.deploy", "h.read"] });
-      const byService = await post(`${at}/deployments/rollback`, { body: { to: second }, secret });
+      const byService = await post(`${at}/deployments/rollback`, {
+        body: { from: String(active(m.dir)?.["id"]), to: second },
+        secret,
+      });
       expect([byService.status, errorOf(byService.body)["reason"]]).toEqual([403, "human_only"]);
     },
     SLOW,

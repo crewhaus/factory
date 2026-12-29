@@ -36,6 +36,7 @@ import {
   type StepEnd,
   builtView,
   currentBuild,
+  holdMade,
   markActivated,
   nextMade,
   runMadeStep,
@@ -260,6 +261,38 @@ describe("one at a time, and only on a harness that is there", () => {
     work.resolve();
     await going;
     expect(sessionHolder(s.root, s.crs)).toBeUndefined();
+  });
+
+  test("held before it begins: what looks first and refuses writes nothing, and the session is let go", async () => {
+    const s = made("looked");
+    const before = readSteps(s.root, s.crs);
+    const looked = holdMade(s.root, s.crs, "activate", {}, async () => {
+      expect(sessionHolder(s.root, s.crs)?.what).toBe("activating it");
+      await Promise.resolve();
+      throw new Error("another build is there");
+    });
+    await expect(looked).rejects.toThrow("another build is there");
+    expect(sessionHolder(s.root, s.crs)).toBeUndefined();
+    expect(readSteps(s.root, s.crs)).toEqual(before);
+    expect(readFinishedCommands(s.root, s.crs)).toEqual([]);
+  });
+
+  test("the session stays held past the answer, until the step that was begun has ended", async () => {
+    const s = made("answered");
+    const work = Promise.withResolvers<StepEnd>();
+    const cmd = mintId("cmd");
+    const answered = Promise.withResolvers<string>();
+    const over = holdMade(s.root, s.crs, "activate", {}, async (begin) => {
+      void begin(cmd, () => work.promise);
+      answered.resolve("activated");
+    });
+    expect(await answered.promise).toBe("activated");
+    expect(sessionHolder(s.root, s.crs)?.what).toBe("activating it");
+    work.resolve({ state: "succeeded" });
+    await over;
+    expect(sessionHolder(s.root, s.crs)).toBeUndefined();
+    expect(moves(s, "activate")).toEqual(["working", "succeeded"]);
+    expect(readFinishedCommands(s.root, s.crs)).toEqual([expect.objectContaining({ cmd })]);
   });
 
   test("a start that is refused leaves the step to be tried again, and lets the session go", async () => {

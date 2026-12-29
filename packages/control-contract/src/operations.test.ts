@@ -1024,7 +1024,7 @@ describe("rows, pinned", () => {
       ["deployments.activate", "deploy activate {dep} --harness {hrn}"],
       ["deployments.gates", "deploy gates {dep} --harness {hrn}"],
       ["deployments.prepare", "compile crewhaus.yaml --stage"],
-      ["deployments.rollback", "deploy rollback --to {dep} --harness {hrn}"],
+      ["deployments.rollback", "deploy rollback --to {dep} --from {from} --harness {hrn}"],
       ["controls.pause", "daemon pause {hrn}"],
       ["controls.resume", "daemon resume {hrn}"],
       ["controls.drain", "daemon drain {hrn}"],

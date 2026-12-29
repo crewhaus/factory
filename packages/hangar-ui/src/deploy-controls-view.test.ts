@@ -52,6 +52,7 @@ describe("the page of a harness's builds", () => {
   let restore: () => void;
   let wait: { mockRestore(): void };
   let sent: Sent[] = [];
+  let rows = ROWS;
   let on: Record<string, (sent: Sent) => { status?: number; body: object }> = {};
 
   const home = async (path: string, init: RequestInit = {}): Promise<Response> => {
@@ -62,7 +63,7 @@ describe("the page of a harness's builds", () => {
         on["jobs"]?.({} as Sent).body ?? { pending: [], running: [], recent: [] },
       );
     }
-    if (at.startsWith("/api/h/")) return Response.json({ deployments: ROWS, path: "x" });
+    if (at.startsWith("/api/h/")) return Response.json({ deployments: rows, path: "x" });
     for (const op of OPERATIONS) {
       const shape = op.path.replace(/\{(\w+)\}/g, "(?<$1>[^/]+)");
       const found = op.method === (init.method ?? "GET") ? new RegExp(`^${shape}$`).exec(at) : null;
@@ -92,7 +93,7 @@ describe("the page of a harness's builds", () => {
   beforeEach(() => {
     resetDiscovery();
     clearFakeDom();
-    [sent, on] = [[], {}];
+    [sent, on, rows] = [[], {}, ROWS];
   });
 
   const settled = async () => {
@@ -157,7 +158,7 @@ describe("the page of a harness's builds", () => {
     const opener = labelled(`Roll back to build ${dep(3)}`);
     await press(opener);
     const dialog = under(fakeBody).find((n) => n.tag === "dialog") as FakeNode;
-    for (const named of [dep(3), dep(4), rollbackTwin(dep(3), CTX.id)]) {
+    for (const named of [dep(3), dep(4), rollbackTwin(dep(3), dep(4), CTX.id)]) {
       expect(dialog.textContent).toContain(named);
     }
     // Focus is on the answer that changes nothing.
@@ -171,8 +172,34 @@ describe("the page of a harness's builds", () => {
     });
     await press(opener);
     await press(button("Roll back"));
-    expect(sent.at(-1)).toMatchObject({ id: "deployments.rollback", body: { to: dep(3) } });
+    expect(sent.at(-1)).toMatchObject({
+      id: "deployments.rollback",
+      body: { from: dep(4), to: dep(3) },
+    });
     expect(fakeBody.textContent).toContain("Only the owner may go back to this build.");
+  });
+
+  test("another build runs by now: nothing is done, and the page shows which", async () => {
+    await open();
+    on["deployments.rollback"] = () => ({
+      status: 409,
+      body: {
+        error: { code: "conflict", reason: "build_changed", message: "Another build runs now." },
+      },
+    });
+    rows = [
+      row(6, "active", { gates: "passed", kept: true }),
+      row(4, "superseded", { gates: "passed", kept: true }),
+      ...ROWS.slice(2),
+    ];
+    await press(labelled(`Roll back to build ${dep(3)}`));
+    await press(button("Roll back"));
+    expect(sent.at(-1)?.body).toEqual({ from: dep(4), to: dep(3) });
+    const shown = fakeBody.textContent;
+    expect([shown.includes("Another build runs now."), shown.includes(dep(6))]).toEqual([
+      true,
+      true,
+    ]);
   });
 
   test("a rehearsal of a build is typed there, and what it showed is drawn when it ended", async () => {

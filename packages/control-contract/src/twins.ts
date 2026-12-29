@@ -234,6 +234,8 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
   "{dir}": /^[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]*$/,
   "{dep}": DEPLOYMENT_ID_RE,
+  /** The deployment a rollback leaves. */
+  "{from}": DEPLOYMENT_ID_RE,
   "{psn}": /^psn_[0-9a-hjkmnp-tv-z]{26}$/,
   "{pcl}": /^pcl_[0-9a-hjkmnp-tv-z]{26}$/,
   "{pgr}": /^pgr_[0-9a-hjkmnp-tv-z]{26}$/,

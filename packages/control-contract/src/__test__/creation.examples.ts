@@ -193,7 +193,12 @@ const SESSION_EXAMPLES = {
   creationGenerateRequest: {},
   creationBuildRequest: { check: true },
   creationRehearseRequest: { case: "rehearsal_01", code: "none", jobsPerWeek: 5 },
-  creationActivateRequest: { host: "here", start: true, acknowledge: ["unbounded-spend"] },
+  creationActivateRequest: {
+    deployment: DEP,
+    host: "here",
+    start: true,
+    acknowledge: ["unbounded-spend"],
+  },
   creationActivateAnswer: {
     receipt: RECEIPT,
     session: CRS,

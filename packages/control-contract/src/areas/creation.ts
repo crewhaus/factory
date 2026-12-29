@@ -1567,6 +1567,11 @@ export type CreationRehearseRequest = {
 };
 
 export type CreationActivateRequest = {
+  /**
+   * The build whose checks the person was shown, by id. Another build is there now: `409`
+   * `build_changed`, whose details hold that one's checks, and nothing is written.
+   */
+  readonly deployment: string;
   readonly host: ActivationHost;
   /** Also start it, when it is one that keeps running. */
   readonly start: boolean;
@@ -1780,7 +1785,7 @@ const CREATE_TWINS = {
   build: { argv: ["create", "build", "{crs}"] },
   rehearse: { argv: ["create", "rehearse", "{crs}"] },
   gates: { argv: ["create", "gates", "{crs}"] },
-  activate: { argv: ["create", "activate", "{crs}"] },
+  activate: { argv: ["create", "activate", "{crs}", "--deployment", "{dep}"] },
   rehearsals: { argv: ["rehearse", "list", "--harness", "{hrn}"] },
   rehearsal: { argv: ["rehearse", "show", "{rh}", "--harness", "{hrn}"] },
   rehearseBuild: { argv: ["rehearse", "run", "--deployment", "{dep}", "--harness", "{hrn}"] },

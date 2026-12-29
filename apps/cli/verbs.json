@@ -1683,6 +1683,10 @@
               "takesValue": false
             },
             {
+              "name": "deployment",
+              "takesValue": true
+            },
+            {
               "name": "host",
               "takesValue": true
             },

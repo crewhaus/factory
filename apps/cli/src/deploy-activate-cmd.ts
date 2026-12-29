@@ -73,7 +73,7 @@ export const DEPLOY_ACTIVATE_USAGE: readonly string[] = [
   "                       rehearsal-unsupported, unbounded-spend, cost-unknown",
   "  crewhaus deploy gates [<dep>] [--harness <hrn|dir>] [--json]",
   "                                      what an activation still needs",
-  "  crewhaus deploy rollback --to previous|<dep> [--harness <hrn|dir>] [--json]",
+  "  crewhaus deploy rollback --to previous|<dep> [--from <dep>] [--harness <hrn|dir>] [--json]",
   "                                      run an earlier build again",
   "  crewhaus deploy list [--harness <hrn|dir>] [--json]",
   "                                      this harness's deployments, newest first",

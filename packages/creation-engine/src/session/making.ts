@@ -334,6 +334,90 @@ const WHAT: Readonly<Record<MadeStep, string>> = {
 
 export type MadeStepOptions = Pick<LeaseOptions, "now" | "homeJob"> & { readonly cmd: string };
 
+/** Begin a step of a held setup as the command `cmd`, and answer how it ended. */
+export type BeginStep = (
+  cmd: string,
+  run: (harness: HarnessMade) => Promise<StepEnd | undefined>,
+) => Promise<StepEnd>;
+
+/**
+ * Hold a setup for one step on the harness it made. `work` runs with the session held and
+ * nothing written yet: it may look, refuse, or begin the step under its receipt. The session is
+ * let go once `work` and the step it began have ended.
+ *
+ * First consumers: {@link runMadeStep}, and an activation, which looks first whether the build
+ * is still the one a person was shown.
+ */
+export function holdMade<T>(
+  root: string,
+  crs: string,
+  step: MadeStep,
+  opts: Omit<MadeStepOptions, "cmd">,
+  work: (begin: BeginStep) => Promise<T>,
+): Promise<T> {
+  const { now, homeJob } = opts;
+  let begun: { readonly cmd: string; readonly ends: Promise<StepEnd> } | undefined;
+  let end: StepEnd | undefined;
+  const lease = {
+    what: WHAT[step],
+    state: "live",
+    ...(now !== undefined ? { now } : {}),
+    ...(homeJob === true ? { homeJob } : {}),
+    command: {
+      kind: `creation.${step}`,
+      get cmd() {
+        return begun?.cmd;
+      },
+      did: () => end?.state === "succeeded",
+    },
+  } as const;
+  const begin: BeginStep = (cmd, run) => {
+    const move: Move = { cmd, ...(now !== undefined ? { now } : {}) };
+    followMade(root, crs, move);
+    const { head } = readSession(root, crs);
+    const harness = madeHarness(root, crs);
+    if (step !== "activate" && !UNACTIVATED.has(head.state)) {
+      throw new SessionError(
+        "illegal",
+        "This harness was activated. Build and rehearse it on its Deployments page.",
+      );
+    }
+    transition(root, crs, step, "working", move);
+    const ended = (said: StepEnd | undefined): StepEnd => {
+      const seen = said ?? observedStep(harness.dir, step, cmd);
+      // At work with nobody running it any more: it was stopped part way.
+      end = seen === undefined || seen.state === "working" ? { state: "failed" } : seen;
+      endStep(root, crs, step, end, move);
+      followHarness(root, crs, harness.dir, move);
+      return end;
+    };
+    let going: Promise<StepEnd | undefined>;
+    try {
+      going = run(harness);
+    } catch (err) {
+      endStep(root, crs, step, { state: "failed" }, move);
+      throw err;
+    }
+    const ends = going.then(ended, (err: unknown) => {
+      endStep(root, crs, step, { state: "failed" }, move);
+      throw err;
+    });
+    // Heard below, once `work` has ended too.
+    ends.catch(() => {});
+    begun = { cmd, ends };
+    return ends;
+  };
+  const over = async (working: Promise<T>): Promise<T> => {
+    try {
+      return await working;
+    } finally {
+      await begun?.ends;
+    }
+  };
+  // What `work` throws before it waits for anything is thrown from here, with nothing begun.
+  return underLease(root, crs, lease, () => over(work(begin)));
+}
+
 /**
  * Run one step on the harness a session made, holding the session until it ended. `run` starts
  * the work and resolves when it is over; the harness's records then say how it ended, unless
@@ -351,51 +435,8 @@ export function runMadeStep(
   opts: MadeStepOptions,
   run: (harness: HarnessMade) => Promise<StepEnd | undefined>,
 ): Promise<StepEnd> {
-  const { cmd, now, homeJob } = opts;
-  const move: Move = { cmd, ...(now !== undefined ? { now } : {}) };
-  const command = {
-    kind: `creation.${step}`,
-    cmd,
-    did: (end: StepEnd) => end.state === "succeeded",
-  } as const;
-  const lease = {
-    what: WHAT[step],
-    state: "live",
-    ...(now !== undefined ? { now } : {}),
-    ...(homeJob === true ? { homeJob } : {}),
-    command,
-  } as const;
-  return underLease(root, crs, lease, () => {
-    followMade(root, crs, move);
-    const { head } = readSession(root, crs);
-    const harness = madeHarness(root, crs);
-    if (step !== "activate" && !UNACTIVATED.has(head.state)) {
-      throw new SessionError(
-        "illegal",
-        "This harness was activated. Build and rehearse it on its Deployments page.",
-      );
-    }
-    transition(root, crs, step, "working", move);
-    const ended = (said: StepEnd | undefined): StepEnd => {
-      const end = said ?? observedStep(harness.dir, step, cmd);
-      // At work with nobody running it any more: it was stopped part way.
-      const how: StepEnd = end === undefined || end.state === "working" ? { state: "failed" } : end;
-      endStep(root, crs, step, how, move);
-      followHarness(root, crs, harness.dir, move);
-      return how;
-    };
-    let going: Promise<StepEnd | undefined>;
-    try {
-      going = run(harness);
-    } catch (err) {
-      endStep(root, crs, step, { state: "failed" }, move);
-      throw err;
-    }
-    return going.then(ended, (err: unknown) => {
-      endStep(root, crs, step, { state: "failed" }, move);
-      throw err;
-    });
-  });
+  const { cmd, ...hold } = opts;
+  return holdMade(root, crs, step, hold, (begin) => begin(cmd, run));
 }
 
 /**

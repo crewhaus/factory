@@ -733,6 +733,7 @@ export const rehearsalCreateRequest = z
 
 export const creationActivateRequest = z
   .object({
+    deployment: deploymentId,
     host: oneOf(ACTIVATION_HOSTS),
     start: z.boolean(),
     acknowledge: z.array(oneOf(ACTIVATION_ACKNOWLEDGEMENTS)).max(3).optional(),

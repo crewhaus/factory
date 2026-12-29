@@ -20006,8 +20006,9 @@ async function runDeploy(args: ParsedArgs, action: string): Promise<void> {
         "       [--host here|service] [--ack <name>]...      make a prepared build the one this\n" +
         "       [--no-autostart] [--json]                    harness runs (newest prepared by default)\n" +
         "  crewhaus deploy gates [<dep>] [--harness <hrn|dir>] [--json]   what that still needs\n" +
-        "  crewhaus deploy rollback --to previous|<dep> [--harness <hrn|dir>] [--json]\n" +
-        "                                                    run an earlier build of it again\n" +
+        "  crewhaus deploy rollback --to previous|<dep> [--from <dep>] [--harness <hrn|dir>]\n" +
+        "       [--json]                                     run an earlier build of it again; with\n" +
+        "                                                    --from, only while that build runs\n" +
         "  crewhaus deploy list [--harness <hrn|dir>] [--json]   this harness's deployments\n" +
         "\n" +
         "  --require-approval  refuse to flip a PROTECTED env's pin (declared in\n" +

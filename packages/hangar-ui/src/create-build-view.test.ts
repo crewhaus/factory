@@ -557,7 +557,7 @@ describe("the pages, used", () => {
         line("rehearsal", "not-run", { say: "This build was not rehearsed.", verb: "x" }),
         ...ALL_PASSED.slice(1),
       ];
-      on["creation.gates"] = () => ok({ owner: true, gates: missing });
+      on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: missing });
       await open(ready());
       expect(under(find("create-checks")).filter((n) => n.tag === "li")).toHaveLength(5);
       expect(page()).toContain("This build was not rehearsed.");
@@ -571,7 +571,7 @@ describe("the pages, used", () => {
       expect(said.at(-1)).toContain("Its keys are missing.");
       expect(sentAs("notifications.preferences.put")).toEqual([]);
       // The way to rehearse it is on the line that asks for it.
-      on["creation.gates"] = () => ok({ owner: true, gates: missing });
+      on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: missing });
       await open(ready());
       await press("create-to-rehearse");
       expect(title()).toBe("Build and rehearse");
@@ -579,11 +579,11 @@ describe("the pages, used", () => {
 
     test("only the owner confirms what cannot be shown, one box each, and unticked", async () => {
       const needs = [line("spend", "needs-owner", { say: "No limit.", ack: ["unbounded-spend"] })];
-      on["creation.gates"] = () => ok({ owner: false, gates: needs });
+      on["creation.gates"] = () => ok({ deployment: DEP, owner: false, gates: needs });
       await open(ready());
       expect(find("create-ack-unbounded-spend")).toBeNull();
       expect(page()).toContain(BUILD_COPY.ownerOnly);
-      on["creation.gates"] = () => ok({ owner: true, gates: needs });
+      on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: needs });
       await open(ready());
       expect(find("create-ack-unbounded-spend").checked).toBe(false);
       await press("create-activate");
@@ -592,9 +592,63 @@ describe("the pages, used", () => {
       on["creation.activate"] = activated;
       await press("create-activate");
       expect(sentAs("creation.activate")).toEqual([
-        { host: "here", start: true, acknowledge: ["unbounded-spend"] },
+        { deployment: DEP, host: "here", start: true, acknowledge: ["unbounded-spend"] },
       ]);
       expect([title(), focused()]).toEqual(["Your harness is activated", "create-heading"]);
+    });
+
+    test("another build finished meanwhile: its checks are drawn, no tick is kept, and the button asks again", async () => {
+      const NEWER = "dep_01m76e6f05hp514w9j4v3qymkb";
+      const needs = [line("spend", "needs-owner", { say: "No limit.", ack: ["unbounded-spend"] })];
+      on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: needs });
+      await open(ready());
+      expect(page()).toContain(`--deployment ${DEP}`);
+      find("create-ack-unbounded-spend").checked = true;
+      const says = "A newer build is there now. Look at its checks, then activate it.";
+      const newer = [
+        line("connections", "failed", { say: "No key is set." }),
+        line("spend", "needs-owner", { say: "No limit here either.", ack: ["unbounded-spend"] }),
+      ];
+      on["creation.activate"] = () =>
+        refused(409, "build_changed", says, {
+          details: { deployment: NEWER, owner: true, gates: newer },
+        });
+      // Two presses at once: one request.
+      find("create-activate").focus();
+      find("create-activate").click();
+      find("create-activate").click();
+      await settled();
+      expect(sentAs("creation.activate")).toHaveLength(1);
+      expect([title(), focused(), said.at(-1)]).toEqual([
+        "Activate",
+        "create-activate",
+        expect.stringContaining(says),
+      ]);
+      expect(find("create-checks").textContent).toContain("No key is set.");
+      expect(find("create-ack-unbounded-spend").checked).toBe(false);
+      expect(page()).toContain(`--deployment ${NEWER}`);
+      expect(page()).not.toContain(DEP);
+      expect(sentAs("notifications.preferences.put")).toEqual([]);
+      // Pressed again, it asks for the owner's word again, and then names the newer build.
+      await press("create-activate");
+      expect([sentAs("creation.activate").length, focused()]).toEqual([
+        1,
+        "create-ack-unbounded-spend",
+      ]);
+      find("create-ack-unbounded-spend").checked = true;
+      on["creation.activate"] = activated;
+      await press("create-activate");
+      expect(sentAs("creation.activate").at(-1)).toMatchObject({ deployment: NEWER });
+    });
+
+    test("checks that cannot be read are read again, and nothing is activated blind", async () => {
+      on["creation.gates"] = () => refused(503, "unavailable", "Not now.");
+      await open(ready());
+      expect(find("create-activate")).toBeNull();
+      expect(page()).toContain("Not now.");
+      on["creation.gates"] = () => ok({ deployment: DEP, owner: true, gates: ALL_PASSED });
+      await press("create-look");
+      expect(find("create-activate").textContent).toBe("Activate it");
     });
 
     test("a server is explained and nothing is sent; a missing service has its command", async () => {
@@ -630,7 +684,9 @@ describe("the pages, used", () => {
       expect(find("create-host-here")).toBeNull();
       on["creation.activate"] = activated;
       await press("create-activate");
-      expect(sentAs("creation.activate")).toEqual([{ host: "here", start: false }]);
+      expect(sentAs("creation.activate")).toEqual([
+        { deployment: DEP, host: "here", start: false },
+      ]);
     });
 
     test("ticked, the summary is a request of its own after the activation; unticked, none is sent", async () => {
@@ -710,6 +766,8 @@ describe("the pages, used", () => {
         return ok({ start: { state: "starting" } });
       };
       await press("create-start-again");
+      // The build that runs is named, not whichever is the newest.
+      expect(sentAs("creation.activate").at(-1)).toMatchObject({ deployment: DEP });
       expect(find("create-start-says").textContent).toBe(BUILD_COPY.starting);
       expect(find("create-start-again")).toBeNull();
     });

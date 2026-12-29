@@ -268,7 +268,7 @@ describe("every served operation answers its row's shape", () => {
       "creation.gates": { path: `/api/v1/creation/${crs}/gates` },
       "creation.activate": {
         path: `/api/v1/creation/${crs}/activate`,
-        body: { host: "here", start: false },
+        body: { deployment: mintId("dep"), host: "here", start: false },
       },
       "creation.corrections.add": {
         path: `/api/v1/creation/${crs}/corrections`,
@@ -284,7 +284,7 @@ describe("every served operation answers its row's shape", () => {
       "deployments.prepare": { path: `/api/v1/harnesses/${a.id}/builds`, body: {} },
       "deployments.rollback": {
         path: `/api/v1/harnesses/${a.id}/deployments/rollback`,
-        body: { to: "previous" },
+        body: { from: mintId("dep"), to: "previous" },
       },
       "creation.resume": { path: `/api/v1/creation/${crs}/resume`, body: {} },
       "creation.cancel": { path: `/api/v1/creation/${crs}/cancel`, body: {} },

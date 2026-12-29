@@ -50,7 +50,34 @@ export type RollbackRequest = Pick<
 > & {
   /** `previous`, or the deployment whose build to go back to. */
   readonly to: "previous" | string;
+  /**
+   * The deployment that runs now, as the person was shown it: over another one nothing is done.
+   * Absent for a head that decides from the records themselves.
+   */
+  readonly from?: string;
 };
+
+/**
+ * Why a rollback asked for over `from` is not made: another build runs by now. `undefined` when
+ * it is the one that runs, or none was named.
+ *
+ * First consumers: {@link rollbackDeployment}, and Home before it writes a receipt.
+ */
+export function otherBuildRuns(
+  active: LedgerRecord | undefined,
+  from: string | undefined,
+):
+  | (Extract<ActivationAnswer, { readonly ok: false }> & { readonly reason: "build_changed" })
+  | undefined {
+  if (from === undefined || active === undefined || active["id"] === from) return undefined;
+  return {
+    ok: false,
+    code: "conflict",
+    reason: "build_changed",
+    message: `Another build runs now: ${String(active["id"])}. Look at it, then go back again.`,
+    current: active,
+  };
+}
 
 export type RollbackAnswer =
   | (Extract<ActivationAnswer, { readonly ok: true }> & {
@@ -60,7 +87,7 @@ export type RollbackAnswer =
       readonly savedSpecDiffers: boolean;
     })
   | (Extract<ActivationAnswer, { readonly ok: false }> & {
-      readonly reason?: "rollback_unavailable";
+      readonly reason?: "rollback_unavailable" | "build_changed";
       /** The settings only an owner may change that are not the active build's. */
       readonly differs?: readonly string[];
     });
@@ -140,6 +167,8 @@ export async function rollbackDeployment(request: RollbackRequest): Promise<Roll
   const active = read.state === "present" ? read.active : undefined;
   if (active === undefined)
     return unavailable("No build is active here, so there is none to go back from.");
+  const changed = otherBuildRuns(active, request.from);
+  if (changed !== undefined) return changed;
   const target =
     to === "previous" ? previousDeployment(records, active) : records.find((r) => r["id"] === to);
   if (target === undefined) {

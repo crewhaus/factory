@@ -862,7 +862,7 @@ export const deploymentRollbackAnswer = z
   .passthrough();
 
 export const deploymentRollbackRequest = z
-  .object({ to: z.union([z.literal("previous"), deploymentId]) })
+  .object({ from: deploymentId, to: z.union([z.literal("previous"), deploymentId]) })
   .strict();
 
 /** What activating a build still needs: one row per check, each with what puts it right. */

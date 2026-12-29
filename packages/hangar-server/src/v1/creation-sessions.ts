@@ -61,6 +61,7 @@ import {
 } from "@crewhaus/creation-engine";
 import {
   type AgreementDraft,
+  type BeginStep,
   type HarnessChecks,
   SESSION_FILES_REFUSED,
   SessionError,
@@ -77,6 +78,7 @@ import {
   currentBuild,
   editAgreement,
   editIntent,
+  holdMade,
   isFileError,
   keepsRunning,
   leaveOut,
@@ -275,7 +277,25 @@ type ActOptions = {
   readonly open?: boolean;
   /** Why the command holding the session stops this one; `undefined` when it does not. */
   readonly busy?: (holder: SessionHolder) => SessionError | undefined;
+  /** Submits the command with the session held already: what this refuses leaves no receipt. */
+  readonly hold?: (submit: () => Promise<Submitted<Ended>>) => Promise<Submitted<Ended>>;
 };
+
+/** What a session could not be held for, in the words every head answers. */
+async function whileHeld<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (err) {
+    if (err instanceof SessionError) throw sessionRefusal(err);
+    if (!isFileError(err)) throw err;
+    throw new V1Error({
+      status: 503,
+      code: "unavailable",
+      reason: "not_written",
+      message: SESSION_FILES_REFUSED,
+    });
+  }
+}
 
 /** A repeat of a command: what it answered, or the refusal it was given the first time. */
 function repeated(ctx: V1Context, crs: string | undefined, replay: Submitted<unknown>) {
@@ -317,7 +337,7 @@ async function act(
   ctx: V1Context,
   crs: string | undefined,
   run: (receipt: CommandReceipt) => Extra | Promise<Extra>,
-  { on, open = false, busy = sessionBusy }: ActOptions = {},
+  { on, open = false, busy = sessionBusy, hold }: ActOptions = {},
 ) {
   const command =
     on !== undefined
@@ -328,53 +348,55 @@ async function act(
   const holder = crs !== undefined ? sessionHolder(rootOf(ctx), crs) : undefined;
   const held = holder !== undefined ? busy(holder) : undefined;
   if (held !== undefined) throw sessionRefusal(held);
-  const submitted = await submitCommand<Ended>(ctx, {
-    ...command,
-    effect: async (receipt) => {
-      try {
-        const extra = await run(receipt);
-        const made = crs ?? (extra["session"] as string | undefined);
-        return {
-          ...(open
-            ? {}
-            : {
-                settle: {
-                  state: "succeeded" as const,
-                  effects: [
-                    {
-                      kind: "creation",
-                      ...(made !== undefined ? { ref: refOf(made) } : {}),
-                      status: "done" as const,
-                    },
-                  ],
-                },
-              }),
-          value: { extra },
-        };
-      } catch (err) {
-        const refused =
-          err instanceof V1Error
-            ? err
-            : err instanceof SessionError
-              ? sessionRefusal(err)
-              : undefined;
-        if (refused === undefined) {
-          if (!isFileError(err)) throw err;
+  const submit = () =>
+    submitCommand<Ended>(ctx, {
+      ...command,
+      effect: async (receipt) => {
+        try {
+          const extra = await run(receipt);
+          const made = crs ?? (extra["session"] as string | undefined);
           return {
-            settle: { state: "failed" as const, outcome: outcomeOf("unavailable") },
-            value: { refused: notWritten(SESSION_FILES_REFUSED, receipt) },
+            ...(open
+              ? {}
+              : {
+                  settle: {
+                    state: "succeeded" as const,
+                    effects: [
+                      {
+                        kind: "creation",
+                        ...(made !== undefined ? { ref: refOf(made) } : {}),
+                        status: "done" as const,
+                      },
+                    ],
+                  },
+                }),
+            value: { extra },
+          };
+        } catch (err) {
+          const refused =
+            err instanceof V1Error
+              ? err
+              : err instanceof SessionError
+                ? sessionRefusal(err)
+                : undefined;
+          if (refused === undefined) {
+            if (!isFileError(err)) throw err;
+            return {
+              settle: { state: "failed" as const, outcome: outcomeOf("unavailable") },
+              value: { refused: notWritten(SESSION_FILES_REFUSED, receipt) },
+            };
+          }
+          return {
+            settle: {
+              state: "rejected" as const,
+              outcome: outcomeOf(refused.input.code as ErrorCode),
+            },
+            value: { refused },
           };
         }
-        return {
-          settle: {
-            state: "rejected" as const,
-            outcome: outcomeOf(refused.input.code as ErrorCode),
-          },
-          value: { refused },
-        };
-      }
-    },
-  });
+      },
+    });
+  const submitted = await (hold === undefined ? submit() : whileHeld(hold(submit)));
   // The same key, sent twice at once: the other one is the command.
   if (submitted.replayed) return repeated(ctx, crs, submitted);
   const value = submitted.value;
@@ -813,7 +835,7 @@ function track(ctx: V1Context, crs: string, step: Promise<unknown>, job?: Starte
   const over = step.then(
     () => undefined,
     (err: unknown) => {
-      if (err instanceof V1Error) return;
+      if (err instanceof V1Error || err instanceof SessionError) return;
       ctx.deps.onWarn(`hangar-server: a setup's step did not end: ${(err as Error).message}`);
     },
   );
@@ -929,12 +951,26 @@ async function startNow(ctx: V1Context, { entry, dir }: Made): Promise<CreationS
 
 type Activated = { readonly extra: Extra } | { readonly refused: V1Error };
 
+/** Another build is there than the one a person was shown: refused, with that one's checks. */
+async function buildChanged(ctx: V1Context, { entry, dir }: Made, dep: string): Promise<V1Error> {
+  const { owner, gates } = await gatesAnswer(ctx, entry, dir, dep);
+  return new V1Error({
+    status: 409,
+    code: "conflict",
+    reason: "build_changed",
+    message: "A newer build is there now. Look at its checks, then activate it.",
+    details: { deployment: dep, owner, gates },
+  });
+}
+
 /** What a person may be told to run where the harness is: with its folder, to who may see it. */
 const inFolder = (viewer: SessionViewer, dir: string, command: string): string =>
   viewer.managesRegistry ? `cd ${shellWord(dir)} && ${command}` : command;
 
 /**
- * Activate the build, then start the harness when that was asked for and it keeps running. The
+ * Activate the build the person was shown: with the session held, and before anything is
+ * written, it has to be the one an activation would take now. Then start the harness when that
+ * was asked for and it keeps running. The
  * packages of a build that never ran here are installed first, by a job; the answer comes
  * before that, and the session says how it ended. Nothing after the activation undoes it.
  */
@@ -943,97 +979,112 @@ const activate: V1Handler = async (ctx) => {
   refuseServices(ctx, "Activating a build");
   const made = harnessMade(ctx, crs, "h.deploy");
   const { entry, dir } = made;
-  const { host, start: asksToStart, acknowledge } = ctx.body as CreationActivateRequest;
+  const body = ctx.body as CreationActivateRequest;
+  const { deployment: shown, host, start: asksToStart, acknowledge } = body;
   if (asksToStart) harnessMade(ctx, crs, "h.control");
   const ask = { host, ...(acknowledge !== undefined ? { acknowledge } : {}) };
   checkActivation(ctx, dir, ask);
-  const target = buildOf(crs, made);
+  buildOf(crs, made);
   const move = { now: () => new Date(ctx.deps.now()) };
+  let confirmed: { readonly build: LedgerRecord; readonly begin: BeginStep } | undefined;
+  const hold = async (submit: () => Promise<Submitted<Ended>>) => {
+    const submitted = Promise.withResolvers<Submitted<Ended>>();
+    const over = holdMade(
+      rootOf(ctx),
+      crs,
+      "activate",
+      { homeJob: true, ...move },
+      async (begin) => {
+        const build = buildOf(crs, made);
+        if (build["id"] !== shown) throw await buildChanged(ctx, made, String(build["id"]));
+        confirmed = { build, begin };
+        submitted.resolve(await submit());
+      },
+    );
+    track(ctx, crs, over);
+    over.catch(submitted.reject);
+    return submitted.promise;
+  };
   return act(
     ctx,
     crs,
     async (receipt) => {
+      if (confirmed === undefined) throw new Error("an activation was not held");
+      const { build, begin } = confirmed;
       const answered = Promise.withResolvers<Activated>();
-      const stepEnds = runMadeStep(
-        rootOf(ctx),
-        crs,
-        "activate",
-        { cmd: receipt.id, homeJob: true, ...move },
-        async (): Promise<StepEnd> => {
-          let record = target;
-          // One that runs already, activated somewhere else, is what this setup came to.
-          if (record["state"] !== "active") {
-            const answer = await activateBuild(ctx, entry, dir, String(record["id"]), ask, receipt);
-            if (!answer.ok) {
-              answered.resolve({ refused: activationRefusal(answer, entry) });
-              return { state: "pending" };
-            }
-            record = answer.record;
+      const stepEnds = begin(receipt.id, async (): Promise<StepEnd> => {
+        let record = build;
+        // One that runs already, activated somewhere else, is what this setup came to.
+        if (record["state"] !== "active") {
+          const answer = await activateBuild(ctx, entry, dir, String(record["id"]), ask, receipt);
+          if (!answer.ok) {
+            answered.resolve({ refused: activationRefusal(answer, entry) });
+            return { state: "pending" };
           }
-          markActivated(rootOf(ctx), crs, { cmd: receipt.id, ...move });
-          const deployment = servedDeployment(record, entry);
-          const done = (start?: CreationStartView) =>
-            answered.resolve({
-              extra: { harness: entry.id, deployment, ...(start !== undefined ? { start } : {}) },
-            });
-          const artifact = artifactOf(record);
-          const { shape } = (record["artifact"] ?? {}) as { readonly shape?: string };
-          if (artifact === undefined || shape === undefined || !keepsRunning(shape)) {
-            done();
-            return { state: "succeeded" };
-          }
-          const install = installCommand(dir, artifact);
-          if (!asksToStart) {
-            done({
-              state: "not-started",
-              message:
-                install === undefined
-                  ? "It stays stopped until you start it."
-                  : "Its packages have to be installed before it starts.",
-              verb:
-                install === undefined
-                  ? `crewhaus daemon start ${entry.id}`
-                  : inFolder(viewer, dir, install),
-            });
-            return { state: "succeeded" };
-          }
-          if (install === undefined) {
-            done(await startNow(ctx, made));
-            return { state: "succeeded" };
-          }
-          let job: StartedJob;
-          try {
-            job = startHarnessJob(
-              ctx,
-              entry,
-              { kind: INSTALL_JOB_KIND, argv: installJobArgv() },
-              { by: receipt.actor },
-            );
-          } catch {
-            done({
-              state: "not-started",
-              message: "Its packages have to be installed before it starts.",
-              verb: inFolder(viewer, dir, install),
-            });
-            return { state: "needs-user-action", remedy: "install-runtime-packages" };
-          }
-          done({ state: "installing" });
-          const ended = await job.ended;
-          if (ended?.state !== "done") {
-            return { state: "needs-user-action", remedy: "install-runtime-packages" };
-          }
-          await startNow(ctx, made);
+          record = answer.record;
+        }
+        markActivated(rootOf(ctx), crs, { cmd: receipt.id, ...move });
+        const deployment = servedDeployment(record, entry);
+        const done = (start?: CreationStartView) =>
+          answered.resolve({
+            extra: { harness: entry.id, deployment, ...(start !== undefined ? { start } : {}) },
+          });
+        const artifact = artifactOf(record);
+        const { shape } = (record["artifact"] ?? {}) as { readonly shape?: string };
+        if (artifact === undefined || shape === undefined || !keepsRunning(shape)) {
+          done();
           return { state: "succeeded" };
-        },
-      );
+        }
+        const install = installCommand(dir, artifact);
+        if (!asksToStart) {
+          done({
+            state: "not-started",
+            message:
+              install === undefined
+                ? "It stays stopped until you start it."
+                : "Its packages have to be installed before it starts.",
+            verb:
+              install === undefined
+                ? `crewhaus daemon start ${entry.id}`
+                : inFolder(viewer, dir, install),
+          });
+          return { state: "succeeded" };
+        }
+        if (install === undefined) {
+          done(await startNow(ctx, made));
+          return { state: "succeeded" };
+        }
+        let job: StartedJob;
+        try {
+          job = startHarnessJob(
+            ctx,
+            entry,
+            { kind: INSTALL_JOB_KIND, argv: installJobArgv() },
+            { by: receipt.actor },
+          );
+        } catch {
+          done({
+            state: "not-started",
+            message: "Its packages have to be installed before it starts.",
+            verb: inFolder(viewer, dir, install),
+          });
+          return { state: "needs-user-action", remedy: "install-runtime-packages" };
+        }
+        done({ state: "installing" });
+        const ended = await job.ended;
+        if (ended?.state !== "done") {
+          return { state: "needs-user-action", remedy: "install-runtime-packages" };
+        }
+        await startNow(ctx, made);
+        return { state: "succeeded" };
+      });
       // An error before the answer is the answer; one after it is Home's own to say.
       stepEnds.catch(answered.reject);
-      track(ctx, crs, stepEnds);
       const answer = await answered.promise;
       if ("refused" in answer) throw answer.refused;
       return answer.extra;
     },
-    { on: made },
+    { on: made, hold },
   );
 };
 

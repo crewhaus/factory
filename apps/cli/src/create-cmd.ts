@@ -152,7 +152,7 @@ export const CLI_FAMILY = {
       },
     },
     gates: { flags: COMMON },
-    activate: { flags: { ...COMMON, host: "value", ack: "values" } },
+    activate: { flags: { ...COMMON, deployment: "value", host: "value", ack: "values" } },
     resume: { flags: COMMON },
     cancel: { flags: COMMON },
     cleanup: {
@@ -174,7 +174,17 @@ export type CreateDeps = {
   readonly templates?: () => Promise<TemplateOffer>;
   /** Runs `crewhaus` in a harness's folder. Absent: this program, in a process of its own. */
   readonly runSelf?: RunSelf;
+  /** Prints a line before a command goes on, for the person at a terminal. Absent: nobody is there. */
+  readonly tell?: (line: string) => void;
 };
+
+/** Says a line at this terminal at once; nobody is told when the output goes somewhere else. */
+const atTerminal = (): ((line: string) => void) | undefined =>
+  process.stdout.isTTY === true
+    ? (line) => {
+        process.stdout.write(`${terminalSafe(line)}\n`);
+      }
+    : undefined;
 
 export type CreateOutput = { readonly lines: readonly string[]; readonly exitCode: number };
 
@@ -192,7 +202,8 @@ const USAGE = [
   "       crewhaus create rehearse <session> [--case <id> | --input-file <file>]",
   "                             [--allow-code sandbox|host] [--jobs-per-week <n>]",
   "       crewhaus create gates <session>",
-  "       crewhaus create activate <session> [--host here|service] [--ack <name>]...",
+  "       crewhaus create activate <session> --deployment <dep> [--host here|service]",
+  "                             [--ack <name>]...   (in a terminal, the newest build)",
   "       crewhaus create resume | cancel <session>",
   "       crewhaus create cleanup <session> [--yes] [--only <id>]... [--confirm-name <folder>]",
   "       crewhaus create model [set <provider>/<model> [--key-variable NAME]] [--clear]",
@@ -284,6 +295,8 @@ export type Context = {
   readonly templates: () => Promise<TemplateOffer>;
   /** Runs this `crewhaus` in a harness's folder: a build and a rehearsal are its own commands. */
   readonly runSelf: RunSelf;
+  /** Says a line to the person at a terminal before the command goes on; absent with nobody there. */
+  readonly tell?: (line: string) => void;
 };
 
 function contextOf(
@@ -295,7 +308,9 @@ function contextOf(
   const hangarRoot = resolveHangarRoot(env);
   const identity = deps.identity ?? currentLocalIdentity();
   const owner = homeOwnerCheck(env, { identity });
+  const tell = deps.tell ?? atTerminal();
   return {
+    ...(tell !== undefined ? { tell } : {}),
     verb,
     args,
     json: args.booleans.has("json"),
@@ -652,8 +667,12 @@ export function nextCommand(view: NextOf, step: ResumePlan["retry"]): string {
     case "reflect":
     case "build":
     case "rehearse":
-    case "activate":
       return `crewhaus create ${step} ${view.id}`;
+    case "activate": {
+      // It names the build it is said of: a newer one is then refused, never taken instead.
+      const build = view.built?.build?.deployment;
+      return `crewhaus create activate ${view.id}${build !== undefined ? ` --deployment ${build}` : ""}`;
+    }
     case "generate": {
       const [missing] = view.missing;
       return missing !== undefined ? answer(missing) : `crewhaus create generate ${view.id}`;

@@ -15,7 +15,7 @@ import type {
   DeploymentPrepareRequest,
   DeploymentRollbackRequest,
 } from "@crewhaus/control-contract";
-import { deploymentsLedger } from "@crewhaus/control-records";
+import { deploymentsLedger, readDeployments } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
   type ActivationAnswer,
@@ -25,6 +25,7 @@ import {
   gatesOf,
   isHarnessOwner,
   isServiceActor,
+  otherBuildRuns,
   outcomeOf,
   pageObjects,
   rollbackDeployment,
@@ -37,7 +38,7 @@ import { V1Error } from "./errors";
 import { startHarnessJob, submitHarnessJob } from "./harness-jobs";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
-import { acceptedAnswer, submitCommand } from "./submit";
+import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
 
 /** A deployment row as served: the ledger's own fields left out, and its harness named. */
 export function servedDeployment(
@@ -307,11 +308,19 @@ const prepare: V1Handler = async (ctx) => {
 const rollback: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOr409(entry);
-  const { to } = ctx.body as DeploymentRollbackRequest;
+  const { from, to } = ctx.body as DeploymentRollbackRequest;
   refuseServices(ctx, "Going back to a build");
+  const command = { target: `home/harness/${entry.id}`, ledger: { harness: dir } };
+  if ((await replayedCommand(ctx, command)) === undefined) {
+    // Before a receipt is written: what the person was shown has to be what runs.
+    const read = readDeployments(dir);
+    const changed = otherBuildRuns(read.state === "present" ? read.active : undefined, from);
+    if (changed !== undefined) throw activationRefusal(changed, entry);
+  }
   return deploying(ctx, entry, dir, `home/harness/${entry.id}`, async (receipt) => {
     const answer = await rollbackDeployment({
       harnessDir: dir,
+      from,
       to,
       actor: receipt.actor,
       actorIsService: isServiceActor(ctx.deps.hangarRoot, receipt.actor),

@@ -814,9 +814,19 @@ export async function activatePage(kit, session, moved, told = null) {
     );
   };
   const checks = el("div", { id: "create-checks" });
-  const drawChecks = (gates) => {
-    // What is ticked stays ticked when the checks are read again.
-    const ticked = new Set([...acks].filter(([, box]) => box.checked).map(([name]) => name));
+  /** The build whose checks are on the page: the one a press activates, and no other. */
+  let shown = asked.ok ? text(asked.body.deployment) : "";
+  const command = el("div");
+  const drawCommand = () => {
+    const line = `crewhaus create activate ${kit.crs()} --deployment ${shown} --host here`;
+    command.replaceChildren(...(shown === "" ? [] : [kit.twin(line)]));
+  };
+  drawCommand();
+  const drawChecks = (gates, isAnother = false) => {
+    // What is ticked stays ticked when the checks are read again, for the same build only.
+    const ticked = new Set(
+      isAnother ? [] : [...acks].filter(([, box]) => box.checked).map(([name]) => name),
+    );
     acks.clear();
     checks.replaceChildren(gateList(gateRows(gates, ctx), extra));
     for (const [name, box] of acks) box.checked = ticked.has(name);
@@ -861,6 +871,7 @@ export async function activatePage(kit, session, moved, told = null) {
       return;
     }
     const body = {
+      deployment: shown,
       host: runs ? host.value() : "here",
       start: runs && start.checked,
       ...(acks.size > 0 ? { acknowledge: [...acks.keys()] } : {}),
@@ -879,7 +890,11 @@ export async function activatePage(kit, session, moved, told = null) {
       },
     );
     if (refused.answer !== null) {
-      drawChecks(refused.answer.error.details.gates);
+      const { reason, details } = refused.answer.error;
+      const isAnother = reason === "build_changed" && text(details.deployment) !== "";
+      if (isAnother) shown = details.deployment;
+      drawCommand();
+      drawChecks(details.gates, isAnother);
       kit.tell(refused.answer.error);
       return;
     }
@@ -887,9 +902,13 @@ export async function activatePage(kit, session, moved, told = null) {
     // A request of its own: whatever it answers, the harness is activated.
     const notice = summary.checked ? await saveSummary(zone()) : null;
     const now = await kit.read();
-    if (now !== null) await activatedPage(kit, now, true, { start: done.start, notice });
+    const told = { deployment: done.deployment?.id, start: done.start, notice };
+    if (now !== null) await activatedPage(kit, now, true, told);
   };
-  const button = kit.button("create-activate", "Activate it", activate, kit.PRIMARY);
+  // With no checks to show there is nothing to confirm: they are read again first.
+  const button = asked.ok
+    ? kit.button("create-activate", "Activate it", activate, kit.PRIMARY)
+    : kit.button("create-look", "Check again", () => kit.show("activate", false), kit.PRIMARY);
   const actions = el("div", { class: "modal-actions" }, [
     kit.button("create-back", "Back", () => kit.show("build")),
     button,
@@ -937,10 +956,7 @@ export async function activatePage(kit, session, moved, told = null) {
           ])
         : null,
       actions,
-      kit.footer([
-        kit.twin(`crewhaus create gates ${kit.crs()}`),
-        kit.twin(`crewhaus create activate ${kit.crs()} --host here`),
-      ]),
+      kit.footer([kit.twin(`crewhaus create gates ${kit.crs()}`), command]),
     ],
     moved,
   );
@@ -964,11 +980,14 @@ async function activatedPage(kit, session, moved, told) {
       ? { text: BUILD_COPY.installing, command: "" }
       : startWords(told?.start);
   const line = el("p", { id: "create-start-says", text: start?.text ?? "" });
+  // The build that runs, and never one that was built since: nobody was shown that one here.
+  const newest = session.built?.build;
+  const active = newest?.state === "active" ? newest.deployment : told?.deployment;
   const retry = async () => {
-    const body = { host: "here", start: true };
+    const body = { deployment: active, host: "here", start: true };
     const done = await kit.act("creation.activate", { params: kit.params(), body });
     const now = done === null ? null : await kit.read();
-    if (now !== null) await activatedPage(kit, now, false, { start: done.start });
+    if (now !== null) await activatedPage(kit, now, false, { ...told, start: done.start });
   };
   kit.draw(
     "activate",
@@ -976,7 +995,9 @@ async function activatedPage(kit, session, moved, told) {
     [
       start === null ? null : line,
       start === null || start.command === "" ? null : commandLine(start.command),
-      needsPackages ? kit.button("create-start-again", "Try again", retry, kit.PRIMARY) : null,
+      needsPackages && active !== undefined
+        ? kit.button("create-start-again", "Try again", retry, kit.PRIMARY)
+        : null,
       told?.notice ? el("p", { class: "muted", id: "create-notice", text: told.notice }) : null,
       card,
       el("p", {}, [
@@ -989,6 +1010,6 @@ async function activatedPage(kit, session, moved, told) {
   void watch(kit, line, async (now) => {
     const isStopped = list(now.steps).some((s) => s?.remedy === "install-runtime-packages");
     announce(isStopped ? BUILD_COPY.install : BUILD_COPY.starting);
-    await activatedPage(kit, now, false, { start: { state: "starting" }, notice: told?.notice });
+    await activatedPage(kit, now, false, { ...told, start: { state: "starting" } });
   });
 }

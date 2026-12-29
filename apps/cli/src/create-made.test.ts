@@ -69,6 +69,16 @@ function world() {
     receipts: () => control().commands.list({ harness: dir }, { limit: 100 }).items,
     create: (argv: readonly string[], runSelf = runThisCli) =>
       runCreateCommand(argv, { env, cwd: work, control, identity: IDENTITY, runSelf }),
+    /** The same, typed by a person at a terminal: what it said there first, and its answer. */
+    typed: async (argv: readonly string[]) => {
+      const told: string[] = [];
+      const tell = (line: string) => void told.push(line);
+      const out = await runCreateCommand(argv, {
+        ...{ env, cwd: work, control, identity: IDENTITY, tell },
+        runSelf: runThisCli,
+      });
+      return { ...out, told };
+    },
   };
 }
 
@@ -133,7 +143,22 @@ describe("from a made harness to an activated one", () => {
       const missing = await w.create(["gates", crs]);
       expect(missing.exitCode).toBe(1);
       expect(missing.lines.join("\n")).toMatch(/rehearsal +not done yet/);
-      const refused = await w.create(["activate", crs]);
+      // With nobody at a terminal the build has to be named, and the answer names it.
+      const dep = String(built(w.dir)[0]?.["id"]);
+      for (const argv of [
+        ["activate", crs],
+        ["activate", crs, "--json"],
+      ]) {
+        const blind = await (argv.includes("--json") ? w.typed(argv) : w.create(argv));
+        expect([blind.exitCode, blind.lines]).toEqual([
+          EXIT_FOR_ERROR.invalid,
+          [
+            "create activate: say which build to activate",
+            `  try: crewhaus create activate ${crs} --deployment ${dep}`,
+          ],
+        ]);
+      }
+      const refused = await w.create(["activate", crs, "--deployment", dep]);
       expect(refused.exitCode).toBe(EXIT_FOR_ERROR.conflict);
       expect(refused.lines.join("\n")).toContain("This build was not rehearsed.");
       expect([w.head(crs).state, w.head(crs).steps["activate"]]).toEqual(["generated", "pending"]);
@@ -146,10 +171,15 @@ describe("from a made harness to an activated one", () => {
       expect(w.head(crs).state).toBe("ready");
       expect(model.asked.length).toBeGreaterThan(0);
 
-      const active = await w.create(["activate", crs]);
-      expect([active.exitCode, active.lines[0]]).toEqual([
+      expect(rehearsed.lines).toContain(
+        `  next: crewhaus create activate ${crs} --deployment ${dep}`,
+      );
+      // At a terminal it says which build it takes, and takes that one.
+      const active = await w.typed(["activate", crs]);
+      expect([active.exitCode, active.told, active.lines[0]]).toEqual([
         0,
-        expect.stringMatching(/^activated dep_/),
+        [`activating ${dep}`],
+        expect.stringMatching(new RegExp(`^activated ${dep}`)),
       ]);
       expect([w.head(crs).state, w.head(crs).steps["activate"]]).toEqual([
         "activated",
@@ -209,13 +239,43 @@ describe("from a made harness to an activated one", () => {
       writeFileSync(spec, unbounded);
       await w.create(["build", crs]);
       await w.create(["rehearse", crs]);
-      const asked = await w.create(["activate", crs]);
+      const first = String(built(w.dir)[0]?.["id"]);
+      const asked = await w.create(["activate", crs, "--deployment", first]);
       expect(asked.lines.join("\n")).toContain(
-        `crewhaus create activate ${crs} --ack unbounded-spend --host here`,
+        `crewhaus create activate ${crs} --deployment ${first} --ack unbounded-spend --host here`,
       );
-      const done = await w.create(["activate", crs, "--ack", "unbounded-spend"]);
+      // Another build is made meanwhile: what was said for the first counts for nothing there.
+      await w.create(["build", crs]);
+      const newer = String(built(w.dir).at(-1)?.["id"]);
+      expect(newer).not.toBe(first);
+      const said = ["activate", crs, "--deployment", first, "--ack", "unbounded-spend"];
+      const receipts = w.receipts().length;
+      const changed = await w.create(said);
+      expect([changed.exitCode, changed.lines[0], changed.lines[1]]).toEqual([
+        EXIT_FOR_ERROR.conflict,
+        `create activate: A newer build is there now, ${newer}. You named ${first}, so nothing was activated.`,
+        `${newer}:`,
+      ]);
+      const asJson = await w.create([...said, "--json"]);
+      expect(JSON.parse(asJson.lines.join("\n"))).toMatchObject({
+        ok: false,
+        reason: "build_changed",
+        deployment: newer,
+        gates: expect.arrayContaining([expect.objectContaining({ gate: "rehearsal" })]),
+      });
+      expect(w.receipts()).toHaveLength(receipts);
+      expect(built(w.dir).some((row) => row["state"] === "active")).toBe(false);
+      await w.create(["rehearse", crs]);
+      const done = await w.create([
+        "activate",
+        crs,
+        "--deployment",
+        newer,
+        "--ack",
+        "unbounded-spend",
+      ]);
       expect(done.exitCode).toBe(0);
-      expect(built(w.dir)[0]).toMatchObject({ gates: "acknowledged" });
+      expect(built(w.dir).at(-1)).toMatchObject({ gates: "acknowledged" });
     },
     SLOW,
   );
@@ -289,7 +349,7 @@ describe("deploy _install", () => {
       const w = world();
       const crs = await generated(w);
       setKeys(w);
-      for (const verb of ["build", "rehearse", "activate"]) await w.create([verb, crs]);
+      for (const verb of ["build", "rehearse", "activate"]) await w.typed([verb, crs]);
       expect(w.head(crs).state).toBe("activated");
       // Stands in for `bun`: it notes what it was asked, and installs or fails as it is told.
       const bun = (code: number) => {

@@ -161,7 +161,7 @@ export const EXAMPLES: Readonly<Record<string, unknown>> = {
   },
   deploymentPrepareRequest: { check: true },
   deploymentRollbackAnswer: { receipt: RECEIPT, deployment: DEPLOYMENT },
-  deploymentRollbackRequest: { to: "previous" },
+  deploymentRollbackRequest: { from: mintId("dep"), to: "previous" },
   deploymentList: list(DEPLOYMENT),
   device: DEVICE,
   deviceDecideRequest: { code: "BCDF-GHJK", choice: "allow" },

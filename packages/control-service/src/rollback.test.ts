@@ -127,6 +127,21 @@ describe("going back to the build before", () => {
     expect(activeOf(quiet.dir)[0]).toMatchObject({ autostart: false });
   });
 
+  test("asked for over a build that does not run any more, nothing is done", async () => {
+    const { dir, a, b } = await twoBuilds();
+    const before = records(dir);
+    const stale = await back(dir, { from: a.dep, to: a.dep });
+    expect(stale).toMatchObject({
+      ok: false,
+      code: "conflict",
+      reason: "build_changed",
+      current: { id: b.dep },
+    });
+    expect([records(dir), bundle(dir)]).toEqual([before, "// b\n"]);
+    expect((await back(dir, { from: b.dep, to: a.dep })).ok).toBe(true);
+    expect(bundle(dir)).toBe("// a\n");
+  });
+
   test("changes nothing when there is nothing whole to go back to", async () => {
     const only = tempDir();
     const refused = async (dir: string, over: Partial<RollbackRequest>, why: string) => {

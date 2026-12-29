@@ -110,6 +110,7 @@ const SAMPLES = [
     dir: "/srv/poly",
     choice: "grant",
     dep: DEP,
+    from: "dep_01m76e6f05hp514w9j4v3qymkb",
     ...PEOPLE,
     verdict: "keep",
     supersedeReason: "decided-in-error",
@@ -145,6 +146,7 @@ const SAMPLES = [
     dir: "/srv/poly",
     choice: "deny",
     dep: DEP,
+    from: "dep_01m76e6f05hp514w9j4v3qymkb",
     ...PEOPLE,
     verdict: "reject",
     supersedeReason: "other",
@@ -303,6 +305,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{choice}",
     "{dir}",
     "{dep}",
+    "{from}",
     "{psn}",
     "{pcl}",
     "{pgr}",
@@ -520,6 +523,7 @@ test("the {dep} placeholder is the deployment id grammar", () => {
     expect(DEPLOYMENT_ID_RE.test(value)).toBe(isId("dep", value));
   }
   expect(TWIN_PLACEHOLDERS["{dep}"]).toBe(DEPLOYMENT_ID_RE);
+  expect(TWIN_PLACEHOLDERS["{from}"]).toBe(DEPLOYMENT_ID_RE);
 });
 
 describe("a deferral's twin", () => {

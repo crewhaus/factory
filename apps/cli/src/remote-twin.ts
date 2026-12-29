@@ -258,7 +258,7 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
 
 /** Where a twin param goes instead, for a row whose request calls it something else. */
 const ROW_FIELDS: Readonly<Record<string, typeof BODY_FIELDS>> = {
-  "deployments.rollback": { dep: { field: "to" } },
+  "deployments.rollback": { dep: { field: "to" }, from: { field: "from" } },
 };
 
 /**
@@ -439,7 +439,7 @@ const FIXED_BODY: Readonly<Record<string, Readonly<Record<string, unknown>>>> = 
   "connections.repositories.add": { provider: "github" },
   // `create cleanup <crs> --yes` deletes; without --yes it only lists, which is no twin.
   "creation.cleanup": { dryRun: false },
-  // `create activate <crs>` activates it for this computer, and starts nothing.
+  // `create activate <crs> --deployment <dep>` activates it for this computer, and starts nothing.
   "creation.activate": { host: "here", start: false },
 };
 

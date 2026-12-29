@@ -456,6 +456,11 @@ export type DeploymentPrepareRequest = {
 };
 
 export type DeploymentRollbackRequest = {
+  /**
+   * The deployment that runs now, as the person was shown it. Another one is active: `409`
+   * `build_changed`, and nothing is written.
+   */
+  readonly from: string;
   /** `previous`, or the deployment whose build runs again. */
   readonly to: string;
 };

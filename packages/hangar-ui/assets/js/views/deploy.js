@@ -372,7 +372,8 @@ async function rehearseBuild(ctx, dep, above) {
 }
 
 /** The command that goes back to `dep`: the button's CLI twin. */
-export const rollbackTwin = (dep, id) => `crewhaus deploy rollback --to ${dep} --harness ${id}`;
+export const rollbackTwin = (to, from, id) =>
+  `crewhaus deploy rollback --to ${to} --from ${from} --harness ${id}`;
 
 /** "Roll back to this build": both builds are named and confirmed first. */
 function rollbackControl(root, ctx, to, from) {
@@ -395,7 +396,7 @@ function rollbackControl(root, ctx, to, from) {
         el("p", {
           text: "Your saved settings stay as they are. A running harness keeps its build until it is restarted.",
         }),
-        commandLine(rollbackTwin(to.id, ctx.id)),
+        commandLine(rollbackTwin(to.id, from.id, ctx.id)),
       ],
       actions: [no, yes],
     });
@@ -405,9 +406,15 @@ function rollbackControl(root, ctx, to, from) {
       yes.setAttribute("aria-disabled", "true");
       const answer = await createAction("deployments.rollback", {
         params: { h: ctx.id },
-        body: { to: to.id },
+        body: { from: from.id, to: to.id },
       }).run();
       dialog.close();
+      if (!answer.ok && answer.error.reason === "build_changed") {
+        // Another build runs than the one that was named: the page shows it, and nothing was done.
+        await renderDeploy(root, ctx);
+        toast(String(answer.error.message));
+        return;
+      }
       if (!answer.ok) {
         said.replaceChildren(
           el("p", { text: String(answer.error.message) }),

@@ -4,17 +4,26 @@
  * the session's own step: the session is held while it works, and then says how it went, from
  * the harness's own records. The receipt is in the harness's history.
  *
- * `build` always builds beside what runs. `rehearse` and `activate` take the newest build.
+ * `build` always builds beside what runs. `rehearse` takes the newest build. `activate` takes the
+ * build it is given by name, or in a terminal the one it has just printed, and only while that is
+ * still the newest.
  */
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { type CommandReceipt, EXAMPLE_CASE_RE, type ErrorCode } from "@crewhaus/control-contract";
+import {
+  type CommandReceipt,
+  EXAMPLE_CASE_RE,
+  EXIT_FOR_ERROR,
+  type ErrorCode,
+  isId,
+} from "@crewhaus/control-contract";
 import { ensureHarnessIdentity } from "@crewhaus/control-service";
 import {
   type HarnessMade,
   type MadeStep,
   type StepEnd,
   currentBuild,
+  holdMade,
   madeHarness,
   markActivated,
   runMadeStep,
@@ -80,6 +89,12 @@ function idOf(cx: Context, { id, dir }: HarnessMade): string {
   return own.id;
 }
 
+/** Begins a step as a command and answers how it ended: the session is held for it, or was. */
+type RunStep = (
+  cmd: string,
+  work: (harness: HarnessMade) => Promise<StepEnd | undefined>,
+) => Promise<StepEnd>;
+
 /** Run one step as a command in the harness's own ledger, and say what is next. */
 function onHarness(
   cx: Context,
@@ -90,8 +105,12 @@ function onHarness(
     receipt: CommandReceipt,
     say: (lines: readonly string[]) => void,
   ) => Promise<StepEnd | undefined>,
+  run?: RunStep,
 ): Promise<CreateOutput> {
   const crs = sessionArg(cx);
+  const now = () => new Date(cx.now());
+  const runStep: RunStep =
+    run ?? ((cmd, made) => runMadeStep(cx.root, crs, step, { cmd, now }, made));
   const harness = madeHarness(cx.root, crs);
   const id = idOf(cx, harness);
   const command = {
@@ -102,12 +121,8 @@ function onHarness(
   };
   return receipted(cx, command, async (receipt): Promise<Ended> => {
     const said: string[] = [];
-    const end = await runMadeStep(
-      cx.root,
-      crs,
-      step,
-      { cmd: receipt.id, now: () => new Date(cx.now()) },
-      (made) => work(made, receipt, (lines) => said.push(...lines)),
+    const end = await runStep(receipt.id, (made) =>
+      work(made, receipt, (lines) => said.push(...lines)),
     );
     const lines = [...said, nextLine(cx, crs)];
     if (end.state === "succeeded") return { lines, extra: { session: crs, harness: id } };
@@ -197,30 +212,77 @@ export async function gatesVerb(cx: Context): Promise<CreateOutput> {
   });
 }
 
+/** Another build is there than the one that was named: nothing is done, and its checks are said. */
+async function buildChanged(
+  cx: Context,
+  crs: string,
+  dir: string,
+  build: { readonly shown: string; readonly now: string },
+): Promise<CreateOutput> {
+  const options = { env: cx.env, cwd: cx.cwd, now: cx.now };
+  const message = `A newer build is there now, ${build.now}. You named ${build.shown}, so nothing was activated.`;
+  const asked = await deployGates(
+    [build.now, "--harness", dir, ...(cx.json ? ["--json"] : [])],
+    options,
+  );
+  const exitCode = EXIT_FOR_ERROR.conflict;
+  if (cx.json) {
+    const { gates = [] } = JSON.parse(asked.lines.join("\n")) as { readonly gates?: unknown };
+    const body = { ok: false, code: "conflict", reason: "build_changed", message };
+    return { lines: [JSON.stringify({ ...body, deployment: build.now, gates })], exitCode };
+  }
+  return {
+    lines: [`create activate: ${message}`, ...asked.lines, nextLine(cx, crs)],
+    exitCode,
+  };
+}
+
 export async function activateVerb(cx: Context): Promise<CreateOutput> {
   const crs = sessionArg(cx);
   const host = flag(cx, "host") ?? "here";
   const server = serverHostLines(host);
   if (server !== undefined) return server;
   const ask = activationAsk(host, cx.args.values.get("ack") ?? []);
+  const named = flag(cx, "deployment");
+  if (named !== undefined && !isId("dep", named)) {
+    throw new CreateCmdError("--deployment is a build's id, dep_…");
+  }
   const { dir } = madeHarness(cx.root, crs);
-  const build = currentBuild(dir);
-  const dep = newest(cx, dir);
+  const dep = named ?? newest(cx, dir);
+  const again = `crewhaus create activate ${crs} --deployment ${dep}`;
+  if (named === undefined) {
+    // Nobody is there to read which build it is: the command has to name it.
+    if (cx.json || cx.tell === undefined) {
+      throw new CreateCmdError("say which build to activate", "invalid", again);
+    }
+    cx.tell(`activating ${dep}`);
+  }
   const options = { env: cx.env, cwd: cx.cwd, now: cx.now };
   if ((ask.acknowledge ?? []).length > 0 && !localOwner(dir, options)) {
     throw new CreateCmdError("only the harness's owner can confirm this", "forbidden");
   }
-  return onHarness(cx, "activate", { dep, ...ask }, async (harness, receipt, say) => {
-    const move = { cmd: receipt.id, now: () => new Date(cx.now()) };
-    // One that was activated somewhere else is what this setup came to.
-    if (build?.["state"] !== "active") {
-      const here = fromHere(harness.dir, harness.dir, cx.cwd);
-      const again = `crewhaus create activate ${crs}`;
-      const done = await activateAs(harness.dir, dep, receipt, ask, here, options, { again });
-      say(done.value.lines);
-      if (done.settle.state !== "succeeded") return { state: "pending" };
-    }
-    markActivated(cx.root, crs, move);
-    return { state: "succeeded" };
+  const now = () => new Date(cx.now());
+  return holdMade(cx.root, crs, "activate", { now }, async (begin) => {
+    // Held, and with nothing written yet: the build that was named has to be the newest still.
+    const current = newest(cx, dir);
+    if (current !== dep) return buildChanged(cx, crs, dir, { shown: dep, now: current });
+    const isActive = currentBuild(dir)?.["state"] === "active";
+    return onHarness(
+      cx,
+      "activate",
+      { dep, ...ask },
+      async (harness, receipt, say) => {
+        // One that was activated somewhere else is what this setup came to.
+        if (!isActive) {
+          const here = fromHere(harness.dir, harness.dir, cx.cwd);
+          const done = await activateAs(harness.dir, dep, receipt, ask, here, options, { again });
+          say(done.value.lines);
+          if (done.settle.state !== "succeeded") return { state: "pending" };
+        }
+        markActivated(cx.root, crs, { cmd: receipt.id, now });
+        return { state: "succeeded" };
+      },
+      begin,
+    );
   });
 }

@@ -49,7 +49,9 @@ export const TWINS = {
   approvalsRevoke: { argv: ["approvals", "revoke", "{rule}", "--dir", "{dir}"] },
   deployActivate: { argv: ["deploy", "activate", "{dep}", "--harness", "{hrn}"] },
   deployList: { argv: ["deploy", "list", "--harness", "{hrn}"] },
-  deployRollback: { argv: ["deploy", "rollback", "--to", "{dep}", "--harness", "{hrn}"] },
+  deployRollback: {
+    argv: ["deploy", "rollback", "--to", "{dep}", "--from", "{from}", "--harness", "{hrn}"],
+  },
   deployGates: { argv: ["deploy", "gates", "{dep}", "--harness", "{hrn}"] },
   compileStage: { argv: ["compile", "crewhaus.yaml", "--stage"] },
   accessMembers: { argv: ["access", "members"] },
