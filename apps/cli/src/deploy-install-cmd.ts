@@ -14,6 +14,7 @@ import {
   bundleDirOf,
   createProcessOps,
   formatPrepareRefusal,
+  installCommand,
   installPackages,
   mergedSpawnEnv,
   needsInstall,
@@ -56,15 +57,24 @@ export async function deployInstall(
     crewhausBin: undefined,
     ...(options.bunBin !== undefined ? { bunBin: options.bunBin } : {}),
   };
+  // The last line is what Home shows of a job that failed: what went wrong, and what to run.
+  const stopped = (refusal: Parameters<typeof formatPrepareRefusal>[0]): DeployActivateResult => {
+    const command = installCommand(harnessDir, { digest: active.digest, entry: artifact.entry });
+    const next = command === undefined ? "" : ` In its folder, run: ${command}`;
+    return {
+      lines: [...formatPrepareRefusal(refusal), `${refusal.message}${next}`],
+      exitCode: 1,
+    };
+  };
   const put = await restoreActiveBuild(deps);
-  if (put.state === "refused") return { lines: formatPrepareRefusal(put.refusal), exitCode: 1 };
+  if (put.state === "refused") return stopped(put.refusal);
   if (put.state === "no-copy") {
     return { lines: ["The active build is not in place, and no copy of it is kept."], exitCode: 1 };
   }
   const bundle = join(harnessDir, bundleDirOf(artifact.entry));
   if (needsInstall(harnessDir, active.digest, bundle)) {
     const done = await installPackages(deps, bundle, active.digest);
-    if (!done.ok) return { lines: formatPrepareRefusal(done.refusal), exitCode: 1 };
+    if (!done.ok) return stopped(done.refusal);
   }
   return { lines: ["Its packages are installed."], exitCode: 0 };
 }

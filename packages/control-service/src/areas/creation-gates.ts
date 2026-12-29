@@ -19,6 +19,7 @@ import {
   readHomeInstallationBindings,
   readRehearsals,
   readStandingRules,
+  readSubjects,
   ruleIsLive,
 } from "@crewhaus/control-records";
 import { DEFAULT_PRICING, declaredPricingKey, resolvePricing } from "@crewhaus/cost-tracker";
@@ -41,6 +42,7 @@ import {
   modelCredentialItems,
 } from "@crewhaus/preflight";
 import { isBoundedTree } from "@crewhaus/spec-patch";
+import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import {
   compilePattern,
   globsMeet,
@@ -122,8 +124,24 @@ const STANDS: Readonly<Record<string, string>> = {
   removed: "was removed",
 };
 
+/** The connection Home holds to a repository on GitHub's own server, whoever wrote its name. */
+function connectionHeld(hangarRoot: string, repo: string): string | undefined {
+  const fold = foldConnections(hangarRoot, {
+    cap: Number.MAX_SAFE_INTEGER,
+    kinds: ["repository"],
+  });
+  const read = readSubjects(hangarRoot);
+  if (!fold.ok || read.state !== "present") return undefined;
+  return fold.connections.find(({ id }) => {
+    const subject = read.subjects[id];
+    const isIt = subject?.repo?.toLowerCase() === repo.toLowerCase();
+    return isIt && otherServerOf(subject) === undefined;
+  })?.id;
+}
+
 function repositoryFinding(
   name: string,
+  repo: string,
   binding: ConnectionBinding | undefined,
   publishes: boolean,
   ctx: ActivationGateContext,
@@ -134,10 +152,18 @@ function repositoryFinding(
   if (binding === undefined) {
     // No connection: the harness's own variable is what reaches the host.
     if (!publishes || (tokenEnv !== undefined && isEnvSet(env, tokenEnv))) return undefined;
+    // Home may hold the connection already: what is missing is this harness's part of it.
+    const held = connectionHeld(hangarRoot, repo);
     return {
       code: "repository-not-connected",
-      say: `The repository ${name} is not connected.`,
-      verb: "crewhaus repo list",
+      say:
+        held === undefined
+          ? `The repository ${name} is not connected.`
+          : `Home is connected to ${repo}, and this harness may not use it yet.`,
+      verb:
+        held === undefined
+          ? "crewhaus repo list"
+          : `crewhaus repo bind ${name} ${held} --scope propose`,
     };
   }
   const bind = `crewhaus repo bind ${name} ${binding.connection} --scope propose`;
@@ -207,7 +233,7 @@ function connectionFindings(
       code: item.area === "channels" ? "channel-key-missing" : "model-key-missing",
       say: `${item.message}.${item.remediation !== undefined ? ` ${item.remediation}.` : ""}`,
     }));
-  const repositories = Object.keys(docAt(spec, "repositories") ?? {});
+  const repositories = Object.entries(docAt(spec, "repositories") ?? {});
   if (repositories.length === 0) return findings;
   const read = readConnectionBindings(ctx.harnessDir);
   if (read.state === "unreadable") {
@@ -221,9 +247,10 @@ function connectionFindings(
   const codehost = [spec, spec["agent"]]
     .map((block) => docAt(docAt(block, "tool_config"), "codehost")?.["token_env"])
     .find((name): name is string => typeof name === "string");
-  for (const name of repositories) {
+  for (const [name, declared] of repositories) {
     const own = Object.hasOwn(bindings, name) ? bindings[name] : undefined;
-    const found = repositoryFinding(name, own, publishes, ctx, hangarRoot, env, codehost);
+    const repo = String((isDoc(declared) ? declared["repo"] : undefined) ?? "");
+    const found = repositoryFinding(name, repo, own, publishes, ctx, hangarRoot, env, codehost);
     if (found !== undefined) findings.push(found);
   }
   return findings;

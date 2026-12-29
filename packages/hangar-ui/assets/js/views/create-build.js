@@ -18,7 +18,7 @@
 
 import { api } from "../api.js";
 import { copyBtn, dot, el, scrollRegion, statusBadge } from "../dom.js";
-import { hrefFleet, hrefHarness } from "../router.js";
+import { hrefFleet, hrefHarness, hrefLibrary } from "../router.js";
 import { shellQuote } from "../supervision.js";
 import { announce } from "../ui/live.js";
 import { call, createAction } from "../v1.js";
@@ -53,7 +53,9 @@ export const BUILD_COPY = Object.freeze({
   corrected: "Kept as one of its examples. An evaluation compares its answers with it.",
   checks: "Every check has to pass before it runs.",
   ownerOnly: "The owner has to confirm this.",
-  server: "Set Home up there, and move this harness to it. Nothing here starts it there.",
+  server: "Set Home up there, and take this harness along: ",
+  serverExport: "Export it from the list of harnesses",
+  serverStarts: ". Nothing here starts it there.",
   start: "Start it once it is activated",
   activated: "Your harness is activated",
   activating: "Activating it.",
@@ -830,8 +832,11 @@ export async function activatePage(kit, session, moved, told = null) {
     "here",
   );
   const onServer = el("div", { id: "create-server", hidden: true }, [
-    el("p", { text: BUILD_COPY.server }),
-    kit.twin("crewhaus state backup --out <file>"),
+    el("p", {}, [
+      BUILD_COPY.server,
+      el("a", { href: hrefLibrary(), text: BUILD_COPY.serverExport }),
+      BUILD_COPY.serverStarts,
+    ]),
   ]);
   const asService = el("div", { id: "create-service", hidden: true }, [
     el("p", { text: "Home is not installed as a service here yet." }),
@@ -947,10 +952,14 @@ async function activatedPage(kit, session, moved, told) {
   const step = list(session.steps).find((s) => s?.step === "activate");
   const isAtWork = step?.state === "working";
   const needsPackages = step?.remedy === "install-runtime-packages";
-  const card = await availabilityCard({ id: harness });
+  const [card, jobs] = await Promise.all([
+    availabilityCard({ id: harness }),
+    needsPackages ? jobsNow() : [],
+  ]);
   if (kit.gone()) return;
+  const said = lastJob(jobs, harness, "harness-install")?.said ?? null;
   const start = needsPackages
-    ? { text: BUILD_COPY.install, command: "" }
+    ? { text: [BUILD_COPY.install, said].filter(Boolean).join(" "), command: "" }
     : isAtWork
       ? { text: BUILD_COPY.installing, command: "" }
       : startWords(told?.start);

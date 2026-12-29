@@ -307,6 +307,8 @@ describe("deploy _install", () => {
         1,
         expect.stringContaining("no network"),
       ]);
+      // Home shows the last line of a job that failed: it says what to run.
+      expect(failed.lines.at(-1)).toMatch(/^\S.* In its folder, run: bun install .*--cwd dist$/);
       const good = bun(0);
       const done = await deployInstall([], { env, cwd: w.dir, bunBin: good.bunBin });
       expect(done).toEqual({ lines: ["Its packages are installed."], exitCode: 0 });

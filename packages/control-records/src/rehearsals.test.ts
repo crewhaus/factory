@@ -1,9 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { append, casAppend } from "./ledger";
 import { controlPaths } from "./paths";
-import { type RehearsalRow, readRehearsals, rehearsalOf, rehearsalsLedger } from "./rehearsals";
+import {
+  type RehearsalRow,
+  readRehearsalEvidence,
+  readRehearsals,
+  rehearsalOf,
+  rehearsalsLedger,
+} from "./rehearsals";
 import { jsonLine, plant, removeTempDirs, snapshotTree, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -70,5 +76,38 @@ describe("the rehearsals of a harness", () => {
     ]) {
       expect([over, rehearsalOf(row(over) as never)]).toEqual([over, undefined]);
     }
+  });
+});
+
+describe("what one rehearsal showed", () => {
+  const at = (root: string, name: string) => join(root, controlPaths(root).rehearsalsDir, RH, name);
+
+  test("each part is read as it was kept, and one that is not there is left out", () => {
+    const root = tempDir();
+    expect(readRehearsalEvidence(root, RH)).toEqual({ effects: [], asks: [] });
+    plant(at(root, "result.json"), jsonLine({ v: 1, id: RH, answer: "Done." }));
+    const effect = { tool: "ChatPost", preview: "to #garden", why: "external" };
+    plant(
+      at(root, "effects.jsonl"),
+      `${jsonLine(effect)}not a line\n${jsonLine({ why: "asked" })}`,
+    );
+    expect(readRehearsalEvidence(root, RH)).toEqual({
+      result: { v: 1, id: RH, answer: "Done." },
+      effects: [effect],
+      asks: [],
+    });
+    plant(at(root, "diff.patch"), "+tidy\n");
+    expect(readRehearsalEvidence(root, RH).diff).toBe("+tidy\n");
+  });
+
+  test("nothing outside the harness's own rehearsals is read", () => {
+    const [root, other] = [tempDir(), tempDir()];
+    plant(join(other, "result.json"), jsonLine({ answer: "another's" }));
+    plant(join(other, "diff.patch"), "+another's\n");
+    expect(readRehearsalEvidence(root, "../../..")).toEqual({ effects: [], asks: [] });
+    mkdirSync(join(root, controlPaths(root).rehearsalsDir), { recursive: true });
+    // A folder that leads out of the harness holds nothing of it.
+    if (process.platform !== "win32") symlinkSync(other, at(root, "."));
+    expect(readRehearsalEvidence(root, RH)).toEqual({ effects: [], asks: [] });
   });
 });

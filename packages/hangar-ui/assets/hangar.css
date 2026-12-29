@@ -3645,6 +3645,8 @@ dialog.assistant-full .assistant-body {
 }
 .create-gates {
   display: grid;
+  /* A long command scrolls in its own box, and never widens the page. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   margin: 0;
   padding: 0;

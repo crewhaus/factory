@@ -612,6 +612,8 @@ describe("the pages, used", () => {
       await open(ready());
       pick("create-host-server");
       expect([find("create-activate").hidden, find("create-server").hidden]).toEqual([true, false]);
+      const links = under(find("create-server")).flatMap((n) => n.attrs["href"] ?? []);
+      expect(links).toEqual(["#/harnesses"]);
       pick("create-host-service");
       expect([find("create-activate").hidden, find("create-service").hidden]).toEqual([
         false,
@@ -695,10 +697,12 @@ describe("the pages, used", () => {
       };
       await press("create-activate");
       expect(find("create-start-says").textContent).toBe(BUILD_COPY.installing);
+      const why = "The registry was not reached. In its folder, run: bun install --cwd dist";
+      jobs = [{ kind: "harness-install", harnessId: HRN, state: "failed", error: why }];
       work.resolve();
       await settled();
       expect([find("create-start-says").textContent, said.at(-1)]).toEqual([
-        BUILD_COPY.install,
+        `${BUILD_COPY.install} ${why}`,
         BUILD_COPY.install,
       ]);
       on["creation.activate"] = () => {
