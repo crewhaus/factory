@@ -10,7 +10,8 @@
  * Memory: parent → child propagation goes through WeakRefs so an abandoned
  * child doesn't pin the parent, and a finalized child's listener is removed
  * from the parent on its own abort. Mirrors the proven pattern in
- * `claude-code/utils/abortController.ts`.
+ * `claude-code/utils/abortController.ts`. A child is abandoned once nobody holds
+ * its signal: work that was handed the signal alone still hears its parent.
  *
  * Listener limit: Node's default of 10 trips a warning when a busy turn fans
  * out into many tool calls; we raise it to 50 per signal.
@@ -18,6 +19,9 @@
 import { setMaxListeners } from "node:events";
 
 const MAX_LISTENERS_PER_SIGNAL = 50;
+
+/** The controller of each signal, kept for as long as the signal lives. */
+const controllers = new WeakMap<AbortSignal, AbortController>();
 
 export type AbortTree = {
   readonly signal: AbortSignal;
@@ -32,6 +36,7 @@ export type AbortTree = {
  */
 export function createAbortTree(parent?: AbortSignal): AbortTree {
   const controller = new AbortController();
+  controllers.set(controller.signal, controller);
   setMaxListeners(MAX_LISTENERS_PER_SIGNAL, controller.signal);
 
   if (parent !== undefined) {

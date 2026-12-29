@@ -138,6 +138,7 @@ import {
 } from "./lan-address";
 import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
+import { printable } from "./printable";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
 import {
   openResidentLog,
@@ -1537,7 +1538,9 @@ export async function confirmAtTerminal(
     return await new Promise<boolean>((resolve) => {
       rl.once("close", () => resolve(false));
       rl.once("SIGINT", () => resolve(false));
-      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+      rl.question(printable(`${question} [y/N] `), (answer) =>
+        resolve(/^y(es)?$/i.test(answer.trim())),
+      );
     });
   } finally {
     rl.close();

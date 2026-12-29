@@ -778,6 +778,7 @@ import {
   buildContextPressureReport,
   formatContextPressureLines,
 } from "./context-pressure";
+import { candidateQuestion } from "./dataset-review";
 import {
   holdoutCreatedLines,
   releaseGate,
@@ -3663,7 +3664,7 @@ function createLineReader(): { ask(prompt: string): Promise<string>; close(): vo
   });
   return {
     ask: (prompt: string): Promise<string> => {
-      process.stdout.write(prompt);
+      process.stdout.write(printableLines(prompt));
       const queued = queue.shift();
       if (queued !== undefined) return Promise.resolve(queued.trim());
       if (ended) return Promise.resolve("");
@@ -13860,9 +13861,7 @@ async function reviewCandidatesInteractive(
 ): Promise<MineCandidate[]> {
   const accepted: MineCandidate[] = [];
   for (const c of candidates) {
-    process.stdout.write(
-      `\n[${c.signal}] ${c.sessionId} turn ${c.turnNumber}\n  ${c.input}\n  (${c.reason})\n  [a]ccept / [r]eject / [s]kip? `,
-    );
+    process.stdout.write(candidateQuestion(c));
     let decision: ReturnType<typeof parseReviewKey>;
     // Read whole lines (Enter-terminated) so this works in a piped/scripted
     // TTY too; an unrecognized key re-prompts.
@@ -16075,7 +16074,9 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
     );
   }
   const confirmed = await confirmYesNo(
-    `apply ${diff.additions.length} new permission rule(s) to ${relative(process.cwd(), settingsPath) || settingsPath}? [y/N] `,
+    printable(
+      `apply ${diff.additions.length} new permission rule(s) to ${relative(process.cwd(), settingsPath) || settingsPath}? [y/N] `,
+    ),
   );
   if (!confirmed) {
     process.stdout.write("aborted — settings.json unchanged.\n");
@@ -16136,7 +16137,7 @@ function specGuardRules(cwd: string): {
  */
 async function confirmYesNo(prompt: string): Promise<boolean> {
   const stdin = process.stdin;
-  process.stdout.write(prompt);
+  process.stdout.write(printable(prompt));
   return await new Promise<boolean>((resolveConfirm) => {
     let done = false;
     const finish = (v: boolean): void => {
@@ -16514,13 +16515,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     question: string,
     keys: Record<string, string>,
   ): Promise<string | undefined> => {
-    process.stdout.write(question);
+    process.stdout.write(printableLines(question));
     for (;;) {
       const key = (await readLineFromStdin()).trim().toLowerCase();
       if (key === "s" || key === "") return undefined;
       const verdict = keys[key];
       if (verdict !== undefined) return verdict;
-      process.stdout.write(question);
+      process.stdout.write(printableLines(question));
     }
   };
 
@@ -17655,11 +17656,15 @@ async function runMemory(args: ParsedArgs): Promise<void> {
         );
         return;
       }
-      process.stdout.write(`[memory] will forget ${matches.length} memory(ies) from ${spec}:\n`);
+      process.stdout.write(
+        `[memory] will forget ${matches.length} memory(ies) from ${escapeControls(spec)}:\n`,
+      );
       for (const line of renderMemoryList(spec, matches, nowMs).slice(1)) {
         process.stdout.write(`${line}\n`);
       }
-      const go = await confirmOrDie(`forget ${matches.length} memory(ies) from ${spec}? [y/N] `);
+      const go = await confirmOrDie(
+        printable(`forget ${matches.length} memory(ies) from ${spec}? [y/N] `),
+      );
       if (!go) {
         process.stdout.write("[memory] aborted — nothing forgotten\n");
         return;
@@ -17686,7 +17691,9 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       }
       if (args.flags["compact"] === true) {
         const go = await confirmOrDie(
-          `compact ${specs.length} memory file(s) (rewrites dropping tombstoned/expired lines)? [y/N] `,
+          printable(
+            `compact ${specs.length} memory file(s) (rewrites dropping tombstoned/expired lines)? [y/N] `,
+          ),
         );
         if (!go) {
           process.stdout.write("[memory] compact aborted — files untouched\n");
@@ -18627,7 +18634,9 @@ async function runServices(args: ParsedArgs): Promise<void> {
     );
   }
 
-  for (const line of describePlan(target, options, envFile)) process.stdout.write(`${line}\n`);
+  for (const line of describePlan(target, options, envFile)) {
+    process.stdout.write(`${printable(line)}\n`);
+  }
   process.stdout.write("\n");
 
   if (args.flags["dry-run"]) {
@@ -18911,7 +18920,9 @@ async function runFleet(args: ParsedArgs, action: string): Promise<void> {
       ): Promise<boolean> => {
         if (assumeYes) return true;
         return await promptYesNo(
-          `run mutating \`crewhaus ${argv.join(" ")}\` in ${inv.specName} (${inv.dir})? [y/N] `,
+          printable(
+            `run mutating \`crewhaus ${argv.join(" ")}\` in ${inv.specName} (${inv.dir})? [y/N] `,
+          ),
         );
       };
 
@@ -19378,7 +19389,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
 async function promptYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const answer = await new Promise<string>((res) => rl.question(question, res));
+    const answer = await new Promise<string>((res) => rl.question(printable(question), res));
     return /^y(es)?$/i.test(answer.trim());
   } finally {
     rl.close();

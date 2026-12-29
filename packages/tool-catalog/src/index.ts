@@ -605,6 +605,53 @@ export type OperativeArg = {
   readonly readsWhen?: string;
 };
 
+/** Each key of {@link OperativeArg}, and whether its value names a field of the tool's input. */
+const NAMES_AN_INPUT_FIELD = {
+  field: true,
+  within: true,
+  service: true,
+  overlay: true,
+  env: true,
+  stdin: true,
+  ignoredWhen: true,
+  hiddenWhen: true,
+  beneathWhen: true,
+  readsWhen: true,
+  kind: false,
+  default: false,
+  withinDefault: false,
+  relocates: false,
+  prefix: false,
+  beneath: false,
+  opens: false,
+  defaultAtRoot: false,
+  glob: false,
+  shell: false,
+  secretRef: false,
+  source: false,
+  reads: false,
+  // A key added to the type does not compile until it is listed here.
+} as const satisfies Record<keyof OperativeArg, boolean>;
+
+type InputFieldKey = {
+  [K in keyof typeof NAMES_AN_INPUT_FIELD]: (typeof NAMES_AN_INPUT_FIELD)[K] extends true
+    ? K
+    : never;
+}[keyof typeof NAMES_AN_INPUT_FIELD];
+
+const INPUT_FIELD_KEYS = (
+  Object.keys(NAMES_AN_INPUT_FIELD) as Array<keyof typeof NAMES_AN_INPUT_FIELD>
+).filter((key): key is InputFieldKey => NAMES_AN_INPUT_FIELD[key]);
+
+/**
+ * Every field of the tool's input `arg` names: the operative field itself, then the
+ * fields that say where, for whom, over which API and with what it acts, and the
+ * switches that change how a rule reads it. All but the first are top-level fields.
+ */
+export function inputFieldsOf(arg: OperativeArg): string[] {
+  return INPUT_FIELD_KEYS.flatMap((key) => arg[key] ?? []);
+}
+
 /**
  * One fixed place inside a directory a `path` operative field names, which
  * the tool opens (`opens` on {@link OperativeArg}): `path` is relative to the
