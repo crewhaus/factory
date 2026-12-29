@@ -10,6 +10,7 @@ import { cliBoot } from "./cli-boot.journey";
 import { crashAfterPrCreated } from "./crash-after-pr-created.journey";
 import { crawl } from "./crawl.journey";
 import { creationApproval } from "./creation-approval.journey";
+import { creationGates } from "./creation-gates.journey";
 import { creationRedteam } from "./creation-redteam.journey";
 import { deepLinks } from "./deep-links.journey";
 import { exportJourney } from "./export.journey";
@@ -38,6 +39,7 @@ import { qualityFindProblem } from "./quality-find-problem.journey";
 import { qualityObserveEnforce } from "./quality-observe-enforce.journey";
 import { qualityProofEvidence } from "./quality-proof-evidence.journey";
 import { qualityStale } from "./quality-stale.journey";
+import { researchAssistant } from "./research-assistant.journey";
 import { roles } from "./roles.journey";
 import { runThenConsole } from "./run-then-console.journey";
 import { sessionSelfTest } from "./session-self-test.journey";
@@ -96,6 +98,8 @@ export const JOURNEYS: readonly Journey[] = [
   qualityProofEvidence,
   qualityStale,
   firstHarness,
+  researchAssistant,
+  creationGates,
   interruptedCreation,
   creationRedteam,
   creationApproval,

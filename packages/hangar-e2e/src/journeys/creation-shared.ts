@@ -52,10 +52,13 @@ export function fakeHost(url: string): JobDeps {
   };
 }
 
-type RunJob = NonNullable<NonNullable<Parameters<typeof bootHome>[1]>["runJob"]>;
+export type RunJob = NonNullable<NonNullable<Parameters<typeof bootHome>[1]>["runJob"]>;
 type CreationJob = { readonly crs: string; readonly suffix: "discover" | "fetch" | "reflect" };
 
-/** Boot Home over `fleet` with its creation jobs run by `run`; `onStop` hears Home stop the job. */
+/**
+ * Boot Home over `fleet` with its creation jobs run by `run`; `onStop` hears Home stop the job.
+ * A job on a harness that was made is run by `made`.
+ */
 export function creationHome(
   scope: JourneyScope,
   fleet: Fleet,
@@ -64,9 +67,11 @@ export function creationHome(
     job: CreationJob,
     onStop: (stopped: () => void) => void,
   ) => Promise<{ exitCode?: number; error?: string }>,
+  made?: RunJob,
 ): Home {
   const at: { root?: string } = {};
   const runJob: RunJob = (job, ctx) => {
+    if (made !== undefined && job.harnessDir !== undefined) return made(job, ctx);
     const suffix = CREATION_JOB_SUFFIXES[job.kind as keyof typeof CREATION_JOB_SUFFIXES];
     if (job.crs === undefined || suffix === undefined || at.root === undefined) {
       return Promise.resolve({ exitCode: 1, error: `no ${job.kind} job here` });

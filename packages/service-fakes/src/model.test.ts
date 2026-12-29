@@ -90,6 +90,26 @@ describe("replies", () => {
     expect((await post(fake, prompt("not scripted"))).status).toBe(400);
   });
 
+  test("answers from the prompt itself, after what is scripted and before the default", async () => {
+    const fake = start({
+      defaultReply: "by default",
+      answer: (text, before) => {
+        const id = /item (wi_\w+)/.exec(text)?.[1];
+        return id === undefined ? undefined : `${id}, after ${before}`;
+      },
+    });
+    const said = async (text: string) => {
+      const body = (await (await post(fake, prompt(text))).json()) as {
+        content: { text: string }[];
+      };
+      return body.content[0]?.text;
+    };
+    fake.script(promptDigest(prompt("item wi_1")), "scripted");
+    expect(await said("item wi_1")).toBe("scripted");
+    expect(await said("item wi_2")).toBe("wi_2, after 1");
+    expect(await said("nothing to go on")).toBe("by default");
+  });
+
   test("the default answers what no script does, and a script still wins", async () => {
     const fake = start({ defaultReply: "by default" });
     const body = prompt("scripted");
