@@ -3026,6 +3026,24 @@ describe("finishEvalRun — a lineage whose pin an agent's tool cleared", () => 
     }
   });
 
+  test("--regrade-baseline pins nothing over a cleared run that cannot be told, whoever runs it", async () => {
+    const { ctx, pins } = await cleared();
+    rmSync(join(ctx.root, A), { recursive: true, force: true });
+    writeFileSync(join(ctx.evalsDir, "index.jsonl"), "");
+    const before = pins();
+    const run = makeRun(ctx, B, samples, { gradersHash: "g2" });
+    const regradeBaseline = async () => {
+      throw new Error("not reached");
+    };
+    const out = await finish(ctx, run, {
+      regradeBaseline,
+      ownerCheck: () => ({ ok: true, principal: "prn_o" }),
+    });
+    expect(out.rebaselined).toBeUndefined();
+    expect(ctx.lines.join("\n")).toContain("baseline not set");
+    expect(pins()).toBe(before);
+  });
+
   test("a command no person started re-anchors no union whose primary was cleared, known or not", async () => {
     for (const known of [true, false]) {
       const { ctx } = await cleared();
@@ -3112,7 +3130,7 @@ describe("finishEvalRun — a lineage whose pin an agent's tool cleared", () => 
     expect((await finish(ctx, next, { ...agent, rebaseline: true })).rebaselined).toBe(true);
   });
 
-  test("when the record was not read whole every run is held, and --rebaseline pins", async () => {
+  test("when the record was not read whole every run is held, and the owner's --rebaseline pins", async () => {
     const { ctx, pins } = await cleared();
     const moves = join(ctx.evalsDir, "baseline-moves.jsonl");
     truncateSync(moves, 9 * 1024 * 1024);
@@ -3139,7 +3157,25 @@ describe("finishEvalRun — a lineage whose pin an agent's tool cleared", () => 
       expect(out).toContain("could not be read whole");
     }
     const run = makeRun(ctx, B, samples, { gradersHash: "g2" });
-    expect((await finish(ctx, run, { rebaseline: true })).rebaselined).toBe(true);
+    const asked = await finish(ctx, run, {
+      rebaseline: true,
+      ownerCheck: () => ({ ok: false, reason: "not the owner" }),
+    });
+    expect([asked.gateFailed, asked.refused]).toEqual([
+      true,
+      expect.stringContaining("needs this harness's owner (not the owner)"),
+    ]);
+    expect(pins()).toBe(before);
+    const owner = await finish(ctx, run, {
+      rebaseline: true,
+      ownerCheck: () => ({ ok: true, principal: "prn_o" }),
+    });
+    expect(owner.rebaselined).toBe(true);
+    expect(getBaseline("concierge", "smoke", ctx.evalsDir)?.rebaselined).toMatchObject({
+      reason: "instrument-changed",
+      protectedChange: true,
+      by: "prn_o",
+    });
     expect(getBaseline("concierge", "smoke", ctx.evalsDir)?.runId).toBe(B);
   });
 

@@ -4,7 +4,7 @@
  * wins, and a standing-rule request keeps its owner-only path.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, statSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
@@ -12,12 +12,21 @@ import {
   type LedgerRecord,
   casAppend,
   decisionsLedger,
+  openActionDecision,
   readChangeAdoptions,
   readProposals,
   segmentRel,
 } from "@crewhaus/control-records";
 import type { DecisionActor } from "./decisions";
-import { NOW, plantProjection, removeTempDirs, rig } from "./test-helpers";
+import {
+  IDENTITY,
+  NOW,
+  linkLocalMember,
+  plantProjection,
+  removeTempDirs,
+  rig,
+  setUpOwner,
+} from "./test-helpers";
 
 afterAll(removeTempDirs);
 
@@ -196,5 +205,105 @@ describe("a change-adoption decision", () => {
       expect(proposals.rows).toEqual([]);
       expect(proposals.anomalies).toEqual([]);
     }
+  });
+});
+
+describe("a decision on a harness with no list of who may approve", () => {
+  const MEMBER = { username: "rae", hostname: "laptop" } as const;
+  const local = (identity: { readonly username: string; readonly hostname: string }) =>
+    ({ kind: "local", identity }) as DecisionActor;
+
+  /** A Home with an owner and a linked member, and a harness it keeps no list for. */
+  async function unlisted() {
+    const r = rig();
+    const owner = await setUpOwner(r.hangarRoot);
+    const member = linkLocalMember(r.hangarRoot, MEMBER, owner);
+    const grant = (ref: string, actor: DecisionActor) =>
+      r.service.decisions.resolve({
+        harnessDir: r.harness,
+        ref,
+        choice: "grant",
+        actor,
+        via: "cli",
+      });
+    const ledger = () =>
+      readFileSync(join(r.harness, segmentRel(decisionsLedger(r.harness).records, 1)), "utf8");
+    return { ...r, owner, member, grant, ledger };
+  }
+
+  test("an owner-class adoption is decided by Home's owner alone, and nobody else's try is written", async () => {
+    const r = await unlisted();
+    const dec = await openAdoption(r.harness, "owner");
+    const before = r.ledger();
+    for (const [who, actor] of [
+      ["a linked member", local(MEMBER)],
+      ["the member, by their principal", as(r.member)],
+      ["a local user the records do not name", local({ username: "zed", hostname: "laptop" })],
+      ["nobody", { kind: "anonymous" } as DecisionActor],
+      ["a service credential", as(r.owner, { service: true })],
+    ] as const) {
+      const answer = await r.grant(dec.id, actor);
+      expect([who, answer.outcome]).toEqual([who, "forbidden"]);
+    }
+    expect(r.ledger()).toBe(before);
+    const decided = await r.grant(dec.id, local(IDENTITY));
+    expect([decided.outcome, decided.adoption?.decidedByPrincipal]).toEqual(["decided", r.owner]);
+  });
+
+  test("records that cannot be read let nobody decide at the owner's class", async () => {
+    const r = await unlisted();
+    const dec = await openAdoption(r.harness, "owner");
+    const before = r.ledger();
+    writeFileSync(join(r.hangarRoot, "access", "grants.jsonl"), "{not json\n");
+    for (const actor of [local(IDENTITY), local(MEMBER), as(r.owner)]) {
+      expect((await r.grant(dec.id, actor)).outcome).toBe("forbidden");
+    }
+    expect(r.ledger()).toBe(before);
+  });
+
+  test("while no owner is on record, a named person never decides at the owner's class, and the local user does", async () => {
+    const r = await unlisted();
+    rmSync(join(r.hangarRoot, "access", "grants.jsonl"));
+    const dec = await openAdoption(r.harness, "owner");
+    for (const actor of [local(MEMBER), as(r.member)]) {
+      expect((await r.grant(dec.id, actor)).outcome).toBe("forbidden");
+    }
+    const unnamed = local({ username: "zed", hostname: "laptop" });
+    expect((await r.grant(dec.id, unnamed)).outcome).toBe("decided");
+    // A Home nobody set up is its local user's.
+    const fresh = rig();
+    const first = await openAdoption(fresh.harness, "owner");
+    const answer = await fresh.service.decisions.resolve({
+      harnessDir: fresh.harness,
+      ref: first.id,
+      choice: "grant",
+      actor: local(IDENTITY),
+      via: "cli",
+    });
+    expect(answer.outcome).toBe("decided");
+  });
+
+  test("at a maintainer's class, a member and the owner each decide", async () => {
+    const r = await unlisted();
+    for (const actor of [local(MEMBER), local(IDENTITY)]) {
+      const dec = await openAdoption(r.harness, "maintainer");
+      expect((await r.grant(dec.id, actor)).outcome).toBe("decided");
+    }
+  });
+
+  test("a merge the owner decides is Home's owner's too", async () => {
+    const r = await unlisted();
+    const opened = await openActionDecision(r.harness, {
+      kind: "merge",
+      subject: { ref: `hrn_00000000000000c1/work/${mintId("wi")}`, revision: "1" },
+      requiredClass: "owner",
+      proposedBy: "sys:scheduler",
+      now: r.clock.now,
+    } as never);
+    if (!opened.ok) throw new Error(opened.reason);
+    const before = r.ledger();
+    expect((await r.grant(opened.row.id, local(MEMBER))).outcome).toBe("forbidden");
+    expect(r.ledger()).toBe(before);
+    expect((await r.grant(opened.row.id, local(IDENTITY))).outcome).toBe("decided");
   });
 });

@@ -33,6 +33,7 @@ import {
 import {
   type PinOptions,
   type PinRunOptions,
+  UNTOLD_BAR,
   clearedPinOf,
   measurementProblem,
   pinFromIndexEntry,
@@ -40,6 +41,7 @@ import {
   pinRun as pinRunStated,
   protectedPinChanges,
   sameInstrumentRefusal,
+  untoldPinOf,
 } from "./pin";
 
 const TMP_ROOTS: string[] = [];
@@ -692,6 +694,9 @@ function dropPin(evalsDir: string, key: string): void {
   writeFileSync(join(evalsDir, BASELINES_FILENAME), `${JSON.stringify(rest)}\n`);
 }
 
+/** The owner's yes to a pin that needs one. */
+const OWNER = () => ({ ok: true, principal: "prn_o" }) as const;
+
 const pinsText = (evalsDir: string) => readFileSync(join(evalsDir, BASELINES_FILENAME), "utf8");
 const COMMAND =
   "cleared by the tool; re-anchor with `crewhaus eval --rebaseline --reason <code>` (";
@@ -946,7 +951,7 @@ describe("a line of the record that cannot be read", () => {
     });
   });
 
-  test("newer than the line that decides, it leaves the answer unknown, and a re-anchor still pins", () => {
+  test("newer than the line that decides, it leaves the answer unknown, and the owner's re-anchor still pins", () => {
     for (const text of ["{ not json\n", '{"v":2,"lineage":"shop::smoke"}\n']) {
       for (const landedSet of [false, true]) {
         const evalsDir = clearedLineage();
@@ -958,9 +963,8 @@ describe("a line of the record that cannot be read", () => {
         const held = pinRunStated(run, "t2", evalsDir, { clearedPin: "hold" });
         expect(!held.ok && held.refusal.reason).toContain("could not be read whole");
         const rebaselined = { reason: "reset", cmd: "crewhaus eval --rebaseline" } as const;
-        expect(pinRunStated(run, "t2", evalsDir, { clearedPin: "replace", rebaselined }).ok).toBe(
-          true,
-        );
+        const opts = { clearedPin: "replace", rebaselined, ownerCheck: OWNER } as const;
+        expect(pinRunStated(run, "t2", evalsDir, opts).ok).toBe(true);
       }
     }
   });
@@ -1096,7 +1100,12 @@ describe("a path that pins by itself holds a cleared lineage", () => {
       const outcome = pinRunStated(run, "t2", evalsDir, HOLD);
       expect(!outcome.ok && outcome.refusal).toEqual({ code: "reanchor", reason });
       const rebaselined = { reason: "reset", cmd: "crewhaus eval --rebaseline" } as const;
-      const again = pinRunStated(run, "t2", evalsDir, { ...HOLD, rebaselined });
+      const again = pinRunStated(run, "t2", evalsDir, {
+        ...HOLD,
+        rebaselined,
+        ownerCheck: OWNER,
+      });
+      expect(again.ok && again.pin.rebaselined).toMatchObject({ reason: "reset" });
       expect(again.ok && again.pin.rebaselined?.from).toBe(from as string);
     }
   });
@@ -1183,13 +1192,15 @@ describe("a person's pin replaces the pin the tool cleared", () => {
     expect(outcome.ok && outcome.pin.rebaselined).toBeUndefined();
   });
 
-  test("when no cleared run is known, it is a plain first pin", () => {
+  test("when no cleared run is known, the owner pins, and the mark says so and names no run", () => {
     const evalsDir = clearedLineage();
     leaveOut(evalsDir);
     const run = entry({ runId: "run_b", gradersHash: "g2" });
-    const outcome = pinRunStated(run, "t2", evalsDir, REPLACE);
+    const outcome = pinRunStated(run, "t2", evalsDir, { ...REPLACE, ownerCheck: OWNER });
     expect(outcome.ok && outcome.pin.runId).toBe("run_b");
-    expect(outcome.ok && outcome.pin.rebaselined).toBeUndefined();
+    expect(outcome.ok && outcome.pin.rebaselined).toMatchObject({ protectedChange: true });
+    expect(outcome.ok && outcome.pin.rebaselined?.from).toBeUndefined();
+    expect(outcome.ok && outcome.instrumentCompared).toBe(false);
   });
 });
 
@@ -1230,5 +1241,95 @@ describe("a pin is written only over the one it was decided against", () => {
     });
     expect(!outcome.ok && outcome.refusal.code).toBe("changed");
     expect(live(evalsDir)).toBe("run_p");
+  });
+});
+
+describe("what a baseline protected and nobody can read counts as protected", () => {
+  const key = "shop::smoke";
+  const NOBODY = () => ({ ok: false, reason: "not the owner" }) as const;
+  /** A run's results, with one criterion, protected or not. */
+  function results(evalsDir: string, runId: string, isProtected: boolean): void {
+    mkdirSync(join(evalsDir, runId), { recursive: true });
+    const criteria = [{ id: "dates", digest: "c1", protected: isProtected, graders: [] }];
+    writeFileSync(
+      join(evalsDir, runId, "results.json"),
+      JSON.stringify({ runId, samples: [{ sampleId: "a", grades: {} }], config: { criteria } }),
+    );
+  }
+  /** A cleared lineage whose cleared run has no index row. */
+  function noRow(): string {
+    const evalsDir = newTempRoot();
+    recordMove(evalsDir, "run_a", null, true);
+    writeFileSync(join(evalsDir, BASELINES_FILENAME), "{}\n");
+    return evalsDir;
+  }
+  function torn(): string {
+    const evalsDir = clearedLineage();
+    appendFileSync(join(evalsDir, BASELINE_MOVES_FILENAME), "{ not json\n");
+    return evalsDir;
+  }
+  function newRunGone(): string {
+    const evalsDir = noRow();
+    results(evalsDir, "run_a", true);
+    return evalsDir;
+  }
+
+  test("each asks the owner, whatever the caller compared: refused without one, recorded with one", () => {
+    for (const [what, made, said] of [
+      ["no row and no results", noRow, UNTOLD_BAR],
+      ["a record that cannot be read whole", torn, UNTOLD_BAR],
+      ["the new run's results gone", newRunGone, "run run_b's results cannot be read"],
+    ] as const) {
+      for (const compared of [undefined, "from-results", [], ["something else"]] as const) {
+        const evalsDir = made();
+        expect(clearedPinOf(evalsDir, key).state).toBe("unknown");
+        const before = pinsText(evalsDir);
+        const run = entry({ runId: "run_b", gradersHash: "g1" });
+        const pin = (over: Partial<PinOptions>) =>
+          pinRunStated(run, "t2", evalsDir, {
+            clearedPin: "replace",
+            cmd: "x",
+            ...(compared !== undefined ? { protectedChanges: compared } : {}),
+            ...over,
+          });
+        for (const refused of [pin({}), pin({ ownerCheck: NOBODY })]) {
+          expect([what, !refused.ok && refused.refusal.code]).toEqual([what, "protected"]);
+          expect(!refused.ok && refused.refusal.reason).toContain(said);
+        }
+        expect(pinsText(evalsDir)).toBe(before);
+        const pinned = pin({ ownerCheck: OWNER });
+        expect([what, pinned.ok && pinned.pin.rebaselined]).toEqual([
+          what,
+          expect.objectContaining({ protectedChange: true, by: "prn_o" }),
+        ]);
+      }
+    }
+  });
+
+  test("a lineage that never had a pin, and a named run whose results protect nothing, ask nobody", () => {
+    const fresh = newTempRoot();
+    const plain = noRow();
+    results(plain, "run_a", false);
+    for (const evalsDir of [fresh, plain, clearedLineage()]) {
+      let asked = 0;
+      const pinned = pinRunStated(entry({ runId: "run_b", gradersHash: "g1" }), "t2", evalsDir, {
+        clearedPin: "replace",
+        protectedChanges: "from-results",
+        ownerCheck: () => {
+          asked += 1;
+          return { ok: false, reason: "not the owner" };
+        },
+      });
+      expect([pinned.ok, asked]).toEqual([true, 0]);
+    }
+  });
+
+  test("the answer names no run it cannot read, and the held run itself changes nothing", () => {
+    const evalsDir = noRow();
+    const over = untoldPinOf({ state: "unknown", run: "run_a" });
+    expect(protectedPinChanges(evalsDir, { runId: "run_b" }, over)).toEqual([UNTOLD_BAR]);
+    expect(protectedPinChanges(evalsDir, { runId: "run_a" }, over)).toEqual([]);
+    const unnamed = untoldPinOf({ state: "unknown" });
+    expect(protectedPinChanges(evalsDir, { runId: "run_b" }, unnamed)).toEqual([UNTOLD_BAR]);
   });
 });
