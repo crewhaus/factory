@@ -7,68 +7,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { renderAccess } from "../assets/js/views/access.js";
-
-class FakeNode {
-  readonly children: FakeNode[] = [];
-  readonly attrs: Record<string, string> = {};
-  readonly dataset: Record<string, string> = {};
-  readonly style = { setProperty: (): void => undefined } as Record<string, unknown>;
-  readonly classList = { add: (): void => undefined, remove: (): void => undefined };
-  className = "";
-  ownText = "";
-  value = "";
-  hidden = false;
-  parentNode: FakeNode | null = null;
-  constructor(readonly tag: string) {}
-  get textContent(): string {
-    return this.ownText + this.children.map((c) => c.textContent).join("");
-  }
-  set textContent(value: string) {
-    for (const child of this.children) child.parentNode = null;
-    this.children.length = 0;
-    this.ownText = value;
-  }
-  get firstChild(): FakeNode | null {
-    return this.children[0] ?? null;
-  }
-  setAttribute(name: string, value: string): void {
-    this.attrs[name] = value;
-  }
-  getAttribute(name: string): string | null {
-    return this.attrs[name] ?? null;
-  }
-  addEventListener(): void {}
-  appendChild<T extends FakeNode>(child: T): T {
-    child.parentNode?.removeChild(child);
-    child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-  removeChild(child: FakeNode): void {
-    this.children.splice(this.children.indexOf(child), 1);
-    child.parentNode = null;
-  }
-  replaceChildren(...nodes: FakeNode[]): void {
-    this.textContent = "";
-    for (const node of nodes) this.appendChild(node);
-  }
-  focus(): void {}
-}
-
-const fakeDocument = {
-  createElement: (tag: string) => new FakeNode(tag),
-  createTextNode: (value: string) => {
-    const node = new FakeNode("#text");
-    node.ownText = value;
-    return node;
-  },
-  getElementById: (): null => null,
-  querySelectorAll: (): FakeNode[] => [],
-};
-
-const walk = (node: FakeNode): FakeNode[] =>
-  node.children.flatMap((child) => [child, ...walk(child)]);
+import { renderAccess, renderYourAccess } from "../assets/js/views/access.js";
+import {
+  FakeNode,
+  clearFakeDom,
+  fakeBody,
+  fakeDocument,
+  installFakeDom,
+  settled,
+  under,
+} from "./__test__/fake-dom";
 
 const TABLE = {
   protocol: "crewhaus.hangar.v1",
@@ -89,31 +37,25 @@ const ANA = "prn_01jc0000000000000000000002";
 const list = (items: unknown[], extra: Record<string, unknown> = {}) => ({ items, ...extra });
 
 describe("the Access page, rendered", () => {
-  const g = globalThis as Record<string, unknown>;
-  const saved = { document: g["document"], Node: g["Node"], fetch: g["fetch"] };
   let lists: Record<string, () => Response>;
+  let restore: () => void;
+  const home = async (url: string) => {
+    const path = String(url).split("?")[0] as string;
+    if (path === "/api/v1") return Response.json(TABLE);
+    if (path === "/api/v1/me") {
+      return Response.json({
+        principal: { id: OWNER, kind: "member" },
+        grants: [{ role: "owner", scope: "home" }],
+        can: { "home.access.manage": true },
+      });
+    }
+    const answer = lists[path];
+    return answer === undefined ? Response.json({}, { status: 404 }) : answer();
+  };
   beforeAll(() => {
-    g["document"] = fakeDocument;
-    g["Node"] = FakeNode;
-    g["fetch"] = async (url: string) => {
-      const path = String(url).split("?")[0] as string;
-      if (path === "/api/v1") return Response.json(TABLE);
-      if (path === "/api/v1/me") {
-        return Response.json({
-          principal: { id: OWNER, kind: "member" },
-          grants: [{ role: "owner", scope: "home" }],
-          can: { "home.access.manage": true },
-        });
-      }
-      const answer = lists[path];
-      return answer === undefined ? Response.json({}, { status: 404 }) : answer();
-    };
+    restore = installFakeDom({ fetch: home });
   });
-  afterAll(() => {
-    g["document"] = saved.document;
-    g["Node"] = saved.Node;
-    g["fetch"] = saved.fetch;
-  });
+  afterAll(() => restore());
   beforeEach(() => {
     resetDiscovery();
     lists = {
@@ -137,7 +79,7 @@ describe("the Access page, rendered", () => {
   async function rendered() {
     const root = new FakeNode("main");
     await renderAccess(root, {});
-    const nodes = walk(root);
+    const nodes = under(root);
     return {
       text: root.textContent,
       removes: nodes.filter((n) => n.tag === "button" && n.textContent === "Remove"),
@@ -176,5 +118,139 @@ describe("the Access page, rendered", () => {
     expect(page.removes).toHaveLength(0);
     expect(page.text).not.toContain("signed out everywhere");
     expect(page.twins).toContain(`crewhaus access revoke --member ${ANA}`);
+  });
+});
+
+describe("Your account's linked accounts", () => {
+  const operations = [
+    ...TABLE.operations,
+    { id: "github.status", method: "GET", path: "/api/v1/connections/github" },
+    {
+      id: "me.links.github.start",
+      method: "POST",
+      path: "/api/v1/me/links/github",
+      noTwinReason: "Linking needs a browser sign-in to GitHub.",
+    },
+    { id: "access.links.revoke", method: "POST", path: "/api/v1/access/links/{lnk}/revoke" },
+  ];
+  const LNK = "lnk_01jc0000000000000000000009";
+  const github = (login?: string) => ({
+    id: LNK,
+    provider: "github",
+    principal: ANA,
+    state: "active",
+    ...(login !== undefined ? { login } : {}),
+  });
+  let restore: () => void;
+  let apps: object[];
+  let links: object[];
+  let may: Record<string, boolean>;
+  let posted: string[];
+  let asked: string[];
+  let left: string[];
+  beforeAll(() => {
+    restore = installFakeDom({
+      window: { location: { assign: (path: string) => left.push(path) } },
+      fetch: async (url: string, init: RequestInit = {}) => {
+        const path = String(url).split("?")[0] as string;
+        if (path === "/api/v1") return Response.json({ protocol: TABLE.protocol, operations });
+        if (path === "/api/v1/me") {
+          return Response.json({ principal: { id: ANA }, grants: [], can: may });
+        }
+        asked.push(path);
+        if (path === "/api/v1/connections/github") {
+          return Response.json({ present: apps.length > 0, apps });
+        }
+        if (init.method === "POST") {
+          posted.push(path);
+          if (path.endsWith("/revoke")) links = [];
+          return Response.json({
+            receipt: { state: "succeeded" },
+            url: `/oauth/github/go/${"0c".repeat(24)}`,
+          });
+        }
+        return Response.json({ items: path === "/api/v1/access/links" ? links : [] });
+      },
+    });
+  });
+  afterAll(() => restore());
+  beforeEach(() => {
+    resetDiscovery();
+    clearFakeDom();
+    [apps, links, posted, asked, left] = [[{ state: "connected" }], [], [], [], []];
+    may = { "home.read": true, "self.preferences": true };
+  });
+  const drawn = async () => {
+    const root = new FakeNode("div");
+    fakeBody.appendChild(root);
+    await renderYourAccess(root);
+    return root;
+  };
+  const press = async (label: string) => {
+    under(fakeBody)
+      .find((n) => n.tag === "button" && n.textContent === label)
+      ?.click();
+    await settled(30);
+  };
+
+  test("a member links their own GitHub account, and is told why no command does it", async () => {
+    const root = await drawn();
+    expect(root.textContent).toContain("Linked accounts");
+    expect(root.textContent).toContain("Linking needs a browser sign-in to GitHub.");
+    expect(root.textContent).toContain("Ask the owner of this Home to revoke a device or token.");
+    await press("Link GitHub");
+    expect(posted).toEqual(["/api/v1/me/links/github"]);
+    expect(left).toEqual([`/oauth/github/go/${"0c".repeat(24)}`]);
+  });
+
+  test("a linked one says as whom, with its login or without, and is unlinked by its own member", async () => {
+    links = [github()];
+    expect((await drawn()).textContent).toContain("Linked to a GitHub account");
+    clearFakeDom();
+    links = [github("ana-codes")];
+    const root = await drawn();
+    expect(root.textContent).toContain("Linked as @ana-codes on GitHub");
+    expect(root.textContent).toContain(`crewhaus access unlink ${LNK}`);
+    await press("Unlink");
+    expect(posted).toEqual([`/api/v1/access/links/${LNK}/revoke`]);
+    expect(root.textContent).not.toContain("ana-codes");
+    expect(fakeDocument.activeElement.id).toBe("your-linked-accounts");
+    // Someone who has gone on to another part of the console meanwhile is left there.
+    clearFakeDom();
+    links = [github("ana-codes")];
+    await drawn();
+    const elsewhere = new FakeNode("a");
+    fakeBody.appendChild(elsewhere);
+    const unlink = under(fakeBody).find((n) => n.textContent === "Unlink");
+    unlink?.focus();
+    unlink?.click();
+    elsewhere.focus();
+    await settled(30);
+    expect(posted).toHaveLength(2);
+    expect(fakeDocument.activeElement).toBe(elsewhere);
+  });
+
+  test("one who may not read Home's apps is offered the link, and Home is not asked for them", async () => {
+    may = { "self.preferences": true };
+    const root = await drawn();
+    expect(under(root).some((n) => n.textContent === "Link GitHub")).toBe(true);
+    expect(asked).not.toContain("/api/v1/connections/github");
+  });
+
+  test("with no app connected, the owner is sent to the page and a member to the owner", async () => {
+    apps = [];
+    expect((await drawn()).textContent).toContain("Ask Home's owner to connect GitHub.");
+    clearFakeDom();
+    may = { ...may, "home.settings.manage": true, "home.access.manage": true };
+    const slack = { id: "lnk_2", provider: "slack", principal: ANA, state: "active" };
+    links = [slack];
+    const root = await drawn();
+    const link = under(root).find((n) => n.tag === "a");
+    expect([link?.textContent, link?.attrs["href"]]).toEqual([
+      "Connect GitHub first.",
+      "#/connections/github",
+    ]);
+    // Another provider's link is listed beside it.
+    expect(root.textContent).toContain("slackRevoke");
   });
 });

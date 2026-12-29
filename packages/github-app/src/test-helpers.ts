@@ -2,7 +2,7 @@
  * A Home with one converted app, one installation and one bound repository, against
  * `fakeGitHub`: the fixture the lease and Home tests share. Test-only.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONNECTION_KINDS, mintId } from "@crewhaus/control-contract";
@@ -14,6 +14,7 @@ import {
   connectionSubjectDigest,
   foldConnections,
   readConnectionBindings,
+  readSubjects,
   writeConnectionBindings,
   writeHomeInstallationBinding,
   writeSubjects,
@@ -256,6 +257,14 @@ export async function seedHome(
   const hangarRoot = opts.at?.hangarRoot ?? tempRoot("github-home-");
   const harnessDir = opts.at?.harnessDir ?? tempRoot("github-harness-");
   const harness = opts.at?.harness ?? HARNESS_ID;
+  // A harness is there by its spec, not by the folder Home's records make in it.
+  const spec = join(harnessDir, "crewhaus.yaml");
+  if (!existsSync(spec)) writeFileSync(spec, "name: widgets\ntarget: cli\n");
+  // A Home that has an app already gets another one.
+  const rev = (): number => {
+    const names = readSubjects(hangarRoot);
+    return names.state === "present" ? names.rev : 0;
+  };
   const secrets = await createHomeSecrets(hangarRoot);
   const server = { web: fake.url, api: fake.url };
   const ports = {
@@ -305,7 +314,7 @@ export async function seedHome(
         login: "acme",
       },
     },
-    0,
+    rev(),
   );
   const fullName = "acme/widgets";
   const installationId = fake.install(converted.id, {
@@ -324,6 +333,11 @@ export async function seedHome(
   });
   await appendConnection(hangarRoot, instLine);
   await appendConnection(hangarRoot, { ...instLine, event: "state", state: "connected" });
+  await writeSubjects(
+    hangarRoot,
+    { con: instCon, subject: { label: "acme", login: "acme", host: "github.com" } },
+    rev(),
+  );
   const repoId = fake.repoId(fullName);
   const repoCon = mintId("con");
   await appendConnection(
@@ -340,9 +354,8 @@ export async function seedHome(
   await writeSubjects(
     hangarRoot,
     { con: repoCon, subject: { label: fullName, repo: fullName, host: "github.com" } },
-    1,
+    rev(),
   );
-  let subjectsRev = 2;
   const extra: { con: string; id: number; fullName: string }[] = [];
   for (const other of opts.extraRepos ?? []) {
     const id = fake.repoId(other);
@@ -361,9 +374,8 @@ export async function seedHome(
     await writeSubjects(
       hangarRoot,
       { con, subject: { label: other, repo: other, host: "github.com" } },
-      subjectsRev,
+      rev(),
     );
-    subjectsRev += 1;
     extra.push({ con, id, fullName: other });
   }
   // What a person's bind records on Home's side.

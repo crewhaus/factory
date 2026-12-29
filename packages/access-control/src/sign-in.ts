@@ -38,7 +38,7 @@ import {
   redeemPrecheck,
 } from "./access";
 import { type BootTickets, createBootTickets } from "./bootstrap";
-import { readRevision, sealTornLine } from "./files";
+import { namesOf, readRevision, sealTornLine } from "./files";
 import { type AccessContext, refusal, runMutationLocked } from "./mutate";
 import { accessLedger, accessPaths } from "./paths";
 import type { AccessHarness } from "./projection";
@@ -191,6 +191,16 @@ export type SignInHandle = {
   acceptInvite(input: AcceptInviteInput): Promise<SessionIssue | TabOnlyIssue | SignInRefusal>;
   signOut(sessionRef: string): Promise<{ readonly signedOut: true } | SignInRefusal>;
   verifyBearer(secret: string): Promise<BearerCheck>;
+  /**
+   * Whether the browser that held the session `sessionRef` is still signed in as
+   * `principal`: the session stands, or ran out or was refreshed while its device's key is
+   * active, so its page signs in again by itself. One that was signed out, or whose device
+   * or member is gone, does not. A tab-only session has no key: only a live one stands.
+   * Reads only, and is no use of the session.
+   *
+   * First consumer: Home's way back from GitHub, a page load that carries no session.
+   */
+  stands(sessionRef: string, principal: string): boolean;
   /** Call `cb` once when this session ends. Answers the unsubscribe. */
   onEnd(sessionRef: string, cb: (end: SessionEnd) => void): () => void;
   /** End every watched session that has expired or was ended elsewhere. Writes nothing. */
@@ -728,6 +738,8 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
               at: state.at,
               by: principal,
             };
+            const joining = namesOf(snapshot.subjects);
+            joining.principals[principal] = { displayName: name };
             const grant: GrantRow = {
               id: mintId("grt"),
               principal,
@@ -743,11 +755,7 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
                 { kind: "principals", row: member },
                 { kind: "grants", row: grant },
               ],
-              subjects: {
-                v: 1,
-                principals: { ...snapshot.subjects.principals, [principal]: { displayName: name } },
-                links: { ...snapshot.subjects.links },
-              },
+              subjects: { v: 1, ...joining },
               result: { principal },
             };
           },
@@ -866,6 +874,19 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
         ...(row.tabOnly === true ? { tabOnly: true as const } : {}),
         ...(row.bindHost !== undefined ? { bindHost: row.bindHost } : {}),
       };
+    },
+
+    stands(sessionRef, principal) {
+      const current = loadIndex();
+      const row = current?.sessions.get(sessionRef);
+      if (current === undefined || row === undefined || row.principal !== principal) return false;
+      const read = snapshot();
+      if (read.state !== "present" || !isActivePrincipal(read.snapshot, principal)) return false;
+      if (row.tabOnly === true) return sessionEnd(row, current.devices, now()) === undefined;
+      return (
+        (row.state === "active" || row.reason === "refreshed") &&
+        current.devices.get(row.device ?? "")?.state === "active"
+      );
     },
 
     onEnd(sessionRef, cb) {

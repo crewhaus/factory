@@ -243,6 +243,14 @@ export {
   writeSubjects,
 } from "./connections";
 export {
+  OPERATOR_WORDS,
+  type TroubleWords,
+  type WriteTrouble,
+  connectionsTrouble,
+  troubleOf,
+  warnTrouble,
+} from "./trouble";
+export {
   type ProjectEvent,
   type ProjectEventCounts,
   type ProjectEventLine,

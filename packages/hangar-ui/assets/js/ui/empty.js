@@ -71,8 +71,9 @@ export function emptyModel(opts) {
 }
 
 /**
- * Draw an empty state. `onAction` makes the action a button; without it the
- * action is shown as words (a role to ask for, say).
+ * Draw an empty state. `onAction` makes the action a button (`actionId` names
+ * it, for focus to come back to); without it the action is shown as words (a
+ * role to ask for, say).
  */
 export function emptyFor(opts) {
   const o = opts && typeof opts === "object" ? opts : {};
@@ -81,7 +82,13 @@ export function emptyFor(opts) {
     model.action === null
       ? null
       : typeof o.onAction === "function"
-        ? el("button", { class: "btn", type: "button", text: model.action, onClick: o.onAction })
+        ? el("button", {
+            class: "btn",
+            type: "button",
+            id: typeof o.actionId === "string" ? o.actionId : null,
+            text: model.action,
+            onClick: o.onAction,
+          })
         : el("div", { class: "empty-verb", text: model.action });
   return el("div", { class: "empty", "data-cause": model.cause }, [
     el("div", { class: "empty-msg", text: model.message }),

@@ -27,6 +27,8 @@ import type { CommandReceipt, ReceiptEffect } from "@crewhaus/control-contract";
 import {
   type LeaseProbe,
   type Ledger,
+  OPERATOR_WORDS,
+  type TroubleWords,
   append,
   foldStates,
   proposalState,
@@ -35,6 +37,7 @@ import {
   readStandingRules,
   readTail,
   runsLedger,
+  troubleOf,
   withLedgerLock,
   writeOperatorRecord,
 } from "@crewhaus/control-records";
@@ -78,6 +81,8 @@ export type RetireRegistry = {
   ): unknown;
   /** Every Home root whose records count for the list (`HangarRegistry.homes`). */
   homes?(): readonly string[];
+  /** The list's file while it cannot be read whole (`HangarRegistry.unreadable`). */
+  unreadable?(): string | undefined;
 };
 
 export type RetireStepsOptions = {
@@ -107,6 +112,10 @@ export type RetireStepsOptions = {
   /** What the caller may be told of: this harness, and folders of Home's computer. */
   readonly sees?: AccessRecords["sees"];
   readonly paths?: AccessRecords["paths"];
+  /** Home's own log: the raw text of what failed, which no answer holds. */
+  readonly onWarn?: (message: string) => void;
+  /** Say what failed in its raw text: for a person at Home's own computer alone. */
+  readonly raw?: boolean;
   /** The holder a run claim records: this process. */
   readonly holder?: Readonly<Record<string, unknown>>;
 };
@@ -124,7 +133,45 @@ export type RetireSteps = {
   effects(): readonly ReceiptEffect[];
 };
 
-const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+/** What a step may fail at, and the words for it that any answer may hold. */
+const WORDS = {
+  daemon: {
+    held: "The daemon is in use. Try again.",
+    folder: "The daemon's records cannot be written",
+    other: "The daemon could not be stopped.",
+  },
+  runs: {
+    held: "The run ledger is in use. Try again.",
+    folder: "The run ledger cannot be written",
+    other: "The run ledger could not be read or changed.",
+  },
+  approvals: {
+    held: "The approvals are in use. Try again.",
+    folder: "The approvals cannot be written",
+    other: "The approvals could not be changed.",
+  },
+  rules: {
+    held: "The standing rules are in use. Try again.",
+    folder: "The standing rules cannot be written",
+    other: "The standing rules could not be read or changed.",
+  },
+  access: {
+    held: "Its record is in use. Try again.",
+    folder: "Its record cannot be written",
+    other: "It could not be ended.",
+  },
+  operator: OPERATOR_WORDS,
+  lifecycle: {
+    held: "Home's lifecycle record is in use. Try again.",
+    folder: "Home's lifecycle record cannot be written",
+    other: "Home's lifecycle record could not be changed.",
+  },
+  list: {
+    held: "Home's list of harnesses is in use. Try again.",
+    folder: "Home's list of harnesses cannot be written",
+    other: "Home's list of harnesses could not be changed.",
+  },
+} as const satisfies Readonly<Record<string, TroubleWords>>;
 
 /** A path's real location, or its resolved spelling when it can't be followed (a gone dir). */
 const realOf = (path: string): string => {
@@ -166,6 +213,7 @@ function revokerContext(options: RevokersOf, actor: string): RetireRevokerContex
           list: {
             registeredDirs: () => registry.list(),
             homes: () => registry.homes?.() ?? [],
+            listUnreadable: () => registry.unreadable?.(),
             now: options.now,
             ...(options.sees !== undefined ? { sees: options.sees } : {}),
             ...(options.paths !== undefined ? { paths: options.paths } : {}),
@@ -216,6 +264,13 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
   const effect = (e: ReceiptEffect): void => {
     effects.push(e);
   };
+  /** Why something failed, as this head may say it; its raw text goes to Home's log. */
+  const why = (err: unknown, words: TroubleWords, worded?: string): string => {
+    const { reason, detail } = troubleOf(err, words);
+    if (options.raw === true) return detail;
+    options.onWarn?.(`retire: ${worded ?? reason} ${detail}`);
+    return worded ?? reason;
+  };
   const outcome = (step: string, ok: boolean, detail: string): RetireStepOutcome => ({
     step,
     ok,
@@ -233,7 +288,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         try {
           stopped = await options.stopDaemon();
         } catch (err) {
-          stopped = { ok: false, detail: messageOf(err) };
+          stopped = { ok: false, detail: why(err, WORDS.daemon) };
         }
         effect({ kind: "retire.stop", status: stopped.ok ? "done" : "failed" });
         if (!stopped.ok) return outcome("stopAndDisable", false, stopped.detail);
@@ -255,7 +310,13 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
       });
       return disabled.settle.state === "succeeded"
         ? outcome("stopAndDisable", true, `${options.stop ? "stopped and " : ""}disabled`)
-        : outcome("stopAndDisable", false, disabled.line);
+        : outcome(
+            "stopAndDisable",
+            false,
+            options.raw === true || disabled.worded === undefined
+              ? disabled.line
+              : `Not changed: ${why(disabled.line, WORDS.operator, disabled.worded)}`,
+          );
     },
 
     async cancelQueuedRuns() {
@@ -267,7 +328,11 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
           return outcome("cancelQueuedRuns", true, "no queued runs");
         }
         effect({ kind: "retire.runs", status: "failed" });
-        return outcome("cancelQueuedRuns", false, `the run ledger can't be read: ${fold.reason}`);
+        return outcome(
+          "cancelQueuedRuns",
+          false,
+          `the run ledger can't be read: ${why(fold, WORDS.runs)}`,
+        );
       }
       const holder = options.holder ?? { pid: process.pid };
       let cancelled = 0;
@@ -279,7 +344,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         const claimed = publishClaim(ledger, `run/${object.id}`, holder);
         if (!claimed.ok) {
           if (claimed.code === "exists") running.push(object.id);
-          else failed.push(`${object.id}: ${claimed.reason}`);
+          else failed.push(`${object.id}: ${why(claimed, WORDS.runs)}`);
           continue;
         }
         const written = append(ledger, {
@@ -296,7 +361,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
             : {}),
         });
         if (written.ok) cancelled += 1;
-        else failed.push(`${object.id}: ${written.reason}`);
+        else failed.push(`${object.id}: ${why(written, WORDS.runs)}`);
       }
       const ok = running.length === 0 && failed.length === 0;
       effect({
@@ -335,7 +400,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
           }));
         } catch (err) {
           effect({ kind: "retire.approvals", status: "failed" });
-          return outcome("expireDecisions", false, messageOf(err));
+          return outcome("expireDecisions", false, why(err, WORDS.approvals));
         }
         effect({ kind: "retire.approvals", status: "done", observed: `${expired.length} expired` });
       }
@@ -371,7 +436,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
       const read = readStandingRules(harnessDir);
       if (read.state === "unreadable") {
         effect({ kind: "retire.rules", status: "failed" });
-        return outcome("revokeStandingRules", false, read.reason);
+        return outcome("revokeStandingRules", false, why(read, WORDS.rules));
       }
       const active = read.state === "present" ? read.rows.filter((r) => r.state === "active") : [];
       let revoked = 0;
@@ -380,14 +445,20 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         failed.push(`${id}: ${notStopped(why)}`);
       }
       for (const rule of active) {
-        const answer = await revokeStandingRule({
-          harnessDir,
-          id: rule.id,
-          revokedBy: receipt.actor,
-          now: options.now(),
-        });
-        if (answer.outcome === "revoked" || answer.outcome === "ended") revoked += 1;
-        else if (answer.outcome === "unavailable") failed.push(`${rule.id}: ${answer.reason}`);
+        try {
+          const answer = await revokeStandingRule({
+            harnessDir,
+            id: rule.id,
+            revokedBy: receipt.actor,
+            now: options.now(),
+          });
+          if (answer.outcome === "revoked" || answer.outcome === "ended") revoked += 1;
+          else if (answer.outcome === "unavailable") {
+            failed.push(`${rule.id}: ${why(answer, WORDS.rules)}`);
+          }
+        } catch (err) {
+          failed.push(`${rule.id}: ${why(err, WORDS.rules)}`);
+        }
       }
       effect({
         kind: "retire.rules",
@@ -451,7 +522,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
           }
         } catch (err) {
           effect({ kind: `retire.${revoker.name}`, status: "failed" });
-          failed.push(`${revoker.name}: ${messageOf(err)}`);
+          failed.push(`${revoker.name}: ${why(err, WORDS.access)}`);
         }
       }
       if (failed.length > 0) {
@@ -481,9 +552,12 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         });
         written = answer.ok
           ? { ok: true, rev: answer.record.rev }
-          : { ok: false, reason: answer.reason };
+          : {
+              ok: false,
+              reason: why(answer, WORDS.operator, "worded" in answer ? answer.worded : undefined),
+            };
       } catch (err) {
-        written = { ok: false, reason: messageOf(err) };
+        written = { ok: false, reason: why(err, WORDS.operator) };
       }
       effect({
         kind: "retire.keep-disabled",
@@ -512,9 +586,9 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         const answer = await withLedgerLock(lifecycleLedger(options.hangarRoot), (locked) =>
           locked(line),
         );
-        written = answer.ok ? { ok: true } : { ok: false, reason: answer.reason };
+        written = answer.ok ? { ok: true } : { ok: false, reason: why(answer, WORDS.lifecycle) };
       } catch (err) {
-        written = { ok: false, reason: messageOf(err) };
+        written = { ok: false, reason: why(err, WORDS.lifecycle) };
       }
       effect({ kind: "retire.lifecycle", status: written.ok ? "done" : "failed" });
       return written.ok
@@ -535,7 +609,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         row = mine ? registry?.archive(own.dir, stamp) : undefined;
       } catch (err) {
         effect({ kind: "retire.registry", status: "failed" });
-        return outcome("archiveRegistryRow", false, messageOf(err));
+        return outcome("archiveRegistryRow", false, why(err, WORDS.list));
       }
       if (row === undefined) {
         effect({ kind: "retire.registry", status: "skipped", note: "not registered" });

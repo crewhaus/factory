@@ -57,8 +57,11 @@ computed view un-persisted rather than failing the read.
 
 A list that is there and cannot be read answers as an empty one, and only the
 next `upsert` replaces it. Any other write that would (`addGroup`,
-`addScanRoot`, …) throws `RegistryUnreadableError`; `noteHome` and
-`seedFromWatchme` leave the file as it is, with a warning. A reader that must tell the two apart passes
+`addScanRoot`, …) throws `RegistryUnreadableError`. A list with a row that names
+no folder answers the other rows, and a row whose id is damaged answers under a
+stand-in made from its folder. `unreadable()` gives the file's path in all three cases, and what nobody
+asked for (`noteHome`, `seedFromWatchme`, `registerHook`, the stamps `list()`
+writes) leaves the file as it is. A reader that must tell the two apart passes
 `{ unreadable: "throw" }` to `list` or `get`, which then throw
 `RegistryUnreadableError`. No file at all is an empty list.
 
@@ -85,15 +88,16 @@ registerHook, seedFromWatchme, heldBy, homes, noteHome }`.
   another Home's folder, for a caller who does not manage this one, and so
   does `heldBy(dirOrId, { forAnyone: true })`.
 - `noteHome(hangarRoot)` remembers a Home root that serves this list, so its
-  records count for every reader; `homes()` lists them. A list that is there
-  and cannot be read is left as it is, and `onWarn` gives its path.
+  records count for every reader; `homes()` lists them. A list that cannot be
+  read whole is left as it is, and `onWarn` gives its path.
 - `relocate(id, newDir)` points an entry at a new directory under the same
   id (it throws if `newDir` already belongs to another entry).
 - `registerHook({ dir, specName?, target?, originDetail })` — and the
   module-level `registerHarnessHook(fields, opts?)` — is the best-effort
   self-registration entry point for CLI hooks: it never throws (any failure
   collapses into `{ ok: false }`, because a registry write must never fail
-  the command that triggered it) and respects `CREWHAUS_NO_REGISTRY`.
+  the command that triggered it), leaves a list that cannot be read whole as it
+  is, with a warning, and respects `CREWHAUS_NO_REGISTRY`.
 - `resolveRegistryRoot(env?)` and `resolveHangarRoot(env?)` return the two
   roots above for an environment (default `process.env`).
 - `hangarStateRoots(env?)` lists every Hangar root that environment names,
